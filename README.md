@@ -1,0 +1,36 @@
+# Agent Radar
+
+A desktop app that shows, in real time, what every AI coding agent on your machine is doing:
+which agent is active, when it ran, which tool or model call it made, and how it ended.
+
+Target agents (all used through **subscriptions**, not API keys):
+
+| Agent | Subscription | Observation channel |
+|---|---|---|
+| Claude Code | Claude Pro | Hooks + local transcripts |
+| Codex CLI | ChatGPT Plus | `notify` / hooks / OTel + local session files |
+| OpenCode | any | Local server SSE stream (`GET /event`) |
+| Antigravity CLI (`agy`) | Google AI Pro | Hooks + JSONL transcript |
+| Gentle AI / Gentle Shell | n/a (configurator / Pi workspace) | Visible through the agents it configures |
+
+## Status
+
+Planning. See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the design and
+[docs/RESEARCH.md](docs/RESEARCH.md) for what is known (and not yet verified) about each agent.
+
+## Design constraints
+
+- **Desktop app** (Electron + TypeScript; Node is already installed, Rust is not).
+- **No traffic proxy.** Subscription logins generally cannot be redirected to a custom base URL,
+  so observation relies on hooks, event streams and local files instead.
+- **Local only.** No telemetry leaves the machine. Prompt text is opt-in.
+- **Read-only adapters.** The app observes agents; it never changes how they run, except for
+  installing opt-in hook entries in their config files (with backup).
+
+## Roadmap
+
+1. MVP: collector + unified event model + live timeline UI.
+2. Adapters in this order: Claude Code, OpenCode, Codex, then `agy`.
+3. Per-agent status cards (active / idle / waiting for permission), durations, token usage when available.
+4. Tray icon + notifications when an agent finishes or needs input.
+5. Session history (SQLite).
