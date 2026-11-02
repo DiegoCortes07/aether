@@ -162,7 +162,9 @@
 
   // sub-agents: a chat and a live state of their own, keyed by session plus sub-agent id
   const normId = (id) => String(id || '').replace(/^agent-/, '');
-  const skey = (ev) => ev.sessionId + (ev.actorId ? '|' + normId(ev.actorId) : '');
+  // Unidentified actors must never overwrite the root (or each other).
+  const skey = (ev) => JSON.stringify([ev.source || '', ev.sessionId,
+    ev.actorId ? normId(ev.actorId) : ev.actor && ev.source !== 'gentle-shell' ? `unknown:${ev.id}` : '']);
   const shortModel = (m) => String(m || '').replace(/^claude-/, '');
   const modelHue = (m) => {
     const id = /^claude/.test(m) ? 'claude' : /^(gpt|codex|o\d)/.test(m) ? 'codex' : /^gemini/.test(m) ? 'agy' : null;
@@ -178,6 +180,8 @@
   const store = new Map(AGENTS.map((meta) => [meta.id, {
     meta, sessions: new Map(), total: 0, feed: [], open: new Map(), perms: [], stats: newStats(),
   }]));
+  let claudeUsageStatus = { state: 'waitingForStatusline', lastReceivedMs: null };
+  let opencodeUsage = { state: 'waiting' };
   const usage = new Map(); // agent id -> PlanUsage (5-hour and weekly windows)
   const usageHist = new Map(); // 'agent|window' -> [{t, p}] readings since the window last reset
   const seen = new Set();
@@ -211,14 +215,16 @@
     s.state = nextState(ev.kind, s.state);
     s.ts = ev.ts;
     s.project = ev.project || s.project;
-    if (ev.actor) { s.isSub = true; s.actor = ev.actor; }
+    s.sessionId = ev.sessionId; s.source = ev.source || '';
+    s.actorId = ev.actorId ? normId(ev.actorId) : s.actorId;
+    if (ev.actor || ev.actorId) { s.isSub = true; s.actor = ev.actor || 'subagent'; }
     const key = ev.callId || ev.id;
     // time the model spent generating: from "call started" to the first thing it produced
     if (s.gen && GEN_ENDERS.includes(ev.kind)) { addModelMs(a, s.gen.model, ev.ts - s.gen.t); s.gen = null; }
     switch (ev.kind) {
       case 'prompt': s.running.clear(); s.generatingSince = ev.ts; s.turnStart = ev.ts; break;
       case 'model.call':
-        s.model = ev.model || s.model;
+        if (ev.model) { s.model = ev.model; s.effort = ev.effort; } // effort belongs to this call: never inherited
         if (ev.status === 'ok') {
           s.generatingSince = null;
           s.gen = null;
@@ -229,6 +235,7 @@
           s.generatingSince = ev.ts;
         }
         break;
+      case 'message': if (ev.model) { s.model = ev.model; s.effort = ev.effort; } break;
       case 'tool.start':
         s.generatingSince = null;
         s.running.set(key, { label: `${ev.tool || 'tool'} ${ev.detail || ''}`.trim(), ts: ev.ts });
@@ -238,7 +245,7 @@
       case 'subagent.end': {
         s.running.delete(key);
         // the sub-agent has its own live state: it is done now
-        const sub = a.sessions.get(`${ev.sessionId}|${normId(ev.callId)}`);
+        const sub = a.sessions.get(skey({ ...ev, actorId: ev.callId }));
         if (sub) { sub.state = 'idle'; sub.running.clear(); sub.generatingSince = null; sub.gen = null; }
         break;
       }
@@ -271,7 +278,7 @@
     switch (ev.kind) {
       case 'prompt': pushItem(a, { type: 'prompt', ts: ev.ts, sid, text: ev.text }); break;
       case 'message':
-        pushItem(a, { type: 'message', ts: ev.ts, text: ev.text, detail: ev.detail, sub: !!ev.actor, model: ev.model });
+        pushItem(a, { type: 'message', ts: ev.ts, text: ev.text, detail: ev.detail, sub: !!ev.actor, model: ev.model, effort: ev.effort });
         break;
       case 'tool.start': case 'subagent.start': {
         const isSub = ev.kind === 'subagent.start';
@@ -296,7 +303,7 @@
           a.open.delete(it.callId);
           // close the sub-agent's own chat, if it produced one
           if (ev.kind === 'subagent.end') {
-            const subKey = `${ev.sessionId}|${normId(ev.callId)}`;
+            const subKey = skey({ ...ev, actorId: ev.callId });
             if (a.feed.some((i) => i.sk === subKey)) {
               pushItem(a, { type: 'turn', ts: ev.ts, took: ev.ts - it.ts, sub: true, sk: subKey, actor: it.detail || 'subagent' });
             }
@@ -333,7 +340,7 @@
     const s = trackSession(a, ev);
     curSrc = ev.source || null;
     curSk = skey(ev);
-    curActor = ev.actor || null;
+    curActor = ev.actor || (ev.actorId ? 'subagent' : null);
     updateFeed(a, s, ev);
   }
 
@@ -581,25 +588,58 @@
     return { ...base, rate, text: `On pace for ~${Math.round(projected)}% by reset`, level: projected >= 80 ? 'mid' : 'ok' };
   }
 
+  function opencodeUsageNode() {
+    const sec = el('div', 'u-agent');
+    sec.style.setProperty('--hue', 'var(--opencode)');
+    sec.append(el('b', 'u-head', 'OpenCode'));
+    const report = opencodeUsage || { state: 'waiting' };
+    sec.append(el('p', 'u-none', 'Quota not exposed. Steps are not API request counts; reported cost is not subscription billing.'));
+    if (report.state !== 'available' || !report.snapshot) {
+      sec.append(el('p', 'u-none', report.state === 'waiting' ? 'Waiting for OpenCode statistics…' : `OpenCode statistics ${report.state}.`));
+      return sec;
+    }
+    const s = report.snapshot;
+    const count = n => Number.isSafeInteger(n) && n >= 0 ? String(n) : 'unavailable';
+    const cost = n => typeof n === 'number' && Number.isFinite(n) && n >= 0 ? `$${n}` : 'unavailable';
+    const line = (label, row) => {
+      const t = row.tokens || {}, c = t.cache || {};
+      sec.append(el('p', 'u-none', `${label}: ${count(row.steps)} steps · Reported cost: ${cost(row.cost)} · input ${count(t.input)} · output ${count(t.output)} · reasoning ${count(t.reasoning)} · cache read ${count(c.read)} · cache write ${count(c.write)}`));
+    };
+    sec.append(el('p', 'u-none', `CLI range: ${new Date(s.range.from).toLocaleString()} – ${new Date(s.range.to).toLocaleString()} · Last report: ${new Date(report.updatedMs).toLocaleString()}`));
+    line('Today (CLI --days 0; independent totals)', s);
+    sec.append(el('p', 'u-none', `Sessions ${count(s.sessions)} · subagents ${count(s.subagents)} · prompts ${count(s.prompts)} · Models (up to 5; not exhaustive)`));
+    for (const row of s.models) line(`${row.model.providerID}/${row.model.id}${row.model.variant ? ` (${row.model.variant})` : ''}`, row);
+    return sec;
+  }
+
   /** One meter per window; `compact` drops the agent heading (used inside the Thread rail). */
   function usageNode(compact) {
     const box = el('div', 'usage');
     const now = Date.now();
-    // OpenCode has no plan-usage source, so it is not listed.
+    box.append(opencodeUsageNode());
     for (const meta of AGENTS.filter((m) => m.id !== 'opencode')) {
       const u = usage.get(meta.id);
-      if (compact && !u) continue;
+      if (compact && !u && meta.id !== 'claude') continue;
       const sec = el('div', 'u-agent');
       sec.style.setProperty('--hue', meta.hue);
       const head = el('div', 'u-head');
       head.append(el('b', '', meta.label), el('span', 'u-plan', u && u.plan ? u.plan : ''));
       sec.append(head);
+      if (meta.id === 'claude') {
+        const state = claudeUsageStatus.state;
+        const text = state === 'waitingForStatusline'
+          ? 'Waiting for Claude Code status line. See README for setup; Radar must be running when it sends.'
+          : state === 'connectedWithoutLimits'
+            ? 'Status line received; no quota limits reported. Remaining quota is unknown.'
+            : '';
+        if (text) sec.append(el('p', 'u-none', text));
+        if (u) sec.append(el('p', 'u-none', `Last quota report: ${new Date(u.updatedMs).toLocaleString()}`));
+        if (!u) { box.append(sec); continue; }
+      }
       if (!u) {
         sec.append(el('p', 'u-none', meta.id === 'agy'
           ? 'Not available yet. Antigravity has no supported way to read its quota.'
-          : meta.id === 'claude'
-            ? 'Waiting for Claude Code. Add the status line from the README (docs/claude-statusline.json).'
-            : 'Waiting for Codex…'));
+          : 'Waiting for Codex…'));
         box.append(sec);
         continue;
       }
@@ -613,7 +653,10 @@
         fill.style.width = `${pct}%`;
         bar.append(fill);
         const left = expired ? 'window reset' : w.resetsAt ? `resets in ${fmtIn(w.resetsAt - now)}` : '';
-        row.append(el('span', 'u-lbl', w.label), el('span', 'u-pct', expired ? '—' : `${Math.round(w.usedPercent)}%`), bar, el('span', 'u-left', left));
+        const detail = meta.id === 'claude' && !expired
+          ? `${Math.round(pct)}% used · ${100 - Math.round(pct)}% left${left ? ' · ' + left : ''}`
+          : left;
+        row.append(el('span', 'u-lbl', w.label), el('span', 'u-pct', expired ? '—' : `${Math.round(w.usedPercent)}%`), bar, el('span', 'u-left', detail));
         const fc = forecastFor(meta.id, w, now);
         if (fc) {
           const f = el('span', 'u-fc', fc.text);
@@ -653,6 +696,7 @@
   const thread = (() => {
     let root; let scroller; let railBox; let todayBox; let tickN = 0;
     const unfolded = new Set();
+    const collapsedChildren = new Set();
     let itemGroup = new Map(); // feed item id -> id of the group that shows it
     let lastGroups = [];
 
@@ -697,21 +741,32 @@
         if (mine && !mine.closed) mine.live = lines;
         else shown.push({ id: `live-${a.meta.id}|${key}`, a, sk: key, ts: lines[0].since, actor: a.sessions.get(key)?.actor || null, msgs: [], tools: [], asks: [], took: null, live: lines, closed: false });
       }
-      for (const g of shown) g.model = g.a.sessions.get(g.sk)?.model;
+      for (const g of shown) {
+        g.session = g.a.sessions.get(g.sk);
+        const lastCall = [...g.msgs].reverse().find((m) => m.model);
+        g.model = lastCall?.model || g.session?.model;
+        g.effort = lastCall ? lastCall.effort : g.session?.effort;
+      }
       return shown;
     }
 
     function chip(text, cls) { return el('span', 'chip' + (cls ? ' ' + cls : ''), text); }
 
     function renderGroup(g) {
-      const wrap = el('div', 'tg');
+      const wrap = el('div', 'tg' + (g.actor ? '' : ' thread-root'));
       wrap.dataset.gid = g.id;
       wrap.style.setProperty('--hue', g.a.meta.hue);
       const head = el('div', 'th');
       const who = el('b');
       who.append(el('i'), document.createTextNode(g.a.meta.label));
       head.append(who, el('span', 'tt', fmtHM(g.ts)));
-      if (g.model) head.append(el('span', 'mdl', shortModel(g.model)));
+      if (g.model) {
+        head.append(el('span', 'mdl', shortModel(g.model)));
+        const known = !!g.effort;
+        const eff = el('span', 'mdl eff' + (known ? '' : ' none'), known ? `effort ${g.effort}` : 'effort not reported');
+        eff.title = known ? 'Reported by the provider for this call' : 'This provider did not report an effort for this call; it is not guessed';
+        head.append(eff);
+      }
       if (g.actor) {
         head.append(el('span', 'role', g.actor === 'subagent' ? 'subagent' : `subagent · ${g.actor}`));
         wrap.dataset.sub = '1';
@@ -786,6 +841,51 @@
       if (!body.children.length) body.append(el('div', 'tmsg hint', g.failed ? 'Something went wrong.' : 'Prompt sent.'));
       wrap.append(head, body);
       return wrap;
+    }
+
+    // Session ownership is explicit; ownership of a particular parent turn is not.
+    // Keep root turns together rather than guessing a caller by timestamp or model.
+    function renderTree(groups) {
+      const buckets = new Map();
+      for (const g of groups) {
+        const s = g.session;
+        const key = JSON.stringify([g.a.meta.id, s?.source, s?.sessionId]);
+        if (!buckets.has(key)) buckets.set(key, { roots: [], children: new Map() });
+        const bucket = buckets.get(key);
+        if (!s?.isSub) bucket.roots.push(g);
+        else {
+          if (!bucket.children.has(g.sk)) bucket.children.set(g.sk, []);
+          bucket.children.get(g.sk).push(g);
+        }
+      }
+      const appendGroups = (target, list) => {
+        for (const g of list) {
+          target.append(renderGroup(g));
+          if (g.closed) target.append(el('div', 'tturn', `${g.subDone ? 'subagent finished' : 'turn finished'}${g.took ? ' · ' + fmtElapsed(g.took) : ''}`));
+        }
+      };
+      const nodes = [];
+      for (const { roots, children } of buckets.values()) {
+        const container = el('section', roots.length && children.size ? 'thread-session' : 'thread-entry');
+        if (roots.length && children.size) container.append(el('h2', 'thread-label', `Session · ${roots[0].session.sessionId}`));
+        appendGroups(container, roots);
+        for (const [key, list] of children) {
+          const s = list[0].session;
+          const identified = !!s.actorId || s.source === 'gentle-shell';
+          const identity = s.actorId || (identified ? s.sessionId : `unknown:${list[0].id}`);
+          const child = el('details', 'thread-child');
+          child.dataset.identity = identity;
+          child.open = !collapsedChildren.has(key);
+          child.append(el('summary', '', `${s.actor || 'subagent'} · ${identity}${identified ? '' : ' · Identity unavailable'}${roots.length ? '' : ' · Parent not observed'}`));
+          child.addEventListener('toggle', () => {
+            if (child.open) collapsedChildren.delete(key); else collapsedChildren.add(key);
+          });
+          appendGroups(child, list);
+          container.append(child);
+        }
+        nodes.push(container);
+      }
+      return nodes;
     }
 
     // ---- Today: running totals across every agent ----
@@ -934,6 +1034,8 @@
       }
       if (!gid) return;
       if (itemId) unfolded.add(gid);
+      const target = lastGroups.find((g) => g.id === gid);
+      if (target) collapsedChildren.delete(target.sk);
       draw();
       const node = scroller.querySelector(`[data-gid="${gid}"]`);
       if (!node) return;
@@ -948,10 +1050,7 @@
       const nodes = [];
       const groups = buildGroups();
       lastGroups = groups;
-      for (const g of groups) {
-        nodes.push(renderGroup(g));
-        if (g.closed) nodes.push(el('div', 'tturn', `${g.subDone ? 'subagent finished' : 'turn finished'}${g.took ? ' · ' + fmtElapsed(g.took) : ''}`));
-      }
+      nodes.push(...renderTree(groups));
       if (!groups.length) nodes.push(el('p', 'tempty', 'Nothing yet. Start an agent and what it does will show up here.'));
       scroller.replaceChildren(...nodes);
       scroller.scrollTop = stick ? scroller.scrollHeight : keep;
@@ -972,10 +1071,8 @@
         rows.push(r);
       }
       rows.push(attentionNode());
-      if (usage.size) {
-        rows.push(el('h2', 'u-title', 'Limits'));
-        rows.push(usageNode(true));
-      }
+      rows.push(el('h2', 'u-title', 'Limits'));
+      rows.push(usageNode(true));
       railBox.replaceChildren(...rows);
     }
 
@@ -1222,7 +1319,7 @@
     const pop = $('usage-pop');
     pop.hidden = !usageOpen;
     $('usage').setAttribute('aria-expanded', String(usageOpen));
-    if (usageOpen) pop.replaceChildren(el('h2', '', 'Plan usage'), usageNode(false));
+    if (usageOpen) pop.replaceChildren(el('h2', '', 'Usage & reported cost'), usageNode(false));
   }
 
   async function init() {
@@ -1258,12 +1355,26 @@
     await tauri.event.listen('agent-event', (e) => onLive(e.payload));
     // The glass window was closed (button or window controls): come back to the last full view.
     await tauri.event.listen('glass-closed', () => setView(lastFull));
+    let liveClaudeStatus = false;
+    await tauri.event.listen('claude-usage-status', (e) => {
+      liveClaudeStatus = true;
+      claudeUsageStatus = e.payload;
+      drawUsagePop(); schedule();
+    });
     await tauri.event.listen('usage-update', (e) => { usage.set(e.payload.agent, e.payload); recordUsage(e.payload); drawUsagePop(); schedule(); });
+    let liveOpenCode = false;
+    await tauri.event.listen('opencode-usage', (e) => {
+      liveOpenCode = true; opencodeUsage = e.payload; drawUsagePop(); schedule();
+    });
+    const initialOpenCode = await tauri.core.invoke('get_opencode_usage');
+    if (!liveOpenCode && initialOpenCode && typeof initialOpenCode === 'object') opencodeUsage = initialOpenCode;
+    const initialClaudeStatus = await tauri.core.invoke('get_claude_usage_status');
+    if (!liveClaudeStatus) claudeUsageStatus = initialClaudeStatus;
     for (const u of await tauri.core.invoke('get_usage')) { usage.set(u.agent, u); recordUsage(u); }
     drawUsagePop();
     const recent = await tauri.core.invoke('get_recent');
     for (const ev of recent) ingest(ev);
-    if (recent.length || usage.size) schedule();
+    schedule();
 
     setInterval(() => views[current]?.tick(), 500); // elapsed timers, growing bars
   }

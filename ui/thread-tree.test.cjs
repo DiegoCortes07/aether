@@ -1,0 +1,151 @@
+const { test } = require('node:test');
+const assert = require('node:assert/strict');
+const { readFileSync } = require('node:fs');
+const vm = require('node:vm');
+
+// Exercise the shipped app via its Tauri event interface, not private grouping state.
+class Node {
+  constructor(tag = 'div') {
+    this.tag = tag; this.children = []; this.dataset = {}; this.attrs = {}; this.handlers = {};
+    this.style = { setProperty() {} }; this.classList = { add() {}, remove() {} };
+    this.scrollHeight = 0; this.scrollTop = 0; this.clientHeight = 0;
+  }
+  set textContent(value) { this.text = String(value); this.children = []; }
+  get textContent() { return (this.text || '') + this.children.map(n => n.textContent).join(''); }
+  append(...nodes) { this.children.push(...nodes); }
+  replaceChildren(...nodes) { this.text = ''; this.children = nodes; }
+  setAttribute(key, value) { this.attrs[key] = value; }
+  addEventListener(name, fn) { this.handlers[name] = fn; }
+  querySelectorAll(selector) {
+    const matches = n => selector.startsWith('.') && (n.className || '').split(' ').includes(selector.slice(1));
+    return this.children.flatMap(n => [...(matches(n) ? [n] : []), ...n.querySelectorAll(selector)]);
+  }
+  querySelector(selector) { return this.querySelectorAll(selector)[0] || null; }
+}
+async function start(events) {
+  const ids = Object.fromEntries(['view', 'usage', 'usage-pop', 'theme', 'pause', 'clear', 'collector', 'show-text'].map(id => [id, new Node()]));
+  const listeners = new Map(); const timers = [];
+  const document = {
+    body: new Node(), documentElement: new Node(), getElementById: id => ids[id],
+    createElement: tag => new Node(tag), createTextNode: text => { const n = new Node(); n.textContent = text; return n; },
+    querySelectorAll: () => [], addEventListener() {},
+  };
+  const tauri = {
+    event: { listen: async (name, fn) => listeners.set(name, fn) },
+    core: { invoke: async name => name === 'get_recent' ? events : name === 'get_usage' ? [] : '' },
+  };
+  vm.runInNewContext(readFileSync('ui/app.js', 'utf8'), {
+    document, window: { __TAURI__: tauri }, location: { hash: '' }, console,
+    localStorage: { getItem() {}, setItem() {} }, matchMedia: () => ({ matches: false }),
+    setTimeout: fn => { timers.push(fn); }, setInterval() {},
+  });
+  await new Promise(resolve => setImmediate(resolve));
+  const flush = () => { while (timers.length) timers.shift()(); };
+  flush();
+  return { view: ids.view, emit(ev) { listeners.get('agent-event')({ payload: ev }); flush(); } };
+}
+let seq = 0;
+const event = (extra = {}) => ({ id: `e${++seq}`, ts: Date.now(), agent: 'claude', sessionId: 'root', kind: 'message', text: 'root reply', model: 'claude-opus', ...extra });
+const child = (actorId, extra = {}) => event({ actor: 'Explore', actorId, text: `child ${actorId}`, model: 'claude-sonnet', ...extra });
+
+test('Claude children nest under the explicit session with separate sibling identities and models', async () => {
+  const app = await start([event(), child('a'), child('b')]);
+  const session = app.view.querySelector('.thread-session');
+  assert.ok(session, 'session-level orchestrator container');
+  const children = session.querySelectorAll('.thread-child');
+  assert.equal(children.length, 2);
+  assert.deepEqual(children.map(n => n.dataset.identity), ['a', 'b']);
+  assert.match(session.querySelector('.thread-root').textContent, /opus/);
+  for (const c of children) {
+    assert.match(c.textContent, /sonnet/);
+    assert.doesNotMatch(c.textContent, /opus/);
+    assert.equal(c.tag, 'details');
+    assert.equal(c.open, true);
+  }
+  children[0].open = false;
+  children[0].handlers.toggle({ target: children[0] });
+  app.emit(child('b', { text: 'another reply' }));
+  assert.equal(app.view.querySelectorAll('.thread-child')[0].open, false, 'fold survives redraw');
+});
+test('child without an observed root remains explicitly unlinked; later exact root can link it', async () => {
+  const app = await start([child('a')]);
+  assert.equal(app.view.querySelectorAll('.thread-session').length, 0);
+  assert.match(app.view.querySelector('.thread-child').textContent, /Parent not observed/);
+  app.emit(event());
+  assert.equal(app.view.querySelector('.thread-session').querySelectorAll('.thread-child').length, 1);
+});
+test('Pi separate child sessions stay distinct and unlinked despite matching time and model', async () => {
+  const app = await start([event({ source: 'gentle-shell' }), child(null, { sessionId: 'pi-a', source: 'gentle-shell' }), child(null, { sessionId: 'pi-b', source: 'gentle-shell' })]);
+  const children = app.view.querySelectorAll('.thread-child');
+  assert.equal(children.length, 2);
+  assert.deepEqual(children.map(n => n.dataset.identity), ['pi-a', 'pi-b']);
+  for (const c of children) assert.match(c.textContent, /Parent not observed/);
+  assert.equal(app.view.querySelectorAll('.thread-session').length, 0);
+});
+test('actor without identity never merges into the root or another unidentified child', async () => {
+  const app = await start([event(), child(null), child(null)]);
+  const children = app.view.querySelectorAll('.thread-child');
+  assert.equal(children.length, 2);
+  assert.notEqual(children[0].dataset.identity, children[1].dataset.identity);
+  for (const c of children) assert.match(c.textContent, /Identity unavailable/);
+  assert.doesNotMatch(app.view.querySelector('.thread-root').textContent, /child null/);
+});
+test('matching session on another source is not evidence of a parent', async () => {
+  const app = await start([event({ source: 'gentle-shell' }), child('a')]);
+  assert.equal(app.view.querySelectorAll('.thread-session').length, 0);
+  assert.match(app.view.querySelector('.thread-child').textContent, /Parent not observed/);
+});
+test('ordinary root retains model, prompt, hidden text, tool status and turn finish', async () => {
+  const app = await start([
+    event({ kind: 'prompt', text: 'original prompt' }), event(),
+    event({ text: null, detail: '12 characters' }),
+    event({ kind: 'tool.start', callId: 't1', tool: 'Read', detail: 'file.rs' }),
+    event({ kind: 'tool.end', callId: 't1', status: 'ok', durationMs: 20 }),
+    event({ kind: 'turn.end' }),
+  ]);
+  assert.match(app.view.textContent, /original prompt/);
+  assert.match(app.view.textContent, /root reply/);
+  assert.match(app.view.textContent, /12 characters written \(hidden/);
+  assert.match(app.view.textContent, /1 tool/);
+  assert.match(app.view.textContent, /turn finished/);
+  assert.equal(app.view.querySelectorAll('.thread-child').length, 0);
+  const fold = app.view.querySelector('.fold');
+  app.view.querySelector('.tscroll').handlers.pointerdown({ target: { closest: sel => sel === '[data-fold]' ? fold : null } });
+  assert.match(app.view.querySelector('.unfolded').textContent, /Read file.rs/);
+  assert.match(app.view.querySelector('.unfolded').textContent, /20 ms/);
+});
+test('existing subagent completion still closes its own chat and tools, not its sibling', async () => {
+  const app = await start([
+    event(), event({ kind: 'subagent.start', callId: 'agent-a', tool: 'Explore' }),
+    child('a', { kind: 'tool.start', callId: 'read-a', tool: 'Read' }),
+    child('b', { kind: 'tool.start', callId: 'read-b', tool: 'Read' }),
+  ]);
+  app.emit(event({ kind: 'subagent.end', callId: 'agent-a', status: 'ok' }));
+  const [a, b] = app.view.querySelectorAll('.thread-child');
+  assert.match(a.textContent, /subagent finished/);
+  assert.equal(a.querySelectorAll('.live').length, 0);
+  assert.equal(b.querySelectorAll('.live').length, 1);
+});
+
+test('each agent card shows the model and its reported effort, or says it was not reported', async () => {
+  const app = await start([
+    event({ agent: 'codex', sessionId: 'pi1', kind: 'message', model: 'gpt-6.1-sol', effort: 'high', text: 'codex reply' }),
+    event({ agent: 'opencode', sessionId: 'oc1', kind: 'message', model: 'opencode/flash', effort: 'variant high', text: 'oc reply' }),
+    event({ agent: 'claude', sessionId: 'c1', kind: 'message', model: 'claude-opus-5-5', text: 'claude reply' }),
+  ]);
+  const heads = app.view.querySelectorAll('.th').map((h) => h.textContent);
+  const find = (re) => heads.find((t) => re.test(t)) || '';
+  assert.match(find(/gpt-6\.1-sol/), /effort high/);
+  assert.match(find(/opencode\/flash/), /effort variant high/);
+  assert.match(find(/opus-5-5/), /effort not reported/);
+});
+
+test('effort follows the latest call: an unreported effort never inherits the previous one', async () => {
+  const app = await start([
+    event({ sessionId: 's', model: 'm-a', effort: 'high', text: 'first' }),
+    event({ sessionId: 's', model: 'm-b', text: 'second' }),
+  ]);
+  const heads = app.view.querySelectorAll('.th').map((h) => h.textContent).join('|');
+  assert.match(heads, /m-b.*effort not reported/);
+  assert.doesNotMatch(heads, /m-b.*effort high/);
+});
