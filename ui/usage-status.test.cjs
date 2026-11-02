@@ -23,7 +23,7 @@ class Node {
   querySelector(selector) { return this.querySelectorAll(selector)[0] || null; }
 }
 async function start({ status = { state: 'waitingForStatusline', lastReceivedMs: null }, usage = [], duringStatus } = {}) {
-  const ids = Object.fromEntries(['view', 'usage', 'usage-pop', 'theme', 'pause', 'clear', 'collector', 'show-text'].map(id => [id, new Node()]));
+  const ids = Object.fromEntries(['view', 'usage', 'usage-pop', 'theme', 'pause', 'clear', 'collector'].map(id => [id, new Node()]));
   const listeners = new Map(); const calls = []; const timers = [];
   const document = {
     body: new Node(), documentElement: new Node(), getElementById: id => ids[id],

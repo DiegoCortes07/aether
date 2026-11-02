@@ -39,6 +39,19 @@ Every agent card in Thread shows the model of its latest call and an `effort` ch
 | --- | --- | --- |
 | Gentle Shell (Pi) | the level, e.g. `high` | `thinking_level_change.thinkingLevel` in the session file, applied to the following calls |
 | OpenCode | `variant <name>` | `model.variant` of the assistant message; a preset name, not proven reasoning effort |
-| Claude Code, Codex (native), Antigravity | `not reported` | no verified source of per-call effort; never inferred from the model name or current config |
+| Claude Code | `effort high` once a hook reports it, else `not reported` | `effort.level` in hook payloads (see below) |
+| Codex (native), Antigravity | `not reported` | no verified source of per-call effort; never inferred from the model name or current config |
 
 The effort belongs to the call: a later call that reports none does not inherit the previous value.
+
+### Claude Code effort and the Columns view
+
+Claude Code documents the effort as `effort.level` in hook payloads that carry a tool-use context
+(PreToolUse, PostToolUse, Stop, SubagentStop). The adapter reads exactly that shape and nothing else.
+The transcript lines that carry the model have no effort, so the UI applies the latest effort seen on a
+hook event **of the same session** to that session's following model calls. A call that reports its own
+effort keeps it, and another session never inherits it. Until a hook with an effort arrives, the chip
+says `not reported`.
+
+Columns shows the same chips: the latest model and effort of the agent under its column header, and a
+caption under each message.

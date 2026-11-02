@@ -119,7 +119,7 @@ impl PiParser {
     fn on_user(&mut self, v: &Value, ts: u64, capture_text: bool) -> Vec<AgentEvent> {
         let mut prompt = self.event(ts, Kind::Prompt);
         if let (Some(ev), true) = (prompt.as_mut(), capture_text) {
-            // Only with the user's "Show text" switch on: the typed text, capped.
+            // The typed text, capped (the app always captures it).
             let text = user_text(v);
             if !text.is_empty() {
                 ev.text = Some(truncate(&text, MAX_PROMPT_CHARS));

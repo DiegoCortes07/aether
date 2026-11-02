@@ -10,6 +10,9 @@ class Node {
     this.style = { setProperty() {} }; this.classList = { add() {}, remove() {} };
     this.scrollHeight = 0; this.scrollTop = 0; this.clientHeight = 0;
   }
+  get firstElementChild() { return this.children[0]; }
+  remove() {}
+  replaceWith() {}
   set textContent(value) { this.text = String(value); this.children = []; }
   get textContent() { return (this.text || '') + this.children.map(n => n.textContent).join(''); }
   append(...nodes) { this.children.push(...nodes); }
@@ -22,8 +25,8 @@ class Node {
   }
   querySelector(selector) { return this.querySelectorAll(selector)[0] || null; }
 }
-async function start(events) {
-  const ids = Object.fromEntries(['view', 'usage', 'usage-pop', 'theme', 'pause', 'clear', 'collector', 'show-text'].map(id => [id, new Node()]));
+async function start(events, view) {
+  const ids = Object.fromEntries(['view', 'usage', 'usage-pop', 'theme', 'pause', 'clear', 'collector'].map(id => [id, new Node()]));
   const listeners = new Map(); const timers = [];
   const document = {
     body: new Node(), documentElement: new Node(), getElementById: id => ids[id],
@@ -36,7 +39,7 @@ async function start(events) {
   };
   vm.runInNewContext(readFileSync('ui/app.js', 'utf8'), {
     document, window: { __TAURI__: tauri }, location: { hash: '' }, console,
-    localStorage: { getItem() {}, setItem() {} }, matchMedia: () => ({ matches: false }),
+    localStorage: { getItem: (k) => (k === 'view' ? view : undefined), setItem() {} }, matchMedia: () => ({ matches: false }),
     setTimeout: fn => { timers.push(fn); }, setInterval() {},
   });
   await new Promise(resolve => setImmediate(resolve));
@@ -95,7 +98,7 @@ test('matching session on another source is not evidence of a parent', async () 
   assert.equal(app.view.querySelectorAll('.thread-session').length, 0);
   assert.match(app.view.querySelector('.thread-child').textContent, /Parent not observed/);
 });
-test('ordinary root retains model, prompt, hidden text, tool status and turn finish', async () => {
+test('ordinary root retains model, prompt, text-less message, tool status and turn finish', async () => {
   const app = await start([
     event({ kind: 'prompt', text: 'original prompt' }), event(),
     event({ text: null, detail: '12 characters' }),
@@ -105,7 +108,7 @@ test('ordinary root retains model, prompt, hidden text, tool status and turn fin
   ]);
   assert.match(app.view.textContent, /original prompt/);
   assert.match(app.view.textContent, /root reply/);
-  assert.match(app.view.textContent, /12 characters written \(hidden/);
+  assert.match(app.view.textContent, /12 characters written \(the source did not provide its text\)/);
   assert.match(app.view.textContent, /1 tool/);
   assert.match(app.view.textContent, /turn finished/);
   assert.equal(app.view.querySelectorAll('.thread-child').length, 0);
@@ -148,4 +151,39 @@ test('effort follows the latest call: an unreported effort never inherits the pr
   const heads = app.view.querySelectorAll('.th').map((h) => h.textContent).join('|');
   assert.match(heads, /m-b.*effort not reported/);
   assert.doesNotMatch(heads, /m-b.*effort high/);
+});
+
+test('Columns shows the model and effort of each agent in its header and on its messages', async () => {
+  const app = await start([
+    event({ agent: 'codex', sessionId: 'pi1', model: 'gpt-6.1-sol', effort: 'high', text: 'codex reply' }),
+    event({ agent: 'claude', sessionId: 'c1', model: 'claude-opus-5-5', text: 'claude reply' }),
+  ], 'columns');
+  const cols = app.view.querySelectorAll('.col').map((c) => c.textContent);
+  const codex = cols.find((x) => /gpt-6\.1-sol/.test(x)) || '';
+  const claude = cols.find((x) => /opus-5-5/.test(x)) || '';
+  assert.match(codex, /effort high/);
+  assert.match(claude, /effort not reported/);
+  assert.ok(app.view.querySelectorAll('.col-model').length >= 2, 'header line per agent with a model');
+  assert.ok(app.view.querySelectorAll('.msg-meta').length >= 2, 'caption on messages');
+});
+
+test('Claude effort seen on hook events labels the session model calls that follow', async () => {
+  const app = await start([
+    event({ sessionId: 'cs', kind: 'tool.start', callId: 'x', tool: 'Read', model: undefined, effort: 'high' }),
+    event({ sessionId: 'cs', kind: 'tool.end', callId: 'x', status: 'ok', model: undefined, effort: 'high' }),
+    event({ sessionId: 'cs', model: 'claude-opus-5-5', text: 'answer after the tool' }),
+  ]);
+  const heads = app.view.querySelectorAll('.th').map((h) => h.textContent).join('|');
+  assert.match(heads, /opus-5-5.*effort high/);
+});
+
+test('hook effort never leaks into another session or onto a model call that reports its own', async () => {
+  const app = await start([
+    event({ sessionId: 'a', kind: 'tool.start', callId: 'x', tool: 'Read', model: undefined, effort: 'high' }),
+    event({ sessionId: 'b', model: 'claude-opus-5-5', text: 'other session' }),
+    event({ agent: 'codex', sessionId: 'p', model: 'gpt-6.1-sol', effort: 'low', text: 'own effort wins' }),
+  ]);
+  const heads = app.view.querySelectorAll('.th').map((h) => h.textContent);
+  assert.match(heads.find((h) => /opus-5-5/.test(h)), /effort not reported/);
+  assert.match(heads.find((h) => /gpt-6/.test(h)), /effort low/);
 });

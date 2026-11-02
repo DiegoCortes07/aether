@@ -74,7 +74,7 @@ impl Tailer {
         })
     }
 
-    /// Current state of the user's "Show text" switch.
+    /// Whether prompt/reply text is captured (always true in the app).
     pub fn capture_text(&self) -> bool {
         self.capture_text.load(Ordering::Relaxed)
     }

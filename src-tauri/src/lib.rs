@@ -18,7 +18,7 @@ pub mod transcript;
 pub mod usage;
 
 use model::AgentEvent;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 use store::EventStore;
 use usage::{ClaudeStatusSink, ClaudeUsageStatus, PlanUsage, UsageSink, UsageStore};
@@ -73,7 +73,6 @@ struct AppState {
     claude_usage_status: Arc<Mutex<ClaudeUsageStatus>>,
     opencode_usage: Arc<Mutex<opencode_usage::Report>>,
     collector_addr: String,
-    capture_text: Arc<AtomicBool>,
     native: Mutex<Option<NativeWorkers>>,
 }
 
@@ -102,13 +101,6 @@ fn get_opencode_usage(state: tauri::State<AppState>) -> opencode_usage::Report {
 #[tauri::command]
 fn clear_events(state: tauri::State<AppState>) {
     state.store.clear();
-}
-
-/// Turns assistant message text on or off. Off by default; text is filtered here in Rust, so it
-/// never reaches the UI while disabled.
-#[tauri::command]
-fn set_capture_text(on: bool, state: tauri::State<AppState>) {
-    state.capture_text.store(on, Ordering::Relaxed);
 }
 
 #[tauri::command]
@@ -212,7 +204,8 @@ pub fn run() {
             let sink = event_sink(store.clone(), Arc::new(move |event| {
                 let _ = handle.emit("agent-event", event);
             }));
-            let capture_text = Arc::new(AtomicBool::new(false));
+            // Prompt and reply text is always shown. The watchers still take the flag, which now never changes.
+            let capture_text = Arc::new(AtomicBool::new(true));
             let tailer = tailer::Tailer::new(
                 sink.clone(),
                 capture_text.clone(),
@@ -260,7 +253,6 @@ pub fn run() {
                 claude_usage_status,
                 opencode_usage,
                 collector_addr: addr.to_string(),
-                capture_text,
                 native: Mutex::new(Some(native)),
             });
             Ok(())
@@ -268,7 +260,6 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             get_recent,
             clear_events,
-            set_capture_text,
             set_compact,
             fit_glass,
             get_usage,

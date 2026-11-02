@@ -166,6 +166,13 @@
   const skey = (ev) => JSON.stringify([ev.source || '', ev.sessionId,
     ev.actorId ? normId(ev.actorId) : ev.actor && ev.source !== 'gentle-shell' ? `unknown:${ev.id}` : '']);
   const shortModel = (m) => String(m || '').replace(/^claude-/, '');
+  /** The effort chip: what the provider reported for the call, or an explicit "not reported". */
+  function effortChip(effort) {
+    const known = !!effort;
+    const c = el('span', 'mdl eff' + (known ? '' : ' none'), known ? `effort ${effort}` : 'effort not reported');
+    c.title = known ? 'Reported by the provider for this call' : 'This provider did not report an effort for this call; it is not guessed';
+    return c;
+  }
   const modelHue = (m) => {
     const id = /^claude/.test(m) ? 'claude' : /^(gpt|codex|o\d)/.test(m) ? 'codex' : /^gemini/.test(m) ? 'agy' : null;
     return AGENTS.find((x) => x.id === id)?.hue || 'var(--muted)';
@@ -218,13 +225,16 @@
     s.sessionId = ev.sessionId; s.source = ev.source || '';
     s.actorId = ev.actorId ? normId(ev.actorId) : s.actorId;
     if (ev.actor || ev.actorId) { s.isSub = true; s.actor = ev.actor || 'subagent'; }
+    // Claude reports effort on hook events (tools, stop), not on the transcript lines that carry the
+    // model: remember the latest one seen for THIS session and apply it to its model calls.
+    if (ev.effort && ev.kind !== 'model.call' && ev.kind !== 'message') s.hookEffort = ev.effort;
     const key = ev.callId || ev.id;
     // time the model spent generating: from "call started" to the first thing it produced
     if (s.gen && GEN_ENDERS.includes(ev.kind)) { addModelMs(a, s.gen.model, ev.ts - s.gen.t); s.gen = null; }
     switch (ev.kind) {
       case 'prompt': s.running.clear(); s.generatingSince = ev.ts; s.turnStart = ev.ts; break;
       case 'model.call':
-        if (ev.model) { s.model = ev.model; s.effort = ev.effort; } // effort belongs to this call: never inherited
+        if (ev.model) { s.model = ev.model; s.effort = ev.effort || s.hookEffort; } // a call's own effort wins; never inherited from a previous call
         if (ev.status === 'ok') {
           s.generatingSince = null;
           s.gen = null;
@@ -235,7 +245,7 @@
           s.generatingSince = ev.ts;
         }
         break;
-      case 'message': if (ev.model) { s.model = ev.model; s.effort = ev.effort; } break;
+      case 'message': if (ev.model) { s.model = ev.model; s.effort = ev.effort || s.hookEffort; } break;
       case 'tool.start':
         s.generatingSince = null;
         s.running.set(key, { label: `${ev.tool || 'tool'} ${ev.detail || ''}`.trim(), ts: ev.ts });
@@ -278,7 +288,7 @@
     switch (ev.kind) {
       case 'prompt': pushItem(a, { type: 'prompt', ts: ev.ts, sid, text: ev.text }); break;
       case 'message':
-        pushItem(a, { type: 'message', ts: ev.ts, text: ev.text, detail: ev.detail, sub: !!ev.actor, model: ev.model, effort: ev.effort });
+        pushItem(a, { type: 'message', ts: ev.ts, text: ev.text, detail: ev.detail, sub: !!ev.actor, model: ev.model, effort: ev.effort || s.hookEffort });
         break;
       case 'tool.start': case 'subagent.start': {
         const isSub = ev.kind === 'subagent.start';
@@ -403,7 +413,8 @@
         case 'message': {
           const n = el('div', 'msg' + (it.sub ? ' sub' : ''));
           if (it.text) n.append(renderMarkdown(it.text));
-          else { n.classList.add('hint'); n.textContent = `${it.detail || 'text'} written (hidden — turn on “Show text”)`; }
+          else { n.classList.add('hint'); n.textContent = `${it.detail || 'text'} written (the source did not provide its text)`; }
+          if (it.model) { const meta = el('div', 'msg-meta'); meta.append(el('span', 'mdl', shortModel(it.model)), effortChip(it.effort)); n.append(meta); }
           return n;
         }
         case 'tool': {
@@ -445,7 +456,7 @@
       const title = el('div', 'col-title');
       const lampSlot = el('span');
       title.append(lampSlot, el('span', 'name', a.meta.label), el('span', 'state'));
-      head.append(title, el('div', 'col-sub'));
+      head.append(title, el('div', 'col-sub'), el('div', 'col-model'));
       const body = el('div', 'col-body');
       body.addEventListener('pointerdown', (e) => {
         const b = e.target.closest('[data-pid]');
@@ -466,6 +477,10 @@
       v.lampSlot.replaceChildren(lampEl);
       v.head.querySelector('.state').textContent = STATE_TEXT[now.state];
       v.head.querySelector('.col-sub').textContent = subText(a, now);
+      // model and effort of the most recently active session that has made a model call
+      const withModel = [...a.sessions.values()].filter((s) => s.model).sort((x, y) => y.ts - x.ts)[0];
+      const slot = v.head.querySelector('.col-model');
+      slot.replaceChildren(...(withModel ? [el('span', 'mdl', shortModel(withModel.model)), effortChip(withModel.effort)] : []));
       v.foot.replaceChildren(...liveNodes(now.lines));
 
       // feed: drop trimmed items, append new ones, refresh the ones that changed
@@ -760,13 +775,7 @@
       const who = el('b');
       who.append(el('i'), document.createTextNode(g.a.meta.label));
       head.append(who, el('span', 'tt', fmtHM(g.ts)));
-      if (g.model) {
-        head.append(el('span', 'mdl', shortModel(g.model)));
-        const known = !!g.effort;
-        const eff = el('span', 'mdl eff' + (known ? '' : ' none'), known ? `effort ${g.effort}` : 'effort not reported');
-        eff.title = known ? 'Reported by the provider for this call' : 'This provider did not report an effort for this call; it is not guessed';
-        head.append(eff);
-      }
+      if (g.model) head.append(el('span', 'mdl', shortModel(g.model)), effortChip(g.effort));
       if (g.actor) {
         head.append(el('span', 'role', g.actor === 'subagent' ? 'subagent' : `subagent · ${g.actor}`));
         wrap.dataset.sub = '1';
@@ -781,7 +790,7 @@
           box.append(renderMarkdown(m.text));
           body.append(box);
         } else {
-          body.append(el('div', 'tmsg hint', `${m.detail || 'text'} written (hidden: turn on “Show text”)`));
+          body.append(el('div', 'tmsg hint', `${m.detail || 'text'} written (the source did not provide its text)`));
         }
       }
       for (const k of g.asks) {
@@ -1345,13 +1354,6 @@
     if (!tauri) { $('collector').textContent = 'preview (no Tauri)'; return; }
     $('clear').addEventListener('click', async () => { await tauri.core.invoke('clear_events'); resetAll(); });
     $('collector').textContent = await tauri.core.invoke('collector_address');
-    const showText = $('show-text');
-    showText.checked = localStorage.getItem('showText') === '1';
-    await tauri.core.invoke('set_capture_text', { on: showText.checked });
-    showText.addEventListener('change', async () => {
-      localStorage.setItem('showText', showText.checked ? '1' : '0');
-      await tauri.core.invoke('set_capture_text', { on: showText.checked });
-    });
     await tauri.event.listen('agent-event', (e) => onLive(e.payload));
     // The glass window was closed (button or window controls): come back to the last full view.
     await tauri.event.listen('glass-closed', () => setView(lastFull));

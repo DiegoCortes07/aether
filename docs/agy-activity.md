@@ -6,7 +6,7 @@ launches no CLI process, and does not copy prompts to disk.
 ## Integration
 
 `src-tauri/src/lib.rs` now constructs `AgyWatcher::new` with the shared
-`event_sink` (EventStore + `agent-event`) and existing Show text atomic.
+`event_sink` (EventStore + `agent-event`) and shared text-capture flag (always on).
 `NativeWorkers` retains the watcher and `spawn()` handle. ExitRequested signals
 `stop()`, then joins all native handles on a background thread before exiting.
 Collector binding precedes worker startup so a bind failure starts no workers.
@@ -37,7 +37,7 @@ Out-of-order steps below the retained window are ignored.
 
 ## Privacy and support limits
 
-Show text gates prompt/response text in the backend on each record and again
+Prompt and response text is always included (there is no switch) and is checked on each record and again
 before emission. Text is capped at 4,000 characters with the same character-safe
 ellipsis convention as Pi. Thinking, tool arguments and GENERIC/SYSTEM_MESSAGE
 text are never emitted. Tool names remain visible as capped activity metadata.

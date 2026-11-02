@@ -4,9 +4,9 @@ The activity adapter converts the OpenCode 2.0.32 native session/context API int
 
 ## Integration
 
-The application declares all native modules and constructs `OpenCodeWatcher::new` with the same `event_sink` and Show text atomic used by existing adapters. `NativeWorkers` retains its `Arc` and `spawn()` handle plus the agy and statistics handles. ExitRequested calls `stop()`, prevents immediate exit, and joins on a background thread before `app.exit`. Drop also signals stop and schedules outstanding joins off the UI thread. Collector binding happens before worker startup; only one watcher per source is started.
+The application declares all native modules and constructs `OpenCodeWatcher::new` with the same `event_sink` and text-capture flag (always on) used by existing adapters. `NativeWorkers` retains its `Arc` and `spawn()` handle plus the agy and statistics handles. ExitRequested calls `stop()`, prevents immediate exit, and joins on a background thread before `app.exit`. Drop also signals stop and schedules outstanding joins off the UI thread. Collector binding happens before worker startup; only one watcher per source is started.
 
-`Sink` is the existing collector callback. The capture flag is the existing **Show text** atomic, not a new setting. The adapter checks it when parsing and immediately before **each** sink emission. Turning it off does not retract events already stored by the application.
+`Sink` is the existing collector callback. The capture flag is always on; there is no user setting. The adapter checks it when parsing and immediately before **each** sink emission. Turning it off does not retract events already stored by the application.
 
 `opencode_process::run(Command, &AtomicBool, Duration, byte_cap)` is reusable by the stats adapter; the stats adapter now uses that same runner. It returns stdout bytes or a categorical `Failure`, never stderr diagnostics. Existing aggregate stats must remain separate from event-token accumulation; do not add these native message totals to aggregate totals a second time.
 
@@ -22,8 +22,8 @@ The CLI owns server discovery, startup, and authentication. The adapter never re
 | Native record | Thread event | Captured content |
 |---|---|---|
 | Newly created session seen while connected | `session.start` | No title or location |
-| `user` | `prompt` | `text`, only with Show text |
-| Completed `assistant` (`time.completed`) | `model.call`, then `message` | Provider/model ID, input/output/cache-read tokens; only `content` parts with `type: text`, gated by Show text |
+| `user` | `prompt` | `text` |
+| Completed `assistant` (`time.completed`) | `model.call`, then `message` | Provider/model ID, input/output/cache-read tokens; only `content` parts with `type: text`, prompt/reply text is always included |
 | `idle` | `turn.end` | No outcome text |
 | Reasoning, system, unknown/tool records | None | Always ignored |
 

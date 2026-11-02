@@ -55,8 +55,8 @@ installed or configured. The model provider decides which card an event goes to:
 | `claude-bridge` | Claude Code |
 | `google` | Antigravity |
 
-Events carry "via Gentle Shell" in the Thread view. Prompt text and tool output are never stored;
-assistant text only appears with **Show text**. Gentle Shell writes an assistant message when
+Events carry "via Gentle Shell" in the Thread view. Tool output is never stored;
+prompt and assistant text are always shown (in memory only). Gentle Shell writes an assistant message when
 the response is complete, so a model call shows as "thinking" from your prompt (or the last tool
 result) until the reply lands, and a tool shows as running from the moment its call is written.
 Set `AGENT_RADAR_GENTLE_SHELL_DIR` to watch a different folder.
@@ -66,8 +66,7 @@ Set `AGENT_RADAR_GENTLE_SHELL_DIR` to watch a different folder.
 Start Radar, then use your normal CLI sessions; no app-owned launcher or hooks are needed.
 Existing history is baselined, not replayed. Newly observed prompts and completed replies reach
 Thread through the same in-memory store and `agent-event` channel as Claude/Codex.
-**Show text** is off by default and gates prompt/reply text in Rust on every emission;
-thinking/system text is never forwarded. Turning it off does not erase previously captured text.
+Prompt and reply text is always forwarded; thinking/system text never is.
 
 - **OpenCode 2.0.32**: polls native session/context records, preserving provider/model IDs and
   available tokens. Aggregate reported costs remain separate, never added to activity totals.
@@ -157,8 +156,7 @@ all SIL Open Font License) so the app works offline.
   elapsed timer, plus a "thinking" line while a model call is in progress.
 - **What you asked and what the model writes**: each turn can show your prompt as one short line
   (click it to read the whole text, capped at 4000 characters) and the assistant text as soon as each
-  block is completed. Off by default; turn on **Show text** in the header. The text is filtered in the Rust backend, so
-  it never reaches the UI while the switch is off. It stays in memory and is never written to disk.
+  block is completed. There is no switch: the text is always shown. It stays in memory and is never written to disk.
 - **Limit**: Claude Code does not expose a token-by-token stream for interactive sessions, so text
   shows up block by block (as written to its transcript), not character by character.
   Typing-level streaming would need an embedded terminal (PTY) or OpenCode's event stream.

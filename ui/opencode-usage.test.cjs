@@ -13,7 +13,7 @@ class Node {
   querySelectorAll() { return []; }
 }
 async function start(initial, live) {
-  const ids = Object.fromEntries(['view', 'usage', 'usage-pop', 'theme', 'pause', 'clear', 'collector', 'show-text'].map(k => [k, new Node()]));
+  const ids = Object.fromEntries(['view', 'usage', 'usage-pop', 'theme', 'pause', 'clear', 'collector'].map(k => [k, new Node()]));
   const listeners = new Map(), timers = [], calls = [];
   const tauri = { event: { listen: async (k, f) => listeners.set(k, f) }, core: { invoke: async k => {
     calls.push(k);

@@ -28,7 +28,7 @@ impl ClaudeAdapter {
         self.normalize_with(payload, now_ms, false)
     }
 
-    /// `capture_text` is the user's "Show text" switch: only then is the prompt text kept.
+    /// `capture_text` keeps the prompt text; the app always passes true (there is no user switch).
     pub fn normalize_with(&self, payload: &Value, now_ms: u64, capture_text: bool) -> Option<AgentEvent> {
         let name = payload.get("hook_event_name")?.as_str()?;
         let session = payload.get("session_id")?.as_str()?;
@@ -58,6 +58,12 @@ impl ClaudeAdapter {
         }
         ev.project = str_field(payload, "cwd");
         ev.model = str_field(payload, "model");
+        // Documented as `effort.level` (low/medium/high/xhigh/max); absent when the model has none.
+        ev.effort = payload
+            .pointer("/effort/level")
+            .and_then(Value::as_str)
+            .filter(|l| !l.is_empty())
+            .map(|l| l.chars().take(20).collect());
 
         match kind {
             Kind::ToolStart | Kind::ToolEnd | Kind::PermissionRequest => {
@@ -333,6 +339,18 @@ mod tests {
             .normalize(&with("SessionStart", json!({"model": "claude-sonnet-5-5"})), 1)
             .unwrap();
         assert_eq!(e.model.as_deref(), Some("claude-sonnet-5-5"));
+    }
+
+    #[test]
+    fn effort_level_is_read_from_the_hook_payload_only_when_present() {
+        let a = ClaudeAdapter::new();
+        let with_effort = with("PreToolUse", json!({"tool_name": "Read", "tool_use_id": "e1",
+            "effort": {"level": "xhigh"}}));
+        assert_eq!(a.normalize(&with_effort, 1).unwrap().effort.as_deref(), Some("xhigh"));
+        let without = with("PreToolUse", json!({"tool_name": "Read", "tool_use_id": "e2"}));
+        assert_eq!(a.normalize(&without, 2).unwrap().effort, None);
+        let junk = with("PreToolUse", json!({"tool_name": "Read", "tool_use_id": "e3", "effort": "high"}));
+        assert_eq!(a.normalize(&junk, 3).unwrap().effort, None, "only the documented effort.level shape counts");
     }
 
     #[test]

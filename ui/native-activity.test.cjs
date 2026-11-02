@@ -26,7 +26,7 @@ test('Rust native watchers -> shared EventStore/emitter -> public Thread, includ
   // No handwritten JS activity payloads: this file is emitted by the real Rust watchers.
   const events = JSON.parse(readFileSync('.tmp/native-activity/events.json', 'utf8'));
   assert.equal(events.length, 19);
-  const ids = Object.fromEntries(['view', 'usage', 'usage-pop', 'theme', 'pause', 'clear', 'collector', 'show-text'].map(k => [k, new Element()]));
+  const ids = Object.fromEntries(['view', 'usage', 'usage-pop', 'theme', 'pause', 'clear', 'collector'].map(k => [k, new Element()]));
   const listeners = new Map(), timers = [];
   const document = {
     body: new Element(), documentElement: new Element(), getElementById: k => ids[k],
