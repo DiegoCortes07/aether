@@ -1,0 +1,99 @@
+//! Unified event model shared by every agent adapter and the UI.
+
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Agent {
+    Claude,
+    Codex,
+    Opencode,
+    Agy,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Kind {
+    #[serde(rename = "session.start")]
+    SessionStart,
+    #[serde(rename = "session.end")]
+    SessionEnd,
+    #[serde(rename = "prompt")]
+    Prompt,
+    #[serde(rename = "model.call")]
+    ModelCall,
+    #[serde(rename = "tool.start")]
+    ToolStart,
+    #[serde(rename = "tool.end")]
+    ToolEnd,
+    #[serde(rename = "subagent.start")]
+    SubagentStart,
+    #[serde(rename = "subagent.end")]
+    SubagentEnd,
+    #[serde(rename = "permission.request")]
+    PermissionRequest,
+    #[serde(rename = "turn.end")]
+    TurnEnd,
+    #[serde(rename = "error")]
+    Error,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Status {
+    Ok,
+    Error,
+    Pending,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Tokens {
+    pub input: Option<u64>,
+    pub output: Option<u64>,
+    pub cached: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentEvent {
+    pub id: String,
+    pub agent: Agent,
+    pub session_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
+    /// Epoch milliseconds.
+    pub ts: u64,
+    pub kind: Kind,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tool: Option<String>,
+    /// Short human-readable detail (e.g. the shell command or file path). Never prompt text.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub status: Option<Status>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tokens: Option<Tokens>,
+}
+
+impl AgentEvent {
+    pub fn new(agent: Agent, session_id: impl Into<String>, ts: u64, kind: Kind) -> Self {
+        Self {
+            id: uuid::Uuid::new_v4().to_string(),
+            agent,
+            session_id: session_id.into(),
+            project: None,
+            ts,
+            kind,
+            model: None,
+            tool: None,
+            detail: None,
+            status: None,
+            duration_ms: None,
+            tokens: None,
+        }
+    }
+}

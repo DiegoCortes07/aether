@@ -1,0 +1,257 @@
+//! Claude Code adapter: turns hook payloads (POSTed by `type: "http"` hooks) into `AgentEvent`s.
+
+use crate::model::{Agent, AgentEvent, Kind, Status};
+use serde_json::Value;
+use std::collections::HashMap;
+use std::sync::Mutex;
+
+const MAX_DETAIL_CHARS: usize = 160;
+/// Safety valve so unmatched PreToolUse events can never grow the map without bound.
+const MAX_PENDING_STARTS: usize = 1000;
+/// `tool_input` keys that make a useful one-line description, in priority order.
+const DETAIL_KEYS: [&str; 6] = ["command", "file_path", "path", "pattern", "url", "query"];
+
+#[derive(Default)]
+pub struct ClaudeAdapter {
+    /// tool_use_id -> start timestamp, used to compute tool durations.
+    starts: Mutex<HashMap<String, u64>>,
+}
+
+impl ClaudeAdapter {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn normalize(&self, payload: &Value, now_ms: u64) -> Option<AgentEvent> {
+        let name = payload.get("hook_event_name")?.as_str()?;
+        let session = payload.get("session_id")?.as_str()?;
+        let kind = match name {
+            "SessionStart" => Kind::SessionStart,
+            "SessionEnd" => Kind::SessionEnd,
+            "UserPromptSubmit" => Kind::Prompt,
+            "PreToolUse" => Kind::ToolStart,
+            "PostToolUse" | "PostToolUseFailure" => Kind::ToolEnd,
+            "PermissionRequest" => Kind::PermissionRequest,
+            "SubagentStart" => Kind::SubagentStart,
+            "SubagentStop" => Kind::SubagentEnd,
+            "Stop" => Kind::TurnEnd,
+            "StopFailure" => Kind::Error,
+            _ => return None,
+        };
+
+        let mut ev = AgentEvent::new(Agent::Claude, session, now_ms, kind);
+        ev.project = str_field(payload, "cwd");
+        ev.model = str_field(payload, "model");
+
+        match kind {
+            Kind::ToolStart | Kind::ToolEnd | Kind::PermissionRequest => {
+                ev.tool = str_field(payload, "tool_name");
+                ev.detail = payload.get("tool_input").and_then(describe_input);
+            }
+            Kind::SubagentStart | Kind::SubagentEnd => {
+                ev.tool = str_field(payload, "agent_type");
+            }
+            _ => {}
+        }
+
+        let tool_use_id = str_field(payload, "tool_use_id");
+        match name {
+            "PreToolUse" => {
+                ev.status = Some(Status::Pending);
+                if let Some(id) = tool_use_id {
+                    let mut starts = self.starts.lock().unwrap();
+                    if starts.len() >= MAX_PENDING_STARTS {
+                        starts.clear();
+                    }
+                    starts.insert(id, now_ms);
+                }
+            }
+            "PostToolUse" | "PostToolUseFailure" => {
+                ev.status = Some(if name == "PostToolUse" {
+                    Status::Ok
+                } else {
+                    Status::Error
+                });
+                if let Some(id) = tool_use_id {
+                    let started = self.starts.lock().unwrap().remove(&id);
+                    ev.duration_ms = started.map(|s| now_ms.saturating_sub(s));
+                }
+            }
+            "StopFailure" => ev.status = Some(Status::Error),
+            _ => {}
+        }
+        Some(ev)
+    }
+}
+
+fn str_field(payload: &Value, key: &str) -> Option<String> {
+    payload.get(key)?.as_str().map(str::to_owned)
+}
+
+/// One-line, length-capped description of a tool call. Never reads prompt text.
+fn describe_input(input: &Value) -> Option<String> {
+    DETAIL_KEYS
+        .iter()
+        .find_map(|k| input.get(*k)?.as_str())
+        .map(truncate)
+}
+
+fn truncate(s: &str) -> String {
+    let s = s.lines().next().unwrap_or("");
+    if s.chars().count() <= MAX_DETAIL_CHARS {
+        s.to_owned()
+    } else {
+        let cut: String = s.chars().take(MAX_DETAIL_CHARS - 1).collect();
+        format!("{cut}…")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{Agent, Status};
+    use serde_json::json;
+
+    fn base(event: &str) -> Value {
+        json!({
+            "session_id": "sess-1",
+            "cwd": "C:\\Users\\diego\\agent-radar",
+            "hook_event_name": event,
+        })
+    }
+
+    fn with(event: &str, extra: Value) -> Value {
+        let mut v = base(event);
+        for (k, val) in extra.as_object().unwrap() {
+            v[k] = val.clone();
+        }
+        v
+    }
+
+    #[test]
+    fn pre_tool_use_becomes_tool_start_with_command_detail() {
+        let a = ClaudeAdapter::new();
+        let p = with(
+            "PreToolUse",
+            json!({"tool_name": "Bash", "tool_use_id": "t1",
+                   "tool_input": {"command": "cargo test", "description": "run tests"}}),
+        );
+        let e = a.normalize(&p, 1000).expect("event");
+        assert_eq!(e.agent, Agent::Claude);
+        assert_eq!(e.kind, Kind::ToolStart);
+        assert_eq!(e.session_id, "sess-1");
+        assert_eq!(e.tool.as_deref(), Some("Bash"));
+        assert_eq!(e.detail.as_deref(), Some("cargo test"));
+        assert_eq!(e.project.as_deref(), Some("C:\\Users\\diego\\agent-radar"));
+        assert_eq!(e.ts, 1000);
+        assert_eq!(e.status, Some(Status::Pending));
+    }
+
+    #[test]
+    fn post_tool_use_reports_duration_from_matching_start() {
+        let a = ClaudeAdapter::new();
+        a.normalize(
+            &with("PreToolUse", json!({"tool_name": "Read", "tool_use_id": "t9",
+                "tool_input": {"file_path": "src/main.rs"}})),
+            1000,
+        );
+        let e = a
+            .normalize(
+                &with("PostToolUse", json!({"tool_name": "Read", "tool_use_id": "t9",
+                    "tool_input": {"file_path": "src/main.rs"}})),
+                1750,
+            )
+            .expect("event");
+        assert_eq!(e.kind, Kind::ToolEnd);
+        assert_eq!(e.status, Some(Status::Ok));
+        assert_eq!(e.duration_ms, Some(750));
+        assert_eq!(e.detail.as_deref(), Some("src/main.rs"));
+    }
+
+    #[test]
+    fn post_tool_use_failure_is_an_error_tool_end() {
+        let a = ClaudeAdapter::new();
+        let e = a
+            .normalize(
+                &with("PostToolUseFailure", json!({"tool_name": "Bash", "tool_use_id": "x"})),
+                10,
+            )
+            .expect("event");
+        assert_eq!(e.kind, Kind::ToolEnd);
+        assert_eq!(e.status, Some(Status::Error));
+        assert_eq!(e.duration_ms, None);
+    }
+
+    #[test]
+    fn user_prompt_never_stores_prompt_text() {
+        let a = ClaudeAdapter::new();
+        let e = a
+            .normalize(
+                &with("UserPromptSubmit", json!({"prompt": "my secret prompt text"})),
+                5,
+            )
+            .expect("event");
+        assert_eq!(e.kind, Kind::Prompt);
+        assert_eq!(e.detail, None);
+        let serialized = serde_json::to_string(&e).unwrap();
+        assert!(!serialized.contains("secret"));
+    }
+
+    #[test]
+    fn lifecycle_events_map_to_kinds() {
+        let a = ClaudeAdapter::new();
+        let cases = [
+            ("SessionStart", Kind::SessionStart),
+            ("SessionEnd", Kind::SessionEnd),
+            ("SubagentStart", Kind::SubagentStart),
+            ("SubagentStop", Kind::SubagentEnd),
+            ("PermissionRequest", Kind::PermissionRequest),
+            ("Stop", Kind::TurnEnd),
+            ("StopFailure", Kind::Error),
+        ];
+        for (name, kind) in cases {
+            let e = a.normalize(&base(name), 1).unwrap_or_else(|| panic!("{name}"));
+            assert_eq!(e.kind, kind, "{name}");
+        }
+    }
+
+    #[test]
+    fn subagent_events_carry_agent_type_as_tool() {
+        let a = ClaudeAdapter::new();
+        let e = a
+            .normalize(&with("SubagentStart", json!({"agent_type": "Explore"})), 1)
+            .unwrap();
+        assert_eq!(e.tool.as_deref(), Some("Explore"));
+    }
+
+    #[test]
+    fn session_start_carries_model_when_present() {
+        let a = ClaudeAdapter::new();
+        let e = a
+            .normalize(&with("SessionStart", json!({"model": "claude-sonnet-5-5"})), 1)
+            .unwrap();
+        assert_eq!(e.model.as_deref(), Some("claude-sonnet-5-5"));
+    }
+
+    #[test]
+    fn unknown_or_malformed_payloads_are_ignored() {
+        let a = ClaudeAdapter::new();
+        assert!(a.normalize(&base("ConfigChange"), 1).is_none());
+        assert!(a.normalize(&json!({"hello": "world"}), 1).is_none());
+        assert!(a.normalize(&json!("nope"), 1).is_none());
+    }
+
+    #[test]
+    fn long_commands_are_truncated() {
+        let a = ClaudeAdapter::new();
+        let long = "x".repeat(500);
+        let e = a
+            .normalize(
+                &with("PreToolUse", json!({"tool_name": "Bash", "tool_use_id": "l",
+                    "tool_input": {"command": long}})),
+                1,
+            )
+            .unwrap();
+        assert!(e.detail.unwrap().chars().count() <= 160);
+    }
+}

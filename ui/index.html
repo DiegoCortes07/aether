@@ -1,0 +1,39 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Agent Radar</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand"><span class="logo" aria-hidden="true"></span>Agent Radar</div>
+    <div class="meta">
+      <span id="collector" class="pill" title="Collector address">collector: …</span>
+      <button id="pause" class="btn" type="button">Pause</button>
+      <button id="clear" class="btn" type="button">Clear</button>
+    </div>
+  </header>
+
+  <section id="cards" class="cards" aria-label="Agents"></section>
+
+  <section class="timeline-wrap">
+    <div class="toolbar">
+      <h2>Timeline</h2>
+      <div id="filters" class="filters" role="group" aria-label="Filter by agent"></div>
+      <span id="count" class="count"></span>
+    </div>
+    <div class="cols" aria-hidden="true">
+      <span>Time</span><span>Agent</span><span>Event</span><span>What</span><span class="r">Took</span>
+    </div>
+    <ol id="timeline" class="timeline"></ol>
+    <p id="empty" class="empty">
+      Waiting for activity. Add the Claude Code hook snippet from the README, then use Claude Code.
+    </p>
+  </section>
+
+  <script src="app.js"></script>
+</body>
+</html>

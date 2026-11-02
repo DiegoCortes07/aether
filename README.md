@@ -18,6 +18,29 @@ Target agents (all used through **subscriptions**, not API keys):
 Planning. See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the design and
 [docs/RESEARCH.md](docs/RESEARCH.md) for what is known (and not yet verified) about each agent.
 
+## Run it
+
+Requirements: Rust 1.99+, `cargo install tauri-cli --locked`, MSVC Build Tools, WebView2.
+
+```powershell
+cargo tauri dev        # run in development
+cargo tauri build      # produce the installer
+cd src-tauri; cargo test
+```
+
+The app starts a collector on `127.0.0.1:47821` (loopback only).
+
+## Connect Claude Code (opt-in)
+
+Agent Radar never edits your agent configuration. To connect Claude Code, merge the `hooks`
+block from [docs/claude-code-hooks.json](docs/claude-code-hooks.json) into
+`~/.claude/settings.json` (back the file up first). It uses Claude Code's `type: "http"` hooks,
+so no script is needed. If Agent Radar is closed the hook fails non-blocking and Claude Code
+carries on normally (default `onFailure: "continue"`).
+
+Prompt text is never stored; tool rows show only the tool name plus a short detail
+(shell command or file path), truncated to 160 characters.
+
 ## Design constraints
 
 - **Desktop app** built with Tauri 2 (Rust backend, web UI in the system WebView2). Chosen over
