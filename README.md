@@ -41,6 +41,20 @@ carries on normally (default `onFailure: "continue"`).
 Prompt text is never stored; tool rows show only the tool name plus a short detail
 (shell command or file path), truncated to 160 characters.
 
+## Views
+
+Switch from the header; your choice is remembered. Light and dark themes are available.
+
+| View | What it is for |
+|---|---|
+| **Columns** (default) | One column per agent. What the model says is set in serif; what it does (tools) in mono. The running item is pinned at the bottom with a live timer. Agents with no signal shrink. |
+| **Lanes** | A time axis with one lane per agent. Running tools are bars that grow live; click a bar or a diamond (a message) to see its detail. Window: 2, 5, 10 or 30 minutes. |
+| **Board** | One big row per agent: what it is doing now, a timer and a 5-minute activity sparkline. History opens in a side drawer. |
+| **Compact** | A small always-on-top panel, one line per agent. "Open full view" restores the previous size. |
+
+Fonts are bundled in `ui/fonts` (Instrument Sans, Source Serif 4, Geist Mono, Barlow Condensed;
+all SIL Open Font License) so the app works offline.
+
 ## What you see live
 
 - **Running now**: each agent card lists the tools and subagents currently running, with a live

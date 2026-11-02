@@ -7,35 +7,29 @@
   <link rel="icon" href="data:,">
   <link rel="stylesheet" href="style.css">
 </head>
-<body>
+<body data-view="columns">
   <header class="topbar">
-    <div class="brand"><span class="logo" aria-hidden="true"></span>Agent Radar</div>
-    <div class="meta">
-      <label class="toggle" title="Off by default. When on, the text each model writes is shown here (it stays on this machine, in memory).">
+    <div class="brand"><span class="mark" aria-hidden="true"></span>Agent Radar</div>
+
+    <div class="seg" id="views" role="group" aria-label="View">
+      <button type="button" data-view="columns" aria-pressed="true">Columns</button>
+      <button type="button" data-view="lanes" aria-pressed="false">Lanes</button>
+      <button type="button" data-view="board" aria-pressed="false">Board</button>
+      <button type="button" data-view="compact" aria-pressed="false" title="Small always-on-top panel">Compact</button>
+    </div>
+
+    <div class="tools">
+      <label class="toggle" title="Off by default. When on, the text each model writes is shown here. It stays on this machine, in memory.">
         <input id="show-text" type="checkbox"> Show message text
       </label>
-      <span id="collector" class="pill" title="Collector address">collector: …</span>
-      <button id="pause" class="btn" type="button">Pause</button>
+      <span id="collector" class="addr" title="Collector address">…</span>
+      <button id="pause" class="btn" type="button" aria-pressed="false">Pause</button>
       <button id="clear" class="btn" type="button">Clear</button>
+      <button id="theme" class="btn" type="button" aria-label="Switch light or dark theme">Dark</button>
     </div>
   </header>
 
-  <section id="cards" class="cards" aria-label="Agents"></section>
-
-  <section class="timeline-wrap">
-    <div class="toolbar">
-      <h2>Timeline</h2>
-      <div id="filters" class="filters" role="group" aria-label="Filter by agent"></div>
-      <span id="count" class="count"></span>
-    </div>
-    <div class="cols" aria-hidden="true">
-      <span>Time</span><span>Agent</span><span>Event</span><span>What</span><span class="r">Took</span>
-    </div>
-    <ol id="timeline" class="timeline"></ol>
-    <p id="empty" class="empty">
-      Waiting for activity. Add the Claude Code hook snippet from the README, then use Claude Code.
-    </p>
-  </section>
+  <main id="view" aria-live="off"></main>
 
   <script src="app.js"></script>
 </body>

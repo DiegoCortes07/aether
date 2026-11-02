@@ -9,7 +9,8 @@ use model::AgentEvent;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use store::EventStore;
-use tauri::{Emitter, Manager};
+use std::sync::Mutex;
+use tauri::{Emitter, LogicalSize, Manager};
 
 const RING_CAPACITY: usize = 5000;
 
@@ -17,6 +18,8 @@ struct AppState {
     store: Arc<EventStore>,
     collector_addr: String,
     capture_text: Arc<AtomicBool>,
+    /// Window size to restore when leaving compact mode.
+    full_size: Mutex<Option<(f64, f64)>>,
 }
 
 #[tauri::command]
@@ -39,6 +42,45 @@ fn set_capture_text(on: bool, state: tauri::State<AppState>) {
 #[tauri::command]
 fn collector_address(state: tauri::State<AppState>) -> String {
     state.collector_addr.clone()
+}
+
+const FULL_MIN: (f64, f64) = (760.0, 480.0);
+const FULL_DEFAULT: (f64, f64) = (1180.0, 760.0);
+const COMPACT_MIN: (f64, f64) = (340.0, 180.0);
+const COMPACT_SIZE: (f64, f64) = (460.0, 250.0);
+
+/// Compact mode: a small always-on-top window. Leaving it restores the previous size.
+#[tauri::command]
+fn set_compact(
+    on: bool,
+    window: tauri::WebviewWindow,
+    state: tauri::State<AppState>,
+) -> Result<(), String> {
+    let err = |e: tauri::Error| e.to_string();
+    let mut full_size = state.full_size.lock().unwrap();
+    if on {
+        if full_size.is_none() {
+            let scale = window.scale_factor().map_err(err)?;
+            let size = window.inner_size().map_err(err)?.to_logical::<f64>(scale);
+            *full_size = Some((size.width, size.height));
+        }
+        // Lower the minimum first, otherwise the larger minimum blocks the shrink.
+        window
+            .set_min_size(Some(LogicalSize::new(COMPACT_MIN.0, COMPACT_MIN.1)))
+            .map_err(err)?;
+        window
+            .set_size(LogicalSize::new(COMPACT_SIZE.0, COMPACT_SIZE.1))
+            .map_err(err)?;
+        window.set_always_on_top(true).map_err(err)?;
+    } else {
+        window.set_always_on_top(false).map_err(err)?;
+        window
+            .set_min_size(Some(LogicalSize::new(FULL_MIN.0, FULL_MIN.1)))
+            .map_err(err)?;
+        let (w, h) = full_size.take().unwrap_or(FULL_DEFAULT);
+        window.set_size(LogicalSize::new(w, h)).map_err(err)?;
+    }
+    Ok(())
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -65,6 +107,7 @@ pub fn run() {
                 store,
                 collector_addr: addr.to_string(),
                 capture_text,
+                full_size: Mutex::new(None),
             });
             Ok(())
         })
@@ -72,6 +115,7 @@ pub fn run() {
             get_recent,
             clear_events,
             set_capture_text,
+            set_compact,
             collector_address
         ])
         .run(tauri::generate_context!())
