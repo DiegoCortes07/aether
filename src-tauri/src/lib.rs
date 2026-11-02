@@ -9,17 +9,21 @@ use model::AgentEvent;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use store::EventStore;
-use std::sync::Mutex;
-use tauri::{Emitter, LogicalSize, Manager};
+use tauri::{AppHandle, Emitter, LogicalSize, Manager, WebviewUrl, WebviewWindowBuilder};
 
 const RING_CAPACITY: usize = 5000;
+
+const GLASS_LABEL: &str = "glass";
+const GLASS_WIDTH: f64 = 440.0;
+const GLASS_START_HEIGHT: f64 = 90.0;
+const GLASS_MIN_HEIGHT: f64 = 60.0;
+const GLASS_MAX_HEIGHT: f64 = 720.0;
+const GLASS_MARGIN: f64 = 24.0;
 
 struct AppState {
     store: Arc<EventStore>,
     collector_addr: String,
     capture_text: Arc<AtomicBool>,
-    /// Window size to restore when leaving compact mode.
-    full_size: Mutex<Option<(f64, f64)>>,
 }
 
 #[tauri::command]
@@ -44,48 +48,96 @@ fn collector_address(state: tauri::State<AppState>) -> String {
     state.collector_addr.clone()
 }
 
-const FULL_MIN: (f64, f64) = (760.0, 480.0);
-const FULL_DEFAULT: (f64, f64) = (1180.0, 760.0);
-const COMPACT_MIN: (f64, f64) = (340.0, 180.0);
-const COMPACT_SIZE: (f64, f64) = (460.0, 250.0);
+/// Keeps a requested glass-window height inside sane bounds (and survives NaN/infinity).
+pub fn clamp_glass_height(height: f64) -> f64 {
+    if !height.is_finite() {
+        return GLASS_MIN_HEIGHT;
+    }
+    height.clamp(GLASS_MIN_HEIGHT, GLASS_MAX_HEIGHT)
+}
 
-/// Compact mode: a small always-on-top window. Leaving it restores the previous size.
-#[tauri::command]
-fn set_compact(
-    on: bool,
-    window: tauri::WebviewWindow,
-    state: tauri::State<AppState>,
-) -> Result<(), String> {
-    let err = |e: tauri::Error| e.to_string();
-    let mut full_size = state.full_size.lock().unwrap();
-    if on {
-        if full_size.is_none() {
-            let scale = window.scale_factor().map_err(err)?;
-            let size = window.inner_size().map_err(err)?.to_logical::<f64>(scale);
-            *full_size = Some((size.width, size.height));
+/// Opens (or shows) the floating panel: a small transparent, always-on-top window in the
+/// top-right corner of the primary monitor. Windows only blurs rectangular windows, so the
+/// "glass" look is a translucent surface drawn by the page, not a native blur.
+fn open_glass(app: &AppHandle) -> Result<(), String> {
+    if let Some(w) = app.get_webview_window(GLASS_LABEL) {
+        w.show().map_err(|e| e.to_string())?;
+        return Ok(());
+    }
+    let (x, y) = match app.primary_monitor().ok().flatten() {
+        Some(m) => {
+            let scale = m.scale_factor();
+            let pos = m.position();
+            let size = m.size();
+            (
+                pos.x as f64 / scale + size.width as f64 / scale - GLASS_WIDTH - GLASS_MARGIN,
+                pos.y as f64 / scale + GLASS_MARGIN,
+            )
         }
-        // Lower the minimum first, otherwise the larger minimum blocks the shrink.
-        window
-            .set_min_size(Some(LogicalSize::new(COMPACT_MIN.0, COMPACT_MIN.1)))
-            .map_err(err)?;
-        window
-            .set_size(LogicalSize::new(COMPACT_SIZE.0, COMPACT_SIZE.1))
-            .map_err(err)?;
-        window.set_always_on_top(true).map_err(err)?;
+        None => (GLASS_MARGIN, GLASS_MARGIN),
+    };
+    WebviewWindowBuilder::new(app, GLASS_LABEL, WebviewUrl::App("index.html".into()))
+        .title("Agent Radar")
+        .inner_size(GLASS_WIDTH, GLASS_START_HEIGHT)
+        .position(x, y)
+        .decorations(false)
+        .transparent(true)
+        .always_on_top(true)
+        .resizable(false)
+        .shadow(false)
+        .build()
+        .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+/// Brings the main window back and tells the UI the floating panel is gone.
+fn restore_main(app: &AppHandle) {
+    if let Some(main) = app.get_webview_window("main") {
+        let _ = main.show();
+        let _ = main.unminimize();
+        let _ = main.set_focus();
+    }
+    let _ = app.emit("glass-closed", ());
+}
+
+/// Glass mode on: open the floating panel and hide the main window.
+/// Glass mode off: close the panel; the window-event handler restores the main window.
+/// Async on purpose: creating a window from a synchronous command can deadlock on Windows.
+#[tauri::command]
+async fn set_compact(on: bool, app: AppHandle) -> Result<(), String> {
+    if on {
+        open_glass(&app)?; // only hide the main window once the panel exists
+        if let Some(main) = app.get_webview_window("main") {
+            main.hide().map_err(|e| e.to_string())?;
+        }
+    } else if let Some(glass) = app.get_webview_window(GLASS_LABEL) {
+        glass.close().map_err(|e| e.to_string())?;
     } else {
-        window.set_always_on_top(false).map_err(err)?;
-        window
-            .set_min_size(Some(LogicalSize::new(FULL_MIN.0, FULL_MIN.1)))
-            .map_err(err)?;
-        let (w, h) = full_size.take().unwrap_or(FULL_DEFAULT);
-        window.set_size(LogicalSize::new(w, h)).map_err(err)?;
+        restore_main(&app);
     }
     Ok(())
+}
+
+/// The floating panel reports its content height so the window grows and shrinks with it.
+#[tauri::command]
+fn fit_glass(height: f64, window: tauri::WebviewWindow) -> Result<(), String> {
+    if window.label() != GLASS_LABEL {
+        return Ok(());
+    }
+    window
+        .set_size(LogicalSize::new(GLASS_WIDTH, clamp_glass_height(height)))
+        .map_err(|e| e.to_string())
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
+        .on_window_event(|window, event| {
+            // However the panel goes away (button, Alt+F4, taskbar), never leave the app with no window.
+            if window.label() == GLASS_LABEL && matches!(event, tauri::WindowEvent::Destroyed) {
+                restore_main(window.app_handle());
+            }
+        })
         .setup(|app| {
             let store = Arc::new(EventStore::new(RING_CAPACITY));
             let handle = app.handle().clone();
@@ -107,7 +159,6 @@ pub fn run() {
                 store,
                 collector_addr: addr.to_string(),
                 capture_text,
-                full_size: Mutex::new(None),
             });
             Ok(())
         })
@@ -116,8 +167,27 @@ pub fn run() {
             clear_events,
             set_capture_text,
             set_compact,
+            fit_glass,
             collector_address
         ])
         .run(tauri::generate_context!())
         .expect("error while running Agent Radar");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn glass_height_is_clamped() {
+        assert_eq!(clamp_glass_height(10.0), GLASS_MIN_HEIGHT);
+        assert_eq!(clamp_glass_height(300.0), 300.0);
+        assert_eq!(clamp_glass_height(5000.0), GLASS_MAX_HEIGHT);
+    }
+
+    #[test]
+    fn glass_height_survives_non_finite_input() {
+        assert_eq!(clamp_glass_height(f64::NAN), GLASS_MIN_HEIGHT);
+        assert_eq!(clamp_glass_height(f64::INFINITY), GLASS_MIN_HEIGHT);
+    }
 }

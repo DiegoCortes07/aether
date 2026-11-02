@@ -30,7 +30,11 @@
     return n;
   };
   const pad = (n) => String(n).padStart(2, '0');
-  const fmtTime = (ts) => new Date(ts).toLocaleTimeString([], { hour12: false });
+  const fmtTime = (ts) => {
+    const d = new Date(ts);
+    return `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+  };
+  const fmtHM = (ts) => fmtTime(ts).slice(0, 5);
   const fmtDur = (ms) => {
     if (ms == null) return '';
     if (ms < 1000) return `${ms} ms`;
@@ -594,73 +598,336 @@
     };
   })();
 
-  // ===== view: compact ===========================================================
-  const compact = (() => {
-    let root; let refs = [];
-    const textFor = (now) => {
-      const first = now.lines[0];
-      if (first) return first.label.replace('waiting for you: ', 'needs you: ');
-      return now.state === 'none' ? 'no signal' : 'idle';
-    };
+  // ===== shared wording ==========================================================
+  /** One plain-language phrase for what an agent is doing, from agentNow(). */
+  function phraseFor(now) {
+    if (now.state === 'none') return 'No signal yet';
+    if (now.state === 'waiting') return 'Needs you';
+    const first = now.lines[0];
+    if (first) {
+      if (first.cls === 'think') return 'Thinking';
+      const tool = first.label.split(' ')[0];
+      if (tool === 'Bash') return 'Running a command';
+      if (['Read', 'Grep', 'Glob'].includes(tool)) return 'Reading files';
+      if (['Edit', 'Write', 'NotebookEdit'].includes(tool)) return 'Editing files';
+      if (tool === 'subagent') return 'Running a subagent';
+      return `Using ${tool}`;
+    }
+    return now.state === 'idle' ? 'Resting' : 'Working';
+  }
+
+  // ===== view: thread ============================================================
+  // One conversation mixing every agent. Tools are folded into a chip ("4 tools · 38 s");
+  // a rail on the right keeps the state of each agent. Only changed data rebuilds the DOM,
+  // timers tick in place so text stays selectable.
+  const thread = (() => {
+    let root; let scroller; let railBox; const unfolded = new Set();
+
+    function buildGroups() {
+      const merged = [];
+      for (const a of store.values()) for (const it of a.feed) merged.push({ a, it });
+      merged.sort((x, y) => x.it.ts - y.it.ts);
+      const groups = [];
+      const openBy = new Map(); // agent -> its current (not yet finished) group
+      for (const { a, it } of merged) {
+        let cur = openBy.get(a);
+        if (!cur || cur.closed || it.type === 'prompt') {
+          cur = { id: it.id, a, ts: it.ts, msgs: [], tools: [], asks: [], took: null, live: [], closed: false };
+          groups.push(cur);
+          openBy.set(a, cur);
+        }
+        if (it.type === 'message') cur.msgs.push(it);
+        else if (it.type === 'tool' && it.status !== 'pending') cur.tools.push(it);
+        else if (it.type === 'ask') cur.asks.push(it);
+        else if (it.type === 'turn') { cur.took = it.took; cur.closed = true; }
+        else if (it.type === 'error') cur.failed = true;
+      }
+      const shown = groups.slice(-60);
+      // Running work goes into that agent's open group, or starts a new one at the end.
+      const states = new Map([...store.values()].map((a) => [a, agentNow(a)]));
+      const busy = [...store.values()].filter((a) => states.get(a).lines.some((l) => l.cls !== 'wait'))
+        .sort((x, y) => states.get(x).lines[0].since - states.get(y).lines[0].since);
+      for (const a of busy) {
+        const lines = states.get(a).lines;
+        const mine = [...shown].reverse().find((g) => g.a === a);
+        if (mine && !mine.closed) mine.live = lines;
+        else shown.push({ id: 'live-' + a.meta.id, a, ts: lines[0].since, msgs: [], tools: [], asks: [], took: null, live: lines, closed: false });
+      }
+      return shown;
+    }
+
+    function chip(text, cls) { return el('span', 'chip' + (cls ? ' ' + cls : ''), text); }
+
+    function renderGroup(g) {
+      const wrap = el('div', 'tg');
+      wrap.style.setProperty('--hue', g.a.meta.hue);
+      const head = el('div', 'th');
+      const who = el('b'); who.append(el('i'), document.createTextNode(g.a.meta.label));
+      head.append(who, el('span', '', fmtHM(g.ts)));
+      const body = el('div', 'tbody');
+
+      for (const m of g.msgs) {
+        if (m.text) body.append(el('p', 'tmsg' + (m.sub ? ' sub' : ''), m.text));
+        else body.append(el('p', 'tmsg hint', `${m.detail || 'text'} written (hidden: turn on “Show message text”)`));
+      }
+      for (const k of g.asks) {
+        const ask = el('div', 'ask');
+        ask.dataset.resolved = k.resolved ? '1' : '0';
+        ask.append(document.createTextNode('Needs you: '), el('code', '', `${k.tool || ''} ${k.detail || ''}`.trim()));
+        body.append(ask);
+      }
+      const chips = el('div', 'chips');
+      if (g.tools.length) {
+        const ms = g.tools.reduce((s, t) => s + (t.durationMs ?? (t.end ? t.end - t.ts : 0)), 0);
+        const failed = g.tools.filter((t) => t.status === 'error').length;
+        const open = unfolded.has(g.id);
+        const b = el('button', 'chip fold', `${open ? '▾' : '▸'} ${g.tools.length} ${g.tools.length === 1 ? 'tool' : 'tools'} · ${fmtElapsed(ms)}`);
+        b.type = 'button';
+        b.dataset.fold = g.id;
+        b.setAttribute('aria-expanded', String(open));
+        chips.append(b);
+        if (failed) chips.append(chip(`${failed} failed`, 'bad'));
+      }
+      for (const l of g.live.filter((x) => x.cls !== 'wait')) {
+        const live = el('span', 'chip live' + (l.cls ? ' ' + l.cls : ''));
+        live.append(el('span', 'sp'), document.createTextNode(`${l.label} `));
+        const t = el('span', 'el', fmtElapsed(Date.now() - l.since));
+        t.dataset.since = String(l.since);
+        live.append(t);
+        chips.append(live);
+      }
+      if (chips.children.length) body.append(chips);
+      if (unfolded.has(g.id) && g.tools.length) {
+        const list = el('div', 'unfolded');
+        for (const t of g.tools) {
+          const r = el('div', 'tl');
+          r.dataset.status = t.status;
+          r.append(el('span', 'ic', t.status === 'error' ? '✕' : '✓'), el('span', 'tx', `${t.tool || 'tool'} ${t.detail || ''}`.trim()), el('span', 'dur', fmtDur(t.durationMs)));
+          list.append(r);
+        }
+        body.append(list);
+      }
+      if (!body.children.length) body.append(el('p', 'tmsg hint', g.failed ? 'Something went wrong.' : 'Prompt sent.'));
+      wrap.append(head, body);
+      return wrap;
+    }
+
     function draw() {
-      refs = [];
-      const rows = [];
+      const stick = scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight < 60;
+      const keep = scroller.scrollTop;
+      const nodes = [];
+      const groups = buildGroups();
+      for (const g of groups) {
+        nodes.push(renderGroup(g));
+        if (g.closed) nodes.push(el('div', 'tturn', `turn finished${g.took ? ' · ' + fmtElapsed(g.took) : ''}`));
+      }
+      if (!groups.length) nodes.push(el('p', 'tempty', 'Nothing yet. Start an agent and what it does will show up here.'));
+      scroller.replaceChildren(...nodes);
+      scroller.scrollTop = stick ? scroller.scrollHeight : keep;
+      drawRail();
+    }
+
+    function drawRail() {
+      const rows = [el('h2', '', 'Agents')];
       for (const a of store.values()) {
         const now = agentNow(a);
-        const r = el('div', 'crow');
-        r.dataset.state = now.state;
+        const r = el('div', 'ag ' + ({ active: 'on', waiting: 'wt', idle: 'rs', none: 'rs' })[now.state]);
         r.style.setProperty('--hue', a.meta.hue);
-        const tx = el('span', 'tx', textFor(now));
-        const tm = el('span', 'tm', now.lines[0] ? fmtElapsed(Date.now() - now.lines[0].since) : '');
-        r.append(lamp(now.state, a.meta.hue), el('span', 'nm', a.meta.label), tx, tm);
+        const first = now.lines[0];
+        const t = el('span', 'tm', first ? fmtElapsed(Date.now() - first.since) : (now.latest && now.state === 'idle' ? fmtAgo(now.latest.ts).replace(' ago', '') : ''));
+        if (first) t.dataset.since = String(first.since);
+        r.append(lamp(now.state, a.meta.hue), el('span', 'nm', a.meta.label), t, el('span', 'st', phraseFor(now)));
         rows.push(r);
-        refs.push({ a, r, tx, tm });
       }
-      const foot = el('div', 'compact-foot');
-      const btn = el('button', 'btn', 'Open full view');
-      btn.type = 'button';
-      btn.addEventListener('click', () => setView(lastFull));
-      foot.append(el('span', '', 'Always on top'), btn);
-      root.replaceChildren(...rows, foot);
+      railBox.replaceChildren(...rows);
     }
+
     return {
-      mount(r) { root = el('div', 'compact'); r.replaceChildren(root); draw(); },
+      mount(r) {
+        root = el('div', 'thread');
+        scroller = el('div', 'tscroll');
+        railBox = el('aside', 'rail');
+        root.append(scroller, railBox);
+        // pointerdown, not click: a redraw between press and release must not swallow it
+        scroller.addEventListener('pointerdown', (e) => {
+          const b = e.target.closest('[data-fold]');
+          if (!b) return;
+          const id = b.dataset.fold;
+          if (unfolded.has(id)) unfolded.delete(id); else unfolded.add(id);
+          draw();
+        });
+        r.replaceChildren(root);
+        draw();
+        scroller.scrollTop = scroller.scrollHeight;
+      },
       update: () => draw(),
       tick() {
-        for (const x of refs) {
-          const now = agentNow(x.a);
-          x.tx.textContent = textFor(now);
-          x.tm.textContent = now.lines[0] ? fmtElapsed(Date.now() - now.lines[0].since) : '';
+        const now = Date.now();
+        for (const n of root.querySelectorAll('[data-since]')) n.textContent = fmtElapsed(now - Number(n.dataset.since));
+      },
+    };
+  })();
+
+  // ===== view: compact (the floating glass panel lives in its own window) =========
+  const compact = (() => ({
+    mount(r) {
+      const p = el('p', 'col-empty', 'The floating panel is open. Use “Open full view” in it to come back.');
+      p.style.margin = '60px 24px';
+      r.replaceChildren(p);
+    },
+    update() {},
+    tick() {},
+  }))();
+
+  // ===== glass: floating always-on-top panel (runs inside the "glass" window) =====
+  const glass = (() => {
+    let box; let pinned = false; let hover = false; let leaveTimer = 0; let toast = null; let toastTimer = 0;
+    let lastHeight = 0; const prev = new Map();
+    const SHORT = { claude: 'Claude', codex: 'Codex', opencode: 'OpenCode', agy: 'Antigravity' };
+
+    function focusAgent() {
+      const list = [...store.values()].map((a) => ({ a, now: agentNow(a) }));
+      return list.find((x) => x.now.state === 'waiting')
+        || list.filter((x) => x.now.state === 'active').sort((x, y) => y.now.latest.ts - x.now.latest.ts)[0]
+        || null;
+    }
+
+    function pillNode() {
+      const pill = el('div', 'g-pill');
+      const dots = el('div', 'g-dots');
+      for (const a of store.values()) dots.append(lamp(agentNow(a).state, a.meta.hue));
+      const f = focusAgent();
+      const tx = el('div', 'g-tx');
+      let since = null;
+      if (f) {
+        const first = f.now.lines[0];
+        const what = f.now.state === 'waiting' ? 'needs you' : (first ? first.label.replace(/^think.*/, 'thinking') : 'working');
+        tx.append(el('b', '', SHORT[f.a.meta.id]), document.createTextNode(' ' + what));
+        since = first ? first.since : null;
+      } else {
+        tx.append(el('span', 'dim', 'All quiet'));
+      }
+      const tm = el('div', 'g-tm', since ? fmtElapsed(Date.now() - since) : '');
+      if (since) tm.dataset.since = String(since);
+      pill.append(dots, tx, tm);
+      for (const n of pill.querySelectorAll('*')) n.setAttribute('data-tauri-drag-region', '');
+      pill.setAttribute('data-tauri-drag-region', '');
+      pill.dataset.toggle = '1';
+      return pill;
+    }
+
+    function panelNode() {
+      const panel = el('div', 'g-panel');
+      for (const a of store.values()) {
+        const now = agentNow(a);
+        const first = now.lines[0];
+        const r = el('div', 'g-row ' + ({ active: 'on', waiting: 'wt', idle: 'rs', none: 'rs' })[now.state]);
+        r.style.setProperty('--hue', a.meta.hue);
+        const sub = now.state === 'waiting' && first ? first.label.replace('waiting for you: ', 'Needs you · ') : phraseFor(now);
+        const tm = el('span', 't', first ? fmtElapsed(Date.now() - first.since) : '');
+        if (first) tm.dataset.since = String(first.since);
+        r.append(lamp(now.state, a.meta.hue), el('span', 'n', a.meta.label), tm, el('span', 's', sub));
+        panel.append(r);
+      }
+      const foot = el('div', 'g-foot');
+      const open = el('button', 'g-link', 'Open full view');
+      open.type = 'button';
+      open.dataset.open = '1';
+      foot.append(el('span', '', 'Always on top'), open);
+      panel.append(foot);
+      return panel;
+    }
+
+    function noteWaiting() {
+      for (const a of store.values()) {
+        const now = agentNow(a);
+        if (now.state === 'waiting' && prev.get(a.meta.id) !== 'waiting') {
+          const first = now.lines[0];
+          toast = { title: `${SHORT[a.meta.id]} needs you`, body: first ? first.label.replace('waiting for you: ', '') : '' };
+          clearTimeout(toastTimer);
+          toastTimer = setTimeout(() => { toast = null; draw(); }, 9000);
         }
+        prev.set(a.meta.id, now.state);
+      }
+    }
+
+    function draw() {
+      noteWaiting();
+      const expanded = pinned || hover;
+      const nodes = [pillNode()];
+      if (expanded) nodes.push(panelNode());
+      else if (toast) {
+        const t = el('div', 'g-toast');
+        const ic = el('div', 'ic', '◆');
+        const txt = el('div');
+        txt.append(el('b', '', toast.title), el('span', '', toast.body));
+        t.append(ic, txt);
+        nodes.push(t);
+      }
+      box.replaceChildren(...nodes);
+      fit();
+    }
+
+    function fit() {
+      const h = Math.ceil(box.getBoundingClientRect().height) + 24; // room for the shadow
+      if (h !== lastHeight) {
+        lastHeight = h;
+        window.__TAURI__?.core.invoke('fit_glass', { height: h }).catch(() => {});
+      }
+    }
+
+    return {
+      mount(r) {
+        r.classList.add('g-root');
+        box = el('div', 'g-box');
+        r.replaceChildren(box);
+        r.addEventListener('pointerenter', () => { hover = true; clearTimeout(leaveTimer); draw(); });
+        r.addEventListener('pointerleave', () => { leaveTimer = setTimeout(() => { hover = false; draw(); }, 450); });
+        r.addEventListener('pointerdown', (e) => {
+          if (e.target.closest('[data-open]')) { window.__TAURI__?.core.invoke('set_compact', { on: false }); return; }
+          if (e.target.closest('[data-toggle]')) { pinned = !pinned; draw(); }
+        });
+        draw();
+      },
+      // Remember who is already waiting so opening the panel does not announce old news.
+      prime() { for (const a of store.values()) prev.set(a.meta.id, agentNow(a).state); },
+      update: () => draw(),
+      tick() {
+        const now = Date.now();
+        for (const n of box.querySelectorAll('[data-since]')) n.textContent = fmtElapsed(now - Number(n.dataset.since));
       },
     };
   })();
 
   // ===== shell: views, theme, wiring =============================================
-  const views = { columns, lanes, board, compact };
+  const views = { thread, columns, lanes, board, compact };
+  const FULL_VIEWS = ['thread', 'columns', 'lanes', 'board'];
   let current = null;
   let lastFull = localStorage.getItem('view');
-  if (!['columns', 'lanes', 'board'].includes(lastFull)) lastFull = 'columns';
+  if (!FULL_VIEWS.includes(lastFull)) lastFull = 'thread';
   const tauri = window.__TAURI__;
+  const isGlass = location.hash === '#glass'
+    || window.__TAURI_INTERNALS__?.metadata?.currentWindow?.label === 'glass';
   let frame = 0;
 
   function schedule() {
     if (frame) return;
     // A short timer instead of requestAnimationFrame: rAF is paused while the window is hidden or
     // minimised, which would leave a stale flag and block later redraws.
-    frame = setTimeout(() => { frame = 0; views[current]?.update(); }, 40);
+    frame = setTimeout(() => { frame = 0; (isGlass ? glass : views[current])?.update(); }, 40);
   }
 
   async function setView(name) {
     if (!views[name]) return;
-    const wasCompact = current === 'compact';
+    if (name === 'compact') {
+      // The glass panel is a separate native window; without the desktop app there is nothing to open.
+      if (!tauri) return;
+      try { await tauri.core.invoke('set_compact', { on: true }); } catch (e) { console.error(e); return; }
+    }
     current = name;
     if (name !== 'compact') { lastFull = name; localStorage.setItem('view', name); }
     document.body.dataset.view = name;
     for (const b of document.querySelectorAll('#views button')) b.setAttribute('aria-pressed', String(b.dataset.view === name));
-    if (tauri && (name === 'compact' || wasCompact)) {
-      try { await tauri.core.invoke('set_compact', { on: name === 'compact' }); } catch (e) { /* window control is best-effort */ }
-    }
     views[name].mount($('view'));
   }
 
@@ -684,7 +951,19 @@
     views[current]?.mount($('view'));
   }
 
+  async function initGlass() {
+    document.body.dataset.view = 'glass';
+    glass.mount($('view'));
+    if (!tauri) return;
+    await tauri.event.listen('agent-event', (e) => { ingest(e.payload); schedule(); });
+    for (const ev of await tauri.core.invoke('get_recent')) ingest(ev);
+    glass.prime();
+    glass.update();
+    setInterval(() => glass.tick(), 1000);
+  }
+
   async function init() {
+    if (isGlass) return initGlass();
     setTheme(localStorage.getItem('theme') || (matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light'));
     $('theme').addEventListener('click', () => setTheme(document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark'));
     for (const b of document.querySelectorAll('#views button')) b.addEventListener('click', () => setView(b.dataset.view));
@@ -709,6 +988,8 @@
       await tauri.core.invoke('set_capture_text', { on: showText.checked });
     });
     await tauri.event.listen('agent-event', (e) => onLive(e.payload));
+    // The glass window was closed (button or window controls): come back to the last full view.
+    await tauri.event.listen('glass-closed', () => setView(lastFull));
     const recent = await tauri.core.invoke('get_recent');
     for (const ev of recent) ingest(ev);
     if (recent.length) schedule();

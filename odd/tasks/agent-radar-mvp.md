@@ -15,6 +15,8 @@ Branch: main (new repo, no PRs yet). Delivery: ask-on-risk. Test runner: `cargo 
 - S10 (limit, stated to user): Claude Code interactive sessions expose no token-by-token stream; transcript blocks appear when each block completes. True typing-level streaming needs an embedded terminal (PTY) or OpenCode SSE.
 - S11: User: "Me gusta la opcion que me dejaste recomendada, pero las demas no se veian mal, podrias dejarlas como opciones para cambiar como veo el accionar?" Four switchable views, default C: (C) one column per agent: serif = what the model says, mono = what it does, running item pinned at the bottom, idle columns shrink; (A) time lanes: one lane per agent, running bars grow live, click a bar for detail; (B) departures board: one big row per agent with a big "now" sentence, timer and 5-minute activity sparkline, history in a drawer; (D) compact always-on-top mini panel, one line per agent. View choice is remembered.
 - S12 (assumptions): light theme by default with a dark variant; fonts bundled locally (no CDN); colour identifies the agent, state is shown by shape/motion. Compact mode expands by click, not by hover.
+- S13: User: "sii, me encanta el 05 y 06, están muy bonitas". Add Thread (design 05, default view) and Glass (design 06, replaces Compact: floating always-on-top panel in its own window, hover to expand, notice when an agent needs you). Columns, Lanes and Board stay.
+- S14 (limit, stated to user): no native desktop blur (Windows only blurs rectangular windows); the glass is a translucent surface drawn by the page.
 
 ## Tasks
 - T1 (S1,S3): Tauri scaffold + event model + ring buffer — inline — done (store tests green)
@@ -25,6 +27,7 @@ Branch: main (new repo, no PRs yet). Delivery: ask-on-risk. Test runner: `cargo 
 - T6 (S8,S9): live UI: running-now timers per card, thinking state, message rows, Show-message-text toggle — inline — done (verified in isolated browser with mocked Tauri API; 0 console errors)
 - T7 (S11,S12): design system + bundled fonts + view switcher + view C (columns) — inline — done (verified in isolated browser, light+dark, 0 console errors)
 - T8 (S11): views A (lanes), B (board), D (compact, Rust set_compact command) — inline — done (UI verified with mocked Tauri API; Rust command compiles, window behaviour NOT verified on the real window)
+- T9 (S13): Thread view + Glass window (Rust set_compact/fit_glass, transparent always-on-top window, window-event handler) — inline — done (35 tests; UI verified in isolated browser; Glass verified in the REAL app: window 440x76 topmost, 440x418 expanded, 440x155 with notice, auto-hide, close restores main)
 
 Route declaration: all inline; no Writer trigger (units are sequential and dependent).
 
@@ -39,3 +42,5 @@ Route declaration: all inline; no Writer trigger (units are sequential and depen
 - L8 (2026-11-02, user): "Me gusta la opcion que me dejaste recomendada, pero las demas no se veian mal, podrias dejarlas como opciones para cambiar como veo el accionar?"
 - L9: Found while testing: redraw scheduled with requestAnimationFrame stalled when the window was hidden (rAF pauses), leaving a stale flag; replaced by a 40ms timer. Not verified: real Tauri window, set_compact resizing/always-on-top, and the layout with real events.
 - L10 (2026-11-02, user): asked for design ideas as images with different palettes and ways to show information, because there is too much on screen. Six mockups in docs/design-ideas (HTML + PNG), published as a private artifact gallery. No app code changed. Note: no skill named claude-design exists; used frontend-design.
+- L11 (2026-11-02, user): "sii, me encanta el 05 y 06, están muy bonitas"
+- L12: Real-window check done with a temporary local debug port on the app WebView2 (removed afterwards) plus read-only window enumeration; no screen captures. Not verified: Thread with real events in the real window, native look of the transparent window (only sizes/flags checked), dragging the borderless window (permission added, not exercised).
