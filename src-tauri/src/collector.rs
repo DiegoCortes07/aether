@@ -10,7 +10,7 @@
 use crate::adapters::claude::ClaudeAdapter;
 use crate::model::AgentEvent;
 use crate::tailer::Tailer;
-use crate::usage::{parse_claude_statusline, UsageSink};
+use crate::usage::{parse_claude_statusline, ClaudeStatusSink, ClaudeUsageStatus, UsageSink};
 use std::io::Read;
 use std::path::Path;
 use std::net::SocketAddr;
@@ -32,6 +32,17 @@ pub fn now_ms() -> u64 {
 
 /// Starts the collector on a background thread and returns the bound address.
 pub fn start(addr: &str, sink: Sink, tailer: Arc<Tailer>, usage: UsageSink) -> Result<SocketAddr, String> {
+    start_with_status(addr, sink, tailer, usage, Arc::new(|_| {}))
+}
+
+/// Like `start`, with a separate connection observation even when no quota is present.
+pub fn start_with_status(
+    addr: &str,
+    sink: Sink,
+    tailer: Arc<Tailer>,
+    usage: UsageSink,
+    status: ClaudeStatusSink,
+) -> Result<SocketAddr, String> {
     let server = Server::http(addr).map_err(|e| format!("cannot bind {addr}: {e}"))?;
     let bound = server
         .server_addr()
@@ -41,8 +52,8 @@ pub fn start(addr: &str, sink: Sink, tailer: Arc<Tailer>, usage: UsageSink) -> R
 
     std::thread::spawn(move || {
         for mut req in server.incoming_requests() {
-            let status = handle(&mut req, &claude, &sink, &tailer, &usage);
-            let _ = req.respond(status);
+            let response = handle(&mut req, &claude, &sink, &tailer, &usage, &status);
+            let _ = req.respond(response);
         }
     });
     Ok(bound)
@@ -54,6 +65,7 @@ fn handle(
     sink: &Sink,
     tailer: &Tailer,
     usage: &UsageSink,
+    status: &ClaudeStatusSink,
 ) -> Response<std::io::Cursor<Vec<u8>>> {
     let path = req.url().split('?').next().unwrap_or("").to_string();
     match (req.method(), path.as_str()) {
@@ -88,12 +100,16 @@ fn handle(
                 return Response::from_string("").with_status_code(StatusCode(400));
             }
             match serde_json::from_str::<serde_json::Value>(&body) {
-                Ok(v) => {
-                    if let Some(u) = parse_claude_statusline(&v, now_ms()) {
+                Ok(v) if v.is_object() => {
+                    let now = now_ms();
+                    let snapshot = parse_claude_statusline(&v, now);
+                    status(ClaudeUsageStatus::received(snapshot.is_some(), now));
+                    if let Some(u) = snapshot {
                         usage(u);
                     }
                     Response::from_string("")
                 }
+                Ok(_) => Response::from_string(""),
                 Err(_) => Response::from_string("").with_status_code(StatusCode(400)),
             }
         }
@@ -228,6 +244,39 @@ mod tests {
         let got = used.lock().unwrap();
         assert_eq!(got.len(), 1);
         assert_eq!(got[0].windows[0].used_percent, 42.0);
+    }
+
+    #[test]
+    fn claude_connection_is_observed_without_fabricating_or_erasing_quota() {
+        let used = Arc::new(crate::usage::UsageStore::new());
+        let statuses = Arc::new(Mutex::new(Vec::new()));
+        let u2 = used.clone();
+        let s2 = statuses.clone();
+        let sink: Sink = Arc::new(|_| {});
+        // No transcript is watched or written in this test.
+        let tailer = Tailer::new(sink.clone(), Arc::new(std::sync::atomic::AtomicBool::new(false)), std::path::PathBuf::from("unused"));
+        let addr = start_with_status("127.0.0.1:0", sink, tailer,
+            Arc::new(move |u| u2.set(u)),
+            Arc::new(move |s| s2.lock().unwrap().push(s))).unwrap();
+        let post = |body| request(addr, "POST", "/usage/claude", body);
+        assert_eq!(post(r#"{"session_id":"synthetic"}"#), (200, "".into()));
+        assert!(used.all().is_empty());
+        assert_eq!(statuses.lock().unwrap()[0].state, crate::usage::ClaudeUsageState::ConnectedWithoutLimits);
+        assert_eq!(post(r#"{"rate_limits":{"five_hour":{"used_percentage":42}}}"#), (200, "".into()));
+        let snapshot = used.all();
+        assert_eq!(snapshot.len(), 1);
+        assert_eq!(snapshot[0].windows[0].used_percent, 42.0);
+        assert_eq!(statuses.lock().unwrap()[1].state, crate::usage::ClaudeUsageState::Available);
+        assert_eq!(post(r#"{"session_id":"synthetic"}"#), (200, "".into()));
+        assert_eq!(used.all(), snapshot);
+        let before = statuses.lock().unwrap().clone();
+        assert!(before.iter().all(|s| s.last_received_ms.is_some()));
+        // Neither malformed JSON nor non-object JSON proves a status-line connection.
+        for (body, code) in [("{nope", 400), ("null", 200), ("[]", 200), ("42", 200), ("true", 200), (r#""ignored""#, 200)] {
+            assert_eq!(post(body), (code, "".into()));
+            assert_eq!(*statuses.lock().unwrap(), before);
+            assert_eq!(used.all(), snapshot);
+        }
     }
 
     #[test]

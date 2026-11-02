@@ -1,0 +1,133 @@
+//! Conversion of verified OpenCode v2 context records to the shared event model.
+use crate::model::{Agent, AgentEvent, Kind, Status, Tokens};
+use serde_json::Value;
+use std::collections::HashMap;
+
+pub const MAX_MESSAGES: usize = 8192;
+pub fn valid_id(s: &str) -> bool {
+    !s.is_empty() && s.len() <= 128 && s.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'-')
+}
+#[derive(Default)]
+pub struct Session { seen: HashMap<String, bool> }
+impl Session {
+    pub fn apply(&mut self, id: &str, records: &[Value], baseline: bool, capture: bool, now: u64) -> Vec<AgentEvent> {
+        let mut out = Vec::new();
+        if !valid_id(id) { return out; }
+        for v in records.iter().take(MAX_MESSAGES) {
+            let Some(message) = v["id"].as_str().filter(|s| valid_id(s)) else { continue; };
+            let kind = v["type"].as_str().unwrap_or("");
+            if !matches!(kind, "user" | "assistant" | "idle") { continue; }
+            let complete = kind != "assistant" || v["time"]["completed"].as_u64().is_some();
+            if self.seen.get(message) == Some(&true) { continue; }
+            if !self.seen.contains_key(message) && self.seen.len() >= MAX_MESSAGES { continue; }
+            self.seen.insert(message.to_owned(), complete);
+            if baseline || !complete { continue; }
+            let ts = v["time"]["created"].as_u64().unwrap_or(now);
+            let event = |kind, suffix| {
+                let mut e = AgentEvent::new(Agent::Opencode, format!("opencode:{id}"), ts, kind);
+                e.id = format!("opencode:{id}:{message}:{suffix}");
+                e.source = Some("OpenCode CLI".into()); e.status = Some(Status::Ok); e
+            };
+            if kind == "user" {
+                let mut e = event(Kind::Prompt, "prompt");
+                if capture { e.text = v["text"].as_str().map(|s| truncate(s, 4000)); }
+                out.push(e);
+            } else if kind == "idle" { out.push(event(Kind::TurnEnd, "idle")); }
+            else {
+                let mut call = event(Kind::ModelCall, "call");
+                call.model = v["model"]["id"].as_str().map(|m| {
+                    let p = v["model"]["providerID"].as_str().unwrap_or("unknown");
+                    truncate(&format!("{p}/{m}"), 160)
+                });
+                // The variant is OpenCode preset name (e.g. "high"); report it as such, not as proven effort.
+                call.effort = v["model"]["variant"].as_str().filter(|s| !s.is_empty()).map(|s| truncate(&format!("variant {s}"), 60));
+                let tokens = Tokens { input: v["tokens"]["input"].as_u64(), output: v["tokens"]["output"].as_u64(), cached: v["tokens"]["cache"]["read"].as_u64() };
+                if tokens != Tokens::default() { call.tokens = Some(tokens); }
+                let mut message = event(Kind::Message, "response"); message.model = call.model.clone(); message.effort = call.effort.clone();
+                if capture {
+                    // Read only verified text parts; never serialize reasoning/state/system.
+                    let text: String = v["content"].as_array().into_iter().flatten()
+                        .filter(|p| p["type"] == "text").filter_map(|p| p["text"].as_str())
+                        .flat_map(str::chars).take(4001).collect();
+                    if !text.is_empty() { message.text = Some(truncate(&text, 4000)); }
+                }
+                out.extend([call, message]);
+            }
+        }
+        out
+    }
+}
+// Character-safe bounded text helper, matching pi_session's private truncate.
+fn truncate(s: &str, max: usize) -> String {
+    if s.chars().count() <= max { s.to_owned() }
+    else { format!("{}…", s.chars().take(max - 1).collect::<String>()) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{Agent, Tokens};
+    use serde_json::json;
+    pub fn records() -> Vec<Value> { vec![
+        json!({"id":"msg1","type":"user","time":{"created":1},"text":"synthetic prompt"}),
+        json!({"id":"msg2","type":"assistant","time":{"created":2,"completed":4},"model":{"id":"model","providerID":"provider"},"content":[{"type":"reasoning","text":"SECRET"},{"type":"text","text":"synthetic reply"}],"tokens":{"input":1,"output":2,"cache":{"read":0}}}),
+        json!({"id":"msg3","type":"idle","time":{"created":5}}),
+        json!({"id":"msg4","type":"system","text":"SECRET"})
+    ] }
+    #[test]
+    fn native_records_privacy_ids_tokens_and_dedup() {
+        for capture in [false, true] {
+            let mut s = Session::default();
+            let e = s.apply("ses_example", &records(), false, capture, 9);
+            assert_eq!(e.iter().map(|e| e.kind).collect::<Vec<_>>(), vec![Kind::Prompt, Kind::ModelCall, Kind::Message, Kind::TurnEnd]);
+            assert_eq!(e[0].text.as_deref(), capture.then_some("synthetic prompt"));
+            assert_eq!(e[2].text.as_deref(), capture.then_some("synthetic reply"));
+            assert_eq!(e[1].tokens, Some(Tokens { input:Some(1), output:Some(2), cached:Some(0) }));
+            assert_eq!(e[1].model.as_deref(), Some("provider/model"));
+            assert!(e.iter().all(|e| e.agent == Agent::Opencode && e.session_id == "opencode:ses_example"));
+            assert!(!serde_json::to_string(&e).unwrap().contains("SECRET"));
+            assert!(s.apply("ses_example", &records(), false, true, 10).is_empty());
+            let mut fresh = Session::default();
+            assert_eq!(fresh.apply("ses_example", &records(), false, capture, 9)[0].id, e[0].id);
+        }
+    }
+    #[test]
+    fn variant_is_labelled_as_variant_and_absent_when_not_reported() {
+        let mut r = records();
+        let plain = Session::default().apply("s", &r, false, false, 9);
+        assert!(plain.iter().all(|e| e.effort.is_none()));
+        r[1]["model"]["variant"] = json!("high");
+        let e = Session::default().apply("s", &r, false, false, 9);
+        assert_eq!(e[1].effort.as_deref(), Some("variant high"));
+        assert_eq!(e[2].effort.as_deref(), Some("variant high"));
+    }
+    #[test]
+    fn preserves_completed_baseline_ignores_unknown_and_saturates_without_replay() {
+        let mut s = Session::default();
+        assert!(s.apply("s", &records(), true, true, 1).is_empty());
+        assert!(s.apply("s", &records(), false, true, 2).is_empty());
+        let unknown = vec![json!({"id":"m","type":"tool","text":"SECRET"}), json!({"id":"bad/path","type":"user","text":"SECRET"})];
+        assert!(s.apply("s", &unknown, false, true, 3).is_empty());
+        assert!(s.apply("bad/path", &records(), false, true, 3).is_empty());
+        let mut s = Session::default();
+        let many = (0..MAX_MESSAGES).map(|i| json!({"id":format!("m{i}"),"type":"user"})).collect::<Vec<_>>();
+        assert!(s.apply("s", &many, true, false, 1).is_empty());
+        assert!(s.apply("s", &[json!({"id":"overflow","type":"user"})], false, false, 2).is_empty());
+        assert!(s.apply("s", &many, false, false, 3).is_empty());
+    }
+    #[test]
+    fn baseline_partial_transition_and_unicode_bound() {
+        let mut s = Session::default();
+        let mut r = records();
+        r[1]["time"].as_object_mut().unwrap().remove("completed");
+        assert!(s.apply("s", &r, true, true, 1).is_empty());
+        assert!(s.apply("s", &r, false, true, 2).is_empty());
+        r[1]["time"]["completed"] = json!(5);
+        r[1]["content"][1]["text"] = json!("é".repeat(8000));
+        let e = s.apply("s", &r, false, true, 6);
+        assert_eq!(e.len(), 2);
+        assert_eq!(e[0].kind, Kind::ModelCall);
+        assert_eq!(e[1].text.as_ref().unwrap().chars().count(), 4000);
+        assert!(s.apply("s", &r, false, true, 7).is_empty());
+    }
+}

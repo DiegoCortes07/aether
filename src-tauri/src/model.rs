@@ -68,6 +68,10 @@ pub struct AgentEvent {
     pub kind: Kind,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
+    /// Reasoning effort / thinking level exactly as the provider reported it. None = not reported
+    /// (never inferred from the model name or from current configuration).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tool: Option<String>,
     /// Short human-readable detail (e.g. the shell command or file path). Never prompt text.
@@ -111,6 +115,7 @@ impl AgentEvent {
             ts,
             kind,
             model: None,
+            effort: None,
             tool: None,
             detail: None,
             text: None,

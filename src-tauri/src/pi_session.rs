@@ -36,6 +36,7 @@ pub struct PiParser {
     cwd: Option<String>,
     provider: Option<String>,
     model: Option<String>,
+    effort: Option<String>,
     starts: HashMap<String, u64>,
     actor: Option<String>,
 }
@@ -48,6 +49,7 @@ impl PiParser {
             cwd: None,
             provider: None,
             model: None,
+            effort: None,
             starts: HashMap::new(),
             actor: None,
         }
@@ -81,6 +83,10 @@ impl PiParser {
                 self.model = str_at(&v, "/modelId").or(self.model.take());
                 Vec::new()
             }
+            Some("thinking_level_change") => {
+                self.effort = str_at(&v, "/thinkingLevel").or(self.effort.take());
+                Vec::new()
+            }
             Some("message") => match v.pointer("/message/role").and_then(Value::as_str) {
                 Some("user") => self.on_user(&v, ts, capture_text),
                 Some("assistant") => self.on_assistant(&v, ts, capture_text),
@@ -106,6 +112,7 @@ impl PiParser {
         let mut ev = self.event(ts, Kind::ModelCall)?;
         ev.status = Some(Status::Pending);
         ev.model = self.model.clone();
+        ev.effort = self.effort.clone();
         Some(ev)
     }
 
@@ -130,6 +137,7 @@ impl PiParser {
         if let Some(mut done) = self.event(ts, Kind::ModelCall) {
             done.status = Some(Status::Ok);
             done.model = self.model.clone();
+            done.effort = self.effort.clone();
             done.duration_ms = v.pointer("/message/durationMs").and_then(Value::as_u64);
             done.tokens = v.pointer("/message/usage").map(|u| Tokens {
                 input: u.get("input").and_then(Value::as_u64),
@@ -150,6 +158,7 @@ impl PiParser {
                     let text = b.get("text").and_then(Value::as_str).unwrap_or("");
                     if let Some(mut ev) = self.event(ts, Kind::Message) {
                         ev.model = self.model.clone();
+        ev.effort = self.effort.clone();
                         if capture_text {
                             ev.text = Some(truncate(text, MAX_TEXT_CHARS));
                         } else {
@@ -406,6 +415,20 @@ mod tests {
         assert_eq!(kinds(&err), vec![Kind::ModelCall, Kind::Error]);
         let ab = p.parse_line(&assistant_line(T0, "aborted", json!([])), 0, false);
         assert_eq!(kinds(&ab), vec![Kind::ModelCall, Kind::TurnEnd]);
+    }
+
+    #[test]
+    fn thinking_level_is_reported_on_calls_and_absent_when_never_set() {
+        let mut p = parser_with_codex();
+        let none = p.parse_line(&user_line(T0), 0, false);
+        assert!(none.iter().all(|e| e.effort.is_none()));
+        p.parse_line(&json!({"type":"thinking_level_change","timestamp":T0,"thinkingLevel":"high"}).to_string(), 0, false);
+        let evs = p.parse_line(&user_line(T0), 0, false);
+        assert_eq!(evs[1].kind, Kind::ModelCall);
+        assert_eq!(evs[1].effort.as_deref(), Some("high"));
+        let done = p.parse_line(&assistant_line(T0, "stop", json!([{"type":"text","text":"ok"}])), 0, false);
+        assert!(done.iter().filter(|e| e.model.is_some()).all(|e| e.effort.as_deref() == Some("high")));
+        assert!(done.iter().any(|e| e.kind == Kind::ModelCall && e.effort.as_deref() == Some("high")));
     }
 
     #[test]

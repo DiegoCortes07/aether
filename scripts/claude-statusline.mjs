@@ -24,8 +24,9 @@ try {
   let data = {};
   try { data = JSON.parse(raw); } catch { /* not JSON: nothing to show */ }
 
-  // Fire and forget with a short timeout so the status line is never slowed down.
-  fetch(`${COLLECTOR}/usage/claude`, {
+  // Await acknowledgement, not an arbitrary grace period: a slow local collector still
+  // needs to receive the payload. The deadline keeps an unavailable collector bounded.
+  const forwarding = fetch(`${COLLECTOR}/usage/claude`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: raw,
@@ -37,8 +38,7 @@ try {
   if (pct(rl.five_hour)) parts.push(`5h ${pct(rl.five_hour)}`);
   if (pct(rl.seven_day)) parts.push(`wk ${pct(rl.seven_day)}`);
   if (parts.length) process.stdout.write(parts.join(" · "));
-  // Give the request a moment to leave before the process exits.
-  await new Promise((r) => setTimeout(r, 120));
+  await forwarding;
 } catch {
   /* never break Claude Code's status line */
 }

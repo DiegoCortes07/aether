@@ -1,5 +1,11 @@
 pub mod adapters;
+pub mod agy_session;
+pub mod agy_watcher;
+pub mod opencode_process;
+pub mod opencode_session;
+pub mod opencode_watcher;
 pub mod codex_usage;
+pub mod opencode_usage;
 pub mod collector;
 pub mod linefeed;
 pub mod model;
@@ -13,9 +19,9 @@ pub mod usage;
 
 use model::AgentEvent;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use store::EventStore;
-use usage::{PlanUsage, UsageSink, UsageStore};
+use usage::{ClaudeStatusSink, ClaudeUsageStatus, PlanUsage, UsageSink, UsageStore};
 use tauri::{AppHandle, Emitter, LogicalSize, Manager, WebviewUrl, WebviewWindowBuilder};
 
 const RING_CAPACITY: usize = 5000;
@@ -27,11 +33,48 @@ const GLASS_MIN_HEIGHT: f64 = 60.0;
 const GLASS_MAX_HEIGHT: f64 = 720.0;
 const GLASS_MARGIN: f64 = 24.0;
 
+/// The single storage/emission path shared by collector and native watchers.
+pub fn event_sink(store: Arc<EventStore>, emit: collector::Sink) -> collector::Sink {
+    Arc::new(move |event| {
+        store.push(event.clone());
+        emit(event);
+    })
+}
+
+struct NativeWorkers {
+    agy: Arc<agy_watcher::AgyWatcher>,
+    opencode: Arc<opencode_watcher::OpenCodeWatcher>,
+    handles: Vec<std::thread::JoinHandle<()>>,
+}
+impl NativeWorkers {
+    fn stop(&self) {
+        self.agy.stop();
+        self.opencode.stop();
+        opencode_usage::stop();
+    }
+    fn join(&mut self) {
+        for handle in self.handles.drain(..) { let _ = handle.join(); }
+    }
+}
+impl Drop for NativeWorkers {
+    fn drop(&mut self) {
+        self.stop();
+        let handles = std::mem::take(&mut self.handles);
+        if !handles.is_empty() {
+            // Also covers setup/build unwinding without blocking the UI thread.
+            std::thread::spawn(move || { for h in handles { let _ = h.join(); } });
+        }
+    }
+}
+
 struct AppState {
     store: Arc<EventStore>,
     usage: Arc<UsageStore>,
+    claude_usage_status: Arc<Mutex<ClaudeUsageStatus>>,
+    opencode_usage: Arc<Mutex<opencode_usage::Report>>,
     collector_addr: String,
     capture_text: Arc<AtomicBool>,
+    native: Mutex<Option<NativeWorkers>>,
 }
 
 #[tauri::command]
@@ -43,6 +86,17 @@ fn get_recent(state: tauri::State<AppState>) -> Vec<AgentEvent> {
 #[tauri::command]
 fn get_usage(state: tauri::State<AppState>) -> Vec<PlanUsage> {
     state.usage.all()
+}
+
+/// Connection state is not quota: startup has no observation and no invented windows.
+#[tauri::command]
+fn get_claude_usage_status(state: tauri::State<AppState>) -> ClaudeUsageStatus {
+    state.claude_usage_status.lock().unwrap().clone()
+}
+
+#[tauri::command]
+fn get_opencode_usage(state: tauri::State<AppState>) -> opencode_usage::Report {
+    state.opencode_usage.lock().unwrap().clone()
 }
 
 #[tauri::command]
@@ -155,20 +209,15 @@ pub fn run() {
         .setup(|app| {
             let store = Arc::new(EventStore::new(RING_CAPACITY));
             let handle = app.handle().clone();
-            let sink_store = store.clone();
-            let sink: collector::Sink = Arc::new(move |event: AgentEvent| {
-                sink_store.push(event.clone());
+            let sink = event_sink(store.clone(), Arc::new(move |event| {
                 let _ = handle.emit("agent-event", event);
-            });
+            }));
             let capture_text = Arc::new(AtomicBool::new(false));
             let tailer = tailer::Tailer::new(
                 sink.clone(),
                 capture_text.clone(),
                 tailer::claude_projects_dir(),
             );
-            tailer.spawn();
-            // Gentle Shell sessions: no hooks there, so the session folders are watched instead.
-            pi_watcher::PiWatcher::new(sink.clone(), capture_text.clone(), pi_watcher::default_roots()).spawn();
 
             // Plan usage: Claude arrives through the collector, Codex is polled from its app-server.
             let usage = Arc::new(UsageStore::new());
@@ -178,15 +227,41 @@ pub fn run() {
                 usage_store.set(u.clone());
                 let _ = usage_handle.emit("usage-update", u);
             });
-            codex_usage::spawn(usage_sink.clone());
 
-            let addr = collector::start(collector::DEFAULT_ADDR, sink, tailer, usage_sink)
+            let opencode_usage = Arc::new(Mutex::new(opencode_usage::Report::default()));
+            let oc_store = opencode_usage.clone();
+            let oc_handle = app.handle().clone();
+
+            let claude_usage_status = Arc::new(Mutex::new(ClaudeUsageStatus::default()));
+            let status_store = claude_usage_status.clone();
+            let status_handle = app.handle().clone();
+            let status_sink: ClaudeStatusSink = Arc::new(move |status| {
+                *status_store.lock().unwrap() = status.clone();
+                let _ = status_handle.emit("claude-usage-status", status);
+            });
+            // Bind first: a setup failure must not leave polling/process workers behind.
+            let addr = collector::start_with_status(collector::DEFAULT_ADDR, sink.clone(), tailer.clone(), usage_sink.clone(), status_sink)
                 .map_err(|e| Box::<dyn std::error::Error>::from(e))?;
+            let agy = agy_watcher::AgyWatcher::new(sink.clone(), capture_text.clone(), agy_watcher::default_roots());
+            let opencode = opencode_watcher::OpenCodeWatcher::new(sink.clone(), capture_text.clone());
+            let mut native = NativeWorkers { agy, opencode, handles: Vec::new() };
+            native.handles.push(native.agy.spawn());
+            native.handles.push(native.opencode.spawn());
+            native.handles.push(opencode_usage::spawn(Arc::new(move |report| {
+                *oc_store.lock().unwrap() = report.clone();
+                let _ = oc_handle.emit("opencode-usage", report);
+            })));
+            tailer.spawn();
+            pi_watcher::PiWatcher::new(sink, capture_text.clone(), pi_watcher::default_roots()).spawn();
+            codex_usage::spawn(usage_sink);
             app.manage(AppState {
                 store,
                 usage,
+                claude_usage_status,
+                opencode_usage,
                 collector_addr: addr.to_string(),
                 capture_text,
+                native: Mutex::new(Some(native)),
             });
             Ok(())
         })
@@ -197,14 +272,24 @@ pub fn run() {
             set_compact,
             fit_glass,
             get_usage,
+            get_claude_usage_status,
+            get_opencode_usage,
             collector_address
         ])
         .build(tauri::generate_context!())
         .expect("error while building Agent Radar")
-        .run(|_app, event| {
-            // Do not leave a codex app-server behind.
-            if let tauri::RunEvent::Exit = event {
-                codex_usage::stop();
+        .run(|app, event| {
+            if let tauri::RunEvent::ExitRequested { api, code, .. } = event {
+                if let Some(mut workers) = app.state::<AppState>().native.lock().unwrap().take() {
+                    api.prevent_exit();
+                    workers.stop();
+                    let app = app.clone();
+                    std::thread::spawn(move || {
+                        workers.join();
+                        codex_usage::stop();
+                        app.exit(code.unwrap_or(0));
+                    });
+                }
             }
         });
 }
@@ -212,6 +297,19 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_owner_stops_and_joins_retained_handles() {
+        let sink: collector::Sink = Arc::new(|_| panic!("no synthetic activity"));
+        let capture = Arc::new(AtomicBool::new(false));
+        let agy = agy_watcher::AgyWatcher::new(sink.clone(), capture.clone(), vec![]);
+        let opencode = opencode_watcher::OpenCodeWatcher::new(sink, capture);
+        opencode.stop(); // No real CLI invocation in this lifecycle check.
+        let handles = vec![agy.spawn(), opencode.spawn()];
+        let mut owner = NativeWorkers { agy, opencode, handles };
+        owner.stop();
+        std::thread::spawn(move || { owner.join(); assert!(owner.handles.is_empty()); }).join().unwrap();
+    }
 
     #[test]
     fn glass_height_is_clamped() {

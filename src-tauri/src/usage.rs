@@ -33,6 +33,33 @@ pub struct PlanUsage {
 }
 
 pub type UsageSink = std::sync::Arc<dyn Fn(PlanUsage) + Send + Sync>;
+pub type ClaudeStatusSink = std::sync::Arc<dyn Fn(ClaudeUsageStatus) + Send + Sync>;
+
+/// Connection observations, separate from quota snapshots (missing is never zero).
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ClaudeUsageStatus {
+    pub state: ClaudeUsageState,
+    pub last_received_ms: Option<u64>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ClaudeUsageState {
+    #[default]
+    WaitingForStatusline,
+    ConnectedWithoutLimits,
+    Available,
+}
+
+impl ClaudeUsageStatus {
+    pub fn received(has_limits: bool, now_ms: u64) -> Self {
+        Self {
+            state: if has_limits { ClaudeUsageState::Available } else { ClaudeUsageState::ConnectedWithoutLimits },
+            last_received_ms: Some(now_ms),
+        }
+    }
+}
 
 /// Human label for a window length: 300 min is "5 hours", 10080 min is "Weekly".
 pub fn window_label(mins: Option<u64>) -> String {
@@ -143,6 +170,13 @@ impl UsageStore {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn claude_startup_is_waiting_not_an_invented_quota() {
+        let status = serde_json::to_value(ClaudeUsageStatus::default()).unwrap();
+        assert_eq!(status, json!({"state": "waitingForStatusline", "lastReceivedMs": null}));
+        assert!(UsageStore::new().all().is_empty());
+    }
 
     #[test]
     fn labels_the_known_windows() {
