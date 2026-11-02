@@ -204,7 +204,10 @@
       case 'session.start': case 'turn.end': case 'session.end': case 'error': return 'idle';
       case 'permission.request': return 'waiting';
       case 'prompt': case 'tool.start': case 'tool.end': case 'subagent.start':
-      case 'subagent.end': case 'model.call': case 'message': return 'active';
+      case 'subagent.end': case 'model.call': return 'active';
+      // Written text is output, not a new burst of work: a transcript line that lands after the
+      // turn already ended must not bring the agent back to "working".
+      case 'message': return prev === 'idle' ? 'idle' : 'active';
       default: return prev;
     }
   }
@@ -354,7 +357,13 @@
     updateFeed(a, s, ev);
   }
 
-  function effectiveState(s) { return Date.now() - s.ts > STALE_MS ? 'idle' : s.state; }
+  const QUIET_MS = 20 * 1000; // "working" with no tool running and no model generating this long is over
+  function effectiveState(s) {
+    const age = Date.now() - s.ts;
+    if (age > STALE_MS) return 'idle';
+    if (s.state === 'active' && !s.running.size && !s.generatingSince && age > QUIET_MS) return 'idle';
+    return s.state;
+  }
 
   /** Everything a view needs to say about one agent right now. */
   function agentNow(a) {

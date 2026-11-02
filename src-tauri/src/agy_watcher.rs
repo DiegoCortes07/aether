@@ -107,12 +107,13 @@ mod tests {
             if e.kind == Kind::ModelCall { gate.store(false, Ordering::Relaxed); }
             copy.lock().unwrap().push(e);
         }), capture, vec![root.clone()]);
+        std::thread::sleep(Duration::from_millis(30)); // file creation time must be after the watcher start
         let path = root.join("new/.system_generated/logs/transcript.jsonl");
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(path, "{\"step_index\":1,\"source\":\"MODEL\",\"type\":\"PLANNER_RESPONSE\",\"status\":\"DONE\",\"content\":\"private\"}\n").unwrap();
         w.scan(); w.follow_once();
         let events = seen.lock().unwrap();
-        assert_eq!(events.len(), 2);
+        assert_eq!(events.len(), 3); // model call, message, and the turn end of a tool-free answer
         assert!(events.iter().all(|e| e.text.is_none()));
     }
     #[test]

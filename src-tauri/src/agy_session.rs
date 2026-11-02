@@ -60,6 +60,10 @@ impl AgyParser {
                 e.detail = Some(format!("Tool request: {} (completion unavailable)", cap(name, 80)));
                 out.push(e);
             }
+            // A response that asks for no tools is the answer: the turn is over.
+            if v["tool_calls"].as_array().map_or(true, |t| t.is_empty()) {
+                out.push(event(Kind::TurnEnd, "end"));
+            }
         }
         out
     }
@@ -129,6 +133,14 @@ mod tests {
             let mut fresh = AgyParser::new("conversation");
             assert_eq!(fresh.parse_line(RESPONSE, 100, capture)[1].id, response[1].id);
         }
+    }
+    #[test]
+    fn agy_final_answer_ends_the_turn_but_a_tool_request_does_not() {
+        let final_answer = r#"{"step_index":3,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","content":"all done"}"#;
+        let kinds = |line: &str| AgyParser::new("t").parse_line(line, 1, true).iter().map(|e| e.kind).collect::<Vec<_>>();
+        assert_eq!(kinds(final_answer), vec![Kind::ModelCall, Kind::Message, Kind::TurnEnd]);
+        assert!(!kinds(RESPONSE).contains(&Kind::TurnEnd), "a response that asks for tools is not the end of the turn");
+        assert!(!kinds(USER).contains(&Kind::TurnEnd));
     }
     #[test]
     fn agy_parser_rejects_unverified_records_caps_text_and_reports_errors() {

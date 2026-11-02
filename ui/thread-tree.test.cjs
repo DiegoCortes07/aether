@@ -187,3 +187,33 @@ test('hook effort never leaks into another session or onto a model call that rep
   assert.match(heads.find((h) => /opus-5-5/.test(h)), /effort not reported/);
   assert.match(heads.find((h) => /gpt-6/.test(h)), /effort low/);
 });
+
+const stateOf = (app, label) => {
+  const col = app.view.querySelectorAll('.col').find((c) => c.textContent.includes(label));
+  return col ? col.querySelector('.state').textContent : null;
+};
+
+test('a message that arrives after the turn ended does not bring the agent back to working', async () => {
+  const now = Date.now();
+  const app = await start([
+    event({ sessionId: 'late', kind: 'prompt', text: 'go', ts: now - 5000 }),
+    event({ sessionId: 'late', kind: 'turn.end', ts: now - 3000 }),
+    event({ sessionId: 'late', kind: 'message', text: 'final text written to the transcript', ts: now - 2000 }),
+  ], 'columns');
+  assert.equal(stateOf(app, 'Claude Code'), 'idle');
+});
+
+test('a session with nothing running and nothing being generated falls back to idle', async () => {
+  const app = await start([
+    event({ sessionId: 'quiet', kind: 'tool.end', callId: 'z', status: 'ok', ts: Date.now() - 60000 }),
+  ], 'columns');
+  assert.equal(stateOf(app, 'Claude Code'), 'idle');
+});
+
+test('a tool that is still running keeps the agent working', async () => {
+  const app = await start([
+    event({ sessionId: 'busy', kind: 'prompt', text: 'go', ts: Date.now() - 60000 }),
+    event({ sessionId: 'busy', kind: 'tool.start', callId: 'long', tool: 'Bash', detail: 'npm test', ts: Date.now() - 50000 }),
+  ], 'columns');
+  assert.equal(stateOf(app, 'Claude Code'), 'working');
+});

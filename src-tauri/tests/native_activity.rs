@@ -35,8 +35,8 @@ fn native_watchers_share_store_and_public_ui_events() {
         ]);
         agy.follow_once(); poll(&records);
         let events = store.snapshot();
-        assert_eq!(events.len(), i as usize * 6);
-        let latest = &events[events.len()-6..];
+        assert_eq!(events.len(), i as usize * 7); // agy adds a turn end after a tool-free answer
+        let latest = &events[events.len()-7..];
         assert_eq!(latest.iter().filter(|e| e.text.is_some()).count(), if on {4} else {0});
         agy.follow_once(); poll(&records);
         assert_eq!(store.snapshot(), events, "repeated polls cannot duplicate events or tokens");
