@@ -719,3 +719,10 @@ body { background:
   .thread-child.spawn .mascot, .col-body > .in { animation: none !important; }
   .btn, .tg, .u-bar i { transition: none !important; }
 }
+
+.treq { display: flex; align-items: center; gap: 7px; margin: 5px 0; padding: 5px 10px; border-radius: 9px; font: 12.5px var(--sans);
+  color: var(--muted); background: color-mix(in srgb, var(--hue, var(--muted)) 7%, transparent); border: 1px dashed color-mix(in srgb, var(--hue, var(--muted)) 30%, var(--rule)); }
+.treq .ic { color: var(--hue, var(--muted)); font-weight: 700; }
+.treq .tn { font: 600 12px var(--mono); color: var(--ink); }
+.treq-n { font: 600 11.5px var(--mono); color: var(--hue, var(--ink)); background: color-mix(in srgb, var(--hue, var(--muted)) 14%, transparent); padding: 0 6px; border-radius: 999px; }
+.treq-s { margin-left: auto; font-size: 11.5px; letter-spacing: 0.02em; }

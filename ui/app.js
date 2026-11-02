@@ -189,6 +189,17 @@
     node.className = (node.className || '') + ' ' + cls;
     node.style.setProperty('--enter-delay', `-${age}ms`);
   }
+  /** "run_command ×3 · requested": a tool the model asked for, whose outcome the source does not report. */
+  function requestNode(it) {
+    const n = el('div', 'treq');
+    n.title = 'The model asked to run this tool. Antigravity does not report how it ended.';
+    const name = el('b', 'tn', it.tool);
+    name.dataset.k = toolKind(it.tool);
+    n.append(el('span', 'ic', '›'), name);
+    if (it.count > 1) n.append(el('span', 'treq-n', `×${it.count}`));
+    n.append(el('span', 'treq-s', 'requested'));
+    return n;
+  }
   /** The effort chip: what the provider reported for the call, or an explicit "not reported". */
   function effortChip(effort) {
     const known = !!effort;
@@ -316,9 +327,17 @@
     const sid = ev.sessionId;
     switch (ev.kind) {
       case 'prompt': pushItem(a, { type: 'prompt', ts: ev.ts, sid, text: ev.text }); break;
-      case 'message':
-        pushItem(a, { type: 'message', ts: ev.ts, text: ev.text, detail: ev.detail, sub: !!ev.actor, model: ev.model, effort: ev.effort || s.hookEffort });
+      case 'message': {
+        // Antigravity only reports that a tool was REQUESTED (never how it ended): show that, once per run.
+        const isRequest = !!ev.tool && !ev.text;
+        const last = a.feed[a.feed.length - 1];
+        if (isRequest && last && last.req && last.tool === ev.tool && last.sk === curSk) {
+          last.count += 1; last.rev += 1;
+          break;
+        }
+        pushItem(a, { type: 'message', ts: ev.ts, text: ev.text, detail: ev.detail, sub: !!ev.actor, model: ev.model, effort: ev.effort || s.hookEffort, tool: ev.tool, req: isRequest, count: 1 });
         break;
+      }
       case 'tool.start': case 'subagent.start': {
         const isSub = ev.kind === 'subagent.start';
         const it = pushItem(a, {
@@ -446,6 +465,7 @@
     function renderItem(it, hue) {
       switch (it.type) {
         case 'message': {
+          if (it.req) return requestNode(it);
           const n = el('div', 'msg' + (it.sub ? ' sub' : ''));
           if (it.text) n.append(renderMarkdown(it.text));
           else { n.classList.add('hint'); n.textContent = `${it.detail || 'text'} written (the source did not provide its text)`; }
@@ -817,7 +837,9 @@
       if (g.prompt && g.prompt.text) body.append(promptNode(g.prompt));
 
       for (const m of g.msgs) {
-        if (m.text) {
+        if (m.req) {
+          body.append(requestNode(m));
+        } else if (m.text) {
           const box = el('div', 'tmsg' + (m.sub ? ' sub' : ''));
           box.append(renderMarkdown(m.text));
           body.append(box);

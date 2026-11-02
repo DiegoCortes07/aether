@@ -253,3 +253,29 @@ test('a newly created sub-agent gets its own spawn animation and a small charact
   const small = kid.querySelectorAll('.mascot');
   assert.ok(small.length >= 1 && small.every((m) => hasClass(m, 'sm')), 'sub-agents use the small sprite');
 });
+
+const request = (extra = {}) => event({ agent: 'agy', sessionId: 'agy:1', model: undefined, text: undefined,
+  tool: 'run_command', detail: 'Tool request: run_command (completion unavailable)', ...extra });
+
+test('Antigravity tool requests read as one clear line, not as a message without text', async () => {
+  const app = await start([request(), request(), request(), request()]);
+  const text = app.view.textContent;
+  assert.match(text, /run_command/);
+  assert.match(text, /×4/);
+  assert.match(text, /requested/);
+  assert.doesNotMatch(text, /did not provide its text|completion unavailable/);
+});
+
+test('the same clear line is used in Columns, and different tools or a real reply break the run', async () => {
+  const app = await start([
+    request(), request(), request({ tool: 'view_file', detail: 'Tool request: view_file (completion unavailable)' }),
+    event({ agent: 'agy', sessionId: 'agy:1', model: undefined, text: 'a real reply' }),
+    request(),
+  ], 'columns');
+  const text = app.view.textContent;
+  assert.match(text, /run_command[\s\S]*×2/);
+  assert.match(text, /view_file/);
+  assert.match(text, /a real reply/);
+  assert.doesNotMatch(text, /did not provide its text|completion unavailable/);
+  assert.equal(app.view.querySelectorAll('.treq').length, 3, 'run_command x2, view_file, then run_command again');
+});

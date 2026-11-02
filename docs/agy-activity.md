@@ -76,3 +76,10 @@ Gemini models, then Claude and GPT models. Rows that cannot be read are skipped,
 first reading the UI says "Waiting for Antigravity…".
 
 Live check against the installed CLI: `cargo test --lib live_agy -- --ignored --nocapture`.
+
+## Tool requests in the UI
+
+`agy` only records that the model *requested* a tool, never how it ended, so the Rust side emits them as
+messages (not tool start/end). The UI shows each run as one line, `run_command ×4 · requested`, instead of a
+text-less message; consecutive requests for the same tool merge, and a different tool or a real reply starts a
+new line. Nothing implies the tool succeeded or failed.
