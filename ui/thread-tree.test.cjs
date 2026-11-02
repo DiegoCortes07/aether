@@ -217,3 +217,39 @@ test('a tool that is still running keeps the agent working', async () => {
   ], 'columns');
   assert.equal(stateOf(app, 'Claude Code'), 'working');
 });
+
+const hasClass = (n, c) => (n.className || '').split(' ').includes(c);
+
+test('every Thread chat shows the character of its agent', async () => {
+  const app = await start([
+    event({ agent: 'claude', sessionId: 'a', text: 'claude says' }),
+    event({ agent: 'codex', sessionId: 'b', model: 'gpt-6.1-sol', text: 'codex says' }),
+    event({ agent: 'agy', sessionId: 'c', model: 'gemini-4', text: 'agy says' }),
+  ]);
+  const seen = app.view.querySelectorAll('.mascot').map((m) => m.dataset.agent).sort();
+  assert.deepEqual(seen, ['agy', 'claude', 'codex']);
+});
+
+test('every Columns header shows the character of its agent, and the sprite is decorative', async () => {
+  const app = await start([event({ text: 'hi' })], 'columns');
+  const heads = app.view.querySelectorAll('.mascot');
+  assert.deepEqual(heads.map((m) => m.dataset.agent).sort(), ['agy', 'claude', 'codex', 'opencode']);
+  assert.ok(heads.every((m) => m.attrs['aria-hidden'] === 'true'), 'hidden from assistive tech');
+});
+
+test('a newly created orchestrator chat plays its entrance animation', async () => {
+  const app = await start([event({ sessionId: 'fresh', text: 'just created' })]);
+  const chat = app.view.querySelectorAll('.tg').find((n) => n.textContent.includes('just created'));
+  assert.ok(chat && hasClass(chat, 'enter'), 'enter animation on a new chat');
+});
+
+test('a newly created sub-agent gets its own spawn animation and a small character', async () => {
+  const app = await start([
+    event({ sessionId: 'root', text: 'orchestrator' }),
+    child('sub-1', { sessionId: 'root' }),
+  ]);
+  const kid = app.view.querySelector('.thread-child');
+  assert.ok(kid && hasClass(kid, 'spawn'), 'spawn animation on a new sub-agent');
+  const small = kid.querySelectorAll('.mascot');
+  assert.ok(small.length >= 1 && small.every((m) => hasClass(m, 'sm')), 'sub-agents use the small sprite');
+});

@@ -351,3 +351,371 @@ body[data-view="glass"] #view { padding: 12px; }
 .td-legend.models { margin-top: 3px; }
 .td-lbl { color: var(--ink); font-weight: 600; }
 .td-legend.models .td-lbl::before { content: none; }
+
+/* ======================================================================================
+   Characters, motion and polish (generated sprites: see the grids in the commit message)
+   ====================================================================================== */
+.mascot {
+  --u: 3px;
+  --mc: var(--hue, var(--ink));
+  --eye: #14181e;
+  --mouth: color-mix(in srgb, var(--mc) 45%, #000);
+  --accent: color-mix(in srgb, var(--mc) 55%, #fff);
+  position: relative; display: inline-block; flex: none; vertical-align: middle;
+  width: calc(var(--u) * 12); height: calc(var(--u) * 8);
+  image-rendering: pixelated;
+  filter: drop-shadow(0 2px 3px color-mix(in srgb, var(--mc) 35%, transparent));
+}
+.mascot::before {
+  content: ""; position: absolute; left: 0; top: 0; width: var(--u); height: var(--u);
+  background: transparent;
+}
+.mascot.sm { --u: 2px; }
+.mascot.lg { --u: 4px; }
+.mascot[data-agent="claude"]::before {
+  box-shadow:
+    calc(var(--u) * 2) calc(var(--u) * 1) 0 0.5px var(--mc),
+    calc(var(--u) * 3) calc(var(--u) * 1) 0 0.5px var(--mc),
+    calc(var(--u) * 4) calc(var(--u) * 1) 0 0.5px var(--mc),
+    calc(var(--u) * 5) calc(var(--u) * 1) 0 0.5px var(--mc),
+    calc(var(--u) * 6) calc(var(--u) * 1) 0 0.5px var(--mc),
+    calc(var(--u) * 7) calc(var(--u) * 1) 0 0.5px var(--mc),
+    calc(var(--u) * 8) calc(var(--u) * 1) 0 0.5px var(--mc),
+    calc(var(--u) * 9) calc(var(--u) * 1) 0 0.5px var(--mc),
+    calc(var(--u) * 2) calc(var(--u) * 2) 0 0.5px var(--mc),
+    calc(var(--u) * 3) calc(var(--u) * 2) 0 0.5px var(--eye),
+    calc(var(--u) * 4) calc(var(--u) * 2) 0 0.5px var(--mc),
+    calc(var(--u) * 5) calc(var(--u) * 2) 0 0.5px var(--mc),
+    calc(var(--u) * 6) calc(var(--u) * 2) 0 0.5px var(--mc),
+    calc(var(--u) * 7) calc(var(--u) * 2) 0 0.5px var(--mc),
+    calc(var(--u) * 8) calc(var(--u) * 2) 0 0.5px var(--eye),
+    calc(var(--u) * 9) calc(var(--u) * 2) 0 0.5px var(--mc),
+    calc(var(--u) * 0) calc(var(--u) * 3) 0 0.5px var(--mc),
+    calc(var(--u) * 1) calc(var(--u) * 3) 0 0.5px var(--mc),
+    calc(var(--u) * 2) calc(var(--u) * 3) 0 0.5px var(--mc),
+    calc(var(--u) * 3) calc(var(--u) * 3) 0 0.5px var(--mc),
+    calc(var(--u) * 4) calc(var(--u) * 3) 0 0.5px var(--mc),
+    calc(var(--u) * 5) calc(var(--u) * 3) 0 0.5px var(--mc),
+    calc(var(--u) * 6) calc(var(--u) * 3) 0 0.5px var(--mc),
+    calc(var(--u) * 7) calc(var(--u) * 3) 0 0.5px var(--mc),
+    calc(var(--u) * 8) calc(var(--u) * 3) 0 0.5px var(--mc),
+    calc(var(--u) * 9) calc(var(--u) * 3) 0 0.5px var(--mc),
+    calc(var(--u) * 10) calc(var(--u) * 3) 0 0.5px var(--mc),
+    calc(var(--u) * 11) calc(var(--u) * 3) 0 0.5px var(--mc),
+    calc(var(--u) * 0) calc(var(--u) * 4) 0 0.5px var(--mc),
+    calc(var(--u) * 1) calc(var(--u) * 4) 0 0.5px var(--mc),
+    calc(var(--u) * 2) calc(var(--u) * 4) 0 0.5px var(--mc),
+    calc(var(--u) * 3) calc(var(--u) * 4) 0 0.5px var(--mc),
+    calc(var(--u) * 4) calc(var(--u) * 4) 0 0.5px var(--mc),
+    calc(var(--u) * 5) calc(var(--u) * 4) 0 0.5px var(--mc),
+    calc(var(--u) * 6) calc(var(--u) * 4) 0 0.5px var(--mc),
+    calc(var(--u) * 7) calc(var(--u) * 4) 0 0.5px var(--mc),
+    calc(var(--u) * 8) calc(var(--u) * 4) 0 0.5px var(--mc),
+    calc(var(--u) * 9) calc(var(--u) * 4) 0 0.5px var(--mc),
+    calc(var(--u) * 10) calc(var(--u) * 4) 0 0.5px var(--mc),
+    calc(var(--u) * 11) calc(var(--u) * 4) 0 0.5px var(--mc),
+    calc(var(--u) * 2) calc(var(--u) * 5) 0 0.5px var(--mc),
+    calc(var(--u) * 3) calc(var(--u) * 5) 0 0.5px var(--mc),
+    calc(var(--u) * 4) calc(var(--u) * 5) 0 0.5px var(--mc),
+    calc(var(--u) * 5) calc(var(--u) * 5) 0 0.5px var(--mc),
+    calc(var(--u) * 6) calc(var(--u) * 5) 0 0.5px var(--mc),
+    calc(var(--u) * 7) calc(var(--u) * 5) 0 0.5px var(--mc),
+    calc(var(--u) * 8) calc(var(--u) * 5) 0 0.5px var(--mc),
+    calc(var(--u) * 9) calc(var(--u) * 5) 0 0.5px var(--mc),
+    calc(var(--u) * 2) calc(var(--u) * 6) 0 0.5px var(--mc),
+    calc(var(--u) * 4) calc(var(--u) * 6) 0 0.5px var(--mc),
+    calc(var(--u) * 7) calc(var(--u) * 6) 0 0.5px var(--mc),
+    calc(var(--u) * 9) calc(var(--u) * 6) 0 0.5px var(--mc),
+    calc(var(--u) * 2) calc(var(--u) * 7) 0 0.5px var(--mc),
+    calc(var(--u) * 4) calc(var(--u) * 7) 0 0.5px var(--mc),
+    calc(var(--u) * 7) calc(var(--u) * 7) 0 0.5px var(--mc),
+    calc(var(--u) * 9) calc(var(--u) * 7) 0 0.5px var(--mc);
+}
+.mascot[data-agent="codex"]::before {
+  box-shadow:
+    calc(var(--u) * 4) calc(var(--u) * 0) 0 0.5px var(--accent),
+    calc(var(--u) * 7) calc(var(--u) * 0) 0 0.5px var(--accent),
+    calc(var(--u) * 3) calc(var(--u) * 1) 0 0.5px var(--mc),
+    calc(var(--u) * 4) calc(var(--u) * 1) 0 0.5px var(--mc),
+    calc(var(--u) * 5) calc(var(--u) * 1) 0 0.5px var(--mc),
+    calc(var(--u) * 6) calc(var(--u) * 1) 0 0.5px var(--mc),
+    calc(var(--u) * 7) calc(var(--u) * 1) 0 0.5px var(--mc),
+    calc(var(--u) * 8) calc(var(--u) * 1) 0 0.5px var(--mc),
+    calc(var(--u) * 1) calc(var(--u) * 2) 0 0.5px var(--mc),
+    calc(var(--u) * 2) calc(var(--u) * 2) 0 0.5px var(--mc),
+    calc(var(--u) * 3) calc(var(--u) * 2) 0 0.5px var(--mc),
+    calc(var(--u) * 4) calc(var(--u) * 2) 0 0.5px var(--mc),
+    calc(var(--u) * 5) calc(var(--u) * 2) 0 0.5px var(--mc),
+    calc(var(--u) * 6) calc(var(--u) * 2) 0 0.5px var(--mc),
+    calc(var(--u) * 7) calc(var(--u) * 2) 0 0.5px var(--mc),
+    calc(var(--u) * 8) calc(var(--u) * 2) 0 0.5px var(--mc),
+    calc(var(--u) * 9) calc(var(--u) * 2) 0 0.5px var(--mc),
+    calc(var(--u) * 10) calc(var(--u) * 2) 0 0.5px var(--mc),
+    calc(var(--u) * 1) calc(var(--u) * 3) 0 0.5px var(--mc),
+    calc(var(--u) * 2) calc(var(--u) * 3) 0 0.5px var(--mc),
+    calc(var(--u) * 3) calc(var(--u) * 3) 0 0.5px var(--eye),
+    calc(var(--u) * 4) calc(var(--u) * 3) 0 0.5px var(--mc),
+    calc(var(--u) * 5) calc(var(--u) * 3) 0 0.5px var(--mc),
+    calc(var(--u) * 6) calc(var(--u) * 3) 0 0.5px var(--mc),
+    calc(var(--u) * 7) calc(var(--u) * 3) 0 0.5px var(--mc),
+    calc(var(--u) * 8) calc(var(--u) * 3) 0 0.5px var(--eye),
+    calc(var(--u) * 9) calc(var(--u) * 3) 0 0.5px var(--mc),
+    calc(var(--u) * 10) calc(var(--u) * 3) 0 0.5px var(--mc),
+    calc(var(--u) * 1) calc(var(--u) * 4) 0 0.5px var(--mc),
+    calc(var(--u) * 2) calc(var(--u) * 4) 0 0.5px var(--mc),
+    calc(var(--u) * 3) calc(var(--u) * 4) 0 0.5px var(--mc),
+    calc(var(--u) * 4) calc(var(--u) * 4) 0 0.5px var(--mc),
+    calc(var(--u) * 5) calc(var(--u) * 4) 0 0.5px var(--mouth),
+    calc(var(--u) * 6) calc(var(--u) * 4) 0 0.5px var(--mouth),
+    calc(var(--u) * 7) calc(var(--u) * 4) 0 0.5px var(--mc),
+    calc(var(--u) * 8) calc(var(--u) * 4) 0 0.5px var(--mc),
+    calc(var(--u) * 9) calc(var(--u) * 4) 0 0.5px var(--mc),
+    calc(var(--u) * 10) calc(var(--u) * 4) 0 0.5px var(--mc),
+    calc(var(--u) * 1) calc(var(--u) * 5) 0 0.5px var(--mc),
+    calc(var(--u) * 2) calc(var(--u) * 5) 0 0.5px var(--mc),
+    calc(var(--u) * 3) calc(var(--u) * 5) 0 0.5px var(--mc),
+    calc(var(--u) * 4) calc(var(--u) * 5) 0 0.5px var(--mc),
+    calc(var(--u) * 5) calc(var(--u) * 5) 0 0.5px var(--mc),
+    calc(var(--u) * 6) calc(var(--u) * 5) 0 0.5px var(--mc),
+    calc(var(--u) * 7) calc(var(--u) * 5) 0 0.5px var(--mc),
+    calc(var(--u) * 8) calc(var(--u) * 5) 0 0.5px var(--mc),
+    calc(var(--u) * 9) calc(var(--u) * 5) 0 0.5px var(--mc),
+    calc(var(--u) * 10) calc(var(--u) * 5) 0 0.5px var(--mc),
+    calc(var(--u) * 2) calc(var(--u) * 6) 0 0.5px var(--mc),
+    calc(var(--u) * 3) calc(var(--u) * 6) 0 0.5px var(--mc),
+    calc(var(--u) * 4) calc(var(--u) * 6) 0 0.5px var(--mc),
+    calc(var(--u) * 5) calc(var(--u) * 6) 0 0.5px var(--mc),
+    calc(var(--u) * 6) calc(var(--u) * 6) 0 0.5px var(--mc),
+    calc(var(--u) * 7) calc(var(--u) * 6) 0 0.5px var(--mc),
+    calc(var(--u) * 8) calc(var(--u) * 6) 0 0.5px var(--mc),
+    calc(var(--u) * 9) calc(var(--u) * 6) 0 0.5px var(--mc),
+    calc(var(--u) * 3) calc(var(--u) * 7) 0 0.5px var(--mc),
+    calc(var(--u) * 4) calc(var(--u) * 7) 0 0.5px var(--mc),
+    calc(var(--u) * 7) calc(var(--u) * 7) 0 0.5px var(--mc),
+    calc(var(--u) * 8) calc(var(--u) * 7) 0 0.5px var(--mc);
+}
+.mascot[data-agent="agy"]::before {
+  box-shadow:
+    calc(var(--u) * 5) calc(var(--u) * 0) 0 0.5px var(--accent),
+    calc(var(--u) * 6) calc(var(--u) * 0) 0 0.5px var(--accent),
+    calc(var(--u) * 2) calc(var(--u) * 1) 0 0.5px var(--mc),
+    calc(var(--u) * 3) calc(var(--u) * 1) 0 0.5px var(--mc),
+    calc(var(--u) * 4) calc(var(--u) * 1) 0 0.5px var(--mc),
+    calc(var(--u) * 5) calc(var(--u) * 1) 0 0.5px var(--mc),
+    calc(var(--u) * 6) calc(var(--u) * 1) 0 0.5px var(--mc),
+    calc(var(--u) * 7) calc(var(--u) * 1) 0 0.5px var(--mc),
+    calc(var(--u) * 8) calc(var(--u) * 1) 0 0.5px var(--mc),
+    calc(var(--u) * 9) calc(var(--u) * 1) 0 0.5px var(--mc),
+    calc(var(--u) * 1) calc(var(--u) * 2) 0 0.5px var(--mc),
+    calc(var(--u) * 2) calc(var(--u) * 2) 0 0.5px var(--mc),
+    calc(var(--u) * 3) calc(var(--u) * 2) 0 0.5px var(--mc),
+    calc(var(--u) * 4) calc(var(--u) * 2) 0 0.5px var(--mc),
+    calc(var(--u) * 5) calc(var(--u) * 2) 0 0.5px var(--mc),
+    calc(var(--u) * 6) calc(var(--u) * 2) 0 0.5px var(--mc),
+    calc(var(--u) * 7) calc(var(--u) * 2) 0 0.5px var(--mc),
+    calc(var(--u) * 8) calc(var(--u) * 2) 0 0.5px var(--mc),
+    calc(var(--u) * 9) calc(var(--u) * 2) 0 0.5px var(--mc),
+    calc(var(--u) * 10) calc(var(--u) * 2) 0 0.5px var(--mc),
+    calc(var(--u) * 1) calc(var(--u) * 3) 0 0.5px var(--mc),
+    calc(var(--u) * 2) calc(var(--u) * 3) 0 0.5px var(--mc),
+    calc(var(--u) * 3) calc(var(--u) * 3) 0 0.5px var(--eye),
+    calc(var(--u) * 4) calc(var(--u) * 3) 0 0.5px var(--mc),
+    calc(var(--u) * 5) calc(var(--u) * 3) 0 0.5px var(--mc),
+    calc(var(--u) * 6) calc(var(--u) * 3) 0 0.5px var(--mc),
+    calc(var(--u) * 7) calc(var(--u) * 3) 0 0.5px var(--mc),
+    calc(var(--u) * 8) calc(var(--u) * 3) 0 0.5px var(--eye),
+    calc(var(--u) * 9) calc(var(--u) * 3) 0 0.5px var(--mc),
+    calc(var(--u) * 10) calc(var(--u) * 3) 0 0.5px var(--mc),
+    calc(var(--u) * 1) calc(var(--u) * 4) 0 0.5px var(--mc),
+    calc(var(--u) * 2) calc(var(--u) * 4) 0 0.5px var(--mc),
+    calc(var(--u) * 3) calc(var(--u) * 4) 0 0.5px var(--mc),
+    calc(var(--u) * 4) calc(var(--u) * 4) 0 0.5px var(--mc),
+    calc(var(--u) * 5) calc(var(--u) * 4) 0 0.5px var(--mc),
+    calc(var(--u) * 6) calc(var(--u) * 4) 0 0.5px var(--mc),
+    calc(var(--u) * 7) calc(var(--u) * 4) 0 0.5px var(--mc),
+    calc(var(--u) * 8) calc(var(--u) * 4) 0 0.5px var(--mc),
+    calc(var(--u) * 9) calc(var(--u) * 4) 0 0.5px var(--mc),
+    calc(var(--u) * 10) calc(var(--u) * 4) 0 0.5px var(--mc),
+    calc(var(--u) * 1) calc(var(--u) * 5) 0 0.5px var(--mc),
+    calc(var(--u) * 2) calc(var(--u) * 5) 0 0.5px var(--mc),
+    calc(var(--u) * 3) calc(var(--u) * 5) 0 0.5px var(--mc),
+    calc(var(--u) * 4) calc(var(--u) * 5) 0 0.5px var(--mc),
+    calc(var(--u) * 5) calc(var(--u) * 5) 0 0.5px var(--mc),
+    calc(var(--u) * 6) calc(var(--u) * 5) 0 0.5px var(--mc),
+    calc(var(--u) * 7) calc(var(--u) * 5) 0 0.5px var(--mc),
+    calc(var(--u) * 8) calc(var(--u) * 5) 0 0.5px var(--mc),
+    calc(var(--u) * 9) calc(var(--u) * 5) 0 0.5px var(--mc),
+    calc(var(--u) * 10) calc(var(--u) * 5) 0 0.5px var(--mc),
+    calc(var(--u) * 1) calc(var(--u) * 6) 0 0.5px var(--mc),
+    calc(var(--u) * 2) calc(var(--u) * 6) 0 0.5px var(--mc),
+    calc(var(--u) * 3) calc(var(--u) * 6) 0 0.5px var(--mc),
+    calc(var(--u) * 4) calc(var(--u) * 6) 0 0.5px var(--mc),
+    calc(var(--u) * 5) calc(var(--u) * 6) 0 0.5px var(--mc),
+    calc(var(--u) * 6) calc(var(--u) * 6) 0 0.5px var(--mc),
+    calc(var(--u) * 7) calc(var(--u) * 6) 0 0.5px var(--mc),
+    calc(var(--u) * 8) calc(var(--u) * 6) 0 0.5px var(--mc),
+    calc(var(--u) * 9) calc(var(--u) * 6) 0 0.5px var(--mc),
+    calc(var(--u) * 10) calc(var(--u) * 6) 0 0.5px var(--mc),
+    calc(var(--u) * 1) calc(var(--u) * 7) 0 0.5px var(--mc),
+    calc(var(--u) * 3) calc(var(--u) * 7) 0 0.5px var(--mc),
+    calc(var(--u) * 4) calc(var(--u) * 7) 0 0.5px var(--mc),
+    calc(var(--u) * 6) calc(var(--u) * 7) 0 0.5px var(--mc),
+    calc(var(--u) * 7) calc(var(--u) * 7) 0 0.5px var(--mc),
+    calc(var(--u) * 9) calc(var(--u) * 7) 0 0.5px var(--mc),
+    calc(var(--u) * 10) calc(var(--u) * 7) 0 0.5px var(--mc);
+}
+.mascot[data-agent="opencode"]::before {
+  box-shadow:
+    calc(var(--u) * 2) calc(var(--u) * 0) 0 0.5px var(--mc),
+    calc(var(--u) * 3) calc(var(--u) * 0) 0 0.5px var(--mc),
+    calc(var(--u) * 4) calc(var(--u) * 0) 0 0.5px var(--mc),
+    calc(var(--u) * 5) calc(var(--u) * 0) 0 0.5px var(--mc),
+    calc(var(--u) * 6) calc(var(--u) * 0) 0 0.5px var(--mc),
+    calc(var(--u) * 7) calc(var(--u) * 0) 0 0.5px var(--mc),
+    calc(var(--u) * 8) calc(var(--u) * 0) 0 0.5px var(--mc),
+    calc(var(--u) * 9) calc(var(--u) * 0) 0 0.5px var(--mc),
+    calc(var(--u) * 1) calc(var(--u) * 1) 0 0.5px var(--mc),
+    calc(var(--u) * 2) calc(var(--u) * 1) 0 0.5px var(--mc),
+    calc(var(--u) * 3) calc(var(--u) * 1) 0 0.5px var(--mc),
+    calc(var(--u) * 4) calc(var(--u) * 1) 0 0.5px var(--mc),
+    calc(var(--u) * 5) calc(var(--u) * 1) 0 0.5px var(--mc),
+    calc(var(--u) * 6) calc(var(--u) * 1) 0 0.5px var(--mc),
+    calc(var(--u) * 7) calc(var(--u) * 1) 0 0.5px var(--mc),
+    calc(var(--u) * 8) calc(var(--u) * 1) 0 0.5px var(--mc),
+    calc(var(--u) * 9) calc(var(--u) * 1) 0 0.5px var(--mc),
+    calc(var(--u) * 10) calc(var(--u) * 1) 0 0.5px var(--mc),
+    calc(var(--u) * 1) calc(var(--u) * 2) 0 0.5px var(--mc),
+    calc(var(--u) * 2) calc(var(--u) * 2) 0 0.5px var(--eye),
+    calc(var(--u) * 3) calc(var(--u) * 2) 0 0.5px var(--eye),
+    calc(var(--u) * 4) calc(var(--u) * 2) 0 0.5px var(--mc),
+    calc(var(--u) * 5) calc(var(--u) * 2) 0 0.5px var(--mc),
+    calc(var(--u) * 6) calc(var(--u) * 2) 0 0.5px var(--mc),
+    calc(var(--u) * 7) calc(var(--u) * 2) 0 0.5px var(--mc),
+    calc(var(--u) * 8) calc(var(--u) * 2) 0 0.5px var(--eye),
+    calc(var(--u) * 9) calc(var(--u) * 2) 0 0.5px var(--eye),
+    calc(var(--u) * 10) calc(var(--u) * 2) 0 0.5px var(--mc),
+    calc(var(--u) * 1) calc(var(--u) * 3) 0 0.5px var(--mc),
+    calc(var(--u) * 2) calc(var(--u) * 3) 0 0.5px var(--eye),
+    calc(var(--u) * 3) calc(var(--u) * 3) 0 0.5px var(--eye),
+    calc(var(--u) * 4) calc(var(--u) * 3) 0 0.5px var(--mc),
+    calc(var(--u) * 5) calc(var(--u) * 3) 0 0.5px var(--mc),
+    calc(var(--u) * 6) calc(var(--u) * 3) 0 0.5px var(--mc),
+    calc(var(--u) * 7) calc(var(--u) * 3) 0 0.5px var(--mc),
+    calc(var(--u) * 8) calc(var(--u) * 3) 0 0.5px var(--eye),
+    calc(var(--u) * 9) calc(var(--u) * 3) 0 0.5px var(--eye),
+    calc(var(--u) * 10) calc(var(--u) * 3) 0 0.5px var(--mc),
+    calc(var(--u) * 1) calc(var(--u) * 4) 0 0.5px var(--mc),
+    calc(var(--u) * 2) calc(var(--u) * 4) 0 0.5px var(--mc),
+    calc(var(--u) * 3) calc(var(--u) * 4) 0 0.5px var(--mc),
+    calc(var(--u) * 4) calc(var(--u) * 4) 0 0.5px var(--mc),
+    calc(var(--u) * 5) calc(var(--u) * 4) 0 0.5px var(--mc),
+    calc(var(--u) * 6) calc(var(--u) * 4) 0 0.5px var(--mc),
+    calc(var(--u) * 7) calc(var(--u) * 4) 0 0.5px var(--mc),
+    calc(var(--u) * 8) calc(var(--u) * 4) 0 0.5px var(--mc),
+    calc(var(--u) * 9) calc(var(--u) * 4) 0 0.5px var(--mc),
+    calc(var(--u) * 10) calc(var(--u) * 4) 0 0.5px var(--mc),
+    calc(var(--u) * 1) calc(var(--u) * 5) 0 0.5px var(--mc),
+    calc(var(--u) * 2) calc(var(--u) * 5) 0 0.5px var(--mc),
+    calc(var(--u) * 3) calc(var(--u) * 5) 0 0.5px var(--mouth),
+    calc(var(--u) * 4) calc(var(--u) * 5) 0 0.5px var(--mouth),
+    calc(var(--u) * 5) calc(var(--u) * 5) 0 0.5px var(--mouth),
+    calc(var(--u) * 6) calc(var(--u) * 5) 0 0.5px var(--mouth),
+    calc(var(--u) * 7) calc(var(--u) * 5) 0 0.5px var(--mouth),
+    calc(var(--u) * 8) calc(var(--u) * 5) 0 0.5px var(--mouth),
+    calc(var(--u) * 9) calc(var(--u) * 5) 0 0.5px var(--mc),
+    calc(var(--u) * 10) calc(var(--u) * 5) 0 0.5px var(--mc),
+    calc(var(--u) * 1) calc(var(--u) * 6) 0 0.5px var(--mc),
+    calc(var(--u) * 2) calc(var(--u) * 6) 0 0.5px var(--mc),
+    calc(var(--u) * 3) calc(var(--u) * 6) 0 0.5px var(--mc),
+    calc(var(--u) * 4) calc(var(--u) * 6) 0 0.5px var(--mc),
+    calc(var(--u) * 5) calc(var(--u) * 6) 0 0.5px var(--mc),
+    calc(var(--u) * 6) calc(var(--u) * 6) 0 0.5px var(--mc),
+    calc(var(--u) * 7) calc(var(--u) * 6) 0 0.5px var(--mc),
+    calc(var(--u) * 8) calc(var(--u) * 6) 0 0.5px var(--mc),
+    calc(var(--u) * 9) calc(var(--u) * 6) 0 0.5px var(--mc),
+    calc(var(--u) * 10) calc(var(--u) * 6) 0 0.5px var(--mc),
+    calc(var(--u) * 2) calc(var(--u) * 7) 0 0.5px var(--mc),
+    calc(var(--u) * 3) calc(var(--u) * 7) 0 0.5px var(--mc),
+    calc(var(--u) * 8) calc(var(--u) * 7) 0 0.5px var(--mc),
+    calc(var(--u) * 9) calc(var(--u) * 7) 0 0.5px var(--mc);
+}
+.mascot[data-agent="claude"] { --mc: #d97757; --accent: #f2b199; }
+.mascot[data-agent="codex"] { --mc: #5b8def; --accent: #a9c4ff; }
+.mascot[data-agent="agy"] { --mc: #a37cf5; --accent: #ffd36b; }
+.mascot[data-agent="opencode"] { --mc: #8b97a8; --accent: #d5dbe3; }
+:root[data-theme="dark"] .mascot { --eye: #0c1015; }
+
+/* the face in a column header: character with the status lamp as a badge */
+.face { position: relative; display: inline-flex; flex: none; }
+.face .lamp { position: absolute; right: -5px; bottom: -4px; width: 10px; height: 10px; background: var(--sheet); }
+.col-title { gap: 12px; }
+
+/* ---- life: characters react to what the agent is doing ---- */
+@keyframes mc-bob { 0%, 100% { transform: translateY(0); } 50% { transform: translateY(-3px); } }
+@keyframes mc-wiggle { 0%, 100% { transform: rotate(0); } 25% { transform: rotate(-6deg); } 75% { transform: rotate(6deg); } }
+@keyframes mc-pop { 0% { transform: scale(0) rotate(-12deg); } 60% { transform: scale(1.18) rotate(4deg); } 100% { transform: scale(1) rotate(0); } }
+@keyframes mc-breathe { 0%, 100% { transform: scale(1); } 50% { transform: scale(1.04); } }
+.col[data-state="active"] .mascot { animation: mc-bob 0.9s ease-in-out infinite; }
+.col[data-state="waiting"] .mascot { animation: mc-wiggle 0.7s ease-in-out infinite; }
+.col[data-state="idle"] .mascot { animation: mc-breathe 3.2s ease-in-out infinite; }
+.col[data-state="none"] .mascot { opacity: 0.35; filter: grayscale(1); }
+
+/* ---- entrances: an orchestrator arrives, a sub-agent is spawned from it ---- */
+@keyframes enter-rise {
+  from { opacity: 0; transform: translateY(14px) scale(0.985); }
+  to { opacity: 1; transform: none; }
+}
+@keyframes enter-glow {
+  0% { box-shadow: 0 0 0 0 color-mix(in srgb, var(--hue) 55%, transparent); }
+  100% { box-shadow: 0 0 0 14px color-mix(in srgb, var(--hue) 0%, transparent); }
+}
+@keyframes spawn-out {
+  from { opacity: 0; transform: translateX(-22px) scale(0.94); }
+  60% { opacity: 1; }
+  to { opacity: 1; transform: none; }
+}
+@keyframes spawn-line { from { transform: scaleY(0); } to { transform: scaleY(1); } }
+.tg.enter { animation: enter-rise 0.55s cubic-bezier(0.2, 0.8, 0.2, 1) var(--enter-delay, 0s) both, enter-glow 0.9s ease-out var(--enter-delay, 0s) both; }
+.tg.enter .mascot { animation: mc-pop 0.6s cubic-bezier(0.3, 1.5, 0.5, 1) var(--enter-delay, 0s) both; }
+.thread-child.spawn { animation: spawn-out 0.6s cubic-bezier(0.2, 0.9, 0.3, 1) var(--enter-delay, 0s) both; position: relative; }
+.thread-child.spawn::before {
+  content: ""; position: absolute; left: -1px; top: 0; bottom: 0; width: 2px; transform-origin: top;
+  background: linear-gradient(var(--rule), var(--muted)); animation: spawn-line 0.7s ease-out var(--enter-delay, 0s) both;
+}
+.thread-child.spawn .mascot { animation: mc-pop 0.6s cubic-bezier(0.3, 1.5, 0.5, 1) calc(0.18s + var(--enter-delay, 0s)) both; }
+@keyframes item-in { from { opacity: 0; transform: translateY(6px); } to { opacity: 1; transform: none; } }
+.col-body > .in { animation: item-in 0.32s ease-out both; }
+
+/* ---- premium surface ---- */
+body { background:
+  radial-gradient(1200px 500px at 12% -10%, color-mix(in srgb, var(--claude) 10%, transparent), transparent 60%),
+  radial-gradient(900px 480px at 100% 0%, color-mix(in srgb, var(--agy) 9%, transparent), transparent 60%),
+  var(--paper); }
+.topbar { backdrop-filter: blur(14px) saturate(1.2); background: color-mix(in srgb, var(--sheet) 78%, transparent); border-bottom: 1px solid color-mix(in srgb, var(--rule) 80%, transparent); }
+.btn { transition: background 0.18s ease, border-color 0.18s ease, transform 0.12s ease; border-radius: 10px; }
+.btn:hover { transform: translateY(-1px); }
+.btn:active { transform: translateY(0); }
+.tg {
+  border-radius: 16px; border: 1px solid color-mix(in srgb, var(--hue) 22%, var(--rule)); border-left-width: 3px;
+  background: linear-gradient(160deg, color-mix(in srgb, var(--hue) 11%, var(--sheet)), color-mix(in srgb, var(--hue) 4%, var(--sheet)));
+  box-shadow: 0 1px 2px rgba(10, 20, 30, 0.06), 0 8px 24px -14px color-mix(in srgb, var(--hue) 55%, transparent);
+  transition: box-shadow 0.25s ease, transform 0.25s ease;
+}
+.tg:hover { box-shadow: 0 2px 4px rgba(10, 20, 30, 0.08), 0 14px 30px -14px color-mix(in srgb, var(--hue) 65%, transparent); }
+.th { gap: 10px; margin-bottom: 9px; }
+.th b { font-size: 13px; letter-spacing: 0.01em; }
+.mdl { border-radius: 999px; background: color-mix(in srgb, var(--hue, var(--muted)) 8%, transparent); }
+.col { transition: flex-grow 0.3s ease; }
+.col-head { box-shadow: inset 0 -1px 0 color-mix(in srgb, var(--hue) 20%, var(--rule)); }
+.u-bar { height: 8px; border-radius: 999px; overflow: hidden; background: color-mix(in srgb, var(--rule) 70%, transparent); }
+.u-bar i { display: block; height: 100%; border-radius: 999px; background: linear-gradient(90deg, color-mix(in srgb, var(--hue, var(--ok)) 70%, #fff), var(--hue, var(--ok))); transition: width 0.6s cubic-bezier(0.2, 0.8, 0.2, 1); }
+.u-row[data-level="mid"] .u-bar i { background: linear-gradient(90deg, #f7c46c, var(--amber)); }
+.u-row[data-level="high"] .u-bar i { background: linear-gradient(90deg, #ff9d94, var(--red)); }
+.thread-child > summary { border-radius: 8px; transition: background 0.15s ease; padding-left: 6px; }
+.thread-child > summary:hover { background: color-mix(in srgb, var(--wash) 70%, transparent); }
+
+@media (prefers-reduced-motion: reduce) {
+  .mascot, .tg.enter, .tg.enter .mascot, .thread-child.spawn, .thread-child.spawn::before,
+  .thread-child.spawn .mascot, .col-body > .in { animation: none !important; }
+  .btn, .tg, .u-bar i { transition: none !important; }
+}

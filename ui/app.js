@@ -166,6 +166,29 @@
   const skey = (ev) => JSON.stringify([ev.source || '', ev.sessionId,
     ev.actorId ? normId(ev.actorId) : ev.actor && ev.source !== 'gentle-shell' ? `unknown:${ev.id}` : '']);
   const shortModel = (m) => String(m || '').replace(/^claude-/, '');
+  /** The pixel character of an agent (drawn in CSS). Decorative: hidden from assistive tech. */
+  function mascot(agentId, size) {
+    const m = el('span', 'mascot ' + (size || 'md'));
+    m.dataset.agent = agentId;
+    m.setAttribute('aria-hidden', 'true');
+    return m;
+  }
+  // Entrance animations play once. Views redraw often, so a node created again within the animation
+  // window resumes it where it was (negative delay) instead of restarting it.
+  const ENTER_MS = 900;
+  const firstSeen = new Map();
+  function enterAge(key) {
+    const now = Date.now();
+    if (!firstSeen.has(key)) firstSeen.set(key, now);
+    if (firstSeen.size > 4000) firstSeen.clear();
+    return now - firstSeen.get(key);
+  }
+  function enterClass(node, key, cls) {
+    const age = enterAge(key);
+    if (age >= ENTER_MS) return;
+    node.className = (node.className || '') + ' ' + cls;
+    node.style.setProperty('--enter-delay', `-${age}ms`);
+  }
   /** The effort chip: what the provider reported for the call, or an explicit "not reported". */
   function effortChip(effort) {
     const known = !!effort;
@@ -467,7 +490,9 @@
       const head = el('div', 'col-head');
       const title = el('div', 'col-title');
       const lampSlot = el('span');
-      title.append(lampSlot, el('span', 'name', a.meta.label), el('span', 'state'));
+      const face = el('span', 'face');
+      face.append(mascot(a.meta.id, 'md'), lampSlot);
+      title.append(face, el('span', 'name', a.meta.label), el('span', 'state'));
       head.append(title, el('div', 'col-sub'), el('div', 'col-model'));
       const body = el('div', 'col-body');
       body.addEventListener('pointerdown', (e) => {
@@ -504,7 +529,7 @@
       for (const it of a.feed) {
         let n = v.nodes.get(it.id);
         if (!n) {
-          n = renderItem(it, a.meta.hue); n.dataset.rev = it.rev; v.nodes.set(it.id, n); body.append(n);
+          n = renderItem(it, a.meta.hue); n.dataset.rev = it.rev; n.className = (n.className || '') + ' in'; v.nodes.set(it.id, n); body.append(n);
         } else if (n.dataset.rev !== String(it.rev)) {
           const nn = renderItem(it, a.meta.hue); nn.dataset.rev = it.rev; n.replaceWith(nn); v.nodes.set(it.id, nn);
         }
@@ -777,9 +802,10 @@
       const wrap = el('div', 'tg' + (g.actor ? '' : ' thread-root'));
       wrap.dataset.gid = g.id;
       wrap.style.setProperty('--hue', g.a.meta.hue);
+      enterClass(wrap, 'g:' + g.id, 'enter');
       const head = el('div', 'th');
       const who = el('b');
-      who.append(el('i'), document.createTextNode(g.a.meta.label));
+      who.append(mascot(g.a.meta.id, g.actor ? 'sm' : 'md'), document.createTextNode(g.a.meta.label));
       head.append(who, el('span', 'tt', fmtHM(g.ts)));
       if (g.model) head.append(el('span', 'mdl', shortModel(g.model)), effortChip(g.effort));
       if (g.actor) {
@@ -889,6 +915,7 @@
           const identified = !!s.actorId || s.source === 'gentle-shell';
           const identity = s.actorId || (identified ? s.sessionId : `unknown:${list[0].id}`);
           const child = el('details', 'thread-child');
+          enterClass(child, 'c:' + key, 'spawn');
           child.dataset.identity = identity;
           child.open = !collapsedChildren.has(key);
           child.append(el('summary', '', `${s.actor || 'subagent'} · ${identity}${identified ? '' : ' · Identity unavailable'}${roots.length ? '' : ' · Parent not observed'}`));
