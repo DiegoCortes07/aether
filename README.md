@@ -41,6 +41,22 @@ carries on normally (default `onFailure: "continue"`).
 Prompt text is never stored; tool rows show only the tool name plus a short detail
 (shell command or file path), truncated to 160 characters.
 
+## What you see live
+
+- **Running now**: each agent card lists the tools and subagents currently running, with a live
+  elapsed timer, plus a "thinking" line while a model call is in progress.
+- **What the model writes**: assistant text appears as soon as each block is completed. Off by
+  default; turn on **Show message text** in the header. The text is filtered in the Rust backend, so
+  it never reaches the UI while the switch is off. It stays in memory and is never written to disk.
+- **Limit**: Claude Code does not expose a token-by-token stream for interactive sessions, so text
+  shows up block by block (as written to its transcript), not character by character.
+  Typing-level streaming would need an embedded terminal (PTY) or OpenCode's event stream.
+
+How it works: hook payloads carry a `transcript_path`; the app follows that file as it grows
+(`src-tauri/src/tailer.rs`) and reads `api-request` lines (a model call started) and assistant
+`text` blocks. Only `.jsonl` files under `~/.claude/projects` (or `$CLAUDE_CONFIG_DIR/projects`) are
+ever opened, because the path comes from a payload any local process could send.
+
 ## Design constraints
 
 - **Desktop app** built with Tauri 2 (Rust backend, web UI in the system WebView2). Chosen over

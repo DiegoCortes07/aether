@@ -7,7 +7,9 @@
 
 use crate::adapters::claude::ClaudeAdapter;
 use crate::model::AgentEvent;
+use crate::tailer::Tailer;
 use std::io::Read;
+use std::path::Path;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -26,7 +28,7 @@ pub fn now_ms() -> u64 {
 }
 
 /// Starts the collector on a background thread and returns the bound address.
-pub fn start(addr: &str, sink: Sink) -> Result<SocketAddr, String> {
+pub fn start(addr: &str, sink: Sink, tailer: Arc<Tailer>) -> Result<SocketAddr, String> {
     let server = Server::http(addr).map_err(|e| format!("cannot bind {addr}: {e}"))?;
     let bound = server
         .server_addr()
@@ -36,7 +38,7 @@ pub fn start(addr: &str, sink: Sink) -> Result<SocketAddr, String> {
 
     std::thread::spawn(move || {
         for mut req in server.incoming_requests() {
-            let status = handle(&mut req, &claude, &sink);
+            let status = handle(&mut req, &claude, &sink, &tailer);
             let _ = req.respond(status);
         }
     });
@@ -47,6 +49,7 @@ fn handle(
     req: &mut tiny_http::Request,
     claude: &ClaudeAdapter,
     sink: &Sink,
+    tailer: &Tailer,
 ) -> Response<std::io::Cursor<Vec<u8>>> {
     let path = req.url().split('?').next().unwrap_or("").to_string();
     match (req.method(), path.as_str()) {
@@ -61,8 +64,12 @@ fn handle(
             {
                 return Response::from_string("").with_status_code(StatusCode(400));
             }
-            match serde_json::from_str(&body) {
+            match serde_json::from_str::<serde_json::Value>(&body) {
                 Ok(payload) => {
+                    // Follow the session transcript so assistant text shows up live.
+                    if let Some(p) = payload.get("transcript_path").and_then(|v| v.as_str()) {
+                        tailer.watch(Path::new(p));
+                    }
                     if let Some(event) = claude.normalize(&payload, now_ms()) {
                         sink(event);
                     }
@@ -99,10 +106,25 @@ mod tests {
         (code, body)
     }
 
-    fn collect() -> (SocketAddr, Arc<Mutex<Vec<AgentEvent>>>) {
+    type Harness = (SocketAddr, Arc<Mutex<Vec<AgentEvent>>>, Arc<Tailer>, std::path::PathBuf);
+
+    fn collect_with_tailer() -> Harness {
         let seen = Arc::new(Mutex::new(Vec::new()));
         let s2 = seen.clone();
-        let addr = start("127.0.0.1:0", Arc::new(move |e| s2.lock().unwrap().push(e))).unwrap();
+        let sink: Sink = Arc::new(move |e| s2.lock().unwrap().push(e));
+        let root = std::env::temp_dir().join(format!("agent-radar-coll-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let tailer = Tailer::new(
+            sink.clone(),
+            Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            root.clone(),
+        );
+        let addr = start("127.0.0.1:0", sink, tailer.clone()).unwrap();
+        (addr, seen, tailer, root)
+    }
+
+    fn collect() -> (SocketAddr, Arc<Mutex<Vec<AgentEvent>>>) {
+        let (addr, seen, _, _) = collect_with_tailer();
         (addr, seen)
     }
 
@@ -136,6 +158,39 @@ mod tests {
         let body = r#"{"session_id":"s","hook_event_name":"ConfigChange"}"#;
         assert_eq!(request(addr, "POST", "/hooks/claude", body).0, 200);
         assert!(seen.lock().unwrap().is_empty());
+    }
+
+    fn transcript_hook_body(file: &std::path::Path) -> String {
+        format!(
+            r#"{{"session_id":"s","hook_event_name":"SessionStart","transcript_path":{}}}"#,
+            serde_json::to_string(&file.to_string_lossy()).unwrap()
+        )
+    }
+
+    #[test]
+    fn hook_with_allowed_transcript_path_starts_following_it() {
+        let (addr, seen, tailer, root) = collect_with_tailer();
+        let file = root.join("s.jsonl");
+        let body = transcript_hook_body(&file);
+        assert_eq!(request(addr, "POST", "/hooks/claude", &body).0, 200);
+        assert!(tailer.is_watching(&file));
+        let line = r#"{"type":"assistant","sessionId":"s","message":{"content":[{"type":"text","text":"hola"}]}}"#;
+        std::fs::write(&file, format!("{line}
+")).unwrap();
+        tailer.poll_once();
+        let kinds: Vec<_> = seen.lock().unwrap().iter().map(|e| e.kind).collect();
+        assert!(kinds.contains(&crate::model::Kind::Message));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn hook_with_transcript_path_outside_the_allowed_root_is_not_followed() {
+        let (addr, _, tailer, root) = collect_with_tailer();
+        let outside = std::env::temp_dir().join("agent-radar-outside.jsonl");
+        let body = transcript_hook_body(&outside);
+        assert_eq!(request(addr, "POST", "/hooks/claude", &body).0, 200);
+        assert!(!tailer.is_watching(&outside));
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]

@@ -8,6 +8,8 @@
     { id: 'agy', label: 'Antigravity', color: 'var(--agy)' },
   ];
   const MAX_ROWS = 600;
+  const STALE_MS = 15 * 60 * 1000; // a session silent this long is shown as idle
+  const MAX_LIVE_LINES = 3;
   const STATE_TEXT = {
     none: 'no signal yet',
     active: 'working',
@@ -19,6 +21,7 @@
     'session.end': 'session end',
     prompt: 'prompt sent',
     'model.call': 'model call',
+    message: 'wrote',
     'tool.start': 'tool start',
     'tool.end': 'tool end',
     'subagent.start': 'subagent start',
@@ -75,6 +78,7 @@
       case 'subagent.start':
       case 'subagent.end':
       case 'model.call':
+      case 'message':
         return 'active';
       case 'error':
         return 'idle';
@@ -87,14 +91,52 @@
     const a = agents.get(ev.agent);
     if (!a) return;
     a.total += 1;
-    const s = a.sessions.get(ev.sessionId) || { state: 'idle', now: '' };
+    const s = a.sessions.get(ev.sessionId) || {
+      state: 'idle', running: new Map(), generatingSince: null,
+    };
     s.state = nextState(ev.kind, s.state);
     s.ts = ev.ts;
     s.project = ev.project || s.project;
-    if (ev.kind === 'tool.start') s.now = `${ev.tool || 'tool'} ${ev.detail || ''}`.trim();
-    else if (ev.kind === 'subagent.start') s.now = `subagent ${ev.tool || ''}`.trim();
-    else if (ev.kind === 'permission.request') s.now = `asking permission: ${ev.tool || ''}`.trim();
-    else if (ev.kind === 'turn.end' || ev.kind === 'session.end') s.now = '';
+    const key = ev.callId || ev.id;
+
+    switch (ev.kind) {
+      case 'prompt':
+        s.running.clear();
+        s.generatingSince = ev.ts; // the model is about to be called
+        break;
+      case 'model.call':
+        s.generatingSince = ev.ts;
+        s.model = ev.model || s.model;
+        break;
+      case 'tool.start':
+        s.generatingSince = null;
+        s.running.set(key, { label: `${ev.tool || 'tool'} ${ev.detail || ''}`.trim(), ts: ev.ts });
+        break;
+      case 'subagent.start':
+        s.running.set(key, { label: `subagent ${ev.tool || ''}`.trim(), ts: ev.ts });
+        break;
+      case 'tool.end':
+      case 'subagent.end':
+        s.running.delete(key);
+        break;
+      case 'permission.request':
+        s.running.set('perm:' + key, {
+          label: `waiting for you: ${ev.tool || ''} ${ev.detail || ''}`.trim(), ts: ev.ts, wait: true,
+        });
+        break;
+      case 'turn.end':
+      case 'session.end':
+      case 'error':
+        s.running.clear();
+        s.generatingSince = null;
+        break;
+      default:
+        break;
+    }
+    // A permission prompt is resolved as soon as that tool starts or ends.
+    if (ev.kind === 'tool.start' || ev.kind === 'tool.end') {
+      for (const k of [...s.running.keys()]) if (k.startsWith('perm:')) s.running.delete(k);
+    }
     a.sessions.set(ev.sessionId, s);
   }
 
@@ -110,12 +152,27 @@
       const status = el('span', 'status');
       status.append(el('span', 'dot'), el('span', 'label'));
       head.append(status);
-      const now = el('div', 'now');
+      const live = el('div', 'live');
       const sub = el('div', 'sub');
-      card.append(head, now, sub);
+      card.append(head, live, sub);
       host.append(card);
-      cardNodes.set(meta.id, { card, label: status.querySelector('.label'), now, sub });
+      cardNodes.set(meta.id, { card, label: status.querySelector('.label'), live, sub });
     }
+  }
+
+  const fmtElapsed = (ms) => {
+    const s = Math.max(0, Math.floor(ms / 1000));
+    return s < 60 ? `${s}s` : `${Math.floor(s / 60)}m ${String(s % 60).padStart(2, '0')}s`;
+  };
+
+  function liveItem(cls, label, since) {
+    const item = el('div', 'item ' + cls);
+    item.append(el('span', 'lbl', label), el('span', 'el', fmtElapsed(Date.now() - since)));
+    return item;
+  }
+
+  function effectiveState(s) {
+    return Date.now() - s.ts > STALE_MS ? 'idle' : s.state;
   }
 
   function renderCards() {
@@ -124,21 +181,35 @@
       const n = cardNodes.get(meta.id);
       const sessions = [...a.sessions.values()];
       let state = 'none';
-      if (sessions.some((s) => s.state === 'waiting')) state = 'waiting';
-      else if (sessions.some((s) => s.state === 'active')) state = 'active';
+      if (sessions.some((s) => effectiveState(s) === 'waiting')) state = 'waiting';
+      else if (sessions.some((s) => effectiveState(s) === 'active')) state = 'active';
       else if (sessions.length) state = 'idle';
       n.card.dataset.state = state;
       n.label.textContent = STATE_TEXT[state];
 
-      const live = sessions
-        .filter((s) => s.state !== 'idle')
-        .sort((x, y) => y.ts - x.ts)[0];
+      // What is happening right now, across this agent's busy sessions.
+      const items = [];
+      for (const s of sessions) {
+        if (effectiveState(s) === 'idle') continue;
+        for (const r of s.running.values()) {
+          items.push({ cls: r.wait ? 'wait' : '', label: r.label, since: r.ts });
+        }
+        if (!s.running.size && s.generatingSince) {
+          items.push({ cls: 'think', label: `thinking${s.model ? ' · ' + s.model : ''}…`, since: s.generatingSince });
+        }
+      }
+      items.sort((x, y) => y.since - x.since);
+      const nodes = items.slice(0, MAX_LIVE_LINES).map((i) => liveItem(i.cls, i.label, i.since));
+      if (items.length > MAX_LIVE_LINES) {
+        nodes.push(el('div', 'more', `+${items.length - MAX_LIVE_LINES} more running`));
+      }
+      n.live.replaceChildren(...nodes);
+
       const latest = sessions.slice().sort((x, y) => y.ts - x.ts)[0];
-      n.now.textContent = live ? live.now || '…' : '';
       if (!latest) {
         n.sub.textContent = 'Adapter not connected or no activity yet';
       } else {
-        const busy = sessions.filter((s) => s.state !== 'idle').length;
+        const busy = sessions.filter((s) => effectiveState(s) !== 'idle').length;
         const proj = baseName(latest.project);
         n.sub.textContent =
           `${busy}/${sessions.length} sessions busy · ${a.total} events · ` +
@@ -182,9 +253,20 @@
     if (meta) badge.style.setProperty('--accent', meta.color);
 
     const what = el('span', 'what');
-    if (ev.tool) what.append(el('b', '', ev.tool));
-    what.append(document.createTextNode(ev.detail || (ev.model ? `model ${ev.model}` : '')));
-    what.title = `${ev.tool || ''} ${ev.detail || ''}`.trim();
+    if (ev.kind === 'message') {
+      if (ev.text) {
+        what.textContent = ev.text;
+        what.title = 'Click to expand';
+        what.addEventListener('click', () => what.classList.toggle('open'));
+      } else {
+        what.classList.add('hint');
+        what.textContent = `${ev.detail || 'text'} (hidden: turn on "Show message text")`;
+      }
+    } else {
+      if (ev.tool) what.append(el('b', '', ev.tool));
+      what.append(document.createTextNode(ev.detail || (ev.model ? `model ${ev.model}` : '')));
+      what.title = `${ev.tool || ''} ${ev.detail || ''}`.trim();
+    }
 
     row.append(
       el('span', 't', fmtTime(ev.ts)),
@@ -260,11 +342,18 @@
       resetAll();
     });
     $('collector').textContent = `collector: ${await tauri.core.invoke('collector_address')}`;
+    const showText = $('show-text');
+    showText.checked = localStorage.getItem('showText') === '1';
+    await tauri.core.invoke('set_capture_text', { on: showText.checked });
+    showText.addEventListener('change', async () => {
+      localStorage.setItem('showText', showText.checked ? '1' : '0');
+      await tauri.core.invoke('set_capture_text', { on: showText.checked });
+    });
     await tauri.event.listen('agent-event', (e) => onLive(e.payload));
     const recent = await tauri.core.invoke('get_recent');
     if (recent.length) addEvents(recent, false);
 
-    setInterval(renderCards, 5000); // keep "x ago" fresh
+    setInterval(renderCards, 1000); // tick the elapsed timers
   }
 
   init();

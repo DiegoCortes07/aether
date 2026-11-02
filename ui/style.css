@@ -112,3 +112,25 @@ body {
 @keyframes flash { from { background: rgba(52, 211, 153, .22); } }
 .empty { color: var(--muted); text-align: center; margin: 24px 0 0; }
 .empty[hidden] { display: none; }
+
+.toggle { display: inline-flex; align-items: center; gap: 7px; font-size: 12px; color: var(--muted); cursor: pointer; }
+.toggle input { accent-color: var(--green); }
+.card .live { margin-top: 10px; min-height: 17px; display: flex; flex-direction: column; gap: 3px; }
+.live .item {
+  display: flex; justify-content: space-between; gap: 10px;
+  font: 12px var(--mono); color: var(--text);
+}
+.live .item .lbl { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.live .item .el { color: var(--green); flex: none; }
+.live .item.think .lbl { color: var(--muted); font-style: italic; }
+.live .item.wait .lbl, .live .item.wait .el { color: var(--amber); }
+.live .more { color: var(--muted); font-size: 11px; }
+.row[data-kind="message"] { align-items: start; }
+.row[data-kind="message"] .what {
+  white-space: pre-wrap; overflow: hidden; display: -webkit-box;
+  -webkit-line-clamp: 3; -webkit-box-orient: vertical; cursor: pointer;
+  font: 13px/1.45 "Segoe UI Variable", "Segoe UI", system-ui, sans-serif;
+}
+.row[data-kind="message"] .what.open { display: block; -webkit-line-clamp: unset; }
+.row[data-kind="message"] .what.hint { color: var(--muted); font-style: italic; cursor: default; }
+.row[data-kind="model.call"] .kind { color: var(--blue); }

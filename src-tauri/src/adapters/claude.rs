@@ -39,6 +39,7 @@ impl ClaudeAdapter {
             _ => return None,
         };
 
+        let tool_use_id = str_field(payload, "tool_use_id");
         let mut ev = AgentEvent::new(Agent::Claude, session, now_ms, kind);
         ev.project = str_field(payload, "cwd");
         ev.model = str_field(payload, "model");
@@ -47,14 +48,15 @@ impl ClaudeAdapter {
             Kind::ToolStart | Kind::ToolEnd | Kind::PermissionRequest => {
                 ev.tool = str_field(payload, "tool_name");
                 ev.detail = payload.get("tool_input").and_then(describe_input);
+                ev.call_id = tool_use_id.clone();
             }
             Kind::SubagentStart | Kind::SubagentEnd => {
                 ev.tool = str_field(payload, "agent_type");
+                ev.call_id = str_field(payload, "agent_id");
             }
             _ => {}
         }
 
-        let tool_use_id = str_field(payload, "tool_use_id");
         match name {
             "PreToolUse" => {
                 ev.status = Some(Status::Pending);
@@ -166,6 +168,23 @@ mod tests {
         assert_eq!(e.status, Some(Status::Ok));
         assert_eq!(e.duration_ms, Some(750));
         assert_eq!(e.detail.as_deref(), Some("src/main.rs"));
+    }
+
+    #[test]
+    fn tool_events_carry_call_id_to_pair_start_and_end() {
+        let a = ClaudeAdapter::new();
+        let start = a
+            .normalize(&with("PreToolUse", json!({"tool_name": "Bash", "tool_use_id": "abc"})), 1)
+            .unwrap();
+        let end = a
+            .normalize(&with("PostToolUse", json!({"tool_name": "Bash", "tool_use_id": "abc"})), 2)
+            .unwrap();
+        assert_eq!(start.call_id.as_deref(), Some("abc"));
+        assert_eq!(end.call_id, start.call_id);
+        let sub = a
+            .normalize(&with("SubagentStart", json!({"agent_id": "ag1", "agent_type": "Explore"})), 3)
+            .unwrap();
+        assert_eq!(sub.call_id.as_deref(), Some("ag1"));
     }
 
     #[test]

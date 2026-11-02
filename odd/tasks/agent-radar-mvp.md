@@ -10,12 +10,17 @@ Branch: main (new repo, no PRs yet). Delivery: ask-on-risk. Test runner: `cargo 
 - S5: Live UI: one status card per agent (active / idle / waiting for permission) and a real-time timeline of events; shows what ran, when, and the outcome.
 - S6: The app never edits agent config files automatically; a documented opt-in snippet is provided for `~/.claude/settings.json`.
 - S7 (assumption): later slices add OpenCode (SSE), Codex (notify/OTel), agy (hooks/JSONL), SQLite history, tray. Not in this slice.
+- S8: User: "yo quiero ver mientras ESTÁ ejecutandose, casi que no me sirve cuando terminó (que si es importante, pero quiero ver cuando se ejecutan)". Show live: what is running now (with elapsed timer), when the model is generating, and what each agent writes as soon as each block completes.
+- S9: Message text is shown only when the user turns on "Show message text" (default off, text filtered in Rust before reaching the UI). Transcript paths from hook payloads are only read if they are .jsonl files under the Claude projects dir.
+- S10 (limit, stated to user): Claude Code interactive sessions expose no token-by-token stream; transcript blocks appear when each block completes. True typing-level streaming needs an embedded terminal (PTY) or OpenCode SSE.
 
 ## Tasks
 - T1 (S1,S3): Tauri scaffold + event model + ring buffer — inline — done (store tests green)
 - T2 (S2,S4): collector HTTP server + Claude adapter with tests — inline — done (RED: 9 failed/7 passed; GREEN: 16 passed)
 - T3 (S5): live UI (cards + timeline) wired to Tauri events — inline — done (verified in isolated browser with mocked Tauri API: states, pause, filters, dedupe, 0 console errors)
 - T4 (S6): docs for hook snippet + end-to-end check with simulated hook POSTs — inline — done (real app collector answered 200 to 5 simulated hooks; 400 on invalid JSON)
+- T5 (S8,S9): transcript tailer + parser (api-request => model.call, assistant text => message), path allowlist, capture-text flag — inline — done (parser RED: 5 failed/2 passed, then GREEN; 33 tests pass; parser run on a real 907-line transcript: 78 model calls, 38 messages, counts only)
+- T6 (S8,S9): live UI: running-now timers per card, thinking state, message rows, Show-message-text toggle — inline — done (verified in isolated browser with mocked Tauri API; 0 console errors)
 
 Route declaration: all inline; no Writer trigger (units are sequential and dependent).
 
@@ -24,3 +29,6 @@ Route declaration: all inline; no Writer trigger (units are sequential and depen
 - L2: Verified from Claude Code docs that `type: "http"` hooks POST the event JSON to a URL, so no hook script is needed. Failure is non-blocking by default (`onFailure: "continue"`).
 - L3: Engram mirror pending: mem_save failed with ambiguous_project (server cwd is C:Usersdiego with several repos); local file is the source of truth.
 - L4: Not verified: the real Tauri window rendering (a native-window screenshot was not taken), and real Claude Code hooks (snippet not installed into ~/.claude/settings.json by design, S6).
+- L5 (2026-11-02, user): "dale, comienza con claude, pero lo que no me queda del todo claro aún, yo quiero ver mientras ESTÁ ejecutandose, casi que no me sirve cuando terminó (que si es importante, pero quiero ver cuando se ejecutan)"
+- L6: Verified on installed Claude Code 2.1.316 (structure only): transcript JSONL writes one line per content block as it completes (thinking/text/tool_use, separate timestamps) and an `api-request` line (params.model, querySource) when a model call starts. api-request is an internal line and may change between versions: best-effort.
+- L7: Not verified: the real Tauri window with real hooks firing (needs a new Claude Code session while the app runs). Tailer/collector flow is covered in-process by tests. Tailer tests were written together with the implementation, not RED-first.

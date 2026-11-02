@@ -16,7 +16,11 @@ versions**. Items marked TODO must be checked on the real machine before buildin
 
 ### Claude Code
 - Hooks: PreToolUse, PostToolUse, SubagentStart/Stop, Stop, etc. Native OTel also available.
-- TODO: confirm hook payload fields and where transcripts live (`~/.claude/projects`).
+- Verified on Claude Code 2.1.316 (structure only): transcripts live in `~/.claude/projects/<project>/<session>.jsonl`;
+  an assistant message is split into one line per content block (thinking/text/tool_use), each written
+  when that block completes; an `api-request` line (`params.model`, `querySource`) is written when a
+  model call starts. `api-request` is internal and may change between versions.
+- Not available: token-by-token streaming for interactive sessions.
 
 ### Codex CLI
 - `notify` in `~/.codex/config.toml` runs a command after each turn.

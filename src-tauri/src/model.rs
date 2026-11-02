@@ -21,6 +21,8 @@ pub enum Kind {
     Prompt,
     #[serde(rename = "model.call")]
     ModelCall,
+    #[serde(rename = "message")]
+    Message,
     #[serde(rename = "tool.start")]
     ToolStart,
     #[serde(rename = "tool.end")]
@@ -71,6 +73,12 @@ pub struct AgentEvent {
     /// Short human-readable detail (e.g. the shell command or file path). Never prompt text.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
+    /// Full text of an assistant message. Only populated when the user enabled text capture.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    /// Correlates start/end events (tool_use_id, subagent agent_id).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub call_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub status: Option<Status>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -91,6 +99,8 @@ impl AgentEvent {
             model: None,
             tool: None,
             detail: None,
+            text: None,
+            call_id: None,
             status: None,
             duration_ms: None,
             tokens: None,
