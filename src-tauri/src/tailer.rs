@@ -62,6 +62,11 @@ impl Tailer {
         })
     }
 
+    /// Current state of the user's "Show text" switch.
+    pub fn capture_text(&self) -> bool {
+        self.capture_text.load(Ordering::Relaxed)
+    }
+
     pub fn is_allowed(&self, path: &Path) -> bool {
         if path.extension().and_then(|e| e.to_str()) != Some("jsonl") {
             return false;

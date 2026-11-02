@@ -16,6 +16,7 @@ use std::collections::HashMap;
 
 pub const SOURCE: &str = "gentle-shell";
 const MAX_TEXT_CHARS: usize = 4000;
+const MAX_PROMPT_CHARS: usize = 4000;
 const MAX_DETAIL_CHARS: usize = 160;
 const MAX_PENDING: usize = 1000;
 
@@ -72,7 +73,7 @@ impl PiParser {
                 Vec::new()
             }
             Some("message") => match v.pointer("/message/role").and_then(Value::as_str) {
-                Some("user") => self.on_user(ts),
+                Some("user") => self.on_user(&v, ts, capture_text),
                 Some("assistant") => self.on_assistant(&v, ts, capture_text),
                 Some("toolResult") => self.on_tool_result(&v, ts),
                 _ => Vec::new(),
@@ -98,12 +99,17 @@ impl PiParser {
         Some(ev)
     }
 
-    fn on_user(&mut self, ts: u64) -> Vec<AgentEvent> {
-        // Prompt text is never stored. The model starts generating right after it.
-        [self.event(ts, Kind::Prompt), self.model_call_started(ts)]
-            .into_iter()
-            .flatten()
-            .collect()
+    fn on_user(&mut self, v: &Value, ts: u64, capture_text: bool) -> Vec<AgentEvent> {
+        let mut prompt = self.event(ts, Kind::Prompt);
+        if let (Some(ev), true) = (prompt.as_mut(), capture_text) {
+            // Only with the user's "Show text" switch on: the typed text, capped.
+            let text = user_text(v);
+            if !text.is_empty() {
+                ev.text = Some(truncate(&text, MAX_PROMPT_CHARS));
+            }
+        }
+        // The model starts generating right after the prompt.
+        [prompt, self.model_call_started(ts)].into_iter().flatten().collect()
     }
 
     fn on_assistant(&mut self, v: &Value, ts: u64, capture_text: bool) -> Vec<AgentEvent> {
@@ -199,6 +205,22 @@ impl PiParser {
     }
 }
 
+/// The text blocks of a user message, joined.
+fn user_text(v: &Value) -> String {
+    match v.pointer("/message/content") {
+        Some(Value::String(s)) => s.trim().to_owned(),
+        Some(Value::Array(blocks)) => blocks
+            .iter()
+            .filter(|b| b.get("type").and_then(Value::as_str) == Some("text"))
+            .filter_map(|b| b.get("text").and_then(Value::as_str))
+            .collect::<Vec<_>>()
+            .join("\n")
+            .trim()
+            .to_owned(),
+        _ => String::new(),
+    }
+}
+
 fn str_at(v: &Value, pointer: &str) -> Option<String> {
     v.pointer(pointer)?.as_str().map(str::to_owned)
 }
@@ -281,10 +303,24 @@ mod tests {
     }
 
     #[test]
-    fn prompt_text_is_never_stored() {
+    fn prompt_text_is_only_kept_with_the_text_switch_on() {
         let mut p = parser_with_codex();
-        let evs = p.parse_line(&user_line(T0), 0, true);
-        assert!(!serde_json::to_string(&evs).unwrap().contains("do the thing"));
+        let off = p.parse_line(&user_line(T0), 0, false);
+        assert_eq!(off[0].text, None);
+        assert!(!serde_json::to_string(&off).unwrap().contains("do the thing"));
+        let on = p.parse_line(&user_line(T0), 0, true);
+        assert_eq!(on[0].text.as_deref(), Some("do the thing"));
+        assert_eq!(on[1].kind, Kind::ModelCall); // the model call never carries the text
+        assert_eq!(on[1].text, None);
+    }
+
+    #[test]
+    fn long_prompts_are_capped_and_string_content_is_understood() {
+        let mut p = parser_with_codex();
+        let long = json!({"type":"message","timestamp":T0,"message":{"role":"user","content":[{"type":"text","text":"q".repeat(9000)}]}}).to_string();
+        assert!(p.parse_line(&long, 0, true)[0].text.clone().unwrap().chars().count() <= 4000);
+        let plain = json!({"type":"message","timestamp":T0,"message":{"role":"user","content":"as a plain string"}}).to_string();
+        assert_eq!(p.parse_line(&plain, 0, true)[0].text.as_deref(), Some("as a plain string"));
     }
 
     #[test]

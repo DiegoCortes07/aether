@@ -6,6 +6,7 @@ use std::collections::HashMap;
 use std::sync::Mutex;
 
 const MAX_DETAIL_CHARS: usize = 160;
+const MAX_PROMPT_CHARS: usize = 4000;
 /// Safety valve so unmatched PreToolUse events can never grow the map without bound.
 const MAX_PENDING_STARTS: usize = 1000;
 /// `tool_input` keys that make a useful one-line description, in priority order.
@@ -22,7 +23,13 @@ impl ClaudeAdapter {
         Self::default()
     }
 
+    /// Same as [`normalize_with`](Self::normalize_with) with prompt text switched off.
     pub fn normalize(&self, payload: &Value, now_ms: u64) -> Option<AgentEvent> {
+        self.normalize_with(payload, now_ms, false)
+    }
+
+    /// `capture_text` is the user's "Show text" switch: only then is the prompt text kept.
+    pub fn normalize_with(&self, payload: &Value, now_ms: u64, capture_text: bool) -> Option<AgentEvent> {
         let name = payload.get("hook_event_name")?.as_str()?;
         let session = payload.get("session_id")?.as_str()?;
         let kind = match name {
@@ -53,6 +60,9 @@ impl ClaudeAdapter {
             Kind::SubagentStart | Kind::SubagentEnd => {
                 ev.tool = str_field(payload, "agent_type");
                 ev.call_id = str_field(payload, "agent_id");
+            }
+            Kind::Prompt if capture_text => {
+                ev.text = payload.get("prompt").and_then(Value::as_str).map(clean_prompt);
             }
             _ => {}
         }
@@ -96,6 +106,25 @@ fn describe_input(input: &Value) -> Option<String> {
         .iter()
         .find_map(|k| input.get(*k)?.as_str())
         .map(truncate)
+}
+
+/// Drops the `<pasted_content ...>` marker lines Claude Code wraps around pasted text and caps the length.
+fn clean_prompt(s: &str) -> String {
+    let cleaned: Vec<&str> = s
+        .lines()
+        .filter(|l| {
+            let t = l.trim();
+            !(t.starts_with("<pasted_content") || t.starts_with("</pasted_content"))
+        })
+        .collect();
+    let joined = cleaned.join("\n");
+    let joined = joined.trim();
+    if joined.chars().count() <= MAX_PROMPT_CHARS {
+        joined.to_owned()
+    } else {
+        let cut: String = joined.chars().take(MAX_PROMPT_CHARS - 1).collect();
+        format!("{cut}…")
+    }
 }
 
 fn truncate(s: &str) -> String {
@@ -214,6 +243,27 @@ mod tests {
         assert_eq!(e.detail, None);
         let serialized = serde_json::to_string(&e).unwrap();
         assert!(!serialized.contains("secret"));
+    }
+
+    #[test]
+    fn prompt_text_is_kept_only_when_the_text_switch_is_on() {
+        let a = ClaudeAdapter::new();
+        let p = with("UserPromptSubmit", json!({"prompt": "fix the failing test"}));
+        let off = a.normalize_with(&p, 1, false).unwrap();
+        assert_eq!(off.text, None);
+        assert!(!serde_json::to_string(&off).unwrap().contains("failing"));
+        let on = a.normalize_with(&p, 1, true).unwrap();
+        assert_eq!(on.text.as_deref(), Some("fix the failing test"));
+    }
+
+    #[test]
+    fn prompt_text_drops_paste_markers_and_is_capped() {
+        let a = ClaudeAdapter::new();
+        let p = with("UserPromptSubmit", json!({"prompt": "look at this\n<pasted_content id=\"1\">\nerror: boom\n</pasted_content id=\"1\">"}));
+        let t = a.normalize_with(&p, 1, true).unwrap().text.unwrap();
+        assert_eq!(t, "look at this\nerror: boom");
+        let big = with("UserPromptSubmit", json!({"prompt": "w".repeat(10_000)}));
+        assert!(a.normalize_with(&big, 1, true).unwrap().text.unwrap().chars().count() <= 4000);
     }
 
     #[test]

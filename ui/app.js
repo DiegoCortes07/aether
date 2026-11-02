@@ -72,6 +72,30 @@
     return 'other';
   }
 
+  const fmtChars = (n) => (n < 1000 ? `${n} chars` : `${(n / 1000).toFixed(1)}k chars`);
+
+  /** First meaningful line of a prompt, collapsed to one short line. */
+  function promptPreview(text, max = 90) {
+    const first = (String(text).split('\n').map((l) => l.trim()).find(Boolean) || '').replace(/\s+/g, ' ');
+    return first.length > max ? first.slice(0, max - 1) + '…' : first;
+  }
+
+  /** The prompt as one short line; clicking it (data-pid) opens the full text. */
+  function promptNode(it) {
+    const box = el('div', 'tprompt' + (it.open ? ' open' : ''));
+    const btn = el('button', 'pbtn');
+    btn.type = 'button';
+    btn.dataset.pid = it.id;
+    btn.setAttribute('aria-expanded', String(!!it.open));
+    btn.title = it.open ? 'Click to close' : 'Click to read the whole prompt';
+    const long = it.text.length > 110 || it.text.includes('\n');
+    btn.append(el('span', 'pq', '›'), el('span', 'pt', promptPreview(it.text)),
+      el('span', 'pm', (it.open ? '▾' : '▸') + (long ? ' ' + fmtChars(it.text.length) : '')));
+    box.append(btn);
+    if (it.open) box.append(el('div', 'pfull', it.text));
+    return box;
+  }
+
   const INLINE = /(`[^`\n]+`)|(\*\*[^*\n]+\*\*)|(__[^_\n]+__)|(\[[^\]\n]+\]\([^)\s]+\))|(\*[^*\s][^*\n]*?\*)/g;
 
   function renderInline(text, parent) {
@@ -214,7 +238,7 @@
   function updateFeed(a, s, ev) {
     const sid = ev.sessionId;
     switch (ev.kind) {
-      case 'prompt': pushItem(a, { type: 'prompt', ts: ev.ts, sid }); closeThink(a, sid, ev.ts); break;
+      case 'prompt': pushItem(a, { type: 'prompt', ts: ev.ts, sid, text: ev.text }); closeThink(a, sid, ev.ts); break;
       case 'model.call':
         closeThink(a, sid, ev.ts);
         if (ev.status !== 'ok') {
@@ -332,7 +356,7 @@
         case 'message': {
           const n = el('div', 'msg' + (it.sub ? ' sub' : ''));
           if (it.text) n.append(renderMarkdown(it.text));
-          else { n.classList.add('hint'); n.textContent = `${it.detail || 'text'} written (hidden — turn on “Show message text”)`; }
+          else { n.classList.add('hint'); n.textContent = `${it.detail || 'text'} written (hidden — turn on “Show text”)`; }
           return n;
         }
         case 'tool': {
@@ -348,7 +372,12 @@
           n.append(ic, tx, dur);
           return n;
         }
-        case 'prompt': return el('div', 'divider', `prompt · ${fmtTime(it.ts)}`);
+        case 'prompt': {
+          const w = el('div', 'pwrap');
+          w.append(el('div', 'divider', `prompt · ${fmtTime(it.ts)}`));
+          if (it.text) w.append(promptNode(it));
+          return w;
+        }
         case 'turn': return el('div', 'divider', `turn finished · ${fmtTime(it.ts)}${it.took ? ' · ' + fmtElapsed(it.took) : ''}`);
         case 'ask': {
           const n = el('div', 'ask');
@@ -370,6 +399,11 @@
       title.append(lampSlot, el('span', 'name', a.meta.label), el('span', 'state'));
       head.append(title, el('div', 'col-sub'));
       const body = el('div', 'col-body');
+      body.addEventListener('pointerdown', (e) => {
+        const b = e.target.closest('[data-pid]');
+        const it = b && a.feed.find((i) => i.id === b.dataset.pid);
+        if (it) { it.open = !it.open; it.rev += 1; schedule(); }
+      });
       const foot = el('div', 'col-foot');
       col.append(head, body, foot);
       return { col, head, body, foot, lampSlot, nodes: new Map(), lampEl: null };
@@ -487,7 +521,7 @@
       } else if (it.type === 'message') {
         row('Wrote', fmtTime(it.ts));
         if (it.model) row('Model', it.model);
-        dl.append(el('p', 'says', it.text || `${it.detail || 'text'} (hidden — turn on “Show message text”)`));
+        dl.append(el('p', 'says', it.text || `${it.detail || 'text'} (hidden — turn on “Show text”)`));
       }
       box.append(dl);
       return box;
@@ -779,6 +813,7 @@
           cur = { id: it.id, a, ts: it.ts, src: it.src, msgs: [], tools: [], asks: [], took: null, live: [], closed: false };
           groups.push(cur);
           openBy.set(a, cur);
+          if (it.type === 'prompt') cur.prompt = it;
         }
         if (it.type === 'message') cur.msgs.push(it);
         else if (it.type === 'tool' && it.status !== 'pending') cur.tools.push(it);
@@ -811,6 +846,7 @@
       head.append(who, el('span', 'tt', fmtHM(g.ts)));
       if (g.src) head.append(el('span', 'via', SOURCE_NAME[g.src] || g.src));
       const body = el('div', 'tbody');
+      if (g.prompt && g.prompt.text) body.append(promptNode(g.prompt));
 
       for (const m of g.msgs) {
         if (m.text) {
@@ -818,7 +854,7 @@
           box.append(renderMarkdown(m.text));
           body.append(box);
         } else {
-          body.append(el('div', 'tmsg hint', `${m.detail || 'text'} written (hidden: turn on “Show message text”)`));
+          body.append(el('div', 'tmsg hint', `${m.detail || 'text'} written (hidden: turn on “Show text”)`));
         }
       }
       for (const k of g.asks) {
@@ -922,6 +958,14 @@
         root.append(scroller, railBox);
         // pointerdown, not click: a redraw between press and release must not swallow it
         scroller.addEventListener('pointerdown', (e) => {
+          const p = e.target.closest('[data-pid]');
+          if (p) {
+            for (const ag of store.values()) {
+              const it = ag.feed.find((i) => i.id === p.dataset.pid);
+              if (it) { it.open = !it.open; draw(); break; }
+            }
+            return;
+          }
           const b = e.target.closest('[data-fold]');
           if (!b) return;
           const id = b.dataset.fold;

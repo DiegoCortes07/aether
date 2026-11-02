@@ -22,6 +22,7 @@ Branch: main (new repo, no PRs yet). Delivery: ask-on-risk. Test runner: `cargo 
 - S17 (decision): never read or store credentials. Codex usage comes from the user own codex binary (documented app-server method account/rateLimits/read); Claude usage from the official statusLine rate_limits input; changing ~/.claude/settings.json needs the user OK.
 - S18: User: "modifiques como se ve el texto en thread, se ve muy gigante, sin nada de colores, muy feo. Quiero que achiques el texto..., pongas colores segun la informacion..., que cada chat segun el agente tenga su propio fondo, pero ademas que se vea estetico las propias letras" and "para la parte de Columns, lo mismo, esta bien el tamaño de la letra ahi, pero se sigue viendo monotono". Thread text smaller (14px), message markdown rendered (bold, code, lists, headings, quotes, fenced code) in the agent colour, tool names coloured by kind, each chat with its own tinted background; Columns gets the same treatment keeping its size.
 - S19: User: "Quiero que dejes listo la linea de estado para ver el limite de claude tambien." Install the status line in ~/.claude/settings.json (backup, merge, validate).
+- S20: User: "incluir la peticion que se le envia a la ia (el prompt)..., de forma muy cortita, y que al darle click pueda verse". One-line prompt preview per turn (Thread and Columns), click opens the full text. Sources: Claude hook UserPromptSubmit field `prompt`; Gentle Shell user message text. Behind the existing text switch (renamed "Show text"), off by default; filtered in Rust so it never reaches the UI while off.
 
 ## Tasks
 - T1 (S1,S3): Tauri scaffold + event model + ring buffer — inline — done (store tests green)
@@ -38,6 +39,7 @@ Branch: main (new repo, no PRs yet). Delivery: ask-on-risk. Test runner: `cargo 
 - T12 (S16): usage UI (popover + Thread rail), Claude statusLine script and docs — inline — done (UI verified in isolated browser; statusLine NOT installed in ~/.claude/settings.json: needs user OK)
 - T13 (S19): statusLine installed in ~/.claude/settings.json — inline — done (backup .bak-agent-radar-statusline; other settings identical; command runs in bash, PowerShell and cmd; not yet seen in a real Claude Code session)
 - T14 (S18): Thread and Columns restyle + safe markdown renderer — inline — done (isolated browser, light and dark, 0 console errors; <img onerror> text stays text)
+- T15 (S20): prompt capture (Claude adapter, Gentle Shell parser) + prompt line UI + switch rename — inline — done (75 tests; isolated browser; REAL app: switch off => event without text and no leak, on => text from a hook and from a Gentle Shell session)
 
 Route declaration: all inline; no Writer trigger (units are sequential and dependent).
 
@@ -59,3 +61,5 @@ Route declaration: all inline; no Writer trigger (units are sequential and depen
 - L15: Not verified: Gentle Shell events from a live user session (only a synthetic one in the real app, and real files through the parser), `claude-bridge` may double count with Claude Code hooks (events are tagged with source), the Claude status line in a real Claude Code session, Codex usage including Gentle Shell traffic (same account is assumed). Codex CLI/app activity itself is not adapted (state lives in SQLite).
 - L16 (2026-11-02, user): asked to leave the Claude status line ready and to restyle text in Thread and Columns (see S18, S19).
 - L17: Not verified: the status line inside a real Claude Code session (needs a new session; rate_limits appear after its first response), the restyle in the real Tauri window with real messages.
+- L18 (2026-11-02, user): asked what could be added to the Thread screen to use its space with the data we have, and whether the prompt could be shown short and expandable.
+- L19: Verified from docs: UserPromptSubmit `prompt` is the submitted text; it can also be a /loop iteration, a background subagent report or a message from another session, and pasted text arrives expanded (marker lines are stripped). Gentle Shell user messages are text-only (median 164 chars, p90 3.3k, max 55k). Not verified: a real Claude Code session sending a prompt through the installed hooks.

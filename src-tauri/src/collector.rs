@@ -74,7 +74,7 @@ fn handle(
                     if let Some(p) = payload.get("transcript_path").and_then(|v| v.as_str()) {
                         tailer.watch(Path::new(p));
                     }
-                    if let Some(event) = claude.normalize(&payload, now_ms()) {
+                    if let Some(event) = claude.normalize_with(&payload, now_ms(), tailer.capture_text()) {
                         sink(event);
                     }
                     Response::from_string("")
