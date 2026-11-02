@@ -188,6 +188,9 @@
     meta, sessions: new Map(), total: 0, feed: [], open: new Map(), perms: [], stats: newStats(),
   }]));
   let claudeUsageStatus = { state: 'waitingForStatusline', lastReceivedMs: null };
+  // OpenCode quota is switched off for now (free models expose none); the view and the backend
+  // poller stay in place so turning this on later is a one-line change here and in opencode_usage::ENABLED.
+  const SHOW_OPENCODE_USAGE = false;
   let opencodeUsage = { state: 'waiting' };
   const usage = new Map(); // agent id -> PlanUsage (5-hour and weekly windows)
   const usageHist = new Map(); // 'agent|window' -> [{t, p}] readings since the window last reset
@@ -603,13 +606,11 @@
       const elapsed = total - toReset;
       if (elapsed > total * 0.03 && w.usedPercent > 0) rate = w.usedPercent / elapsed;
     }
-    if (rate == null) return { ...base, text: 'Not enough data yet', level: 'ok' };
-    if (recent && rate === 0) return { ...base, rate: 0, text: 'Steady, no recent use', level: 'ok' };
+    if (rate == null || rate === 0) return null;
 
     const etaMs = (100 - w.usedPercent) / rate;
-    if (etaMs < toReset) return { ...base, rate, etaMs, text: `At this pace you hit 100% in ${fmtIn(etaMs)}`, level: 'high' };
-    const projected = Math.min(99, w.usedPercent + rate * toReset);
-    return { ...base, rate, text: `On pace for ~${Math.round(projected)}% by reset`, level: projected >= 80 ? 'mid' : 'ok' };
+    // Only worth saying when the quota will be gone before it resets.
+    return etaMs < toReset ? { ...base, rate, etaMs, text: `Will run out in ~${fmtIn(etaMs)}`, level: 'high' } : null;
   }
 
   function opencodeUsageNode() {
@@ -640,7 +641,7 @@
   function usageNode(compact) {
     const box = el('div', 'usage');
     const now = Date.now();
-    box.append(opencodeUsageNode());
+    if (SHOW_OPENCODE_USAGE) box.append(opencodeUsageNode());
     for (const meta of AGENTS.filter((m) => m.id !== 'opencode')) {
       const u = usage.get(meta.id);
       if (compact && !u && meta.id !== 'claude') continue;
@@ -657,7 +658,6 @@
             ? 'Status line received; no quota limits reported. Remaining quota is unknown.'
             : '';
         if (text) sec.append(el('p', 'u-none', text));
-        if (u) sec.append(el('p', 'u-none', `Last quota report: ${new Date(u.updatedMs).toLocaleString()}`));
         if (!u) { box.append(sec); continue; }
       }
       if (!u) {
@@ -676,10 +676,7 @@
         const fill = el('i');
         fill.style.width = `${pct}%`;
         bar.append(fill);
-        const left = expired ? 'window reset' : w.resetsAt ? `resets in ${fmtIn(w.resetsAt - now)}` : '';
-        const detail = meta.id === 'claude' && !expired
-          ? `${Math.round(pct)}% used · ${100 - Math.round(pct)}% left${left ? ' · ' + left : ''}`
-          : left;
+        const detail = expired ? 'window reset' : `${Math.round(pct)}% used · ${100 - Math.round(pct)}% left`;
         row.append(el('span', 'u-lbl', w.label), el('span', 'u-pct', expired ? '—' : `${Math.round(w.usedPercent)}%`), bar, el('span', 'u-left', detail));
         const fc = forecastFor(meta.id, w, now);
         if (fc) {

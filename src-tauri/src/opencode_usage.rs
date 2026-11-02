@@ -78,6 +78,10 @@ fn collect() -> Result<Stats, &'static str> {
     parse(std::str::from_utf8(&bytes).map_err(|_| "error")?)
 }
 
+/// OpenCode statistics polling is off for now: free models expose no quota. Flip this (and
+/// `SHOW_OPENCODE_USAGE` in ui/app.js) to bring the view back; everything else stays wired.
+pub const ENABLED: bool = false;
+
 pub fn spawn(sink: Arc<dyn Fn(Report) + Send + Sync>) -> std::thread::JoinHandle<()> {
     STOPPED.store(false, Ordering::SeqCst);
     std::thread::spawn(move || {

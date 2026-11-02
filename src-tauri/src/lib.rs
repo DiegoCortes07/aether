@@ -240,10 +240,12 @@ pub fn run() {
             let mut native = NativeWorkers { agy, opencode, handles: Vec::new() };
             native.handles.push(native.agy.spawn());
             native.handles.push(native.opencode.spawn());
-            native.handles.push(opencode_usage::spawn(Arc::new(move |report| {
-                *oc_store.lock().unwrap() = report.clone();
-                let _ = oc_handle.emit("opencode-usage", report);
-            })));
+            if opencode_usage::ENABLED {
+                native.handles.push(opencode_usage::spawn(Arc::new(move |report| {
+                    *oc_store.lock().unwrap() = report.clone();
+                    let _ = oc_handle.emit("opencode-usage", report);
+                })));
+            }
             tailer.spawn();
             pi_watcher::PiWatcher::new(sink, capture_text.clone(), pi_watcher::default_roots()).spawn();
             codex_usage::spawn(usage_sink);

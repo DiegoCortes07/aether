@@ -65,12 +65,10 @@ test('no-limits observation is distinct; genuine quota survives later no-limits 
   app.emit('usage-update', quota());
   app.emit('claude-usage-status', { state: 'available', lastReceivedMs: 1700000000001 });
   assert.match(app.ids['usage-pop'].textContent, /37% used · 63% left/);
-  const stamp = new Date(1700000000000).toLocaleString();
-  assert.ok(app.ids['usage-pop'].textContent.includes(`Last quota report: ${stamp}`));
+  assert.doesNotMatch(app.ids['usage-pop'].textContent, /Last quota report/);
   app.emit('claude-usage-status', { state: 'connectedWithoutLimits', lastReceivedMs: 1700000000002 });
   assert.match(app.ids['usage-pop'].textContent, /no quota limits reported/);
   assert.match(app.ids['usage-pop'].textContent, /37% used · 63% left/);
-  assert.ok(app.ids['usage-pop'].textContent.includes(stamp));
 });
 test('startup renders reported Claude quota without waiting for another event', async () => {
   const app = await start({ status: { state: 'available', lastReceivedMs: 1700000000000 }, usage: [quota()] });
@@ -96,5 +94,29 @@ test('preserves Codex percentages and expired windows without asserting fresh qu
   const app = await start({ usage: [quota('codex'), quota('claude', 1)] });
   assert.equal(app.ids['usage-pop'].querySelectorAll('.u-pct').map(n => n.textContent).join('|'), '—|37%');
   assert.match(app.ids['usage-pop'].textContent, /window reset/);
-  assert.doesNotMatch(app.ids['usage-pop'].textContent, /63% left/);
+  assert.match(app.ids['usage-pop'].textContent, /37% used · 63% left/); // Codex shows used and left like Claude
+});
+
+const meter = (usedPercent, minsToReset) => ({ agent: 'codex', updatedMs: Date.now(), windows: [{ label: '5h', usedPercent, resetsAt: Date.now() + minsToReset * 60000, windowMins: 300 }] });
+
+test('a meter says only what was used and what is left, with no reset time or pace text', async () => {
+  const app = await start({ usage: [meter(9, 254)] });
+  const text = app.ids['usage-pop'].textContent;
+  assert.match(text, /9% used · 91% left/);
+  assert.doesNotMatch(text, /resets in|On pace|by reset|Not enough data|Steady/);
+  assert.equal(app.ids['usage-pop'].querySelectorAll('.u-fc').length, 0);
+});
+
+test('a warning appears only when the current pace will exhaust the quota before it resets', async () => {
+  const app = await start({ usage: [meter(90, 240)] });
+  const warn = app.ids['usage-pop'].querySelector('.u-fc');
+  assert.ok(warn, 'warning shown');
+  assert.match(warn.textContent, /run out/);
+  assert.doesNotMatch(app.ids['usage-pop'].textContent, /resets in|On pace/);
+});
+
+test('OpenCode is not part of the usage view while it is switched off', async () => {
+  const app = await start({ usage: [meter(9, 254)] });
+  assert.doesNotMatch(app.ids['usage-pop'].textContent, /OpenCode/);
+  assert.doesNotMatch(app.ids.view.textContent, /OpenCode statistics|Quota not exposed/);
 });

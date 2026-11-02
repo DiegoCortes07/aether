@@ -20,7 +20,10 @@ async function start(initial, live) {
     if (k === 'get_opencode_usage') { if (live) listeners.get('opencode-usage')({ payload: live }); return initial; }
     return k === 'get_recent' || k === 'get_usage' ? [] : k === 'get_claude_usage_status' ? { state: 'waitingForStatusline' } : '';
   } } };
-  vm.runInNewContext(readFileSync('ui/app.js', 'utf8'), {
+  // The OpenCode usage view is switched off in the shipped app; exercise it with the flag on.
+  const source = readFileSync('ui/app.js', 'utf8').replace('const SHOW_OPENCODE_USAGE = false', 'const SHOW_OPENCODE_USAGE = true');
+  assert.ok(source.includes('SHOW_OPENCODE_USAGE = true'), 'flag present in the shipped source');
+  vm.runInNewContext(source, {
     document: { body: new Node(), documentElement: new Node(), getElementById: k => ids[k], createElement: () => new Node(), querySelectorAll: () => [], addEventListener() {} },
     window: { __TAURI__: tauri }, location: { hash: '' }, console,
     localStorage: { getItem() {}, setItem() {} }, matchMedia: () => ({ matches: false }),
