@@ -17,10 +17,8 @@
   };
   const SOURCE_NAME = { 'gentle-shell': 'Gentle Shell' };
   const MAX_FEED = 300;
-  const MAX_ALL = 3000;
   const STALE_MS = 15 * 60 * 1000; // a session silent this long is shown as idle
   const MAX_LIVE_LINES = 3;
-  const LANE_WINDOWS = [[2, '2 min'], [5, '5 min'], [10, '10 min'], [30, '30 min']];
 
   // ===== helpers ================================================================
   const $ = (id) => document.getElementById(id);
@@ -46,10 +44,6 @@
     const s = Math.max(0, Math.floor(ms / 1000));
     return s < 60 ? `${s}s` : `${Math.floor(s / 60)}m ${pad(s % 60)}s`;
   };
-  const fmtClock = (ms) => {
-    const s = Math.max(0, Math.floor(ms / 1000));
-    return `${pad(Math.floor(s / 60))}:${pad(s % 60)}`;
-  };
   const fmtAgo = (ts) => {
     const s = Math.max(0, Math.round((Date.now() - ts) / 1000));
     if (s < 5) return 'just now';
@@ -58,7 +52,6 @@
     return `${Math.floor(s / 3600)}h ago`;
   };
   const baseName = (p) => (p ? p.split(/[\\/]/).filter(Boolean).pop() : '');
-  const hueOf = (id) => AGENTS.find((a) => a.id === id)?.hue || 'var(--muted)';
 
   // ===== message formatting ======================================================
   /** Category of a tool by name; drives its colour in every view. */
@@ -168,13 +161,16 @@
 
 
   // ===== data model ==============================================================
+  /** Running counters (exact, unlike the capped feed): what the Today strip adds up. */
+  function newStats() { return { turns: 0, workMs: 0, tools: 0, failed: 0 }; }
+  let firstTs = null; // first event this app run has seen
   // Per agent: sessions (live state), feed (ordered items), open (running tools by call id),
   // think (model-call spans). Views read this; they never own data.
   const store = new Map(AGENTS.map((meta) => [meta.id, {
-    meta, sessions: new Map(), total: 0, feed: [], open: new Map(), think: [], perms: [],
+    meta, sessions: new Map(), total: 0, feed: [], open: new Map(), perms: [], stats: newStats(),
   }]));
   const usage = new Map(); // agent id -> PlanUsage (5-hour and weekly windows)
-  const all = []; // lightweight copy of every event, for the sparkline and history drawer
+  const usageHist = new Map(); // 'agent|window' -> [{t, p}] readings since the window last reset
   const seen = new Set();
   let seq = 0;
   let curSrc = null; // source of the event being ingested
@@ -231,26 +227,14 @@
     return item;
   }
 
-  function closeThink(a, sid, ts) {
-    for (const t of a.think) if (t.sid === sid && t.end == null) t.end = ts;
-  }
-
   function updateFeed(a, s, ev) {
     const sid = ev.sessionId;
     switch (ev.kind) {
-      case 'prompt': pushItem(a, { type: 'prompt', ts: ev.ts, sid, text: ev.text }); closeThink(a, sid, ev.ts); break;
-      case 'model.call':
-        closeThink(a, sid, ev.ts);
-        if (ev.status !== 'ok') {
-          a.think.push({ id: `t${++seq}`, type: 'think', sid, start: ev.ts, end: null, model: ev.model });
-          if (a.think.length > 200) a.think.shift();
-        }
-        break;
+      case 'prompt': pushItem(a, { type: 'prompt', ts: ev.ts, sid, text: ev.text }); break;
       case 'message':
         pushItem(a, { type: 'message', ts: ev.ts, text: ev.text, detail: ev.detail, sub: ev.tool === 'subagent', model: ev.model });
         break;
       case 'tool.start': case 'subagent.start': {
-        closeThink(a, sid, ev.ts);
         const isSub = ev.kind === 'subagent.start';
         const it = pushItem(a, {
           type: 'tool', ts: ev.ts, end: null, status: 'pending', sid,
@@ -263,6 +247,8 @@
         break;
       }
       case 'tool.end': case 'subagent.end': {
+        a.stats.tools += 1;
+        if (ev.status === 'error') a.stats.failed += 1;
         const it = a.open.get(ev.callId || '');
         if (it) {
           it.end = ev.ts; it.status = ev.status || 'ok'; it.durationMs = ev.durationMs; it.rev++;
@@ -278,12 +264,13 @@
       }
       case 'permission.request': a.perms.push(pushItem(a, { type: 'ask', ts: ev.ts, tool: ev.tool, detail: ev.detail, resolved: false })); break;
       case 'turn.end': {
-        closeThink(a, sid, ev.ts);
         pushItem(a, { type: 'turn', ts: ev.ts, took: s.turnStart ? ev.ts - s.turnStart : null });
+        a.stats.turns += 1;
+        if (s.turnStart) a.stats.workMs += Math.max(0, ev.ts - s.turnStart);
+        s.turnStart = null; // a second Stop for the same prompt must not count twice
         break;
       }
-      case 'session.end': closeThink(a, sid, ev.ts); break;
-      case 'error': closeThink(a, sid, ev.ts); pushItem(a, { type: 'error', ts: ev.ts }); break;
+      case 'error': pushItem(a, { type: 'error', ts: ev.ts }); break;
       default: break;
     }
   }
@@ -294,8 +281,7 @@
     const a = store.get(ev.agent);
     if (!a) return;
     a.total += 1;
-    all.push({ ts: ev.ts, agent: ev.agent, kind: ev.kind, tool: ev.tool, detail: ev.detail });
-    if (all.length > MAX_ALL) all.shift();
+    firstTs = firstTs == null ? ev.ts : Math.min(firstTs, ev.ts);
     const s = trackSession(a, ev);
     curSrc = ev.source || null;
     updateFeed(a, s, ev);
@@ -476,256 +462,6 @@
     };
   })();
 
-  // ===== view: lanes =============================================================
-  const lanes = (() => {
-    let root; let selected = null; let windowMin = Number(localStorage.getItem('laneWindow')) || 5;
-
-    function pack(items) {
-      const rows = [];
-      for (const it of items) {
-        let r = rows.findIndex((last) => last <= it.t0);
-        if (r < 0) { r = rows.length; rows.push(0); }
-        rows[r] = it.t1;
-        it.row = r;
-      }
-      return Math.max(1, rows.length);
-    }
-
-    function findSelected() {
-      if (!selected) return null;
-      for (const a of store.values()) {
-        const f = a.feed.find((i) => i.id === selected) || a.think.find((i) => i.id === selected);
-        if (f) return { a, it: f };
-      }
-      return null;
-    }
-
-    function detailNode() {
-      const box = el('div', 'detail');
-      const sel = findSelected();
-      if (!sel) { box.append(el('p', 'detail-empty', 'Click a bar or a diamond to see what it was.')); return box; }
-      const { a, it } = sel;
-      const dl = el('dl');
-      const row = (k, v) => { if (v) { dl.append(el('dt', 'k', k), el('dd', '', v)); } };
-      row('Agent', a.meta.label);
-      if (it.type === 'tool') {
-        row('Tool', it.tool);
-        row('What', it.detail);
-        row('Started', fmtTime(it.ts));
-        row('Took', it.end ? fmtDur(it.durationMs ?? it.end - it.ts) : `${fmtElapsed(Date.now() - it.ts)} so far`);
-        row('Result', it.status === 'pending' ? 'running' : it.status);
-      } else if (it.type === 'think') {
-        row('Model call', it.model || 'model');
-        row('Started', fmtTime(it.start));
-        row('Took', it.end ? fmtElapsed(it.end - it.start) : `${fmtElapsed(Date.now() - it.start)} so far`);
-      } else if (it.type === 'message') {
-        row('Wrote', fmtTime(it.ts));
-        if (it.model) row('Model', it.model);
-        dl.append(el('p', 'says', it.text || `${it.detail || 'text'} (hidden — turn on “Show text”)`));
-      }
-      box.append(dl);
-      return box;
-    }
-
-    function draw() {
-      const now = Date.now();
-      const win = windowMin * 60000;
-      const t0 = now - win;
-      const pct = (t) => `${Math.max(0, Math.min(100, ((t - t0) / win) * 100))}%`;
-      const wrap = root.querySelector('.lane-wrap');
-      const keepScroll = wrap.scrollTop;
-      const laneNodes = [];
-
-      for (const a of store.values()) {
-        const items = [];
-        for (const it of a.feed) {
-          if (it.type !== 'tool') continue;
-          const end = it.end ?? now;
-          if (end < t0) continue;
-          items.push({ it, t0: Math.max(it.ts, t0), t1: end, kind: 'tool' });
-        }
-        for (const t of a.think) {
-          const end = t.end ?? now;
-          if (end < t0) continue;
-          items.push({ it: t, t0: Math.max(t.start, t0), t1: end, kind: 'think' });
-        }
-        items.sort((x, y) => x.t0 - y.t0);
-        const rows = pack(items);
-        const lane = el('div', 'lane');
-        lane.style.setProperty('--hue', a.meta.hue);
-        const label = el('div', 'lane-label');
-        label.append(lamp(agentNow(a).state, a.meta.hue), el('span', '', a.meta.label));
-        const track = el('div', 'track');
-        track.style.height = `${rows * 28 + 24}px`;
-
-        for (const x of items) {
-          const b = el('button', 'bar');
-          b.type = 'button';
-          b.dataset.id = x.it.id;
-          if (selected === x.it.id) b.dataset.sel = '1';
-          b.style.left = pct(x.t0);
-          b.style.width = `calc(${pct(x.t1)} - ${pct(x.t0)})`;
-          b.style.top = `${18 + x.row * 28}px`;
-          if (x.kind === 'think') {
-            b.classList.add('think');
-            b.textContent = 'thinking';
-          } else {
-            b.textContent = `${x.it.tool || 'tool'} ${x.it.detail || ''}`.trim();
-            b.title = b.textContent;
-            if (x.it.end == null) b.classList.add('running');
-            if (x.it.status === 'error') b.classList.add('fail');
-          }
-          track.append(b);
-        }
-        for (const it of a.feed) {
-          if (it.type !== 'message' || it.ts < t0) continue;
-          const m = el('button', 'mk');
-          m.type = 'button';
-          m.dataset.id = it.id;
-          m.title = it.text ? it.text.slice(0, 80) : 'wrote text';
-          if (selected === it.id) m.dataset.sel = '1';
-          m.style.left = pct(it.ts);
-          m.style.top = '5px';
-          track.append(m);
-        }
-        lane.append(label, track);
-        laneNodes.push(lane);
-      }
-
-      const axis = el('div', 'axis');
-      for (let i = 0; i <= 5; i++) {
-        const ms = win - (win / 5) * i;
-        const sp = el('span', '', i === 5 ? 'now' : `-${ms < 120000 ? Math.round(ms / 1000) + 's' : Math.round(ms / 60000) + 'm'}`);
-        sp.style.left = `${i * 20}%`;
-        axis.append(sp);
-      }
-      wrap.replaceChildren(...laneNodes);
-      wrap.scrollTop = keepScroll;
-      const old = root.querySelector('.axis');
-      old.replaceWith(axis);
-      const det = root.querySelector('.detail');
-      det.replaceWith(detailNode());
-    }
-
-    return {
-      mount(r) {
-        root = el('div', 'lanes');
-        const bar = el('div', 'lanes-bar');
-        const sel = el('select');
-        sel.setAttribute('aria-label', 'Time window');
-        for (const [m, label] of LANE_WINDOWS) {
-          const o = el('option', '', label); o.value = String(m); if (m === windowMin) o.selected = true; sel.append(o);
-        }
-        sel.addEventListener('change', () => { windowMin = Number(sel.value); localStorage.setItem('laneWindow', sel.value); draw(); });
-        bar.append(document.createTextNode('Showing the last '), sel, document.createTextNode(' · bars grow while a tool runs'));
-        root.append(bar, el('div', 'axis'), el('div', 'lane-wrap'), el('div', 'detail'));
-        root.addEventListener('pointerdown', (e) => {
-          if (e.target.closest('select')) return;
-          const t = e.target.closest('[data-id]');
-          selected = t ? t.dataset.id : null;
-          draw();
-        });
-        r.replaceChildren(root);
-        draw();
-      },
-      update: () => draw(),
-      tick: () => draw(),
-    };
-  })();
-
-  // ===== view: board =============================================================
-  const board = (() => {
-    let root; let drawerOpen = false; let refs = [];
-
-    function sparkline(agentId, hue) {
-      const sp = el('span', 'spark');
-      sp.style.setProperty('--hue', hue);
-      const now = Date.now();
-      const counts = new Array(20).fill(0);
-      for (const e of all) {
-        if (e.agent !== agentId) continue;
-        const idx = 19 - Math.floor((now - e.ts) / 15000);
-        if (idx >= 0 && idx < 20) counts[idx] += 1;
-      }
-      for (const n of counts) {
-        const i = el('i'); i.dataset.n = String(n); i.style.height = `${Math.min(24, 2 + n * 5)}px`; sp.append(i);
-      }
-      return sp;
-    }
-
-    function sentenceFor(now) {
-      const first = now.lines[0];
-      if (now.state === 'none') return ['No signal yet'];
-      if (first) {
-        if (first.cls === 'wait') return ['Needs you: ', el('span', 'cmd', first.label.replace('waiting for you: ', ''))];
-        if (first.cls === 'think') return ['Thinking…'];
-        return ['Running ', el('span', 'cmd', first.label)];
-      }
-      return [now.latest ? `Idle since ${fmtAgo(now.latest.ts)}` : 'Idle'];
-    }
-
-    function drawerNode() {
-      const d = el('aside', 'drawer');
-      d.append(el('h2', '', 'History'));
-      for (const e of all.slice(-80).reverse()) {
-        const r = el('div', 'hist');
-        r.style.setProperty('--hue', hueOf(e.agent));
-        const w = el('span', 'w');
-        w.append(el('b', '', AGENTS.find((a) => a.id === e.agent)?.label || e.agent),
-          document.createTextNode(`${KIND_TEXT[e.kind] || e.kind}${e.tool ? ' · ' + e.tool : ''}${e.detail ? ' ' + e.detail : ''}`));
-        r.append(el('span', 't', fmtTime(e.ts)), w);
-        d.append(r);
-      }
-      if (!all.length) d.append(el('p', 'detail-empty', 'No activity yet.'));
-      return d;
-    }
-
-    function draw() {
-      const oldScroll = root.querySelector('.drawer')?.scrollTop || 0;
-      refs = [];
-      const main = el('div', 'board-main');
-      for (const a of store.values()) {
-        const now = agentNow(a);
-        const row = el('div', 'brow');
-        row.dataset.state = now.state;
-        row.style.setProperty('--hue', a.meta.hue);
-        const timer = el('div', 'timer', now.lines[0] ? fmtClock(Date.now() - now.lines[0].since) : '');
-        const sentence = el('div', 'now');
-        sentence.replaceChildren(...sentenceFor(now));
-        row.append(lamp(now.state, a.meta.hue), el('div', 'who', a.meta.label), timer, sentence);
-        const meta = el('div', 'meta');
-        meta.append(sparkline(a.meta.id, a.meta.hue),
-          el('span', '', `${a.total} ${a.total === 1 ? 'event' : 'events'}${now.lines.length > 1 ? ` · ${now.lines.length} running` : ''}`));
-        row.append(meta);
-        main.append(row);
-        refs.push({ a, timer, sentence });
-      }
-      const foot = el('div', 'board-foot');
-      const btn = el('button', 'btn', drawerOpen ? 'Hide history' : 'History');
-      btn.type = 'button';
-      btn.setAttribute('aria-pressed', String(drawerOpen));
-      btn.addEventListener('click', () => { drawerOpen = !drawerOpen; draw(); });
-      foot.append(btn);
-      main.append(foot);
-      root.replaceChildren(main, ...(drawerOpen ? [drawerNode()] : []));
-      const dr = root.querySelector('.drawer');
-      if (dr) dr.scrollTop = oldScroll;
-    }
-
-    return {
-      mount(r) { root = el('div', 'board'); r.replaceChildren(root); draw(); },
-      update: () => draw(),
-      // Only text changes between events, so the controls are never rebuilt under the pointer.
-      tick() {
-        for (const r of refs) {
-          const now = agentNow(r.a);
-          r.timer.textContent = now.lines[0] ? fmtClock(Date.now() - now.lines[0].since) : '';
-          r.sentence.replaceChildren(...sentenceFor(now));
-        }
-      },
-    };
-  })();
-
   // ===== plan usage =============================================================
   const fmtIn = (ms) => {
     const m = Math.max(0, Math.round(ms / 60000));
@@ -734,6 +470,91 @@
     if (h < 48) return `${h}h ${pad(m % 60)}m`;
     return `${Math.floor(h / 24)}d ${h % 24}h`;
   };
+
+  /** Keeps the readings of each window so a burn rate can be worked out. */
+  function recordUsage(u) {
+    for (const w of u.windows) {
+      const key = `${u.agent}|${w.label}`;
+      let arr = usageHist.get(key) || [];
+      const last = arr[arr.length - 1];
+      if (last && w.usedPercent < last.p - 3) arr = []; // the window reset
+      const t = u.updatedMs || Date.now();
+      if (!(last && last.p === w.usedPercent && t - last.t < 45000)) {
+        arr.push({ t, p: w.usedPercent });
+        arr.sort((r1, r2) => r1.t - r2.t); // readings can arrive out of order
+      }
+      if (arr.length > 500) arr.splice(0, arr.length - 500);
+      usageHist.set(key, arr);
+    }
+  }
+
+  /**
+   * What the current pace means for this window. Short windows use the recent burn rate
+   * (last 30 min of readings); otherwise the average pace since the window started.
+   * Returns { text, level, rate (percent per ms) | null, hist, start, end, etaMs }.
+   */
+  function forecastFor(agentId, w, now) {
+    if (!w.resetsAt || w.resetsAt <= now || !w.windowMins) return null;
+    const total = w.windowMins * 60000;
+    const start = w.resetsAt - total;
+    const toReset = w.resetsAt - now;
+    const hist = (usageHist.get(`${agentId}|${w.label}`) || []).filter((r) => r.t >= start);
+    const base = { hist, start, end: w.resetsAt, rate: null, etaMs: null };
+    if (w.usedPercent >= 100) return { ...base, text: 'Limit reached', level: 'high' };
+
+    let rate = null;
+    let recent = false;
+    if (hist.length >= 2) {
+      const last = hist[hist.length - 1];
+      const first = hist.find((r) => last.t - r.t <= 30 * 60000) || hist[0];
+      const dt = last.t - first.t;
+      if (dt >= 4 * 60000) {
+        recent = true;
+        rate = Math.max(0, (last.p - first.p) / dt);
+      }
+    }
+    if (rate == null) {
+      const elapsed = total - toReset;
+      if (elapsed > total * 0.03 && w.usedPercent > 0) rate = w.usedPercent / elapsed;
+    }
+    if (rate == null) return { ...base, text: 'Not enough data yet', level: 'ok' };
+    if (recent && rate === 0) return { ...base, rate: 0, text: 'Steady, no recent use', level: 'ok' };
+
+    const etaMs = (100 - w.usedPercent) / rate;
+    if (etaMs < toReset) return { ...base, rate, etaMs, text: `At this pace you hit 100% in ${fmtIn(etaMs)}`, level: 'high' };
+    const projected = Math.min(99, w.usedPercent + rate * toReset);
+    return { ...base, rate, text: `On pace for ~${Math.round(projected)}% by reset`, level: projected >= 80 ? 'mid' : 'ok' };
+  }
+
+  const SVG_NS = 'http://www.w3.org/2000/svg';
+  function svgEl(tag, attrs, cls) {
+    const n = document.createElementNS(SVG_NS, tag);
+    for (const [k, v] of Object.entries(attrs || {})) n.setAttribute(k, String(v));
+    if (cls) n.setAttribute('class', cls);
+    return n;
+  }
+
+  /** The window as a small chart: readings so far and, dashed, where the current pace leads. */
+  function sparkNode(fc, w, now) {
+    if (!fc || fc.hist.length < 2) return null;
+    const W = 300;
+    const H = 38;
+    const total = fc.end - fc.start;
+    const x = (t) => Math.max(0, Math.min(W, ((t - fc.start) / total) * W));
+    const y = (p) => H - (Math.max(0, Math.min(100, p)) / 100) * H;
+    const svg = svgEl('svg', { viewBox: `0 0 ${W} ${H}`, preserveAspectRatio: 'none' }, 'u-spark');
+    svg.append(svgEl('rect', { x: 0, y: 0, width: W, height: H, rx: 4 }, 'sp-bg'));
+    svg.append(svgEl('line', { x1: 0, x2: W, y1: 1, y2: 1 }, 'sp-cap'));
+    svg.append(svgEl('polyline', { points: fc.hist.map((r) => `${x(r.t).toFixed(1)},${y(r.p).toFixed(1)}`).join(' ') }, 'sp-line'));
+    const last = fc.hist[fc.hist.length - 1];
+    if (fc.rate) {
+      const toX = fc.etaMs != null && fc.etaMs < fc.end - now ? x(now + fc.etaMs) : x(fc.end);
+      const toP = fc.etaMs != null && fc.etaMs < fc.end - now ? 100 : Math.min(100, w.usedPercent + fc.rate * (fc.end - now));
+      svg.append(svgEl('line', { x1: x(last.t), y1: y(last.p), x2: toX, y2: y(toP) }, 'sp-proj'));
+    }
+    svg.append(svgEl('circle', { cx: x(last.t), cy: y(last.p), r: 2.6 }, 'sp-dot'));
+    return svg;
+  }
 
   /** One meter per window; `compact` drops the agent heading (used inside the Thread rail). */
   function usageNode(compact) {
@@ -768,6 +589,14 @@
         bar.append(fill);
         const left = expired ? 'window reset' : w.resetsAt ? `resets in ${fmtIn(w.resetsAt - now)}` : '';
         row.append(el('span', 'u-lbl', w.label), el('span', 'u-pct', expired ? '—' : `${Math.round(w.usedPercent)}%`), bar, el('span', 'u-left', left));
+        const fc = forecastFor(meta.id, w, now);
+        if (fc) {
+          const f = el('span', 'u-fc', fc.text);
+          f.dataset.level = fc.level;
+          row.append(f);
+          const sp = sparkNode(fc, w, now);
+          if (sp) row.append(sp);
+        }
         sec.append(row);
       }
       box.append(sec);
@@ -799,9 +628,13 @@
   // a rail on the right keeps the state of each agent. Only changed data rebuilds the DOM,
   // timers tick in place so text stays selectable.
   const thread = (() => {
-    let root; let scroller; let railBox; const unfolded = new Set();
+    let root; let scroller; let railBox; let todayBox; let tickN = 0;
+    const unfolded = new Set();
+    let itemGroup = new Map(); // feed item id -> id of the group that shows it
+    let lastGroups = [];
 
     function buildGroups() {
+      itemGroup = new Map();
       const merged = [];
       for (const a of store.values()) for (const it of a.feed) merged.push({ a, it });
       merged.sort((x, y) => x.it.ts - y.it.ts);
@@ -815,6 +648,7 @@
           openBy.set(a, cur);
           if (it.type === 'prompt') cur.prompt = it;
         }
+        itemGroup.set(it.id, cur.id);
         if (it.type === 'message') cur.msgs.push(it);
         else if (it.type === 'tool' && it.status !== 'pending') cur.tools.push(it);
         else if (it.type === 'ask') cur.asks.push(it);
@@ -839,6 +673,7 @@
 
     function renderGroup(g) {
       const wrap = el('div', 'tg');
+      wrap.dataset.gid = g.id;
       wrap.style.setProperty('--hue', g.a.meta.hue);
       const head = el('div', 'th');
       const who = el('b');
@@ -916,11 +751,151 @@
       return wrap;
     }
 
+    // ---- Today: running totals across every agent ----
+    function liveWorkMs(a) {
+      let ms = 0;
+      for (const s of a.sessions.values()) {
+        if (effectiveState(s) !== 'idle' && s.turnStart) ms += Math.min(Date.now() - s.turnStart, 4 * 3600e3);
+      }
+      return ms;
+    }
+
+    function todayNode() {
+      const box = el('div', 'today');
+      const head = el('div', 'td-head');
+      head.append(el('b', '', 'Today'));
+      if (firstTs != null) {
+        const d = new Date(firstTs);
+        const sameDay = d.toDateString() === new Date().toDateString();
+        head.append(el('span', 'td-since', `since ${sameDay ? '' : d.toLocaleDateString([], { weekday: 'short' }) + ' '}${fmtHM(firstTs)}`));
+      }
+      box.append(head);
+      let turns = 0; let tools = 0; let failed = 0; let work = 0;
+      const per = [];
+      for (const a of store.values()) {
+        const w = a.stats.workMs + liveWorkMs(a);
+        turns += a.stats.turns; tools += a.stats.tools; failed += a.stats.failed; work += w;
+        if (w > 0) per.push({ a, w });
+      }
+      if (!turns && !tools && !work) {
+        box.append(el('p', 'td-none', 'Nothing yet. Totals appear as agents work.'));
+        return box;
+      }
+      const metrics = el('div', 'td-metrics');
+      const m = (value, label, bad) => {
+        const n = el('div', 'td-m');
+        if (bad) n.dataset.level = 'bad';
+        n.append(el('b', '', value), el('span', '', label));
+        return n;
+      };
+      metrics.append(
+        m(String(turns), turns === 1 ? 'turn' : 'turns'),
+        m(work ? fmtElapsed(work) : '0s', 'working'),
+        m(String(tools), tools === 1 ? 'tool' : 'tools'),
+        m(String(failed), tools ? `failed · ${Math.round((failed / tools) * 100)}%` : 'failed', failed > 0),
+      );
+      box.append(metrics);
+      if (per.length) {
+        const total = per.reduce((s, p) => s + p.w, 0);
+        const bar = el('div', 'td-split');
+        const legend = el('div', 'td-legend');
+        for (const p of per.sort((x, y) => y.w - x.w)) {
+          const seg = el('i');
+          seg.style.width = `${(p.w / total) * 100}%`;
+          seg.style.setProperty('--hue', p.a.meta.hue);
+          bar.append(seg);
+          const lg = el('span', '', `${p.a.meta.label} ${fmtElapsed(p.w)}`);
+          lg.style.setProperty('--hue', p.a.meta.hue);
+          legend.append(lg);
+        }
+        box.append(bar, legend);
+      }
+      return box;
+    }
+
+    // ---- Attention: what needs a look ----
+    function attentionItems() {
+      const now = Date.now();
+      const out = [];
+      for (const a of store.values()) {
+        for (const it of a.feed) {
+          if (it.type === 'tool' && it.status === 'error' && now - (it.end || it.ts) < 30 * 60000) {
+            out.push({ kind: 'failed', rank: 1, a, id: it.id, ts: it.end || it.ts, label: `${it.tool || 'tool'} ${it.detail || ''}`.trim(), sub: it.durationMs ? `failed after ${fmtDur(it.durationMs)}` : 'failed' });
+          } else if (it.type === 'error' && now - it.ts < 30 * 60000) {
+            out.push({ kind: 'failed', rank: 1, a, id: it.id, ts: it.ts, label: 'Something went wrong', sub: 'error' });
+          }
+        }
+        for (const p of a.perms) {
+          out.push({ kind: 'wait', rank: 0, a, id: p.id, ts: p.ts, since: p.ts, label: `${p.tool || ''} ${p.detail || ''}`.trim(), sub: 'waiting for you' });
+        }
+        for (const l of agentNow(a).lines) {
+          if (!l.cls && now - l.since > 120000) {
+            out.push({ kind: 'slow', rank: 2, a, id: null, ts: l.since, since: l.since, label: l.label, sub: 'still running' });
+          }
+        }
+      }
+      out.sort((x, y) => x.rank - y.rank || y.ts - x.ts);
+      return out.slice(0, 8);
+    }
+
+    function attentionNode() {
+      const items = attentionItems();
+      const box = el('div', 'att');
+      const h = el('h2', '', 'Attention');
+      if (items.length) h.append(el('span', 'att-badge', String(items.length)));
+      box.append(h);
+      if (!items.length) {
+        box.append(el('p', 'att-none', 'All clear. Nothing needs you right now.'));
+        return box;
+      }
+      for (const it of items) {
+        const row = el('button', 'att-row');
+        row.type = 'button';
+        row.dataset.kind = it.kind;
+        if (it.id) row.dataset.jump = it.id;
+        row.dataset.agent = it.a.meta.id;
+        row.style.setProperty('--hue', it.a.meta.hue);
+        const ic = el('i', 'att-ic', it.kind === 'failed' ? '✕' : it.kind === 'wait' ? '◆' : '◷');
+        const main = el('span', 'att-main');
+        main.append(el('b', 'att-ag', it.a.meta.label), document.createTextNode(it.label));
+        main.title = it.label;
+        const sub = el('span', 'att-sub');
+        if (it.since) {
+          const t = el('span', 'att-el', fmtElapsed(Date.now() - it.since));
+          t.dataset.since = String(it.since);
+          sub.append(document.createTextNode(`${it.sub} · `), t);
+        } else {
+          sub.textContent = `${it.sub} · ${fmtAgo(it.ts)}`;
+        }
+        row.append(ic, main, sub);
+        box.append(row);
+      }
+      return box;
+    }
+
+    /** Scrolls to the chat that shows this item (unfolding its tools) and flashes it. */
+    function jumpTo(itemId, agentId) {
+      let gid = itemId ? itemGroup.get(itemId) : null;
+      if (!gid && agentId) {
+        const g = [...lastGroups].reverse().find((x) => x.a.meta.id === agentId);
+        gid = g && g.id;
+      }
+      if (!gid) return;
+      if (itemId) unfolded.add(gid);
+      draw();
+      const node = scroller.querySelector(`[data-gid="${gid}"]`);
+      if (!node) return;
+      node.scrollIntoView({ block: 'center', behavior: 'smooth' });
+      node.classList.add('flash');
+      setTimeout(() => node.classList.remove('flash'), 1600);
+    }
+
     function draw() {
       const stick = scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight < 60;
       const keep = scroller.scrollTop;
       const nodes = [];
       const groups = buildGroups();
+      lastGroups = groups;
       for (const g of groups) {
         nodes.push(renderGroup(g));
         if (g.closed) nodes.push(el('div', 'tturn', `turn finished${g.took ? ' · ' + fmtElapsed(g.took) : ''}`));
@@ -928,6 +903,7 @@
       if (!groups.length) nodes.push(el('p', 'tempty', 'Nothing yet. Start an agent and what it does will show up here.'));
       scroller.replaceChildren(...nodes);
       scroller.scrollTop = stick ? scroller.scrollHeight : keep;
+      todayBox.replaceChildren(todayNode());
       drawRail();
     }
 
@@ -943,8 +919,9 @@
         r.append(lamp(now.state, a.meta.hue), el('span', 'nm', a.meta.label), t, el('span', 'st', phraseFor(now)));
         rows.push(r);
       }
+      rows.push(attentionNode());
       if (usage.size) {
-        rows.push(el('h2', 'u-title', 'Plan usage'));
+        rows.push(el('h2', 'u-title', 'Limits'));
         rows.push(usageNode(true));
       }
       railBox.replaceChildren(...rows);
@@ -953,9 +930,16 @@
     return {
       mount(r) {
         root = el('div', 'thread');
+        const main = el('div', 'tmain');
+        todayBox = el('div', 'today-wrap');
         scroller = el('div', 'tscroll');
         railBox = el('aside', 'rail');
-        root.append(scroller, railBox);
+        main.append(todayBox, scroller);
+        root.append(main, railBox);
+        railBox.addEventListener('pointerdown', (e) => {
+          const b = e.target.closest('[data-jump], [data-agent]');
+          if (b && b.classList.contains('att-row')) jumpTo(b.dataset.jump || null, b.dataset.agent);
+        });
         // pointerdown, not click: a redraw between press and release must not swallow it
         scroller.addEventListener('pointerdown', (e) => {
           const p = e.target.closest('[data-pid]');
@@ -980,6 +964,9 @@
       tick() {
         const now = Date.now();
         for (const n of root.querySelectorAll('[data-since]')) n.textContent = fmtElapsed(now - Number(n.dataset.since));
+        todayBox.replaceChildren(todayNode()); // working time keeps counting
+        tickN += 1;
+        if (tickN % 30 === 0) drawRail(); // every ~15 s: "resets in", attention ages
       },
     };
   })();
@@ -1116,8 +1103,8 @@
   })();
 
   // ===== shell: views, theme, wiring =============================================
-  const views = { thread, columns, lanes, board, compact };
-  const FULL_VIEWS = ['thread', 'columns', 'lanes', 'board'];
+  const views = { thread, columns, compact };
+  const FULL_VIEWS = ['thread', 'columns'];
   let current = null;
   let lastFull = localStorage.getItem('view');
   if (!FULL_VIEWS.includes(lastFull)) lastFull = 'thread';
@@ -1161,9 +1148,9 @@
 
   function resetAll() {
     for (const a of store.values()) {
-      a.sessions.clear(); a.total = 0; a.feed = []; a.open.clear(); a.think = []; a.perms = [];
+      a.sessions.clear(); a.total = 0; a.feed = []; a.open.clear(); a.perms = []; a.stats = newStats();
     }
-    all.length = 0; seen.clear(); buffered = [];
+    seen.clear(); buffered = []; firstTs = null; usageHist.clear();
     views[current]?.mount($('view'));
   }
 
@@ -1219,8 +1206,8 @@
     await tauri.event.listen('agent-event', (e) => onLive(e.payload));
     // The glass window was closed (button or window controls): come back to the last full view.
     await tauri.event.listen('glass-closed', () => setView(lastFull));
-    await tauri.event.listen('usage-update', (e) => { usage.set(e.payload.agent, e.payload); drawUsagePop(); schedule(); });
-    for (const u of await tauri.core.invoke('get_usage')) usage.set(u.agent, u);
+    await tauri.event.listen('usage-update', (e) => { usage.set(e.payload.agent, e.payload); recordUsage(e.payload); drawUsagePop(); schedule(); });
+    for (const u of await tauri.core.invoke('get_usage')) { usage.set(u.agent, u); recordUsage(u); }
     drawUsagePop();
     const recent = await tauri.core.invoke('get_recent');
     for (const ev of recent) ingest(ev);

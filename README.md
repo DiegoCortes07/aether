@@ -59,6 +59,19 @@ the response is complete, so a model call shows as "thinking" from your prompt (
 result) until the reply lands, and a tool shows as running from the moment its call is written.
 Set `AGENT_RADAR_GENTLE_SHELL_DIR` to watch a different folder.
 
+## What the Thread screen adds up
+
+- **Today** (strip on top): turns, time the agents spent working, tools run and how many failed, plus
+  how the working time splits between agents. Counters are kept by the app since it opened ("since 00:28"),
+  not stored on disk.
+- **Attention** (right column): the things worth a look, newest first and with "needs you" on top.
+  Tools that failed in the last 30 minutes, agents waiting for you, and commands still running after
+  2 minutes. Click one to jump to its chat; a failed tool unfolds so you see which one it was.
+- **Limits** (right column): each window with a forecast. Short windows use the burn rate of the last
+  30 minutes of readings; otherwise the average pace since the window started. It says either
+  "On pace for ~63% by reset" or "At this pace you hit 100% in 1h 33m", and draws the readings so far
+  with the projection dashed. The first reading after startup has no history, so it uses the average pace.
+
 ## Plan usage (5-hour and weekly limits)
 
 Open **Usage** in the header; the Thread view also lists it under the agents. Windows near the limit
@@ -89,13 +102,11 @@ Switch from the header; your choice is remembered. Light and dark themes are ava
 |---|---|
 | **Thread** (default) | One conversation mixing every agent. What the model says is set in serif; tools are folded into a chip such as "4 tools · 38 s" (click to unfold). Running work shows as a live chip with a timer, a permission request as an amber block, and a rail on the right keeps each agent's state. |
 | **Columns** | One column per agent. Serif for what the model says, mono for what it does, the running item pinned at the bottom. Agents with no signal shrink. |
-| **Lanes** | A time axis with one lane per agent. Running tools are bars that grow live; click a bar or a diamond (a message) to see its detail. Window: 2, 5, 10 or 30 minutes. |
-| **Board** | One big row per agent: what it is doing now, a timer and a 5-minute activity sparkline. History opens in a side drawer. |
 | **Glass** | A small floating panel in its own window: transparent, borderless and always on top, in the top-right corner. A pill shows one dot per agent and the most relevant sentence; hover (or click) opens the full list. A short notice appears when an agent needs you. "Open full view" closes it and brings the main window back. |
 
 The Glass look is a translucent surface drawn by the page. Windows can only blur behind rectangular windows, so there is no real desktop blur behind the rounded pill.
 
-Fonts are bundled in `ui/fonts` (Instrument Sans, Source Serif 4, Geist Mono, Barlow Condensed;
+Fonts are bundled in `ui/fonts` (Instrument Sans, Source Serif 4, Geist Mono;
 all SIL Open Font License) so the app works offline.
 
 ## What you see live
