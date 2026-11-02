@@ -60,6 +60,89 @@
   const baseName = (p) => (p ? p.split(/[\\/]/).filter(Boolean).pop() : '');
   const hueOf = (id) => AGENTS.find((a) => a.id === id)?.hue || 'var(--muted)';
 
+  // ===== message formatting ======================================================
+  /** Category of a tool by name; drives its colour in every view. */
+  function toolKind(name) {
+    const n = String(name || '').toLowerCase();
+    if (/^(bash|shell|powershell|cmd|exec|run)/.test(n)) return 'run';
+    if (/^(read|grep|glob|find|ls|search|websearch|webfetch|fetch|web_)/.test(n) || n.startsWith('codegraph')) return 'read';
+    if (/^(edit|write|multiedit|notebookedit|apply_patch|patch)/.test(n)) return 'write';
+    if (/^(task|subagent|agent|gentle_)/.test(n)) return 'agent';
+    if (/^(mem_|todo|engram)/.test(n)) return 'mem';
+    return 'other';
+  }
+
+  const INLINE = /(`[^`\n]+`)|(\*\*[^*\n]+\*\*)|(__[^_\n]+__)|(\[[^\]\n]+\]\([^)\s]+\))|(\*[^*\s][^*\n]*?\*)/g;
+
+  function renderInline(text, parent) {
+    let last = 0;
+    let m;
+    INLINE.lastIndex = 0;
+    while ((m = INLINE.exec(text))) {
+      if (m.index > last) parent.append(document.createTextNode(text.slice(last, m.index)));
+      const tok = m[0];
+      if (m[1]) parent.append(el('code', 'md-code', tok.slice(1, -1)));
+      else if (m[2] || m[3]) parent.append(el('strong', '', tok.slice(2, -2)));
+      else if (m[4]) parent.append(el('span', 'md-link', /^\[([^\]]+)\]/.exec(tok)[1])); // never a real link
+      else parent.append(el('em', '', tok.slice(1, -1)));
+      last = m.index + tok.length;
+    }
+    if (last < text.length) parent.append(document.createTextNode(text.slice(last)));
+  }
+
+  /** Paragraphs, headings, lists, quotes and fenced code; inline code, bold and italics. */
+  function renderMarkdown(text) {
+    const rootNode = el('div', 'md');
+    const lines = String(text).replace(/\r/g, '').split('\n');
+    const bullet = /^\s*[-*•]\s+/;
+    const numbered = /^\s*\d+[.)]\s+/;
+    const special = (l) => /^```/.test(l) || /^#{1,4}\s/.test(l) || bullet.test(l) || numbered.test(l) || /^>\s?/.test(l);
+    let i = 0;
+    while (i < lines.length) {
+      const line = lines[i];
+      if (/^```/.test(line)) {
+        const code = [];
+        i += 1;
+        while (i < lines.length && !/^```/.test(lines[i])) { code.push(lines[i]); i += 1; }
+        i += 1;
+        const pre = el('pre', 'md-pre');
+        pre.append(el('code', '', code.join('\n')));
+        rootNode.append(pre);
+      } else if (/^#{1,4}\s/.test(line)) {
+        const h = el('div', 'md-h');
+        renderInline(line.replace(/^#+\s+/, ''), h);
+        rootNode.append(h);
+        i += 1;
+      } else if (bullet.test(line) || numbered.test(line)) {
+        const re = numbered.test(line) ? numbered : bullet;
+        const list = el(re === numbered ? 'ol' : 'ul', 'md-list');
+        while (i < lines.length && re.test(lines[i])) {
+          const li = el('li');
+          renderInline(lines[i].replace(re, ''), li);
+          list.append(li);
+          i += 1;
+        }
+        rootNode.append(list);
+      } else if (/^>\s?/.test(line)) {
+        const parts = [];
+        while (i < lines.length && /^>\s?/.test(lines[i])) { parts.push(lines[i].replace(/^>\s?/, '')); i += 1; }
+        const q = el('blockquote', 'md-quote');
+        renderInline(parts.join('\n'), q);
+        rootNode.append(q);
+      } else if (!line.trim()) {
+        i += 1;
+      } else {
+        const para = [];
+        while (i < lines.length && lines[i].trim() && (para.length === 0 || !special(lines[i]))) { para.push(lines[i]); i += 1; }
+        const p = el('p', 'md-p');
+        renderInline(para.join('\n'), p);
+        rootNode.append(p);
+      }
+    }
+    return rootNode;
+  }
+
+
   // ===== data model ==============================================================
   // Per agent: sessions (live state), feed (ordered items), open (running tools by call id),
   // think (model-call spans). Views read this; they never own data.
@@ -247,18 +330,19 @@
     function renderItem(it, hue) {
       switch (it.type) {
         case 'message': {
-          const n = el('p', 'msg' + (it.sub ? ' sub' : ''));
-          if (it.text) n.textContent = it.text;
+          const n = el('div', 'msg' + (it.sub ? ' sub' : ''));
+          if (it.text) n.append(renderMarkdown(it.text));
           else { n.classList.add('hint'); n.textContent = `${it.detail || 'text'} written (hidden — turn on “Show message text”)`; }
           return n;
         }
         case 'tool': {
           const n = el('div', 'tool');
           n.dataset.status = it.status;
+          n.dataset.k = toolKind(it.tool);
           n.style.setProperty('--hue', hue);
           const ic = el('span', 'ic', it.status === 'ok' ? '✓' : it.status === 'error' ? '✕' : '');
           const tx = el('span', 'tx');
-          tx.append(el('b', '', it.tool || 'tool'), document.createTextNode(it.detail || ''));
+          tx.append(el('b', 'tn', it.tool || 'tool'), document.createTextNode(it.detail || ''));
           tx.title = `${it.tool || ''} ${it.detail || ''}`.trim();
           const dur = el('span', 'dur', it.status === 'pending' ? fmtElapsed(Date.now() - it.ts) : fmtDur(it.durationMs));
           n.append(ic, tx, dur);
@@ -722,13 +806,20 @@
       const wrap = el('div', 'tg');
       wrap.style.setProperty('--hue', g.a.meta.hue);
       const head = el('div', 'th');
-      const who = el('b'); who.append(el('i'), document.createTextNode(g.a.meta.label));
-      head.append(who, el('span', '', fmtHM(g.ts) + (g.src ? ` · via ${SOURCE_NAME[g.src] || g.src}` : '')));
+      const who = el('b');
+      who.append(el('i'), document.createTextNode(g.a.meta.label));
+      head.append(who, el('span', 'tt', fmtHM(g.ts)));
+      if (g.src) head.append(el('span', 'via', SOURCE_NAME[g.src] || g.src));
       const body = el('div', 'tbody');
 
       for (const m of g.msgs) {
-        if (m.text) body.append(el('p', 'tmsg' + (m.sub ? ' sub' : ''), m.text));
-        else body.append(el('p', 'tmsg hint', `${m.detail || 'text'} written (hidden: turn on “Show message text”)`));
+        if (m.text) {
+          const box = el('div', 'tmsg' + (m.sub ? ' sub' : ''));
+          box.append(renderMarkdown(m.text));
+          body.append(box);
+        } else {
+          body.append(el('div', 'tmsg hint', `${m.detail || 'text'} written (hidden: turn on “Show message text”)`));
+        }
       }
       for (const k of g.asks) {
         const ask = el('div', 'ask');
@@ -738,19 +829,33 @@
       }
       const chips = el('div', 'chips');
       if (g.tools.length) {
-        const ms = g.tools.reduce((s, t) => s + (t.durationMs ?? (t.end ? t.end - t.ts : 0)), 0);
+        const ms = g.tools.reduce((sum, t) => sum + (t.durationMs ?? (t.end ? t.end - t.ts : 0)), 0);
         const failed = g.tools.filter((t) => t.status === 'error').length;
         const open = unfolded.has(g.id);
-        const b = el('button', 'chip fold', `${open ? '▾' : '▸'} ${g.tools.length} ${g.tools.length === 1 ? 'tool' : 'tools'} · ${fmtElapsed(ms)}`);
+        const b = el('button', 'chip fold');
         b.type = 'button';
         b.dataset.fold = g.id;
         b.setAttribute('aria-expanded', String(open));
+        b.append(document.createTextNode(`${open ? '▾' : '▸'} ${g.tools.length} ${g.tools.length === 1 ? 'tool' : 'tools'} · ${fmtElapsed(ms)}`));
+        // one dot per kind of tool used, so the colours tell what happened before unfolding
+        for (const k of [...new Set(g.tools.map((t) => toolKind(t.tool)))]) {
+          const d = el('i', 'kdot');
+          d.dataset.k = k;
+          b.append(d);
+        }
         chips.append(b);
         if (failed) chips.append(chip(`${failed} failed`, 'bad'));
       }
       for (const l of g.live.filter((x) => x.cls !== 'wait')) {
         const live = el('span', 'chip live' + (l.cls ? ' ' + l.cls : ''));
-        live.append(el('span', 'sp'), document.createTextNode(`${l.label} `));
+        live.append(el('span', 'sp'));
+        if (l.cls) live.append(document.createTextNode(`${l.label} `));
+        else {
+          const [first, ...rest] = l.label.split(' ');
+          const tn = el('b', 'tn', first);
+          tn.dataset.k = toolKind(first);
+          live.append(tn, document.createTextNode(` ${rest.join(' ')} `));
+        }
         const t = el('span', 'el', fmtElapsed(Date.now() - l.since));
         t.dataset.since = String(l.since);
         live.append(t);
@@ -762,12 +867,15 @@
         for (const t of g.tools) {
           const r = el('div', 'tl');
           r.dataset.status = t.status;
-          r.append(el('span', 'ic', t.status === 'error' ? '✕' : '✓'), el('span', 'tx', `${t.tool || 'tool'} ${t.detail || ''}`.trim()), el('span', 'dur', fmtDur(t.durationMs)));
+          r.dataset.k = toolKind(t.tool);
+          const tx = el('span', 'tx');
+          tx.append(el('b', 'tn', t.tool || 'tool'), document.createTextNode(t.detail ? ' ' + t.detail : ''));
+          r.append(el('span', 'ic', t.status === 'error' ? '✕' : '✓'), tx, el('span', 'dur', fmtDur(t.durationMs)));
           list.append(r);
         }
         body.append(list);
       }
-      if (!body.children.length) body.append(el('p', 'tmsg hint', g.failed ? 'Something went wrong.' : 'Prompt sent.'));
+      if (!body.children.length) body.append(el('div', 'tmsg hint', g.failed ? 'Something went wrong.' : 'Prompt sent.'));
       wrap.append(head, body);
       return wrap;
     }
