@@ -3,9 +3,9 @@
 ```
  Claude Code ──hook──┐
  Codex ────notify────┤
- OpenCode ──SSE──────┼──> Adapters ──> Collector (in Electron main) ──> SQLite
+ OpenCode ──SSE──────┼──> Adapters ──> Collector (Rust, Tauri core) ──> SQLite
  agy ──hook/JSONL────┘        (normalize)        │
-                                                   └──IPC──> Renderer (live timeline, agent cards)
+                                                   └──Tauri events──> Frontend (live timeline, agent cards)
 ```
 
 ## Unified event model

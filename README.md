@@ -20,7 +20,9 @@ Planning. See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the design and
 
 ## Design constraints
 
-- **Desktop app** (Electron + TypeScript; Node is already installed, Rust is not).
+- **Desktop app** built with Tauri 2 (Rust backend, web UI in the system WebView2). Chosen over
+  Electron for lower idle memory and disk footprint, since the app stays open all day.
+  Toolchain: Rust 1.99+, `tauri-cli` 2.x, MSVC Build Tools, Node for the UI.
 - **No traffic proxy.** Subscription logins generally cannot be redirected to a custom base URL,
   so observation relies on hooks, event streams and local files instead.
 - **Local only.** No telemetry leaves the machine. Prompt text is opt-in.
