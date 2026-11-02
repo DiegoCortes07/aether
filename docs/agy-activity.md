@@ -62,3 +62,17 @@ were not read during implementation: validation uses synthetic fixtures only.
 - S3/S5 activity is implemented here; S3/S4 money and remaining quota are still
   unavailable, not zero. Synthetic integration now exercises native files through
   the shared store/emitter into public Thread rendering; live UI acceptance remains pending.
+
+## Plan quota (`/usage`)
+
+`src-tauri/src/agy_usage.rs` reads the same numbers as typing `/usage` in `agy`. Every 5 minutes (90 s
+after a failure) it runs `echo /usage| agy` through the bounded Windows job runner. `agy` answers on
+standard input without calling a model and with its own session; Agent Radar never reads or stores any
+credential for this.
+
+Each output row is `group<TAB>limit<TAB>NN%<TAB>reset time`, where NN% is what **remains**. They become
+meters named `<group> · 5h` or `<group> · weekly` (used = 100 - remaining), ordered Gemini 4 Argon, other
+Gemini models, then Claude and GPT models. Rows that cannot be read are skipped, never guessed. Until the
+first reading the UI says "Waiting for Antigravity…".
+
+Live check against the installed CLI: `cargo test --lib live_agy -- --ignored --nocapture`.

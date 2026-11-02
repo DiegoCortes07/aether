@@ -120,3 +120,27 @@ test('OpenCode is not part of the usage view while it is switched off', async ()
   assert.doesNotMatch(app.ids['usage-pop'].textContent, /OpenCode/);
   assert.doesNotMatch(app.ids.view.textContent, /OpenCode statistics|Quota not exposed/);
 });
+
+const agyQuota = () => ({ agent: 'agy', updatedMs: Date.now(), windows: [
+  { label: 'Gemini 4 Argon · weekly', usedPercent: 17, resetsAt: Date.now() + 4 * 86400000, windowMins: 10080 },
+  { label: 'Gemini Models · 5h', usedPercent: 1, resetsAt: Date.now() + 3600000, windowMins: 300 },
+  { label: 'Claude and GPT models · 5h', usedPercent: 5, resetsAt: Date.now() + 3600000, windowMins: 300 },
+] });
+
+test('Antigravity shows what is left for each model group, Argon first', async () => {
+  const app = await start({ usage: [agyQuota()] });
+  const text = app.ids['usage-pop'].textContent;
+  assert.match(text, /Gemini 4 Argon · weekly[\s\S]*17% used · 83% left/);
+  assert.match(text, /Gemini Models · 5h[\s\S]*1% used · 99% left/);
+  assert.match(text, /Claude and GPT models · 5h[\s\S]*5% used · 95% left/);
+  assert.ok(text.indexOf('Gemini 4 Argon') < text.indexOf('Gemini Models'));
+  assert.doesNotMatch(text, /no supported way|Not available yet/);
+  assert.equal(app.ids.view.querySelectorAll('.u-row').length >= 3, true, 'also visible in Thread');
+});
+
+test('Antigravity before its first reading says it is waiting, not that it cannot be read', async () => {
+  const app = await start({ usage: [] });
+  const text = app.ids['usage-pop'].textContent;
+  assert.match(text, /Antigravity[\s\S]*Waiting for Antigravity/);
+  assert.doesNotMatch(text, /no supported way/);
+});

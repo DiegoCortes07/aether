@@ -5,6 +5,7 @@ pub mod opencode_process;
 pub mod opencode_session;
 pub mod opencode_watcher;
 pub mod codex_usage;
+pub mod agy_usage;
 pub mod opencode_usage;
 pub mod collector;
 pub mod linefeed;
@@ -51,6 +52,7 @@ impl NativeWorkers {
         self.agy.stop();
         self.opencode.stop();
         opencode_usage::stop();
+        agy_usage::stop();
     }
     fn join(&mut self) {
         for handle in self.handles.drain(..) { let _ = handle.join(); }
@@ -246,6 +248,7 @@ pub fn run() {
                     let _ = oc_handle.emit("opencode-usage", report);
                 })));
             }
+            native.handles.push(agy_usage::spawn(usage_sink.clone()));
             tailer.spawn();
             pi_watcher::PiWatcher::new(sink, capture_text.clone(), pi_watcher::default_roots()).spawn();
             codex_usage::spawn(usage_sink);

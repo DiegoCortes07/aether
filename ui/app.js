@@ -662,7 +662,7 @@
       }
       if (!u) {
         sec.append(el('p', 'u-none', meta.id === 'agy'
-          ? 'Not available yet. Antigravity has no supported way to read its quota.'
+          ? 'Waiting for Antigravity…'
           : 'Waiting for Codex…'));
         box.append(sec);
         continue;
