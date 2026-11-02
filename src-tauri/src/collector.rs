@@ -4,10 +4,13 @@
 //!   GET  /health        -> 200 "ok"
 //!   POST /hooks/claude  -> raw Claude Code hook JSON; replies 200 with an empty body
 //!                          (an empty 2xx is treated by Claude Code as "no decision").
+//!   POST /usage/claude  -> the JSON Claude Code passes to a status line command; its
+//!                          `rate_limits` become the Claude plan usage. Replies 200, empty body.
 
 use crate::adapters::claude::ClaudeAdapter;
 use crate::model::AgentEvent;
 use crate::tailer::Tailer;
+use crate::usage::{parse_claude_statusline, UsageSink};
 use std::io::Read;
 use std::path::Path;
 use std::net::SocketAddr;
@@ -28,7 +31,7 @@ pub fn now_ms() -> u64 {
 }
 
 /// Starts the collector on a background thread and returns the bound address.
-pub fn start(addr: &str, sink: Sink, tailer: Arc<Tailer>) -> Result<SocketAddr, String> {
+pub fn start(addr: &str, sink: Sink, tailer: Arc<Tailer>, usage: UsageSink) -> Result<SocketAddr, String> {
     let server = Server::http(addr).map_err(|e| format!("cannot bind {addr}: {e}"))?;
     let bound = server
         .server_addr()
@@ -38,7 +41,7 @@ pub fn start(addr: &str, sink: Sink, tailer: Arc<Tailer>) -> Result<SocketAddr, 
 
     std::thread::spawn(move || {
         for mut req in server.incoming_requests() {
-            let status = handle(&mut req, &claude, &sink, &tailer);
+            let status = handle(&mut req, &claude, &sink, &tailer, &usage);
             let _ = req.respond(status);
         }
     });
@@ -50,6 +53,7 @@ fn handle(
     claude: &ClaudeAdapter,
     sink: &Sink,
     tailer: &Tailer,
+    usage: &UsageSink,
 ) -> Response<std::io::Cursor<Vec<u8>>> {
     let path = req.url().split('?').next().unwrap_or("").to_string();
     match (req.method(), path.as_str()) {
@@ -72,6 +76,21 @@ fn handle(
                     }
                     if let Some(event) = claude.normalize(&payload, now_ms()) {
                         sink(event);
+                    }
+                    Response::from_string("")
+                }
+                Err(_) => Response::from_string("").with_status_code(StatusCode(400)),
+            }
+        }
+        (Method::Post, "/usage/claude") => {
+            let mut body = String::new();
+            if req.as_reader().take(MAX_BODY).read_to_string(&mut body).is_err() {
+                return Response::from_string("").with_status_code(StatusCode(400));
+            }
+            match serde_json::from_str::<serde_json::Value>(&body) {
+                Ok(v) => {
+                    if let Some(u) = parse_claude_statusline(&v, now_ms()) {
+                        usage(u);
                     }
                     Response::from_string("")
                 }
@@ -119,7 +138,7 @@ mod tests {
             Arc::new(std::sync::atomic::AtomicBool::new(true)),
             root.clone(),
         );
-        let addr = start("127.0.0.1:0", sink, tailer.clone()).unwrap();
+        let addr = start("127.0.0.1:0", sink, tailer.clone(), Arc::new(|_| {})).unwrap();
         (addr, seen, tailer, root)
     }
 
@@ -191,6 +210,24 @@ mod tests {
         assert_eq!(request(addr, "POST", "/hooks/claude", &body).0, 200);
         assert!(!tailer.is_watching(&outside));
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn claude_status_line_post_updates_plan_usage() {
+        let used = Arc::new(Mutex::new(Vec::new()));
+        let u2 = used.clone();
+        let sink: Sink = Arc::new(|_| {});
+        let root = std::env::temp_dir().join(format!("agent-radar-usage-{}", uuid::Uuid::new_v4()));
+        let tailer = Tailer::new(sink.clone(), Arc::new(std::sync::atomic::AtomicBool::new(true)), root);
+        let addr = start("127.0.0.1:0", sink, tailer, Arc::new(move |u| u2.lock().unwrap().push(u))).unwrap();
+        let body = r#"{"session_id":"s","rate_limits":{"five_hour":{"used_percentage":42,"resets_at":1793600000},"seven_day":{"used_percentage":7,"resets_at":1793900000}}}"#;
+        assert_eq!(request(addr, "POST", "/usage/claude", body), (200, "".into()));
+        // A status line input without rate_limits (API accounts, first moments of a session) is fine.
+        assert_eq!(request(addr, "POST", "/usage/claude", r#"{"session_id":"s"}"#).0, 200);
+        assert_eq!(request(addr, "POST", "/usage/claude", "{nope").0, 400);
+        let got = used.lock().unwrap();
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].windows[0].used_percent, 42.0);
     }
 
     #[test]

@@ -79,6 +79,9 @@ pub struct AgentEvent {
     /// Correlates start/end events (tool_use_id, subagent agent_id).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub call_id: Option<String>,
+    /// Where the event came from when it is not the agent own hooks, e.g. "gentle-shell".
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub status: Option<Status>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -101,6 +104,7 @@ impl AgentEvent {
             detail: None,
             text: None,
             call_id: None,
+            source: None,
             status: None,
             duration_ms: None,
             tokens: None,

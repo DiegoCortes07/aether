@@ -267,3 +267,25 @@ body[data-view="glass"] #view { padding: 12px; }
 .g-toast .ic { width: 34px; height: 34px; border-radius: 10px; background: rgba(255, 203, 107, 0.18); display: grid; place-items: center; color: var(--amber); }
 .g-toast b { display: block; font-weight: 600; }
 .g-toast span { color: #A9B6D0; font-size: 13px; }
+
+/* ---- plan usage ------------------------------------------------------------------ */
+.usage-pop { position: fixed; top: 54px; right: 18px; width: 380px; max-height: calc(100vh - 74px); overflow-y: auto; z-index: 20;
+  background: var(--sheet); border: 1px solid var(--rule); border-radius: 12px; padding: 14px 18px 8px; box-shadow: 0 18px 44px rgba(10, 16, 28, 0.28); }
+.usage-pop h2 { margin: 0 0 4px; font: 600 14px var(--sans); color: var(--muted); }
+.u-title { margin-top: 22px !important; }
+.u-agent { padding: 12px 0; border-top: 1px solid var(--rule); }
+.usage-pop .u-agent:first-of-type, .rail .usage .u-agent:first-child { border-top: 0; }
+.u-head { display: flex; align-items: baseline; gap: 10px; }
+.u-head b { font-weight: 600; }
+.u-head b::before { content: ""; display: inline-block; width: 9px; height: 9px; border-radius: 50%; background: var(--hue); margin-right: 9px; }
+.u-plan { color: var(--muted); font-size: 12.5px; text-transform: capitalize; }
+.u-none { margin: 6px 0 0; color: var(--muted); font-size: 13px; max-width: 42ch; }
+.u-row { display: grid; grid-template-columns: 64px 40px 1fr; gap: 3px 10px; align-items: center; margin-top: 10px; }
+.u-lbl { font-size: 13px; color: var(--muted); }
+.u-pct { font: 500 13px var(--mono); text-align: right; font-variant-numeric: tabular-nums; }
+.u-bar { height: 7px; border-radius: 4px; background: var(--wash); overflow: hidden; }
+.u-bar i { display: block; height: 100%; background: var(--hue); border-radius: 4px; }
+.u-row[data-level="mid"] .u-bar i { background: var(--amber); }
+.u-row[data-level="high"] .u-bar i { background: var(--red); }
+.u-row[data-level="high"] .u-pct::after { content: " !"; color: var(--red); }
+.u-left { grid-column: 3; font-size: 12px; color: var(--muted); }

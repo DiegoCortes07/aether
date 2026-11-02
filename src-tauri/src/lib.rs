@@ -1,14 +1,21 @@
 pub mod adapters;
+pub mod codex_usage;
 pub mod collector;
+pub mod linefeed;
 pub mod model;
+pub mod pi_session;
+pub mod pi_watcher;
 pub mod store;
 pub mod tailer;
+pub mod timeutil;
 pub mod transcript;
+pub mod usage;
 
 use model::AgentEvent;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use store::EventStore;
+use usage::{PlanUsage, UsageSink, UsageStore};
 use tauri::{AppHandle, Emitter, LogicalSize, Manager, WebviewUrl, WebviewWindowBuilder};
 
 const RING_CAPACITY: usize = 5000;
@@ -22,6 +29,7 @@ const GLASS_MARGIN: f64 = 24.0;
 
 struct AppState {
     store: Arc<EventStore>,
+    usage: Arc<UsageStore>,
     collector_addr: String,
     capture_text: Arc<AtomicBool>,
 }
@@ -29,6 +37,12 @@ struct AppState {
 #[tauri::command]
 fn get_recent(state: tauri::State<AppState>) -> Vec<AgentEvent> {
     state.store.snapshot()
+}
+
+/// Latest plan usage (5-hour and weekly windows) per agent that has reported any.
+#[tauri::command]
+fn get_usage(state: tauri::State<AppState>) -> Vec<PlanUsage> {
+    state.usage.all()
 }
 
 #[tauri::command]
@@ -153,10 +167,24 @@ pub fn run() {
                 tailer::claude_projects_dir(),
             );
             tailer.spawn();
-            let addr = collector::start(collector::DEFAULT_ADDR, sink, tailer)
+            // Gentle Shell sessions: no hooks there, so the session folders are watched instead.
+            pi_watcher::PiWatcher::new(sink.clone(), capture_text.clone(), pi_watcher::default_roots()).spawn();
+
+            // Plan usage: Claude arrives through the collector, Codex is polled from its app-server.
+            let usage = Arc::new(UsageStore::new());
+            let usage_handle = app.handle().clone();
+            let usage_store = usage.clone();
+            let usage_sink: UsageSink = Arc::new(move |u: PlanUsage| {
+                usage_store.set(u.clone());
+                let _ = usage_handle.emit("usage-update", u);
+            });
+            codex_usage::spawn(usage_sink.clone());
+
+            let addr = collector::start(collector::DEFAULT_ADDR, sink, tailer, usage_sink)
                 .map_err(|e| Box::<dyn std::error::Error>::from(e))?;
             app.manage(AppState {
                 store,
+                usage,
                 collector_addr: addr.to_string(),
                 capture_text,
             });
@@ -168,10 +196,17 @@ pub fn run() {
             set_capture_text,
             set_compact,
             fit_glass,
+            get_usage,
             collector_address
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running Agent Radar");
+        .build(tauri::generate_context!())
+        .expect("error while building Agent Radar")
+        .run(|_app, event| {
+            // Do not leave a codex app-server behind.
+            if let tauri::RunEvent::Exit = event {
+                codex_usage::stop();
+            }
+        });
 }
 
 #[cfg(test)]

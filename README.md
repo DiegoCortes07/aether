@@ -41,6 +41,46 @@ carries on normally (default `onFailure: "continue"`).
 Prompt text is never stored; tool rows show only the tool name plus a short detail
 (shell command or file path), truncated to 160 characters.
 
+## Gentle Shell (Codex, Claude and Gemini models)
+
+Gentle Shell writes every session as a JSONL file under `~/.gentle-shell/agent/sessions` (and
+`gentle-agents/sessions` for sub-agents). Agent Radar watches those folders, so nothing needs to be
+installed or configured. The model provider decides which card an event goes to:
+
+| Provider in the session | Card |
+|---|---|
+| `openai-codex` | Codex |
+| `claude-bridge` | Claude Code |
+| `google` | Antigravity |
+
+Events carry "via Gentle Shell" in the Thread view. Prompt text and tool output are never stored;
+assistant text only appears with **Show message text**. Gentle Shell writes an assistant message when
+the response is complete, so a model call shows as "thinking" from your prompt (or the last tool
+result) until the reply lands, and a tool shows as running from the moment its call is written.
+Set `AGENT_RADAR_GENTLE_SHELL_DIR` to watch a different folder.
+
+## Plan usage (5-hour and weekly limits)
+
+Open **Usage** in the header; the Thread view also lists it under the agents. Windows near the limit
+turn amber from 70 % and red with "!" from 90 %.
+
+| Source | How | Needs |
+|---|---|---|
+| **Codex** | Asks your own `codex app-server` (`account/rateLimits/read`), once a minute, over one long-lived process that is stopped when the app closes. | Nothing: it uses the Codex login you already have. |
+| **Claude Code** | Claude Code passes `rate_limits` to a status line command. | Opt-in, see below. Only for Pro/Max/Ultra; it appears after the first response of a session. |
+| **Antigravity** | Not available. See docs/RESEARCH.md. | |
+
+Agent Radar never reads or stores credentials. Codex usage is the account total, so it includes what
+you send through Gentle Shell as long as it uses the same ChatGPT account.
+
+### Connect Claude usage (opt-in)
+
+Add [docs/claude-statusline.json](docs/claude-statusline.json) to `~/.claude/settings.json` (back it
+up first; adjust the path if you moved the repo). It runs `scripts/claude-statusline.mjs`, which forwards
+Claude Code's status line JSON to the local collector and prints a short line such as
+`5h 37% · wk 12%` in Claude Code. A custom status line replaces some footer hints in Claude Code.
+The script never fails: with Agent Radar closed it just prints the line.
+
 ## Views
 
 Switch from the header; your choice is remembered. Light and dark themes are available.

@@ -15,6 +15,7 @@
     'subagent.start': 'subagent start', 'subagent.end': 'subagent end',
     'permission.request': 'permission asked', 'turn.end': 'turn finished', error: 'error',
   };
+  const SOURCE_NAME = { 'gentle-shell': 'Gentle Shell' };
   const MAX_FEED = 300;
   const MAX_ALL = 3000;
   const STALE_MS = 15 * 60 * 1000; // a session silent this long is shown as idle
@@ -65,9 +66,11 @@
   const store = new Map(AGENTS.map((meta) => [meta.id, {
     meta, sessions: new Map(), total: 0, feed: [], open: new Map(), think: [], perms: [],
   }]));
+  const usage = new Map(); // agent id -> PlanUsage (5-hour and weekly windows)
   const all = []; // lightweight copy of every event, for the sparkline and history drawer
   const seen = new Set();
   let seq = 0;
+  let curSrc = null; // source of the event being ingested
   let paused = false;
   let buffered = [];
 
@@ -89,7 +92,10 @@
     const key = ev.callId || ev.id;
     switch (ev.kind) {
       case 'prompt': s.running.clear(); s.generatingSince = ev.ts; s.turnStart = ev.ts; break;
-      case 'model.call': s.generatingSince = ev.ts; s.model = ev.model || s.model; break;
+      case 'model.call':
+        s.model = ev.model || s.model;
+        s.generatingSince = ev.status === 'ok' ? null : ev.ts;
+        break;
       case 'tool.start':
         s.generatingSince = null;
         s.running.set(key, { label: `${ev.tool || 'tool'} ${ev.detail || ''}`.trim(), ts: ev.ts });
@@ -111,6 +117,7 @@
 
   function pushItem(a, item) {
     item.id = item.id || `i${++seq}`;
+    if (item.src === undefined) item.src = curSrc;
     item.rev = 0;
     a.feed.push(item);
     if (a.feed.length > MAX_FEED) a.feed.shift();
@@ -127,8 +134,10 @@
       case 'prompt': pushItem(a, { type: 'prompt', ts: ev.ts, sid }); closeThink(a, sid, ev.ts); break;
       case 'model.call':
         closeThink(a, sid, ev.ts);
-        a.think.push({ id: `t${++seq}`, type: 'think', sid, start: ev.ts, end: null, model: ev.model });
-        if (a.think.length > 200) a.think.shift();
+        if (ev.status !== 'ok') {
+          a.think.push({ id: `t${++seq}`, type: 'think', sid, start: ev.ts, end: null, model: ev.model });
+          if (a.think.length > 200) a.think.shift();
+        }
         break;
       case 'message':
         pushItem(a, { type: 'message', ts: ev.ts, text: ev.text, detail: ev.detail, sub: ev.tool === 'subagent', model: ev.model });
@@ -181,6 +190,7 @@
     all.push({ ts: ev.ts, agent: ev.agent, kind: ev.kind, tool: ev.tool, detail: ev.detail });
     if (all.length > MAX_ALL) all.shift();
     const s = trackSession(a, ev);
+    curSrc = ev.source || null;
     updateFeed(a, s, ev);
   }
 
@@ -598,6 +608,56 @@
     };
   })();
 
+  // ===== plan usage =============================================================
+  const fmtIn = (ms) => {
+    const m = Math.max(0, Math.round(ms / 60000));
+    if (m < 60) return `${m}m`;
+    const h = Math.floor(m / 60);
+    if (h < 48) return `${h}h ${pad(m % 60)}m`;
+    return `${Math.floor(h / 24)}d ${h % 24}h`;
+  };
+
+  /** One meter per window; `compact` drops the agent heading (used inside the Thread rail). */
+  function usageNode(compact) {
+    const box = el('div', 'usage');
+    const now = Date.now();
+    // OpenCode has no plan-usage source, so it is not listed.
+    for (const meta of AGENTS.filter((m) => m.id !== 'opencode')) {
+      const u = usage.get(meta.id);
+      if (compact && !u) continue;
+      const sec = el('div', 'u-agent');
+      sec.style.setProperty('--hue', meta.hue);
+      const head = el('div', 'u-head');
+      head.append(el('b', '', meta.label), el('span', 'u-plan', u && u.plan ? u.plan : ''));
+      sec.append(head);
+      if (!u) {
+        sec.append(el('p', 'u-none', meta.id === 'agy'
+          ? 'Not available yet. Antigravity has no supported way to read its quota.'
+          : meta.id === 'claude'
+            ? 'Waiting for Claude Code. Add the status line from the README (docs/claude-statusline.json).'
+            : 'Waiting for Codex…'));
+        box.append(sec);
+        continue;
+      }
+      for (const w of u.windows) {
+        const expired = w.resetsAt != null && w.resetsAt <= now;
+        const pct = expired ? 0 : Math.max(0, Math.min(100, w.usedPercent));
+        const row = el('div', 'u-row');
+        row.dataset.level = pct >= 90 ? 'high' : pct >= 70 ? 'mid' : 'ok';
+        const bar = el('div', 'u-bar');
+        const fill = el('i');
+        fill.style.width = `${pct}%`;
+        bar.append(fill);
+        const left = expired ? 'window reset' : w.resetsAt ? `resets in ${fmtIn(w.resetsAt - now)}` : '';
+        row.append(el('span', 'u-lbl', w.label), el('span', 'u-pct', expired ? '—' : `${Math.round(w.usedPercent)}%`), bar, el('span', 'u-left', left));
+        sec.append(row);
+      }
+      box.append(sec);
+    }
+    if (!box.children.length) box.append(el('p', 'u-none', 'No usage data yet.'));
+    return box;
+  }
+
   // ===== shared wording ==========================================================
   /** One plain-language phrase for what an agent is doing, from agentNow(). */
   function phraseFor(now) {
@@ -632,7 +692,7 @@
       for (const { a, it } of merged) {
         let cur = openBy.get(a);
         if (!cur || cur.closed || it.type === 'prompt') {
-          cur = { id: it.id, a, ts: it.ts, msgs: [], tools: [], asks: [], took: null, live: [], closed: false };
+          cur = { id: it.id, a, ts: it.ts, src: it.src, msgs: [], tools: [], asks: [], took: null, live: [], closed: false };
           groups.push(cur);
           openBy.set(a, cur);
         }
@@ -663,7 +723,7 @@
       wrap.style.setProperty('--hue', g.a.meta.hue);
       const head = el('div', 'th');
       const who = el('b'); who.append(el('i'), document.createTextNode(g.a.meta.label));
-      head.append(who, el('span', '', fmtHM(g.ts)));
+      head.append(who, el('span', '', fmtHM(g.ts) + (g.src ? ` · via ${SOURCE_NAME[g.src] || g.src}` : '')));
       const body = el('div', 'tbody');
 
       for (const m of g.msgs) {
@@ -738,6 +798,10 @@
         if (first) t.dataset.since = String(first.since);
         r.append(lamp(now.state, a.meta.hue), el('span', 'nm', a.meta.label), t, el('span', 'st', phraseFor(now)));
         rows.push(r);
+      }
+      if (usage.size) {
+        rows.push(el('h2', 'u-title', 'Plan usage'));
+        rows.push(usageNode(true));
       }
       railBox.replaceChildren(...rows);
     }
@@ -962,8 +1026,21 @@
     setInterval(() => glass.tick(), 1000);
   }
 
+  let usageOpen = false;
+  function drawUsagePop() {
+    const pop = $('usage-pop');
+    pop.hidden = !usageOpen;
+    $('usage').setAttribute('aria-expanded', String(usageOpen));
+    if (usageOpen) pop.replaceChildren(el('h2', '', 'Plan usage'), usageNode(false));
+  }
+
   async function init() {
     if (isGlass) return initGlass();
+    $('usage').addEventListener('click', () => { usageOpen = !usageOpen; drawUsagePop(); });
+    document.addEventListener('pointerdown', (e) => {
+      if (usageOpen && !e.target.closest('#usage-pop, #usage')) { usageOpen = false; drawUsagePop(); }
+    });
+    setInterval(() => { if (usageOpen) drawUsagePop(); }, 15000); // keep "resets in" fresh
     setTheme(localStorage.getItem('theme') || (matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light'));
     $('theme').addEventListener('click', () => setTheme(document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark'));
     for (const b of document.querySelectorAll('#views button')) b.addEventListener('click', () => setView(b.dataset.view));
@@ -990,9 +1067,12 @@
     await tauri.event.listen('agent-event', (e) => onLive(e.payload));
     // The glass window was closed (button or window controls): come back to the last full view.
     await tauri.event.listen('glass-closed', () => setView(lastFull));
+    await tauri.event.listen('usage-update', (e) => { usage.set(e.payload.agent, e.payload); drawUsagePop(); schedule(); });
+    for (const u of await tauri.core.invoke('get_usage')) usage.set(u.agent, u);
+    drawUsagePop();
     const recent = await tauri.core.invoke('get_recent');
     for (const ev of recent) ingest(ev);
-    if (recent.length) schedule();
+    if (recent.length || usage.size) schedule();
 
     setInterval(() => views[current]?.tick(), 500); // elapsed timers, growing bars
   }

@@ -24,6 +24,7 @@
         <input id="show-text" type="checkbox"> Show message text
       </label>
       <span id="collector" class="addr" title="Collector address">…</span>
+      <button id="usage" class="btn" type="button" aria-expanded="false" aria-controls="usage-pop" title="Subscription usage: 5-hour and weekly limits">Usage</button>
       <button id="pause" class="btn" type="button" aria-pressed="false">Pause</button>
       <button id="clear" class="btn" type="button">Clear</button>
       <button id="theme" class="btn" type="button" aria-label="Switch light or dark theme">Dark</button>
@@ -31,6 +32,7 @@
   </header>
 
   <main id="view" aria-live="off"></main>
+  <div id="usage-pop" class="usage-pop" role="dialog" aria-label="Plan usage" hidden></div>
 
   <script src="app.js"></script>
 </body>

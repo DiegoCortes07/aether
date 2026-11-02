@@ -4,23 +4,19 @@
 //! is untrusted. Only `.jsonl` files under the Claude projects directory are ever opened.
 
 use crate::collector::{now_ms, Sink};
+use crate::linefeed::Cursor;
 use crate::transcript::parse_line;
 use std::collections::HashMap;
-use std::fs::File;
-use std::io::{Read, Seek, SeekFrom};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 const POLL_INTERVAL: Duration = Duration::from_millis(250);
-const MAX_READ_PER_TICK: u64 = 4 * 1024 * 1024;
-const MAX_PARTIAL_BYTES: usize = 8 * 1024 * 1024;
 const IDLE_EXPIRY_MS: u64 = 2 * 60 * 60 * 1000;
 
 struct Watch {
-    offset: u64,
-    partial: Vec<u8>,
+    cursor: Cursor,
     last_growth_ms: u64,
 }
 
@@ -86,8 +82,7 @@ impl Tailer {
         }
         let mut watched = self.watched.lock().unwrap();
         watched.entry(path.to_path_buf()).or_insert_with(|| Watch {
-            offset: std::fs::metadata(path).map(|m| m.len()).unwrap_or(0),
-            partial: Vec::new(),
+            cursor: Cursor::at_end(path),
             last_growth_ms: now_ms(),
         });
         true
@@ -105,45 +100,17 @@ impl Tailer {
         watched.retain(|_, w| now.saturating_sub(w.last_growth_ms) < IDLE_EXPIRY_MS);
 
         for (path, w) in watched.iter_mut() {
-            let Ok(len) = std::fs::metadata(path).map(|m| m.len()) else {
-                continue;
-            };
-            if len < w.offset {
-                // File was truncated or replaced: start over.
-                w.offset = 0;
-                w.partial.clear();
+            let poll = w.cursor.poll(path);
+            if poll.grew {
+                w.last_growth_ms = now;
             }
-            if len == w.offset {
-                continue;
-            }
-            let Ok(mut file) = File::open(path) else {
-                continue;
-            };
-            if file.seek(SeekFrom::Start(w.offset)).is_err() {
-                continue;
-            }
-            let want = (len - w.offset).min(MAX_READ_PER_TICK);
-            let mut buf = Vec::with_capacity(want as usize);
-            if file.take(want).read_to_end(&mut buf).is_err() {
-                continue;
-            }
-            w.offset += buf.len() as u64;
-            w.last_growth_ms = now;
-            w.partial.extend_from_slice(&buf);
-
-            while let Some(pos) = w.partial.iter().position(|b| *b == b'\n') {
-                let raw: Vec<u8> = w.partial.drain(..=pos).collect();
-                let text = String::from_utf8_lossy(&raw);
-                let text = text.trim();
+            for text in &poll.lines {
                 // Cheap prefilter: skip the (often huge) tool-result lines without parsing them.
                 if text.contains("\"assistant\"") || text.contains("api-request") {
                     for ev in parse_line(text, now, capture) {
                         (self.sink)(ev);
                     }
                 }
-            }
-            if w.partial.len() > MAX_PARTIAL_BYTES {
-                w.partial.clear();
             }
         }
     }
