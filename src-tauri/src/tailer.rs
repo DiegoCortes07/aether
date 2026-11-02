@@ -5,19 +5,31 @@
 
 use crate::collector::{now_ms, Sink};
 use crate::linefeed::Cursor;
-use crate::transcript::parse_line;
+use crate::model::normalize_agent_id;
+use crate::transcript::{parse_line_with, ActorHint};
 use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, UNIX_EPOCH};
 
 const POLL_INTERVAL: Duration = Duration::from_millis(250);
 const IDLE_EXPIRY_MS: u64 = 2 * 60 * 60 * 1000;
 
+/// A sub-agent file created up to this long before we started watching still counts as new.
+const FRESH_GRACE_MS: u64 = 500;
+
 struct Watch {
     cursor: Cursor,
     last_growth_ms: u64,
+    started_ms: u64,
+    /// Set for sub-agent files, which say who wrote them in their path.
+    actor: Option<ActorHint>,
+}
+
+fn created_ms(path: &Path) -> Option<u64> {
+    let t = std::fs::metadata(path).ok()?.created().ok()?;
+    Some(t.duration_since(UNIX_EPOCH).ok()?.as_millis() as u64)
 }
 
 pub struct Tailer {
@@ -86,9 +98,12 @@ impl Tailer {
             return false;
         }
         let mut watched = self.watched.lock().unwrap();
+        let now = now_ms();
         watched.entry(path.to_path_buf()).or_insert_with(|| Watch {
             cursor: Cursor::at_end(path),
-            last_growth_ms: now_ms(),
+            last_growth_ms: now,
+            started_ms: now,
+            actor: None,
         });
         true
     }
@@ -104,6 +119,36 @@ impl Tailer {
         let mut watched = self.watched.lock().unwrap();
         watched.retain(|_, w| now.saturating_sub(w.last_growth_ms) < IDLE_EXPIRY_MS);
 
+        // Sub-agents write to <session>/subagents/agent-<id>.jsonl, next to the session transcript.
+        // Pick up the ones that appeared; a file created after we began watching is read from the top.
+        let mains: Vec<(PathBuf, u64)> = watched
+            .iter()
+            .filter(|(_, w)| w.actor.is_none())
+            .map(|(p, w)| (p.clone(), w.started_ms))
+            .collect();
+        for (main, started) in mains {
+            let Ok(entries) = std::fs::read_dir(main.with_extension("").join("subagents")) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let p = entry.path();
+                let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or("").to_owned();
+                if !stem.starts_with("agent-") || watched.contains_key(&p) || !self.is_allowed(&p) {
+                    continue;
+                }
+                let fresh = created_ms(&p).map(|c| c + FRESH_GRACE_MS >= started).unwrap_or(false);
+                watched.insert(
+                    p.clone(),
+                    Watch {
+                        cursor: if fresh { Cursor::at_start() } else { Cursor::at_end(&p) },
+                        last_growth_ms: now,
+                        started_ms: now,
+                        actor: Some(ActorHint { id: normalize_agent_id(&stem), label: "subagent".to_owned() }),
+                    },
+                );
+            }
+        }
+
         for (path, w) in watched.iter_mut() {
             let poll = w.cursor.poll(path);
             if poll.grew {
@@ -112,7 +157,7 @@ impl Tailer {
             for text in &poll.lines {
                 // Cheap prefilter: skip the (often huge) tool-result lines without parsing them.
                 if text.contains("\"assistant\"") || text.contains("api-request") {
-                    for ev in parse_line(text, now, capture) {
+                    for ev in parse_line_with(text, now, capture, w.actor.as_ref()) {
                         (self.sink)(ev);
                     }
                 }
@@ -248,6 +293,48 @@ mod tests {
         std::fs::write(f.path("a.jsonl"), format!("{REQ}\n")).unwrap();
         f.tailer.poll_once();
         assert_eq!(f.kinds(), vec![Kind::ModelCall]);
+    }
+
+    fn sub_lines(model: &str) -> String {
+        format!(
+            "{}\n{}\n",
+            r#"{"type":"api-request","sessionId":"s","querySource":"agent:builtin:Explore","params":{"model":"MODEL"}}"#.replace("MODEL", model),
+            r#"{"type":"assistant","sessionId":"s","isSidechain":true,"agentId":"ab12","message":{"content":[{"type":"text","text":"found it"}]}}"#
+        )
+    }
+
+    #[test]
+    fn sub_agent_files_that_appear_are_followed_from_the_top_with_their_identity() {
+        let f = Fixture::new();
+        assert!(f.tailer.watch(&f.path("s1.jsonl")));
+        f.append("s1.jsonl", &format!("{REQ}\n")); // the orchestrator's own call
+        std::fs::create_dir_all(f.root.join("s1").join("subagents")).unwrap();
+        f.append("s1/subagents/agent-ab12.jsonl", &sub_lines("claude-sonnet-5-5"));
+        f.tailer.poll_once();
+        let seen = f.seen.lock().unwrap();
+        assert_eq!(seen.len(), 3);
+        let subs: Vec<_> = seen.iter().filter(|e| e.actor_id.is_some()).collect();
+        assert_eq!(subs.len(), 2);
+        assert!(subs.iter().all(|e| e.actor_id.as_deref() == Some("ab12")));
+        assert_eq!(subs[0].model.as_deref(), Some("claude-sonnet-5-5"));
+        assert_eq!(subs[0].actor.as_deref(), Some("Explore"));
+        let main: Vec<_> = seen.iter().filter(|e| e.actor_id.is_none()).collect();
+        assert_eq!(main.len(), 1);
+        assert_eq!(main[0].actor, None);
+    }
+
+    #[test]
+    fn a_sub_agent_file_that_predates_watching_is_not_replayed() {
+        let f = Fixture::new();
+        std::fs::create_dir_all(f.root.join("s1").join("subagents")).unwrap();
+        f.append("s1/subagents/agent-old.jsonl", &sub_lines("claude-sonnet-5-5"));
+        std::thread::sleep(Duration::from_millis(700));
+        assert!(f.tailer.watch(&f.path("s1.jsonl")));
+        f.tailer.poll_once();
+        assert!(f.kinds().is_empty(), "history must not be replayed");
+        f.append("s1/subagents/agent-old.jsonl", &sub_lines("claude-sonnet-5-5"));
+        f.tailer.poll_once();
+        assert_eq!(f.kinds().len(), 2);
     }
 
     #[test]

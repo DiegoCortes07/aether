@@ -37,6 +37,7 @@ pub struct PiParser {
     provider: Option<String>,
     model: Option<String>,
     starts: HashMap<String, u64>,
+    actor: Option<String>,
 }
 
 impl PiParser {
@@ -48,7 +49,15 @@ impl PiParser {
             provider: None,
             model: None,
             starts: HashMap::new(),
+            actor: None,
         }
+    }
+
+    /// Marks every event of this file as coming from a sub-agent (Gentle Shell keeps sub-agent runs
+    /// as separate sessions under `gentle-agents/sessions`).
+    pub fn with_actor(mut self, label: &str) -> Self {
+        self.actor = Some(label.to_owned());
+        self
     }
 
     pub fn parse_line(&mut self, line: &str, now_ms: u64, capture_text: bool) -> Vec<AgentEvent> {
@@ -89,6 +98,7 @@ impl PiParser {
         let mut ev = AgentEvent::new(agent, session, ts, kind);
         ev.project = self.cwd.clone();
         ev.source = Some(SOURCE.to_owned());
+        ev.actor = self.actor.clone();
         Some(ev)
     }
 
@@ -405,6 +415,18 @@ mod tests {
         let evs = p.parse_line(&user_line(T0), 0, false);
         assert!(evs.iter().all(|e| e.agent == Agent::Claude));
         assert_eq!(evs[1].model.as_deref(), Some("claude-opus-5-5"));
+    }
+
+    #[test]
+    fn a_subagent_file_marks_every_event_as_subagent() {
+        let mut p = PiParser::new("f").with_actor("subagent");
+        p.parse_line(&json!({"type":"model_change","provider":"claude-bridge","modelId":"claude-sonnet-5-5"}).to_string(), 0, false);
+        let evs = p.parse_line(&user_line(T0), 0, false);
+        assert!(evs.iter().all(|e| e.actor.as_deref() == Some("subagent")));
+        assert_eq!(evs[1].model.as_deref(), Some("claude-sonnet-5-5"));
+        // the orchestrator's own parser leaves it empty
+        let mut main = parser_with_codex();
+        assert!(main.parse_line(&user_line(T0), 0, false).iter().all(|e| e.actor.is_none()));
     }
 
     #[test]

@@ -121,6 +121,9 @@ impl PiWatcher {
             }
             let fallback = path.file_stem().and_then(|s| s.to_str()).unwrap_or("session").to_owned();
             let mut parser = PiParser::new(&fallback);
+            if path.components().any(|c| c.as_os_str() == "gentle-agents") {
+                parser = parser.with_actor("subagent");
+            }
             let is_new = created_ms(&path).map(|c| c >= self.started_ms).unwrap_or(false);
             let cursor = if is_new {
                 Cursor::at_start()
@@ -244,6 +247,27 @@ mod tests {
         assert_eq!(seen.len(), 2);
         assert_eq!(seen[0].session_id, "s-1");
         assert_eq!(seen[0].agent, crate::model::Agent::Codex);
+    }
+
+    #[test]
+    fn sessions_under_gentle_agents_are_subagents_and_the_rest_are_not() {
+        let fx = Fx::new();
+        let sub_dir = fx.root.join("gentle-agents").join("sessions").join("--p--");
+        std::fs::create_dir_all(&sub_dir).unwrap();
+        let w = PiWatcher::with_start(
+            fx.sink.clone(),
+            fx.capture.clone(),
+            vec![fx.root.join("sessions"), fx.root.join("gentle-agents").join("sessions")],
+            0,
+        );
+        fx.append("main.jsonl", &format!("{SESSION}\n{MODEL}\n{USER}\n"));
+        std::fs::write(sub_dir.join("sub.jsonl"), format!("{SESSION}\n{MODEL}\n{USER}\n")).unwrap();
+        w.scan();
+        w.follow_once();
+        let seen = fx.seen.lock().unwrap();
+        assert_eq!(seen.len(), 4);
+        assert_eq!(seen.iter().filter(|e| e.actor.as_deref() == Some("subagent")).count(), 2);
+        assert_eq!(seen.iter().filter(|e| e.actor.is_none()).count(), 2);
     }
 
     #[test]

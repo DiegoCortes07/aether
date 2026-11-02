@@ -160,9 +160,18 @@
   }
 
 
+  // sub-agents: a chat and a live state of their own, keyed by session plus sub-agent id
+  const normId = (id) => String(id || '').replace(/^agent-/, '');
+  const skey = (ev) => ev.sessionId + (ev.actorId ? '|' + normId(ev.actorId) : '');
+  const shortModel = (m) => String(m || '').replace(/^claude-/, '');
+  const modelHue = (m) => {
+    const id = /^claude/.test(m) ? 'claude' : /^(gpt|codex|o\d)/.test(m) ? 'codex' : /^gemini/.test(m) ? 'agy' : null;
+    return AGENTS.find((x) => x.id === id)?.hue || 'var(--muted)';
+  };
+
   // ===== data model ==============================================================
   /** Running counters (exact, unlike the capped feed): what the Today strip adds up. */
-  function newStats() { return { turns: 0, workMs: 0, tools: 0, failed: 0 }; }
+  function newStats() { return { turns: 0, workMs: 0, tools: 0, failed: 0, byModel: {} }; }
   let firstTs = null; // first event this app run has seen
   // Per agent: sessions (live state), feed (ordered items), open (running tools by call id),
   // think (model-call spans). Views read this; they never own data.
@@ -174,6 +183,8 @@
   const seen = new Set();
   let seq = 0;
   let curSrc = null; // source of the event being ingested
+  let curSk = null; // session key of the event being ingested
+  let curActor = null; // sub-agent kind of the event being ingested
   let paused = false;
   let buffered = [];
 
@@ -187,24 +198,50 @@
     }
   }
 
+  function addModelMs(a, model, ms) {
+    if (!model || !(ms > 0) || ms > 30 * 60e3) return;
+    a.stats.byModel[model] = (a.stats.byModel[model] || 0) + ms;
+  }
+
+  const GEN_ENDERS = ['tool.start', 'message', 'turn.end', 'error', 'permission.request', 'subagent.start'];
+
   function trackSession(a, ev) {
-    const s = a.sessions.get(ev.sessionId) || { state: 'idle', running: new Map(), generatingSince: null, ts: ev.ts };
+    const k = skey(ev);
+    const s = a.sessions.get(k) || { state: 'idle', running: new Map(), generatingSince: null, ts: ev.ts };
     s.state = nextState(ev.kind, s.state);
     s.ts = ev.ts;
     s.project = ev.project || s.project;
+    if (ev.actor) { s.isSub = true; s.actor = ev.actor; }
     const key = ev.callId || ev.id;
+    // time the model spent generating: from "call started" to the first thing it produced
+    if (s.gen && GEN_ENDERS.includes(ev.kind)) { addModelMs(a, s.gen.model, ev.ts - s.gen.t); s.gen = null; }
     switch (ev.kind) {
       case 'prompt': s.running.clear(); s.generatingSince = ev.ts; s.turnStart = ev.ts; break;
       case 'model.call':
         s.model = ev.model || s.model;
-        s.generatingSince = ev.status === 'ok' ? null : ev.ts;
+        if (ev.status === 'ok') {
+          s.generatingSince = null;
+          s.gen = null;
+          addModelMs(a, ev.model || s.model, ev.durationMs); // exact when the source reports it
+        } else {
+          if (s.gen) addModelMs(a, s.gen.model, ev.ts - s.gen.t);
+          s.gen = { t: ev.ts, model: ev.model || s.model };
+          s.generatingSince = ev.ts;
+        }
         break;
       case 'tool.start':
         s.generatingSince = null;
         s.running.set(key, { label: `${ev.tool || 'tool'} ${ev.detail || ''}`.trim(), ts: ev.ts });
         break;
       case 'subagent.start': s.running.set(key, { label: `subagent ${ev.tool || ''}`.trim(), ts: ev.ts }); break;
-      case 'tool.end': case 'subagent.end': s.running.delete(key); break;
+      case 'tool.end': s.running.delete(key); break;
+      case 'subagent.end': {
+        s.running.delete(key);
+        // the sub-agent has its own live state: it is done now
+        const sub = a.sessions.get(`${ev.sessionId}|${normId(ev.callId)}`);
+        if (sub) { sub.state = 'idle'; sub.running.clear(); sub.generatingSince = null; sub.gen = null; }
+        break;
+      }
       case 'permission.request':
         s.running.set('perm:' + key, { label: `waiting for you: ${ev.tool || ''} ${ev.detail || ''}`.trim(), ts: ev.ts, wait: true });
         break;
@@ -212,15 +249,17 @@
       default: break;
     }
     if (ev.kind === 'tool.start' || ev.kind === 'tool.end') {
-      for (const k of [...s.running.keys()]) if (k.startsWith('perm:')) s.running.delete(k);
+      for (const pk of [...s.running.keys()]) if (pk.startsWith('perm:')) s.running.delete(pk);
     }
-    a.sessions.set(ev.sessionId, s);
+    a.sessions.set(k, s);
     return s;
   }
 
   function pushItem(a, item) {
     item.id = item.id || `i${++seq}`;
     if (item.src === undefined) item.src = curSrc;
+    if (item.sk === undefined) item.sk = curSk;
+    if (item.actor === undefined) item.actor = curActor;
     item.rev = 0;
     a.feed.push(item);
     if (a.feed.length > MAX_FEED) a.feed.shift();
@@ -232,7 +271,7 @@
     switch (ev.kind) {
       case 'prompt': pushItem(a, { type: 'prompt', ts: ev.ts, sid, text: ev.text }); break;
       case 'message':
-        pushItem(a, { type: 'message', ts: ev.ts, text: ev.text, detail: ev.detail, sub: ev.tool === 'subagent', model: ev.model });
+        pushItem(a, { type: 'message', ts: ev.ts, text: ev.text, detail: ev.detail, sub: !!ev.actor, model: ev.model });
         break;
       case 'tool.start': case 'subagent.start': {
         const isSub = ev.kind === 'subagent.start';
@@ -247,12 +286,21 @@
         break;
       }
       case 'tool.end': case 'subagent.end': {
-        a.stats.tools += 1;
-        if (ev.status === 'error') a.stats.failed += 1;
+        if (ev.kind === 'tool.end') {
+          a.stats.tools += 1;
+          if (ev.status === 'error') a.stats.failed += 1;
+        }
         const it = a.open.get(ev.callId || '');
         if (it) {
           it.end = ev.ts; it.status = ev.status || 'ok'; it.durationMs = ev.durationMs; it.rev++;
           a.open.delete(it.callId);
+          // close the sub-agent's own chat, if it produced one
+          if (ev.kind === 'subagent.end') {
+            const subKey = `${ev.sessionId}|${normId(ev.callId)}`;
+            if (a.feed.some((i) => i.sk === subKey)) {
+              pushItem(a, { type: 'turn', ts: ev.ts, took: ev.ts - it.ts, sub: true, sk: subKey, actor: it.detail || 'subagent' });
+            }
+          }
         } else {
           pushItem(a, { type: 'tool', ts: ev.ts - (ev.durationMs || 0), end: ev.ts, status: ev.status || 'ok', sid,
             tool: ev.kind === 'subagent.end' ? 'subagent' : ev.tool,
@@ -284,6 +332,8 @@
     firstTs = firstTs == null ? ev.ts : Math.min(firstTs, ev.ts);
     const s = trackSession(a, ev);
     curSrc = ev.source || null;
+    curSk = skey(ev);
+    curActor = ev.actor || null;
     updateFeed(a, s, ev);
   }
 
@@ -291,23 +341,27 @@
 
   /** Everything a view needs to say about one agent right now. */
   function agentNow(a) {
-    const sessions = [...a.sessions.values()];
+    const entries = [...a.sessions.entries()];
+    const sessions = entries.map(([, s]) => s);
+    const mains = sessions.filter((s) => !s.isSub);
+    const counted = mains.length ? mains : sessions; // sub-agents are not "sessions" in the header
     let state = 'none';
     if (sessions.some((s) => effectiveState(s) === 'waiting')) state = 'waiting';
     else if (sessions.some((s) => effectiveState(s) === 'active')) state = 'active';
     else if (sessions.length) state = 'idle';
     const lines = [];
-    for (const s of sessions) {
+    for (const [k, s] of entries) {
       if (effectiveState(s) === 'idle') continue;
-      for (const r of s.running.values()) lines.push({ cls: r.wait ? 'wait' : '', label: r.label, since: r.ts });
+      const sub = !!s.isSub;
+      for (const r of s.running.values()) lines.push({ cls: r.wait ? 'wait' : '', label: r.label, since: r.ts, key: k, sub });
       if (!s.running.size && s.generatingSince) {
-        lines.push({ cls: 'think', label: `thinking${s.model ? ' · ' + s.model : ''}…`, since: s.generatingSince });
+        lines.push({ cls: 'think', label: `thinking${s.model ? ' · ' + shortModel(s.model) : ''}…`, since: s.generatingSince, key: k, sub });
       }
     }
     lines.sort((x, y) => y.since - x.since);
     const latest = sessions.slice().sort((x, y) => y.ts - x.ts)[0];
-    const busy = sessions.filter((s) => effectiveState(s) !== 'idle').length;
-    return { state, lines, latest, busy, sessions: sessions.length };
+    const busy = counted.filter((s) => effectiveState(s) !== 'idle').length;
+    return { state, lines, latest, busy, sessions: counted.length };
   }
 
   function subText(a, now) {
@@ -349,6 +403,7 @@
           const n = el('div', 'tool');
           n.dataset.status = it.status;
           n.dataset.k = toolKind(it.tool);
+          if (it.actor) { n.dataset.sub = '1'; n.title = `from a subagent (${it.actor})`; }
           n.style.setProperty('--hue', hue);
           const ic = el('span', 'ic', it.status === 'ok' ? '✓' : it.status === 'error' ? '✕' : '');
           const tx = el('span', 'tx');
@@ -364,7 +419,7 @@
           if (it.text) w.append(promptNode(it));
           return w;
         }
-        case 'turn': return el('div', 'divider', `turn finished · ${fmtTime(it.ts)}${it.took ? ' · ' + fmtElapsed(it.took) : ''}`);
+        case 'turn': return el('div', 'divider', `${it.sub ? 'subagent finished' : 'turn finished'} · ${fmtTime(it.ts)}${it.took ? ' · ' + fmtElapsed(it.took) : ''}`);
         case 'ask': {
           const n = el('div', 'ask');
           n.dataset.resolved = it.resolved ? '1' : '0';
@@ -491,15 +546,15 @@
   /**
    * What the current pace means for this window. Short windows use the recent burn rate
    * (last 30 min of readings); otherwise the average pace since the window started.
-   * Returns { text, level, rate (percent per ms) | null, hist, start, end, etaMs }.
+   * Returns { text, level }.
    */
   function forecastFor(agentId, w, now) {
     if (!w.resetsAt || w.resetsAt <= now || !w.windowMins) return null;
     const total = w.windowMins * 60000;
-    const start = w.resetsAt - total;
+    const start = w.resetsAt - total; // readings before the window began belong to the previous one
     const toReset = w.resetsAt - now;
     const hist = (usageHist.get(`${agentId}|${w.label}`) || []).filter((r) => r.t >= start);
-    const base = { hist, start, end: w.resetsAt, rate: null, etaMs: null };
+    const base = {};
     if (w.usedPercent >= 100) return { ...base, text: 'Limit reached', level: 'high' };
 
     let rate = null;
@@ -524,36 +579,6 @@
     if (etaMs < toReset) return { ...base, rate, etaMs, text: `At this pace you hit 100% in ${fmtIn(etaMs)}`, level: 'high' };
     const projected = Math.min(99, w.usedPercent + rate * toReset);
     return { ...base, rate, text: `On pace for ~${Math.round(projected)}% by reset`, level: projected >= 80 ? 'mid' : 'ok' };
-  }
-
-  const SVG_NS = 'http://www.w3.org/2000/svg';
-  function svgEl(tag, attrs, cls) {
-    const n = document.createElementNS(SVG_NS, tag);
-    for (const [k, v] of Object.entries(attrs || {})) n.setAttribute(k, String(v));
-    if (cls) n.setAttribute('class', cls);
-    return n;
-  }
-
-  /** The window as a small chart: readings so far and, dashed, where the current pace leads. */
-  function sparkNode(fc, w, now) {
-    if (!fc || fc.hist.length < 2) return null;
-    const W = 300;
-    const H = 38;
-    const total = fc.end - fc.start;
-    const x = (t) => Math.max(0, Math.min(W, ((t - fc.start) / total) * W));
-    const y = (p) => H - (Math.max(0, Math.min(100, p)) / 100) * H;
-    const svg = svgEl('svg', { viewBox: `0 0 ${W} ${H}`, preserveAspectRatio: 'none' }, 'u-spark');
-    svg.append(svgEl('rect', { x: 0, y: 0, width: W, height: H, rx: 4 }, 'sp-bg'));
-    svg.append(svgEl('line', { x1: 0, x2: W, y1: 1, y2: 1 }, 'sp-cap'));
-    svg.append(svgEl('polyline', { points: fc.hist.map((r) => `${x(r.t).toFixed(1)},${y(r.p).toFixed(1)}`).join(' ') }, 'sp-line'));
-    const last = fc.hist[fc.hist.length - 1];
-    if (fc.rate) {
-      const toX = fc.etaMs != null && fc.etaMs < fc.end - now ? x(now + fc.etaMs) : x(fc.end);
-      const toP = fc.etaMs != null && fc.etaMs < fc.end - now ? 100 : Math.min(100, w.usedPercent + fc.rate * (fc.end - now));
-      svg.append(svgEl('line', { x1: x(last.t), y1: y(last.p), x2: toX, y2: y(toP) }, 'sp-proj'));
-    }
-    svg.append(svgEl('circle', { cx: x(last.t), cy: y(last.p), r: 2.6 }, 'sp-dot'));
-    return svg;
   }
 
   /** One meter per window; `compact` drops the agent heading (used inside the Thread rail). */
@@ -594,8 +619,6 @@
           const f = el('span', 'u-fc', fc.text);
           f.dataset.level = fc.level;
           row.append(f);
-          const sp = sparkNode(fc, w, now);
-          if (sp) row.append(sp);
         }
         sec.append(row);
       }
@@ -639,33 +662,42 @@
       for (const a of store.values()) for (const it of a.feed) merged.push({ a, it });
       merged.sort((x, y) => x.it.ts - y.it.ts);
       const groups = [];
-      const openBy = new Map(); // agent -> its current (not yet finished) group
+      const openBy = new Map(); // "agent|session[|subagent]" -> its current (not yet finished) chat
       for (const { a, it } of merged) {
-        let cur = openBy.get(a);
+        const k = `${a.meta.id}|${it.sk}`;
+        let cur = openBy.get(k);
         if (!cur || cur.closed || it.type === 'prompt') {
-          cur = { id: it.id, a, ts: it.ts, src: it.src, msgs: [], tools: [], asks: [], took: null, live: [], closed: false };
+          cur = { id: it.id, a, sk: it.sk, ts: it.ts, src: it.src, actor: it.actor, msgs: [], tools: [], asks: [], took: null, live: [], closed: false };
           groups.push(cur);
-          openBy.set(a, cur);
+          openBy.set(k, cur);
           if (it.type === 'prompt') cur.prompt = it;
         }
+        if (it.actor && (!cur.actor || cur.actor === 'subagent')) cur.actor = it.actor; // a specific kind beats the generic one
         itemGroup.set(it.id, cur.id);
         if (it.type === 'message') cur.msgs.push(it);
         else if (it.type === 'tool' && it.status !== 'pending') cur.tools.push(it);
         else if (it.type === 'ask') cur.asks.push(it);
-        else if (it.type === 'turn') { cur.took = it.took; cur.closed = true; }
+        else if (it.type === 'turn') { cur.took = it.took; cur.closed = true; cur.subDone = !!it.sub; }
         else if (it.type === 'error') cur.failed = true;
       }
       const shown = groups.slice(-60);
-      // Running work goes into that agent's open group, or starts a new one at the end.
-      const states = new Map([...store.values()].map((a) => [a, agentNow(a)]));
-      const busy = [...store.values()].filter((a) => states.get(a).lines.some((l) => l.cls !== 'wait'))
-        .sort((x, y) => states.get(x).lines[0].since - states.get(y).lines[0].since);
-      for (const a of busy) {
-        const lines = states.get(a).lines;
-        const mine = [...shown].reverse().find((g) => g.a === a);
-        if (mine && !mine.closed) mine.live = lines;
-        else shown.push({ id: 'live-' + a.meta.id, a, ts: lines[0].since, msgs: [], tools: [], asks: [], took: null, live: lines, closed: false });
+      // Running work goes into the open chat of its own session or sub-agent, or starts a new one.
+      const live = [];
+      for (const a of store.values()) {
+        const byKey = new Map();
+        for (const l of agentNow(a).lines) {
+          if (!byKey.has(l.key)) byKey.set(l.key, []);
+          byKey.get(l.key).push(l);
+        }
+        for (const [key, lines] of byKey) if (lines.some((l) => l.cls !== 'wait')) live.push({ a, key, lines });
       }
+      live.sort((x, y) => x.lines[0].since - y.lines[0].since);
+      for (const { a, key, lines } of live) {
+        const mine = [...shown].reverse().find((g) => g.a === a && g.sk === key);
+        if (mine && !mine.closed) mine.live = lines;
+        else shown.push({ id: `live-${a.meta.id}|${key}`, a, sk: key, ts: lines[0].since, actor: a.sessions.get(key)?.actor || null, msgs: [], tools: [], asks: [], took: null, live: lines, closed: false });
+      }
+      for (const g of shown) g.model = g.a.sessions.get(g.sk)?.model;
       return shown;
     }
 
@@ -679,6 +711,11 @@
       const who = el('b');
       who.append(el('i'), document.createTextNode(g.a.meta.label));
       head.append(who, el('span', 'tt', fmtHM(g.ts)));
+      if (g.model) head.append(el('span', 'mdl', shortModel(g.model)));
+      if (g.actor) {
+        head.append(el('span', 'role', g.actor === 'subagent' ? 'subagent' : `subagent · ${g.actor}`));
+        wrap.dataset.sub = '1';
+      }
       if (g.src) head.append(el('span', 'via', SOURCE_NAME[g.src] || g.src));
       const body = el('div', 'tbody');
       if (g.prompt && g.prompt.text) body.append(promptNode(g.prompt));
@@ -810,6 +847,21 @@
         }
         box.append(bar, legend);
       }
+      // time each model spent generating (exact for Gentle Shell, approximate for Claude Code)
+      const byModel = {};
+      for (const ag of store.values()) for (const [mdl, ms] of Object.entries(ag.stats.byModel)) byModel[mdl] = (byModel[mdl] || 0) + ms;
+      const models = Object.entries(byModel).filter(([, ms]) => ms >= 1000).sort((x, y) => y[1] - x[1]);
+      if (models.length) {
+        const lg = el('div', 'td-legend models');
+        lg.title = 'Time each model spent generating. Exact for Gentle Shell; approximate for Claude Code.';
+        lg.append(el('b', 'td-lbl', 'Model time'));
+        for (const [mdl, ms] of models) {
+          const sp = el('span', '', `${shortModel(mdl)} ${fmtElapsed(ms)}`);
+          sp.style.setProperty('--hue', modelHue(mdl));
+          lg.append(sp);
+        }
+        box.append(lg);
+      }
       return box;
     }
 
@@ -829,7 +881,7 @@
           out.push({ kind: 'wait', rank: 0, a, id: p.id, ts: p.ts, since: p.ts, label: `${p.tool || ''} ${p.detail || ''}`.trim(), sub: 'waiting for you' });
         }
         for (const l of agentNow(a).lines) {
-          if (!l.cls && now - l.since > 120000) {
+          if (!l.cls && !l.sub && !/^subagent\b/.test(l.label) && now - l.since > 120000) {
             out.push({ kind: 'slow', rank: 2, a, id: null, ts: l.since, since: l.since, label: l.label, sub: 'still running' });
           }
         }
@@ -898,7 +950,7 @@
       lastGroups = groups;
       for (const g of groups) {
         nodes.push(renderGroup(g));
-        if (g.closed) nodes.push(el('div', 'tturn', `turn finished${g.took ? ' · ' + fmtElapsed(g.took) : ''}`));
+        if (g.closed) nodes.push(el('div', 'tturn', `${g.subDone ? 'subagent finished' : 'turn finished'}${g.took ? ' · ' + fmtElapsed(g.took) : ''}`));
       }
       if (!groups.length) nodes.push(el('p', 'tempty', 'Nothing yet. Start an agent and what it does will show up here.'));
       scroller.replaceChildren(...nodes);

@@ -69,8 +69,21 @@ Set `AGENT_RADAR_GENTLE_SHELL_DIR` to watch a different folder.
   2 minutes. Click one to jump to its chat; a failed tool unfolds so you see which one it was.
 - **Limits** (right column): each window with a forecast. Short windows use the burn rate of the last
   30 minutes of readings; otherwise the average pace since the window started. It says either
-  "On pace for ~63% by reset" or "At this pace you hit 100% in 1h 33m", and draws the readings so far
-  with the projection dashed. The first reading after startup has no history, so it uses the average pace.
+  "On pace for ~63% by reset" or "At this pace you hit 100% in 1h 33m". The first reading after startup has no history, so it uses the average pace.
+
+## Orchestrators and sub-agents
+
+When an orchestrator (say Opus) hands work to sub-agents (say Sonnet), each one gets its own chat in
+Thread: indented, with its model and a "subagent · Explore" tag, closed with "subagent finished".
+
+- **Claude Code**: hooks that fire inside a sub-agent carry its id and kind, and the app follows the
+  sub-agent transcripts (`<session>/subagents/agent-<id>.jsonl`), so you see each sub-agent model, its
+  "thinking" state and its text. Parallel sub-agents are kept apart by id.
+- **Gentle Shell**: every session under `gentle-agents/sessions` is a sub-agent. The files do not name
+  their orchestrator, so they are shown as separate chats, not nested under it.
+- **Today** adds **Model time**: how long each model spent generating. Exact for Gentle Shell (the
+  session reports it); approximate for Claude Code (from "call started" to the first thing it produced).
+- **Attention** does not flag a sub-agent that is simply taking long; failures and "needs you" still count.
 
 ## Plan usage (5-hour and weekly limits)
 

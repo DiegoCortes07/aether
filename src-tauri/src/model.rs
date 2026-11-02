@@ -82,12 +82,23 @@ pub struct AgentEvent {
     /// Where the event came from when it is not the agent own hooks, e.g. "gentle-shell".
     #[serde(skip_serializing_if = "Option::is_none")]
     pub source: Option<String>,
+    /// Set when a sub-agent produced the event: its kind ("Explore", "general-purpose", "subagent").
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub actor: Option<String>,
+    /// Identity of that sub-agent (without the "agent-" prefix), to tell parallel ones apart.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub actor_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub status: Option<Status>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub duration_ms: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tokens: Option<Tokens>,
+}
+
+/// Claude Code names sub-agents "agent-<id>" in file names and sometimes in payloads: keep one form.
+pub fn normalize_agent_id(id: &str) -> String {
+    id.strip_prefix("agent-").unwrap_or(id).to_owned()
 }
 
 impl AgentEvent {
@@ -105,9 +116,23 @@ impl AgentEvent {
             text: None,
             call_id: None,
             source: None,
+            actor: None,
+            actor_id: None,
             status: None,
             duration_ms: None,
             tokens: None,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn agent_ids_lose_the_agent_prefix() {
+        assert_eq!(normalize_agent_id("agent-a97c72"), "a97c72");
+        assert_eq!(normalize_agent_id("a97c72"), "a97c72");
+        assert_eq!(normalize_agent_id(""), "");
     }
 }

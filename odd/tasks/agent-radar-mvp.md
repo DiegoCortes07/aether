@@ -25,6 +25,8 @@ Branch: main (new repo, no PRs yet). Delivery: ask-on-risk. Test runner: `cargo 
 - S20: User: "incluir la peticion que se le envia a la ia (el prompt)..., de forma muy cortita, y que al darle click pueda verse". One-line prompt preview per turn (Thread and Columns), click opens the full text. Sources: Claude hook UserPromptSubmit field `prompt`; Gentle Shell user message text. Behind the existing text switch (renamed "Show text"), off by default; filtered in Rust so it never reaches the UI while off.
 - S21: User: "1,2 y 3" (Attention, limit forecast, Today at a glance) for the Thread screen, from the ideas offered: "1. Atencion... 2. Pronostico de limite... 3. Hoy de un vistazo".
 - S22: User: "quiero que borres por completo la seccion de board y lanes, no las usare". Views remaining: Thread, Columns, Glass.
+- S23: User: "me gusta tu recomendacion" for orchestrator + sub-agent support (one chat per session or sub-agent with role and model tags; Claude Code sub-agent hooks and transcripts; Gentle Shell sub-agent sessions marked; Today by model; Attention ignores sub-agents that just take long), no nesting.
+- S24: User: "puedes eliminar el grafico que aparece abajo de cada limite de uso? se ve feisimo". The forecast text stays.
 
 ## Tasks
 - T1 (S1,S3): Tauri scaffold + event model + ring buffer — inline — done (store tests green)
@@ -44,6 +46,8 @@ Branch: main (new repo, no PRs yet). Delivery: ask-on-risk. Test runner: `cargo 
 - T15 (S20): prompt capture (Claude adapter, Gentle Shell parser) + prompt line UI + switch rename — inline — done (75 tests; isolated browser; REAL app: switch off => event without text and no leak, on => text from a hook and from a Gentle Shell session)
 - T16 (S22): remove Board and Lanes (code, styles, buttons, Barlow Condensed font, docs) — inline — done
 - T17 (S21): Today strip, Attention list with jump, limit forecast with chart — inline — done (isolated browser with every branch; REAL app: real hooks fill Today/Attention, real Codex and Claude usage show forecasts)
+- T18 (S24): remove the usage chart — inline — done
+- T19 (S23): actor/actorId on events; Claude hook + transcript attribution; follow <session>/subagents files; Gentle Shell sub-agent marking; per-session chats, role/model tags, model time, attention filter — inline — done (85 Rust tests; isolated browser with orchestrator + 2 parallel sub-agents + Gentle Shell sub-agent; REAL app: hooks inside a sub-agent, its transcript file and a Gentle Shell sub-agent session)
 
 Route declaration: all inline; no Writer trigger (units are sequential and dependent).
 
@@ -69,3 +73,5 @@ Route declaration: all inline; no Writer trigger (units are sequential and depen
 - L19: Verified from docs: UserPromptSubmit `prompt` is the submitted text; it can also be a /loop iteration, a background subagent report or a message from another session, and pasted text arrives expanded (marker lines are stripped). Gentle Shell user messages are text-only (median 164 chars, p90 3.3k, max 55k). Not verified: a real Claude Code session sending a prompt through the installed hooks.
 - L20 (2026-11-02, user): "1,2 y 3. ademas, quiero que borres por completo la seccion de board y lanes, no las usare"
 - L21: The real app received Claude usage from the installed status line during this session (5 hours 63%, weekly 19%), which verifies the Claude status line path in a real Claude Code session. Not verified: the forecast quality over a long session (it needs readings spread over time), Today counters across an app restart (they are in memory only).
+- L22 (2026-11-02, user): asked whether the app would cope with an orchestrator (Opus) plus several sub-agents (Sonnet) through Gentle AI; approved the recommended plan and asked to remove the usage chart.
+- L23: Verified from docs and real files: transcript_path is always the main session; only SubagentStop carries agent_transcript_path (too late for a live view), so sub-agent files are discovered under <session>/subagents; the docs say hooks inside sub-agents carry agent_id and agent_type through the common fields. Not verified: a real Opus + Sonnet run through Gentle AI (hooks inside a sub-agent were simulated against the real collector); whether Gentle AI sub-agents fire hooks at all; linking Gentle Shell sub-agent sessions to their orchestrator (no explicit id).

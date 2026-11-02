@@ -1,6 +1,6 @@
 //! Claude Code adapter: turns hook payloads (POSTed by `type: "http"` hooks) into `AgentEvent`s.
 
-use crate::model::{Agent, AgentEvent, Kind, Status};
+use crate::model::{normalize_agent_id, Agent, AgentEvent, Kind, Status};
 use serde_json::Value;
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -48,6 +48,14 @@ impl ClaudeAdapter {
 
         let tool_use_id = str_field(payload, "tool_use_id");
         let mut ev = AgentEvent::new(Agent::Claude, session, now_ms, kind);
+        // Hooks that fire inside a sub-agent carry its id and kind. SubagentStart/Stop are about the
+        // sub-agent from the parent's point of view, so they stay on the parent's side.
+        if !matches!(kind, Kind::SubagentStart | Kind::SubagentEnd) {
+            if let Some(id) = str_field(payload, "agent_id") {
+                ev.actor_id = Some(normalize_agent_id(&id));
+                ev.actor = Some(str_field(payload, "agent_type").unwrap_or_else(|| "subagent".to_owned()));
+            }
+        }
         ev.project = str_field(payload, "cwd");
         ev.model = str_field(payload, "model");
 
@@ -264,6 +272,31 @@ mod tests {
         assert_eq!(t, "look at this\nerror: boom");
         let big = with("UserPromptSubmit", json!({"prompt": "w".repeat(10_000)}));
         assert!(a.normalize_with(&big, 1, true).unwrap().text.unwrap().chars().count() <= 4000);
+    }
+
+    #[test]
+    fn hooks_inside_a_subagent_carry_its_kind_and_id() {
+        let a = ClaudeAdapter::new();
+        let inside = with("PreToolUse", json!({"tool_name": "Bash", "tool_use_id": "t", "agent_id": "agent-abc123", "agent_type": "Explore"}));
+        let e = a.normalize(&inside, 1).unwrap();
+        assert_eq!(e.actor.as_deref(), Some("Explore"));
+        assert_eq!(e.actor_id.as_deref(), Some("abc123"));
+        // the orchestrator's own tool calls have neither
+        let main = a.normalize(&with("PreToolUse", json!({"tool_name": "Bash", "tool_use_id": "u"})), 1).unwrap();
+        assert_eq!((main.actor, main.actor_id), (None, None));
+        // a missing agent_type still marks it as a sub-agent
+        let bare = a.normalize(&with("PostToolUse", json!({"tool_name": "Read", "tool_use_id": "v", "agent_id": "zz"})), 1).unwrap();
+        assert_eq!(bare.actor.as_deref(), Some("subagent"));
+    }
+
+    #[test]
+    fn subagent_start_and_stop_stay_on_the_parents_side() {
+        let a = ClaudeAdapter::new();
+        for name in ["SubagentStart", "SubagentStop"] {
+            let e = a.normalize(&with(name, json!({"agent_id": "agent-abc123", "agent_type": "Explore"})), 1).unwrap();
+            assert_eq!((e.actor.clone(), e.actor_id.clone()), (None, None), "{name}");
+            assert_eq!(e.tool.as_deref(), Some("Explore"));
+        }
     }
 
     #[test]

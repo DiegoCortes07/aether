@@ -7,12 +7,47 @@
 //!
 //! `api-request` is an internal line and may change between versions, so it is best-effort.
 
-use crate::model::{Agent, AgentEvent, Kind, Status};
+use crate::model::{normalize_agent_id, Agent, AgentEvent, Kind, Status};
 use serde_json::Value;
 
 const MAX_TEXT_CHARS: usize = 4000;
 
+/// Who wrote a transcript file when the file itself says so (a sub-agent file under
+/// `<session>/subagents/agent-<id>.jsonl`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ActorHint {
+    pub id: String,
+    pub label: String,
+}
+
 pub fn parse_line(line: &str, now_ms: u64, capture_text: bool) -> Vec<AgentEvent> {
+    parse_line_with(line, now_ms, capture_text, None)
+}
+
+/// The sub-agent a line belongs to: the file's hint, else the line's own `isSidechain`/`agentId`,
+/// else a `querySource` such as `agent:builtin:Explore`.
+fn actor_of(v: &Value, hint: Option<&ActorHint>) -> Option<(Option<String>, String)> {
+    let from_query = v
+        .get("querySource")
+        .and_then(Value::as_str)
+        .and_then(|q| q.strip_prefix("agent:"))
+        .map(|q| q.rsplit(':').next().unwrap_or(q).to_owned());
+    let own_id = v.get("agentId").and_then(Value::as_str).map(normalize_agent_id);
+    let sidechain = v.get("isSidechain").and_then(Value::as_bool) == Some(true);
+    if let Some(h) = hint {
+        let label = from_query.unwrap_or_else(|| h.label.clone());
+        return Some((Some(h.id.clone()), label));
+    }
+    if sidechain || own_id.is_some() || from_query.is_some() {
+        let label = from_query
+            .or_else(|| v.get("attributionAgent").and_then(Value::as_str).map(str::to_owned))
+            .unwrap_or_else(|| "subagent".to_owned());
+        return Some((own_id, label));
+    }
+    None
+}
+
+pub fn parse_line_with(line: &str, now_ms: u64, capture_text: bool, hint: Option<&ActorHint>) -> Vec<AgentEvent> {
     let Ok(v) = serde_json::from_str::<Value>(line) else {
         return Vec::new();
     };
@@ -20,9 +55,14 @@ pub fn parse_line(line: &str, now_ms: u64, capture_text: bool) -> Vec<AgentEvent
         return Vec::new();
     };
     let project = v.get("cwd").and_then(Value::as_str).map(str::to_owned);
+    let actor = actor_of(&v, hint);
     let new_event = |kind: Kind| {
         let mut ev = AgentEvent::new(Agent::Claude, session, now_ms, kind);
         ev.project = project.clone();
+        if let Some((id, label)) = &actor {
+            ev.actor_id = id.clone();
+            ev.actor = Some(label.clone());
+        }
         ev
     };
 
@@ -37,7 +77,6 @@ pub fn parse_line(line: &str, now_ms: u64, capture_text: bool) -> Vec<AgentEvent
             vec![ev]
         }
         Some("assistant") => {
-            let sidechain = v.get("isSidechain").and_then(Value::as_bool) == Some(true);
             let Some(blocks) = v.pointer("/message/content").and_then(Value::as_array) else {
                 return Vec::new();
             };
@@ -51,9 +90,6 @@ pub fn parse_line(line: &str, now_ms: u64, capture_text: bool) -> Vec<AgentEvent
                         .pointer("/message/model")
                         .and_then(Value::as_str)
                         .map(str::to_owned);
-                    if sidechain {
-                        ev.tool = Some("subagent".to_owned());
-                    }
                     if capture_text {
                         ev.text = Some(truncate(text));
                     } else {
@@ -137,10 +173,43 @@ mod tests {
     }
 
     #[test]
-    fn sidechain_lines_are_marked_as_subagent() {
-        let l = line(json!({"type":"assistant","sessionId":"s1","isSidechain":true,
-            "message":{"content":[{"type":"text","text":"x"}]}}));
-        assert_eq!(parse_line(&l, 1, true)[0].tool.as_deref(), Some("subagent"));
+    fn sidechain_lines_are_marked_with_their_subagent() {
+        let l = line(json!({"type":"assistant","sessionId":"s1","isSidechain":true,"agentId":"a97c72fd",
+            "attributionAgent":"general-purpose","message":{"content":[{"type":"text","text":"x"}]}}));
+        let e = &parse_line(&l, 1, true)[0];
+        assert_eq!(e.actor.as_deref(), Some("general-purpose"));
+        assert_eq!(e.actor_id.as_deref(), Some("a97c72fd"));
+        assert_eq!(e.tool, None);
+    }
+
+    #[test]
+    fn main_thread_lines_have_no_actor() {
+        let req = line(json!({"type":"api-request","sessionId":"s1","querySource":"repl_main_thread","params":{"model":"claude-opus-5-5"}}));
+        let e = &parse_line(&req, 1, false)[0];
+        assert_eq!((e.actor.clone(), e.actor_id.clone()), (None, None));
+    }
+
+    #[test]
+    fn a_subagent_api_request_gets_its_kind_from_the_query_source() {
+        let req = line(json!({"type":"api-request","sessionId":"s1","querySource":"agent:builtin:Explore","params":{"model":"claude-sonnet-5-5"}}));
+        let e = &parse_line(&req, 1, false)[0];
+        assert_eq!(e.actor.as_deref(), Some("Explore"));
+        assert_eq!(e.model.as_deref(), Some("claude-sonnet-5-5"));
+    }
+
+    #[test]
+    fn a_file_hint_attributes_every_line_of_that_file() {
+        let hint = ActorHint { id: "ab12".into(), label: "subagent".into() };
+        let req = line(json!({"type":"api-request","sessionId":"s1","params":{"model":"claude-sonnet-5-5"}}));
+        let txt = line(json!({"type":"assistant","sessionId":"s1","message":{"content":[{"type":"text","text":"hi"}]}}));
+        for l in [&req, &txt] {
+            let e = &parse_line_with(l, 1, true, Some(&hint))[0];
+            assert_eq!(e.actor_id.as_deref(), Some("ab12"));
+            assert_eq!(e.actor.as_deref(), Some("subagent"));
+        }
+        // ...but a more specific kind from the line wins over the generic label
+        let typed = line(json!({"type":"api-request","sessionId":"s1","querySource":"agent:builtin:Plan","params":{}}));
+        assert_eq!(parse_line_with(&typed, 1, false, Some(&hint))[0].actor.as_deref(), Some("Plan"));
     }
 
     #[test]
