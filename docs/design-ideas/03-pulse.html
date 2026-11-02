@@ -1,0 +1,60 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>03 Pulse</title>
+<link rel="stylesheet" href="fonts.css">
+<style>
+:root { --bg:#1A2029; --row:#202833; --ink:#E9ECF1; --muted:#8793A3; --rule:#2B3542;
+  --claude:#F2A48B; --codex:#A8D5BA; --opencode:#A9B8F5; --agy:#D9B3F0; --amber:#F3C969; }
+body { background: var(--bg); color: var(--ink); font: 15px/1.4 "Instrument Sans", sans-serif; }
+.head { position:absolute; left:72px; right:72px; top:44px; display:flex; justify-content:space-between; align-items:baseline; }
+.head .w { font-weight:600; font-size:15px; display:flex; gap:10px; align-items:center; }
+.head .w .m { width:15px; height:15px; border-radius:50%; border:2px solid var(--ink); }
+.head .r { color:var(--muted); font-size:14px; }
+.scale { position:absolute; left:312px; right:176px; top:108px; display:flex; justify-content:space-between; font:400 12px "Geist Mono"; color:var(--muted); }
+.rows { position:absolute; left:72px; right:72px; top:136px; }
+.row { height:134px; display:grid; grid-template-columns:216px 1fr 104px; align-items:center; border-top:1px solid var(--rule); }
+.row:last-child { border-bottom:1px solid var(--rule); }
+.n { font:600 21px "Instrument Sans"; color:var(--c); }
+.s { margin-top:4px; color:var(--muted); font-size:14px; }
+svg { display:block; width:100%; height:100px; overflow:visible; }
+.tm { text-align:right; font:500 22px "Geist Mono"; font-variant-numeric:tabular-nums; }
+.tm small { display:block; font:400 12px "Instrument Sans"; color:var(--muted); margin-top:2px; }
+.row.idle .tm, .row.idle .n { opacity:.55; }
+.row.wait .tm { color:var(--amber); }
+.foot { position:absolute; left:72px; right:72px; bottom:40px; display:flex; justify-content:space-between; font-size:14px; color:var(--muted); }
+.foot b { color:var(--ink); font-weight:600; } .foot div > * + * { margin-left:22px; }
+</style></head><body>
+<div class="head"><div class="w"><span class="m"></span>Agent Radar</div><div class="r">Rhythm of the last 5 minutes</div></div>
+<div class="scale"><span>-5 min</span><span>-4</span><span>-3</span><span>-2</span><span>-1</span><span>now</span></div>
+<div class="rows">
+  <div class="row" style="--c:var(--claude)"><div><div class="n">Claude Code</div><div class="s">Running cargo test</div></div><svg id="t1" viewBox="0 0 800 100" preserveAspectRatio="none"></svg><div class="tm">01:08<small>agent-radar</small></div></div>
+  <div class="row" style="--c:var(--codex)"><div><div class="n">Codex</div><div class="s">Thinking</div></div><svg id="t2" viewBox="0 0 800 100" preserveAspectRatio="none"></svg><div class="tm">00:17<small>gpt-5-codex</small></div></div>
+  <div class="row idle" style="--c:var(--opencode)"><div><div class="n">OpenCode</div><div class="s">Resting</div></div><svg id="t3" viewBox="0 0 800 100" preserveAspectRatio="none"></svg><div class="tm">14m<small>since last</small></div></div>
+  <div class="row wait" style="--c:var(--agy)"><div><div class="n">Antigravity</div><div class="s" style="color:var(--amber)">Needs you · Edit lib.rs</div></div><svg id="t4" viewBox="0 0 800 100" preserveAspectRatio="none"></svg><div class="tm">00:38<small>waiting</small></div></div>
+</div>
+<div class="foot"><div><b>Pulse</b><span>Sentence</span><span>Columns</span><span>Lanes</span></div><div>Click a line to open its detail</div></div>
+<script>
+// deterministic pseudo-random so the mockup is stable
+const rnd = (s) => { let x = Math.sin(s * 127.1) * 43758.5453; return x - Math.floor(x); };
+function trace(id, color, bursts, opts = {}) {
+  const svg = document.getElementById(id), mid = 50; let d = '', first = true;
+  for (let x = 0; x <= 800; x += 3) {
+    let y = 0;
+    for (const [a, b, amp] of bursts) if (x >= a && x <= b) {
+      const env = Math.sin(((x - a) / (b - a)) * Math.PI);
+      y += (rnd(x + a) - 0.5) * 2 * amp * (0.35 + env * 0.65);
+    }
+    if (opts.wave && x > opts.wave[0]) y += Math.sin((x - opts.wave[0]) / 14) * opts.wave[1];
+    d += (first ? 'M' : 'L') + x + ' ' + (mid + y).toFixed(1); first = false;
+  }
+  svg.innerHTML =
+    '<line x1="0" y1="50" x2="800" y2="50" stroke="#2F3A49" stroke-dasharray="2 6"/>' +
+    [160, 320, 480, 640].map(x => `<line x1="${x}" y1="14" x2="${x}" y2="86" stroke="#252E3A"/>`).join('') +
+    `<path d="${d}" fill="none" stroke="${color}" stroke-width="2.2" stroke-linejoin="round" style="filter:drop-shadow(0 0 6px ${color}66)"/>`;
+  if (opts.end) svg.insertAdjacentHTML('beforeend', opts.end);
+}
+trace('t1', '#F2A48B', [[40, 120, 30], [190, 250, 38], [300, 330, 18], [395, 455, 42], [560, 800, 26]], { end: '<circle cx="798" cy="50" r="5.5" fill="#F2A48B"/><circle cx="798" cy="50" r="12" fill="none" stroke="#F2A48B" opacity=".4"/>' });
+trace('t2', '#A8D5BA', [[610, 700, 8]], { wave: [700, 9], end: '<circle cx="798" cy="50" r="5.5" fill="#A8D5BA"/><circle cx="798" cy="50" r="12" fill="none" stroke="#A8D5BA" opacity=".4"/>' });
+trace('t3', '#A9B8F5', [[70, 110, 22]], {});
+trace('t4', '#D9B3F0', [[120, 210, 34], [330, 420, 28], [560, 640, 30]], { end: '<path d="M786 50 l12 -12 l12 12 l-12 12 z" fill="none" stroke="#F3C969" stroke-width="2.4"/>' });
+</script>
+</body></html>

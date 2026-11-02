@@ -1,0 +1,59 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>05 Thread</title>
+<link rel="stylesheet" href="fonts.css">
+<style>
+:root { --paper:#E8ECF0; --sheet:#F7F9FA; --ink:#17202B; --muted:#5B6776; --rule:#CBD3DC; --wash:#DDE3EA; --amber:#A8650A; --amber-bg:#F6E7C8;
+  --claude:#B8501F; --codex:#1B8265; --opencode:#2A5CC4; --agy:#7448BC; }
+body { background: var(--paper); color: var(--ink); font: 15px/1.45 "Instrument Sans", sans-serif; display:grid; grid-template-columns:1fr 352px; }
+.main { position:relative; padding:0 0 0 0; border-right:1px solid var(--rule); }
+.top { height:64px; display:flex; align-items:center; justify-content:space-between; padding:0 56px; }
+.w { display:flex; gap:10px; align-items:center; font-weight:600; }
+.w .m { width:15px; height:15px; border-radius:50%; border:2px solid var(--ink); }
+.v { display:flex; gap:18px; color:var(--muted); font-size:14px; } .v b { color:var(--ink); }
+.thread { padding:10px 56px 0 56px; max-width:900px; }
+.g { display:grid; grid-template-columns:116px 1fr; gap:0 22px; padding:26px 0; }
+.g + .g { border-top:1px solid var(--rule); }
+.hd { font-size:14px; color:var(--muted); }
+.hd b { display:flex; align-items:center; gap:9px; color:var(--ink); font-weight:600; font-size:14.5px; margin-bottom:3px; }
+.hd b i { width:9px; height:9px; border-radius:50%; background:var(--c); }
+.msg { font:400 21px/1.5 "Source Serif 4", serif; max-width:560px; }
+.chips { margin-top:14px; display:flex; gap:10px; flex-wrap:wrap; }
+.chip { font:500 13px "Geist Mono"; padding:6px 12px; border-radius:999px; background:var(--wash); color:#36414F; }
+.chip.live { background:transparent; border:1.5px solid var(--c); color:var(--ink); display:inline-flex; gap:10px; align-items:center; }
+.chip.live .sp { transform:rotate(45deg); width:11px; height:11px; border:2px solid var(--c); border-top-color:transparent; border-radius:50%; }
+.ask { margin-top:6px; padding:12px 16px; background:var(--amber-bg); border-left:3px solid var(--amber); border-radius:2px; font-size:15px; max-width:560px; }
+.ask code { font:500 13.5px "Geist Mono"; }
+.turn { text-align:center; font-size:12.5px; color:var(--muted); margin:2px 0; display:flex; align-items:center; gap:14px; }
+.turn::before, .turn::after { content:""; flex:1; height:1px; background:var(--rule); }
+.rail { background:var(--sheet); padding:24px 28px; }
+.rail h2 { font:600 14px "Instrument Sans"; color:var(--muted); margin:18px 0 18px; }
+.ag { display:grid; grid-template-columns:18px 1fr auto; gap:2px 12px; align-items:center; padding:16px 0; border-top:1px solid var(--rule); }
+.ag .lp { width:11px; height:11px; border-radius:50%; border:2px solid var(--muted); }
+.ag.on .lp { border-color:var(--c); border-top-color:transparent; transform:rotate(45deg); }
+.ag.wt .lp { border:0; border-radius:2px; background:var(--amber); transform:rotate(45deg); }
+.ag .nm { font-weight:600; }
+.ag .st { grid-column:2; color:var(--muted); font-size:13.5px; }
+.ag .tm { grid-row:1 / span 2; grid-column:3; font:500 15px "Geist Mono"; }
+.ag.rs .nm, .ag.rs .tm { color:var(--muted); font-weight:400; }
+.ag.wt .st { color:var(--amber); }
+.tog { position:absolute; left:56px; bottom:30px; color:var(--muted); font-size:13.5px; }
+</style></head><body>
+<div class="main">
+  <div class="top"><div class="w"><span class="m"></span>Agent Radar</div><div class="v"><b>Thread</b><span>Sentence</span><span>Columns</span><span>Lanes</span></div></div>
+  <div class="thread">
+    <div class="g" style="--c:var(--claude)"><div class="hd"><b><i></i>Claude Code</b>23:31</div><div><p class="msg">I'll check the collector first, then run the tests to see what's failing.</p><div class="chips"><span class="chip">4 tools · 38 s</span><span class="chip">1 failed</span></div></div></div>
+    <div class="turn">turn finished · 2m 50s</div>
+    <div class="g" style="--c:var(--claude)"><div class="hd"><b><i></i>Claude Code</b>23:35</div><div><p class="msg">Two tests failed. I'll fix the path check first, then look at the event order.</p><div class="chips"><span class="chip live"><span class="sp"></span>Bash cargo test --release <span style="color:var(--muted)">01:08</span></span></div></div></div>
+    <div class="g" style="--c:var(--codex)"><div class="hd"><b><i></i>Codex</b>23:36</div><div><div class="chips" style="margin-top:4px"><span class="chip live"><span class="sp"></span>Thinking · gpt-5-codex <span style="color:var(--muted)">00:17</span></span></div></div></div>
+    <div class="g" style="--c:var(--agy)"><div class="hd"><b><i></i>Antigravity</b>23:35</div><div><div class="ask">Waiting for you to approve an edit: <code>src/lib.rs</code></div></div></div>
+  </div>
+  <div class="tog">Tools are folded. Click a chip to unfold.</div>
+</div>
+<aside class="rail">
+  <h2>Agents</h2>
+  <div class="ag on" style="--c:var(--claude)"><span class="lp"></span><span class="nm">Claude Code</span><span class="st">Running a command</span><span class="tm">01:08</span></div>
+  <div class="ag on" style="--c:var(--codex)"><span class="lp"></span><span class="nm">Codex</span><span class="st">Thinking</span><span class="tm">00:17</span></div>
+  <div class="ag rs" style="--c:var(--opencode)"><span class="lp"></span><span class="nm">OpenCode</span><span class="st">Resting</span><span class="tm">14m</span></div>
+  <div class="ag wt" style="--c:var(--agy)"><span class="lp"></span><span class="nm">Antigravity</span><span class="st">Needs you</span><span class="tm">00:38</span></div>
+</aside>
+</body></html>

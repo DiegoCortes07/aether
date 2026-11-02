@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>01 One sentence</title>
+<link rel="stylesheet" href="fonts.css">
+<style>
+:root { --bg:#F1F4EF; --ink:#17231C; --muted:#6B7A70; --rule:#D3DBD1; --amber:#B97A0A; --amber-bg:#F4E4BD;
+  --claude:#B4531F; --codex:#17795C; --opencode:#2B58B8; --agy:#7040B4; }
+body { background: var(--bg); color: var(--ink); font: 16px/1.4 "Instrument Sans", sans-serif; }
+.top { position:absolute; left:84px; right:84px; top:46px; display:flex; justify-content:space-between; align-items:center; font-size:14px; color:var(--muted); }
+.word { display:flex; gap:10px; align-items:center; color:var(--ink); font-weight:600; font-size:15px; }
+.word .m { width:15px; height:15px; border-radius:50%; border:2px solid var(--ink); position:relative; }
+.word .m::after { content:""; position:absolute; left:50%; top:50%; width:2px; height:5px; background:var(--ink); transform-origin:50% 0; transform:translate(-50%,0) rotate(40deg); }
+.stack { position:absolute; left:84px; right:84px; top:150px; display:flex; flex-direction:column; }
+.row { display:grid; grid-template-columns:168px 1fr 96px; align-items:center; gap:28px; padding:34px 0; border-top:1px solid var(--rule); }
+.row:last-child { border-bottom:1px solid var(--rule); }
+.who { display:flex; align-items:center; gap:12px; font-size:15px; font-weight:600; color:var(--ink); }
+.who i { width:10px; height:10px; border-radius:50%; background:var(--c); box-shadow:0 0 0 5px color-mix(in srgb, var(--c) 18%, transparent); }
+.say { font:400 45px/1.1 "Instrument Serif", serif; letter-spacing:-.012em; }
+.say code { font:500 .46em "Geist Mono", monospace; letter-spacing:0; padding:.22em .55em .26em; margin:0 .08em; border-radius:8px; background:color-mix(in srgb, var(--c) 13%, transparent); color:var(--c); vertical-align:.18em; }
+.say em { color:var(--muted); }
+.t { font:500 15px "Geist Mono", monospace; color:var(--muted); text-align:right; font-variant-numeric:tabular-nums; }
+.rest .who i { background:transparent; box-shadow:none; border:2px solid var(--muted); }
+.rest .who { color:var(--muted); }
+.wait .say { background:linear-gradient(transparent 62%, var(--amber-bg) 62% 92%, transparent 92%); display:inline; }
+.wait .t { color:var(--amber); font-weight:500; }
+.btn { display:inline-block; margin-left:18px; font:600 14px "Instrument Sans"; padding:8px 16px; border-radius:999px; border:1.5px solid var(--ink); vertical-align:.5em; }
+.bottom { position:absolute; left:84px; right:84px; bottom:42px; display:flex; justify-content:space-between; font-size:14px; color:var(--muted); }
+.bottom b { color:var(--ink); font-weight:600; }
+.bottom div > * + * { margin-left:22px; }
+</style></head><body>
+<div class="top"><div class="word"><span class="m"></span>Agent Radar</div><div>2 working · 1 waiting for you</div></div>
+<div class="stack">
+  <div class="row" style="--c:var(--claude)"><div class="who"><i></i>Claude Code</div><div class="say">Running <code>cargo test</code> in release mode.</div><div class="t">01:08</div></div>
+  <div class="row" style="--c:var(--codex)"><div class="who"><i></i>Codex</div><div class="say">Thinking it through.</div><div class="t">00:17</div></div>
+  <div class="row rest" style="--c:var(--opencode)"><div class="who"><i></i>OpenCode</div><div class="say"><em>Resting. Last seen 14 minutes ago.</em></div><div class="t"></div></div>
+  <div class="row wait" style="--c:var(--agy)"><div class="who"><i></i>Antigravity</div><div><span class="say">Waiting for you to approve an edit to lib.rs.</span></div><div class="t">00:38</div></div>
+</div>
+<div class="bottom"><div><b>Sentence</b><span>Columns</span><span>Lanes</span><span>Board</span></div><div>Show details</div></div>
+</body></html>
