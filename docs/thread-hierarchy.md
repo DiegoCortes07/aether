@@ -55,3 +55,23 @@ says `not reported`.
 
 Columns shows the same chips: the latest model and effort of the agent under its column header, and a
 caption under each message.
+
+## Characters, motion and state
+
+- Each agent has a small pixel character (Claude orange, Codex blue, Antigravity violet, OpenCode grey), drawn
+  in CSS (`.mascot`, generated box-shadow sprites). It sits in every Thread chat header and every Columns
+  header. Sub-agent chats use the small size. Sprites are decorative (`aria-hidden`).
+- Columns: the character bobs while the agent works, wiggles when it needs you, breathes when idle and is dimmed
+  without signal.
+- A new orchestrator chat rises in with a glow and its character pops; a new sub-agent slides out of its
+  orchestrator along a growing connector line. Each plays once (a redraw resumes it instead of restarting it).
+  `prefers-reduced-motion` turns all of it off.
+- "Working" ends with the turn: a transcript line that lands after the turn ended no longer revives it, and a
+  session with nothing running and nothing generating is shown idle after 20 s. Antigravity marks the turn
+  ended when a response asks for no tools.
+
+## Usage meters
+
+Each window shows only `N% used · M% left`. A single extra line, `Will run out in ~X`, appears only when the
+current pace would exhaust the quota before it resets. OpenCode quota is switched off for now
+(`SHOW_OPENCODE_USAGE` in `ui/app.js`, `opencode_usage::ENABLED` in Rust); its code stays in place.
