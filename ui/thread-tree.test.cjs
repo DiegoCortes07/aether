@@ -11,23 +11,32 @@ class Node {
     this.scrollHeight = 0; this.scrollTop = 0; this.clientHeight = 0;
   }
   get firstElementChild() { return this.children[0]; }
-  remove() {}
-  replaceWith() {}
+  remove() { if (this.parentNode) this.parentNode.children = this.parentNode.children.filter(n => n !== this); }
+  replaceWith(n) { const p = this.parentNode; if (p) { const i = p.children.indexOf(this); this.remove(); p.insertBefore(n, p.children[i]); } }
+  insertBefore(n, before) { n.remove(); const i = this.children.indexOf(before); this.children.splice(i < 0 ? this.children.length : i, 0, n); n.parentNode = this; }
+  getBoundingClientRect() { return { top: 0 }; }
+  scrollIntoView() { throw new Error('unexpected completion navigation'); }
+  scrollTo() { throw new Error('unexpected completion scroll'); }
+  focus() { throw new Error('unexpected completion focus'); }
   set textContent(value) { this.text = String(value); this.children = []; }
   get textContent() { return (this.text || '') + this.children.map(n => n.textContent).join(''); }
-  append(...nodes) { this.children.push(...nodes); }
-  replaceChildren(...nodes) { this.text = ''; this.children = nodes; }
+  append(...nodes) { for (const n of nodes) this.insertBefore(n, null); }
+  replaceChildren(...nodes) { for (const n of this.children) n.parentNode = null; this.text = ''; this.children = []; this.append(...nodes); }
   setAttribute(key, value) { this.attrs[key] = value; }
   addEventListener(name, fn) { this.handlers[name] = fn; }
   querySelectorAll(selector) {
-    const matches = n => selector.startsWith('.') && (n.className || '').split(' ').includes(selector.slice(1));
+    const matches = n => selector.startsWith('.') ? (n.className || '').split(' ').includes(selector.slice(1)) : selector === '[data-since]' && n.dataset.since;
     return this.children.flatMap(n => [...(matches(n) ? [n] : []), ...n.querySelectorAll(selector)]);
   }
   querySelector(selector) { return this.querySelectorAll(selector)[0] || null; }
 }
-async function start(events, view) {
+async function start(events, view, now) {
   const ids = Object.fromEntries(['view', 'usage', 'usage-pop', 'theme', 'pause', 'clear', 'collector'].map(id => [id, new Node()]));
-  const listeners = new Map(); const timers = [];
+  const listeners = new Map(); const timers = []; const intervals = [];
+  const Clock = now === undefined ? Date : class extends Date {
+    constructor(...args) { super(...(args.length ? args : [now])); }
+    static now() { return now; }
+  };
   const document = {
     body: new Node(), documentElement: new Node(), getElementById: id => ids[id],
     createElement: tag => new Node(tag), createTextNode: text => { const n = new Node(); n.textContent = text; return n; },
@@ -38,18 +47,116 @@ async function start(events, view) {
     core: { invoke: async name => name === 'get_recent' ? events : name === 'get_usage' ? [] : '' },
   };
   vm.runInNewContext(readFileSync('ui/app.js', 'utf8'), {
-    document, window: { __TAURI__: tauri }, location: { hash: '' }, console,
+    document, window: { __TAURI__: tauri }, location: { hash: '' }, console, Date: Clock,
     localStorage: { getItem: (k) => (k === 'view' ? view : undefined), setItem() {} }, matchMedia: () => ({ matches: false }),
-    setTimeout: fn => { timers.push(fn); }, setInterval() {},
+    setTimeout: fn => { timers.push(fn); }, setInterval(fn, ms) { if (ms === 500) intervals.push(fn); },
   });
   await new Promise(resolve => setImmediate(resolve));
   const flush = () => { while (timers.length) timers.shift()(); };
   flush();
-  return { view: ids.view, emit(ev) { listeners.get('agent-event')({ payload: ev }); flush(); } };
+  return { view: ids.view, emit(ev) { listeners.get('agent-event')({ payload: ev }); flush(); }, advance(ms) { now += ms; intervals.forEach(fn => fn()); flush(); } };
 }
 let seq = 0;
 const event = (extra = {}) => ({ id: `e${++seq}`, ts: Date.now(), agent: 'claude', sessionId: 'root', kind: 'message', text: 'root reply', model: 'claude-opus', ...extra });
 const child = (actorId, extra = {}) => event({ actor: 'Explore', actorId, text: `child ${actorId}`, model: 'claude-sonnet', ...extra });
+
+for (const kind of ['turn.end', 'session.end', 'error']) test(`${kind} moves native root to bottom without navigating, even near bottom`, async () => {
+  const now = Date.now();
+  const app = await start([event({ sessionId: 'first', text: 'first-root', ts: now - 2000 }), event({ sessionId: 'second', text: 'second-root', ts: now - 1000 })], undefined, now);
+  const scroller = app.view.querySelector('.tscroll');
+  scroller.scrollHeight = 1000; scroller.clientHeight = 400; scroller.scrollTop = 590;
+  const message = app.view.querySelectorAll('.tmsg')[0];
+  app.emit(event({ kind, sessionId: 'first', text: undefined, ts: now }));
+  assert.deepEqual(app.view.querySelectorAll('.tmsg').map(n => n.textContent), ['second-root', 'first-root']);
+  assert.equal(scroller.scrollTop, 590, 'completion must not follow bottom');
+  assert.equal(app.view.querySelectorAll('.tmsg')[1], message);
+});
+
+test('Claude actor completion orders siblings and ancestor family, preserving collapse and other work', async () => {
+  const now = Date.now();
+  const app = await start([
+    event({ kind: 'tool.start', tool: 'Read', callId: 'root-read', ts: now - 5000 }),
+    event({ kind: 'subagent.start', tool: 'Explore', callId: 'a', ts: now - 4000 }),
+    child('a', { text: 'actor-a', ts: now - 3000 }), child('b', { ts: now - 2000 }),
+    event({ sessionId: 'other', text: 'other-root', ts: now - 1000 }),
+  ], undefined, now);
+  const a = app.view.querySelectorAll('.thread-child')[0]; a.open = false; a.handlers.toggle();
+  const message = a.querySelector('.tmsg');
+  const scroller = app.view.querySelector('.tscroll'); scroller.scrollHeight = 2000; scroller.clientHeight = 400; scroller.scrollTop = 150;
+  app.emit(event({ kind: 'subagent.end', callId: 'a', text: undefined, ts: now }));
+  const children = app.view.querySelectorAll('.thread-child');
+  assert.deepEqual(children.map(n => n.dataset.identity), ['b', 'a']);
+  assert.equal(children[1], a, 'native disclosure node survives reorder');
+  assert.equal(children[1].open, false); assert.equal(children[1].querySelector('.tmsg'), message);
+  assert.match(scroller.children[0].textContent, /other-root/);
+  assert.equal(scroller.scrollTop, 150);
+  assert.equal(app.view.querySelectorAll('.thread-root').find(n => /Read/.test(n.textContent)).querySelectorAll('.live').length, 1);
+});
+
+test('recursive cross-provider Gentle completion moves intact family and child after siblings; ticks and metadata do not reorder', async () => {
+  const now = Date.now();
+  const gentle = { source: 'gentle-shell' };
+  const work = { ...gentle, sessionId: 'work', parentSessionId: 'root', actor: 'work', actorId: 'task-work' };
+  const verify = { ...gentle, agent: 'codex', sessionId: 'verify', parentSessionId: 'work', actor: 'verify', actorId: 'task-verify' };
+  const app = await start([
+    event({ ...gentle, ts: now - 6000 }),
+    event({ ...work, text: 'work-message', ts: now - 5000 }),
+    event({ ...verify, text: 'verify-message', ts: now - 4000 }),
+    event({ ...gentle, sessionId: 'sibling', parentSessionId: 'root', actor: 'work', actorId: 'sibling-task', ts: now - 3000 }),
+    event({ ...gentle, sessionId: 'other', text: 'other-root', ts: now - 2000 }),
+  ], undefined, now);
+  const order = () => app.view.querySelectorAll('.thread-child').map(n => n.dataset.identity);
+  app.emit(event({ ...verify, kind: 'turn.end', text: undefined, ts: now }));
+  assert.deepEqual(order(), ['sibling-task', 'task-work', 'task-verify']);
+  const scroller = app.view.querySelector('.tscroll'); assert.match(scroller.children[0].textContent, /other-root/);
+  const before = scroller.textContent;
+  app.advance(1000);
+  app.emit(event({ ...work, kind: 'session.start', text: undefined, model: 'gpt-work', ts: now + 1000 }));
+  assert.deepEqual(order(), ['sibling-task', 'task-work', 'task-verify']);
+  assert.match(scroller.children[0].textContent, /other-root/);
+  assert.equal(app.view.querySelectorAll('.tmsg').filter(n => n.textContent === 'verify-message').length, 1);
+  assert.ok(before.includes('verify-message'));
+});
+
+test('child status follows existing quiet expiry on ticks without moving or replacing its disclosure', async () => {
+  const now = Date.now();
+  const app = await start([event({ ts: now }), child('a', { kind: 'tool.end', callId: 'read', tool: 'Read', text: undefined, ts: now }), child('b', { ts: now })], undefined, now);
+  const a = app.view.querySelector('.thread-child');
+  assert.equal(a.querySelector('.thread-child-status').textContent, 'trabajando');
+  app.advance(21000);
+  assert.equal(app.view.querySelector('.thread-child'), a);
+  assert.equal(a.querySelector('.thread-child-status').textContent, 'inactivo');
+  assert.deepEqual(app.view.querySelectorAll('.thread-child').map(n => n.dataset.identity), ['a', 'b']);
+});
+
+test('terminal receipt order wins over start time and tied timestamps, and ticks never shuffle it', async () => {
+  const now = Date.now();
+  const app = await start([event({ sessionId: 'a', text: 'root-a', ts: now - 2000 }), event({ sessionId: 'b', text: 'root-b', ts: now - 1000 })], undefined, now);
+  const order = () => app.view.querySelectorAll('.tmsg').map(n => n.textContent);
+  app.emit(event({ sessionId: 'a', kind: 'session.end', text: undefined, ts: now }));
+  assert.deepEqual(order(), ['root-b', 'root-a']);
+  app.emit(event({ sessionId: 'b', kind: 'session.end', text: undefined, ts: now }));
+  assert.deepEqual(order(), ['root-a', 'root-b']);
+  app.advance(2000);
+  assert.deepEqual(order(), ['root-a', 'root-b']);
+  app.emit(event({ sessionId: 'a', text: 'late text', ts: now + 1 }));
+  assert.deepEqual(order(), ['root-a', 'late text', 'root-b']);
+  assert.equal(app.view.querySelectorAll('.live').length, 0, 'late output does not revive finished work');
+});
+
+test('tool completion and active late identity do not move a root family; ordinary messages still follow', async () => {
+  const now = Date.now();
+  const app = await start([
+    event({ source: 'gentle-shell', kind: 'tool.start', callId: 'read', tool: 'Read', ts: now - 2000 }),
+    event({ sessionId: 'second', text: 'second-root', ts: now - 1000 }),
+  ], undefined, now);
+  const scroller = app.view.querySelector('.tscroll'); scroller.scrollHeight = 1000; scroller.clientHeight = 400; scroller.scrollTop = 590;
+  app.emit(event({ source: 'gentle-shell', kind: 'tool.end', callId: 'read', tool: 'Read', status: 'ok', text: undefined, ts: now }));
+  assert.match(scroller.children[1].textContent, /second-root/);
+  assert.equal(scroller.scrollTop, 1000, 'existing ordinary follow behavior retained');
+  app.emit(event({ source: 'gentle-shell', kind: 'session.start', actorId: 'identity', text: undefined, ts: now + 1 }));
+  assert.match(scroller.children[1].textContent, /second-root/);
+});
 
 test('Claude children nest under the explicit session with separate sibling identities and models', async () => {
   const app = await start([event(), child('a'), child('b')]);
@@ -63,17 +170,18 @@ test('Claude children nest under the explicit session with separate sibling iden
     assert.match(c.textContent, /sonnet/);
     assert.doesNotMatch(c.textContent, /opus/);
     assert.equal(c.tag, 'details');
-    assert.equal(c.open, true);
+    assert.equal(c.open, false, 'sub-agents start as compact cards inside the session card');
   }
-  children[0].open = false;
+  children[0].open = true;
   children[0].handlers.toggle({ target: children[0] });
   app.emit(child('b', { text: 'another reply' }));
-  assert.equal(app.view.querySelectorAll('.thread-child')[0].open, false, 'fold survives redraw');
+  assert.equal(app.view.querySelectorAll('.thread-child')[0].open, true, 'expansion survives redraw');
+  assert.equal(app.view.querySelectorAll('.thread-child')[1].open, false, 'sibling stays compact');
 });
 test('child without an observed root remains explicitly unlinked; later exact root can link it', async () => {
   const app = await start([child('a')]);
   assert.equal(app.view.querySelectorAll('.thread-session').length, 0);
-  assert.match(app.view.querySelector('.thread-child').textContent, /Parent not observed/);
+  assert.match(app.view.querySelector('.thread-child').textContent, /Padre no observado/);
   app.emit(event());
   assert.equal(app.view.querySelector('.thread-session').querySelectorAll('.thread-child').length, 1);
 });
@@ -82,21 +190,155 @@ test('Pi separate child sessions stay distinct and unlinked despite matching tim
   const children = app.view.querySelectorAll('.thread-child');
   assert.equal(children.length, 2);
   assert.deepEqual(children.map(n => n.dataset.identity), ['pi-a', 'pi-b']);
-  for (const c of children) assert.match(c.textContent, /Parent not observed/);
+  for (const c of children) assert.match(c.textContent, /Padre no observado/);
   assert.equal(app.view.querySelectorAll('.thread-session').length, 0);
 });
+test('Gentle Shell explicit parents nest recursively even when children arrive first', async () => {
+  const app = await start([
+    child('verify-task', { source: 'gentle-shell', sessionId: 'grandchild', parentSessionId: 'worker', actor: 'verify', model: 'gpt-verify' }),
+    child('work-task', { source: 'gentle-shell', sessionId: 'worker', parentSessionId: 'root', actor: 'work', model: 'gpt-work' }),
+  ]);
+  assert.match(app.view.textContent, /Padre no observado/);
+  app.emit(event({ source: 'gentle-shell' }));
+  const session = app.view.querySelector('.thread-session');
+  const work = session.querySelectorAll('.thread-child').find(n => n.dataset.identity === 'work-task');
+  assert.ok(work); assert.match(work.textContent, /work.*gpt-work/s);
+  const verify = work.querySelector('.thread-child');
+  assert.equal(verify.dataset.identity, 'verify-task'); assert.match(verify.textContent, /verify.*gpt-verify/s);
+  assert.doesNotMatch(session.textContent, /Padre no observado/);
+});
+test('Gentle Shell lineage crosses model providers and preserves exact task identity and reported role', async () => {
+  const app = await start([
+    event({ agent: 'codex', source: 'gentle-shell', model: 'gpt-root' }),
+    child('agent-work-task', { agent: 'claude', source: 'gentle-shell', sessionId: 'worker', parentSessionId: 'root', actor: 'work' }),
+  ]);
+  app.emit(child('agent-work-task', { source: 'gentle-shell', sessionId: 'worker', actor: undefined, text: 'follow-up' }));
+  const session = app.view.querySelector('.thread-session');
+  assert.ok(session); assert.match(session.textContent, /gpt-root/);
+  const nested = session.querySelector('.thread-child');
+  assert.equal(nested.dataset.identity, 'agent-work-task');
+  assert.equal(nested.children[0].querySelector('.thread-child-role').textContent, 'work');
+  assert.equal(nested.children[0].querySelector('.mdl').textContent, 'sonnet');
+  assert.equal(nested.children[0].querySelector('.thread-child-identity').textContent, 'agent-work-task');
+  assert.match(nested.textContent, /follow-up/);
+});
+
+test('late Gentle Shell metadata reparents the exact existing message without a new chat or turn', async () => {
+  const now = Date.now();
+  const generic = { source: 'gentle-shell', sessionId: 'child', actor: 'subagent', actorId: undefined, model: undefined, ts: now - 1000 };
+  const app = await start([
+    event({ source: 'gentle-shell', ts: now - 2000 }),
+    child(null, { ...generic, text: 'child-visible' }),
+    child(null, { ...generic, kind: 'turn.end', text: undefined }),
+  ], undefined, now);
+  const message = app.view.querySelectorAll('.tmsg').find(n => n.textContent === 'child-visible');
+  const beforeToday = app.view.querySelector('.today').textContent;
+  const beforeChats = app.view.querySelectorAll('.tg').length;
+  const childNode = app.view.querySelector('.thread-child');
+  childNode.open = false; childNode.handlers.toggle();
+  app.emit(child('task-child', { ...generic, actorId: 'task-child', actor: 'verify', parentSessionId: 'root', kind: 'session.start', text: undefined, model: 'claude-sonnet', ts: now }));
+  const session = app.view.querySelector('.thread-session');
+  assert.ok(session, 'metadata reparents the observed child under its exact root');
+  const nested = session.querySelector('.thread-child');
+  assert.equal(nested.dataset.identity, 'task-child');
+  assert.equal(nested.children[0].querySelector('.thread-child-role').textContent, 'verify');
+  assert.equal(nested.children[0].querySelector('.mdl').textContent, 'sonnet');
+  assert.equal(nested.children[0].querySelector('.thread-child-identity').textContent, 'task-child');
+  assert.equal(nested.children[0].querySelector('.thread-child-status').textContent, 'inactivo');
+  assert.equal(nested.open, false, 'fold state remains attached to the actual session');
+  assert.ok(nested.querySelector('.tmsg') === message, 'original conversation message DOM survives adoption');
+  assert.equal(app.view.querySelectorAll('.tmsg').filter(n => n.textContent === 'child-visible').length, 1);
+  assert.equal(app.view.querySelectorAll('.tg').length, beforeChats);
+  assert.equal(app.view.querySelector('.today').textContent, beforeToday, 'metadata does not add a turn or working time');
+  assert.equal(app.view.querySelectorAll('.live').length, 0);
+});
+
+test('late Gentle Shell metadata preserves running work and linked completion leaves no ghost or inflated Today', async () => {
+  const now = Date.now();
+  const generic = { source: 'gentle-shell', sessionId: 'child', actor: 'subagent', actorId: undefined, model: undefined };
+  const app = await start([
+    event({ source: 'gentle-shell', ts: now - 11000 }),
+    child(null, { ...generic, kind: 'prompt', text: 'inspect file', ts: now - 10000 }),
+    child(null, { ...generic, kind: 'tool.start', callId: 'read-1', tool: 'Read', text: undefined, ts: now - 8000 }),
+  ], undefined, now);
+  app.advance(2000);
+  const beforeToday = app.view.querySelector('.today').textContent;
+  const beforeChats = app.view.querySelectorAll('.tg').length;
+  assert.match(app.view.querySelector('.live').textContent, /Read.*10s/);
+  const linked = { ...generic, actorId: 'task-child', actor: 'work', parentSessionId: 'root', text: undefined };
+  app.emit(child('task-child', { ...linked, kind: 'session.start', model: 'claude-sonnet', ts: now + 2000 }));
+  const afterMetadata = {
+    chats: app.view.querySelectorAll('.tg').length,
+    live: app.view.querySelectorAll('.live').length,
+    elapsed: app.view.querySelector('.live').textContent,
+    today: app.view.querySelector('.today').textContent,
+    state: app.view.querySelectorAll('.ag').find(n => /Claude Code/.test(n.textContent)).querySelector('.lamp').dataset.state,
+  };
+  app.emit(child('task-child', { ...linked, kind: 'tool.end', callId: 'read-1', tool: 'Read', status: 'ok', durationMs: 11000, ts: now + 3000 }));
+  app.emit(child('task-child', { ...linked, kind: 'turn.end', ts: now + 3000 }));
+  assert.equal(app.view.querySelectorAll('.live').length, 0, 'completion clears the original running map');
+  assert.equal(afterMetadata.chats, beforeChats, 'metadata does not open a new chat');
+  assert.equal(afterMetadata.live, 1, 'one existing running tool, not a second session');
+  assert.match(afterMetadata.elapsed, /Read.*10s/);
+  assert.equal(afterMetadata.today, beforeToday);
+  assert.equal(afterMetadata.state, 'active');
+  assert.match(app.view.querySelector('.chips').textContent, /1 herramienta · 11s/);
+  const totals = app.view.querySelector('.today').textContent;
+  assert.match(totals, /1turno13strabajando1herramienta0fallidas/);
+  app.advance(5000);
+  assert.equal(app.view.querySelector('.today').textContent, totals, 'finished session cannot accrue ghost working time');
+  assert.equal(app.view.querySelectorAll('.live').length, 0);
+});
+
+test('Gentle Shell parent subagent completion retains its other tool and the separate child session', async () => {
+  const now = Date.now();
+  const app = await start([
+    event({ source: 'gentle-shell', kind: 'prompt', ts: now - 5000 }),
+    event({ source: 'gentle-shell', kind: 'tool.start', callId: 'root-read', tool: 'Read', ts: now - 4000 }),
+    event({ source: 'gentle-shell', kind: 'subagent.start', callId: 'task-child', tool: 'work', ts: now - 3000 }),
+    child('task-child', { source: 'gentle-shell', sessionId: 'child', parentSessionId: 'root', actor: 'work', kind: 'tool.start', callId: 'child-read', tool: 'Read', ts: now - 2000 }),
+  ], undefined, now);
+  app.emit(event({ source: 'gentle-shell', kind: 'subagent.end', callId: 'task-child', status: 'ok', ts: now }));
+  assert.equal(app.view.querySelectorAll('.live').length, 2, 'only the parent spawn call is complete');
+  const session = app.view.querySelector('.thread-session');
+  assert.equal(session.querySelector('.thread-root').querySelectorAll('.live').length, 1);
+  assert.equal(session.querySelector('.thread-child').querySelectorAll('.live').length, 1);
+  assert.doesNotMatch(app.view.textContent, /subagente terminado|turno terminado/);
+  assert.match(app.view.querySelector('.today').textContent, /0turnos/);
+});
+
+test('Gentle Shell self-parent cycles and unrelated sessions never conceal a child', async () => {
+  const app = await start([
+    event({ source: 'gentle-shell', sessionId: 'unrelated' }),
+    child('self-task', { source: 'gentle-shell', sessionId: 'self', parentSessionId: 'self', text: 'self-visible' }),
+  ]);
+  assert.match(app.view.querySelector('.thread-child').textContent, /Ciclo de linaje.*self-visible/s);
+  assert.equal(app.view.querySelectorAll('.thread-session').length, 0);
+});
+
+test('Gentle Shell cycles and missing parents retain every message without false ownership', async () => {
+  const app = await start([
+    child('a', { source: 'gentle-shell', sessionId: 'a', parentSessionId: 'b', text: 'alpha-visible' }),
+    child('b', { source: 'gentle-shell', sessionId: 'b', parentSessionId: 'a', text: 'beta-visible' }),
+    child('c', { source: 'gentle-shell', sessionId: 'c', parentSessionId: 'missing', text: 'orphan-visible' }),
+  ]);
+  assert.match(app.view.textContent, /alpha-visible/); assert.match(app.view.textContent, /beta-visible/);
+  assert.match(app.view.textContent, /orphan-visible/); assert.match(app.view.textContent, /Ciclo de linaje/);
+  assert.match(app.view.textContent, /Padre no observado/);
+});
+
 test('actor without identity never merges into the root or another unidentified child', async () => {
   const app = await start([event(), child(null), child(null)]);
   const children = app.view.querySelectorAll('.thread-child');
   assert.equal(children.length, 2);
   assert.notEqual(children[0].dataset.identity, children[1].dataset.identity);
-  for (const c of children) assert.match(c.textContent, /Identity unavailable/);
+  for (const c of children) assert.match(c.textContent, /Identidad no disponible/);
   assert.doesNotMatch(app.view.querySelector('.thread-root').textContent, /child null/);
 });
 test('matching session on another source is not evidence of a parent', async () => {
   const app = await start([event({ source: 'gentle-shell' }), child('a')]);
   assert.equal(app.view.querySelectorAll('.thread-session').length, 0);
-  assert.match(app.view.querySelector('.thread-child').textContent, /Parent not observed/);
+  assert.match(app.view.querySelector('.thread-child').textContent, /Padre no observado/);
 });
 test('ordinary root retains model, prompt, text-less message, tool status and turn finish', async () => {
   const app = await start([
@@ -108,9 +350,9 @@ test('ordinary root retains model, prompt, text-less message, tool status and tu
   ]);
   assert.match(app.view.textContent, /original prompt/);
   assert.match(app.view.textContent, /root reply/);
-  assert.match(app.view.textContent, /12 characters written \(the source did not provide its text\)/);
-  assert.match(app.view.textContent, /1 tool/);
-  assert.match(app.view.textContent, /turn finished/);
+  assert.match(app.view.textContent, /12 caracteres escrito \(la fuente no entregó su texto\)/);
+  assert.match(app.view.textContent, /1 herramienta/);
+  assert.match(app.view.textContent, /turno terminado/);
   assert.equal(app.view.querySelectorAll('.thread-child').length, 0);
   const fold = app.view.querySelector('.fold');
   app.view.querySelector('.tscroll').handlers.pointerdown({ target: { closest: sel => sel === '[data-fold]' ? fold : null } });
@@ -124,8 +366,10 @@ test('existing subagent completion still closes its own chat and tools, not its 
     child('b', { kind: 'tool.start', callId: 'read-b', tool: 'Read' }),
   ]);
   app.emit(event({ kind: 'subagent.end', callId: 'agent-a', status: 'ok' }));
-  const [a, b] = app.view.querySelectorAll('.thread-child');
-  assert.match(a.textContent, /subagent finished/);
+  const children = app.view.querySelectorAll('.thread-child');
+  const a = children.find(n => n.dataset.identity === 'a');
+  const b = children.find(n => n.dataset.identity === 'b');
+  assert.match(a.textContent, /subagente terminado/);
   assert.equal(a.querySelectorAll('.live').length, 0);
   assert.equal(b.querySelectorAll('.live').length, 1);
 });
@@ -138,9 +382,9 @@ test('each agent card shows the model and its reported effort, or says it was no
   ]);
   const heads = app.view.querySelectorAll('.th').map((h) => h.textContent);
   const find = (re) => heads.find((t) => re.test(t)) || '';
-  assert.match(find(/gpt-6\.1-sol/), /effort high/);
-  assert.match(find(/opencode\/flash/), /effort variant high/);
-  assert.match(find(/opus-5-5/), /effort not reported/);
+  assert.match(find(/gpt-6\.1-sol/), /esfuerzo high/);
+  assert.match(find(/opencode\/flash/), /esfuerzo variant high/);
+  assert.match(find(/opus-5-5/), /esfuerzo no informado/);
 });
 
 test('effort follows the latest call: an unreported effort never inherits the previous one', async () => {
@@ -149,8 +393,8 @@ test('effort follows the latest call: an unreported effort never inherits the pr
     event({ sessionId: 's', model: 'm-b', text: 'second' }),
   ]);
   const heads = app.view.querySelectorAll('.th').map((h) => h.textContent).join('|');
-  assert.match(heads, /m-b.*effort not reported/);
-  assert.doesNotMatch(heads, /m-b.*effort high/);
+  assert.match(heads, /m-b.*esfuerzo no informado/);
+  assert.doesNotMatch(heads, /m-b.*esfuerzo high/);
 });
 
 test('Columns shows the model and effort of each agent in its header and on its messages', async () => {
@@ -161,8 +405,8 @@ test('Columns shows the model and effort of each agent in its header and on its 
   const cols = app.view.querySelectorAll('.col').map((c) => c.textContent);
   const codex = cols.find((x) => /gpt-6\.1-sol/.test(x)) || '';
   const claude = cols.find((x) => /opus-5-5/.test(x)) || '';
-  assert.match(codex, /effort high/);
-  assert.match(claude, /effort not reported/);
+  assert.match(codex, /esfuerzo high/);
+  assert.match(claude, /esfuerzo no informado/);
   assert.ok(app.view.querySelectorAll('.col-model').length >= 2, 'header line per agent with a model');
   assert.ok(app.view.querySelectorAll('.msg-meta').length >= 2, 'caption on messages');
 });
@@ -174,7 +418,7 @@ test('Claude effort seen on hook events labels the session model calls that foll
     event({ sessionId: 'cs', model: 'claude-opus-5-5', text: 'answer after the tool' }),
   ]);
   const heads = app.view.querySelectorAll('.th').map((h) => h.textContent).join('|');
-  assert.match(heads, /opus-5-5.*effort high/);
+  assert.match(heads, /opus-5-5.*esfuerzo high/);
 });
 
 test('hook effort never leaks into another session or onto a model call that reports its own', async () => {
@@ -184,8 +428,8 @@ test('hook effort never leaks into another session or onto a model call that rep
     event({ agent: 'codex', sessionId: 'p', model: 'gpt-6.1-sol', effort: 'low', text: 'own effort wins' }),
   ]);
   const heads = app.view.querySelectorAll('.th').map((h) => h.textContent);
-  assert.match(heads.find((h) => /opus-5-5/.test(h)), /effort not reported/);
-  assert.match(heads.find((h) => /gpt-6/.test(h)), /effort low/);
+  assert.match(heads.find((h) => /opus-5-5/.test(h)), /esfuerzo no informado/);
+  assert.match(heads.find((h) => /gpt-6/.test(h)), /esfuerzo low/);
 });
 
 const stateOf = (app, label) => {
@@ -200,14 +444,14 @@ test('a message that arrives after the turn ended does not bring the agent back 
     event({ sessionId: 'late', kind: 'turn.end', ts: now - 3000 }),
     event({ sessionId: 'late', kind: 'message', text: 'final text written to the transcript', ts: now - 2000 }),
   ], 'columns');
-  assert.equal(stateOf(app, 'Claude Code'), 'idle');
+  assert.equal(stateOf(app, 'Claude Code'), 'inactivo');
 });
 
 test('a session with nothing running and nothing being generated falls back to idle', async () => {
   const app = await start([
     event({ sessionId: 'quiet', kind: 'tool.end', callId: 'z', status: 'ok', ts: Date.now() - 60000 }),
   ], 'columns');
-  assert.equal(stateOf(app, 'Claude Code'), 'idle');
+  assert.equal(stateOf(app, 'Claude Code'), 'inactivo');
 });
 
 test('a tool that is still running keeps the agent working', async () => {
@@ -215,7 +459,7 @@ test('a tool that is still running keeps the agent working', async () => {
     event({ sessionId: 'busy', kind: 'prompt', text: 'go', ts: Date.now() - 60000 }),
     event({ sessionId: 'busy', kind: 'tool.start', callId: 'long', tool: 'Bash', detail: 'npm test', ts: Date.now() - 50000 }),
   ], 'columns');
-  assert.equal(stateOf(app, 'Claude Code'), 'working');
+  assert.equal(stateOf(app, 'Claude Code'), 'trabajando');
 });
 
 const hasClass = (n, c) => (n.className || '').split(' ').includes(c);
@@ -262,8 +506,8 @@ test('Antigravity tool requests read as one clear line, not as a message without
   const text = app.view.textContent;
   assert.match(text, /run_command/);
   assert.match(text, /×4/);
-  assert.match(text, /requested/);
-  assert.doesNotMatch(text, /did not provide its text|completion unavailable/);
+  assert.match(text, /solicitada/);
+  assert.doesNotMatch(text, /no entregó su texto|completion unavailable/);
 });
 
 test('the same clear line is used in Columns, and different tools or a real reply break the run', async () => {
@@ -276,6 +520,16 @@ test('the same clear line is used in Columns, and different tools or a real repl
   assert.match(text, /run_command[\s\S]*×2/);
   assert.match(text, /view_file/);
   assert.match(text, /a real reply/);
-  assert.doesNotMatch(text, /did not provide its text|completion unavailable/);
+  assert.doesNotMatch(text, /no entregó su texto|completion unavailable/);
   assert.equal(app.view.querySelectorAll('.treq').length, 3, 'run_command x2, view_file, then run_command again');
+});
+
+test('message steps with no text and no detail are not drawn as placeholders', async () => {
+  const app = await start([event({ text: undefined, detail: undefined })]);
+  assert.doesNotMatch(app.view.textContent, /no entregó su texto|escrito/);
+});
+
+test('a captured-off message still states how much text was withheld', async () => {
+  const app = await start([event({ text: undefined, detail: '18 characters' })]);
+  assert.match(app.view.textContent, /18 caracteres escrito/);
 });

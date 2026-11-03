@@ -11,8 +11,11 @@ class Element {
   }
   set textContent(s) { this.text = String(s); this.children = []; }
   get textContent() { return (this.text || '') + this.children.map(n => n.textContent).join(''); }
-  append(...n) { this.children.push(...n); }
-  replaceChildren(...n) { this.text = ''; this.children = n; }
+  remove() { if (this.parentNode) this.parentNode.children = this.parentNode.children.filter(n => n !== this); }
+  insertBefore(n, before) { n.remove(); const i = this.children.indexOf(before); this.children.splice(i < 0 ? this.children.length : i, 0, n); n.parentNode = this; }
+  append(...nodes) { for (const n of nodes) this.insertBefore(n, null); }
+  replaceChildren(...nodes) { for (const n of this.children) n.parentNode = null; this.text = ''; this.children = []; this.append(...nodes); }
+  getBoundingClientRect() { return { top: 0 }; }
   setAttribute() {}
   addEventListener(k, fn) { this.handlers[k] = fn; }
   querySelectorAll(s) {
