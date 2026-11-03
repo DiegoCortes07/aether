@@ -366,7 +366,7 @@ pub fn run() {
                 .map_err(|e| Box::<dyn std::error::Error>::from(e))?;
             let agy = agy_watcher::AgyWatcher::new(sink.clone(), capture_text.clone(), agy_watcher::default_roots());
             let opencode = opencode_watcher::OpenCodeWatcher::new(sink.clone(), capture_text.clone());
-            let codex = codex_watcher::CodexWatcher::new(sink.clone(), codex_watcher::default_roots());
+            let codex = codex_watcher::CodexWatcher::new(sink.clone(), capture_text.clone(), codex_watcher::default_roots());
             let mut native = NativeWorkers { agy, opencode, codex, handles: Vec::new() };
             native.handles.push(native.agy.spawn());
             native.handles.push(native.opencode.spawn());
@@ -504,8 +504,8 @@ mod tests {
         let sink: collector::Sink = Arc::new(|_| panic!("no synthetic activity"));
         let capture = Arc::new(AtomicBool::new(false));
         let agy = agy_watcher::AgyWatcher::new(sink.clone(), capture.clone(), vec![]);
-        let opencode = opencode_watcher::OpenCodeWatcher::new(sink.clone(), capture);
-        let codex = codex_watcher::CodexWatcher::new(sink, vec![]);
+        let opencode = opencode_watcher::OpenCodeWatcher::new(sink.clone(), capture.clone());
+        let codex = codex_watcher::CodexWatcher::new(sink, capture, vec![]);
         opencode.stop(); // No real CLI invocation in this lifecycle check.
         let handles = vec![agy.spawn(), opencode.spawn(), codex.spawn()];
         let mut owner = NativeWorkers { agy, opencode, codex, handles };

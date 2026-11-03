@@ -1,7 +1,7 @@
 //! Passive, bounded follower for native Codex rollout JSONL files.
 use crate::{collector::{now_ms, Sink}, linefeed::Cursor, model::{Agent, AgentEvent, Kind}, timeutil::parse_iso_ms};
 use serde_json::Value;
-use std::{collections::HashMap, path::{Path, PathBuf}, sync::{Arc, Mutex, atomic::{AtomicBool, Ordering}}, time::{Duration, SystemTime}};
+use std::{collections::HashMap, path::{Path, PathBuf}, sync::{Arc, Mutex, atomic::{AtomicBool, Ordering}}, time::Duration};
 
 const MAX_ENTRIES: usize = 8192;
 const MAX_FILES: usize = 512;
@@ -107,18 +107,19 @@ impl Session {
 struct Followed { cursor: Cursor, session: Session, last_len: u64 }
 pub struct CodexWatcher {
     sink: Sink,
+    capture_text: Arc<AtomicBool>,
     roots: Vec<PathBuf>,
     files: Mutex<HashMap<PathBuf, Followed>>,
-    started: SystemTime,
     stop: AtomicBool,
 }
 impl CodexWatcher {
-    pub fn new(sink: Sink, roots: Vec<PathBuf>) -> Arc<Self> {
-        let watcher = Arc::new(Self { sink, roots, files: Mutex::new(HashMap::new()), started: SystemTime::now(), stop: AtomicBool::new(false) });
-        watcher.scan();
+    pub fn new(sink: Sink, capture_text: Arc<AtomicBool>, roots: Vec<PathBuf>) -> Arc<Self> {
+        let watcher = Arc::new(Self { sink, capture_text, roots, files: Mutex::new(HashMap::new()), stop: AtomicBool::new(false) });
+        watcher.scan_inventory(true);
         watcher
     }
-    pub fn scan(&self) {
+    pub fn scan(&self) { self.scan_inventory(false); }
+    fn scan_inventory(&self, initial: bool) {
         let mut files = self.files.lock().unwrap();
         let mut budget = MAX_ENTRIES;
         for root in &self.roots {
@@ -149,15 +150,14 @@ impl CodexWatcher {
                             if path <= oldest { continue; }
                             files.remove(&oldest);
                         }
-                        let new = meta.created().is_ok_and(|created| created >= self.started);
                         let mut session = Session::default();
-                        let cursor = if new {
-                            Cursor::at_start()
-                        } else {
+                        let cursor = if initial {
                             // Seed only metadata/context from a bounded prefix; never replay history.
                             let mut seed = Cursor::at_start();
                             for line in seed.poll(&path).lines { session.parse(&line, false); }
                             Cursor::at_end(&path)
+                        } else {
+                            Cursor::at_start()
                         };
                         files.insert(path, Followed { cursor, session, last_len: meta.len() });
                     }
@@ -182,7 +182,10 @@ impl CodexWatcher {
                 }
             }
         }
-        for event in pending { (self.sink)(event); }
+        for mut event in pending {
+            if !self.capture_text.load(Ordering::Relaxed) { event.text = None; }
+            (self.sink)(event);
+        }
     }
     pub fn stop(&self) { self.stop.store(true, Ordering::Relaxed); }
     pub fn spawn(self: &Arc<Self>) -> std::thread::JoinHandle<()> {

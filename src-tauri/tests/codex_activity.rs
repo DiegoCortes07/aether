@@ -1,5 +1,5 @@
 use agent_radar_lib::{codex_watcher::CodexWatcher, model::{Agent, AgentEvent, Kind}};
-use std::{io::Write, path::PathBuf, sync::{Arc, Mutex}};
+use std::{io::Write, path::PathBuf, sync::{Arc, Mutex, atomic::{AtomicBool, Ordering}}};
 
 struct Fixture(PathBuf);
 impl Fixture {
@@ -22,7 +22,36 @@ const REPLY: &str = "{\"type\":\"response_item\",\"payload\":{\"type\":\"message
 const END: &str = "{\"type\":\"event_msg\",\"payload\":{\"type\":\"task_complete\"}}\n";
 fn watcher(root: &Fixture) -> (Arc<CodexWatcher>, Arc<Mutex<Vec<AgentEvent>>>) {
     let seen = Arc::new(Mutex::new(Vec::new())); let copy = seen.clone();
-    (CodexWatcher::new(Arc::new(move |e| copy.lock().unwrap().push(e)), vec![root.0.clone()]), seen)
+    (CodexWatcher::new(Arc::new(move |e| copy.lock().unwrap().push(e)), Arc::new(AtomicBool::new(true)), vec![root.0.clone()]), seen)
+}
+
+#[test]
+fn capture_flag_is_checked_before_each_event() {
+    let root = Fixture::new();
+    let capture = Arc::new(AtomicBool::new(true));
+    let toggle = capture.clone();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let copy = seen.clone();
+    let w = CodexWatcher::new(Arc::new(move |e: AgentEvent| {
+        if e.kind == Kind::SessionStart { toggle.store(false, Ordering::Relaxed); }
+        copy.lock().unwrap().push(e);
+    }), capture.clone(), vec![root.0.clone()]);
+    append(&root.path("rollout-private.jsonl"), &format!("{META}{USER}{REPLY}{END}"));
+    w.scan(); w.follow_once();
+    let events = seen.lock().unwrap();
+    assert_eq!(events.iter().map(|e| e.kind).collect::<Vec<_>>(), [Kind::SessionStart, Kind::Prompt, Kind::ModelCall, Kind::Message, Kind::TurnEnd]);
+    assert!(events.iter().all(|e| e.text.is_none()));
+}
+
+#[test]
+fn rollout_discovered_after_initial_inventory_starts_at_beginning() {
+    let root = Fixture::new();
+    let old_path = root.0.join("waiting.jsonl");
+    append(&old_path, &format!("{META}{USER}"));
+    let (w, seen) = watcher(&root);
+    std::fs::rename(&old_path, root.path("rollout-arrived.jsonl")).unwrap();
+    w.scan(); w.follow_once();
+    assert_eq!(seen.lock().unwrap().iter().map(|e| e.kind).collect::<Vec<_>>(), [Kind::SessionStart, Kind::Prompt, Kind::ModelCall]);
 }
 
 #[test]
@@ -47,7 +76,7 @@ fn missing_root_is_rescanned_when_it_appears() {
     let root = Fixture::new();
     let missing = root.0.join("later");
     let seen = Arc::new(Mutex::new(Vec::new())); let copy = seen.clone();
-    let w = CodexWatcher::new(Arc::new(move |e| copy.lock().unwrap().push(e)), vec![missing.clone()]);
+    let w = CodexWatcher::new(Arc::new(move |e| copy.lock().unwrap().push(e)), Arc::new(AtomicBool::new(true)), vec![missing.clone()]);
     w.scan(); w.follow_once();
     assert!(seen.lock().unwrap().is_empty());
     std::fs::create_dir_all(&missing).unwrap();
@@ -64,7 +93,7 @@ fn symlinked_roots_and_directories_are_not_followed() {
     let link = root.0.join("linked");
     symlink(&outside.0, &link).unwrap();
     let seen = Arc::new(Mutex::new(Vec::new())); let copy = seen.clone();
-    let w = CodexWatcher::new(Arc::new(move |e| copy.lock().unwrap().push(e)), vec![root.0.clone(), link]);
+    let w = CodexWatcher::new(Arc::new(move |e| copy.lock().unwrap().push(e)), Arc::new(AtomicBool::new(true)), vec![root.0.clone(), link]);
     append(&outside.path("rollout-outside.jsonl"), META);
     w.scan(); w.follow_once();
     assert!(seen.lock().unwrap().is_empty());
