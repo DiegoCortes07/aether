@@ -39,9 +39,25 @@ pub struct PiParser {
     effort: Option<String>,
     starts: HashMap<String, u64>,
     actor: Option<String>,
+    lineage: Option<Lineage>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Lineage {
+    pub id: String,
+    pub agent: String,
+    pub parent_session_id: String,
+    pub session_path: String,
+    pub model: String,
 }
 
 impl PiParser {
+    /// The id from the session header, once that line was read.
+    pub fn session_id(&self) -> Option<&str> {
+        self.session_id.as_deref()
+    }
+
     pub fn new(fallback_session: &str) -> Self {
         Self {
             fallback_session: fallback_session.to_owned(),
@@ -52,6 +68,7 @@ impl PiParser {
             effort: None,
             starts: HashMap::new(),
             actor: None,
+            lineage: None,
         }
     }
 
@@ -60,6 +77,30 @@ impl PiParser {
     pub fn with_actor(mut self, label: &str) -> Self {
         self.actor = Some(label.to_owned());
         self
+    }
+
+    pub(crate) fn enrich_lineage(&self, ev: &mut AgentEvent) {
+        if let Some(task) = &self.lineage {
+            ev.parent_session_id = Some(task.parent_session_id.clone());
+            ev.actor = Some(task.agent.clone());
+            ev.actor_id = Some(task.id.clone());
+            if ev.model.is_none() {
+                ev.model = self.reported_model();
+            }
+        }
+    }
+
+    /// Attaches after a real header; publishes no conversation text.
+    pub(crate) fn attach_lineage(&mut self, lineage: &Lineage, now: u64) -> Option<AgentEvent> {
+        let session = self.session_id.as_deref()?;
+        if session.is_empty() || session.len() > 160 || session.chars().any(char::is_control)
+            || session == lineage.parent_session_id || self.lineage.is_some()
+            || self.provider.as_deref().and_then(agent_for_provider).is_none()
+        {
+            return None;
+        }
+        self.lineage = Some(lineage.clone());
+        self.event(now, Kind::SessionStart)
     }
 
     pub fn parse_line(&mut self, line: &str, now_ms: u64, capture_text: bool) -> Vec<AgentEvent> {
@@ -105,13 +146,18 @@ impl PiParser {
         ev.project = self.cwd.clone();
         ev.source = Some(SOURCE.to_owned());
         ev.actor = self.actor.clone();
+        self.enrich_lineage(&mut ev);
         Some(ev)
+    }
+
+    fn reported_model(&self) -> Option<String> {
+        self.model.clone().or_else(|| self.lineage.as_ref().map(|t| t.model.clone()).filter(|s| !s.is_empty()))
     }
 
     fn model_call_started(&self, ts: u64) -> Option<AgentEvent> {
         let mut ev = self.event(ts, Kind::ModelCall)?;
         ev.status = Some(Status::Pending);
-        ev.model = self.model.clone();
+        ev.model = self.reported_model();
         ev.effort = self.effort.clone();
         Some(ev)
     }
@@ -136,7 +182,7 @@ impl PiParser {
 
         if let Some(mut done) = self.event(ts, Kind::ModelCall) {
             done.status = Some(Status::Ok);
-            done.model = self.model.clone();
+            done.model = self.reported_model();
             done.effort = self.effort.clone();
             done.duration_ms = v.pointer("/message/durationMs").and_then(Value::as_u64);
             done.tokens = v.pointer("/message/usage").map(|u| Tokens {
@@ -157,7 +203,7 @@ impl PiParser {
                 Some("text") => {
                     let text = b.get("text").and_then(Value::as_str).unwrap_or("");
                     if let Some(mut ev) = self.event(ts, Kind::Message) {
-                        ev.model = self.model.clone();
+                        ev.model = self.reported_model();
         ev.effort = self.effort.clone();
                         if capture_text {
                             ev.text = Some(truncate(text, MAX_TEXT_CHARS));

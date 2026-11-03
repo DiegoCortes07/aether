@@ -25,6 +25,15 @@ impl EventStore {
         q.push_back(event);
     }
 
+    /// Timestamp of the oldest event kept for a Claude session, or None when it has none.
+    pub fn earliest_ts(&self, session_id: &str) -> Option<u64> {
+        let q = self.events.lock().unwrap();
+        q.iter()
+            .filter(|e| e.agent == crate::model::Agent::Claude && e.session_id == session_id)
+            .map(|e| e.ts)
+            .min()
+    }
+
     /// Oldest-first snapshot.
     pub fn snapshot(&self) -> Vec<AgentEvent> {
         self.events.lock().unwrap().iter().cloned().collect()

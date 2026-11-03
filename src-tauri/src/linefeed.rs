@@ -33,6 +33,11 @@ impl Cursor {
         }
     }
 
+    /// Bytes consumed so far (complete lines plus any buffered partial line).
+    pub fn offset(&self) -> u64 {
+        self.offset
+    }
+
     /// Reads whatever was appended since the last call. A half-written last line is kept until
     /// its newline arrives; a truncated or replaced file is followed from the start.
     pub fn poll(&mut self, path: &Path) -> Poll {

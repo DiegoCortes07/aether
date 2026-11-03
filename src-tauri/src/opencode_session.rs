@@ -8,15 +8,23 @@ pub fn valid_id(s: &str) -> bool {
     !s.is_empty() && s.len() <= 128 && s.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'-')
 }
 #[derive(Default)]
-pub struct Session { seen: HashMap<String, bool> }
+pub struct Session {
+    seen: HashMap<String, bool>,
+    /// Radar's own assistant run (its prompt starts with the inference marker): never shown.
+    own_inference: bool,
+}
 impl Session {
     pub fn apply(&mut self, id: &str, records: &[Value], baseline: bool, capture: bool, now: u64) -> Vec<AgentEvent> {
         let mut out = Vec::new();
-        if !valid_id(id) { return out; }
+        if !valid_id(id) || self.own_inference { return out; }
         for v in records.iter().take(MAX_MESSAGES) {
             let Some(message) = v["id"].as_str().filter(|s| valid_id(s)) else { continue; };
             let kind = v["type"].as_str().unwrap_or("");
             if !matches!(kind, "user" | "assistant" | "idle") { continue; }
+            if kind == "user" && v["text"].as_str().is_some_and(|s| s.trim_start().starts_with(crate::assistant::INFERENCE_MARKER)) {
+                self.own_inference = true;
+                return Vec::new();
+            }
             let complete = kind != "assistant" || v["time"]["completed"].as_u64().is_some();
             if self.seen.get(message) == Some(&true) { continue; }
             if !self.seen.contains_key(message) && self.seen.len() >= MAX_MESSAGES { continue; }
@@ -44,14 +52,18 @@ impl Session {
                 let tokens = Tokens { input: v["tokens"]["input"].as_u64(), output: v["tokens"]["output"].as_u64(), cached: v["tokens"]["cache"]["read"].as_u64() };
                 if tokens != Tokens::default() { call.tokens = Some(tokens); }
                 let mut message = event(Kind::Message, "response"); message.model = call.model.clone(); message.effort = call.effort.clone();
-                if capture {
-                    // Read only verified text parts; never serialize reasoning/state/system.
-                    let text: String = v["content"].as_array().into_iter().flatten()
-                        .filter(|p| p["type"] == "text").filter_map(|p| p["text"].as_str())
-                        .flat_map(str::chars).take(4001).collect();
-                    if !text.is_empty() { message.text = Some(truncate(&text, 4000)); }
+                // Read only verified text parts; never serialize reasoning/state/system/tool content.
+                let text: String = v["content"].as_array().into_iter().flatten()
+                    .filter(|p| p["type"] == "text").filter_map(|p| p["text"].as_str())
+                    .flat_map(str::chars).take(4001).collect();
+                // A completed step without text (usually a tool-only step) has nothing to show;
+                // a placeholder per step would fill Thread with "text written" noise.
+                out.push(call);
+                if !text.is_empty() {
+                    if capture { message.text = Some(truncate(&text, 4000)); }
+                    else { message.detail = Some(format!("{} characters", text.chars().count())); }
+                    out.push(message);
                 }
-                out.extend([call, message]);
             }
         }
         out
@@ -116,6 +128,17 @@ mod tests {
         assert!(s.apply("s", &many, false, false, 3).is_empty());
     }
     #[test]
+    fn assistant_step_without_text_only_reports_the_call() {
+        let r = vec![json!({"id":"m","type":"assistant","time":{"created":1,"completed":2},
+            "model":{"id":"model","providerID":"provider"},
+            "content":[{"type":"reasoning","text":"SECRET"},{"type":"tool","name":"shell"}]})];
+        for capture in [false, true] {
+            let e = Session::default().apply("s", &r, false, capture, 9);
+            assert_eq!(e.iter().map(|e| e.kind).collect::<Vec<_>>(), vec![Kind::ModelCall]);
+            assert!(!serde_json::to_string(&e).unwrap().contains("SECRET"));
+        }
+    }
+    #[test]
     fn baseline_partial_transition_and_unicode_bound() {
         let mut s = Session::default();
         let mut r = records();
@@ -129,5 +152,27 @@ mod tests {
         assert_eq!(e[0].kind, Kind::ModelCall);
         assert_eq!(e[1].text.as_ref().unwrap().chars().count(), 4000);
         assert!(s.apply("s", &r, false, true, 7).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod own_inference_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn radars_own_assistant_sessions_emit_nothing_in_any_pass() {
+        let mark = crate::assistant::INFERENCE_MARKER;
+        for capture in [true, false] {
+            let mut own = Session::default();
+            let user = json!({"id":"msg_1","type":"user","text":format!("{mark}\nsummarise"),"time":{"created":1}});
+            let idle = json!({"id":"msg_2","type":"idle","time":{"created":2}});
+            assert!(own.apply("ses_own", &[user.clone()], true, capture, 1).is_empty(), "even during the baseline pass");
+            assert!(own.apply("ses_own", &[user, idle.clone()], false, capture, 2).is_empty());
+            assert!(own.apply("ses_own", &[json!({"id":"msg_3","type":"idle","time":{"created":3}})], false, capture, 3).is_empty(), "later records of that session stay hidden");
+            let mut normal = Session::default();
+            let chat = json!({"id":"msg_1","type":"user","text":format!("what is {mark}?"),"time":{"created":1}});
+            assert_eq!(normal.apply("ses_user", &[chat, idle], false, capture, 2).len(), 2);
+        }
     }
 }

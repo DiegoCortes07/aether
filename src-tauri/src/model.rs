@@ -61,6 +61,9 @@ pub struct AgentEvent {
     pub id: String,
     pub agent: Agent,
     pub session_id: String,
+    /// Explicit Gentle Shell caller session; absent for legacy and native adapter events.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_session_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub project: Option<String>,
     /// Epoch milliseconds.
@@ -111,6 +114,7 @@ impl AgentEvent {
             id: uuid::Uuid::new_v4().to_string(),
             agent,
             session_id: session_id.into(),
+            parent_session_id: None,
             project: None,
             ts,
             kind,
@@ -133,6 +137,21 @@ impl AgentEvent {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn optional_parent_metadata_preserves_legacy_wire_events() {
+        let native = AgentEvent::new(Agent::Claude, "native", 1, Kind::Prompt);
+        let legacy = serde_json::to_value(&native).unwrap();
+        assert!(legacy.get("parentSessionId").is_none());
+        assert_eq!(serde_json::from_value::<AgentEvent>(legacy.clone()).unwrap(), native);
+        let mut linked = legacy;
+        linked["parentSessionId"] = serde_json::json!("caller");
+        let linked: AgentEvent = serde_json::from_value(linked).unwrap();
+        assert_eq!(linked.parent_session_id.as_deref(), Some("caller"));
+        assert_eq!(serde_json::to_value(linked).unwrap()["parentSessionId"], "caller");
+        let codex = AgentEvent::new(Agent::Codex, "native", 1, Kind::Prompt);
+        assert!(serde_json::to_value(codex).unwrap().get("parentSessionId").is_none());
+    }
 
     #[test]
     fn agent_ids_lose_the_agent_prefix() {

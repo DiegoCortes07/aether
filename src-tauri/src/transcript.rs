@@ -26,7 +26,7 @@ pub fn parse_line(line: &str, now_ms: u64, capture_text: bool) -> Vec<AgentEvent
 
 /// The sub-agent a line belongs to: the file's hint, else the line's own `isSidechain`/`agentId`,
 /// else a `querySource` such as `agent:builtin:Explore`.
-fn actor_of(v: &Value, hint: Option<&ActorHint>) -> Option<(Option<String>, String)> {
+pub(crate) fn actor_of(v: &Value, hint: Option<&ActorHint>) -> Option<(Option<String>, String)> {
     let from_query = v
         .get("querySource")
         .and_then(Value::as_str)

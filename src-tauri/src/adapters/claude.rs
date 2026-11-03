@@ -115,7 +115,7 @@ fn str_field(payload: &Value, key: &str) -> Option<String> {
 }
 
 /// One-line, length-capped description of a tool call. Never reads prompt text.
-fn describe_input(input: &Value) -> Option<String> {
+pub(crate) fn describe_input(input: &Value) -> Option<String> {
     DETAIL_KEYS
         .iter()
         .find_map(|k| input.get(*k)?.as_str())
@@ -123,7 +123,7 @@ fn describe_input(input: &Value) -> Option<String> {
 }
 
 /// Drops the `<pasted_content ...>` marker lines Claude Code wraps around pasted text and caps the length.
-fn clean_prompt(s: &str) -> String {
+pub(crate) fn clean_prompt(s: &str) -> String {
     let cleaned: Vec<&str> = s
         .lines()
         .filter(|l| {

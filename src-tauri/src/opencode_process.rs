@@ -4,9 +4,31 @@ use std::{process::Command, sync::atomic::AtomicBool, time::Duration};
 #[derive(Debug, PartialEq, Eq)]
 pub enum Failure { Stopped, Timeout, Oversize, Exit, Io, Unsupported }
 
+/// Largest stdin payload `run_with_input` accepts. Callers set their own, smaller limits.
+pub const MAX_INPUT: usize = 1024 * 1024;
+
+/// What a finished child produced. `run` hides non-zero exits; callers that parse the output of a
+/// failing CLI (for example a JSON error envelope) use `run_with_input` and read `success`.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Output { pub bytes: Vec<u8>, pub success: bool }
+
+/// Runs the command with stdin closed. Behaviour of every existing consumer.
 pub fn run(command: Command, stop: &AtomicBool, timeout: Duration, cap: usize) -> Result<Vec<u8>, Failure> {
     if stop.load(std::sync::atomic::Ordering::SeqCst) { return Err(Failure::Stopped); }
-    #[cfg(windows)] { windows::run(command, stop, timeout, cap) }
+    #[cfg(windows)] {
+        let out = windows::execute(command, None, stop, timeout, cap)?;
+        if out.success { Ok(out.bytes) } else { Err(Failure::Exit) }
+    }
+    #[cfg(not(windows))] { let _ = (command, timeout, cap); Err(Failure::Unsupported) }
+}
+
+/// Runs the command feeding it `input` on stdin. The input is written by a short-lived thread so a
+/// child that replies before it finishes reading (or never reads) cannot block the output drain;
+/// the job kill on timeout/stop/return closes the pipe and ends that thread.
+pub fn run_with_input(command: Command, input: &[u8], stop: &AtomicBool, timeout: Duration, cap: usize) -> Result<Output, Failure> {
+    if input.len() > MAX_INPUT { return Err(Failure::Oversize); }
+    if stop.load(std::sync::atomic::Ordering::SeqCst) { return Err(Failure::Stopped); }
+    #[cfg(windows)] { windows::execute(command, Some(input), stop, timeout, cap) }
     #[cfg(not(windows))] { let _ = (command, timeout, cap); Err(Failure::Unsupported) }
 }
 
@@ -64,12 +86,14 @@ mod windows {
         let n = pipe.read(&mut buf[..size]).map_err(|_| Failure::Io)?;
         *used += n; out.extend_from_slice(&buf[..n]); Ok(n > 0)
     }
-    pub fn run(mut command: Command, stop: &AtomicBool, timeout: Duration, cap: usize) -> Result<Vec<u8>, Failure> {
+    pub fn execute(mut command: Command, input: Option<&[u8]>, stop: &AtomicBool, timeout: Duration, cap: usize) -> Result<Output, Failure> {
         let job = Job::new()?;
         if stop.load(Ordering::SeqCst) { return Err(Failure::Stopped); }
         // Suspended creation closes the spawn/assignment race: no child can escape
         // the job before assignment. NtResumeProcess resumes the primary thread.
-        command.creation_flags(0x00000004 | 0x08000000).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+        command.creation_flags(0x00000004 | 0x08000000)
+            .stdin(if input.is_some() { Stdio::piped() } else { Stdio::null() })
+            .stdout(Stdio::piped()).stderr(Stdio::piped());
         let mut child = command.spawn().map_err(|_| Failure::Io)?;
         let assigned = unsafe { AssignProcessToJobObject(job.0, child.as_raw_handle()) } != 0;
         let ready = assigned && !stop.load(Ordering::SeqCst) && unsafe { NtResumeProcess(child.as_raw_handle()) } >= 0;
@@ -78,6 +102,11 @@ mod windows {
         } else {
             let mut stdout = child.stdout.take().ok_or(Failure::Io)?;
             let mut stderr = child.stderr.take().ok_or(Failure::Io)?;
+            if let (Some(data), Some(mut stdin)) = (input, child.stdin.take()) {
+                let data = data.to_vec();
+                // Detached on purpose: it ends by itself when the payload is written or the pipe breaks.
+                std::thread::spawn(move || { let _ = std::io::Write::write_all(&mut stdin, &data); });
+            }
             let mut out = Vec::new(); let mut used = 0; let start = Instant::now();
             loop {
                 if stop.load(Ordering::SeqCst) { break Err(Failure::Stopped); }
@@ -86,7 +115,7 @@ mod windows {
                 // Never return/log stderr, which may contain private CLI diagnostics.
                 let b = match drain(&mut stderr, &mut Vec::new(), &mut used, cap) { Ok(b) => b, Err(e) => break Err(e) };
                 match child.try_wait() {
-                    Ok(Some(status)) if !a && !b => break if status.success() { Ok(out) } else { Err(Failure::Exit) },
+                    Ok(Some(status)) if !a && !b => break Ok(Output { bytes: out, success: status.success() }),
                     Err(_) => break Err(Failure::Io), _ => {}
                 }
                 if !a && !b { std::thread::sleep(Duration::from_millis(10)); }
@@ -129,6 +158,73 @@ mod tests {
         }
         let output = run(node("const c=require('child_process').spawn(process.execPath,['-e','setInterval(()=>{},100)'],{stdio:['ignore','inherit','inherit']});console.log(c.pid);c.unref()"), &AtomicBool::new(false), Duration::from_secs(3), 100).unwrap();
         let pid = String::from_utf8(output).unwrap().trim().parse::<u32>().unwrap();
+        let handle = unsafe { OpenProcess(0x00100000, 0, pid) };
+        if !handle.is_null() {
+            let state = unsafe { WaitForSingleObject(handle, 500) };
+            unsafe { CloseHandle(handle); }
+            assert_eq!(state, 0, "descendant must terminate with the job");
+        }
+    }
+    fn stdin_echo() -> Command {
+        node("let b=[];process.stdin.on('data',d=>b.push(d));process.stdin.on('end',()=>process.stdout.write(Buffer.concat(b).toString().toUpperCase()))")
+    }
+    #[test]
+    fn input_reaches_the_child_and_the_old_entry_point_still_closes_stdin() {
+        let stop = AtomicBool::new(false);
+        let out = run_with_input(stdin_echo(), b"synthetic input", &stop, Duration::from_secs(5), 1000).unwrap();
+        assert!(out.success);
+        assert_eq!(out.bytes, b"SYNTHETIC INPUT");
+        // `run` keeps giving the child a closed stdin: it sees EOF at once instead of waiting.
+        let eof = run(stdin_echo(), &stop, Duration::from_secs(5), 100).unwrap();
+        assert!(eof.is_empty());
+    }
+    #[test]
+    fn input_larger_than_the_pipe_buffer_does_not_deadlock_with_a_large_reply() {
+        let big = vec![b'a'; 300_000]; // far above the 64 KiB pipe buffer, echoed back while still being written
+        let out = run_with_input(stdin_echo(), &big, &AtomicBool::new(false), Duration::from_secs(10), 1_000_000).unwrap();
+        assert_eq!(out.bytes.len(), 300_000);
+    }
+    #[test]
+    fn nonzero_exit_keeps_the_output_for_callers_that_parse_it() {
+        let cmd = node("process.stdout.write('{\"status\":\"ERROR\"}');process.exit(1)");
+        let out = run_with_input(cmd, b"", &AtomicBool::new(false), Duration::from_secs(5), 1000).unwrap();
+        assert!(!out.success);
+        assert_eq!(out.bytes, b"{\"status\":\"ERROR\"}");
+    }
+    #[test]
+    fn input_over_the_hard_limit_is_rejected_before_spawning() {
+        let huge = vec![0u8; MAX_INPUT + 1];
+        let missing = Command::new("agent-radar-nonexistent-synthetic-command");
+        assert_eq!(run_with_input(missing, &huge, &AtomicBool::new(false), Duration::from_secs(1), 100).err(), Some(Failure::Oversize));
+    }
+    #[test]
+    fn a_child_that_never_reads_a_large_input_still_times_out_and_cancels_promptly() {
+        let big = vec![b'a'; 400_000];
+        let start = Instant::now();
+        let never_reads = || node("setInterval(()=>{},100)");
+        assert_eq!(run_with_input(never_reads(), &big, &AtomicBool::new(false), Duration::from_millis(300), 100).err(), Some(Failure::Timeout));
+        assert!(start.elapsed() < Duration::from_secs(3));
+        let stop = Arc::new(AtomicBool::new(false));
+        let gate = stop.clone();
+        let signal = std::thread::spawn(move || { std::thread::sleep(Duration::from_millis(150)); gate.store(true, Ordering::SeqCst); });
+        let start = Instant::now();
+        assert_eq!(run_with_input(never_reads(), &big, &stop, Duration::from_secs(10), 100).err(), Some(Failure::Stopped));
+        signal.join().unwrap();
+        assert!(start.elapsed() < Duration::from_secs(3));
+    }
+    #[cfg(windows)]
+    #[test]
+    fn input_runs_also_kill_descendants_when_the_direct_child_exits() {
+        use std::ffi::c_void;
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn OpenProcess(access: u32, inherit: i32, pid: u32) -> *mut c_void;
+            fn WaitForSingleObject(handle: *mut c_void, ms: u32) -> u32;
+            fn CloseHandle(handle: *mut c_void) -> i32;
+        }
+        let script = "const c=require('child_process').spawn(process.execPath,['-e','setInterval(()=>{},100)'],{stdio:['ignore','inherit','inherit']});console.log(c.pid);c.unref()";
+        let out = run_with_input(node(script), b"x", &AtomicBool::new(false), Duration::from_secs(5), 100).unwrap();
+        let pid = String::from_utf8(out.bytes).unwrap().trim().parse::<u32>().unwrap();
         let handle = unsafe { OpenProcess(0x00100000, 0, pid) };
         if !handle.is_null() {
             let state = unsafe { WaitForSingleObject(handle, 500) };

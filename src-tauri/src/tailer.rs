@@ -79,6 +79,11 @@ impl Tailer {
         self.capture_text.load(Ordering::Relaxed)
     }
 
+    /// The directory every followed or replayed transcript must live under.
+    pub fn allowed_root(&self) -> &Path {
+        &self.allowed_root
+    }
+
     pub fn is_allowed(&self, path: &Path) -> bool {
         if path.extension().and_then(|e| e.to_str()) != Some("jsonl") {
             return false;
