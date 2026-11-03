@@ -7,7 +7,8 @@
     "doc": "docs"
   },
   "scripts": {
-    "test": "echo \"Error: no test specified\" && exit 1"
+    "build:desktop": "powershell -ExecutionPolicy Bypass -File ./scripts/build-desktop.ps1",
+    "test": "node --test ui/*.test.cjs"
   },
   "repository": {
     "type": "git",
