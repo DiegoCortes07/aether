@@ -1,4 +1,7 @@
 pub mod adapters;
+pub mod assistant;
+pub mod assistant_agy;
+pub mod assistant_opencode;
 pub mod agy_session;
 pub mod agy_watcher;
 pub mod opencode_process;
@@ -6,6 +9,7 @@ pub mod opencode_session;
 pub mod opencode_watcher;
 pub mod codex_usage;
 pub mod agy_usage;
+pub mod backfill;
 pub mod opencode_usage;
 pub mod collector;
 pub mod linefeed;
@@ -14,6 +18,7 @@ pub mod pi_session;
 pub mod pi_watcher;
 pub mod store;
 pub mod tailer;
+pub mod terminal;
 pub mod timeutil;
 pub mod transcript;
 pub mod usage;
@@ -76,6 +81,121 @@ struct AppState {
     opencode_usage: Arc<Mutex<opencode_usage::Report>>,
     collector_addr: String,
     native: Mutex<Option<NativeWorkers>>,
+    assistant: Arc<assistant::Assistant>,
+    /// Connects to the persistent terminal host on first use; closing Radar only detaches.
+    terminal: Arc<terminal::client::TerminalClient>,
+    /// Kept so hosted sessions can ask for their earlier history (see `replay_hosted`).
+    pi: Arc<pi_watcher::PiWatcher>,
+    /// The sink the live path uses (store + `agent-event`) and the transcript follower, for `backfill_session`.
+    sink: collector::Sink,
+    tailer: Arc<tailer::Tailer>,
+}
+
+/// Replayed history is pushed after the live events of the ring buffer: keep it to half of the
+/// ring so loading a long session can never push every live event out.
+const BACKFILL_EVENTS: usize = RING_CAPACITY / 2;
+
+/// Radar session ids linked to hosted terminals (running or exited).
+pub fn linked_session_ids(list: &[terminal::protocol::SessionInfo]) -> Vec<String> {
+    list.iter().filter_map(|s| s.linked_session_id.clone()).filter(|id| !id.is_empty()).collect()
+}
+
+/// The hosted terminal linked to a Radar session id: a running one first, else the latest started.
+pub fn hosted_id_for(list: &[terminal::protocol::SessionInfo], session_id: &str) -> Option<String> {
+    if session_id.is_empty() {
+        return None;
+    }
+    let linked = list.iter().filter(|s| s.linked_session_id.as_deref() == Some(session_id));
+    linked
+        .max_by_key(|s| (s.alive, s.started_ms))
+        .map(|s| s.id.clone())
+}
+
+/// A hosted Gentle Shell session that kept running while Radar was closed has a session file
+/// older than the Pi watcher: ask the watcher to replay its earlier lines once.
+fn replay_hosted(pi: &pi_watcher::PiWatcher, list: &[terminal::protocol::SessionInfo]) {
+    let ids = linked_session_ids(list);
+    if !ids.is_empty() {
+        pi.replay_history(ids);
+    }
+}
+
+/// True when connected or when an existing host authenticates with the expected identity.
+/// Never starts a host, so opening Radar does not create one by itself.
+fn host_running(client: &terminal::client::TerminalClient, base: &std::path::Path) -> bool {
+    if client.host_pid().is_some() {
+        return true;
+    }
+    let Some(info) = terminal::protocol::read_host_info(&terminal::host_file(base)) else { return false };
+    terminal::client::probe_host(&info)
+}
+
+#[tauri::command]
+async fn term_host_running(state: tauri::State<'_, AppState>) -> Result<bool, ()> {
+    let client = state.terminal.clone();
+    tauri::async_runtime::spawn_blocking(move || host_running(&client, &terminal::base_dir()))
+        .await
+        .map_err(|_| ())
+}
+
+/// `term_list` plus the history replay for hosted sessions (T5). A separate name because every
+/// `#[tauri::command]` exports a crate-wide macro named after it; the UI lists through this one.
+#[tauri::command]
+async fn term_sessions(state: tauri::State<'_, AppState>) -> Result<Vec<terminal::protocol::SessionInfo>, terminal::protocol::TermError> {
+    let client = state.terminal.clone();
+    let list = tauri::async_runtime::spawn_blocking(move || client.list())
+        .await
+        .map_err(|_| terminal::protocol::TermError::internal())??;
+    replay_hosted(&state.pi, &list);
+    Ok(list)
+}
+
+#[tauri::command]
+fn assistant_status(state: tauri::State<AppState>) -> assistant::Status {
+    state.assistant.status()
+}
+
+#[tauri::command]
+fn assistant_projects(state: tauri::State<AppState>) -> Vec<assistant::ProjectInfo> {
+    state.assistant.projects()
+}
+
+#[tauri::command]
+fn assistant_documents(project: String, state: tauri::State<AppState>) -> Result<Vec<assistant::DocInfo>, assistant::AssistantError> {
+    state.assistant.documents(&project)
+}
+
+/// Shows the exact text a request would share. Never contacts the provider.
+#[tauri::command]
+fn assistant_preview(req: assistant::Request, state: tauri::State<AppState>) -> Result<assistant::Preview, assistant::AssistantError> {
+    state.assistant.preview(&req)
+}
+
+/// The provider call blocks for seconds, so it runs off the async executor.
+#[tauri::command]
+async fn assistant_ask(req: assistant::Request, state: tauri::State<'_, AppState>) -> Result<assistant::Response, assistant::AssistantError> {
+    let assistant = state.assistant.clone();
+    tauri::async_runtime::spawn_blocking(move || assistant.ask(&req))
+        .await
+        .map_err(|_| assistant::AssistantError::new("provider", "The assistant stopped unexpectedly"))?
+}
+
+#[tauri::command]
+fn assistant_cancel(state: tauri::State<AppState>) -> bool {
+    state.assistant.cancel()
+}
+
+/// Loads the history of a Claude session that Radar was not watching (see `backfill`). Reads
+/// files, so it runs off the async executor. Safe to call again: it only adds what is missing.
+#[tauri::command]
+async fn backfill_session(session_id: String, state: tauri::State<'_, AppState>) -> Result<backfill::Outcome, backfill::BackfillError> {
+    let (store, sink, tailer) = (state.store.clone(), state.sink.clone(), state.tailer.clone());
+    tauri::async_runtime::spawn_blocking(move || {
+        let limits = backfill::Limits { events: BACKFILL_EVENTS.min(backfill::MAX_EVENTS), ..backfill::Limits::default() };
+        backfill::run(&session_id, &tailer, &store, &sink, &limits)
+    })
+    .await
+    .map_err(|_| backfill::BackfillError::internal())?
 }
 
 #[tauri::command]
@@ -103,6 +223,9 @@ fn get_opencode_usage(state: tauri::State<AppState>) -> opencode_usage::Report {
 #[tauri::command]
 fn clear_events(state: tauri::State<AppState>) {
     state.store.clear();
+    // Answers were built from events that no longer exist; a stale one must not be served again.
+    state.assistant.cancel();
+    state.assistant.clear_cache();
 }
 
 #[tauri::command]
@@ -250,32 +373,93 @@ pub fn run() {
             }
             native.handles.push(agy_usage::spawn(usage_sink.clone()));
             tailer.spawn();
-            pi_watcher::PiWatcher::new(sink, capture_text.clone(), pi_watcher::default_roots()).spawn();
+            let pi = pi_watcher::PiWatcher::new(sink.clone(), capture_text.clone(), pi_watcher::default_roots());
+            pi.spawn();
             codex_usage::spawn(usage_sink);
+            let assistant = Arc::new(assistant::Assistant::new(
+                store.clone(),
+                Arc::new(assistant_agy::AgyProvider::detect()),
+                // Off unless the user set AGENT_RADAR_ASSISTANT_FALLBACK=opencode and a model.
+                assistant_opencode::OpenCodeProvider::from_env().map(|p| Arc::new(p) as Arc<dyn assistant::Provider>),
+                assistant::Limits::from_env(),
+            ));
+            // Every session list from the host (spawn, exit, forget, reconnect) also replays the
+            // history of hosted sessions, like the `term_list` command does.
+            let to_ui = terminal::commands::tauri_sink(app.handle().clone());
+            let pi_events = pi.clone();
+            let terminal = Arc::new(terminal::client::TerminalClient::new(
+                terminal::client::ClientConfig::for_app(),
+                Arc::new(move |event: terminal::client::TermEvent| {
+                    if let terminal::client::TermEvent::List(list) = &event {
+                        replay_hosted(&pi_events, list);
+                    }
+                    to_ui(event);
+                }),
+            ));
+            // Ask with "include its terminal": the last 200 lines of the hosted terminal linked to
+            // the session, only from a host that already runs (never started for this).
+            let tail_client = Arc::downgrade(&terminal);
+            assistant.set_terminal_tail(Arc::new(move |sid: &str| {
+                let client = tail_client.upgrade()?;
+                if !host_running(&client, &terminal::base_dir()) {
+                    return None;
+                }
+                let id = hosted_id_for(&client.list().ok()?, sid)?;
+                let lines = client.tail(&id, 200).ok()?;
+                if lines.is_empty() { None } else { Some(lines.join("\n")) }
+            }));
+            app.manage(terminal::commands::TerminalState(terminal.clone()));
             app.manage(AppState {
+                pi,
+                terminal,
+                assistant,
                 store,
                 usage,
                 claude_usage_status,
                 opencode_usage,
                 collector_addr: addr.to_string(),
                 native: Mutex::new(Some(native)),
+                sink,
+                tailer,
             });
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
             get_recent,
+            backfill_session,
             clear_events,
             set_compact,
             fit_glass,
             get_usage,
             get_claude_usage_status,
             get_opencode_usage,
-            collector_address
+            collector_address,
+            assistant_status,
+            assistant_projects,
+            assistant_documents,
+            assistant_preview,
+            assistant_ask,
+            assistant_cancel,
+            terminal::commands::term_programs,
+            term_host_running,
+            term_sessions,
+            terminal::commands::term_list,
+            terminal::commands::term_spawn,
+            terminal::commands::term_write,
+            terminal::commands::term_resize,
+            terminal::commands::term_kill,
+            terminal::commands::term_forget,
+            terminal::commands::term_attach,
+            terminal::commands::term_detach,
+            terminal::commands::term_tail
         ])
         .build(tauri::generate_context!())
         .expect("error while building Agent Radar")
         .run(|app, event| {
             if let tauri::RunEvent::ExitRequested { api, code, .. } = event {
+                app.state::<AppState>().assistant.cancel();
+                // Only disconnect: hosted terminals must outlive Radar.
+                app.state::<AppState>().terminal.close();
                 if let Some(mut workers) = app.state::<AppState>().native.lock().unwrap().take() {
                     api.prevent_exit();
                     workers.stop();
@@ -312,6 +496,56 @@ mod tests {
         assert_eq!(clamp_glass_height(10.0), GLASS_MIN_HEIGHT);
         assert_eq!(clamp_glass_height(300.0), 300.0);
         assert_eq!(clamp_glass_height(5000.0), GLASS_MAX_HEIGHT);
+    }
+
+    fn hosted(id: &str, linked: Option<&str>, started_ms: u64, alive: bool) -> terminal::protocol::SessionInfo {
+        terminal::protocol::SessionInfo {
+            id: id.into(), program: "gentle-shell".into(), title: id.into(), cwd: "C:\\work".into(),
+            linked_session_id: linked.map(str::to_string), started_ms, alive, exit_code: if alive { None } else { Some(0) },
+        }
+    }
+
+    #[test]
+    fn hosted_id_prefers_a_running_session_then_the_latest_exited_one() {
+        let list = vec![
+            hosted("old", Some("s1"), 10, false),
+            hosted("live", Some("s1"), 5, true),
+            hosted("newer-exit", Some("s1"), 20, false),
+            hosted("other", Some("s2"), 30, false),
+            hosted("unlinked", None, 40, true),
+        ];
+        assert_eq!(hosted_id_for(&list, "s1").as_deref(), Some("live"));
+        assert_eq!(hosted_id_for(&list[..1], "s1").as_deref(), Some("old"));
+        let exited = vec![hosted("a", Some("s1"), 10, false), hosted("b", Some("s1"), 20, false)];
+        assert_eq!(hosted_id_for(&exited, "s1").as_deref(), Some("b"));
+        assert_eq!(hosted_id_for(&list, "s2").as_deref(), Some("other"));
+        assert_eq!(hosted_id_for(&list, "nope"), None);
+        assert_eq!(hosted_id_for(&list, ""), None, "an empty id never matches an unlinked session");
+    }
+
+    #[test]
+    fn linked_ids_skip_unlinked_sessions() {
+        let list = vec![hosted("a", Some("s1"), 1, true), hosted("b", None, 2, true), hosted("c", Some(""), 3, false), hosted("d", Some("s2"), 4, false)];
+        assert_eq!(linked_session_ids(&list), vec!["s1".to_string(), "s2".to_string()]);
+    }
+
+    #[test]
+    fn host_running_never_starts_a_host_and_needs_a_listening_port() {
+        let dir = std::env::temp_dir().join(format!("radar-lib-host-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg = terminal::client::ClientConfig { exe: dir.join("missing.exe"), base_dir: dir.clone(), host_env: vec![] };
+        let client = terminal::client::TerminalClient::new(cfg, Arc::new(|_| {}));
+        assert!(!host_running(&client, &dir), "no host.json: not running");
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let info = terminal::protocol::HostInfo { pid: 1, port, token: "t".into(), version: 1 };
+        terminal::protocol::write_host_info(&terminal::host_file(&dir), &info).unwrap();
+        assert!(!host_running(&client, &dir), "an unrelated listener is not a host");
+        drop(listener);
+        assert!(!host_running(&client, &dir), "stale host.json (nothing listens): not running");
+        assert!(!dir.join("bin").exists(), "no host copy was made: nothing was started");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
