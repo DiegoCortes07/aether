@@ -1,0 +1,204 @@
+# Host de terminales
+
+Agent Radar puede ejecutar CLIs interactivas reales (Gentle Shell, Claude Code, Codex y OpenCode) dentro de terminales embebidas.
+Esas terminales deben seguir ejecutándose cuando Radar se cierra, así que Radar no es su dueño:
+viven en un proceso aparte y sin ventana, el **host de terminales**. Radar es solo un cliente.
+
+```
+Radar (Tauri)  --TCP 127.0.0.1, token-->  terminal host  --ConPTY-->  cmd.exe -> gentle-shell ...
+ term_* commands                            sessions, scrollback,
+ term-* events                              job objects
+```
+
+Código: `src-tauri/src/terminal/` (`host.rs`, `client.rs`, `protocol.rs`, `commands.rs`, `win.rs`, `base64.rs`).
+
+## Ciclo de vida
+
+- El host es el mismo ejecutable iniciado como `agent-radar.exe --terminal-host`. `main.rs`
+  despacha esta bandera antes de cualquier código de Tauri, así que el host nunca abre una ventana ni inicia
+  vigilantes.
+- Radar inicia el host de forma perezosa, con el primer comando `term_*`. Primero copia su propio
+  ejecutable a `<base>\bin\agent-radar-host-<hash of size+mtime>.exe` (se reutiliza si ya existe)
+  e inicia esa copia, de modo que reconstruir o reemplazar `agent-radar.exe` nunca falla porque un
+  host esté en ejecución. Las copias antiguas se borran cuando ningún host se ejecuta desde ellas.
+- La copia se inicia con `DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP |
+  CREATE_BREAKAWAY_FROM_JOB` (se reintenta sin breakaway cuando el job en el que corre Radar lo
+  prohíbe), sin handles heredados y sin consola.
+- Cerrar Radar solo desconecta al cliente (`RunEvent::ExitRequested` llama a
+  `TerminalClient::close`). Nunca mata las sesiones ni el host.
+- Una sola instancia por directorio base: un mutex con nombre (`Local\agent-radar-terminal-host-<hash>`)
+  hace que un segundo host salga de inmediato; los clientes usan entonces el que está en ejecución mediante `host.json`.
+- El host sale tras **60 s** sin ninguna sesión en ejecución ni cliente conectado, o con
+  `shutdown` (rechazado con `busy` mientras alguna sesión se ejecute). Elimina `host.json` al salir.
+- Una caída del host o un reinicio termina todas las sesiones (suposición A3).
+
+## Archivos
+
+`<base>` es `%LOCALAPPDATA%\agent-radar\terminal-host` (se puede cambiar con `AGENT_RADAR_TERMINAL_DIR`).
+
+| Archivo | Contenido |
+|---------|-----------|
+| `host.json` | `{pid, port, token, version}`; se escribe de forma atómica (archivo temporal + renombrado) |
+| `bin\agent-radar-host-*.exe` | la copia del ejecutable desde la que corre el host |
+
+## Protocolo (C1)
+
+Un objeto JSON por línea sobre TCP. Las solicitudes llevan `rid`; las respuestas lo repiten:
+`{"rid":1,"ok":true,"result":...}` o `{"rid":1,"ok":false,"error":{"code","message"}}`.
+Los eventos llevan `ev` en su lugar. Los bytes de la terminal van en base64 (alfabeto estándar, con relleno).
+
+| Op | Campos | Resultado |
+|----|--------|-----------|
+| `hello` | `token` | `{pid, version}`; debe ser el primer frame |
+| `programs` | | `[{id, label, available, canResume}]`; `canResume` indica que `spawn` acepta `resume` para ese programa (un host anterior no lo envía: se lee como `false`) |
+| `list` | | `[{id, program, title, cwd, linkedSessionId, startedMs, alive, exitCode}]` |
+| `spawn` | `program, cwd, cols?, rows?, title?, resume?` | `{id, linkedSessionId}`; si se omiten las dimensiones, por defecto 120x32; las dimensiones explícitas deben ser enteros entre 2 y 1000. `resume` es el id de una sesión existente que el programa debe continuar (ver Modelo de seguridad); debe ser una cadena (`null` equivale a omitirlo) |
+| `write` | `id, data` (base64) | |
+| `resize` | `id, cols, rows` (2..1000) | |
+| `kill` | `id` | termina todo el árbol de procesos; la sesión sigue listada como finalizada |
+| `attach` | `id` | evento `snapshot{id, data}` (historial de pantalla), luego eventos `output{id, data}` |
+| `detach` | `id` | |
+| `tail` | `id, lines` (<= 400) | `{lines: [...]}`: texto sin ANSI |
+| `forget` | `id` | descarta una sesión finalizada y su historial de pantalla (error `alive` si sigue en ejecución) |
+| `shutdown` | | el host sale si no hay sesiones en ejecución (`busy` en otro caso); una vez aceptado, los nuevos spawns se rechazan con `busy` |
+
+Eventos: `snapshot{id, data}`, `output{id, data}`, `exit{id, code}` y
+`sessions{sessions}` (la lista completa, tras cada spawn, salida y forget).
+
+Códigos de error: `bad_request`, `unknown_program`, `program_missing`, `bad_cwd`, `not_found`,
+`limit`, `spawn_failed`, `exited`, `alive`, `busy`, `io`, `bad_resume` (el id de `resume` no es válido) y
+`resume_unsupported` (el programa no permite continuar sesiones, p. ej. `test-shell`); el cliente añade `unavailable`,
+`timeout`, `disconnected`, `internal`. Los mensajes son cadenas cortas y fijas, en español, nunca salida del SO ni
+del proceso hijo.
+
+## Modelo de seguridad
+
+- Escucha solo en `127.0.0.1:<puerto aleatorio>`.
+- Se escribe un token aleatorio de 32 bytes (RNG del sistema, en hex) en `host.json`, que vive en el
+  perfil del usuario. El primer frame debe ser `hello` con ese token (comparación en tiempo constante);
+  cualquier otra cosa (token incorrecto, otra op, JSON inválido, tamaño excesivo, 5 s sin un frame) cierra
+  el socket sin respuesta.
+- Los frames de más de 1 MiB, o cualquier frame mal formado, cierran la conexión.
+- Los programas son una lista permitida que se resuelve dentro del host. La interfaz envía un id de programa, nunca una
+  ruta ni argumentos:
+  - `gentle-shell` -> `%SystemRoot%\System32\cmd.exe /d /c "%LOCALAPPDATA%\gentle-shell\bin\gentle-shell.cmd" -- --session-id <uuid v4>`;
+    el uuid lo genera el host y se devuelve como `linkedSessionId`.
+  - `claude` -> `claude.exe`; `codex` -> `codex.exe` o `codex.cmd`; `opencode` -> `opencode.exe` u `opencode.cmd`. El host los busca él
+    mismo en los directorios de `PATH` **de su propio entorno** (sin `where` ni shell), solo en entradas absolutas
+    `X:\...` (nunca el directorio de trabajo ni entradas relativas o UNC), probando los nombres en ese orden en cada
+    directorio; `available` es `true` cuando se encontró alguno. Un `.cmd` se ejecuta como
+    `cmd.exe /d /c <ruta del .cmd> <args>` (igual que Gentle Shell; se omiten rutas `.cmd` con `& | < > ^ % ! "`) y un `.exe` directamente.
+    Sin `resume` no llevan argumentos y `linkedSessionId` es `null` (el id de sesión no se conoce de antemano).
+  - `resume` (estos programas y Gentle Shell): `claude --resume <id>`, `codex resume <id>`, `opencode --session <id>`,
+    `gentle-shell -- --session-id <id>`. Con `resume`, `linkedSessionId` es ese id. Los flags se comprobaron con
+    `--help` de cada CLI (Pi documenta `--session-id` como «id exacto de sesión del proyecto, se crea si falta», así que
+    continúa la sesión cuando existe en esa carpeta y, si no, crea una nueva con ese id). `test-shell` rechaza `resume` (`resume_unsupported`).
+  - **Inyección de argumentos por `resume`**: el id es el único texto de quien llama que llega al argv, y se valida en el
+    host (`validate_resume_id`) antes de buscar el ejecutable: de 8 a 128 caracteres de `[A-Za-z0-9._-]`, sin empezar por
+    `-` ni `.` (no puede leerse como opción) y sin `..`. Espacios, comillas, `& | % ^ < > ; ( ) $`, saltos de línea,
+    NUL, barras y caracteres no ASCII se rechazan con `bad_resume`, de modo que `cmd.exe /c` no ve ningún metacarácter.
+    Un `resume` que no sea una cadena se rechaza con `bad_request`.
+  - `test-shell` -> `cmd.exe /d /q /k`, solo cuando el entorno **del host** tiene
+    `AGENT_RADAR_TERMINAL_ALLOW_TEST_SHELL=1` (pruebas).
+- `cwd` debe ser una ruta absoluta `X:\...` a un directorio existente en una unidad local. Se rechazan UNC,
+  `\\?\`, `\\.\`, `\??\`, rutas relativas a la unidad, archivos y unidades de red asignadas.
+- Los procesos hijos heredan el entorno del host más `TERM=xterm-256color` y `COLORTERM=truecolor`.
+
+## Sesiones y límites
+
+| Límite | Valor |
+|--------|-------|
+| sesiones en ejecución | 8 (error `limit`) |
+| sesiones finalizadas conservadas | 16, se descartan primero las más antiguas al crear una sesión y cada vez que una termina; las sesiones vivas nunca se podan |
+| historial de pantalla por sesión | 1 MiB de bytes crudos (anillo) |
+| frame de solicitud | 1 MiB (los frames del host pueden llegar a ~1,4 MiB: un snapshot completo) |
+| agrupación de salida | como máximo 16 ms o 64 KiB por evento `output` |
+| clientes | 32; un cliente cuya cola de 512 frames se llena se desconecta |
+
+- El árbol de procesos de cada sesión corre en su propio job object (`KILL_ON_JOB_CLOSE`), asignado
+  justo después del spawn; `kill` termina el job (código de salida 1). Cuando el programa sale por
+  su cuenta, también se termina todo lo que dejó en el job.
+- Consultas de posición del cursor (`ESC[6n`): ConPTY envía una al inicio y se bloquea hasta que se
+  responde. El host siempre responde esa consulta de arranque (`ESC[1;1R`) y la quita del
+  flujo, de modo que nunca se responde dos veces. Las consultas posteriores las responde el host solo
+  mientras no haya ningún cliente acoplado; si lo hay, responde la terminal acoplada (xterm.js).
+  Los snapshots nunca contienen `ESC[6n`, así que reproducir el historial de pantalla no puede inyectar respuestas.
+- `tail` es una transcripción de mejor esfuerzo, no una emulación de pantalla: se descartan las secuencias de escape,
+  `\r` reinicia una línea, los movimientos absolutos del cursor inician una línea nueva y las secuencias de líneas en blanco se colapsan.
+
+## Lado de Radar (C2)
+
+`TerminalClient` (en `AppState`, más un `TerminalState` administrado para los comandos) se conecta al host o
+lo inicia en el primer uso, correlaciona las respuestas por `rid` (5 s de tiempo de espera, 15 s para `spawn`),
+se reconecta de forma transparente (reiniciando el host si murió) y vuelve a acoplar las sesiones que
+vigilaba. Un hilo lector reenvía los eventos como eventos de Tauri:
+
+| Evento de Tauri | Payload |
+|-----------------|---------|
+| `term-output` | `{id, data, snapshot}`: base64; `snapshot: true` significa reiniciar antes la vista |
+| `term-exit` | `{id, code}` |
+| `term-list` | la lista completa de sesiones |
+
+Comandos: `term_programs`, `term_list`, `term_spawn{program, cwd, title?, cols?, rows?, resume?}`,
+`term_write{id, data}`, `term_resize{id, cols, rows}`, `term_kill{id}`, `term_forget{id}`,
+`term_attach{id}`, `term_detach{id}`, `term_tail{id, lines?}`. Los errores son `{code, message}`.
+Los llamadores de Rust (el asistente) usan `TerminalClient::tail(id, lines)`.
+
+Hay dos comandos más en `lib.rs`:
+
+| Comando | Resultado |
+|---------|-----------|
+| `term_host_running` | `true` cuando este cliente está conectado, o un hello autenticado con token coincide con el PID y la versión de protocolo de `host.json` (plazo total de 300 ms). Un puerto en escucha no relacionado no basta. Nunca inicia un host. |
+| `term_sessions` | Igual que `term_list`, y le pide al vigilante de Pi que reproduzca el historial anterior de cada sesión vinculada (ver abajo). La interfaz lista a través de este. |
+
+Reproducción del historial: una sesión de Gentle Shell que siguió ejecutándose mientras Radar estaba cerrado tiene un archivo de sesión
+más antiguo que el vigilante de Pi, que entonces solo sigue las líneas nuevas. Cada lista de sesiones que Radar
+obtiene (`term_sessions` y cada evento `term-list`) pasa los `linkedSessionId` a
+`PiWatcher::replay_history`, que emite una vez las líneas anteriores de cada archivo. Los archivos vinculados se
+siguen aunque hayan estado inactivos más allá de la ventana ordinaria de descubrimiento de 30 minutos, y se
+retienen mientras estén vinculados para que el límite de retención por inactividad no provoque una reproducción duplicada del historial.
+Los archivos obsoletos no alojados siguen excluidos.
+
+Gancho del asistente: `Assistant::set_terminal_tail` devuelve las últimas 200 líneas (unidas con `\n`) de
+la sesión alojada cuyo `linkedSessionId` coincide con la sesión consultada, eligiendo primero una en ejecución, y si no,
+la última finalizada. Solo consulta a un host que ya está en ejecución y nunca inicia uno.
+
+El lado de la interfaz (dock, vista de la terminal, acción de la tarjeta) se describe en
+[Tarjetas de sesión y terminales](session-cards.md).
+
+## Variables de entorno
+
+| Variable | Efecto |
+|----------|--------|
+| `AGENT_RADAR_TERMINAL_DIR` | directorio base (el cliente siempre la define para el host que inicia) |
+| `AGENT_RADAR_TERMINAL_ALLOW_TEST_SHELL=1` | habilita `test-shell` en el host |
+| `PATH` (del host) | de dónde salen `claude`, `codex` y `opencode`; las pruebas lo fijan a una carpeta con shims falsos |
+| `AGENT_RADAR_TERMINAL_IDLE_MS` | tiempo de inactividad del host en ms (por defecto 60000) |
+
+## Pruebas
+
+```
+cd src-tauri
+cargo test --offline --lib terminal        # unit tests: base64, framing, token, allowlist, cwd, tail, ring
+cargo test --offline --test terminal_host  # end-to-end through the real exe copy
+```
+
+Una prueba de integración pone un `codex.cmd` falso en el `PATH` del host (nunca se inicia un CLI real) y comprueba el argv
+con `resume`, el vínculo `linkedSessionId` y el rechazo de ids inválidos.
+
+Las pruebas de integración definen `AGENT_RADAR_TERMINAL_DIR` como una carpeta nueva `%TEMP%\radar-term-it-*`,
+habilitan `test-shell` y usan un tiempo de inactividad de 2 s. Cubren spawn, salida, cambio de tamaño,
+soltar al cliente y reconectar (la sesión sigue viva, el snapshot conserva la salida anterior),
+`tail`, `kill` terminando a un nieto, el evento `exit`, `forget`, la salida por inactividad, el inicio de un segundo host
+que reutiliza el que está en ejecución, y el rechazo del token. Nunca inician Gentle Shell y nunca
+tocan el `%LOCALAPPDATA%\agent-radar\terminal-host` real.
+
+## Límites conocidos
+
+- Una caída del host o un reinicio termina todas las sesiones; Radar las muestra como desaparecidas tras reconectarse.
+- Los procesos iniciados en el instante entre el spawn y la asignación al job podrían escapar del job
+  (el programa no se crea suspendido); si el job no se puede crear o asignar, `kill`
+  recurre a terminar solo el proceso superior.
+- Un host en ejecución sigue sirviendo su propia compilación después de actualizar Radar; la compilación nueva se usa
+  cuando ese host sale (sin sesiones, por tiempo de inactividad).
+- Si Windows prohíbe salir del job de Radar, el host comparte el destino de ese job.

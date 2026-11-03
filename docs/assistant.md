@@ -1,0 +1,129 @@
+# Asistente de proyecto
+
+Un asistente bajo demanda dentro de Agent Radar. Resume un proyecto elegido, explica qué han estado
+haciendo sus agentes y responde preguntas sobre ese contexto. Primera versión: solo solicitudes manuales, sin
+generación por evento.
+
+## Modelo de seguridad
+
+- **Sin herramientas por construcción.** Radar ejecuta `agy` con `--agent radar-summarizer`, un agente en Markdown que
+  escribe en su propia carpeta (`%LOCALAPPDATA%\agent-radar\assistant\.agents\agents\radar-summarizer.md`,
+  reescrito antes de cada ejecución) con `tools: []`, `excludeDefaultComponents: true`, `subagent: false` y
+  `inheritMcp: false`. La restricción es de la CLI, no una frase del prompt. Verificado con datos
+  sintéticos en agy 1.4.12: un «ejecuta un comando de shell / lee este archivo» inyectado no produjo ningún paso de herramienta ni archivo,
+  y la solicitud al modelo bajó de unos 13k a unos 500 tokens de entrada (sin esquemas de herramientas).
+- **Falla cerrado.** Una ejecución solo se acepta si el flujo confirma el agente restringido, no contiene ningún paso
+  de herramienta real y termina con un resultado `SUCCESS` y una respuesta no vacía. El código de salida 0 no basta. La
+  lista `tools` del evento init es el catálogo de la CLI y se ignora; un paso `step_type: "tool"` es lo que
+  cuenta como una llamada real. El agente desconocido, la cuota, el inicio de sesión y las detenciones anticipadas se informan con mensajes
+  breves y fijos; el texto del proveedor nunca se retransmite ni se registra. Si el agente restringido no se puede cargar, no se
+  envía nada y no hay un respaldo sin restricciones.
+- **CLI oficial, tu sesión.** No se lee, copia ni rota ninguna credencial. `GEMINI_API_KEY`,
+  `GOOGLE_API_KEY` y `AGY_ADC_AUTH` se quitan del entorno del proceso hijo para que una clave perdida no pueda
+  cambiar la facturación en silencio. Los argumentos son fijos; el prompt viaja por stdin como un único mensaje JSON, nunca
+  por un shell. Esto no promete protección contra la suspensión de la cuenta: usar la CLI de esta manera es
+  decisión tuya.
+- **Solo lectura.** Radar nunca escribe en los proyectos observados. Solo lee los documentos de la lista permitida
+  de abajo, y solo los que marques.
+
+## Qué se comparte
+
+Dos fuentes, ambas visibles en **Vista previa del contexto compartido** antes de enviar nada:
+
+| Fuente | Contenido |
+|---|---|
+| Contexto del proyecto | Tu descripción breve y los documentos que marques: solo `README.md`, `package.json`, `Cargo.toml`, `pyproject.toml`, `go.mod`, archivos normales directamente en la carpeta del proyecto, hasta 6.000 caracteres cada uno. |
+| Actividad reciente | Los últimos eventos que Radar guarda de ese proyecto (como máximo 150, se conservan los más recientes): hora, agente, final de la sesión, rol, tipo, nombre de la herramienta, modelo, estado, duración. Cada uno tiene una referencia (`e1`, `e2`...) ligada al id del evento original. |
+
+- Elige el proyecto de forma explícita. Los proyectos salen del directorio de trabajo del evento (Claude y Pi). Los eventos de Antigravity
+  y OpenCode no traen proyecto, así que no se pueden atribuir y se dejan fuera, no se adivinan. Los
+  agentes anidados siguen el proyecto de quien los llamó; una sesión que informa dos proyectos se excluye.
+- El texto de los mensajes, los comandos y los nombres de archivo están **desactivados por defecto**; «Incluir extractos breves» añade hasta 200
+  caracteres de texto y 160 de detalle por evento. Las credenciales se enmascaran en todo: prefijos de clave
+  conocidos, credenciales `Bearer`/`Basic`/`Authorization: token`, `key=value`, `key: value`, `key = value`,
+  valores JSON `"password": "x"`, `--password x` / `-u user:pass`, userinfo de URL (`postgres://u:p@host`),
+  `?access_token=`, JWT, claves privadas PEM y tokens largos tipo hash o de estilo AWS (lo que también oculta los ids de
+  commit de 40 hex). El enmascarado se basa en patrones, así que la vista previa es la verdadera salvaguarda: léela.
+- La solicitud lleva el hash del texto previsualizado; si llegan eventos entretanto, se rechaza (`stale`) y
+  se previsualiza de nuevo, de modo que lo enviado es lo que viste. Las rutas de proyecto de red (UNC) nunca se sondean en busca de documentos.
+- El permiso de compartir es independiente de la captura de texto local, que solo controla lo que Radar muestra en
+  este equipo.
+- Radar guarda 5.000 eventos en memoria, así que la vista previa indica que **no es el historial completo**.
+- Las conversaciones del propio asistente de Radar empiezan con una línea marcadora y las descartan los vigilantes de AGY y OpenCode
+  y el constructor de contexto, así que nunca se resume a sí mismo.
+
+## Respuestas
+
+El modelo debe devolver un objeto JSON: `observed`, `interpretation`, `unavailable`. Radar lo valida:
+se rechazan los campos desconocidos y lo que no sea JSON; cada referencia citada debe ser una que Radar emitió (las inventadas
+se descartan y se cuentan); una afirmación «observada» que se queda sin ninguna referencia válida se muestra en la interpretación.
+Una respuesta vacía es un error. La interfaz lo muestra todo como texto plano. Los resultados se guardan en caché por proyecto,
+contexto, modelo, tipo y pregunta; cualquier evento nuevo cambia el contexto, y **Limpiar** o **Cancelar** descartan o
+marcan las respuestas como desactualizadas. La respuesta a una selección anterior se descarta.
+
+## El panel de la tarjeta y su historial
+
+Dentro de una tarjeta, **Preguntar** abre un panel con aspecto de REPL (ver [Tarjetas de sesión](session-cards.md)). Cada
+pregunta hecha a Antigravity queda como una entrada del historial de esa tarjeta: `▾ ?> pregunta   hora · modelo`, con las
+líneas `● observado │ …`, `◐ interpretación │ …` y `○ no se sabe │ …` (el glifo acompaña siempre al color) y las
+referencias como `[e1]` con su etiqueta al pasar el cursor. Un error, o una pregunta cancelada, también queda como entrada.
+
+Qué se guarda y dónde: solo en este equipo, en el `localStorage` de la interfaz de Radar, bajo la clave `askHistory`
+(un objeto JSON por tarjeta). Por entrada: id, tipo (`ask` o `say`), el texto de la pregunta o del mensaje, la hora y,
+para una pregunta, la respuesta (líneas observadas, interpretadas y no sabidas con sus referencias, el modelo, el proveedor,
+las referencias descartadas y las etiquetas de las referencias citadas) o el código de error. Hasta 30 entradas por tarjeta y
+60 tarjetas; lo más antiguo se descarta primero. **No** se guarda la casilla de consentimiento, ninguna solicitud en curso ni el
+contexto compartido: el consentimiento sigue siendo solo de memoria, y **nada se previsualiza ni se envía** hasta marcar la casilla,
+igual que antes. Mostrar el historial nunca llama al proveedor. Si el almacenamiento falla (lleno o no disponible), el panel
+sigue funcionando y el historial dura solo esa ejecución.
+
+Cómo borrarlo: **Borrar historial** en el panel (pide confirmación y solo afecta a esa tarjeta) o eliminar la clave `askHistory`
+del almacenamiento de la aplicación. **Limpiar** no lo borra: solo vacía la actividad en vivo.
+
+El modo **Hablar** del mismo panel no usa el asistente: escribe en la terminal que Radar aloja para esa sesión, sin enviar
+nada a Antigravity (ver [Tarjetas de sesión](session-cards.md)). Sus mensajes también quedan en el historial.
+
+## Límites y ajustes
+
+Una solicitud a la vez (`busy` en otro caso), cancelable. Valores por defecto: prompt de 64 KiB, salida de 1 MiB, 120 s.
+
+| Variable | Significado |
+|---|---|
+| `AGENT_RADAR_ASSISTANT_MODEL` | Id del modelo de AGY; por defecto `gemini-3.8-flash-low` (consulta `agy models`). |
+| `AGENT_RADAR_ASSISTANT_INPUT_KB`, `_OUTPUT_KB`, `_TIMEOUT_SECS` | Límites (4-512, 16-4096, 10-600). |
+| `AGENT_RADAR_ASSISTANT_DIR` | Carpeta de trabajo de AGY propiedad de Radar. |
+
+La carpeta de AGY debe ser de confianza para `agy` (cuenta una carpeta superior, como tu carpeta personal); si no, el agente
+no se encuentra y el asistente se detiene con esa explicación. Cada ejecución crea una conversación en tu historial de AGY
+y gasta un poco de la cuota de tu plan.
+
+## Respaldo con OpenCode (opcional)
+
+Desactivado salvo que definas ambos `AGENT_RADAR_ASSISTANT_FALLBACK=opencode` y
+`AGENT_RADAR_ASSISTANT_FALLBACK_MODEL=<provider>/<model>`. Radar nunca elige un modelo. Aun así, solo se
+usa en una solicitud donde marques «Permitir el respaldo de OpenCode», solo tras un fallo del proveedor, y la
+respuesta indica que respondió OpenCode y por qué. El agente se declara con la forma de OpenCode v2 (`agents`, y
+entradas `permissions` `{action, resource, effect}` con `*`/`*`/`deny`), el `opencode.exe` nativo se
+inicia directamente (el shim `.cmd` de npm pasaría por cmd.exe), y el prompt se envía por stdin.
+
+Verificado aquí: la configuración v2 se lee y normaliza como se espera (`opencode debug config`), y se acepta un mensaje
+por stdin. **No verificado**: la denegación de herramientas y una respuesta exitosa con un modelo real, porque el
+único modelo gratuito se quedó sin cuota y uno de pago no estaba autorizado. Considera el respaldo como no probado
+con un modelo real. Los servidores MCP globales de OpenCode del usuario siguen iniciándose; la regla de denegación cubre su uso.
+Usar la misma cuenta de Gemini a través de OpenCode no ayuda cuando la cuota de esa cuenta está agotada.
+
+## Comprobaciones
+
+```
+cargo test --lib --offline assistant
+cargo test --lib --offline live_agy_assistant -- --ignored --nocapture   # real agy, synthetic data
+node --test ui/assistant.test.cjs
+```
+
+## Aprendizajes clave
+
+- `--json-schema` no se puede combinar con un agente sin herramientas (el modelo busca una herramienta `finish`
+  inexistente), así que la forma del JSON se pide en el prompt y se valida de forma estricta.
+- AGY ignora un agente personalizado sin `description`; el fallo es explícito (salida 1, «unknown agent»),
+  nunca un cambio silencioso al agente por defecto.
+- `opencode run` lee su mensaje de stdin cuando no se da ningún argumento y se cuelga si stdin se deja abierto.

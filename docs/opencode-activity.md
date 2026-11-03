@@ -1,75 +1,76 @@
-# Observe native OpenCode requests and responses
+# Observar las solicitudes y respuestas nativas de OpenCode
 
-The activity adapter converts the OpenCode 2.0.32 native session/context API into shared Thread events. It does not infer activity from usage statistics, inspect credentials, or contact models. Application wiring and synthetic public Thread checks are implemented; live UI acceptance remains pending.
+El adaptador de actividad convierte la API nativa de sesión/contexto de OpenCode 2.0.32 en eventos compartidos de Hilo. No infiere actividad a partir de estadísticas de uso, no inspecciona credenciales ni contacta modelos. La conexión con la aplicación y las comprobaciones públicas sintéticas de Hilo están implementadas; la aceptación en vivo de la interfaz sigue pendiente.
 
-## Integration
+## Integración
 
-The application declares all native modules and constructs `OpenCodeWatcher::new` with the same `event_sink` and text-capture flag (always on) used by existing adapters. `NativeWorkers` retains its `Arc` and `spawn()` handle plus the agy and statistics handles. ExitRequested calls `stop()`, prevents immediate exit, and joins on a background thread before `app.exit`. Drop also signals stop and schedules outstanding joins off the UI thread. Collector binding happens before worker startup; only one watcher per source is started.
+La aplicación declara todos los módulos nativos y construye `OpenCodeWatcher::new` con el mismo `event_sink` y la misma bandera de captura de texto (siempre activa) que usan los adaptadores existentes. `NativeWorkers` conserva su `Arc` y el handle de `spawn()` junto con los handles de agy y de estadísticas. ExitRequested llama a `stop()`, impide la salida inmediata y hace join en un hilo en segundo plano antes de `app.exit`. Drop también señala la detención y programa los joins pendientes fuera del hilo de la interfaz. El enlace del colector ocurre antes de iniciar los workers; solo se inicia un vigilante por fuente.
 
-`Sink` is the existing collector callback. The capture flag is always on; there is no user setting. The adapter checks it when parsing and immediately before **each** sink emission.
+`Sink` es el callback existente del colector. La bandera de captura está siempre activa; no hay ningún ajuste de usuario. El adaptador la comprueba al analizar y justo antes de **cada** emisión al sink.
 
-`opencode_process::run(Command, &AtomicBool, Duration, byte_cap)` is reusable by the stats adapter; the stats adapter now uses that same runner. It returns stdout bytes or a categorical `Failure`, never stderr diagnostics. Existing aggregate stats must remain separate from event-token accumulation; do not add these native message totals to aggregate totals a second time.
+`opencode_process::run(Command, &AtomicBool, Duration, byte_cap)` es reutilizable por el adaptador de estadísticas; ahora el adaptador de estadísticas usa ese mismo ejecutor. Devuelve los bytes de stdout o un `Failure` categórico, nunca diagnósticos de stderr. Las estadísticas agregadas existentes deben permanecer separadas de la acumulación de tokens de eventos; no sumes estos totales de mensajes nativos a los totales agregados por segunda vez.
 
-## Verified native interface
+## Interfaz nativa verificada
 
-The parent observed installed 2.0.32 responses for these commands; tests here use only synthetic fixtures:
+El padre observó respuestas de la versión instalada 2.0.32 para estos comandos; las pruebas de aquí usan solo fixtures sintéticos:
 
 - `opencode api GET /api/session`: `{data: [{id, time: {created}, ...}], cursor: {...}}`
 - `opencode api GET /api/session/<id>/context`: `{data: [{id, type, time, ...}]}`
 
-The CLI owns server discovery, startup, and authentication. The adapter never reads auth files, passwords, configuration, session titles, directories, or system/reasoning text. No external configuration is changed. In Rust there is no Git Bash path conversion. Windows npm requires `cmd.exe /d /s /c` around `opencode.cmd`; only the two fixed GET routes and validated alphanumeric/underscore/hyphen IDs can reach that shim.
+La CLI se encarga del descubrimiento del servidor, su inicio y la autenticación. El adaptador nunca lee archivos de autenticación, contraseñas, configuración, títulos de sesión, directorios ni texto de sistema/razonamiento. No se cambia ninguna configuración externa. En Rust no hay conversión de rutas de Git Bash. En Windows, npm requiere `cmd.exe /d /s /c` alrededor de `opencode.cmd`; solo las dos rutas GET fijas y los IDs alfanuméricos/guion bajo/guion validados pueden llegar a ese shim.
 
-| Native record | Thread event | Captured content |
+| Registro nativo | Evento de Hilo | Contenido capturado |
 |---|---|---|
-| Newly created session seen while connected | `session.start` | No title or location |
+| Sesión recién creada vista mientras hay conexión | `session.start` | Sin título ni ubicación |
 | `user` | `prompt` | `text` |
-| Completed `assistant` (`time.completed`) | `model.call`, then `message` | Provider/model ID, input/output/cache-read tokens; only `content` parts with `type: text`, prompt/reply text is always included |
-| `idle` | `turn.end` | No outcome text |
-| Reasoning, system, unknown/tool records | None | Always ignored |
+| `assistant` completado con al menos una parte `text` (`time.completed`) | `model.call`, luego `message` | ID de proveedor/modelo, tokens de entrada/salida/lectura de caché; solo partes `content` con `type: text`, el texto del prompt y de la respuesta siempre se incluye |
+| `assistant` completado sin parte `text` (paso solo de razonamiento/herramienta) | solo `model.call` | Tokens y modelo; sin marcador de mensaje vacío |
+| `idle` | `turn.end` | Sin texto de resultado |
+| Registros de razonamiento, sistema, desconocidos o de herramientas | Ninguno | Siempre se ignoran |
 
-Session IDs are `opencode:<native-session-id>`; event IDs also contain the native message ID and fixed event suffix. Token counts occur only on `model.call`, never again on `message`. Assistant partial records emit nothing until completion, including partials present during the initial baseline. Completed records emit once. No tool start/end, subagent hierarchy, error semantics, quota, billing, or request timing is fabricated from unverified fields. Model calls are completion observations, not real-time network request interception.
+Los IDs de sesión son `opencode:<native-session-id>`; los IDs de evento también contienen el ID nativo del mensaje y un sufijo fijo de evento. Los conteos de tokens aparecen solo en `model.call`, nunca de nuevo en `message`. Los registros parciales del asistente no emiten nada hasta completarse, incluidos los parciales presentes durante la línea base inicial. Los registros completados se emiten una sola vez. No se fabrica ningún inicio/fin de herramienta, jerarquía de subagentes, semántica de error, cuota, facturación ni tiempo de solicitud a partir de campos no verificados. Las llamadas al modelo son observaciones de finalización, no una interceptación de solicitudes de red en tiempo real.
 
-## Baseline and bounded polling
+## Línea base y sondeo acotado
 
-Startup baselines existing contexts without replay. Sessions discovered later are read from the beginning only if their native creation time is at least the watcher's start time and observation was connected. A failed/malformed session-list response marks all sessions for a fresh baseline. A failed/malformed context marks that session for baseline. Reconnection intentionally drops activity that completed during the gap rather than replaying historical responses. Pending assistant records may still finish after a successful baseline.
+El arranque toma como línea base los contextos existentes sin reproducirlos. Las sesiones descubiertas después se leen desde el principio solo si su hora de creación nativa es igual o posterior a la hora de inicio del vigilante y la observación estaba conectada. Una respuesta de lista de sesiones fallida o mal formada marca todas las sesiones para una línea base nueva. Un contexto fallido o mal formado marca esa sesión para línea base. La reconexión descarta intencionalmente la actividad completada durante el hueco en lugar de reproducir respuestas históricas. Los registros pendientes del asistente aún pueden terminar después de una línea base exitosa.
 
-| Bound | Policy |
+| Límite | Política |
 |---|---|
-| Session listing | First **32** entries only; cursor pagination deliberately unsupported |
-| Context polling | At most **8** contexts per cycle, rotating for fairness |
-| Stored identities | **128** sessions, **8192** messages each; saturation ignores new IDs instead of evicting and replaying old ones |
-| Response bytes | **2 MiB** combined stdout/stderr per CLI invocation; oversize fails closed |
-| CLI duration | **1 second** plus at most **250 ms** direct-child cleanup polling |
-| Cycle duration | Check **5-second** budget before each context; one in-flight command may extend it; then **2 seconds** interruptible idle |
-| Captured prompt/reply | **4000 Unicode characters**, using the existing adapter truncate convention |
+| Listado de sesiones | Solo las primeras **32** entradas; la paginación por cursor no se admite deliberadamente |
+| Sondeo de contextos | Como máximo **8** contextos por ciclo, rotando por equidad |
+| Identidades almacenadas | **128** sesiones, **8192** mensajes cada una; al saturarse se ignoran los IDs nuevos en lugar de expulsar y reproducir los antiguos |
+| Bytes de respuesta | **2 MiB** de stdout/stderr combinados por invocación de la CLI; si se excede, falla cerrado |
+| Duración de la CLI | **1 segundo** más como máximo **250 ms** de sondeo para limpiar el proceso hijo directo |
+| Duración del ciclo | Se comprueba un presupuesto de **5 segundos** antes de cada contexto; un comando en curso puede extenderlo; luego **2 segundos** de espera interrumpible |
+| Prompt/respuesta capturados | **4000 caracteres Unicode**, con la convención de truncado existente del adaptador |
 
-No persistent replay cache is written. Retained identities survive list disappearance but not app restart; restart always baselines again. Very large contexts fail closed; lists beyond the cap, late-discovered sessions, saturated identity maps, slow CLI responses, and disconnected intervals can lose observations. This bounded poller is not a lossless event stream.
+No se escribe ninguna caché de reproducción persistente. Las identidades retenidas sobreviven a la desaparición de la lista pero no al reinicio de la aplicación; el reinicio siempre vuelve a tomar una línea base. Los contextos muy grandes fallan cerrado; las listas que superan el tope, las sesiones descubiertas tarde, los mapas de identidad saturados, las respuestas lentas de la CLI y los intervalos desconectados pueden perder observaciones. Este sondeador acotado no es un flujo de eventos sin pérdidas.
 
-## Process safety
+## Seguridad de procesos
 
-The reusable runner currently supports Windows only; other platforms return `Failure::Unsupported`. No Cargo dependency changes are needed. It uses Win32 job objects and the Windows native `NtResumeProcess` entry point:
+El ejecutor reutilizable actualmente solo admite Windows; las demás plataformas devuelven `Failure::Unsupported`. No hacen falta cambios en las dependencias de Cargo. Usa objetos de trabajo (job objects) de Win32 y el punto de entrada nativo de Windows `NtResumeProcess`:
 
-1. Create a kill-on-close job; spawn the CLI suspended with piped stdout/stderr and null stdin.
-2. Assign it to the job before resuming, preventing descendants from escaping before assignment. Fail closed if assignment/resume fails.
-3. Poll pipes with `PeekNamedPipe`, reading only available bounded chunks on the same thread. There are no reader threads or output files.
-4. On success, error, timeout, oversize, or stop, terminate/close the job, including descendants after direct-child exit. Poll `try_wait` for no more than 250 ms; never call blocking `wait`, `output`, or `taskkill`.
+1. Crea un job que mata al cerrarse; inicia la CLI suspendida con stdout/stderr por pipe y stdin nulo.
+2. Asígnala al job antes de reanudarla, impidiendo que los descendientes escapen antes de la asignación. Falla cerrado si la asignación o la reanudación fallan.
+3. Sondea los pipes con `PeekNamedPipe`, leyendo solo fragmentos acotados disponibles en el mismo hilo. No hay hilos lectores ni archivos de salida.
+4. Ante éxito, error, tiempo de espera, exceso de tamaño o detención, termina/cierra el job, incluidos los descendientes tras la salida del hijo directo. Sondea `try_wait` durante no más de 250 ms; nunca llama a `wait`, `output` ni `taskkill` bloqueantes.
 
-Stop is checked before spawn, before resume, during collection, and before emission. An in-flight native OS spawn/resume operation cannot be cancelled synchronously; subsequent checks terminate its job. CLI nested-job incompatibility fails closed. The synthetic descendant test verifies termination when a direct Node process exits while its descendant holds inherited pipe writers.
+La detención se comprueba antes del spawn, antes de reanudar, durante la recolección y antes de emitir. Una operación nativa de spawn/reanudación del SO en curso no se puede cancelar de forma síncrona; las comprobaciones posteriores terminan su job. La incompatibilidad de jobs anidados de la CLI falla cerrado. La prueba sintética de descendientes verifica la terminación cuando un proceso Node directo sale mientras su descendiente mantiene escritores de pipe heredados.
 
-## Verification and remaining proof
+## Verificación y pruebas pendientes
 
-Standalone harness: `.tmp/opencode-activity/Cargo.toml`, using only existing dependencies and path-including the new modules. With a pre-created Windows-compatible temp directory, run:
+Arnés independiente: `.tmp/opencode-activity/Cargo.toml`, que usa solo las dependencias existentes e incluye por ruta los módulos nuevos. Con un directorio temporal precreado compatible con Windows, ejecuta:
 
 ```bash
 PATH=/c/Users/diego/.cargo/bin:$PATH TEMP=C:/Users/diego/agent-radar/.tmp/opencode-activity/temp TMP=C:/Users/diego/agent-radar/.tmp/opencode-activity/temp TMPDIR=C:/Users/diego/agent-radar/.tmp/opencode-activity/temp cargo test --offline --manifest-path .tmp/opencode-activity/Cargo.toml
 ```
 
-Tests cover native conversion, privacy, Unicode caps, stable IDs, token non-duplication, baseline/reconnect, completion transitions, list bounds, stop, synthetic shim argument handling, successful subprocess output, nonzero exit, stdout/stderr oversize, timeout, and descendant cleanup. They invoke installed Node/cmd only, not OpenCode or a model.
+Las pruebas cubren la conversión nativa, la privacidad, los topes Unicode, los IDs estables, la no duplicación de tokens, la línea base/reconexión, las transiciones de finalización, los límites de lista, la detención, el manejo de argumentos del shim sintético, la salida correcta del subproceso, el código de salida distinto de cero, el exceso de tamaño de stdout/stderr, el tiempo de espera y la limpieza de descendientes. Invocan solo Node/cmd instalados, no OpenCode ni un modelo.
 
-`src-tauri/tests/native_activity.rs` feeds synthetic native records through public watcher APIs and the production shared sink, asserting identical stored/emitted events, privacy off/on/off, no replay and token deduplication. It writes `.tmp/native-activity/events.json`; run the repository Rust suite before `ui/native-activity.test.cjs`, which delivers those Rust-produced events through the shipped UI's public `agent-event` listener and checks Thread/model/source isolation. No JavaScript activity payloads are fabricated. Live newly created sessions, WebView rendering, installed CLI timing/size compatibility and shutdown under the real host remain unverified. S3/S4 monetary usage and quota are not implemented by this activity adapter; Antigravity is separate work.
+`src-tauri/tests/native_activity.rs` alimenta registros nativos sintéticos a través de las APIs públicas del vigilante y del sink compartido de producción, comprobando que los eventos almacenados y emitidos sean idénticos, la privacidad desactivada/activada/desactivada, la ausencia de reproducción y la deduplicación de tokens. Escribe `.tmp/native-activity/events.json`; ejecuta la suite de Rust del repositorio antes de `ui/native-activity.test.cjs`, que entrega esos eventos producidos por Rust a través del listener público `agent-event` de la interfaz distribuida y comprueba el aislamiento de Hilo/modelo/fuente. No se fabrica ningún payload de actividad en JavaScript. Las sesiones nuevas en vivo, el renderizado en WebView, la compatibilidad de tiempos/tamaños de la CLI instalada y el apagado bajo el host real siguen sin verificarse. El uso monetario y la cuota de S3/S4 no los implementa este adaptador de actividad; Antigravity es un trabajo aparte.
 
-## Key Learnings
+## Aprendizajes clave
 
-- OpenCode v2 exposes native request/reply records through session/context, not aggregate `stats`.
-- A pending assistant can complete without changing its message ID; baseline identities must retain that transition.
-- Killing only the direct CLI process is insufficient: descendants can keep pipes alive after it exits.
+- OpenCode v2 expone registros nativos de solicitud/respuesta mediante sesión/contexto, no mediante `stats` agregado.
+- Un asistente pendiente puede completarse sin cambiar su ID de mensaje; las identidades de la línea base deben conservar esa transición.
+- Matar solo el proceso directo de la CLI no basta: los descendientes pueden mantener vivos los pipes después de que salga.
