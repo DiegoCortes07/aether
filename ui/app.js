@@ -669,10 +669,15 @@
   const familyOrder = (b) => Math.max(listOrder(b.roots), ...[...b.children.values()].map(listOrder), ...b.nested.map(familyOrder));
   const lastActive = (list) => Math.max(0, ...list.map((g) => Math.max(g.ts, g.session?.ts || 0)));
   const familyActive = (b) => Math.max(lastActive(b.roots), ...[...b.children.values()].map(lastActive), ...b.nested.map(familyActive));
-  /** The most recent MAX_CARDS families; finished ones last, in receipt order (a working card never jumps). */
+  /** The most recent MAX_CARDS families; finished ones first, in receipt order, so a new session lands at the
+   *  bottom where the view follows (a working card never jumps). */
   function cardOrder(list) {
     const kept = new Set(list.slice().sort((x, y) => familyActive(y) - familyActive(x)).slice(0, MAX_CARDS));
-    const finished = (b) => ['finished', 'failed'].includes(cardState(sessionCard(b))) ? 1 : 0;
+    // Settled = done (or ended without a closing turn); anything still running or never ended stays below.
+    const finished = (b) => {
+      const state = cardState(sessionCard(b));
+      return state === 'finished' || state === 'failed' || (state === 'idle' && familyOrder(b) > 0) ? 0 : 1;
+    };
     return list.filter((b) => kept.has(b)).sort((x, y) => finished(x) - finished(y) || familyOrder(x) - familyOrder(y));
   }
 

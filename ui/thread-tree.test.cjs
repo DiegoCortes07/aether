@@ -60,16 +60,16 @@ let seq = 0;
 const event = (extra = {}) => ({ id: `e${++seq}`, ts: Date.now(), agent: 'claude', sessionId: 'root', kind: 'message', text: 'root reply', model: 'claude-opus', ...extra });
 const child = (actorId, extra = {}) => event({ actor: 'Explore', actorId, text: `child ${actorId}`, model: 'claude-sonnet', ...extra });
 
-for (const kind of ['turn.end', 'session.end', 'error']) test(`${kind} moves native root to bottom without navigating, even near bottom`, async () => {
+for (const kind of ['turn.end', 'session.end', 'error']) test(`${kind} lifts the finished native root above running work without navigating, even near bottom`, async () => {
   const now = Date.now();
   const app = await start([event({ sessionId: 'first', text: 'first-root', ts: now - 2000 }), event({ sessionId: 'second', text: 'second-root', ts: now - 1000 })], undefined, now);
   const scroller = app.view.querySelector('.tscroll');
   scroller.scrollHeight = 1000; scroller.clientHeight = 400; scroller.scrollTop = 590;
-  const message = app.view.querySelectorAll('.tmsg')[0];
-  app.emit(event({ kind, sessionId: 'first', text: undefined, ts: now }));
+  const message = app.view.querySelectorAll('.tmsg')[1];
+  app.emit(event({ kind, sessionId: 'second', text: undefined, ts: now }));
   assert.deepEqual(app.view.querySelectorAll('.tmsg').map(n => n.textContent), ['second-root', 'first-root']);
   assert.equal(scroller.scrollTop, 590, 'completion must not follow bottom');
-  assert.equal(app.view.querySelectorAll('.tmsg')[1], message);
+  assert.equal(app.view.querySelectorAll('.tmsg')[0], message);
 });
 
 test('Claude actor completion orders siblings and ancestor family, preserving collapse and other work', async () => {
@@ -93,7 +93,7 @@ test('Claude actor completion orders siblings and ancestor family, preserving co
   assert.equal(app.view.querySelectorAll('.thread-root').find(n => /Read/.test(n.textContent)).querySelectorAll('.live').length, 1);
 });
 
-test('recursive cross-provider Gentle completion moves intact family and child after siblings; ticks and metadata do not reorder', async () => {
+test('recursive cross-provider Gentle completion lifts the finished family above running work and moves the child after siblings; ticks and metadata do not reorder', async () => {
   const now = Date.now();
   const gentle = { source: 'gentle-shell' };
   const work = { ...gentle, sessionId: 'work', parentSessionId: 'root', actor: 'work', actorId: 'task-work' };
@@ -108,12 +108,14 @@ test('recursive cross-provider Gentle completion moves intact family and child a
   const order = () => app.view.querySelectorAll('.thread-child').map(n => n.dataset.identity);
   app.emit(event({ ...verify, kind: 'turn.end', text: undefined, ts: now }));
   assert.deepEqual(order(), ['sibling-task', 'task-work', 'task-verify']);
-  const scroller = app.view.querySelector('.tscroll'); assert.match(scroller.children[0].textContent, /other-root/);
+  const scroller = app.view.querySelector('.tscroll');
+  const settledFirst = () => scroller.textContent.indexOf('verify-message') < scroller.textContent.indexOf('other-root');
+  assert.ok(settledFirst(), 'the ended family sits above the session still running');
   const before = scroller.textContent;
   app.advance(1000);
   app.emit(event({ ...work, kind: 'session.start', text: undefined, model: 'gpt-work', ts: now + 1000 }));
   assert.deepEqual(order(), ['sibling-task', 'task-work', 'task-verify']);
-  assert.match(scroller.children[0].textContent, /other-root/);
+  assert.ok(settledFirst());
   assert.equal(app.view.querySelectorAll('.tmsg').filter(n => n.textContent === 'verify-message').length, 1);
   assert.ok(before.includes('verify-message'));
 });
@@ -133,14 +135,14 @@ test('terminal receipt order wins over start time and tied timestamps, and ticks
   const now = Date.now();
   const app = await start([event({ sessionId: 'a', text: 'root-a', ts: now - 2000 }), event({ sessionId: 'b', text: 'root-b', ts: now - 1000 })], undefined, now);
   const order = () => app.view.querySelectorAll('.tmsg').map(n => n.textContent);
+  app.emit(event({ sessionId: 'b', kind: 'session.end', text: undefined, ts: now }));
+  assert.deepEqual(order(), ['root-b', 'root-a']);
   app.emit(event({ sessionId: 'a', kind: 'session.end', text: undefined, ts: now }));
   assert.deepEqual(order(), ['root-b', 'root-a']);
-  app.emit(event({ sessionId: 'b', kind: 'session.end', text: undefined, ts: now }));
-  assert.deepEqual(order(), ['root-a', 'root-b']);
   app.advance(2000);
-  assert.deepEqual(order(), ['root-a', 'root-b']);
+  assert.deepEqual(order(), ['root-b', 'root-a']);
   app.emit(event({ sessionId: 'a', text: 'late text', ts: now + 1 }));
-  assert.deepEqual(order(), ['root-a', 'late text', 'root-b']);
+  assert.deepEqual(order(), ['root-b', 'root-a', 'late text']);
   assert.equal(app.view.querySelectorAll('.live').length, 0, 'late output does not revive finished work');
 });
 

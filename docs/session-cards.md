@@ -26,8 +26,9 @@ cuando te espera, ojos cerrados cuando está inactivo, sonrisa y destello cuando
 cuando falló; los encabezados de Columnas posan para trabajando, esperando e inactivo). Consulta
 `design/system.md` (metáforas de código) y el prototipo `design/thread-graph.html`.
 
-Las tarjetas terminadas bajan debajo de las que siguen en curso; un prompt nuevo devuelve una familia reanudada al
-grupo activo. Columnas muestra las mismas tarjetas en forma compacta, una columna por agente. Un hijo de
+Las tarjetas terminadas suben por encima de las que siguen en curso, así que una sesión nueva siempre aparece al final de
+la lista; un prompt nuevo devuelve una familia reanudada al final. La vista nunca se mueve sola al aparecer una
+tarjeta: solo sigue el final si ya estabas ahí. Columnas muestra las mismas tarjetas en forma compacta, una columna por agente. Un hijo de
 Gentle Shell con un padre observado aparece solo dentro de la tarjeta de ese padre, incluso entre proveedores;
 los hijos sin padre observado conservan su propia tarjeta.
 

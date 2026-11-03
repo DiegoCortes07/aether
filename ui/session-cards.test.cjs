@@ -187,7 +187,7 @@ test('a permission request shows the Needs you block and the waiting state in th
   assert.equal(state.dataset.state, 'waiting'); assert.match(state.textContent, /esperándote/);
 });
 
-test('a finished card moves below a working one without auto-scrolling, and states are named', async () => {
+test('a finished card moves above a working one without auto-scrolling, and states are named', async () => {
   const app = await start([
     ev({ sessionId: 'first', kind: 'prompt', text: 'first task', ts: T - 3000 }),
     ev({ sessionId: 'first', kind: 'tool.start', callId: 'x', tool: 'Bash', detail: 'npm test', ts: T - 2900 }),
@@ -198,19 +198,36 @@ test('a finished card moves below a working one without auto-scrolling, and stat
   assert.deepEqual(order(), ['first task', 'second task']);
   const scroller = app.view.querySelector('.tscroll');
   scroller.scrollHeight = 1000; scroller.clientHeight = 400; scroller.scrollTop = 590;
-  const firstCard = cards(app)[0];
-  app.emit(ev({ sessionId: 'first', kind: 'tool.end', callId: 'x', tool: 'Bash', status: 'ok', text: undefined, ts: T - 100 }));
+  const secondCard = cards(app)[1];
+  app.emit(ev({ sessionId: 'second', kind: 'tool.end', callId: 'y', tool: 'Read', status: 'ok', text: undefined, ts: T - 100 }));
   scroller.scrollTop = 590;
-  app.emit(ev({ sessionId: 'first', kind: 'turn.end', text: undefined, ts: T }));
+  app.emit(ev({ sessionId: 'second', kind: 'turn.end', text: undefined, ts: T }));
   assert.deepEqual(order(), ['second task', 'first task']);
   assert.equal(scroller.scrollTop, 590, 'completion is ordering only');
-  const [working, done] = cards(app);
+  const [done, working] = cards(app);
   assert.equal(zone(working, 'sc-state').dataset.state, 'active'); assert.match(zone(working, 'sc-state').textContent, /trabajando/);
   assert.equal(zone(done, 'sc-state').dataset.state, 'finished'); assert.match(zone(done, 'sc-state').textContent, /terminado/);
-  assert.ok(has(firstCard, 'scard'));
+  assert.ok(has(secondCard, 'scard'));
 });
 
-test('Columns shows one compact card per session of that agent, finished ones at the bottom', async () => {
+test('a new session lands at the bottom of Hilo and the view only follows when already there', async () => {
+  const app = await start([
+    ev({ sessionId: 'old', kind: 'prompt', text: 'old task', ts: T - 3000 }),
+    ev({ sessionId: 'old', kind: 'turn.end', text: undefined, ts: T - 2900 }),
+  ]);
+  const order = () => cards(app).map(c => (c.textContent.match(/old task|new task|newer task/) || [''])[0]);
+  const scroller = app.view.querySelector('.tscroll');
+  scroller.scrollHeight = 1000; scroller.clientHeight = 400; scroller.scrollTop = 100; // reading higher up
+  app.emit(ev({ sessionId: 'new', kind: 'prompt', text: 'new task', ts: T }));
+  assert.deepEqual(order(), ['old task', 'new task'], 'the new card sits below the finished one');
+  assert.equal(scroller.scrollTop, 100, 'a new session never drags the view away');
+  scroller.scrollTop = 590; // already at the bottom
+  app.emit(ev({ sessionId: 'newer', kind: 'prompt', text: 'newer task', ts: T + 1 }));
+  assert.deepEqual(order(), ['old task', 'new task', 'newer task']);
+  assert.equal(scroller.scrollTop, 1000, 'at the bottom the view follows the card that arrived there');
+});
+
+test('Columns shows one compact card per session of that agent, running ones at the bottom', async () => {
   const app = await start([
     ev({ sessionId: 'c1', kind: 'prompt', text: 'claude one', ts: T - 3000 }),
     ev({ sessionId: 'c2', kind: 'prompt', text: 'claude two', ts: T - 2000 }),
@@ -223,10 +240,10 @@ test('Columns shows one compact card per session of that agent, finished ones at
   assert.ok(col('Claude Code').querySelectorAll('.scard').every(c => has(c, 'compact')));
   const body = col('Claude Code').querySelector('.col-body');
   body.scrollHeight = 900; body.clientHeight = 300; body.scrollTop = 590; // near the bottom
-  app.emit(ev({ sessionId: 'c1', kind: 'turn.end', text: undefined, ts: T }));
+  app.emit(ev({ sessionId: 'c2', kind: 'turn.end', text: undefined, ts: T }));
   assert.deepEqual(order('Claude Code'), ['claude two', 'claude one']);
   assert.equal(body.scrollTop, 590, 'completion only reorders, it does not follow');
-  app.emit(ev({ sessionId: 'c2', text: 'fresh output', ts: T + 1 }));
+  app.emit(ev({ sessionId: 'c1', text: 'fresh output', ts: T + 1 }));
   assert.equal(body.scrollTop, 900, 'new content near the bottom still follows');
   const card = col('Claude Code').querySelectorAll('.scard')[0];
   assert.ok(zone(card, 'sc-sent') && zone(card, 'sc-resp') && zone(card, 'sc-subs') && zone(card, 'sc-files'));
@@ -245,7 +262,7 @@ test('Columns nests cross-provider children once and retains orphans', async () 
   assert.ok(cards(app).some(c => c.textContent.includes('orphan output')));
 });
 
-test('resumed finished cards sort before finished cards in both views', async () => {
+test('a resumed card goes to the bottom and then sits after the older finished cards in both views', async () => {
   for (const view of ['thread', 'columns']) {
     const app = await start([
       ev({ sessionId: 'a', kind: 'prompt', text: 'task a', ts: T - 5000 }),
@@ -254,7 +271,8 @@ test('resumed finished cards sort before finished cards in both views', async ()
       ev({ sessionId: 'b', kind: 'turn.end', text: undefined, ts: T - 2000 }),
     ], view);
     app.emit(ev({ sessionId: 'b', kind: 'prompt', text: 'resumed b', ts: T - 1000 }));
-    assert.match(cards(app)[0].textContent, /resumed b/, view);
+    assert.match(cards(app)[1].textContent, /resumed b/, view);
+    assert.match(cards(app)[0].textContent, /task a/, view);
     app.emit(ev({ sessionId: 'b', kind: 'turn.end', text: undefined, ts: T }));
     assert.match(cards(app)[1].textContent, /resumed b/, view);
   }
