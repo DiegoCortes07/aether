@@ -1,0 +1,178 @@
+//! Ties the agent a console started to the Radar session it became.
+//!
+//! The console tells the host *that* `claude` (or codex, opencode, agy) started and in which folder. Radar sees
+//! the sessions through their own events. A link is made only when exactly one session fits a run and no other
+//! run could claim it; anything ambiguous stays unlinked, because a link lets Radar type into that terminal.
+
+use crate::model::{Agent, AgentEvent};
+use crate::terminal::console::AgentRun;
+use crate::terminal::protocol::SessionInfo;
+use std::collections::{HashMap, HashSet};
+
+/// A session counts as started by the run when its first event is no earlier than this before the run's start
+/// (clocks of the host and of the agent's own timestamps are not identical).
+const SLACK_MS: u64 = 3_000;
+
+fn agent_of(name: &str) -> Option<Agent> {
+    match name {
+        "claude" => Some(Agent::Claude),
+        "codex" => Some(Agent::Codex),
+        "opencode" => Some(Agent::Opencode),
+        "agy" => Some(Agent::Agy),
+        _ => None,
+    }
+}
+
+fn norm(path: &str) -> String {
+    path.replace('/', "\\").trim_end_matches('\\').to_lowercase()
+}
+
+struct Seen {
+    first_ts: u64,
+    project: Option<String>,
+}
+
+/// `(console id, Radar session id)` pairs that can be linked now.
+pub fn console_links(list: &[SessionInfo], events: &[AgentEvent]) -> Vec<(String, String)> {
+    // Sessions that already belong to some run (running or finished) are never offered again.
+    let taken: HashSet<&str> = list.iter().flat_map(|s| s.agents.iter()).filter_map(|r| r.session_id.as_deref()).collect();
+    let waiting: Vec<(&SessionInfo, &AgentRun)> = list
+        .iter()
+        .filter(|s| s.alive && s.program == crate::terminal::console::PROGRAM_SHELL)
+        .flat_map(|s| s.agents.iter().filter(|r| r.running() && r.session_id.is_none()).map(move |r| (s, r)))
+        .collect();
+    if waiting.is_empty() {
+        return Vec::new();
+    }
+
+    // Top-level sessions of each agent: the first time they were seen and the folder they report.
+    let mut seen: HashMap<(Agent, &str), Seen> = HashMap::new();
+    for e in events {
+        if e.parent_session_id.is_some() || e.actor.is_some() || e.source.as_deref() == Some("gentle-shell") || taken.contains(e.session_id.as_str()) {
+            continue;
+        }
+        let entry = seen.entry((e.agent, e.session_id.as_str())).or_insert(Seen { first_ts: e.ts, project: None });
+        entry.first_ts = entry.first_ts.min(e.ts);
+        if entry.project.is_none() {
+            entry.project = e.project.clone();
+        }
+    }
+
+    let fits = |run: &AgentRun, agent: Agent, session: &(Agent, &str)| -> bool {
+        let Some(s) = seen.get(session) else { return false };
+        session.0 == agent
+            && s.first_ts + SLACK_MS >= run.started_ms
+            && s.project.as_deref().map_or(true, |p| norm(p) == norm(&run.cwd))
+    };
+
+    let mut candidates: Vec<Vec<&str>> = Vec::new();
+    for (_, run) in &waiting {
+        let Some(agent) = agent_of(&run.agent) else {
+            candidates.push(Vec::new());
+            continue;
+        };
+        let mut ids: Vec<&str> = seen.keys().filter(|k| fits(run, agent, k)).map(|k| k.1).collect();
+        ids.sort_unstable();
+        candidates.push(ids);
+    }
+
+    let mut out = Vec::new();
+    for (i, (console, _)) in waiting.iter().enumerate() {
+        let [only] = candidates[i][..] else { continue };
+        // Another waiting run that could also be this session makes both ambiguous.
+        let claimed_twice = candidates.iter().enumerate().any(|(j, c)| j != i && c.contains(&only));
+        if !claimed_twice {
+            out.push((console.id.clone(), only.to_string()));
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::Kind;
+
+    fn run(agent: &str, cwd: &str, started_ms: u64) -> AgentRun {
+        AgentRun { agent: agent.into(), cwd: cwd.into(), started_ms, ended_ms: None, session_id: None }
+    }
+
+    fn console(id: &str, runs: Vec<AgentRun>) -> SessionInfo {
+        SessionInfo {
+            id: id.into(), program: "shell".into(), title: id.into(), cwd: "C:\\work".into(), linked_session_id: None,
+            started_ms: 1, alive: true, exit_code: None, idle_ms: None, agents: runs,
+        }
+    }
+
+    fn event(agent: Agent, session: &str, project: Option<&str>, ts: u64) -> AgentEvent {
+        let mut e = AgentEvent::new(agent, session, ts, Kind::Prompt);
+        e.project = project.map(str::to_string);
+        e
+    }
+
+    #[test]
+    fn a_new_session_of_that_agent_in_that_folder_is_linked() {
+        let list = [console("c1", vec![run("claude", "C:\\Work\\app", 10_000)])];
+        let events = [event(Agent::Claude, "s-new", Some("c:/work/app/"), 10_500), event(Agent::Claude, "s-old", Some("C:\\Work\\app"), 1_000)];
+        assert_eq!(console_links(&list, &events), vec![("c1".to_string(), "s-new".to_string())]);
+    }
+
+    #[test]
+    fn sessions_that_do_not_fit_are_not_linked() {
+        let list = [console("c1", vec![run("claude", "C:\\Work\\app", 10_000)])];
+        // another agent, another folder, or older than the run
+        let events = [
+            event(Agent::Codex, "other-agent", Some("C:\\Work\\app"), 10_500),
+            event(Agent::Claude, "other-folder", Some("C:\\Work\\elsewhere"), 10_500),
+            event(Agent::Claude, "older", Some("C:\\Work\\app"), 2_000),
+        ];
+        assert!(console_links(&list, &events).is_empty());
+    }
+
+    #[test]
+    fn agents_without_a_folder_match_on_time_alone() {
+        let list = [console("c1", vec![run("agy", "C:\\Work\\app", 10_000)])];
+        let events = [event(Agent::Agy, "agy:conv", None, 10_100)];
+        assert_eq!(console_links(&list, &events), vec![("c1".to_string(), "agy:conv".to_string())]);
+    }
+
+    #[test]
+    fn two_candidate_sessions_or_two_runs_for_one_session_stay_unlinked() {
+        let events = [event(Agent::Claude, "a", Some("C:\\w"), 10_100), event(Agent::Claude, "b", Some("C:\\w"), 10_200)];
+        assert!(console_links(&[console("c1", vec![run("claude", "C:\\w", 10_000)])], &events).is_empty(), "two sessions fit one run");
+        let one = [event(Agent::Claude, "a", Some("C:\\w"), 10_100)];
+        let two_consoles = [console("c1", vec![run("claude", "C:\\w", 10_000)]), console("c2", vec![run("claude", "C:\\w", 10_050)])];
+        assert!(console_links(&two_consoles, &one).is_empty(), "one session fits two runs");
+        // a different folder separates them again
+        let apart = [console("c1", vec![run("claude", "C:\\w", 10_000)]), console("c2", vec![run("claude", "C:\\other", 10_050)])];
+        assert_eq!(console_links(&apart, &one), vec![("c1".to_string(), "a".to_string())]);
+    }
+
+    #[test]
+    fn linked_ended_or_hosted_elsewhere_never_link_again() {
+        let mut taken = run("claude", "C:\\w", 5_000);
+        taken.session_id = Some("a".into());
+        taken.ended_ms = Some(9_000);
+        let list = [console("c1", vec![taken, run("claude", "C:\\w", 10_000)])];
+        let events = [event(Agent::Claude, "a", Some("C:\\w"), 10_100)];
+        assert!(console_links(&list, &events).is_empty(), "a session of an earlier run is not reused");
+        let mut done = run("claude", "C:\\w", 10_000);
+        done.ended_ms = Some(11_000);
+        assert!(console_links(&[console("c1", vec![done])], &events).is_empty(), "a finished run has nothing to link");
+        let mut exited = console("c1", vec![run("claude", "C:\\w", 10_000)]);
+        exited.alive = false;
+        assert!(console_links(&[exited], &events).is_empty());
+    }
+
+    #[test]
+    fn sub_agents_and_gentle_shell_sessions_are_not_candidates() {
+        let list = [console("c1", vec![run("claude", "C:\\w", 10_000)])];
+        let mut child = event(Agent::Claude, "child", Some("C:\\w"), 10_100);
+        child.parent_session_id = Some("parent".into());
+        let mut actor = event(Agent::Claude, "actor", Some("C:\\w"), 10_100);
+        actor.actor = Some("Explore".into());
+        let mut gentle = event(Agent::Claude, "gentle", Some("C:\\w"), 10_100);
+        gentle.source = Some("gentle-shell".into());
+        assert!(console_links(&list, &[child, actor, gentle]).is_empty());
+    }
+}

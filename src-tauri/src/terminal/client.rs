@@ -202,6 +202,11 @@ impl TerminalClient {
         self.inner.request("resize", json!({ "id": id, "cols": cols, "rows": rows }), REQUEST_TIMEOUT).map(|_| ())
     }
 
+    /// Ties the agent now running in console `id` to the Radar session `session_id` (once per run).
+    pub fn link(&self, id: &str, session_id: &str) -> Result<(), TermError> {
+        self.inner.request("link", json!({ "id": id, "sessionId": session_id }), REQUEST_TIMEOUT).map(|_| ())
+    }
+
     /// Ends the session's whole process tree. The session stays listed as exited.
     pub fn kill(&self, id: &str) -> Result<(), TermError> {
         self.inner.request("kill", json!({ "id": id }), REQUEST_TIMEOUT).map(|_| ())

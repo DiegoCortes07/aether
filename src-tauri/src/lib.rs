@@ -12,6 +12,7 @@ pub mod agy_usage;
 pub mod backfill;
 pub mod opencode_usage;
 pub mod collector;
+pub mod console_link;
 pub mod linefeed;
 pub mod model;
 pub mod pi_session;
@@ -408,6 +409,21 @@ pub fn run() {
                 let lines = client.tail(&id, 200).ok()?;
                 if lines.is_empty() { None } else { Some(lines.join("\n")) }
             }));
+            // Ties each agent started inside a console to its Radar session when exactly one session fits.
+            // It only looks at a host that already runs and never starts one.
+            let link_client = Arc::downgrade(&terminal);
+            let link_store = store.clone();
+            std::thread::spawn(move || loop {
+                std::thread::sleep(std::time::Duration::from_millis(1500));
+                let Some(client) = link_client.upgrade() else { break };
+                if !host_running(&client, &terminal::base_dir()) {
+                    continue;
+                }
+                let Ok(list) = client.list() else { continue };
+                for (console, session) in console_link::console_links(&list, &link_store.snapshot()) {
+                    let _ = client.link(&console, &session);
+                }
+            });
             app.manage(terminal::commands::TerminalState(terminal.clone()));
             app.manage(AppState {
                 pi,
@@ -501,7 +517,7 @@ mod tests {
     fn hosted(id: &str, linked: Option<&str>, started_ms: u64, alive: bool) -> terminal::protocol::SessionInfo {
         terminal::protocol::SessionInfo {
             id: id.into(), program: "gentle-shell".into(), title: id.into(), cwd: "C:\\work".into(),
-            linked_session_id: linked.map(str::to_string), started_ms, alive, exit_code: if alive { None } else { Some(0) }, idle_ms: None,
+            linked_session_id: linked.map(str::to_string), started_ms, alive, exit_code: if alive { None } else { Some(0) }, idle_ms: None, agents: Vec::new(),
         }
     }
 

@@ -8,6 +8,7 @@
 pub mod base64;
 pub mod client;
 pub mod commands;
+pub mod console;
 pub mod host;
 pub mod protocol;
 mod win;
@@ -20,6 +21,8 @@ pub const HOST_FLAG: &str = "--terminal-host";
 pub const ENV_DIR: &str = "AGENT_RADAR_TERMINAL_DIR";
 /// `1` enables the test-only `test-shell` program inside the host.
 pub const ENV_ALLOW_TEST_SHELL: &str = "AGENT_RADAR_TERMINAL_ALLOW_TEST_SHELL";
+/// `1` starts the console without the user's PowerShell profile. Used by tests, so a profile cannot change `PATH`.
+pub const ENV_SHELL_NO_PROFILE: &str = "AGENT_RADAR_TERMINAL_SHELL_NO_PROFILE";
 /// Idle timeout of the host in milliseconds (default 60 000). Used by tests.
 pub const ENV_IDLE_MS: &str = "AGENT_RADAR_TERMINAL_IDLE_MS";
 

@@ -102,6 +102,9 @@ pub struct SessionInfo {
     /// before this field existed does not send it, which reads as `None`.
     #[serde(default)]
     pub idle_ms: Option<u64>,
+    /// Agents started from a console (`shell`), newest last. Empty for every other program.
+    #[serde(default)]
+    pub agents: Vec<super::console::AgentRun>,
 }
 
 /// One allowlisted program as reported by `programs`.
@@ -405,6 +408,12 @@ pub fn programs(env: &dyn Fn(&str) -> Option<String>) -> Vec<ProgramInfo> {
             can_resume: true,
         });
     }
+    out.push(ProgramInfo {
+        id: super::console::PROGRAM_SHELL.into(),
+        label: "Consola".into(),
+        available: super::console::shell_exe(env).is_file(),
+        can_resume: false,
+    });
     if test_shell_allowed(env) {
         out.push(ProgramInfo { id: PROGRAM_TEST_SHELL.into(), label: "Test shell".into(), available: true, can_resume: false });
     }
@@ -423,15 +432,21 @@ pub fn resolve_program_resume(
     resume: Option<&str>,
     env: &dyn Fn(&str) -> Option<String>,
 ) -> Result<ResolvedProgram, TermError> {
-    let known = id == PROGRAM_GENTLE_SHELL || CLI_PROGRAMS.iter().any(|c| c.id == id) || (id == PROGRAM_TEST_SHELL && test_shell_allowed(env));
+    let known = id == PROGRAM_GENTLE_SHELL || id == super::console::PROGRAM_SHELL || CLI_PROGRAMS.iter().any(|c| c.id == id) || (id == PROGRAM_TEST_SHELL && test_shell_allowed(env));
     if !known {
         return Err(TermError::unknown_program());
     }
     let resume = resume.map(validate_resume_id).transpose()?;
-    if resume.is_some() && id == PROGRAM_TEST_SHELL {
+    if resume.is_some() && (id == PROGRAM_TEST_SHELL || id == super::console::PROGRAM_SHELL) {
         return Err(TermError::resume_unsupported());
     }
     match id {
+        super::console::PROGRAM_SHELL => {
+            if !super::console::shell_exe(env).is_file() {
+                return Err(TermError::program_missing());
+            }
+            Ok(ResolvedProgram { argv: super::console::shell_argv(env), linked_session_id: None })
+        }
         PROGRAM_GENTLE_SHELL => {
             let script = gentle_shell_cmd(env).filter(|p| p.is_file()).ok_or_else(TermError::program_missing)?;
             // A new session gets a fresh id; resuming reuses the given one (Pi creates the
@@ -719,12 +734,13 @@ mod tests {
         let none = FakePath::new(&[]);
         let list = programs(&none.env());
         let ids: Vec<&str> = list.iter().map(|p| p.id.as_str()).collect();
-        assert_eq!(ids, ["gentle-shell", "claude", "codex", "opencode"]);
+        assert_eq!(ids, ["gentle-shell", "claude", "codex", "opencode", "shell"]);
         assert_eq!(
             list.iter().map(|p| p.label.as_str()).collect::<Vec<_>>(),
-            ["Gentle Shell", "Claude Code", "Codex", "OpenCode"]
+            ["Gentle Shell", "Claude Code", "Codex", "OpenCode", "Consola"]
         );
-        assert!(list.iter().all(|p| !p.available), "{list:?}");
+        // The console is Windows PowerShell, not something found on PATH.
+        assert!(list.iter().filter(|p| p.id != "shell").all(|p| !p.available), "{list:?}");
         assert_eq!(resolve_program("claude", &none.env()).unwrap_err().code, "program_missing");
         assert_eq!(resolve_program("codex", &none.env()).unwrap_err().code, "program_missing");
         assert_eq!(resolve_program("opencode", &none.env()).unwrap_err().code, "program_missing");
@@ -735,12 +751,12 @@ mod tests {
         let state: Vec<(&str, bool, bool)> = list.iter().map(|p| (p.id.as_str(), p.available, p.can_resume)).collect();
         assert_eq!(
             state,
-            [("gentle-shell", false, true), ("claude", true, true), ("codex", true, true), ("opencode", true, true)]
+            [("gentle-shell", false, true), ("claude", true, true), ("codex", true, true), ("opencode", true, true), ("shell", true, false)]
         );
 
         // A name that is not the fixed executable name does not count.
         let wrong = FakePath::new(&["claude.cmd", "codex.ps1", "opencode.txt", "claude-code.exe"]);
-        assert!(programs(&wrong.env()).iter().all(|p| !p.available));
+        assert!(programs(&wrong.env()).iter().filter(|p| p.id != "shell").all(|p| !p.available));
     }
 
     #[test]

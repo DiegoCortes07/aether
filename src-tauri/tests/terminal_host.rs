@@ -214,6 +214,64 @@ fn list_reports_how_long_a_program_has_been_quiet() {
 }
 
 #[test]
+fn a_console_reports_the_agents_run_inside_it_and_links_them_to_a_radar_session() {
+    let scratch = Scratch::new("console");
+    // A fake Claude shim: no real CLI is ever started.
+    let shims = scratch.dir.join("shims");
+    std::fs::create_dir_all(&shims).unwrap();
+    std::fs::write(shims.join("claude.cmd"), "@echo off\r\necho FAKECLAUDE-ARGS[%*]\r\nping -n 6 127.0.0.1 >nul\r\n").unwrap();
+    let system32 = PathBuf::from(std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_string())).join("System32");
+    let cfg = ClientConfig {
+        exe: PathBuf::from(EXE),
+        base_dir: scratch.dir.clone(),
+        host_env: vec![
+            (ENV_IDLE_MS.to_string(), "2000".to_string()),
+            ("PATH".to_string(), format!("{};{}", shims.to_string_lossy(), system32.to_string_lossy())),
+        ],
+    };
+    let mut cfg = cfg;
+    cfg.host_env.push(("AGENT_RADAR_TERMINAL_SHELL_NO_PROFILE".to_string(), "1".to_string()));
+    let events: Events = Arc::new(Mutex::new(Vec::new()));
+    let sink = events.clone();
+    let client = TerminalClient::new(cfg, Arc::new(move |e| sink.lock().unwrap().push(e)));
+    let cwd = scratch.dir.to_string_lossy().to_string();
+
+    let programs = client.programs().unwrap();
+    assert!(programs.iter().any(|p| p.id == "shell" && p.available && !p.can_resume), "{programs:?}");
+    assert_eq!(client.spawn_resume("shell", &cwd, None, Some("0c9e8f3a-1b2d-4e5f"), 80, 24).unwrap_err().code, "resume_unsupported");
+
+    let spawned = client.spawn("shell", &cwd, Some("consola"), 120, 30).unwrap();
+    assert!(spawned.linked_session_id.is_none());
+    let id = spawned.id.clone();
+    client.attach(&id).unwrap();
+    let info = |c: &TerminalClient| c.list().unwrap().into_iter().find(|s| s.id == id).unwrap();
+    wait_until("the PowerShell prompt", Duration::from_secs(30), || output(&events, &id).contains("PS "));
+    assert!(info(&client).agents.is_empty());
+    assert_eq!(client.link(&id, "too-early").unwrap_err().code, "not_found", "nothing runs yet");
+
+    // Typing the agent's name starts it inside this console and the host learns about it.
+    // PowerShell brings the machine PATH with it, where a real Claude may exist: put the shim first.
+    client.write_bytes(&id, format!("$env:Path = '{};' + $env:Path\r", shims.to_string_lossy()).as_bytes()).unwrap();
+    client.write_bytes(&id, b"claude --one two\r").unwrap();
+    wait_until("the fake Claude output", Duration::from_secs(30), || output(&events, &id).contains("FAKECLAUDE-ARGS[--one two]"));
+    wait_until("the run to be reported", Duration::from_secs(15), || info(&client).agents.iter().any(|r| r.agent == "claude" && r.ended_ms.is_none()));
+    let run = info(&client).agents.into_iter().find(|r| r.agent == "claude").unwrap();
+    assert_eq!(run.cwd.to_lowercase(), cwd.to_lowercase());
+    assert!(run.session_id.is_none());
+    assert!(info(&client).linked_session_id.is_none(), "not linked until Radar matches it");
+
+    client.link(&id, "radar-session-1").unwrap();
+    assert_eq!(info(&client).linked_session_id.as_deref(), Some("radar-session-1"));
+    assert_eq!(client.link(&id, "second").unwrap_err().code, "not_found", "one session per run");
+
+    // When the agent exits, the link ends with it: the shell no longer runs that agent.
+    wait_until("the run to end", Duration::from_secs(30), || info(&client).agents.iter().all(|r| r.ended_ms.is_some()));
+    assert!(info(&client).linked_session_id.is_none());
+    assert_eq!(info(&client).agents[0].session_id.as_deref(), Some("radar-session-1"), "the history keeps who it was");
+    client.kill(&id).unwrap();
+}
+
+#[test]
 fn a_second_host_start_reuses_the_running_one_and_strangers_are_refused() {
     let scratch = Scratch::new("single");
     let (a, _) = client(&scratch, 60_000);

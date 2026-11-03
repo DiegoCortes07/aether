@@ -6,6 +6,7 @@
 //! the idle timeout. Protocol and security model: `docs/terminal-host.md`.
 
 use super::base64;
+use super::console;
 use super::protocol::{
     self, HostInfo, ProgramInfo, Ring, SessionInfo, TermError, MAX_EXITED_SESSIONS, MAX_FRAME, MAX_LIVE_SESSIONS,
     OUTPUT_CHUNK, OUTPUT_INTERVAL_MS, PROTOCOL_VERSION, SCROLLBACK_BYTES,
@@ -128,6 +129,9 @@ struct SessionState {
     exit_code: Option<i64>,
     /// When the program last wrote output (host clock, ms).
     last_output_ms: u64,
+    /// Agents started from this console and the unfinished window-title sequence between reads (`shell` only).
+    runs: Vec<console::AgentRun>,
+    title_carry: Vec<u8>,
     ring: Ring,
     /// Output read but not yet sent to attached clients.
     pending: Vec<u8>,
@@ -161,11 +165,12 @@ impl Session {
             program: self.program.clone(),
             title: self.title.clone(),
             cwd: self.cwd.clone(),
-            linked_session_id: self.linked_session_id.clone(),
+            linked_session_id: if self.program == console::PROGRAM_SHELL { console::linked_session(&st.runs) } else { self.linked_session_id.clone() },
             started_ms: self.started_ms,
             alive: st.alive,
             exit_code: st.exit_code,
             idle_ms: Some(now_ms().saturating_sub(st.last_output_ms)),
+            agents: st.runs.clone(),
         }
     }
 
@@ -359,6 +364,19 @@ impl Host {
                 session.write_input(&data)?;
                 Ok(Value::Null)
             }
+            "link" => {
+                let session = self.find(request)?;
+                let sid = request.get("sessionId").and_then(Value::as_str).ok_or_else(TermError::bad_request)?;
+                if session.program != console::PROGRAM_SHELL {
+                    return Err(TermError::bad_request());
+                }
+                let linked = console::link_run(&mut session.state.lock().unwrap().runs, sid);
+                if !linked {
+                    return Err(TermError::not_found());
+                }
+                self.broadcast_sessions();
+                Ok(Value::Null)
+            }
             "resize" => {
                 let session = self.find(request)?;
                 let (cols, rows) = size_of(request).ok_or_else(TermError::bad_request)?;
@@ -494,6 +512,8 @@ impl Host {
                 alive: true,
                 exit_code: None,
                 last_output_ms: now_ms(),
+                runs: Vec::new(),
+                title_carry: Vec::new(),
                 ring: Ring::new(SCROLLBACK_BYTES),
                 pending: Vec::new(),
                 attached: HashSet::new(),
@@ -537,6 +557,7 @@ impl Host {
             };
             let mut chunk = buf[..n].to_vec();
             let mut answer_dsr = false;
+            let mut list_changed = false;
             {
                 let mut st = session.state.lock().unwrap();
                 if !st.startup_done {
@@ -562,11 +583,20 @@ impl Host {
                     st.dsr_carry.clear();
                 }
                 st.last_output_ms = now_ms();
+                if session.program == console::PROGRAM_SHELL {
+                    for marker in console::scan_markers(&mut st.title_carry, &chunk) {
+                        console::apply_marker(&mut st.runs, marker, now_ms());
+                        list_changed = true;
+                    }
+                }
                 st.ring.push(&chunk);
                 st.pending.extend_from_slice(&chunk);
                 if st.pending.len() >= OUTPUT_CHUNK {
                     self.flush_locked(&session.id, &mut st);
                 }
+            }
+            if list_changed {
+                self.broadcast_sessions();
             }
             if answer_dsr {
                 // Nobody else will answer: the start-up query, or no client is attached.
