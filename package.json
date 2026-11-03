@@ -1,0 +1,27 @@
+{
+  "name": "agent-radar",
+  "version": "1.0.0",
+  "description": "Una aplicación de escritorio que muestra, en tiempo real, lo que hace cada agente de programación con IA de tu equipo: qué agente está activo, cuándo se ejecutó, qué herramienta o llamada al modelo hizo y cómo terminó.",
+  "main": "index.js",
+  "directories": {
+    "doc": "docs"
+  },
+  "scripts": {
+    "test": "echo \"Error: no test specified\" && exit 1"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/DiegoCortes07/agent-radar.git"
+  },
+  "keywords": [],
+  "author": "",
+  "license": "ISC",
+  "type": "commonjs",
+  "bugs": {
+    "url": "https://github.com/DiegoCortes07/agent-radar/issues"
+  },
+  "homepage": "https://github.com/DiegoCortes07/agent-radar#readme",
+  "dependencies": {
+    "fzstd": "^0.1.1"
+  }
+}
