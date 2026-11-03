@@ -199,6 +199,21 @@ fn sessions_survive_the_client_and_kill_ends_the_whole_tree() {
 }
 
 #[test]
+fn list_reports_how_long_a_program_has_been_quiet() {
+    let scratch = Scratch::new("idle");
+    let cwd = scratch.dir.to_string_lossy().to_string();
+    let (a, _events) = client(&scratch, 2_000);
+    let id = a.spawn("test-shell", &cwd, None, 100, 30).unwrap().id;
+    let idle = |a: &TerminalClient| a.list().unwrap().into_iter().find(|s| s.id == id).and_then(|s| s.idle_ms);
+    // Output stops after the prompt: the reported quiet time keeps growing.
+    wait_until("the quiet time to grow", Duration::from_secs(15), || idle(&a).map_or(false, |ms| ms >= 600));
+    // New output resets it.
+    a.write_bytes(&id, b"echo radar-wake\r").unwrap();
+    wait_until("output to reset the quiet time", Duration::from_secs(15), || idle(&a).map_or(false, |ms| ms < 400));
+    a.kill(&id).unwrap();
+}
+
+#[test]
 fn a_second_host_start_reuses_the_running_one_and_strangers_are_refused() {
     let scratch = Scratch::new("single");
     let (a, _) = client(&scratch, 60_000);

@@ -2845,19 +2845,21 @@
       if (my === p.token) render(p);
     }
     // A TUI agent (Claude Code, Codex...) treats text that arrives together with its Enter as a paste, so the Enter
-    // becomes a line break instead of a send. The Enter travels as its own write, a moment after the text.
+    // becomes a line break instead of a send. The Enter travels as its own write, once the terminal has taken the
+    // text in and gone quiet (a long text keeps the agent busy for a while); if the host does not report that, a
+    // fixed pause is used.
     const SUBMIT_DELAY_MS = 150;
-    const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
-    /** Hablar: write to the card's own live terminal. `data` is one write or a list of writes sent in order, a moment
-     *  apart. `keep` is the message to log (none for lone keys). */
+    /** Hablar: write to the card's own live terminal. `data` is one write or a list of writes sent in order, each
+     *  after the terminal has settled. `keep` is the message to log (none for lone keys). */
     async function say(p, data, keep, note) {
       const target = sayTarget(p); // looked up at send time: never a terminal chosen earlier
       if (!target || p.sayBusy || !data) return false;
       p.sayBusy = true; p.sayError = null; p.sayNote = ''; render(p);
       try {
         const writes = Array.isArray(data) ? data : [data];
+        const startedAt = Date.now();
         for (let i = 0; i < writes.length; i++) {
-          if (i) await sleep(SUBMIT_DELAY_MS);
+          if (i) await terms.settle(target.id, startedAt, SUBMIT_DELAY_MS);
           await terms.write(target.id, writes[i]);
         }
       } catch (e) {
@@ -3740,6 +3742,26 @@
       hostedFor,
       /** Types into one hosted terminal (base64 over term_write, like the view's keystrokes). Only Hablar uses it. */
       write: (id, data) => call('term_write', { id, data: toB64(data) }),
+      /** Resolves once the terminal has echoed what was written since `since` and been quiet for a moment (or after a
+       *  cap). Without an idle time from the host it waits `fallbackMs`. */
+      async settle(id, since, fallbackMs) {
+        const QUIET_MS = 250, ECHO_WAIT_MS = 1200, MAX_MS = 4000, POLL_MS = 80;
+        let echoed = false;
+        for (;;) {
+          let idle = null;
+          try {
+            const list = await call('term_sessions');
+            const x = Array.isArray(list) ? list.find((i) => i && i.id === id) : null;
+            if (x && typeof x.idleMs === 'number') idle = x.idleMs;
+          } catch (e) { /* treated like an unknown idle time */ }
+          if (idle === null) { await new Promise((r) => setTimeout(r, fallbackMs)); return; }
+          const waited = Date.now() - since;
+          if (idle < waited) echoed = true;
+          if (echoed && idle >= QUIET_MS) return;
+          if (waited >= (echoed ? MAX_MS : ECHO_WAIT_MS)) return;
+          await new Promise((r) => setTimeout(r, POLL_MS));
+        }
+      },
       canResume,
       resumeFrom,
       askStop,

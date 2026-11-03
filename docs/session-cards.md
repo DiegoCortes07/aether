@@ -73,9 +73,12 @@ abrir la vista de la terminal. No pasa por Antigravity ni sale del equipo, así 
 dice: «Se escribe en la terminal de esta sesión».
 
 - Solo se activa si `hostedFor(sessionId)` está en ejecución. Enviar llama a `term_write` con el id de **esa** terminal y los
-  bytes del texto en base64, con la misma codificación UTF-8 que las teclas de la vista de la terminal, y **150 ms después**
-  una segunda escritura con el retorno de carro (`\r`). Si ambos viajaran juntos, un agente de terminal (Claude Code, Codex) los tomaría
-  como un pegado y el Enter sería un salto de línea en vez de enviar.
+  bytes del texto en base64, con la misma codificación UTF-8 que las teclas de la vista de la terminal, y después una segunda
+  escritura con el retorno de carro (`\r`). Si ambos viajaran juntos, un agente de terminal (Claude Code, Codex) los tomaría
+  como un pegado y el Enter sería un salto de línea en vez de enviar. Un texto largo mantiene al agente ocupado un buen rato, así
+  que el Enter espera a que la terminal haya respondido al texto y lleve **250 ms sin escribir** (el host informa `idleMs` en
+  `term_sessions`); como tope espera 1,2 s si la terminal nunca responde y 4 s si no se calla. Si el host no informa `idleMs`, se usa una
+  pausa fija de 150 ms.
   El id de la terminal se resuelve en el momento de enviar; nunca se escribe en otra terminal que la vinculada a la tarjeta.
   Un subagente de Claude vive dentro de la sesión de su padre y no tiene terminal propia, así que su tarjeta no puede hablar.
 - `Enter` en el campo envía; un texto vacío no envía nada; con un error el texto escrito se conserva y el fallo aparece como

@@ -98,6 +98,10 @@ pub struct SessionInfo {
     pub started_ms: u64,
     pub alive: bool,
     pub exit_code: Option<i64>,
+    /// Milliseconds since the program last wrote output (since it started, if it never has). A host built
+    /// before this field existed does not send it, which reads as `None`.
+    #[serde(default)]
+    pub idle_ms: Option<u64>,
 }
 
 /// One allowlisted program as reported by `programs`.

@@ -71,7 +71,7 @@ const preview = () => ({ contextHash: 'h1', contextTs: T0, bytes: 10, text: 'ctx
 const answer = () => ({ requestId: 'r1', contextHash: 'h1', contextTs: T0, model: 'm', provider: 'agy', cached: false,
   observed: [{ text: 'It ran a tool.', refs: [] }], interpretation: [], unavailable: [], droppedRefs: 0 });
 
-async function start({ handlers = {}, hostRunning = true, sessions = [S1, S2], events = EVENTS, asyncTerm = false } = {}) {
+async function start({ handlers = {}, hostRunning = true, sessions = [S1, S2], events = EVENTS, asyncTerm = false, clock = null } = {}) {
   const ids = Object.fromEntries(['view', 'usage', 'usage-pop', 'theme', 'pause', 'clear', 'collector', 'assistant', 'assistant-pop',
     'terminals', 'terminals-pop', 'term-view'].map(id => [id, new Node()]));
   ids['assistant-pop'].hidden = true; ids['terminals-pop'].hidden = true; ids['term-view'].hidden = true;
@@ -124,6 +124,7 @@ async function start({ handlers = {}, hostRunning = true, sessions = [S1, S2], e
   vm.runInNewContext(readFileSync('ui/app.js', 'utf8'), {
     document, window: { __TAURI__: tauri, Terminal, FitAddon: { FitAddon }, addEventListener: (n, fn) => { (winHandlers[n] ||= []).push(fn); } },
     location: { hash: '' }, console, atob, btoa, TextEncoder,
+    ...(clock ? { Date: class extends Date { static now() { return clock.t; } } } : {}),
     localStorage: { getItem() {}, setItem() {} }, matchMedia: () => ({ matches: false }),
     setTimeout: fn => { timers.push(fn); return timers.length; }, setInterval() {},
   });
@@ -658,6 +659,37 @@ test('Hablar keeps UTF-8 intact, sends on Enter, and Escape closes the panel as 
   pressKey(inside(panel(), 'say-input'), 'Escape');
   await redrawAll(app);
   assert.equal(sayPanel(app, 'prompt alive'), undefined);
+});
+
+// The agent keeps writing while it takes a long text in; an Enter sent in that window is read as part of the paste.
+async function sendWithClock(sessionsAt, until) {
+  const clock = { t: 1000 };
+  const wrote = [];
+  const app = await start({ events: RESUME_EVENTS, sessions: HOSTED, clock, handlers: {
+    term_sessions: () => HOSTED.map(x => ({ ...x, idleMs: sessionsAt(clock.t) })),
+    term_write: args => { wrote.push({ at: clock.t, data: Buffer.from(args.data, 'base64').toString() }); },
+  } });
+  await app.cards();
+  const panel = await openSay(app, 'prompt alive');
+  const input = inside(panel(), 'say-input'); input.value = 'un texto muy largo'; fire(input, 'input');
+  await app.click(inside(panel(), 'say-send'));
+  for (; clock.t <= until; clock.t += 80) { app.flush(); await settle(); }
+  return wrote;
+}
+
+test('Hablar sends the Enter only after the terminal has taken the text in and gone quiet', async () => {
+  const busyUntil = 2900; // the agent is still writing for 1.9 s after the text arrived
+  const wrote = await sendWithClock(t => (t < 1000 ? 5000 : Math.max(0, t - busyUntil)), 6000);
+  assert.equal(wrote[0].data, 'un texto muy largo');
+  assert.equal(wrote.length, 2);
+  assert.equal(wrote[1].data, '\r');
+  assert.ok(wrote[1].at >= busyUntil + 250, `Enter went at ${wrote[1].at}, before the terminal was quiet`);
+});
+
+test('Hablar does not wait forever for a terminal that never echoes', async () => {
+  const wrote = await sendWithClock(() => 60000, 6000);
+  assert.equal(wrote.length, 2);
+  assert.ok(wrote[1].at >= 1000 + 1200 && wrote[1].at <= 1000 + 1500, `Enter went at ${wrote[1].at}`);
 });
 
 test('the Enter and Esc buttons send a lone carriage return or escape byte', async () => {

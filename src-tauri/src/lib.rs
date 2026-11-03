@@ -501,7 +501,7 @@ mod tests {
     fn hosted(id: &str, linked: Option<&str>, started_ms: u64, alive: bool) -> terminal::protocol::SessionInfo {
         terminal::protocol::SessionInfo {
             id: id.into(), program: "gentle-shell".into(), title: id.into(), cwd: "C:\\work".into(),
-            linked_session_id: linked.map(str::to_string), started_ms, alive, exit_code: if alive { None } else { Some(0) },
+            linked_session_id: linked.map(str::to_string), started_ms, alive, exit_code: if alive { None } else { Some(0) }, idle_ms: None,
         }
     }
 

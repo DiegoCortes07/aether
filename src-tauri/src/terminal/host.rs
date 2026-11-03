@@ -126,6 +126,8 @@ struct Client {
 struct SessionState {
     alive: bool,
     exit_code: Option<i64>,
+    /// When the program last wrote output (host clock, ms).
+    last_output_ms: u64,
     ring: Ring,
     /// Output read but not yet sent to attached clients.
     pending: Vec<u8>,
@@ -163,6 +165,7 @@ impl Session {
             started_ms: self.started_ms,
             alive: st.alive,
             exit_code: st.exit_code,
+            idle_ms: Some(now_ms().saturating_sub(st.last_output_ms)),
         }
     }
 
@@ -490,6 +493,7 @@ impl Host {
             state: Mutex::new(SessionState {
                 alive: true,
                 exit_code: None,
+                last_output_ms: now_ms(),
                 ring: Ring::new(SCROLLBACK_BYTES),
                 pending: Vec::new(),
                 attached: HashSet::new(),
@@ -557,6 +561,7 @@ impl Host {
                 } else {
                     st.dsr_carry.clear();
                 }
+                st.last_output_ms = now_ms();
                 st.ring.push(&chunk);
                 st.pending.extend_from_slice(&chunk);
                 if st.pending.len() >= OUTPUT_CHUNK {
