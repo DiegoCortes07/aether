@@ -1,11 +1,17 @@
 //! Bounded passive follower of brain/<conversation>/.system_generated/logs/transcript.jsonl.
-use crate::agy_session::AgyParser;
+use crate::agy_session::{AgyParser, AgySubagentMeta};
 use crate::collector::{now_ms, Sink};
 use crate::linefeed::Cursor;
-use std::collections::HashMap;
+use serde_json::Value;
+use std::collections::{HashMap, HashSet};
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, atomic::{AtomicBool, Ordering}};
 use std::time::{Duration, UNIX_EPOCH};
+
+const MAX_REPLAY_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_SETTINGS_BYTES: u64 = 256 * 1024;
+const MAX_HISTORY_TAIL_BYTES: u64 = 512 * 1024;
 
 pub fn default_roots() -> Vec<PathBuf> {
     vec![std::env::var_os("AGENT_RADAR_AGY_DIR").map(PathBuf::from).unwrap_or_else(|| {
@@ -17,25 +23,115 @@ fn controlled_file(path: &Path) -> bool {
     path.ancestors().take(4).all(|p| std::fs::symlink_metadata(p)
         .is_ok_and(|m| !m.file_type().is_symlink())) && path.is_file()
 }
-struct Followed { cursor: Cursor, parser: AgyParser, last_len: u64 }
+fn read_agy_defaults(roots: &[PathBuf]) -> (Option<String>, HashMap<String, String>) {
+    let mut default_model: Option<String> = None;
+    let mut workspaces: HashMap<String, String> = HashMap::new();
+    for root in roots {
+        let mut bases = Vec::new();
+        if root.file_name().and_then(|s| s.to_str()) == Some("brain") {
+            if let Some(p) = root.parent() {
+                bases.push(p.to_path_buf());
+            }
+        }
+        bases.push(root.clone());
+        for base in bases {
+            let settings_path = base.join("settings.json");
+            if default_model.is_none() && controlled_file(&settings_path) {
+                if let Ok(meta) = std::fs::metadata(&settings_path) {
+                    if meta.len() <= MAX_SETTINGS_BYTES {
+                        if let Ok(text) = std::fs::read_to_string(&settings_path) {
+                            if let Ok(v) = serde_json::from_str::<Value>(&text) {
+                                if let Some(m) = v["model"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                                    default_model = Some(m.to_owned());
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            let history_path = base.join("history.jsonl");
+            if controlled_file(&history_path) {
+                if let Ok(mut file) = std::fs::File::open(&history_path) {
+                    if let Ok(meta) = file.metadata() {
+                        let skip = meta.len().saturating_sub(MAX_HISTORY_TAIL_BYTES);
+                        if skip > 0 {
+                            let _ = file.seek(SeekFrom::Start(skip));
+                        }
+                        let mut buf = Vec::new();
+                        if file.take(MAX_HISTORY_TAIL_BYTES).read_to_end(&mut buf).is_ok() {
+                            let text = String::from_utf8_lossy(&buf);
+                            let lines = if skip > 0 {
+                                text.split_once('\n').map_or("", |(_, rest)| rest)
+                            } else {
+                                text.as_ref()
+                            };
+                            for line in lines.lines() {
+                                let Ok(v) = serde_json::from_str::<Value>(line) else { continue; };
+                                let Some(cid) = v["conversationId"].as_str().map(str::trim).filter(|s| !s.is_empty()) else { continue; };
+                                let Some(ws) = v["workspace"].as_str().map(str::trim).filter(|s| !s.is_empty() && !s.chars().any(char::is_control)) else { continue; };
+                                workspaces.insert(cid.to_owned(), ws.to_owned());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    (default_model, workspaces)
+}
+struct Followed {
+    conversation: String,
+    cursor: Cursor,
+    parser: AgyParser,
+    last_len: u64,
+    history_until: u64,
+    replayed: bool,
+}
 pub struct AgyWatcher {
     sink: Sink,
     capture: Arc<AtomicBool>,
     roots: Vec<PathBuf>,
     files: Mutex<HashMap<PathBuf, Followed>>,
+    replay: Mutex<HashSet<String>>,
     initialized: AtomicBool,
     started_ms: u64,
     stop: AtomicBool,
 }
 impl AgyWatcher {
     pub fn new(sink: Sink, capture: Arc<AtomicBool>, roots: Vec<PathBuf>) -> Arc<Self> {
-        let me = Arc::new(Self { sink, capture, roots, files: Mutex::new(HashMap::new()), initialized: AtomicBool::new(false), started_ms: now_ms(), stop: AtomicBool::new(false) });
+        let me = Arc::new(Self { sink, capture, roots, files: Mutex::new(HashMap::new()), replay: Mutex::new(HashSet::new()), initialized: AtomicBool::new(false), started_ms: now_ms(), stop: AtomicBool::new(false) });
         me.scan(); // Snapshot existing transcripts at EOF before returning to the caller.
         me
     }
+    pub fn replay_history(&self, session_ids: impl IntoIterator<Item = String>) {
+        self.replay.lock().unwrap().extend(session_ids);
+    }
+    fn emit_history(&self, path: &Path, conversation: &str, history_until: u64, meta: Option<&AgySubagentMeta>, project: Option<&str>, default_model: Option<&str>) {
+        let mut bytes = Vec::new();
+        let Ok(file) = std::fs::File::open(path) else { return; };
+        if file.take(history_until.min(MAX_REPLAY_BYTES)).read_to_end(&mut bytes).is_err() { return; }
+        let end = bytes.iter().rposition(|b| *b == b'\n').map_or(0, |i| i + 1);
+        let mut parser = AgyParser::new(conversation);
+        parser.set_defaults(project, default_model);
+        if let Some(m) = meta {
+            let _ = parser.attach_meta(m, self.started_ms);
+        }
+        let now = now_ms();
+        for line in String::from_utf8_lossy(&bytes[..end]).lines().map(str::trim).filter(|l| !l.is_empty()) {
+            let capture = self.capture.load(Ordering::Relaxed);
+            for mut e in parser.parse_line(line, now, capture) {
+                if !self.capture.load(Ordering::Relaxed) { e.text = None; }
+                (self.sink)(e);
+            }
+        }
+    }
     pub fn scan(&self) {
         let initial = !self.initialized.swap(true, Ordering::Relaxed);
+        let (default_model, workspaces) = read_agy_defaults(&self.roots);
         let mut files = self.files.lock().unwrap();
+        for f in files.values_mut() {
+            f.parser.set_defaults(workspaces.get(&f.conversation).map(String::as_str), default_model.as_deref());
+        }
         for root in &self.roots {
             let Ok(entries) = std::fs::read_dir(root) else { continue; };
             for entry in entries.take(4096).flatten() {
@@ -52,29 +148,129 @@ impl AgyWatcher {
                 let created = std::fs::metadata(&path).ok().and_then(|m| m.created().ok())
                     .and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map(|t| t.as_millis() as u64);
                 let new = !initial && created.is_some_and(|t| t >= self.started_ms);
-                let cursor = if new { Cursor::at_start() } else { Cursor::at_end(&path) };
                 let conversation = entry.file_name().to_string_lossy().into_owned();
                 let last_len = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
-                files.insert(path, Followed { cursor, parser: AgyParser::new(&conversation), last_len });
+                let mut parser = AgyParser::new(&conversation);
+                parser.set_defaults(workspaces.get(&conversation).map(String::as_str), default_model.as_deref());
+                let cursor = if new {
+                    Cursor::at_start()
+                } else if last_len <= MAX_REPLAY_BYTES {
+                    let mut c = Cursor::at_start();
+                    for line in c.poll(&path).lines {
+                        let _ = parser.parse_line(&line, self.started_ms, false);
+                    }
+                    c
+                } else {
+                    Cursor::at_end(&path)
+                };
+                let history_until = if new { 0 } else { cursor.offset() };
+                files.insert(path, Followed { conversation, cursor, parser, last_len, history_until, replayed: new });
             }
         }
     }
     pub fn follow_once(&self) {
+        let (default_model, workspaces) = read_agy_defaults(&self.roots);
+        let replay = self.replay.lock().unwrap().clone();
         let mut files = self.files.lock().unwrap();
-        for (path, f) in files.iter_mut() {
-            if !controlled_file(path) { continue; }
-            let Ok(meta) = std::fs::metadata(path) else { continue; };
-            if meta.len() < f.last_len {
-                // Rotation is not permission to replay the replacement's old conversation.
-                f.cursor = Cursor::at_end(path);
+        let mut spawned: HashMap<String, AgySubagentMeta> = HashMap::new();
+        for f in files.values_mut() {
+            f.parser.set_defaults(workspaces.get(&f.conversation).map(String::as_str), default_model.as_deref());
+            for (k, v) in f.parser.spawned() {
+                spawned.insert(k.clone(), v.clone());
             }
-            f.last_len = meta.len();
-            for line in f.cursor.poll(path).lines {
-                let capture = self.capture.load(Ordering::Relaxed);
-                for mut e in f.parser.parse_line(&line, now_ms(), capture) {
-                    if !self.capture.load(Ordering::Relaxed) { e.text = None; }
-                    (self.sink)(e);
+        }
+        let mut order: Vec<PathBuf> = files.keys().cloned().collect();
+        order.sort_by_key(|p| {
+            files.get(p).is_some_and(|f| f.parser.is_subagent() || spawned.contains_key(&f.conversation))
+        });
+
+        for path in order {
+            if !controlled_file(&path) { continue; }
+            let Ok(meta) = std::fs::metadata(&path) else { continue; };
+            let mut pending = Vec::new();
+            let mut parent_id: Option<String> = None;
+            let mut replay_self: Option<(PathBuf, String, u64, Option<AgySubagentMeta>)> = None;
+            {
+                let Some(f) = files.get_mut(&path) else { continue; };
+                if meta.len() < f.last_len {
+                    // Rotation is not permission to replay the replacement's old conversation.
+                    f.cursor = Cursor::at_end(&path);
+                    f.history_until = 0;
+                    f.replayed = true;
                 }
+                f.last_len = meta.len();
+                if !f.replayed && f.history_until > 0 && !replay.is_empty()
+                    && (replay.contains(&f.conversation) || replay.contains(f.parser.session_id()))
+                {
+                    f.replayed = true;
+                    replay_self = Some((path.clone(), f.conversation.clone(), f.history_until, spawned.get(&f.conversation).cloned()));
+                }
+                let now = now_ms();
+                let had_emitted = f.replayed && f.cursor.offset() > 0;
+                if let Some(m) = spawned.get(&f.conversation) {
+                    if let Some(ev) = f.parser.attach_meta(m, now) {
+                        if had_emitted {
+                            pending.push(ev);
+                        }
+                    }
+                }
+                for line in f.cursor.poll(&path).lines {
+                    let capture = self.capture.load(Ordering::Relaxed);
+                    let now = now_ms();
+                    let evs = f.parser.parse_line(&line, now, capture);
+                    for (k, v) in f.parser.spawned() {
+                        spawned.insert(k.clone(), v.clone());
+                    }
+                    if let Some(m) = spawned.get(&f.conversation) {
+                        let _ = f.parser.attach_meta(m, now);
+                    }
+                    pending.extend(evs);
+                }
+                if !pending.is_empty() {
+                    parent_id = f.parser.parent_session_id().map(str::to_owned);
+                }
+            }
+
+            if let Some((s_path, s_conv, s_until, s_meta)) = replay_self {
+                self.emit_history(
+                    &s_path,
+                    &s_conv,
+                    s_until,
+                    s_meta.as_ref(),
+                    workspaces.get(&s_conv).map(String::as_str),
+                    default_model.as_deref(),
+                );
+            }
+
+            if let Some(pid) = parent_id {
+                let mut ancestors = Vec::new();
+                let mut cursor_pid = Some(pid);
+                while let Some(cur) = cursor_pid {
+                    let Some(conv) = cur.strip_prefix("agy:") else { break; };
+                    let found = files.iter_mut().find(|(_, pf)| pf.conversation == conv);
+                    let Some((p_path, pf)) = found else { break; };
+                    let next_pid = pf.parser.parent_session_id().map(str::to_owned);
+                    if !pf.replayed && pf.history_until > 0 {
+                        pf.replayed = true;
+                        ancestors.push((p_path.clone(), pf.conversation.clone(), pf.history_until, spawned.get(&pf.conversation).cloned()));
+                    }
+                    cursor_pid = next_pid;
+                }
+                for (p_path, p_conv, p_until, p_meta) in ancestors.into_iter().rev() {
+                    self.emit_history(
+                        &p_path,
+                        &p_conv,
+                        p_until,
+                        p_meta.as_ref(),
+                        workspaces.get(&p_conv).map(String::as_str),
+                        default_model.as_deref(),
+                    );
+                }
+            }
+
+            for mut e in pending {
+                if !self.capture.load(Ordering::Relaxed) { e.text = None; }
+                (self.sink)(e);
             }
         }
     }
@@ -170,5 +366,110 @@ mod tests {
         assert!(seen.iter().all(|e| !serde_json::to_string(e).unwrap().contains("secret")));
         w.stop();
         assert!(w.spawn().join().is_ok());
+    }
+
+    #[test]
+    fn agy_watcher_links_subagent_to_preexisting_parent_and_replays_parent_context() {
+        let root = std::env::temp_dir().join(format!("agy-{}", uuid::Uuid::new_v4()));
+        let parent_path = root.join("parent-1/.system_generated/logs/transcript.jsonl");
+        std::fs::create_dir_all(parent_path.parent().unwrap()).unwrap();
+        let parent_user = r#"{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","content":"investigate subagents"}"#;
+        let parent_invoke = serde_json::json!({
+            "step_index": 1,
+            "source": "MODEL",
+            "type": "PLANNER_RESPONSE",
+            "status": "DONE",
+            "content": "Delegating to researcher",
+            "tool_calls": [{
+                "name": "invoke_subagent",
+                "args": {
+                    "Model": "\"flash\"",
+                    "Prompt": "\"Map codebase\"",
+                    "Role": "\"Codebase Researcher\"",
+                    "TypeName": "\"research\""
+                }
+            }]
+        }).to_string();
+        let parent_created = serde_json::json!({
+            "step_index": 2,
+            "source": "MODEL",
+            "type": "GENERIC",
+            "status": "DONE",
+            "content": "Created the following subagent:\n{\n  \"conversationId\":  \"child-1\",\n  \"workspaceUris\":  [\"file:///C:/Users/diego/agent-radar\"]\n}\n"
+        }).to_string();
+        std::fs::write(&parent_path, format!("{parent_user}\n{parent_invoke}\n{parent_created}\n")).unwrap();
+
+        let events = Arc::new(Mutex::new(Vec::<AgentEvent>::new()));
+        let copy = events.clone();
+        let sink: Sink = Arc::new(move |e| copy.lock().unwrap().push(e));
+        let w = AgyWatcher::new(sink, Arc::new(AtomicBool::new(true)), vec![root.clone()]);
+        w.scan();
+        w.follow_once();
+        assert!(events.lock().unwrap().is_empty(), "preexisting parent stays silent until an active child links to it");
+
+        std::thread::sleep(Duration::from_millis(30));
+        let child_path = root.join("child-1/.system_generated/logs/transcript.jsonl");
+        std::fs::create_dir_all(child_path.parent().unwrap()).unwrap();
+        let child_step0 = serde_json::json!({
+            "step_index": 0,
+            "source": "SYSTEM",
+            "type": "SYSTEM_MESSAGE",
+            "status": "DONE",
+            "content": "<SYSTEM_MESSAGE>\n[Message] timestamp=2026-11-03T02:49:37Z sender=parent-1 priority=MESSAGE_PRIORITY_HIGH content=Map codebase\n</SYSTEM_MESSAGE>"
+        }).to_string();
+        std::fs::write(&child_path, format!("{child_step0}\n")).unwrap();
+        w.scan();
+        w.follow_once();
+
+        let seen = events.lock().unwrap();
+        let parent_evs: Vec<_> = seen.iter().filter(|e| e.session_id == "agy:parent-1").collect();
+        let child_evs: Vec<_> = seen.iter().filter(|e| e.session_id == "agy:child-1").collect();
+        assert!(!parent_evs.is_empty(), "preexisting parent history is replayed when its subagent becomes active");
+        assert!(!child_evs.is_empty(), "child emits live events");
+        assert!(child_evs.iter().all(|e| {
+            e.parent_session_id.as_deref() == Some("agy:parent-1")
+                && e.actor.as_deref() == Some("Codebase Researcher")
+                && e.actor_id.as_deref() == Some("child-1")
+                && e.model.as_deref() == Some("flash")
+        }));
+    }
+
+    #[test]
+    fn agy_watcher_enriches_workspace_and_default_model_from_agy_dir_and_replays_hosted() {
+        let agy_dir = std::env::temp_dir().join(format!("agy-dir-{}", uuid::Uuid::new_v4()));
+        let root = agy_dir.join("brain");
+        let conv_path = root.join("conv-1/.system_generated/logs/transcript.jsonl");
+        std::fs::create_dir_all(conv_path.parent().unwrap()).unwrap();
+        std::fs::write(
+            agy_dir.join("settings.json"),
+            r#"{"model":"Gemini 4 Argon (High)"}"#,
+        ).unwrap();
+        std::fs::write(
+            agy_dir.join("history.jsonl"),
+            "{\"display\":\"hello\",\"timestamp\":1,\"workspace\":\"C:\\\\Users\\\\diego\\\\agent-radar\",\"conversationId\":\"conv-1\"}\n",
+        ).unwrap();
+        let step0 = r#"{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","content":"hello"}"#;
+        std::fs::write(&conv_path, format!("{step0}\n")).unwrap();
+
+        let events = Arc::new(Mutex::new(Vec::<AgentEvent>::new()));
+        let copy = events.clone();
+        let sink: Sink = Arc::new(move |e| copy.lock().unwrap().push(e));
+        let w = AgyWatcher::new(sink, Arc::new(AtomicBool::new(true)), vec![root.clone()]);
+        w.scan();
+        w.follow_once();
+        assert!(events.lock().unwrap().is_empty(), "preexisting conversation starts at end until replayed or new lines arrive");
+
+        w.replay_history(["agy:conv-1".to_string()]);
+        w.follow_once();
+
+        let seen = events.lock().unwrap();
+        assert!(!seen.is_empty(), "replay_history emits preexisting conversation history");
+        assert!(seen.iter().all(|e| {
+            e.session_id == "agy:conv-1"
+                && e.project.as_deref() == Some("C:\\Users\\diego\\agent-radar")
+                && e.model.as_deref() == Some("Gemini 4 Argon")
+                && e.effort.as_deref() == Some("high")
+        }));
+        let _ = std::fs::remove_dir_all(&agy_dir);
     }
 }

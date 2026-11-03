@@ -2,78 +2,458 @@
 use crate::model::{Agent, AgentEvent, Kind, Status, Tokens};
 use crate::timeutil::parse_iso_ms;
 use serde_json::Value;
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AgySubagentMeta {
+    pub child_conversation: String,
+    pub parent_session_id: String,
+    pub actor: String,
+    pub model: Option<String>,
+    pub effort: Option<String>,
+    pub project: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+struct PendingSpawn {
+    actor: String,
+    model: Option<String>,
+    effort: Option<String>,
+}
 
 pub struct AgyParser {
+    conversation: String,
     session: String,
     seen: BTreeSet<u64>,
     floor: Option<u64>,
     /// Set once the conversation turns out to be Radar's own assistant run: nothing more is emitted.
     own_inference: bool,
+    parent_session_id: Option<String>,
+    actor: Option<String>,
+    actor_id: Option<String>,
+    model: Option<String>,
+    effort: Option<String>,
+    project: Option<String>,
+    pending_spawns: Vec<PendingSpawn>,
+    spawned: HashMap<String, AgySubagentMeta>,
+    meta_attached: bool,
 }
+
 impl AgyParser {
     pub fn new(conversation: &str) -> Self {
-        Self { session: format!("agy:{conversation}"), seen: BTreeSet::new(), floor: None, own_inference: false }
+        Self {
+            conversation: conversation.to_owned(),
+            session: format!("agy:{conversation}"),
+            seen: BTreeSet::new(),
+            floor: None,
+            own_inference: false,
+            parent_session_id: None,
+            actor: None,
+            actor_id: None,
+            model: None,
+            effort: None,
+            project: None,
+            pending_spawns: Vec::new(),
+            spawned: HashMap::new(),
+            meta_attached: false,
+        }
     }
+
+    pub fn set_defaults(&mut self, project: Option<&str>, model_spec: Option<&str>) {
+        if self.project.is_none() {
+            if let Some(p) = project.map(str::trim).filter(|p| !p.is_empty() && !p.chars().any(char::is_control)) {
+                self.project = Some(p.to_owned());
+            }
+        }
+        if self.model.is_none() {
+            if let Some((m, eff)) = model_spec.and_then(split_model_and_effort) {
+                self.model = Some(m);
+                self.effort = eff;
+            }
+        }
+    }
+
+    pub fn session_id(&self) -> &str {
+        &self.session
+    }
+
+    pub fn parent_session_id(&self) -> Option<&str> {
+        self.parent_session_id.as_deref()
+    }
+
+    pub fn is_subagent(&self) -> bool {
+        self.parent_session_id.is_some() || self.actor.is_some()
+    }
+
+    pub fn spawned(&self) -> &HashMap<String, AgySubagentMeta> {
+        &self.spawned
+    }
+
+    pub fn attach_meta(&mut self, meta: &AgySubagentMeta, now: u64) -> Option<AgentEvent> {
+        if self.own_inference
+            || self.conversation.is_empty()
+            || meta.parent_session_id == self.session
+        {
+            return None;
+        }
+        let changed = !self.meta_attached
+            || self.parent_session_id.as_deref() != Some(meta.parent_session_id.as_str())
+            || self.actor.as_deref() != Some(meta.actor.as_str())
+            || (self.model.is_none() && meta.model.is_some());
+        self.parent_session_id = Some(meta.parent_session_id.clone());
+        self.actor = Some(meta.actor.clone());
+        self.actor_id = Some(self.conversation.clone());
+        if self.model.is_none() {
+            self.model = meta.model.clone();
+            self.effort = meta.effort.clone();
+        }
+        if self.project.is_none() {
+            self.project = meta.project.clone();
+        }
+        if !changed {
+            return None;
+        }
+        self.meta_attached = true;
+        let mut e = AgentEvent::new(Agent::Agy, &self.session, now, Kind::SessionStart);
+        e.id = format!("{}:meta", self.session);
+        e.source = Some("Antigravity CLI".into());
+        e.status = Some(Status::Ok);
+        self.enrich(&mut e);
+        Some(e)
+    }
+
+    fn enrich(&self, e: &mut AgentEvent) {
+        e.parent_session_id = self.parent_session_id.clone();
+        e.actor = self.actor.clone();
+        e.actor_id = self.actor_id.clone();
+        if e.model.is_none() {
+            e.model = self.model.clone();
+        }
+        if e.effort.is_none() {
+            e.effort = self.effort.clone();
+        }
+        if e.project.is_none() {
+            e.project = self.project.clone();
+        }
+    }
+
     pub fn parse_line(&mut self, line: &str, now: u64, capture: bool) -> Vec<AgentEvent> {
         if line.len() > 1024 * 1024 || self.own_inference { return vec![]; }
         let Ok(v) = serde_json::from_str::<Value>(line) else { return vec![]; };
         let Some(step) = v["step_index"].as_u64() else { return vec![]; };
         let error = v["status"] == "ERROR";
-        let user = v["source"] == "USER_EXPLICIT" && v["type"] == "USER_INPUT";
-        // Radar's assistant starts its prompt with a marker; its sessions must not summarise themselves.
-        if user && v["content"].as_str().is_some_and(|s| user_request(s).trim_start().starts_with(crate::assistant::INFERENCE_MARKER)) {
-            self.own_inference = true;
-            return vec![];
+        let done = v["status"] == "DONE";
+
+        // Parent GENERIC tool result that registers a newly spawned subagent's conversationId.
+        if done && v["source"] == "MODEL" && v["type"] == "GENERIC" {
+            if let Some(content) = v["content"].as_str() {
+                if let Some((child_id, project)) = parse_created_subagent(content) {
+                    if child_id != self.conversation && !self.seen.contains(&step) {
+                        self.seen.insert(step);
+                        if self.seen.len() > 8192 { self.floor = self.seen.pop_first(); }
+                        let pending = if !self.pending_spawns.is_empty() {
+                            Some(self.pending_spawns.remove(0))
+                        } else {
+                            None
+                        };
+                        if self.project.is_none() && project.is_some() {
+                            self.project = project.clone();
+                        }
+                        if self.spawned.len() < 64 {
+                            let (model, effort) = match pending.as_ref().and_then(|p| p.model.clone()) {
+                                Some(m) => (Some(m), pending.as_ref().and_then(|p| p.effort.clone())),
+                                None => (self.model.clone(), self.effort.clone()),
+                            };
+                            self.spawned.insert(
+                                child_id.clone(),
+                                AgySubagentMeta {
+                                    child_conversation: child_id,
+                                    parent_session_id: self.session.clone(),
+                                    actor: pending.as_ref().map(|p| p.actor.clone()).unwrap_or_else(|| "subagent".to_owned()),
+                                    model,
+                                    effort,
+                                    project: project.or_else(|| self.project.clone()),
+                                },
+                            );
+                        }
+                    }
+                }
+            }
+            if !error {
+                return vec![];
+            }
+        }
+
+        // Subagent conversations start at step 0 with a SYSTEM_MESSAGE carrying `sender=<parent-uuid>`.
+        let subagent_prompt = if done && v["source"] == "SYSTEM" && v["type"] == "SYSTEM_MESSAGE" {
+            v["content"].as_str().and_then(parse_subagent_prompt).filter(|(sender, _)| {
+                *sender != self.conversation
+                    && (step == 0 || self.parent_session_id.as_deref() == Some(&format!("agy:{sender}")))
+            })
+        } else {
+            None
+        };
+
+        let user = (v["source"] == "USER_EXPLICIT" && v["type"] == "USER_INPUT") || subagent_prompt.is_some();
+        if let Some((sender, prompt_body)) = subagent_prompt {
+            if prompt_body.trim_start().starts_with(crate::assistant::INFERENCE_MARKER) {
+                self.own_inference = true;
+                return vec![];
+            }
+            if self.parent_session_id.is_none() {
+                self.parent_session_id = Some(format!("agy:{sender}"));
+            }
+            if self.actor.is_none() {
+                self.actor = Some("subagent".to_owned());
+            }
+            if self.actor_id.is_none() {
+                self.actor_id = Some(self.conversation.clone());
+            }
+        } else if user {
+            if let Some(s) = v["content"].as_str() {
+                if user_request(s).trim_start().starts_with(crate::assistant::INFERENCE_MARKER) {
+                    // Radar's assistant starts its prompt with a marker; its sessions must not summarise themselves.
+                    self.own_inference = true;
+                    return vec![];
+                }
+                if let Some((m, eff)) = parse_model_selection(s) {
+                    self.model = Some(m);
+                    self.effort = eff;
+                }
+            }
         }
         let response = v["source"] == "MODEL" && v["type"] == "PLANNER_RESPONSE";
-        if (!error && (v["status"] != "DONE" || (!user && !response)))
+        if (!error && (!done || (!user && !response)))
             || self.floor.is_some_and(|f| step <= f) || !self.seen.insert(step) { return vec![]; }
         if self.seen.len() > 8192 { self.floor = self.seen.pop_first(); }
         let ts = v["created_at"].as_str().and_then(parse_iso_ms).unwrap_or(now);
-        let event = |kind, suffix: &str| {
-            let mut e = AgentEvent::new(Agent::Agy, &self.session, ts, kind);
-            e.id = format!("{}:{step}:{suffix}", self.session);
+
+        if response {
+            for tool in v["tool_calls"].as_array().into_iter().flatten().take(100) {
+                let Some(name) = tool["name"].as_str() else { continue; };
+                if name == "invoke_subagent" || name.ends_with(":invoke_subagent") {
+                    let role = clean_arg(&tool["args"]["Role"]);
+                    let type_name = clean_arg(&tool["args"]["TypeName"]);
+                    let raw_model = clean_arg(&tool["args"]["Model"])
+                        .filter(|m| !m.eq_ignore_ascii_case("inherit"));
+                    let (model, effort) = match raw_model.as_deref().and_then(split_model_and_effort) {
+                        Some((m, eff)) => (Some(m), eff),
+                        None => (None, None),
+                    };
+                    let actor = role.or(type_name).unwrap_or_else(|| "subagent".to_owned());
+                    if self.pending_spawns.len() < 64 {
+                        self.pending_spawns.push(PendingSpawn { actor, model, effort });
+                    }
+                }
+            }
+        }
+
+        let make_event = |parser: &Self, kind, suffix: &str| {
+            let mut e = AgentEvent::new(Agent::Agy, &parser.session, ts, kind);
+            e.id = format!("{}:{step}:{suffix}", parser.session);
             e.source = Some("Antigravity CLI".into());
             e.status = Some(if error { Status::Error } else { Status::Ok });
+            parser.enrich(&mut e);
             e
         };
         if error {
-            let mut e = event(Kind::Error, "error");
+            let mut e = make_event(self, Kind::Error, "error");
             e.detail = Some("Native transcript record reported ERROR".into());
             return vec![e];
         }
         let mut out = Vec::new();
         if response {
-            let mut call = event(Kind::ModelCall, "call");
+            let mut call = make_event(self, Kind::ModelCall, "call");
             let tokens = Tokens { input: v["input_tokens"].as_u64(), output: v["output_tokens"].as_u64(), cached: v["cache_read_tokens"].as_u64() };
             if tokens != Tokens::default() { call.tokens = Some(tokens); }
             out.push(call);
         }
         if user || v["content"].is_string() {
-            let mut e = event(if user { Kind::Prompt } else { Kind::Message }, "content");
+            let mut e = make_event(self, if user { Kind::Prompt } else { Kind::Message }, "content");
             if capture {
-                e.text = v["content"].as_str()
-                    .map(|s| cap(if user { user_request(s) } else { s }, 4000));
+                if let Some((_, prompt_body)) = subagent_prompt {
+                    e.text = Some(cap(prompt_body, 4000));
+                } else {
+                    e.text = v["content"].as_str()
+                        .map(|s| cap(if user { user_request(s) } else { s }, 4000));
+                }
             }
             out.push(e);
+            if subagent_prompt.is_some() {
+                let mut pending = make_event(self, Kind::ModelCall, "pending");
+                pending.status = Some(Status::Pending);
+                out.push(pending);
+            }
         }
         if response {
             for (i, tool) in v["tool_calls"].as_array().into_iter().flatten().take(100).enumerate() {
                 let Some(name) = tool["name"].as_str() else { continue; };
                 // Message is deliberately not ToolStart: no verified completion/correlation exists.
-                let mut e = event(Kind::Message, &format!("request-{i}"));
+                let mut e = make_event(self, Kind::Message, &format!("request-{i}"));
                 e.tool = Some(cap(name, 80));
-                e.detail = Some(format!("Tool request: {} (completion unavailable)", cap(name, 80)));
+                e.detail = Some(describe_agy_tool_call(name, &tool["args"], capture));
                 out.push(e);
             }
             // A response that asks for no tools is the answer: the turn is over.
             if v["tool_calls"].as_array().map_or(true, |t| t.is_empty()) {
-                out.push(event(Kind::TurnEnd, "end"));
+                out.push(make_event(self, Kind::TurnEnd, "end"));
             }
         }
         out
     }
+}
+
+fn unquote_arg_str(v: &Value) -> Option<String> {
+    let s = v.as_str()?.trim();
+    if s.is_empty() {
+        return None;
+    }
+    if s.starts_with('"') && s.ends_with('"') {
+        if let Ok(parsed) = serde_json::from_str::<String>(s) {
+            return Some(parsed);
+        }
+    }
+    Some(s.strip_prefix('"').and_then(|r| r.strip_suffix('"')).unwrap_or(s).to_owned())
+}
+
+fn line_count(s: &str) -> usize {
+    if s.is_empty() { 0 } else { s.lines().count().max(1) }
+}
+
+fn agy_diff_stat(args: &Value) -> Option<String> {
+    if let (Some(target), Some(replacement)) = (unquote_arg_str(&args["Target"]), unquote_arg_str(&args["Replacement"])) {
+        return Some(format!("+{}/-{}", line_count(&replacement), line_count(&target)));
+    }
+    if let Some(chunks) = args["ReplacementChunks"].as_array() {
+        let mut added = 0usize;
+        let mut removed = 0usize;
+        for c in chunks.iter().take(50) {
+            if let Some(r) = unquote_arg_str(&c["ReplacementContent"]) { added += line_count(&r); }
+            if let Some(t) = unquote_arg_str(&c["TargetContent"]) { removed += line_count(&t); }
+        }
+        if added > 0 || removed > 0 {
+            return Some(format!("+{added}/-{removed}"));
+        }
+    }
+    if let Some(content) = unquote_arg_str(&args["Content"]) {
+        return Some(format!("+{}", line_count(&content)));
+    }
+    None
+}
+
+fn describe_agy_tool_call(name: &str, args: &Value, capture: bool) -> String {
+    if capture {
+        let raw_path = ["Path", "TargetFile", "AbsolutePath", "file_path", "path", "SearchPath", "DirectoryPath"]
+            .iter()
+            .find_map(|k| unquote_arg_str(&args[*k]));
+        if let Some(raw) = raw_path {
+            let cleaned = clean_file_uri(raw.lines().next().unwrap_or("").trim());
+            if !cleaned.is_empty() && !cleaned.chars().any(char::is_control) {
+                let p = cap(&cleaned, 140);
+                if let Some(delta) = agy_diff_stat(args) {
+                    return format!("{p} ({delta})");
+                }
+                return p;
+            }
+        }
+    }
+    format!("Tool request: {} (completion unavailable)", cap(name, 80))
+}
+
+pub fn split_model_and_effort(raw: &str) -> Option<(String, Option<String>)> {
+    let s = raw.trim();
+    if s.is_empty() || s.len() > 80 || s.chars().any(char::is_control) {
+        return None;
+    }
+    if let Some((base, rest)) = s.rsplit_once(" (") {
+        if let Some(eff) = rest.strip_suffix(')') {
+            let eff_low = eff.trim().to_ascii_lowercase();
+            if matches!(eff_low.as_str(), "low" | "medium" | "high" | "xhigh" | "max") {
+                let model = base.trim();
+                if !model.is_empty() {
+                    return Some((model.to_owned(), Some(eff_low)));
+                }
+            }
+        }
+    }
+    Some((s.to_owned(), None))
+}
+
+fn parse_model_selection(text: &str) -> Option<(String, Option<String>)> {
+    let (_, inner) = text.rsplit_once("<USER_SETTINGS_CHANGE>")?;
+    let (block, _) = inner.split_once("</USER_SETTINGS_CHANGE>")?;
+    let (_, after_key) = block.rsplit_once("`Model Selection`")?;
+    let (_, after_to) = after_key.split_once(" to ")?;
+    let line = after_to.lines().next()?.trim();
+    let raw = line
+        .split_once(". ")
+        .map(|(head, _)| head)
+        .unwrap_or_else(|| line.strip_suffix('.').unwrap_or(line))
+        .trim();
+    if raw.is_empty() || raw.eq_ignore_ascii_case("none") {
+        return None;
+    }
+    split_model_and_effort(raw)
+}
+
+fn safe_conv_id(s: &str) -> bool {
+    !s.is_empty() && s.len() <= 160 && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+fn clean_arg(v: &Value) -> Option<String> {
+    let s = v.as_str()?.trim();
+    let unquoted = s.strip_prefix('"').and_then(|r| r.strip_suffix('"')).unwrap_or(s).trim();
+    if unquoted.is_empty() || unquoted.len() > 80 || unquoted.chars().any(char::is_control) {
+        None
+    } else {
+        Some(unquoted.to_owned())
+    }
+}
+
+fn clean_file_uri(uri: &str) -> String {
+    let t = uri.trim();
+    t.strip_prefix("file:///")
+        .or_else(|| t.strip_prefix("file://"))
+        .unwrap_or(t)
+        .to_owned()
+}
+
+fn parse_created_subagent(text: &str) -> Option<(String, Option<String>)> {
+    let (_, after) = text.split_once("Created the following subagent:")?;
+    let start = after.find('{')?;
+    let end = after.rfind('}')?;
+    if end <= start {
+        return None;
+    }
+    let v: Value = serde_json::from_str(&after[start..=end]).ok()?;
+    let id = v["conversationId"].as_str()?.trim();
+    if !safe_conv_id(id) {
+        return None;
+    }
+    let project = v["workspaceUris"]
+        .as_array()
+        .and_then(|a| a.first())
+        .and_then(Value::as_str)
+        .map(clean_file_uri)
+        .filter(|s| !s.is_empty());
+    Some((id.to_owned(), project))
+}
+
+fn parse_subagent_prompt(text: &str) -> Option<(&str, &str)> {
+    let (_, inner) = text.rsplit_once("<SYSTEM_MESSAGE>")?;
+    let (block, _) = inner.rsplit_once("</SYSTEM_MESSAGE>")?;
+    let msg = block.trim().strip_prefix("[Message]")?.trim_start();
+    let (_, after_sender) = msg.split_once("sender=")?;
+    let (sender, rest) = after_sender.split_once(char::is_whitespace)?;
+    if !safe_conv_id(sender) {
+        return None;
+    }
+    let (_, content) = rest.split_once("content=")?;
+    let body = content.trim();
+    if body.is_empty() {
+        return None;
+    }
+    Some((sender, body))
 }
 
 /// Unwrap only the native prompt envelope, not arbitrary HTML or assistant output.
@@ -205,5 +585,160 @@ mod tests {
         let line = serde_json::json!({"step_index":4,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","content":"é".repeat(5000)}).to_string();
         assert!(p.parse_line(&line, 1, true)[1].text.as_ref().unwrap().chars().count() <= 4001);
         assert!(p.parse_line(&"x".repeat(1024 * 1024 + 1), 1, true).is_empty());
+    }
+
+    #[test]
+    fn agy_subagent_links_to_parent_from_step_zero_and_adopts_parent_invoke_metadata() {
+        let mut parent = AgyParser::new("parent-uuid");
+        let _ = parent.parse_line(USER, 10, true);
+        let invoke = serde_json::json!({
+            "step_index": 1,
+            "source": "MODEL",
+            "type": "PLANNER_RESPONSE",
+            "status": "DONE",
+            "content": "Launching explorer",
+            "tool_calls": [{
+                "name": "invoke_subagent",
+                "args": {
+                    "Model": "\"flash\"",
+                    "Prompt": "\"Find files\"",
+                    "Role": "\"Codebase Researcher\"",
+                    "TypeName": "\"research\""
+                }
+            }]
+        }).to_string();
+        let _ = parent.parse_line(&invoke, 11, true);
+        let created = serde_json::json!({
+            "step_index": 2,
+            "source": "MODEL",
+            "type": "GENERIC",
+            "status": "DONE",
+            "content": "Created At: 2026-11-02T23:49:35-03:00\nCompleted At: 2026-11-02T23:49:37-03:00\nCreated the following subagent:\n{\n  \"conversationId\":  \"child-uuid\",\n  \"logAbsoluteUri\":  \"file:///C:/Users/diego/.gemini/antigravity-cli/brain/child-uuid/.system_generated/logs/transcript.jsonl\",\n  \"workspaceUris\":  [\n    \"file:///C:/Users/diego/agent-radar\"\n  ]\n}\nThe subagent will send you a message when it has completed its task."
+        }).to_string();
+        assert!(parent.parse_line(&created, 12, true).is_empty(), "GENERIC creation output stays internal");
+        let meta = parent.spawned().get("child-uuid").expect("parent recorded spawned subagent metadata");
+        assert_eq!(meta.parent_session_id, "agy:parent-uuid");
+        assert_eq!(meta.actor, "Codebase Researcher");
+        assert_eq!(meta.model.as_deref(), Some("flash"));
+        assert_eq!(meta.project.as_deref(), Some("C:/Users/diego/agent-radar"));
+
+        // Child starts with step_index 0 SYSTEM_MESSAGE carrying sender=parent-uuid.
+        let mut child = AgyParser::new("child-uuid");
+        let step0 = serde_json::json!({
+            "step_index": 0,
+            "source": "SYSTEM",
+            "type": "SYSTEM_MESSAGE",
+            "status": "DONE",
+            "created_at": "2026-11-03T02:49:37Z",
+            "content": "The following is a <SYSTEM_MESSAGE> not actually sent by the user.\n\n<SYSTEM_MESSAGE>\n[Message] timestamp=2026-11-03T02:49:37Z sender=parent-uuid priority=MESSAGE_PRIORITY_HIGH content=Find files in repo\n</SYSTEM_MESSAGE>"
+        }).to_string();
+        let evs = child.parse_line(&step0, 20, true);
+        assert_eq!(evs.iter().map(|e| e.kind).collect::<Vec<_>>(), vec![Kind::Prompt, Kind::ModelCall]);
+        assert_eq!(evs[0].parent_session_id.as_deref(), Some("agy:parent-uuid"));
+        assert_eq!(evs[0].actor.as_deref(), Some("subagent"));
+        assert_eq!(evs[0].actor_id.as_deref(), Some("child-uuid"));
+        assert_eq!(evs[0].text.as_deref(), Some("Find files in repo"));
+        assert_eq!(evs[1].status, Some(Status::Pending));
+
+        // Attaching parent metadata upgrades role/model/project and emits one SessionStart update.
+        let update = child.attach_meta(meta, 21).expect("metadata update event");
+        assert_eq!(update.kind, Kind::SessionStart);
+        assert_eq!(update.parent_session_id.as_deref(), Some("agy:parent-uuid"));
+        assert_eq!(update.actor.as_deref(), Some("Codebase Researcher"));
+        assert_eq!(update.actor_id.as_deref(), Some("child-uuid"));
+        assert_eq!(update.model.as_deref(), Some("flash"));
+        assert_eq!(update.project.as_deref(), Some("C:/Users/diego/agent-radar"));
+        assert!(update.text.is_none());
+    }
+
+    #[test]
+    fn agy_parser_extracts_model_effort_from_user_settings_and_defaults() {
+        let mut p = AgyParser::new("conv-model");
+        p.set_defaults(Some("C:\\Users\\diego\\agent-radar"), Some("Claude Sonnet 4.6 (Medium)"));
+        let step0 = serde_json::json!({
+            "step_index": 0,
+            "source": "USER_EXPLICIT",
+            "type": "USER_INPUT",
+            "status": "DONE",
+            "content": "<USER_REQUEST>\nhola\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nThe current local time is: 2026-11-02T23:49:15-03:00.\n</ADDITIONAL_METADATA>\n<USER_SETTINGS_CHANGE>\nThe user changed setting `Model Selection` from None to Gemini 4 Argon (High). No need to comment on this change if the user doesn't ask about it.\n</USER_SETTINGS_CHANGE>"
+        }).to_string();
+        let evs = p.parse_line(&step0, 10, true);
+        assert_eq!(evs.len(), 1);
+        assert_eq!(evs[0].project.as_deref(), Some("C:\\Users\\diego\\agent-radar"));
+        assert_eq!(evs[0].model.as_deref(), Some("Gemini 4 Argon"));
+        assert_eq!(evs[0].effort.as_deref(), Some("high"));
+
+        // Subsequent model response carries the active model and effort, and `inherit` subagent inherits them.
+        let resp = serde_json::json!({
+            "step_index": 1,
+            "source": "MODEL",
+            "type": "PLANNER_RESPONSE",
+            "status": "DONE",
+            "content": "Delegating",
+            "tool_calls": [{
+                "name": "invoke_subagent",
+                "args": {
+                    "Model": "\"inherit\"",
+                    "Role": "\"Writer\"",
+                    "TypeName": "\"self\""
+                }
+            }]
+        }).to_string();
+        let r_evs = p.parse_line(&resp, 11, true);
+        assert_eq!(r_evs[0].model.as_deref(), Some("Gemini 4 Argon"));
+        assert_eq!(r_evs[0].effort.as_deref(), Some("high"));
+
+        let created = serde_json::json!({
+            "step_index": 2,
+            "source": "MODEL",
+            "type": "GENERIC",
+            "status": "DONE",
+            "content": "Created the following subagent:\n{\n  \"conversationId\": \"child-inherit\"\n}\n"
+        }).to_string();
+        let _ = p.parse_line(&created, 12, true);
+        let meta = p.spawned().get("child-inherit").expect("inherited subagent");
+        assert_eq!(meta.model.as_deref(), Some("Gemini 4 Argon"));
+        assert_eq!(meta.effort.as_deref(), Some("high"));
+        assert_eq!(meta.project.as_deref(), Some("C:\\Users\\diego\\agent-radar"));
+    }
+
+    #[test]
+    fn agy_parser_extracts_file_paths_and_diff_stats_from_file_tools_when_capture_is_on() {
+        let mut p = AgyParser::new("conv-files");
+        let resp = serde_json::json!({
+            "step_index": 1,
+            "source": "MODEL",
+            "type": "PLANNER_RESPONSE",
+            "status": "DONE",
+            "content": "Updating files",
+            "tool_calls": [
+                {
+                    "name": "read_file",
+                    "args": { "Path": "\"C:\\\\Users\\\\diego\\\\agent-radar\\\\src-tauri\\\\src\\\\lib.rs\"" }
+                },
+                {
+                    "name": "edit_file",
+                    "args": {
+                        "Path": "\"C:\\\\Users\\\\diego\\\\agent-radar\\\\ui\\\\app.js\"",
+                        "Target": "\"old1\\nold2\"",
+                        "Replacement": "\"new1\\nnew2\\nnew3\""
+                    }
+                },
+                {
+                    "name": "write_file",
+                    "args": {
+                        "Path": "\"C:\\\\Users\\\\diego\\\\agent-radar\\\\README.md\"",
+                        "Content": "\"# Title\\nBody\\n\""
+                    }
+                }
+            ]
+        }).to_string();
+        let evs = p.parse_line(&resp, 10, true);
+        let details: Vec<_> = evs.iter().filter(|e| e.tool.is_some()).map(|e| (e.tool.as_deref(), e.detail.as_deref())).collect();
+        assert_eq!(details, vec![
+            (Some("read_file"), Some("C:\\Users\\diego\\agent-radar\\src-tauri\\src\\lib.rs")),
+            (Some("edit_file"), Some("C:\\Users\\diego\\agent-radar\\ui\\app.js (+3/-2)")),
+            (Some("write_file"), Some("C:\\Users\\diego\\agent-radar\\README.md (+2)")),
+        ]);
     }
 }
