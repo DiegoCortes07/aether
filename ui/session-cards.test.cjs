@@ -118,7 +118,7 @@ for (const view of ['thread']) test(`minimized header tracks working, waiting an
   assert.equal(zone(card(), 'sc-state').dataset.state, 'finished');
 });
 
-test('sections and individual replies start compact, expand independently and retain state on events', async () => {
+test('new replies start expanded while other sections stay compact and choices survive events', async () => {
   const app = await start([
     ev({ text: 'Short useful summary\n\nFull explanation with more detail.' }),
     ev({ kind: 'tool.end', callId: 'compact-edit', tool: 'Edit', detail: 'src/compact.js', status: 'ok' }),
@@ -128,7 +128,7 @@ test('sections and individual replies start compact, expand independently and re
   for (const cls of ['sc-sent', 'sc-resp', 'sc-subs', 'sc-files']) {
     const section = zone(card, cls);
     assert.equal(section.tag, 'details');
-    assert.equal(section.open, false);
+    assert.equal(section.open, cls === 'sc-resp');
     assert.equal(section.firstElementChild.tag, 'summary');
   }
   assert.match(zone(card, 'sc-resp').firstElementChild.textContent, /Short useful summary/);
@@ -138,7 +138,7 @@ test('sections and individual replies start compact, expand independently and re
   const response = zone(card, 'sc-resp');
   response.open = true; response.handlers.toggle();
   const reply = zone(response, 'message-disclosure');
-  assert.equal(reply.open, false);
+  assert.equal(reply.open, true);
   assert.match(reply.firstElementChild.textContent, /Short useful summary/);
   reply.open = true; reply.handlers.toggle();
   app.emit(ev({ kind: 'tool.end', callId: 'compact-read', tool: 'Read', detail: 'src/other.js', status: 'ok' }));
@@ -151,6 +151,26 @@ test('sections and individual replies start compact, expand independently and re
   files.open = true; files.handlers.toggle();
   app.switchView('aether'); app.switchView('thread');
   assert.equal(rootFiles(cards(app)[0]).open, true);
+});
+
+test('live replies open by default without reopening manually closed messages or overriding bulk collapse', async () => {
+  const app = await start([ev({ text: 'First answer' })], 'thread');
+  let response = zone(cards(app)[0], 'sc-resp');
+  const first = zone(response, 'message-disclosure');
+  assert.equal(response.open, true);
+  assert.equal(first.open, true);
+  first.open = false; first.handlers.toggle();
+  app.emit(ev({ text: 'New answer', ts: T + 1 }));
+  response = zone(cards(app)[0], 'sc-resp');
+  const replies = response.querySelectorAll('.message-disclosure');
+  assert.equal(response.open, true);
+  assert.equal(replies.find(n => n.textContent.includes('First answer')).open, false);
+  assert.equal(replies.find(n => n.textContent.includes('New answer')).open, true);
+  app.view.querySelectorAll('.thread-density-action').find(n => n.dataset.density === 'collapse').handlers.click(); app.flush();
+  app.emit(ev({ text: 'Answer while minimized', ts: T + 2 }));
+  assert.equal(zone(cards(app)[0], 'sc-content').hidden, true);
+  assert.equal(zone(cards(app)[0], 'sc-resp').open, false);
+  assert.ok(cards(app)[0].querySelectorAll('.message-disclosure').every(n => n.open === false));
 });
 
 test('large file lists have a short summary without dropping paths when expanded', async () => {

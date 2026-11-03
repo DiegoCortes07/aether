@@ -56,7 +56,7 @@ Agent Hilo ofrece una visión consolidada estilo `git log --graph` de la activid
 | **Gentle Shell** | Configurador Pi | Archivos JSONL (`~/.gentle-shell/agent/sessions`) | Linaje recursivo de orquestadores y subagentes que cruza distintos proveedores de modelos. |
 
 - **Jerarquía y Linaje de Subagentes:** Los subagentes se ramifican visualmente del orquestador padre con identidades independientes; los hijos huérfanos se vinculan tan pronto aparece el padre.
-- **Control de Densidad:** Secciones colapsables (`Enviado`, `Respuesta`, `Subagentes`, `Archivos tocados`) con botones globales para **Minimizar todo** o **Ampliar todo**.
+- **Control de Densidad:** Secciones colapsables (`Enviado`, `Respuesta`, `Subagentes`, `Archivos tocados`) con botones globales para **Minimizar todo** o **Ampliar todo**. Las respuestas nuevas se muestran abiertas por defecto; se respetan los cierres manuales y el modo **Minimizar todo**.
 - **Panel de Atención:** Filtro prioritario que resalta agentes que requieren tu intervención («te necesita»), comandos bloqueados o herramientas con fallos en los últimos 30 minutos.
 - **Métricas de Hoy:** Resumen acumulado de turnos, tiempo de trabajo efectivo, herramientas ejecutadas y tasa de éxito desde que se abrió la aplicación.
 

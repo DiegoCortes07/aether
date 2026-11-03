@@ -1375,8 +1375,8 @@
     const densityPrompts = new Set();
     let density = null; // null: compact sections, without hiding whole sessions
 
-    function rememberDisclosure(node, key) {
-      node.open = disclosureChoices.has(key) ? disclosureChoices.get(key) : density === 'expand';
+    function rememberDisclosure(node, key, defaultOpen = false) {
+      node.open = disclosureChoices.has(key) ? disclosureChoices.get(key) : density === 'expand' || (density === null && defaultOpen);
       node.addEventListener('toggle', () => {
         if (node.isConnected === false) return;
         disclosureChoices.set(key, node.open);
@@ -1385,7 +1385,7 @@
     }
 
     function compactZone(node, key, preview) {
-      const section = rememberDisclosure(el('details', node.className), key);
+      const section = rememberDisclosure(el('details', node.className), key, hasCls(node, 'sc-resp'));
       const label = node.children[0];
       const summary = el('summary', 'sc-section-summary');
       summary.append(label, el('span', 'sc-section-preview', preview));
@@ -1426,7 +1426,7 @@
         const body = box;
         if (m.text) body.append(renderMarkdown(m.text));
         else body.textContent = writtenHint(m.detail);
-        box = rememberDisclosure(el('details', 'message-disclosure'), `message:${m.id}`);
+        box = rememberDisclosure(el('details', 'message-disclosure'), `message:${m.id}`, true);
         box.append(el('summary', 'message-summary', promptPreview(m.text || writtenHint(m.detail), 120)), body);
         if (!seenMessages.has(m.id)) {
           seenMessages.add(m.id);
