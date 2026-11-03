@@ -23,6 +23,7 @@
   --codex: #1b8265;
   --opencode: #2a5cc4;
   --agy: #7448bc;
+  --gentle-rose: #d98da5;
   --k-run: #b45309;
   --k-read: #1d6bb8;
   --k-write: #17803f;
@@ -49,6 +50,7 @@
   --codex: #45c9a0;
   --opencode: #78a2ff;
   --agy: #b794ff;
+  --gentle-rose: #efacc1;
   --k-run: #f2b25a;
   --k-read: #7db4ff;
   --k-write: #58d68d;
@@ -1387,3 +1389,16 @@ body { background:
 .sc-compose[data-busy="true"] .compose-go { animation: pulse 1.1s ease-in-out infinite; }
 .ask-input, .say-input { resize: none; max-height: 168px; padding: 4px 0; overflow-y: auto; line-height: 1.5; }
 .ask-prompt { align-items: flex-end; }
+
+/* Gentle Shell is a source identity, independent of the underlying provider. */
+.scard[data-source="gentle-shell"], .thread-child[data-source="gentle-shell"],
+.sc-subcard[data-source="gentle-shell"] { border-color: var(--gentle-rose); }
+.mascot[data-source="gentle-shell"] { --mc: var(--gentle-rose); width: calc(var(--u) * 12); height: calc(var(--u) * 12); }
+.mascot[data-source="gentle-shell"]::before {
+  width: 100%; height: 100%; box-shadow: none;
+  background: center / contain no-repeat url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 12 12' shape-rendering='crispEdges'%3E%3Cpath fill='%23c66b89' d='M3 1h2V0h3v1h2v2h1v3h-1v2H9v1H3V8H2V6H1V3h2z'/%3E%3Cpath fill='%23efacc1' d='M4 2h4v1h2v2H9v2H7V6H5V5H4V4H3V3h1z'/%3E%3Cpath fill='%23c66b89' d='M5 3h3v1H6v1H5zM7 5h2v1H7z'/%3E%3Cpath fill='%23fff' d='M3 6h1v1H3zM8 6h1v1H8zM5 8h2v1H5z'/%3E%3Cpath fill='%2358a977' d='M5 9h1v3H5zM3 9h2v1H4v1H3zM6 10h2v1H6z'/%3E%3C/svg%3E");
+  image-rendering: pixelated;
+}
+/* Provider-specific state overlays otherwise paint eyes and crests over the petals. */
+.sc-head .mascot[data-source="gentle-shell"]::after,
+.thread-child-title .mascot[data-source="gentle-shell"]::after { box-shadow: none !important; }

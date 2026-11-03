@@ -19,6 +19,7 @@ Source: `ui/style.css`, `:root` and `:root[data-theme="dark"]`.
 | --codex | #1b8265 | #45c9a0 | Codex identity |
 | --opencode | #2a5cc4 | #78a2ff | OpenCode identity, focus |
 | --agy | #7448bc | #b794ff | AGY / AI explanation identity |
+| --gentle-rose | #d98da5 | #efacc1 | Gentle Shell source edge and rail (`ui/style.css`) |
 | --k-run | #b45309 | #f2b25a | Shell operations |
 | --k-read | #1d6bb8 | #7db4ff | Reads |
 | --k-write | #17803f | #58d68d | Writes |
@@ -80,6 +81,8 @@ Never mix layers. Neutral paper and ink carry everything else.
 Meters and surfaces are ink and rule, not an identity colour; amber only means attention or forecast.
 
 ## Character contract
+Gentle Shell source sessions use a 12×12 crisp rose sprite with fixed petal and leaf colours in `ui/style.css`; source identity takes precedence over the provider sprite without changing provider metadata. Native aggregate Columns headers remain provider identities. State labels and operation colours remain independent.
+
 Characters are decorative (`aria-hidden`) and redundant with the state text.
 - **Grid**: 12×8 pixels, drawn crisp. Sizes: `lg` 6px/pixel (card header), `md` 4px (columns, matrix), `sm` 3px (sub-agent). Existing app sprites use 3/2/4px; the prototype scales are proposals.
 - **Family**: one shared body (8 wide, 2 feet). Only the crest on row 0 identifies the agent: Claude twin ears, Codex flat cap, OpenCode wide ears, Antigravity antenna.

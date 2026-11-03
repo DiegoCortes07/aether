@@ -224,11 +224,17 @@
     ev.source === 'gentle-shell' ? '' : ev.actorId ? normId(ev.actorId) : ev.actor ? `unknown:${ev.id}` : '']);
   const shortModel = (m) => String(m || '').replace(/^claude-/, '');
   /** The pixel character of an agent (drawn in CSS). Decorative: hidden from assistive tech. */
-  function mascot(agentId, size) {
+  function mascot(agentId, size, source) {
     const m = el('span', 'mascot ' + (size || 'md'));
     m.dataset.agent = agentId;
+    if (source) m.dataset.source = source;
     m.setAttribute('aria-hidden', 'true');
     return m;
+  }
+  const identityHue = (source, hue) => source === 'gentle-shell' ? 'var(--gentle-rose)' : hue;
+  function sourceIdentity(node, source, hue) {
+    if (source) node.dataset.source = source;
+    node.style.setProperty('--hue', identityHue(source, hue));
   }
   // Entrance animations play once. Views redraw often, so a node created again within the animation
   // window resumes it where it was (negative delay) instead of restarting it.
@@ -880,13 +886,15 @@
   /** Card header: agent, project, model/effort, state, time, source and the registered actions. */
   function cardHead(c, compact, refs) {
     const head = el('div', 'sc-head');
+    sourceIdentity(head, c.source, c.a.meta.hue);
     const who = el('b', 'sc-who');
     const proj = baseName(c.s?.project);
     if (compact) {
-      who.textContent = proj || (c.sessionId ? `sesión ${String(c.sessionId).slice(0, 8)}` : 'sesión');
+      if (c.source === 'gentle-shell') who.append(mascot(c.a.meta.id, 'sm', c.source));
+      who.append(document.createTextNode(proj || (c.sessionId ? `sesión ${String(c.sessionId).slice(0, 8)}` : 'sesión')));
       if (proj) who.title = c.s.project;
     } else {
-      who.append(mascot(c.a.meta.id, 'md'), document.createTextNode(c.a.meta.label));
+      who.append(mascot(c.a.meta.id, 'md', c.source), document.createTextNode(c.a.meta.label));
       if (c.sessionId) who.title = `Sesión ${c.sessionId}`;
     }
     head.append(who);
@@ -1058,6 +1066,7 @@
       if (!c.subs.length) subs.append(el('p', 'sc-none', 'No se observaron subagentes'));
       for (const sub of c.subs) {
         const d = el('details', 'sc-subcard');
+        sourceIdentity(d, sub.source, sub.a.meta.hue);
         d.open = openSubs.has(sub.key);
         d.addEventListener('toggle', () => { if (d.open) openSubs.add(sub.key); else openSubs.delete(sub.key); });
         const sum = el('summary', 'sc-subcard-sum');
@@ -1065,6 +1074,7 @@
         const word = el('span', 'sc-state', CARD_STATE_TEXT[state]);
         word.dataset.state = state;
         const model = [...sub.own].reverse().find((g) => g.model)?.model;
+        if (sub.source === 'gentle-shell') sum.append(mascot(sub.a.meta.id, 'sm', sub.source));
         sum.append(el('b', 'thread-child-role', subName(sub.s?.actor)));
         if (model) sum.append(el('span', 'mdl', shortModel(model)));
         sum.append(word);
@@ -1084,7 +1094,7 @@
     function compactCard(c) {
       const card = el('section', 'scard compact');
       card.dataset.card = c.key;
-      card.style.setProperty('--hue', c.a.meta.hue);
+      sourceIdentity(card, c.source, c.a.meta.hue);
       card.append(cardHead(c, true, heads));
       compactZones(card, c, false);
       return card;
@@ -1473,7 +1483,7 @@
     function renderGroup(g, latest) {
       const wrap = el('div', 'tg' + (g.actor ? '' : ' thread-root'));
       wrap.dataset.gid = g.id;
-      wrap.style.setProperty('--hue', g.a.meta.hue);
+      sourceIdentity(wrap, g.session?.source, g.a.meta.hue);
       enterClass(wrap, 'g:' + g.id, 'enter');
       // The card header names the agent, project and source; a turn keeps its time and model call.
       const head = el('div', 'th');
@@ -1620,10 +1630,11 @@
         child.expected = open;
         if (child.open !== open) child.open = open;
         child.dataset.identity = identity;
+        sourceIdentity(child, c.source, c.a.meta.hue);
         const model = [...c.own].reverse().find(g => g.model)?.model;
         const summary = child.firstElementChild;
         const heading = el('span', 'thread-child-title');
-        heading.append(mascot(c.a.meta.id, 'sm'), el('b', 'thread-child-role', subName(s?.actor)));
+        heading.append(mascot(c.a.meta.id, 'sm', c.source), el('b', 'thread-child-role', subName(s?.actor)));
         if (model) heading.append(el('span', 'mdl', shortModel(model)));
         const state = s ? effectiveState(s) : 'idle';
         const status = el('span', 'thread-child-status', stateWord({ state }));
@@ -1645,7 +1656,7 @@
         const card = el('section', 'scard');
         card.setAttribute('tabindex', '0');
         card.dataset.card = c.key;
-        card.style.setProperty('--hue', c.a.meta.hue);
+        sourceIdentity(card, c.source, c.a.meta.hue);
         enterClass(card, 'card:' + c.key, 'enter');
         // A session whose parent was not observed (or is cyclic) stays a sub-agent card, unconcealed.
         if (c.isSub) { card.className += ' scard-orphan'; card.append(disclosure(c, true)); return card; }

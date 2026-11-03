@@ -1,0 +1,14 @@
+{
+  "title": "Gentle Shell · rosa en Radar",
+  "brief": "Propuesta visual acotada para la identidad de Gentle Shell y sus subagentes, preservando proveedores y estados.",
+  "feature": "odd/tasks/gentle-rose-subagents.md",
+  "artboards": [
+    {
+      "file": "01-session-rose.html",
+      "title": "Sesión y subagentes con rosa",
+      "tradeoff": "Cambio visual enfocado; mantiene la estructura y la densidad de Radar.",
+      "width": 820,
+      "height": 760
+    }
+  ]
+}

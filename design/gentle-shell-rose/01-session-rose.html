@@ -1,0 +1,134 @@
+<!doctype html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Propuesta · Gentle Shell en Radar</title>
+<style>
+:root {
+  color-scheme: light dark;
+  --paper: #e8ecf0; --sheet: #f4f6f8; --ink: #17202b; --muted: #5b6776;
+  --rule: #c9d1da; --wash: #dde3ea; --red: #b3261e; --ok: #17803f;
+  --codex: #1b8265; --opencode: #2a5cc4;
+  --rose: color-mix(in srgb, var(--red) 35%, var(--sheet));
+  --rose-surface: color-mix(in srgb, var(--red) 7%, var(--sheet));
+  --rose-detail: color-mix(in srgb, var(--red) 70%, var(--sheet));
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --paper: #11171e; --sheet: #19212a; --ink: #e6ebf1; --muted: #909cab;
+    --rule: #2b3643; --wash: #222c37; --red: #ff8a80; --ok: #58d68d;
+    --codex: #45c9a0; --opencode: #78a2ff;
+  }
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--paper); color: var(--ink); font: 14px/1.45 "Segoe UI", system-ui, sans-serif; }
+main { max-width: 820px; margin: 0 auto; padding: 18px 16px; }
+h1 { font-size: 15px; margin: 0 0 4px; }
+h2, h3, p { margin: 0; }
+.intro { color: var(--muted); margin-bottom: 18px; }
+.label { color: var(--muted); font-size: 10px; font-weight: 600; letter-spacing: .08em; text-transform: uppercase; margin: 18px 0 8px; }
+.card { background: var(--sheet); border: 1px solid var(--rule); border-left: 3px solid var(--rose); border-radius: 14px; padding: 12px 16px 14px; }
+.card.gentle { background: var(--rose-surface); }
+.card.native { border-left-color: var(--codex); }
+.head, .row, .identity, .actions { display: flex; align-items: center; gap: 10px; }
+.head, .row { justify-content: space-between; }
+.identity { min-width: 0; }
+.identity h2, .identity h3 { font-size: 13px; font-weight: 600; }
+.meta { color: var(--muted); font: 12px/1.45 ui-monospace, Consolas, monospace; overflow-wrap: anywhere; }
+.state { color: var(--muted); font-size: 12px; white-space: nowrap; }
+.state.working { color: var(--ok); }
+.sprite { flex: none; image-rendering: pixelated; shape-rendering: crispEdges; }
+.rose { color: var(--rose-detail); }
+.leaf { fill: var(--ok); }
+.face { fill: var(--sheet); }
+.codex-sprite { color: var(--codex); }
+.branch { margin: 14px 0 0 18px; padding-left: 16px; border-left: 3px solid var(--rose); }
+.child { position: relative; border: 1px solid var(--rose); border-radius: 9px; background: var(--sheet); padding: 10px 12px; }
+.child + .child { margin-top: 10px; }
+.child::before { content: ""; position: absolute; left: -19px; top: 18px; width: 16px; border-top: 3px solid var(--rose); }
+.actions { flex-wrap: wrap; justify-content: flex-end; }
+button { background: var(--sheet); border: 1px solid var(--rule); border-radius: 8px; color: var(--ink); cursor: pointer; font: inherit; font-size: 12px; padding: 5px 10px; }
+button:hover { background: var(--wash); }
+:focus-visible { outline: 2px solid var(--opencode); outline-offset: 2px; }
+.restore { margin: 10px 0 0 18px; color: var(--muted); font-size: 12px; }
+.note { color: var(--muted); font-size: 12px; margin-top: 14px; }
+[hidden] { display: none !important; }
+@media (prefers-reduced-motion: reduce) { *, *::before, *::after { animation: none !important; scroll-behavior: auto !important; transition: none !important; } }
+@media (max-width: 520px) { .row { align-items: flex-start; flex-wrap: wrap; } .actions { margin-left: auto; } }
+</style>
+</head>
+<body>
+<main>
+  <h1>Radar · propuesta visual</h1>
+  <p class="intro">Prototipo de presentación, no funcionalidad de producción. La rosa identifica Gentle Shell; los estados y proveedores conservan sus etiquetas.</p>
+
+  <div class="label">Sesión · Gentle Shell</div>
+  <section class="card gentle" aria-labelledby="session-title">
+    <div class="head">
+      <div class="identity">
+        <svg class="sprite rose" width="48" height="48" viewBox="0 0 12 12" aria-hidden="true">
+          <path fill="currentColor" d="M3 1h2V0h3v1h2v2h1v3h-1v2H9v1H3V8H2V6H1V3h2z"/>
+          <path fill="var(--rose)" d="M4 2h4v1h2v2H9v2H7V6H5V5H4V4H3V3h1z"/>
+          <path fill="currentColor" d="M5 3h3v1H6v1H5zM7 5h2v1H7z"/>
+          <path class="face" d="M3 6h1v1H3zM8 6h1v1H8zM5 8h2v1H5z"/>
+          <path class="leaf" d="M5 9h1v3H5zM3 9h2v1H4v1H3zM6 10h2v1H6z"/>
+        </svg>
+        <div><h2 id="session-title">Gentle Shell · agent-radar</h2><div class="meta">Proveedor: Pi · Modelo: Claude Sonnet</div></div>
+      </div>
+      <span class="state working">… Trabajando</span>
+    </div>
+    <div class="branch" aria-label="Subagentes de la sesión">
+      <section class="child" id="working-child" aria-labelledby="working-title">
+        <div class="row">
+          <div class="identity">
+            <svg class="sprite rose" width="24" height="24" viewBox="0 0 12 12" aria-hidden="true"><path fill="currentColor" d="M3 1h2V0h3v1h2v2h1v3h-1v2H9v1H3V8H2V6H1V3h2z"/><path fill="var(--rose)" d="M4 2h4v1h2v2H9v2H7V6H5V5H4V4H3V3h1z"/><path class="face" d="M3 6h1v1H3zM8 6h1v1H8zM5 8h2v1H5z"/><path class="leaf" d="M5 9h1v3H5zM3 9h2v1H4v1H3zM6 10h2v1H6z"/></svg>
+            <div><h3 id="working-title">Implementación · UI</h3><div class="meta">Proveedor: Pi · Modelo: Claude Sonnet</div></div>
+          </div>
+          <span class="state working">… Trabajando</span>
+        </div>
+      </section>
+      <section class="child" id="idle-child" aria-labelledby="idle-title">
+        <div class="row">
+          <div class="identity">
+            <svg class="sprite rose" width="24" height="24" viewBox="0 0 12 12" aria-hidden="true"><path fill="currentColor" d="M3 1h2V0h3v1h2v2h1v3h-1v2H9v1H3V8H2V6H1V3h2z"/><path fill="var(--rose)" d="M4 2h4v1h2v2H9v2H7V6H5V5H4V4H3V3h1z"/><path class="face" d="M3 6h2v1H3zM7 6h2v1H7zM5 8h2v1H5z"/><path class="leaf" d="M5 9h1v3H5zM3 9h2v1H4v1H3zM6 10h2v1H6z"/></svg>
+            <div><h3 id="idle-title">Investigación · diff</h3><div class="meta">Proveedor: Pi · Modelo: Claude Sonnet</div></div>
+          </div>
+          <div class="actions"><span class="state">0 Finalizado</span><button type="button" id="hide-child">Quitar</button></div>
+        </div>
+      </section>
+    </div>
+    <div class="restore" id="restore-row" hidden>Investigación · diff está oculto. <button type="button" id="restore-child">Restaurar</button></div>
+    <p class="note">Quitar oculta el registro; no elimina archivos ni detiene procesos. La muestra no guarda cambios.</p>
+  </section>
+
+  <div class="label">Comparación · proveedor nativo sin cambios</div>
+  <section class="card native" aria-labelledby="native-title">
+    <div class="head">
+      <div class="identity">
+        <svg class="sprite codex-sprite" width="48" height="32" viewBox="0 0 12 8" aria-hidden="true"><path fill="currentColor" d="M2 0h8v1h1v5h-1v1H9v1H7V7H5v1H3V7H2V6H1V1h1z"/><path class="face" d="M3 3h1v1H3zM8 3h1v1H8zM5 5h2v1H5z"/></svg>
+        <div><h2 id="native-title">Codex · agent-radar</h2><div class="meta">Proveedor: OpenAI · Modelo: GPT-5</div></div>
+      </div>
+      <span class="state">– Inactivo</span>
+    </div>
+  </section>
+  <p class="note">Alcance visual: aplicar la rosa solo a sesiones de origen Gentle Shell y su linaje; conservar la identidad del proveedor en los metadatos. La detección y el parser permanecen intactos.</p>
+</main>
+<script>
+const child = document.getElementById('idle-child');
+const restoreRow = document.getElementById('restore-row');
+const hideButton = document.getElementById('hide-child');
+const restoreButton = document.getElementById('restore-child');
+hideButton.addEventListener('click', () => {
+  child.hidden = true;
+  restoreRow.hidden = false;
+  restoreButton.focus();
+});
+restoreButton.addEventListener('click', () => {
+  child.hidden = false;
+  restoreRow.hidden = true;
+  hideButton.focus();
+});
+</script>
+</body>
+</html>

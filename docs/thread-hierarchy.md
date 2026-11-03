@@ -58,6 +58,8 @@ caption under each message.
 
 ## Characters, motion and state
 
+Gentle Shell sessions and their observed child sessions use a decorative rose and pink source-scoped edges and rails in Thread and Columns, regardless of the underlying provider or model. Native provider identities and the aggregate Columns headers remain unchanged; model, effort and state labels still describe the actual call.
+
 - Each agent has a small pixel character (Claude orange, Codex blue, Antigravity violet, OpenCode grey), drawn
   in CSS (`.mascot`, generated box-shadow sprites). It sits in every Thread chat header and every Columns
   header. Sub-agent chats use the small size. Sprites are decorative (`aria-hidden`).
