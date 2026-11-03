@@ -1,0 +1,351 @@
+//! Creating things on disk and on GitHub, in a few closed steps.
+//!
+//! Every step is a plain function over a `Runner` (the way `git` and `gh` are launched), so tests use a
+//! fake and the real one never goes through a shell: arguments are passed as a list. Names are checked
+//! before anything is created, nothing is ever overwritten or deleted except what this very call just
+//! created (and only to undo itself), and GitHub steps use the user's own `gh` login without ever seeing
+//! the token.
+//!
+//! Folders that already exist are not trusted: the real runner pins git's hooks and fsmonitor off for
+//! every command (a repository an agent has been working in may carry hooks or settings that run code),
+//! and a folder only counts as a repository when it is the top level of one, never a subfolder of
+//! some other repository.
+use std::path::{Path, PathBuf};
+
+/// Runs a program in a folder and returns (exit code, stdout+stderr).
+pub trait Runner: Send + Sync {
+    fn run(&self, program: &str, args: &[String], cwd: &Path) -> Result<(i32, String), String>;
+}
+
+const TIME_LIMIT: std::time::Duration = std::time::Duration::from_secs(90);
+const OUTPUT_LIMIT: usize = 64 * 1024;
+
+fn null_device() -> &'static str { if cfg!(windows) { "NUL" } else { "/dev/null" } }
+
+/// The real thing: no shell, no console window, a time limit, git's code-running settings pinned off.
+pub struct SystemRunner;
+
+impl Runner for SystemRunner {
+    fn run(&self, program: &str, args: &[String], cwd: &Path) -> Result<(i32, String), String> {
+        use std::io::Read;
+        use std::process::{Command, Stdio};
+        use std::sync::{Arc, Mutex};
+        let mut cmd = Command::new(program);
+        cmd.args(args).current_dir(cwd).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+        for var in ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR", "GIT_OBJECT_DIRECTORY"] { cmd.env_remove(var); }
+        // Command-line level settings beat the repository's own: no hooks and no fsmonitor program from the folder.
+        cmd.env("GIT_NO_REPLACE_OBJECTS", "1").env("GIT_NO_LAZY_FETCH", "1");
+        cmd.env("GIT_CONFIG_COUNT", "3")
+            .env("GIT_CONFIG_KEY_0", "core.hooksPath").env("GIT_CONFIG_VALUE_0", null_device())
+            .env("GIT_CONFIG_KEY_1", "core.fsmonitor").env("GIT_CONFIG_VALUE_1", "false")
+            .env("GIT_CONFIG_KEY_2", "core.sshCommand").env("GIT_CONFIG_VALUE_2", "ssh");
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+        }
+        let mut child = cmd.spawn().map_err(|_| format!("no se pudo ejecutar {program}: ¿está instalado?"))?;
+        // Read both pipes while the program runs, or a chatty one would stall on a full pipe.
+        let collected = Arc::new(Mutex::new((Vec::<u8>::new(), false)));
+        let mut readers = Vec::new();
+        let pipes: Vec<Box<dyn Read + Send>> = [
+            child.stdout.take().map(|p| Box::new(p) as Box<dyn Read + Send>),
+            child.stderr.take().map(|p| Box::new(p) as Box<dyn Read + Send>),
+        ].into_iter().flatten().collect();
+        for mut pipe in pipes {
+            let sink = collected.clone();
+            readers.push(std::thread::spawn(move || {
+                let mut buf = [0u8; 4096];
+                loop {
+                    match pipe.read(&mut buf) {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            let mut v = sink.lock().unwrap();
+                            if v.0.len() + n > OUTPUT_LIMIT { v.1 = true; }
+                            else { v.0.extend_from_slice(&buf[..n]); }
+                        }
+                        Err(_) => { sink.lock().unwrap().1 = true; break; }
+                    }
+                }
+            }));
+        }
+        let started = std::time::Instant::now();
+        let code = loop {
+            match child.try_wait() {
+                Ok(Some(status)) => break status.code().unwrap_or(-1),
+                Ok(None) if started.elapsed() > TIME_LIMIT => {
+                    kill_tree(&mut child);
+                    for r in readers { let _ = r.join(); }
+                    return Err(format!("{program} tardó demasiado y se detuvo"));
+                }
+                Ok(None) => std::thread::sleep(std::time::Duration::from_millis(40)),
+                Err(_) => { kill_tree(&mut child); return Err(format!("no se pudo esperar a {program}")); }
+            }
+        };
+        for r in readers { if r.join().is_err() { return Err("no se pudo leer la salida completa".into()); } }
+        let data = collected.lock().unwrap();
+        if data.1 { return Err("la salida excedió el límite o no se pudo leer".into()); }
+        let text = String::from_utf8(data.0.clone()).map_err(|_| "la salida no es UTF-8 válido".to_owned())?;
+        Ok((code, text))
+    }
+}
+
+/// Ends the program and everything it started.
+fn kill_tree(child: &mut std::process::Child) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        let _ = std::process::Command::new("taskkill").args(["/PID", &child.id().to_string(), "/T", "/F"]).creation_flags(0x0800_0000).output();
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+/// A folder or repository name that is safe on disk and on GitHub: letters, digits, `.`, `_`, `-`.
+pub fn valid_name(name: &str) -> Result<(), String> {
+    let n = name;
+    if n.is_empty() || n.len() > 64 { return Err("el nombre debe tener entre 1 y 64 caracteres".into()); }
+    if !n.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-')) {
+        return Err("el nombre solo puede llevar letras, números, punto, guion y guion bajo (sin espacios)".into());
+    }
+    if n.starts_with(['.', '-']) || n.ends_with('.') || n.contains("..") { return Err("el nombre no puede empezar con punto o guion, ni terminar en punto".into()); }
+    // Windows reserves these device names, with or without an extension ("con.txt" is still CON).
+    let stem = n.split('.').next().unwrap_or("").to_lowercase();
+    let reserved = ["con", "prn", "aux", "nul", "git"].contains(&stem.as_str())
+        || (stem.len() == 4 && (stem.starts_with("com") || stem.starts_with("lpt")) && stem.chars().last().is_some_and(|c| ('1'..='9').contains(&c)));
+    if reserved { return Err("ese nombre está reservado".into()); }
+    Ok(())
+}
+
+/// The real (canonical) path of `p`, even when its last parts do not exist yet; verbatim prefix removed.
+fn real_path(p: &Path) -> Result<PathBuf, String> {
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    let mut probe = p.to_path_buf();
+    while !probe.exists() {
+        match probe.file_name() { Some(n) => tail.push(n.to_owned()), None => return Err("esa ruta no está en ningún disco".into()) }
+        if !probe.pop() { return Err("esa ruta no está en ningún disco".into()); }
+    }
+    let mut real = probe.canonicalize().map_err(|_| "no se pudo comprobar la ruta".to_owned())?;
+    for part in tail.into_iter().rev() { real.push(part); }
+    let text = real.to_string_lossy().into_owned();
+    if text.starts_with("\\\\?\\UNC\\") { return Err("las rutas de red no se aceptan".into()); }
+    Ok(PathBuf::from(text.strip_prefix("\\\\?\\").unwrap_or(&text)))
+}
+
+/// Folders that are never a working root. Returns the real path to store.
+pub fn root_is_acceptable(path: &str) -> Result<PathBuf, String> {
+    let p = Path::new(path.trim());
+    if !p.is_absolute() { return Err("la ruta debe ser absoluta".into()); }
+    if path.trim_start().starts_with("\\\\") || path.trim_start().starts_with("//") { return Err("las rutas de red no se aceptan".into()); }
+    let real = real_path(p)?;
+    let lower = real.to_string_lossy().to_lowercase().replace('/', "\\");
+    let bad = ["\\windows", "\\program files", "\\programdata", "\\appdata", "\\$recycle.bin", "\\system volume information"];
+    if real.parent().is_none() || bad.iter().any(|b| lower.contains(b)) { return Err("esa carpeta es del sistema o una raíz de disco".into()); }
+    let home = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")).and_then(|h| real_path(Path::new(&h)).ok());
+    if let Some(home) = home {
+        if real == home || home.starts_with(&real) { return Err("tu carpeta personal (o una que la contiene) es demasiado amplia como raíz".into()); }
+        if let Ok(rel) = real.strip_prefix(&home) {
+            let first = rel.components().next().map(|c| c.as_os_str().to_string_lossy().to_lowercase()).unwrap_or_default();
+            const SECRET: &[&str] = &[".ssh", ".aws", ".gnupg", ".kube", ".docker", ".azure", ".gcloud", ".config", ".claude", ".gemini", ".git", ".password-store"];
+            if SECRET.contains(&first.as_str()) { return Err("esa carpeta guarda configuración o claves; no puede ser una raíz".into()); }
+            const WHOLE: &[&str] = &["documents", "desktop", "downloads", "pictures", "music", "videos", "contacts", "favorites", "links", "saved games"];
+            if rel.components().count() == 1 && (WHOLE.contains(&first.as_str()) || first.starts_with("onedrive")) {
+                return Err("esa carpeta es demasiado amplia como raíz: elige una subcarpeta (por ejemplo Documents\\GitHub)".into());
+            }
+        }
+    }
+    Ok(real)
+}
+
+/// The root named by the user (empty = the first one), among the registered roots.
+pub fn pick_root(roots: &[String], wanted: &str) -> Result<String, String> {
+    if roots.is_empty() { return Err("no hay carpetas raíz definidas".into()); }
+    if wanted.trim().is_empty() { return Ok(roots[0].clone()); }
+    let w = crate::assistant::norm(wanted);
+    roots.iter().find(|r| crate::assistant::norm(r) == w).cloned().ok_or_else(|| "esa carpeta no es una de tus raíces de trabajo".to_owned())
+}
+
+#[derive(Debug)]
+pub struct Created { pub path: PathBuf, pub committed: bool }
+
+// Pin each pathname component, including the reparse point itself and its target. On Windows,
+// omitting FILE_SHARE_DELETE prevents renaming or replacing it until the operation finishes.
+#[cfg(windows)]
+fn pin_directory(path: &Path, handles: &mut Vec<std::fs::File>) -> Result<(), String> {
+    use std::os::windows::fs::OpenOptionsExt;
+    for flags in [0x0200_0000, 0x0220_0000] { // BACKUP_SEMANTICS, optionally OPEN_REPARSE_POINT
+        let f = std::fs::OpenOptions::new().access_mode(0x8000_0000).share_mode(1 | 2).custom_flags(flags)
+            .open(path).map_err(|_| "no se pudo proteger la ruta raíz".to_owned())?;
+        handles.push(f);
+    }
+    Ok(())
+}
+#[cfg(not(windows))]
+fn pin_directory(_path: &Path, _handles: &mut Vec<std::fs::File>) -> Result<(), String> { Ok(()) }
+
+fn unchanged_path(path: &Path) -> bool {
+    let norm = |p: &Path| {
+        let s = p.to_string_lossy().replace('\\', "/").trim_end_matches('/').to_owned();
+        if cfg!(windows) { s.to_lowercase() } else { s }
+    };
+    real_path(path).is_ok_and(|real| norm(&real) == norm(path))
+}
+
+fn protect_root(root: &Path) -> Result<Vec<std::fs::File>, String> {
+    if !root.is_absolute() { return Err("la raíz debe ser absoluta".into()); }
+    let mut handles = Vec::new();
+    let mut current = PathBuf::new();
+    for component in root.components() {
+        current.push(component.as_os_str());
+        // A Windows drive prefix alone is not a directory yet.
+        if !current.has_root() { continue; }
+        if !current.exists() {
+            std::fs::create_dir(&current).map_err(|_| "no se pudo crear la carpeta raíz".to_owned())?;
+        }
+        pin_directory(&current, &mut handles)?;
+        if !current.is_dir() || !unchanged_path(&current) { return Err("la ruta raíz cambió desde su autorización".into()); }
+    }
+    Ok(handles)
+}
+
+/// `<root>/<name>` with a README, a `.gitignore` that keeps secrets out, `git init` and a first commit.
+/// On failure Windows retains the created folder rather than unpinning it for an unsafe rollback.
+/// An existing folder is never entered.
+pub fn create_project(runner: &dyn Runner, root: &str, name: &str, description: &str) -> Result<Created, String> {
+    use std::io::Write;
+    valid_name(name)?;
+    let root_path = Path::new(root);
+    let existed = root_path.exists();
+    let mut guards = protect_root(root_path)?;
+    let dir = root_path.join(name);
+    if dir.exists() { return Err(format!("ya existe «{name}» en esa carpeta; no lo toco")); }
+    let undo_root = || {
+        #[cfg(not(windows))]
+        if !existed { let _ = std::fs::remove_dir(root_path); }
+        #[cfg(windows)]
+        let _ = existed; // Keep pinned directories rather than delete an unpinned replacement.
+    };
+    // `create_dir` (not `_all`) fails if the folder appeared in the meantime, so nothing existing is adopted.
+    match std::fs::create_dir(&dir) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => { undo_root(); return Err(format!("ya existe «{name}» en esa carpeta; no lo toco")); }
+        Err(_) => { undo_root(); return Err("no se pudo crear la carpeta".into()); }
+    }
+    // If the new directory was replaced before it could be pinned, never remove that pathname.
+    pin_directory(&dir, &mut guards)?;
+    if !unchanged_path(&dir) { return Err("la carpeta nueva cambió durante la creación".into()); }
+    let undo = |why: String| -> String {
+        #[cfg(not(windows))]
+        { let _ = std::fs::remove_dir_all(&dir); undo_root(); why }
+        #[cfg(windows)]
+        { let _ = &guards; format!("{why} (la carpeta creada se conservó por seguridad)") }
+    };
+    let desc: String = description.chars().filter(|c| !c.is_control() || *c == '\n').take(400).collect();
+    let readme = if desc.trim().is_empty() { format!("# {name}\n") } else { format!("# {name}\n\n{}\n", desc.trim()) };
+    let write_new = |file: &str, text: &str| std::fs::OpenOptions::new().write(true).create_new(true).open(dir.join(file)).and_then(|mut f| f.write_all(text.as_bytes()));
+    if write_new("README.md", &readme).is_err() || write_new(".gitignore", ".env\n.env.*\nnode_modules/\ntarget/\n.DS_Store\n*.log\n").is_err() {
+        return Err(undo("no se pudieron escribir los archivos iniciales".into()));
+    }
+    let git = |args: &[&str]| runner.run("git", &args.iter().map(|a| a.to_string()).collect::<Vec<_>>(), &dir);
+    for step in [&["init", "-b", "main"][..], &["add", "-A"][..]] {
+        match git(step) {
+            Ok((0, _)) => {}
+            Ok((_, out)) => return Err(undo(format!("git {} falló: {}", step[0], first_line(&out)))),
+            Err(e) => return Err(undo(e)),
+        }
+    }
+    let committed = match git(&["commit", "-m", "Initial commit"]) {
+        Ok((0, _)) => true,
+        // No git identity configured: the repository is still there, just without a first commit.
+        Ok(_) => false,
+        Err(e) => return Err(undo(e)),
+    };
+    Ok(Created { path: dir, committed })
+}
+
+fn first_line(s: &str) -> String { s.lines().find(|l| !l.trim().is_empty()).unwrap_or("").chars().take(160).collect() }
+
+fn same_path(a: &str, b: &Path) -> bool {
+    let norm = |s: &str| s.trim().replace('\\', "/").trim_end_matches('/').to_lowercase();
+    let real = |p: &Path| real_path(p).map(|r| r.to_string_lossy().into_owned()).unwrap_or_else(|_| p.to_string_lossy().into_owned());
+    norm(&real(Path::new(a.trim()))) == norm(&real(b))
+}
+
+/// True only when `folder` is itself the top level of a git repository (not a subfolder of another one).
+pub fn is_repo_root(runner: &dyn Runner, folder: &Path) -> Result<(), String> {
+    match runner.run("git", &["rev-parse".into(), "--show-toplevel".into()], folder) {
+        Ok((0, out)) if same_path(out.lines().next().unwrap_or(""), folder) => Ok(()),
+        Ok((0, _)) => Err("esa carpeta está dentro de otro repositorio, no es un repositorio por sí misma".into()),
+        _ => Err("esa carpeta no es un repositorio de git".into()),
+    }
+}
+
+/// True when `folder` is a git repository (its own) with at least one commit and no remote yet.
+pub fn ready_for_remote(runner: &dyn Runner, folder: &Path) -> Result<(), String> {
+    is_repo_root(runner, folder)?;
+    match runner.run("git", &["rev-parse".into(), "--verify".into(), "HEAD".into()], folder) {
+        Ok((0, _)) => {}
+        _ => return Err("esa carpeta no es un repositorio con al menos un commit".into()),
+    }
+    match runner.run("git", &["remote".into()], folder) {
+        Ok((0, out)) if out.trim().is_empty() => Ok(()),
+        Ok((0, _)) => Err("ese repositorio ya tiene un remoto".into()),
+        _ => Err("no se pudo consultar los remotos".into()),
+    }
+}
+
+/// The URL `origin` pushes to, only if it is a GitHub address.
+pub fn origin_url(runner: &dyn Runner, folder: &Path) -> Result<String, String> {
+    is_repo_root(runner, folder)?;
+    let url = match runner.run("git", &["remote".into(), "get-url".into(), "--push".into(), "origin".into()], folder) {
+        Ok((0, out)) => out.trim().to_owned(),
+        _ => return Err("no hay un remoto «origin» al que subir".into()),
+    };
+    let ok = url.starts_with("https://github.com/") || url.starts_with("git@github.com:") || url.starts_with("ssh://git@github.com/");
+    if !ok || url.chars().any(|c| c.is_control() || c == ' ') { return Err(format!("el remoto «origin» no es de GitHub ({})", url.chars().take(80).collect::<String>())); }
+    Ok(url)
+}
+
+/// Creates the GitHub repository with the user's own `gh` login and links it as `origin`. Nothing is pushed.
+pub fn create_remote(runner: &dyn Runner, folder: &Path, name: &str, public: bool, description: &str) -> Result<String, String> {
+    valid_name(name)?;
+    ready_for_remote(runner, folder)?;
+    let mut args: Vec<String> = vec!["repo".into(), "create".into(), name.into(), if public { "--public".into() } else { "--private".into() }, "--source".into(), ".".into(), "--remote".into(), "origin".into()];
+    let d: String = description.chars().filter(|c| !c.is_control()).take(200).collect();
+    if !d.trim().is_empty() { args.push("--description".into()); args.push(d.trim().to_owned()); }
+    match runner.run("gh", &args, folder) {
+        Ok((0, out)) => Ok(out.lines().rev().find(|l| l.contains("github.com")).map(|l| l.trim().to_owned()).unwrap_or_else(|| format!("repositorio {name} creado"))),
+        Ok((_, out)) => Err(format!("gh terminó con un error (el repositorio puede haberse creado ya; revisa tu GitHub): {}", first_line(&out))),
+        Err(e) => Err(e),
+    }
+}
+
+/// The first push of the current branch to `origin`, which must be the GitHub address the user was shown.
+pub fn push_initial(runner: &dyn Runner, folder: &Path, expected_url: &str) -> Result<String, String> {
+    let url = origin_url(runner, folder)?;
+    if url != expected_url { return Err("el remoto «origin» cambió desde que te lo mostré; no subí nada".into()); }
+    let (oid, branch) = super::push_safety::inspect(runner, folder)?;
+    let refspec = format!("{oid}:refs/heads/{branch}");
+    match runner.run("git", &["push".into(), "--no-verify".into(), "--no-follow-tags".into(), "--recurse-submodules=no".into(), "-u".into(), "origin".into(), refspec], folder) {
+        Ok((0, _)) => {
+            // The OID refspec does not make `push -u` configure a local branch's upstream.
+            // Do not change tracking if the branch has moved since the inspected commit.
+            let failed = || "el código se subió a origin, pero no se pudo configurar el seguimiento de la rama".to_owned();
+            let local_ref = format!("refs/heads/{branch}^{{commit}}");
+            match runner.run("git", &["rev-parse".into(), "--verify".into(), local_ref], folder) {
+                Ok((0, out)) if out.trim() == oid => {},
+                _ => return Err(failed()),
+            }
+            let upstream = format!("--set-upstream-to=origin/{branch}");
+            match runner.run("git", &["branch".into(), upstream, branch], folder) {
+                Ok((0, _)) => Ok("Subido a origin.".into()),
+                _ => Err(failed()),
+            }
+        }
+        Ok((_, out)) => Err(format!("git push falló: {}", first_line(&out))),
+        Err(e) => Err(e),
+    }
+}
+
+#[cfg(test)]
+mod tests;

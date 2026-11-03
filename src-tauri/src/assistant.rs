@@ -4,6 +4,9 @@
 //! shared, and only an explicit `share: true` request ever reaches a provider. The provider runs
 //! with no tools (see `assistant_agy`); its answer is parsed as strict JSON and every reference it
 //! cites is checked against the references this module issued.
+pub mod actions;
+pub mod policy;
+pub mod lookups;
 use crate::model::{AgentEvent, Kind, Status as EventStatus};
 use crate::store::EventStore;
 use serde::{Deserialize, Serialize};
@@ -28,6 +31,12 @@ const EXCERPT_CHARS: usize = 200;
 const CACHE_ENTRIES: usize = 16;
 const MAX_ITEMS: usize = 20;
 const ITEM_CHARS: usize = 600;
+/// Global scope: the live-sessions overview is rendered first and never takes more than this.
+const OVERVIEW_CHARS: usize = 12_000;
+/// Global scope also bounds bytes, so multi-byte text cannot push a prompt past the input limit.
+const MAX_CONTEXT_BYTES: usize = 60_000;
+/// A session that has not ended counts as live while it was active within this window.
+const LIVE_WINDOW_MS: u64 = 2 * 60 * 60 * 1000;
 
 // ---------------------------------------------------------------------------------------------
 // Errors, limits, requests
@@ -90,6 +99,33 @@ pub struct Request {
     #[serde(default)] pub actor_id: Option<String>,
     /// Adds the last lines of the session's Radar-hosted terminal (ANSI removed, redacted).
     #[serde(default)] pub include_terminal: bool,
+    /// The user allows the answer to carry ONE proposed action on Radar-hosted terminals (never executed
+    /// without a separate approval, see `actions`). Off by default; it adds the targets to the context.
+    #[serde(default)] pub actions: bool,
+    /// Set only by Rust (never read from the window): the sessions an automatic action may touch. Used when
+    /// Jarvis acts on an alert by itself, so a forged alert can only ever affect the sessions it names.
+    #[serde(skip)] pub auto_only: Option<Vec<String>>,
+    /// `"global"` (every agent Radar sees), `"project"` or `"session"`. Absent keeps the older rule:
+    /// a `session` means that card, otherwise the project.
+    #[serde(default)] pub scope: Option<String>,
+}
+
+/// What a request looks at, resolved once from `scope` and `session`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Scope { Global, Project, Session }
+
+impl Request {
+    pub fn scope(&self) -> Result<Scope, AssistantError> {
+        let has_session = self.session.as_deref().is_some_and(|s| !s.trim().is_empty());
+        match self.scope.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            None => Ok(if has_session { Scope::Session } else { Scope::Project }),
+            Some("global") => Ok(Scope::Global),
+            Some("project") => Ok(Scope::Project),
+            Some("session") if has_session => Ok(Scope::Session),
+            Some("session") => Err(AssistantError::new("no_context", "Elige una sesión primero")),
+            Some(_) => Err(AssistantError::new("no_context", "Alcance desconocido")),
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -202,7 +238,7 @@ pub fn redact(input: &str) -> String {
 }
 
 /// One line, no control characters, no double quotes, redacted, capped by characters.
-fn clean(s: &str, max: usize) -> String {
+pub(crate) fn clean(s: &str, max: usize) -> String {
     let flat: String = redact(s).chars().map(|c| if c.is_control() { ' ' } else if c == '"' { '\'' } else { c }).collect();
     let flat = flat.split_whitespace().collect::<Vec<_>>().join(" ");
     cap(&flat, max)
@@ -271,6 +307,14 @@ pub fn project_events(events: &[AgentEvent], project: &str) -> Vec<AgentEvent> {
         .filter(|e| !own.contains(e.session_id.as_str()) && event_project(e, &sessions).is_some_and(|p| p == wanted))
         .cloned()
         .collect()
+}
+
+/// Every event of every session, oldest first, with Radar's own inference sessions left out.
+pub fn global_events(events: &[AgentEvent]) -> Vec<AgentEvent> {
+    let own = inference_sessions(events);
+    let mut all: Vec<AgentEvent> = events.iter().filter(|e| !own.contains(e.session_id.as_str())).cloned().collect();
+    all.sort_by_key(|e| e.ts); // stable: events with the same timestamp keep their arrival order
+    all
 }
 
 fn bare_actor(id: &str) -> &str { id.strip_prefix("agent-").unwrap_or(id) }
@@ -368,6 +412,8 @@ pub struct Context {
     pub event_count: usize,
     pub truncated: bool,
     pub refs: Vec<RefInfo>,
+    /// The reply may ask for read-only lookups (the user switched investigation on).
+    pub investigate: bool,
 }
 
 pub fn fnv_hex(text: &str) -> String {
@@ -426,6 +472,112 @@ fn short_tail(s: &str, n: usize) -> String {
 
 fn base_name(p: &str) -> &str { p.rsplit(['/', '\\']).find(|s| !s.is_empty()).unwrap_or(p) }
 
+pub(crate) fn classify_file_tool(tool: &str) -> Option<&'static str> {
+    let n = tool.rsplit(':').next().unwrap_or(tool).to_ascii_lowercase();
+    if ["edit", "write", "edit_file", "write_file", "create_file", "delete_file", "remove_file", "multiedit", "notebookedit", "apply_patch", "patch", "replace_file_content", "multi_replace_file_content", "str_replace_editor"]
+        .iter()
+        .any(|k| n == *k || n.starts_with(k))
+    {
+        return Some("modified");
+    }
+    if ["read", "read_file", "view_file", "view_file_outline", "view_code_item"]
+        .iter()
+        .any(|k| n == *k || n.starts_with(k))
+    {
+        return Some("read");
+    }
+    None
+}
+
+pub(crate) fn split_detail_path(detail: &str) -> Option<(&str, Option<&str>)> {
+    let d = detail.trim();
+    if d.is_empty() || d.len() >= 400 || d.starts_with("Tool request:") || d.contains("://") {
+        return None;
+    }
+    let (path, delta) = match d.rsplit_once(" (") {
+        Some((p, rest)) if rest.ends_with(')') && (rest.starts_with('+') || rest.starts_with('-')) => {
+            (p.trim(), Some(&rest[..rest.len() - 1]))
+        }
+        _ => (d, None),
+    };
+    let rest = path.strip_prefix(|c: char| c.is_ascii_alphabetic()).and_then(|s| s.strip_prefix(':')).unwrap_or(path);
+    if path.is_empty() || rest.chars().any(|c| matches!(c, '\r' | '\n' | '*' | '?' | '"' | '<' | '>' | '|')) {
+        return None;
+    }
+    let has_sep = path.contains('/') || path.contains('\\');
+    let has_ext = ! path.contains(char::is_whitespace)
+        && path.rsplit_once('.').is_some_and(|(a, b)| !a.is_empty() && (1..=10).contains(&b.len()) && b.chars().all(|c| c.is_ascii_alphanumeric()));
+    (has_sep || has_ext).then_some((path, delta))
+}
+
+/// Consolidated summary of modified and read files with event references for the supervisor AI.
+fn touched_files_section(events: &[AgentEvent], skip: usize, keep_from: usize) -> String {
+    #[derive(Default)]
+    struct Entry {
+        path: String,
+        modified: bool,
+        tools: Vec<String>,
+        deltas: Vec<String>,
+        actors: Vec<String>,
+        refs: Vec<String>,
+    }
+    let mut order: Vec<String> = Vec::new();
+    let mut by_path: HashMap<String, Entry> = HashMap::new();
+    for (i, e) in events.iter().skip(skip).enumerate().skip(keep_from) {
+        let Some(tool) = e.tool.as_deref() else { continue };
+        let Some(kind) = classify_file_tool(tool) else { continue };
+        let Some(detail) = e.detail.as_deref() else { continue };
+        let Some((raw_path, delta)) = split_detail_path(detail) else { continue };
+        let key = norm(raw_path);
+        let entry = by_path.entry(key.clone()).or_insert_with(|| {
+            order.push(key);
+            Entry { path: clean(raw_path, 140), ..Entry::default() }
+        });
+        if kind == "modified" {
+            entry.modified = true;
+        }
+        let t = clean(tool.rsplit(':').next().unwrap_or(tool), 40);
+        if !entry.tools.contains(&t) && entry.tools.len() < 4 {
+            entry.tools.push(t);
+        }
+        if let Some(d) = delta {
+            let ds = clean(d, 24);
+            if !entry.deltas.contains(&ds) && entry.deltas.len() < 4 {
+                entry.deltas.push(ds);
+            }
+        }
+        let role = e.actor.as_deref().map(|a| clean(a, 30)).unwrap_or_else(|| if e.parent_session_id.is_some() { "subagent".into() } else { "main".into() });
+        if !entry.actors.contains(&role) && entry.actors.len() < 4 {
+            entry.actors.push(role);
+        }
+        let r = format!("e{}", i + 1);
+        if !entry.refs.contains(&r) && entry.refs.len() < 6 {
+            entry.refs.push(r);
+        }
+    }
+    if order.is_empty() {
+        return String::new();
+    }
+    let mut out = String::from("## Touched files & changes\n");
+    for modified_pass in [true, false] {
+        for k in &order {
+            let Some(entry) = by_path.get(k) else { continue };
+            if entry.modified != modified_pass { continue; }
+            let tag = if entry.modified { "MODIFIED" } else { "READ" };
+            let delta = if entry.deltas.is_empty() { String::new() } else { format!(" ({})", entry.deltas.join(", ")) };
+            out.push_str(&format!(
+                "- [{tag}] {}{delta} via {} by {} [{}]\n",
+                entry.path,
+                entry.tools.join("/"),
+                entry.actors.join(", "),
+                entry.refs.join(", ")
+            ));
+        }
+    }
+    out.push('\n');
+    out
+}
+
 /// The terminal section: newest lines kept, control characters dropped, credentials masked.
 fn terminal_section(terminal: Option<String>) -> String {
     match terminal {
@@ -442,12 +594,172 @@ fn terminal_section(terminal: Option<String>) -> String {
     }
 }
 
+/// Same eight-character tag `render_event` prints as `session=`, so the overview and the events agree.
+pub(crate) fn short_session(session_id: &str) -> String {
+    short_tail(session_id.rsplit(':').next().unwrap_or(session_id), 8)
+}
+
+/// Markdown table cell: one line, no pipes.
+fn cell(s: &str, max: usize) -> String { clean(s, max).replace('|', "/") }
+
+struct SessionRow {
+    id: String,
+    parent: Option<String>,
+    agent: String,
+    source: Option<String>,
+    project: Option<String>,
+    model: Option<String>,
+    effort: Option<String>,
+    first_ts: u64,
+    last_ts: u64,
+    ended: bool,
+    state: &'static str,
+    open_tools: Vec<(Option<String>, String, Option<String>)>,
+    prompt: Option<String>,
+}
+
+/// One row per session from its whole in-memory history. Time-independent except for the live window,
+/// so a preview and the request that follows it hash the same unless something happened in between.
+fn session_rows(events: &[AgentEvent]) -> Vec<SessionRow> {
+    let projects = session_projects(events);
+    let mut order: Vec<&str> = Vec::new();
+    let mut by: HashMap<&str, SessionRow> = HashMap::new();
+    for e in events {
+        let row = by.entry(e.session_id.as_str()).or_insert_with(|| {
+            order.push(e.session_id.as_str());
+            SessionRow {
+                id: e.session_id.clone(), parent: None, agent: serde_json::to_value(e.agent).ok().and_then(|v| v.as_str().map(str::to_owned)).unwrap_or_default(),
+                source: None, project: projects.get(e.session_id.as_str()).cloned().flatten(), model: None, effort: None,
+                first_ts: e.ts, last_ts: e.ts, ended: false, state: "working", open_tools: vec![], prompt: None,
+            }
+        });
+        row.first_ts = row.first_ts.min(e.ts);
+        row.last_ts = row.last_ts.max(e.ts);
+        if e.parent_session_id.is_some() { row.parent = e.parent_session_id.clone(); }
+        if e.source.is_some() { row.source = e.source.clone(); }
+        if e.model.is_some() { row.model = e.model.clone(); }
+        if e.effort.is_some() { row.effort = e.effort.clone(); }
+        match e.kind {
+            Kind::SessionEnd => { row.ended = true; row.state = "ended"; row.open_tools.clear(); }
+            Kind::ToolStart => {
+                row.ended = false;
+                row.open_tools.push((e.call_id.clone(), e.tool.clone().unwrap_or_else(|| "tool".into()), e.detail.clone()));
+                row.state = "running-tool";
+            }
+            Kind::ToolEnd => {
+                match e.call_id.as_ref().and_then(|c| row.open_tools.iter().rposition(|(id, _, _)| id.as_ref() == Some(c))) {
+                    Some(i) => { row.open_tools.remove(i); }
+                    None => { row.open_tools.pop(); }
+                }
+                row.ended = false;
+                row.state = if row.open_tools.is_empty() { "working" } else { "running-tool" };
+            }
+            Kind::PermissionRequest => { row.ended = false; row.state = "waiting-permission"; }
+            Kind::TurnEnd => { row.ended = false; row.state = "idle"; row.open_tools.clear(); }
+            Kind::Error => { row.ended = false; row.state = "error"; }
+            Kind::Prompt => {
+                row.ended = false;
+                row.state = "working";
+                row.prompt = e.text.clone().or_else(|| e.detail.clone()).or(row.prompt.take());
+            }
+            _ => { row.ended = false; if row.state != "running-tool" && row.state != "waiting-permission" { row.state = "working"; } }
+        }
+    }
+    let mut rows: Vec<SessionRow> = order.into_iter().filter_map(|id| by.remove(id)).collect();
+    rows.sort_by(|a, b| b.last_ts.cmp(&a.last_ts).then_with(|| a.id.cmp(&b.id)));
+    rows
+}
+
+/// Pass 1 of the global context: who is alive and doing what, in at most `OVERVIEW_CHARS`.
+/// Sessions whose project is unknown (or ambiguous) get their own section instead of being guessed.
+pub(crate) fn global_overview(events: &[AgentEvent], include_text: bool, now: u64) -> String {
+    let rows = session_rows(events);
+    let seen = rows.len();
+    let live: Vec<&SessionRow> = rows.iter().filter(|r| !r.ended && now.saturating_sub(r.last_ts) <= LIVE_WINDOW_MS).collect();
+    let (known, unknown): (Vec<&SessionRow>, Vec<&SessionRow>) = live.iter().copied().partition(|r| r.project.is_some());
+    let mut out = format!("## Live sessions ({} live of {} seen)\n", live.len(), seen);
+    let mut budget = OVERVIEW_CHARS.saturating_sub(out.chars().count() + 400);
+    let mut section = |out: &mut String, list: &[&SessionRow], with_project: bool| {
+        if list.is_empty() { out.push_str("(none)\n"); return; }
+        let head = if with_project {
+            "| session | agent | source | project | model | effort | started | last activity | state | current tool | last prompt |\n|---|---|---|---|---|---|---|---|---|---|---|\n"
+        } else {
+            "| session | agent | source | model | effort | started | last activity | state | current tool | last prompt |\n|---|---|---|---|---|---|---|---|---|---|\n"
+        };
+        out.push_str(head);
+        budget = budget.saturating_sub(head.chars().count());
+        let mut hidden = 0;
+        for r in list {
+            let who = match &r.parent { Some(p) => format!("{} (sub of {})", short_session(&r.id), short_session(p)), None => short_session(&r.id) };
+            let tool = r.open_tools.last().map(|(_, t, d)| match (include_text, d) {
+                (true, Some(d)) => format!("{} {}", cell(t, 40), cell(d, 60)),
+                _ => cell(t, 40),
+            }).unwrap_or_else(|| "-".into());
+            let prompt = match (&r.prompt, include_text) {
+                (Some(p), true) => cell(p, 80),
+                (_, false) => "(text capture off)".into(),
+                _ => "-".into(),
+            };
+            let mut cols = vec![
+                cell(&who, 40), cell(&r.agent, 20), cell(r.source.as_deref().unwrap_or("native"), 24),
+            ];
+            if with_project { cols.push(r.project.as_deref().map(|p| cell(base_name(p), 40)).unwrap_or_default()); }
+            cols.extend([
+                r.model.as_deref().map(|m| cell(m, 40)).unwrap_or_else(|| "-".into()),
+                r.effort.as_deref().map(|m| cell(m, 20)).unwrap_or_else(|| "-".into()),
+                fmt_utc(r.first_ts), fmt_utc(r.last_ts), r.state.to_owned(), tool, prompt,
+            ]);
+            let line = format!("| {} |\n", cols.join(" | "));
+            let n = line.chars().count();
+            if n > budget { hidden += 1; continue; }
+            budget -= n;
+            out.push_str(&line);
+        }
+        if hidden > 0 { out.push_str(&format!("(+{hidden} more sessions not shown: overview limit reached)\n")); }
+    };
+    section(&mut out, &known, true);
+    out.push_str("\n## Project Unknown / Global Sessions\n");
+    section(&mut out, &unknown, false);
+    out.push('\n');
+    out
+}
+
+const MEMORY_CHARS: usize = 4_000;
+
+/// What Radar remembers about projects from earlier runs. Metadata only, and untrusted like the rest.
+fn memory_section(memory: &[crate::persistence::ProjectMemory]) -> String {
+    if memory.is_empty() { return String::new(); }
+    let mut out = String::from("## Known Project Memory & Difficulties (remembered from earlier runs; not citable)\n");
+    for m in memory {
+        let mut block = format!("### {}\n- {}\n", clean(base_name(&m.project_key), 80), clean(&m.summary, 300));
+        for l in m.learnings.iter().take(5) { block.push_str(&format!("- Pattern: {}\n", clean(l, 200))); }
+        for d in m.difficulties.iter().take(5) {
+            block.push_str(&format!("- Difficulty: {} failed {}x in {} session {} (last {})\n", clean(&d.tool, 40), d.count, clean(&d.agent, 20), clean(&d.session, 8), fmt_utc(d.ts)));
+        }
+        if out.chars().count() + block.chars().count() + 1 > MEMORY_CHARS { out.push_str("(more remembered projects not shown)\n"); break; }
+        out.push_str(&block);
+    }
+    out.push('\n');
+    out
+}
+
 /// `terminal`: None = not requested; Some(None) = requested but no hosted terminal; Some(Some(text)) = its tail.
 pub fn build_context_with(events: &[AgentEvent], req: &Request, project_dir: &Path, terminal: Option<Option<String>>, now: u64) -> Result<Context, AssistantError> {
-    let session = req.session.as_deref().filter(|s| !s.trim().is_empty());
-    let mine = match session {
-        Some(s) => session_events(events, s, req.actor_id.as_deref().filter(|a| !a.trim().is_empty())),
-        None => project_events(events, &req.project),
+    build_context_mem(events, req, project_dir, terminal, &[], "", now)
+}
+
+/// Same, plus what Radar remembers about these projects from earlier runs (see `persistence`).
+pub fn build_context_mem(events: &[AgentEvent], req: &Request, project_dir: &Path, terminal: Option<Option<String>>, memory: &[crate::persistence::ProjectMemory], controls: &str, now: u64) -> Result<Context, AssistantError> {
+    let scope = req.scope()?;
+    let global = scope == Scope::Global;
+    if global && !req.docs.is_empty() {
+        return Err(AssistantError::new("consent", "Los documentos solo se pueden compartir desde un proyecto"));
+    }
+    let session = if scope == Scope::Session { req.session.as_deref().filter(|s| !s.trim().is_empty()) } else { None };
+    let mine = match (scope, session) {
+        (Scope::Global, _) => global_events(events),
+        (_, Some(s)) => session_events(events, s, req.actor_id.as_deref().filter(|a| !a.trim().is_empty())),
+        _ => project_events(events, &req.project),
     };
     let total = mine.len();
     let skip = total.saturating_sub(MAX_EVENTS);
@@ -469,6 +781,7 @@ pub fn build_context_with(events: &[AgentEvent], req: &Request, project_dir: &Pa
         refs.push(RefInfo { reference: r.clone(), kind: "event", label: lines.last().map(|l| cap(l, 120)).unwrap_or_default(), event_id: Some(e.id.clone()) });
     }
     let title = match session {
+        _ if global => "# Global: every agent Radar can see, across all projects".to_owned(),
         Some(s) => {
             let agent = mine.first().and_then(|e| serde_json::to_value(e.agent).ok()).and_then(|v| v.as_str().map(str::to_owned)).unwrap_or_default();
             let project = mine.iter().find_map(|e| e.project.as_deref()).map(base_name);
@@ -478,30 +791,40 @@ pub fn build_context_with(events: &[AgentEvent], req: &Request, project_dir: &Pa
         }
         None => format!("# Project: {}", clean(if req.project.trim().is_empty() { "project" } else { base_name(&req.project) }, 80)),
     };
-    let terminal = terminal.map(terminal_section).unwrap_or_default();
-    let head = format!("{title}\n\n## User description\n{}\n\n## Documents\n{}{terminal}",
+    let terminal = if global { String::new() } else { terminal.map(terminal_section).unwrap_or_default() };
+    let overview = if global { global_overview(&mine, req.include_text, now) } else { String::new() };
+    let remembered = memory_section(memory);
+    let head = format!("{title}\n\n## User description\n{}\n\n## Documents\n{}{remembered}{terminal}{overview}{controls}",
         if description.is_empty() { "(none given)" } else { &description },
         if docs.is_empty() { "(none shared)\n\n".into() } else { docs });
     let mut truncated = skip > 0;
     let overhead = head.chars().count() + 200;
     let mut used = overhead;
+    let mut used_bytes = head.len() + 200;
     let mut keep_from = lines.len();
     for (i, l) in lines.iter().enumerate().rev() {
         used += l.chars().count() + 1;
-        if used > MAX_CONTEXT_CHARS { break; }
+        used_bytes += l.len() + 1;
+        if used > MAX_CONTEXT_CHARS || (global && used_bytes > MAX_CONTEXT_BYTES) { break; }
         keep_from = i;
     }
     if keep_from > 0 { truncated = true; }
     let kept = &lines[keep_from..];
     if kept.is_empty() && !has_docs && description.is_empty() {
-        return Err(AssistantError::new("no_context", if session.is_some() { "No hay eventos de esta sesión en memoria" } else { "No hay eventos de este proyecto en memoria y no se seleccionó nada más" }));
+        return Err(AssistantError::new("no_context", if global { "No hay eventos de ningún agente en memoria" } else if session.is_some() { "No hay eventos de esta sesión en memoria" } else { "No hay eventos de este proyecto en memoria y no se seleccionó nada más" }));
     }
     refs.retain(|r| r.kind == "doc" || r.reference[1..].parse::<usize>().is_ok_and(|n| n > keep_from));
     let mut text = head;
+    if req.include_text {
+        let files = touched_files_section(&mine, skip, keep_from);
+        if !files.is_empty() && text.chars().count() + files.chars().count() + 200 <= MAX_CONTEXT_CHARS {
+            text.push_str(&files);
+        }
+    }
     text.push_str(&format!("## Recent activity ({} of {} events in memory for this {}; Radar keeps only the latest {} events overall, so this is NOT the full history{})\n",
-        kept.len(), total, if session.is_some() { "session" } else { "project" }, 5000, if truncated { "; older events were left out" } else { "" }));
+        kept.len(), total, if global { "machine (all projects)" } else if session.is_some() { "session" } else { "project" }, 5000, if truncated { "; older events were left out" } else { "" }));
     for l in kept { text.push_str(l); text.push('\n'); }
-    Ok(Context { hash: fnv_hex(&text), text, ts: now, event_count: kept.len(), truncated, refs })
+    Ok(Context { hash: fnv_hex(&text), text, ts: now, event_count: kept.len(), truncated, refs, investigate: false })
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -509,8 +832,12 @@ pub fn build_context_with(events: &[AgentEvent], req: &Request, project_dir: &Pa
 // ---------------------------------------------------------------------------------------------
 
 pub fn build_prompt(req: &Request, ctx: &Context, now: u64) -> String {
-    let card = req.session.as_deref().is_some_and(|s| !s.trim().is_empty());
+    let global = req.scope().is_ok_and(|s| s == Scope::Global);
+    let card = !global && req.scope().is_ok_and(|s| s == Scope::Session);
     let task = match (req.kind, card) {
+        (Task::Summary, _) if global => "Summarise what every agent is doing right now across all projects: for each live session, its project, what it is working on and its state, then anything that needs attention.".to_owned(),
+        (Task::Activity, _) if global => "Explain what all the agents have been doing recently across every project: what finished, what failed or looks blocked, what is still running, and whether two sessions are working on the same files.".to_owned(),
+        (Task::Question, _) if global => format!("Answer this question about the agents running on this machine: {}", clean(req.question.as_deref().unwrap_or(""), QUESTION_CHARS)),
         (Task::Summary, false) => "Summarise the project: its purpose, technologies and main components, using the shared documents and activity.".to_owned(),
         (Task::Activity, false) => "Explain what the agents have been doing recently in this project: what finished, what failed or looks blocked, and what is still running.".to_owned(),
         (Task::Question, false) => format!("Answer this question about the project: {}", clean(req.question.as_deref().unwrap_or(""), QUESTION_CHARS)),
@@ -518,6 +845,8 @@ pub fn build_prompt(req: &Request, ctx: &Context, now: u64) -> String {
         (Task::Activity, true) => "Explain what this session is doing right now: what finished, what is running, and what failed or looks blocked.".to_owned(),
         (Task::Question, true) => format!("Answer this question about this session: {}", clean(req.question.as_deref().unwrap_or(""), QUESTION_CHARS)),
     };
+    let rules = if req.actions { actions::PROMPT_RULES } else { "" };
+    let lookup_rules = if ctx.investigate { lookups::PROMPT_RULES } else { "" };
     format!(
 "{INFERENCE_MARKER}
 You are Agent Radar's read-only project analyst. Current time: {now}.
@@ -527,7 +856,7 @@ Write every text value in Spanish; keep the JSON keys, the reference tags and co
 Reply with ONE JSON object and nothing else, exactly this shape:
 {{\"observed\":[{{\"text\":\"fact stated by the context\",\"refs\":[\"e3\"]}}],\"interpretation\":[{{\"text\":\"your inference\",\"refs\":[\"e3\"]}}],\"unavailable\":[\"what was asked but is not in the context\"]}}
 \"observed\" holds only facts the cited references show. \"interpretation\" holds your own inferences. \"unavailable\" lists what cannot be known from this context.
-Task: {task}
+{rules}{lookup_rules}Task: {task}
 <context>
 {}
 </context>
@@ -558,9 +887,11 @@ struct RawAnswer {
     #[serde(default)] observed: Vec<RawItem>,
     #[serde(default)] interpretation: Vec<RawItem>,
     #[serde(default)] unavailable: Vec<String>,
+    /// Read by `actions::extract_proposal`; never part of the validated answer.
+    #[serde(default)] #[allow(dead_code)] proposal: Option<serde_json::Value>,
 }
 
-fn json_payload(response: &str) -> &str {
+pub(crate) fn json_payload(response: &str) -> &str {
     let t = response.trim();
     let t = t.strip_prefix("```json").or_else(|| t.strip_prefix("```")).unwrap_or(t);
     let t = t.trim().strip_suffix("```").unwrap_or(t).trim();
@@ -628,6 +959,14 @@ pub struct Response {
     #[serde(skip_serializing_if = "Option::is_none")] pub fallback_reason: Option<String>,
     pub cached: bool,
     #[serde(flatten)] pub answer: Answer,
+    /// The one action the model proposed, validated and waiting for the user's approval.
+    #[serde(skip_serializing_if = "Option::is_none")] pub proposal: Option<actions::IssuedProposal>,
+    /// Why a proposal was dropped (shown to the user), when the model proposed something unusable.
+    #[serde(skip_serializing_if = "Option::is_none")] pub proposal_rejected: Option<String>,
+    /// An action that already ran because the user allowed that kind to run without a click.
+    #[serde(skip_serializing_if = "Option::is_none")] pub auto_action: Option<actions::AutoAction>,
+    /// What Jarvis looked up on its own while answering (read-only), in order.
+    #[serde(skip_serializing_if = "Vec::is_empty")] pub lookups: Vec<lookups::LookupLog>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -665,6 +1004,9 @@ pub struct Assistant {
     seq: AtomicU64,
     cache: Mutex<VecDeque<(String, Response)>>,
     terminal_tail: Mutex<Option<TerminalTail>>,
+    memory: Mutex<Option<Arc<crate::persistence::Memory>>>,
+    terminals: Mutex<Option<Arc<dyn actions::Terminals>>>,
+    actions: actions::Registry,
 }
 
 /// Returns the plain-text tail of the Radar-hosted terminal linked to a session id, if there is one.
@@ -675,11 +1017,161 @@ impl Drop for Busy<'_> { fn drop(&mut self) { *self.0.lock().unwrap() = None; } 
 
 impl Assistant {
     pub fn new(store: Arc<EventStore>, primary: Arc<dyn Provider>, fallback: Option<Arc<dyn Provider>>, limits: Limits) -> Self {
-        Self { store, primary, fallback, limits, running: Mutex::new(None), seq: AtomicU64::new(0), cache: Mutex::new(VecDeque::new()), terminal_tail: Mutex::new(None) }
+        Self { store, primary, fallback, limits, running: Mutex::new(None), seq: AtomicU64::new(0), cache: Mutex::new(VecDeque::new()), terminal_tail: Mutex::new(None), memory: Mutex::new(None), terminals: Mutex::new(None), actions: actions::Registry::new() }
     }
 
     /// Wires the terminal host in; until then a requested terminal tail reads as "not attached".
     pub fn set_terminal_tail(&self, tail: TerminalTail) { *self.terminal_tail.lock().unwrap() = Some(tail); }
+
+    /// The events in memory, oldest first.
+    pub fn events(&self) -> Vec<AgentEvent> { self.store.snapshot() }
+
+    /// Where AETHER may create things and start agents: the roots the user named, or the default one.
+    pub fn roots(&self) -> Vec<String> {
+        let saved = self.memory.lock().unwrap().as_ref().map(|m| m.aether_roots()).unwrap_or_default();
+        if saved.is_empty() { vec![crate::aether::default_root()] } else { saved }
+    }
+
+    /// The terminal host, once wired in.
+    pub fn terminals(&self) -> Option<Arc<dyn actions::Terminals>> { self.terminals.lock().unwrap().clone() }
+
+    /// Folders where an agent may be started because a Radar terminal already works there.
+    pub fn known_folders(&self) -> Vec<String> { self.known_projects() }
+
+    /// One model turn with the primary provider (no fallback, no cache), bounded by the input limit.
+    pub fn complete(&self, prompt: &str, stop: &AtomicBool) -> Result<ProviderReply, AssistantError> {
+        if prompt.len() > self.limits.input_bytes {
+            return Err(AssistantError::new("oversize", "El contexto es demasiado grande para el proveedor"));
+        }
+        self.primary.run(prompt, stop, &self.limits)
+    }
+
+    /// Runs read-only lookups (see `lookups`), logging each one in the audit log. Returns the text for the
+    /// model and what to show the user.
+    pub fn lookup(&self, asked: &[lookups::RawLookup]) -> (String, Vec<lookups::LookupLog>) {
+        let term = self.terminals.lock().unwrap().clone();
+        let memory = self.memory.lock().unwrap().clone();
+        let list = term.as_ref().and_then(|t| t.list().ok()).unwrap_or_default();
+        let env = lookups::LookupEnv { folders: actions::eligible_projects(&list, &self.known_projects()), roots: self.roots(), terminals: term.as_deref(), memory: memory.as_deref() };
+        let (text, done) = lookups::run_round(asked, &env);
+        if let Some(m) = &memory {
+            for l in &done {
+                let _ = m.audit_insert(&crate::persistence::AuditEntry {
+                    id: uuid::Uuid::new_v4().to_string(), timestamp: crate::collector::now_ms(), action_kind: "lookup".into(),
+                    target_session: Some(format!("{} {}", l.kind, l.what)), payload: String::new(), approved_by_user: false,
+                    execution_status: if l.ok { "ok".into() } else { "refused".into() },
+                });
+            }
+        }
+        (text, done)
+    }
+
+    /// The local memory (and with it the audit log and the autonomy switches), when it could be opened.
+    pub fn memory(&self) -> Option<Arc<crate::persistence::Memory>> { self.memory.lock().unwrap().clone() }
+
+    /// Wires the terminal host in. Without it no action can be proposed or executed.
+    pub fn set_terminals(&self, terminals: Arc<dyn actions::Terminals>) { *self.terminals.lock().unwrap() = Some(terminals); }
+
+    fn known_projects(&self) -> Vec<String> { projects(&self.store.snapshot()).into_iter().map(|p| p.project).collect() }
+
+    /// Read-only investigation: while the reply asks for lookups, run them (see `lookups`) and ask again
+    /// with the results appended. At most `MAX_ROUNDS` rounds; the last round tells the model to answer.
+    /// Every lookup is returned for the user and written to the audit log.
+    fn investigate(&self, reply: &mut ProviderReply, prompt: &str, provider: &dyn Provider, stop: &AtomicBool) -> Result<Vec<lookups::LookupLog>, AssistantError> {
+        let term = self.terminals.lock().unwrap().clone();
+        let memory = self.memory.lock().unwrap().clone();
+        let mut log = Vec::new();
+        let mut gathered = String::new();
+        for round in 1..=lookups::MAX_ROUNDS {
+            let asked = lookups::extract_lookups(&reply.response);
+            if asked.is_empty() || stop.load(Ordering::SeqCst) { break; }
+            let list = term.as_ref().and_then(|t| t.list().ok()).unwrap_or_default();
+            let env = lookups::LookupEnv { folders: actions::eligible_projects(&list, &self.known_projects()), roots: self.roots(), terminals: term.as_deref(), memory: memory.as_deref() };
+            let (text, done) = lookups::run_round(&asked, &env);
+            if let Some(m) = &memory {
+                for l in &done {
+                    let _ = m.audit_insert(&crate::persistence::AuditEntry {
+                        id: uuid::Uuid::new_v4().to_string(), timestamp: crate::collector::now_ms(), action_kind: "lookup".into(),
+                        target_session: Some(format!("{} {}", l.kind, l.what)), payload: String::new(), approved_by_user: false,
+                        execution_status: if l.ok { "ok".into() } else { "refused".into() },
+                    });
+                }
+            }
+            log.extend(done);
+            gathered.push_str(&format!("<lookup_results round=\"{round}\">\n{}</lookup_results>\n", text.replace("</lookup", "<\\/lookup")));
+            let last = round == lookups::MAX_ROUNDS;
+            let tail = if last { "These are all the lookups you get. Reply now with the final JSON answer.\n" } else { "Reply with the final JSON answer, or with more lookups if you still need them.\n" };
+            let mut next = format!("{prompt}{gathered}{tail}");
+            // The results are what gets cut when the input limit is near: never the instructions or the context.
+            if next.len() > self.limits.input_bytes {
+                let room = self.limits.input_bytes.saturating_sub(prompt.len() + tail.len() + 64);
+                let cut: String = gathered.chars().scan(0usize, |n, c| { *n += c.len_utf8(); (*n <= room).then_some(c) }).collect();
+                next = format!("{prompt}{cut}\n[results cut: input limit]\n{tail}");
+            }
+            *reply = provider.run(&next, stop, &self.limits)?;
+        }
+        Ok(log)
+    }
+
+    /// Validates the proposal in a model reply, if any, and issues its single-use token.
+    fn issue_proposal(&self, response: &str, only: Option<&[String]>) -> (Option<actions::IssuedProposal>, Option<String>, Option<actions::AutoAction>) {
+        let Some(raw) = actions::extract_proposal(response) else { return (None, None, None) };
+        self.propose(&raw, only)
+    }
+
+    /// Validates one action (the same checks, switches, limits and audit as always) and either issues its
+    /// single-use token, runs it because the user allowed that kind to run alone, or explains the refusal.
+    pub fn propose(&self, raw: &actions::RawProposal, only: Option<&[String]>) -> (Option<actions::IssuedProposal>, Option<String>, Option<actions::AutoAction>) {
+        self.propose_with(raw, only, false)
+    }
+
+    /// Same, optionally never running alone (the user's yes is wanted whatever the switches say).
+    pub fn propose_with(&self, raw: &actions::RawProposal, only: Option<&[String]>, confirm_only: bool) -> (Option<actions::IssuedProposal>, Option<String>, Option<actions::AutoAction>) {
+        let roots = self.roots();
+        let Some(term) = self.terminals.lock().unwrap().clone() else {
+            return (None, Some("Las acciones no están disponibles: no hay conexión con las terminales de Radar".into()), None);
+        };
+        if self.memory.lock().unwrap().is_none() {
+            return (None, Some("Las acciones no están disponibles: no hay registro de auditoría".into()), None);
+        }
+        let memory = self.memory.lock().unwrap().clone();
+        let waiting = waiting_sessions(&self.store.snapshot());
+        let auto = actions::AutoContext { settings: memory.as_ref().map(|m| m.settings()).unwrap_or_default(), memory: memory.as_deref(), only_sessions: only, waiting: &waiting, roots: &roots, confirm_only };
+        match self.actions.issue_with(&raw, &*term, &self.known_projects(), &auto, crate::collector::now_ms()) {
+            Ok(actions::Issued::Pending(p)) => (Some(p), None, None),
+            Ok(actions::Issued::Auto(done)) => (None, None, Some(done)),
+            Err(e) => {
+                // A refusal on security grounds is itself something the user may want to see later.
+                if e.code == "action_blocked" {
+                    if let Some(m) = self.memory.lock().unwrap().clone() {
+                        let _ = m.audit_insert(&crate::persistence::AuditEntry {
+                            id: uuid::Uuid::new_v4().to_string(), timestamp: crate::collector::now_ms(), action_kind: raw.action.clone(),
+                            target_session: Some(clean(&raw.target_session, 120)), payload: redact(&raw.payload).chars().take(500).collect(),
+                            approved_by_user: false, execution_status: "blocked".into(),
+                        });
+                    }
+                }
+                (None, Some(e.message), None)
+            }
+        }
+    }
+
+    /// The user clicked "Autorizar".
+    pub fn execute_action(&self, token: &str, proposal: &actions::Proposal, confirmation: Option<&str>) -> Result<actions::ActionOutcome, AssistantError> {
+        let term = self.terminals.lock().unwrap().clone()
+            .ok_or_else(|| AssistantError::new("action_failed", "No hay conexión con las terminales de Radar"))?;
+        let memory = self.memory.lock().unwrap().clone();
+        self.actions.execute_confirmed(token, proposal, confirmation, &*term, memory.as_deref(), crate::collector::now_ms())
+    }
+
+    /// The user clicked "Rechazar".
+    pub fn reject_action(&self, token: &str) {
+        let memory = self.memory.lock().unwrap().clone();
+        self.actions.reject(token, memory.as_deref(), crate::collector::now_ms());
+    }
+
+    /// Wires the local memory in; without it contexts simply carry no remembered section.
+    pub fn set_memory(&self, memory: Arc<crate::persistence::Memory>) { *self.memory.lock().unwrap() = Some(memory); }
 
     pub fn status(&self) -> Status {
         let ready = self.primary.readiness();
@@ -711,14 +1203,17 @@ impl Assistant {
     }
 
     fn context(&self, req: &Request) -> Result<Context, AssistantError> {
-        let session = req.session.as_deref().filter(|s| !s.trim().is_empty());
-        // A card needs no project; documents always do, and only from a project Radar has seen.
-        let dir = if session.is_none() || !req.docs.is_empty() || !req.project.trim().is_empty() {
+        let scope = req.scope()?;
+        let session = if scope == Scope::Session { req.session.as_deref().filter(|s| !s.trim().is_empty()) } else { None };
+        // Global looks at no single project. A card needs none either; documents always do, and only from a project Radar has seen.
+        let dir = if scope == Scope::Global {
+            std::path::PathBuf::new()
+        } else if session.is_none() || !req.docs.is_empty() || !req.project.trim().is_empty() {
             self.known_project_dir(&req.project)?
         } else {
             std::path::PathBuf::new()
         };
-        if !req.docs.is_empty() && (is_network_path(&req.project) || !dir.is_dir()) { return Err(AssistantError::new("no_context", "La carpeta del proyecto no está disponible en este equipo")); }
+        if scope != Scope::Global && !req.docs.is_empty() && (is_network_path(&req.project) || !dir.is_dir()) { return Err(AssistantError::new("no_context", "La carpeta del proyecto no está disponible en este equipo")); }
         let terminal = match (session, req.include_terminal) {
             (Some(s), true) => {
                 let hook = self.terminal_tail.lock().unwrap().clone();
@@ -726,7 +1221,28 @@ impl Assistant {
             }
             _ => None,
         };
-        build_context_with(&self.store.snapshot(), req, &dir, terminal, crate::collector::now_ms())
+        let memory = self.memory.lock().unwrap().clone().map(|m| match scope {
+            Scope::Global => m.top_projects(3),
+            Scope::Project => m.project(&req.project).into_iter().collect(),
+            Scope::Session => vec![],
+        }).unwrap_or_default();
+        // What an action may point at, and what may be looked up: only when the user asked for actions on
+        // this request and/or switched investigation on.
+        let investigate = self.memory.lock().unwrap().as_ref().is_some_and(|m| m.settings().effective().investigate);
+        let mut controls = String::new();
+        if req.actions || investigate {
+            let term = self.terminals.lock().unwrap().clone();
+            let (list, programs) = match &term {
+                Some(t) => (t.list().unwrap_or_default(), t.programs().unwrap_or_default()),
+                None => (vec![], vec![]),
+            };
+            let known = self.known_projects();
+            if req.actions { controls.push_str(&actions::context_section(&list, &programs, &known)); }
+            if investigate { controls.push_str(&lookups::context_section(&actions::eligible_projects(&list, &known), &list)); }
+        }
+        let mut ctx = build_context_mem(&self.store.snapshot(), req, &dir, terminal, &memory, &controls, crate::collector::now_ms())?;
+        ctx.investigate = investigate;
+        Ok(ctx)
     }
 
     pub fn preview(&self, req: &Request) -> Result<Preview, AssistantError> {
@@ -779,12 +1295,16 @@ impl Assistant {
                 result = provider.run(&prompt, &stop, &self.limits);
             }
         }
-        let reply = result?;
+        let mut reply = result?;
+        let looked = if ctx.investigate { self.investigate(&mut reply, &prompt, &*provider, &stop)? } else { vec![] };
         let answer = validate_answer(&reply.response, &ctx.refs)?;
+        let (proposal, proposal_rejected, auto_action) = if req.actions { self.issue_proposal(&reply.response, req.auto_only.as_deref()) } else { (None, None, None) };
         let response = Response {
             request_id, context_hash: ctx.hash.clone(), context_ts: ctx.ts, model: reply.model, provider: provider.name().into(),
-            fallback_reason, cached: false, answer,
+            fallback_reason, cached: false, answer, proposal, proposal_rejected, auto_action, lookups: looked,
         };
+        // A proposal is bound to a live token and to the terminals as they are now: never replay it from the cache.
+        if response.proposal.is_some() || response.proposal_rejected.is_some() || response.auto_action.is_some() || !response.lookups.is_empty() { return Ok(response); }
         let mut cache = self.cache.lock().unwrap();
         let k = key(&*provider);
         cache.retain(|(c, _)| *c != k);
@@ -804,3 +1324,14 @@ pub fn valid_model(model: &str) -> bool {
 
 #[cfg(test)]
 mod tests;
+
+/// Sessions whose most recent event is a permission request nobody has answered yet: their agent is
+/// waiting at its own prompt. (Conservative: it stays so until the session emits something else.)
+pub fn waiting_sessions(events: &[AgentEvent]) -> Vec<String> {
+    let mut last: HashMap<&str, (u64, Kind)> = HashMap::new();
+    for e in events {
+        let entry = last.entry(e.session_id.as_str()).or_insert((e.ts, e.kind));
+        if e.ts >= entry.0 { *entry = (e.ts, e.kind); }
+    }
+    last.into_iter().filter(|(_, (_, k))| *k == Kind::PermissionRequest).map(|(s, _)| s.to_owned()).collect()
+}

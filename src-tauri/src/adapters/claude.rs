@@ -116,10 +116,48 @@ fn str_field(payload: &Value, key: &str) -> Option<String> {
 
 /// One-line, length-capped description of a tool call. Never reads prompt text.
 pub(crate) fn describe_input(input: &Value) -> Option<String> {
-    DETAIL_KEYS
+    let raw = DETAIL_KEYS
         .iter()
-        .find_map(|k| input.get(*k)?.as_str())
-        .map(truncate)
+        .find_map(|k| input.get(*k)?.as_str())?;
+    let base = truncate(raw);
+    if input.get("command").is_none() {
+        if let Some(delta) = diff_stat_input(input) {
+            return Some(truncate(&format!("{base} ({delta})")));
+        }
+    }
+    Some(base)
+}
+
+fn line_count(s: &str) -> usize {
+    if s.is_empty() { 0 } else { s.lines().count().max(1) }
+}
+
+fn diff_stat_input(input: &Value) -> Option<String> {
+    if let (Some(old), Some(new)) = (
+        input.get("old_string").and_then(Value::as_str),
+        input.get("new_string").and_then(Value::as_str),
+    ) {
+        return Some(format!("+{}/-{}", line_count(new), line_count(old)));
+    }
+    if let Some(edits) = input.get("edits").and_then(Value::as_array) {
+        let mut added = 0usize;
+        let mut removed = 0usize;
+        for e in edits.iter().take(50) {
+            if let Some(n) = e.get("new_string").and_then(Value::as_str) {
+                added += line_count(n);
+            }
+            if let Some(o) = e.get("old_string").and_then(Value::as_str) {
+                removed += line_count(o);
+            }
+        }
+        if added > 0 || removed > 0 {
+            return Some(format!("+{added}/-{removed}"));
+        }
+    }
+    if let Some(content) = input.get("content").and_then(Value::as_str) {
+        return Some(format!("+{}", line_count(content)));
+    }
+    None
 }
 
 /// Drops the `<pasted_content ...>` marker lines Claude Code wraps around pasted text and caps the length.

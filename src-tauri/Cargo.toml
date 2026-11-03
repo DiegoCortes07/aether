@@ -19,3 +19,4 @@ tiny_http = "0.12"
 uuid = { version = "1", features = ["v4"] }
 # ConPTY sessions inside the persistent terminal host (src/terminal/).
 portable-pty = "0.9"
+rusqlite = { version = "0.35", features = ["bundled"] }

@@ -1,4 +1,5 @@
 pub mod adapters;
+pub mod aether;
 pub mod assistant;
 pub mod assistant_agy;
 pub mod assistant_opencode;
@@ -14,8 +15,11 @@ pub mod backfill;
 pub mod opencode_usage;
 pub mod collector;
 pub mod console_link;
+pub mod jarvis;
 pub mod linefeed;
 pub mod model;
+pub mod monitor;
+pub mod persistence;
 pub mod pi_session;
 pub mod pi_watcher;
 pub mod store;
@@ -86,10 +90,19 @@ struct AppState {
     collector_addr: String,
     native: Mutex<Option<NativeWorkers>>,
     assistant: Arc<assistant::Assistant>,
+    /// Session records and project memory across restarts; `None` when the database could not be opened.
+    memory: Option<Arc<persistence::Memory>>,
+    /// Open anomaly alerts, so a window that opens later can show what is already wrong.
+    monitor: Arc<monitor::Monitor>,
+    /// Studies monitor alerts on its own when the user allowed it; keeps the latest notes.
+    jarvis: Arc<jarvis::Jarvis>,
+    /// The conversation with AETHER (its own screen).
+    aether: Arc<aether::Aether>,
     /// Connects to the persistent terminal host on first use; closing Radar only detaches.
     terminal: Arc<terminal::client::TerminalClient>,
     /// Kept so hosted sessions can ask for their earlier history (see `replay_hosted`).
     pi: Arc<pi_watcher::PiWatcher>,
+    agy: Arc<agy_watcher::AgyWatcher>,
     /// The sink the live path uses (store + `agent-event`) and the transcript follower, for `backfill_session`.
     sink: collector::Sink,
     tailer: Arc<tailer::Tailer>,
@@ -115,12 +128,13 @@ pub fn hosted_id_for(list: &[terminal::protocol::SessionInfo], session_id: &str)
         .map(|s| s.id.clone())
 }
 
-/// A hosted Gentle Shell session that kept running while Radar was closed has a session file
-/// older than the Pi watcher: ask the watcher to replay its earlier lines once.
-fn replay_hosted(pi: &pi_watcher::PiWatcher, list: &[terminal::protocol::SessionInfo]) {
+/// A hosted Gentle Shell or Antigravity session that kept running while Radar was closed has a
+/// session file older than the watcher: ask the watcher to replay its earlier lines once.
+fn replay_hosted(pi: &pi_watcher::PiWatcher, agy: &agy_watcher::AgyWatcher, list: &[terminal::protocol::SessionInfo]) {
     let ids = linked_session_ids(list);
     if !ids.is_empty() {
-        pi.replay_history(ids);
+        pi.replay_history(ids.clone());
+        agy.replay_history(ids);
     }
 }
 
@@ -150,7 +164,7 @@ async fn term_sessions(state: tauri::State<'_, AppState>) -> Result<Vec<terminal
     let list = tauri::async_runtime::spawn_blocking(move || client.list())
         .await
         .map_err(|_| terminal::protocol::TermError::internal())??;
-    replay_hosted(&state.pi, &list);
+    replay_hosted(&state.pi, &state.agy, &list);
     Ok(list)
 }
 
@@ -232,6 +246,118 @@ fn clear_events(state: tauri::State<AppState>) {
     state.assistant.clear_cache();
 }
 
+/// What Radar remembers about one project (metadata only); `None` when nothing is stored or memory is off.
+#[tauri::command]
+fn memory_get_project(project_key: String, state: tauri::State<AppState>) -> Option<persistence::ProjectMemory> {
+    state.memory.as_ref()?.project(&project_key)
+}
+
+/// Wipes everything stored in `radar_memory.db`. Answers built with that memory are dropped too.
+#[tauri::command]
+fn memory_clear(state: tauri::State<AppState>) -> Result<(), String> {
+    state.assistant.cancel();
+    state.assistant.clear_cache();
+    match &state.memory { Some(m) => m.clear(), None => Ok(()) }
+}
+
+/// The terminal host as the assistant's supervised actions see it. A host that is not running is
+/// reported as having no terminals, so merely proposing an action never starts one.
+struct HostedTerminals(std::sync::Weak<terminal::client::TerminalClient>);
+
+impl HostedTerminals {
+    fn client(&self) -> Result<Arc<terminal::client::TerminalClient>, terminal::protocol::TermError> {
+        self.0.upgrade().ok_or_else(terminal::protocol::TermError::internal)
+    }
+}
+
+impl assistant::actions::Terminals for HostedTerminals {
+    fn list(&self) -> Result<Vec<terminal::protocol::SessionInfo>, terminal::protocol::TermError> {
+        let client = self.client()?;
+        if !host_running(&client, &terminal::base_dir()) { return Ok(vec![]); }
+        client.list()
+    }
+    fn programs(&self) -> Result<Vec<terminal::protocol::ProgramInfo>, terminal::protocol::TermError> { self.client()?.programs() }
+    fn write_guarded(&self, id: &str, bytes: &[u8], owner: &terminal::protocol::ExpectedOwner) -> Result<(), terminal::protocol::TermError> {
+        self.client()?.write_guarded(id, &terminal::base64::encode(bytes), owner)
+    }
+    fn kill(&self, id: &str) -> Result<(), terminal::protocol::TermError> { self.client()?.kill(id) }
+    fn tail(&self, id: &str, lines: usize) -> Result<Vec<String>, terminal::protocol::TermError> { self.client()?.tail(id, lines) }
+    fn spawn(&self, program: &str, cwd: &str, title: &str) -> Result<String, terminal::protocol::TermError> {
+        self.client()?.spawn(program, cwd, Some(title), 120, 30).map(|s| s.id)
+    }
+}
+
+/// "Autorizar": the only way a proposed action ever runs. The token and the proposal must match what Rust issued.
+#[tauri::command]
+async fn action_execute(token: String, proposal: assistant::actions::Proposal, confirmation: Option<String>, state: tauri::State<'_, AppState>) -> Result<assistant::actions::ActionOutcome, assistant::AssistantError> {
+    let assistant = state.assistant.clone();
+    tauri::async_runtime::spawn_blocking(move || assistant.execute_action(&token, &proposal, confirmation.as_deref()))
+        .await
+        .map_err(|_| assistant::AssistantError::new("action_failed", "La acción se interrumpió inesperadamente"))?
+}
+
+/// "Rechazar": recorded in the audit log.
+#[tauri::command]
+fn action_reject(token: String, state: tauri::State<AppState>) {
+    state.assistant.reject_action(&token);
+}
+
+/// What Jarvis may do on its own. Only the user can change this: it is a command of the window, never of the model.
+#[tauri::command]
+fn jarvis_settings_get(state: tauri::State<AppState>) -> persistence::AutonomySettings {
+    state.memory.as_ref().map(|m| m.settings()).unwrap_or_default()
+}
+
+#[tauri::command]
+fn jarvis_settings_set(settings: persistence::AutonomySettings, state: tauri::State<AppState>) -> Result<persistence::AutonomySettings, String> {
+    let memory = state.memory.as_ref().ok_or_else(|| "No hay base de datos local: la autonomía no se puede activar".to_owned())?;
+    memory.set_settings(&settings, collector::now_ms())?;
+    Ok(memory.settings())
+}
+
+/// The newest audit entries (approved and rejected actions), for the user to review.
+#[tauri::command]
+fn action_audit(limit: Option<usize>, state: tauri::State<AppState>) -> Vec<persistence::AuditEntry> {
+    state.memory.as_ref().map(|m| m.audit_list(limit.unwrap_or(50).min(500))).unwrap_or_default()
+}
+
+/// The user talks to AETHER. Blocking on the model, so off the async executor; progress goes out as events.
+#[tauri::command]
+async fn aether_say(text: String, voice: Option<bool>, state: tauri::State<'_, AppState>) -> Result<aether::TurnOutcome, assistant::AssistantError> {
+    let aether = state.aether.clone();
+    tauri::async_runtime::spawn_blocking(move || aether.say_with(&text, voice.unwrap_or(false)))
+        .await
+        .map_err(|_| assistant::AssistantError::new("provider", "AETHER se interrumpió inesperadamente"))?
+}
+
+/// "Parar todo": cuts the current turn and switches the autonomy off.
+#[tauri::command]
+fn aether_stop(state: tauri::State<AppState>) {
+    state.aether.stop_all();
+}
+
+#[tauri::command]
+fn aether_history(state: tauri::State<AppState>) -> Vec<persistence::AetherTurn> {
+    state.aether.history()
+}
+
+/// "Olvida lo que hablamos".
+#[tauri::command]
+fn aether_forget(state: tauri::State<AppState>) {
+    state.aether.forget();
+}
+
+/// The notes Jarvis left about alerts, newest first, for a window that opens later.
+#[tauri::command]
+fn jarvis_notes(state: tauri::State<AppState>) -> Vec<jarvis::Note> {
+    state.jarvis.notes()
+}
+
+#[tauri::command]
+fn monitor_alerts(state: tauri::State<AppState>) -> Vec<monitor::Alert> {
+    state.monitor.open_alerts()
+}
+
 #[tauri::command]
 fn collector_address(state: tauri::State<AppState>) -> String {
     state.collector_addr.clone()
@@ -266,7 +392,7 @@ fn open_glass(app: &AppHandle) -> Result<(), String> {
         None => (GLASS_MARGIN, GLASS_MARGIN),
     };
     WebviewWindowBuilder::new(app, GLASS_LABEL, WebviewUrl::App("index.html".into()))
-        .title("Agent Radar")
+        .title("Aether")
         .inner_size(GLASS_WIDTH, GLASS_START_HEIGHT)
         .position(x, y)
         .decorations(false)
@@ -330,7 +456,26 @@ pub fn run() {
         .setup(|app| {
             let store = Arc::new(EventStore::new(RING_CAPACITY));
             let handle = app.handle().clone();
+            // Local memory is best effort: without a usable database Radar runs exactly as before.
+            let memory = app.path().app_data_dir().ok()
+                .and_then(|dir| persistence::Memory::open(&dir.join(persistence::DB_FILE)).ok())
+                .map(Arc::new);
+            let observed = memory.clone();
+            // Anomaly rules run in plain Rust on every live event (no model, no tokens).
+            let alert_handle = app.handle().clone();
+            // Filled once the assistant exists: the monitor starts first so no event is missed.
+            let jarvis_slot: Arc<std::sync::OnceLock<Arc<jarvis::Jarvis>>> = Arc::new(std::sync::OnceLock::new());
+            let alert_jarvis = jarvis_slot.clone();
+            let monitor = Arc::new(monitor::Monitor::new(Arc::new(move |alert: &monitor::Alert| {
+                let _ = alert_handle.emit("radar://alert", alert);
+                // Proactive Jarvis (off unless the user turned it on) studies the alert on its own thread.
+                if let Some(j) = alert_jarvis.get() { j.on_alert(alert); }
+            })));
+            monitor::Monitor::spawn_ticker(&monitor, std::time::Duration::from_secs(15));
+            let watched = monitor.clone();
             let sink = event_sink(store.clone(), Arc::new(move |event| {
+                watched.observe(&event);
+                if let Some(m) = &observed { m.observe(&event); }
                 let _ = handle.emit("agent-event", event);
             }));
             // Prompt and reply text is always shown. The watchers still take the flag, which now never changes.
@@ -365,6 +510,7 @@ pub fn run() {
             let addr = collector::start_with_status(collector::DEFAULT_ADDR, sink.clone(), tailer.clone(), usage_sink.clone(), status_sink)
                 .map_err(|e| Box::<dyn std::error::Error>::from(e))?;
             let agy = agy_watcher::AgyWatcher::new(sink.clone(), capture_text.clone(), agy_watcher::default_roots());
+            let agy_for_state = agy.clone();
             let opencode = opencode_watcher::OpenCodeWatcher::new(sink.clone(), capture_text.clone());
             let codex = codex_watcher::CodexWatcher::new(sink.clone(), capture_text.clone(), codex_watcher::default_roots());
             let mut native = NativeWorkers { agy, opencode, codex, handles: Vec::new() };
@@ -389,15 +535,26 @@ pub fn run() {
                 assistant_opencode::OpenCodeProvider::from_env().map(|p| Arc::new(p) as Arc<dyn assistant::Provider>),
                 assistant::Limits::from_env(),
             ));
+            if let Some(m) = &memory { assistant.set_memory(m.clone()); }
+            let note_handle = app.handle().clone();
+            let jarvis = jarvis::Jarvis::new(assistant.clone(), Arc::new(move |note: &jarvis::Note| {
+                let _ = note_handle.emit("radar://jarvis", note);
+            }));
+            let _ = jarvis_slot.set(jarvis.clone());
+            let aether_handle = app.handle().clone();
+            let aether = aether::Aether::new(assistant.clone(), monitor.clone(), Arc::new(move |event: &aether::AetherEvent| {
+                let _ = aether_handle.emit("aether://event", event);
+            }));
             // Every session list from the host (spawn, exit, forget, reconnect) also replays the
             // history of hosted sessions, like the `term_list` command does.
             let to_ui = terminal::commands::tauri_sink(app.handle().clone());
             let pi_events = pi.clone();
+            let agy_events = agy_for_state.clone();
             let terminal = Arc::new(terminal::client::TerminalClient::new(
                 terminal::client::ClientConfig::for_app(),
                 Arc::new(move |event: terminal::client::TermEvent| {
                     if let terminal::client::TermEvent::List(list) = &event {
-                        replay_hosted(&pi_events, list);
+                        replay_hosted(&pi_events, &agy_events, list);
                     }
                     to_ui(event);
                 }),
@@ -429,11 +586,17 @@ pub fn run() {
                     let _ = client.link(&console, &session);
                 }
             });
+            assistant.set_terminals(Arc::new(HostedTerminals(Arc::downgrade(&terminal))));
             app.manage(terminal::commands::TerminalState(terminal.clone()));
             app.manage(AppState {
                 pi,
+                agy: agy_for_state,
                 terminal,
                 assistant,
+                memory,
+                monitor,
+                jarvis,
+                aether,
                 store,
                 usage,
                 claude_usage_status,
@@ -455,6 +618,19 @@ pub fn run() {
             get_claude_usage_status,
             get_opencode_usage,
             collector_address,
+            monitor_alerts,
+            jarvis_notes,
+            aether_say,
+            aether_stop,
+            aether_history,
+            aether_forget,
+            action_execute,
+            action_reject,
+            action_audit,
+            jarvis_settings_get,
+            jarvis_settings_set,
+            memory_get_project,
+            memory_clear,
             assistant_status,
             assistant_projects,
             assistant_documents,

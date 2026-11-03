@@ -1,0 +1,227 @@
+use super::*;
+use crate::model::Agent;
+
+fn ev(session: &str, project: Option<&str>, kind: Kind, ts: u64) -> AgentEvent {
+    let mut e = AgentEvent::new(Agent::Claude, session, ts, kind);
+    e.project = project.map(str::to_owned);
+    e
+}
+
+fn edit(session: &str, project: &str, path: &str, ts: u64) -> AgentEvent {
+    let mut e = ev(session, Some(project), Kind::ToolStart, ts);
+    e.tool = Some("Edit".into());
+    e.detail = Some(path.into());
+    e
+}
+
+fn scratch(tag: &str) -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(format!("agent-radar-memory-test-{tag}-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+#[test]
+fn a_finished_turn_records_the_session_metadata_and_the_files_it_touched() {
+    let m = Memory::open_in_memory().unwrap();
+    let mut start = ev("s1", Some("C:/w/Alpha"), Kind::SessionStart, 1_000);
+    start.model = Some("opus-x".into());
+    start.source = Some("gentle-shell".into());
+    m.observe(&start);
+    m.observe(&edit("s1", "C:/w/Alpha", "src/lib.rs (+14/-3)", 2_000));
+    let mut read = ev("s1", Some("C:/w/Alpha"), Kind::ToolStart, 2_500);
+    read.tool = Some("Read".into());
+    read.detail = Some("src/config.rs".into());
+    m.observe(&read);
+    assert!(m.session("s1").is_none(), "nothing is written before a turn or session ends");
+    m.observe(&ev("s1", Some("C:/w/Alpha"), Kind::TurnEnd, 3_000));
+    let r = m.session("s1").unwrap();
+    assert_eq!((r.agent.as_str(), r.source.as_str(), r.status.as_str()), ("claude", "gentle-shell", "idle"));
+    assert_eq!((r.turn_count, r.started_at, r.closed_at), (1, 1_000, None));
+    assert_eq!(r.model.as_deref(), Some("opus-x"));
+    assert_eq!(r.project.as_deref(), Some(norm("C:/w/Alpha").as_str()));
+    assert_eq!(r.touched_files, vec![
+        FileTouch { path: "src/lib.rs".into(), kind: "modified".into(), delta: Some("+14/-3".into()) },
+        FileTouch { path: "src/config.rs".into(), kind: "read".into(), delta: None },
+    ]);
+    m.observe(&ev("s1", Some("C:/w/Alpha"), Kind::SessionEnd, 4_000));
+    let r = m.session("s1").unwrap();
+    assert_eq!((r.status.as_str(), r.closed_at, r.turn_count), ("closed", Some(4_000), 1));
+}
+
+#[test]
+fn a_nested_agent_inherits_its_callers_project_and_keeps_its_parent() {
+    let m = Memory::open_in_memory().unwrap();
+    m.observe(&ev("main", Some("/w/p"), Kind::Prompt, 1));
+    let mut child = ev("child", None, Kind::TurnEnd, 2);
+    child.parent_session_id = Some("main".into());
+    m.observe(&child);
+    let r = m.session("child").unwrap();
+    assert_eq!((r.parent_session_id.as_deref(), r.project.as_deref()), (Some("main"), Some("/w/p")));
+}
+
+#[test]
+fn prompts_replies_and_commands_never_reach_the_database_file() {
+    let dir = scratch("privacy");
+    let path = dir.join(DB_FILE);
+    let m = Memory::open(&path).unwrap();
+    let mut prompt = ev("s", Some("/w/p"), Kind::Prompt, 1);
+    prompt.text = Some("SECRET_PROMPT_TEXT".into());
+    m.observe(&prompt);
+    let mut reply = ev("s", Some("/w/p"), Kind::Message, 2);
+    reply.text = Some("SECRET_REPLY_TEXT".into());
+    m.observe(&reply);
+    let mut bash = ev("s", Some("/w/p"), Kind::ToolEnd, 3);
+    bash.tool = Some("Bash".into());
+    bash.detail = Some("deploy --password SECRET_COMMAND".into());
+    bash.status = Some(Status::Error);
+    m.observe(&bash);
+    m.observe(&edit("s", "/w/p", "src/main.rs", 4));
+    m.observe(&ev("s", Some("/w/p"), Kind::TurnEnd, 5));
+    drop(m);
+    let bytes = std::fs::read(&path).unwrap();
+    let text = String::from_utf8_lossy(&bytes);
+    for secret in ["SECRET_PROMPT_TEXT", "SECRET_REPLY_TEXT", "SECRET_COMMAND"] {
+        assert!(!text.contains(secret), "{secret} was written to disk");
+    }
+    assert!(text.contains("src/main.rs") && text.contains("Bash"), "paths and tool names are the metadata that is kept");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn history_survives_a_restart_and_the_turn_count_never_moves_backwards() {
+    let dir = scratch("restart");
+    let path = dir.join(DB_FILE);
+    {
+        let m = Memory::open(&path).unwrap();
+        m.observe(&edit("s", "/w/p", "src/a.rs", 10));
+        for t in [20, 30, 40] { m.observe(&ev("s", Some("/w/p"), Kind::TurnEnd, t)); }
+    }
+    let m = Memory::open(&path).unwrap();
+    assert_eq!(m.session("s").unwrap().turn_count, 3);
+    let project = m.project("/w/p").unwrap();
+    assert!(project.summary.starts_with("1 sessions recorded, 3 turns; agents: claude"), "{}", project.summary);
+    // Only the last turn replays after the restart: the stored history is not lost to it.
+    m.observe(&ev("s", Some("/w/p"), Kind::TurnEnd, 50));
+    let r = m.session("s").unwrap();
+    assert_eq!(r.turn_count, 3);
+    assert_eq!((r.started_at, r.touched_files.len()), (10, 1), "start and touched files are merged, not replaced");
+    assert_eq!(m.top_projects(5).len(), 1);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn radars_own_inference_sessions_are_never_remembered() {
+    let m = Memory::open_in_memory().unwrap();
+    let mut own = ev("agy:own", Some("/w/p"), Kind::Prompt, 1);
+    own.text = Some(format!("{INFERENCE_MARKER}\nsummarise"));
+    m.observe(&own);
+    m.observe(&ev("agy:own", Some("/w/p"), Kind::TurnEnd, 2));
+    assert!(m.session("agy:own").is_none());
+    assert!(m.project("/w/p").is_none());
+}
+
+#[test]
+fn failed_tools_become_difficulties_by_name_and_hot_files_become_learnings() {
+    let m = Memory::open_in_memory().unwrap();
+    for (i, session) in ["aaaa1111", "bbbb2222"].into_iter().enumerate() {
+        let base = (i as u64 + 1) * 1_000;
+        m.observe(&edit(session, "/w/p", "src/hot.rs", base));
+        m.observe(&edit(session, "/w/p", &format!("src/only_{session}.rs"), base + 1));
+        for k in 0..2 {
+            let mut fail = ev(session, Some("/w/p"), Kind::ToolEnd, base + 10 + k);
+            fail.tool = Some("Bash".into());
+            fail.status = Some(Status::Error);
+            m.observe(&fail);
+        }
+        m.observe(&ev(session, Some("/w/p"), Kind::TurnEnd, base + 100));
+    }
+    let p = m.project("/w/p").unwrap();
+    assert_eq!(p.learnings, vec!["src/hot.rs was modified in 2 different sessions".to_string()]);
+    assert_eq!(p.difficulties.len(), 2);
+    assert_eq!((p.difficulties[0].tool.as_str(), p.difficulties[0].count, p.difficulties[0].session.as_str()), ("Bash", 2, "bbbb2222"));
+    // Another turn of the same session replaces its entry instead of piling up duplicates.
+    let mut again = ev("bbbb2222", Some("/w/p"), Kind::Error, 5_000);
+    again.tool = Some("Bash".into());
+    m.observe(&again);
+    m.observe(&ev("bbbb2222", Some("/w/p"), Kind::TurnEnd, 5_001));
+    let p = m.project("/w/p").unwrap();
+    assert_eq!(p.difficulties.len(), 2);
+    assert_eq!(p.difficulties[0].count, 3);
+}
+
+#[test]
+fn clear_wipes_memory_and_records_but_never_the_audit_log_and_counting_starts_over() {
+    let dir = scratch("clear");
+    let path = dir.join(DB_FILE);
+    let m = Memory::open(&path).unwrap();
+    m.observe(&edit("s", "/w/UNIQUE_PROJECT_NAME", "src/UNIQUE_FILE_NAME.rs", 1));
+    m.observe(&ev("s", Some("/w/UNIQUE_PROJECT_NAME"), Kind::TurnEnd, 2));
+    {
+        let conn = m.conn.lock().unwrap();
+        conn.execute("INSERT INTO action_audit_log VALUES ('a', 1, 'term_write', 's', 'p', 1, 'ok')", []).unwrap();
+    }
+    assert!(m.project("/w/UNIQUE_PROJECT_NAME").is_some());
+    m.clear().unwrap();
+    assert!(m.session("s").is_none() && m.project("/w/UNIQUE_PROJECT_NAME").is_none() && m.top_projects(5).is_empty());
+    let count = |t: &str| -> i64 { m.conn.lock().unwrap().query_row(&format!("SELECT COUNT(*) FROM {t}"), [], |r| r.get(0)).unwrap() };
+    assert_eq!((count("project_memory"), count("session_records"), count("action_audit_log")), (0, 0, 1), "the audit log is not memory and survives a reset");
+    m.observe(&ev("s", Some("/w/UNIQUE_PROJECT_NAME"), Kind::TurnEnd, 3));
+    assert_eq!(m.session("s").unwrap().turn_count, 1, "the live counters were reset too");
+    m.clear().unwrap();
+    drop(m);
+    let bytes = std::fs::read(&path).unwrap();
+    let text = String::from_utf8_lossy(&bytes);
+    assert!(!text.contains("UNIQUE_PROJECT_NAME") && !text.contains("UNIQUE_FILE_NAME"), "cleared content is gone from the file");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn an_unusable_location_is_an_error_not_a_crash() {
+    let dir = scratch("bad");
+    let blocker = dir.join("file");
+    std::fs::write(&blocker, "x").unwrap();
+    assert!(Memory::open(&blocker.join("sub").join(DB_FILE)).is_err());
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn only_the_most_recent_sessions_are_tracked_in_memory() {
+    let m = Memory::open_in_memory().unwrap();
+    for i in 0..(MAX_TRACKED as u64 + 20) { m.observe(&ev(&format!("s{i}"), Some("/w/p"), Kind::Prompt, i)); }
+    assert!(m.acc.lock().unwrap().len() <= MAX_TRACKED);
+}
+
+#[test]
+fn autonomy_is_off_by_default_survives_restarts_and_a_memory_reset_and_every_change_is_audited() {
+    let dir = scratch("settings");
+    let path = dir.join(DB_FILE);
+    {
+        let m = Memory::open(&path).unwrap();
+        assert_eq!(m.settings(), AutonomySettings::default());
+        assert!(!m.settings().enabled && !m.settings().auto_kill);
+        let on = AutonomySettings { enabled: true, investigate: true, auto_message: true, ..Default::default() };
+        m.set_settings(&on, 5_000).unwrap();
+        assert_eq!(m.settings(), on);
+        let audit = m.audit_list(5);
+        assert_eq!((audit.len(), audit[0].action_kind.as_str(), audit[0].approved_by_user, audit[0].execution_status.as_str()), (1, "autonomy_settings", true, "ok"));
+        assert!(audit[0].payload.contains("\"autoMessage\":true") && audit[0].payload.contains("\"autoKill\":false"));
+        m.clear().unwrap();
+        assert_eq!(m.settings(), on, "resetting the memory does not switch autonomy off or on");
+    }
+    let m = Memory::open(&path).unwrap();
+    assert!(m.settings().auto_message);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn the_master_switch_turns_every_autonomy_off_and_a_damaged_value_reads_as_all_off() {
+    let all = AutonomySettings { enabled: true, investigate: true, proactive: true, auto_message: true, auto_spawn: true, auto_kill: true, auto_create: true };
+    assert_eq!(all.effective(), all);
+    assert_eq!(AutonomySettings { enabled: false, ..all }.effective(), AutonomySettings::default());
+    let m = Memory::open_in_memory().unwrap();
+    m.conn.lock().unwrap().execute("INSERT INTO jarvis_settings VALUES ('autonomy', 'not json')", []).unwrap();
+    assert_eq!(m.settings(), AutonomySettings::default());
+    // Fields added later default to off when an older value lacks them.
+    m.conn.lock().unwrap().execute("UPDATE jarvis_settings SET value = '{\"enabled\":true}'", []).unwrap();
+    assert_eq!(m.settings(), AutonomySettings { enabled: true, ..Default::default() });
+}

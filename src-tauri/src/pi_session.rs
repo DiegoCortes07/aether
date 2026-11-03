@@ -461,10 +461,47 @@ fn capitalize(s: &str) -> String {
 
 /// One-line description of a tool call. Never reads file contents or prompt text.
 fn describe_args(args: &Value) -> Option<String> {
-    ["command", "path", "file_path", "filePath", "pattern", "query", "url"]
+    let raw = ["command", "path", "file_path", "filePath", "pattern", "query", "url"]
         .iter()
-        .find_map(|k| args.get(*k)?.as_str())
-        .map(|s| truncate(s.lines().next().unwrap_or(""), MAX_DETAIL_CHARS))
+        .find_map(|k| args.get(*k)?.as_str())?;
+    let base = truncate(raw.lines().next().unwrap_or(""), MAX_DETAIL_CHARS);
+    if args.get("command").is_none() {
+        if let Some(delta) = diff_stat_args(args) {
+            return Some(truncate(&format!("{base} ({delta})"), MAX_DETAIL_CHARS));
+        }
+    }
+    Some(base)
+}
+
+fn line_count(s: &str) -> usize {
+    if s.is_empty() { 0 } else { s.lines().count().max(1) }
+}
+
+fn diff_stat_args(args: &Value) -> Option<String> {
+    let old = args.get("oldText").or_else(|| args.get("old_string")).and_then(Value::as_str);
+    let new = args.get("newText").or_else(|| args.get("new_string")).and_then(Value::as_str);
+    if let (Some(o), Some(n)) = (old, new) {
+        return Some(format!("+{}/-{}", line_count(n), line_count(o)));
+    }
+    if let Some(edits) = args.get("edits").and_then(Value::as_array) {
+        let mut added = 0usize;
+        let mut removed = 0usize;
+        for e in edits.iter().take(50) {
+            if let Some(n) = e.get("newText").or_else(|| e.get("new_string")).and_then(Value::as_str) {
+                added += line_count(n);
+            }
+            if let Some(o) = e.get("oldText").or_else(|| e.get("old_string")).and_then(Value::as_str) {
+                removed += line_count(o);
+            }
+        }
+        if added > 0 || removed > 0 {
+            return Some(format!("+{added}/-{removed}"));
+        }
+    }
+    if let Some(content) = args.get("content").and_then(Value::as_str) {
+        return Some(format!("+{}", line_count(content)));
+    }
+    None
 }
 
 fn truncate(s: &str, max: usize) -> String {

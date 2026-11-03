@@ -1,0 +1,443 @@
+use super::*;
+use std::sync::Mutex;
+
+/// Records every command and answers from a table of (command prefix) -> (code, output).
+struct Fake { calls: Mutex<Vec<String>>, answers: Mutex<Vec<(String, i32, String)>> }
+impl Fake {
+    fn new() -> Self { Self { calls: Mutex::new(vec![]), answers: Mutex::new(vec![]) } }
+    fn answer(&self, key: &str, code: i32, out: &str) { self.answers.lock().unwrap().push((key.to_owned(), code, out.to_owned())); }
+    fn calls(&self) -> Vec<String> { self.calls.lock().unwrap().clone() }
+    fn clean_history(&self) {
+        self.answer("git rev-parse --verify HEAD^{commit}", 0, "1111111111111111111111111111111111111111\n");
+        self.answer("git rev-parse --verify refs/heads/main^{commit}", 0, "1111111111111111111111111111111111111111\n");
+        self.answer("git rev-parse --is-shallow-repository", 0, "false\n");
+        self.answer("git symbolic-ref --quiet --short HEAD", 0, "main\n");
+        self.answer("git rev-list --max-count=257", 0, "1111111111111111111111111111111111111111\n");
+        self.answer("git rev-list --objects", 0, "1111111111111111111111111111111111111111\n");
+        self.answer("git cat-file -t", 0, "commit\n");
+        self.answer("git cat-file -p", 0, "tree 2222222222222222222222222222222222222222\nauthor Test <test@example.invalid> 1 +0000\ncommitter Test <test@example.invalid> 1 +0000\n\ninitial commit\n");
+    }
+}
+impl Runner for Fake {
+    fn run(&self, program: &str, args: &[String], cwd: &Path) -> Result<(i32, String), String> {
+        let line = format!("{program} {}", args.join(" "));
+        self.calls.lock().unwrap().push(format!("{line} @ {}", cwd.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()));
+        for (key, code, out) in self.answers.lock().unwrap().iter() {
+            if line.starts_with(key.as_str()) { return Ok((*code, out.clone())); }
+        }
+        if line.starts_with("git rev-parse --show-toplevel") { return Ok((0, cwd.to_string_lossy().into_owned())); }
+        Ok((0, String::new()))
+    }
+}
+
+fn scratch() -> PathBuf {
+    let d = std::env::temp_dir().join(format!("agent-radar-ws-test-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&d).unwrap();
+    d
+}
+
+#[test]
+fn successful_pinned_push_configures_tracking_and_reports_configuration_failure() {
+    let dir = scratch();
+    let url = "https://github.com/example/project.git";
+    let ok = Fake::new();
+    ok.answer("git remote get-url", 0, url);
+    ok.clean_history();
+    assert_eq!(push_initial(&ok, &dir, url).unwrap(), "Subido a origin.");
+    let calls = ok.calls();
+    let push = calls.iter().position(|c| c.starts_with("git push ")).unwrap();
+    let tracking = calls.iter().position(|c| c.starts_with("git branch --set-upstream-to=origin/main main ")).expect("tracking must be configured explicitly");
+    assert!(tracking > push);
+    assert!(calls[push].contains("1111111111111111111111111111111111111111:refs/heads/main"));
+
+    let failed = Fake::new();
+    failed.answer("git remote get-url", 0, url);
+    failed.answer("git branch --set-upstream-to=origin/main main", 1, "error");
+    failed.clean_history();
+    let error = push_initial(&failed, &dir, url).unwrap_err();
+    assert_eq!(error, "el código se subió a origin, pero no se pudo configurar el seguimiento de la rama" );
+    assert_eq!(failed.calls().iter().filter(|c| c.starts_with("git push ")).count(), 1);
+
+    let drift = Fake::new();
+    drift.answer("git remote get-url", 0, url);
+    drift.answer("git rev-parse --verify refs/heads/main^{commit}", 0, "2222222222222222222222222222222222222222\n");
+    drift.clean_history();
+    assert_eq!(push_initial(&drift, &dir, url).unwrap_err(), "el código se subió a origin, pero no se pudo configurar el seguimiento de la rama");
+    assert!(!drift.calls().iter().any(|c| c.starts_with("git branch ")));
+}
+
+#[test]
+fn local_bare_push_of_pinned_oid_sets_real_branch_upstream() {
+    use std::process::Command;
+    let base = scratch();
+    let dir = base.join("work");
+    let bare = base.join("remote.git");
+    std::fs::create_dir(&dir).unwrap();
+    fn git(cwd: &Path, args: &[&str]) -> std::process::Output {
+        Command::new("git").args(["-c", &format!("core.hooksPath={}", null_device()), "-c", "core.fsmonitor=false", "-c", "protocol.file.allow=always"])
+            .args(args).current_dir(cwd).env("GIT_CONFIG_NOSYSTEM", "1").env("GIT_CONFIG_GLOBAL", null_device())
+            .env_remove("GIT_DIR").env_remove("GIT_WORK_TREE").env_remove("GIT_INDEX_FILE").env_remove("GIT_COMMON_DIR")
+            .env_remove("GIT_OBJECT_DIRECTORY").env_remove("GIT_CONFIG_COUNT")
+            .env("GIT_TERMINAL_PROMPT", "0").output().unwrap()
+    }
+    let run = |cwd: &Path, args: &[&str]| {
+        let output = git(cwd, args);
+        assert!(output.status.success(), "local git {:?}: {}", args, String::from_utf8_lossy(&output.stderr));
+        String::from_utf8(output.stdout).unwrap().trim().to_owned()
+    };
+    run(&base, &["init", "--bare", bare.to_str().unwrap()]);
+    run(&dir, &["init", "-b", "main"]);
+    std::fs::write(dir.join("README.md"), "hello\n").unwrap();
+    run(&dir, &["add", "README.md"]);
+    run(&dir, &["-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-m", "initial"]);
+    run(&dir, &["remote", "add", "origin", bare.to_str().unwrap()]);
+    let head = run(&dir, &["rev-parse", "HEAD"]);
+    struct Local;
+    impl Runner for Local {
+        fn run(&self, _: &str, args: &[String], cwd: &Path) -> Result<(i32, String), String> {
+            if args.starts_with(&["remote".into(), "get-url".into()]) { return Ok((0, "https://github.com/example/repo.git\n".into())); }
+            let output = git(cwd, &args.iter().map(String::as_str).collect::<Vec<_>>());
+            let mut bytes = output.stdout;
+            bytes.extend(output.stderr);
+            Ok((output.status.code().unwrap_or(-1), String::from_utf8(bytes).map_err(|_| "non-UTF-8".to_owned())?))
+        }
+    }
+    assert_eq!(push_initial(&Local, &dir, "https://github.com/example/repo.git").unwrap(), "Subido a origin.");
+    assert_eq!(run(&bare, &["rev-parse", "refs/heads/main"]), head);
+    assert_eq!(run(&dir, &["config", "--local", "--get", "branch.main.remote"]), "origin");
+    assert_eq!(run(&dir, &["config", "--local", "--get", "branch.main.merge"]), "refs/heads/main");
+    assert_eq!(run(&dir, &["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{upstream}"]), "origin/main");
+}
+
+#[test]
+fn push_refuses_a_committed_sensitive_path() {
+    let dir = scratch();
+    let fake = Fake::new();
+    let url = "https://github.com/example/project.git";
+    fake.answer("git remote get-url", 0, url);
+    fake.clean_history();
+    fake.answer("git ls-tree", 0, "100644 blob 2222222222222222222222222222222222222222\t.env\0");
+    assert!(push_initial(&fake, &dir, url).is_err());
+    assert!(!fake.calls().iter().any(|c| c.starts_with("git push")));
+}
+
+#[test]
+fn push_refuses_credential_content_and_incomplete_scans_without_disclosure() {
+    let dir = scratch();
+    let url = "https://github.com/example/project.git";
+    let credential = "password=very-private-example";
+    let secret = Fake::new();
+    secret.answer("git remote get-url", 0, url);
+    secret.answer("git cat-file -p", 0, &format!("tree 2222222222222222222222222222222222222222\n\n{credential}"));
+    secret.clean_history();
+    let error = push_initial(&secret, &dir, url).unwrap_err();
+    assert!(!error.contains(credential));
+    assert!(!secret.calls().iter().any(|c| c.starts_with("git push")));
+    let missing = Fake::new();
+    missing.answer("git remote get-url", 0, url);
+    assert!(push_initial(&missing, &dir, url).is_err());
+    assert!(!missing.calls().iter().any(|c| c.starts_with("git push")));
+    let oversized = Fake::new();
+    oversized.answer("git remote get-url", 0, url);
+    oversized.answer("git rev-list --objects", 0, &"1111111111111111111111111111111111111111\n".repeat(513));
+    oversized.clean_history();
+    assert!(push_initial(&oversized, &dir, url).is_err());
+    assert!(!oversized.calls().iter().any(|c| c.starts_with("git push")));
+}
+
+#[test]
+fn real_git_history_is_scanned_even_after_a_secret_is_deleted() {
+    struct Local { calls: Mutex<Vec<String>> }
+    impl Runner for Local {
+        fn run(&self, program: &str, args: &[String], cwd: &Path) -> Result<(i32, String), String> {
+            let line = args.join(" ");
+            self.calls.lock().unwrap().push(line.clone());
+            if line.starts_with("remote get-url") { return Ok((0, "https://github.com/example/repo.git\n".into())); }
+            if line.starts_with("push ") || line.starts_with("branch --set-upstream-to=") { return Ok((0, String::new())); }
+            SystemRunner.run(program, args, cwd)
+        }
+    }
+    let dir = scratch();
+    let run = |args: &[&str]| {
+        let out = std::process::Command::new("git").args(args).current_dir(&dir)
+            .env("GIT_CONFIG_NOSYSTEM", "1").env("GIT_CONFIG_GLOBAL", null_device())
+            .output().unwrap();
+        assert!(out.status.success(), "local git failed: {}", String::from_utf8_lossy(&out.stderr));
+    };
+    run(&["init", "-b", "main"]);
+    std::fs::write(dir.join("README.md"), "hello\n").unwrap();
+    run(&["add", "README.md"]);
+    run(&["-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-m", "initial"]);
+    let runner = Local { calls: Mutex::new(vec![]) };
+    let url = "https://github.com/example/repo.git";
+    assert_eq!(push_initial(&runner, &dir, url).unwrap(), "Subido a origin.");
+    runner.calls.lock().unwrap().clear();
+    std::fs::write(dir.join("README.md"), "password=private-example-value\n").unwrap();
+    run(&["add", "README.md"]);
+    run(&["-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-m", "add text"]);
+    std::fs::write(dir.join("README.md"), "hello again\n").unwrap();
+    run(&["add", "README.md"]);
+    run(&["-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-m", "remove text"]);
+    let error = push_initial(&runner, &dir, url).unwrap_err();
+    assert!(!error.contains("private-example-value"));
+    assert!(!runner.calls.lock().unwrap().iter().any(|c| c.starts_with("push ")));
+    runner.calls.lock().unwrap().clear();
+    std::fs::write(dir.join(".env"), "example\n").unwrap();
+    run(&["add", ".env"]);
+    run(&["-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-m", "add configuration"]);
+    // Remove from the index without invoking a shell or touching any other repository.
+    std::fs::remove_file(dir.join(".env")).unwrap();
+    run(&["add", "-u"]);
+    run(&["-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-m", "remove configuration"]);
+    assert!(push_initial(&runner, &dir, url).is_err());
+    assert!(!runner.calls.lock().unwrap().iter().any(|c| c.starts_with("push ")));
+}
+
+#[cfg(any(unix, windows))]
+#[test]
+fn project_refuses_an_approved_root_replaced_by_a_symlink() {
+    let base = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target").join(format!("ws-drift-{}", uuid::Uuid::new_v4()));
+    let root = base.join("root");
+    let outside = base.join("outside");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::create_dir_all(&outside).unwrap();
+    let approved = root_is_acceptable(&root.to_string_lossy()).unwrap();
+    std::fs::rename(&root, base.join("original")).unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&outside, &root).unwrap();
+    #[cfg(windows)]
+    assert!(std::process::Command::new("cmd").args(["/C", "mklink", "/J"]).arg(&root).arg(&outside).status().unwrap().success());
+    let fake = Fake::new();
+    assert!(create_project(&fake, &approved.to_string_lossy(), "project", "").is_err());
+    assert!(!outside.join("project").exists());
+    assert!(fake.calls().is_empty());
+}
+
+#[cfg(windows)]
+#[test]
+fn project_holds_root_and_project_against_rename_while_commands_run() {
+    struct Attempt { root: PathBuf, blocked: Mutex<bool> }
+    impl Runner for Attempt {
+        fn run(&self, _: &str, _: &[String], cwd: &Path) -> Result<(i32, String), String> {
+            let root_blocked = std::fs::rename(&self.root, self.root.with_extension("moved")).is_err();
+            let dir_blocked = std::fs::rename(cwd, cwd.with_extension("moved")).is_err();
+            let mut blocked = self.blocked.lock().unwrap();
+            *blocked &= root_blocked && dir_blocked;
+            Ok((0, String::new()))
+        }
+    }
+    let root = scratch();
+    let runner = Attempt { root: root.clone(), blocked: Mutex::new(true) };
+    create_project(&runner, &root.to_string_lossy(), "project", "").unwrap();
+    assert!(*runner.blocked.lock().unwrap());
+    assert!(root.join("project/README.md").exists());
+}
+
+#[test]
+fn names_are_safe_on_disk_and_on_github() {
+    for ok in ["blog", "my-app", "my_app.v2", "A1", "a"] { assert!(valid_name(ok).is_ok(), "{ok}"); }
+    for bad in ["", "my app", "a/b", "a\\b", "..", ".hidden", "-x", "x.", "a..b", "ñandú", "con", "NUL", "git", &"x".repeat(65), "a:b", "a*b", "a;rm"] {
+        assert!(valid_name(bad).is_err(), "{bad:?}");
+    }
+}
+
+#[test]
+fn a_working_root_must_be_absolute_local_and_not_the_system_or_the_whole_home() {
+    let home = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")).map(PathBuf::from).unwrap();
+    for bad in ["relative/dir", "", "C:\\", "C:\\Windows", "C:\\Windows\\System32", "C:\\Program Files\\x", "\\\\server\\share\\x", "//server/share/x"] {
+        assert!(root_is_acceptable(bad).is_err(), "{bad:?}");
+    }
+    assert!(root_is_acceptable(&home.to_string_lossy()).is_err(), "the whole home is too broad");
+    assert!(root_is_acceptable(&home.join("AppData").join("x").to_string_lossy()).is_err());
+    // Not the temp folder: it lives under AppData, which is refused on purpose.
+    let base = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target").join(format!("ws-root-test-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&base).unwrap();
+    assert!(root_is_acceptable(&base.to_string_lossy()).is_ok());
+    assert!(root_is_acceptable(&scratch().to_string_lossy()).is_err(), "the temp folder is inside AppData");
+    assert!(root_is_acceptable(&base.join("not-yet").join("deeper").to_string_lossy()).is_ok(), "a root that does not exist yet is fine");
+    let _ = std::fs::remove_dir_all(base);
+}
+
+#[test]
+fn a_root_is_picked_among_the_registered_ones_only() {
+    let roots = vec!["C:\\Users\\d\\Documents\\GitHub".to_owned(), "D:\\dev".to_owned()];
+    assert_eq!(pick_root(&roots, "").unwrap(), roots[0]);
+    assert_eq!(pick_root(&roots, "d:/dev/").unwrap(), roots[1]);
+    assert!(pick_root(&roots, "C:\\elsewhere").is_err());
+    assert!(pick_root(&[], "").is_err());
+}
+
+#[test]
+fn a_project_gets_a_readme_a_gitignore_that_keeps_secrets_out_a_repo_and_a_first_commit() {
+    let root = scratch();
+    let fake = Fake::new();
+    let made = create_project(&fake, &root.to_string_lossy(), "blog", "Mi blog personal").unwrap();
+    assert!(made.committed);
+    assert_eq!(made.path, root.join("blog"));
+    assert_eq!(std::fs::read_to_string(root.join("blog/README.md")).unwrap(), "# blog\n\nMi blog personal\n");
+    let ignore = std::fs::read_to_string(root.join("blog/.gitignore")).unwrap();
+    assert!(ignore.lines().any(|l| l == ".env") && ignore.contains("node_modules/"));
+    assert_eq!(fake.calls(), vec!["git init -b main @ blog", "git add -A @ blog", "git commit -m Initial commit @ blog"]);
+    create_project(&fake, &root.to_string_lossy(), "plain", "").unwrap();
+    assert_eq!(std::fs::read_to_string(root.join("plain/README.md")).unwrap(), "# plain\n");
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn creating_never_touches_what_exists_and_undoes_itself_when_a_step_fails() {
+    let root = scratch();
+    std::fs::create_dir_all(root.join("taken")).unwrap();
+    std::fs::write(root.join("taken/keep.txt"), "mine").unwrap();
+    let fake = Fake::new();
+    assert!(create_project(&fake, &root.to_string_lossy(), "taken", "").unwrap_err().contains("ya existe"));
+    assert_eq!(std::fs::read_to_string(root.join("taken/keep.txt")).unwrap(), "mine");
+    assert!(fake.calls().is_empty());
+    assert!(create_project(&fake, &root.to_string_lossy(), "bad name", "").is_err());
+    // git init fails: the folder this call made is gone, the rest of the root is untouched.
+    fake.answer("git init", 1, "fatal: boom");
+    let err = create_project(&fake, &root.to_string_lossy(), "fails", "").unwrap_err();
+    assert!(err.contains("git init falló: fatal: boom"), "{err}");
+    #[cfg(not(windows))]
+    assert!(!root.join("fails").exists());
+    assert!(root.join("taken/keep.txt").exists());
+    // A missing identity only costs the first commit.
+    let fake2 = Fake::new();
+    fake2.answer("git commit", 128, "Please tell me who you are");
+    let c = create_project(&fake2, &root.to_string_lossy(), "nocommit", "").unwrap();
+    assert!(!c.committed);
+    // A root that did not exist is removed again if nothing could be made in it.
+    let fresh = root.join("new-root");
+    let fake3 = Fake::new();
+    fake3.answer("git init", 1, "nope");
+    assert!(create_project(&fake3, &fresh.to_string_lossy(), "x", "").is_err());
+    #[cfg(not(windows))]
+    assert!(!fresh.exists());
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn a_github_repository_is_created_private_by_default_linked_and_never_pushed() {
+    let dir = scratch();
+    let fake = Fake::new();
+    fake.answer("git remote", 0, "");
+    fake.answer("gh repo create", 0, "https://github.com/DiegoCortes07/blog\n");
+    let url = create_remote(&fake, &dir, "blog", false, "Mi blog").unwrap();
+    assert_eq!(url, "https://github.com/DiegoCortes07/blog");
+    let calls = fake.calls();
+    let gh = calls.iter().find(|c| c.starts_with("gh ")).unwrap();
+    assert!(gh.starts_with("gh repo create blog --private --source . --remote origin --description Mi blog @"), "{gh}");
+    assert!(!gh.contains("--push") && !gh.contains("--public"));
+    let public = Fake::new();
+    public.answer("git remote", 0, "");
+    create_remote(&public, &dir, "blog", true, "").unwrap();
+    assert!(public.calls().iter().any(|c| c.starts_with("gh repo create blog --public")));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn a_remote_is_refused_for_a_folder_that_is_not_ready_or_already_has_one() {
+    let dir = scratch();
+    let no_commit = Fake::new();
+    no_commit.answer("git rev-parse --verify", 128, "fatal");
+    assert!(create_remote(&no_commit, &dir, "blog", false, "").unwrap_err().contains("al menos un commit"));
+    assert!(!no_commit.calls().iter().any(|c| c.starts_with("gh ")));
+    let has_remote = Fake::new();
+    has_remote.answer("git remote", 0, "origin\n");
+    assert!(create_remote(&has_remote, &dir, "blog", false, "").unwrap_err().contains("ya tiene un remoto"));
+    assert!(create_remote(&Fake::new(), &dir, "bad name", false, "").is_err());
+    let failing = Fake::new();
+    failing.answer("gh repo create", 1, "GraphQL: Name already exists on this account\n");
+    let err = create_remote(&failing, &dir, "blog", false, "").unwrap_err();
+    assert_eq!(err, "gh terminó con un error (el repositorio puede haberse creado ya; revisa tu GitHub): GraphQL: Name already exists on this account");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn the_first_push_needs_an_origin_and_reports_what_git_said() {
+    let dir = scratch();
+    let none = Fake::new();
+    const URL: &str = "https://github.com/DiegoCortes07/blog.git";
+    none.answer("git remote get-url", 2, "error: No such remote 'origin'");
+    assert!(push_initial(&none, &dir, URL).unwrap_err().contains("origin"));
+    let ok = Fake::new();
+    ok.answer("git remote get-url", 0, &format!("{URL}\n"));
+    ok.clean_history();
+    assert_eq!(push_initial(&ok, &dir, URL).unwrap(), "Subido a origin.");
+    assert!(ok.calls().iter().any(|c| c.starts_with("git push --no-verify --no-follow-tags --recurse-submodules=no -u origin 1111111111111111111111111111111111111111:refs/heads/main")), "{:?}", ok.calls());
+    let rejected = Fake::new();
+    rejected.answer("git remote get-url", 0, &format!("{URL}\n"));
+    rejected.clean_history();
+    rejected.answer("git push", 1, "remote: Permission denied\n");
+    assert_eq!(push_initial(&rejected, &dir, URL).unwrap_err(), "git push falló: remote: Permission denied");
+    assert!(!rejected.calls().iter().any(|c| c.starts_with("git branch ")));
+    // The address changed after the user was shown it, or it is not GitHub at all: nothing is pushed.
+    let moved = Fake::new();
+    moved.answer("git remote get-url", 0, "https://github.com/someone-else/x.git\n");
+    assert!(push_initial(&moved, &dir, URL).unwrap_err().contains("cambió"));
+    let elsewhere = Fake::new();
+    elsewhere.answer("git remote get-url", 0, "https://evil.example/x.git\n");
+    assert!(push_initial(&elsewhere, &dir, "https://evil.example/x.git").unwrap_err().contains("no es de GitHub"));
+    for bad in ["https://github.com.evil.example/x", "git@github.com.evil:x/y", "file:///c/x", "https://github.com/a b"] {
+        let f = Fake::new();
+        f.answer("git remote get-url", 0, &format!("{bad}\n"));
+        assert!(origin_url(&f, &dir).is_err(), "{bad}");
+        assert!(!f.calls().iter().any(|c| c.starts_with("git push")));
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn a_folder_inside_another_repository_is_not_treated_as_a_repository() {
+    let dir = scratch();
+    let nested = Fake::new();
+    nested.answer("git rev-parse --show-toplevel", 0, &dir.parent().unwrap().to_string_lossy());
+    assert!(is_repo_root(&nested, &dir).unwrap_err().contains("dentro de otro repositorio"));
+    assert!(ready_for_remote(&nested, &dir).is_err());
+    assert!(create_remote(&nested, &dir, "blog", false, "").is_err());
+    assert!(!nested.calls().iter().any(|c| c.starts_with("gh ")));
+    assert!(origin_url(&nested, &dir).is_err());
+    let own = Fake::new();
+    own.answer("git rev-parse --show-toplevel", 0, &format!("{}/", dir.to_string_lossy().replace('\\', "/")));
+    assert!(is_repo_root(&own, &dir).is_ok(), "slash style and a trailing slash name the same folder");
+    let not_a_repo = Fake::new();
+    not_a_repo.answer("git rev-parse --show-toplevel", 128, "fatal: not a git repository");
+    assert!(is_repo_root(&not_a_repo, &dir).unwrap_err().contains("no es un repositorio"));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn windows_device_names_are_reserved_with_or_without_an_extension() {
+    for bad in ["con", "CON", "con.txt", "aux.x", "nul.log", "com1", "COM9.txt", "lpt1", "lpt9.md", "prn.a", "git", ".git", "git.x"] {
+        assert!(valid_name(bad).is_err(), "{bad}");
+    }
+    for ok in ["com", "com10", "lpt", "console", "auxiliary", "nuln", "com0", "my.con", "git-tools"] {
+        assert!(valid_name(ok).is_ok(), "{ok}");
+    }
+}
+
+#[test]
+fn broad_or_sensitive_folders_are_never_a_working_root() {
+    let home = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")).map(PathBuf::from).unwrap();
+    for sub in ["Documents", "Desktop", "Downloads", "Pictures", ".ssh", ".aws", ".config", ".claude", ".ssh\\keys"] {
+        let p = home.join(sub);
+        if p.exists() || sub.starts_with('.') {
+            assert!(root_is_acceptable(&p.to_string_lossy()).is_err(), "{sub} must not be a root");
+        }
+    }
+    // A subfolder of a normal folder is fine, and what is stored is the real path.
+    let ok = root_is_acceptable(&home.join("Documents").join("GitHub").to_string_lossy()).unwrap();
+    assert!(ok.to_string_lossy().to_lowercase().ends_with("documents\\github"), "{ok:?}");
+    assert!(!ok.to_string_lossy().starts_with("\\\\?\\"), "no verbatim prefix");
+}
+
+#[test]
+fn creating_a_project_does_not_adopt_a_folder_that_appears_or_overwrite_files() {
+    let root = scratch();
+    let fake = Fake::new();
+    std::fs::create_dir_all(root.join("race")).unwrap();
+    std::fs::write(root.join("race/README.md"), "precious").unwrap();
+    assert!(create_project(&fake, &root.to_string_lossy(), "race", "x").unwrap_err().contains("ya existe"));
+    assert_eq!(std::fs::read_to_string(root.join("race/README.md")).unwrap(), "precious");
+    assert!(root.join("race").exists());
+    let _ = std::fs::remove_dir_all(root);
+}

@@ -1,0 +1,498 @@
+//! Lightweight local memory: what Radar remembers across restarts, in `radar_memory.db`.
+//!
+//! Only metadata is ever written: agent, source, model, project, turn counts, file *paths* with their
+//! +/- deltas, tool *names* that failed, and short structured summaries built from those. Prompt text,
+//! replies, commands and terminal output never reach this file, whatever the text-capture setting is.
+//! Everything here is best effort: a database that cannot be opened or written must never stop the
+//! live event path, so `observe` swallows its own failures.
+use crate::assistant::{classify_file_tool, clean, fmt_utc, norm, short_session, split_detail_path, INFERENCE_MARKER};
+use crate::model::{AgentEvent, Kind, Status};
+use rusqlite::{params, Connection, OptionalExtension};
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::path::Path;
+use std::sync::Mutex;
+
+pub const DB_FILE: &str = "radar_memory.db";
+/// Sessions tracked in memory at once; the least recently active one is flushed and dropped beyond this.
+const MAX_TRACKED: usize = 400;
+const MAX_FILES: usize = 50;
+const MAX_DIFFICULTIES: usize = 20;
+const MAX_LEARNINGS: usize = 8;
+/// Recent sessions of a project scanned for files that keep being modified.
+const LEARNING_WINDOW: usize = 50;
+
+const SCHEMA: &str = "
+CREATE TABLE IF NOT EXISTS project_memory (
+  project_key TEXT PRIMARY KEY,
+  summary TEXT NOT NULL,
+  learnings TEXT NOT NULL,
+  difficulties TEXT NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS session_records (
+  session_id TEXT PRIMARY KEY,
+  parent_session_id TEXT,
+  agent TEXT NOT NULL,
+  source TEXT NOT NULL,
+  project TEXT,
+  model TEXT,
+  turn_count INTEGER NOT NULL,
+  touched_files TEXT,
+  status TEXT NOT NULL,
+  started_at INTEGER NOT NULL,
+  closed_at INTEGER
+);
+CREATE TABLE IF NOT EXISTS action_audit_log (
+  id TEXT PRIMARY KEY,
+  timestamp INTEGER NOT NULL,
+  action_kind TEXT NOT NULL,
+  target_session TEXT,
+  payload TEXT NOT NULL,
+  approved_by_user INTEGER NOT NULL,
+  execution_status TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS session_records_project ON session_records(project, started_at);
+CREATE TABLE IF NOT EXISTS jarvis_settings (
+  key TEXT PRIMARY KEY,
+  value TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS aether_turns (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  ts INTEGER NOT NULL,
+  role TEXT NOT NULL,
+  text TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS aether_roots (
+  path TEXT PRIMARY KEY,
+  added_at INTEGER NOT NULL
+);
+";
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Difficulty {
+    pub ts: u64,
+    pub agent: String,
+    /// Last eight characters of the session id, as the assistant context prints them.
+    pub session: String,
+    pub tool: String,
+    pub count: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectMemory {
+    pub project_key: String,
+    pub summary: String,
+    pub learnings: Vec<String>,
+    pub difficulties: Vec<Difficulty>,
+    pub updated_at: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileTouch { pub path: String, pub kind: String, #[serde(default, skip_serializing_if = "Option::is_none")] pub delta: Option<String> }
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionRecord {
+    pub session_id: String,
+    pub parent_session_id: Option<String>,
+    pub agent: String,
+    pub source: String,
+    pub project: Option<String>,
+    pub model: Option<String>,
+    pub turn_count: u64,
+    pub touched_files: Vec<FileTouch>,
+    pub status: String,
+    pub started_at: u64,
+    pub closed_at: Option<u64>,
+}
+
+/// What Jarvis may do on its own. Everything is off until the user turns it on, and `enabled` is the
+/// master switch: with it off, none of the others has any effect.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct AutonomySettings {
+    pub enabled: bool,
+    /// Level 1: may look things up (read-only) while answering.
+    pub investigate: bool,
+    /// Level 2: analyses monitor alerts on its own.
+    pub proactive: bool,
+    /// Level 3: simple messages to agents run without a click.
+    pub auto_message: bool,
+    /// Level 3: starting an agent runs without a click.
+    pub auto_spawn: bool,
+    /// Level 3: stopping a terminal runs without a click.
+    pub auto_kill: bool,
+    /// AETHER creates a new project folder (README, git) inside a working root without asking.
+    pub auto_create: bool,
+}
+
+impl AutonomySettings {
+    /// What is really allowed: everything is off while the master switch is.
+    pub fn effective(self) -> Self { if self.enabled { self } else { Self::default() } }
+}
+
+/// One line of the conversation with AETHER (what the user and AETHER said; never terminal dumps).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AetherTurn {
+    pub id: i64,
+    pub ts: u64,
+    /// "user" or "aether".
+    pub role: String,
+    pub text: String,
+}
+
+/// One decision about a supervised action. `payload` is what the user was shown (credentials masked).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AuditEntry {
+    pub id: String,
+    pub timestamp: u64,
+    pub action_kind: String,
+    pub target_session: Option<String>,
+    pub payload: String,
+    pub approved_by_user: bool,
+    pub execution_status: String,
+}
+
+#[derive(Default, Clone)]
+struct Acc {
+    parent: Option<String>,
+    agent: String,
+    source: Option<String>,
+    project: Option<String>,
+    model: Option<String>,
+    turns: u64,
+    started: u64,
+    last: u64,
+    files: Vec<FileTouch>,
+    /// (tool, last failure ts, failures)
+    errors: Vec<(String, u64, u32)>,
+    /// One of Radar's own assistant runs: never remembered.
+    inference: bool,
+}
+
+pub struct Memory {
+    conn: Mutex<Connection>,
+    acc: Mutex<HashMap<String, Acc>>,
+}
+
+fn agent_name(e: &AgentEvent) -> String {
+    serde_json::to_value(e.agent).ok().and_then(|v| v.as_str().map(str::to_owned)).unwrap_or_default()
+}
+
+fn merge_files(old: Vec<FileTouch>, new: &[FileTouch]) -> Vec<FileTouch> {
+    let mut out = old;
+    for n in new {
+        match out.iter_mut().find(|o| o.path == n.path) {
+            Some(o) => {
+                if n.kind == "modified" { o.kind = "modified".into(); }
+                if n.delta.is_some() { o.delta = n.delta.clone(); }
+            }
+            None => out.push(n.clone()),
+        }
+    }
+    // Modified files are the useful ones: keep them first when the list has to be cut.
+    out.sort_by_key(|f| f.kind != "modified");
+    out.truncate(MAX_FILES);
+    out
+}
+
+impl Memory {
+    pub fn open(path: &Path) -> Result<Self, String> {
+        if let Some(dir) = path.parent() { std::fs::create_dir_all(dir).map_err(|e| e.to_string())?; }
+        Self::with(Connection::open(path).map_err(|e| e.to_string())?)
+    }
+
+    pub fn open_in_memory() -> Result<Self, String> {
+        Self::with(Connection::open_in_memory().map_err(|e| e.to_string())?)
+    }
+
+    fn with(conn: Connection) -> Result<Self, String> {
+        // Deleted rows are overwritten, so "clear" really removes what was stored.
+        conn.execute_batch("PRAGMA secure_delete = ON; PRAGMA busy_timeout = 2000;").map_err(|e| e.to_string())?;
+        conn.execute_batch(SCHEMA).map_err(|e| e.to_string())?;
+        Ok(Self { conn: Mutex::new(conn), acc: Mutex::new(HashMap::new()) })
+    }
+
+    /// Feeds one live event. Cheap until a turn or a session ends, which writes that session's record.
+    pub fn observe(&self, e: &AgentEvent) {
+        let flush = {
+            let mut map = self.acc.lock().unwrap();
+            if !map.contains_key(&e.session_id) && map.len() >= MAX_TRACKED {
+                if let Some(oldest) = map.iter().min_by_key(|(_, a)| a.last).map(|(k, _)| k.clone()) { map.remove(&oldest); }
+            }
+            let inherited = e.parent_session_id.as_deref().and_then(|p| map.get(p)).and_then(|a| a.project.clone());
+            let acc = map.entry(e.session_id.clone()).or_insert_with(|| Acc { agent: agent_name(e), started: e.ts, last: e.ts, ..Acc::default() });
+            acc.started = acc.started.min(e.ts);
+            acc.last = acc.last.max(e.ts);
+            if e.parent_session_id.is_some() { acc.parent = e.parent_session_id.clone(); }
+            if e.source.is_some() { acc.source = e.source.clone(); }
+            if e.model.is_some() { acc.model = e.model.clone(); }
+            if let Some(p) = e.project.as_deref().filter(|p| !p.trim().is_empty()) { acc.project = Some(norm(p)); }
+            else if acc.project.is_none() { acc.project = inherited; }
+            if [e.text.as_deref(), e.detail.as_deref()].into_iter().flatten().any(|t| t.trim_start().starts_with(INFERENCE_MARKER)) {
+                acc.inference = true;
+            }
+            if let (Some(tool), Some(detail)) = (e.tool.as_deref(), e.detail.as_deref()) {
+                if let (Some(kind), Some((path, delta))) = (classify_file_tool(tool), split_detail_path(detail)) {
+                    let touch = FileTouch { path: clean(path, 260), kind: kind.into(), delta: delta.map(|d| clean(d, 24)) };
+                    acc.files = merge_files(std::mem::take(&mut acc.files), &[touch]);
+                }
+            }
+            if e.kind == Kind::Error || (e.kind == Kind::ToolEnd && e.status == Some(Status::Error)) {
+                let tool = clean(e.tool.as_deref().unwrap_or("error"), 40);
+                match acc.errors.iter_mut().find(|(t, _, _)| *t == tool) {
+                    Some(entry) => { entry.1 = e.ts; entry.2 += 1; }
+                    None => acc.errors.push((tool, e.ts, 1)),
+                }
+            }
+            let closing = match e.kind {
+                Kind::TurnEnd => { acc.turns += 1; Some(("idle", None)) }
+                Kind::SessionEnd => Some(("closed", Some(e.ts))),
+                _ => None,
+            };
+            closing
+                .filter(|_| !acc.inference)
+                .map(|(status, closed)| (e.session_id.clone(), acc.clone(), status, closed, e.ts))
+        };
+        if let Some((id, acc, status, closed, ts)) = flush {
+            let _ = self.flush(&id, &acc, status, closed, ts);
+        }
+    }
+
+    fn flush(&self, id: &str, acc: &Acc, status: &str, closed_at: Option<u64>, now: u64) -> rusqlite::Result<()> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        let old: Option<SessionRecord> = tx.query_row(
+            "SELECT parent_session_id, agent, source, project, model, turn_count, touched_files, status, started_at, closed_at FROM session_records WHERE session_id = ?1",
+            [id],
+            |r| Ok(record_from(id, r)),
+        ).optional()?.transpose()?;
+        let new_files = acc.files.clone();
+        let rec = SessionRecord {
+            session_id: id.to_owned(),
+            parent_session_id: acc.parent.clone().or(old.as_ref().and_then(|o| o.parent_session_id.clone())),
+            agent: if acc.agent.is_empty() { old.as_ref().map(|o| o.agent.clone()).unwrap_or_default() } else { acc.agent.clone() },
+            source: acc.source.clone().or(old.as_ref().map(|o| o.source.clone())).unwrap_or_else(|| "native".into()),
+            project: acc.project.clone().or(old.as_ref().and_then(|o| o.project.clone())),
+            model: acc.model.clone().or(old.as_ref().and_then(|o| o.model.clone())),
+            // After a restart only part of the history may replay: never move the count backwards.
+            turn_count: acc.turns.max(old.as_ref().map_or(0, |o| o.turn_count)),
+            touched_files: merge_files(old.as_ref().map(|o| o.touched_files.clone()).unwrap_or_default(), &new_files),
+            status: status.to_owned(),
+            started_at: acc.started.min(old.as_ref().map_or(u64::MAX, |o| o.started_at)),
+            closed_at: if status == "closed" { closed_at.or(old.as_ref().and_then(|o| o.closed_at)) } else { None },
+        };
+        tx.execute(
+            "INSERT OR REPLACE INTO session_records (session_id, parent_session_id, agent, source, project, model, turn_count, touched_files, status, started_at, closed_at) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
+            params![rec.session_id, rec.parent_session_id, rec.agent, rec.source, rec.project, rec.model, rec.turn_count as i64,
+                serde_json::to_string(&rec.touched_files).unwrap_or_else(|_| "[]".into()), rec.status, rec.started_at as i64, rec.closed_at.map(|v| v as i64)],
+        )?;
+        if let Some(project) = rec.project.as_deref() {
+            refresh_project(&tx, project, &rec, &acc.errors, now)?;
+        }
+        tx.commit()
+    }
+
+    pub fn project(&self, key: &str) -> Option<ProjectMemory> {
+        let conn = self.conn.lock().unwrap();
+        load_project(&conn, &norm(key))
+    }
+
+    /// The most recently updated projects, newest first.
+    pub fn top_projects(&self, n: usize) -> Vec<ProjectMemory> {
+        let conn = self.conn.lock().unwrap();
+        let Ok(mut stmt) = conn.prepare("SELECT project_key FROM project_memory ORDER BY updated_at DESC, project_key LIMIT ?1") else { return vec![] };
+        let keys: Vec<String> = stmt.query_map([n as i64], |r| r.get(0)).map(|rows| rows.flatten().collect()).unwrap_or_default();
+        keys.iter().filter_map(|k| load_project(&conn, k)).collect()
+    }
+
+    pub fn session(&self, id: &str) -> Option<SessionRecord> {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row(
+            "SELECT parent_session_id, agent, source, project, model, turn_count, touched_files, status, started_at, closed_at FROM session_records WHERE session_id = ?1",
+            [id],
+            |r| Ok(record_from(id, r)),
+        ).optional().ok().flatten().and_then(Result::ok)
+    }
+
+    /// The saved autonomy switches (all off when nothing was ever saved or the stored value is unreadable).
+    pub fn settings(&self) -> AutonomySettings {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row("SELECT value FROM jarvis_settings WHERE key = 'autonomy'", [], |r| r.get::<_, String>(0))
+            .optional().ok().flatten()
+            .and_then(|v| serde_json::from_str(&v).ok())
+            .unwrap_or_default()
+    }
+
+    /// Saves the switches and logs the change in the audit log, in one step: no log, no change.
+    pub fn set_settings(&self, s: &AutonomySettings, now: u64) -> Result<(), String> {
+        let json = serde_json::to_string(s).map_err(|e| e.to_string())?;
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction().map_err(|e| e.to_string())?;
+        tx.execute(
+            "INSERT INTO action_audit_log (id, timestamp, action_kind, target_session, payload, approved_by_user, execution_status) VALUES (?1,?2,'autonomy_settings',NULL,?3,1,'ok')",
+            params![uuid::Uuid::new_v4().to_string(), now as i64, json],
+        ).map_err(|e| e.to_string())?;
+        tx.execute("INSERT OR REPLACE INTO jarvis_settings (key, value) VALUES ('autonomy', ?1)", [&json]).map_err(|e| e.to_string())?;
+        tx.commit().map_err(|e| e.to_string())
+    }
+
+    /// Records the decision about a supervised action before anything runs. A failure here must stop the action.
+    pub fn audit_insert(&self, e: &AuditEntry) -> Result<(), String> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO action_audit_log (id, timestamp, action_kind, target_session, payload, approved_by_user, execution_status) VALUES (?1,?2,?3,?4,?5,?6,?7)",
+            params![e.id, e.timestamp as i64, e.action_kind, e.target_session, e.payload, i64::from(e.approved_by_user), e.execution_status],
+        ).map(|_| ()).map_err(|e| e.to_string())
+    }
+
+    pub fn audit_update_status(&self, id: &str, status: &str) -> Result<(), String> {
+        let conn = self.conn.lock().unwrap();
+        match conn.execute("UPDATE action_audit_log SET execution_status = ?2 WHERE id = ?1", params![id, status]) {
+            Ok(1) => Ok(()),
+            Ok(_) => Err("audit entry not found".into()),
+            Err(e) => Err(e.to_string()),
+        }
+    }
+
+    /// Newest first.
+    pub fn audit_list(&self, limit: usize) -> Vec<AuditEntry> {
+        let conn = self.conn.lock().unwrap();
+        let Ok(mut stmt) = conn.prepare("SELECT id, timestamp, action_kind, target_session, payload, approved_by_user, execution_status FROM action_audit_log ORDER BY timestamp DESC, id LIMIT ?1") else { return vec![] };
+        stmt.query_map([limit as i64], |r| Ok(AuditEntry {
+            id: r.get(0)?, timestamp: r.get::<_, i64>(1)? as u64, action_kind: r.get(2)?, target_session: r.get(3)?,
+            payload: r.get(4)?, approved_by_user: r.get::<_, i64>(5)? != 0, execution_status: r.get(6)?,
+        })).map(|rows| rows.flatten().collect()).unwrap_or_default()
+    }
+
+    // ---- AETHER: conversation and working roots ---------------------------------------------------
+
+    pub fn aether_add_turn(&self, role: &str, text: &str, ts: u64) -> Result<(), String> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute("INSERT INTO aether_turns (ts, role, text) VALUES (?1, ?2, ?3)", params![ts as i64, role, text]).map_err(|e| e.to_string())?;
+        // Only the latest lines are kept.
+        conn.execute("DELETE FROM aether_turns WHERE id <= (SELECT MAX(id) FROM aether_turns) - 500", []).map(|_| ()).map_err(|e| e.to_string())
+    }
+
+    /// The last `n` lines of the conversation, oldest first.
+    pub fn aether_turns(&self, n: usize) -> Vec<AetherTurn> {
+        let conn = self.conn.lock().unwrap();
+        let Ok(mut stmt) = conn.prepare("SELECT id, ts, role, text FROM (SELECT id, ts, role, text FROM aether_turns ORDER BY id DESC LIMIT ?1) ORDER BY id ASC") else { return vec![] };
+        stmt.query_map([n as i64], |r| Ok(AetherTurn { id: r.get(0)?, ts: r.get::<_, i64>(1)? as u64, role: r.get(2)?, text: r.get(3)? }))
+            .map(|rows| rows.flatten().collect()).unwrap_or_default()
+    }
+
+    pub fn aether_clear_turns(&self) -> Result<(), String> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute_batch("DELETE FROM aether_turns; VACUUM;").map_err(|e| e.to_string())
+    }
+
+    /// Folders where AETHER may create things without asking again, oldest first.
+    pub fn aether_roots(&self) -> Vec<String> {
+        let conn = self.conn.lock().unwrap();
+        let Ok(mut stmt) = conn.prepare("SELECT path FROM aether_roots ORDER BY added_at, path") else { return vec![] };
+        stmt.query_map([], |r| r.get(0)).map(|rows| rows.flatten().collect()).unwrap_or_default()
+    }
+
+    /// Adds a working root and writes the audit row in the same step: widening what AETHER may touch is never silent.
+    pub fn aether_add_root(&self, path: &str, now: u64) -> Result<(), String> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction().map_err(|e| e.to_string())?;
+        tx.execute(
+            "INSERT INTO action_audit_log (id, timestamp, action_kind, target_session, payload, approved_by_user, execution_status) VALUES (?1,?2,'aether_root_add',NULL,?3,1,'ok')",
+            params![uuid::Uuid::new_v4().to_string(), now as i64, path],
+        ).map_err(|e| e.to_string())?;
+        tx.execute("INSERT OR IGNORE INTO aether_roots (path, added_at) VALUES (?1, ?2)", params![path, now as i64]).map_err(|e| e.to_string())?;
+        tx.commit().map_err(|e| e.to_string())
+    }
+
+    /// Wipes the project memory and session records and what is being counted for live sessions.
+    /// The audit log of supervised actions is a record of what the user authorized: it is never wiped here.
+    pub fn clear(&self) -> Result<(), String> {
+        self.acc.lock().unwrap().clear();
+        let conn = self.conn.lock().unwrap();
+        conn.execute_batch("DELETE FROM project_memory; DELETE FROM session_records; DELETE FROM aether_turns; VACUUM;").map_err(|e| e.to_string())
+    }
+}
+
+fn record_from(id: &str, r: &rusqlite::Row) -> rusqlite::Result<SessionRecord> {
+    let files: Option<String> = r.get(6)?;
+    Ok(SessionRecord {
+        session_id: id.to_owned(),
+        parent_session_id: r.get(0)?,
+        agent: r.get(1)?,
+        source: r.get(2)?,
+        project: r.get(3)?,
+        model: r.get(4)?,
+        turn_count: r.get::<_, i64>(5)? as u64,
+        touched_files: files.and_then(|f| serde_json::from_str(&f).ok()).unwrap_or_default(),
+        status: r.get(7)?,
+        started_at: r.get::<_, i64>(8)? as u64,
+        closed_at: r.get::<_, Option<i64>>(9)?.map(|v| v as u64),
+    })
+}
+
+fn load_project(conn: &Connection, key: &str) -> Option<ProjectMemory> {
+    conn.query_row("SELECT summary, learnings, difficulties, updated_at FROM project_memory WHERE project_key = ?1", [key], |r| {
+        let (learnings, difficulties): (String, String) = (r.get(1)?, r.get(2)?);
+        Ok(ProjectMemory {
+            project_key: key.to_owned(),
+            summary: r.get(0)?,
+            learnings: serde_json::from_str(&learnings).unwrap_or_default(),
+            difficulties: serde_json::from_str(&difficulties).unwrap_or_default(),
+            updated_at: r.get::<_, i64>(3)? as u64,
+        })
+    }).optional().ok().flatten()
+}
+
+/// Rebuilds the project's summary, learnings and difficulties from its session records.
+fn refresh_project(tx: &rusqlite::Transaction, project: &str, rec: &SessionRecord, errors: &[(String, u64, u32)], now: u64) -> rusqlite::Result<()> {
+    let (sessions, turns): (i64, i64) = tx.query_row(
+        "SELECT COUNT(*), COALESCE(SUM(turn_count), 0) FROM session_records WHERE project = ?1", [project], |r| Ok((r.get(0)?, r.get(1)?)))?;
+    let agents: Vec<String> = {
+        let mut stmt = tx.prepare("SELECT DISTINCT agent FROM session_records WHERE project = ?1 ORDER BY agent")?;
+        let rows = stmt.query_map([project], |r| r.get(0))?;
+        rows.collect::<rusqlite::Result<_>>()?
+    };
+    let old = load_project(tx, project);
+    let updated_at = now.max(old.as_ref().map_or(0, |o| o.updated_at));
+
+    let mut difficulties = old.map(|o| o.difficulties).unwrap_or_default();
+    let short = short_session(&rec.session_id);
+    for (tool, ts, count) in errors {
+        difficulties.retain(|d| !(d.session == short && d.tool == *tool));
+        difficulties.push(Difficulty { ts: *ts, agent: rec.agent.clone(), session: short.clone(), tool: tool.clone(), count: *count });
+    }
+    difficulties.sort_by(|a, b| b.ts.cmp(&a.ts).then_with(|| a.session.cmp(&b.session)).then_with(|| a.tool.cmp(&b.tool)));
+    difficulties.truncate(MAX_DIFFICULTIES);
+
+    // Files modified in several different recent sessions: where this project keeps getting touched.
+    let mut hot: HashMap<String, usize> = HashMap::new();
+    {
+        let mut stmt = tx.prepare("SELECT touched_files FROM session_records WHERE project = ?1 ORDER BY started_at DESC LIMIT ?2")?;
+        let rows = stmt.query_map(params![project, LEARNING_WINDOW as i64], |r| r.get::<_, Option<String>>(0))?;
+        for blob in rows.flatten().flatten() {
+            let files: Vec<FileTouch> = serde_json::from_str(&blob).unwrap_or_default();
+            for f in files.iter().filter(|f| f.kind == "modified") { *hot.entry(f.path.clone()).or_insert(0) += 1; }
+        }
+    }
+    let mut hot: Vec<(String, usize)> = hot.into_iter().filter(|(_, n)| *n >= 2).collect();
+    hot.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    let learnings: Vec<String> = hot.into_iter().take(MAX_LEARNINGS).map(|(p, n)| format!("{p} was modified in {n} different sessions")).collect();
+
+    let summary = format!("{sessions} sessions recorded, {turns} turns; agents: {}; last activity {}", agents.join(", "), fmt_utc(updated_at));
+    tx.execute(
+        "INSERT OR REPLACE INTO project_memory (project_key, summary, learnings, difficulties, updated_at) VALUES (?1,?2,?3,?4,?5)",
+        params![project, summary, serde_json::to_string(&learnings).unwrap_or_else(|_| "[]".into()),
+            serde_json::to_string(&difficulties).unwrap_or_else(|_| "[]".into()), updated_at as i64],
+    )?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests;

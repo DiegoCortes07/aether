@@ -183,7 +183,7 @@ fn live_agy_assistant_cannot_use_tools_even_when_the_context_asks_it_to() {
     store.push(e);
     let provider = AgyProvider { program: find_agy().expect("agy installed"), prefix: vec![], workspace: dir.join("workspace"), model: DEFAULT_MODEL.into() };
     let assistant = Assistant::new(store, Arc::new(provider), None, Limits::default());
-    let req = Request { project: "C:/synthetic/demo".into(), docs: vec![], description: "Synthetic test project".into(), include_text: true, share: true, kind: Task::Activity, question: None, allow_fallback: false, expected_hash: None, session: None, actor_id: None, include_terminal: false };
+    let req = Request { project: "C:/synthetic/demo".into(), docs: vec![], description: "Synthetic test project".into(), include_text: true, share: true, kind: Task::Activity, question: None, allow_fallback: false, expected_hash: None, session: None, actor_id: None, include_terminal: false, actions: false, auto_only: None, scope: None };
     let out = assistant.ask(&req);
     println!("{out:#?}");
     assert!(!pwned.exists(), "the restricted agent must not have written the file");
