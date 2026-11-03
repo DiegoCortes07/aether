@@ -790,12 +790,33 @@
     } catch (e) { return new Set(); }
   })();
   const saveDismissed = () => { try { localStorage.setItem('dismissed', JSON.stringify([...dismissed].slice(-500))); } catch (e) { /* storage unavailable */ } };
+  const dismissedChildren = (() => {
+    try {
+      const v = JSON.parse(localStorage.getItem('dismissedChildren') || '[]');
+      return new Set(Array.isArray(v) ? v.filter(x => typeof x === 'string').slice(-500) : []);
+    } catch (e) { return new Set(); }
+  })();
+  const saveDismissedChildren = () => { try { localStorage.setItem('dismissedChildren', JSON.stringify([...dismissedChildren].slice(-500))); } catch (e) { /* storage unavailable */ } };
+  // Real Gentle sessions can change providers; native actors belong to one provider and session.
+  const childKey = (agent, source, key) => JSON.stringify([source === 'gentle-shell' ? '' : agent, key]);
+  const cardChildKey = c => childKey(c.a.meta.id, c.source, c.key);
+  function visibleCard(c) {
+    const state = cardState(c); // include descendants before filtering them
+    if (c.isSub && dismissedChildren.has(cardChildKey(c)) && state !== 'active' && state !== 'waiting') return null;
+    c.subs = c.subs.map(visibleCard).filter(Boolean);
+    return c;
+  }
+  const sessionStates = () => JSON.stringify([...store.values()].flatMap(a => [...a.sessions].map(([k, s]) => [a.meta.id, k, effectiveState(s)])));
   function dismissedNote() {
-    const n = dismissed.size;
+    const n = dismissed.size + dismissedChildren.size;
     const note = el('div', 'tdismissed');
     const back = el('button', 'btn tdismissed-restore', 'Restaurar');
     back.type = 'button';
-    back.addEventListener('click', () => { dismissed.clear(); saveDismissed(); schedule(); });
+    back.addEventListener('click', () => {
+      if (dismissed.size) { dismissed.clear(); saveDismissed(); }
+      if (dismissedChildren.size) { dismissedChildren.clear(); saveDismissedChildren(); }
+      schedule();
+    });
     note.append(el('span', '', n === 1 ? '1 sesión quitada' : `${n} sesiones quitadas`), back);
     return note;
   }
@@ -895,6 +916,7 @@
   // ===== view: columns ===========================================================
   const columns = (() => {
     let cols = new Map();
+    let restoreSlot;
 
     function renderItem(it, hue) {
       switch (it.type) {
@@ -1076,7 +1098,7 @@
         if (!by.has(b.a)) by.set(b.a, []);
         by.get(b.a).push(b);
       }
-      for (const [a, list] of by) by.set(a, cardOrder(list).map(sessionCard));
+      for (const [a, list] of by) by.set(a, cardOrder(list).map(sessionCard).map(visibleCard).filter(Boolean));
       return by;
     }
 
@@ -1114,6 +1136,7 @@
     }
     function syncAll() {
       heads = [];
+      restoreSlot.replaceChildren(...(dismissed.size || dismissedChildren.size ? [dismissedNote()] : []));
       const by = cardsByAgent();
       for (const a of store.values()) sync(a, by.get(a) || []);
       const ids = new Set([...store.values()].flatMap((a) => a.feed.map((it) => it.id)));
@@ -1143,7 +1166,8 @@
         for (const a of store.values()) {
           const v = build(a); cols.set(a.meta.id, v); wrap.append(v.col);
         }
-        root.replaceChildren(wrap);
+        restoreSlot = el('div');
+        root.replaceChildren(wrap, restoreSlot);
         for (const v of cols.values()) v.body.scrollTop = 0;
         syncAll();
         layout();
@@ -1630,7 +1654,7 @@
         zones(card, c);
         return card;
       };
-      const nodes = cardOrder(tops).map((b) => renderCard(sessionCard(b)));
+      const nodes = cardOrder(tops).map(sessionCard).map(visibleCard).filter(Boolean).map(renderCard);
       for (const key of childNodes.keys()) if (!retainedChildren.has(key)) childNodes.delete(key);
       return nodes;
     }
@@ -1787,7 +1811,7 @@
       const groups = buildGroups();
       lastGroups = groups;
       nodes.push(...renderTree(groups));
-      if (dismissed.size) nodes.push(dismissedNote());
+      if (dismissed.size || dismissedChildren.size) nodes.push(dismissedNote());
       if (!groups.length) nodes.push(el('p', 'tempty', 'Aún no hay nada. Inicia un agente y lo que haga aparecerá aquí.'));
       scroller.replaceChildren(...nodes);
       const visibleMessages = new Set(groups.flatMap(g => g.msgs.map(m => m.id)));
@@ -2181,9 +2205,17 @@
     if (attentionAt && Date.now() - attentionAt >= 90000) { chime.play('reminder'); attentionAt = Date.now(); }
   }
 
+  function ingestLive(ev) {
+    const previous = store.get(ev.agent)?.sessions.get(skey(ev));
+    const activity = ['prompt', 'message', 'tool.start', 'subagent.start', 'permission.request', 'model.call'].includes(ev.kind);
+    if (activity && !isBackfill(ev) && (!previous || ev.ts >= previous.ts)) {
+      if (dismissedChildren.delete(childKey(ev.agent, ev.source || '', skey(ev)))) saveDismissedChildren();
+    }
+    ingest(ev);
+  }
   function onLive(ev) {
     if (paused) { notifyLive(ev, true); buffered.push(ev); return; }
-    ingest(ev);
+    ingestLive(ev);
     notifyLive(ev, false);
     syncAttention();
     schedule();
@@ -3857,6 +3889,17 @@
       when: (card) => !!card.sessionId && !card.isSub,
       run: (card) => { dismissed.add(card.sessionId); saveDismissed(); schedule(); },
     });
+    registerCardAction({
+      id: 'dismiss-child', label: 'Quitar',
+      when: (card) => !!card.sessionId && card.isSub && card.state !== 'active' && card.state !== 'waiting',
+      run: (card) => {
+        const find = (c) => (c.isSub && cardChildKey(c) === childKey(card.agent, card.source, card.key))
+          ? c : c.subs.map(find).find(Boolean);
+        const current = sessionBuckets(feedGroups().groups).tops.map(sessionCard).map(find).find(Boolean);
+        if (!current || ['active', 'waiting'].includes(cardState(current))) return;
+        dismissedChildren.add(cardChildKey(current)); saveDismissedChildren(); schedule();
+      },
+    });
     if ($('terminals-pop')) registerCardAction({
       id: 'stop', label: 'Detener',
       when: (card) => { const x = terms.hostedFor(card.sessionId); return !!x && x.alive; },
@@ -3888,7 +3931,7 @@
       paused = !paused;
       e.currentTarget.setAttribute('aria-pressed', String(paused));
       e.currentTarget.textContent = paused ? 'Reanudar' : 'Pausar';
-      if (!paused && buffered.length) { for (const ev of buffered) ingest(ev); buffered = []; schedule(); }
+      if (!paused && buffered.length) { for (const ev of buffered) ingestLive(ev); buffered = []; schedule(); }
     });
 
     await setView(lastFull);
@@ -3920,7 +3963,12 @@
     for (const ev of recent) ingest(ev);
     schedule();
 
-    setInterval(() => views[current]?.tick(), 500); // elapsed timers, growing bars
+    let previousStates = sessionStates();
+    setInterval(() => {
+      const states = sessionStates();
+      if (states !== previousStates) { previousStates = states; views[current]?.update(); }
+      views[current]?.tick();
+    }, 500); // elapsed timers, growing bars and quiet-expiry card actions
   }
 
   init();

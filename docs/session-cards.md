@@ -32,6 +32,11 @@ tarjeta: solo sigue el final si ya estabas ahí. Columnas muestra las mismas tar
 Gentle Shell con un padre observado aparece solo dentro de la tarjeta de ese padre, incluso entre proveedores;
 los hijos sin padre observado conservan su propia tarjeta.
 
+**Quitar** oculta un subagente individual cuando está inactivo y ninguno de sus descendientes trabaja o espera una respuesta.
+No borra archivos, eventos ni contadores, y no detiene procesos. La ocultación se conserva al reiniciar; **Restaurar**
+recupera las tarjetas quitadas. La nueva actividad en vivo vuelve a mostrar al subagente; el historial anterior no lo hace.
+La acción de quitar una sesión principal conserva su comportamiento anterior.
+
 Otras funciones añaden botones al encabezado de las tarjetas mediante `registerCardAction({id, label, when(card), run(card)})`
 (también `window.radarCardActions.register`). `card` es
 `{key, agent, sessionId, parentSessionId, project, isSub, actor, actorId, source, state, finished}`.

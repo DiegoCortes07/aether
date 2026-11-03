@@ -411,8 +411,10 @@ test('Quitar hides a session and its sub-agents, remembers it, and Restaurar bri
     ev({ sessionId: 'two', kind: 'prompt', text: 'second task', ts: T - 2000 }),
   ]);
   assert.equal(cards(app).length, 2);
-  assert.equal(quitar(app).length, 2, 'one Quitar per top-level card; sub-agent cards have none');
-  const first = quitar(app).find(b => { let n = b.parentNode; while (n && !has(n, 'scard')) n = n.parentNode; return n && n.textContent.includes('first task'); });
+  const rootActions = quitar(app).filter(b => b.dataset.action === 'dismiss');
+  assert.equal(rootActions.length, 2, 'one Quitar per top-level card');
+  assert.equal(quitar(app).filter(b => b.dataset.action === 'dismiss-child').length, 1, 'inactive child has its own action');
+  const first = rootActions.find(b => { let n = b.parentNode; while (n && !has(n, 'scard')) n = n.parentNode; return n && n.textContent.includes('first task'); });
   first.handlers.click(); await flushDraw(app);
   assert.equal(cards(app).length, 1, 'the session is gone from the view');
   assert.doesNotMatch(app.view.textContent, /first task|child of one/);
@@ -423,6 +425,7 @@ test('Quitar hides a session and its sub-agents, remembers it, and Restaurar bri
   note.querySelector('.tdismissed-restore').handlers.click(); await flushDraw(app);
   assert.equal(cards(app).length, 2, 'Restaurar brings it back');
   assert.deepEqual(JSON.parse(app.store.dismissed), []);
+  assert.equal(app.store.dismissedChildren, undefined, 'restoring a root does not write child state');
 });
 
 test('a removed session stays hidden after a restart, and a new session is unaffected', async () => {
