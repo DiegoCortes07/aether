@@ -2844,13 +2844,22 @@
       try { await fetchPreview(p, buildReq(p, 'summary'), my); } catch (e) { if (my === p.token) p.error = errorOf(e); }
       if (my === p.token) render(p);
     }
-    /** Hablar: write to the card's own live terminal. `keep` is the message to log (none for lone keys). */
+    // A TUI agent (Claude Code, Codex...) treats text that arrives together with its Enter as a paste, so the Enter
+    // becomes a line break instead of a send. The Enter travels as its own write, a moment after the text.
+    const SUBMIT_DELAY_MS = 150;
+    const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+    /** Hablar: write to the card's own live terminal. `data` is one write or a list of writes sent in order, a moment
+     *  apart. `keep` is the message to log (none for lone keys). */
     async function say(p, data, keep, note) {
       const target = sayTarget(p); // looked up at send time: never a terminal chosen earlier
       if (!target || p.sayBusy || !data) return false;
       p.sayBusy = true; p.sayError = null; p.sayNote = ''; render(p);
       try {
-        await terms.write(target.id, data);
+        const writes = Array.isArray(data) ? data : [data];
+        for (let i = 0; i < writes.length; i++) {
+          if (i) await sleep(SUBMIT_DELAY_MS);
+          await terms.write(target.id, writes[i]);
+        }
       } catch (e) {
         const msg = e && typeof e === 'object' && e.message ? str(e.message) : str(e);
         p.sayBusy = false; p.sayError = { text: 'No se pudo escribir en la terminal.', message: clip(msg, 300) };
@@ -2866,7 +2875,7 @@
       const text = p.u.sayInput.value;
       if (!text.trim() || !sayTarget(p)) return;
       const sent = text.replace(/\r\n?/g, '\n'); // a line break inside the message is a new line for the agent, not a send
-      if (await say(p, `${sent}\r`, sent.trim(), 'Enviado.') && p.u.sayInput.value === text) { p.u.sayInput.value = ''; grow(p.u.sayInput); render(p); }
+      if (await say(p, [sent, '\r'], sent.trim(), 'Enviado.') && p.u.sayInput.value === text) { p.u.sayInput.value = ''; grow(p.u.sayInput); render(p); }
     }
     function setMode(p, mode) {
       if (p.mode === mode) return;
@@ -3076,7 +3085,7 @@
       const text = p.cu.ta.value;
       if (!text.trim() || !sayTarget(p)) return;
       const sent = text.replace(/\r\n?/g, '\n');
-      if (await say(p, `${sent}\r`, sent.trim(), 'Enviado.') && p.cu.ta.value === text) { p.cu.ta.value = ''; grow(p.cu.ta); renderCompose(p); }
+      if (await say(p, [sent, '\r'], sent.trim(), 'Enviado.') && p.cu.ta.value === text) { p.cu.ta.value = ''; grow(p.cu.ta); renderCompose(p); }
     }
 
     function wipeRow(p) {

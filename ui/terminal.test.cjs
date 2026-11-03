@@ -617,6 +617,18 @@ const sendSay = async (app, panel, value) => {
 };
 const writes = app => app.named('term_write').map(c => c.args);
 
+test('Hablar sends the Enter as a separate write after the text, so a TUI submits instead of treating it as a paste', async () => {
+  const app = await start({ events: RESUME_EVENTS, sessions: HOSTED });
+  await app.cards();
+  const panel = await openSay(app, 'prompt alive');
+  const input = inside(panel(), 'say-input'); input.value = 'revisa esto'; fire(input, 'input');
+  await app.click(inside(panel(), 'say-send'));
+  await settle();
+  assert.deepEqual(writes(app), [{ id: 'h1', data: b64('revisa esto') }], 'the text goes first, alone, with no Enter attached');
+  app.flush(); await settle();
+  assert.deepEqual(writes(app), [{ id: 'h1', data: b64('revisa esto') }, { id: 'h1', data: b64('\r') }], 'the Enter follows on its own');
+});
+
 test('Hablar writes the message plus a carriage return to the hosted terminal of that card, as base64', async () => {
   const app = await start({ events: RESUME_EVENTS, sessions: HOSTED });
   await app.cards();
@@ -625,7 +637,7 @@ test('Hablar writes the message plus a carriage return to the hosted terminal of
   assert.equal(inside(panel(), 'ask-consent-box').checked, false, 'no consent is needed, and none is ticked');
   assert.equal(inside(panel(), 'say-send').disabled, true, 'nothing to send yet');
   await sendSay(app, panel, 'ejecuta los tests');
-  assert.deepEqual(writes(app), [{ id: 'h1', data: b64('ejecuta los tests\r') }]);
+  assert.deepEqual(writes(app), [{ id: 'h1', data: b64('ejecuta los tests') }, { id: 'h1', data: b64('\r') }]);
   assert.equal(inside(panel(), 'say-input').value, '', 'the input is cleared after sending');
   const entry = allInside(panel(), 'ask-entry');
   assert.equal(entry.length, 1);
@@ -642,7 +654,7 @@ test('Hablar keeps UTF-8 intact, sends on Enter, and Escape closes the panel as 
   const input = inside(panel(), 'say-input'); input.value = 'añade ✓ tests 🙂';
   pressKey(input, 'Enter');
   await redrawAll(app);
-  assert.deepEqual(writes(app), [{ id: 'h1', data: b64('añade ✓ tests 🙂\r') }]);
+  assert.deepEqual(writes(app), [{ id: 'h1', data: b64('añade ✓ tests 🙂') }, { id: 'h1', data: b64('\r') }]);
   pressKey(inside(panel(), 'say-input'), 'Escape');
   await redrawAll(app);
   assert.equal(sayPanel(app, 'prompt alive'), undefined);
@@ -724,7 +736,7 @@ test('each card writes only to its own terminal, and a sub-agent never writes in
   const parent = await openSay(app, 'prompt parent');
   await sendSay(app, parent, 'para el padre');
   await sendSay(app, alive, 'para el vivo');
-  assert.deepEqual(writes(app), [{ id: 'h5', data: b64('para el padre\r') }, { id: 'h1', data: b64('para el vivo\r') }]);
+  assert.deepEqual(writes(app), [{ id: 'h5', data: b64('para el padre') }, { id: 'h5', data: b64('\r') }, { id: 'h1', data: b64('para el vivo') }, { id: 'h1', data: b64('\r') }]);
   // The Claude sub-agent card lives inside the parent session: it has no terminal of its own.
   const inChild = n => { let c = n.parentNode; while (c && !cls(c, 'thread-child')) c = c.parentNode; return !!c && c.textContent.includes('prompt child'); };
   const sub = walk(app.ids.view).find(n => cls(n, 'sc-act') && n.textContent === 'Preguntar' && inChild(n));
@@ -736,7 +748,7 @@ test('each card writes only to its own terminal, and a sub-agent never writes in
   const sp2 = walk(app.ids.view).find(n => cls(n, 'sc-ask') && inChild(n));
   assert.match(inside(sp2, 'say-none').textContent, /subagente/);
   assert.equal(inside(sp2, 'say-send').disabled, true);
-  assert.equal(writes(app).length, 2);
+  assert.equal(writes(app).length, 4, 'two messages, each as its text followed by its own Enter');
 });
 
 // ---- the message bar: always at the bottom of a card, no need to open Preguntar ----------------
@@ -759,7 +771,7 @@ test('a live hosted card has a message bar at its bottom, without opening Pregun
   assert.equal(inCompose(app, 'prompt alive', 'compose-go').disabled, false);
   assert.equal(keyEv(ta, 'Enter'), true, 'Enter sends instead of adding a line');
   await redrawAll(app);
-  assert.deepEqual(writes(app), [{ id: 'h1', data: b64('continúa con la tarea 2\r') }]);
+  assert.deepEqual(writes(app), [{ id: 'h1', data: b64('continúa con la tarea 2') }, { id: 'h1', data: b64('\r') }]);
   assert.equal(inCompose(app, 'prompt alive', 'compose-ta').value, '', 'cleared after sending');
   assert.equal(app.named('assistant_preview').length + app.named('assistant_ask').length, 0, 'nothing goes to the provider');
 });
@@ -775,7 +787,7 @@ test('Shift+Enter adds a new line and never sends; multi-line messages keep thei
   assert.equal(writes(app).length, 0, 'nothing was sent');
   ta.value = 'a\r\nb\nc'; fire(ta, 'input');
   keyEv(ta, 'Enter'); await redrawAll(app);
-  assert.deepEqual(writes(app), [{ id: 'h1', data: b64('a\nb\nc\r') }], 'line breaks travel as LF, then Enter sends');
+  assert.deepEqual(writes(app), [{ id: 'h1', data: b64('a\nb\nc') }, { id: 'h1', data: b64('\r') }], 'line breaks travel as LF, then Enter sends');
 });
 
 test('the bar keeps a draft across redraws and is the same node', async () => {
@@ -829,7 +841,7 @@ test('Preguntar and Hablar inputs are multi-line too: Shift+Enter is a new line 
   assert.equal(app.named('assistant_preview').length, 0, 'Shift+Enter in Preguntar asks nothing');
   assert.equal(keyEv(say, 'Enter'), true);
   await redrawAll(app);
-  assert.deepEqual(writes(app), [{ id: 'h1', data: b64('hola\r') }]);
+  assert.deepEqual(writes(app), [{ id: 'h1', data: b64('hola') }, { id: 'h1', data: b64('\r') }]);
 });
 
 test('in the terminal view Shift+Enter types a line feed (a new line in Claude Code, Codex and OpenCode), Enter stays Enter', async () => {
