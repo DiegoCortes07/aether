@@ -1,7 +1,7 @@
 {
-  "name": "agent-radar",
+  "name": "aether",
   "version": "1.0.0",
-  "description": "Una aplicación de escritorio que muestra, en tiempo real, lo que hace cada agente de programación con IA de tu equipo: qué agente está activo, cuándo se ejecutó, qué herramienta o llamada al modelo hizo y cómo terminó.",
+  "description": "Aether: Centro de mando de escritorio y orquestador Jarvis residente para agentes de programación con IA (Claude Code, OpenAI Codex, OpenCode, Antigravity CLI)",
   "main": "index.js",
   "directories": {
     "doc": "docs"
@@ -12,16 +12,27 @@
   },
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/DiegoCortes07/agent-radar.git"
+    "url": "git+https://github.com/DiegoCortes07/aether.git"
   },
-  "keywords": [],
+  "keywords": [
+    "aether",
+    "ai-agents",
+    "orchestrator",
+    "jarvis",
+    "claude-code",
+    "codex",
+    "opencode",
+    "antigravity",
+    "tauri",
+    "rust"
+  ],
   "author": "",
   "license": "ISC",
   "type": "commonjs",
   "bugs": {
-    "url": "https://github.com/DiegoCortes07/agent-radar/issues"
+    "url": "https://github.com/DiegoCortes07/aether/issues"
   },
-  "homepage": "https://github.com/DiegoCortes07/agent-radar#readme",
+  "homepage": "https://github.com/DiegoCortes07/aether#readme",
   "dependencies": {
     "fzstd": "^0.1.1"
   }

@@ -1,220 +1,185 @@
-# Agent Radar
+# Aether
 
-Una aplicación de escritorio que muestra, en tiempo real, lo que hace cada agente de programación con IA de tu equipo:
-qué agente está activo, cuándo se ejecutó, qué herramienta o llamada al modelo hizo y cómo terminó.
+**Centro de mando de escritorio y orquestador Jarvis residente para tus agentes de programación con IA.**
 
-Agentes objetivo (todos usados mediante **suscripciones**, no claves de API):
+Aether es una aplicación de escritorio de alto rendimiento (construida en **Rust** y **Tauri 2**) que unifica, observa y orquesta en tiempo real a tus agentes de programación con IA (**Claude Code**, **OpenAI Codex CLI**, **OpenCode**, **Antigravity CLI** y **Gentle Shell**).
 
-| Agente | Suscripción | Canal de observación |
-|---|---|---|
-| Claude Code | Claude Pro | Hooks + transcripciones locales |
-| Codex CLI | ChatGPT Plus | `notify` / hooks / OTel + archivos de sesión locales |
-| OpenCode | cualquiera | API nativa v2 de sesión/contexto a través de la CLI instalada |
-| Antigravity CLI (`agy`) | Google AI Pro | Transcripciones JSONL nativas, de forma pasiva |
-| Gentle AI / Gentle Shell | n/a (configurador / espacio de trabajo Pi) | Visible a través de los agentes que configura |
+En el centro de la experiencia habita **AETHER**: una entidad de IA inspirada en Jarvis con presencia visual propia, un **modelo de mundo intrínseco en tiempo real** (sabe qué hace cada agente, qué archivos tocaron, qué herramientas fallaron y qué alertas existen sin necesidad de armar contexto a mano), capacidad de control por texto y voz (**Push-to-Talk**), y herramientas autónomas supervisadas para crear workspaces, inicializar repositorios y arrancar agentes con tareas iniciales bajo estrictas políticas de seguridad.
 
-## Estado
+---
 
-La observación nativa de solicitudes y respuestas está conectada a Hilo junto con los hooks y las sesiones locales.
-Las comprobaciones de integración sintéticas pasan; la aceptación en vivo en el escritorio sigue pendiente.
-Consulta [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) para el diseño y
-[docs/RESEARCH.md](docs/RESEARCH.md) para lo que se sabe (y lo que aún no está verificado) de cada agente.
+## ¿Qué es Aether?
 
-## Ejecutarla
+Cuando trabajas con múltiples agentes de IA en paralelo, las terminales se dispersan, el contexto se fragmenta y pierdes la noción de qué está ejecutando cada modelo, cuánta cuota de tu plan te queda o si algún agente se quedó esperando permisos o en un bucle de errores.
 
-Requisitos: Rust 1.99+, `cargo install tauri-cli --locked`, MSVC Build Tools, WebView2.
+Aether resuelve esto combinando cuatro capacidades clave en un único espacio local:
+
+1. **AETHER (La Entidad Residente / Jarvis):** Una interfaz inmersiva con un universo visual 2D animado en pixel art donde habita AETHER y orbitan los agentes activos de tus proyectos. Con solo hablarle o escribirle, AETHER entiende el estado global del sistema, investiga fallos, arranca nuevos agentes o crea repositorios locales y remotos en GitHub.
+2. **Observación Multi-Agente en Tiempo Real (Vista Hilo):** Una línea de tiempo unificada que captura de forma pasiva y sin proxies lo que cada agente envía, piensa, ejecuta y responde, reflejando el árbol jerárquico completo de subagentes y herramientas.
+3. **Monitor de Cuotas y Límites de Suscripción:** Seguimiento en vivo de las ventanas de uso de 5 horas y semanales (Claude Code y Codex), con alertas tempranas si tu ritmo actual consumirá la cuota antes de que se reinicie la ventana.
+4. **Host de Terminales Alojadas Persistentes (ConPTY):** Terminales Windows integradas cuyos procesos sobreviven si cierras o recargas la interfaz gráfica de Aether, detectando automáticamente qué agentes se ejecutan en su interior.
+
+---
+
+## Capacidades Principales
+
+### 1. AETHER: Tu Asistente Global y Orquestador
+
+AETHER cuenta con su propia pantalla en la aplicación (`data-view="aether"`), diseñada como una interfaz viva:
+
+- **Universo Visual y Galaxia Pixel-Art:** Un lienzo 2D con nebulosa púrpura, estrellas titilantes y órbitas dinámicas. En el centro reside la entidad AETHER; a su alrededor orbitan los agentes activos de tu equipo identificados por sus colores de marca distintivos.
+- **Modelo de Mundo Intrínseco (Zero-Prompt Context):** AETHER mantiene actualizado un resumen de 4-6k caracteres del estado del mundo que se inyecta automáticamente en cada turno de conversación. No tienes que adjuntar archivos ni explicarle qué pasó: AETHER ya sabe quién está activo, en qué repositorio trabaja, qué alertas hay y qué herramientas fallaron recientemente.
+- **Control por Voz y Texto:** Barra de interacción conversacional rápida. Soporta interacción por texto y **Push-to-Talk** con síntesis de voz, con detección automática de capacidades del sistema (se desactiva de forma honesta si el WebView2 no dispone de reconocimiento de voz).
+- **Acciones y Herramientas Supervisadas:**
+  - **Workspaces y Proyectos:** Crea carpetas de proyectos dentro de tus raíces autorizadas (por defecto `Documents/GitHub`) e inicializa repositorios Git (`git init`).
+  - **Gestión de GitHub Remoto:** Crea repositorios remotos en GitHub vinculados a tu cuenta mediante tu sesión local autenticada de `gh` CLI (privados por defecto).
+  - **Arranque y Control de Agentes:** Inicia agentes (`claude`, `codex`, `opencode`, `agy`, `gentle-shell`) asignándoles una instrucción inicial en el workspace indicado, o detiene sesiones en ejecución.
+  - **Investigación Profunda:** Lee archivos, consulta salidas de terminales, inspecciona diferencias de código y recupera dificultades previas guardadas en la memoria del proyecto.
+- **Autonomía con Frenos Inviolables:**
+  - **Bucle de herramientas acotado:** Máximo 6 pasos por turno de razonamiento para evitar ciclos infinitos.
+  - **Interruptores de autonomía:** Interruptor maestro y permisos granulares en el cajón de ajustes (por defecto desactivados).
+  - **Confirmaciones en Chat:** Respuestas simples «sí» / «no» evaluadas por el motor nativo en Rust, nunca confiadas a la interpretación del LLM.
+  - **Frase de Máxima Seguridad (`AUTORIZO PELIGRO`):** Acciones críticas (como el primer push a GitHub o acciones de alto riesgo) requieren escribir literalmente la frase de seguridad. **Las acciones peligrosas nunca pueden autorizarse por voz.**
+  - **Protección de Secretos:** Archivos de credenciales (`.env`, `.git/credentials`, claves SSH, tokens) están bloqueados de raíz tanto para lectura como para escritura.
+  - **Auditoría Permanente:** Registro SQLite inmutable que documenta cada acción solicitada, ejecutada o rechazada.
+
+### 2. Observación de Agentes y Vista Hilo
+
+Agent Hilo ofrece una visión consolidada estilo `git log --graph` de la actividad del equipo:
+
+| Agente | Suscripción | Canal de Observación | Capacidades Detectadas |
+|---|---|---|---|
+| **Claude Code** | Claude Pro | Hooks HTTP locales + transcripciones JSONL | Mensajes, bloques de pensamiento, llamadas a herramientas con duración, árbol completo de subagentes en paralelo y esfuerzo reportado. |
+| **OpenAI Codex CLI** | ChatGPT Plus | Detección pasiva en disco (`~/.codex/sessions`) | Sesiones nativas de la CLI, turnos de prompt y respuesta, modelo utilizado y esfuerzo sin requerir hooks. |
+| **OpenCode** | Cualquiera | API nativa v2 de sesión/contexto vía CLI | Tokens disponibles, costos reportados y modelo activo. |
+| **Antigravity CLI (`agy`)** | Google AI Pro | Transcripciones pasivas JSONL (`~/.gemini/antigravity-cli/brain`) | Prompts, respuestas del planificador, herramientas solicitadas y linaje de subagentes en vivo. |
+| **Gentle Shell** | Configurador Pi | Archivos JSONL (`~/.gentle-shell/agent/sessions`) | Linaje recursivo de orquestadores y subagentes que cruza distintos proveedores de modelos. |
+
+- **Jerarquía y Linaje de Subagentes:** Los subagentes se ramifican visualmente del orquestador padre con identidades independientes; los hijos huérfanos se vinculan tan pronto aparece el padre.
+- **Control de Densidad:** Secciones colapsables (`Enviado`, `Respuesta`, `Subagentes`, `Archivos tocados`) con botones globales para **Minimizar todo** o **Ampliar todo**.
+- **Panel de Atención:** Filtro prioritario que resalta agentes que requieren tu intervención («te necesita»), comandos bloqueados o herramientas con fallos en los últimos 30 minutos.
+- **Métricas de Hoy:** Resumen acumulado de turnos, tiempo de trabajo efectivo, herramientas ejecutadas y tasa de éxito desde que se abrió la aplicación.
+
+### 3. Monitor de Cuotas y Límites de Suscripción
+
+El panel de **Uso** y la barra lateral de Hilo ofrecen visibilidad constante sobre tus planes de pago:
+
+- **Ventanas de 5 horas y semanales** para Claude Code y Codex.
+- **Previsión de Agotamiento:** Algoritmo que calcula el ritmo de consumo frente al tiempo restante hasta el reinicio de la ventana, alertando en ámbar (70%) o rojo con aviso anticipado (90%) si la cuota se agotará antes de tiempo.
+- **Línea de tiempo de 24 horas:** Muestra exactamente a qué hora del día se reinicia cada ventana de cuota.
+
+### 4. Terminales Alojadas Persistentes (ConPTY)
+
+Aether incluye un host de terminales nativo para Windows (`ConPTY`):
+
+- **Persistencia Desacoplada:** El proceso del host de terminales corre separado del frontend; si cierras la ventana de Aether o la reinicias, las tareas de compilación o agentes en la terminal siguen ejecutándose sin interrupción.
+- **Detección Automática:** Monitorea y vincula automáticamente las instancias de CLI (como `codex`, `claude` o `agy`) que ejecutes dentro de la consola con su respectiva tarjeta en la interfaz.
+
+---
+
+## Arquitectura y Principios de Diseño
+
+- **Backend en Rust 1.99+ y Tauri 2:** Consumo ultrabajo de memoria en reposo y disco frente a soluciones basadas en Electron.
+- **100% Local y Privado:** Ninguna telemetría sale hacia servidores externos. Toda la persistencia (conversaciones de AETHER, memoria por proyecto, auditoría y ajustes de autonomía) reside en una base de datos local SQLite (`%LOCALAPPDATA%\agent-radar`).
+- **Blindaje contra Inyección de Prompts:** El modelo del mundo encapsula los datos provenientes de herramientas o procesos externos bajo delimitadores estrictos de datos no confiables. Las decisiones de seguridad y autorizaciones las toma el runtime de Rust, nunca el LLM.
+- **Sin Proxies Invasivos:** No intercepta el tráfico de red de tus suscripciones. Se alimenta exclusivamente de hooks declarativos locales, flujos de eventos del sistema y lectura pasiva de archivos.
+
+---
+
+## Requisitos del Sistema
+
+- **Sistema Operativo:** Windows 10 o Windows 11 (64-bit).
+- **Herramientas de Compilación:**
+  - [Rust 1.99+](https://www.rust-lang.org/)
+  - [Node.js 18+](https://nodejs.org/)
+  - MSVC Build Tools (Visual Studio C++ Build Tools con Windows SDK)
+  - WebView2 Runtime (incluido por defecto en Windows 10/11)
+  - `cargo install tauri-cli --locked`
+
+---
+
+## Instalación y Ejecución
+
+### 1. Clonar el Repositorio
 
 ```powershell
-cargo tauri dev        # run in development
-cargo tauri build      # produce the installer
-cd src-tauri; cargo test
+git clone https://github.com/DiegoCortes07/aether.git
+cd aether
 ```
 
-La aplicación inicia un colector en `127.0.0.1:47821` (solo loopback).
+### 2. Instalar Dependencias del Frontend
 
-## Conectar Claude Code (opcional)
+```powershell
+npm install
+```
 
-Agent Radar nunca edita la configuración de tus agentes. Para conectar Claude Code, combina el bloque `hooks`
-de [docs/claude-code-hooks.json](docs/claude-code-hooks.json) con
-`~/.claude/settings.json` (haz antes una copia de seguridad del archivo). Usa los hooks `type: "http"` de
-Claude Code, así que no hace falta ningún script. Si Agent Radar está cerrado, el hook falla sin bloquear y
-Claude Code sigue con normalidad (el valor por defecto es `onFailure: "continue"`).
+### 3. Ejecutar en Modo Desarrollo
 
-El texto de los prompts nunca se guarda; las filas de herramientas muestran solo el nombre de la herramienta más un detalle breve
-(comando de shell o ruta de archivo), truncado a 160 caracteres.
+```powershell
+cargo tauri dev
+```
 
-## Gentle Shell (modelos de Codex, Claude y Gemini)
+La aplicación arrancará con el backend en Rust, abrirá la ventana de escritorio con WebView2 e iniciará el colector local en `127.0.0.1:47821`.
 
-Gentle Shell escribe cada sesión como un archivo JSONL en `~/.gentle-shell/agent/sessions` (y en
-`gentle-agents/sessions` para los subagentes). Agent Radar vigila esas carpetas, así que no hay que
-instalar ni configurar nada. El proveedor del modelo decide a qué tarjeta va un evento:
+### 4. Compilar el Instalador de Escritorio
 
-| Proveedor en la sesión | Tarjeta |
-|---|---|
-| `openai-codex` | Codex |
-| `claude-bridge` | Claude Code |
-| `google` | Antigravity |
+```powershell
+npm run build:desktop
+# o directamente:
+cargo tauri build
+```
 
-Los eventos llevan «via Gentle Shell» en la vista Hilo. La salida de las herramientas nunca se guarda;
-el texto del prompt y del asistente se muestra siempre (solo en memoria). Gentle Shell escribe un mensaje del asistente cuando
-la respuesta está completa, así que una llamada al modelo aparece como «pensando» desde tu prompt (o el último resultado de
-herramienta) hasta que llega la respuesta, y una herramienta aparece en ejecución desde el momento en que se escribe su llamada.
-Define `AGENT_RADAR_GENTLE_SHELL_DIR` para vigilar otra carpeta.
+El instalador compilado (`.exe` / `.msi`) se generará en `src-tauri/target/release/bundle/`.
 
-## Actividad nativa de Codex
+---
 
-Inicia Radar y ejecuta `codex` en tu proyecto: las sesiones nuevas se detectan pasivamente, sin hooks ni configuración adicional. El historial existente no se reproduce. Se muestran prompts y respuestas nuevos, modelo y esfuerzo cuando están disponibles, y el fin del turno; no se infiere la salida del proceso. Consulta [Actividad de Codex](docs/codex-activity.md) para rutas y límites.
+## Pruebas y Verificación
 
-## Actividad nativa de OpenCode y Antigravity
+La suite de pruebas cubre tanto el motor de Rust (concurrencia, ConPTY, observadores, auditoría y workspace) como la interfaz de usuario:
 
-Inicia Radar y usa tus sesiones normales de la CLI; no hace falta ningún lanzador propio ni hooks.
-El historial existente se toma como base, no se reproduce. Los prompts nuevos y las respuestas completadas que se observan llegan a
-Hilo por el mismo almacén en memoria y el mismo canal `agent-event` que Claude/Codex.
-El texto de prompts y respuestas siempre se reenvía; el texto de razonamiento o de sistema, nunca.
+```powershell
+# Ejecutar todas las pruebas unitarias del frontend (Node.js test runner)
+npm test
 
-- **OpenCode 2.0.32**: consulta periódicamente los registros nativos de sesión/contexto, conservando los IDs de proveedor/modelo y
-  los tokens disponibles. Los costos agregados informados quedan aparte y nunca se suman a los totales de actividad.
-  Consulta [Actividad de OpenCode](docs/opencode-activity.md) para los límites de sondeo y las pérdidas al reconectar.
-- **agy 1.4.12**: sigue las transcripciones nativas en `~/.gemini/antigravity-cli/brain`.
-  Muestra prompts, respuestas completadas del planificador y **solicitudes** de herramientas, no finalizaciones de herramientas verificadas.
-  Este esquema no tiene IDs de modelo, costos, cuota ni vínculos con el padre; nada de eso se adivina.
-  Consulta [Actividad de Antigravity](docs/agy-activity.md) para las sustituciones y los límites.
+# Ejecutar las pruebas unitarias y de integración de Rust
+cargo test --manifest-path src-tauri/Cargo.toml
+```
 
-## Qué suma la pantalla Hilo
+---
 
-- **Agentes** (columna derecha, arriba): una fila pequeña por agente — su lámpara, nombre, palabra de estado y, mientras
-  trabaja, la duración de la actividad actual.
-- **Uso** (columna derecha): **Claude Code y Codex se muestran siempre**, incluso mientras esperan su
-  primera lectura; los demás agentes aparecen cuando informan datos. Cada medidor muestra lo que queda y cuándo
-  se reinicia su ventana. Las ventanas cercanas al límite pasan a ámbar desde el 70 % y a rojo con «!» desde el 90 %; la tarjeta
-  muestra un pequeño «!» cuando el ritmo actual agotaría una ventana antes de que se reinicie. El botón **Uso**
-  del encabezado tiene todos los detalles y las previsiones.
-- **Atención** (columna derecha): lo que merece una mirada, lo más reciente primero y con «te necesita» arriba.
-  Herramientas que fallaron en los últimos 30 minutos, agentes que te esperan y comandos que siguen en ejecución después de
-  2 minutos. Haz clic en uno para saltar a su conversación; una herramienta fallida se despliega para que veas cuál fue.
-- **Hoy** (fijado al final de la columna derecha): turnos, tiempo que los agentes pasaron trabajando, herramientas ejecutadas y cuántas
-  fallaron, además de cómo se reparte el tiempo de trabajo entre agentes. Los contadores los mantiene la aplicación desde que
-  se abrió («desde 00:28»); no se guardan en disco.
+## Configuración Opcional de Agentes
 
-## Orquestadores y subagentes
+### Conectar Claude Code (Hooks HTTP)
 
-Hilo anida los subagentes de Claude bajo su sesión observada, manteniendo el modelo del orquestador
-separado del modelo de cada hijo. Cada hijo tiene una rama etiquetada y plegable (abierta por defecto);
-los hijos en paralelo conservan identidades separadas. Es pertenencia a la sesión, no un turno padre adivinado.
-Consulta [Jerarquía de Hilo](docs/thread-hierarchy.md) para los límites de la evidencia y las comprobaciones.
+Agent Radar y Aether no modifican la configuración de tus herramientas. Para conectar Claude Code de forma óptima:
 
-- **Claude Code**: los hooks que se disparan dentro de un subagente llevan su id y su tipo, y la aplicación sigue las
-  transcripciones del subagente (`<session>/subagents/agent-<id>.jsonl`), así que ves el modelo de cada subagente, su estado
-  «pensando» y su texto. Los subagentes en paralelo se distinguen por id.
-- **Gentle Shell**: cada sesión bajo `gentle-agents/sessions` es un subagente. Los archivos no nombran
-  a su orquestador, así que quedan como ramas separadas etiquetadas **Padre no observado**, identificadas
-  por sus propios IDs de sesión. Los hijos de Claude sin raíz observada reciben el mismo aviso.
-  Los IDs de hijos de Claude que faltan se etiquetan **Identidad no disponible** y nunca se fusionan con la raíz.
-- **Atención** no marca a un subagente que simplemente tarda; los fallos y «te necesita» sí cuentan.
+1. Realiza una copia de seguridad de `~/.claude/settings.json`.
+2. Añade el bloque de hooks definido en [docs/claude-code-hooks.json](docs/claude-code-hooks.json).
+3. (Opcional para cuotas) Configura la línea de estado con [docs/claude-statusline.json](docs/claude-statusline.json) ejecutando `scripts/claude-statusline.mjs`.
 
-## Uso del plan (límites de 5 horas y semanales)
+Si Aether está cerrado, los hooks continuarán sin bloquear la ejecución normal de Claude Code (`onFailure: "continue"`).
 
-Abre **Uso** en el encabezado; el panel lateral de Hilo conserva siempre Claude Code y Codex, y añade otros
-agentes cuando informan una cuota. Las ventanas cercanas al límite pasan a ámbar desde el 70 % y a rojo con «!» desde el
-90 %.
+### Codex CLI, OpenCode y Antigravity
 
-| Fuente | Cómo | Requiere |
-|---|---|---|
-| **Codex** | Pregunta a tu propio `codex app-server` (`account/rateLimits/read`), una vez por minuto, mediante un único proceso de larga duración que se detiene al cerrar la aplicación. | Nada: usa el inicio de sesión de Codex que ya tienes. |
-| **Claude Code** | Claude Code pasa `rate_limits` a un comando de línea de estado. | Opcional, ver abajo. Los límites pueden aparecer después de una respuesta de la API; algunos payloads no traen ninguno. |
-| **OpenCode** | `opencode stats --json --cost --models --days 0 --limit 5` local al iniciar y cada minuto: totales diarios, pasos/tokens por modelo y costo informado, no facturación de suscripción. La cuota no se expone. | CLI de OpenCode en el PATH; verificado con 2.0.32. Consulta [Estadísticas de OpenCode](docs/opencode-usage.md). |
-| **Antigravity** | Hay actividad pasiva de solicitudes/respuestas; la cuota y el costo siguen sin estar disponibles, no en cero. | Transcripciones nativas de agy; consulta [actividad](docs/agy-activity.md). |
+- **Codex CLI:** Cero configuración. Inicia Radar o Aether y ejecuta `codex` normalmente; las sesiones se descubren automáticamente en `~/.codex/sessions`.
+- **OpenCode:** Asegúrate de tener la CLI en tu `PATH`. Aether consultará estadísticas locales de forma periódica.
+- **Antigravity (`agy`):** Rastrea de forma transparente las transcripciones locales generadas en `~/.gemini/antigravity-cli/brain`.
 
-Agent Radar nunca lee ni guarda credenciales. El uso de Codex es el total de la cuenta, así que incluye lo que
-envías por Gentle Shell siempre que use la misma cuenta de ChatGPT.
+---
 
-### Conectar el uso de Claude (opcional)
+## Documentación Técnica Adicional
 
-Añade [docs/claude-statusline.json](docs/claude-statusline.json) a `~/.claude/settings.json` (haz antes una copia de seguridad;
-ajusta la ruta si moviste el repositorio). Ejecuta `scripts/claude-statusline.mjs`, que reenvía
-el JSON de la línea de estado de Claude Code al colector local e imprime una línea corta como
-`5h 37% · wk 12%` en Claude Code. Una línea de estado personalizada reemplaza algunas pistas del pie de Claude Code.
-El script nunca falla: con Agent Radar cerrado solo imprime la línea.
+Para más detalles sobre la arquitectura interna, protocolos y diseños:
 
-El popup de Uso y el panel de límites de Hilo distinguen entre esperar una línea de estado y
-recibir una sin límites de cuota. La cuota recibida muestra los porcentajes usados/restantes
-y la marca de tiempo de su informe; los payloads posteriores sin límites conservan esa instantánea, no una
-estimación nueva de la cuota. Iniciar solo Radar no puede obtener los límites de Claude. Consulta
-[Uso de Claude](docs/claude-usage.md) para los estados de conexión y las comprobaciones.
+- [docs/aether-design-plan.md](docs/aether-design-plan.md): Especificación y diseño de AETHER como entidad global.
+- [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md): Diagramas de flujo y arquitectura del colector y almacén de eventos.
+- [docs/terminal-host.md](docs/terminal-host.md): Protocolo ConPTY, aislamiento de procesos y modelo de seguridad del terminal host.
+- [docs/thread-hierarchy.md](docs/thread-hierarchy.md): Reglas de linaje y jerarquía de orquestadores y subagentes.
+- [design/system.md](design/system.md): Sistema de diseño visual, tokens, tipografías y metáforas de interfaz.
+- [odd/tasks/aether.md](odd/tasks/aether.md): Registro de requerimientos y tareas completadas de AETHER.
 
-## Asistente de proyecto (opcional, bajo demanda)
+---
 
-El botón **Asistente** del encabezado abre un panel que resume un proyecto que elijas, explica qué hicieron
-sus agentes recientemente y responde preguntas libres sobre ese contexto. No se envía nada hasta que marcas
-un permiso de compartición aparte y pulsas un botón; una vista previa muestra el texto exacto que se compartiría.
-Ejecuta la CLI `agy` instalada con tu propia sesión mediante un agente personalizado que **no tiene herramientas**, así que
-no puede leer archivos, ejecutar comandos ni cambiar tus proyectos. Las respuestas separan los hechos observados, la
-interpretación del modelo y lo que no está disponible, y cada evento o documento citado se comprueba contra lo que
-Radar realmente proporcionó. Existe un respaldo opcional con OpenCode, pero permanece desactivado hasta que lo configures.
-Consulta [Asistente de proyecto](docs/assistant.md) para las reglas de contexto, los límites y los ajustes.
+## Licencia
 
-## Tarjetas de sesión y terminales alojadas
-
-Hilo y Columnas muestran una tarjeta por sesión: lo enviado, la respuesta del agente, sus subagentes
-y los archivos que tocó; las tarjetas terminadas bajan. Cada tarjeta tiene **Preguntar**, que abre el Asistente
-vinculado a esa sesión con preguntas predefinidas. El botón **Terminales** inicia terminales reales
-(primero Gentle Shell) dentro de Radar. Se ejecutan en un host de terminales aparte, así que siguen ejecutándose cuando
-Radar se cierra; la tarjeta de una sesión alojada gana una acción **Terminal**, y Preguntar puede incluir las últimas
-líneas de su terminal. Consulta [Tarjetas de sesión y terminales](docs/session-cards.md) para el comportamiento y los
-límites, y [Host de terminales](docs/terminal-host.md) para el proceso host, el protocolo y el modelo de seguridad.
-
-## Vistas
-
-Cámbialas desde el encabezado; tu elección se recuerda. Hay temas claro y oscuro.
-
-| Vista | Para qué sirve |
-|---|---|
-| **Hilo** (por defecto) | Una conversación que mezcla a todos los agentes. Lo que dice el modelo va en serif; las herramientas se pliegan en un chip como «4 herramientas · 38 s» (clic para desplegar). El trabajo en ejecución aparece como un chip en vivo con temporizador, una solicitud de permiso como un bloque ámbar, y un panel a la derecha mantiene el estado de cada agente. |
-| **Columnas** | Una columna por agente. Serif para lo que dice el modelo, mono para lo que hace, con el elemento en ejecución fijado abajo. Los agentes sin señal se encogen. |
-| **Cristal** | Un panel flotante pequeño en su propia ventana: transparente, sin bordes y siempre visible, en la esquina superior derecha. Una píldora muestra un punto por agente y la frase más relevante; al pasar el cursor (o con un clic) se abre la lista completa. Aparece un aviso breve cuando un agente te necesita. «Abrir vista completa» lo cierra y trae de vuelta la ventana principal. |
-
-El aspecto Cristal es una superficie translúcida dibujada por la página. Las ventanas solo pueden difuminar detrás de ventanas rectangulares, así que no hay un desenfoque real del escritorio detrás de la píldora redondeada.
-
-Las fuentes vienen incluidas en `ui/fonts` (Instrument Sans, Source Serif 4, Geist Mono;
-todas con licencia SIL Open Font) para que la aplicación funcione sin conexión.
-
-## Lo que ves en vivo
-
-- **En ejecución ahora**: la tarjeta de cada agente lista las herramientas y los subagentes que se están ejecutando, con un
-  temporizador de tiempo transcurrido en vivo, además de una línea «pensando» mientras hay una llamada al modelo en curso.
-- **Lo que preguntaste y lo que escribe el modelo**: cada turno puede mostrar tu prompt en una línea corta
-  (haz clic para leer el texto completo, limitado a 4000 caracteres) y el texto del asistente en cuanto se completa cada
-  bloque. No hay interruptor: el texto se muestra siempre. Permanece en memoria y nunca se escribe en disco.
-- **Límite**: Claude Code no expone un flujo token a token en las sesiones interactivas, así que el texto
-  aparece bloque a bloque (tal como se escribe en su transcripción), no carácter a carácter.
-  Un flujo a nivel de tecleo requeriría una terminal embebida (PTY) o el flujo de eventos de OpenCode.
-
-Cómo funciona: los payloads de los hooks traen un `transcript_path`; la aplicación sigue ese archivo mientras crece
-(`src-tauri/src/tailer.rs`) y lee las líneas `api-request` (una llamada al modelo comenzó) y los bloques
-`text` del asistente. Solo se abren los archivos `.jsonl` bajo `~/.claude/projects` (o `$CLAUDE_CONFIG_DIR/projects`),
-porque la ruta viene de un payload que cualquier proceso local podría enviar.
-
-## Restricciones de diseño
-
-- **Aplicación de escritorio** hecha con Tauri 2 (backend en Rust, interfaz web en el WebView2 del sistema). Elegida frente a
-  Electron por su menor uso de memoria en reposo y de disco, ya que la aplicación queda abierta todo el día.
-  Cadena de herramientas: Rust 1.99+, `tauri-cli` 2.x, MSVC Build Tools, Node para la interfaz.
-- **Sin proxy de tráfico.** Los inicios de sesión de suscripción en general no se pueden redirigir a una URL base propia,
-  así que la observación se apoya en hooks, flujos de eventos y archivos locales.
-- **Solo local.** Ninguna telemetría sale del equipo. El texto de los prompts es opcional.
-- **Adaptadores de solo lectura.** La aplicación observa a los agentes; nunca cambia cómo se ejecutan, salvo por
-  la instalación opcional de entradas de hooks en sus archivos de configuración (con copia de seguridad).
-
-## Aprendizajes clave
-
-- La actividad nativa y el uso agregado son evidencias distintas; ninguna establece la cuota de la suscripción.
-- Las pruebas sintéticas de vigilante en Rust → almacén/emisor compartido → Hilo público cubren la privacidad y el aislamiento;
-  no sustituyen la aceptación en vivo con la CLI y el WebView.
-
-## Hoja de ruta
-
-1. MVP: colector + modelo de eventos unificado + interfaz de línea de tiempo en vivo.
-2. Adaptadores en este orden: Claude Code, OpenCode, Codex y luego `agy`.
-3. Tarjetas de estado por agente (activo / inactivo / esperando permiso), duraciones, uso de tokens cuando esté disponible.
-4. Icono de bandeja + notificaciones cuando un agente termina o necesita una respuesta.
-5. Historial de sesiones (SQLite).
+Distribuido bajo la licencia [ISC](LICENSE).
