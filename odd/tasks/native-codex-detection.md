@@ -1,14 +1,14 @@
 # Native Codex session detection
 Objective: observe native Codex CLI sessions. Branch: fix/console-scroll-enter. Delivery: one focused work unit (~380 authored lines); no publishing.
-Checks: cargo test --manifest-path src-tauri/Cargo.toml; node --test ui/*.test.cjs. Risk: item 4 (new background observer lifecycle).
+Checks: cargo test --manifest-path src-tauri/Cargo.toml; node --test ui/*.test.cjs. Risk: items 2 and 4 (capture guard and background observer lifecycle).
 
 ## Specs
 S1. "quiero que arregles otra cosa, actualmente cuando yo inicio una sesion en cualquier proyecto con el agente de CODEX, asi tal cual (codex). La app no lo detecta, puedes arreglar eso?"
 
 ## Tasks
-T1 | S1 | inline | done | RED: cargo test --manifest-path src-tauri/Cargo.toml --test codex_activity exited 101, missing codex_watcher; commit pending.
-T2 | S1 | delegated (context backstop) | done | Passive observer, lifecycle wiring and docs implemented; focused integration tests GREEN: 5 passed; commit pending.
-T3 | S1 | inline + independent verification | in_progress | Rust: 272 passed, 2 ignored; UI: 243 passed. Independent focused checks: 5 detection + 1 lifecycle passed; final verdict and native committed-slice review pending.
+T1 | S1 | inline | done | RED: missing codex_watcher, exit 101; tests committed in 8af4b0e.
+T2 | S1 | delegated (context backstop) | done | Observer, lifecycle and docs: 8af4b0e; capture/discovery corrections: b8b72d7; focused GREEN: 7 passed.
+T3 | S1 | inline + independent verification | done | Rust: 274 passed, 2 ignored; UI: 243 passed. Independent S1 verdict met for synthetic detection/lifecycle; native review approved and acknowledged; code commits 8af4b0e, b8b72d7.
 
 ## Log
 L1. User: "quiero que arregles otra cosa, actualmente cuando yo inicio una sesion en cualquier proyecto con el agente de CODEX, asi tal cual (codex). La app no lo detecta, puedes arreglar eso?"
@@ -16,4 +16,7 @@ L2. User authorized inspecting C:\Users\diego\.codex\sessions: "claro, tienes to
 L4. Public integration test reproduces the missing observer: cargo test --manifest-path src-tauri/Cargo.toml --test codex_activity, exit 101, unresolved import agent_radar_lib::codex_watcher. Runtime context backstop requires handing the implementation unit to a scoped writer.
 L5. Writer completed S1 implementation; parent read back all new code/tests/docs and lib.rs wiring. Corrected parent fixture escaping to compare the decoded cwd. Initial malformed Allowed edit surfaces handoff was rejected before execution, then repaired without changing scope. Worker could not run background checks; parent launched full Rust/UI suites. Risk assessment: native unassessable due undeclared untracked files; explicit item 4 escalation requires independent verifier. Review switch is on.
 L6. Full cargo test passed (259 unit + 5 Codex integration + 1 native activity + 7 terminal host; 2 pre-existing ignored tests). UI suite: 243 passed, none skipped. Independent verifier reported isolated prebuilt binary runs: Codex 5 passed, lifecycle 1 passed; final verdict pending. No desktop end-to-end acceptance performed. No shared parser/helper behavior changed; lib.rs only adds lifecycle member/start/stop and extends its existing lifecycle test, so no differential CLI check applies.
+L7. Native review in registered .tmp/native-codex-review worktree isolated the 368-line commit from unrelated edits. Corroborated R1-001/R3-001 capture guard bypass and R3-002 birthtime dependence corrected in one 72-diff-line change (plan ceiling 160; native budget 184). Both regressions reproduced first (5 pass, 2 fail, exit 101), then all 7 focused tests passed. Full corrected Rust suite: 274 passed, 2 ignored. UI 243 passed (no UI code changed). Commits: 8af4b0e, b8b72d7.
+L8. Independent verifier verdict: S1 met for synthetic public Sink detection and scoped lifecycle. Independent prebuilt checks: 5 detection + 1 lifecycle passed. Isolated offline rebuild unavailable because serde was not cached; scratch size inspection timed out and was not retried. No real Codex/WebView acceptance or measured active-worker shutdown latency claimed.
+L9. Native lineage review-47c6770d7d6d537e approved after targeted validation; exact acknowledgement returned native-approved-acknowledgement-completed, authority burned. R2-001/R4-001 advisories nonblocking, separate later work. No publishing, installation, or user configuration edits. Next: run updated Radar and launch codex in any project for desktop acceptance.
 L3. Implementation assumptions: use session JSONL as passive evidence; seed existing metadata without replaying prior activity; show new session, prompt, model and reply events. Compressed historical files do not represent a live tail. Never infer process exit from silence. Preserve all pre-existing working-tree edits. Python unavailable (exit 49); structural inspection succeeded with Node instead.
