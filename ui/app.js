@@ -575,7 +575,6 @@
   // One card per session: what was sent, what the agent answered, its sub-agents and the files
   // it touched. Turns ("groups") stay the unit of the feed; sessions ("buckets") group them.
   const MAX_CARDS = 40;
-  const MAX_FILES = 12;
   const CARD_STATE_TEXT = { waiting: 'esperándote', active: 'trabajando', idle: 'inactivo', finished: 'terminado', failed: 'fallido' };
 
   /** Turns of every agent in time order; running work joins the open turn of its session. */
@@ -893,8 +892,7 @@
   }
   function fileList(items, kind) {
     const list = el('ul', 'sc-filelist');
-    if (items.length > MAX_FILES) list.append(el('li', 'sc-file-more', `+${items.length - MAX_FILES} anteriores`));
-    for (const item of items.slice(-MAX_FILES)) {
+    for (const item of items) {
       const p = typeof item === 'string' ? item : item.path;
       const li = el('li', 'sc-file', p);
       li.dataset.k = kind;
@@ -923,6 +921,7 @@
   // ---- C3: card actions. Later features (Ask, Terminal) add buttons to card headers through this.
   const minimizedCards = new Set(); // presentation only
   const minimizeButtons = new Map();
+  const cardMinimizeChoices = new Set();
   const cardActions = [];
   const actionButtons = new Map(); // "card key|action id" -> { button, info }: stable across redraws
   /** registerCardAction({ id, label, when(card), run(card) }); returns a function that removes it. */
@@ -1068,6 +1067,7 @@
       minimizeButtons.set(c.key, button);
       button.setAttribute('aria-expanded', String(!minimized));
       button.addEventListener('click', () => {
+        cardMinimizeChoices.add(c.key);
         if (minimizedCards.has(c.key)) minimizedCards.delete(c.key); else minimizedCards.add(c.key);
         schedule();
       });
@@ -1369,6 +1369,46 @@
     const messageNodes = new Map();
     const seenMessages = new Set();
     const childNodes = new Map();
+    const disclosureChoices = new Map();
+    const densityGroups = new Set();
+    const densityCards = new Set();
+    const densityPrompts = new Set();
+    let density = null; // null: compact sections, without hiding whole sessions
+
+    function rememberDisclosure(node, key) {
+      node.open = disclosureChoices.has(key) ? disclosureChoices.get(key) : density === 'expand';
+      node.addEventListener('toggle', () => {
+        if (node.isConnected === false) return;
+        disclosureChoices.set(key, node.open);
+      });
+      return node;
+    }
+
+    function compactZone(node, key, preview) {
+      const section = rememberDisclosure(el('details', node.className), key);
+      const label = node.children[0];
+      const summary = el('summary', 'sc-section-summary');
+      summary.append(label, el('span', 'sc-section-preview', preview));
+      section.append(summary, ...node.children);
+      return section;
+    }
+
+    function setDensity(next) {
+      density = next;
+      disclosureChoices.clear();
+      childOpen.clear(); openHistory.clear(); openMore.clear(); openTurn.clear(); unfolded.clear();
+      minimizedCards.clear(); cardMinimizeChoices.clear();
+      for (const node of messageNodes.values()) node.open = next === 'expand';
+      for (const a of store.values()) for (const item of a.feed) if (item.type === 'prompt') item.open = next === 'expand';
+      for (const g of lastGroups) if (next === 'expand') {
+        unfolded.add(g.id); openMore.add(g.id); openTurn.add(g.id);
+      }
+      if (next === 'expand') {
+        const expandHistory = c => { openHistory.add(c.key); c.subs.forEach(expandHistory); };
+        sessionBuckets(lastGroups).tops.map(sessionCard).forEach(expandHistory);
+      }
+      draw();
+    }
 
     function buildGroups() {
       const built = feedGroups();
@@ -1383,17 +1423,20 @@
       let box = messageNodes.get(m.id);
       if (!box) {
         box = el('div', 'tmsg' + (m.sub ? ' sub' : '') + (m.text ? '' : ' hint'));
-        if (m.text) box.append(renderMarkdown(m.text));
-        else box.textContent = writtenHint(m.detail);
+        const body = box;
+        if (m.text) body.append(renderMarkdown(m.text));
+        else body.textContent = writtenHint(m.detail);
+        box = rememberDisclosure(el('details', 'message-disclosure'), `message:${m.id}`);
+        box.append(el('summary', 'message-summary', promptPreview(m.text || writtenHint(m.detail), 120)), body);
         if (!seenMessages.has(m.id)) {
           seenMessages.add(m.id);
-          box.classList.add('message-enter');
-          box.addEventListener('animationend', () => box.classList.remove('message-enter'), { once: true });
+          body.classList.add('message-enter');
+          body.addEventListener('animationend', () => body.classList.remove('message-enter'), { once: true });
         }
         messageNodes.set(m.id, box);
       }
       // Reparenting a cached node must not restart its entrance mid-animation.
-      else box.classList.remove('message-enter');
+      else box.querySelector('.tmsg')?.classList.remove('message-enter');
       return box;
     }
 
@@ -1526,7 +1569,15 @@
         const subs = zone('sc-subs', 'Subagentes');
         if (c.subs.length) for (const sub of c.subs) subs.append(disclosure(sub, false));
         else subs.append(el('p', 'sc-none', 'No se observaron subagentes'));
-        target.append(sent, resp, subs, filesZone(c.own, c.subs));
+        const files = touchedFiles(c.own, c.subs);
+        const reply = [...(last?.msgs || [])].reverse().find(m => m.text && !m.req)?.text;
+        const previews = [
+          [sent, last?.prompt?.text ? promptPreview(last.prompt.text) : `${c.own.length} turnos`],
+          [resp, reply ? promptPreview(reply, 120) : (cardState(c) === 'waiting' ? 'Te necesita' : 'Sin respuesta observada')],
+          [subs, `${c.subs.length} ${plural(c.subs.length, 'subagente', 'subagentes')}`],
+          [filesZone(c.own, c.subs), `${files.write.length} ${plural(files.write.length, 'modificado', 'modificados')} · ${files.read.length} ${plural(files.read.length, 'leído', 'leídos')}${files.write.length + files.read.length ? ' · ' + [...files.write, ...files.read].slice(0, 2).map(f => baseName(f.path)).join(', ') : ''}`],
+        ];
+        target.append(...previews.map(([node, preview]) => compactZone(node, `${c.key}:${node.className}`, preview)));
         const ask = cardAsk.node(cardInfo(c, cardState(c)));
         if (ask) target.append(ask);
         if (!c.isSub) target.append(cardAsk.composer(cardInfo(c, cardState(c))));
@@ -1550,7 +1601,7 @@
           childNodes.set(c.key, child);
           enterClass(child, 'c:' + c.key, 'spawn');
         } else child.classList.remove('spawn');
-        const open = childOpen.has(c.key) ? childOpen.get(c.key) : topLevel;
+        const open = childOpen.has(c.key) ? childOpen.get(c.key) : density === 'expand';
         child.expected = open;
         if (child.open !== open) child.open = open;
         child.dataset.identity = identity;
@@ -1594,7 +1645,13 @@
         // A session whose parent was not observed (or is cyclic) stays a sub-agent card, unconcealed.
         if (c.isSub) { card.className += ' scard-orphan'; card.append(disclosure(c, true)); return card; }
         card.className += c.own.length && c.subs.length ? ' thread-session' : ' thread-entry';
+        if (density === 'collapse' && !cardMinimizeChoices.has(c.key)) minimizedCards.add(c.key);
         card.append(cardHead(c, cardHeads));
+        const lastReply = [...c.own].reverse().flatMap(g => [...g.msgs].reverse()).find(m => m.text && !m.req)?.text;
+        const files = touchedFiles(c.own, c.subs);
+        const preview = el('div', 'sc-card-preview', `${promptPreview(lastReply || c.own[c.own.length - 1]?.prompt?.text || 'Sin respuesta observada', 120)} · ${files.write.length + files.read.length} archivos · ${c.subs.length} subagentes`);
+        preview.hidden = !minimizedCards.has(c.key);
+        card.append(preview);
         const content = el('div', 'sc-content');
         content.hidden = minimizedCards.has(c.key);
         zones(content, c);
@@ -1759,6 +1816,15 @@
           subTabChoice.set(key, !next ? 'sc-resp' : next[0] === 'h' ? 'sc-sent' : 'sc-subs');
         }
       });
+      // Attention navigation must reveal the target even in compact mode.
+      const reveal = (card) => {
+        const childMatches = card.subs.map(reveal).some(Boolean);
+        if (!childMatches && !card.own.some(g => g.id === gid)) return false;
+        minimizedCards.delete(card.key); cardMinimizeChoices.add(card.key);
+        for (const cls of ['sc-sent', 'sc-resp', 'sc-subs']) disclosureChoices.set(`${card.key}:sc-zone ${cls}`, true);
+        return true;
+      };
+      sessionBuckets(lastGroups).tops.map(sessionCard).forEach(reveal);
       draw();
       const node = scroller.querySelector(`[data-gid="${gid}"]`);
       if (!node) return;
@@ -1772,6 +1838,24 @@
       const nodes = [];
       const groups = buildGroups();
       lastGroups = groups;
+      // Apply the bulk default once per newly observed item, never on later redraws
+      // where it would undo an individual choice.
+      for (const a of store.values()) for (const item of a.feed) if (item.type === 'prompt' && !densityPrompts.has(item.id)) {
+        densityPrompts.add(item.id);
+        if (density === 'expand') item.open = true;
+      }
+      for (const g of groups) if (!densityGroups.has(g.id)) {
+        densityGroups.add(g.id);
+        if (density === 'expand') { unfolded.add(g.id); openMore.add(g.id); openTurn.add(g.id); }
+      }
+      const initializeCard = c => {
+        if (!densityCards.has(c.key)) {
+          densityCards.add(c.key);
+          if (density === 'expand') openHistory.add(c.key);
+        }
+        c.subs.forEach(initializeCard);
+      };
+      sessionBuckets(groups).tops.map(sessionCard).forEach(initializeCard);
       nodes.push(...renderTree(groups));
       if (dismissed.size || dismissedChildren.size) nodes.push(dismissedNote());
       if (!groups.length) nodes.push(el('p', 'tempty', 'Aún no hay nada. Inicia un agente y lo que haga aparecerá aquí.'));
@@ -1833,7 +1917,17 @@
         usageBox = el('div', 'rail-usage');
         attBox = el('div', 'att-wrap');
         todayBox = el('div', 'rail-today');
-        main.append(scroller);
+        const densityBar = el('div', 'thread-density');
+        densityBar.setAttribute('role', 'group');
+        densityBar.setAttribute('aria-label', 'Nivel de detalle de las sesiones');
+        for (const [action, label] of [['collapse', 'Minimizar todo'], ['expand', 'Ampliar todo']]) {
+          const button = el('button', 'sc-act thread-density-action', label);
+          button.type = 'button';
+          button.dataset.density = action;
+          button.addEventListener('click', () => setDensity(action));
+          densityBar.append(button);
+        }
+        main.append(densityBar, scroller);
         rail.append(agentsBox, usageBox, attBox, todayBox);
         root.append(main, rail);
         rail.addEventListener('pointerdown', (e) => {

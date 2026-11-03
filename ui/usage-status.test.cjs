@@ -64,12 +64,13 @@ test('startup keeps Claude and Codex visible while waiting for their first readi
   assert.equal(app.ids.view.querySelectorAll('.u-row').length, 0);
 });
 
-test('Thread has nothing above it and keeps usage and Today in the right rail', async () => {
+test('Thread has only density controls above it and keeps usage and Today in the right rail', async () => {
   const app = await start({ usage: [quota()] });
   const main = app.ids.view.querySelector('.tmain');
   assert.ok(main, 'thread main column');
-  assert.equal(main.children.length, 1, 'no strip above the thread');
-  assert.match(main.children[0].className, /tscroll/);
+  assert.equal(main.children.length, 2, 'only density controls above the thread');
+  assert.match(main.children[0].className, /thread-density/);
+  assert.match(main.children[1].className, /tscroll/);
   assert.equal(app.ids.view.querySelectorAll('.top-wrap').length, 0);
 
   const rail = app.ids.view.querySelector('.rail');
