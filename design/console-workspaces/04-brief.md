@@ -1,0 +1,29 @@
+# Integrated Radar workspace — fourth direction
+Design-only iteration. Preserve boards01–03. Read design/system.md first, plus original brief.md for scope and safety.
+
+## Latest user request (verbatim)
+"es que, no termino de verlo bien, necesito poder ver tambien el uso, cuando se me va a acabar, me gusta tambien el poder ver los subagentes, verlos segun el modelo y que está trabajando, podrias intentar acoplar un diseño que mantenga los que son los datos de cuanto uso queda, me gusta tener estilizado las respuestas de la ia, dado que desde el terminal se ve siempre feo"
+
+## Direction
+Create 04-radar-workspace.html,1440x1050,standalone inline CSS/JS,system fonts only,no external assets/network/models. English UI existing repo convention. Polished evolution of Radar, NOT a terminal dashboard. Main principle: readable agent conversation FIRST, visible model-aware subagent activity SECOND, raw console on demand INSIDE owner card, account usage ALWAYS visible as surrounding context.
+
+## Layout and realistic illustrative content
+- Header brand, Thread selected, compact session count, light/dark switch. Visible prototype/demo disclosure.
+- Desktop main ~2/3 width for session conversation; right sticky rail ~300px for usage, forecast and attention. Minimal wasted nav rail. Usage remains visible when console/AI open; focus action must not cover usage rail.
+- Primary session 'Persistent session terminals' / Gentle Shell / Codex / GPT6.1 High / working. Show user's request, then beautifully rendered narrative answer with serif body, headings, bullets, inline code, small diff or file summary, evidence chips. Not monospaced terminal text disguised as conversation. Label latest assistant response and hide previous turns under native details.
+- Nested subagent section INSIDE parent card, immediately visible: each row/card shows role/name, EXACT illustrative provider/model, effort, task/current file or tool, active/done/waiting and elapsed. Examples UI worker · Claude Sonnet · High · adjusting card layout / ui/app.js; host verifier · GPT6.1 · High · checking shutdown lifecycle / host.rs; explorer · Gemini · effort not reported · tracing reconnect path. Mark models as illustrative observations, never deduce effort. Expand a row for formatted latest child response and files/tools. Parent→child hierarchy clear, not duplicate across providers. Switch local grouping 'By task / By model' if provided must actually regroup, maintain parent relation. Not necessary to add grouping toggle if complexity distracts.
+- Console collapsed by default with clear 'Open console · Gentle Shell' and current status hint. Expands inside card UNDER rendered response/subagents, doesn't replace it or obscure rail. Local harmless input echo only, no process. Profile/skills commands visible only in console. Hide not stop. Show attention e.g.'Host verifier needs input' as local simulated link to child.
+- Ask about this session is a slim inline composer or disclosure inside card, separate from command input; 3 useful question chips. Optional question about a selected child must bind title+preview to child and reset permission. Parent-local only acceptable if scoped child asking is not exposed. Read-only explanations, readable formatted answer, observed/interpretation/missing distinction and functioning evidence links.
+
+## Usage: honest semantics, not decorative meters
+- Persistent right rail titled 'Plan usage', caption 'Account-wide · not per session'. Claude and Codex always visible even when missing data. Bars labelled '% left',5-hour and weekly windows, reset countdown, updated time and source.
+- Consistent synthetic examples: Codex5h42%left resets2h10m,weekly68%left resets3d; observed recent rate28percentagepoints/hour => estimated exhaustion1h30m BEFORE reset2h10m, amber alert 'At this pace: ~1h30m left · may run out before reset'. Claude5h76%left resets3h20m; low recent rate => 'Current pace reaches reset with quota remaining' or no exhaustion warning; weekly83%left resets5d. Avoid claiming actual exact remaining time; timestamp and 'Estimate based on recent usage; pace can change'. Daily token/cost metrics never masquerade as subscription quota.
+- AGY/Gemini and OpenCode quota 'Not reported' with no invented meters/zero. Gemini explanation can consume quota but no attribution estimates per child/model when unknown.
+- Disclosure 'How estimates work' references recent measured use and resets, no guarantee. Useful local scenario control 'Demo readings: reported / waiting / stale' updates rail to honest waiting/stale presentation; stale retains last timestamped reading and removes confident forecast. This is clearly prototype tooling, not product setting.
+- Narrow900px: preserve compact visible usage strip/rail.390px: no horizontal page overflow; compact sticky usage summary above conversation and expandable details, don't completely hide usage behind global modal. Responsive CSS, visible focus, reduced motion.
+
+## AI safety and local prototype behavior
+Use brief.md permissions: exact illustrative context preview, optional terminal tail OFF, consent unchecked and explicit per question,send disabled until input+grant; changing question/preset/scope/tail invalidates permission and any pending simulated response. Model explanations local setTimeout only, marked simulated. All dynamic user text textContent. No irrelevant global project picker or giant permissions block.
+
+## Deliverable/checks
+Only write design/console-workspaces/04-radar-workspace.html. Parent owns manifest/docs/canvas. Source-derived colors/system font selfcheck,JS syntax, no network/URLs/resources. Meaningful controls function (theme,subagent expand,console show/hide,local input,AI context/consent/send,usage scenarios). No browser proof claim if no browser tool. All example quota/model values clearly illustrative. Include detail tradeoff: more informational density; raw console secondary.

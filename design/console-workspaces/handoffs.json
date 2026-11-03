@@ -1,0 +1,15 @@
+{
+  "version": 1,
+  "chosen": "04-radar-workspace.html",
+  "handoffs": {
+    "04-radar-workspace.html": {
+      "status": "in_progress",
+      "queued": false,
+      "sentAt": "2026-11-02T22:46:29.071Z",
+      "startedAt": "2026-11-02T22:46:39.430Z",
+      "implementedAt": null,
+      "feature": "odd/tasks/session-cards-terminals.md",
+      "note": "Implementing the selected workspace in the existing Radar UI, preserving agent mascots, identity colors, typography and motion. Production verification and desktop delivery remain pending."
+    }
+  }
+}

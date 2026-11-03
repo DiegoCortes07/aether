@@ -1,0 +1,35 @@
+{
+  "title": "Session consoles & contextual AI",
+  "brief": "Explore real consoles inside session cards and a clearer, session-scoped AI question flow. Design-only interactive simulations; no production changes or model calls.",
+  "feature": "odd/tasks/session-cards-terminals.md",
+  "artboards": [
+    {
+      "file": "01-session-studio.html",
+      "title": "01 · Session studio",
+      "tradeoff": "Activity and console visible in one card, with contextual AI underneath. Strongest context; needs more horizontal space.",
+      "width": 1440,
+      "height": 1000
+    },
+    {
+      "file": "02-card-tabs.html",
+      "title": "02 · Focused card tabs",
+      "tradeoff": "Activity, Console and Ask live inside each session card. Best density in Columns; switching hides simultaneous context.",
+      "width": 1440,
+      "height": 1000
+    },
+    {
+      "file": "03-console-grid.html",
+      "title": "03 · Console grid",
+      "tradeoff": "Four terminal-first session quadrants with local AI notes. Best monitoring; readable conversation history is secondary.",
+      "width": 1440,
+      "height": 1000
+    },
+    {
+      "file": "04-radar-workspace.html",
+      "title": "04 · Integrated Radar workspace — recommended",
+      "tradeoff": "Styled conversation, model-aware subagents and persistent quota forecasts together; inline console on demand. More information density, less raw terminal prominence.",
+      "width": 1440,
+      "height": 1050
+    }
+  ]
+}
