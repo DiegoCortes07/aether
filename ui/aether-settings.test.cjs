@@ -1,0 +1,179 @@
+const { test } = require('node:test');
+const assert = require('node:assert/strict');
+const Settings = require('./aether-settings.js');
+
+// Minimal DOM: textContent only. innerHTML is a trap, because what the machine or the model says is untrusted.
+class Node {
+  constructor(tag = 'div') {
+    this.tag = tag; this.children = []; this.dataset = {}; this.attrs = {}; this.handlers = {}; this.className = '';
+    this.value = ''; this.checked = false; this.disabled = false; this.hidden = false; this.type = '';
+  }
+  set innerHTML(v) { throw new Error('innerHTML must not be used for untrusted content'); }
+  set textContent(v) { this.text = String(v); this.children = []; }
+  get textContent() { return (this.text || '') + this.children.map((n) => n.textContent).join(''); }
+  append(...nodes) { for (const n of nodes) this.children.push(typeof n === 'string' ? Object.assign(new Node('#text'), { text: n }) : n); }
+  replaceChildren(...nodes) { this.text = ''; this.children = []; this.append(...nodes); }
+  setAttribute(k, v) { this.attrs[k] = String(v); }
+  addEventListener(name, fn) { (this.handlers[name] ||= []).push(fn); }
+  all() { return [this, ...this.children.flatMap((n) => n.all())]; }
+  find(cls) { return this.all().find((n) => n.className.split(' ').includes(cls)); }
+  findAll(cls) { return this.all().filter((n) => n.className.split(' ').includes(cls)); }
+}
+const el = (tag, cls, text) => { const n = new Node(tag); n.className = cls || ''; if (text != null) n.textContent = text; return n; };
+const fire = (n, name) => (n.handlers[name] || []).map((fn) => fn({ target: n }));
+const settle = async () => { for (let i = 0; i < 6; i++) await new Promise((r) => setImmediate(r)); };
+
+const KEYS = Settings.AUTONOMY.map(([k]) => k);
+const AUDIT = [
+  { actionKind: 'term_kill', executionStatus: 'rejected', approvedByUser: false, targetSession: 't-gs1', payload: '', timestamp: 1700000200000 },
+  { actionKind: 'term_write', executionStatus: 'ok', approvedByUser: true, targetSession: 't-gs1', payload: '<b>npm test</b>', timestamp: 1700000100000 },
+];
+
+function start({ handlers = {}, notes = [], onMemoryCleared } = {}) {
+  const calls = [];
+  const defaults = { jarvis_settings_get: () => ({ enabled: false }), action_audit: () => [], memory_clear: () => null };
+  const call = async (name, args) => { calls.push({ name, args }); return (handlers[name] || defaults[name] || (() => null))(args); };
+  const settings = Settings.create({ el, call, getNotes: () => notes, onMemoryCleared });
+  const node = settings.node;
+  return {
+    settings, node, calls, named: (n) => calls.filter((c) => c.name === n),
+    async open() { settings.toggle(true); await settle(); },
+    box: (key) => node.all().find((n) => n.dataset && n.dataset.key === key),
+    async tick(key, on = true) { const b = node.all().find((n) => n.dataset && n.dataset.key === key); b.checked = on; fire(b, 'change'); await settle(); },
+    async click(cls) { fire(node.find(cls), 'click'); await settle(); },
+  };
+}
+
+test('the drawer starts closed and loads the saved switches only when opened', async () => {
+  const app = start();
+  assert.equal(app.node.hidden, true);
+  assert.equal(app.named('jarvis_settings_get').length, 0);
+  await app.open();
+  assert.equal(app.node.hidden, false);
+  assert.equal(app.named('jarvis_settings_get').length, 1);
+  assert.equal(app.settings.toggle(false), false);
+  assert.equal(app.node.hidden, true);
+});
+
+test('every autonomy switch starts off, the others wait for the master switch, and saved values are shown', async () => {
+  const app = start();
+  await app.open();
+  for (const k of KEYS) assert.equal(app.box(k).checked, false, k);
+  for (const k of KEYS.slice(1)) assert.equal(app.box(k).disabled, true, `${k} needs the master switch`);
+  assert.match(app.node.textContent, /Autonomía de AETHER/);
+  assert.match(app.node.textContent, /nunca claves ni \.env/);
+  assert.match(app.node.textContent, /Cualquier terminal de Radar, esté colgada o no/);
+  const saved = start({ handlers: { jarvis_settings_get: () => ({ enabled: true, investigate: true, proactive: false, autoMessage: true, autoSpawn: false, autoKill: false }) } });
+  await saved.open();
+  assert.deepEqual(KEYS.map((k) => saved.box(k).checked), [true, true, false, true, false, false, false]);
+  assert.equal(saved.box('autoKill').disabled, false);
+});
+
+test('changing a switch saves all of them through Rust and shows what Rust kept', async () => {
+  let kept = null;
+  const app = start({ handlers: { jarvis_settings_set: ({ settings }) => (kept = { ...settings, autoKill: false }) } });
+  await app.open();
+  await app.tick('enabled');
+  assert.deepEqual(app.named('jarvis_settings_set')[0].args, { settings: { enabled: true, investigate: false, proactive: false, autoMessage: false, autoSpawn: false, autoKill: false, autoCreate: false } });
+  assert.equal(app.box('autoKill').disabled, false);
+  await app.tick('autoKill');
+  assert.equal(app.named('jarvis_settings_set')[1].args.settings.autoKill, true);
+  assert.equal(app.box('autoKill').checked, false, 'what Rust reports is what is shown');
+  assert.ok(kept);
+  assert.match(app.node.textContent, /Guardado\. El cambio queda en el registro de acciones\./);
+  await app.tick('enabled', false);
+  assert.equal(app.box('investigate').disabled, true);
+});
+
+test('a switch that could not be saved is reported and the saved state is shown again', async () => {
+  const app = start({ handlers: { jarvis_settings_get: () => ({ enabled: false }), jarvis_settings_set: () => { throw new Error('No hay base de datos local'); } } });
+  await app.open();
+  await app.tick('enabled');
+  assert.match(app.node.textContent, /No se pudo guardar: No hay base de datos local/);
+  assert.equal(app.box('enabled').checked, false);
+});
+
+test('the audit log is a collapsed list that loads when opened, newest first, as literal text', async () => {
+  const app = start({ handlers: { action_audit: () => AUDIT } });
+  await app.open();
+  assert.equal(app.named('action_audit').length, 0, 'nothing is read until it is opened');
+  assert.equal(app.node.find('ae-audit').hidden, true);
+  assert.match(app.node.textContent, /El registro de acciones se conserva aunque borres la memoria\./);
+  await app.click('ae-headbtn');
+  assert.deepEqual(app.named('action_audit')[0].args, { limit: 50 });
+  const rows = app.node.findAll('ae-audit-row');
+  assert.deepEqual(rows.map((r) => r.dataset.status), ['rejected', 'ok']);
+  assert.match(rows[0].textContent, /Detener una terminal.*rechazada/);
+  assert.match(rows[0].textContent, /Sin autorización · t-gs1/);
+  assert.match(rows[1].textContent, /Escribir en una terminal.*ejecutada/);
+  assert.match(rows[1].textContent, /Autorizada por ti/);
+  assert.match(rows[1].textContent, /<b>npm test<\/b>/, 'the payload is shown as literal text');
+  assert.equal(app.node.find('ae-headbtn').textContent, 'Ocultar registro de acciones');
+  await app.click('ae-headbtn');
+  assert.equal(app.node.find('ae-audit').hidden, true);
+});
+
+test('the audit log shows an empty state, a read failure, and refreshes when a setting is saved', async () => {
+  let entries = [];
+  let fail = false;
+  const app = start({ handlers: { action_audit: () => { if (fail) throw new Error('db'); return entries; }, jarvis_settings_set: ({ settings }) => settings } });
+  await app.open();
+  await app.click('ae-headbtn');
+  assert.match(app.node.find('ae-audit').textContent, /Aún no hay acciones registradas\./);
+  entries = [AUDIT[0]];
+  const reads = app.named('action_audit').length;
+  await app.tick('enabled');
+  assert.equal(app.named('action_audit').length, reads + 1, 'an open log is refreshed after a change');
+  assert.equal(app.node.findAll('ae-audit-row').length, 1);
+  fail = true;
+  await app.click('ae-headbtn'); await app.click('ae-headbtn');
+  assert.match(app.node.find('ae-audit').textContent, /No se pudo leer el registro de acciones\./);
+});
+
+test('the local memory is wiped only after a second, confirming click, and says the log stays', async () => {
+  let cleared = 0;
+  const timers = [];
+  const realSet = global.setTimeout;
+  global.setTimeout = (fn) => { timers.push(fn); return timers.length; };
+  try {
+    const app = start({ onMemoryCleared: () => { cleared++; } });
+    await app.open();
+    assert.equal(app.node.find('ae-danger').textContent, 'Borrar la memoria local de AETHER');
+    await app.click('ae-danger');
+    assert.equal(app.named('memory_clear').length, 0, 'one click only arms it');
+    assert.equal(app.node.find('ae-danger').textContent, 'Confirmar: borrar toda la memoria local');
+    await app.click('ae-danger');
+    assert.equal(app.named('memory_clear').length, 1);
+    assert.equal(cleared, 1, 'the thread is told to empty itself');
+    assert.equal(app.node.find('ae-danger').textContent, 'Borrar la memoria local de AETHER', 'it disarms after wiping');
+    assert.match(app.node.textContent, /Memoria local borrada\./);
+    await app.click('ae-danger');
+    assert.equal(app.named('memory_clear').length, 1, 'a new wipe needs a new confirmation');
+    // an armed button that nobody confirms disarms itself
+    timers.splice(0).forEach((fn) => fn());
+    assert.equal(app.node.find('ae-danger').textContent, 'Borrar la memoria local de AETHER');
+  } finally { global.setTimeout = realSet; }
+});
+
+test('a failed wipe is reported', async () => {
+  const app = start({ handlers: { memory_clear: () => { throw new Error('boom'); } } });
+  await app.open();
+  await app.click('ae-danger'); await app.click('ae-danger');
+  assert.match(app.node.textContent, /No se pudo borrar la memoria local\./);
+});
+
+test('notes AETHER left about alerts are listed as literal text and hidden when there are none', async () => {
+  const none = start();
+  await none.open();
+  assert.equal(none.node.children.find((n) => n.className === 'ae-set' && n.textContent.includes('Notas')), undefined);
+  const notes = [{ headline: 'Bucle de ejecución', ts: 1700000000000, observed: ['Bash se repitió 3 veces'], interpretation: ['<i>Probablemente un test que falla</i>'], lookups: 2, auto: 'Hizo una acción sin pedirte clic (correcta): Pasar los tests', error: '' }];
+  const app = start({ notes });
+  await app.open();
+  const text = app.node.textContent;
+  assert.match(text, /Notas de AETHER/);
+  assert.match(text, /Bucle de ejecución/);
+  assert.match(text, /✓ Bash se repitió 3 veces/);
+  assert.match(text, /~ <i>Probablemente un test que falla<\/i>/);
+  assert.match(text, /Investigó 2 cosas por su cuenta \(solo lectura\)\./);
+  assert.match(text, /Hizo una acción sin pedirte clic \(correcta\)/);
+});

@@ -36,6 +36,7 @@ class Node {
   addEventListener(name, fn) { (this.handlers[name] ||= []).push(fn); }
   closest() { return null; }
   focus() {}
+  scrollIntoView() { this.scrollIntoViewCalls = (this.scrollIntoViewCalls || 0) + 1; }
   querySelectorAll(selector) {
     const matches = n => selector.startsWith('.') && (n.className || '').split(' ').includes(selector.slice(1));
     return this.children.flatMap(n => [...(matches(n) ? [n] : []), ...n.querySelectorAll(selector)]);
@@ -59,6 +60,7 @@ const PROGRAMS = [
   { id: 'claude', label: 'Claude Code', available: true, canResume: true },
   { id: 'codex', label: 'Codex', available: true, canResume: true },
   { id: 'opencode', label: 'OpenCode', available: true, canResume: true },
+  { id: 'agy', label: 'Antigravity CLI', available: true, canResume: true },
   { id: 'missing-one', label: 'Missing', available: false, canResume: false },
 ];
 const PROJECTS = [{ project: '/work/alpha', events: 12, lastTs: T0 }, { project: '/work/beta', events: 3, lastTs: T0 + 5 }];
@@ -79,13 +81,16 @@ async function start({ handlers = {}, hostRunning = true, sessions = [S1, S2], e
   const document = {
     body: new Node(), documentElement: new Node(), getElementById: id => ids[id],
     createElement: tag => new Node(tag), createTextNode: t => { const n = new Node('#text'); n.text = String(t); return n; },
-    querySelectorAll: () => [], addEventListener() {},
+    querySelectorAll: selector => selector === '.sc-ask' ? ids.view.querySelectorAll(selector) : [], addEventListener() {},
   };
   class Terminal {
-    constructor(opts) { this.opts = opts; this.cols = 80; this.rows = 24; this.written = []; this.queue = []; this.resets = 0; this.dataFns = []; terms.push(this); }
+    constructor(opts) { this.opts = opts; this.cols = 80; this.rows = 24; this.written = []; this.queue = []; this.resets = 0; this.dataFns = []; this.scrollFns = []; this.buffer = { active: { viewportY: 0, baseY: 0 } }; terms.push(this); }
     open(node) { this.parent = node; }
     write(d, done) { if (asyncTerm) this.queue.push({ d, done }); else { this.written.push(d); done?.(); } }
-    drain() { const item = this.queue.shift(); if (item) { this.written.push(item.d); item.done?.(); } }
+    drain() { const item = this.queue.shift(); if (item) { this.written.push(item.d); this.buffer.active.baseY = Math.max(this.buffer.active.baseY, this.buffer.active.viewportY) + 10; this.buffer.active.viewportY = this.buffer.active.baseY; this.scrollFns.forEach(fn => fn(this.buffer.active.viewportY)); item.done?.(); } }
+    onScroll(fn) { this.scrollFns.push(fn); return { dispose() {} }; }
+    scrollToLine(line) { this.buffer.active.viewportY = line; this.scrollFns.forEach(fn => fn(line)); }
+    userScroll(line) { this.buffer.active.viewportY = line; this.scrollFns.forEach(fn => fn(line)); }
     reset() { this.resets++; this.written.push('<reset>'); }
     onData(fn) { this.dataFns.push(fn); return { dispose() {} }; }
     attachCustomKeyEventHandler(fn) { this.keyFn = fn; }
@@ -145,6 +150,42 @@ async function start({ handlers = {}, hostRunning = true, sessions = [S1, S2], e
   };
   return app;
 }
+
+test('console is default, uses the selected project folder, and direct launch remains available', async () => {
+  const programs = [...PROGRAMS, { id: 'shell', label: 'Consola', available: true }];
+  const app = await start({ handlers: { term_programs: () => programs } });
+  await app.openDock();
+  const program = app.q(app.dock, 'td-program');
+  const folders = app.q(app.dock, 'td-folders');
+  assert.equal(program.value, 'shell');
+  assert.equal(app.q(app.dock, 'td-start').textContent, 'Abrir consola');
+  folders.value = '/work/beta'; fire(folders, 'change');
+  await app.click(app.q(app.dock, 'td-start'));
+  assert.equal(app.named('term_spawn')[0].args.program, 'shell');
+  assert.equal(app.named('term_spawn')[0].args.cwd, '/work/beta');
+  const fallback = await start(); await fallback.openDock();
+  assert.equal(fallback.q(fallback.dock, 'td-program').value, 'gentle-shell');
+  assert.equal(fallback.q(fallback.dock, 'td-start').textContent, 'Nueva terminal');
+});
+
+test('console agent labels are literal and show when a run ends without claiming it is active', async () => {
+  const shell = { ...S1, program: 'shell', linkedSessionId: null, agents: [{ agent: '<img onerror=x>', endedMs: null }] };
+  const app = await start({ sessions: [shell] }); await app.openDock();
+  assert.equal(app.q(app.row('t1'), 'td-agent').textContent, '▸ <img onerror=x>');
+  await app.emit('term-list', [{ ...shell, agents: [{ agent: '<img onerror=x>', endedMs: T0 + 1 }] }]);
+  assert.equal(app.q(app.row('t1'), 'td-agent').textContent, 'Finalizó: <img onerror=x>');
+});
+
+test('console card actions disappear when the host removes the ended run link', async () => {
+  const shell = { ...S1, program: 'shell', agents: [{ agent: 'claude', endedMs: null }] };
+  const app = await start({ sessions: [shell] }); await app.cards();
+  const card = () => walk(app.ids.view).find(n => cls(n, 'scard') && n.textContent.includes('Fix the parser'));
+  assert.ok(walk(card()).some(n => cls(n, 'sc-act') && n.textContent === 'Terminal'));
+  await app.emit('term-list', [{ ...shell, linkedSessionId: null, agents: [{ agent: 'claude', endedMs: T0 + 1 }] }]);
+  await app.cards();
+  assert.ok(!walk(card()).some(n => cls(n, 'sc-act') && n.textContent === 'Terminal'));
+  assert.equal(app.named('term_write').length, 0);
+});
 
 test('startup reconnects only to a running host and the header counts live sessions', async () => {
   const idle = await start({ hostRunning: false });
@@ -208,8 +249,8 @@ test('New Gentle Shell spawns in the chosen folder with the fitted size and open
   const app = await start();
   await app.openDock();
   const prog = app.q(app.dock, 'td-program');
-  assert.deepEqual(prog.children.map(o => o.value), ['gentle-shell', 'claude', 'codex', 'opencode'], 'only available programs');
-  assert.deepEqual(prog.children.map(o => o.textContent), ['Gentle Shell', 'Claude Code', 'Codex', 'OpenCode']);
+  assert.deepEqual(prog.children.map(o => o.value), ['gentle-shell', 'claude', 'codex', 'opencode', 'agy'], 'only available programs');
+  assert.deepEqual(prog.children.map(o => o.textContent), ['Gentle Shell', 'Claude Code', 'Codex', 'OpenCode', 'Antigravity CLI']);
   const folders = app.q(app.dock, 'td-folders');
   assert.ok(folders.children.some(o => o.value === '/work/alpha'), 'known project folders are offered');
   folders.value = '/work/alpha'; fire(folders, 'change'); await settle();
@@ -267,6 +308,20 @@ test('the view attaches, replays the snapshot, streams output, sends keys and nu
   assert.equal(app.tv.hidden, true);
   assert.equal(app.named('term_kill').length, 0, 'minimizing never stops the session');
   assert.equal(app.named('term_resize').length, 2, 'the nudge is sent once per attach');
+});
+
+test('terminal output preserves the viewport and a user scroll during a pending write', async () => {
+  const app = await start({ asyncTerm: true });
+  await app.openView('t1');
+  const t = app.terms[0];
+  t.userScroll(20);
+  await app.emit('term-output', { id: 't1', data: b64('first') });
+  t.userScroll(12);
+  await app.emit('term-output', { id: 't1', data: b64('second') });
+  t.drain();
+  assert.equal(t.buffer.active.viewportY, 12);
+  t.drain();
+  assert.equal(t.buffer.active.viewportY, 12);
 });
 
 test('asynchronous output resets after pending writes and drops stale generations', async () => {
@@ -431,6 +486,7 @@ test('the view Preguntar button opens the inline panel of the linked card and mi
   assert.equal(app.tv.hidden, true, 'the terminal view is minimized so the card is visible');
   const panel = walk(app.ids.view).find(n => cls(n, 'sc-ask'));
   assert.ok(panel, 'the linked card shows its panel');
+  assert.equal(panel.scrollIntoViewCalls || 0, 0, 'opening Ask does not navigate the reading view');
   let card = panel.parentNode; while (card && !cls(card, 'scard')) card = card.parentNode;
   assert.ok(card.textContent.includes('Fix the parser'), 'it is the card of sess-1');
   assert.equal(app.named('assistant_preview').length + app.named('assistant_ask').length, 0, 'opening sends nothing');
@@ -474,7 +530,7 @@ test('the new-terminal form is visible with the dock, lists every available prog
   assert.equal(app.q(app.dock, 'td-reason').textContent, '', 'no reason while a program is available');
   const prog = app.q(app.dock, 'td-program');
   assert.deepEqual(prog.children.map(o => [o.value, o.textContent]),
-    [['gentle-shell', 'Gentle Shell'], ['claude', 'Claude Code'], ['codex', 'Codex'], ['opencode', 'OpenCode']]);
+    [['gentle-shell', 'Gentle Shell'], ['claude', 'Claude Code'], ['codex', 'Codex'], ['opencode', 'OpenCode'], ['agy', 'Antigravity CLI']]);
   // Picking another program spawns that one.
   prog.value = 'codex';
   app.q(app.dock, 'td-path').value = 'C:\\work\\x';
@@ -503,7 +559,8 @@ const RESUME_EVENTS = [
   RS({ id: 'a4', sessionId: 'codex-sess-0001', agent: 'codex', project: '/work/gamma', text: 'prompt codex', ts: T0 + 30 }),
   RS({ id: 'a5', sessionId: 'ses_opencode01', agent: 'opencode', project: '/work/delta', text: 'prompt opencode', ts: T0 + 40 }),
   RS({ id: 'a6', sessionId: 'claude-noproj-001', project: null, text: 'prompt noproject', ts: T0 + 50 }),
-  RS({ id: 'a7', sessionId: 'agy-session-0001', agent: 'agy', project: '/work/agy', text: 'prompt agy', ts: T0 + 60 }),
+  RS({ id: 'a7', sessionId: 'agy:0c9e8f3a-1b2d-4e5f-8a9b-123456789abc', agent: 'agy', source: 'Antigravity CLI', project: '/work/agy', text: 'prompt agy', ts: T0 + 60 }),
+  RS({ id: 'a7k', sessionId: 'agy:child-0001-2222-3333-444455556666', agent: 'agy', source: 'Antigravity CLI', parentSessionId: 'agy:0c9e8f3a-1b2d-4e5f-8a9b-123456789abc', actor: 'Codebase Researcher', actorId: 'child-0001-2222-3333-444455556666', project: '/work/agy', kind: 'message', text: 'prompt agykid', ts: T0 + 65 }),
   RS({ id: 'a8', sessionId: 'pi-session-0001', agent: 'codex', source: 'gentle-shell', project: '/work/pi', text: 'prompt pi', ts: T0 + 70 }),
   RS({ id: 'a8k', sessionId: 'pi-kid-session-001', agent: 'codex', source: 'gentle-shell', parentSessionId: 'pi-session-0001', actor: 'verify', actorId: 'task-kid', project: '/work/pi', kind: 'message', text: 'prompt pikid', ts: T0 + 75 }),
   RS({ id: 'a9', sessionId: 'short', project: '/work/short', text: 'prompt short', ts: T0 + 80 }),
@@ -521,12 +578,12 @@ const resumeFor = (app, text) => resumeButtons(app).find(b => cardOf(b).textCont
 test('Continuar aquí appears only on top-level cards of a resumable agent with a folder, an id and no live terminal', async () => {
   const app = await start({ events: RESUME_EVENTS, sessions: HOSTED });
   await app.cards();
-  const shown = ['prompt dead', 'prompt free', 'prompt codex', 'prompt opencode', 'prompt pi', 'prompt parent'];
+  const shown = ['prompt dead', 'prompt free', 'prompt codex', 'prompt opencode', 'prompt agy', 'prompt pi', 'prompt parent'];
   for (const text of shown) assert.ok(resumeFor(app, text), `${text}: offers Continuar aquí`);
-  for (const text of ['prompt alive', 'prompt noproject', 'prompt agy', 'prompt short']) {
+  for (const text of ['prompt alive', 'prompt noproject', 'prompt short']) {
     assert.equal(resumeFor(app, text), undefined, `${text}: no Continuar aquí`);
   }
-  assert.equal(resumeButtons(app).length, shown.length, 'nothing else carries the action (Gentle Shell and Claude sub-agents included)');
+  assert.equal(resumeButtons(app).length, shown.length, 'nothing else carries the action (Gentle Shell, Antigravity and Claude sub-agents included)');
   // The live terminal is still covered by the existing actions.
   const alive = walk(app.ids.view).filter(n => cls(n, 'sc-act') && n.textContent === 'Terminal').map(b => cardOf(b).textContent);
   assert.ok(alive.some(c => c.includes('prompt alive')));
@@ -546,6 +603,7 @@ test('Continuar aquí sends the program, the card folder and the session id, the
   assert.equal(app.dock.hidden, true);
 
   const map = [['prompt free', 'claude', '/work/free', 'claude-free-0001'], ['prompt opencode', 'opencode', '/work/delta', 'ses_opencode01'],
+    ['prompt agy', 'agy', '/work/agy', 'agy:0c9e8f3a-1b2d-4e5f-8a9b-123456789abc'],
     ['prompt pi', 'gentle-shell', '/work/pi', 'pi-session-0001'], ['prompt dead', 'claude', '/work/dead', 'claude-dead-0001']];
   for (const [text, program, cwd, resume] of map) {
     const one = await start({ events: RESUME_EVENTS, sessions: HOSTED });
@@ -616,7 +674,21 @@ const sendSay = async (app, panel, value) => {
   const input = inside(panel(), 'say-input'); input.value = value; fire(input, 'input');
   await app.click(inside(panel(), 'say-send')); await redrawAll(app);
 };
-const writes = app => app.named('term_write').map(c => c.args);
+// Existing direct-terminal assertions focus on bytes; a dedicated test checks their guard.
+const writes = app => app.named('term_write').map(c => {
+  const { expectedOwner, ...args } = c.args;
+  return expectedOwner?.runId ? c.args : args;
+});
+
+test('direct card writes carry the session guard', async () => {
+  const app = await start({ events: RESUME_EVENTS, sessions: HOSTED });
+  await app.cards();
+  const panel = await openSay(app, 'prompt alive');
+  await sendSay(app, panel, 'hello');
+  assert.deepEqual(app.named('term_write').map(c => c.args.expectedOwner), [
+    { sessionId: 'claude-alive-0001' }, { sessionId: 'claude-alive-0001' },
+  ]);
+});
 
 test('Hablar sends the Enter as a separate write after the text, so a TUI submits instead of treating it as a paste', async () => {
   const app = await start({ events: RESUME_EVENTS, sessions: HOSTED });
@@ -661,8 +733,8 @@ test('Hablar keeps UTF-8 intact, sends on Enter, and Escape closes the panel as 
   assert.equal(sayPanel(app, 'prompt alive'), undefined);
 });
 
-// The agent keeps writing while it takes a long text in; an Enter sent in that window is read as part of the paste.
-async function sendWithClock(sessionsAt, until) {
+// Simulate output activity after a write; silence is a timing heuristic, not proof of paste acceptance.
+async function sendWithClock(sessionsAt, until, message = 'un texto muy largo', surface = 'say') {
   const clock = { t: 1000 };
   const wrote = [];
   const app = await start({ events: RESUME_EVENTS, sessions: HOSTED, clock, handlers: {
@@ -670,14 +742,19 @@ async function sendWithClock(sessionsAt, until) {
     term_write: args => { wrote.push({ at: clock.t, data: Buffer.from(args.data, 'base64').toString() }); },
   } });
   await app.cards();
-  const panel = await openSay(app, 'prompt alive');
-  const input = inside(panel(), 'say-input'); input.value = 'un texto muy largo'; fire(input, 'input');
-  await app.click(inside(panel(), 'say-send'));
+  if (surface === 'say') {
+    const panel = await openSay(app, 'prompt alive');
+    const input = inside(panel(), 'say-input'); input.value = message; fire(input, 'input');
+    await app.click(inside(panel(), 'say-send'));
+  } else {
+    const input = inCompose(app, 'prompt alive', 'compose-ta'); input.value = message; fire(input, 'input');
+    keyEv(input, 'Enter'); await settle();
+  }
   for (; clock.t <= until; clock.t += 80) { app.flush(); await settle(); }
   return wrote;
 }
 
-test('Hablar sends the Enter only after the terminal has taken the text in and gone quiet', async () => {
+test('Hablar waits for output to go quiet after a simulated burst', async () => {
   const busyUntil = 2900; // the agent is still writing for 1.9 s after the text arrived
   const wrote = await sendWithClock(t => (t < 1000 ? 5000 : Math.max(0, t - busyUntil)), 6000);
   assert.equal(wrote[0].data, 'un texto muy largo');
@@ -686,10 +763,149 @@ test('Hablar sends the Enter only after the terminal has taken the text in and g
   assert.ok(wrote[1].at >= busyUntil + 250, `Enter went at ${wrote[1].at}, before the terminal was quiet`);
 });
 
+for (const surface of ['say', 'compose']) {
+  test(`${surface} waits a bounded minimum for long UTF-8 text even when output is silent`, async () => {
+    const message = 'mensaje largo ñ\n'.repeat(1000);
+    const wrote = await sendWithClock(() => 60000, 5000, message, surface);
+    assert.deepEqual(wrote.map(w => w.data), [message, '\r']);
+    assert.ok(wrote[1].at >= 4000 && wrote[1].at <= 4100, `CR at ${wrote[1].at}`);
+  });
+}
+
+test('long messages also wait the minimum after an early output burst', async () => {
+  const message = 'x'.repeat(1024);
+  const wrote = await sendWithClock(t => Math.max(0, t - 1100), 5000, message);
+  assert.deepEqual(wrote.map(w => w.data), [message, '\r']);
+  assert.ok(wrote[1].at >= 4000 && wrote[1].at <= 4100);
+});
+
+test('messages below the byte threshold retain the existing silent timeout', async () => {
+  const message = 'x'.repeat(1023);
+  const wrote = await sendWithClock(() => 60000, 3000, message);
+  assert.deepEqual(wrote.map(w => w.data), [message, '\r']);
+  assert.equal(wrote[1].at, 2200);
+});
+
 test('Hablar does not wait forever for a terminal that never echoes', async () => {
   const wrote = await sendWithClock(() => 60000, 6000);
   assert.equal(wrote.length, 2);
   assert.ok(wrote[1].at >= 1000 + 1200 && wrote[1].at <= 1000 + 1500, `Enter went at ${wrote[1].at}`);
+});
+
+for (const surface of ['say', 'compose']) {
+  for (const change of ['ended', 'unlinked', 'new run', 'replaced terminal', 'list error']) {
+    test(`${surface} keeps its draft and sends no CR if ${change} occurs during the wait`, async () => {
+      const run = { agent: 'claude', cwd: '/work/alpha', startedMs: 10, endedMs: null, sessionId: 'claude-alive-0001', runId: 'run-1' };
+      const original = { ...HOSTED[0], program: 'shell', agents: [run] };
+      let changed = false;
+      const app = await start({ events: RESUME_EVENTS, sessions: [original], handlers: {
+        term_write: () => { changed = true; },
+        term_sessions: () => {
+          if (!changed) return [original];
+          if (change === 'list error') throw new Error('host unavailable');
+          if (change === 'ended') return [{ ...original, linkedSessionId: null, agents: [{ ...run, endedMs: 11 }] }];
+          if (change === 'unlinked') return [{ ...original, linkedSessionId: 'other' }];
+          if (change === 'new run') return [{ ...original, agents: [{ ...run, endedMs: 11 }, { ...run, startedMs: 12, runId: 'run-2' }] }];
+          return [{ ...original, startedMs: original.startedMs + 1 }];
+        },
+      } });
+      await app.cards();
+      let input;
+      if (surface === 'say') {
+        const panel = await openSay(app, 'prompt alive');
+        input = inside(panel(), 'say-input'); input.value = 'texto'; fire(input, 'input');
+        await app.click(inside(panel(), 'say-send'));
+      } else {
+        input = inCompose(app, 'prompt alive', 'compose-ta'); input.value = 'texto'; fire(input, 'input');
+        keyEv(input, 'Enter'); await settle();
+      }
+      await redrawAll(app); await redrawAll(app);
+      assert.deepEqual(writes(app), [{ id: 'h1', data: b64('texto'), expectedOwner: { sessionId: run.sessionId, runId: run.runId } }]);
+      assert.equal(input.value, 'texto');
+    });
+  }
+}
+
+for (const surface of ['say', 'compose']) {
+  for (const rejected of ['text', 'CR']) {
+    test(`${surface} host rejects stale run immediately before ${rejected}`, async () => {
+      const run = { agent: 'claude', cwd: '/work/alpha', startedMs: 10, endedMs: null, sessionId: 'claude-alive-0001', runId: 'run-1' };
+      const original = { ...HOSTED[0], program: 'shell', agents: [run] };
+      const delivered = [];
+      const app = await start({ events: RESUME_EVENTS, sessions: [original], handlers: {
+        term_sessions: () => [original],
+        term_write: args => {
+          const text = Buffer.from(args.data, 'base64').toString();
+          if ((rejected === 'text' || text === '\r') && args.expectedOwner) throw new Error('stale owner');
+          delivered.push(text);
+        },
+      } });
+      await app.cards();
+      let input, panel;
+      if (surface === 'say') {
+        panel = await openSay(app, 'prompt alive');
+        input = inside(panel(), 'say-input'); input.value = 'draft'; fire(input, 'input');
+        await app.click(inside(panel(), 'say-send'));
+      } else {
+        input = inCompose(app, 'prompt alive', 'compose-ta'); input.value = 'draft'; fire(input, 'input');
+        keyEv(input, 'Enter'); await settle();
+      }
+      await redrawAll(app); await redrawAll(app);
+      assert.deepEqual(delivered, rejected === 'text' ? [] : ['draft']);
+      assert.equal(input.value, 'draft');
+      if (panel) assert.equal(allInside(panel(), 'ask-entry').length, 0);
+      for (const args of writes(app)) assert.deepEqual(args.expectedOwner, { sessionId: run.sessionId, runId: run.runId });
+    });
+  }
+}
+
+test('old hosts without run identity fail closed for console card writes', async () => {
+  const run = { agent: 'claude', startedMs: 10, endedMs: null, sessionId: 'claude-alive-0001' };
+  const original = { ...HOSTED[0], program: 'shell', agents: [run] };
+  const app = await start({ events: RESUME_EVENTS, sessions: [original] });
+  await app.cards();
+  const input = inCompose(app, 'prompt alive', 'compose-ta'); input.value = 'draft'; fire(input, 'input');
+  keyEv(input, 'Enter'); await redrawAll(app);
+  assert.deepEqual(writes(app), []);
+  assert.equal(input.value, 'draft');
+});
+
+test('console card lone Enter and Esc carry the owner guard', async () => {
+  const run = { agent: 'claude', endedMs: null, sessionId: 'claude-alive-0001', runId: 'run-1' };
+  const original = { ...HOSTED[0], program: 'shell', agents: [run] };
+  const app = await start({ events: RESUME_EVENTS, sessions: [original] });
+  await app.cards();
+  const panel = await openSay(app, 'prompt alive');
+  await app.click(allInside(panel(), 'say-key')[0]); await redrawAll(app);
+  await app.click(allInside(panel(), 'say-key')[1]); await redrawAll(app);
+  assert.deepEqual(writes(app), ['\r', '\x1b'].map(data => ({ id: 'h1', data: b64(data), expectedOwner: { sessionId: run.sessionId, runId: run.runId } })));
+});
+
+test('a stale cached console link is checked before writing the message', async () => {
+  const run = { agent: 'claude', cwd: '/work/alpha', startedMs: 10, endedMs: null, sessionId: 'claude-alive-0001', runId: 'run-1' };
+  const original = { ...HOSTED[0], program: 'shell', agents: [run] };
+  let ended = false;
+  const app = await start({ events: RESUME_EVENTS, sessions: [original], handlers: {
+    term_sessions: () => ended ? [{ ...original, linkedSessionId: null, agents: [{ ...run, endedMs: 11 }] }] : [original],
+  } });
+  await app.cards();
+  const input = inCompose(app, 'prompt alive', 'compose-ta'); input.value = 'borrador'; fire(input, 'input');
+  ended = true; keyEv(input, 'Enter'); await redrawAll(app); await redrawAll(app);
+  assert.deepEqual(writes(app), []);
+  assert.equal(input.value, 'borrador');
+});
+
+test('closing Hablar during a pending send cancels its CR and retains the draft', async () => {
+  const gate = deferred();
+  const app = await start({ events: RESUME_EVENTS, sessions: HOSTED, handlers: { term_write: () => gate.promise } });
+  await app.cards();
+  const panel = await openSay(app, 'prompt alive');
+  const input = inside(panel(), 'say-input'); input.value = 'borrador'; fire(input, 'input');
+  await app.click(inside(panel(), 'say-send'));
+  pressKey(input, 'Escape'); await settle();
+  gate.resolve(); await redrawAll(app); await redrawAll(app);
+  assert.deepEqual(writes(app), [{ id: 'h1', data: b64('borrador') }]);
+  assert.equal(input.value, 'borrador');
 });
 
 test('the Enter and Esc buttons send a lone carriage return or escape byte', async () => {
@@ -822,6 +1038,23 @@ test('Shift+Enter adds a new line and never sends; multi-line messages keep thei
   assert.deepEqual(writes(app), [{ id: 'h1', data: b64('a\nb\nc') }, { id: 'h1', data: b64('\r') }], 'line breaks travel as LF, then Enter sends');
 });
 
+test('minimize retains a hosted composer draft without terminal operations', async () => {
+  const app = await start({ events: RESUME_EVENTS, sessions: HOSTED });
+  await app.cards();
+  const ta = inCompose(app, 'prompt alive', 'compose-ta');
+  ta.value = 'borrador'; fire(ta, 'input');
+  const findCard = () => cardOf(inCompose(app, 'prompt alive', 'compose-ta'));
+  const before = app.calls.length;
+  await app.click(app.q(findCard(), 'sc-minimize')); await redrawAll(app);
+  assert.equal(app.q(findCard(), 'sc-content').hidden, true);
+  await app.emit('agent-event', RS({ id: 'min-live', sessionId: 'claude-alive-0001', project: '/work/alpha', kind: 'message', text: 'actividad', ts: T0 + 500 }));
+  await redrawAll(app);
+  await app.click(app.q(findCard(), 'sc-minimize')); await redrawAll(app);
+  assert.equal(inCompose(app, 'prompt alive', 'compose-ta'), ta);
+  assert.equal(ta.value, 'borrador');
+  assert.deepEqual(app.calls.slice(before).filter(c => ['term_kill', 'term_detach', 'term_write', 'term_spawn'].includes(c.name)), []);
+});
+
 test('the bar keeps a draft across redraws and is the same node', async () => {
   const app = await start({ events: RESUME_EVENTS, sessions: HOSTED });
   await app.cards();
@@ -841,7 +1074,8 @@ test('without a live terminal the bar is there but disabled, says why, and offer
     assert.equal(inCompose(app, t, 'compose-ta').disabled, true, `${t}: disabled`);
     assert.match(inCompose(app, t, 'compose-hint').textContent, /otra terminal/, `${t}: says why`);
   }
-  assert.equal(inCompose(app, 'prompt agy', 'compose-resume').hidden, true, 'a session that cannot be resumed offers nothing');
+  assert.equal(inCompose(app, 'prompt noproject', 'compose-resume').hidden, true, 'a session that cannot be resumed offers nothing');
+  assert.equal(inCompose(app, 'prompt agy', 'compose-resume').hidden, false, 'an Antigravity session with folder and id can be resumed');
   assert.equal(inCompose(app, 'prompt free', 'compose-resume').hidden, false, 'a resumable one does');
   const go = inCompose(app, 'prompt free', 'compose-resume');
   assert.equal(go.textContent, 'Continuar aquí');

@@ -3,36 +3,40 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Agent Radar</title>
+  <title>Aether</title>
   <link rel="icon" href="data:,">
   <link rel="stylesheet" href="vendor/xterm/xterm.css">
   <link rel="stylesheet" href="style.css">
 </head>
 <body data-view="thread">
   <header class="topbar">
-    <div class="brand"><span class="mark" aria-hidden="true"></span>Agent Radar</div>
+    <div class="brand"><span class="mark" aria-hidden="true"></span>Aether</div>
 
     <div class="seg" id="views" role="group" aria-label="Vista">
       <button type="button" data-view="thread" aria-pressed="true">Hilo</button>
       <button type="button" data-view="columns" aria-pressed="false">Columnas</button>
       <button type="button" data-view="compact" aria-pressed="false" title="Panel flotante de cristal que se mantiene sobre las demás ventanas">Cristal</button>
+      <button type="button" data-view="aether" aria-pressed="false" title="AETHER: habla con tu asistente, que ya sabe lo que pasa">AETHER</button>
     </div>
 
     <div class="tools">
       <button id="usage" class="btn" type="button" aria-expanded="false" aria-controls="usage-pop" title="Uso de la suscripción: límites y tiempo hasta el reinicio">Uso</button>
       <button id="terminals" class="btn" type="button" aria-expanded="false" aria-controls="terminals-pop" title="Terminales alojadas: siguen ejecutándose cuando Radar se cierra">Terminales <span class="term-count">0</span></button>
-      <button id="assistant" class="btn" type="button" aria-expanded="false" aria-controls="assistant-pop" title="Pregunta a AGY sobre un proyecto, usando solo un contexto que previsualizas y permites">Asistente</button>
       <button id="sound" class="btn" type="button" aria-pressed="true" title="Sonidos de aviso: turno terminado, error y cuando un agente te necesita">Sonido</button>
       <button id="pause" class="btn" type="button" aria-pressed="false">Pausar</button>
       <button id="clear" class="btn" type="button">Limpiar</button>
       <button id="theme" class="btn" type="button" aria-label="Cambiar entre tema claro y oscuro">Oscuro</button>
+    </div>
+
+    <div class="statusbar">
+      <div class="hud" id="hud" role="status" aria-label="Resumen de agentes"></div>
+      <pre class="minimap" id="minimap" aria-hidden="true" hidden></pre>
     </div>
   </header>
 
   <main id="view" aria-live="off"></main>
   <div id="usage-pop" class="usage-pop" role="dialog" aria-label="Uso del plan" hidden></div>
 
-  <div id="assistant-pop" class="assistant-pop" role="dialog" aria-label="Asistente de proyecto" hidden></div>
 
   <div id="terminals-pop" class="terminals-pop" role="dialog" aria-label="Terminales alojadas" hidden></div>
 
@@ -40,6 +44,9 @@
 
   <script src="vendor/xterm/xterm.js"></script>
   <script src="vendor/xterm/addon-fit.js"></script>
+  <script src="aether-render.js"></script>
+  <script src="aether-settings.js"></script>
+  <script src="aether.js"></script>
   <script src="app.js"></script>
 </body>
 </html>

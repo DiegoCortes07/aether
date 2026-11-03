@@ -1,5 +1,7 @@
 # Tarjetas de sesión y terminales
 
+Para iniciar desde una consola, abre Terminales, elige la carpeta y pulsa **Abrir consola**. Tab ofrece completado en PowerShell, por ejemplo para `cd`. Escribe `claude`, `codex`, `agy` u `opencode`: el agente corre dentro de esa consola, sin un proceso duplicado. Radar solo vincula la tarjeta si la coincidencia de agente, inicio y carpeta es única; si es ambigua no la vincula. Cuando el host observa el fin del agente, retira el vínculo y rechaza escrituras protegidas de esa ejecución. Alias o ejecutables invocados directamente pueden saltarse los marcadores y no vincularse. Los lanzamientos directos y **Continuar aquí** siguen disponibles; consulta [Host de terminales](terminal-host.md).
+
 Hilo y Columnas muestran cada sesión de un agente como una **tarjeta**. Se puede preguntar sobre una tarjeta (Preguntar) y,
 cuando Radar aloja la terminal de la sesión, abrirla como una terminal real (Terminal) o continuar aquí una sesión
 iniciada en otra terminal (Continuar aquí).
@@ -28,9 +30,16 @@ cuando falló; los encabezados de Columnas posan para trabajando, esperando e in
 
 Las tarjetas terminadas suben por encima de las que siguen en curso, así que una sesión nueva siempre aparece al final de
 la lista; un prompt nuevo devuelve una familia reanudada al final. La vista nunca se mueve sola al aparecer una
-tarjeta: solo sigue el final si ya estabas ahí. Columnas muestra las mismas tarjetas en forma compacta, una columna por agente. Un hijo de
+tarjeta, ni siquiera cuando ya estabas al final. Columnas muestra las mismas tarjetas en forma compacta, una columna por agente. Un hijo de
 Gentle Shell con un padre observado aparece solo dentro de la tarjeta de ese padre, incluso entre proveedores;
 los hijos sin padre observado conservan su propia tarjeta.
+
+**Minimizar** pliega el contenido de una tarjeta principal y deja visible su encabezado y estado; **Restaurar** muestra de nuevo la actividad acumulada y los borradores. El proceso sigue ejecutándose. La elección se conserva al recibir eventos y al cambiar entre Hilo y Columnas, pero no después de reiniciar Radar. Es independiente del botón Minimizar de la vista de terminal.
+
+**Quitar** oculta un subagente individual cuando está inactivo y ninguno de sus descendientes trabaja o espera una respuesta.
+No borra archivos, eventos ni contadores, y no detiene procesos. La ocultación se conserva al reiniciar; **Restaurar**
+recupera las tarjetas quitadas. La nueva actividad en vivo vuelve a mostrar al subagente; el historial anterior no lo hace.
+La acción de quitar una sesión principal conserva su comportamiento anterior.
 
 Otras funciones añaden botones al encabezado de las tarjetas mediante `registerCardAction({id, label, when(card), run(card)})`
 (también `window.radarCardActions.register`). `card` es
@@ -61,7 +70,7 @@ volver a abrirlo lo muestra de nuevo.
   abierta, las anteriores plegadas y cada una se puede abrir. La línea resumen se lee `▾ ?> ¿Qué está haciendo ahora?   21:48 ·
   modelo` o `▾ >_ ejecuta los tests   21:50 · enviado`. El cuerpo de una respuesta usa líneas con margen:
   `● observado │ …`, `◐ interpretación │ …`, `○ no se sabe │ …`; las referencias son `[e1]` con la etiqueta en el título;
-  un error es un bloque de hallazgo. Mientras se espera aparece una línea de trabajo con un cursor `▍` parpadeante (sin
+  un error es un bloque de hallazgo. Las entradas nuevas conservan la posición de lectura; el historial se desplaza manualmente. Mientras se espera aparece una línea de trabajo con un cursor `▍` parpadeante (sin
   parpadeo si el sistema pide menos movimiento).
 - **Modos** (dos botones con texto): **?> Preguntar** (preguntas predefinidas, la línea `?>`, la casilla de consentimiento y
   «Ver qué se envía», como se describe arriba) y **>_ Hablar**.
@@ -74,12 +83,16 @@ dice: «Se escribe en la terminal de esta sesión».
 
 - Solo se activa si `hostedFor(sessionId)` está en ejecución. Enviar llama a `term_write` con el id de **esa** terminal y los
   bytes del texto en base64, con la misma codificación UTF-8 que las teclas de la vista de la terminal, y después una segunda
-  escritura con el retorno de carro (`\r`). Si ambos viajaran juntos, un agente de terminal (Claude Code, Codex) los tomaría
-  como un pegado y el Enter sería un salto de línea en vez de enviar. Un texto largo mantiene al agente ocupado un buen rato, así
-  que el Enter espera a que la terminal haya respondido al texto y lleve **250 ms sin escribir** (el host informa `idleMs` en
-  `term_sessions`); como tope espera 1,2 s si la terminal nunca responde y 4 s si no se calla. Si el host no informa `idleMs`, se usa una
-  pausa fija de 150 ms.
-  El id de la terminal se resuelve en el momento de enviar; nunca se escribe en otra terminal que la vinculada a la tarjeta.
+  escritura con el retorno de carro (`\r`). Para reducir que el agente confunda Enter con parte del pegado, mensajes de al menos
+  1024 bytes UTF-8 esperan al menos 3 s; además se observa un silencio de 250 ms en la salida (`idleMs`), con un máximo de 4 s
+  si hay actividad continua. Sin salida, el límite es 1,2 s para mensajes cortos y 3 s para largos; si el host no informa `idleMs`,
+  la pausa es 150 ms o 3 s respectivamente. Esta espera es una **heurística**, no una confirmación de que el agente aceptó el texto:
+  algunos agentes pueden tardar más y tratar Enter como salto de línea. La espera de 3 s aún no está demostrada con proveedores reales.
+  No se reintenta Enter automáticamente. Antes de cada escritura, incluso Enter y Esc, el host valida bajo el mismo bloqueo el vínculo y,
+  en consolas, la identidad única de la ejecución; si ya observó su fin, rechaza la escritura sin enviar bytes. Un host anterior no
+  admite estas escrituras protegidas: se rechazan, sin volver a una escritura insegura. La protección solo cubre cambios ya observados por
+  el host, no transiciones del proceso que aún no haya observado, y no confirma que el agente haya aceptado el texto. Si falla el envío,
+  se conserva el borrador; el texto ya escrito puede permanecer en la terminal, compruébalo antes de volver a enviarlo.
   Un subagente de Claude vive dentro de la sesión de su padre y no tiene terminal propia, así que su tarjeta no puede hablar.
 - `Enter` en el campo envía; un texto vacío no envía nada; con un error el texto escrito se conserva y el fallo aparece como
   bloque de hallazgo («No se pudo escribir en la terminal.»).
@@ -123,7 +136,7 @@ programa, carpeta y estado, y tres botones:
 
 | Botón | Efecto |
 |-------|--------|
-| Preguntar | abre el Asistente para la sesión vinculada (su tarjeta real cuando existe) |
+| Preguntar | abre el panel "Preguntar" de la tarjeta de la sesión vinculada (su tarjeta real cuando existe) |
 | Detener | tras confirmar, termina el programa y todo lo que inició |
 | Minimizar | oculta el panel y se desacopla; el programa sigue ejecutándose |
 

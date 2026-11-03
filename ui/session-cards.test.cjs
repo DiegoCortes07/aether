@@ -19,7 +19,7 @@ class Node {
   getBoundingClientRect() { return { top: 0 }; }
   scrollIntoView() { throw new Error('unexpected navigation'); }
   scrollTo() { throw new Error('unexpected scroll'); }
-  focus() { throw new Error('unexpected focus'); }
+  focus(options) { assert.equal(options?.preventScroll, true, 'focus must not scroll'); this.ownerDocument.activeElement = this; }
   set textContent(value) { this.text = String(value); this.children = []; }
   get textContent() { return (this.text || '') + this.children.map(n => n.textContent).join(''); }
   append(...nodes) { for (const n of nodes) this.insertBefore(n, null); }
@@ -35,14 +35,15 @@ class Node {
 async function start(events, view, now = Date.now(), store = {}) {
   const ids = Object.fromEntries(['view', 'usage', 'usage-pop', 'theme', 'pause', 'clear', 'collector'].map(id => [id, new Node()]));
   const listeners = new Map(); const timers = [];
+  const viewButtons = ['thread', 'columns'].map(name => { const n = new Node('button'); n.dataset.view = name; return n; });
   const Clock = class extends Date {
     constructor(...args) { super(...(args.length ? args : [now])); }
     static now() { return now; }
   };
   const document = {
     body: new Node(), documentElement: new Node(), getElementById: id => ids[id],
-    createElement: tag => new Node(tag), createTextNode: text => { const n = new Node('#text'); n.textContent = text; return n; },
-    querySelectorAll: () => [], addEventListener() {},
+    createElement: tag => { const n = new Node(tag); n.ownerDocument = document; return n; }, createTextNode: text => { const n = new Node('#text'); n.textContent = text; return n; },
+    querySelectorAll: selector => selector === '#views button' ? viewButtons : [], addEventListener() {},
   };
   const window = { __TAURI__: {
     event: { listen: async (name, fn) => listeners.set(name, fn) },
@@ -56,7 +57,7 @@ async function start(events, view, now = Date.now(), store = {}) {
   await new Promise(resolve => setImmediate(resolve));
   const flush = () => { while (timers.length) timers.shift()(); };
   flush();
-  return { view: ids.view, window, store, flush, emit(ev) { listeners.get('agent-event')({ payload: ev }); flush(); } };
+  return { view: ids.view, document, window, store, flush, switchView(name) { viewButtons.find(b => b.dataset.view === name).handlers.click(); flush(); }, emit(ev) { listeners.get('agent-event')({ payload: ev }); flush(); } };
 }
 let seq = 0;
 const T = Date.now();
@@ -64,6 +65,58 @@ const ev = (extra = {}) => ({ id: `sc${++seq}`, ts: T, agent: 'claude', sessionI
 const cards = app => app.view.querySelectorAll('.scard');
 const zone = (card, cls) => card.querySelectorAll(`.${cls}`)[0];
 const has = (n, c) => (n.className || '').split(' ').includes(c);
+
+for (const view of ['thread', 'columns']) test(`process cards minimize independently and restore live activity in ${view}`, async () => {
+  const app = await start([ev({ sessionId: 's1', text: 'first' }), ev({ sessionId: 's2', text: 'second' })], view);
+  const first = () => cards(app).find(c => c.textContent.includes('first') || c.dataset.card.includes('s1'));
+  let card = first();
+  const button = zone(card, 'sc-minimize');
+  assert.equal(button.tag, 'button');
+  assert.equal(button.textContent, 'Minimizar');
+  assert.equal(button.attrs['aria-expanded'], 'true');
+  assert.equal(button.type, 'button');
+  button.focus({ preventScroll: true });
+  button.handlers.click(); app.flush();
+  card = first();
+  assert.equal(zone(card, 'sc-content').hidden, true);
+  assert.equal(zone(card, 'sc-minimize').attrs['aria-expanded'], 'false');
+  assert.equal(zone(card, 'sc-minimize').textContent, 'Restaurar');
+  assert.ok(app.document.activeElement === zone(card, 'sc-minimize'), 'activation retains focus');
+  assert.equal(zone(cards(app).find(c => c !== card), 'sc-content').hidden, false);
+  app.emit(ev({ sessionId: 's1', text: 'new activity' }));
+  app.emit(ev({ sessionId: 's1', actor: 'Explore', actorId: 'kid', text: 'child activity' }));
+  app.emit(ev({ sessionId: 's1', kind: 'tool.start', callId: 'tool1', tool: 'Read', detail: 'src/example.js' }));
+  card = first();
+  const content = zone(card, 'sc-content');
+  assert.equal(content.hidden, true);
+  assert.ok(zone(card, 'sc-head') && zone(card, 'sc-state'));
+  for (const cls of ['sc-resp', 'sc-subs', 'sc-compose']) assert.ok(zone(content, cls), `${cls} inside hidden content`);
+  assert.match(content.textContent, /new activity/);
+  assert.match(content.textContent, /child activity/);
+  assert.match(content.textContent, /Read|lectura|leer/i);
+  assert.ok(app.document.activeElement === zone(card, 'sc-minimize'), 'live redraw retains focus');
+  app.switchView(view === 'thread' ? 'columns' : 'thread');
+  card = first();
+  assert.equal(zone(card, 'sc-content').hidden, true, 'view switch retains minimize state');
+  zone(card, 'sc-minimize').handlers.click(); app.flush();
+  card = first();
+  assert.equal(zone(card, 'sc-content').hidden, false);
+  assert.match(card.textContent, /new activity/);
+  assert.match(card.textContent, /child activity/);
+});
+
+for (const view of ['thread', 'columns']) test(`minimized header tracks working, waiting and finished in ${view}`, async () => {
+  const app = await start([ev({ sessionId: 's1', kind: 'prompt', text: 'work', ts: T - 5000 }), ev({ sessionId: 's2', kind: 'prompt', text: 'other', ts: T - 4000 })], view);
+  const card = () => cards(app).find(c => c.dataset.card.includes('s1'));
+  assert.equal(zone(card(), 'sc-state').dataset.state, 'active');
+  zone(card(), 'sc-minimize').handlers.click(); app.flush();
+  app.emit(ev({ sessionId: 's1', kind: 'permission.request', tool: 'Bash', detail: 'check', ts: T - 3000 }));
+  assert.equal(zone(card(), 'sc-content').hidden, true);
+  assert.equal(zone(card(), 'sc-state').dataset.state, 'waiting');
+  app.emit(ev({ sessionId: 's1', kind: 'turn.end', ts: T - 1000 }));
+  assert.equal(zone(card(), 'sc-content').hidden, true);
+  assert.equal(zone(card(), 'sc-state').dataset.state, 'finished');
+});
 
 test('one card per session: two sessions give two cards, turns of one session stay in one card', async () => {
   const app = await start([
@@ -151,6 +204,24 @@ test('Gentle Shell children nest by exact parentSessionId; an unobserved parent 
   assert.match(zone(root, 'sc-head').textContent, /Gentle Shell/);
 });
 
+test('Antigravity CLI children nest inside their parent session card by parentSessionId', async () => {
+  const agy = { agent: 'agy', source: 'Antigravity CLI' };
+  const app = await start([
+    ev({ ...agy, sessionId: 'agy:parent-1', kind: 'prompt', text: 'investigate subagents' }),
+    ev({ ...agy, sessionId: 'agy:parent-1', kind: 'message', text: 'launching explorer' }),
+    ev({ ...agy, sessionId: 'agy:child-1', parentSessionId: 'agy:parent-1', actor: 'Codebase Researcher', actorId: 'child-1', model: 'flash', kind: 'prompt', text: 'map repo' }),
+    ev({ ...agy, sessionId: 'agy:child-1', parentSessionId: 'agy:parent-1', actor: 'Codebase Researcher', actorId: 'child-1', model: 'flash', kind: 'message', text: 'found 3 root causes' }),
+  ]);
+  assert.equal(cards(app).length, 1, 'Antigravity child session nests inside parent card instead of floating as a separate card');
+  const root = cards(app)[0];
+  const kid = zone(root, 'sc-subs').querySelector('.thread-child');
+  assert.ok(kid, 'nested child card exists under Subagentes');
+  assert.equal(kid.dataset.identity, 'child-1');
+  assert.match(kid.textContent, /Codebase Researcher/);
+  assert.match(kid.textContent, /found 3 root causes/);
+  assert.doesNotMatch(root.textContent, /Padre no observado/);
+});
+
 test('Files lists each written path once, keeps reads apart and never shows commands; none says so', async () => {
   const app = await start([
     ev({ sessionId: 'w', kind: 'tool.start', callId: 'e1', tool: 'Edit', detail: 'src/a.rs', ts: T - 900 }),
@@ -210,7 +281,7 @@ test('a finished card moves above a working one without auto-scrolling, and stat
   assert.ok(has(secondCard, 'scard'));
 });
 
-test('a new session lands at the bottom of Hilo and the view only follows when already there', async () => {
+test('a new session lands at the bottom of Hilo without moving the view', async () => {
   const app = await start([
     ev({ sessionId: 'old', kind: 'prompt', text: 'old task', ts: T - 3000 }),
     ev({ sessionId: 'old', kind: 'turn.end', text: undefined, ts: T - 2900 }),
@@ -224,7 +295,7 @@ test('a new session lands at the bottom of Hilo and the view only follows when a
   scroller.scrollTop = 590; // already at the bottom
   app.emit(ev({ sessionId: 'newer', kind: 'prompt', text: 'newer task', ts: T + 1 }));
   assert.deepEqual(order(), ['old task', 'new task', 'newer task']);
-  assert.equal(scroller.scrollTop, 1000, 'at the bottom the view follows the card that arrived there');
+  assert.equal(scroller.scrollTop, 590, 'a card arriving near the bottom preserves the reading position');
 });
 
 test('Columns shows one compact card per session of that agent, running ones at the bottom', async () => {
@@ -244,7 +315,7 @@ test('Columns shows one compact card per session of that agent, running ones at 
   assert.deepEqual(order('Claude Code'), ['claude two', 'claude one']);
   assert.equal(body.scrollTop, 590, 'completion only reorders, it does not follow');
   app.emit(ev({ sessionId: 'c1', text: 'fresh output', ts: T + 1 }));
-  assert.equal(body.scrollTop, 900, 'new content near the bottom still follows');
+  assert.equal(body.scrollTop, 590, 'new content near the bottom preserves the reading position');
   const card = col('Claude Code').querySelectorAll('.scard')[0];
   assert.ok(zone(card, 'sc-sent') && zone(card, 'sc-resp') && zone(card, 'sc-subs') && zone(card, 'sc-files'));
 });
@@ -411,8 +482,10 @@ test('Quitar hides a session and its sub-agents, remembers it, and Restaurar bri
     ev({ sessionId: 'two', kind: 'prompt', text: 'second task', ts: T - 2000 }),
   ]);
   assert.equal(cards(app).length, 2);
-  assert.equal(quitar(app).length, 2, 'one Quitar per top-level card; sub-agent cards have none');
-  const first = quitar(app).find(b => { let n = b.parentNode; while (n && !has(n, 'scard')) n = n.parentNode; return n && n.textContent.includes('first task'); });
+  const rootActions = quitar(app).filter(b => b.dataset.action === 'dismiss');
+  assert.equal(rootActions.length, 2, 'one Quitar per top-level card');
+  assert.equal(quitar(app).filter(b => b.dataset.action === 'dismiss-child').length, 1, 'inactive child has its own action');
+  const first = rootActions.find(b => { let n = b.parentNode; while (n && !has(n, 'scard')) n = n.parentNode; return n && n.textContent.includes('first task'); });
   first.handlers.click(); await flushDraw(app);
   assert.equal(cards(app).length, 1, 'the session is gone from the view');
   assert.doesNotMatch(app.view.textContent, /first task|child of one/);
@@ -423,6 +496,7 @@ test('Quitar hides a session and its sub-agents, remembers it, and Restaurar bri
   note.querySelector('.tdismissed-restore').handlers.click(); await flushDraw(app);
   assert.equal(cards(app).length, 2, 'Restaurar brings it back');
   assert.deepEqual(JSON.parse(app.store.dismissed), []);
+  assert.equal(app.store.dismissedChildren, undefined, 'restoring a root does not write child state');
 });
 
 test('a removed session stays hidden after a restart, and a new session is unaffected', async () => {
@@ -463,4 +537,76 @@ test('style.css styles the message bar and lets the message fields grow instead 
   assert.ok(tail.includes('.compose-ta { flex: 1;') && tail.includes('resize: none;'), 'a growing textarea, not resizable by hand');
   assert.ok(tail.includes('.ask-input, .say-input { resize: none;'), 'the Preguntar and Hablar fields too');
   assert.ok(tail.includes('background: var(--hue); color: var(--on-hue);'), 'the send button wears the agent colour with readable text');
+});
+
+test('Files aggregates Antigravity tool requests, line deltas, and subagent edits with diff-stat badges', async () => {
+  const app = await start([
+    ev({ agent: 'agy', source: 'Antigravity CLI', sessionId: 'root', kind: 'prompt', text: 'refactor', ts: T - 900 }),
+    ev({ agent: 'agy', source: 'Antigravity CLI', sessionId: 'root', kind: 'message', text: '', tool: 'default_api:edit_file', detail: 'src/main.rs (+10/-2)', ts: T - 800 }),
+    ev({ agent: 'agy', source: 'Antigravity CLI', sessionId: 'root', kind: 'message', text: '', tool: 'default_api:edit_file', detail: 'src/main.rs (+4/-1)', ts: T - 700 }),
+    ev({ agent: 'agy', source: 'Antigravity CLI', sessionId: 'root', kind: 'message', text: '', tool: 'default_api:run_command', detail: 'Tool request: default_api:run_command (completion unavailable)', ts: T - 650 }),
+    ev({ agent: 'agy', source: 'Antigravity CLI', sessionId: 'child-1', parentSessionId: 'root', actor: 'Writer', actorId: 'child-1', kind: 'message', text: '', tool: 'default_api:write_file', detail: 'src/sub.rs (+25)', ts: T - 600 }),
+  ]);
+  const rootCard = cards(app)[0];
+  const allFileZones = rootCard.querySelectorAll('.sc-files');
+  const subFiles = allFileZones[0].querySelectorAll('.sc-file');
+  assert.deepEqual(subFiles.map(n => n.textContent), ['src/sub.rs']);
+  const files = allFileZones[allFileZones.length - 1].querySelectorAll('.sc-file');
+  assert.deepEqual(files.map(n => n.textContent), ['src/main.rs', 'src/sub.rs']);
+  assert.equal(files[0].dataset.delta, '+14/-3');
+  assert.match(files[0].dataset.ops, /edit_file ×2 · \+14\/-3/);
+  assert.equal(files[1].dataset.delta, '+25');
+  assert.match(files[1].dataset.ops, /write_file · \+25 · ⎇ Writer/);
+});
+
+// ---- earlier turns open one at a time; an opened sub-agent shows one section at a time -----------------------
+const turnsOf = (card) => zone(card, 'sc-history').children.filter(n => has(n, 'sc-turn'));
+const threeTurns = () => [
+  ev({ kind: 'prompt', text: 'first prompt', ts: T - 9000 }), ev({ text: 'first reply', ts: T - 8900 }), ev({ kind: 'turn.end', text: undefined, ts: T - 8800 }),
+  ev({ kind: 'prompt', text: 'second prompt', ts: T - 7000 }), ev({ kind: 'tool.start', callId: 't2', tool: 'Read', detail: 'src/a.js', ts: T - 6950 }),
+  ev({ kind: 'tool.end', callId: 't2', tool: 'Read', status: 'ok', durationMs: 10, ts: T - 6940 }), ev({ text: 'second reply', ts: T - 6900 }), ev({ kind: 'turn.end', text: undefined, ts: T - 6800 }),
+  ev({ kind: 'prompt', text: 'latest prompt', ts: T - 3000 }), ev({ text: 'latest answer', ts: T - 2800 }),
+];
+
+for (const view of ['thread', 'columns']) test(`earlier turns are one line each and open one at a time in ${view}`, async () => {
+  const app = await start(threeTurns(), view);
+  const card = () => cards(app)[0];
+  const turns = turnsOf(card());
+  assert.equal(turns.length, 2, 'one disclosure per earlier turn');
+  assert.deepEqual(turns.map(t => [t.tag, t.open]), [['details', false], ['details', false]], 'every earlier turn starts closed');
+  const line = turns[1].children[0];
+  assert.equal(line.tag, 'summary');
+  assert.match(line.querySelector('.sc-turn-n').textContent, /^#2$/);
+  assert.equal(line.querySelector('.sc-turn-p').textContent, 'second prompt');
+  assert.equal(line.querySelector('.sc-turn-m').textContent, '1 herramienta');
+  assert.equal(line.querySelector('.sc-turn-r').textContent, 'second reply', 'the line says how the turn ended');
+  assert.doesNotMatch(turns[0].children[0].textContent, /second/, 'each line is its own turn');
+  turns[1].open = true; turns[1].handlers.toggle();
+  app.emit(ev({ text: 'new chunk', ts: T - 100 }));
+  assert.deepEqual(turnsOf(card()).map(t => t.open), [false, true], 'only the opened turn is open, also after a redraw');
+});
+
+const withKids = () => [
+  ev({ kind: 'prompt', text: 'root prompt' }), ev({ text: 'orchestrator' }),
+  ev({ actor: 'Explore', actorId: 'a', kind: 'prompt', text: 'map the repo', model: 'claude-sonnet' }),
+  ev({ actor: 'Explore', actorId: 'a', kind: 'tool.start', callId: 'w', tool: 'Write', detail: 'src/out.js' }),
+  ev({ actor: 'Explore', actorId: 'a', kind: 'tool.end', callId: 'w', tool: 'Write', status: 'ok', durationMs: 5 }),
+  ev({ actor: 'Explore', actorId: 'a', text: 'child a found the bug', model: 'claude-sonnet' }),
+];
+
+for (const view of ['thread', 'columns']) test(`an opened sub-agent shows one section at a time behind tabs, and keeps the chosen one in ${view}`, async () => {
+  const app = await start(withKids(), view);
+  const kid = () => zone(cards(app)[0], 'sc-subs').querySelectorAll(view === 'thread' ? '.thread-child' : '.sc-subcard')[0];
+  const tabs = () => kid().querySelectorAll('.sc-tab');
+  const panels = () => zone(kid(), 'sc-tabbox').children.filter(n => has(n, 'sc-zone'));
+  assert.deepEqual(tabs().map(b => b.textContent), ['Respuesta', 'Enviado1', 'Subagentes0', 'Archivos1'], 'tabs name the sections and count what is inside');
+  assert.deepEqual(tabs().map(b => b.attrs['aria-selected']), ['true', 'false', 'false', 'false'], 'the response is shown first');
+  assert.deepEqual(panels().map(z => [z.className.replace('sc-zone ', ''), !!z.hidden]), [['sc-resp', false], ['sc-sent', true], ['sc-subs', true], ['sc-files', true]]);
+  assert.match(zone(kid(), 'sc-resp').textContent, /child a found the bug/);
+  tabs().find(b => b.dataset.tab === 'sc-files').handlers.click();
+  assert.deepEqual(panels().map(z => !!z.hidden), [true, true, true, false], 'one section at a time');
+  app.emit(ev({ actor: 'Explore', actorId: 'a', text: 'child a again', model: 'claude-sonnet' }));
+  assert.equal(tabs().find(b => b.attrs['aria-selected'] === 'true').dataset.tab, 'sc-files', 'the chosen tab survives redraws');
+  assert.match(zone(kid(), 'sc-files').textContent, /src\/out\.js/);
+  assert.doesNotMatch(zone(cards(app)[0], 'sc-resp').textContent, /child a/, 'the parent response stays its own');
 });

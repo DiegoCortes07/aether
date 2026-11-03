@@ -34,6 +34,12 @@
     return `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
   };
   const fmtHM = (ts) => fmtTime(ts).slice(0, 5);
+  /** A short, stable commit-like id (FNV-1a, 7 hex digits), so a turn reads like a line of `git log --oneline`. */
+  const shortHash = (key) => {
+    let h = 2166136261;
+    for (const ch of String(key)) { h ^= ch.codePointAt(0); h = Math.imul(h, 16777619); }
+    return (h >>> 0).toString(16).padStart(8, '0').slice(0, 7);
+  };
   const fmtDur = (ms) => {
     if (ms == null) return '';
     if (ms < 1000) return `${ms} ms`;
@@ -111,11 +117,11 @@
   // ===== message formatting ======================================================
   /** Category of a tool by name; drives its colour in every view. */
   function toolKind(name) {
-    const n = String(name || '').toLowerCase();
-    if (/^(bash|shell|powershell|cmd|exec|run)/.test(n)) return 'run';
-    if (/^(read|grep|glob|find|ls|search|websearch|webfetch|fetch|web_)/.test(n) || n.startsWith('codegraph')) return 'read';
-    if (/^(edit|write|multiedit|notebookedit|apply_patch|patch)/.test(n)) return 'write';
-    if (/^(task|subagent|agent|gentle_)/.test(n)) return 'agent';
+    const n = String(name || '').toLowerCase().replace(/^.*:/, '');
+    if (/^(bash|shell|powershell|cmd|exec|run|send_command)/.test(n)) return 'run';
+    if (/^(read|view|grep|glob|find|ls|list_dir|search|websearch|webfetch|fetch|web_)/.test(n) || n.startsWith('codegraph')) return 'read';
+    if (/^(edit|write|create|delete|remove|multiedit|notebookedit|apply_patch|patch|replace_file|multi_replace|str_replace)/.test(n)) return 'write';
+    if (/^(task|subagent|agent|gentle_|invoke_subagent|define_subagent|manage_subagents)/.test(n)) return 'agent';
     if (/^(mem_|todo|engram)/.test(n)) return 'mem';
     return 'other';
   }
@@ -217,18 +223,25 @@
   }
 
 
-  // Gentle Shell has actual child sessions: task/role metadata may arrive later and is not
-  // session identity. Claude actors share their parent's session, so keep their actor isolation.
+  // Gentle Shell and Antigravity have actual child sessions: task/role metadata may arrive later
+  // and is not session identity. Claude actors share their parent's session, so keep their actor isolation.
+  const hasChildSessions = (src) => src === 'gentle-shell' || src === 'Antigravity CLI';
   const normId = (id) => String(id || '').replace(/^agent-/, '');
   const skey = (ev) => JSON.stringify([ev.source || '', ev.sessionId,
-    ev.source === 'gentle-shell' ? '' : ev.actorId ? normId(ev.actorId) : ev.actor ? `unknown:${ev.id}` : '']);
+    hasChildSessions(ev.source) ? '' : ev.actorId ? normId(ev.actorId) : ev.actor ? `unknown:${ev.id}` : '']);
   const shortModel = (m) => String(m || '').replace(/^claude-/, '');
   /** The pixel character of an agent (drawn in CSS). Decorative: hidden from assistive tech. */
-  function mascot(agentId, size) {
+  function mascot(agentId, size, source) {
     const m = el('span', 'mascot ' + (size || 'md'));
     m.dataset.agent = agentId;
+    if (source) m.dataset.source = source;
     m.setAttribute('aria-hidden', 'true');
     return m;
+  }
+  const identityHue = (source, hue) => source === 'gentle-shell' ? 'var(--gentle-rose)' : hue;
+  function sourceIdentity(node, source, hue) {
+    if (source) node.dataset.source = source;
+    node.style.setProperty('--hue', identityHue(source, hue));
   }
   // Entrance animations play once. Views redraw often, so a node created again within the animation
   // window resumes it where it was (negative delay) instead of restarting it.
@@ -314,13 +327,13 @@
     const k = skey(ev);
     const existing = a.sessions.get(k);
     const s = existing || { state: 'idle', running: new Map(), generatingSince: null, ts: ev.ts };
-    const metadataOnly = ev.source === 'gentle-shell' && ev.kind === 'session.start' && !ev.text && !!(ev.actorId || ev.parentSessionId);
+    const metadataOnly = hasChildSessions(ev.source) && ev.kind === 'session.start' && !ev.text && !!(ev.actorId || ev.parentSessionId);
     if (!existing || !metadataOnly) { s.state = nextState(ev.kind, s.state); s.ts = ev.ts; }
     if (metadataOnly && !s.model && ev.model) { s.model = ev.model; s.effort = ev.effort; }
     s.project = ev.project || s.project;
     s.sessionId = ev.sessionId; s.source = ev.source || '';
-    s.actorId = ev.actorId ? (ev.source === 'gentle-shell' ? ev.actorId : normId(ev.actorId)) : s.actorId;
-    if (ev.source === 'gentle-shell' && ev.parentSessionId) s.parentSessionId = ev.parentSessionId;
+    s.actorId = ev.actorId ? (hasChildSessions(ev.source) ? ev.actorId : normId(ev.actorId)) : s.actorId;
+    if (hasChildSessions(ev.source) && ev.parentSessionId) s.parentSessionId = ev.parentSessionId;
     if (ev.actor || ev.actorId) { s.isSub = true; s.actor = ev.actor || s.actor || 'subagent'; }
     // Claude reports effort on hook events (tools, stop), not on the transcript lines that carry the
     // model: remember the latest one seen for THIS session and apply it to its model calls.
@@ -329,7 +342,10 @@
     // time the model spent generating: from "call started" to the first thing it produced
     if (s.gen && GEN_ENDERS.includes(ev.kind)) { addModelMs(a, s.gen.model, ev.ts - s.gen.t); s.gen = null; }
     switch (ev.kind) {
-      case 'prompt': s.running.clear(); s.generatingSince = ev.ts; s.turnStart = ev.ts; break;
+      case 'prompt':
+        if (ev.model) { s.model = ev.model; s.effort = ev.effort || s.hookEffort; }
+        s.running.clear(); s.generatingSince = ev.ts; s.turnStart = ev.ts;
+        break;
       case 'model.call':
         if (ev.model) { s.model = ev.model; s.effort = ev.effort || s.hookEffort; } // a call's own effort wins; never inherited from a previous call
         if (ev.status === 'ok') {
@@ -352,7 +368,7 @@
       case 'subagent.end': {
         s.running.delete(key);
         // the sub-agent has its own live state: it is done now
-        const sub = ev.source !== 'gentle-shell' && a.sessions.get(skey({ ...ev, actorId: ev.callId }));
+        const sub = !hasChildSessions(ev.source) && a.sessions.get(skey({ ...ev, actorId: ev.callId }));
         if (sub) { sub.state = 'idle'; sub.running.clear(); sub.generatingSince = null; sub.gen = null; if (!historical) sub.terminalOrder = ++terminalOrder; }
         break;
       }
@@ -393,9 +409,14 @@
         const last = a.feed[a.feed.length - 1];
         if (isRequest && last && last.req && last.tool === ev.tool && last.sk === curSk) {
           last.count += 1; last.rev += 1;
+          if (ev.detail) {
+            if (!last.details) last.details = last.detail ? [last.detail] : [];
+            last.details.push(ev.detail);
+            last.detail = ev.detail;
+          }
           break;
         }
-        pushItem(a, { type: 'message', ts: ev.ts, text: ev.text, detail: ev.detail, sub: !!ev.actor, model: ev.model, effort: ev.effort || s.hookEffort, tool: ev.tool, req: isRequest, count: 1 });
+        pushItem(a, { type: 'message', ts: ev.ts, text: ev.text, detail: ev.detail, details: ev.detail ? [ev.detail] : [], sub: !!ev.actor, model: ev.model, effort: ev.effort || s.hookEffort, tool: ev.tool, req: isRequest, count: 1 });
         break;
       }
       case 'tool.start': case 'subagent.start': {
@@ -417,10 +438,12 @@
         }
         const it = a.open.get(ev.callId || '');
         if (it) {
-          it.end = ev.ts; it.status = ev.status || 'ok'; it.durationMs = ev.durationMs; it.rev++;
+          it.end = ev.ts; it.status = ev.status || 'ok'; it.durationMs = ev.durationMs;
+          if (ev.detail) it.detail = ev.detail;
+          it.rev++;
           a.open.delete(it.callId);
           // close the sub-agent's own chat, if it produced one
-          if (ev.kind === 'subagent.end' && ev.source !== 'gentle-shell') {
+          if (ev.kind === 'subagent.end' && !hasChildSessions(ev.source)) {
             const subKey = skey({ ...ev, actorId: ev.callId });
             if (a.feed.some((i) => i.sk === subKey)) {
               pushItem(a, { type: 'turn', ts: ev.ts, took: ev.ts - it.ts, sub: true, sk: subKey, actor: it.detail || 'subagent' });
@@ -593,7 +616,10 @@
       }
       if (it.actor && (!cur.actor || cur.actor === 'subagent')) cur.actor = it.actor; // a specific kind beats the generic one
       itemGroup.set(it.id, cur.id);
-      if (it.type === 'message') cur.msgs.push(it);
+      if (it.type === 'message') {
+        cur.msgs.push(it);
+        if (it.req && it.tool) cur.touched.push(it);
+      }
       else if (it.type === 'tool') { if (it.status !== 'pending') cur.tools.push(it); cur.touched.push(it); }
       else if (it.type === 'ask') cur.asks.push(it);
       else if (it.type === 'turn') { cur.took = it.took; cur.closed = true; cur.subDone = !!it.sub; }
@@ -617,7 +643,7 @@
     }
     for (const g of groups) {
       g.session = g.a.sessions.get(g.sk);
-      if (g.session?.source === 'gentle-shell') g.actor = g.session.actor || g.actor;
+      if (hasChildSessions(g.session?.source)) g.actor = g.session.actor || g.actor;
       const lastCall = [...g.msgs].reverse().find((m) => m.model);
       g.model = lastCall?.model || g.session?.model;
       g.effort = lastCall ? lastCall.effort : g.session?.effort;
@@ -632,15 +658,15 @@
   /** Sessions with their lineage. Ownership is explicit; ownership of a parent turn is not guessed. */
   function sessionBuckets(groups) {
     const buckets = new Map();
-    // Gentle Shell sessions can use different model providers. Only source + actual session ID
-    // joins their lineage; Claude actors retain their existing same-provider/session grouping.
-    const bucketKey = (source, sid, agent) => JSON.stringify([source === 'gentle-shell' ? '' : agent, source, sid]);
+    // Gentle Shell and Antigravity sessions can use different model providers or child session files.
+    // Only source + actual session ID joins their lineage; Claude actors retain their existing same-provider/session grouping.
+    const bucketKey = (source, sid, agent) => JSON.stringify([hasChildSessions(source) ? '' : agent, source, sid]);
     for (const g of groups) {
       const s = g.session;
       const key = bucketKey(s?.source, s?.sessionId, g.a.meta.id);
       if (!buckets.has(key)) buckets.set(key, { key, a: g.a, session: s, roots: [], children: new Map(), nested: [] });
       const b = buckets.get(key);
-      if (s?.source === 'gentle-shell' || !s?.isSub) b.roots.push(g);
+      if (hasChildSessions(s?.source) || !s?.isSub) b.roots.push(g);
       else {
         if (!b.children.has(g.sk)) b.children.set(g.sk, []);
         b.children.get(g.sk).push(g);
@@ -648,7 +674,7 @@
     }
     for (const b of buckets.values()) {
       const s = b.session;
-      if (s?.source === 'gentle-shell' && s.parentSessionId) b.parent = buckets.get(bucketKey(s.source, s.parentSessionId));
+      if (hasChildSessions(s?.source) && s.parentSessionId) b.parent = buckets.get(bucketKey(s.source, s.parentSessionId));
     }
     // Cut cyclic edges before rendering. No member or event is dropped, including self cycles.
     for (const b of buckets.values()) {
@@ -670,7 +696,7 @@
   const lastActive = (list) => Math.max(0, ...list.map((g) => Math.max(g.ts, g.session?.ts || 0)));
   const familyActive = (b) => Math.max(lastActive(b.roots), ...[...b.children.values()].map(lastActive), ...b.nested.map(familyActive));
   /** The most recent MAX_CARDS families; finished ones first, in receipt order, so a new session lands at the
-   *  bottom where the view follows (a working card never jumps). */
+   *  bottom without moving the reader's view (a working card never jumps). */
   function cardOrder(list) {
     const kept = new Set(list.slice().sort((x, y) => familyActive(y) - familyActive(x)).slice(0, MAX_CARDS));
     // Settled = done (or ended without a closing turn); anything still running or never ended stays below.
@@ -683,7 +709,7 @@
 
   /** A card: one session (or one Claude actor inside it), its own turns and its sub-agent cards. */
   function sessionCard(b) {
-    const isSub = b.session?.source === 'gentle-shell' && !!(b.session.isSub || b.session.parentSessionId);
+    const isSub = hasChildSessions(b.session?.source) && !!(b.session.isSub || b.session.parentSessionId);
     const s = b.roots.length ? b.roots[b.roots.length - 1].session : isSub ? b.session : null;
     const subs = [...b.children].sort((x, y) => listOrder(x[1]) - listOrder(y[1])).map(([key, list]) => ({
       key, a: list[0].a, s: list[0].session, own: list, subs: [], isSub: true, linked: b.roots.length > 0, cycle: false,
@@ -698,7 +724,7 @@
 
   /** Identity notes of a sub-agent card: what is not known is said, never guessed. */
   function childNote(c) {
-    const identified = !!c.s?.actorId || c.s?.source === 'gentle-shell';
+    const identified = !!c.s?.actorId || hasChildSessions(c.s?.source);
     return `${identified ? '' : 'Identidad no disponible'}${c.cycle ? ' · Ciclo de linaje' : c.linked ? '' : ' · Padre no observado'}`.replace(/^ · /, '');
   }
 
@@ -720,8 +746,8 @@
     project: c.s?.project ?? null, isSub: !!c.isSub, actor: c.isSub ? (c.s?.actor || 'subagent') : null,
     source: c.source || c.s?.source || '',
     // A Claude sub-agent lives inside its caller's session: its actor id is what scopes it. Gentle Shell
-    // sub-agents are sessions of their own, so the session id alone scopes them.
-    actorId: c.isSub && (c.source || c.s?.source) !== 'gentle-shell' ? (c.s?.actorId ?? null) : null,
+    // and Antigravity sub-agents are sessions of their own, so the session id alone scopes them.
+    actorId: c.isSub && !hasChildSessions(c.source || c.s?.source) ? (c.s?.actorId ?? null) : null,
     state, finished: state !== 'active' && state !== 'waiting' && !!c.own[c.own.length - 1]?.closed,
   });
 
@@ -731,32 +757,181 @@
     return z;
   }
 
-  // Only details the source reported for write/read tools, and only when they look like a path.
-  const looksLikePath = (d) => d.length > 0 && d.length < 400 && !/^\w+:\/\//.test(d)
-    && !/[\r\n*?"<>|]/.test(d.replace(/^[A-Za-z]:/, '')) && (/[\\/]/.test(d) || /^[^\s\\/]+\.[A-Za-z0-9]{1,10}$/.test(d));
-  function touchedFiles(groups) {
-    const write = new Set(); const read = new Set();
-    for (const g of groups) for (const t of g.touched || []) {
-      const kind = toolKind(t.tool);
-      const d = String(t.detail || '').trim();
-      if ((kind === 'write' || kind === 'read') && looksLikePath(d)) (kind === 'write' ? write : read).add(d);
-    }
-    for (const p of write) read.delete(p);
-    return { write: [...write], read: [...read] };
+  /**
+   * One earlier turn as its own disclosure, so turns open one at a time. The summary reads like a log line:
+   * `#2 14:02 prompt… · 3 herramientas`, with the last reply under it. `body(details)` fills the turn.
+   */
+  function turnDisclosure(g, n, openSet, body) {
+    const d = el('details', 'sc-turn');
+    d.dataset.turn = g.id;
+    d.open = openSet.has(g.id);
+    d.addEventListener('toggle', () => { if (d.open) openSet.add(g.id); else openSet.delete(g.id); });
+    const sum = el('summary', 'sc-turn-sum');
+    const line = el('span', 'sc-turn-line');
+    line.append(el('span', 'sc-turn-n', `#${n}`), el('span', 'sc-turn-t', fmtHM(g.ts)),
+      el('span', 'sc-turn-p', g.prompt?.text ? promptPreview(g.prompt.text, 90) : 'sin prompt observado'));
+    const meta = [];
+    if (g.tools.length) meta.push(`${g.tools.length} ${plural(g.tools.length, 'herramienta', 'herramientas')}`);
+    if (g.tools.some((t) => t.status === 'error') || g.failed) meta.push('falló');
+    if (meta.length) line.append(el('span', 'sc-turn-m', meta.join(' · ')));
+    sum.append(line);
+    const reply = [...g.msgs].reverse().find((m) => m.text && !m.req)?.text;
+    if (reply) sum.append(el('span', 'sc-turn-r', promptPreview(reply, 120)));
+    d.append(sum);
+    body(d);
+    return d;
   }
-  function fileList(paths, kind) {
+
+  // A sub-agent opens to one section at a time: tabs over its zones, in a bounded box that scrolls on its own.
+  const subTabChoice = new Map(); // sub-agent card key -> zone class of the chosen tab (survives redraws)
+  const SUB_TABS = [['sc-resp', 'Respuesta'], ['sc-sent', 'Enviado'], ['sc-subs', 'Subagentes'], ['sc-files', 'Archivos']];
+  const hasCls = (n, c) => String(n.className || '').split(' ').includes(c);
+  function subTabs(target, c) {
+    const zones = [...target.children].filter((n) => hasCls(n, 'sc-zone'));
+    const tabs = SUB_TABS.map(([cls, label]) => [cls, label, zones.find((z) => hasCls(z, cls))]).filter((t) => t[2]);
+    if (tabs.length < 2) return;
+    const counts = { 'sc-sent': c.own.length, 'sc-subs': c.subs.length, 'sc-files': touchedFiles(c.own, c.subs).write.length };
+    let chosen = subTabChoice.get(c.key);
+    if (!tabs.some((t) => t[0] === chosen)) chosen = 'sc-resp';
+    const bar = el('div', 'sc-tabs');
+    bar.setAttribute('role', 'tablist');
+    bar.setAttribute('aria-label', 'Secciones del subagente');
+    const box = el('div', 'sc-tabbox');
+    const buttons = [];
+    const show = (cls, focus) => {
+      subTabChoice.set(c.key, cls);
+      for (const [k, , z] of tabs) z.hidden = k !== cls;
+      for (const b of buttons) {
+        const on = b.dataset.tab === cls;
+        b.setAttribute('aria-selected', String(on));
+        b.tabIndex = on ? 0 : -1;
+        if (on && focus) b.focus?.({ preventScroll: true });
+      }
+    };
+    for (const [cls, label, z] of tabs) {
+      const b = el('button', 'sc-tab');
+      b.type = 'button';
+      b.dataset.tab = cls;
+      b.setAttribute('role', 'tab');
+      b.append(document.createTextNode(label));
+      if (counts[cls] !== undefined) b.append(el('span', 'sc-tab-n', String(counts[cls])));
+      b.addEventListener('click', () => show(cls, false));
+      b.addEventListener('keydown', (e) => {
+        if (e.key !== 'ArrowRight' && e.key !== 'ArrowLeft') return;
+        e.preventDefault?.();
+        const i = tabs.findIndex((t) => t[0] === cls);
+        show(tabs[(i + (e.key === 'ArrowRight' ? 1 : tabs.length - 1)) % tabs.length][0], true);
+      });
+      buttons.push(b);
+      bar.append(b);
+      z.setAttribute('role', 'tabpanel');
+    }
+    target.insertBefore(bar, zones[0]);
+    target.insertBefore(box, zones[0]);
+    box.append(...tabs.map((t) => t[2]), ...zones.filter((z) => !tabs.some((t) => t[2] === z)));
+    show(chosen, false);
+  }
+
+  // Only details the source reported for write/read tools, and only when they look like a path.
+  const looksLikePath = (d) => d.length > 0 && d.length < 400 && !/^Tool request:/i.test(d) && !/^\w+:\/\//.test(d)
+    && !/[\r\n*?"<>|]/.test(d.replace(/^[A-Za-z]:/, '')) && (/[\\/]/.test(d) || /^[^\s\\/]+\.[A-Za-z0-9]{1,10}$/.test(d));
+  function parseFileDetail(raw) {
+    const s = String(raw || '').trim();
+    if (!s || /^Tool request:/i.test(s)) return null;
+    const m = s.match(/^(.*?)\s+\((\+\d+(?:\/-\d+)?|-\d+)\)$/);
+    const path = (m ? m[1] : s).trim();
+    const delta = m ? m[2] : '';
+    return looksLikePath(path) ? { path, delta } : null;
+  }
+  function touchedFiles(groups, subs = []) {
+    const write = new Map(); const read = new Map();
+    const record = (t, actorLabel) => {
+      const kind = toolKind(t.tool);
+      if (kind !== 'write' && kind !== 'read') return;
+      const details = Array.isArray(t.details) && t.details.length ? t.details : [t.detail];
+      const map = kind === 'write' ? write : read;
+      const cleanTool = String(t.tool || '').replace(/^.*:/, '');
+      for (const raw of details) {
+        const parsed = parseFileDetail(raw);
+        if (!parsed) continue;
+        let entry = map.get(parsed.path);
+        if (!entry) {
+          entry = { path: parsed.path, count: 0, tools: new Set(), added: 0, removed: 0, hasDelta: false, hasRemoved: false, actors: new Set() };
+          map.set(parsed.path, entry);
+        }
+        entry.count += 1;
+        if (cleanTool) entry.tools.add(cleanTool);
+        if (actorLabel) entry.actors.add(actorLabel);
+        if (parsed.delta) {
+          const dm = parsed.delta.match(/^(?:\+(\d+))?(?:\/?-(\d+))?$/);
+          if (dm && (dm[1] || dm[2])) {
+            entry.hasDelta = true;
+            if (dm[1]) entry.added += Number(dm[1]);
+            if (dm[2]) { entry.removed += Number(dm[2]); entry.hasRemoved = true; }
+          }
+        }
+      }
+    };
+    for (const g of groups || []) for (const t of g.touched || []) record(t, '');
+    const walkSubs = (list) => {
+      for (const sub of list || []) {
+        const label = subName(sub.s?.actor || sub.own?.[0]?.actor || 'subagent');
+        for (const g of sub.own || []) for (const t of g.touched || []) record(t, label);
+        if (sub.subs?.length) walkSubs(sub.subs);
+      }
+    };
+    walkSubs(subs);
+    for (const p of write.keys()) read.delete(p);
+    const finalize = (entry) => {
+      const delta = entry.hasDelta
+        ? (entry.hasRemoved ? `+${entry.added}/-${entry.removed}` : `+${entry.added}`)
+        : '';
+      const toolStr = [...entry.tools].slice(0, 2).join('/');
+      const parts = [];
+      if (toolStr) parts.push(entry.count > 1 ? `${toolStr} ×${entry.count}` : toolStr);
+      else if (entry.count > 1) parts.push(`×${entry.count}`);
+      if (delta) parts.push(delta);
+      const sub = [...entry.actors].join(', ');
+      if (sub) parts.push(`⎇ ${sub}`);
+      return { path: entry.path, ops: parts.join(' · '), delta, sub, count: entry.count, added: entry.added, removed: entry.removed };
+    };
+    return { write: [...write.values()].map(finalize), read: [...read.values()].map(finalize) };
+  }
+  /** `git diff --stat` bar: 8 cells, `+` for what was added, `-` for what was removed. Decorative; the numbers are in the chip. */
+  function diffStat(added, removed) {
+    const w = 8, a = Number(added) || 0, d = Number(removed) || 0, t = a + d;
+    if (!t) return null;
+    const plus = !a ? 0 : !d ? w : Math.min(w - 1, Math.max(1, Math.round((a / t) * w)));
+    // No text of its own (a file's text is its path); CSS draws both halves from the data attributes.
+    const bar = el('span', 'sc-stat');
+    bar.setAttribute('aria-hidden', 'true');
+    bar.dataset.pl = '+'.repeat(plus);
+    bar.dataset.mn = '-'.repeat(w - plus);
+    return bar;
+  }
+  function fileList(items, kind) {
     const list = el('ul', 'sc-filelist');
-    if (paths.length > MAX_FILES) list.append(el('li', 'sc-file-more', `+${paths.length - MAX_FILES} anteriores`));
-    for (const p of paths.slice(-MAX_FILES)) {
+    if (items.length > MAX_FILES) list.append(el('li', 'sc-file-more', `+${items.length - MAX_FILES} anteriores`));
+    for (const item of items.slice(-MAX_FILES)) {
+      const p = typeof item === 'string' ? item : item.path;
       const li = el('li', 'sc-file', p);
       li.dataset.k = kind;
-      li.title = p;
+      if (item && typeof item === 'object') {
+        if (item.ops) li.dataset.ops = item.ops;
+        if (item.delta) li.dataset.delta = item.delta;
+        if (item.sub) li.dataset.sub = item.sub;
+        li.title = item.ops ? `${p} (${item.ops})` : p;
+        const stat = item.delta ? diffStat(item.added, item.removed) : null;
+        if (stat) li.append(stat);
+      } else {
+        li.title = p;
+      }
       list.append(li);
     }
     return list;
   }
-  function filesZone(groups) {
-    const { write, read } = touchedFiles(groups);
+  function filesZone(groups, subs = []) {
+    const { write, read } = touchedFiles(groups, subs);
     const z = zone('sc-files', 'Archivos');
     z.append(write.length ? fileList(write, 'write') : el('p', 'sc-none', 'No se observaron cambios en archivos'));
     if (read.length) z.append(el('div', 'sc-sublabel', 'Leídos'), fileList(read, 'read'));
@@ -764,6 +939,8 @@
   }
 
   // ---- C3: card actions. Later features (Ask, Terminal) add buttons to card headers through this.
+  const minimizedCards = new Set(); // presentation only; shared between Thread and Columns
+  const minimizeButtons = new Map();
   const cardActions = [];
   const actionButtons = new Map(); // "card key|action id" -> { button, info }: stable across redraws
   /** registerCardAction({ id, label, when(card), run(card) }); returns a function that removes it. */
@@ -790,12 +967,33 @@
     } catch (e) { return new Set(); }
   })();
   const saveDismissed = () => { try { localStorage.setItem('dismissed', JSON.stringify([...dismissed].slice(-500))); } catch (e) { /* storage unavailable */ } };
+  const dismissedChildren = (() => {
+    try {
+      const v = JSON.parse(localStorage.getItem('dismissedChildren') || '[]');
+      return new Set(Array.isArray(v) ? v.filter(x => typeof x === 'string').slice(-500) : []);
+    } catch (e) { return new Set(); }
+  })();
+  const saveDismissedChildren = () => { try { localStorage.setItem('dismissedChildren', JSON.stringify([...dismissedChildren].slice(-500))); } catch (e) { /* storage unavailable */ } };
+  // Real Gentle sessions can change providers; native actors belong to one provider and session.
+  const childKey = (agent, source, key) => JSON.stringify([source === 'gentle-shell' ? '' : agent, key]);
+  const cardChildKey = c => childKey(c.a.meta.id, c.source, c.key);
+  function visibleCard(c) {
+    const state = cardState(c); // include descendants before filtering them
+    if (c.isSub && dismissedChildren.has(cardChildKey(c)) && state !== 'active' && state !== 'waiting') return null;
+    c.subs = c.subs.map(visibleCard).filter(Boolean);
+    return c;
+  }
+  const sessionStates = () => JSON.stringify([...store.values()].flatMap(a => [...a.sessions].map(([k, s]) => [a.meta.id, k, effectiveState(s)])));
   function dismissedNote() {
-    const n = dismissed.size;
+    const n = dismissed.size + dismissedChildren.size;
     const note = el('div', 'tdismissed');
     const back = el('button', 'btn tdismissed-restore', 'Restaurar');
     back.type = 'button';
-    back.addEventListener('click', () => { dismissed.clear(); saveDismissed(); schedule(); });
+    back.addEventListener('click', () => {
+      if (dismissed.size) { dismissed.clear(); saveDismissed(); }
+      if (dismissedChildren.size) { dismissedChildren.clear(); saveDismissedChildren(); }
+      schedule();
+    });
     note.append(el('span', '', n === 1 ? '1 sesión quitada' : `${n} sesiones quitadas`), back);
     return note;
   }
@@ -859,13 +1057,16 @@
   /** Card header: agent, project, model/effort, state, time, source and the registered actions. */
   function cardHead(c, compact, refs) {
     const head = el('div', 'sc-head');
+    sourceIdentity(head, c.source, c.a.meta.hue);
     const who = el('b', 'sc-who');
     const proj = baseName(c.s?.project);
     if (compact) {
-      who.textContent = proj || (c.sessionId ? `sesión ${String(c.sessionId).slice(0, 8)}` : 'sesión');
+      if (c.source === 'gentle-shell') who.append(mascot(c.a.meta.id, 'sm', c.source));
+      who.append(document.createTextNode(proj || (c.sessionId ? `sesión ${String(c.sessionId).slice(0, 8)}` : 'sesión')));
       if (proj) who.title = c.s.project;
     } else {
-      who.append(mascot(c.a.meta.id, 'md'), document.createTextNode(c.a.meta.label));
+      const label = c.source === 'gentle-shell' ? 'GENTLE AI' : c.a.meta.label;
+      who.append(mascot(c.a.meta.id, 'md', c.source), document.createTextNode(label));
       if (c.sessionId) who.title = `Sesión ${c.sessionId}`;
     }
     head.append(who);
@@ -883,6 +1084,19 @@
     if (c.source) head.append(el('span', 'via', SOURCE_NAME[c.source] || c.source));
     if (refs) refs.push(ref);
     head.append(actionsRow(cardInfo(c, state)));
+    if (!c.isSub) {
+      const minimized = minimizedCards.has(c.key);
+      const button = el('button', 'sc-act sc-minimize', minimized ? 'Restaurar' : 'Minimizar');
+      button.type = 'button';
+      button.dataset.minimizeKey = c.key;
+      minimizeButtons.set(c.key, button);
+      button.setAttribute('aria-expanded', String(!minimized));
+      button.addEventListener('click', () => {
+        if (minimizedCards.has(c.key)) minimizedCards.delete(c.key); else minimizedCards.add(c.key);
+        schedule();
+      });
+      head.append(button);
+    }
     return head;
   }
   /** The index of the latest assistant message of a turn: earlier ones fold away in the card. */
@@ -895,6 +1109,7 @@
   // ===== view: columns ===========================================================
   const columns = (() => {
     let cols = new Map();
+    let restoreSlot;
 
     function renderItem(it, hue) {
       switch (it.type) {
@@ -959,13 +1174,13 @@
       });
       const foot = el('div', 'col-foot');
       col.append(head, body, foot);
-      return { col, head, body, foot, lampSlot, lampEl: null, drawnContent: '', drawnTerminal: 0 };
+      return { col, head, body, foot, lampSlot, lampEl: null };
     }
 
     // Item nodes are kept across redraws (selection, one-time entrance); a sub-agent card opened
     // inside another card renders fresh copies so no node is ever shown twice.
     const nodes = new Map();
-    const openHistory = new Set(); const openMore = new Set(); const openSubs = new Set();
+    const openHistory = new Set(); const openMore = new Set(); const openSubs = new Set(); const openTurn = new Set();
     let heads = [];
     function itemNode(it, hue, fresh) {
       if (fresh) return renderItem(it, hue);
@@ -1006,14 +1221,14 @@
       const earlier = c.own.slice(0, -1);
       if (earlier.length) {
         const h = disclose('sc-history', openHistory, c.key, `${earlier.length} ${plural(earlier.length, 'turno anterior', 'turnos anteriores')}`);
-        for (const g of earlier) {
-          if (g.prompt) h.append(itemNode(g.prompt, hue, fresh));
-          for (const m of g.msgs) h.append(itemNode(m, hue, fresh));
-          for (const k of g.asks) h.append(itemNode(k, hue, fresh));
+        earlier.forEach((g, i) => h.append(turnDisclosure(g, i + 1, openTurn, (d) => {
+          if (g.prompt) d.append(itemNode(g.prompt, hue, fresh));
+          for (const m of g.msgs) d.append(itemNode(m, hue, fresh));
+          for (const k of g.asks) d.append(itemNode(k, hue, fresh));
           const chips = toolSummary(g);
-          if (chips.children.length) h.append(chips);
-          if (g.closed) h.append(turnEnd(g));
-        }
+          if (chips.children.length) d.append(chips);
+          if (g.closed) d.append(turnEnd(g));
+        })));
         sent.append(h);
       }
       const resp = zone('sc-resp', 'Respuesta');
@@ -1036,6 +1251,7 @@
       if (!c.subs.length) subs.append(el('p', 'sc-none', 'No se observaron subagentes'));
       for (const sub of c.subs) {
         const d = el('details', 'sc-subcard');
+        sourceIdentity(d, sub.source, sub.a.meta.hue);
         d.open = openSubs.has(sub.key);
         d.addEventListener('toggle', () => { if (d.open) openSubs.add(sub.key); else openSubs.delete(sub.key); });
         const sum = el('summary', 'sc-subcard-sum');
@@ -1043,6 +1259,7 @@
         const word = el('span', 'sc-state', CARD_STATE_TEXT[state]);
         word.dataset.state = state;
         const model = [...sub.own].reverse().find((g) => g.model)?.model;
+        if (sub.source === 'gentle-shell') sum.append(mascot(sub.a.meta.id, 'sm', sub.source));
         sum.append(el('b', 'thread-child-role', subName(sub.s?.actor)));
         if (model) sum.append(el('span', 'mdl', shortModel(model)));
         sum.append(word);
@@ -1052,9 +1269,10 @@
         if (lastText) sum.append(el('span', 'thread-child-last', promptPreview(lastText, 100)));
         d.append(sum, actionsRow(cardInfo(sub, state)));
         compactZones(d, sub, true);
+        subTabs(d, sub);
         subs.append(d);
       }
-      target.append(sent, resp, subs, filesZone(c.own));
+      target.append(sent, resp, subs, filesZone(c.own, c.subs));
       const ask = cardAsk.node(cardInfo(c, cardState(c)));
       if (ask) target.append(ask);
       if (!c.isSub) target.append(cardAsk.composer(cardInfo(c, cardState(c))));
@@ -1062,9 +1280,13 @@
     function compactCard(c) {
       const card = el('section', 'scard compact');
       card.dataset.card = c.key;
-      card.style.setProperty('--hue', c.a.meta.hue);
+      sourceIdentity(card, c.source, c.a.meta.hue);
       card.append(cardHead(c, true, heads));
-      compactZones(card, c, false);
+      if (c.isSub) { compactZones(card, c, false); return card; }
+      const content = el('div', 'sc-content');
+      content.hidden = minimizedCards.has(c.key);
+      compactZones(content, c, false);
+      card.append(content);
       return card;
     }
     /** Per agent, its top-level session families. */
@@ -1076,7 +1298,7 @@
         if (!by.has(b.a)) by.set(b.a, []);
         by.get(b.a).push(b);
       }
-      for (const [a, list] of by) by.set(a, cardOrder(list).map(sessionCard));
+      for (const [a, list] of by) by.set(a, cardOrder(list).map(sessionCard).map(visibleCard).filter(Boolean));
       return by;
     }
 
@@ -1095,10 +1317,8 @@
       slot.replaceChildren(...(withModel ? [el('span', 'mdl', shortModel(withModel.model)), effortChip(withModel.effort)] : []));
       v.foot.replaceChildren(...liveNodes(now.lines));
 
-      // body: this agent's session cards, finished ones at the bottom. Follow new content near the
-      // bottom, never a completion that only reorders cards.
+      // Preserve the reading position when the session cards are rebuilt.
       const body = v.body;
-      const stick = body.scrollHeight - body.scrollTop - body.clientHeight < 48;
       const keep = body.scrollTop;
       const shown = cards.map(compactCard);
       if (!shown.length) {
@@ -1107,13 +1327,11 @@
           : 'Aún no hay nada que mostrar.'));
       }
       body.replaceChildren(...shown);
-      const content = JSON.stringify(a.feed.map((it) => [it.id, it.rev]));
-      body.scrollTop = stick && content !== v.drawnContent && terminalOrder === v.drawnTerminal ? body.scrollHeight : keep;
-      v.drawnContent = content;
-      v.drawnTerminal = terminalOrder;
+      body.scrollTop = keep;
     }
     function syncAll() {
       heads = [];
+      restoreSlot.replaceChildren(...(dismissed.size || dismissedChildren.size ? [dismissedNote()] : []));
       const by = cardsByAgent();
       for (const a of store.values()) sync(a, by.get(a) || []);
       const ids = new Set([...store.values()].flatMap((a) => a.feed.map((it) => it.id)));
@@ -1143,11 +1361,10 @@
         for (const a of store.values()) {
           const v = build(a); cols.set(a.meta.id, v); wrap.append(v.col);
         }
-        root.replaceChildren(wrap);
-        for (const v of cols.values()) v.body.scrollTop = 0;
+        restoreSlot = el('div');
+        root.replaceChildren(wrap, restoreSlot);
         syncAll();
         layout();
-        for (const v of cols.values()) v.body.scrollTop = v.body.scrollHeight;
       },
       update() { syncAll(); layout(); },
       tick() {
@@ -1407,6 +1624,7 @@
     const childOpen = new Map(); // sub-agent card key -> open, once the reader toggled it
     const openHistory = new Set(); // card keys whose earlier turns are expanded
     const openMore = new Set(); // turn ids whose earlier messages are expanded
+    const openTurn = new Set(); // earlier turn ids opened one by one
     let itemGroup = new Map(); // feed item id -> id of the group that shows it
     let groupOpeners = new Map(); // turn id -> disclosures to open so it can be seen
     let cardHeads = [];
@@ -1415,8 +1633,6 @@
     const messageNodes = new Map();
     const seenMessages = new Set();
     const childNodes = new Map();
-    let drawnTerminalOrder = 0;
-    let drawnContent = ''; // feed identity/revision, not rail, metadata or elapsed time
 
     function buildGroups() {
       const built = feedGroups();
@@ -1449,10 +1665,12 @@
     function renderGroup(g, latest) {
       const wrap = el('div', 'tg' + (g.actor ? '' : ' thread-root'));
       wrap.dataset.gid = g.id;
-      wrap.style.setProperty('--hue', g.a.meta.hue);
+      sourceIdentity(wrap, g.session?.source, g.a.meta.hue);
       enterClass(wrap, 'g:' + g.id, 'enter');
       // The card header names the agent, project and source; a turn keeps its time and model call.
       const head = el('div', 'th');
+      head.dataset.hash = shortHash(g.id); // drawn by CSS at the end of the line, like `git log --oneline`
+      head.title = `commit ${head.dataset.hash}`;
       head.append(el('span', 'tt', fmtHM(g.ts)));
       if (g.model) head.append(el('span', 'mdl', shortModel(g.model)), effortChip(g.effort));
       if (g.actor) {
@@ -1558,7 +1776,11 @@
           h.addEventListener('toggle', () => { if (h.open) openHistory.add(c.key); else openHistory.delete(c.key); });
           h.append(el('summary', 'sc-history-sum', `${earlier.length} ${plural(earlier.length, 'turno anterior', 'turnos anteriores')}`));
           openers.push(['h', c.key]);
-          appendGroups(h, earlier, false);
+          earlier.forEach((g, i) => {
+            openers.push(['t', g.id]);
+            h.append(turnDisclosure(g, i + 1, openTurn, (d) => appendGroups(d, [g], false)));
+            openers.pop();
+          });
           openers.pop();
           sent.append(h);
         }
@@ -1568,7 +1790,7 @@
         const subs = zone('sc-subs', 'Subagentes');
         if (c.subs.length) for (const sub of c.subs) subs.append(disclosure(sub, false));
         else subs.append(el('p', 'sc-none', 'No se observaron subagentes'));
-        target.append(sent, resp, subs, filesZone(c.own));
+        target.append(sent, resp, subs, filesZone(c.own, c.subs));
         const ask = cardAsk.node(cardInfo(c, cardState(c)));
         if (ask) target.append(ask);
         if (!c.isSub) target.append(cardAsk.composer(cardInfo(c, cardState(c))));
@@ -1576,7 +1798,7 @@
       // A sub-agent: a compact card (role, model, state, last message) that opens to its full card.
       const disclosure = (c, topLevel) => {
         const s = c.s;
-        const identified = !!s?.actorId || s?.source === 'gentle-shell';
+        const identified = !!s?.actorId || hasChildSessions(s?.source);
         const identity = s?.actorId || (identified ? s.sessionId : `unknown:${c.own[0].id}`);
         retainedChildren.add(c.key);
         let child = childNodes.get(c.key);
@@ -1596,10 +1818,19 @@
         child.expected = open;
         if (child.open !== open) child.open = open;
         child.dataset.identity = identity;
+        // A branch that finishes while you watch merges back: the character runs to the rail (CSS), once.
+        const cs = cardState(c);
+        if (child.dataset.cs && child.dataset.cs !== 'finished' && cs === 'finished') {
+          child.classList.add('merged');
+          const t = setTimeout(() => child.classList.remove('merged'), 1200);
+          t?.unref?.();
+        }
+        child.dataset.cs = cs;
+        sourceIdentity(child, c.source, c.a.meta.hue);
         const model = [...c.own].reverse().find(g => g.model)?.model;
         const summary = child.firstElementChild;
         const heading = el('span', 'thread-child-title');
-        heading.append(mascot(c.a.meta.id, 'sm'), el('b', 'thread-child-role', subName(s?.actor)));
+        heading.append(mascot(c.a.meta.id, 'sm', c.source), el('b', 'thread-child-role', subName(s?.actor)));
         if (model) heading.append(el('span', 'mdl', shortModel(model)));
         const state = s ? effectiveState(s) : 'idle';
         const status = el('span', 'thread-child-status', stateWord({ state }));
@@ -1615,22 +1846,26 @@
         openers.push(['c', c.key]);
         zones(child, c);
         openers.pop();
+        subTabs(child, c);
         return child;
       };
       const renderCard = (c) => {
         const card = el('section', 'scard');
         card.setAttribute('tabindex', '0');
         card.dataset.card = c.key;
-        card.style.setProperty('--hue', c.a.meta.hue);
+        sourceIdentity(card, c.source, c.a.meta.hue);
         enterClass(card, 'card:' + c.key, 'enter');
         // A session whose parent was not observed (or is cyclic) stays a sub-agent card, unconcealed.
         if (c.isSub) { card.className += ' scard-orphan'; card.append(disclosure(c, true)); return card; }
         card.className += c.own.length && c.subs.length ? ' thread-session' : ' thread-entry';
         card.append(cardHead(c, false, cardHeads));
-        zones(card, c);
+        const content = el('div', 'sc-content');
+        content.hidden = minimizedCards.has(c.key);
+        zones(content, c);
+        card.append(content);
         return card;
       };
-      const nodes = cardOrder(tops).map((b) => renderCard(sessionCard(b)));
+      const nodes = cardOrder(tops).map(sessionCard).map(visibleCard).filter(Boolean).map(renderCard);
       for (const key of childNodes.keys()) if (!retainedChildren.has(key)) childNodes.delete(key);
       return nodes;
     }
@@ -1703,6 +1938,13 @@
     function attentionItems() {
       const now = Date.now();
       const out = [];
+      for (const al of radarAlerts.list()) {
+        const a = store.get(al.agent) || store.values().next().value;
+        if (!a) continue;
+        const [headline, detail] = radarAlerts.words(al);
+        const note = jarvisNotes.get(al.id);
+        out.push({ kind: 'alert', rank: -1, a, id: null, alertId: al.id, ts: al.ts || now, label: headline, sub: note ? `${detail} · Jarvis: ${jarvisNotes.summary(note)}` : detail });
+      }
       for (const a of store.values()) {
         for (const it of a.feed) {
           if (it.type === 'tool' && it.status === 'error' && now - (it.end || it.ts) < 30 * 60000) {
@@ -1739,9 +1981,10 @@
         row.type = 'button';
         row.dataset.kind = it.kind;
         if (it.id) row.dataset.jump = it.id;
+        if (it.alertId) row.dataset.alert = it.alertId;
         row.dataset.agent = it.a.meta.id;
         row.style.setProperty('--hue', it.a.meta.hue);
-        const ic = el('i', 'att-ic', it.kind === 'failed' ? '✕' : it.kind === 'wait' ? '◆' : '◷');
+        const ic = el('i', 'att-ic', it.kind === 'failed' ? '✕' : it.kind === 'wait' ? '◆' : it.kind === 'alert' ? '⚠' : '◷');
         const main = el('span', 'att-main');
         main.append(el('b', 'att-ag', it.a.meta.label), document.createTextNode(it.label));
         main.title = it.label;
@@ -1769,9 +2012,17 @@
       if (!gid) return;
       if (itemId) unfolded.add(gid);
       // open every card disclosure (earlier turns, sub-agent cards) that encloses the turn
-      for (const [kind, key] of groupOpeners.get(gid) || []) {
-        if (kind === 'h') openHistory.add(key); else childOpen.set(key, true);
-      }
+      const openers = groupOpeners.get(gid) || [];
+      openers.forEach(([kind, key], i) => {
+        if (kind === 'h') openHistory.add(key);
+        else if (kind === 't') openTurn.add(key);
+        else {
+          childOpen.set(key, true);
+          // the sub-agent tab that holds what comes next: its earlier turns, a nested sub-agent, or its latest turn
+          const next = openers[i + 1];
+          subTabChoice.set(key, !next ? 'sc-resp' : next[0] === 'h' ? 'sc-sent' : 'sc-subs');
+        }
+      });
       draw();
       const node = scroller.querySelector(`[data-gid="${gid}"]`);
       if (!node) return;
@@ -1781,24 +2032,19 @@
     }
 
     function draw() {
-      const stick = scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight < 60;
       const keep = scroller.scrollTop;
       const nodes = [];
       const groups = buildGroups();
       lastGroups = groups;
       nodes.push(...renderTree(groups));
-      if (dismissed.size) nodes.push(dismissedNote());
+      if (dismissed.size || dismissedChildren.size) nodes.push(dismissedNote());
       if (!groups.length) nodes.push(el('p', 'tempty', 'Aún no hay nada. Inicia un agente y lo que haga aparecerá aquí.'));
       scroller.replaceChildren(...nodes);
       const visibleMessages = new Set(groups.flatMap(g => g.msgs.map(m => m.id)));
       for (const id of messageNodes.keys()) if (!visibleMessages.has(id)) messageNodes.delete(id);
       const retainedItems = new Set([...store.values()].flatMap(a => a.feed.map(it => it.id)));
       for (const id of seenMessages) if (!retainedItems.has(id)) seenMessages.delete(id);
-      // Follow incoming feed content, never a metadata/usage redraw or completion ordering.
-      const content = JSON.stringify([...store.values()].flatMap(a => a.feed.map(it => [it.id, it.rev])));
-      scroller.scrollTop = terminalOrder === drawnTerminalOrder && content !== drawnContent && stick ? scroller.scrollHeight : keep;
-      drawnTerminalOrder = terminalOrder;
-      drawnContent = content;
+      scroller.scrollTop = keep;
       syncChildren(todayBox, [todayNode()]);
       drawRail();
       updateThreadEdges(); updateRailEdges();
@@ -1856,7 +2102,11 @@
         root.append(main, rail);
         rail.addEventListener('pointerdown', (e) => {
           const b = e.target.closest('[data-jump], [data-agent]');
-          if (b && b.classList.contains('att-row')) jumpTo(b.dataset.jump || null, b.dataset.agent);
+          if (b && b.classList.contains('att-row')) {
+            // An alert opens the Assistant with the problem described; any other row jumps to its chat.
+            if (b.dataset.alert) askAetherAboutAlert(radarAlerts.get(b.dataset.alert));
+            else jumpTo(b.dataset.jump || null, b.dataset.agent);
+          }
         });
         // pointerdown, not click: a redraw between press and release must not swallow it
         scroller.addEventListener('pointerdown', (e) => {
@@ -1876,7 +2126,6 @@
         });
         r.replaceChildren(root);
         draw();
-        scroller.scrollTop = scroller.scrollHeight;
       },
       update: () => draw(),
       tick() {
@@ -2032,11 +2281,58 @@
 
   // ===== shell: views, theme, wiring =============================================
   const views = { thread, columns, compact };
-  const FULL_VIEWS = ['thread', 'columns'];
+  const FULL_VIEWS = ['thread', 'columns', 'aether'];
   let current = null;
   let lastFull = localStorage.getItem('view');
   if (!FULL_VIEWS.includes(lastFull)) lastFull = 'thread';
   const tauri = window.__TAURI__;
+
+  // ===== view: AETHER (the assistant's own screen; see ui/aether.js) =============================
+  function aetherSessions() {
+    const out = [];
+    const add = (c, parent) => {
+      const id = c.key || c.sessionId || `${c.a.meta.id}-${out.length}`;
+      const project = c.s?.project ? baseName(c.s.project) : '';
+      const model = [...c.own].reverse().find((g) => g.model)?.model;
+      out.push({
+        id, sessionId: c.sessionId || null, agent: c.a.meta.id, source: c.source || '', state: cardState(c), parent,
+        label: project || (c.source === 'gentle-shell' ? 'GENTLE AI' : c.a.meta.label), project,
+        hue: identityHue(c.source, c.a.meta.hue), model: model ? shortModel(model) : '',
+        role: parent ? subName(c.s?.actor || c.own?.[0]?.actor) : '',
+      });
+      c.subs.forEach((sub) => add(sub, id));
+    };
+    sessionBuckets(feedGroups().groups).tops.map(sessionCard).forEach((c) => add(c, null));
+    return out;
+  }
+  const cssColor = (hue) => {
+    const m = /^var\((--[\w-]+)\)$/.exec(hue || '');
+    if (!m) return hue || '#999';
+    return (typeof getComputedStyle === 'function' && getComputedStyle(document.documentElement).getPropertyValue(m[1]).trim()) || '#999';
+  };
+  const aetherView = window.AetherUI && tauri ? window.AetherUI.create({
+    el, tauri, getSessions: aetherSessions, getAlerts: () => radarAlerts.list(), reducedMotion, mascot,
+    colors: cssColor, visible: () => document.body.dataset.view === 'aether',
+    getNotes: () => jarvisNotes.list().map((n) => {
+      const alert = radarAlerts.get(n.alertId);
+      const l = jarvisNotes.lines(n);
+      return {
+        headline: alert ? radarAlerts.words(alert)[0] : 'Alerta ya resuelta', ts: n.ts, error: l.error || '', observed: l.observed, interpretation: l.interpretation, lookups: l.lookups,
+        auto: l.auto ? `Hizo una acción sin pedirte clic (${l.auto.status === 'ok' ? 'correcta' : 'falló'}): ${String(l.auto.title || l.auto.action || '')}` : '',
+      };
+    }),
+    speech: { Recognition: window.SpeechRecognition || window.webkitSpeechRecognition || null, synth: window.speechSynthesis || null, Utterance: window.SpeechSynthesisUtterance || null, lang: 'es-ES' },
+  }) : {
+    mount(r) { r.replaceChildren(el('p', 'col-empty', 'AETHER necesita la aplicación de escritorio.')); },
+    update() {}, tick() {}, onEvent() {}, ask() {}, refreshNotes() {},
+  };
+  views.aether = aetherView;
+  /** A clicked alert opens AETHER and asks it about the problem. */
+  function askAetherAboutAlert(alert) {
+    if (!alert) return;
+    const [headline, detail] = radarAlerts.words(alert);
+    setView('aether').then(() => aetherView.ask(`Alerta de Radar: ${headline}. ${detail}. ¿Qué está pasando y qué debería hacer?`));
+  }
   const isGlass = location.hash === '#glass'
     || window.__TAURI_INTERNALS__?.metadata?.currentWindow?.label === 'glass';
   let frame = 0;
@@ -2045,7 +2341,94 @@
     if (frame) return;
     // A short timer instead of requestAnimationFrame: rAF is paused while the window is hidden or
     // minimised, which would leave a stale flag and block later redraws.
-    frame = setTimeout(() => { frame = 0; (isGlass ? glass : views[current])?.update(); }, 40);
+    frame = setTimeout(() => {
+      frame = 0;
+      const focusedKey = document.activeElement?.dataset?.minimizeKey;
+      minimizeButtons.clear();
+      (isGlass ? glass : views[current])?.update();
+      drawHud();
+      if (focusedKey) minimizeButtons.get(focusedKey)?.focus({ preventScroll: true });
+    }, 40);
+  }
+
+  // ---- retro chrome: arcade counters and a `git log --graph` minimap in the top bar ----
+  const STATE_GLYPH = { active: '…', waiting: '?', idle: '–', finished: '0', failed: '1' };
+  const HUD_ORDER = [['active', 'trabajando'], ['waiting', 'te necesita'], ['finished', 'terminó'], ['failed', 'falló']];
+  const hudCounts = {};
+  let hudRefs = null;
+  let hudAlert = null;
+  function drawHud() {
+    const hud = $('hud'), map = $('minimap');
+    if (!hud || !map) return;
+    const tops = sessionBuckets(feedGroups().groups).tops.map(sessionCard);
+    const states = [];
+    const walk = (c) => { states.push(cardState(c)); c.subs.forEach(walk); };
+    tops.forEach(walk);
+    if (!hudRefs) {
+      hudRefs = HUD_ORDER.map(([key, word]) => {
+        const item = el('span', 'hud-i'), b = el('b', '', '0');
+        item.dataset.s = key;
+        item.append(el('i', '', STATE_GLYPH[key]), ' ' + word + ' ', b);
+        return { key, item, b };
+      });
+      hud.replaceChildren(...hudRefs.map((r) => r.item));
+    }
+    for (const r of hudRefs) {
+      const n = states.filter((s) => s === r.key).length;
+      if (hudCounts[r.key] === n) continue;
+      r.b.textContent = String(n);
+      if (hudCounts[r.key] !== undefined) { r.b.classList.remove('tick'); void r.b.offsetWidth; r.b.classList.add('tick'); }
+      hudCounts[r.key] = n;
+    }
+    // Anomalies the monitor found: a chip that exists only while there is one, so a quiet bar stays quiet.
+    const alertsOpen = radarAlerts.count();
+    if (alertsOpen && !hudAlert) {
+      hudAlert = el('button', 'hud-i hud-alert'); hudAlert.type = 'button'; hudAlert.dataset.s = 'alert';
+      hudAlert.addEventListener('click', () => askAetherAboutAlert(radarAlerts.list()[0]));
+      hud.append(hudAlert);
+    }
+    if (hudAlert) {
+      if (!alertsOpen) { hudAlert.remove(); hudAlert = null; }
+      else {
+        const text = `⚠ ${alertsOpen} ${alertsOpen === 1 ? 'alerta' : 'alertas'}`;
+        if (hudAlert.textContent !== text) hudAlert.textContent = text;
+        hudAlert.setAttribute('title', radarAlerts.list().map((a) => radarAlerts.words(a)[0]).join(' · '));
+      }
+    }
+    const lines = [];
+    for (const c of tops) {
+      const hue = identityHue(c.source, c.a.meta.hue);
+      const name = c.source === 'gentle-shell' ? 'GENTLE AI' : c.a.meta.id.padEnd(8);
+      lines.push(['*', hue, `${name} ${STATE_GLYPH[cardState(c)] || ''}`]);
+      for (const sub of c.subs) if (cardState(sub) === 'active') lines.push(['|\\', hue, subName(sub.s?.actor)]);
+    }
+    map.replaceChildren(...lines.slice(0, 5).map(([glyph, hue, text]) => {
+      const row = el('span', 'mm-line'), g = el('b', '', glyph);
+      g.style.setProperty('--hue', hue);
+      row.append(g, ' ' + text);
+      return row;
+    }));
+    map.hidden = !lines.length;
+  }
+
+  // ---- view change: a dithered tile wipe uncovers the new view in 150 ms (not under reduced motion) ----
+  let wipeReady = false;
+  function playWipe() {
+    if ((typeof matchMedia === 'function' && matchMedia('(prefers-reduced-motion: reduce)').matches) || !document.body?.appendChild) return;
+    let w = $('wipe');
+    if (!w) {
+      w = el('div', 'wipe');
+      w.id = 'wipe';
+      w.setAttribute('aria-hidden', 'true');
+      for (let n = 0; n < 50; n++) {
+        const cell = el('i');
+        cell.style.setProperty('--x', String(n % 10));
+        cell.style.setProperty('--y', String(Math.floor(n / 10)));
+        w.append(cell);
+      }
+      document.body.appendChild(w);
+    }
+    w.classList.remove('go'); void w.offsetWidth; w.classList.add('go');
   }
 
   function positionViewSelector() {
@@ -2064,12 +2447,15 @@
       if (!tauri) return;
       try { await tauri.core.invoke('set_compact', { on: true }); } catch (e) { console.error(e); return; }
     }
+    const previous = current;
     current = name;
     if (name !== 'compact') { lastFull = name; localStorage.setItem('view', name); }
     document.body.dataset.view = name;
     for (const b of document.querySelectorAll('#views button')) b.setAttribute('aria-pressed', String(b.dataset.view === name));
     positionViewSelector();
     views[name].mount($('view'));
+    if (wipeReady && previous !== name) playWipe();
+    wipeReady = true;
   }
 
   let themeTimer;
@@ -2172,18 +2558,27 @@
     else if (ev.kind === 'error') chime.play('fail');
   }
   const pendingAsks = () => [...store.values()].reduce((n, a) => n + a.perms.filter((p) => !p.resolved).length, 0);
+  const baseTitle = document.title || 'Aether';
   /** The window title counts what waits for you; a softer reminder repeats while it still does. */
   function syncAttention() {
     const n = pendingAsks();
-    const title = n > 0 ? `(${n}) Te necesita · Agent Radar` : 'Agent Radar';
+    const title = n > 0 ? `(${n}) Te necesita · ${baseTitle}` : baseTitle;
     if (document.title !== title) document.title = title;
     if (n === 0) { attentionAt = 0; return; }
     if (attentionAt && Date.now() - attentionAt >= 90000) { chime.play('reminder'); attentionAt = Date.now(); }
   }
 
+  function ingestLive(ev) {
+    const previous = store.get(ev.agent)?.sessions.get(skey(ev));
+    const activity = ['prompt', 'message', 'tool.start', 'subagent.start', 'permission.request', 'model.call'].includes(ev.kind);
+    if (activity && !isBackfill(ev) && (!previous || ev.ts >= previous.ts)) {
+      if (dismissedChildren.delete(childKey(ev.agent, ev.source || '', skey(ev)))) saveDismissedChildren();
+    }
+    ingest(ev);
+  }
   function onLive(ev) {
     if (paused) { notifyLive(ev, true); buffered.push(ev); return; }
-    ingest(ev);
+    ingestLive(ev);
     notifyLive(ev, false);
     syncAttention();
     schedule();
@@ -2212,431 +2607,66 @@
     document.addEventListener('keydown', chime.unlock, { once: true });
   }
 
-  // ===== Assistant: on-demand project summaries through AGY ==========================
-  // Everything the model returns is untrusted: it is only ever inserted with textContent (el()).
-  const assistant = (() => {
-    const ERROR_TEXT = {
-      busy: 'Ya hay otra solicitud del asistente en curso.',
-      cancelled: 'Cancelado.',
-      timeout: 'El proveedor tardó demasiado y se detuvo.',
-      consent: 'No se permitió compartir para esta solicitud.',
-      unsupported: 'El asistente no está disponible en esta instalación.',
-      no_context: 'No hay contexto que compartir para esta selección.',
-      invalid_response: 'La respuesta del proveedor no era válida y se descartó.',
-      tool_use: 'El proveedor intentó usar herramientas, así que se rechazó su respuesta.',
-      provider: 'El proveedor devolvió un error.',
-      oversize: 'El contexto o la respuesta era demasiado grande.',
-      stale: 'El contexto cambió después de la vista previa. Vuelve a previsualizarlo.',
-    };
-    const PROVIDER_NAME = { agy: 'Antigravity (AGY)', opencode: 'OpenCode (respaldo)' };
-    const s = {
-      open: false, built: false, token: 0, projReq: 0, docsReq: 0,
-      projects: [], project: '', docs: [], docsNote: '', picked: new Set(),
-      busy: null, // null | 'preview' | 'ask'
-      state: 'idle', error: null, preview: null, answer: null, stale: false,
-      card: null, // the session card questions are bound to (C3 "Ask"), or null for project mode
-    };
-    // Predefined questions for a card: [label, kind, question text, only for sub-agents]
-    const PRESETS = [
-      ['Contexto general', 'summary'],
-      ['¿Qué está haciendo ahora?', 'activity'],
-      ['¿Qué hace este subagente?', 'question', '¿Qué hace este subagente, qué se le pidió y qué informó?', true],
-      ['¿Qué decisiones tomó y por qué?', 'question', '¿Qué decisiones tomó y por qué?'],
-      ['¿Va bien? ¿Hay riesgos?', 'question', '¿Va bien? ¿Hay riesgos?'],
-      ['¿Qué archivos cambió?', 'question', '¿Qué archivos cambió?'],
-    ];
-    const u = {}; // built nodes, by name
-    const call = (name, args) => tauri.core.invoke(name, args);
-    const stamp = (ts) => {
-      if (typeof ts !== 'number' || !isFinite(ts)) return 'desconocido';
-      const d = new Date(ts < 1e11 ? ts * 1000 : ts);
-      return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
-    };
-    const arr = (v) => (Array.isArray(v) ? v : []);
+  // ===== Alerts: anomalies found by the Rust monitor (no model involved) ===========================
+  // The backend announces an alert when it opens and again, as "resolved", when it clears.
+  const radarAlerts = (() => {
+    const open = new Map();
     const str = (v) => (typeof v === 'string' ? v : v == null ? '' : String(v));
-
-    // The selection a response must still match to be applied: project, documents and options.
-    const selection = () => JSON.stringify([s.card ? s.card.key : s.project, [...s.picked].sort(), u.desc.value, !!u.text.checked, !!u.share.checked, wantsTerminal()]);
-    // The terminal tail is offered only in card mode, for a session Radar hosts.
-    const wantsTerminal = () => !!s.card && !!u.term && !u.termWrap.hidden && !!u.term.checked;
-    const buildReq = (kind, preset) => {
-      const req = s.card ? {
-        project: '', docs: [], description: u.desc.value.trim(), includeText: !!u.text.checked, share: !!u.share.checked, kind,
-      } : {
-        project: s.project, docs: s.docs.filter(d => s.picked.has(d.name)).map(d => d.name),
-        description: u.desc.value.trim(), includeText: !!u.text.checked, share: !!u.share.checked, kind,
-      };
-      if (kind === 'question') req.question = (preset || u.question.value).trim();
-      if (s.card) {
-        req.session = s.card.sessionId;
-        if (s.card.actorId) req.actorId = String(s.card.actorId).replace(/^agent-/, '');
-        if (wantsTerminal()) req.includeTerminal = true;
-      }
-      if (!u.fallback.hidden && u.fallback.checked) req.allowFallback = true;
-      return req;
-    };
-    const canRun = () => (s.card ? !!s.card.sessionId : !!s.project) && !!u.share.checked && !s.busy;
-
-    function field(label, control) {
-      const wrap = el('label', 'as-field');
-      wrap.append(el('span', 'as-lbl', label), control);
-      return wrap;
-    }
-    function check(cls, label, hint) {
-      const box = el('input', cls); box.type = 'checkbox'; box.checked = false;
-      const wrap = el('label', 'as-opt');
-      const span = el('span', '', label);
-      wrap.append(box, span);
-      if (hint) wrap.append(el('small', 'as-hint', hint));
-      return { box, wrap, span };
-    }
-    function btn(cls, label) {
-      const b = el('button', `btn ${cls}`, label); b.type = 'button'; b.disabled = true;
-      return b;
-    }
-
-    function build() {
-      const root = $('assistant-pop');
-      u.project = el('select', 'as-project'); u.project.addEventListener('change', onProject);
-      u.refresh = btn('as-refresh', 'Actualizar'); u.refresh.disabled = false; u.refresh.addEventListener('click', () => loadProjects());
-      const projRow = el('div', 'as-row'); projRow.append(u.project, u.refresh);
-      u.docs = el('div', 'as-docs');
-      u.desc = el('textarea', 'as-desc'); u.desc.rows = 2; u.desc.placeholder = 'Descripción breve del proyecto (opcional)';
-      u.desc.addEventListener('input', () => changed());
-      const excerpts = check('as-text', 'Incluir extractos breves (mensajes, comandos, nombres de archivo)');
-      excerpts.box.addEventListener('change', () => changed());
-      u.text = excerpts.box;
-      const termTail = check('as-term', 'Incluir las últimas líneas de su terminal', 'Hasta 200 líneas de la terminal alojada por Radar, como texto plano.');
-      termTail.box.addEventListener('change', () => changed());
-      termTail.wrap.hidden = true;
-      u.term = termTail.box; u.termWrap = termTail.wrap;
-      const consent = check('as-share', 'Permitir compartir este contexto con Antigravity (AGY)', 'Independiente de la captura de texto local en este equipo.');
-      consent.box.addEventListener('change', () => changed());
-      consent.wrap.classList.add('as-consent');
-      u.share = consent.box;
-      const fallback = check('as-fallback', 'Permitir el respaldo de OpenCode si AGY no puede responder', 'Desactivado por defecto. Solo se usa en esta solicitud, y la respuesta indica cuándo se usó.');
-      fallback.wrap.hidden = true; fallback.box.hidden = true;
-      u.fallback = fallback.box; u.fallbackWrap = fallback.wrap; u.fallbackLabel = fallback.span;
-      u.previewBtn = btn('as-btn-preview', 'Vista previa del contexto compartido');
-      u.summary = btn('as-btn-summary', 'Resumir proyecto');
-      u.activity = btn('as-btn-activity', '¿Qué está pasando?');
-      u.previewBtn.addEventListener('click', () => runPreview());
-      u.summary.addEventListener('click', () => run('summary'));
-      u.activity.addEventListener('click', () => run('activity'));
-      const actions = el('div', 'as-row'); actions.append(u.previewBtn, u.summary, u.activity);
-      u.card = el('div', 'as-card'); u.card.hidden = true;
-      u.cardText = el('span', 'as-card-text');
-      u.back = btn('as-back', 'Volver a proyectos'); u.back.disabled = false; u.back.addEventListener('click', () => leaveCard());
-      u.card.append(u.cardText, u.back);
-      u.presets = el('div', 'as-row as-presets'); u.presets.hidden = true;
-      u.projWrap = el('div', 'as-project-wrap');
-      u.question = el('input', 'as-question'); u.question.type = 'text'; u.question.placeholder = 'Haz una pregunta sobre este proyecto';
-      u.question.addEventListener('input', () => render());
-      u.ask = btn('as-btn-ask', 'Preguntar'); u.ask.addEventListener('click', () => run('question'));
-      u.cancel = btn('as-btn-cancel', 'Cancelar'); u.cancel.addEventListener('click', onCancel);
-      const askRow = el('div', 'as-row'); askRow.append(u.question, u.ask, u.cancel);
-      u.status = el('div', 'as-status'); u.status.setAttribute('aria-live', 'polite');
-      u.previewMeta = el('div', 'as-preview-meta');
-      u.previewText = el('pre', 'as-preview'); u.previewText.setAttribute('aria-label', 'Contexto compartido con el proveedor');
-      u.answer = el('div', 'as-answer-wrap');
-      const close = el('button', 'btn as-close', 'Cerrar'); close.type = 'button'; close.addEventListener('click', () => setOpen(false));
-      const head = el('div', 'as-head'); head.append(el('h2', '', 'Asistente'), close);
-      u.avail = el('p', 'as-avail');
-      root.replaceChildren(
-        head,
-        el('p', 'as-note', 'Envía a AGY solo el contexto mostrado en la vista previa. Se ejecuta sin herramientas. Limitado al proyecto que elijas.'),
-        u.avail,
-        u.card, u.projWrap,
-        field('Descripción', u.desc), excerpts.wrap, u.termWrap, consent.wrap, u.fallbackWrap, actions, u.presets, askRow,
-        u.status, u.previewMeta, u.previewText, u.answer,
-      );
-      u.projWrap.append(field('Proyecto', projRow), el('div', 'as-lbl', 'Documentos (no se comparte ninguno si no lo marcas)'), u.docs);
-      s.built = true;
-    }
-
-    // ---- card mode (C3 "Ask") -------------------------------------------------------
-    function renderCardMode() {
-      const c = s.card;
-      u.card.hidden = !c; u.projWrap.hidden = !!c; u.presets.hidden = !c;
-      u.summary.hidden = !!c; u.activity.hidden = !!c;
-      u.question.placeholder = c ? 'Haz una pregunta sobre esta sesión' : 'Haz una pregunta sobre este proyecto';
-      syncTermOption();
-      if (!c) { u.presets.replaceChildren(); return; }
-      const where = c.project ? baseName(c.project) || c.project : 'proyecto desconocido';
-      const who = c.isSub ? ('subagente ' + (c.actor && c.actor !== 'subagent' ? c.actor : '')).trim() : 'sesión';
-      u.cardText.textContent = c.agent + ' · ' + where + ' · ' + who + ' …' + String(c.sessionId || '').slice(-8);
-      u.presets.replaceChildren(...PRESETS.filter(p => !p[3] || c.isSub).map(([label, kind, question]) => {
-        const b = btn('as-preset', label);
-        b.addEventListener('click', () => run(kind, question));
-        return b;
-      }));
-    }
-    /** Shows the terminal-tail option only while the card's session is hosted; hiding it unticks it. */
-    function syncTermOption() {
-      const hosted = !!s.card && !!terms.hostedFor(s.card.sessionId);
-      if (u.termWrap.hidden === !hosted) return false;
-      u.termWrap.hidden = !hosted;
-      const was = u.term.checked;
-      if (!hosted) u.term.checked = false;
-      return was && !hosted;
-    }
-    function enterCard(card) {
-      s.card = card;
-      u.term.checked = false; // never carried over from another card
-      u.text.checked = true; // a session is understood through its prompts and replies; consent still gates sending
-      invalidate(); renderCardMode(); render();
-    }
-    function leaveCard() {
-      s.card = null;
-      invalidate(); renderCardMode(); render();
-    }
-
-    // ---- rendering ------------------------------------------------------------------
-    function renderProjects() {
-      const names = s.projects.map(p => baseName(p.project) || p.project);
-      const opts = [Object.assign(el('option', '', s.projects.length ? 'Elige un proyecto…' : 'Aún no hay proyectos con actividad'), { value: '' })];
-      s.projects.forEach((p, i) => {
-        const label = names.indexOf(names[i]) !== names.lastIndexOf(names[i]) ? p.project : names[i];
-        const o = el('option', '', `${label} · ${p.events} eventos`);
-        o.value = p.project; o.setAttribute('title', p.project);
-        opts.push(o);
-      });
-      u.project.replaceChildren(...opts);
-      u.project.value = s.project;
-    }
-    function renderDocs() {
-      if (!s.project) { u.docs.replaceChildren(); return; }
-      if (s.docsNote) { u.docs.replaceChildren(el('small', 'as-hint', s.docsNote)); return; }
-      if (!s.docs.length) { u.docs.replaceChildren(el('small', 'as-hint', 'No se encontraron documentos conocidos del proyecto.')); return; }
-      u.docs.replaceChildren(...s.docs.map(d => {
-        const box = el('input', 'as-doc'); box.type = 'checkbox'; box.checked = s.picked.has(d.name); box.dataset.name = d.name;
-        box.addEventListener('change', () => { box.checked ? s.picked.add(d.name) : s.picked.delete(d.name); changed(); });
-        const row = el('label', 'as-opt'); row.append(box, el('span', '', `${d.name} (${d.bytes} B)`));
-        return row;
-      }));
-    }
-    function renderPreview() {
-      const p = s.preview;
-      u.previewText.textContent = p ? p.text : '';
-      const bits = p ? [`${p.eventCount} eventos`, `${p.bytes} bytes`, `contexto ${stamp(p.contextTs)}`] : [];
-      if (p && p.truncated) bits.push('recortado para caber en el límite');
-      u.previewMeta.textContent = p ? `Compartido con el proveedor: ${bits.join(' · ')}` : '';
-    }
-    function isStale() {
-      return !!s.answer && (s.stale || (!!s.preview && s.answer.contextHash !== s.preview.contextHash));
-    }
-    function chips(refs, labels) {
-      const row = el('span', 'as-refs');
-      for (const r of arr(refs)) {
-        const known = typeof r === 'string' && labels.has(r);
-        const c = el('span', known ? 'as-chip' : 'as-chip unknown', known ? labels.get(r) : 'referencia desconocida');
-        c.setAttribute('title', str(r));
-        row.append(c);
-      }
-      return row;
-    }
-    function group(cls, title, items, labels, note) {
-      const g = el('section', `as-group ${cls}`);
-      g.append(el('h3', '', title));
-      if (note) g.append(el('p', 'as-hint', note));
-      if (!items.length) g.append(el('p', 'as-none', 'Ninguno.'));
-      const list = el('ul', 'as-list');
-      for (const it of items) {
-        const li = el('li', '', typeof it === 'string' ? it : str(it.text));
-        if (typeof it !== 'string') li.append(chips(it.refs, labels));
-        list.append(li);
-      }
-      if (items.length) g.append(list);
-      return g;
-    }
-    function renderAnswer() {
-      const a = s.answer;
-      if (!a) { u.answer.replaceChildren(); return; }
-      const stale = isStale();
-      const wrap = el('div', stale ? 'as-answer stale' : 'as-answer');
-      if (stale) wrap.append(el('div', 'as-stale-label', 'Desactualizado: el contexto cambió'));
-      wrap.append(
-        group('as-g-observed', 'Hechos observados', a.observed, a.labels),
-        group('as-g-interpretation as-nonfact', 'Interpretación del modelo', a.interpretation, a.labels, 'No verificado: es la lectura que el modelo hace de los hechos anteriores.'),
-        group('as-g-unavailable', 'No disponible', a.unavailable, a.labels),
-      );
-      if (a.droppedRefs > 0) wrap.append(el('p', 'as-hint', `${a.droppedRefs} ${a.droppedRefs === 1 ? 'referencia no verificable descartada' : 'referencias no verificables descartadas'}.`));
-      u.answer.replaceChildren(wrap);
-    }
-    function renderStatus() {
-      const row = el('div', 'as-state');
-      const text = { idle: 'Inactivo', previewing: 'Generando la vista previa…', generating: 'Generando…', cancelled: 'Cancelado.' }[s.state];
-      if (s.state === 'error') {
-        row.append(el('b', '', ERROR_TEXT[s.error.code] || ERROR_TEXT.provider));
-        if (s.error.message) row.append(el('span', 'as-err-msg', ` ${s.error.message}`));
-        row.classList.add('error');
-      } else row.append(el('span', '', text));
-      const nodes = [row];
-      const a = s.answer;
-      if (a) {
-        const meta = el('div', 'as-meta');
-        const fallback = a.provider === 'opencode' || !!a.fallbackReason;
-        const prov = el('span', fallback ? 'as-provider fallback' : 'as-provider', `Proveedor: ${PROVIDER_NAME[a.provider] || a.provider || 'desconocido'}`);
-        meta.append(el('span', 'as-model', `Modelo: ${a.model || 'desconocido'}`), prov, el('span', 'as-ctx', `Contexto: ${stamp(a.contextTs)}`));
-        if (a.cached) meta.append(el('span', 'as-cached', 'en caché'));
-        nodes.push(meta);
-        if (fallback) nodes.push(el('div', 'as-fallback-reason', `Se usó el respaldo de OpenCode${a.fallbackReason ? `: ${a.fallbackReason}` : '.'}`));
-      }
-      u.status.replaceChildren(...nodes);
-    }
-    function render() {
-      if (!s.built) return;
-      const ok = canRun();
-      u.previewBtn.disabled = !ok;
-      u.summary.disabled = !ok;
-      u.activity.disabled = !ok;
-      u.ask.disabled = !ok || !u.question.value.trim();
-      u.cancel.disabled = s.busy !== 'ask';
-      for (const b of u.presets.children) b.disabled = !ok;
-      renderStatus(); renderPreview(); renderAnswer();
-    }
-
-    // ---- invalidation ---------------------------------------------------------------
-    // Bumping the token makes any request still in flight a late response that is discarded silently.
-    function invalidate({ keepPreview = false } = {}) {
-      s.token++;
-      if (s.busy === 'ask') call('assistant_cancel').catch(() => {});
-      s.busy = null;
-      if (s.state === 'previewing' || s.state === 'generating') s.state = 'idle';
-      if (!keepPreview) s.preview = null;
-      if (s.answer) s.stale = true;
-    }
-    function changed() { if (!s.built) return; invalidate(); render(); }
-
-    // ---- data -----------------------------------------------------------------------
-    async function loadProjects() {
-      const my = ++s.projReq;
-      let list;
-      try { list = await call('assistant_projects'); } catch (e) { return; }
-      if (my !== s.projReq) return;
-      s.projects = arr(list).filter(p => p && typeof p.project === 'string');
-      if (s.project && !s.projects.some(p => p.project === s.project)) { selectProject(''); invalidate(); }
-      renderProjects(); render();
-    }
-    async function loadStatus() {
-      try {
-        const st = await call('assistant_status');
-        const bits = [];
-        if (st && st.available === false) bits.push(`AGY no está disponible${st.reason ? `: ${st.reason}` : '.'}`);
-        else if (st && st.model) bits.push(`Modelo: ${st.model}`);
-        const fb = !!(st && st.fallback && st.fallback.enabled);
-        if (fb) bits.push(`El respaldo de OpenCode está activado${st.fallback.model ? ` (${st.fallback.model})` : ''}.`);
-        u.fallbackWrap.hidden = !fb; u.fallback.hidden = !fb;
-        if (!fb) u.fallback.checked = false;
-        else u.fallbackLabel.textContent = `Permitir el respaldo de OpenCode si AGY no puede responder${st.fallback.model ? ` (${st.fallback.model})` : ''}`;
-        u.avail.textContent = bits.join(' ');
-      } catch (e) { u.avail.textContent = ''; }
-    }
-    async function loadDocs(project) {
-      const my = ++s.docsReq;
-      s.docs = []; s.docsNote = '';
-      try {
-        const list = await call('assistant_documents', { project });
-        if (my !== s.docsReq) return;
-        s.docs = arr(list).filter(d => d && typeof d.name === 'string');
-      } catch (e) {
-        if (my !== s.docsReq) return;
-        s.docsNote = 'No se pudieron listar los documentos del proyecto.';
-      }
-      renderDocs(); render();
-    }
-    function selectProject(project) {
-      s.project = project; s.picked.clear(); s.docsReq++;
-      s.docs = []; s.docsNote = '';
-      renderDocs();
-    }
-    function onProject() {
-      selectProject(u.project.value || '');
-      invalidate(); render();
-      if (s.project) loadDocs(s.project);
-    }
-
-    // ---- running --------------------------------------------------------------------
-    const current = (my, key) => my === s.token && key === selection();
-    function failure(e) {
-      const o = e && typeof e === 'object' ? e : { code: 'provider', message: str(e) };
-      s.error = { code: str(o.code), message: str(o.message) };
-      s.state = s.error.code === 'cancelled' ? 'cancelled' : 'error';
-      if (s.error.code === 'stale') s.preview = null; // the next run previews the new context first
-    }
-    async function fetchPreview(req, my, key) {
-      s.busy = 'preview'; s.state = 'previewing'; s.error = null; render();
-      const p = await call('assistant_preview', { req });
-      if (!current(my, key)) return null;
-      s.preview = {
-        contextHash: str(p.contextHash), contextTs: p.contextTs, bytes: p.bytes, text: str(p.text),
-        eventCount: p.eventCount, truncated: !!p.truncated, refs: arr(p.refs), req: JSON.stringify(req),
-      };
-      return s.preview;
-    }
-    async function runPreview() {
-      if (!canRun()) return;
-      const my = ++s.token, key = selection();
-      s.error = null;
-      try {
-        if (await fetchPreview(buildReq('summary'), my, key)) { s.busy = null; s.state = 'idle'; }
-      } catch (e) { if (!current(my, key)) return; s.busy = null; failure(e); }
-      if (current(my, key)) render();
-    }
-    async function run(kind, preset) {
-      if (!canRun() || (kind === 'question' && !(preset || u.question.value).trim())) return;
-      const req = buildReq(kind, preset), my = ++s.token, key = selection();
-      s.answer = null; s.stale = false; s.error = null;
-      try {
-        let p = s.preview && s.preview.req === JSON.stringify(req) ? s.preview : null;
-        if (!p) { p = await fetchPreview(req, my, key); if (!p) return; }
-        s.busy = 'ask'; s.state = 'generating'; render();
-        const r = await call('assistant_ask', { req: { ...req, expectedHash: p.contextHash } });
-        if (!current(my, key)) return;
-        const labels = new Map(p.refs.filter(x => x && typeof x.ref === 'string').map(x => [x.ref, str(x.label)]));
-        s.answer = {
-          contextHash: str(r.contextHash), contextTs: r.contextTs, model: str(r.model), provider: str(r.provider),
-          fallbackReason: str(r.fallbackReason), cached: !!r.cached, droppedRefs: Number(r.droppedRefs) || 0, labels,
-          observed: arr(r.observed).map(x => ({ text: str(x && x.text), refs: arr(x && x.refs) })),
-          interpretation: arr(r.interpretation).map(x => ({ text: str(x && x.text), refs: arr(x && x.refs) })),
-          unavailable: arr(r.unavailable).map(str),
-        };
-        s.busy = null; s.state = 'idle';
-      } catch (e) {
-        if (!current(my, key)) return;
-        s.busy = null; failure(e);
-      }
-      render();
-    }
-    function onCancel() {
-      if (s.busy !== 'ask') return;
-      invalidate({ keepPreview: true });
-      s.state = 'cancelled'; s.error = null;
-      render();
-    }
-
-    function setOpen(on) {
-      if (!$('assistant-pop')) return;
-      s.open = on;
-      if (on && !s.built) build();
-      $('assistant-pop').hidden = !on;
-      $('assistant').setAttribute('aria-expanded', String(on));
-      if (on) { loadStatus(); loadProjects(); render(); }
-    }
+    const KINDS = new Set(['file_collision', 'execution_loop', 'stalled_session', 'unattended_block']);
+    const lastName = (p) => str(p).split(/[\\/]/).filter(Boolean).pop() || str(p);
+    const valid = (a) => !!a && typeof a === 'object' && typeof a.id === 'string' && KINDS.has(a.kind) && Array.isArray(a.sessions);
     return {
-      toggle() { if (!$('assistant-pop') || !$('assistant')) return false; setOpen(!s.open); return s.open; },
-      close() { if (s.open) setOpen(false); },
-      // Clear wipes the events the context was built from: whatever is shown no longer matches them.
-      beforeClear() { if (s.built) { invalidate(); render(); } },
-      afterClear() { if (s.built) loadProjects(); },
-      /** Opens the Assistant bound to one session card (C3 action "Ask"). */
-      openForCard(card) {
-        if (!$('assistant-pop') || !$('assistant') || !card || !card.sessionId) return;
-        if (!s.open) setOpen(true);
-        enterCard(card);
+      /** Applies one announcement. Returns true when what is shown changed. */
+      apply(a) {
+        if (!valid(a)) return false;
+        if (a.state === 'resolved') return open.delete(a.id);
+        open.set(a.id, a);
+        return true;
       },
-      /** The hosted-terminal list changed: the terminal-tail option may appear or go away. */
-      syncTerminal() { if (s.built && syncTermOption()) changed(); },
+      reset(list) { open.clear(); for (const a of Array.isArray(list) ? list : []) if (valid(a) && a.state !== 'resolved') open.set(a.id, a); },
+      get: (id) => open.get(id),
+      count: () => open.size,
+      list: () => [...open.values()].sort((x, y) => (y.ts || 0) - (x.ts || 0)),
+      /** [headline, detail] in Spanish. Everything comes from structured fields. */
+      words(a) {
+        const subject = str(a.subject);
+        if (a.kind === 'file_collision') return [`Colisión en ${lastName(subject)}`, `${a.sessions.length} sesiones distintas editan ${subject} casi a la vez`];
+        if (a.kind === 'execution_loop') return [`Bucle de errores: ${subject}`, `${subject} falló ${a.count || 3} veces seguidas con el mismo comando`];
+        if (a.kind === 'stalled_session') return [`Sin respuesta: ${subject || 'herramienta'}`, `${subject || 'Una herramienta'} lleva más de 10 minutos sin dar señales`];
+        return ['Permiso sin atender', 'Una solicitud de permiso lleva más de 3 minutos esperando'];
+      },
+    };
+  })();
+
+  // ===== Jarvis notes: what the assistant concluded on its own about an alert =======================
+  const jarvisNotes = (() => {
+    const notes = new Map(); // alertId -> note (newest wins)
+    const str = (v) => (typeof v === 'string' ? v : v == null ? '' : String(v));
+    const valid = (n) => !!n && typeof n === 'object' && typeof n.alertId === 'string' && n.alertId !== '';
+    const texts = (list, n = 3) => (Array.isArray(list) ? list : []).map((i) => str(i && i.text)).filter(Boolean).slice(0, n);
+    return {
+      apply(n) {
+        if (!valid(n)) return false;
+        notes.delete(n.alertId);
+        notes.set(n.alertId, n);
+        while (notes.size > 20) notes.delete(notes.keys().next().value);
+        return true;
+      },
+      reset(list) { notes.clear(); for (const n of (Array.isArray(list) ? list : []).slice().reverse()) if (valid(n)) this.apply(n); },
+      get: (id) => notes.get(id),
+      /** Newest first. */
+      list: () => [...notes.values()].sort((a, b) => (b.ts || 0) - (a.ts || 0)),
+      lines(n) {
+        const r = n.result || {};
+        return { observed: texts(r.observed), interpretation: texts(r.interpretation), lookups: Array.isArray(r.lookups) ? r.lookups.length : 0, auto: r.autoAction || null, error: str(n.error) };
+      },
+      /** One short line for the alert row. */
+      summary(n) {
+        const l = this.lines(n);
+        if (l.error) return `no pudo analizarlo (${l.error})`;
+        const first = l.interpretation[0] || l.observed[0] || 'sin conclusiones';
+        return first.length > 160 ? first.slice(0, 159) + '…' : first;
+      },
     };
   })();
 
@@ -2777,7 +2807,7 @@
       return req;
     };
     const canSend = (p) => p.consent && !p.busy && !!p.info?.sessionId;
-    const focusInput = (p) => setTimeout(() => { try { (p.mode === 'say' ? p.u.sayInput : p.u.input).focus(); } catch (e) { /* no focus in this environment */ } }, 0);
+    const focusInput = (p) => setTimeout(() => { try { (p.mode === 'say' ? p.u.sayInput : p.u.input).focus({ preventScroll: true }); } catch (e) { /* no focus in this environment */ } }, 0);
 
     /** Drops whatever is running or shown: a late response then finds a newer token and is ignored. */
     function reset(p) {
@@ -2844,10 +2874,8 @@
       try { await fetchPreview(p, buildReq(p, 'summary'), my); } catch (e) { if (my === p.token) p.error = errorOf(e); }
       if (my === p.token) render(p);
     }
-    // A TUI agent (Claude Code, Codex...) treats text that arrives together with its Enter as a paste, so the Enter
-    // becomes a line break instead of a send. The Enter travels as its own write, once the terminal has taken the
-    // text in and gone quiet (a long text keeps the agent busy for a while); if the host does not report that, a
-    // fixed pause is used.
+    // Enter travels separately from text. Output quiet and elapsed time are only heuristics: neither proves that
+    // a TUI has accepted a paste. Never retry Enter, which could approve an unrelated prompt.
     const SUBMIT_DELAY_MS = 150;
     /** Hablar: write to the card's own live terminal. `data` is one write or a list of writes sent in order, each
      *  after the terminal has settled. `keep` is the message to log (none for lone keys). */
@@ -2857,10 +2885,24 @@
       p.sayBusy = true; p.sayError = null; p.sayNote = ''; render(p);
       try {
         const writes = Array.isArray(data) ? data : [data];
-        const startedAt = Date.now();
+        let startedAt;
+        const sessionId = p.info.sessionId, token = p.token;
+        // Snapshot the console run before the first asynchronous write, not after a possible relink.
+        const owner = terms.owner(target, sessionId);
+        if (!owner || !(await terms.sameOwner(owner)) || p.token !== token || sayTarget(p)?.id !== target.id || p.info?.sessionId !== sessionId) {
+          throw new Error('No se pudo confirmar la sesión de la terminal.');
+        }
         for (let i = 0; i < writes.length; i++) {
-          if (i) await terms.settle(target.id, startedAt, SUBMIT_DELAY_MS);
-          await terms.write(target.id, writes[i]);
+          if (i) {
+            await terms.settle(target.id, startedAt, SUBMIT_DELAY_MS, writes[0]);
+            const valid = await terms.sameOwner(owner);
+            const current = sayTarget(p);
+            if (!valid || p.token !== token || !current || current.id !== target.id || p.info?.sessionId !== sessionId) {
+              throw new Error('La sesión de la terminal cambió; no se envió Enter.');
+            }
+          }
+          await terms.write(target.id, writes[i], owner);
+          if (!i) startedAt = Date.now();
         }
       } catch (e) {
         const msg = e && typeof e === 'object' && e.message ? str(e.message) : str(e);
@@ -3163,9 +3205,10 @@
       const sig = list.map((e) => e.id).join(',');
       if (sig !== p.logSig) {
         p.logSig = sig;
+        const keep = u.log.scrollTop;
         u.log.replaceChildren(...list.map((e, n) => entryNode(p, e, n === list.length - 1)));
         u.log.hidden = !list.length;
-        try { u.log.scrollTop = u.log.scrollHeight; } catch (e) { /* no layout here */ }
+        u.log.scrollTop = keep;
       }
 
       // the working line, findings and notes
@@ -3196,7 +3239,7 @@
         const refocus = typeof document !== 'undefined' && document.activeElement === ta;
         const caret = refocus ? [ta.selectionStart, ta.selectionEnd] : null;
         renderCompose(p);
-        if (refocus) setTimeout(() => { try { ta.focus(); if (caret) ta.setSelectionRange(caret[0], caret[1]); } catch (e) { /* no focus in this environment */ } }, 0);
+        if (refocus) setTimeout(() => { try { ta.focus({ preventScroll: true }); if (caret) ta.setSelectionRange(caret[0], caret[1]); } catch (e) { /* no focus in this environment */ } }, 0);
         return p.cNode;
       },
       /** A short status under the message bar of a card ("Historial cargado"); `isError` shows it as an error. */
@@ -3283,13 +3326,14 @@
     const stateText = (x) => (x.alive ? 'en ejecución' : `finalizada${x.exitCode == null ? '' : ` (código ${x.exitCode})`}`);
     const find = (id) => s.sessions.find((x) => x.id === id) || null;
     const MONO = '"Geist Mono", ui-monospace, Consolas, monospace';
-    const NO_PROGRAMS = 'No hay ningún programa disponible: instala Gentle Shell, Claude Code, Codex u OpenCode para crear una terminal.';
+    const NO_PROGRAMS = 'No hay ningún programa disponible: instala Gentle Shell, Claude Code, Codex, OpenCode o Antigravity CLI para crear una terminal.';
     // "Continuar aquí": which hosted program continues a card's session. The host decides what to run;
     // this only picks the program id. Gentle Shell cards (source) are Pi sessions whatever model they use.
-    const RESUME_PROGRAM = { claude: 'claude', codex: 'codex', opencode: 'opencode' };
-    const RESUME_LABEL = { 'gentle-shell': 'Gentle Shell', claude: 'Claude Code', codex: 'Codex', opencode: 'OpenCode' };
+    const RESUME_PROGRAM = { claude: 'claude', codex: 'codex', opencode: 'opencode', agy: 'agy' };
+    const RESUME_LABEL = { 'gentle-shell': 'Gentle Shell', claude: 'Claude Code', codex: 'Codex', opencode: 'OpenCode', agy: 'Antigravity CLI' };
     // Same shape the host accepts (8..128 of A-Za-z0-9._-, no leading - or ., no ..); the host validates again.
     const resumeIdOk = (id) => typeof id === 'string' && /^[A-Za-z0-9._-]{8,128}$/.test(id) && !/^[-.]/.test(id) && !id.includes('..');
+    const resumeRawId = (card) => (card && card.agent === 'agy' && typeof card.sessionId === 'string' ? card.sessionId.replace(/^agy:/, '') : card?.sessionId);
 
     function toB64(str) {
       const bytes = new TextEncoder().encode(str);
@@ -3325,7 +3369,6 @@
       drawCount();
       if (s.dockOpen) drawList();
       drawViewHead();
-      assistant.syncTerminal();
       schedule(); // the Terminal card action depends on this list
     }
 
@@ -3365,6 +3408,7 @@
       d.folders.addEventListener('change', () => { if (d.folders.value) d.path.value = d.folders.value; });
       d.path = el('input', 'td-path'); d.path.type = 'text'; d.path.placeholder = 'Ruta de la carpeta, p. ej. C:\\code\\project';
       d.title = el('input', 'td-title-in'); d.title.type = 'text'; d.title.placeholder = 'Título (opcional)';
+      d.program.addEventListener('change', () => drawStartLabel());
       d.start = button('td-start', 'Nueva terminal', () => spawnNew());
       d.reason = el('p', 'td-reason'); d.reason.setAttribute('id', 'td-reason'); d.reason.setAttribute('aria-live', 'polite');
       d.start.setAttribute('aria-describedby', 'td-reason');
@@ -3373,7 +3417,7 @@
       head.append(el('h2', '', 'Terminales'), button('td-close', 'Cerrar', () => setDock(false)));
       const form = el('div', 'td-new');
       const row = el('div', 'td-row'); row.append(d.path, d.start);
-      form.append(el('h3', 'td-form-title', 'Crear una terminal nueva'), lab('Programa', d.program), lab('Carpeta', d.folders), row, d.reason, lab('Título', d.title));
+      form.append(el('h3', 'td-form-title', 'Crear una consola o terminal'), lab('Programa', d.program), lab('Carpeta', d.folders), row, d.reason, lab('Título', d.title));
       pop.replaceChildren(head, el('p', 'td-note', 'Las terminales alojadas siguen ejecutándose cuando Radar se cierra. Detener finaliza el programa y todo lo que inició.'),
         d.list, form, d.error);
     }
@@ -3393,6 +3437,16 @@
       if (x.startedMs) time.title = `Iniciada ${new Date(x.startedMs).toLocaleString()}`;
       meta.append(el('b', 'td-title', x.title || x.program || 'terminal'), el('span', 'td-prog', x.program || ''), folder,
         el('span', 'td-state', stateText(x)), time);
+      // An agent started from a console runs inside it: say which one.
+      const inside = (Array.isArray(x.agents) ? x.agents : []).filter((a) => a && a.endedMs == null && typeof a.agent === 'string').map((a) => a.agent);
+      if (x.alive && inside.length) {
+        const chip = el('span', 'td-agent', `▸ ${inside.join(', ')}`);
+        chip.title = 'Agente en ejecución dentro de esta consola';
+        meta.append(chip);
+      } else if (x.alive && x.program === 'shell' && Array.isArray(x.agents)) {
+        const ended = x.agents.filter((a) => a && a.endedMs != null && typeof a.agent === 'string').at(-1);
+        if (ended) meta.append(el('span', 'td-agent', `Finalizó: ${ended.agent}`));
+      }
       const acts = el('div', 'td-actions');
       if (s.confirm === x.id) {
         acts.append(confirmRow('¿Detener esta terminal?', () => { s.confirm = null; drawList(); kill(x.id, showDockError); },
@@ -3410,7 +3464,8 @@
       const progs = (s.programs || []).filter((p) => p && p.available && typeof p.id === 'string');
       const keep = d.program.value;
       d.program.replaceChildren(...progs.map((p) => Object.assign(el('option', '', p.label || p.id), { value: p.id })));
-      d.program.value = progs.some((p) => p.id === keep) ? keep : (progs[0]?.id || '');
+      // The console is what opens by default: from it any agent starts by typing its name.
+      d.program.value = progs.some((p) => p.id === keep) ? keep : (progs.find((p) => p.id === 'shell') || progs[0])?.id || '';
       const pick = d.folders.value;
       const opts = [Object.assign(el('option', '', s.projects.length ? 'Carpetas de proyectos conocidas…' : 'No hay carpetas de proyectos conocidas'), { value: '' })];
       for (const p of s.projects) {
@@ -3420,8 +3475,13 @@
       }
       d.folders.replaceChildren(...opts);
       d.folders.value = s.projects.some((p) => p.project === pick) ? pick : '';
+      if (!d.path.value && s.projects.length) d.path.value = s.projects[0].project;
+      drawStartLabel();
       d.start.disabled = s.starting || !progs.length;
       d.reason.textContent = progs.length ? '' : (s.programs ? NO_PROGRAMS : 'Buscando los programas instalados…');
+    }
+    function drawStartLabel() {
+      if (d.start) d.start.textContent = d.program.value === 'shell' ? 'Abrir consola' : 'Nueva terminal';
     }
     function showDockError(text) { if (d.error) d.error.textContent = text || ''; }
     /** A message for the dock error area even while the dock has never been opened (it keeps the text until then). */
@@ -3483,7 +3543,7 @@
       }
     }
     function resumeProgram(card) {
-      if (!card || card.isSub || !card.sessionId || !card.project || !resumeIdOk(card.sessionId)) return null;
+      if (!card || card.isSub || !card.sessionId || !card.project || !resumeIdOk(resumeRawId(card))) return null;
       return card.source === 'gentle-shell' ? 'gentle-shell' : (RESUME_PROGRAM[card.agent] || null);
     }
     /** Offered for a top-level card whose session another terminal can continue and that has no live hosted terminal. */
@@ -3500,7 +3560,7 @@
       const program = resumeProgram(card);
       if (!program || s.starting) return;
       s.starting = true; drawForm();
-      const fail = (text) => { assistant.close(); closeUsagePop(); setDock(true); showDockError(text); };
+      const fail = (text) => { closeUsagePop(); setDock(true); showDockError(text); };
       try {
         if (!s.programs) {
           const progs = await call('term_programs');
@@ -3546,7 +3606,7 @@
       v.title = el('b', 'tv-title'); v.prog = el('span', 'tv-prog'); v.folder = el('span', 'tv-folder'); v.state = el('span', 'tv-state');
       const meta = el('div', 'tv-meta'); meta.append(v.title, v.prog, v.folder, v.state);
       v.ask = button('tv-ask', 'Preguntar', () => askFromView());
-      v.ask.title = 'Preguntar al Asistente sobre esta sesión';
+      v.ask.title = 'Preguntar a AGY sobre esta sesión';
       v.stop = button('tv-stop', 'Detener', () => { v.confirm = true; drawConfirm(); });
       v.min = button('tv-min', 'Minimizar', () => closeView());
       v.min.title = 'Oculta la terminal; sigue ejecutándose';
@@ -3569,6 +3629,15 @@
         t.loadAddon(v.fit);
       }
       t.open(v.body);
+      t.onScroll?.(() => {
+        if (!outputBusy || restoringOutput || !outputViewport) return;
+        const buffer = t.buffer.active;
+        // A growing base at the bottom is xterm following output, not reader navigation.
+        if (!(buffer.baseY > outputViewport.base && buffer.viewportY === buffer.baseY)) {
+          outputViewport.line = buffer.viewportY;
+        }
+        outputViewport.base = buffer.baseY;
+      });
       t.onData((data) => send(data));
       if (typeof t.attachCustomKeyEventHandler === 'function') {
         t.attachCustomKeyEventHandler((e) => {
@@ -3666,6 +3735,7 @@
     }
     // xterm parses writes asynchronously: resets are ordered behind the preceding write callback.
     const output = []; let outputBusy = false;
+    let outputViewport = null, restoringOutput = false;
     function queueOutput(item) {
       output.push(item);
       pumpOutput();
@@ -3678,8 +3748,18 @@
         if (item.reset) v.term.reset();
         if (!item.data) continue;
         outputBusy = true;
-        try { v.term.write(item.data, () => { outputBusy = false; pumpOutput(); }); }
-        catch (e) { outputBusy = false; continue; }
+        const buffer = v.term.buffer?.active;
+        outputViewport = buffer ? { line: buffer.viewportY, base: buffer.baseY } : null;
+        try { v.term.write(item.data, () => {
+          if (item.token === v.token && outputViewport) {
+            restoringOutput = true;
+            try { v.term.scrollToLine(outputViewport.line); } finally { restoringOutput = false; }
+          }
+          outputViewport = null;
+          outputBusy = false;
+          pumpOutput();
+        }); }
+        catch (e) { outputViewport = null; outputBusy = false; continue; }
         return;
       }
     }
@@ -3718,12 +3798,8 @@
       showViewError('');
       closeUsagePop();
       cardAsk.open(card.key);
-      closeView(); // the process keeps running; the card with its panel is now in sight
+      closeView(); // the process keeps running; the card's panel opens without moving the view
       schedule();
-      setTimeout(() => {
-        const panel = [...document.querySelectorAll('.sc-ask')].find((n) => n.dataset.ask === card.key);
-        if (panel) panel.scrollIntoView({ block: 'nearest' });
-      }, 80);
     }
 
     // ---- events ------------------------------------------------------------------------
@@ -3741,11 +3817,29 @@
     return {
       hostedFor,
       /** Types into one hosted terminal (base64 over term_write, like the view's keystrokes). Only Hablar uses it. */
-      write: (id, data) => call('term_write', { id, data: toB64(data) }),
-      /** Resolves once the terminal has echoed what was written since `since` and been quiet for a moment (or after a
-       *  cap). Without an idle time from the host it waits `fallbackMs`. */
-      async settle(id, since, fallbackMs) {
+      write: (id, data, owner) => call('term_write', { id, data: toB64(data), expectedOwner: { sessionId: owner.sessionId, ...(owner.run ? { runId: owner.run.runId } : {}) } }),
+      // Console run identity is distinct from the terminal identity, which survives agent exit and relaunch.
+      owner(target, sessionId) {
+        if (!target || !target.alive || target.linkedSessionId !== sessionId || typeof target.startedMs !== 'number') return null;
+        let run = null;
+        if (target.program === 'shell') {
+          const active = (target.agents || []).filter(a => a && a.endedMs == null && a.sessionId === sessionId);
+          if (active.length !== 1 || typeof active[0].runId !== 'string' || !active[0].runId) return null;
+          run = { runId: active[0].runId };
+        }
+        return { id: target.id, program: target.program, startedMs: target.startedMs, sessionId, run };
+      },
+      async sameOwner(owner) {
+        const list = await call('term_sessions');
+        const x = Array.isArray(list) ? list.find(i => i && i.id === owner.id) : null;
+        const fresh = this.owner(x, owner.sessionId);
+        return !!fresh && fresh.program === owner.program && fresh.startedMs === owner.startedMs &&
+          JSON.stringify(fresh.run) === JSON.stringify(owner.run);
+      },
+      /** A bounded delay plus output quiet reduces paste/Enter conflation; it is not an acceptance acknowledgement. */
+      async settle(id, since, fallbackMs, text) {
         const QUIET_MS = 250, ECHO_WAIT_MS = 1200, MAX_MS = 4000, POLL_MS = 80;
+        const minWait = new TextEncoder().encode(text).length >= 1024 ? 3000 : 0;
         let echoed = false;
         for (;;) {
           let idle = null;
@@ -3754,11 +3848,11 @@
             const x = Array.isArray(list) ? list.find((i) => i && i.id === id) : null;
             if (x && typeof x.idleMs === 'number') idle = x.idleMs;
           } catch (e) { /* treated like an unknown idle time */ }
-          if (idle === null) { await new Promise((r) => setTimeout(r, fallbackMs)); return; }
           const waited = Date.now() - since;
+          if (idle === null) { await new Promise((r) => setTimeout(r, Math.max(fallbackMs, minWait - waited))); return; }
           if (idle < waited) echoed = true;
-          if (echoed && idle >= QUIET_MS) return;
-          if (waited >= (echoed ? MAX_MS : ECHO_WAIT_MS)) return;
+          if (waited >= minWait && echoed && idle >= QUIET_MS) return;
+          if (waited >= Math.max(minWait, echoed ? MAX_MS : ECHO_WAIT_MS)) return;
           await new Promise((r) => setTimeout(r, POLL_MS));
         }
       },
@@ -3826,9 +3920,8 @@
 
   async function init() {
     if (isGlass) return initGlass();
-    $('usage').addEventListener('click', () => { assistant.close(); terms.closeDock(); usageOpen = !usageOpen; drawUsagePop(); });
-    $('assistant')?.addEventListener('click', () => { if (assistant.toggle()) { usageOpen = false; drawUsagePop(); terms.closeDock(); } });
-    $('terminals')?.addEventListener('click', () => { if (terms.toggleDock()) { assistant.close(); closeUsagePop(); } });
+    $('usage').addEventListener('click', () => { terms.closeDock(); usageOpen = !usageOpen; drawUsagePop(); });
+    $('terminals')?.addEventListener('click', () => { if (terms.toggleDock()) { closeUsagePop(); } });
     registerCardAction({
       id: 'ask', label: 'Preguntar',
       when: (card) => !!card.sessionId,
@@ -3857,10 +3950,21 @@
       when: (card) => !!card.sessionId && !card.isSub,
       run: (card) => { dismissed.add(card.sessionId); saveDismissed(); schedule(); },
     });
+    registerCardAction({
+      id: 'dismiss-child', label: 'Quitar',
+      when: (card) => !!card.sessionId && card.isSub && card.state !== 'active' && card.state !== 'waiting',
+      run: (card) => {
+        const find = (c) => (c.isSub && cardChildKey(c) === childKey(card.agent, card.source, card.key))
+          ? c : c.subs.map(find).find(Boolean);
+        const current = sessionBuckets(feedGroups().groups).tops.map(sessionCard).map(find).find(Boolean);
+        if (!current || ['active', 'waiting'].includes(cardState(current))) return;
+        dismissedChildren.add(cardChildKey(current)); saveDismissedChildren(); schedule();
+      },
+    });
     if ($('terminals-pop')) registerCardAction({
       id: 'stop', label: 'Detener',
       when: (card) => { const x = terms.hostedFor(card.sessionId); return !!x && x.alive; },
-      run: (card) => { const x = terms.hostedFor(card.sessionId); if (x) { assistant.close(); closeUsagePop(); terms.askStop(x.id); } },
+      run: (card) => { const x = terms.hostedFor(card.sessionId); if (x) { closeUsagePop(); terms.askStop(x.id); } },
     });
     $('view')?.addEventListener('keydown', (e) => {
       const t = e.target;
@@ -3888,14 +3992,19 @@
       paused = !paused;
       e.currentTarget.setAttribute('aria-pressed', String(paused));
       e.currentTarget.textContent = paused ? 'Reanudar' : 'Pausar';
-      if (!paused && buffered.length) { for (const ev of buffered) ingest(ev); buffered = []; schedule(); }
+      if (!paused && buffered.length) { for (const ev of buffered) ingestLive(ev); buffered = []; schedule(); }
     });
 
     await setView(lastFull);
 
     if (!tauri) return;
-    $('clear').addEventListener('click', async () => { assistant.beforeClear(); cardAsk.clear(); await tauri.core.invoke('clear_events'); resetAll(); assistant.afterClear(); });
+    $('clear').addEventListener('click', async () => { cardAsk.clear(); await tauri.core.invoke('clear_events'); resetAll(); });
     await tauri.event.listen('agent-event', (e) => onLive(e.payload));
+    await tauri.event.listen('aether://event', (e) => aetherView.onEvent(e.payload));
+    await tauri.event.listen('radar://alert', (e) => { if (radarAlerts.apply(e.payload)) { views[current]?.update(); schedule(); } });
+    try { radarAlerts.reset(await tauri.core.invoke('monitor_alerts')); } catch (e) { /* older backend: no alerts */ }
+    await tauri.event.listen('radar://jarvis', (e) => { if (jarvisNotes.apply(e.payload)) { aetherView.refreshNotes && aetherView.refreshNotes(); views[current]?.update(); schedule(); } });
+    try { jarvisNotes.reset(await tauri.core.invoke('jarvis_notes')); } catch (e) { /* older backend: no notes */ }
     await terms.start();
     // The glass window was closed (button or window controls): come back to the last full view.
     await tauri.event.listen('glass-closed', () => setView(lastFull));
@@ -3920,7 +4029,12 @@
     for (const ev of recent) ingest(ev);
     schedule();
 
-    setInterval(() => views[current]?.tick(), 500); // elapsed timers, growing bars
+    let previousStates = sessionStates();
+    setInterval(() => {
+      const states = sessionStates();
+      if (states !== previousStates) { previousStates = states; views[current]?.update(); drawHud(); }
+      views[current]?.tick();
+    }, 500); // elapsed timers, growing bars and quiet-expiry card actions
   }
 
   init();

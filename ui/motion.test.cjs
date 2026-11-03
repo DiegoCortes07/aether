@@ -69,7 +69,7 @@ test('nested heading contrast strengthens existing theme tokens without changing
   }
 });
 
-test('near-bottom completion, metadata, usage and ticks retain offset; new content still follows', async () => {
+test('near-bottom completion, metadata, usage, ticks and new content retain offset', async () => {
   const app = await boot({ events: [ev({ source: 'gentle-shell', kind: 'prompt', text: 'task' }), ev({ source: 'gentle-shell' })] });
   const scroller = app.ids.view.querySelector('.tscroll');
   const message = scroller.querySelector('.tmsg');
@@ -86,7 +86,7 @@ test('near-bottom completion, metadata, usage and ticks retain offset; new conte
   for (const kind of ['prompt', 'message', 'tool.start', 'tool.end']) {
     scroller.scrollTop = 590;
     app.emit('agent-event', ev({ source: 'gentle-shell', kind, text: kind === 'prompt' || kind === 'message' ? 'new content' : undefined, tool: 'Read', callId: 'follow-read' }));
-    assert.equal(scroller.scrollTop, 1000, `${kind} still follows near bottom`);
+    assert.equal(scroller.scrollTop, 590, `${kind} preserves the reading position`);
   }
   scroller.scrollTop = 150;
   app.emit('agent-event', ev({ source: 'gentle-shell', text: 'reader stays above' }));

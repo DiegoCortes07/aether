@@ -146,7 +146,7 @@ test('terminal receipt order wins over start time and tied timestamps, and ticks
   assert.equal(app.view.querySelectorAll('.live').length, 0, 'late output does not revive finished work');
 });
 
-test('tool completion and active late identity do not move a root family; ordinary messages still follow', async () => {
+test('tool completion and active late identity do not move a root family; messages preserve scroll', async () => {
   const now = Date.now();
   const app = await start([
     event({ source: 'gentle-shell', kind: 'tool.start', callId: 'read', tool: 'Read', ts: now - 2000 }),
@@ -155,7 +155,7 @@ test('tool completion and active late identity do not move a root family; ordina
   const scroller = app.view.querySelector('.tscroll'); scroller.scrollHeight = 1000; scroller.clientHeight = 400; scroller.scrollTop = 590;
   app.emit(event({ source: 'gentle-shell', kind: 'tool.end', callId: 'read', tool: 'Read', status: 'ok', text: undefined, ts: now }));
   assert.match(scroller.children[1].textContent, /second-root/);
-  assert.equal(scroller.scrollTop, 1000, 'existing ordinary follow behavior retained');
+  assert.equal(scroller.scrollTop, 590, 'ordinary content preserves the reading position');
   app.emit(event({ source: 'gentle-shell', kind: 'session.start', actorId: 'identity', text: undefined, ts: now + 1 }));
   assert.match(scroller.children[1].textContent, /second-root/);
 });

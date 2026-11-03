@@ -26,6 +26,7 @@ class Node {
   set textContent(value) { this.text = String(value); this.children = []; }
   get textContent() { return (this.text || '') + this.children.map(n => n.textContent).join(''); }
   remove() { if (this.parentNode) this.parentNode.children = this.parentNode.children.filter(n => n !== this); }
+  replaceWith(n) { const p = this.parentNode; if (p) { const i = p.children.indexOf(this); this.remove(); p.insertBefore(n, p.children[i]); } }
   insertBefore(n, before) { n.remove(); const i = this.children.indexOf(before); this.children.splice(i < 0 ? this.children.length : i, 0, n); n.parentNode = this; }
   append(...nodes) { for (const n of nodes) this.insertBefore(typeof n === 'string' ? Object.assign(new Node('#text'), { text: n }) : n, null); }
   appendChild(n) { this.append(n); return n; }
@@ -35,6 +36,7 @@ class Node {
   getAttribute(key) { return this.attrs[key]; }
   addEventListener(name, fn) { (this.handlers[name] ||= []).push(fn); }
   closest() { return null; }
+  focus(options) { this.focusOptions = options; }
   querySelectorAll(selector) {
     const matches = n => selector.startsWith('.') && (n.className || '').split(' ').includes(selector.slice(1));
     return this.children.flatMap(n => [...(matches(n) ? [n] : []), ...n.querySelectorAll(selector)]);
@@ -146,6 +148,23 @@ async function withHandlers(handlers, extra = {}) {
   return app;
 }
 
+for (const view of ['thread', 'columns']) test(`minimize hides Ask and retains its draft in ${view}`, async () => {
+  const app = await cards({ store: { view } });
+  await open(app, cardOf(app, 'Fix the parser'));
+  const panel = panelOf(app, 'Fix the parser');
+  const input = inPanel(panel, 'ask-input');
+  input.value = 'pregunta pendiente'; fire(input, 'input');
+  const card = () => holder(cardOf(app, 'Fix the parser'));
+  const minimize = () => card().querySelector('.sc-minimize');
+  fire(minimize(), 'click'); await redraw(app);
+  assert.equal(card().querySelector('.sc-content').hidden, true);
+  assert.ok(card().querySelector('.sc-head'));
+  assert.ok(card().querySelector('.sc-content').querySelector('.sc-ask'), 'Ask is inside hidden content');
+  fire(minimize(), 'click'); await redraw(app);
+  assert.equal(card().querySelector('.sc-content').hidden, false);
+  assert.equal(inPanel(panelOf(app, 'Fix the parser'), 'ask-input').value, 'pregunta pendiente');
+});
+
 const panelNow = (app) => panelOf(app, 'Fix the parser');
 const entriesOf = (panel) => allIn(panel, 'ask-entry');
 const stored = (app) => JSON.parse(app.store.askHistory || '{}');
@@ -174,6 +193,22 @@ test('every session card offers Preguntar, which opens an inline panel in that c
   assert.equal(app.pop.hidden, true, 'the popover stays closed');
   assert.match(inPanel(panel, 'ask-chip').textContent, /ask → claude → sesión completa/);
   assert.equal(panelOf(app, 'Other session'), undefined, 'other cards are untouched');
+});
+
+test('Ask history updates and input focus preserve the reading position', async () => {
+  const app = await cards();
+  await open(app, cardOf(app, 'Fix the parser'));
+  const panel = panelNow(app);
+  const input = inPanel(panel, 'ask-input');
+  assert.equal(input.focusOptions?.preventScroll, true);
+  await consent(app, () => panelNow(app));
+  const log = inPanel(panel, 'ask-log');
+  log.scrollHeight = 900; log.clientHeight = 300; log.scrollTop = 200;
+  await ask(app, 'Contexto general');
+  assert.equal(log.scrollTop, 200);
+  log.scrollTop = 600;
+  await ask(app, 'Contexto general');
+  assert.equal(log.scrollTop, 600);
 });
 
 test('the panel reads like a REPL: a header with the entry count and two text-labelled modes', async () => {

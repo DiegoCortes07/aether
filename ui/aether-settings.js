@@ -1,0 +1,197 @@
+// AETHER's settings drawer: the autonomy switches, what AETHER noted about alerts on its own, the log of every
+// action it took, and wiping its local memory. Rust saves and enforces all of it; this only shows and asks.
+// Everything that comes from the machine or the model goes in with textContent (through `el`).
+(function (root, factory) {
+  const api = factory();
+  if (typeof module === 'object' && module.exports) module.exports = api;
+  else root.AetherSettings = api;
+})(typeof window !== 'undefined' ? window : globalThis, function () {
+  'use strict';
+
+  const AUTONOMY = [
+    ['enabled', 'Autonomía activada (interruptor general)', 'Apagado, AETHER no hace nada por su cuenta, aunque lo demás esté marcado.'],
+    ['investigate', 'Investigar por su cuenta (solo lectura)', 'Puede pedir leer archivos del proyecto (nunca claves ni .env), buscar texto y leer el final de una terminal. Lo que lea se envía a AGY y queda anotado.'],
+    ['proactive', 'Analizar solo las alertas del monitor', 'Cuando salta una alerta, AETHER la estudia y te deja una nota. Gasta cuota del modelo; con límite por hora.'],
+    ['autoMessage', 'Enviar mensajes simples a los agentes sin pedirte clic', 'Solo texto corto, sin comandos, enlaces ni nada peligroso. Cada envío queda en el registro.'],
+    ['autoSpawn', 'Iniciar agentes sin pedirte clic', 'Programas permitidos, en carpetas donde ya corre una terminal de Radar.'],
+    ['autoKill', 'Detener terminales sin pedirte clic', 'Cualquier terminal de Radar, esté colgada o no. Mata el programa y todo lo que inició.'],
+    ['autoCreate', 'Crear proyectos nuevos en tus carpetas raíz sin pedirte clic', 'AETHER crea la carpeta con README y git dentro de una raíz de trabajo. Los repositorios de GitHub siempre piden confirmación.'],
+  ];
+  const AUDIT_ACTION = {
+    term_write: 'Escribir en una terminal', term_kill: 'Detener una terminal', term_spawn: 'Iniciar un agente',
+    autonomy_settings: 'Cambio de ajustes de autonomía', lookup: 'Consulta de solo lectura', create_project: 'Crear un proyecto', create_repo: 'Crear un repositorio',
+  };
+  const AUDIT_STATUS = {
+    ok: 'ejecutada', failed: 'falló', rejected: 'rechazada', expired: 'caducó', tampered: 'bloqueada: no coincidía con la propuesta',
+    pending: 'sin confirmar el resultado', blocked: 'bloqueada por seguridad', auto_ok: 'ejecutada automáticamente (sin tu clic)', auto_failed: 'automática: falló',
+  };
+  const MEM_LABEL = 'Borrar la memoria local de AETHER';
+
+  const str = (v) => (typeof v === 'string' ? v : v == null ? '' : String(v));
+  const arr = (v) => (Array.isArray(v) ? v : []);
+  const stamp = (ts) => {
+    const d = new Date(Number(ts) || 0);
+    if (!Number.isFinite(d.getTime()) || !ts) return '';
+    const p = (n) => String(n).padStart(2, '0');
+    return `${p(d.getDate())}/${p(d.getMonth() + 1)} ${p(d.getHours())}:${p(d.getMinutes())}`;
+  };
+
+  /** deps: { el, call(name, args), getNotes() -> [{ headline, ts, error, observed[], interpretation[], lookups, auto }], onMemoryCleared() } */
+  function create(deps) {
+    const { el, call } = deps;
+    const u = { autoBoxes: {} };
+    const s = { auditOpen: false, built: false };
+    let autoLoad = 0, auditReq = 0, memArmed = false, memArm = 0;
+
+    function build() {
+      u.node = el('section', 'ae-drawer'); u.node.hidden = true;
+      u.node.setAttribute('aria-label', 'Ajustes de AETHER');
+
+      const auto = el('div', 'ae-set');
+      auto.append(el('h3', '', 'Autonomía de AETHER'));
+      for (const [key, label, hint] of AUTONOMY) {
+        const row = el('label', '');
+        const box = el('input', ''); box.type = 'checkbox'; box.dataset.key = key;
+        box.addEventListener('change', saveAutonomy);
+        u.autoBoxes[key] = box;
+        const text = el('span', ''); text.append(el('span', '', label), el('div', 'ae-hint', hint));
+        row.append(box, text);
+        auto.append(row);
+      }
+      u.autoStatus = el('small', 'ae-hint');
+      u.autoStatus.setAttribute('aria-live', 'polite');
+      auto.append(u.autoStatus);
+
+      u.notes = el('div', 'ae-set'); u.notes.hidden = true;
+
+      const log = el('div', 'ae-set');
+      u.auditBtn = el('button', 'btn ae-headbtn', 'Ver registro de acciones'); u.auditBtn.type = 'button'; u.auditBtn.setAttribute('aria-expanded', 'false');
+      u.auditBtn.addEventListener('click', toggleAudit);
+      u.auditList = el('div', 'ae-audit'); u.auditList.hidden = true;
+      log.append(u.auditBtn, u.auditList);
+
+      const mem = el('div', 'ae-set');
+      u.memClear = el('button', 'ae-danger', MEM_LABEL); u.memClear.type = 'button';
+      u.memClear.addEventListener('click', onMemoryClear);
+      u.memStatus = el('small', 'ae-hint'); u.memStatus.setAttribute('aria-live', 'polite');
+      mem.append(el('small', 'ae-hint', 'El registro de acciones se conserva aunque borres la memoria.'), u.memClear, u.memStatus);
+
+      u.node.append(auto, u.notes, log, mem);
+      s.built = true;
+    }
+
+    // ---- autonomy ------------------------------------------------------------------------------------------
+    function renderAutonomy(cfg) {
+      for (const [key] of AUTONOMY) {
+        u.autoBoxes[key].checked = !!(cfg && cfg[key]);
+        if (key !== 'enabled') u.autoBoxes[key].disabled = !(cfg && cfg.enabled);
+      }
+    }
+    async function loadAutonomy(keepStatus) {
+      const my = ++autoLoad;
+      try {
+        const cfg = await call('jarvis_settings_get');
+        if (my === autoLoad) { renderAutonomy(cfg); if (!keepStatus) u.autoStatus.textContent = ''; }
+      } catch (e) { /* older backend: everything stays off */ }
+    }
+    async function saveAutonomy() {
+      const cfg = {};
+      for (const [key] of AUTONOMY) cfg[key] = !!u.autoBoxes[key].checked;
+      const my = ++autoLoad;
+      try {
+        const saved = await call('jarvis_settings_set', { settings: cfg });
+        if (my === autoLoad) { renderAutonomy(saved || cfg); u.autoStatus.textContent = 'Guardado. El cambio queda en el registro de acciones.'; }
+        refreshAudit();
+      } catch (e) {
+        if (my === autoLoad) { u.autoStatus.textContent = 'No se pudo guardar: ' + (str(e && e.message || e) || 'error'); loadAutonomy(true); }
+      }
+    }
+
+    // ---- notes AETHER left about alerts ------------------------------------------------------------------
+    function renderNotes() {
+      if (!s.built) return;
+      const list = arr(deps.getNotes ? deps.getNotes() : []);
+      u.notes.hidden = !list.length;
+      if (!list.length) { u.notes.replaceChildren(); return; }
+      const rows = list.map((n) => {
+        const row = el('div', 'ae-note-row');
+        const head = el('div', 'ae-note-head');
+        head.append(el('b', '', n.headline), el('span', 'ae-when', stamp(n.ts)));
+        row.append(head);
+        if (n.error) row.append(el('small', 'ae-hint', `No pudo analizarlo: ${n.error}`));
+        for (const t of arr(n.observed)) row.append(el('div', '', `✓ ${t}`));
+        for (const t of arr(n.interpretation)) row.append(el('div', 'ae-hint', `~ ${t}`));
+        if (n.lookups) row.append(el('small', 'ae-hint', `Investigó ${n.lookups} ${n.lookups === 1 ? 'cosa' : 'cosas'} por su cuenta (solo lectura).`));
+        if (n.auto) row.append(el('small', 'ae-hint', n.auto));
+        return row;
+      });
+      u.notes.replaceChildren(el('h3', '', 'Notas de AETHER'), ...rows);
+    }
+
+    // ---- audit log -----------------------------------------------------------------------------------------
+    function renderAudit(list, failed) {
+      if (failed) { u.auditList.replaceChildren(el('small', 'ae-hint', 'No se pudo leer el registro de acciones.')); return; }
+      if (!list.length) { u.auditList.replaceChildren(el('small', 'ae-hint', 'Aún no hay acciones registradas.')); return; }
+      u.auditList.replaceChildren(...list.map((e) => {
+        const row = el('div', 'ae-audit-row');
+        row.dataset.status = str(e.executionStatus);
+        const body = el('div', '');
+        body.append(
+          el('b', '', AUDIT_ACTION[e.actionKind] || str(e.actionKind)), el('span', '', ` · ${AUDIT_STATUS[e.executionStatus] || str(e.executionStatus)}`),
+          el('div', 'ae-hint', `${e.approvedByUser ? 'Autorizada por ti' : 'Sin autorización'} · ${str(e.targetSession)}`),
+        );
+        if (str(e.payload)) body.append(el('div', 'ae-hint', str(e.payload)));
+        row.append(el('span', 'ae-when', stamp(e.timestamp)), body);
+        return row;
+      }));
+    }
+    async function loadAudit() {
+      const my = ++auditReq;
+      let list = [], failed = false;
+      try { list = arr(await call('action_audit', { limit: 50 })).filter((e) => e && typeof e === 'object'); } catch (e) { failed = true; }
+      if (my === auditReq && s.auditOpen) renderAudit(list, failed);
+    }
+    function refreshAudit() { if (s.auditOpen) loadAudit(); }
+    function toggleAudit() {
+      s.auditOpen = !s.auditOpen;
+      u.auditList.hidden = !s.auditOpen;
+      u.auditBtn.textContent = s.auditOpen ? 'Ocultar registro de acciones' : 'Ver registro de acciones';
+      u.auditBtn.setAttribute('aria-expanded', String(s.auditOpen));
+      if (s.auditOpen) loadAudit();
+    }
+
+    // ---- memory: one click to arm and one to confirm; it wipes the local database, never the live events -----
+    function disarmMemory() { memArmed = false; memArm++; u.memClear.textContent = MEM_LABEL; }
+    async function onMemoryClear() {
+      if (!memArmed) {
+        memArmed = true; u.memClear.textContent = 'Confirmar: borrar toda la memoria local';
+        const mine = ++memArm;
+        setTimeout(() => { if (memArmed && mine === memArm) disarmMemory(); }, 6000);
+        return;
+      }
+      disarmMemory();
+      try {
+        await call('memory_clear');
+        u.memStatus.textContent = 'Memoria local borrada.';
+        if (deps.onMemoryCleared) deps.onMemoryCleared();
+      } catch (e) { u.memStatus.textContent = 'No se pudo borrar la memoria local.'; }
+    }
+
+    return {
+      get node() { if (!s.built) build(); return u.node; },
+      /** Shows or hides the drawer; returns whether it is open. */
+      toggle(on) {
+        if (!s.built) build();
+        const open = typeof on === 'boolean' ? on : u.node.hidden;
+        u.node.hidden = !open;
+        if (open) { loadAutonomy(); renderNotes(); refreshAudit(); }
+        return open;
+      },
+      refreshNotes: renderNotes,
+      refreshAudit,
+      isOpen: () => s.built && !u.node.hidden,
+    };
+  }
+
+  return { create, AUTONOMY, AUDIT_ACTION, AUDIT_STATUS };
+});
