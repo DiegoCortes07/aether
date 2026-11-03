@@ -1,0 +1,579 @@
+//! Radar's side of the terminal host: connects (or starts the host) lazily, correlates
+//! replies by `rid`, and forwards host events to a sink (Tauri events in the app).
+//! Dropping or closing the client only disconnects: sessions and the host keep running.
+
+use super::base64;
+use super::protocol::{self, HostInfo, ProgramInfo, SessionInfo, TermError, PROTOCOL_VERSION};
+use super::win;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::collections::{HashMap, HashSet};
+use std::ffi::OsStr;
+use std::io::{BufReader, Read, Write};
+use std::net::{Shutdown, SocketAddr, TcpStream};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{channel, RecvTimeoutError, Sender};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, UNIX_EPOCH};
+
+pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
+pub const SPAWN_TIMEOUT: Duration = Duration::from_secs(15);
+/// How long to keep trying to reach a host (starting one if needed) before giving up.
+const CONNECT_DEADLINE: Duration = Duration::from_secs(10);
+/// A started host that has not written `host.json` by then is started again.
+const RELAUNCH_AFTER: Duration = Duration::from_secs(3);
+/// Host frames can exceed the 1 MiB request limit: a full snapshot is ~1.4 MiB of base64.
+const MAX_HOST_FRAME: usize = 4 * protocol::MAX_FRAME;
+
+/// Where the host executable comes from and where its state lives.
+#[derive(Debug, Clone)]
+pub struct ClientConfig {
+    /// An executable that understands `--terminal-host` (normally Radar itself).
+    pub exe: PathBuf,
+    pub base_dir: PathBuf,
+    /// Extra environment for a host this client starts (tests set the idle timeout here).
+    pub host_env: Vec<(String, String)>,
+}
+
+impl ClientConfig {
+    /// The running Radar executable and the default (or `AGENT_RADAR_TERMINAL_DIR`) directory.
+    pub fn for_app() -> Self {
+        ClientConfig {
+            exe: std::env::current_exe().unwrap_or_default(),
+            base_dir: super::base_dir(),
+            host_env: Vec::new(),
+        }
+    }
+}
+
+/// Something the host reported without being asked.
+#[derive(Debug, Clone, PartialEq)]
+pub enum TermEvent {
+    /// Terminal bytes (base64). `snapshot` is the full scrollback sent on attach: the
+    /// view should reset before writing it.
+    Output { id: String, data: String, snapshot: bool },
+    Exit { id: String, code: Option<i64> },
+    /// The session list changed (spawn, exit, forget, or a reconnect).
+    List(Vec<SessionInfo>),
+}
+
+impl TermEvent {
+    /// Tauri event name: `term-output`, `term-exit` or `term-list`.
+    pub fn name(&self) -> &'static str {
+        match self {
+            TermEvent::Output { .. } => "term-output",
+            TermEvent::Exit { .. } => "term-exit",
+            TermEvent::List(_) => "term-list",
+        }
+    }
+    pub fn payload(&self) -> Value {
+        match self {
+            TermEvent::Output { id, data, snapshot } => json!({ "id": id, "data": data, "snapshot": snapshot }),
+            TermEvent::Exit { id, code } => json!({ "id": id, "code": code }),
+            TermEvent::List(sessions) => json!(sessions),
+        }
+    }
+}
+
+pub type EventSink = Arc<dyn Fn(TermEvent) + Send + Sync>;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Spawned {
+    pub id: String,
+    pub linked_session_id: Option<String>,
+}
+
+type Pending = Mutex<HashMap<u64, Sender<Result<Value, TermError>>>>;
+
+struct Conn {
+    writer: Mutex<TcpStream>,
+    pending: Pending,
+    next_rid: AtomicU64,
+    dead: AtomicBool,
+    host_pid: u32,
+}
+
+enum CallError {
+    /// The request never left: safe to retry on a new connection.
+    NotSent,
+    Failed(TermError),
+}
+
+impl Conn {
+    fn call(&self, op: &str, mut fields: Value, timeout: Duration) -> Result<Value, CallError> {
+        if self.dead.load(Ordering::SeqCst) {
+            return Err(CallError::NotSent);
+        }
+        let rid = self.next_rid.fetch_add(1, Ordering::SeqCst);
+        fields["rid"] = json!(rid);
+        fields["op"] = json!(op);
+        let (tx, rx) = channel();
+        self.pending.lock().unwrap().insert(rid, tx);
+        let mut line = fields.to_string().into_bytes();
+        line.push(b'\n');
+        let sent = self.writer.lock().unwrap().write_all(&line);
+        if sent.is_err() {
+            self.pending.lock().unwrap().remove(&rid);
+            self.mark_dead();
+            return Err(CallError::NotSent);
+        }
+        match rx.recv_timeout(timeout) {
+            Ok(reply) => reply.map_err(CallError::Failed),
+            Err(RecvTimeoutError::Timeout) => {
+                self.pending.lock().unwrap().remove(&rid);
+                Err(CallError::Failed(TermError::timeout()))
+            }
+            Err(RecvTimeoutError::Disconnected) => Err(CallError::Failed(TermError::disconnected())),
+        }
+    }
+
+    fn mark_dead(&self) {
+        self.dead.store(true, Ordering::SeqCst);
+        let _ = self.writer.lock().unwrap().shutdown(Shutdown::Both);
+        self.pending.lock().unwrap().clear(); // waiting callers see `disconnected`
+    }
+}
+
+struct Inner {
+    cfg: ClientConfig,
+    sink: EventSink,
+    conn: Mutex<Option<Arc<Conn>>>,
+    connecting: Mutex<()>,
+    /// Sessions this client is attached to, re-attached after a reconnect.
+    attached: Mutex<HashSet<String>>,
+    closed: AtomicBool,
+}
+
+/// Connects to the terminal host on first use. Cheap to create; never kills sessions.
+pub struct TerminalClient {
+    inner: Arc<Inner>,
+}
+
+impl TerminalClient {
+    pub fn new(cfg: ClientConfig, sink: EventSink) -> Self {
+        TerminalClient {
+            inner: Arc::new(Inner {
+                cfg,
+                sink,
+                conn: Mutex::new(None),
+                connecting: Mutex::new(()),
+                attached: Mutex::new(HashSet::new()),
+                closed: AtomicBool::new(false),
+            }),
+        }
+    }
+
+    pub fn programs(&self) -> Result<Vec<ProgramInfo>, TermError> {
+        parse(self.inner.request("programs", json!({}), REQUEST_TIMEOUT)?)
+    }
+
+    pub fn list(&self) -> Result<Vec<SessionInfo>, TermError> {
+        parse(self.inner.request("list", json!({}), REQUEST_TIMEOUT)?)
+    }
+
+    pub fn spawn(&self, program: &str, cwd: &str, title: Option<&str>, cols: u16, rows: u16) -> Result<Spawned, TermError> {
+        self.spawn_resume(program, cwd, title, None, cols, rows)
+    }
+
+    /// Like `spawn`, continuing the session `resume` (validated by the host; unsupported programs are refused).
+    pub fn spawn_resume(&self, program: &str, cwd: &str, title: Option<&str>, resume: Option<&str>, cols: u16, rows: u16) -> Result<Spawned, TermError> {
+        let mut fields = json!({ "program": program, "cwd": cwd, "title": title, "cols": cols, "rows": rows });
+        if let Some(resume) = resume {
+            fields["resume"] = json!(resume);
+        }
+        parse(self.inner.request("spawn", fields, SPAWN_TIMEOUT)?)
+    }
+
+    /// `data` is base64, as it arrives from the UI.
+    pub fn write(&self, id: &str, data: &str) -> Result<(), TermError> {
+        if base64::decode(data).is_none() {
+            return Err(TermError::bad_request());
+        }
+        self.inner.request("write", json!({ "id": id, "data": data }), REQUEST_TIMEOUT).map(|_| ())
+    }
+
+    pub fn write_bytes(&self, id: &str, data: &[u8]) -> Result<(), TermError> {
+        self.write(id, &base64::encode(data))
+    }
+
+    pub fn resize(&self, id: &str, cols: u16, rows: u16) -> Result<(), TermError> {
+        self.inner.request("resize", json!({ "id": id, "cols": cols, "rows": rows }), REQUEST_TIMEOUT).map(|_| ())
+    }
+
+    /// Ends the session's whole process tree. The session stays listed as exited.
+    pub fn kill(&self, id: &str) -> Result<(), TermError> {
+        self.inner.request("kill", json!({ "id": id }), REQUEST_TIMEOUT).map(|_| ())
+    }
+
+    /// Drops an exited session and its scrollback.
+    pub fn forget(&self, id: &str) -> Result<(), TermError> {
+        self.inner.attached.lock().unwrap().remove(id);
+        self.inner.request("forget", json!({ "id": id }), REQUEST_TIMEOUT).map(|_| ())
+    }
+
+    /// Starts streaming a session: a snapshot event with the scrollback, then live output.
+    pub fn attach(&self, id: &str) -> Result<(), TermError> {
+        self.inner.request("attach", json!({ "id": id }), REQUEST_TIMEOUT)?;
+        self.inner.attached.lock().unwrap().insert(id.to_string());
+        Ok(())
+    }
+
+    pub fn detach(&self, id: &str) -> Result<(), TermError> {
+        self.inner.attached.lock().unwrap().remove(id);
+        self.inner.request("detach", json!({ "id": id }), REQUEST_TIMEOUT).map(|_| ())
+    }
+
+    /// The last `lines` (at most 400) lines of a session as plain text.
+    pub fn tail(&self, id: &str, lines: usize) -> Result<Vec<String>, TermError> {
+        let lines = lines.min(protocol::MAX_TAIL_LINES);
+        let reply = self.inner.request("tail", json!({ "id": id, "lines": lines }), REQUEST_TIMEOUT)?;
+        parse(reply.get("lines").cloned().unwrap_or(Value::Null))
+    }
+
+    /// Asks the host to exit; refused with `busy` while any session runs.
+    pub fn shutdown_host(&self) -> Result<(), TermError> {
+        self.inner.request("shutdown", json!({}), REQUEST_TIMEOUT).map(|_| ())
+    }
+
+    /// Pid of the host this client is connected to, if connected.
+    pub fn host_pid(&self) -> Option<u32> {
+        self.inner.conn.lock().unwrap().as_ref().filter(|c| !c.dead.load(Ordering::SeqCst)).map(|c| c.host_pid)
+    }
+
+    /// Disconnects for good (Radar is closing). Sessions and the host keep running.
+    pub fn close(&self) {
+        self.inner.closed.store(true, Ordering::SeqCst);
+        if let Some(conn) = self.inner.conn.lock().unwrap().take() {
+            conn.mark_dead();
+        }
+    }
+}
+
+impl Drop for TerminalClient {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
+fn parse<T: serde::de::DeserializeOwned>(value: Value) -> Result<T, TermError> {
+    serde_json::from_value(value).map_err(|_| TermError::internal())
+}
+
+impl Inner {
+    fn request(self: &Arc<Self>, op: &str, fields: Value, timeout: Duration) -> Result<Value, TermError> {
+        let conn = self.connection()?;
+        match conn.call(op, fields.clone(), timeout) {
+            Ok(v) => Ok(v),
+            Err(CallError::Failed(e)) => Err(e),
+            // The old connection was already gone: reconnect (restarting the host if it died).
+            Err(CallError::NotSent) => match self.connection()?.call(op, fields, timeout) {
+                Ok(v) => Ok(v),
+                Err(CallError::Failed(e)) => Err(e),
+                Err(CallError::NotSent) => Err(TermError::disconnected()),
+            },
+        }
+    }
+
+    fn live_conn(&self) -> Option<Arc<Conn>> {
+        self.conn.lock().unwrap().as_ref().filter(|c| !c.dead.load(Ordering::SeqCst)).cloned()
+    }
+
+    fn connection(self: &Arc<Self>) -> Result<Arc<Conn>, TermError> {
+        if self.closed.load(Ordering::SeqCst) {
+            return Err(TermError::disconnected());
+        }
+        if let Some(conn) = self.live_conn() {
+            return Ok(conn);
+        }
+        let _guard = self.connecting.lock().unwrap();
+        if let Some(conn) = self.live_conn() {
+            return Ok(conn);
+        }
+        let conn = self.connect_or_start()?;
+        *self.conn.lock().unwrap() = Some(conn.clone());
+        // Restore what the user was watching; sessions of a dead host are gone.
+        let attached: Vec<String> = self.attached.lock().unwrap().iter().cloned().collect();
+        for id in attached {
+            if conn.call("attach", json!({ "id": id }), REQUEST_TIMEOUT).is_err() {
+                self.attached.lock().unwrap().remove(&id);
+            }
+        }
+        Ok(conn)
+    }
+
+    fn connect_or_start(self: &Arc<Self>) -> Result<Arc<Conn>, TermError> {
+        let deadline = Instant::now() + CONNECT_DEADLINE;
+        let mut launched: Option<Instant> = None;
+        loop {
+            if let Some(info) = protocol::read_host_info(&super::host_file(&self.cfg.base_dir)) {
+                if let Some(conn) = self.open(&info) {
+                    return Ok(conn);
+                }
+            }
+            if Instant::now() >= deadline || self.closed.load(Ordering::SeqCst) {
+                return Err(TermError::unavailable());
+            }
+            if launched.map_or(true, |t| t.elapsed() >= RELAUNCH_AFTER) {
+                launch_host(&self.cfg).map_err(|_| TermError::unavailable())?;
+                launched = Some(Instant::now());
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    /// Connects and authenticates; `None` if the host is gone or refuses the token.
+    fn open(self: &Arc<Self>, info: &HostInfo) -> Option<Arc<Conn>> {
+        let addr = SocketAddr::from(([127, 0, 0, 1], info.port));
+        let stream = TcpStream::connect_timeout(&addr, Duration::from_secs(1)).ok()?;
+        let _ = stream.set_nodelay(true);
+        let mut writer = stream.try_clone().ok()?;
+        let mut hello = json!({ "rid": 0, "op": "hello", "token": info.token }).to_string().into_bytes();
+        hello.push(b'\n');
+        writer.write_all(&hello).ok()?;
+        stream.set_read_timeout(Some(Duration::from_secs(3))).ok()?;
+        let mut reader = BufReader::new(stream.try_clone().ok()?);
+        let frame = protocol::read_frame(&mut reader, MAX_HOST_FRAME).ok()??;
+        let reply: Value = serde_json::from_slice(&frame).ok()?;
+        if reply.get("ok") != Some(&Value::Bool(true)) {
+            return None;
+        }
+        let host_pid = reply["result"]["pid"].as_u64().unwrap_or(info.pid as u64) as u32;
+        stream.set_read_timeout(None).ok()?;
+        let conn = Arc::new(Conn {
+            writer: Mutex::new(writer),
+            pending: Mutex::new(HashMap::new()),
+            next_rid: AtomicU64::new(1),
+            dead: AtomicBool::new(false),
+            host_pid,
+        });
+        let me = self.clone();
+        let c = conn.clone();
+        std::thread::spawn(move || me.read_loop(c, reader));
+        Some(conn)
+    }
+
+    fn read_loop(self: Arc<Self>, conn: Arc<Conn>, mut reader: BufReader<TcpStream>) {
+        while let Ok(Some(frame)) = protocol::read_frame(&mut reader, MAX_HOST_FRAME) {
+            let Ok(msg) = serde_json::from_slice::<Value>(&frame) else { continue };
+            if let Some(rid) = msg.get("rid").and_then(Value::as_u64) {
+                let reply = if msg.get("ok") == Some(&Value::Bool(true)) {
+                    Ok(msg.get("result").cloned().unwrap_or(Value::Null))
+                } else {
+                    Err(msg.get("error").cloned().and_then(|e| serde_json::from_value(e).ok()).unwrap_or_else(TermError::internal))
+                };
+                if let Some(tx) = conn.pending.lock().unwrap().remove(&rid) {
+                    let _ = tx.send(reply);
+                }
+                continue;
+            }
+            if let Some(event) = to_event(&msg) {
+                (self.sink)(event);
+            }
+        }
+        conn.mark_dead();
+        // Keep watched terminals live across a host restart or a dropped socket.
+        let watching = !self.attached.lock().unwrap().is_empty();
+        if watching && !self.closed.load(Ordering::SeqCst) {
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(300));
+                if let Ok(conn) = self.connection() {
+                    if let Ok(Ok(list)) = conn.call("list", json!({}), REQUEST_TIMEOUT).map(parse::<Vec<SessionInfo>>) {
+                        (self.sink)(TermEvent::List(list));
+                    }
+                }
+            });
+        }
+    }
+}
+
+fn to_event(msg: &Value) -> Option<TermEvent> {
+    let text = |k: &str| msg.get(k).and_then(Value::as_str).map(str::to_string);
+    match msg.get("ev")?.as_str()? {
+        "output" => Some(TermEvent::Output { id: text("id")?, data: text("data")?, snapshot: false }),
+        "snapshot" => Some(TermEvent::Output { id: text("id")?, data: text("data")?, snapshot: true }),
+        "exit" => Some(TermEvent::Exit { id: text("id")?, code: msg.get("code").and_then(Value::as_i64) }),
+        "sessions" => serde_json::from_value(msg.get("sessions")?.clone()).ok().map(TermEvent::List),
+        _ => None,
+    }
+}
+
+/// Probe an existing host without launching one, with one deadline for the whole handshake.
+pub fn probe_host(info: &HostInfo) -> bool {
+    let deadline = Instant::now() + Duration::from_millis(300);
+    let remaining = || deadline.checked_duration_since(Instant::now()).filter(|d| !d.is_zero());
+    if info.version != PROTOCOL_VERSION { return false; }
+    let addr = SocketAddr::from(([127, 0, 0, 1], info.port));
+    let Some(timeout) = remaining() else { return false };
+    let Ok(mut stream) = TcpStream::connect_timeout(&addr, timeout) else { return false };
+    let Some(timeout) = remaining() else { return false };
+    if stream.set_write_timeout(Some(timeout)).is_err() { return false; }
+    let hello = format!("{}\n", json!({"rid": 0, "op": "hello", "token": info.token}));
+    if stream.write_all(hello.as_bytes()).is_err() { return false; }
+    let mut bytes = Vec::new();
+    loop {
+        let Some(timeout) = remaining() else { return false };
+        if stream.set_read_timeout(Some(timeout)).is_err() { return false; }
+        let mut byte = [0];
+        if stream.read_exact(&mut byte).is_err() { return false; }
+        if byte[0] == b'\n' { break; }
+        bytes.push(byte[0]);
+        if bytes.len() > 4096 { return false; }
+    }
+    let Ok(reply) = serde_json::from_slice::<Value>(&bytes) else { return false };
+    reply.get("rid") == Some(&json!(0)) && reply.get("ok") == Some(&json!(true))
+        && reply["result"]["pid"] == json!(info.pid)
+        && reply["result"]["version"] == json!(PROTOCOL_VERSION)
+}
+
+/// Name of the host copy for this executable build: changes whenever the exe does.
+pub fn host_copy_name(size: u64, modified_nanos: u128) -> String {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in size.to_le_bytes().iter().chain(modified_nanos.to_le_bytes().iter()).chain(PROTOCOL_VERSION.to_le_bytes().iter()) {
+        hash ^= *b as u64;
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    format!("agent-radar-host-{:012x}.exe", hash & 0xffff_ffff_ffff)
+}
+
+/// Copies the executable into `<base>\bin` (once per build) and starts the copy, so
+/// rebuilding or replacing Radar never fails because a host is running from it.
+fn launch_host(cfg: &ClientConfig) -> std::io::Result<u32> {
+    let meta = std::fs::metadata(&cfg.exe)?;
+    let modified = meta.modified()?.duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+    let bin = cfg.base_dir.join("bin");
+    std::fs::create_dir_all(&bin)?;
+    let name = host_copy_name(meta.len(), modified);
+    let target = bin.join(&name);
+    if !target.is_file() {
+        let tmp = bin.join(format!("{name}.{}.tmp", std::process::id()));
+        std::fs::copy(&cfg.exe, &tmp)?;
+        if std::fs::rename(&tmp, &target).is_err() {
+            let _ = std::fs::remove_file(&tmp);
+            if !target.is_file() {
+                return Err(std::io::Error::new(std::io::ErrorKind::Other, "host copy failed"));
+            }
+        }
+    }
+    remove_stale_copies(&bin, &name);
+    let mut env: Vec<(String, String)> = std::env::vars().filter(|(k, _)| !k.starts_with('=')).collect();
+    let mut set = |k: &str, v: &str| {
+        env.retain(|(key, _)| !key.eq_ignore_ascii_case(k));
+        env.push((k.to_string(), v.to_string()));
+    };
+    for (k, v) in &cfg.host_env {
+        set(k, v);
+    }
+    set(super::ENV_DIR, &cfg.base_dir.to_string_lossy());
+    win::spawn_detached(&target, &[OsStr::new(super::HOST_FLAG)], &env, &cfg.base_dir)
+}
+
+/// Older host copies are deleted when no host runs from them (a running one stays locked).
+fn remove_stale_copies(bin: &Path, keep: &str) {
+    let Ok(entries) = std::fs::read_dir(bin) else { return };
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().to_string();
+        if name != keep && name.starts_with("agent-radar-host-") && name.ends_with(".exe") {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn probe_requires_authenticated_matching_hello_and_times_out() {
+        use std::io::BufRead;
+        for (reply, expected) in [
+            (Some(json!({"rid":0,"ok":true,"result":{"pid":42,"version":PROTOCOL_VERSION}})), true),
+            (Some(json!({"rid":0,"ok":true,"result":{"pid":43,"version":PROTOCOL_VERSION}})), false),
+            (Some(json!({"rid":0,"ok":true,"result":{"pid":42,"version":PROTOCOL_VERSION+1}})), false),
+            (Some(json!({"rid":1,"ok":true,"result":{"pid":42,"version":PROTOCOL_VERSION}})), false),
+            (Some(json!({"rid":0,"ok":false})), false),
+            (None, false),
+        ] {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let info = HostInfo { pid: 42, port: listener.local_addr().unwrap().port(), token: "test-token".into(), version: PROTOCOL_VERSION };
+            let server = std::thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut line = String::new();
+                BufReader::new(stream.try_clone().unwrap()).read_line(&mut line).unwrap();
+                assert_eq!(serde_json::from_str::<Value>(&line).unwrap(), json!({"rid":0,"op":"hello","token":"test-token"}));
+                if let Some(reply) = reply { writeln!(stream, "{reply}").unwrap(); }
+                else { std::thread::sleep(Duration::from_millis(500)); }
+            });
+            let start = Instant::now();
+            assert_eq!(probe_host(&info), expected);
+            assert!(start.elapsed() < Duration::from_secs(2));
+            server.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn events_map_to_tauri_names_and_payloads() {
+        let out = to_event(&json!({"ev": "output", "id": "a", "data": "aGk="})).unwrap();
+        assert_eq!(out, TermEvent::Output { id: "a".into(), data: "aGk=".into(), snapshot: false });
+        assert_eq!(out.name(), "term-output");
+        assert_eq!(out.payload(), json!({"id": "a", "data": "aGk=", "snapshot": false}));
+
+        let snap = to_event(&json!({"ev": "snapshot", "id": "a", "data": ""})).unwrap();
+        assert_eq!(snap.payload()["snapshot"], true);
+
+        let exit = to_event(&json!({"ev": "exit", "id": "a", "code": 1})).unwrap();
+        assert_eq!((exit.name(), exit.payload()), ("term-exit", json!({"id": "a", "code": 1})));
+
+        let list = to_event(&json!({"ev": "sessions", "sessions": [{
+            "id": "a", "program": "test-shell", "title": "t", "cwd": "C:\\", "linkedSessionId": null,
+            "startedMs": 5, "alive": true, "exitCode": null
+        }]})).unwrap();
+        assert_eq!(list.name(), "term-list");
+        assert_eq!(list.payload()[0]["linkedSessionId"], Value::Null);
+        assert_eq!(list.payload()[0]["startedMs"], 5);
+
+        assert!(to_event(&json!({"ev": "nonsense"})).is_none());
+        assert!(to_event(&json!({"ev": "output", "id": "a"})).is_none());
+    }
+
+    #[test]
+    fn host_copy_name_changes_with_the_build() {
+        let a = host_copy_name(100, 1);
+        assert_eq!(a, host_copy_name(100, 1));
+        assert_ne!(a, host_copy_name(101, 1));
+        assert_ne!(a, host_copy_name(100, 2));
+        assert!(a.starts_with("agent-radar-host-") && a.ends_with(".exe"));
+        assert_eq!(a.len(), "agent-radar-host-".len() + 12 + ".exe".len());
+    }
+
+    #[test]
+    fn closed_client_never_starts_a_host() {
+        let dir = std::env::temp_dir().join(format!("radar-term-closed-{}", uuid::Uuid::new_v4()));
+        let cfg = ClientConfig { exe: PathBuf::from("C:\\does-not-exist.exe"), base_dir: dir.clone(), host_env: vec![] };
+        let client = TerminalClient::new(cfg, Arc::new(|_| {}));
+        client.close();
+        assert_eq!(client.list().unwrap_err().code, "disconnected");
+        assert!(!dir.exists());
+    }
+
+    #[test]
+    fn unstartable_host_is_reported_as_unavailable() {
+        let dir = std::env::temp_dir().join(format!("radar-term-missing-{}", uuid::Uuid::new_v4()));
+        let cfg = ClientConfig { exe: dir.join("missing.exe"), base_dir: dir.clone(), host_env: vec![] };
+        let client = TerminalClient::new(cfg, Arc::new(|_| {}));
+        let err = client.list().unwrap_err();
+        assert_eq!(err, TermError::unavailable());
+        assert!(!err.message.contains("missing"), "no raw OS detail in messages");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn invalid_base64_input_is_rejected_before_contacting_the_host() {
+        let dir = std::env::temp_dir().join(format!("radar-term-b64-{}", uuid::Uuid::new_v4()));
+        let cfg = ClientConfig { exe: dir.join("missing.exe"), base_dir: dir.clone(), host_env: vec![] };
+        let client = TerminalClient::new(cfg, Arc::new(|_| {}));
+        assert_eq!(client.write("x", "not base64!").unwrap_err().code, "bad_request");
+        assert!(!dir.exists());
+    }
+}

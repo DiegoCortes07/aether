@@ -1,0 +1,692 @@
+//! The terminal host: `agent-radar.exe --terminal-host`.
+//!
+//! A windowless process that owns every ConPTY session so they survive closing Radar.
+//! It listens on `127.0.0.1:<random>`, accepts only clients that present the token
+//! from `host.json`, and exits once it has had no running session and no client for
+//! the idle timeout. Protocol and security model: `docs/terminal-host.md`.
+
+use super::base64;
+use super::protocol::{
+    self, HostInfo, ProgramInfo, Ring, SessionInfo, TermError, MAX_EXITED_SESSIONS, MAX_FRAME, MAX_LIVE_SESSIONS,
+    OUTPUT_CHUNK, OUTPUT_INTERVAL_MS, PROTOCOL_VERSION, SCROLLBACK_BYTES,
+};
+use super::win::{self, InstanceLock, Job};
+use portable_pty::{ChildKiller, CommandBuilder, MasterPty, PtySize};
+use serde_json::{json, Value};
+use std::collections::{HashMap, HashSet};
+use std::io::{BufReader, Read, Write};
+use std::net::{Shutdown, TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{sync_channel, SyncSender, TrySendError};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+const DEFAULT_IDLE_MS: u64 = 60_000;
+const HELLO_TIMEOUT: Duration = Duration::from_secs(5);
+/// Frames queued for one client before it is considered stuck and dropped.
+const CLIENT_QUEUE: usize = 512;
+/// Authenticated connections served at once (Radar normally holds one).
+const MAX_CLIENTS: usize = 32;
+const DSR_REQUEST: &[u8] = b"\x1b[6n";
+const DSR_REPLY: &[u8] = b"\x1b[1;1R";
+/// Bytes of output within which ConPTY's start-up cursor query is expected.
+const STARTUP_WINDOW: usize = 4096;
+
+/// Entry point of `--terminal-host`. Returns the process exit code.
+pub fn main() -> i32 {
+    let base = super::base_dir();
+    if std::fs::create_dir_all(&base).is_err() {
+        return 2;
+    }
+    let lock = match InstanceLock::acquire(&lock_name(&base)) {
+        Ok(Some(lock)) => lock,
+        Ok(None) => return 0, // another host already serves this directory
+        Err(_) => return 2,
+    };
+    let idle = std::env::var(super::ENV_IDLE_MS)
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .map(Duration::from_millis)
+        .unwrap_or(Duration::from_millis(DEFAULT_IDLE_MS));
+    let code = match serve(&base, idle) {
+        Ok(()) => 0,
+        Err(_) => 2,
+    };
+    drop(lock);
+    code
+}
+
+/// Mutex name derived from the base directory, so test hosts never collide with the real one.
+pub fn lock_name(base: &Path) -> String {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in base.to_string_lossy().to_lowercase().bytes() {
+        hash ^= b as u64;
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    format!("Local\\agent-radar-terminal-host-{hash:016x}")
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
+}
+
+fn env_lookup(key: &str) -> Option<String> {
+    std::env::var(key).ok()
+}
+
+fn serve(base: &Path, idle: Duration) -> std::io::Result<()> {
+    let listener = TcpListener::bind(("127.0.0.1", 0))?;
+    let port = listener.local_addr()?.port();
+    let mut secret = [0u8; 32];
+    win::random_bytes(&mut secret)?;
+    let token = protocol::to_hex(&secret);
+    let info_path = super::host_file(base);
+    protocol::write_host_info(&info_path, &HostInfo { pid: std::process::id(), port, token: token.clone(), version: PROTOCOL_VERSION })?;
+
+    let host = Arc::new(Host {
+        token,
+        info_path,
+        sessions: Mutex::new(Vec::new()),
+        clients: Mutex::new(HashMap::new()),
+        next_client: AtomicU64::new(1),
+        lifecycle: Mutex::new(Lifecycle { idle_since: Some(Instant::now()), exiting: false }),
+    });
+
+    let flusher = host.clone();
+    std::thread::spawn(move || loop {
+        std::thread::sleep(Duration::from_millis(OUTPUT_INTERVAL_MS));
+        flusher.flush_all();
+    });
+    let watcher = host.clone();
+    std::thread::spawn(move || loop {
+        std::thread::sleep(Duration::from_millis(100));
+        watcher.check_idle(idle);
+    });
+
+    for stream in listener.incoming() {
+        let Ok(stream) = stream else { continue };
+        let host = host.clone();
+        std::thread::spawn(move || host.handle_connection(stream));
+    }
+    Ok(())
+}
+
+struct Lifecycle {
+    /// When the host last became idle (no running session and no client).
+    idle_since: Option<Instant>,
+    exiting: bool,
+}
+
+struct Client {
+    tx: SyncSender<Arc<str>>,
+    stream: TcpStream,
+}
+
+struct SessionState {
+    alive: bool,
+    exit_code: Option<i64>,
+    ring: Ring,
+    /// Output read but not yet sent to attached clients.
+    pending: Vec<u8>,
+    attached: HashSet<u64>,
+    /// Last bytes of the previous chunk, to spot a cursor query split across reads.
+    dsr_carry: Vec<u8>,
+    /// ConPTY's start-up cursor query was answered (or the start-up window passed).
+    startup_done: bool,
+    startup_seen: usize,
+}
+
+struct Session {
+    id: String,
+    program: String,
+    title: String,
+    cwd: String,
+    linked_session_id: Option<String>,
+    started_ms: u64,
+    state: Mutex<SessionState>,
+    writer: Mutex<Option<Box<dyn Write + Send>>>,
+    master: Mutex<Option<Box<dyn MasterPty + Send>>>,
+    killer: Mutex<Box<dyn ChildKiller + Send + Sync>>,
+    job: Option<Job>,
+}
+
+impl Session {
+    fn info(&self) -> SessionInfo {
+        let st = self.state.lock().unwrap();
+        SessionInfo {
+            id: self.id.clone(),
+            program: self.program.clone(),
+            title: self.title.clone(),
+            cwd: self.cwd.clone(),
+            linked_session_id: self.linked_session_id.clone(),
+            started_ms: self.started_ms,
+            alive: st.alive,
+            exit_code: st.exit_code,
+        }
+    }
+
+    fn write_input(&self, data: &[u8]) -> Result<(), TermError> {
+        let mut writer = self.writer.lock().unwrap();
+        let w = writer.as_mut().ok_or_else(TermError::exited)?;
+        w.write_all(data).and_then(|_| w.flush()).map_err(|_| TermError::io())
+    }
+}
+
+struct Host {
+    token: String,
+    info_path: PathBuf,
+    sessions: Mutex<Vec<Arc<Session>>>,
+    clients: Mutex<HashMap<u64, Client>>,
+    next_client: AtomicU64,
+    lifecycle: Mutex<Lifecycle>,
+}
+
+fn event_line(value: &Value) -> Arc<str> {
+    Arc::from(value.to_string())
+}
+
+impl Host {
+    // ---- clients -------------------------------------------------------------------------
+
+    /// Queues one line for a client. A client whose queue is full is cut off rather than
+    /// letting it stall every session; its reader thread then cleans up.
+    fn send(&self, client: u64, line: &Arc<str>) {
+        let mut clients = self.clients.lock().unwrap();
+        let Some(c) = clients.get(&client) else { return };
+        match c.tx.try_send(line.clone()) {
+            Ok(()) => {}
+            Err(TrySendError::Full(_)) | Err(TrySendError::Disconnected(_)) => {
+                let _ = c.stream.shutdown(Shutdown::Both);
+                clients.remove(&client);
+            }
+        }
+    }
+
+    fn broadcast(&self, line: &Arc<str>) {
+        let ids: Vec<u64> = self.clients.lock().unwrap().keys().copied().collect();
+        for id in ids {
+            self.send(id, line);
+        }
+    }
+
+    fn broadcast_sessions(&self) {
+        let list = self.list();
+        self.broadcast(&event_line(&json!({ "ev": "sessions", "sessions": list })));
+    }
+
+    fn handle_connection(self: Arc<Self>, stream: TcpStream) {
+        let _ = stream.set_nodelay(true);
+        let Ok(read_half) = stream.try_clone() else { return };
+        let mut reader = BufReader::new(read_half);
+        // The very first frame must be a hello with the right token, quickly.
+        let _ = stream.set_read_timeout(Some(HELLO_TIMEOUT));
+        let Some(hello) = accept_hello(&mut reader, &self.token) else {
+            let _ = stream.shutdown(Shutdown::Both);
+            return;
+        };
+        let _ = stream.set_read_timeout(None);
+
+        let id = self.next_client.fetch_add(1, Ordering::SeqCst);
+        let (tx, rx) = sync_channel::<Arc<str>>(CLIENT_QUEUE);
+        let Ok(mut write_half) = stream.try_clone() else { return };
+        let Ok(control) = stream.try_clone() else { return };
+        {
+            let mut life = self.lifecycle.lock().unwrap();
+            let mut clients = self.clients.lock().unwrap();
+            if life.exiting || clients.len() >= MAX_CLIENTS {
+                let _ = stream.shutdown(Shutdown::Both);
+                return;
+            }
+            clients.insert(id, Client { tx, stream: control });
+            life.idle_since = None;
+        }
+        std::thread::spawn(move || {
+            for line in rx {
+                if write_half.write_all(line.as_bytes()).and_then(|_| write_half.write_all(b"\n")).is_err() {
+                    let _ = write_half.shutdown(Shutdown::Both);
+                    break;
+                }
+            }
+        });
+        let rid = hello.get("rid").cloned().unwrap_or(Value::Null);
+        self.send(id, &event_line(&json!({ "rid": rid, "ok": true, "result": { "pid": std::process::id(), "version": PROTOCOL_VERSION } })));
+
+        loop {
+            let frame = match protocol::read_frame(&mut reader, MAX_FRAME) {
+                Ok(Some(frame)) => frame,
+                _ => break, // end of stream, I/O error or oversize frame: drop the client
+            };
+            let Ok(request) = serde_json::from_slice::<Value>(&frame) else { break };
+            if !request.is_object() {
+                break;
+            }
+            let rid = request.get("rid").cloned().unwrap_or(Value::Null);
+            let reply = match self.handle_request(id, &request) {
+                Ok(result) => json!({ "rid": rid, "ok": true, "result": result }),
+                Err(err) => json!({ "rid": rid, "ok": false, "error": err }),
+            };
+            self.send(id, &event_line(&reply));
+            if request.get("op").and_then(Value::as_str) == Some("shutdown") && reply["ok"] == true {
+                self.exit_soon();
+            }
+        }
+        self.drop_client(id);
+        let _ = stream.shutdown(Shutdown::Both);
+    }
+
+    fn drop_client(&self, id: u64) {
+        self.clients.lock().unwrap().remove(&id);
+        for s in self.sessions.lock().unwrap().iter() {
+            s.state.lock().unwrap().attached.remove(&id);
+        }
+    }
+
+    // ---- lifetime ------------------------------------------------------------------------
+
+    fn live_sessions(&self) -> usize {
+        self.sessions.lock().unwrap().iter().filter(|s| s.state.lock().unwrap().alive).count()
+    }
+
+    fn check_idle(&self, idle: Duration) {
+        // Decided under the lifecycle lock so a client cannot slip in between check and exit.
+        let mut life = self.lifecycle.lock().unwrap();
+        let busy = self.live_sessions() > 0 || !self.clients.lock().unwrap().is_empty();
+        if busy {
+            life.idle_since = None;
+            return;
+        }
+        let since = *life.idle_since.get_or_insert_with(Instant::now);
+        if since.elapsed() >= idle {
+            life.exiting = true;
+            drop(life);
+            self.exit_now();
+        }
+    }
+
+    fn remove_host_file(&self) {
+        if protocol::read_host_info(&self.info_path).map_or(false, |i| i.pid == std::process::id()) {
+            let _ = std::fs::remove_file(&self.info_path);
+        }
+    }
+
+    fn exit_now(&self) -> ! {
+        self.remove_host_file();
+        std::process::exit(0);
+    }
+
+    /// Lets the queued `shutdown` reply reach the client before the process ends.
+    fn exit_soon(self: &Arc<Self>) {
+        self.lifecycle.lock().unwrap().exiting = true;
+        self.remove_host_file();
+        std::thread::spawn(|| {
+            std::thread::sleep(Duration::from_millis(200));
+            std::process::exit(0);
+        });
+    }
+
+    // ---- requests ------------------------------------------------------------------------
+
+    fn find(&self, request: &Value) -> Result<Arc<Session>, TermError> {
+        let id = request.get("id").and_then(Value::as_str).ok_or_else(TermError::bad_request)?;
+        self.sessions.lock().unwrap().iter().find(|s| s.id == id).cloned().ok_or_else(TermError::not_found)
+    }
+
+    fn list(&self) -> Vec<SessionInfo> {
+        self.sessions.lock().unwrap().iter().map(|s| s.info()).collect()
+    }
+
+    fn handle_request(self: &Arc<Self>, client: u64, request: &Value) -> Result<Value, TermError> {
+        let op = request.get("op").and_then(Value::as_str).ok_or_else(TermError::bad_request)?;
+        match op {
+            "hello" => Ok(json!({ "pid": std::process::id(), "version": PROTOCOL_VERSION })),
+            "programs" => {
+                let programs: Vec<ProgramInfo> = protocol::programs(&env_lookup);
+                Ok(json!(programs))
+            }
+            "list" => Ok(json!(self.list())),
+            "spawn" => self.spawn(request),
+            "write" => {
+                let session = self.find(request)?;
+                let data = request
+                    .get("data")
+                    .and_then(Value::as_str)
+                    .and_then(base64::decode)
+                    .ok_or_else(TermError::bad_request)?;
+                session.write_input(&data)?;
+                Ok(Value::Null)
+            }
+            "resize" => {
+                let session = self.find(request)?;
+                let (cols, rows) = size_of(request).ok_or_else(TermError::bad_request)?;
+                let master = session.master.lock().unwrap();
+                let master = master.as_ref().ok_or_else(TermError::exited)?;
+                master
+                    .resize(PtySize { rows, cols, pixel_width: 0, pixel_height: 0 })
+                    .map_err(|_| TermError::io())?;
+                Ok(Value::Null)
+            }
+            "kill" => {
+                let session = self.find(request)?;
+                if !session.state.lock().unwrap().alive {
+                    return Err(TermError::exited());
+                }
+                let killed = session.job.as_ref().map_or(false, |job| job.terminate(1).is_ok());
+                if !killed {
+                    session.killer.lock().unwrap().kill().map_err(|_| TermError::io())?;
+                }
+                Ok(Value::Null)
+            }
+            "attach" => {
+                let session = self.find(request)?;
+                let mut st = session.state.lock().unwrap();
+                // Deliver what earlier clients have not seen yet, then the full scrollback
+                // to the new one: nobody gets a byte twice or misses one.
+                self.flush_locked(&session.id, &mut st);
+                // Old cursor queries are history, not questions: a terminal replaying the
+                // snapshot must not answer them into the program's input.
+                let scrollback = protocol::remove_all(&st.ring.contents(), DSR_REQUEST);
+                let snapshot = event_line(&json!({ "ev": "snapshot", "id": session.id, "data": base64::encode(&scrollback) }));
+                self.send(client, &snapshot);
+                st.attached.insert(client);
+                Ok(Value::Null)
+            }
+            "detach" => {
+                let session = self.find(request)?;
+                session.state.lock().unwrap().attached.remove(&client);
+                Ok(Value::Null)
+            }
+            "tail" => {
+                let session = self.find(request)?;
+                let lines = request.get("lines").and_then(Value::as_u64).unwrap_or(50) as usize;
+                let data = session.state.lock().unwrap().ring.contents();
+                Ok(json!({ "lines": protocol::tail_lines(&data, lines) }))
+            }
+            "forget" => {
+                let session = self.find(request)?;
+                if session.state.lock().unwrap().alive {
+                    return Err(TermError::alive());
+                }
+                self.sessions.lock().unwrap().retain(|s| s.id != session.id);
+                self.broadcast_sessions();
+                Ok(Value::Null)
+            }
+            "shutdown" => {
+                let mut life = self.lifecycle.lock().unwrap();
+                if life.exiting || self.live_sessions() > 0 {
+                    return Err(TermError::busy());
+                }
+                life.exiting = true;
+                Ok(Value::Null)
+            }
+            _ => Err(TermError::bad_request()),
+        }
+    }
+
+    fn spawn(self: &Arc<Self>, request: &Value) -> Result<Value, TermError> {
+        let program_id = request.get("program").and_then(Value::as_str).ok_or_else(TermError::bad_request)?;
+        let cwd_text = request.get("cwd").and_then(Value::as_str).ok_or_else(TermError::bad_request)?;
+        // `resume` is the only caller text that can reach the program's argv; resolve_program_resume validates it.
+        let resume = match request.get("resume") {
+            None | Some(Value::Null) => None,
+            Some(value) => Some(value.as_str().ok_or_else(TermError::bad_request)?),
+        };
+        let program = protocol::resolve_program_resume(program_id, resume, &env_lookup)?;
+        let cwd = protocol::validate_cwd(cwd_text, &win::is_remote_drive)?;
+        let dimension = |name: &str, default| -> Result<u16, TermError> {
+            match request.get(name) {
+                None => Ok(default),
+                Some(value) => value.as_u64().filter(|v| (2..=1000).contains(v)).map(|v| v as u16).ok_or_else(TermError::bad_request),
+            }
+        };
+        let (cols, rows) = (dimension("cols", 120)?, dimension("rows", 30)?);
+        let title: String = request
+            .get("title")
+            .and_then(Value::as_str)
+            .filter(|t| !t.trim().is_empty())
+            .unwrap_or(program_id)
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(120)
+            .collect();
+
+        // Serialize shutdown acceptance with the entire spawn transaction.
+        let mut life = self.lifecycle.lock().unwrap();
+        if life.exiting {
+            return Err(TermError::busy());
+        }
+        // Hold the list while starting so two spawns cannot both pass the limit.
+        let mut sessions = self.sessions.lock().unwrap();
+        if sessions.iter().filter(|s| s.state.lock().unwrap().alive).count() >= MAX_LIVE_SESSIONS {
+            return Err(TermError::limit());
+        }
+        let pair = portable_pty::native_pty_system()
+            .openpty(PtySize { rows, cols, pixel_width: 0, pixel_height: 0 })
+            .map_err(|_| TermError::spawn_failed())?;
+        let mut cmd = CommandBuilder::from_argv(program.argv.clone());
+        cmd.cwd(&cwd);
+        cmd.env("TERM", "xterm-256color");
+        cmd.env("COLORTERM", "truecolor");
+        let mut child = pair.slave.spawn_command(cmd).map_err(|_| TermError::spawn_failed())?;
+        drop(pair.slave);
+        // Right after start, so everything the program launches is in the same job.
+        let job = Job::new().ok().filter(|job| child.as_raw_handle().map_or(false, |h| job.assign(h).is_ok()));
+        let killer = child.clone_killer();
+        let (reader, writer) = match (pair.master.try_clone_reader(), pair.master.take_writer()) {
+            (Ok(r), Ok(w)) => (r, w),
+            _ => {
+                let _ = child.kill();
+                return Err(TermError::spawn_failed());
+            }
+        };
+
+        let session = Arc::new(Session {
+            id: uuid::Uuid::new_v4().to_string(),
+            program: program_id.to_string(),
+            title,
+            cwd: cwd.to_string_lossy().to_string(),
+            linked_session_id: program.linked_session_id.clone(),
+            started_ms: now_ms(),
+            state: Mutex::new(SessionState {
+                alive: true,
+                exit_code: None,
+                ring: Ring::new(SCROLLBACK_BYTES),
+                pending: Vec::new(),
+                attached: HashSet::new(),
+                dsr_carry: Vec::new(),
+                startup_done: false,
+                startup_seen: 0,
+            }),
+            writer: Mutex::new(Some(writer)),
+            master: Mutex::new(Some(pair.master)),
+            killer: Mutex::new(killer),
+            job,
+        });
+        sessions.push(session.clone());
+        prune_exited(&mut sessions);
+        drop(sessions);
+        life.idle_since = None;
+        drop(life);
+
+        let host = self.clone();
+        let s = session.clone();
+        let reader_thread = std::thread::spawn(move || host.pump_output(&s, reader));
+        let host = self.clone();
+        let s = session.clone();
+        std::thread::spawn(move || {
+            let code = child.wait().map(|st| st.exit_code() as i64).ok();
+            host.finish(&s, code, reader_thread);
+        });
+
+        self.broadcast_sessions();
+        Ok(json!({ "id": session.id, "linkedSessionId": program.linked_session_id }))
+    }
+
+    // ---- output --------------------------------------------------------------------------
+
+    fn pump_output(&self, session: &Arc<Session>, mut reader: Box<dyn Read + Send>) {
+        let mut buf = vec![0u8; 16 * 1024];
+        loop {
+            let n = match reader.read(&mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => n,
+            };
+            let mut chunk = buf[..n].to_vec();
+            let mut answer_dsr = false;
+            {
+                let mut st = session.state.lock().unwrap();
+                if !st.startup_done {
+                    // ConPTY's own start-up cursor query (PSEUDOCONSOLE_INHERIT_CURSOR) blocks
+                    // the console until answered. It is not the program's, so the host always
+                    // answers it and no client ever sees it (nobody answers twice).
+                    if let Some(pos) = chunk.windows(DSR_REQUEST.len()).position(|w| w == DSR_REQUEST) {
+                        chunk.drain(pos..pos + DSR_REQUEST.len());
+                        st.startup_done = true;
+                        answer_dsr = true;
+                    } else {
+                        st.startup_seen += chunk.len();
+                        st.startup_done = st.startup_seen > STARTUP_WINDOW;
+                    }
+                }
+                if !answer_dsr && st.attached.is_empty() {
+                    let mut probe = std::mem::take(&mut st.dsr_carry);
+                    probe.extend_from_slice(&chunk);
+                    answer_dsr = probe.windows(DSR_REQUEST.len()).any(|w| w == DSR_REQUEST);
+                    let keep = probe.len().min(DSR_REQUEST.len() - 1);
+                    st.dsr_carry = probe[probe.len() - keep..].to_vec();
+                } else {
+                    st.dsr_carry.clear();
+                }
+                st.ring.push(&chunk);
+                st.pending.extend_from_slice(&chunk);
+                if st.pending.len() >= OUTPUT_CHUNK {
+                    self.flush_locked(&session.id, &mut st);
+                }
+            }
+            if answer_dsr {
+                // Nobody else will answer: the start-up query, or no client is attached.
+                let _ = session.write_input(DSR_REPLY);
+            }
+        }
+    }
+
+    fn flush_locked(&self, id: &str, st: &mut SessionState) {
+        if st.pending.is_empty() {
+            return;
+        }
+        let data = std::mem::take(&mut st.pending);
+        if st.attached.is_empty() {
+            return;
+        }
+        for piece in data.chunks(OUTPUT_CHUNK) {
+            let line = event_line(&json!({ "ev": "output", "id": id, "data": base64::encode(piece) }));
+            for &client in &st.attached {
+                self.send(client, &line);
+            }
+        }
+    }
+
+    fn flush_all(&self) {
+        let sessions: Vec<Arc<Session>> = self.sessions.lock().unwrap().clone();
+        for s in sessions {
+            let mut st = s.state.lock().unwrap();
+            self.flush_locked(&s.id, &mut st);
+        }
+    }
+
+    /// Runs once the program exited: closes the pseudo console so the reader drains and
+    /// ends, keeps the scrollback, and tells every client.
+    fn finish(&self, session: &Arc<Session>, code: Option<i64>, reader: std::thread::JoinHandle<()>) {
+        // Give the last output a moment to arrive before the console goes away.
+        std::thread::sleep(Duration::from_millis(150));
+        session.writer.lock().unwrap().take();
+        session.master.lock().unwrap().take();
+        let _ = reader.join();
+        if let Some(job) = &session.job {
+            let _ = job.terminate(code.unwrap_or(1) as u32); // anything the program left behind
+        }
+        {
+            let mut st = session.state.lock().unwrap();
+            self.flush_locked(&session.id, &mut st);
+            st.alive = false;
+            st.exit_code = code;
+        }
+        prune_exited(&mut self.sessions.lock().unwrap());
+        self.broadcast(&event_line(&json!({ "ev": "exit", "id": session.id, "code": code })));
+        self.broadcast_sessions();
+    }
+}
+
+/// Reads the first frame of a connection and accepts it only if it is `hello` carrying
+/// `token`. Anything else (wrong token, another op, bad JSON, oversize, end of stream)
+/// returns `None` and the caller closes the socket without a reply.
+pub fn accept_hello(reader: &mut impl std::io::BufRead, token: &str) -> Option<Value> {
+    let frame = protocol::read_frame(reader, MAX_FRAME).ok()??;
+    let hello: Value = serde_json::from_slice(&frame).ok()?;
+    let presented = hello.get("token").and_then(Value::as_str)?;
+    let ok = hello.get("op").and_then(Value::as_str) == Some("hello")
+        && protocol::constant_time_eq(presented.as_bytes(), token.as_bytes());
+    ok.then_some(hello)
+}
+
+fn size_of(request: &Value) -> Option<(u16, u16)> {
+    let cols = request.get("cols")?.as_u64()?;
+    let rows = request.get("rows")?.as_u64()?;
+    let ok = |v: u64| (2..=1000).contains(&v);
+    (ok(cols) && ok(rows)).then_some((cols as u16, rows as u16))
+}
+
+/// Keeps at most `MAX_EXITED_SESSIONS` exited sessions, dropping the oldest first.
+fn prune_exited(sessions: &mut Vec<Arc<Session>>) {
+    let mut exited = sessions.iter().filter(|s| !s.state.lock().unwrap().alive).count();
+    sessions.retain(|s| {
+        if exited > MAX_EXITED_SESSIONS && !s.state.lock().unwrap().alive {
+            exited -= 1;
+            return false;
+        }
+        true
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lock_name_depends_on_the_directory_but_not_its_case() {
+        let a = lock_name(Path::new("C:\\Users\\x\\AppData\\Local\\agent-radar\\terminal-host"));
+        let b = lock_name(Path::new("c:\\users\\X\\appdata\\local\\agent-radar\\terminal-host"));
+        let c = lock_name(Path::new("C:\\Temp\\other"));
+        assert_eq!(a, b);
+        assert_ne!(a, c);
+        assert!(a.starts_with("Local\\agent-radar-terminal-host-"));
+    }
+
+    #[test]
+    fn hello_needs_the_exact_token_as_the_first_frame() {
+        let token = "ab".repeat(32);
+        let accept = |input: Vec<u8>| accept_hello(&mut std::io::Cursor::new(input), &token);
+        let hello = |t: &str| format!("{{\"rid\":1,\"op\":\"hello\",\"token\":\"{t}\"}}\n").into_bytes();
+
+        assert!(accept(hello(&token)).is_some());
+        assert!(accept(hello(&"ab".repeat(31))).is_none(), "wrong token");
+        assert!(accept(hello(&format!("{token}00"))).is_none(), "longer token");
+        assert!(accept(hello("")).is_none(), "empty token");
+        assert!(accept(format!("{{\"rid\":1,\"op\":\"list\",\"token\":\"{token}\"}}\n").into_bytes()).is_none(), "not a hello");
+        assert!(accept(b"{\"rid\":1,\"op\":\"hello\"}\n".to_vec()).is_none(), "missing token");
+        assert!(accept(b"not json\n".to_vec()).is_none(), "bad json");
+        assert!(accept(Vec::new()).is_none(), "end of stream");
+        let mut huge = hello(&token);
+        huge.splice(0..0, std::iter::repeat(b' ').take(MAX_FRAME));
+        assert!(accept(huge).is_none(), "oversize frame");
+    }
+
+    #[test]
+    fn sizes_must_be_sane() {
+        assert_eq!(size_of(&json!({"cols": 80, "rows": 24})), Some((80, 24)));
+        assert_eq!(size_of(&json!({"cols": 0, "rows": 24})), None);
+        assert_eq!(size_of(&json!({"cols": 80, "rows": 70000})), None);
+        assert_eq!(size_of(&json!({"cols": "80", "rows": 24})), None);
+        assert_eq!(size_of(&json!({"rows": 24})), None);
+    }
+}
