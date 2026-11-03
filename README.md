@@ -61,6 +61,10 @@ la respuesta está completa, así que una llamada al modelo aparece como «pensa
 herramienta) hasta que llega la respuesta, y una herramienta aparece en ejecución desde el momento en que se escribe su llamada.
 Define `AGENT_RADAR_GENTLE_SHELL_DIR` para vigilar otra carpeta.
 
+## Actividad nativa de Codex
+
+Inicia Radar y ejecuta `codex` en tu proyecto: las sesiones nuevas se detectan pasivamente, sin hooks ni configuración adicional. El historial existente no se reproduce. Se muestran prompts y respuestas nuevos, modelo y esfuerzo cuando están disponibles, y el fin del turno; no se infiere la salida del proceso. Consulta [Actividad de Codex](docs/codex-activity.md) para rutas y límites.
+
 ## Actividad nativa de OpenCode y Antigravity
 
 Inicia Radar y usa tus sesiones normales de la CLI; no hace falta ningún lanzador propio ni hooks.

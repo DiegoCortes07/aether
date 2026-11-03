@@ -8,6 +8,7 @@ pub mod opencode_process;
 pub mod opencode_session;
 pub mod opencode_watcher;
 pub mod codex_usage;
+pub mod codex_watcher;
 pub mod agy_usage;
 pub mod backfill;
 pub mod opencode_usage;
@@ -51,12 +52,14 @@ pub fn event_sink(store: Arc<EventStore>, emit: collector::Sink) -> collector::S
 struct NativeWorkers {
     agy: Arc<agy_watcher::AgyWatcher>,
     opencode: Arc<opencode_watcher::OpenCodeWatcher>,
+    codex: Arc<codex_watcher::CodexWatcher>,
     handles: Vec<std::thread::JoinHandle<()>>,
 }
 impl NativeWorkers {
     fn stop(&self) {
         self.agy.stop();
         self.opencode.stop();
+        self.codex.stop();
         opencode_usage::stop();
         agy_usage::stop();
     }
@@ -363,9 +366,11 @@ pub fn run() {
                 .map_err(|e| Box::<dyn std::error::Error>::from(e))?;
             let agy = agy_watcher::AgyWatcher::new(sink.clone(), capture_text.clone(), agy_watcher::default_roots());
             let opencode = opencode_watcher::OpenCodeWatcher::new(sink.clone(), capture_text.clone());
-            let mut native = NativeWorkers { agy, opencode, handles: Vec::new() };
+            let codex = codex_watcher::CodexWatcher::new(sink.clone(), codex_watcher::default_roots());
+            let mut native = NativeWorkers { agy, opencode, codex, handles: Vec::new() };
             native.handles.push(native.agy.spawn());
             native.handles.push(native.opencode.spawn());
+            native.handles.push(native.codex.spawn());
             if opencode_usage::ENABLED {
                 native.handles.push(opencode_usage::spawn(Arc::new(move |report| {
                     *oc_store.lock().unwrap() = report.clone();
@@ -499,10 +504,11 @@ mod tests {
         let sink: collector::Sink = Arc::new(|_| panic!("no synthetic activity"));
         let capture = Arc::new(AtomicBool::new(false));
         let agy = agy_watcher::AgyWatcher::new(sink.clone(), capture.clone(), vec![]);
-        let opencode = opencode_watcher::OpenCodeWatcher::new(sink, capture);
+        let opencode = opencode_watcher::OpenCodeWatcher::new(sink.clone(), capture);
+        let codex = codex_watcher::CodexWatcher::new(sink, vec![]);
         opencode.stop(); // No real CLI invocation in this lifecycle check.
-        let handles = vec![agy.spawn(), opencode.spawn()];
-        let mut owner = NativeWorkers { agy, opencode, handles };
+        let handles = vec![agy.spawn(), opencode.spawn(), codex.spawn()];
+        let mut owner = NativeWorkers { agy, opencode, codex, handles };
         owner.stop();
         std::thread::spawn(move || { owner.join(); assert!(owner.handles.is_empty()); }).join().unwrap();
     }
