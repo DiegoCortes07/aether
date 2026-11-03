@@ -3,7 +3,7 @@
 //! Dropping or closing the client only disconnects: sessions and the host keep running.
 
 use super::base64;
-use super::protocol::{self, HostInfo, ProgramInfo, SessionInfo, TermError, PROTOCOL_VERSION};
+use super::protocol::{self, ExpectedOwner, HostInfo, ProgramInfo, SessionInfo, TermError, PROTOCOL_VERSION};
 use super::win;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -192,6 +192,14 @@ impl TerminalClient {
             return Err(TermError::bad_request());
         }
         self.inner.request("write", json!({ "id": id, "data": data }), REQUEST_TIMEOUT).map(|_| ())
+    }
+
+    /// A separate operation makes older hosts reject rather than ignore the guard.
+    pub fn write_guarded(&self, id: &str, data: &str, owner: &ExpectedOwner) -> Result<(), TermError> {
+        if base64::decode(data).is_none() {
+            return Err(TermError::bad_request());
+        }
+        self.inner.request("write_guarded", json!({ "id": id, "data": data, "expectedOwner": owner }), REQUEST_TIMEOUT).map(|_| ())
     }
 
     pub fn write_bytes(&self, id: &str, data: &[u8]) -> Result<(), TermError> {

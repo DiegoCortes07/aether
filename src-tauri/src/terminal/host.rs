@@ -8,7 +8,7 @@
 use super::base64;
 use super::console;
 use super::protocol::{
-    self, HostInfo, ProgramInfo, Ring, SessionInfo, TermError, MAX_EXITED_SESSIONS, MAX_FRAME, MAX_LIVE_SESSIONS,
+    self, ExpectedOwner, HostInfo, ProgramInfo, Ring, SessionInfo, TermError, MAX_EXITED_SESSIONS, MAX_FRAME, MAX_LIVE_SESSIONS,
     OUTPUT_CHUNK, OUTPUT_INTERVAL_MS, PROTOCOL_VERSION, SCROLLBACK_BYTES,
 };
 use super::win::{self, InstanceLock, Job};
@@ -174,7 +174,22 @@ impl Session {
         }
     }
 
-    fn write_input(&self, data: &[u8]) -> Result<(), TermError> {
+    fn write_input(&self, data: &[u8], owner: Option<&ExpectedOwner>) -> Result<(), TermError> {
+        // Keep this lock through the write: output markers update runs under the same lock.
+        let _state = if let Some(owner) = owner {
+            let st = self.state.lock().unwrap();
+            let matches = st.alive && if self.program == console::PROGRAM_SHELL {
+                owner.run_id.as_deref().filter(|id| !id.is_empty()).is_some_and(|id| {
+                    st.runs.iter().rev().find(|r| r.running()).map_or(false, |r| {
+                        r.run_id.as_deref() == Some(id) && r.session_id.as_deref() == Some(owner.session_id.as_str())
+                    })
+                })
+            } else {
+                owner.run_id.is_none() && self.linked_session_id.as_deref() == Some(owner.session_id.as_str())
+            };
+            if !matches { return Err(TermError::not_found()); }
+            Some(st)
+        } else { None };
         let mut writer = self.writer.lock().unwrap();
         let w = writer.as_mut().ok_or_else(TermError::exited)?;
         w.write_all(data).and_then(|_| w.flush()).map_err(|_| TermError::io())
@@ -354,14 +369,18 @@ impl Host {
             }
             "list" => Ok(json!(self.list())),
             "spawn" => self.spawn(request),
-            "write" => {
+            "write" | "write_guarded" => {
                 let session = self.find(request)?;
+                let owner: Option<ExpectedOwner> = if op == "write_guarded" {
+                    Some(serde_json::from_value(request.get("expectedOwner").cloned().ok_or_else(TermError::bad_request)?)
+                        .map_err(|_| TermError::bad_request())?)
+                } else { None };
                 let data = request
                     .get("data")
                     .and_then(Value::as_str)
                     .and_then(base64::decode)
                     .ok_or_else(TermError::bad_request)?;
-                session.write_input(&data)?;
+                session.write_input(&data, owner.as_ref())?;
                 Ok(Value::Null)
             }
             "link" => {
@@ -600,7 +619,7 @@ impl Host {
             }
             if answer_dsr {
                 // Nobody else will answer: the start-up query, or no client is attached.
-                let _ = session.write_input(DSR_REPLY);
+                let _ = session.write_input(DSR_REPLY, None);
             }
         }
     }

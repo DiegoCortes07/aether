@@ -6,7 +6,7 @@
 
 use agent_radar_lib::terminal::base64;
 use agent_radar_lib::terminal::client::{ClientConfig, TermEvent, TerminalClient};
-use agent_radar_lib::terminal::protocol::{read_host_info, HostInfo};
+use agent_radar_lib::terminal::protocol::{read_host_info, ExpectedOwner, HostInfo};
 use agent_radar_lib::terminal::{host_file, ENV_ALLOW_TEST_SHELL, ENV_DIR, ENV_IDLE_MS, HOST_FLAG};
 use std::io::{Read, Write};
 use std::net::TcpStream;
@@ -263,11 +263,20 @@ fn a_console_reports_the_agents_run_inside_it_and_links_them_to_a_radar_session(
     client.link(&id, "radar-session-1").unwrap();
     assert_eq!(info(&client).linked_session_id.as_deref(), Some("radar-session-1"));
     assert_eq!(client.link(&id, "second").unwrap_err().code, "not_found", "one session per run");
+    let owner = ExpectedOwner { session_id: "radar-session-1".into(), run_id: run.run_id };
+    client.write_guarded(&id, &base64::encode(b"\x1b"), &owner).unwrap();
+    let wrong = ExpectedOwner { session_id: owner.session_id.clone(), run_id: Some("wrong-run".into()) };
+    assert_eq!(client.write_guarded(&id, &base64::encode(b"must-not-arrive"), &wrong).unwrap_err().code, "not_found");
 
     // When the agent exits, the link ends with it: the shell no longer runs that agent.
     wait_until("the run to end", Duration::from_secs(30), || info(&client).agents.iter().all(|r| r.ended_ms.is_some()));
     assert!(info(&client).linked_session_id.is_none());
     assert_eq!(info(&client).agents[0].session_id.as_deref(), Some("radar-session-1"), "the history keeps who it was");
+    assert_eq!(client.write_guarded(&id, &base64::encode(b"stale-must-not-arrive\r"), &owner).unwrap_err().code, "not_found");
+    client.write_bytes(&id, b"echo RAW-WRITE-OK\r").unwrap();
+    wait_until("raw write after run", Duration::from_secs(15), || output(&events, &id).contains("RAW-WRITE-OK"));
+    let seen = output(&events, &id);
+    assert!(!seen.contains("must-not-arrive"));
     client.kill(&id).unwrap();
 }
 

@@ -12,6 +12,12 @@ Radar (Tauri)  --TCP 127.0.0.1, token-->  terminal host  --ConPTY-->  cmd.exe ->
 
 Código: `src-tauri/src/terminal/` (`host.rs`, `client.rs`, `protocol.rs`, `commands.rs`, `win.rs`, `base64.rs`).
 
+## Abrir una consola
+
+En Terminales, elige **Consola**, selecciona o escribe la carpeta del proyecto y pulsa **Abrir consola**. Es la opción predeterminada cuando PowerShell está disponible; si no, siguen disponibles los lanzamientos directos instalados. Dentro de PowerShell, usa Tab para el menú de completado de `cd` y otros comandos (PSReadLine); la predicción del historial depende de la versión instalada.
+
+Escribe `claude`, `codex`, `agy` u `opencode` para ejecutar el agente en esa misma consola, no en otro proceso duplicado. El host observa marcadores de inicio y fin emitidos por las funciones envolventes de PowerShell. Una tarjeta solo se vincula si existe una coincidencia única del agente, posterior al inicio, en la misma carpeta cuando se conoce y sin otro vínculo; ante ambigüedad no se vincula. Al finalizar, termina el vínculo y la consola deja de presentarse como un agente activo. Alias, rutas directas a ejecutables y otras invocaciones que eviten las funciones envolventes pueden no producir marcadores ni vínculo.
+
 ## Ciclo de vida
 
 - El host es el mismo ejecutable iniciado como `agent-radar.exe --terminal-host`. `main.rs`
@@ -53,7 +59,8 @@ Los eventos llevan `ev` en su lugar. Los bytes de la terminal van en base64 (alf
 | `programs` | | `[{id, label, available, canResume}]`; `canResume` indica que `spawn` acepta `resume` para ese programa (un host anterior no lo envía: se lee como `false`) |
 | `list` | | `[{id, program, title, cwd, linkedSessionId, startedMs, alive, exitCode}]` |
 | `spawn` | `program, cwd, cols?, rows?, title?, resume?` | `{id, linkedSessionId}`; si se omiten las dimensiones, por defecto 120x32; las dimensiones explícitas deben ser enteros entre 2 y 1000. `resume` es el id de una sesión existente que el programa debe continuar (ver Modelo de seguridad); debe ser una cadena (`null` equivale a omitirlo) |
-| `write` | `id, data` (base64) | |
+| `write` | `id, data` (base64) | Entrada cruda de la vista, sin guardia |
+| `write_guarded` | `id, data, expectedOwner` | Escritura de tarjeta: comprueba sesión y, para consola, `runId` antes de enviar bytes |
 | `resize` | `id, cols, rows` (2..1000) | |
 | `kill` | `id` | termina todo el árbol de procesos; la sesión sigue listada como finalizada |
 | `attach` | `id` | evento `snapshot{id, data}` (historial de pantalla), luego eventos `output{id, data}` |
@@ -61,6 +68,12 @@ Los eventos llevan `ev` en su lugar. Los bytes de la terminal van en base64 (alf
 | `tail` | `id, lines` (<= 400) | `{lines: [...]}`: texto sin ANSI |
 | `forget` | `id` | descarta una sesión finalizada y su historial de pantalla (error `alive` si sigue en ejecución) |
 | `shutdown` | | el host sale si no hay sesiones en ejecución (`busy` en otro caso); una vez aceptado, los nuevos spawns se rechazan con `busy` |
+
+Cada ejecución de consola nueva lleva un `runId` opaco. La tarjeta exige ese campo y envía `expectedOwner` con `sessionId` y `runId`;
+para una terminal directa envía `sessionId`. El host valida y escribe bajo el bloqueo que actualiza las ejecuciones. El op separado
+hace que un host anterior rechace la solicitud en vez de ignorar la guardia; no hay degradación silenciosa. La vista xterm mantiene
+`write` sin guardia. La atomicidad cubre solo el estado observado por el host, no una transición del proceso aún no observada ni la
+aceptación del texto por el proceso.
 
 Eventos: `snapshot{id, data}`, `output{id, data}`, `exit{id, code}` y
 `sessions{sessions}` (la lista completa, tras cada spawn, salida y forget).
@@ -81,6 +94,7 @@ del proceso hijo.
 - Los frames de más de 1 MiB, o cualquier frame mal formado, cierran la conexión.
 - Los programas son una lista permitida que se resuelve dentro del host. La interfaz envía un id de programa, nunca una
   ruta ni argumentos:
+  - `shell` -> Windows PowerShell con PSReadLine y las funciones envolventes de los agentes; no admite `resume`.
   - `gentle-shell` -> `%SystemRoot%\System32\cmd.exe /d /c "%LOCALAPPDATA%\gentle-shell\bin\gentle-shell.cmd" -- --session-id <uuid v4>`;
     el uuid lo genera el host y se devuelve como `linkedSessionId`.
   - `claude` -> `claude.exe`; `codex` -> `codex.exe` o `codex.cmd`; `opencode` -> `opencode.exe` u `opencode.cmd`. El host los busca él
@@ -140,7 +154,7 @@ vigilaba. Un hilo lector reenvía los eventos como eventos de Tauri:
 | `term-list` | la lista completa de sesiones |
 
 Comandos: `term_programs`, `term_list`, `term_spawn{program, cwd, title?, cols?, rows?, resume?}`,
-`term_write{id, data}`, `term_resize{id, cols, rows}`, `term_kill{id}`, `term_forget{id}`,
+`term_write{id, data, expectedOwner?}`, `term_resize{id, cols, rows}`, `term_kill{id}`, `term_forget{id}`,
 `term_attach{id}`, `term_detach{id}`, `term_tail{id, lines?}`. Los errores son `{code, message}`.
 Los llamadores de Rust (el asistente) usan `TerminalClient::tail(id, lines)`.
 

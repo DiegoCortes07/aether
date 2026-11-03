@@ -2,7 +2,7 @@
 //! because the first call may have to start the host, and spawning waits for ConPTY.
 
 use super::client::{EventSink, Spawned, TerminalClient};
-use super::protocol::{ProgramInfo, SessionInfo, TermError};
+use super::protocol::{ExpectedOwner, ProgramInfo, SessionInfo, TermError};
 use std::sync::Arc;
 use tauri::{AppHandle, Emitter, State};
 
@@ -54,8 +54,11 @@ pub async fn term_spawn(
 }
 
 #[tauri::command]
-pub async fn term_write(id: String, data: String, state: State<'_, TerminalState>) -> Result<(), TermError> {
-    blocking(&state, move |c| c.write(&id, &data)).await
+pub async fn term_write(id: String, data: String, expected_owner: Option<ExpectedOwner>, state: State<'_, TerminalState>) -> Result<(), TermError> {
+    blocking(&state, move |c| match expected_owner {
+        Some(owner) => c.write_guarded(&id, &data, &owner),
+        None => c.write(&id, &data),
+    }).await
 }
 
 #[tauri::command]

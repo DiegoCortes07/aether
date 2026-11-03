@@ -26,6 +26,8 @@ const MAX_SESSION_ID: usize = 200;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AgentRun {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<String>,
     pub agent: String,
     pub cwd: String,
     pub started_ms: u64,
@@ -120,7 +122,7 @@ pub fn apply_marker(runs: &mut Vec<AgentRun>, marker: Marker, now_ms: u64) {
             for run in runs.iter_mut().filter(|r| r.running() && r.agent == agent) {
                 run.ended_ms = Some(now_ms);
             }
-            runs.push(AgentRun { agent, cwd, started_ms: now_ms, ended_ms: None, session_id: None });
+            runs.push(AgentRun { run_id: Some(uuid::Uuid::new_v4().to_string()), agent, cwd, started_ms: now_ms, ended_ms: None, session_id: None });
             if runs.len() > MAX_RUNS {
                 runs.remove(0);
             }

@@ -9,10 +9,6 @@ use crate::terminal::console::AgentRun;
 use crate::terminal::protocol::SessionInfo;
 use std::collections::{HashMap, HashSet};
 
-/// A session counts as started by the run when its first event is no earlier than this before the run's start
-/// (clocks of the host and of the agent's own timestamps are not identical).
-const SLACK_MS: u64 = 3_000;
-
 fn agent_of(name: &str) -> Option<Agent> {
     match name {
         "claude" => Some(Agent::Claude),
@@ -35,7 +31,10 @@ struct Seen {
 /// `(console id, Radar session id)` pairs that can be linked now.
 pub fn console_links(list: &[SessionInfo], events: &[AgentEvent]) -> Vec<(String, String)> {
     // Sessions that already belong to some run (running or finished) are never offered again.
-    let taken: HashSet<&str> = list.iter().flat_map(|s| s.agents.iter()).filter_map(|r| r.session_id.as_deref()).collect();
+    let taken: HashSet<&str> = list.iter().flat_map(|s| {
+        s.agents.iter().filter_map(|r| r.session_id.as_deref())
+            .chain((s.program != crate::terminal::console::PROGRAM_SHELL).then_some(s.linked_session_id.as_deref()).flatten())
+    }).collect();
     let waiting: Vec<(&SessionInfo, &AgentRun)> = list
         .iter()
         .filter(|s| s.alive && s.program == crate::terminal::console::PROGRAM_SHELL)
@@ -61,7 +60,7 @@ pub fn console_links(list: &[SessionInfo], events: &[AgentEvent]) -> Vec<(String
     let fits = |run: &AgentRun, agent: Agent, session: &(Agent, &str)| -> bool {
         let Some(s) = seen.get(session) else { return false };
         session.0 == agent
-            && s.first_ts + SLACK_MS >= run.started_ms
+            && s.first_ts >= run.started_ms
             && s.project.as_deref().map_or(true, |p| norm(p) == norm(&run.cwd))
     };
 
@@ -94,7 +93,7 @@ mod tests {
     use crate::model::Kind;
 
     fn run(agent: &str, cwd: &str, started_ms: u64) -> AgentRun {
-        AgentRun { agent: agent.into(), cwd: cwd.into(), started_ms, ended_ms: None, session_id: None }
+        AgentRun { run_id: Some("test-run".into()), agent: agent.into(), cwd: cwd.into(), started_ms, ended_ms: None, session_id: None }
     }
 
     fn console(id: &str, runs: Vec<AgentRun>) -> SessionInfo {
@@ -126,6 +125,23 @@ mod tests {
             event(Agent::Claude, "other-folder", Some("C:\\Work\\elsewhere"), 10_500),
             event(Agent::Claude, "older", Some("C:\\Work\\app"), 2_000),
         ];
+        assert!(console_links(&list, &events).is_empty());
+    }
+
+    #[test]
+    fn a_session_even_one_millisecond_before_the_run_is_not_linked() {
+        let list = [console("c1", vec![run("claude", "C:\\w", 10_000)])];
+        let events = [event(Agent::Claude, "early", Some("C:\\w"), 9_999)];
+        assert!(console_links(&list, &events).is_empty());
+    }
+
+    #[test]
+    fn a_session_bound_to_a_direct_terminal_is_not_linked() {
+        let mut direct = console("direct", vec![]);
+        direct.program = "claude".into();
+        direct.linked_session_id = Some("already-bound".into());
+        let list = [console("c1", vec![run("claude", "C:\\w", 10_000)]), direct];
+        let events = [event(Agent::Claude, "already-bound", Some("C:\\w"), 10_001)];
         assert!(console_links(&list, &events).is_empty());
     }
 
