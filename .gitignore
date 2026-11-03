@@ -14,3 +14,4 @@ src-tauri/icons/ios/
 
 # Local test harnesses and generated acceptance fixtures.
 /.tmp/
+/.playwright-mcp/

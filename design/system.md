@@ -19,6 +19,7 @@ Source: `ui/style.css`, `:root` and `:root[data-theme="dark"]`.
 | --codex | #1b8265 | #45c9a0 | Codex identity |
 | --opencode | #2a5cc4 | #78a2ff | OpenCode identity, focus |
 | --agy | #7448bc | #b794ff | AGY / AI explanation identity |
+| --gentle-rose | #d98da5 | #efacc1 | Gentle Shell source edge and rail (`ui/style.css`) |
 | --k-run | #b45309 | #f2b25a | Shell operations |
 | --k-read | #1d6bb8 | #7db4ff | Reads |
 | --k-write | #17803f | #58d68d | Writes |
@@ -35,6 +36,7 @@ Source: `ui/style.css`, font declarations and root variables.
 - Product sans: `"Instrument Sans", "Segoe UI", system-ui, sans-serif`.
 - Narrative serif: `"Source Serif 4", Georgia, serif`.
 - Operations mono: `"Geist Mono", ui-monospace, Consolas, monospace`.
+- Pixel face (labels, counters, brand only): `"Silkscreen", "Segoe UI", system-ui, sans-serif`, bundled in `ui/fonts` (SIL OFL, `silkscreen-OFL.txt`). It is the one font exception for the retro layer; body text never uses it.
 - Standalone artboards must use **system-only fallbacks**: `"Segoe UI", system-ui, sans-serif`; `Georgia, serif`; `ui-monospace, Consolas, monospace`. No font loading.
 - Existing sizes: body 14px/1.45; topbar brand 15px/600; card identity 13px/600; section label 10px/600 uppercase; metadata 11–12.5px; narrative14.5px/1.55; terminal13px; assistant13px.
 
@@ -63,7 +65,8 @@ Radar is an interface for watching models work, so every visual decision should 
 | Element | Metaphor | Rendering |
 |---|---|---|
 | Session | A thread in `git log --graph` | One vertical rail per session in the agent colour; a node per step (Sent filled, others hollow) |
-| Sub-agent | A branch | Forks off the parent rail with a rounded elbow; shown as one collapsed line (`<details>`), opens to its own card; `merged 0` when it finishes |
+| Sub-agent | A branch | Forks off the parent rail with a rounded elbow; shown as one collapsed line (`<details>`), opens to editor-like tabs (`⑂ Respuesta`, `● Enviado n`, `⎇ Subagentes n`, `± Archivos n`) showing one section at a time in a box that scrolls on its own; the chosen tab survives redraws; `merged 0` when it finishes |
+| Earlier turn | A `git log --oneline` line | Inside `N turnos anteriores`, one `<details>` per turn: `#2 14:02 prompt… · 3 herramientas` and the last reply under it; each opens on its own |
 | State | An exit code | Glyph + word, always: `…` working, `?` needs you, `–` idle, `0` finished, `1` failed |
 | Quota window | A CLI progress bar | 20 segments, ink for used, rule for left, hatched amber up to the forecast, `▲ forecast: runs out before reset`, `resets in <b>2h 14m</b>` |
 | Quota reset | A cron tick | `↻` marker on a 24 h line with a "now" cursor; only resets that fall inside the day |
@@ -80,6 +83,8 @@ Never mix layers. Neutral paper and ink carry everything else.
 Meters and surfaces are ink and rule, not an identity colour; amber only means attention or forecast.
 
 ## Character contract
+Gentle Shell source sessions use a 12×12 crisp rose sprite with fixed petal and leaf colours in `ui/style.css`; source identity takes precedence over the provider sprite without changing provider metadata. Native aggregate Columns headers remain provider identities. State labels and operation colours remain independent.
+
 Characters are decorative (`aria-hidden`) and redundant with the state text.
 - **Grid**: 12×8 pixels, drawn crisp. Sizes: `lg` 6px/pixel (card header), `md` 4px (columns, matrix), `sm` 3px (sub-agent). Existing app sprites use 3/2/4px; the prototype scales are proposals.
 - **Family**: one shared body (8 wide, 2 feet). Only the crest on row 0 identifies the agent: Claude twin ears, Codex flat cap, OpenCode wide ears, Antigravity antenna.
@@ -110,5 +115,23 @@ Three block kinds, so the output reads like a log with comments, not a chat:
 - Sharing stays explicit: the checkbox lists what would be sent and nothing is sent until ticked.
 - `?` on a focused session card opens Ask for it.
 
+## Retro layer (subtle)
+Prototype: `design/retro-branches/01-retro-thread.html`. Implemented at the end of `ui/style.css` and in `ui/app.js`; tests in `ui/retro.test.cjs`. It changes shape and rhythm, never colour or meaning.
+- **Frame**: session cards, buttons and the view selector use a one-step notched corner (2px for controls, 4px for cards) instead of a radius; buttons have a 2px lower lip that disappears when pressed. Clipping removes outer glows.
+- **Pixel face**: Silkscreen 9–14px for zone labels, side-panel titles, brand and the counters. Never for sentences.
+- **Git in the card**: `HEAD → project` in the header (identity colour only), a 7-hex hash at the end of each turn header, and a decorative `+++--` diff bar per touched file (the numbers stay in the chip).
+- **Status strip**: `… working · ? needs you · 0 finished · 1 failed` counters (glyph + word + number) and a 5-line `git log --graph` minimap under the top bar.
+- **Motion in steps**: entrances, branch elbow, meter fill and the view wipe use `steps()`; a finished branch merges back once (character runs to the rail). Everything stops under reduced motion; none of it carries information.
+- **Colour layers unchanged**: HEAD and rail use identity; counters use state; the `+` of the diff uses operation (`--k-write`); the `-` is ink at reduced opacity, not red, because red means failure.
+
 ## Artboard self-check
 Every artboard must contain only the color tokens above, their transparent/color-mix derivations, and system font families above. No external assets or network/model calls. Check light/dark palettes, keyboard focus, labels, reduced-motion handling, and visible prototype disclosure.
+
+## AETHER screen
+Implemented in `ui/aether.js` (DOM) and `ui/aether-render.js` (canvas); tests in `ui/aether.test.cjs`. A game HUD over a code universe, inside the same rules as the rest of the app.
+- **Agents are their characters**: the canvas paints the same 12×8 sprites as `.mascot` (crest per agent, Gentle Shell rose) on a spawn pad, with the pose rules above (idle closes the eyes, failed turns them red, finished adds a sparkle). Sub-agents orbit as the same character, small, in the parent's colour.
+- **State as exit code** on every tag and in the party: `… trabajando`, `? esperándote`, `– en reposo`, `0 terminado`, `1 fallido`. The header counters use the same glyphs.
+- **Code layer**: dot matrix, retro floor, target brackets with `sys://aether` readouts, orbit rings labelled as comments (`// trabajando`), and a ring of source around the entity (`aether.estado = "pensando"; …`) whose cursor sweeps it. All of it stops under reduced motion.
+- **Party** (left): one member per agent; one opens at a time (facts, sub-agents as a `├─` tree, "Preguntar a AETHER" fills the bar and sends nothing). Opening a member or clicking its body on the canvas puts the same target lock on it.
+- **Log** (`git log --aether`, right): one `<details>` per exchange with a 7-hex hash, the question and how it ended (`✓ ✕ ? ⚠ …`); the latest starts open, what the user opens or closes stays so; steps (notes, tool calls) fold into `N pasos · M fallaron`, open while AETHER works; an error that answers the user is never folded. Log and settings never cover each other; the universe re-centres in the width the panels leave free.
+- **Frame**: notched glass panels (`--notch-2`/`--notch-4`), Silkscreen for labels and counters only, mono for anything that reads as code, serif for what AETHER says.
