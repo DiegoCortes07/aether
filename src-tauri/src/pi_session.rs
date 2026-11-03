@@ -30,6 +30,52 @@ pub fn agent_for_provider(provider: &str) -> Option<Agent> {
     }
 }
 
+/// Infers the agent family from a `provider/model` or well-known model identifier when the
+/// session transcript has not yet emitted a `model_change` or `assistant` line.
+pub fn agent_for_model(model: &str) -> Option<Agent> {
+    let trimmed = model.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some((prov, _)) = trimmed.split_once('/') {
+        if let Some(a) = agent_for_provider(prov) {
+            return Some(a);
+        }
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("gpt-")
+        || lower.starts_with("o1-")
+        || lower.starts_with("o3-")
+        || lower.starts_with("o4-")
+        || lower.contains("codex")
+    {
+        Some(Agent::Codex)
+    } else if lower.starts_with("claude-") || lower.starts_with("anthropic") {
+        Some(Agent::Claude)
+    } else if lower.starts_with("gemini-") || lower.starts_with("google") {
+        Some(Agent::Agy)
+    } else {
+        None
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct SpawnHint {
+    pub call_id: Option<String>,
+    pub agent: Option<String>,
+    pub cwd: Option<String>,
+    pub ts: u64,
+    pub active: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ProvisionalLineage {
+    pub parent_session_id: String,
+    pub provider: Option<String>,
+    pub model: Option<String>,
+    pub agent: Option<String>,
+}
+
 pub struct PiParser {
     fallback_session: String,
     session_id: Option<String>,
@@ -40,6 +86,8 @@ pub struct PiParser {
     starts: HashMap<String, u64>,
     actor: Option<String>,
     lineage: Option<Lineage>,
+    provisional: Option<ProvisionalLineage>,
+    spawns: Vec<SpawnHint>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize)]
@@ -58,6 +106,56 @@ impl PiParser {
         self.session_id.as_deref()
     }
 
+    pub fn cwd(&self) -> Option<&str> {
+        self.cwd.as_deref()
+    }
+
+    pub fn provider(&self) -> Option<&str> {
+        self.provider.as_deref()
+    }
+
+    pub fn model(&self) -> Option<&str> {
+        self.model.as_deref()
+    }
+
+    pub fn is_subagent(&self) -> bool {
+        self.actor.is_some()
+    }
+
+    pub(crate) fn spawns(&self) -> &[SpawnHint] {
+        &self.spawns
+    }
+
+    pub(crate) fn has_lineage(&self) -> bool {
+        self.lineage.is_some()
+    }
+
+    pub(crate) fn parent_session_id(&self) -> Option<&str> {
+        self.lineage
+            .as_ref()
+            .map(|l| l.parent_session_id.as_str())
+            .or_else(|| self.provisional.as_ref().map(|p| p.parent_session_id.as_str()))
+    }
+
+    pub(crate) fn effective_provider(&self) -> Option<&str> {
+        self.provider
+            .as_deref()
+            .or_else(|| self.provisional.as_ref().and_then(|p| p.provider.as_deref()))
+    }
+
+    pub(crate) fn set_provisional(&mut self, prov: ProvisionalLineage) {
+        if self.lineage.is_some() {
+            return;
+        }
+        let Some(session) = self.session_id.as_deref() else {
+            return;
+        };
+        if session.is_empty() || session == prov.parent_session_id {
+            return;
+        }
+        self.provisional = Some(prov);
+    }
+
     pub fn new(fallback_session: &str) -> Self {
         Self {
             fallback_session: fallback_session.to_owned(),
@@ -69,6 +167,8 @@ impl PiParser {
             starts: HashMap::new(),
             actor: None,
             lineage: None,
+            provisional: None,
+            spawns: Vec::new(),
         }
     }
 
@@ -79,11 +179,38 @@ impl PiParser {
         self
     }
 
+    fn resolved_agent_with(&self, candidate_lineage: Option<&Lineage>) -> Option<Agent> {
+        self.provider
+            .as_deref()
+            .and_then(agent_for_provider)
+            .or_else(|| {
+                candidate_lineage
+                    .or(self.lineage.as_ref())
+                    .and_then(|l| agent_for_model(&l.model))
+            })
+            .or_else(|| {
+                self.provisional.as_ref().and_then(|p| {
+                    p.provider
+                        .as_deref()
+                        .and_then(agent_for_provider)
+                        .or_else(|| p.model.as_deref().and_then(agent_for_model))
+                })
+            })
+    }
+
     pub(crate) fn enrich_lineage(&self, ev: &mut AgentEvent) {
         if let Some(task) = &self.lineage {
             ev.parent_session_id = Some(task.parent_session_id.clone());
             ev.actor = Some(task.agent.clone());
             ev.actor_id = Some(task.id.clone());
+            if ev.model.is_none() {
+                ev.model = self.reported_model();
+            }
+        } else if let Some(prov) = &self.provisional {
+            ev.parent_session_id = Some(prov.parent_session_id.clone());
+            if let Some(agent) = &prov.agent {
+                ev.actor = Some(agent.clone());
+            }
             if ev.model.is_none() {
                 ev.model = self.reported_model();
             }
@@ -95,7 +222,7 @@ impl PiParser {
         let session = self.session_id.as_deref()?;
         if session.is_empty() || session.len() > 160 || session.chars().any(char::is_control)
             || session == lineage.parent_session_id || self.lineage.is_some()
-            || self.provider.as_deref().and_then(agent_for_provider).is_none()
+            || self.resolved_agent_with(Some(lineage)).is_none()
         {
             return None;
         }
@@ -140,7 +267,7 @@ impl PiParser {
 
     /// A new event for the current provider, or None when the provider is unknown.
     fn event(&self, ts: u64, kind: Kind) -> Option<AgentEvent> {
-        let agent = agent_for_provider(self.provider.as_deref()?)?;
+        let agent = self.resolved_agent_with(None)?;
         let session = self.session_id.as_deref().unwrap_or(&self.fallback_session);
         let mut ev = AgentEvent::new(agent, session, ts, kind);
         ev.project = self.cwd.clone();
@@ -151,7 +278,10 @@ impl PiParser {
     }
 
     fn reported_model(&self) -> Option<String> {
-        self.model.clone().or_else(|| self.lineage.as_ref().map(|t| t.model.clone()).filter(|s| !s.is_empty()))
+        self.model
+            .clone()
+            .or_else(|| self.lineage.as_ref().map(|t| t.model.clone()).filter(|s| !s.is_empty()))
+            .or_else(|| self.provisional.as_ref().and_then(|p| p.model.clone()).filter(|s| !s.is_empty()))
     }
 
     fn model_call_started(&self, ts: u64) -> Option<AgentEvent> {
@@ -204,7 +334,7 @@ impl PiParser {
                     let text = b.get("text").and_then(Value::as_str).unwrap_or("");
                     if let Some(mut ev) = self.event(ts, Kind::Message) {
                         ev.model = self.reported_model();
-        ev.effort = self.effort.clone();
+                        ev.effort = self.effort.clone();
                         if capture_text {
                             ev.text = Some(truncate(text, MAX_TEXT_CHARS));
                         } else {
@@ -214,9 +344,33 @@ impl PiParser {
                     }
                 }
                 Some("toolCall") => {
+                    let name = str_at(b, "/name");
+                    let id = str_at(b, "/id");
+                    if name.as_deref() == Some("subagent_run") {
+                        let agent = b
+                            .pointer("/arguments/agent")
+                            .and_then(Value::as_str)
+                            .filter(|a| !a.is_empty() && a.len() <= 80 && !a.chars().any(char::is_control))
+                            .map(str::to_owned);
+                        let spawn_cwd = b
+                            .pointer("/arguments/workspace_root")
+                            .or_else(|| b.pointer("/arguments/repository_root"))
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_owned);
+                        if self.spawns.len() >= 64 {
+                            self.spawns.remove(0);
+                        }
+                        self.spawns.push(SpawnHint {
+                            call_id: id.clone(),
+                            agent,
+                            cwd: spawn_cwd,
+                            ts,
+                            active: true,
+                        });
+                    }
                     if let Some(mut ev) = self.event(ts, Kind::ToolStart) {
-                        let id = str_at(b, "/id");
-                        ev.tool = str_at(b, "/name").map(|n| capitalize(&n));
+                        ev.tool = name.map(|n| capitalize(&n));
                         ev.detail = b.get("arguments").and_then(describe_args);
                         ev.status = Some(Status::Pending);
                         ev.call_id = id.clone();
@@ -252,6 +406,13 @@ impl PiParser {
     fn on_tool_result(&mut self, v: &Value, ts: u64) -> Vec<AgentEvent> {
         let mut out = Vec::new();
         let id = str_at(v, "/message/toolCallId");
+        if let Some(ref call_id) = id {
+            for s in &mut self.spawns {
+                if s.call_id.as_deref() == Some(call_id.as_str()) {
+                    s.active = false;
+                }
+            }
+        }
         if let Some(mut ev) = self.event(ts, Kind::ToolEnd) {
             ev.tool = str_at(v, "/message/toolName").map(|n| capitalize(&n));
             let failed = v.pointer("/message/isError").and_then(Value::as_bool) == Some(true);
@@ -523,5 +684,27 @@ mod tests {
         let l = assistant_line(T0, "toolUse", json!([{"type":"toolCall","id":"c","name":"bash","arguments":{"command":"z".repeat(500)}}]));
         let evs = p.parse_line(&l, 0, false);
         assert!(evs[1].detail.clone().unwrap().chars().count() <= 160);
+    }
+
+    #[test]
+    fn subagent_without_model_change_emits_initial_prompt_via_provisional_lineage() {
+        let mut p = PiParser::new("child-file").with_actor("subagent");
+        p.parse_line(&json!({"type":"session","id":"child-1","timestamp":T0,"cwd":"C:/work/proj"}).to_string(), 0, false);
+        p.set_provisional(ProvisionalLineage {
+            parent_session_id: "parent-1".to_owned(),
+            provider: Some("openai-codex".to_owned()),
+            model: Some("gpt-5.3-codex".to_owned()),
+            agent: Some("explore".to_owned()),
+        });
+        let evs = p.parse_line(&user_line(T0), 0, true);
+        assert_eq!(kinds(&evs), vec![Kind::Prompt, Kind::ModelCall]);
+        assert!(evs.iter().all(|e| {
+            e.agent == Agent::Codex
+                && e.session_id == "child-1"
+                && e.parent_session_id.as_deref() == Some("parent-1")
+                && e.actor.as_deref() == Some("explore")
+        }));
+        assert_eq!(evs[1].status, Some(Status::Pending));
+        assert_eq!(evs[1].model.as_deref(), Some("gpt-5.3-codex"));
     }
 }

@@ -3,8 +3,8 @@
 
 use crate::collector::{now_ms, Sink};
 use crate::linefeed::Cursor;
-use crate::pi_session::{Lineage, PiParser};
-use std::collections::HashMap;
+use crate::pi_session::{agent_for_provider, Lineage, PiParser, ProvisionalLineage, SpawnHint};
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -35,15 +35,113 @@ fn stem_session(path: &Path) -> Option<&str> {
     path.file_stem()?.to_str()?.rsplit('_').next()
 }
 
+#[derive(Clone, Default)]
+struct LineageIndex {
+    valid: HashMap<PathBuf, Lineage>,
+    rejected: HashSet<PathBuf>,
+}
+
+#[derive(Clone)]
+struct ParentCandidate {
+    session_id: String,
+    cwd: Option<String>,
+    provider: Option<String>,
+    model: Option<String>,
+    is_subagent: bool,
+    last_growth_ms: u64,
+    spawns: Vec<SpawnHint>,
+}
+
+fn norm_cwd(s: &str) -> String {
+    s.trim().replace('\\', "/").trim_end_matches('/').to_ascii_lowercase()
+}
+
+fn same_or_child_cwd(child: &str, parent: &str) -> bool {
+    let c = norm_cwd(child);
+    let p = norm_cwd(parent);
+    !c.is_empty()
+        && !p.is_empty()
+        && (c == p
+            || c.strip_prefix(&p)
+                .is_some_and(|rest| rest.starts_with('/') || rest.starts_with("-worktrees/")))
+}
+
+fn resolve_provisional(parser: &PiParser, candidates: &[ParentCandidate]) -> Option<ProvisionalLineage> {
+    if !parser.is_subagent() || parser.has_lineage() {
+        return None;
+    }
+    let child_id = parser.session_id()?;
+    if !safe_id(child_id) {
+        return None;
+    }
+    let child_cwd = parser.cwd();
+
+    // Tier 1: explicit `subagent_run` call in a parent session.
+    let mut best_spawn: Option<(&ParentCandidate, &SpawnHint, bool)> = None;
+    for c in candidates {
+        if c.session_id == child_id {
+            continue;
+        }
+        for hint in &c.spawns {
+            let cwd_match = child_cwd.is_some_and(|cc| {
+                hint.cwd.as_deref().is_some_and(|hc| same_or_child_cwd(cc, hc))
+                    || c.cwd.as_deref().is_some_and(|pc| same_or_child_cwd(cc, pc))
+            });
+            if !cwd_match && !hint.active {
+                continue;
+            }
+            let replace = match best_spawn {
+                None => true,
+                Some((prev_c, prev_h, prev_cwd_match)) => {
+                    (cwd_match, hint.active, hint.ts, c.last_growth_ms)
+                        > (prev_cwd_match, prev_h.active, prev_h.ts, prev_c.last_growth_ms)
+                }
+            };
+            if replace {
+                best_spawn = Some((c, hint, cwd_match));
+            }
+        }
+    }
+    if let Some((c, hint, _)) = best_spawn {
+        return Some(ProvisionalLineage {
+            parent_session_id: c.session_id.clone(),
+            provider: c.provider.clone(),
+            model: c.model.clone(),
+            agent: hint.agent.clone(),
+        });
+    }
+
+    // Tier 2: active main session in the same working directory, or the sole active main session.
+    let main_candidates: Vec<&ParentCandidate> = candidates
+        .iter()
+        .filter(|c| !c.is_subagent && c.session_id != child_id)
+        .collect();
+    let best_main = child_cwd
+        .and_then(|cc| {
+            main_candidates
+                .iter()
+                .copied()
+                .filter(|c| c.cwd.as_deref().is_some_and(|pc| same_or_child_cwd(cc, pc)))
+                .max_by_key(|c| c.last_growth_ms)
+        })
+        .or_else(|| (main_candidates.len() == 1).then(|| main_candidates[0]))?;
+    Some(ProvisionalLineage {
+        parent_session_id: best_main.session_id.clone(),
+        provider: best_main.provider.clone(),
+        model: best_main.model.clone(),
+        agent: None,
+    })
+}
+
 pub struct PiWatcher {
     sink: Sink,
     capture_text: Arc<AtomicBool>,
     roots: Vec<PathBuf>,
     started_ms: u64,
     files: Mutex<HashMap<PathBuf, Followed>>,
-    lineage: Mutex<HashMap<PathBuf, Lineage>>,
+    lineage: Mutex<LineageIndex>,
     /// Sessions whose history should be shown although their files predate Radar (Radar-hosted terminals).
-    replay: Mutex<std::collections::HashSet<String>>,
+    replay: Mutex<HashSet<String>>,
 }
 
 /// `~/.gentle-shell/agent/{sessions,gentle-agents/sessions}`; the base folder can be overridden
@@ -103,9 +201,9 @@ fn safe_id(s: &str) -> bool {
     !s.is_empty() && s.len() <= 160 && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
 }
 
-fn task_lineage(roots: &[PathBuf]) -> HashMap<PathBuf, Lineage> {
+fn task_lineage(roots: &[PathBuf]) -> LineageIndex {
     let mut out = HashMap::new();
-    let mut conflicts = std::collections::HashSet::new();
+    let mut conflicts = HashSet::new();
     for root in roots {
         // Only the exact Gentle Agents session root authorizes its sibling task directory.
         if root.file_name().and_then(|s| s.to_str()) != Some("sessions") { continue; }
@@ -123,20 +221,26 @@ fn task_lineage(roots: &[PathBuf]) -> HashMap<PathBuf, Lineage> {
             let Ok(file) = std::fs::File::open(&path) else { continue; };
             let Ok(stored) = serde_json::from_reader::<_, StoredMetadata>(std::io::BufReader::new(std::io::Read::take(file, 256 * 1024 + 1))) else { continue; };
             let task = stored.task;
+            let target = Path::new(&task.session_path);
+            let canon_target = if target.is_absolute() { target.canonicalize().ok() } else { None };
             if !safe_id(&task.id) || !safe_id(&task.parent_session_id)
                 || path.file_stem().and_then(|s| s.to_str()) != Some(task.id.as_str())
                 || task.agent.is_empty() || task.agent.len() > 80 || task.agent.chars().any(char::is_control)
-                || task.model.len() > 256 { continue; }
-            let target = Path::new(&task.session_path);
-            if !target.is_absolute() { continue; }
-            let Ok(target) = target.canonicalize() else { continue; };
-            if !target.starts_with(&scope) || target.extension().and_then(|s| s.to_str()) != Some("jsonl") { continue; }
+                || task.model.len() > 256 {
+                if let Some(t) = canon_target { conflicts.insert(t); }
+                continue;
+            }
+            let Some(target) = canon_target else { continue; };
+            if !target.starts_with(&scope) || target.extension().and_then(|s| s.to_str()) != Some("jsonl") {
+                conflicts.insert(target);
+                continue;
+            }
             if out.contains_key(&target) { conflicts.insert(target.clone()); }
             out.insert(target, task);
         }
     }
-    for path in conflicts { out.remove(&path); }
-    out
+    for path in &conflicts { out.remove(path); }
+    LineageIndex { valid: out, rejected: conflicts }
 }
 
 impl PiWatcher {
@@ -152,8 +256,8 @@ impl PiWatcher {
             roots,
             started_ms,
             files: Mutex::new(HashMap::new()),
-            lineage: Mutex::new(HashMap::new()),
-            replay: Mutex::new(std::collections::HashSet::new()),
+            lineage: Mutex::new(LineageIndex::default()),
+            replay: Mutex::new(HashSet::new()),
         })
     }
 
@@ -164,11 +268,11 @@ impl PiWatcher {
         self.replay.lock().unwrap().extend(session_ids);
     }
 
-    fn emit_history(&self, path: &Path, f: &mut Followed, capture: bool, task: Option<&Lineage>, now: u64) {
+    fn emit_history(&self, path: &Path, history_until: u64, capture: bool, task: Option<&Lineage>, now: u64) {
         use std::io::Read;
         let mut bytes = Vec::new();
         let Ok(file) = std::fs::File::open(path) else { return; };
-        if file.take(f.history_until.min(MAX_REPLAY_BYTES)).read_to_end(&mut bytes).is_err() { return; }
+        if file.take(history_until.min(MAX_REPLAY_BYTES)).read_to_end(&mut bytes).is_err() { return; }
         // Only complete lines: a trailing fragment belongs to what is followed live.
         let end = bytes.iter().rposition(|b| *b == b'\n').map_or(0, |i| i + 1);
         let fallback = path.file_stem().and_then(|s| s.to_str()).unwrap_or("session").to_owned();
@@ -243,30 +347,102 @@ impl PiWatcher {
         files.retain(|path, f| now.saturating_sub(f.last_growth_ms) < DROP_AFTER_MS
             || stem_session(path).is_some_and(|id| replay.contains(id))
             || f.parser.session_id().is_some_and(|id| replay.contains(id)));
-        for (path, f) in files.iter_mut() {
-            let task = path.canonicalize().ok().and_then(|p| lineage.get(&p));
-            if !f.replayed && f.history_until > 0 && !replay.is_empty()
-                && (stem_session(path).is_some_and(|s| replay.contains(s)) || f.parser.session_id().is_some_and(|s| replay.contains(s))) {
-                f.replayed = true;
-                self.emit_history(path, f, capture, task, now);
-            }
-            if let Some(update) = task.and_then(|t| f.parser.attach_lineage(t, now)) {
-                (self.sink)(update);
-            }
-            let poll = f.cursor.poll(path);
-            if poll.grew {
-                f.last_growth_ms = now;
-            }
-            for line in poll.lines.iter().filter(|l| interesting(l)) {
-                let events = f.parser.parse_line(line, now, capture);
+
+        // Poll main sessions before sub-agents so a parent's `subagent_run` call and provider
+        // are observed before its newly spawned child `.jsonl` parses its first prompt line.
+        let mut order: Vec<PathBuf> = files.keys().cloned().collect();
+        order.sort_by_key(|p| files.get(p).is_some_and(|f| f.parser.is_subagent()));
+
+        for path in order {
+            let candidates: Vec<ParentCandidate> = files
+                .iter()
+                .filter(|(other_p, _)| *other_p != &path)
+                .filter_map(|(_, other_f)| {
+                    let sid = other_f.parser.session_id()?.to_owned();
+                    let prov = other_f.parser.effective_provider().map(str::to_owned);
+                    prov.as_deref().and_then(agent_for_provider)?;
+                    Some(ParentCandidate {
+                        session_id: sid,
+                        cwd: other_f.parser.cwd().map(str::to_owned),
+                        provider: prov,
+                        model: other_f.parser.model().map(str::to_owned),
+                        is_subagent: other_f.parser.is_subagent(),
+                        last_growth_ms: other_f.last_growth_ms,
+                        spawns: other_f.parser.spawns().to_vec(),
+                    })
+                })
+                .collect();
+
+            let canon = path.canonicalize().ok();
+            let task = canon.as_ref().and_then(|p| lineage.valid.get(p));
+            let rejected = canon.as_ref().is_some_and(|p| lineage.rejected.contains(p));
+            let mut pending = Vec::new();
+            let mut parent_id: Option<String> = None;
+
+            {
+                let Some(f) = files.get_mut(&path) else { continue; };
+                if !f.replayed && f.history_until > 0 && !replay.is_empty()
+                    && (stem_session(&path).is_some_and(|s| replay.contains(s)) || f.parser.session_id().is_some_and(|s| replay.contains(s))) {
+                    f.replayed = true;
+                    let until = f.history_until;
+                    self.emit_history(&path, until, capture, task, now);
+                }
                 if let Some(update) = task.and_then(|t| f.parser.attach_lineage(t, now)) {
-                    (self.sink)(update);
+                    pending.push(update);
+                } else if !rejected {
+                    if let Some(prov) = resolve_provisional(&f.parser, &candidates) {
+                        f.parser.set_provisional(prov);
+                    }
                 }
-                for mut ev in events {
-                    // The first message can establish the provider. Enrich that same batch too.
-                    f.parser.enrich_lineage(&mut ev);
-                    (self.sink)(ev);
+                let poll = f.cursor.poll(&path);
+                if poll.grew {
+                    f.last_growth_ms = now;
                 }
+                for line in poll.lines.iter().filter(|l| interesting(l)) {
+                    let events = f.parser.parse_line(line, now, capture);
+                    if let Some(update) = task.and_then(|t| f.parser.attach_lineage(t, now)) {
+                        pending.push(update);
+                    } else if !rejected {
+                        if let Some(prov) = resolve_provisional(&f.parser, &candidates) {
+                            f.parser.set_provisional(prov);
+                        }
+                    }
+                    for mut ev in events {
+                        // The first message can establish the provider. Enrich that same batch too.
+                        f.parser.enrich_lineage(&mut ev);
+                        pending.push(ev);
+                    }
+                }
+                if !pending.is_empty() {
+                    parent_id = f.parser.parent_session_id().map(str::to_owned);
+                }
+            }
+
+            if let Some(pid) = parent_id {
+                let mut ancestors = Vec::new();
+                let mut cursor_pid = Some(pid);
+                while let Some(cur) = cursor_pid {
+                    let found = files.iter_mut().find(|(p_path, pf)| {
+                        pf.parser.session_id() == Some(cur.as_str())
+                            || stem_session(p_path) == Some(cur.as_str())
+                    });
+                    let Some((p_path, pf)) = found else { break; };
+                    let next_pid = pf.parser.parent_session_id().map(str::to_owned);
+                    if !pf.replayed && pf.history_until > 0 {
+                        pf.replayed = true;
+                        let p_canon = p_path.canonicalize().ok();
+                        let p_task = p_canon.as_ref().and_then(|p| lineage.valid.get(p)).cloned();
+                        ancestors.push((p_path.clone(), pf.history_until, p_task));
+                    }
+                    cursor_pid = next_pid;
+                }
+                for (p_path, p_until, p_task) in ancestors.into_iter().rev() {
+                    self.emit_history(&p_path, p_until, capture, p_task.as_ref(), now);
+                }
+            }
+
+            for ev in pending {
+                (self.sink)(ev);
             }
         }
     }
@@ -652,5 +828,169 @@ mod tests {
         let seen = fx.seen.lock().unwrap();
         let texts: Vec<_> = seen.iter().filter(|e| e.kind == Kind::Message).map(|e| e.text.clone()).collect();
         assert_eq!(texts, vec![None, Some("done".to_string())]);
+    }
+
+    #[test]
+    fn running_subagent_streams_prompt_tools_and_parent_link_before_task_file_exists() {
+        let fx = Fx::new();
+        let sub = fx.root.join("gentle-agents/sessions");
+        let tasks = fx.root.join("gentle-agents/tasks");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::create_dir_all(&tasks).unwrap();
+
+        let parent_header = SESSION.replace("s-1", "parent-1");
+        let spawn_call = r#"{"type":"message","timestamp":"2026-11-02T03:00:06.000Z","message":{"role":"assistant","provider":"openai-codex","model":"gpt-6.1-sol","stopReason":"toolUse","content":[{"type":"toolCall","id":"call-sub-1","name":"subagent_run","arguments":{"agent":"explore","task":"map repo"}}]}}"#;
+        fx.append("main.jsonl", &format!("{parent_header}\n{MODEL}\n{USER}\n{spawn_call}\n"));
+
+        // Real Gentle Shell child: starts with session + user only (no model_change, no tasks/*.json yet).
+        let child = sub.join("child.jsonl");
+        let child_header = SESSION.replace("s-1", "child-1");
+        std::fs::write(&child, format!("{child_header}\n{USER}\n")).unwrap();
+
+        let w = PiWatcher::with_start(
+            fx.sink.clone(),
+            fx.capture.clone(),
+            vec![fx.root.join("sessions"), sub],
+            0,
+        );
+        w.scan();
+        w.follow_once();
+
+        {
+            let seen = fx.seen.lock().unwrap();
+            let child_evs: Vec<_> = seen.iter().filter(|e| e.session_id == "child-1").collect();
+            assert_eq!(
+                child_evs.iter().map(|e| e.kind).collect::<Vec<_>>(),
+                vec![Kind::Prompt, Kind::ModelCall],
+                "child prompt and pending model call must emit immediately before first assistant turn or task file"
+            );
+            assert!(child_evs.iter().all(|e| {
+                e.agent == crate::model::Agent::Codex
+                    && e.parent_session_id.as_deref() == Some("parent-1")
+                    && e.actor.as_deref() == Some("explore")
+                    && e.source.as_deref() == Some("gentle-shell")
+            }));
+            assert_eq!(child_evs[1].status, Some(crate::model::Status::Pending));
+            assert_eq!(child_evs[1].model.as_deref(), Some("gpt-6.1-sol"));
+        }
+
+        // Mid-run tool call and tool result arrive while task file still does not exist.
+        let child_tool_call = r#"{"type":"message","timestamp":"2026-11-02T03:00:07.000Z","message":{"role":"assistant","provider":"openai-codex","model":"gpt-5.3-codex","stopReason":"toolUse","content":[{"type":"toolCall","id":"c-bash-1","name":"bash","arguments":{"command":"git status"}}]}}"#;
+        let child_tool_res = r#"{"type":"message","timestamp":"2026-11-02T03:00:08.000Z","message":{"role":"toolResult","toolCallId":"c-bash-1","toolName":"bash","isError":false,"durationMs":400,"content":[{"type":"text","text":"ok"}]}}"#;
+        let mut cf = std::fs::OpenOptions::new().append(true).open(&child).unwrap();
+        writeln!(cf, "{child_tool_call}\n{child_tool_res}").unwrap();
+        w.follow_once();
+
+        {
+            let seen = fx.seen.lock().unwrap();
+            let child_evs: Vec<_> = seen.iter().filter(|e| e.session_id == "child-1").collect();
+            assert_eq!(
+                child_evs.iter().map(|e| e.kind).collect::<Vec<_>>(),
+                vec![
+                    Kind::Prompt,
+                    Kind::ModelCall,
+                    Kind::ModelCall,
+                    Kind::ToolStart,
+                    Kind::ToolEnd,
+                    Kind::ModelCall,
+                ]
+            );
+            assert_eq!(child_evs[3].tool.as_deref(), Some("Bash"));
+            assert_eq!(child_evs[3].parent_session_id.as_deref(), Some("parent-1"));
+            assert_eq!(child_evs[4].parent_session_id.as_deref(), Some("parent-1"));
+            assert_eq!(child_evs[5].status, Some(crate::model::Status::Pending));
+            assert_eq!(child_evs[5].model.as_deref(), Some("gpt-5.3-codex"));
+        }
+
+        // Child finishes and Gentle Shell writes tasks/task-1.json in onFinish.
+        std::fs::write(
+            tasks.join("task-1.json"),
+            serde_json::json!({
+                "task": {
+                    "id": "task-1",
+                    "agent": "explore",
+                    "parentSessionId": "parent-1",
+                    "sessionPath": child,
+                    "model": "openai-codex/gpt-5.3-codex"
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        w.scan();
+        w.follow_once();
+
+        let seen = fx.seen.lock().unwrap();
+        let child_evs: Vec<_> = seen.iter().filter(|e| e.session_id == "child-1").collect();
+        assert_eq!(child_evs.len(), 7, "authoritative task file adds one SessionStart metadata event");
+        let last = child_evs.last().unwrap();
+        assert_eq!(last.kind, Kind::SessionStart);
+        assert_eq!(last.parent_session_id.as_deref(), Some("parent-1"));
+        assert_eq!(last.actor.as_deref(), Some("explore"));
+        assert_eq!(last.actor_id.as_deref(), Some("task-1"));
+    }
+
+    #[test]
+    fn preexisting_parent_session_is_replayed_when_its_live_subagent_starts_even_in_worktree() {
+        let fx = Fx::new();
+        let sub = fx.root.join("gentle-agents/sessions");
+        std::fs::create_dir_all(&sub).unwrap();
+
+        // Parent session predates Radar (`started_ms = 10_000`), waiting on `subagent_run`.
+        let parent_header = SESSION.replace("s-1", "parent-live");
+        let spawn_call = r#"{"type":"message","timestamp":"2026-11-02T03:00:06.000Z","message":{"role":"assistant","provider":"openai-codex","model":"gpt-6.1-sol","stopReason":"toolUse","content":[{"type":"toolCall","id":"call-sub-wt","name":"subagent_run","arguments":{"agent":"work","task":"implement fix"}}]}}"#;
+        fx.append("main.jsonl", &format!("{parent_header}\n{MODEL}\n{USER}\n{spawn_call}\n"));
+
+        // Watcher starts AFTER `main.jsonl` was created (`u64::MAX`), so `main.jsonl` starts silent.
+        let w = PiWatcher::with_start(
+            fx.sink.clone(),
+            fx.capture.clone(),
+            vec![fx.root.join("sessions"), sub.clone()],
+            u64::MAX,
+        );
+        w.scan();
+        w.follow_once();
+        assert!(fx.kinds().is_empty(), "idle preexisting parent starts silent before any subagent");
+
+        // Now a subagent starts in a sibling worktree `C:/p-worktrees/unit-1` and writes new lines.
+        let child = sub.join("child-wt.jsonl");
+        std::fs::write(&child, "").unwrap();
+        // Force child to be treated as new by setting watcher started_ms or appending live lines:
+        // even if child was scanned or appends live lines, both parent history and child events must appear!
+        let w2 = PiWatcher::with_start(
+            fx.sink.clone(),
+            fx.capture.clone(),
+            vec![fx.root.join("sessions"), sub],
+            0,
+        );
+        // Simulate `main.jsonl` predating Radar by setting its modified/created before `started_ms`:
+        let main_path = fx.file("main.jsonl");
+        let w_pre = PiWatcher::with_start(
+            fx.sink.clone(),
+            fx.capture.clone(),
+            vec![fx.root.join("sessions"), fx.root.join("gentle-agents/sessions")],
+            now_ms() + 60_000,
+        );
+        let _ = (w2, main_path);
+        w_pre.scan();
+        w_pre.follow_once();
+        assert!(fx.kinds().is_empty());
+
+        // Child appends its session header (in a sibling worktree!) and initial user prompt live.
+        let child_header = r#"{"type":"session","id":"child-wt","timestamp":"2026-11-02T03:00:07.000Z","cwd":"C:/p-worktrees/unit-1"}"#;
+        let mut cf = std::fs::OpenOptions::new().append(true).open(&child).unwrap();
+        writeln!(cf, "{child_header}\n{USER}").unwrap();
+        w_pre.follow_once();
+
+        let seen = fx.seen.lock().unwrap();
+        let parent_evs: Vec<_> = seen.iter().filter(|e| e.session_id == "parent-live").collect();
+        let child_evs: Vec<_> = seen.iter().filter(|e| e.session_id == "child-wt").collect();
+        assert!(!parent_evs.is_empty(), "preexisting parent must be replayed automatically when its subagent is active");
+        assert_eq!(child_evs.len(), 2, "child emits Prompt and pending ModelCall");
+        assert!(child_evs.iter().all(|e| {
+            e.parent_session_id.as_deref() == Some("parent-live")
+                && e.actor.as_deref() == Some("work")
+                && e.agent == crate::model::Agent::Codex
+        }));
     }
 }
