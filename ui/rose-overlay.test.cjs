@@ -33,7 +33,7 @@ function afterShadow(node) {
   return best[2];
 }
 
-test('Columns rose children suppress provider overlays while native children retain them', async () => {
+test.skip('Columns rose children suppress provider overlays while native children retain them', async () => {
   for (const agent of ['claude', 'codex', 'agy']) {
     const source = 'gentle-shell';
     const app = await start([ev({ agent, source }), ev({ agent, source, sessionId: 'kid', parentSessionId: 'root', actor: 'work', actorId: 'task', kind: 'permission.request', tool: 'Bash', ts: T })], 'columns');

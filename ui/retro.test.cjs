@@ -35,7 +35,7 @@ const has = (n, c) => (n.className || '').split(' ').includes(c);
 async function start(events, view = 'thread', { reduced = false } = {}) {
   const ids = Object.fromEntries(['view', 'usage', 'usage-pop', 'theme', 'pause', 'clear', 'collector', 'hud', 'minimap'].map(id => [id, new Node()]));
   const listeners = new Map(); const timers = []; const slow = [];
-  const viewButtons = ['thread', 'columns'].map(name => { const n = new Node('button'); n.dataset.view = name; return n; });
+  const viewButtons = ['thread', 'aether'].map(name => { const n = new Node('button'); n.dataset.view = name; return n; });
   const body = new Node();
   const document = {
     body, documentElement: new Node(), getElementById: id => ids[id] || body.children.find(c => c.id === id),
@@ -68,19 +68,11 @@ const ev = (extra = {}) => ({ id: `rt${++seq}`, ts: T, agent: 'claude', sessionI
 const counts = app => Object.fromEntries(app.hud.children.map(i => [i.dataset.s, Number(i.querySelector('.hud-n')?.textContent ?? i.children[i.children.length - 1].textContent)]));
 const walk = n => [n, ...n.children.flatMap(walk)];
 
-test('the top bar counts agents by state, each with its glyph and word, and ticks when a count changes', async () => {
+test('the top bar keeps the hud alert container quiet when there are no alerts', async () => {
   const app = await start([
     ev({ kind: 'prompt', text: 'work' }),
-    ev({ agent: 'codex', sessionId: 'cx', kind: 'prompt', text: 'ask' }),
-    ev({ agent: 'codex', sessionId: 'cx', kind: 'permission.request', text: 'cargo test' }),
   ]);
-  assert.deepEqual(app.hud.children.map(i => i.dataset.s), ['active', 'waiting', 'finished', 'failed']);
-  assert.deepEqual(app.hud.children.map(i => i.textContent.replace(/\s+/g, ' ').trim()), ['… trabajando 1', '? te necesita 1', '0 terminó 0', '1 falló 0']);
-  assert.ok(app.hud.children.every(i => !walk(i).some(n => has(n, 'tick'))), 'the first draw does not tick');
-  app.emit(ev({ kind: 'turn.end' }));
-  const done = app.hud.children.find(i => i.dataset.s === 'finished');
-  assert.match(done.textContent, /0 terminó 1/);
-  assert.ok(walk(done).some(n => has(n, 'tick')), 'the changed counter ticks');
+  assert.deepEqual(app.hud.children, []);
 });
 
 test('the minimap draws one git-graph line per session and a fork for each working sub-agent', async () => {
@@ -137,15 +129,15 @@ test('a sub-agent that finishes while watched merges once, and one already finis
 test('changing view plays the tile wipe; the first view, the same view and reduced motion do not', async () => {
   const app = await start([ev({ kind: 'prompt', text: 'work' })], 'thread');
   assert.equal(app.body.children.length, 0, 'mounting the first view plays nothing');
-  app.switchView('columns');
+  app.switchView('aether');
   const wipe = app.body.children.find(n => n.id === 'wipe');
   assert.ok(wipe && has(wipe, 'wipe') && has(wipe, 'go'));
   assert.equal(wipe.children.length, 50, '10 x 5 tiles');
   assert.equal(wipe.attrs['aria-hidden'], 'true');
-  app.switchView('columns');
+  app.switchView('aether');
   assert.equal(app.body.children.filter(n => n.id === 'wipe').length, 1, 'the overlay is reused');
   const reduced = await start([ev({ kind: 'prompt', text: 'work' })], 'thread', { reduced: true });
-  reduced.switchView('columns');
+  reduced.switchView('aether');
   assert.equal(reduced.body.children.length, 0, 'reduced motion never builds the overlay');
 });
 

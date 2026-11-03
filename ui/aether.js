@@ -43,7 +43,7 @@
     return out;
   }
 
-  /** Builds the view. deps: { el, tauri, getSessions, getAlerts, reducedMotion, colors, now, raf, visible, mascot } */
+  /** Builds the view. deps: { el, tauri, getSessions, getAlerts, getUsage, reducedMotion, colors, now, raf, visible, mascot } */
   function create(deps) {
     const { el, tauri } = deps;
     const call = (name, args) => tauri.core.invoke(name, args);
@@ -371,16 +371,12 @@
       speech.synth.speak(u);
     }
 
-    // ---- the header: state, counters as exit codes, and the summary in words -------------------------------------
-    function renderCounters() {
-      if (!ui.counters) return;
-      const sm = s.scene.summary;
-      const finished = s.scene.bodies.filter((b) => b.state === 'finished').length;
-      const chip = (state, glyph, n, word) => { const c = el('span', 'ae-count'); c.dataset.state = state; c.dataset.zero = String(!n); c.append(el('b', '', glyph), el('span', '', ` ${n} ${word}`)); return c; };
-      ui.counters.replaceChildren(
-        chip('active', '…', sm.active, 'trabajando'), chip('waiting', '?', sm.waiting, 'te esperan'),
-        chip('finished', '0', finished, finished === 1 ? 'terminado' : 'terminados'), chip('failed', '1', sm.failed, sm.failed === 1 ? 'fallido' : 'fallidos'),
-        chip('alert', '!', sm.alerts, sm.alerts === 1 ? 'alerta' : 'alertas'));
+    // ---- the header: state, subscription limits in one line, and the summary in words ---------------------------
+    /** The app shell supplies the usage strip (the same data as the Thread rail); without it the slot stays empty. */
+    function renderUsage() {
+      if (!ui.usage) return;
+      const strip = deps.getUsage ? deps.getUsage() : null;
+      ui.usage.replaceChildren(...(strip ? [strip] : []));
     }
 
     function refreshScene() {
@@ -395,7 +391,7 @@
         const sm = s.scene.summary;
         ui.summary.textContent = sm.total ? `${sm.total} ${sm.total === 1 ? 'agente' : 'agentes'} · ${sm.active} trabajando · ${sm.waiting} esperándote${sm.alerts ? ` · ${sm.alerts} ${sm.alerts === 1 ? 'alerta' : 'alertas'}` : ''}` : 'Aún no veo ningún agente.';
       }
-      renderCounters();
+      renderUsage();
       renderParty(false);
     }
 
@@ -458,7 +454,7 @@
         ui.ctx = ui.canvas.getContext ? ui.canvas.getContext('2d') : null;
         ui.status = el('div', 'ae-status'); ui.status.setAttribute('aria-live', 'polite');
         ui.summary = el('div', 'ae-summary');
-        ui.counters = el('div', 'ae-counters'); ui.counters.setAttribute('aria-hidden', 'true'); // the summary says it in words
+        ui.usage = el('div', 'ae-usage-slot');
         ui.stop = button('btn ae-stop', 'Parar todo', stopAll);
         ui.stop.setAttribute('title', 'Corta lo que AETHER esté haciendo y apaga su autonomía');
         ui.sub = el('div', 'ae-sub'); ui.sub.setAttribute('aria-live', 'polite');
@@ -500,7 +496,7 @@
         const prompt = el('span', 'ae-prompt', 'aether>'); prompt.setAttribute('aria-hidden', 'true');
         const bar = el('div', 'ae-bar'); bar.append(prompt, ui.input, ui.mic, ui.mute);
         const brand = el('div', 'ae-brand'); brand.append(el('span', 'ae-logo', 'AETHER'), ui.status);
-        const head = el('div', 'ae-head'); head.append(brand, ui.counters, ui.summary, ui.history, ui.gear, ui.stop);
+        const head = el('div', 'ae-head'); head.append(brand, ui.usage, ui.summary, ui.history, ui.gear, ui.stop);
         const dock = el('div', 'ae-dock');
         dock.append(ui.sub, ui.quick, bar);
         ui.root.append(ui.canvas, head, ui.party, ui.log, dock);

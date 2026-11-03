@@ -8,7 +8,6 @@
     { id: 'opencode', label: 'OpenCode', hue: 'var(--opencode)' },
     { id: 'agy', label: 'Antigravity', hue: 'var(--agy)' },
   ];
-  const STATE_TEXT = { none: 'sin señal aún', active: 'trabajando', waiting: 'te necesita', idle: 'inactivo' };
   const KIND_TEXT = {
     'session.start': 'inicio de sesión', 'session.end': 'fin de sesión', prompt: 'prompt enviado',
     'model.call': 'llamada al modelo', message: 'escribió', 'tool.start': 'inicio de herramienta', 'tool.end': 'fin de herramienta',
@@ -18,7 +17,6 @@
   const SOURCE_NAME = { 'gentle-shell': 'Gentle Shell' };
   const MAX_FEED = 300;
   const STALE_MS = 15 * 60 * 1000; // a session silent this long is shown as idle
-  const MAX_LIVE_LINES = 3;
 
   // ===== helpers ================================================================
   const $ = (id) => document.getElementById(id);
@@ -566,22 +564,6 @@
     return { state, lines, latest, busy, sessions: counted.length };
   }
 
-  function subText(a, now) {
-    if (!now.latest) return 'No conectado';
-    const proj = baseName(now.latest.project);
-    return `${now.busy}/${now.sessions} activas · ${a.total} ${a.total === 1 ? 'evento' : 'eventos'} · ${fmtAgo(now.latest.ts)}${proj ? ' · ' + proj : ''}`;
-  }
-
-  function liveNode(line) {
-    const n = el('div', 'live-item ' + line.cls);
-    n.append(el('span', 'lbl', line.label), el('span', 'el', fmtElapsed(Date.now() - line.since)));
-    return n;
-  }
-  function liveNodes(lines) {
-    const out = lines.slice(0, MAX_LIVE_LINES).map(liveNode);
-    if (lines.length > MAX_LIVE_LINES) out.push(el('div', 'live-more', `+${lines.length - MAX_LIVE_LINES} más en curso`));
-    return out;
-  }
   function lamp(state, hue) {
     const l = el('span', 'lamp');
     l.dataset.state = state;
@@ -589,7 +571,7 @@
     return l;
   }
 
-  // ===== sessions as cards (shared by Thread and Columns) ========================
+  // ===== sessions as cards (Thread) ========================
   // One card per session: what was sent, what the agent answered, its sub-agents and the files
   // it touched. Turns ("groups") stay the unit of the feed; sessions ("buckets") group them.
   const MAX_CARDS = 40;
@@ -939,7 +921,7 @@
   }
 
   // ---- C3: card actions. Later features (Ask, Terminal) add buttons to card headers through this.
-  const minimizedCards = new Set(); // presentation only; shared between Thread and Columns
+  const minimizedCards = new Set(); // presentation only
   const minimizeButtons = new Map();
   const cardActions = [];
   const actionButtons = new Map(); // "card key|action id" -> { button, info }: stable across redraws
@@ -1055,22 +1037,16 @@
   }
 
   /** Card header: agent, project, model/effort, state, time, source and the registered actions. */
-  function cardHead(c, compact, refs) {
+  function cardHead(c, refs) {
     const head = el('div', 'sc-head');
     sourceIdentity(head, c.source, c.a.meta.hue);
     const who = el('b', 'sc-who');
     const proj = baseName(c.s?.project);
-    if (compact) {
-      if (c.source === 'gentle-shell') who.append(mascot(c.a.meta.id, 'sm', c.source));
-      who.append(document.createTextNode(proj || (c.sessionId ? `sesión ${String(c.sessionId).slice(0, 8)}` : 'sesión')));
-      if (proj) who.title = c.s.project;
-    } else {
-      const label = c.source === 'gentle-shell' ? 'GENTLE AI' : c.a.meta.label;
-      who.append(mascot(c.a.meta.id, 'md', c.source), document.createTextNode(label));
-      if (c.sessionId) who.title = `Sesión ${c.sessionId}`;
-    }
+    const label = c.source === 'gentle-shell' ? 'GENTLE AI' : c.a.meta.label;
+    who.append(mascot(c.a.meta.id, 'md', c.source), document.createTextNode(label));
+    if (c.sessionId) who.title = `Sesión ${c.sessionId}`;
     head.append(who);
-    if (!compact && proj) { const p = el('span', 'sc-proj', proj); p.title = c.s.project; head.append(p); }
+    if (proj) { const p = el('span', 'sc-proj', proj); p.title = c.s.project; head.append(p); }
     if (c.isSub) {
       head.append(el('span', 'role', `subagente · ${subName(c.s?.actor)}`));
       const note = childNote(c);
@@ -1105,284 +1081,6 @@
     while (i > 0 && msgs[i].req) i -= 1;
     return Math.max(0, i);
   }
-
-  // ===== view: columns ===========================================================
-  const columns = (() => {
-    let cols = new Map();
-    let restoreSlot;
-
-    function renderItem(it, hue) {
-      switch (it.type) {
-        case 'message': {
-          if (it.req) return requestNode(it);
-          const n = el('div', 'msg' + (it.sub ? ' sub' : ''));
-          if (it.text) n.append(renderMarkdown(it.text));
-          else { n.classList.add('hint'); n.textContent = writtenHint(it.detail); }
-          if (it.model) { const meta = el('div', 'msg-meta'); meta.append(el('span', 'mdl', shortModel(it.model)), effortChip(it.effort)); n.append(meta); }
-          return n;
-        }
-        case 'tool': {
-          const n = el('div', 'tool');
-          n.dataset.status = it.status;
-          n.dataset.k = toolKind(it.tool);
-          if (it.actor) { n.dataset.sub = '1'; n.title = `de un subagente (${it.actor})`; }
-          n.style.setProperty('--hue', hue);
-          const ic = el('span', 'ic', it.status === 'ok' ? '✓' : it.status === 'error' ? '✕' : '');
-          const tx = el('span', 'tx');
-          tx.append(el('b', 'tn', toolLabel(it.tool)), document.createTextNode(it.detail || ''));
-          tx.title = `${it.tool ? toolLabel(it.tool) : ''} ${it.detail || ''}`.trim();
-          const dur = el('span', 'dur', it.status === 'pending' ? fmtElapsed(Date.now() - it.ts) : fmtDur(it.durationMs));
-          n.append(ic, tx, dur);
-          return n;
-        }
-        case 'prompt': {
-          const w = el('div', 'pwrap');
-          w.append(el('div', 'divider', `prompt · ${fmtTime(it.ts)}`));
-          if (it.text) w.append(promptNode(it));
-          return w;
-        }
-        case 'turn': return el('div', 'divider', `${it.sub ? 'subagente terminado' : 'turno terminado'} · ${fmtTime(it.ts)}${it.took ? ' · ' + fmtElapsed(it.took) : ''}`);
-        case 'ask': {
-          const n = el('div', 'ask');
-          n.dataset.resolved = it.resolved ? '1' : '0';
-          n.append(document.createTextNode('Te necesita: '), el('code', '', `${it.tool || ''} ${it.detail || ''}`.trim()));
-          return n;
-        }
-        case 'error': return el('div', 'oops', `Algo salió mal a las ${fmtTime(it.ts)}`);
-        default: return el('div');
-      }
-    }
-
-    function build(a) {
-      const col = el('section', 'col');
-      col.style.setProperty('--hue', a.meta.hue);
-      const head = el('div', 'col-head');
-      const title = el('div', 'col-title');
-      const lampSlot = el('span');
-      const face = el('span', 'face');
-      face.append(mascot(a.meta.id, 'md'), lampSlot);
-      title.append(face, el('span', 'name', a.meta.label), el('span', 'state'));
-      head.append(title, el('div', 'col-sub'), el('div', 'col-model'));
-      const body = el('div', 'col-body');
-      body.addEventListener('pointerdown', (e) => {
-        const b = e.target.closest('[data-pid]');
-        if (!b) return;
-        for (const ag of store.values()) {
-          const it = ag.feed.find((i) => i.id === b.dataset.pid);
-          if (it) { it.open = !it.open; it.rev += 1; schedule(); break; }
-        }
-      });
-      const foot = el('div', 'col-foot');
-      col.append(head, body, foot);
-      return { col, head, body, foot, lampSlot, lampEl: null };
-    }
-
-    // Item nodes are kept across redraws (selection, one-time entrance); a sub-agent card opened
-    // inside another card renders fresh copies so no node is ever shown twice.
-    const nodes = new Map();
-    const openHistory = new Set(); const openMore = new Set(); const openSubs = new Set(); const openTurn = new Set();
-    let heads = [];
-    function itemNode(it, hue, fresh) {
-      if (fresh) return renderItem(it, hue);
-      let n = nodes.get(it.id);
-      if (!n) {
-        n = renderItem(it, hue); n.dataset.rev = it.rev; n.className = (n.className || '') + ' in'; n.addEventListener('animationend', () => n.classList.remove('in'), { once: true }); nodes.set(it.id, n);
-      } else if (n.dataset.rev !== String(it.rev)) {
-        const nn = renderItem(it, hue); nn.dataset.rev = it.rev; n.replaceWith(nn); nodes.set(it.id, nn); n = nn;
-      }
-      return n;
-    }
-    function disclose(cls, set, key, label) {
-      const d = el('details', cls);
-      d.open = set.has(key);
-      d.addEventListener('toggle', () => { if (d.open) set.add(key); else set.delete(key); });
-      d.append(el('summary', cls + '-sum', label));
-      return d;
-    }
-    function toolSummary(g) {
-      const chips = el('div', 'chips');
-      if (g.tools.length) {
-        const ms = g.tools.reduce((sum, t) => sum + (t.durationMs ?? (t.end ? t.end - t.ts : 0)), 0);
-        const c = el('span', 'chip', `${g.tools.length} ${plural(g.tools.length, 'herramienta', 'herramientas')} · ${fmtElapsed(ms)}`);
-        for (const k of [...new Set(g.tools.map((t) => toolKind(t.tool)))]) { const d = el('i', 'kdot'); d.dataset.k = k; c.append(d); }
-        chips.append(c);
-        const failed = g.tools.filter((t) => t.status === 'error').length;
-        if (failed) chips.append(el('span', 'chip bad', `${failed} ${plural(failed, 'fallida', 'fallidas')}`));
-      }
-      return chips;
-    }
-    const turnEnd = (g) => el('div', 'divider', `${g.subDone ? 'subagente terminado' : 'turno terminado'}${g.took ? ' · ' + fmtElapsed(g.took) : ''}`);
-    function compactZones(target, c, fresh) {
-      const hue = c.a.meta.hue;
-      const last = c.own[c.own.length - 1];
-      const sent = zone('sc-sent', 'Enviado');
-      if (last?.prompt?.text) sent.append(promptNode(last.prompt));
-      else sent.append(el('p', 'sc-none', c.own.length ? 'No se observó prompt en este turno' : 'No se observó prompt'));
-      const earlier = c.own.slice(0, -1);
-      if (earlier.length) {
-        const h = disclose('sc-history', openHistory, c.key, `${earlier.length} ${plural(earlier.length, 'turno anterior', 'turnos anteriores')}`);
-        earlier.forEach((g, i) => h.append(turnDisclosure(g, i + 1, openTurn, (d) => {
-          if (g.prompt) d.append(itemNode(g.prompt, hue, fresh));
-          for (const m of g.msgs) d.append(itemNode(m, hue, fresh));
-          for (const k of g.asks) d.append(itemNode(k, hue, fresh));
-          const chips = toolSummary(g);
-          if (chips.children.length) d.append(chips);
-          if (g.closed) d.append(turnEnd(g));
-        })));
-        sent.append(h);
-      }
-      const resp = zone('sc-resp', 'Respuesta');
-      if (last) {
-        const split = latestSplit(last.msgs);
-        if (split > 0) {
-          const more = disclose('sc-more', openMore, last.id, `${split} ${plural(split, 'mensaje anterior', 'mensajes anteriores')}`);
-          for (const m of last.msgs.slice(0, split)) more.append(itemNode(m, hue, fresh));
-          resp.append(more);
-        }
-        for (const m of last.msgs.slice(split)) resp.append(itemNode(m, hue, fresh));
-        for (const k of last.asks) resp.append(itemNode(k, hue, fresh));
-        for (const t of last.touched) if (t.status === 'pending') resp.append(itemNode(t, hue, fresh));
-        const chips = toolSummary(last);
-        if (chips.children.length) resp.append(chips);
-        if (last.failed) resp.append(el('div', 'oops', 'Algo salió mal.'));
-        if (last.closed) resp.append(turnEnd(last));
-      } else resp.append(el('p', 'sc-none', 'No se observó respuesta'));
-      const subs = zone('sc-subs', 'Subagentes');
-      if (!c.subs.length) subs.append(el('p', 'sc-none', 'No se observaron subagentes'));
-      for (const sub of c.subs) {
-        const d = el('details', 'sc-subcard');
-        sourceIdentity(d, sub.source, sub.a.meta.hue);
-        d.open = openSubs.has(sub.key);
-        d.addEventListener('toggle', () => { if (d.open) openSubs.add(sub.key); else openSubs.delete(sub.key); });
-        const sum = el('summary', 'sc-subcard-sum');
-        const state = cardState(sub);
-        const word = el('span', 'sc-state', CARD_STATE_TEXT[state]);
-        word.dataset.state = state;
-        const model = [...sub.own].reverse().find((g) => g.model)?.model;
-        if (sub.source === 'gentle-shell') sum.append(mascot(sub.a.meta.id, 'sm', sub.source));
-        sum.append(el('b', 'thread-child-role', subName(sub.s?.actor)));
-        if (model) sum.append(el('span', 'mdl', shortModel(model)));
-        sum.append(word);
-        const note = childNote(sub);
-        if (note) sum.append(el('span', 'thread-child-note', note));
-        const lastText = [...sub.own].reverse().flatMap((g) => [...g.msgs].reverse()).find((m) => m.text)?.text;
-        if (lastText) sum.append(el('span', 'thread-child-last', promptPreview(lastText, 100)));
-        d.append(sum, actionsRow(cardInfo(sub, state)));
-        compactZones(d, sub, true);
-        subTabs(d, sub);
-        subs.append(d);
-      }
-      target.append(sent, resp, subs, filesZone(c.own, c.subs));
-      const ask = cardAsk.node(cardInfo(c, cardState(c)));
-      if (ask) target.append(ask);
-      if (!c.isSub) target.append(cardAsk.composer(cardInfo(c, cardState(c))));
-    }
-    function compactCard(c) {
-      const card = el('section', 'scard compact');
-      card.dataset.card = c.key;
-      sourceIdentity(card, c.source, c.a.meta.hue);
-      card.append(cardHead(c, true, heads));
-      if (c.isSub) { compactZones(card, c, false); return card; }
-      const content = el('div', 'sc-content');
-      content.hidden = minimizedCards.has(c.key);
-      compactZones(content, c, false);
-      card.append(content);
-      return card;
-    }
-    /** Per agent, its top-level session families. */
-    function cardsByAgent() {
-      const { all } = sessionBuckets(feedGroups().groups);
-      const by = new Map();
-      for (const b of all) {
-        if (b.parent) continue;
-        if (!by.has(b.a)) by.set(b.a, []);
-        by.get(b.a).push(b);
-      }
-      for (const [a, list] of by) by.set(a, cardOrder(list).map(sessionCard).map(visibleCard).filter(Boolean));
-      return by;
-    }
-
-    function sync(a, cards) {
-      const v = cols.get(a.meta.id);
-      const now = agentNow(a);
-      v.col.dataset.state = now.state;
-      // status
-      if (!v.lampEl) { v.lampEl = lamp(now.state, a.meta.hue); v.lampSlot.append(v.lampEl); }
-      v.lampEl.dataset.state = now.state;
-      v.head.querySelector('.state').textContent = STATE_TEXT[now.state];
-      v.head.querySelector('.col-sub').textContent = subText(a, now);
-      // model and effort of the most recently active session that has made a model call
-      const withModel = [...a.sessions.values()].filter((s) => s.model).sort((x, y) => y.ts - x.ts)[0];
-      const slot = v.head.querySelector('.col-model');
-      slot.replaceChildren(...(withModel ? [el('span', 'mdl', shortModel(withModel.model)), effortChip(withModel.effort)] : []));
-      v.foot.replaceChildren(...liveNodes(now.lines));
-
-      // Preserve the reading position when the session cards are rebuilt.
-      const body = v.body;
-      const keep = body.scrollTop;
-      const shown = cards.map(compactCard);
-      if (!shown.length) {
-        shown.push(el('p', 'col-empty', now.state === 'none'
-          ? 'Aún sin señal. Este agente no está conectado.'
-          : 'Aún no hay nada que mostrar.'));
-      }
-      body.replaceChildren(...shown);
-      body.scrollTop = keep;
-    }
-    function syncAll() {
-      heads = [];
-      restoreSlot.replaceChildren(...(dismissed.size || dismissedChildren.size ? [dismissedNote()] : []));
-      const by = cardsByAgent();
-      for (const a of store.values()) sync(a, by.get(a) || []);
-      const ids = new Set([...store.values()].flatMap((a) => a.feed.map((it) => it.id)));
-      for (const id of nodes.keys()) if (!ids.has(id)) nodes.delete(id);
-    }
-
-    function layout() {
-      let count = 0;
-      for (const a of store.values()) {
-        const state = agentNow(a).state;
-        const attention = a.perms.length || a.feed.some(it => (it.type === 'error' || it.type === 'tool' && it.status === 'error') && Date.now() - (it.end || it.ts) < 30 * 60000);
-        const visible = state === 'active' || state === 'waiting' || !!attention;
-        cols.get(a.meta.id).col.hidden = !visible;
-        if (visible) count++;
-      }
-      const wrap = $('view').firstElementChild;
-      wrap.style.gridTemplateColumns = Array(count).fill('minmax(0, 1fr)').join(' ');
-      let empty = wrap.querySelector('.columns-empty');
-      if (!count && !empty) { empty = el('p', 'columns-empty', 'Ningún agente trabajando. Los agentes activos aparecen aquí automáticamente.'); wrap.append(empty); }
-      if (count && empty) empty.remove();
-    }
-
-    return {
-      mount(root) {
-        cols = new Map();
-        const wrap = el('div', 'cols');
-        for (const a of store.values()) {
-          const v = build(a); cols.set(a.meta.id, v); wrap.append(v.col);
-        }
-        restoreSlot = el('div');
-        root.replaceChildren(wrap, restoreSlot);
-        syncAll();
-        layout();
-      },
-      update() { syncAll(); layout(); },
-      tick() {
-        layout();
-        for (const ref of heads) syncCardHead(ref);
-        for (const a of store.values()) {
-          const v = cols.get(a.meta.id);
-          const now = agentNow(a);
-          v.foot.replaceChildren(...liveNodes(now.lines));
-          v.head.querySelector('.col-sub').textContent = subText(a, now);
-          for (const it of a.open.values()) {
-            const dur = nodes.get(it.id)?.querySelector('.dur');
-            if (dur) dur.textContent = fmtElapsed(Date.now() - it.ts);
-          }
-        }
-      },
-    };
-  })();
 
   // ===== plan usage =============================================================
   const fmtIn = (ms) => {
@@ -1556,6 +1254,44 @@
       box.append(sec);
     }
     if (!box.children.length) box.append(el('p', 'u-none', 'Aún no hay datos de uso.'));
+    return box;
+  }
+
+  /** The same subscription limits as the Thread rail, laid out in one horizontal line for the AETHER header. */
+  function usageStrip() {
+    const box = el('div', 'ae-usage');
+    box.setAttribute('aria-label', 'Límites de uso de las suscripciones');
+    const now = Date.now();
+    for (const meta of AGENTS.filter((m) => m.id !== 'opencode')) {
+      const u = usage.get(meta.id);
+      const has = !!(u && u.windows && u.windows.length);
+      if (!has && meta.id !== 'claude' && meta.id !== 'codex') continue;
+      const sec = el('div', 'aeu-agent');
+      sec.dataset.key = meta.id;
+      sec.style.setProperty('--hue', meta.hue);
+      sec.append(el('b', 'aeu-name', meta.label));
+      if (!has) {
+        const waiting = meta.id === 'claude' && claudeUsageStatus.state === 'connectedWithoutLimits' ? 'sin límites informados' : 'esperando…';
+        sec.append(el('span', 'aeu-none', waiting));
+      } else {
+        for (const w of u.windows) {
+          const expired = w.resetsAt != null && w.resetsAt <= now;
+          const pct = expired ? 0 : Math.max(0, Math.min(100, w.usedPercent));
+          const fc = forecastFor(meta.id, w, now);
+          const win = el('span', 'aeu-win');
+          win.dataset.level = pct >= 90 ? 'high' : pct >= 70 ? 'mid' : 'ok';
+          const bar = el('span', 'aeu-bar'); const fill = el('i'); fill.style.width = `${pct}%`; bar.append(fill);
+          const reset = w.resetsAt && w.resetsAt > now ? fmtIn(w.resetsAt - now) : '';
+          win.append(el('span', 'aeu-lbl', winLabel(w)), bar, el('span', 'aeu-pct', expired ? '—' : `${Math.round(w.usedPercent)}%`));
+          if (reset) win.append(el('span', 'aeu-reset', `↻ ${reset}`));
+          if (fc && fc.level === 'high') win.append(el('span', 'aeu-warn', '!'));
+          win.title = `${meta.label} · ${w.label} · ${expired ? 'ventana reiniciada' : `${Math.round(pct)}% usado · ${100 - Math.round(pct)}% restante`}${reset ? ` · reinicia en ${reset}` : ''}${fc ? ` · ${fc.text}` : ''}`;
+          sec.append(win);
+        }
+      }
+      box.append(sec);
+    }
+    if (!box.children.length) box.append(el('span', 'aeu-none', 'Aún no hay datos de uso.'));
     return box;
   }
 
@@ -1858,7 +1594,7 @@
         // A session whose parent was not observed (or is cyclic) stays a sub-agent card, unconcealed.
         if (c.isSub) { card.className += ' scard-orphan'; card.append(disclosure(c, true)); return card; }
         card.className += c.own.length && c.subs.length ? ' thread-session' : ' thread-entry';
-        card.append(cardHead(c, false, cardHeads));
+        card.append(cardHead(c, cardHeads));
         const content = el('div', 'sc-content');
         content.hidden = minimizedCards.has(c.key);
         zones(content, c);
@@ -2148,140 +1884,9 @@
     };
   })();
 
-  // ===== view: compact (the floating glass panel lives in its own window) =========
-  const compact = (() => ({
-    mount(r) {
-      const p = el('p', 'col-empty', 'El panel flotante está abierto. Usa «Abrir vista completa» en él para volver.');
-      p.style.margin = '60px 24px';
-      r.replaceChildren(p);
-    },
-    update() {},
-    tick() {},
-  }))();
-
-  // ===== glass: floating always-on-top panel (runs inside the "glass" window) =====
-  const glass = (() => {
-    let box; let pinned = false; let hover = false; let leaveTimer = 0; let toast = null; let toastTimer = 0;
-    let lastHeight = 0; const prev = new Map();
-    const SHORT = { claude: 'Claude', codex: 'Codex', opencode: 'OpenCode', agy: 'Antigravity' };
-
-    function focusAgent() {
-      const list = [...store.values()].map((a) => ({ a, now: agentNow(a) }));
-      return list.find((x) => x.now.state === 'waiting')
-        || list.filter((x) => x.now.state === 'active').sort((x, y) => y.now.latest.ts - x.now.latest.ts)[0]
-        || null;
-    }
-
-    function pillNode() {
-      const pill = el('div', 'g-pill');
-      const dots = el('div', 'g-dots');
-      for (const a of store.values()) dots.append(lamp(agentNow(a).state, a.meta.hue));
-      const f = focusAgent();
-      const tx = el('div', 'g-tx');
-      let since = null;
-      if (f) {
-        const first = f.now.lines[0];
-        const what = f.now.state === 'waiting' ? 'te necesita' : (first ? first.label.replace(/^pensando.*/, 'pensando') : 'trabajando');
-        tx.append(el('b', '', SHORT[f.a.meta.id]), document.createTextNode(' ' + what));
-        since = first ? first.since : null;
-      } else {
-        tx.append(el('span', 'dim', 'Todo tranquilo'));
-      }
-      const tm = el('div', 'g-tm', since ? fmtElapsed(Date.now() - since) : '');
-      if (since) tm.dataset.since = String(since);
-      pill.append(dots, tx, tm);
-      for (const n of pill.querySelectorAll('*')) n.setAttribute('data-tauri-drag-region', '');
-      pill.setAttribute('data-tauri-drag-region', '');
-      pill.dataset.toggle = '1';
-      return pill;
-    }
-
-    function panelNode() {
-      const panel = el('div', 'g-panel');
-      for (const a of store.values()) {
-        const now = agentNow(a);
-        const first = now.lines[0];
-        const r = el('div', 'g-row ' + ({ active: 'on', waiting: 'wt', idle: 'rs', none: 'rs' })[now.state]);
-        r.style.setProperty('--hue', a.meta.hue);
-        const sub = now.state === 'waiting' && first ? first.label.replace('esperándote: ', 'Te necesita · ') : phraseFor(now);
-        const tm = el('span', 't', first ? fmtElapsed(Date.now() - first.since) : '');
-        if (first) tm.dataset.since = String(first.since);
-        r.append(lamp(now.state, a.meta.hue), el('span', 'n', a.meta.label), tm, el('span', 's', sub));
-        panel.append(r);
-      }
-      const foot = el('div', 'g-foot');
-      const open = el('button', 'g-link', 'Abrir vista completa');
-      open.type = 'button';
-      open.dataset.open = '1';
-      foot.append(el('span', '', 'Siempre visible'), open);
-      panel.append(foot);
-      return panel;
-    }
-
-    function noteWaiting() {
-      for (const a of store.values()) {
-        const now = agentNow(a);
-        if (now.state === 'waiting' && prev.get(a.meta.id) !== 'waiting') {
-          const first = now.lines[0];
-          toast = { title: `${SHORT[a.meta.id]} te necesita`, body: first ? first.label.replace('esperándote: ', '') : '' };
-          clearTimeout(toastTimer);
-          toastTimer = setTimeout(() => { toast = null; draw(); }, 9000);
-        }
-        prev.set(a.meta.id, now.state);
-      }
-    }
-
-    function draw() {
-      noteWaiting();
-      const expanded = pinned || hover;
-      const nodes = [pillNode()];
-      if (expanded) nodes.push(panelNode());
-      else if (toast) {
-        const t = el('div', 'g-toast');
-        const ic = el('div', 'ic', '◆');
-        const txt = el('div');
-        txt.append(el('b', '', toast.title), el('span', '', toast.body));
-        t.append(ic, txt);
-        nodes.push(t);
-      }
-      box.replaceChildren(...nodes);
-      fit();
-    }
-
-    function fit() {
-      const h = Math.ceil(box.getBoundingClientRect().height) + 24; // room for the shadow
-      if (h !== lastHeight) {
-        lastHeight = h;
-        window.__TAURI__?.core.invoke('fit_glass', { height: h }).catch(() => {});
-      }
-    }
-
-    return {
-      mount(r) {
-        r.classList.add('g-root');
-        box = el('div', 'g-box');
-        r.replaceChildren(box);
-        r.addEventListener('pointerenter', () => { hover = true; clearTimeout(leaveTimer); draw(); });
-        r.addEventListener('pointerleave', () => { leaveTimer = setTimeout(() => { hover = false; draw(); }, 450); });
-        r.addEventListener('pointerdown', (e) => {
-          if (e.target.closest('[data-open]')) { window.__TAURI__?.core.invoke('set_compact', { on: false }); return; }
-          if (e.target.closest('[data-toggle]')) { pinned = !pinned; draw(); }
-        });
-        draw();
-      },
-      // Remember who is already waiting so opening the panel does not announce old news.
-      prime() { for (const a of store.values()) prev.set(a.meta.id, agentNow(a).state); },
-      update: () => draw(),
-      tick() {
-        const now = Date.now();
-        for (const n of box.querySelectorAll('[data-since]')) n.textContent = fmtElapsed(now - Number(n.dataset.since));
-      },
-    };
-  })();
-
   // ===== shell: views, theme, wiring =============================================
-  const views = { thread, columns, compact };
-  const FULL_VIEWS = ['thread', 'columns', 'aether'];
+  const views = { thread };
+  const FULL_VIEWS = ['thread', 'aether'];
   let current = null;
   let lastFull = localStorage.getItem('view');
   if (!FULL_VIEWS.includes(lastFull)) lastFull = 'thread';
@@ -2311,7 +1916,7 @@
     return (typeof getComputedStyle === 'function' && getComputedStyle(document.documentElement).getPropertyValue(m[1]).trim()) || '#999';
   };
   const aetherView = window.AetherUI && tauri ? window.AetherUI.create({
-    el, tauri, getSessions: aetherSessions, getAlerts: () => radarAlerts.list(), reducedMotion, mascot,
+    el, tauri, getSessions: aetherSessions, getAlerts: () => radarAlerts.list(), getUsage: usageStrip, reducedMotion, mascot,
     colors: cssColor, visible: () => document.body.dataset.view === 'aether',
     getNotes: () => jarvisNotes.list().map((n) => {
       const alert = radarAlerts.get(n.alertId);
@@ -2333,8 +1938,6 @@
     const [headline, detail] = radarAlerts.words(alert);
     setView('aether').then(() => aetherView.ask(`Alerta de Radar: ${headline}. ${detail}. ¿Qué está pasando y qué debería hacer?`));
   }
-  const isGlass = location.hash === '#glass'
-    || window.__TAURI_INTERNALS__?.metadata?.currentWindow?.label === 'glass';
   let frame = 0;
 
   function schedule() {
@@ -2345,41 +1948,19 @@
       frame = 0;
       const focusedKey = document.activeElement?.dataset?.minimizeKey;
       minimizeButtons.clear();
-      (isGlass ? glass : views[current])?.update();
+      views[current]?.update();
       drawHud();
       if (focusedKey) minimizeButtons.get(focusedKey)?.focus({ preventScroll: true });
     }, 40);
   }
 
-  // ---- retro chrome: arcade counters and a `git log --graph` minimap in the top bar ----
+  // ---- retro chrome: the alert chip and a `git log --graph` minimap in the top bar ----
   const STATE_GLYPH = { active: '…', waiting: '?', idle: '–', finished: '0', failed: '1' };
-  const HUD_ORDER = [['active', 'trabajando'], ['waiting', 'te necesita'], ['finished', 'terminó'], ['failed', 'falló']];
-  const hudCounts = {};
-  let hudRefs = null;
   let hudAlert = null;
   function drawHud() {
     const hud = $('hud'), map = $('minimap');
     if (!hud || !map) return;
     const tops = sessionBuckets(feedGroups().groups).tops.map(sessionCard);
-    const states = [];
-    const walk = (c) => { states.push(cardState(c)); c.subs.forEach(walk); };
-    tops.forEach(walk);
-    if (!hudRefs) {
-      hudRefs = HUD_ORDER.map(([key, word]) => {
-        const item = el('span', 'hud-i'), b = el('b', '', '0');
-        item.dataset.s = key;
-        item.append(el('i', '', STATE_GLYPH[key]), ' ' + word + ' ', b);
-        return { key, item, b };
-      });
-      hud.replaceChildren(...hudRefs.map((r) => r.item));
-    }
-    for (const r of hudRefs) {
-      const n = states.filter((s) => s === r.key).length;
-      if (hudCounts[r.key] === n) continue;
-      r.b.textContent = String(n);
-      if (hudCounts[r.key] !== undefined) { r.b.classList.remove('tick'); void r.b.offsetWidth; r.b.classList.add('tick'); }
-      hudCounts[r.key] = n;
-    }
     // Anomalies the monitor found: a chip that exists only while there is one, so a quiet bar stays quiet.
     const alertsOpen = radarAlerts.count();
     if (alertsOpen && !hudAlert) {
@@ -2442,14 +2023,9 @@
 
   async function setView(name) {
     if (!views[name]) return;
-    if (name === 'compact') {
-      // The glass panel is a separate native window; without the desktop app there is nothing to open.
-      if (!tauri) return;
-      try { await tauri.core.invoke('set_compact', { on: true }); } catch (e) { console.error(e); return; }
-    }
     const previous = current;
     current = name;
-    if (name !== 'compact') { lastFull = name; localStorage.setItem('view', name); }
+    lastFull = name; localStorage.setItem('view', name);
     document.body.dataset.view = name;
     for (const b of document.querySelectorAll('#views button')) b.setAttribute('aria-pressed', String(b.dataset.view === name));
     positionViewSelector();
@@ -2591,20 +2167,6 @@
     seen.clear(); buffered = []; firstTs = null; usageHist.clear();
     bfOpen.clear(); bfTurn.clear(); sessionHistory.reset();
     views[current]?.mount($('view'));
-  }
-
-  async function initGlass() {
-    document.body.dataset.view = 'glass';
-    glass.mount($('view'));
-    if (!tauri) return;
-    await tauri.event.listen('agent-event', (e) => { ingest(e.payload); notifyLive(e.payload, false); syncAttention(); schedule(); });
-    for (const ev of await tauri.core.invoke('get_recent')) ingest(ev);
-    glass.prime();
-    glass.update();
-    setInterval(() => glass.tick(), 1000);
-    setInterval(syncAttention, 5000);
-    document.addEventListener('pointerdown', chime.unlock, { once: true });
-    document.addEventListener('keydown', chime.unlock, { once: true });
   }
 
   // ===== Alerts: anomalies found by the Rust monitor (no model involved) ===========================
@@ -3919,7 +3481,6 @@
   }
 
   async function init() {
-    if (isGlass) return initGlass();
     $('usage').addEventListener('click', () => { terms.closeDock(); usageOpen = !usageOpen; drawUsagePop(); });
     $('terminals')?.addEventListener('click', () => { if (terms.toggleDock()) { closeUsagePop(); } });
     registerCardAction({
@@ -4006,8 +3567,6 @@
     await tauri.event.listen('radar://jarvis', (e) => { if (jarvisNotes.apply(e.payload)) { aetherView.refreshNotes && aetherView.refreshNotes(); views[current]?.update(); schedule(); } });
     try { jarvisNotes.reset(await tauri.core.invoke('jarvis_notes')); } catch (e) { /* older backend: no notes */ }
     await terms.start();
-    // The glass window was closed (button or window controls): come back to the last full view.
-    await tauri.event.listen('glass-closed', () => setView(lastFull));
     let liveClaudeStatus = false;
     await tauri.event.listen('claude-usage-status', (e) => {
       liveClaudeStatus = true;

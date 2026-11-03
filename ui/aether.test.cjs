@@ -696,3 +696,18 @@ test('open side panels move the universe into the space they leave free', () => 
   assert.ok(focused.R < full.R, 'a narrower space gives a smaller universe');
   assert.equal(Render.layout(scene, 1200, 700, 1, true, { x0: 500, x1: 600 }).cx, 600, 'too little room: the panels are drawn over it instead');
 });
+
+test('Aether header mounts the horizontal subscription usage strip from the app shell', async () => {
+  const usageNode = el('div', 'ae-usage');
+  usageNode.append(el('span', 'aeu-win', 'Claude 5h 20%'));
+  const ui = AetherUI.create({
+    el,
+    tauri: { event: { listen: async () => {} }, core: { invoke: async () => [] } },
+    getUsage: () => usageNode,
+  });
+  const root = el('div');
+  ui.mount(root);
+  const slot = walk(root).find(n => n.className === 'ae-usage-slot');
+  assert.ok(slot, 'usage slot mounted in Aether header');
+  assert.match(slot.textContent, /Claude 5h 20%/);
+});

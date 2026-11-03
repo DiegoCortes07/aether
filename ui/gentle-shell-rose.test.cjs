@@ -18,12 +18,7 @@ for (const agent of ['claude', 'codex', 'agy']) {
     assert.equal(card.querySelector('.mascot').dataset.source, 'gentle-shell');
     assert.equal(card.querySelector('.mascot').attrs['aria-hidden'], 'true');
     assert.match(card.textContent, /model-x/); assert.match(card.textContent, /high/);
-    app.switchView('columns');
-    card = all(app.view, 'scard')[0];
-    assert.equal(card.dataset.source, 'gentle-shell');
-    assert.equal(card.querySelector('.mascot').dataset.source, 'gentle-shell');
-    assert.match(card.textContent, /model-x/); assert.match(card.textContent, /high/);
-    assert.notEqual(all(app.view, 'col-head')[0].querySelector('.mascot').dataset.source, 'gentle-shell');
+    
   });
 }
 
@@ -48,11 +43,7 @@ test('cross-provider Gentle child and parent retain rose and source-scoped rails
   assert.equal(child.style['--hue'], 'var(--gentle-rose)');
   assert.equal(child.querySelector('.mascot').dataset.source, source);
   assert.match(app.view.textContent, /root-model/); assert.match(app.view.textContent, /child-model/);
-  app.switchView('columns');
-  child = all(app.view, 'sc-subcard')[0];
-  assert.equal(child.dataset.source, source);
-  assert.equal(child.querySelector('.mascot').dataset.source, source);
-  assert.match(app.view.textContent, /child-model/);
+  
 });
 
 test('model and provider switches preserve the source session and rose', async () => {

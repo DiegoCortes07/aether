@@ -34,16 +34,9 @@ use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 use store::EventStore;
 use usage::{ClaudeStatusSink, ClaudeUsageStatus, PlanUsage, UsageSink, UsageStore};
-use tauri::{AppHandle, Emitter, LogicalSize, Manager, WebviewUrl, WebviewWindowBuilder};
+use tauri::{Emitter, Manager};
 
 const RING_CAPACITY: usize = 5000;
-
-const GLASS_LABEL: &str = "glass";
-const GLASS_WIDTH: f64 = 440.0;
-const GLASS_START_HEIGHT: f64 = 90.0;
-const GLASS_MIN_HEIGHT: f64 = 60.0;
-const GLASS_MAX_HEIGHT: f64 = 720.0;
-const GLASS_MARGIN: f64 = 24.0;
 
 /// The single storage/emission path shared by collector and native watchers.
 pub fn event_sink(store: Arc<EventStore>, emit: collector::Sink) -> collector::Sink {
@@ -363,96 +356,9 @@ fn collector_address(state: tauri::State<AppState>) -> String {
     state.collector_addr.clone()
 }
 
-/// Keeps a requested glass-window height inside sane bounds (and survives NaN/infinity).
-pub fn clamp_glass_height(height: f64) -> f64 {
-    if !height.is_finite() {
-        return GLASS_MIN_HEIGHT;
-    }
-    height.clamp(GLASS_MIN_HEIGHT, GLASS_MAX_HEIGHT)
-}
-
-/// Opens (or shows) the floating panel: a small transparent, always-on-top window in the
-/// top-right corner of the primary monitor. Windows only blurs rectangular windows, so the
-/// "glass" look is a translucent surface drawn by the page, not a native blur.
-fn open_glass(app: &AppHandle) -> Result<(), String> {
-    if let Some(w) = app.get_webview_window(GLASS_LABEL) {
-        w.show().map_err(|e| e.to_string())?;
-        return Ok(());
-    }
-    let (x, y) = match app.primary_monitor().ok().flatten() {
-        Some(m) => {
-            let scale = m.scale_factor();
-            let pos = m.position();
-            let size = m.size();
-            (
-                pos.x as f64 / scale + size.width as f64 / scale - GLASS_WIDTH - GLASS_MARGIN,
-                pos.y as f64 / scale + GLASS_MARGIN,
-            )
-        }
-        None => (GLASS_MARGIN, GLASS_MARGIN),
-    };
-    WebviewWindowBuilder::new(app, GLASS_LABEL, WebviewUrl::App("index.html".into()))
-        .title("Aether")
-        .inner_size(GLASS_WIDTH, GLASS_START_HEIGHT)
-        .position(x, y)
-        .decorations(false)
-        .transparent(true)
-        .always_on_top(true)
-        .resizable(false)
-        .shadow(false)
-        .build()
-        .map_err(|e| e.to_string())?;
-    Ok(())
-}
-
-/// Brings the main window back and tells the UI the floating panel is gone.
-fn restore_main(app: &AppHandle) {
-    if let Some(main) = app.get_webview_window("main") {
-        let _ = main.show();
-        let _ = main.unminimize();
-        let _ = main.set_focus();
-    }
-    let _ = app.emit("glass-closed", ());
-}
-
-/// Glass mode on: open the floating panel and hide the main window.
-/// Glass mode off: close the panel; the window-event handler restores the main window.
-/// Async on purpose: creating a window from a synchronous command can deadlock on Windows.
-#[tauri::command]
-async fn set_compact(on: bool, app: AppHandle) -> Result<(), String> {
-    if on {
-        open_glass(&app)?; // only hide the main window once the panel exists
-        if let Some(main) = app.get_webview_window("main") {
-            main.hide().map_err(|e| e.to_string())?;
-        }
-    } else if let Some(glass) = app.get_webview_window(GLASS_LABEL) {
-        glass.close().map_err(|e| e.to_string())?;
-    } else {
-        restore_main(&app);
-    }
-    Ok(())
-}
-
-/// The floating panel reports its content height so the window grows and shrinks with it.
-#[tauri::command]
-fn fit_glass(height: f64, window: tauri::WebviewWindow) -> Result<(), String> {
-    if window.label() != GLASS_LABEL {
-        return Ok(());
-    }
-    window
-        .set_size(LogicalSize::new(GLASS_WIDTH, clamp_glass_height(height)))
-        .map_err(|e| e.to_string())
-}
-
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
-        .on_window_event(|window, event| {
-            // However the panel goes away (button, Alt+F4, taskbar), never leave the app with no window.
-            if window.label() == GLASS_LABEL && matches!(event, tauri::WindowEvent::Destroyed) {
-                restore_main(window.app_handle());
-            }
-        })
         .setup(|app| {
             let store = Arc::new(EventStore::new(RING_CAPACITY));
             let handle = app.handle().clone();
@@ -612,8 +518,6 @@ pub fn run() {
             get_recent,
             backfill_session,
             clear_events,
-            set_compact,
-            fit_glass,
             get_usage,
             get_claude_usage_status,
             get_opencode_usage,
@@ -689,13 +593,6 @@ mod tests {
         std::thread::spawn(move || { owner.join(); assert!(owner.handles.is_empty()); }).join().unwrap();
     }
 
-    #[test]
-    fn glass_height_is_clamped() {
-        assert_eq!(clamp_glass_height(10.0), GLASS_MIN_HEIGHT);
-        assert_eq!(clamp_glass_height(300.0), 300.0);
-        assert_eq!(clamp_glass_height(5000.0), GLASS_MAX_HEIGHT);
-    }
-
     fn hosted(id: &str, linked: Option<&str>, started_ms: u64, alive: bool) -> terminal::protocol::SessionInfo {
         terminal::protocol::SessionInfo {
             id: id.into(), program: "gentle-shell".into(), title: id.into(), cwd: "C:\\work".into(),
@@ -744,11 +641,5 @@ mod tests {
         assert!(!host_running(&client, &dir), "stale host.json (nothing listens): not running");
         assert!(!dir.join("bin").exists(), "no host copy was made: nothing was started");
         let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn glass_height_survives_non_finite_input() {
-        assert_eq!(clamp_glass_height(f64::NAN), GLASS_MIN_HEIGHT);
-        assert_eq!(clamp_glass_height(f64::INFINITY), GLASS_MIN_HEIGHT);
     }
 }

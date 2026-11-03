@@ -148,7 +148,7 @@ async function withHandlers(handlers, extra = {}) {
   return app;
 }
 
-for (const view of ['thread', 'columns']) test(`minimize hides Ask and retains its draft in ${view}`, async () => {
+for (const view of ['thread']) test(`minimize hides Ask and retains its draft in ${view}`, async () => {
   const app = await cards({ store: { view } });
   await open(app, cardOf(app, 'Fix the parser'));
   const panel = panelOf(app, 'Fix the parser');

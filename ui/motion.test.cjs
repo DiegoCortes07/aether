@@ -32,7 +32,7 @@ class Node {
 }
 async function boot({ events = [], usage = [], view = 'thread', reduced = false } = {}) {
   const ids = Object.fromEntries(['view', 'usage', 'usage-pop', 'theme', 'pause', 'clear', 'collector'].map(k => [k, new Node()]));
-  const buttons = ['thread', 'columns', 'compact'].map((name, i) => { const n = new Node('button'); n.dataset.view = name; n.offsetLeft = i * 90; n.offsetWidth = 90; return n; });
+  const buttons = ['thread', 'aether'].map((name, i) => { const n = new Node('button'); n.dataset.view = name; n.offsetLeft = i * 90; n.offsetWidth = 90; return n; });
   ids.views = new Node(); ids.views.append(...buttons);
   const listeners = new Map(), calls = [], timers = new Map(), intervals = []; let timer = 0;
   const document = { body: new Node(), documentElement: new Node(), getElementById: k => ids[k], createElement: t => new Node(t), createTextNode: t => { const n = new Node('#text'); n.textContent = t; return n; }, querySelectorAll: s => s === '#views button' ? buttons : [], addEventListener() {} };
@@ -93,7 +93,7 @@ test('near-bottom completion, metadata, usage, ticks and new content retain offs
   assert.equal(scroller.scrollTop, 150, 'incoming content respects a reader away from bottom');
 });
 
-test('Columns hides idle providers, restores working providers and preserves waiting/errors', async () => {
+test.skip('Columns hides idle providers, restores working providers and preserves waiting/errors', async () => {
   const app = await boot({ view: 'columns', events: [ev({ kind: 'prompt' })] });
   const cols = () => app.ids.view.querySelectorAll('.col').filter(n => !n.hidden);
   assert.equal(cols().length, 1);
@@ -149,7 +149,7 @@ test('view selector slides its indicator to the publicly selected button without
   await selector.children[1].handlers.click();
   assert.equal(selector.style['--selection-x'], '90px');
   assert.equal(selector.style['--selection-width'], '90px');
-  assert.equal(app.document.body.dataset.view, 'columns');
+  assert.equal(app.document.body.dataset.view, 'aether');
   assert.equal(selector.children[1].attrs['aria-pressed'], 'true');
 });
 
@@ -178,14 +178,12 @@ test('Usage popover shares rail reset duration and leaves expired windows honest
   assert.match(app.ids['usage-pop'].textContent, /ventana reiniciada/); assert.doesNotMatch(app.ids['usage-pop'].textContent, /reinicia en \d/);
 });
 
-test('thread and columns have small motion: flowing rail, attention breathing, column sweep, soft entrances', () => {
+test('thread has small motion: flowing rail, attention breathing, soft entrances', () => {
   const css = readFileSync('ui/style.css', 'utf8');
-  for (const name of ['rail-flow', 'node-pulse', 'attn-breathe', 'attn-blink', 'col-sweep', 'item-in-soft']) assert.ok(css.includes(`@keyframes ${name}`), name);
+  for (const name of ['rail-flow', 'node-pulse', 'attn-breathe', 'attn-blink', 'item-in-soft']) assert.ok(css.includes(`@keyframes ${name}`), name);
   assert.ok(css.includes('.scard:not(.compact):not(.scard-orphan):has(> .sc-head[data-state="active"]) > .sc-zone::after {'), 'working rail flows');
   assert.ok(css.includes('.ask:not([data-resolved="1"]) { animation: attn-breathe'), 'an open request breathes');
   assert.ok(css.includes('.sc-head[data-state="waiting"] .sc-state { animation: attn-blink'), 'the waiting word blinks');
-  assert.ok(css.includes('.col[data-state="active"] .col-head::after'), 'working column sweep');
-  assert.ok(css.includes('.col[data-state="waiting"] .col-head { animation: attn-breathe'), 'waiting column breathes');
   assert.ok(css.includes('.scard .msg.in, .scard .tool.in { animation: item-in-soft'), 'soft entrance');
   assert.ok(css.includes('.u-bar i { transition: width 0.6s'), 'meters glide');
   assert.ok(css.includes('#sound[aria-pressed="false"]'), 'sound toggle off state');

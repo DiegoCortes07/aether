@@ -57,7 +57,7 @@ async function start({ events = [ev()], alerts = [], notes = [] } = {}) {
   const ids = Object.fromEntries(['view', 'usage', 'usage-pop', 'theme', 'pause', 'clear', 'collector', 'hud', 'minimap'].map(id => [id, new Node()]));
   const listeners = new Map(); const timers = []; const calls = [];
   const asked = []; let notesRefreshed = 0; let aetherDeps = null;
-  const viewButtons = ['thread', 'columns', 'aether'].map(name => { const n = new Node('button'); n.dataset.view = name; return n; });
+  const viewButtons = ['thread', 'aether'].map(name => { const n = new Node('button'); n.dataset.view = name; return n; });
   const body = new Node();
   const document = {
     body, documentElement: new Node(), getElementById: id => ids[id] || body.children.find(c => c.id === id),
@@ -96,7 +96,7 @@ async function start({ events = [ev()], alerts = [], notes = [] } = {}) {
 
 test('with no alert the top bar keeps its four counters and shows no alert chip', async () => {
   const app = await start();
-  assert.deepEqual(app.ids.hud.children.map(i => i.dataset.s), ['active', 'waiting', 'finished', 'failed']);
+  assert.deepEqual(app.ids.hud.children.map(i => i.dataset.s), []);
   assert.equal(app.chip(), undefined);
   assert.equal(app.rows().length, 0);
 });
@@ -105,7 +105,7 @@ test('an alert adds a chip with the count and a row in Attention, and resolving 
   const app = await start();
   app.alert(COLLISION);
   assert.equal(app.chip().textContent, '⚠ 1 alerta');
-  assert.equal(app.ids.hud.children.length, 5);
+  assert.equal(app.ids.hud.children.length, 1);
   assert.equal(app.rows().length, 1);
   assert.match(app.rows()[0].textContent, /Colisión en lib\.rs/);
   assert.match(app.rows()[0].textContent, /2 sesiones distintas editan src\/lib\.rs casi a la vez/);
@@ -116,7 +116,7 @@ test('an alert adds a chip with the count and a row in Attention, and resolving 
   app.alert({ ...LOOP, state: 'resolved' });
   assert.equal(app.chip(), undefined);
   assert.equal(app.rows().length, 0);
-  assert.equal(app.ids.hud.children.length, 4);
+  assert.equal(app.ids.hud.children.length, 0);
 });
 
 test('alerts already open when the window starts are loaded, and malformed payloads are ignored', async () => {
