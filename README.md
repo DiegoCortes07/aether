@@ -1,28 +1,28 @@
 # Agent Radar
 
-A desktop app that shows, in real time, what every AI coding agent on your machine is doing:
-which agent is active, when it ran, which tool or model call it made, and how it ended.
+Una aplicación de escritorio que muestra, en tiempo real, lo que hace cada agente de programación con IA de tu equipo:
+qué agente está activo, cuándo se ejecutó, qué herramienta o llamada al modelo hizo y cómo terminó.
 
-Target agents (all used through **subscriptions**, not API keys):
+Agentes objetivo (todos usados mediante **suscripciones**, no claves de API):
 
-| Agent | Subscription | Observation channel |
+| Agente | Suscripción | Canal de observación |
 |---|---|---|
-| Claude Code | Claude Pro | Hooks + local transcripts |
-| Codex CLI | ChatGPT Plus | `notify` / hooks / OTel + local session files |
-| OpenCode | any | Native v2 session/context API through the installed CLI |
-| Antigravity CLI (`agy`) | Google AI Pro | Passive native JSONL transcripts |
-| Gentle AI / Gentle Shell | n/a (configurator / Pi workspace) | Visible through the agents it configures |
+| Claude Code | Claude Pro | Hooks + transcripciones locales |
+| Codex CLI | ChatGPT Plus | `notify` / hooks / OTel + archivos de sesión locales |
+| OpenCode | cualquiera | API nativa v2 de sesión/contexto a través de la CLI instalada |
+| Antigravity CLI (`agy`) | Google AI Pro | Transcripciones JSONL nativas, de forma pasiva |
+| Gentle AI / Gentle Shell | n/a (configurador / espacio de trabajo Pi) | Visible a través de los agentes que configura |
 
-## Status
+## Estado
 
-Native request/response observation is wired into Thread alongside hooks and local sessions.
-Synthetic integration checks pass; live desktop acceptance remains pending.
-See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the design and
-[docs/RESEARCH.md](docs/RESEARCH.md) for what is known (and not yet verified) about each agent.
+La observación nativa de solicitudes y respuestas está conectada a Hilo junto con los hooks y las sesiones locales.
+Las comprobaciones de integración sintéticas pasan; la aceptación en vivo en el escritorio sigue pendiente.
+Consulta [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) para el diseño y
+[docs/RESEARCH.md](docs/RESEARCH.md) para lo que se sabe (y lo que aún no está verificado) de cada agente.
 
-## Run it
+## Ejecutarla
 
-Requirements: Rust 1.99+, `cargo install tauri-cli --locked`, MSVC Build Tools, WebView2.
+Requisitos: Rust 1.99+, `cargo install tauri-cli --locked`, MSVC Build Tools, WebView2.
 
 ```powershell
 cargo tauri dev        # run in development
@@ -30,163 +30,187 @@ cargo tauri build      # produce the installer
 cd src-tauri; cargo test
 ```
 
-The app starts a collector on `127.0.0.1:47821` (loopback only).
+La aplicación inicia un colector en `127.0.0.1:47821` (solo loopback).
 
-## Connect Claude Code (opt-in)
+## Conectar Claude Code (opcional)
 
-Agent Radar never edits your agent configuration. To connect Claude Code, merge the `hooks`
-block from [docs/claude-code-hooks.json](docs/claude-code-hooks.json) into
-`~/.claude/settings.json` (back the file up first). It uses Claude Code's `type: "http"` hooks,
-so no script is needed. If Agent Radar is closed the hook fails non-blocking and Claude Code
-carries on normally (default `onFailure: "continue"`).
+Agent Radar nunca edita la configuración de tus agentes. Para conectar Claude Code, combina el bloque `hooks`
+de [docs/claude-code-hooks.json](docs/claude-code-hooks.json) con
+`~/.claude/settings.json` (haz antes una copia de seguridad del archivo). Usa los hooks `type: "http"` de
+Claude Code, así que no hace falta ningún script. Si Agent Radar está cerrado, el hook falla sin bloquear y
+Claude Code sigue con normalidad (el valor por defecto es `onFailure: "continue"`).
 
-Prompt text is never stored; tool rows show only the tool name plus a short detail
-(shell command or file path), truncated to 160 characters.
+El texto de los prompts nunca se guarda; las filas de herramientas muestran solo el nombre de la herramienta más un detalle breve
+(comando de shell o ruta de archivo), truncado a 160 caracteres.
 
-## Gentle Shell (Codex, Claude and Gemini models)
+## Gentle Shell (modelos de Codex, Claude y Gemini)
 
-Gentle Shell writes every session as a JSONL file under `~/.gentle-shell/agent/sessions` (and
-`gentle-agents/sessions` for sub-agents). Agent Radar watches those folders, so nothing needs to be
-installed or configured. The model provider decides which card an event goes to:
+Gentle Shell escribe cada sesión como un archivo JSONL en `~/.gentle-shell/agent/sessions` (y en
+`gentle-agents/sessions` para los subagentes). Agent Radar vigila esas carpetas, así que no hay que
+instalar ni configurar nada. El proveedor del modelo decide a qué tarjeta va un evento:
 
-| Provider in the session | Card |
+| Proveedor en la sesión | Tarjeta |
 |---|---|
 | `openai-codex` | Codex |
 | `claude-bridge` | Claude Code |
 | `google` | Antigravity |
 
-Events carry "via Gentle Shell" in the Thread view. Tool output is never stored;
-prompt and assistant text are always shown (in memory only). Gentle Shell writes an assistant message when
-the response is complete, so a model call shows as "thinking" from your prompt (or the last tool
-result) until the reply lands, and a tool shows as running from the moment its call is written.
-Set `AGENT_RADAR_GENTLE_SHELL_DIR` to watch a different folder.
+Los eventos llevan «via Gentle Shell» en la vista Hilo. La salida de las herramientas nunca se guarda;
+el texto del prompt y del asistente se muestra siempre (solo en memoria). Gentle Shell escribe un mensaje del asistente cuando
+la respuesta está completa, así que una llamada al modelo aparece como «pensando» desde tu prompt (o el último resultado de
+herramienta) hasta que llega la respuesta, y una herramienta aparece en ejecución desde el momento en que se escribe su llamada.
+Define `AGENT_RADAR_GENTLE_SHELL_DIR` para vigilar otra carpeta.
 
-## Native OpenCode and Antigravity activity
+## Actividad nativa de OpenCode y Antigravity
 
-Start Radar, then use your normal CLI sessions; no app-owned launcher or hooks are needed.
-Existing history is baselined, not replayed. Newly observed prompts and completed replies reach
-Thread through the same in-memory store and `agent-event` channel as Claude/Codex.
-Prompt and reply text is always forwarded; thinking/system text never is.
+Inicia Radar y usa tus sesiones normales de la CLI; no hace falta ningún lanzador propio ni hooks.
+El historial existente se toma como base, no se reproduce. Los prompts nuevos y las respuestas completadas que se observan llegan a
+Hilo por el mismo almacén en memoria y el mismo canal `agent-event` que Claude/Codex.
+El texto de prompts y respuestas siempre se reenvía; el texto de razonamiento o de sistema, nunca.
 
-- **OpenCode 2.0.32**: polls native session/context records, preserving provider/model IDs and
-  available tokens. Aggregate reported costs remain separate, never added to activity totals.
-  See [OpenCode activity](docs/opencode-activity.md) for polling bounds and reconnect losses.
-- **agy 1.4.12**: follows native transcripts under `~/.gemini/antigravity-cli/brain`.
-  Shows prompts, completed planner replies and tool **requests**, not verified tool completions.
-  This schema has no model IDs, costs, quota or parent links; none are guessed.
-  See [Antigravity activity](docs/agy-activity.md) for overrides and limits.
+- **OpenCode 2.0.32**: consulta periódicamente los registros nativos de sesión/contexto, conservando los IDs de proveedor/modelo y
+  los tokens disponibles. Los costos agregados informados quedan aparte y nunca se suman a los totales de actividad.
+  Consulta [Actividad de OpenCode](docs/opencode-activity.md) para los límites de sondeo y las pérdidas al reconectar.
+- **agy 1.4.12**: sigue las transcripciones nativas en `~/.gemini/antigravity-cli/brain`.
+  Muestra prompts, respuestas completadas del planificador y **solicitudes** de herramientas, no finalizaciones de herramientas verificadas.
+  Este esquema no tiene IDs de modelo, costos, cuota ni vínculos con el padre; nada de eso se adivina.
+  Consulta [Actividad de Antigravity](docs/agy-activity.md) para las sustituciones y los límites.
 
-## What the Thread screen adds up
+## Qué suma la pantalla Hilo
 
-- **Today** (strip on top): turns, time the agents spent working, tools run and how many failed, plus
-  how the working time splits between agents. Counters are kept by the app since it opened ("since 00:28"),
-  not stored on disk.
-- **Attention** (right column): the things worth a look, newest first and with "needs you" on top.
-  Tools that failed in the last 30 minutes, agents waiting for you, and commands still running after
-  2 minutes. Click one to jump to its chat; a failed tool unfolds so you see which one it was.
-- **Limits** (right column): each window with a forecast. Short windows use the burn rate of the last
-  30 minutes of readings; otherwise the average pace since the window started. It says either
-  "On pace for ~63% by reset" or "At this pace you hit 100% in 1h 33m". The first reading after startup has no history, so it uses the average pace.
+- **Agentes** (columna derecha, arriba): una fila pequeña por agente — su lámpara, nombre, palabra de estado y, mientras
+  trabaja, la duración de la actividad actual.
+- **Uso** (columna derecha): **Claude Code y Codex se muestran siempre**, incluso mientras esperan su
+  primera lectura; los demás agentes aparecen cuando informan datos. Cada medidor muestra lo que queda y cuándo
+  se reinicia su ventana. Las ventanas cercanas al límite pasan a ámbar desde el 70 % y a rojo con «!» desde el 90 %; la tarjeta
+  muestra un pequeño «!» cuando el ritmo actual agotaría una ventana antes de que se reinicie. El botón **Uso**
+  del encabezado tiene todos los detalles y las previsiones.
+- **Atención** (columna derecha): lo que merece una mirada, lo más reciente primero y con «te necesita» arriba.
+  Herramientas que fallaron en los últimos 30 minutos, agentes que te esperan y comandos que siguen en ejecución después de
+  2 minutos. Haz clic en uno para saltar a su conversación; una herramienta fallida se despliega para que veas cuál fue.
+- **Hoy** (fijado al final de la columna derecha): turnos, tiempo que los agentes pasaron trabajando, herramientas ejecutadas y cuántas
+  fallaron, además de cómo se reparte el tiempo de trabajo entre agentes. Los contadores los mantiene la aplicación desde que
+  se abrió («desde 00:28»); no se guardan en disco.
 
-## Orchestrators and sub-agents
+## Orquestadores y subagentes
 
-Thread nests Claude sub-agents under their observed session, keeping the orchestrator's model
-separate from each child's model. Each child has a labeled, collapsible branch (open by default);
-parallel children keep separate identities. This is session ownership, not a guessed parent turn.
-See [Thread hierarchy](docs/thread-hierarchy.md) for evidence boundaries and checks.
+Hilo anida los subagentes de Claude bajo su sesión observada, manteniendo el modelo del orquestador
+separado del modelo de cada hijo. Cada hijo tiene una rama etiquetada y plegable (abierta por defecto);
+los hijos en paralelo conservan identidades separadas. Es pertenencia a la sesión, no un turno padre adivinado.
+Consulta [Jerarquía de Hilo](docs/thread-hierarchy.md) para los límites de la evidencia y las comprobaciones.
 
-- **Claude Code**: hooks that fire inside a sub-agent carry its id and kind, and the app follows the
-  sub-agent transcripts (`<session>/subagents/agent-<id>.jsonl`), so you see each sub-agent model, its
-  "thinking" state and its text. Parallel sub-agents are kept apart by id.
-- **Gentle Shell**: every session under `gentle-agents/sessions` is a sub-agent. The files do not name
-  their orchestrator, so they remain separate branches labeled **Parent not observed**, identified
-  by their own session IDs. Claude children with no observed root receive the same warning.
-  Missing Claude child IDs are labeled **Identity unavailable** and never merged into the root.
-- **Today** adds **Model time**: how long each model spent generating. Exact for Gentle Shell (the
-  session reports it); approximate for Claude Code (from "call started" to the first thing it produced).
-- **Attention** does not flag a sub-agent that is simply taking long; failures and "needs you" still count.
+- **Claude Code**: los hooks que se disparan dentro de un subagente llevan su id y su tipo, y la aplicación sigue las
+  transcripciones del subagente (`<session>/subagents/agent-<id>.jsonl`), así que ves el modelo de cada subagente, su estado
+  «pensando» y su texto. Los subagentes en paralelo se distinguen por id.
+- **Gentle Shell**: cada sesión bajo `gentle-agents/sessions` es un subagente. Los archivos no nombran
+  a su orquestador, así que quedan como ramas separadas etiquetadas **Padre no observado**, identificadas
+  por sus propios IDs de sesión. Los hijos de Claude sin raíz observada reciben el mismo aviso.
+  Los IDs de hijos de Claude que faltan se etiquetan **Identidad no disponible** y nunca se fusionan con la raíz.
+- **Atención** no marca a un subagente que simplemente tarda; los fallos y «te necesita» sí cuentan.
 
-## Plan usage (5-hour and weekly limits)
+## Uso del plan (límites de 5 horas y semanales)
 
-Open **Usage** in the header; the Thread view also lists it under the agents. Windows near the limit
-turn amber from 70 % and red with "!" from 90 %.
+Abre **Uso** en el encabezado; el panel lateral de Hilo conserva siempre Claude Code y Codex, y añade otros
+agentes cuando informan una cuota. Las ventanas cercanas al límite pasan a ámbar desde el 70 % y a rojo con «!» desde el
+90 %.
 
-| Source | How | Needs |
+| Fuente | Cómo | Requiere |
 |---|---|---|
-| **Codex** | Asks your own `codex app-server` (`account/rateLimits/read`), once a minute, over one long-lived process that is stopped when the app closes. | Nothing: it uses the Codex login you already have. |
-| **Claude Code** | Claude Code passes `rate_limits` to a status line command. | Opt-in, see below. Limits may appear after an API response; some payloads contain none. |
-| **OpenCode** | Local `opencode stats --json --cost --models --days 0 --limit 5` at startup and every minute: daily totals, model steps/tokens and reported cost, not subscription billing. Quota not exposed. | OpenCode CLI on PATH; verified with 2.0.32. See [OpenCode statistics](docs/opencode-usage.md). |
-| **Antigravity** | Passive request/reply activity is available; quota and cost remain unavailable, not zero. | Native agy transcripts; see [activity](docs/agy-activity.md). |
+| **Codex** | Pregunta a tu propio `codex app-server` (`account/rateLimits/read`), una vez por minuto, mediante un único proceso de larga duración que se detiene al cerrar la aplicación. | Nada: usa el inicio de sesión de Codex que ya tienes. |
+| **Claude Code** | Claude Code pasa `rate_limits` a un comando de línea de estado. | Opcional, ver abajo. Los límites pueden aparecer después de una respuesta de la API; algunos payloads no traen ninguno. |
+| **OpenCode** | `opencode stats --json --cost --models --days 0 --limit 5` local al iniciar y cada minuto: totales diarios, pasos/tokens por modelo y costo informado, no facturación de suscripción. La cuota no se expone. | CLI de OpenCode en el PATH; verificado con 2.0.32. Consulta [Estadísticas de OpenCode](docs/opencode-usage.md). |
+| **Antigravity** | Hay actividad pasiva de solicitudes/respuestas; la cuota y el costo siguen sin estar disponibles, no en cero. | Transcripciones nativas de agy; consulta [actividad](docs/agy-activity.md). |
 
-Agent Radar never reads or stores credentials. Codex usage is the account total, so it includes what
-you send through Gentle Shell as long as it uses the same ChatGPT account.
+Agent Radar nunca lee ni guarda credenciales. El uso de Codex es el total de la cuenta, así que incluye lo que
+envías por Gentle Shell siempre que use la misma cuenta de ChatGPT.
 
-### Connect Claude usage (opt-in)
+### Conectar el uso de Claude (opcional)
 
-Add [docs/claude-statusline.json](docs/claude-statusline.json) to `~/.claude/settings.json` (back it
-up first; adjust the path if you moved the repo). It runs `scripts/claude-statusline.mjs`, which forwards
-Claude Code's status line JSON to the local collector and prints a short line such as
-`5h 37% · wk 12%` in Claude Code. A custom status line replaces some footer hints in Claude Code.
-The script never fails: with Agent Radar closed it just prints the line.
+Añade [docs/claude-statusline.json](docs/claude-statusline.json) a `~/.claude/settings.json` (haz antes una copia de seguridad;
+ajusta la ruta si moviste el repositorio). Ejecuta `scripts/claude-statusline.mjs`, que reenvía
+el JSON de la línea de estado de Claude Code al colector local e imprime una línea corta como
+`5h 37% · wk 12%` en Claude Code. Una línea de estado personalizada reemplaza algunas pistas del pie de Claude Code.
+El script nunca falla: con Agent Radar cerrado solo imprime la línea.
 
-The Usage popup and Thread Limits rail distinguish waiting for a status line from
-receiving one without quota limits. Received quota shows used/remaining percentages
-and its report timestamp; later payloads without limits retain that snapshot, not a
-fresh quota estimate. Starting Radar alone cannot fetch Claude limits. See
-[Claude usage](docs/claude-usage.md) for connection states and checks.
+El popup de Uso y el panel de límites de Hilo distinguen entre esperar una línea de estado y
+recibir una sin límites de cuota. La cuota recibida muestra los porcentajes usados/restantes
+y la marca de tiempo de su informe; los payloads posteriores sin límites conservan esa instantánea, no una
+estimación nueva de la cuota. Iniciar solo Radar no puede obtener los límites de Claude. Consulta
+[Uso de Claude](docs/claude-usage.md) para los estados de conexión y las comprobaciones.
 
-## Views
+## Asistente de proyecto (opcional, bajo demanda)
 
-Switch from the header; your choice is remembered. Light and dark themes are available.
+El botón **Asistente** del encabezado abre un panel que resume un proyecto que elijas, explica qué hicieron
+sus agentes recientemente y responde preguntas libres sobre ese contexto. No se envía nada hasta que marcas
+un permiso de compartición aparte y pulsas un botón; una vista previa muestra el texto exacto que se compartiría.
+Ejecuta la CLI `agy` instalada con tu propia sesión mediante un agente personalizado que **no tiene herramientas**, así que
+no puede leer archivos, ejecutar comandos ni cambiar tus proyectos. Las respuestas separan los hechos observados, la
+interpretación del modelo y lo que no está disponible, y cada evento o documento citado se comprueba contra lo que
+Radar realmente proporcionó. Existe un respaldo opcional con OpenCode, pero permanece desactivado hasta que lo configures.
+Consulta [Asistente de proyecto](docs/assistant.md) para las reglas de contexto, los límites y los ajustes.
 
-| View | What it is for |
+## Tarjetas de sesión y terminales alojadas
+
+Hilo y Columnas muestran una tarjeta por sesión: lo enviado, la respuesta del agente, sus subagentes
+y los archivos que tocó; las tarjetas terminadas bajan. Cada tarjeta tiene **Preguntar**, que abre el Asistente
+vinculado a esa sesión con preguntas predefinidas. El botón **Terminales** inicia terminales reales
+(primero Gentle Shell) dentro de Radar. Se ejecutan en un host de terminales aparte, así que siguen ejecutándose cuando
+Radar se cierra; la tarjeta de una sesión alojada gana una acción **Terminal**, y Preguntar puede incluir las últimas
+líneas de su terminal. Consulta [Tarjetas de sesión y terminales](docs/session-cards.md) para el comportamiento y los
+límites, y [Host de terminales](docs/terminal-host.md) para el proceso host, el protocolo y el modelo de seguridad.
+
+## Vistas
+
+Cámbialas desde el encabezado; tu elección se recuerda. Hay temas claro y oscuro.
+
+| Vista | Para qué sirve |
 |---|---|
-| **Thread** (default) | One conversation mixing every agent. What the model says is set in serif; tools are folded into a chip such as "4 tools · 38 s" (click to unfold). Running work shows as a live chip with a timer, a permission request as an amber block, and a rail on the right keeps each agent's state. |
-| **Columns** | One column per agent. Serif for what the model says, mono for what it does, the running item pinned at the bottom. Agents with no signal shrink. |
-| **Glass** | A small floating panel in its own window: transparent, borderless and always on top, in the top-right corner. A pill shows one dot per agent and the most relevant sentence; hover (or click) opens the full list. A short notice appears when an agent needs you. "Open full view" closes it and brings the main window back. |
+| **Hilo** (por defecto) | Una conversación que mezcla a todos los agentes. Lo que dice el modelo va en serif; las herramientas se pliegan en un chip como «4 herramientas · 38 s» (clic para desplegar). El trabajo en ejecución aparece como un chip en vivo con temporizador, una solicitud de permiso como un bloque ámbar, y un panel a la derecha mantiene el estado de cada agente. |
+| **Columnas** | Una columna por agente. Serif para lo que dice el modelo, mono para lo que hace, con el elemento en ejecución fijado abajo. Los agentes sin señal se encogen. |
+| **Cristal** | Un panel flotante pequeño en su propia ventana: transparente, sin bordes y siempre visible, en la esquina superior derecha. Una píldora muestra un punto por agente y la frase más relevante; al pasar el cursor (o con un clic) se abre la lista completa. Aparece un aviso breve cuando un agente te necesita. «Abrir vista completa» lo cierra y trae de vuelta la ventana principal. |
 
-The Glass look is a translucent surface drawn by the page. Windows can only blur behind rectangular windows, so there is no real desktop blur behind the rounded pill.
+El aspecto Cristal es una superficie translúcida dibujada por la página. Las ventanas solo pueden difuminar detrás de ventanas rectangulares, así que no hay un desenfoque real del escritorio detrás de la píldora redondeada.
 
-Fonts are bundled in `ui/fonts` (Instrument Sans, Source Serif 4, Geist Mono;
-all SIL Open Font License) so the app works offline.
+Las fuentes vienen incluidas en `ui/fonts` (Instrument Sans, Source Serif 4, Geist Mono;
+todas con licencia SIL Open Font) para que la aplicación funcione sin conexión.
 
-## What you see live
+## Lo que ves en vivo
 
-- **Running now**: each agent card lists the tools and subagents currently running, with a live
-  elapsed timer, plus a "thinking" line while a model call is in progress.
-- **What you asked and what the model writes**: each turn can show your prompt as one short line
-  (click it to read the whole text, capped at 4000 characters) and the assistant text as soon as each
-  block is completed. There is no switch: the text is always shown. It stays in memory and is never written to disk.
-- **Limit**: Claude Code does not expose a token-by-token stream for interactive sessions, so text
-  shows up block by block (as written to its transcript), not character by character.
-  Typing-level streaming would need an embedded terminal (PTY) or OpenCode's event stream.
+- **En ejecución ahora**: la tarjeta de cada agente lista las herramientas y los subagentes que se están ejecutando, con un
+  temporizador de tiempo transcurrido en vivo, además de una línea «pensando» mientras hay una llamada al modelo en curso.
+- **Lo que preguntaste y lo que escribe el modelo**: cada turno puede mostrar tu prompt en una línea corta
+  (haz clic para leer el texto completo, limitado a 4000 caracteres) y el texto del asistente en cuanto se completa cada
+  bloque. No hay interruptor: el texto se muestra siempre. Permanece en memoria y nunca se escribe en disco.
+- **Límite**: Claude Code no expone un flujo token a token en las sesiones interactivas, así que el texto
+  aparece bloque a bloque (tal como se escribe en su transcripción), no carácter a carácter.
+  Un flujo a nivel de tecleo requeriría una terminal embebida (PTY) o el flujo de eventos de OpenCode.
 
-How it works: hook payloads carry a `transcript_path`; the app follows that file as it grows
-(`src-tauri/src/tailer.rs`) and reads `api-request` lines (a model call started) and assistant
-`text` blocks. Only `.jsonl` files under `~/.claude/projects` (or `$CLAUDE_CONFIG_DIR/projects`) are
-ever opened, because the path comes from a payload any local process could send.
+Cómo funciona: los payloads de los hooks traen un `transcript_path`; la aplicación sigue ese archivo mientras crece
+(`src-tauri/src/tailer.rs`) y lee las líneas `api-request` (una llamada al modelo comenzó) y los bloques
+`text` del asistente. Solo se abren los archivos `.jsonl` bajo `~/.claude/projects` (o `$CLAUDE_CONFIG_DIR/projects`),
+porque la ruta viene de un payload que cualquier proceso local podría enviar.
 
-## Design constraints
+## Restricciones de diseño
 
-- **Desktop app** built with Tauri 2 (Rust backend, web UI in the system WebView2). Chosen over
-  Electron for lower idle memory and disk footprint, since the app stays open all day.
-  Toolchain: Rust 1.99+, `tauri-cli` 2.x, MSVC Build Tools, Node for the UI.
-- **No traffic proxy.** Subscription logins generally cannot be redirected to a custom base URL,
-  so observation relies on hooks, event streams and local files instead.
-- **Local only.** No telemetry leaves the machine. Prompt text is opt-in.
-- **Read-only adapters.** The app observes agents; it never changes how they run, except for
-  installing opt-in hook entries in their config files (with backup).
+- **Aplicación de escritorio** hecha con Tauri 2 (backend en Rust, interfaz web en el WebView2 del sistema). Elegida frente a
+  Electron por su menor uso de memoria en reposo y de disco, ya que la aplicación queda abierta todo el día.
+  Cadena de herramientas: Rust 1.99+, `tauri-cli` 2.x, MSVC Build Tools, Node para la interfaz.
+- **Sin proxy de tráfico.** Los inicios de sesión de suscripción en general no se pueden redirigir a una URL base propia,
+  así que la observación se apoya en hooks, flujos de eventos y archivos locales.
+- **Solo local.** Ninguna telemetría sale del equipo. El texto de los prompts es opcional.
+- **Adaptadores de solo lectura.** La aplicación observa a los agentes; nunca cambia cómo se ejecutan, salvo por
+  la instalación opcional de entradas de hooks en sus archivos de configuración (con copia de seguridad).
 
-## Key Learnings
+## Aprendizajes clave
 
-- Native activity and aggregate usage are distinct evidence; neither establishes subscription quota.
-- Synthetic Rust-watcher → shared store/emitter → public Thread tests cover privacy and isolation;
-  they do not substitute for live CLI/WebView acceptance.
+- La actividad nativa y el uso agregado son evidencias distintas; ninguna establece la cuota de la suscripción.
+- Las pruebas sintéticas de vigilante en Rust → almacén/emisor compartido → Hilo público cubren la privacidad y el aislamiento;
+  no sustituyen la aceptación en vivo con la CLI y el WebView.
 
-## Roadmap
+## Hoja de ruta
 
-1. MVP: collector + unified event model + live timeline UI.
-2. Adapters in this order: Claude Code, OpenCode, Codex, then `agy`.
-3. Per-agent status cards (active / idle / waiting for permission), durations, token usage when available.
-4. Tray icon + notifications when an agent finishes or needs input.
-5. Session history (SQLite).
+1. MVP: colector + modelo de eventos unificado + interfaz de línea de tiempo en vivo.
+2. Adaptadores en este orden: Claude Code, OpenCode, Codex y luego `agy`.
+3. Tarjetas de estado por agente (activo / inactivo / esperando permiso), duraciones, uso de tokens cuando esté disponible.
+4. Icono de bandeja + notificaciones cuando un agente termina o necesita una respuesta.
+5. Historial de sesiones (SQLite).
