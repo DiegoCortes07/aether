@@ -1401,4 +1401,5 @@ body { background:
 }
 /* Provider-specific state overlays otherwise paint eyes and crests over the petals. */
 .sc-head .mascot[data-source="gentle-shell"]::after,
+.sc-subcard-sum .mascot[data-source="gentle-shell"]::after,
 .thread-child-title .mascot[data-source="gentle-shell"]::after { box-shadow: none !important; }
