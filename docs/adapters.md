@@ -1,0 +1,230 @@
+# Cobertura de observación de agentes — línea base parcial
+
+**Estado: Fase 0 completada con limitaciones explícitas.** Este documento separa evidencia real, contratos de código y pruebas con fixtures; no acredita cobertura universal ni aceptación en vivo del observador. «Completo» significaría cobertura verificada de la capacidad, no mera presencia de una fuente. **Parcial** incluye observación limitada o no verificada de extremo a extremo; **no disponible** significa que el adaptador no expone la capacidad indicada, no que el agente no la produzca. Nunca interpretar ausencia de datos como cero.
+
+## Matriz por capacidad
+
+| Capacidad | Claude Code | Codex | Gentle Shell / Pi | OpenCode | Antigravity |
+|---|---|---|---|---|---|
+| Detección / consumo | Parcial: hooks y transcripciones; el parser de transcripción solo extrae texto de asistente. | Parcial: sondeo de rollouts; inventario inicial desde EOF. | Parcial: JSONL, metadatos de tareas y observador en vivo; activación real en hijos no probada. | Parcial: sondea sesión y contexto; toma línea base sin reproducir historia. | Parcial: sondea transcripts bajo `brain`; existentes desde EOF. |
+| Fuente omitida / acciones | Parcial: los registros reales aportados incluyen tool use y resultados; falta comparación de hijos. | Parcial: hay llamadas y salidas de herramientas no emitidas. | Parcial: Hilo resume herramientas; Historial pagina más información, sujeto a filtros y error JSON. | Parcial: ignora registros de herramienta, sistema y razonamiento. | Parcial: solicita herramientas; descarta texto GENERIC y no prueba resultados en Hilo. |
+| Hijos, jerarquía y acciones | Parcial: 35 transcripciones bajo `subagents`, cinco contienen llamadas/resultados; tailer asigna actor; parser pierde bloques de herramienta. | No disponible en la muestra: ninguno de siete rollouts presenta origen estructurado de subagente; no equivale a ausencia en Codex. | Parcial: 200 enlaces de tareas reales; ninguno tiene padre que sea otro hijo retenido. Anidación real no probada. | No disponible en Hilo: ocho de 47 sesiones reales traen padre, pero watcher no lo incorpora. | Parcial: fuente contiene 12 resultados de creación y 66 mensajes `sender=`; parser enlaza y sigue transcripciones hijas, pero no todos sus resultados. |
+| Rutas de archivos tocados | Parcial: `Edit`/`Write` traen `file_path` en muestras reales; `MultiEdit` y `NotebookEdit` no probados en estas muestras. | No disponible en Hilo: llamadas `exec` no emitidas; una orden no demuestra una escritura exitosa. | Parcial: argumentos y resultados retenidos contienen rutas; filtros y límites aplican. | No disponible en Hilo: partes `tool` con `state.input` ignoradas; la API ofrece diff. | Parcial: `Path`/`AbsolutePath` y estadísticas de cambios ya se extraen de solicitudes; no demuestran éxito. |
+| Razonamiento | Parcial: no se ha verificado su cobertura. | No disponible en Hilo: descartado explícitamente. | Parcial: bloques retenidos recuperables por Historial; no inferir razonamiento oculto. | No disponible en Hilo: descartado. | No disponible en Hilo: descartado. |
+| Resultados de herramienta | Parcial: conteos en fuentes aportadas; parser histórico solo texto de asistente. | No disponible en Hilo: salidas presentes en rollout aportado pero no emitidas. | Parcial: Historial los pagina, con redacción y límites; Hilo solo resume estado/duración. | No disponible en Hilo: partes de herramientas ignoradas. | Parcial: petición no demuestra ejecución ni éxito; resultado real pendiente de investigación. |
+| Fin de turno / proceso | Parcial: hooks instalados; entrega en vivo y salida real del proceso no comprobadas aquí. | Parcial: `task_complete` ya termina turno; también existe `turn_aborted`, pero ninguno demuestra salida del proceso. | Parcial: no equiparar fin de turno con salida de proceso. | Parcial: `idle` produce fin de turno; salida del proceso no inferida. | Parcial: respuesta sin herramientas ya emite `TurnEnd`; no demuestra salida del proceso. |
+| Terminal y control | Parcial: logs de agente no equivalen a captura de terminal externa; CLI ofrece `--print`. | Parcial: logs no equivalen a terminal externa; CLI ofrece `exec`. | Parcial: observador y JSONL no equivalen a terminal externa; control de worker externo no verificado. | Parcial: contexto no es terminal; CLI ofrece `run`. | Parcial: transcript no es terminal externa; CLI ofrece `--print`. |
+
+El host de terminal de Aether controla únicamente sus terminales alojadas y aplica guardia de dueño; el mapa aportado indica scrollback de 1 MiB, 8 terminales vivas y 16 salidas, cola limitada a 400 líneas (100 para asistente). Una terminal externa no entrega automáticamente su buffer ni un canal de entrada a Aether: logs propios del agente, una integración explícita del dueño o ejecutar bajo el host son alternativas, no captura universal ni autorización para controlar procesos ajenos. Su comportamiento real de extremo a extremo no se probó en esta unidad.
+
+## Evidencia y límites
+
+- **Propia, ayuda CLI:** `opencode --help; opencode api --help`: `api` acepta operación OpenAPI o método y ruta, con `--param`; la ayuda no enumera todas las rutas. `claude --help; codex --help; agy --help`: existen respectivamente `--print`, `exec` y `--print`. No se invocó ningún modelo. La ayuda de Gentle Shell no se comprobó.
+- **Código/documentación:** `src-tauri/src/opencode_watcher.rs` solo permite GET `/api/session` y `/api/session/{id}/context`; no es una lista exhaustiva de rutas del servidor. `docs/opencode-activity.md` documenta respuesta de lista con cursor, pero el sondeador no pagina: 32 sesiones, 8 contextos/ciclo, 128 identidades y 2 MiB por respuesta. SSE, rutas adicionales, almacenamiento y semántica de paginación del servidor: **no comprobados**.
+- **Evidencia real aportada por el padre, no reproducida en esta unidad:** Claude: 11 eventos HTTP configurados; dos muestras principales de 501 registros/56 tool_use/41 tool_result y 2245/409/295. Codex: 7 rollouts; uno con 115 registros, de los cuales 11 `custom_tool_call`, 11 `custom_tool_call_output`, 7 `reasoning`, 3 `task_started` y 3 `task_complete` como tipos de payload; no sumar estos tipos a los tipos de registro. Antigravity: 56 transcripts; muestra de 34 registros: 11 USER_INPUT, 17 PLANNER_RESPONSE, 6 GENERIC; seis GENERIC con marcas Created At/Completed At y seis peticiones `search_web`. Estas marcas no bastan por sí solas para afirmar resultado de herramienta.
+- **Pi aportado:** 176 archivos hijos; mayor principal 26.669.802 bytes, 1508 registros, 510 llamadas, 510 resultados, 350 bloques de pensamiento, 55 textos largos; 1 de 36 principales excede 16 MiB. El contrato de `docs/gentle-transcripts.md` rechaza fuentes >16 MiB, pero aquí no se ejecutó el API para observar ese rechazo. No se compararon las páginas de 3–5 hijos, anidados ni la principal. El caso `01a1a442-5795-7711-9732-cb2337e30e60` / `07b81a47` conserva solo la observación anterior aportada: 181 registros, 77 llamadas, 77 resultados, 47 bloques y 24 textos largos; una línea JSON inválida, columna 34330. No es RED reproducido por esta unidad y la causa sigue sin confirmar.
+- **Pi contrato:** páginas de hasta 16.384 caracteres, rechazo documentado de fuente >16 MiB, líneas incompletas omitidas con aviso y filtro de secretos de mejor esfuerzo; imágenes y firmas opacas se excluyen. El Hilo recorta texto a 4000 caracteres y detalles de herramienta a 160 según mapa aportado.
+- **Pi workers, inspección estática del paquete instalado 4.5.1:** la lista explícita de extensiones no desactiva por sí sola el descubrimiento normal. El runner crea un proceso Pi en modo RPC (`gentle-pi/lib/agents-runner.ts:319-329,609-615`); `gentle-pi/extensions/gentle-agents.ts:170-190,1924` transmite la inyección del launcher o rutas curadas y `gentle-pi/lib/child-package-injection.ts:56-61` solo añade `--no-extensions` cuando el indicador es verdadero. En el camino ordinario sin ese indicador, Pi descubre las extensiones habilitadas de `<agentDir>/extensions` además de las explícitas: `pi-coding-agent/dist/core/package-manager.js:1997-2018,2055-2070` y `pi-coding-agent/dist/core/resource-loader.js:369-370,388-410`. El launcher fija `PI_CODING_AGENT_DIR` al directorio seleccionado (`gentle-pi/lib/gentle-shell-launcher.ts:1083-1089`), pero no se inspeccionó qué configuración o entorno efectivo tenía una sesión real.
+- **Excepción takeover:** `gentle-pi/lib/gentle-shell-launcher.ts:1015-1035,1046-1078` establece `noExtensions: true` y propaga una lista explícita que incluye entradas sueltas que el launcher encontró; en ese caso solo se cargan las extensiones explícitas. Por tanto, el observador puede cargarse si su archivo está incluido y habilitado, pero no se garantiza por la mera ubicación. Pi pasa estas opciones al cargador al crear servicios y sesión (`pi-coding-agent/dist/main.js:602-636,678-689`). Esto demuestra caminos de código, no activación real del observador, transmisión al colector ni cobertura de todos los modos; sigue pendiente la prueba humana de `/reload` y subagente.
+- **Antigravity límites documentados:** hasta 150 archivos seguidos, 4096 entradas por raíz, línea de 1 MiB y 100 solicitudes por registro. `GENERIC` no se emite como resultado. `docs/agy-activity.md` contiene una afirmación histórica más fuerte de que agy nunca registra resultados: no extrapolarla a todos los transcripts sin investigación.
+- **Codex límites documentados:** ignora `.jsonl.zst`, no reproduce historia inicial, aplica límites de exploración y tamaño y no detecta todas las sustituciones de archivo. `task_complete` ya se emite: la hipótesis previa de ausencia de fin de turno era incorrecta.
+
+## Pendiente y pasos manuales
+
+La comparación real de Pi por páginas ya terminó (tabla al final). La activación efectiva del observador en hijos y el anidamiento no encontrado siguen sin prueba real; no se lanzaron modelos para completar la investigación. Para comprobar activación en una sesión existente, el usuario puede ejecutar `/reload`, lanzar un subagente normal y observar si Aether recibe sus actualizaciones en vivo con el ID de hijo; registrar solo resultado agregado, sin texto de conversación. Esto no lo verifica esta unidad ni demuestra cobertura universal. Para archivos, observar estado/diff de git podría aportar evidencia común sin instalar hooks, pero con agentes concurrentes la atribución temporal es ambigua.
+
+Referencias: `docs/codex-activity.md`, `docs/opencode-activity.md`, `docs/agy-activity.md`, `docs/gentle-shell-lineage.md`, `docs/gentle-transcripts.md`. Las pruebas citadas en esos documentos usan fixtures sintéticos salvo que indiquen expresamente lo contrario.
+
+## Evidencia real adicional (2026-11-04)
+
+No se guardaron conversaciones, cuerpos de herramientas ni credenciales. Se inspeccionaron fuentes completas en memoria y se imprimieron agregados.
+
+| Fuente | Resultado real observado | Consecuencia |
+|---|---|---|
+| Claude, `projects/**/subagents/*.jsonl` | 35 archivos hijos; cinco muestras: llamadas/resultados 56/53, 178/172, 17/17, 59/42, 137/125 | Los hijos sí tienen herramientas/resultados persistidos; el parser histórico de Aether los omite. Las diferencias no prueban pérdida: pueden ser llamadas pendientes. |
+| Codex, siete rollouts completos | 39 `custom_tool_call` y 39 `custom_tool_call_output`; `input` es string; `output` es array de bloques `type,text,image_url,detail`; ningún origen estructurado de hijo en la muestra | Se puede emitir actividad/resultados sin emitir los registros `reasoning`. No se debe asumir que el input libre es JSON ni que ejecutar una orden equivale a modificar un archivo. |
+| Antigravity, 56 transcripts | `USER_INPUT:DONE`127; `PLANNER_RESPONSE:DONE`1093; `GENERIC:DONE`1043; `GENERIC:ERROR`29; `GENERIC:RUNNING`40; `SYSTEM_MESSAGE:DONE`66; `ERROR_MESSAGE:DONE`4; `CHECKPOINT:DONE`4 | La afirmación «no registra resultados» era demasiado fuerte. Hay 1112 registros con inicio y 1072 con finalización; 823 GENERIC siguen a una respuesta con una sola herramienta. La adyacencia sola no garantiza correlación cuando hay concurrencia. |
+| Antigravity, linaje | 12 resultados «Created the following subagent», 66 mensajes de sistema `sender=` | Son dos fuentes de enlace ya contempladas por el parser. No todo mensaje de sistema es un hijo nuevo. |
+| Pi, metadatos de tareas | 200 enlaces con `sessionPath` y `parentSessionId` resolubles; cero cuyo padre sea otro hijo retenido | No se encontró una muestra real anidada. Cero en esta búsqueda no significa que la función no exista. |
+| OpenCode GET `/api/session` | 47 sesiones, ocho con padre; respuesta `{data,cursor}` | El límite local de 32 excluye sesiones reales. El cursor puede ser un objeto; no es `next`. |
+| OpenCode, ocho contextos | 230 partes `tool`: 228 `completed`, dos `error`; 123 partes `reasoning`, 14 `text` | Las herramientas sí tienen estado, input y resultados en la fuente. Se puede conservar el estado sin publicar razonamiento. |
+| OpenCode, SQLite solo lectura | `session_v2`:47; `session_message`:2776; `session_part`:0. Tablas antiguas: `session`:19, `message`:1491, `part`:6677, incluidas 1668 partes herramienta y 229 patch | Leer solo el esquema antiguo perdería sesiones actuales. Preferir API negociada a acoplar el adaptador al formato de base de datos. No se leyeron filas de credenciales ni cuentas. |
+
+### OpenCode: rutas y alternativa en tiempo real
+
+`opencode api GET /openapi.json` devolvió OpenAPI válido (350882 bytes). `/api/openapi.json` falló (exit1); `/doc` fue HTML, no el esquema. No se llamaron rutas de credenciales ni operaciones de escritura.
+
+La lista de sesiones declara `limit` (por defecto 50), `order`, `search`, `parentID`, `archived`, `directory`, `project`, `subpath`, `cursor`. Superar 32 exige quitar el truncado local y rotar/paginar el inventario, conservando límites y exponiendo saturación. Paginar listas no resuelve por sí solo el límite de contextos ni garantiza una instantánea coherente durante cambios.
+
+`GET /api/event` declara `text/event-stream` (SSE: conexión por la que el servidor envía eventos) y filtro `types`. Incluye `session.tool.called/progress/success/failed`, `session.execution.*`, texto incremental, creación de sesiones, filesystem y shell. **Verificado en el esquema real; conexión y reconexión SSE no probadas.** Sería más inmediato que sondear, pero requiere reconciliación por GET tras una desconexión; no se debe prometer ausencia de pérdidas.
+
+Inventario GET anunciado por este servidor (listar no autoriza invocar; algunas rutas de conexión pueden tener efectos, y las de credenciales quedan excluidas):
+
+```text
+/api/info
+/auth/connect/{code}
+/api/location
+/api/agent
+/api/agent/{agentID}
+/api/plugin
+/api/plugin/gui
+/api/session
+/api/experimental/session/stats
+/api/experimental/session/{sessionID}/export
+/api/session/active
+/api/session/{sessionID}
+/api/session/{sessionID}/context
+/api/session/{sessionID}/diff
+/api/session/{sessionID}/inbox
+/api/experimental/session/{sessionID}/instructions/entries
+/api/experimental/session/{sessionID}/log
+/api/session/{sessionID}/message/{messageID}
+/api/session/{sessionID}/form
+/api/session/{sessionID}/form/{formID}
+/api/session/{sessionID}/message
+/api/model
+/api/model/default
+/api/experimental/voice/models
+/api/provider
+/api/provider/{providerID}
+/api/integration
+/api/integration/{integrationID}
+/api/integration/{integrationID}/connect/oauth/{attemptID}
+/api/integration/{integrationID}/connect/command/{attemptID}
+/api/mcp
+/api/mcp/resource
+/api/experimental/client-mcp
+/api/credential
+/api/project
+/api/form
+/api/permission/request
+/api/permission/saved
+/api/session/{sessionID}/permission
+/api/session/{sessionID}/permission/{requestID}
+/api/fs/read/*
+/api/fs/list
+/api/fs/find
+/api/command
+/api/skill
+/api/event
+/api/pty
+/api/pty/{ptyID}
+/api/pty/{ptyID}/connect
+/api/experimental/session/{sessionID}/terminal/read
+/api/experimental/session/{sessionID}/terminal
+/api/experimental/persistent-pty/{ptyID}
+/api/experimental/persistent-pty/{ptyID}/snapshot
+/api/experimental/persistent-pty/{ptyID}/connect
+/api/experimental/media/{hash}
+/api/experimental/schedule
+/api/experimental/schedule/{scheduleID}
+/api/experimental/artifacts/providers
+/api/experimental/artifacts
+/api/experimental/artifacts/{artifactID}
+/api/experimental/artifacts/{artifactID}/view/*
+/api/shell
+/api/shell/{id}
+/api/shell/{id}/output
+/api/reference
+/api/worktree
+/api/vcs
+/api/vcs/base
+/api/vcs/status
+/api/vcs/branch
+/api/vcs/diff
+/api/debug/location
+/api/experimental/migration/v1
+/api/websearch/provider
+/api/experimental/usage/limits
+/api/config
+/api/config/shell
+```
+
+**Terminal externa no significa necesariamente «sin fuente».** Aether no posee su ConPTY ni puede inyectarle entrada bajo I1, pero OpenCode anuncia GET `shell/{id}/output` (output, cursor, size, truncated) y lectura/snapshot de terminal persistente. Es una alternativa legítima de lectura del buffer que OpenCode retenga, no control de la terminal y no prueba de que haya un buffer disponible para cualquier sesión. Esas rutas se comprobaron en el esquema, no con una terminal activa.
+
+### Control sin interfaz: solo ayuda, no implementado
+
+| CLI | Opciones comprobadas con `--help` | Limitación |
+|---|---|---|
+| Claude | `-p`, `--input-format stream-json`, `--output-format stream-json`, `--include-partial-messages`, `--forward-subagent-text`, `--resume`, `--max-budget-usd` | Requiere una ejecución autorizada e integración explícita; no significa controlar una sesión interactiva ajena. |
+| Codex | `exec`, `exec --json`, `exec resume`, entrada por stdin, `--sandbox read-only`; existen `app-server` y `queue` | No se probaron protocolos ni se dirigió una sesión; nunca usar bypass de permisos como integración. |
+| OpenCode | `run --format json`, `--session`, `--continue`, `--agent`; `api` y `serve` | `run` lanza trabajo/modelo: solo documentado; la observación permanece GET/pasiva. |
+| Antigravity | `--print`, `--input-format stream-json`, `--output-format stream-json`, `--conversation`, `--print-timeout`, `--sandbox` | No se ejecutaron prompts ni se cambió modo/configuración. |
+| Gentle Shell / Pi | Launcher `--help`: reenvía argumentos a Pi; ayuda del Pi instalado: modos de impresión/RPC según listado | Carga de extensiones condicionada por el launcher; modo RPC no es autorización para despachar agentes. |
+
+Las ayudas devolvieron exit0. La de Gentle Shell se invocó con Node y su `bin/gentle-shell.mjs` instalado porque el ejecutable no está en PATH de Bash. No se ejecutaron install/setup/update ni comandos de modelos.
+
+### Reproducir inventario sin revelar contenido
+
+Desde la raíz del repositorio, Node 24; el comando solo imprime cantidades y tipos, no cuerpos, rutas personales ni IDs:
+
+```bash
+node <<'JS'
+const fs = require('fs'), p = require('path'), H = require('os').homedir();
+for (const [name, relative, suffix] of [
+  ['Claude', '.claude/projects', '.jsonl'],
+  ['Codex', '.codex/sessions', '.jsonl'],
+  ['Pi main', '.gentle-shell/agent/sessions', '.jsonl'],
+  ['Pi children', '.gentle-shell/agent/gentle-agents/sessions', '.jsonl'],
+  ['Antigravity', '.gemini/antigravity-cli/brain', 'transcript.jsonl']
+]) {
+  const root = p.join(H, relative);
+  if (!fs.existsSync(root)) { console.log(name, 'no disponible'); continue; }
+  const files = fs.readdirSync(root, { recursive: true, withFileTypes: true })
+    .filter(e => e.isFile() && e.name.endsWith(suffix))
+    .map(e => p.join(e.parentPath, e.name));
+  const records = {}, payloads = {}, blocks = {};
+  let bytes = 0, invalid = 0;
+  const add = (out, key) => { if (typeof key === 'string') out[key] = (out[key] || 0) + 1; };
+  for (const file of files) {
+    const text = fs.readFileSync(file, 'utf8'); bytes += Buffer.byteLength(text);
+    for (const line of text.split('\n')) {
+      if (!line.trim()) continue;
+      let r; try { r = JSON.parse(line); } catch { invalid++; continue; }
+      add(records, r.type); add(payloads, r.payload?.type);
+      const c = r.message?.content || r.payload?.content;
+      if (Array.isArray(c)) for (const b of c) add(blocks, b.type);
+    }
+  }
+  console.log(JSON.stringify({ name, files: files.length, bytes, invalid, records, payloads, blocks }));
+}
+JS
+```
+
+Los conteos cambian si las sesiones continúan escribiendo. Para reproducir el esquema de OpenCode sin imprimir sesiones:
+
+```bash
+MSYS_NO_PATHCONV=1 opencode api GET /openapi.json | node -e '
+let s="";process.stdin.on("data",x=>s+=x);process.stdin.on("end",()=>{
+const j=JSON.parse(s);for(const [path,verbs] of Object.entries(j.paths))
+if(verbs.get) console.log(path,verbs.get.operationId);
+});'
+```
+
+Esto enumera el contrato, no lo ejecuta. Para SQLite, abrir `~/.local/share/opencode/opencode.db` con `new DatabaseSync(path,{readOnly:true})`; consultar únicamente `count(*)`, `PRAGMA table_info` y tipos de registros de tablas de sesión/mensajes, nunca tablas de cuentas o credenciales.
+
+### Pi: comparación real mediante `TranscriptStore::read`
+
+Se compiló una sonda temporal contra la biblioteca de la aplicación previa al arreglo (`rustc`, `-L dependency=src-tauri/target/debug/deps`, `--extern agent_radar_lib=.../libagent_radar_lib.rlib`); leyó todas las páginas de 16384 caracteres, las unió y parseó cada línea. No copió ninguna conversación a disco ni imprimió cuerpos. Duración 8m49s en debug: la implementación reconstruye todo el transcript en cada página. El exit0 del inventario no significa JSON correcto; las líneas inválidas son RED observado.
+
+| Muestra | Bytes fuente | Páginas | Llamadas/resultados/pensamiento/textos largos en fuente | Líneas JSON inválidas en Historial |
+|---|---:|---:|---|---:|
+| Sesión reportada, 181 registros | 2306484 | 132 | 77/77/47/24 | 1 (línea72, columna34330) |
+| Hija adicional 1, 108 registros | 624000 | 26 | 48/48/40/12 | 2 |
+| Hija adicional 2, 86 registros | 453767 | 21 | 45/45/27/12 | 2 |
+| Hija adicional 3, 125 registros | 798585 | 41 | 50/50/27/12 | 3 |
+| Hija adicional 4, 97 registros | 391772 | 15 | 47/47/34/12 | 0 |
+| Hija adicional 5, 112 registros | 649292 | 32 | 41/41/31/11 | 3 |
+| Principal grande, 1508 registros | 26669802 | 0 | 510/510/350/55 | No disponible: `session exceeds read limit` |
+
+Las fuentes no tenían JSON inválido. En la sesión reportada, el registro señalado por el usuario cae en la línea inválida. En las hijas, un resultado sensible puede sustituirse por un marcador y por tanto no conservar `role:toolResult`; esa reducción del conteo no prueba pérdida accidental. Las líneas que no parsean sí son un fallo independiente y demostrado. No se encontró anidamiento real entre los 200 enlaces de tareas retenidos; no se afirma cobertura de sub-subagentes ni de sesiones >16 MiB.
+
+### Orden propuesto para la Fase 2
+
+1. Codex: llamadas/resultados y fin de turno abortado; no exponer `reasoning`.
+2. OpenCode: herramientas/jerarquía y eliminar exclusión de sesiones posteriores a 32; conservar sondeo acotado como reconciliación. SSE es alternativa posterior si no puede probarse ahora.
+3. Claude: completar lectura pasiva de herramientas/resultados hijos sin instalar ni modificar hooks existentes.
+4. Antigravity: mostrar resultados retenidos, distinguiendo evidencia de solicitud, ejecución y éxito; no inventar correlaciones por adyacencia.
+5. Gentle Shell: corregido el JSON en Fase 1, hacer visibles límites/cobertura y pérdidas del observador. Una fuente >16 MiB sigue siendo un límite explícito hasta una unidad con pruebas que lo cambie.
+
+Para fuentes sin ruta fiable, `git status/diff` por proyecto puede mostrar cambios reales, pero con agentes concurrentes no demuestra autoría; no etiquetar esos archivos como «editados por X». Se evalúa como fuente común, no como sustituto de la evidencia de herramienta.
