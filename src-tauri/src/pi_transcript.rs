@@ -1,0 +1,172 @@
+//! Read-only, bounded access to persisted Pi JSONL transcripts.
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
+use std::{collections::HashSet, fs, io::{BufRead, BufReader, Read}, path::{Path, PathBuf}, time::UNIX_EPOCH};
+
+const MAX_FILES: usize = 4096;
+const MAX_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_PAGE: usize = 16_384;
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Session {
+    pub id: String,
+    pub cwd: Option<String>,
+    pub parent: Option<String>,
+    pub label: Option<String>,
+    pub updated_ms: u64,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Cursor { pub offset: usize, pub prefix_hash: u64 }
+#[derive(Debug, Serialize, Deserialize)]
+pub struct Page { pub content: String, pub next: Option<Cursor>, pub eof: bool, pub warnings: Vec<String> }
+
+pub struct TranscriptStore { roots: Vec<PathBuf> }
+
+fn safe_id(id: &str) -> bool {
+    !id.is_empty() && id.len() <= 160 && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+}
+fn hash(s: &str) -> u64 {
+    s.bytes().fold(14695981039346656037u64, |h, b| (h ^ u64::from(b)).wrapping_mul(1099511628211))
+}
+fn regular(path: &Path) -> bool {
+    fs::symlink_metadata(path).map(|m| {
+        #[cfg(windows)]
+        { use std::os::windows::fs::MetadataExt; if m.file_attributes() & 0x400 != 0 { return false; } }
+        !m.file_type().is_symlink()
+    }).unwrap_or(false)
+}
+fn network(path: &Path) -> bool {
+    let p = path.to_string_lossy();
+    let p = p.strip_prefix("\\\\?\\").unwrap_or(&p);
+    p.starts_with("\\\\") || p.starts_with("//") || p.to_ascii_lowercase().starts_with("unc\\")
+}
+fn header(path: &Path) -> Result<Value, String> {
+    let f = fs::File::open(path).map_err(|e| e.to_string())?;
+    let mut line = Vec::new();
+    BufReader::new(f).take(65537).read_until(b'\n', &mut line).map_err(|e| e.to_string())?;
+    if line.last() != Some(&b'\n') { return Err("incomplete or oversized header".into()); }
+    let v: Value = serde_json::from_slice(&line).map_err(|_| "malformed header")?;
+    if v["type"] != "session" || !v["id"].as_str().is_some_and(safe_id) { return Err("invalid session header".into()); }
+    Ok(v)
+}
+fn optional(v: &Value, key: &str) -> Option<String> { v[key].as_str().map(crate::assistant::redact) }
+
+impl TranscriptStore {
+    pub fn new(roots: Vec<PathBuf>) -> Self { Self { roots } }
+    pub fn default_roots() -> Self { Self::new(crate::pi_watcher::default_roots()) }
+    fn files(&self) -> Result<Vec<PathBuf>, String> {
+        let mut result = Vec::new();
+        let mut seen = 0usize;
+        for root in &self.roots {
+            if network(root) || !regular(root) { continue; }
+            let base = match root.canonicalize() { Ok(p) if !network(&p) => p, _ => continue };
+            let mut dirs = vec![(root.clone(), 0usize)];
+            while let Some((dir, depth)) = dirs.pop() {
+                for entry in fs::read_dir(&dir).map_err(|e| e.to_string())? {
+                    let entry = entry.map_err(|e| e.to_string())?;
+                    seen += 1;
+                    if seen > MAX_FILES { return Err("directory scan limit exceeded".into()); }
+                    let p = entry.path();
+                    if !regular(&p) || !p.canonicalize().is_ok_and(|x| x.starts_with(&base)) { continue; }
+                    let typ = entry.file_type().map_err(|e| e.to_string())?;
+                    if typ.is_dir() && depth < 3 { dirs.push((p, depth + 1)); }
+                    else if typ.is_file() && p.extension().is_some_and(|e| e == "jsonl") { result.push(p); }
+                }
+            }
+        }
+        Ok(result)
+    }
+    pub fn list(&self) -> Result<Vec<Session>, String> {
+        let mut sessions = Vec::new();
+        for path in self.files()? {
+            let Ok(v) = header(&path) else { continue };
+            let updated_ms = fs::metadata(&path).ok().and_then(|m| m.modified().ok()).and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map(|t| t.as_millis() as u64).unwrap_or(0);
+            sessions.push(Session { id: v["id"].as_str().unwrap().to_owned(), cwd: optional(&v, "cwd"), parent: optional(&v, "parentSession"), label: optional(&v, "name"), updated_ms });
+        }
+        Ok(sessions)
+    }
+    pub fn read(&self, id: &str, cursor: Option<Cursor>, page_chars: usize) -> Result<Page, String> {
+        if !safe_id(id) || page_chars == 0 || page_chars > MAX_PAGE { return Err("invalid session id or page size".into()); }
+        let mut found = None;
+        for path in self.files()? {
+            if header(&path).ok().and_then(|v| v["id"].as_str().map(str::to_owned)).as_deref() == Some(id) {
+                if found.is_some() { return Err("duplicate session id".into()); }
+                found = Some(path);
+            }
+        }
+        let path = found.ok_or("session not found")?;
+        let file = fs::File::open(path).map_err(|e| e.to_string())?;
+        if file.metadata().map_err(|e| e.to_string())?.len() > MAX_BYTES { return Err("session exceeds read limit".into()); }
+        let mut reader = BufReader::new(file.take(MAX_BYTES + 1));
+        let mut line = Vec::new();
+        let mut text = String::new();
+        let mut warnings = Vec::new();
+        let mut sensitive_calls = HashSet::new();
+        loop {
+            line.clear();
+            if reader.read_until(b'\n', &mut line).map_err(|e| e.to_string())? == 0 { break; }
+            if line.last() != Some(&b'\n') { warnings.push("incomplete final record".into()); break; }
+            let v: Value = serde_json::from_slice(&line).map_err(|_| "malformed JSONL record")?;
+            if v["type"] == "session" { continue; }
+            let msg = &v["message"];
+            let mut item = Map::new();
+            for key in ["type", "id", "parentId"] { if let Some(x) = v.get(key) { item.insert(key.into(), x.clone()); } }
+            if msg.is_object() {
+                if msg["role"] == "toolResult" && msg["toolCallId"].as_str().is_some_and(|id| sensitive_calls.contains(id)) {
+                    item.insert("message".into(), Value::String("[sensitive tool result withheld]".into()));
+                } else {
+                    if let Some(blocks) = msg["content"].as_array() {
+                        for b in blocks {
+                            if b["type"] == "toolCall" && sensitive(&b["arguments"].to_string()) {
+                                if let Some(id) = b["id"].as_str() { sensitive_calls.insert(id.to_owned()); }
+                            }
+                        }
+                    }
+                    item.insert("message".into(), sanitize_message(msg));
+                }
+            } else if v["type"] == "custom" || v["type"] == "custom_message" {
+                for key in ["customType", "content", "display", "details"] { if let Some(x) = v.get(key) { item.insert(key.into(), if key == "content" { sanitize_content(x) } else { sanitize(x) }); } }
+            } else if v["type"] == "compaction" || v["type"] == "branch_summary" {
+                for key in ["summary", "firstKeptEntryId", "fromId", "details", "tokensBefore", "timestamp"] {
+                    if let Some(x) = v.get(key) { item.insert(key.into(), sanitize(x)); }
+                }
+            }
+            text.push_str(&crate::assistant::redact(&Value::Object(item).to_string()));
+            text.push('\n');
+        }
+        let offset = cursor.as_ref().map_or(0, |c| c.offset);
+        if offset > text.len() || !text.is_char_boundary(offset) || cursor.as_ref().is_some_and(|c| hash(&text[..offset]) != c.prefix_hash) { return Err("invalid or stale cursor".into()); }
+        let end = text[offset..].char_indices().nth(page_chars).map_or(text.len(), |(i, _)| offset + i);
+        let eof = end == text.len();
+        Ok(Page { content: text[offset..end].to_owned(), next: (!eof).then(|| Cursor { offset: end, prefix_hash: hash(&text[..end]) }), eof, warnings })
+    }
+}
+fn sensitive(s: &str) -> bool {
+    let s = s.to_ascii_lowercase();
+    [".env", "credentials", "id_rsa", "private_key", ".npmrc", ".netrc"].iter().any(|p| s.contains(p))
+}
+// Message transport fields and content-block replay metadata are not tool payloads.
+fn sanitize_message(v: &Value) -> Value {
+    let Some(m) = v.as_object() else { return sanitize(v); };
+    Value::Object(m.iter().filter(|(k, _)| !matches!(k.to_ascii_lowercase().as_str(), "signature" | "thinkingsignature" | "provider" | "model" | "usage" | "headers" | "authorization" | "api_key" | "token"))
+        .map(|(k, v)| (k.clone(), if k == "content" { sanitize_content(v) } else { sanitize(v) })).collect())
+}
+fn sanitize_content(v: &Value) -> Value {
+    let Some(blocks) = v.as_array() else { return sanitize(v); };
+    Value::Array(blocks.iter().map(|block| {
+        let Some(m) = block.as_object() else { return sanitize(block); };
+        if m.get("type").and_then(Value::as_str) == Some("image") { return Value::String("[image omitted]".into()); }
+        Value::Object(m.iter().filter(|(k, _)| !matches!(k.to_ascii_lowercase().as_str(), "signature" | "thinkingsignature"))
+            .map(|(k, v)| (k.clone(), sanitize(v))).collect())
+    }).collect())
+}
+fn sanitize(v: &Value) -> Value {
+    match v {
+        Value::Array(a) => Value::Array(a.iter().map(sanitize).collect()),
+        Value::Object(m) => Value::Object(m.iter().map(|(k, v)| (k.clone(), sanitize(v))).collect()),
+        Value::String(s) => Value::String(crate::assistant::redact(s)),
+        _ => v.clone(),
+    }
+}
+#[cfg(test)]
+mod tests;

@@ -22,6 +22,7 @@ pub mod monitor;
 pub mod persistence;
 pub mod pi_session;
 pub mod pi_watcher;
+pub mod pi_transcript;
 pub mod store;
 pub mod tailer;
 pub mod terminal;
