@@ -2044,6 +2044,117 @@
     update() {}, tick() {}, onEvent() {}, ask() {}, refreshNotes() {},
   };
   views.aether = aetherView;
+  // ===== the pending bar: the open question, fixed above the composer ==========================
+  // Its only control cancels. Approving stays what it always was: the user's own typed words, read by
+  // Rust; there is no button here that could ever authorize anything.
+  const aetherPending = (() => {
+    const WORKING = new Set(['pensando', 'investigando', 'actuando']);
+    const QUESTION_ARIA = 'Cancelar la pregunta pendiente de AETHER';
+    const TURN_ARIA = 'Cancelar el turno de AETHER';
+    const OUTCOME = { pending: 'Cancelé lo pendiente.', turn: 'Cancelé el turno.', idle: 'No había nada en curso.' };
+    let bar = null, what = null, cancel = null;
+    let question = false;      // a question is open, so the rest of its turn must not hide the card
+    let answering = false;     // the answer to a cancel stays readable for a moment
+    let busy = false;          // one press, one cancellation
+    let label = 'Cancelar', aria = QUESTION_ARIA;
+    let hideTimer = 0;
+
+    function build() {
+      bar = el('div', 'ae-pending');
+      bar.hidden = true;
+      bar.setAttribute('role', 'status');
+      bar.setAttribute('aria-live', 'polite');
+      what = el('span', 'ae-pending-what');
+      cancel = el('button', 'btn ae-pending-cancel');
+      cancel.type = 'button';
+      cancel.addEventListener('click', onCancel);
+      bar.append(what, cancel);
+    }
+
+    function show(text, cancelLabel, cancelAria) {
+      if (!bar) return;
+      what.textContent = String(text == null ? '' : text);
+      label = cancelLabel;
+      aria = cancelAria;
+      cancel.textContent = label;
+      cancel.setAttribute('aria-label', aria);
+      cancel.hidden = false;
+      bar.hidden = false;
+    }
+
+    function stopTimer() { if (hideTimer) { clearTimeout(hideTimer); hideTimer = 0; } }
+
+    function hide() {
+      stopTimer();
+      answering = false;
+      if (bar) bar.hidden = true;
+    }
+
+    async function onCancel() {
+      if (!bar || busy || cancel.hidden) return;
+      busy = true;
+      cancel.hidden = true;
+      let outcome = null, failed = false;
+      try { outcome = String(await tauri.core.invoke('aether_cancel')); } catch (e) { failed = true; }
+      busy = false;
+      stopTimer();
+      if (failed) {
+        // Rust did not answer, so nothing was cancelled: the question stays open and the control comes back.
+        what.textContent = 'No pude cancelar; la pregunta sigue abierta.';
+        cancel.textContent = label;
+        cancel.setAttribute('aria-label', aria);
+        cancel.hidden = false;
+        bar.hidden = false;
+        return;
+      }
+      question = false;
+      answering = true;
+      what.textContent = OUTCOME[outcome] || OUTCOME.idle;
+      bar.hidden = false;
+      hideTimer = setTimeout(hide, 2600);
+    }
+
+    /** Fed by the one `aether://event` subscription; it never subscribes to anything itself. */
+    function apply(e) {
+      if (!bar || !e || typeof e !== 'object') return;
+      if (e.type === 'confirm' || e.type === 'confirm-danger') {
+        question = true;
+        answering = false;
+        stopTimer();
+        bar.dataset.danger = Array.isArray(e.danger) && e.danger.length ? '1' : '0';
+        show(e.what, 'Cancelar', QUESTION_ARIA);
+        return;
+      }
+      if (answering) return; // the answer to the last cancel is what the user needs to read
+      if (e.type === 'state') {
+        const state = String(e.state || '');
+        // Working means the user already answered: the open question is done and the turn is live.
+        if (WORKING.has(state)) { question = false; show('AETHER está trabajando', 'Cancelar turno', TURN_ARIA); return; }
+        // An open question outlives the rest of its own turn: Rust goes on to peligro, hablando, the final
+        // answer and reposo while it still waits for the user, so the card stays reachable the whole time.
+        // "parado" is the exception: parar todo drops the question in Rust, so there is nothing left to cancel.
+        if (question && state !== 'parado') return;
+        question = false;
+        hide();
+        return;
+      }
+      if (e.type === 'say') { if (e.final && !question) hide(); return; }
+      if (e.type === 'cleared') { question = false; hide(); }
+    }
+
+    /** Places the bar inside the mounted AETHER view, directly above the composer. */
+    function attach(root) {
+      if (!bar) build();
+      const dock = root && root.querySelector ? root.querySelector('.ae-dock') : null;
+      if (dock) { dock.insertBefore(bar, dock.querySelector('.ae-bar')); return; }
+      if (root) root.append(bar);
+    }
+
+    return { apply, attach };
+  })();
+  // The view is built again on every mount, so the bar is put back each time.
+  const mountAetherView = aetherView.mount;
+  aetherView.mount = (r) => { mountAetherView.call(aetherView, r); aetherPending.attach(r); };
   /** A clicked alert opens AETHER and asks it about the problem. */
   function askAetherAboutAlert(alert) {
     if (!alert) return;
@@ -3683,7 +3794,7 @@
     if (!tauri) return;
     $('clear').addEventListener('click', async () => { cardAsk.clear(); await tauri.core.invoke('clear_events'); resetAll(); });
     await tauri.event.listen('agent-event', (e) => onLive(e.payload));
-    await tauri.event.listen('aether://event', (e) => aetherView.onEvent(e.payload));
+    await tauri.event.listen('aether://event', (e) => { aetherPending.apply(e.payload); aetherView.onEvent(e.payload); });
     await tauri.event.listen('radar://alert', (e) => { if (radarAlerts.apply(e.payload)) { views[current]?.update(); schedule(); } });
     try { radarAlerts.reset(await tauri.core.invoke('monitor_alerts')); } catch (e) { /* older backend: no alerts */ }
     await tauri.event.listen('radar://jarvis', (e) => { if (jarvisNotes.apply(e.payload)) { aetherView.refreshNotes && aetherView.refreshNotes(); views[current]?.update(); schedule(); } });

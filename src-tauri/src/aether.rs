@@ -261,9 +261,33 @@ impl Aether {
         self.state("parado");
     }
 
-    fn drop_pending(&self) {
-        if let Some(Pending::Action { token, .. }) = self.pending.lock().unwrap().take() { self.assistant.reject_action(&token); }
+    /// Cuts the current turn and drops the open question, and nothing else: autonomy keeps its settings,
+    /// no action is written to the audit log and the conversation stays. The pending action token is
+    /// invalidated through the same rejection path a "no" uses, so it can never run afterwards.
+    /// "pending" = a question was cancelled, "turn" = work was in progress, "idle" = neither.
+    pub fn cancel_turn(&self) -> String {
+        // The turn lock is held for exactly as long as a turn runs, so failing to take it means work is live.
+        let working = self.turn.try_lock().is_err();
+        self.stop.store(true, Ordering::SeqCst);
+        self.epoch.fetch_add(1, Ordering::SeqCst);
+        self.assistant.cancel();
+        // One take, one answer: what was taken is what gets rejected and what gets reported.
+        let question = self.take_pending().is_some();
+        match (question, working) {
+            (true, _) => "pending".to_owned(),
+            (false, true) => "turn".to_owned(),
+            (false, false) => "idle".to_owned(),
+        }
     }
+
+    /// Takes the open question out of the slot, if there is one, and invalidates a terminal action's token.
+    fn take_pending(&self) -> Option<Pending> {
+        let taken = self.pending.lock().unwrap().take();
+        if let Some(Pending::Action { token, .. }) = &taken { self.assistant.reject_action(token); }
+        taken
+    }
+
+    fn drop_pending(&self) { let _ = self.take_pending(); }
 
     /// One turn. Blocking: it waits for the model. Progress goes out as events while it runs.
     pub fn say(&self, text: &str) -> Result<TurnOutcome, AssistantError> { self.say_with(text, false) }

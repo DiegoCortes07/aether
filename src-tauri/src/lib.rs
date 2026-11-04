@@ -357,6 +357,12 @@ fn aether_stop(state: tauri::State<AppState>) {
     state.aether.stop_all();
 }
 
+/// "Cancelar": cuts this turn (or the open question) without touching autonomy and without asking anything.
+#[tauri::command]
+fn aether_cancel(state: tauri::State<AppState>) -> String {
+    state.aether.cancel_turn()
+}
+
 #[tauri::command]
 fn aether_history(state: tauri::State<AppState>) -> Vec<persistence::AetherTurn> {
     state.aether.history()
@@ -569,6 +575,7 @@ pub fn run() {
             jarvis_notes,
             aether_say,
             aether_stop,
+            aether_cancel,
             aether_history,
             aether_forget,
             action_execute,
