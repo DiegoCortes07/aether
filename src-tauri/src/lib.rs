@@ -20,6 +20,7 @@ pub mod linefeed;
 pub mod model;
 pub mod monitor;
 pub mod persistence;
+pub mod pi_live;
 pub mod pi_session;
 pub mod pi_watcher;
 pub mod pi_transcript;
