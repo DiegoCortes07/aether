@@ -10,7 +10,7 @@ const MAX_PROMPT_CHARS: usize = 4000;
 /// Safety valve so unmatched PreToolUse events can never grow the map without bound.
 const MAX_PENDING_STARTS: usize = 1000;
 /// `tool_input` keys that make a useful one-line description, in priority order.
-const DETAIL_KEYS: [&str; 6] = ["command", "file_path", "path", "pattern", "url", "query"];
+const DETAIL_KEYS: [&str; 7] = ["command", "file_path", "path", "pattern", "url", "query", "notebook_path"];
 
 #[derive(Default)]
 pub struct ClaudeAdapter {
@@ -68,7 +68,15 @@ impl ClaudeAdapter {
         match kind {
             Kind::ToolStart | Kind::ToolEnd | Kind::PermissionRequest => {
                 ev.tool = str_field(payload, "tool_name");
-                ev.detail = payload.get("tool_input").and_then(describe_input);
+                if capture_text {
+                    ev.detail = payload.get("tool_input").and_then(describe_input);
+                    ev.text = match name {
+                        "PreToolUse" => payload.get("tool_input"),
+                        "PostToolUse" => payload.get("tool_response"),
+                        "PostToolUseFailure" => payload.get("error"),
+                        _ => None,
+                    }.and_then(summarize_payload);
+                }
                 ev.call_id = tool_use_id.clone();
             }
             Kind::SubagentStart | Kind::SubagentEnd => {
@@ -108,6 +116,36 @@ impl ClaudeAdapter {
         }
         Some(ev)
     }
+}
+
+// Drop opaque provider blocks and keys rather than turning them into conversation text.
+fn safe_payload(value: &Value) -> Option<Value> {
+    match value {
+        Value::Object(map) => {
+            if matches!(map.get("type").and_then(Value::as_str), Some("thinking" | "redacted_thinking" | "image" | "image_url")) {
+                return None;
+            }
+            Some(Value::Object(map.iter().filter_map(|(key, value)| {
+                if matches!(key.as_str(), "thinking" | "signature" | "image" | "image_url") {
+                    None
+                } else {
+                    safe_payload(value).map(|v| (key.clone(), v))
+                }
+            }).collect()))
+        }
+        Value::Array(items) => Some(Value::Array(items.iter().filter_map(safe_payload).collect())),
+        _ => Some(value.clone()),
+    }
+}
+
+fn summarize_payload(value: &Value) -> Option<String> {
+    let safe = safe_payload(value)?;
+    let text = match safe {
+        Value::String(s) => s,
+        Value::Null => return None,
+        other => serde_json::to_string(&other).ok()?,
+    };
+    Some(text.chars().take(MAX_PROMPT_CHARS).collect())
 }
 
 fn str_field(payload: &Value, key: &str) -> Option<String> {
@@ -212,6 +250,72 @@ mod tests {
     }
 
     #[test]
+    fn synthetic_arguments_are_captured() {
+        let e = ClaudeAdapter::new().normalize_with(&with("PreToolUse", json!({"tool_input":{"query":"synthetic argument"}})), 1, true).unwrap();
+        assert!(e.text.unwrap_or_default().contains("synthetic argument"));
+    }
+
+    #[test]
+    fn synthetic_ordinary_input_fields_are_preserved() {
+        let input = json!({"data":{"city":"Lima"}, "model":"chair", "provider":"carpenter", "headers":["Title"]});
+        let e = ClaudeAdapter::new().normalize_with(&with("PreToolUse", json!({"tool_input":input})), 1, true).unwrap();
+        assert_eq!(serde_json::from_str::<Value>(e.text.as_deref().unwrap()).unwrap(), input);
+    }
+
+    #[test]
+    fn synthetic_ordinary_response_data_is_preserved() {
+        let response = json!({"data":"ordinary result"});
+        let e = ClaudeAdapter::new().normalize_with(&with("PostToolUse", json!({"tool_response":response})), 1, true).unwrap();
+        assert_eq!(serde_json::from_str::<Value>(e.text.as_deref().unwrap()).unwrap(), response);
+    }
+
+    #[test]
+    fn synthetic_results_are_captured() {
+        for result in [json!("synthetic result"), json!({"output":"synthetic result"}), json!(["synthetic result"])] {
+            let e = ClaudeAdapter::new().normalize_with(&with("PostToolUse", json!({"tool_response": result})), 1, true).unwrap();
+            assert!(e.text.unwrap_or_default().contains("synthetic result"));
+        }
+    }
+
+    #[test]
+    fn synthetic_failure_is_captured() {
+        let e = ClaudeAdapter::new().normalize_with(&with("PostToolUseFailure", json!({"error":"synthetic failure"})), 1, true).unwrap();
+        assert!(e.text.unwrap_or_default().contains("synthetic failure"));
+    }
+
+    #[test]
+    fn synthetic_notebook_path_is_described() {
+        let e = ClaudeAdapter::new().normalize_with(&with("PreToolUse", json!({"tool_name":"NotebookEdit", "tool_input":{"notebook_path":"example.ipynb"}})), 1, true).unwrap();
+        assert_eq!(e.detail.as_deref(), Some("example.ipynb"));
+    }
+
+    #[test]
+    fn capture_off_suppresses_tool_content_but_keeps_metadata() {
+        let a = ClaudeAdapter::new();
+        for name in ["PreToolUse", "PostToolUse", "PostToolUseFailure", "PermissionRequest"] {
+            let e = a.normalize_with(&with(name, json!({"tool_name":"Edit", "tool_use_id":"id", "agent_id":"agent-child", "tool_input":{"file_path":"private-path", "content":"private-input"}, "tool_response":"private-result", "error":"private-error"})), 10, false).unwrap();
+            assert_eq!(e.text, None);
+            assert_eq!(e.detail, None);
+            assert_eq!(e.call_id.as_deref(), Some("id"));
+            assert_eq!(e.actor_id.as_deref(), Some("child"));
+            assert!(!serde_json::to_string(&e).unwrap().contains("private-"));
+        }
+    }
+
+    #[test]
+    fn synthetic_payloads_are_unicode_bounded_and_opaque_blocks_omitted() {
+        let a = ClaudeAdapter::new();
+        let p = with("PostToolUse", json!({"tool_response":[{"type":"thinking","thinking":"hidden-thought"}, {"type":"image","data":"hidden-image"}, {"type":"text","text":"é".repeat(5000),"signature":"hidden-signature"}]}));
+        let text = a.normalize_with(&p, 1, true).unwrap().text.unwrap();
+        assert_eq!(text.chars().count(), 4000);
+        assert!(!text.contains("hidden-"));
+        let p = with("PreToolUse", json!({"tool_input":{"command":"echo ok", "signature":"hidden-signature"}}));
+        let text = a.normalize_with(&p, 1, true).unwrap().text.unwrap();
+        assert!(text.contains("echo ok"));
+        assert!(!text.contains("hidden-signature"));
+    }
+
+    #[test]
     fn pre_tool_use_becomes_tool_start_with_command_detail() {
         let a = ClaudeAdapter::new();
         let p = with(
@@ -219,7 +323,7 @@ mod tests {
             json!({"tool_name": "Bash", "tool_use_id": "t1",
                    "tool_input": {"command": "cargo test", "description": "run tests"}}),
         );
-        let e = a.normalize(&p, 1000).expect("event");
+        let e = a.normalize_with(&p, 1000, true).expect("event");
         assert_eq!(e.agent, Agent::Claude);
         assert_eq!(e.kind, Kind::ToolStart);
         assert_eq!(e.session_id, "sess-1");
@@ -239,10 +343,10 @@ mod tests {
             1000,
         );
         let e = a
-            .normalize(
+            .normalize_with(
                 &with("PostToolUse", json!({"tool_name": "Read", "tool_use_id": "t9",
                     "tool_input": {"file_path": "src/main.rs"}})),
-                1750,
+                1750, true,
             )
             .expect("event");
         assert_eq!(e.kind, Kind::ToolEnd);
@@ -404,10 +508,10 @@ mod tests {
         let a = ClaudeAdapter::new();
         let long = "x".repeat(500);
         let e = a
-            .normalize(
+            .normalize_with(
                 &with("PreToolUse", json!({"tool_name": "Bash", "tool_use_id": "l",
                     "tool_input": {"command": long}})),
-                1,
+                1, true,
             )
             .unwrap();
         assert!(e.detail.unwrap().chars().count() <= 160);

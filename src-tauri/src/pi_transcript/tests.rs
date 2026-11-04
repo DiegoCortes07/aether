@@ -2,7 +2,7 @@ use super::*;
 use std::io::Write;
 
 fn fixture() -> (PathBuf, PathBuf) {
-    let root = std::env::temp_dir().join(format!("aether-transcript-{}-{}", std::process::id(), std::time::SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()));
+    let root = std::env::temp_dir().join(format!("aether-transcript-{}-{}", std::process::id(), uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&root).unwrap();
     let path = root.join("synthetic.jsonl");
     (root, path)
