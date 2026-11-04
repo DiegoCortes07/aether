@@ -1,6 +1,6 @@
 # Cobertura de observación de agentes — evidencia y límites
 
-**Estado: Fases 0–3 entregadas localmente; verificación con fuentes reales, fixtures sintéticos, prueba de mutación y Chrome headless.** Este documento separa evidencia real, contratos de código y pruebas con fixtures; no acredita cobertura universal, aceptación en vivo del observador ni acceso a buffers de terminales externas. «Completo» significaría cobertura verificada de la capacidad, no mera presencia de una fuente. **Parcial** incluye observación limitada o no verificada de extremo a extremo; **no disponible** significa que el adaptador no expone la capacidad indicada, no que el agente no la produzca. Nunca interpretar ausencia de datos como cero.
+**Estado: Fases 0–3 entregadas y fusionadas en `main` mediante la cadena de PRs #3–#8; verificación con fuentes reales, fixtures sintéticos, prueba de mutación y Chrome headless.** Este documento separa evidencia real, contratos de código y pruebas con fixtures; no acredita cobertura universal, aceptación en vivo del observador ni acceso a buffers de terminales externas. «Completo» significaría cobertura verificada de la capacidad, no mera presencia de una fuente. **Parcial** incluye observación limitada o no verificada de extremo a extremo; **no disponible** significa que el adaptador no expone la capacidad indicada, no que el agente no la produzca. Nunca interpretar ausencia de datos como cero.
 
 ## Matriz por capacidad
 
