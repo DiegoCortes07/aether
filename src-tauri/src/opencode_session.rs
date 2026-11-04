@@ -10,6 +10,7 @@ pub fn valid_id(s: &str) -> bool {
 #[derive(Default)]
 pub struct Session {
     seen: HashMap<String, bool>,
+    tools: HashMap<String, bool>,
     /// Radar's own assistant run (its prompt starts with the inference marker): never shown.
     own_inference: bool,
 }
@@ -24,6 +25,46 @@ impl Session {
             if kind == "user" && v["text"].as_str().is_some_and(|s| s.trim_start().starts_with(crate::assistant::INFERENCE_MARKER)) {
                 self.own_inference = true;
                 return Vec::new();
+            }
+            if kind == "assistant" {
+                for part in v["content"].as_array().into_iter().flatten().filter(|p| p["type"] == "tool").take(MAX_MESSAGES) {
+                    let Some(tool_id) = part["id"].as_str().filter(|s| valid_id(s)) else { continue; };
+                    let key = format!("{message}:{tool_id}");
+                    let terminal = match part["state"]["status"].as_str() {
+                        Some("completed") => Some(Status::Ok), Some("error") => Some(Status::Error), _ => None,
+                    };
+                    let prior = self.tools.get(&key).copied();
+                    if prior == Some(true) || (prior.is_none() && self.tools.len() >= MAX_MESSAGES) { continue; }
+                    self.tools.insert(key.clone(), terminal.is_some());
+                    if baseline { continue; }
+                    let make = |kind, status, suffix: &str| {
+                        let mut e = AgentEvent::new(Agent::Opencode, format!("opencode:{id}"), v["time"]["created"].as_u64().unwrap_or(now), kind);
+                        e.id = format!("opencode:{id}:{key}:{suffix}");
+                        e.call_id = Some(tool_id.to_owned()); e.status = Some(status);
+                        e.tool = part["name"].as_str().map(|s| truncate(s, 160));
+                        e.source = Some("OpenCode CLI".into()); e
+                    };
+                    if prior.is_none() {
+                        let mut e = make(Kind::ToolStart, Status::Pending, "start");
+                        if capture {
+                            let input = &part["state"]["input"];
+                            let text = ["path", "command", "content", "oldString", "newString"].iter()
+                                .filter_map(|k| input[*k].as_str()).collect::<Vec<_>>().join("\n");
+                            if !text.is_empty() { e.text = Some(truncate(&text, 4000)); }
+                        }
+                        out.push(e);
+                    }
+                    if let Some(status) = terminal {
+                        let mut e = make(Kind::ToolEnd, status, "end");
+                        if capture {
+                            let text: String = part["state"]["content"].as_array().into_iter().flatten()
+                                .filter(|p| p["type"] == "text").filter_map(|p| p["text"].as_str())
+                                .flat_map(str::chars).take(4001).collect();
+                            if !text.is_empty() { e.text = Some(truncate(&text, 4000)); }
+                        }
+                        out.push(e);
+                    }
+                }
             }
             let complete = kind != "assistant" || v["time"]["completed"].as_u64().is_some();
             if self.seen.get(message) == Some(&true) { continue; }
@@ -86,6 +127,34 @@ mod tests {
         json!({"id":"msg3","type":"idle","time":{"created":5}}),
         json!({"id":"msg4","type":"system","text":"SECRET"})
     ] }
+    #[test]
+    fn tool_pending_terminal_baseline_and_capture() {
+        for capture in [false, true] {
+            let mut s = Session::default();
+            let mut r = json!({"id":"m","type":"assistant","content":[{"type":"reasoning","text":"SECRET"},{"type":"tool","id":"t1","name":"read","state":{"status":"pending","input":{"path":"sample.txt","private":"SECRET"}}}]} );
+            let start = s.apply("s", &[r.clone()], false, capture, 1);
+            assert_eq!(start.iter().map(|e| e.kind).collect::<Vec<_>>(), vec![Kind::ToolStart]);
+            assert_eq!(start[0].status, Some(Status::Pending));
+            assert_eq!(start[0].call_id.as_deref(), Some("t1"));
+            assert_eq!(start[0].text.as_deref(), capture.then_some("sample.txt"));
+            assert!(s.apply("s", &[r.clone()], false, capture, 2).is_empty());
+            r["content"][1]["state"]["status"] = json!("completed");
+            r["content"][1]["state"]["content"] = json!([{"type":"text","text":"result"},{"type":"image","text":"SECRET"}]);
+            let end = s.apply("s", &[r.clone()], false, capture, 3);
+            assert_eq!(end.iter().map(|e| e.kind).collect::<Vec<_>>(), vec![Kind::ToolEnd]);
+            assert_eq!(end[0].status, Some(Status::Ok));
+            assert_eq!(end[0].text.as_deref(), capture.then_some("result"));
+            assert!(!serde_json::to_string(&end).unwrap().contains("SECRET"));
+            assert!(s.apply("s", &[r.clone()], false, capture, 4).is_empty());
+            let mut baseline = Session::default();
+            assert!(baseline.apply("s", &[r.clone()], true, capture, 1).is_empty());
+            assert!(baseline.apply("s", &[r.clone()], false, capture, 2).is_empty());
+            r["content"][1]["id"] = json!("t2");
+            r["content"][1]["state"]["status"] = json!("error");
+            let err = baseline.apply("s", &[r], false, capture, 3);
+            assert_eq!(err.iter().map(|e| (e.kind,e.status)).collect::<Vec<_>>(), vec![(Kind::ToolStart,Some(Status::Pending)),(Kind::ToolEnd,Some(Status::Error))]);
+        }
+    }
     #[test]
     fn native_records_privacy_ids_tokens_and_dedup() {
         for capture in [false, true] {

@@ -27,23 +27,21 @@ identifies them as new since startup; otherwise they begin at EOF.
 | USER_EXPLICIT / USER_INPUT / DONE | Prompt |
 | MODEL / PLANNER_RESPONSE / DONE | Completed model call, available token counters, response message |
 | PLANNER_RESPONSE tool_calls | Message labeled `Tool request: <name> (completion unavailable)` |
-| ERROR status | Error metadata, never raw error content |
+| MODEL / GENERIC / DONE | Observación de paso con estado nativo y correlación de herramienta desconocida |
+| MODEL / GENERIC / ERROR | Error existente con cuerpo capturado y correlación desconocida |
+| Otros registros ERROR | Metadatos de error; el cuerpo no se captura |
 
 Every event uses `Agent::Agy`, source `Antigravity CLI`, session `agy:<conversation>`,
 and a deterministic step/event ID. Finalized steps are deduplicated with an
 8,192-step window; older evicted steps cannot reappear. Do not interpret these
-records as streaming generation, final turns, or verified tool completion.
+records as streaming generation, final turns, or verified tool completion. Los GENERIC RUNNING no se transmiten: se espera DONE o ERROR; estados desconocidos no finalizan el paso. DONE indica el estado del paso nativo, no que una herramienta concreta se ejecutara o tuviera éxito.
 Out-of-order steps below the retained window are ignored.
 
 ## Privacy and support limits
 
-Prompt and response text is always included (there is no switch) and is checked on each record and again
-before emission. Text is capped at 4,000 characters with the same character-safe
-ellipsis convention as Pi. Thinking, tool arguments and GENERIC/SYSTEM_MESSAGE
-text are never emitted. Tool names remain visible as capped activity metadata.
-No model ID exists in the verified schema; none is inferred or inherited.
-Billing costs, subscription quota, tool results and parent-agent links are not
-available from this channel. Token counters are not monetary cost or quota.
+El indicador compartido de captura se comprueba al parsear y de nuevo antes de emitir. Prompt, respuesta y cuerpo GENERIC se limitan a 4000 caracteres Unicode; pensamiento y metadatos opacos no se emiten. Las peticiones pueden incluir rutas y estadísticas resumidas cuando la captura está activa; una ruta de lectura no demuestra una escritura. Los mensajes de sistema solo se usan para el enlace y prompt de hijo reconocido. Los GENERIC pueden registrar creación de hijos y también producir una observación, sin duplicarla. Los registros ERROR_MESSAGE no tienen cobertura de cuerpo en esta unidad.
+
+El Hilo es un resumen en memoria, no el historial retenido completo: la lectura común de fuentes retenidas sigue pendiente de T6. La correlación de GENERIC con una herramienta es desconocida, incluso si los pasos son adyacentes; no se crean ToolEnd, call_id ni una respuesta del asistente a partir de GENERIC. No se infieren tokens, éxito de herramienta, cambios de archivos ni fin de proceso. La evidencia real agregada de 56 transcripts está en `docs/adapters.md`; la emisión, el control de captura y la UI se verifican aquí solo con fixtures sintéticos, no con un turno nuevo real. Este canal no controla terminales externas.
 
 Discovery inspects at most 4,096 entries per root and follows at most 150 files
 per watcher lifetime. Each file poll uses the shared bounded linefeed reader
@@ -51,8 +49,7 @@ per watcher lifetime. Each file poll uses the shared bounded linefeed reader
 most 100 tool requests are emitted per record. Truncation resets to EOF to avoid
 history replay. Same-size replacement is not detectable by the shared cursor;
 this adapter targets append-only native transcripts. Creation-time support is
-required for reading new files from their beginning. Live external transcripts
-were not read during implementation: validation uses synthetic fixtures only.
+required for reading new files from their beginning. El parser de producción también se contrastó en solo lectura con tres transcripts retenidos: 563 GENERIC DONE y 18 GENERIC ERROR produjeron las observaciones/errores esperados; 19 RUNNING no se presentaron como completados y los archivos permanecieron idénticos. Solo se imprimieron conteos, nunca cuerpos. Esto no prueba una ejecución nueva en vivo.
 
 ## Key Learnings
 
@@ -61,7 +58,7 @@ were not read during implementation: validation uses synthetic fixtures only.
   show that evidence without leaving false running jobs.
 - S3/S5 activity is implemented here; S3/S4 money and remaining quota are still
   unavailable, not zero. Synthetic integration now exercises native files through
-  the shared store/emitter into public Thread rendering; live UI acceptance remains pending.
+  the shared store/emitter into public Thread rendering; Chrome headless con la interfaz de producción y eventos Rust sintéticos comprobó cuerpos literales visibles, procedencia, ausencia de ejecución HTML, exclusión de previews de respuesta y deduplicación. No es aceptación de un turno real en WebView2.
 
 ## Plan quota (`/usage`)
 
@@ -77,9 +74,10 @@ first reading the UI says "Waiting for Antigravity…".
 
 Live check against the installed CLI: `cargo test --lib live_agy -- --ignored --nocapture`.
 
+## Verificación de esta unidad
+
+Suite del repositorio: 484 tests Rust pasaron (dos canarios reales ignorados), UI301pasados/12omitidos y release compilado. Verificación independiente: 16 tests Rust, uno de interfaz y typecheck; los dos probes adicionales se retuvieron y pasaron también en el repositorio. Cubren captura que cambia al emitir una observación, ventana de 8192 pasos/creación de hijos vieja, límites Unicode y conservación de la fuente. El navegador se probó únicamente con fixtures sintéticos; no se lanzó ningún modelo ni se modificó configuración.
+
 ## Tool requests in the UI
 
-`agy` only records that the model *requested* a tool, never how it ended, so the Rust side emits them as
-messages (not tool start/end). The UI shows each run as one line, `run_command ×4 · requested`, instead of a
-text-less message; consecutive requests for the same tool merge, and a different tool or a real reply starts a
-new line. Nothing implies the tool succeeded or failed.
+Las solicitudes siguen como mensajes, no como inicio o fin de herramienta. La salida GENERIC se muestra aparte como «Observación de paso (sin correlación de herramienta)», con fuente, estado y cuerpo literal; GENERIC ERROR conserva el evento de error. Ninguna de las dos demuestra que una herramienta concreta se ejecutara. Las solicitudes consecutivas de la misma herramienta pueden agruparse; una solicitud no demuestra éxito ni fallo.
