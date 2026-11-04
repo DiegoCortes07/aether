@@ -31,7 +31,8 @@ class Node {
   }
   querySelector(selector) { return this.querySelectorAll(selector)[0] || null; }
 }
-async function start(events, view, now = Date.now(), store = {}) {
+async function start(events, view, now = Date.now(), store = {}, spend = null) {
+  const invoked = [];
   const ids = Object.fromEntries(['view', 'usage', 'usage-pop', 'theme', 'pause', 'clear', 'collector'].map(id => [id, new Node()]));
   const listeners = new Map(); const timers = [];
   const viewButtons = ['thread', 'aether'].map(name => { const n = new Node('button'); n.dataset.view = name; return n; });
@@ -46,7 +47,7 @@ async function start(events, view, now = Date.now(), store = {}) {
   };
   const window = { __TAURI__: {
     event: { listen: async (name, fn) => listeners.set(name, fn) },
-    core: { invoke: async name => name === 'get_recent' ? events : name === 'get_usage' ? [] : '' },
+    core: { invoke: async (name, args) => { invoked.push([name, args]); return name === 'get_recent' ? events : name === 'get_usage' ? [] : name === 'get_deepseek_usage' ? (typeof spend === 'function' ? spend() : spend) : ''; } },
   } };
   vm.runInNewContext(readFileSync('ui/app.js', 'utf8'), {
     document, window, location: { hash: '' }, console, Date: Clock,
@@ -56,7 +57,7 @@ async function start(events, view, now = Date.now(), store = {}) {
   await new Promise(resolve => setImmediate(resolve));
   const flush = () => { while (timers.length) timers.shift()(); };
   flush();
-  return { view: ids.view, document, window, store, flush, switchView(name) { viewButtons.find(b => b.dataset.view === name).handlers.click(); flush(); }, emit(ev) { listeners.get('agent-event')({ payload: ev }); flush(); } };
+  return { ids, invoked, view: ids.view, document, window, store, flush, switchView(name) { viewButtons.find(b => b.dataset.view === name).handlers.click(); flush(); }, emit(ev) { listeners.get('agent-event')({ payload: ev }); flush(); } };
 }
 let seq = 0;
 const T = Date.now();
@@ -78,4 +79,52 @@ test('live DeepSeek events are ingested as well as the snapshot', async () => {
   app.emit(ev({ id: 'live-1', text: 'en vivo' }));
   assert.equal(cards(app).length, 1);
   assert.match(cards(app)[0].textContent, /en vivo/);
+});
+
+const spend = (extra = {}) => ({ sinceMs: 0, calls: 3, input: 12300, output: 4100, cacheRead: 24600, costUsd: 0.1834, cacheHitPercent: 66.67, ...extra });
+const pop = async (app) => { app.ids.usage.handlers.click(); app.flush(); return app.ids['usage-pop'].textContent; };
+
+test('the usage popover shows the DeepSeek spend of today, tokens and cache saving', async () => {
+  const app = await start([], 'thread', Date.now(), {}, spend());
+  app.flush();
+  const text = await pop(app);
+  assert.match(text, /DeepSeek/);
+  assert.match(text, /\$0\.18 USD/);
+  assert.match(text, /12\.3k entrada/);
+  assert.match(text, /4\.1k salida/);
+  assert.match(text, /67% de ahorro/);
+});
+
+test('without DeepSeek activity there is no DeepSeek card and no wrong "Esperando a Codex"', async () => {
+  for (const none of [null, '', spend({ calls: 0, costUsd: 0, cacheHitPercent: null })]) {
+    const app = await start([], 'thread', Date.now(), {}, none);
+    app.flush();
+    const text = await pop(app);
+    assert.doesNotMatch(text, /DeepSeek/);
+    assert.equal((text.match(/Esperando a Codex/g) || []).length, 1, 'Codex keeps its single waiting line');
+  }
+});
+
+test('a day-local cut is requested and a live DeepSeek call refreshes the numbers', async () => {
+  let current = spend({ calls: 1, costUsd: 0.01 });
+  const app = await start([], 'thread', Date.now(), {}, () => current);
+  app.flush();
+  const first = app.invoked.find(([n]) => n === 'get_deepseek_usage');
+  assert.ok(first, 'asked the backend for the spend');
+  const midnight = new Date(); midnight.setHours(0, 0, 0, 0);
+  assert.equal(first[1].sinceMs, midnight.getTime(), 'since local midnight');
+  assert.match(await pop(app), /\$0\.01 USD/);
+  current = spend({ calls: 2, costUsd: 0.25 });
+  app.emit(ev({ id: 'mc-1', kind: 'model.call', status: 'ok', text: undefined, tokens: { input: 1, output: 1, cached: 0 } }));
+  await new Promise(r => setImmediate(r)); app.flush();
+  assert.match(app.ids['usage-pop'].textContent, /\$0\.25 USD/);
+});
+
+test('tiny amounts keep enough decimals to be non-zero and garbage replies are ignored', async () => {
+  const app = await start([], 'thread', Date.now(), {}, spend({ costUsd: 0.00056, calls: 1 }));
+  app.flush();
+  assert.match(await pop(app), /\$0\.0006 USD/);
+  const bad = await start([], 'thread', Date.now(), {}, { calls: 'x', costUsd: NaN });
+  bad.flush();
+  assert.doesNotMatch(await pop(bad), /DeepSeek/);
 });

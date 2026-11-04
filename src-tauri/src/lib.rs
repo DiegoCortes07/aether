@@ -11,6 +11,7 @@ pub mod opencode_transcript;
 pub mod opencode_session;
 pub mod opencode_watcher;
 pub mod codex_usage;
+pub mod deepseek_usage;
 pub mod codex_watcher;
 pub mod agy_usage;
 pub mod backfill;
@@ -84,6 +85,8 @@ struct AppState {
     usage: Arc<UsageStore>,
     claude_usage_status: Arc<Mutex<ClaudeUsageStatus>>,
     opencode_usage: Arc<Mutex<opencode_usage::Report>>,
+    /// DeepSeek spend read from the Gentle Shell session files (see `deepseek_usage`).
+    deepseek_usage: Arc<deepseek_usage::Reader>,
     collector_addr: String,
     native: Mutex<Option<NativeWorkers>>,
     assistant: Arc<assistant::Assistant>,
@@ -238,6 +241,13 @@ fn get_usage(state: tauri::State<AppState>) -> Vec<PlanUsage> {
 #[tauri::command]
 fn get_claude_usage_status(state: tauri::State<AppState>) -> ClaudeUsageStatus {
     state.claude_usage_status.lock().unwrap().clone()
+}
+
+/// DeepSeek tokens and USD spent since `since_ms` (the UI passes its local midnight). Reads files, so it
+/// runs off the main thread.
+#[tauri::command(async)]
+fn get_deepseek_usage(state: tauri::State<AppState>, since_ms: u64) -> deepseek_usage::Spend {
+    state.deepseek_usage.since(since_ms)
 }
 
 #[tauri::command]
@@ -554,6 +564,7 @@ pub fn run() {
                 usage,
                 claude_usage_status,
                 opencode_usage,
+                deepseek_usage: Arc::new(deepseek_usage::Reader::default_roots()),
                 collector_addr: addr.to_string(),
                 native: Mutex::new(Some(native)),
                 sink,
@@ -570,6 +581,7 @@ pub fn run() {
             get_usage,
             get_claude_usage_status,
             get_opencode_usage,
+            get_deepseek_usage,
             collector_address,
             monitor_alerts,
             jarvis_notes,
