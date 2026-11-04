@@ -423,6 +423,32 @@ async function shell(events = []) {
     emit(name, payload) { listeners.get(name)({ payload }); flush(); } };
 }
 
+test('Hilo questions open AETHER without a model call and carry the selected session', async () => {
+  const sh = await shell([{id:'scope-event',ts:Date.now(),agent:'claude',source:'gentle-shell',sessionId:'scope-root',kind:'message',text:'scope reply',project:'C:/work/example'}]);
+  const ask = walk(sh.ids.view).find(n => n.textContent === 'Preguntar a AETHER');
+  assert.ok(ask);
+  fire(ask, 'click'); await settle(); sh.flush();
+  assert.equal(sh.body.dataset.view, 'aether');
+  assert.equal(sh.calls.filter(c => c.name === 'aether_say').length, 0);
+  const input = walk(sh.ids.view).find(n => n.className === 'ae-input');
+  input.value = '¿Qué hizo este agente?'; fire(input, 'keydown', {key:'Enter'}); await settle();
+  assert.equal(sh.calls.find(c => c.name === 'aether_say').args.sessionId, 'scope-root');
+  assert.equal(sh.calls.filter(c => c.name === 'assistant_ask').length, 0);
+});
+
+test('selected session context is visible, clearable and does not change confirmation text', async () => {
+  const t = view(); await t.mount();
+  t.v.focusSession({sessionId:'scope-child', project:'C:/work/example'});
+  assert.match(t.q('ae-scope').textContent, /scope-child/);
+  assert.equal(t.named('aether_say').length, 0);
+  await t.type('sí');
+  assert.deepEqual(t.named('aether_say')[0].args, {text:'sí', sessionId:'scope-child'});
+  fire(t.q('ae-scope-clear'), 'click');
+  assert.equal(t.q('ae-scope').hidden, true);
+  await t.type('Pregunta general');
+  assert.deepEqual(t.named('aether_say')[1].args, {text:'Pregunta general'});
+});
+
 test('inside the app: AETHER is a view of the selector, shows the real agents, and listens to its event channel', async () => {
   const T = Date.now();
   const sh = await shell([

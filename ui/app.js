@@ -2032,6 +2032,16 @@
     const [headline, detail] = radarAlerts.words(alert);
     setView('aether').then(() => aetherView.ask(`Alerta de Radar: ${headline}. ${detail}. ¿Qué está pasando y qué debería hacer?`));
   }
+  function askAboutCard(card) {
+    if (!aetherView.focusSession) { cardAsk.open(card.key); schedule(); return; }
+    return setView('aether').then(() => aetherView.focusSession(card));
+  }
+
+  function askAboutCardKey(key) {
+    const find = c => c.key === key ? c : c.subs.map(find).find(Boolean);
+    const card = sessionBuckets(feedGroups().groups).tops.map(sessionCard).map(find).find(Boolean);
+    if (card) return askAboutCard(cardInfo(card, cardState(card)));
+  }
   let frame = 0;
 
   function schedule() {
@@ -3453,8 +3463,8 @@
       if (!card) { showViewError('Aún no hay actividad observada de esta sesión, así que no hay tarjeta donde preguntar.'); return; }
       showViewError('');
       closeUsagePop();
-      cardAsk.open(card.key);
-      closeView(); // the process keeps running; the card's panel opens without moving the view
+      askAboutCard(card);
+      closeView(); // the process keeps running while the question opens in AETHER
       schedule();
     }
 
@@ -3578,9 +3588,9 @@
     $('usage').addEventListener('click', () => { terms.closeDock(); usageOpen = !usageOpen; drawUsagePop(); });
     $('terminals')?.addEventListener('click', () => { if (terms.toggleDock()) { closeUsagePop(); } });
     registerCardAction({
-      id: 'ask', label: 'Preguntar',
+      id: 'ask', label: aetherView.focusSession ? 'Preguntar a AETHER' : 'Preguntar',
       when: (card) => !!card.sessionId,
-      run: (card) => { cardAsk.toggle(card.key); schedule(); },
+      run: (card) => { if (aetherView.focusSession) askAboutCard(card); else { cardAsk.toggle(card.key); schedule(); } },
     });
     // A Claude session that started before Radar was watching: bring in what it already did.
     registerCardAction({
@@ -3623,7 +3633,7 @@
     });
     $('view')?.addEventListener('keydown', (e) => {
       const t = e.target;
-      if (e.key === '?' && t && (t.className || '').split(' ').includes('scard') && t.dataset.card) { cardAsk.toggle(t.dataset.card); schedule(); }
+      if (e.key === '?' && t && (t.className || '').split(' ').includes('scard') && t.dataset.card) { if (aetherView.focusSession) askAboutCardKey(t.dataset.card); else { cardAsk.toggle(t.dataset.card); schedule(); } }
     });
     document.addEventListener('pointerdown', (e) => {
       if (usageOpen && !e.target.closest('#usage-pop, #usage')) { usageOpen = false; drawUsagePop(); }

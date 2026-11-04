@@ -60,7 +60,7 @@
     const s = {
       listening: false, rec: null, voiceTurn: false, muted: false, held: 0, mounted: false, scene: buildScene([], []),
       entity: { state: 'reposo', target: null, boost: 0, since: 0 }, busy: false, thread: [], seq: 0, loop: 0, started: now(), loaded: false, ripples: [],
-      openTurns: new Map(), openSteps: new Map(), selected: null, partyHidden: false, partySig: '',
+      openTurns: new Map(), openSteps: new Map(), selected: null, partyHidden: false, partySig: '', questionSession: null,
     };
     const sprites = makeSprites(deps.makeCanvas || (typeof document !== 'undefined' ? (w, h) => { const c = document.createElement('canvas'); c.width = w; c.height = h; return c; } : null));
     const ripple = () => { s.ripples.push((now() - s.started) / 1000); while (s.ripples.length > 4) s.ripples.shift(); };
@@ -184,7 +184,9 @@
       addMessage('user', value);
       setEntity('escuchando');
       try {
-        await call('aether_say', s.voiceTurn ? { text: value, voice: true } : { text: value });
+        const args = s.voiceTurn ? { text: value, voice: true } : { text: value };
+        if (s.questionSession) args.sessionId = s.questionSession.sessionId;
+        await call('aether_say', args);
       } catch (err) {
         const msg = err && typeof err === 'object' && err.message ? String(err.message) : 'No se pudo completar.';
         addMessage('aether', msg, 'tool-bad', { reply: true });
@@ -445,7 +447,19 @@
       } catch (e) { /* no history yet */ }
     }
 
+    function renderScope() {
+      if (!ui.scope) return;
+      ui.scope.hidden = !s.questionSession;
+      ui.scope.replaceChildren();
+      if (s.questionSession) ui.scope.append(el('span', '', `Sesión: ${s.questionSession.sessionId}`), button('ae-mini ae-scope-clear', 'Consulta general', () => { s.questionSession = null; renderScope(); }));
+    }
+
     return {
+      focusSession(card) {
+        s.questionSession = card?.sessionId ? { sessionId: String(card.sessionId) } : null;
+        renderScope();
+        ui.input?.focus?.();
+      },
       mount(rootNode) {
         ui.root = el('div', 'ae-root');
         ui.canvas = el('canvas', 'ae-canvas');
@@ -498,7 +512,10 @@
         const brand = el('div', 'ae-brand'); brand.append(el('span', 'ae-logo', 'AETHER'), ui.status);
         const head = el('div', 'ae-head'); head.append(brand, ui.usage, ui.summary, ui.history, ui.gear, ui.stop);
         const dock = el('div', 'ae-dock');
-        dock.append(ui.sub, ui.quick, bar);
+        ui.scope = el('div', 'ae-scope');
+        ui.scope.setAttribute('role', 'status');
+        renderScope();
+        dock.append(ui.scope, ui.sub, ui.quick, bar);
         ui.root.append(ui.canvas, head, ui.party, ui.log, dock);
         if (ui.settings) ui.root.append(ui.settings.node);
         rootNode.replaceChildren(ui.root);

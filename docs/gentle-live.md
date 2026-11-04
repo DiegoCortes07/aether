@@ -6,7 +6,7 @@ El JSONL de origen sigue siendo el historial duradero y completo. La transmisió
 
 ## Interfaz de sesiones
 
-El botón **Sesiones** muestra hasta 64 instantáneas recientes, sustituyendo cada actualización de un flujo. **Ver historial** selecciona la sesión si está en la lista actual; actualízala si falta. El historial se carga por páginas y la selección no envía datos al modelo. La ausencia de eventos no demuestra que una sesión esté parada: la cobertura es desconocida y puede requerir recargar Gentle Shell.
+El botón secundario **Detalles** muestra hasta 64 instantáneas recientes, sustituyendo cada actualización de un flujo. **Ver historial** selecciona la sesión si está en la lista actual; actualízala si falta. El historial se carga por páginas y la selección no envía datos al modelo. La ausencia de eventos no demuestra que una sesión esté parada: la cobertura es desconocida y puede requerir recargar Gentle Shell.
 
 ## Contrato `aether.pi-live/v1`
 

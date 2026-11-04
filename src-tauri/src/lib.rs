@@ -328,9 +328,9 @@ fn action_audit(limit: Option<usize>, state: tauri::State<AppState>) -> Vec<pers
 
 /// The user talks to AETHER. Blocking on the model, so off the async executor; progress goes out as events.
 #[tauri::command]
-async fn aether_say(text: String, voice: Option<bool>, state: tauri::State<'_, AppState>) -> Result<aether::TurnOutcome, assistant::AssistantError> {
+async fn aether_say(text: String, voice: Option<bool>, session_id: Option<String>, state: tauri::State<'_, AppState>) -> Result<aether::TurnOutcome, assistant::AssistantError> {
     let aether = state.aether.clone();
-    tauri::async_runtime::spawn_blocking(move || aether.say_with(&text, voice.unwrap_or(false)))
+    tauri::async_runtime::spawn_blocking(move || aether.say_scoped(&text, voice.unwrap_or(false), session_id.as_deref()))
         .await
         .map_err(|_| assistant::AssistantError::new("provider", "AETHER se interrumpió inesperadamente"))?
 }

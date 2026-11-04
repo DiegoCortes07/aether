@@ -10,7 +10,9 @@ En el centro de la experiencia habita **AETHER**: una entidad de IA inspirada en
 
 ## Sesiones de Gentle Shell
 
-En la aplicación, abre **Sesiones** para ver instantáneas en vivo. Usa **Actualizar sesiones**, selecciona un ID y pulsa **Cargar más** para leer el historial disponible por páginas. La selección no envía contenido al modelo. La cobertura en vivo depende de dónde se cargue el observador; sin eventos es desconocida y puede requerir recargar Gentle Shell. Las instantáneas pueden truncarse o perderse; el filtrado de secretos es de mejor esfuerzo. Consulta [el observador](docs/gentle-live.md) para límites y privacidad.
+Desde **Hilo → Preguntar a AETHER**, escribe tu pregunta: se abre el mismo asistente con el ID de la sesión y sus descendientes conocidos como contexto. Abrirlo no consume una consulta; el modelo recibe la pregunta solo al enviarla. La etiqueta **Sesión** indica el foco; **Consulta general** lo elimina. El foco no garantiza que todos los proveedores tengan un historial Pi consultable.
+
+La opción secundaria **Detalles** permite inspeccionar los registros e instantáneas en vivo; no necesitas abrirla para conversar con AETHER. Usa **Actualizar sesiones**, selecciona un ID y pulsa **Cargar más** para leer el historial disponible por páginas. La selección no envía contenido al modelo. La cobertura en vivo depende de dónde se cargue el observador; sin eventos es desconocida y puede requerir recargar Gentle Shell. Las instantáneas pueden truncarse o perderse; el filtrado de secretos es de mejor esfuerzo. Consulta [el observador](docs/gentle-live.md) para límites y privacidad.
 
 ## ¿Qué es Aether?
 

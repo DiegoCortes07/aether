@@ -152,6 +152,24 @@ fn session_tools_are_offered_and_unknown_session_fails_boundedly() {
 }
 
 #[test]
+fn selected_session_is_context_data_with_known_descendants_and_raw_confirmation() {
+    let r = rig(&[r#"{"say":"Contexto consultable."}"#], none());
+    std::fs::write(r.folder.join("root.jsonl"), "{\"type\":\"session\",\"id\":\"scope-root\"}\n").unwrap();
+    std::fs::write(r.folder.join("child.jsonl"), "{\"type\":\"session\",\"id\":\"scope-child\",\"parentSession\":\"root.jsonl\"}\n").unwrap();
+    r.aether.say_scoped("¿Qué hizo?", false, Some("scope-root")).unwrap();
+    let prompt = &r.prompts()[0];
+    assert!(prompt.contains("## Selected session"));
+    assert!(prompt.contains("scope-root") && prompt.contains("scope-child"));
+    assert!(prompt.contains("User: ¿Qué hizo?"));
+    let r = rig(&[&msg_call("pasa los tests")], none());
+    r.aether.say_scoped("Pide las pruebas", false, Some("radar-1")).unwrap();
+    let count = r.prompts().len();
+    let out = r.aether.say_scoped("sí", false, Some("radar-1")).unwrap();
+    assert!(out.reply.starts_with("Hecho."));
+    assert_eq!(r.prompts().len(), count, "confirmation never becomes a model query");
+}
+
+#[test]
 fn a_turn_answers_remembers_and_already_knows_the_world_without_being_told() {
     let r = rig(&[r#"{"say":"Hola, todo en calma."}"#], none());
     let out = r.aether.say("hola").unwrap();
