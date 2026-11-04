@@ -220,7 +220,7 @@
       try { await call('aether_stop'); } catch (e) { /* the entity still shows stopped */ }
       setBusy(false);
       setEntity('parado');
-      addMessage('aether', 'Me detuve y apagué mi autonomía. Actívala de nuevo en Autonomía de Jarvis cuando quieras.', 'note', { reply: true });
+      addMessage('aether', 'Me detuve y apagué mi autonomía. Actívala de nuevo en Autonomía de AETHER cuando quieras.', 'note', { reply: true });
     }
 
     // ---- the party: every agent as a member, one opens at a time, in step with the target lock on the canvas ------

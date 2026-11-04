@@ -2011,7 +2011,7 @@
       const model = [...c.own].reverse().find((g) => g.model)?.model;
       out.push({
         id, sessionId: c.sessionId || null, agent: c.a.meta.id, source: c.source || '', state: cardState(c), parent,
-        label: project || (c.source === 'gentle-shell' ? 'GENTLE AI' : c.a.meta.label), project,
+        label: window.AetherIdentity ? window.AetherIdentity.label({agent:c.a.meta.label,project,sessionId:c.sessionId,id,source:c.source}) : (project || c.a.meta.label), project,
         hue: identityHue(c.source, c.a.meta.hue), model: model ? shortModel(model) : '',
         role: parent ? subName(c.s?.actor || c.own?.[0]?.actor) : '',
       });
