@@ -7,6 +7,7 @@
     { id: 'codex', label: 'Codex', hue: 'var(--codex)' },
     { id: 'opencode', label: 'OpenCode', hue: 'var(--opencode)' },
     { id: 'agy', label: 'Antigravity', hue: 'var(--agy)' },
+    { id: 'deepseek', label: 'DeepSeek', hue: 'var(--deepseek)' },
   ];
   const KIND_TEXT = {
     'session.start': 'inicio de sesión', 'session.end': 'fin de sesión', prompt: 'prompt enviado',
