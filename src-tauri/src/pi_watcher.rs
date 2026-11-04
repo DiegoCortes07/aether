@@ -160,7 +160,7 @@ pub fn default_roots() -> Vec<PathBuf> {
     vec![base.join("sessions"), base.join("gentle-agents").join("sessions")]
 }
 
-fn modified_ms(path: &Path) -> Option<u64> {
+pub(crate) fn modified_ms(path: &Path) -> Option<u64> {
     let t = std::fs::metadata(path).ok()?.modified().ok()?;
     Some(t.duration_since(UNIX_EPOCH).ok()?.as_millis() as u64)
 }
@@ -170,7 +170,7 @@ fn created_ms(path: &Path) -> Option<u64> {
     Some(t.duration_since(UNIX_EPOCH).ok()?.as_millis() as u64)
 }
 
-fn collect_jsonl(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
+pub(crate) fn collect_jsonl(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
     let Ok(rd) = std::fs::read_dir(dir) else {
         return;
     };

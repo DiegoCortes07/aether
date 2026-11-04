@@ -12,7 +12,7 @@ Baseline before changes: cargo 482 pass / 2 ignored; node 318 pass / 12 skipped 
 ## Tasks
 - T1 (S1,S2) Rust agent support — inline — done (RED: E0599 no variant Deepseek; GREEN: cargo 486 pass)
 - T2 (S1) UI AGENTS + CSS identity — inline — done (RED: 2 node tests dropped event; GREEN: npm 320 pass)
-- T3 (S3) Spend meter: Tokens.cost_usd + UI card — inline — pending
+- T3 (S3) Spend meter: Rust reader `deepseek_usage` (since local midnight passed by the UI) + usage card — inline — done (cargo 493, node 324; real files: Rust and independent Node sum agree: 512 calls, $1.1438)
 - T4 (S4) Balance: HTTP client + credential store + settings field + card line — inline — pending (own commit, Risk items 2 and 5)
 - T5..T7 Units 2, 3, 4 — pending
 

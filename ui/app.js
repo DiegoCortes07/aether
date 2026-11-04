@@ -9,6 +9,8 @@
     { id: 'agy', label: 'Antigravity', hue: 'var(--agy)' },
     { id: 'deepseek', label: 'DeepSeek', hue: 'var(--deepseek)' },
   ];
+  // Agents whose usage is a subscription window (percent used). DeepSeek is prepaid: it has its own spend card.
+  const QUOTA_AGENTS = AGENTS.filter((m) => m.id !== 'opencode' && m.id !== 'deepseek');
   const KIND_TEXT = {
     'session.start': 'inicio de sesión', 'session.end': 'fin de sesión', prompt: 'prompt enviado',
     'model.call': 'llamada al modelo', message: 'escribió', 'tool.start': 'inicio de herramienta', 'tool.end': 'fin de herramienta',
@@ -525,6 +527,7 @@
     seen.add(ev.id);
     const a = store.get(ev.agent);
     if (!a) return;
+    if (ev.agent === 'deepseek' && ev.kind === 'model.call' && ev.status !== 'pending') deepseek.touch();
     a.total += 1;
     if (isBackfill(ev)) return ingestBackfill(a, ev);
     firstTs = firstTs == null ? ev.ts : Math.min(firstTs, ev.ts);
@@ -1223,12 +1226,67 @@
     return row;
   }
 
+  // ===== DeepSeek: prepaid by API key, so the card shows money and tokens of today, not a quota =====
+  // The backend sums the Gentle Shell session files since the local midnight we pass; the cache saving is
+  // cacheRead / (input + cacheRead), reported by the backend as null when no prompt token was seen.
+  const deepseek = (() => {
+    let spend = null; let timer = null;
+    const num = (v) => typeof v === 'number' && Number.isFinite(v) && v >= 0;
+    const valid = (s) => !!s && typeof s === 'object' && num(s.calls) && num(s.costUsd) && num(s.input) && num(s.output);
+    const usd = (n) => `$${n === 0 || n >= 0.01 ? n.toFixed(2) : n.toFixed(4)} USD`;
+    const tok = (n) => (n < 1000 ? String(n) : n < 1e6 ? `${(n / 1000).toFixed(1)}k` : `${(n / 1e6).toFixed(2)}M`);
+    const midnight = () => { const d = new Date(Date.now()); d.setHours(0, 0, 0, 0); return d.getTime(); };
+    async function reload() {
+      timer = null;
+      if (!tauri) return;
+      try {
+        const next = await tauri.core.invoke('get_deepseek_usage', { sinceMs: midnight() });
+        spend = valid(next) ? next : null;
+      } catch (e) { /* older backend: no DeepSeek reader */ }
+      drawUsagePop(); schedule();
+    }
+    return {
+      reload,
+      /** A DeepSeek call finished: refresh soon, once for a burst. */
+      touch() { if (!timer) timer = setTimeout(reload, 1500); },
+      has: () => !!spend && spend.calls > 0,
+      lines() {
+        if (!this.has()) return [];
+        const cache = num(spend.cacheHitPercent) ? `${Math.round(spend.cacheHitPercent)}% de ahorro` : 'sin datos de caché';
+        return [
+          ['Gasto hoy', usd(spend.costUsd)],
+          ['Tokens', `${tok(spend.input)} entrada · ${tok(spend.output)} salida`],
+          ['Caché', cache],
+        ];
+      },
+      brief() { return this.has() ? `${usd(spend.costUsd)}${num(spend.cacheHitPercent) ? ` · ${Math.round(spend.cacheHitPercent)}% caché` : ''}` : ''; },
+      title: () => (spend ? `${spend.calls} respuestas desde las 00:00 · costo informado por DeepSeek en cada respuesta` : ''),
+    };
+  })();
+  function deepseekCard() {
+    if (!deepseek.has()) return null;
+    const meta = AGENTS.find((m) => m.id === 'deepseek');
+    const sec = el('div', 'u-agent u-ds');
+    sec.dataset.key = meta.id;
+    sec.style.setProperty('--hue', meta.hue);
+    sec.title = deepseek.title();
+    const head = el('div', 'u-head');
+    head.append(el('b', '', meta.label), el('span', 'u-plan', 'prepago · hoy'));
+    sec.append(head);
+    for (const [label, value] of deepseek.lines()) {
+      const row = el('div', 'u-ds-row');
+      row.append(el('span', 'u-ds-k', label), el('span', 'u-ds-v', value));
+      sec.append(row);
+    }
+    return sec;
+  }
+
   /** The compact meters in the right column; Claude and Codex stay visible even while waiting. */
   function usageCards() {
     const box = el('div', 'usage usage-top');
     const now = Date.now();
     if (SHOW_OPENCODE_USAGE) box.append(opencodeUsageNode());
-    for (const meta of AGENTS.filter((m) => m.id !== 'opencode')) {
+    for (const meta of QUOTA_AGENTS) {
       const u = usage.get(meta.id);
       const has = !!(u && u.windows && u.windows.length);
       const always = meta.id === 'claude' || meta.id === 'codex';
@@ -1263,6 +1321,8 @@
       }
       box.append(sec);
     }
+    const ds = deepseekCard();
+    if (ds) box.append(ds);
     if (!box.children.length) box.append(el('p', 'u-none', 'Aún no hay datos de uso.'));
     return box;
   }
@@ -1272,7 +1332,7 @@
     const box = el('div', 'ae-usage');
     box.setAttribute('aria-label', 'Límites de uso de las suscripciones');
     const now = Date.now();
-    for (const meta of AGENTS.filter((m) => m.id !== 'opencode')) {
+    for (const meta of QUOTA_AGENTS) {
       const u = usage.get(meta.id);
       const has = !!(u && u.windows && u.windows.length);
       if (!has && meta.id !== 'claude' && meta.id !== 'codex') continue;
@@ -1301,6 +1361,14 @@
       }
       box.append(sec);
     }
+    if (deepseek.has()) {
+      const sec = el('div', 'aeu-agent');
+      sec.dataset.key = 'deepseek';
+      sec.style.setProperty('--hue', 'var(--deepseek)');
+      sec.title = deepseek.title();
+      sec.append(el('b', 'aeu-name', 'DeepSeek'), el('span', 'aeu-pct', deepseek.brief()));
+      box.append(sec);
+    }
     if (!box.children.length) box.append(el('span', 'aeu-none', 'Aún no hay datos de uso.'));
     return box;
   }
@@ -1310,7 +1378,7 @@
     const box = el('div', 'usage');
     const now = Date.now();
     if (SHOW_OPENCODE_USAGE) box.append(opencodeUsageNode());
-    for (const meta of AGENTS.filter((m) => m.id !== 'opencode')) {
+    for (const meta of QUOTA_AGENTS) {
       const u = usage.get(meta.id);
       if (compact && !u && meta.id !== 'claude') continue;
       const sec = el('div', 'u-agent');
@@ -1339,6 +1407,8 @@
       for (const w of u.windows) sec.append(usageRow(meta, w, now));
       box.append(sec);
     }
+    const ds = deepseekCard();
+    if (ds) box.append(ds);
     if (!box.children.length) box.append(el('p', 'u-none', 'Aún no hay datos de uso.'));
     return box;
   }
@@ -3817,6 +3887,8 @@
     const initialClaudeStatus = await tauri.core.invoke('get_claude_usage_status');
     if (!liveClaudeStatus) claudeUsageStatus = initialClaudeStatus;
     for (const u of await tauri.core.invoke('get_usage')) { usage.set(u.agent, u); recordUsage(u); }
+    deepseek.reload();
+    setInterval(() => deepseek.reload(), 60000); // the files also change while no event reaches this window
     drawUsagePop();
     const recent = await tauri.core.invoke('get_recent');
     for (const ev of recent) ingest(ev);
