@@ -20,3 +20,7 @@ uuid = { version = "1", features = ["v4"] }
 # ConPTY sessions inside the persistent terminal host (src/terminal/).
 portable-pty = "0.9"
 rusqlite = { version = "0.35", features = ["bundled"] }
+ureq = { version = "2", default-features = false, features = ["tls"] }
+
+[target."cfg(windows)".dependencies]
+keyring = { version = "3", default-features = false, features = ["windows-native"] }

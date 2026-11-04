@@ -1230,11 +1230,17 @@
   // The backend sums the Gentle Shell session files since the local midnight we pass; the cache saving is
   // cacheRead / (input + cacheRead), reported by the backend as null when no prompt token was seen.
   const deepseek = (() => {
-    let spend = null; let timer = null;
+    let spend = null; let balance = null; let timer = null;
     const num = (v) => typeof v === 'number' && Number.isFinite(v) && v >= 0;
     const valid = (s) => !!s && typeof s === 'object' && num(s.calls) && num(s.costUsd) && num(s.input) && num(s.output);
     const usd = (n) => `$${n === 0 || n >= 0.01 ? n.toFixed(2) : n.toFixed(4)} USD`;
     const tok = (n) => (n < 1000 ? String(n) : n < 1e6 ? `${(n / 1000).toFixed(1)}k` : `${(n / 1e6).toFixed(2)}M`);
+    const WHY = { unauthorized: 'clave rechazada', network: 'sin conexión', rate_limited: 'demasiadas consultas', unexpected: 'respuesta inesperada', store: 'credenciales no disponibles' };
+    const validBalance = (b) => !!b && typeof b === 'object' && (b.state === 'noKey'
+      || (b.state === 'ok' && num(b.total) && typeof b.currency === 'string' && /^[A-Z]{1,8}$/.test(b.currency))
+      || (b.state === 'error' && typeof b.reason === 'string'));
+    const money = (b) => (b.currency === 'USD' ? usd(b.total) : `${b.total.toFixed(2)} ${b.currency}`);
+    const hasSpend = () => !!spend && spend.calls > 0;
     const midnight = () => { const d = new Date(Date.now()); d.setHours(0, 0, 0, 0); return d.getTime(); };
     async function reload() {
       timer = null;
@@ -1243,23 +1249,35 @@
         const next = await tauri.core.invoke('get_deepseek_usage', { sinceMs: midnight() });
         spend = valid(next) ? next : null;
       } catch (e) { /* older backend: no DeepSeek reader */ }
+      try {
+        const b = await tauri.core.invoke('get_deepseek_balance', { refresh: false });
+        balance = validBalance(b) ? b : null;
+      } catch (e) { /* older backend: no balance */ }
       drawUsagePop(); schedule();
     }
     return {
       reload,
       /** A DeepSeek call finished: refresh soon, once for a burst. */
       touch() { if (!timer) timer = setTimeout(reload, 1500); },
-      has: () => !!spend && spend.calls > 0,
+      /** The card exists once there is spend today, or a balance (good or failing) to show. */
+      has: () => hasSpend() || (!!balance && balance.state !== 'noKey'),
       lines() {
-        if (!this.has()) return [];
-        const cache = num(spend.cacheHitPercent) ? `${Math.round(spend.cacheHitPercent)}% de ahorro` : 'sin datos de caché';
-        return [
-          ['Gasto hoy', usd(spend.costUsd)],
-          ['Tokens', `${tok(spend.input)} entrada · ${tok(spend.output)} salida`],
-          ['Caché', cache],
-        ];
+        const rows = [];
+        if (hasSpend()) {
+          const cache = num(spend.cacheHitPercent) ? `${Math.round(spend.cacheHitPercent)}% de ahorro` : 'sin datos de caché';
+          rows.push(['Gasto hoy', usd(spend.costUsd)], ['Tokens', `${tok(spend.input)} entrada · ${tok(spend.output)} salida`], ['Caché', cache]);
+        }
+        if (balance && balance.state === 'ok') rows.push(['Saldo', balance.available ? money(balance) : 'sin saldo']);
+        else if (balance && balance.state === 'error') rows.push(['Saldo', WHY[balance.reason] || WHY.unexpected]);
+        else if (hasSpend()) rows.push(['Saldo', 'Conecta tu clave en Ajustes de AETHER']);
+        return rows;
       },
-      brief() { return this.has() ? `${usd(spend.costUsd)}${num(spend.cacheHitPercent) ? ` · ${Math.round(spend.cacheHitPercent)}% caché` : ''}` : ''; },
+      brief() {
+        const parts = [];
+        if (hasSpend()) parts.push(`${usd(spend.costUsd)}${num(spend.cacheHitPercent) ? ` · ${Math.round(spend.cacheHitPercent)}% caché` : ''}`);
+        if (balance && balance.state === 'ok') parts.push(balance.available ? `saldo ${money(balance)}` : 'sin saldo');
+        return parts.join(' · ');
+      },
       title: () => (spend ? `${spend.calls} respuestas desde las 00:00 · costo informado por DeepSeek en cada respuesta` : ''),
     };
   })();
