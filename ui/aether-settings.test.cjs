@@ -28,10 +28,18 @@ const AUDIT = [
   { actionKind: 'term_kill', executionStatus: 'rejected', approvedByUser: false, targetSession: 't-gs1', payload: '', timestamp: 1700000200000 },
   { actionKind: 'term_write', executionStatus: 'ok', approvedByUser: true, targetSession: 't-gs1', payload: '<b>npm test</b>', timestamp: 1700000100000 },
 ];
+// Synthetic project memory: metadata summaries only, never a conversation.
+const PROJECTS = [
+  { projectKey: 'C:\\w\\Alpha', summary: '3 sessions recorded, 12 turns; agents: claude, codex; last activity 02/01 10:00', learnings: [], difficulties: [], updatedAt: 1700000300000 },
+  { projectKey: '/w/Beta', summary: '1 sessions recorded, 2 turns; agents: claude; last activity 01/01 09:00', learnings: [], difficulties: [], updatedAt: 1700000200000 },
+];
 
 function start({ handlers = {}, notes = [], onMemoryCleared } = {}) {
   const calls = [];
-  const defaults = { jarvis_settings_get: () => ({ enabled: false }), action_audit: () => [], memory_clear: () => null };
+  const defaults = {
+    jarvis_settings_get: () => ({ enabled: false }), action_audit: () => [], memory_clear: () => null,
+    memory_projects: () => [], memory_forget_project: () => true, aether_forget: () => null,
+  };
   const call = async (name, args) => { calls.push({ name, args }); return (handlers[name] || defaults[name] || (() => null))(args); };
   const settings = Settings.create({ el, call, getNotes: () => notes, onMemoryCleared });
   const node = settings.node;
@@ -41,6 +49,8 @@ function start({ handlers = {}, notes = [], onMemoryCleared } = {}) {
     box: (key) => node.all().find((n) => n.dataset && n.dataset.key === key),
     async tick(key, on = true) { const b = node.all().find((n) => n.dataset && n.dataset.key === key); b.checked = on; fire(b, 'change'); await settle(); },
     async click(cls) { fire(node.find(cls), 'click'); await settle(); },
+    rows: () => node.findAll('ae-mem-row'),
+    async forgetRow(i = 0) { fire(node.findAll('ae-mem-row')[i].find('ae-mem-forget'), 'click'); await settle(); },
   };
 }
 
@@ -132,21 +142,26 @@ test('the audit log shows an empty state, a read failure, and refreshes when a s
 
 test('the local memory is wiped only after a second, confirming click, and says the log stays', async () => {
   let cleared = 0;
+  let projects = PROJECTS;
   const timers = [];
   const realSet = global.setTimeout;
   global.setTimeout = (fn) => { timers.push(fn); return timers.length; };
   try {
-    const app = start({ onMemoryCleared: () => { cleared++; } });
+    const app = start({ handlers: { memory_projects: () => projects }, onMemoryCleared: () => { cleared++; } });
     await app.open();
+    assert.equal(app.rows().length, 2, 'the remembered projects are on screen before the wipe');
     assert.equal(app.node.find('ae-danger').textContent, 'Borrar la memoria local de AETHER');
     await app.click('ae-danger');
     assert.equal(app.named('memory_clear').length, 0, 'one click only arms it');
     assert.equal(app.node.find('ae-danger').textContent, 'Confirmar: borrar toda la memoria local');
+    projects = [];
     await app.click('ae-danger');
     assert.equal(app.named('memory_clear').length, 1);
     assert.equal(cleared, 1, 'the thread is told to empty itself');
     assert.equal(app.node.find('ae-danger').textContent, 'Borrar la memoria local de AETHER', 'it disarms after wiping');
     assert.match(app.node.textContent, /Memoria local borrada\./);
+    assert.equal(app.named('memory_projects').length, 2, 'the list is re-read, so nothing cleared stays on screen');
+    assert.equal(app.rows().length, 0);
     await app.click('ae-danger');
     assert.equal(app.named('memory_clear').length, 1, 'a new wipe needs a new confirmation');
     // an armed button that nobody confirms disarms itself
@@ -160,6 +175,64 @@ test('a failed wipe is reported', async () => {
   await app.open();
   await app.click('ae-danger'); await app.click('ae-danger');
   assert.match(app.node.textContent, /No se pudo borrar la memoria local\./);
+});
+
+test('opening the drawer lists the remembered projects with their stored summary and says what is not stored', async () => {
+  const app = start({ handlers: { memory_projects: () => PROJECTS } });
+  assert.equal(app.named('memory_projects').length, 0, 'nothing is read before the drawer opens');
+  await app.open();
+  assert.equal(app.named('memory_projects').length, 1, 'the list is read when the drawer opens');
+  const rows = app.rows();
+  assert.deepEqual(rows.map((r) => r.dataset.project), ['C:\\w\\Alpha', '/w/Beta'], 'newest first, with the exact key for each project');
+  assert.match(rows[0].textContent, /Alpha/, 'the short name of the project is shown');
+  assert.match(rows[0].textContent, /3 sessions recorded, 12 turns; agents: claude, codex/, 'the stored rolling summary is shown as literal text');
+  assert.match(rows[1].textContent, /Beta/);
+  assert.equal(app.named('aether_history').length, 0, 'no conversation is read to draw this list');
+  assert.match(app.node.textContent, /Memoria local/);
+  assert.match(app.node.textContent, /guarda metadatos y rutas de archivos, nunca el texto de tus conversaciones/i);
+});
+
+test('forgetting one project asks for that exact key and removes only its row', async () => {
+  const app = start({ handlers: { memory_projects: () => PROJECTS, memory_forget_project: () => true } });
+  await app.open();
+  await app.forgetRow(0);
+  assert.deepEqual(app.named('memory_forget_project').map((c) => c.args), [{ project: 'C:\\w\\Alpha' }], 'the key is sent verbatim, not the short name');
+  assert.deepEqual(app.rows().map((r) => r.dataset.project), ['/w/Beta'], 'only the forgotten row goes');
+  assert.doesNotMatch(app.node.textContent, /3 sessions recorded, 12 turns/);
+  assert.match(app.node.textContent, /Olvidé ese proyecto\./);
+  assert.equal(app.named('memory_clear').length, 0, 'forgetting one project is not the global wipe');
+});
+
+test('a forget that fails keeps the row and reports it without breaking anything', async () => {
+  const app = start({ handlers: { memory_projects: () => PROJECTS, memory_forget_project: () => { throw new Error('sin base de datos'); } } });
+  await app.open();
+  await app.forgetRow(0);
+  assert.equal(app.rows().length, 2, 'nothing disappears that was not forgotten');
+  assert.match(app.node.textContent, /No se pudo olvidar ese proyecto: sin base de datos/);
+  await app.click('ae-danger');
+  assert.equal(app.node.find('ae-danger').textContent, 'Confirmar: borrar toda la memoria local', 'the drawer still works after a failure');
+});
+
+test('forgetting the conversation with AETHER calls aether_forget and never the global wipe', async () => {
+  const app = start({ handlers: { memory_projects: () => PROJECTS, aether_forget: () => null } });
+  await app.open();
+  await app.click('ae-mem-convo');
+  assert.equal(app.named('aether_forget').length, 1);
+  assert.equal(app.named('memory_clear').length, 0);
+  assert.match(app.node.textContent, /Olvidé la conversación\./);
+  assert.equal(app.rows().length, 2, 'the project list is untouched by forgetting the conversation');
+});
+
+test('the memory list says "sin datos" when empty and reports a read failure without breaking the drawer', async () => {
+  const empty = start();
+  await empty.open();
+  assert.match(empty.node.find('ae-mem-list').textContent, /Sin datos: todavía no hay proyectos recordados\./);
+  const app = start({ handlers: { memory_projects: () => { throw new Error('db'); } } });
+  await app.open();
+  assert.match(app.node.find('ae-mem-list').textContent, /No se pudo leer la memoria de proyectos\./);
+  assert.equal(app.box('enabled').checked, false, 'the rest of the drawer still works');
+  await app.tick('enabled');
+  assert.equal(app.named('jarvis_settings_set').length, 1, 'a read failure is not fatal');
 });
 
 test('notes AETHER left about alerts are listed as literal text and hidden when there are none', async () => {
@@ -176,4 +249,18 @@ test('notes AETHER left about alerts are listed as literal text and hidden when 
   assert.match(text, /~ <i>Probablemente un test que falla<\/i>/);
   assert.match(text, /Investigó 2 cosas por su cuenta \(solo lectura\)\./);
   assert.match(text, /Hizo una acción sin pedirte clic \(correcta\)/);
+});
+
+test('a project record never carries conversation text into the drawer, and the key is sent verbatim', async () => {
+  const poison = [
+    { projectKey: 'C:\w\Alpha', summary: '3 sessions recorded, 12 turns', learnings: ['LEAK'], difficulties: [{ tool: 'LEAK' }], text: 'LEAK', turns: [{ text: 'LEAK' }] },
+    { projectKey: 'C:\w\Ördner "q"', summary: '1 sessions recorded, 1 turns' },
+  ];
+  const app = start({ handlers: { memory_projects: () => poison } });
+  await app.open();
+  assert.equal(/LEAK/.test(app.node.textContent), false, 'only the stored key and summary are drawn');
+  assert.match(app.rows()[0].textContent, /3 sessions recorded, 12 turns/);
+  await app.forgetRow(1);
+  assert.deepEqual(app.named('memory_forget_project').map((c) => c.args), [{ project: 'C:\w\Ördner "q"' }], 'the exact key, not the short name');
+  assert.equal(app.named('memory_clear').length, 0);
 });

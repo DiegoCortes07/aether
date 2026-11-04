@@ -26,9 +26,16 @@
     pending: 'sin confirmar el resultado', blocked: 'bloqueada por seguridad', auto_ok: 'ejecutada automáticamente (sin tu clic)', auto_failed: 'automática: falló',
   };
   const MEM_LABEL = 'Borrar la memoria local de AETHER';
+  const MEM_EMPTY = 'Sin datos: todavía no hay proyectos recordados.';
+  const MEM_HINT = 'La memoria de proyectos guarda metadatos y rutas de archivos, nunca el texto de tus conversaciones.';
 
   const str = (v) => (typeof v === 'string' ? v : v == null ? '' : String(v));
   const arr = (v) => (Array.isArray(v) ? v : []);
+  /** The last segment of a stored project key, for a label short enough to read in the drawer. */
+  const shortName = (key) => {
+    const parts = str(key).split(/[\\/]+/).filter(Boolean);
+    return parts.length ? parts[parts.length - 1] : str(key);
+  };
   const stamp = (ts) => {
     const d = new Date(Number(ts) || 0);
     if (!Number.isFinite(d.getTime()) || !ts) return '';
@@ -41,7 +48,7 @@
     const { el, call } = deps;
     const u = { autoBoxes: {} };
     const s = { auditOpen: false, built: false };
-    let autoLoad = 0, auditReq = 0, memArmed = false, memArm = 0;
+    let autoLoad = 0, auditReq = 0, memArmed = false, memArm = 0, memLoad = 0, memProjects = [];
 
     function build() {
       u.node = el('section', 'ae-drawer'); u.node.hidden = true;
@@ -71,10 +78,19 @@
       log.append(u.auditBtn, u.auditList);
 
       const mem = el('div', 'ae-set');
+      mem.append(el('h3', '', 'Memoria local'), el('small', 'ae-hint', MEM_HINT));
+      u.memList = el('div', 'ae-mem-list');
+      mem.append(u.memList);
       u.memClear = el('button', 'ae-danger', MEM_LABEL); u.memClear.type = 'button';
       u.memClear.addEventListener('click', onMemoryClear);
+      u.memConvo = el('button', 'btn ae-mem-convo', 'Olvidar conversación con AETHER'); u.memConvo.type = 'button';
+      u.memConvo.addEventListener('click', onConversationForget);
       u.memStatus = el('small', 'ae-hint'); u.memStatus.setAttribute('aria-live', 'polite');
-      mem.append(el('small', 'ae-hint', 'El registro de acciones se conserva aunque borres la memoria.'), u.memClear, u.memStatus);
+      mem.append(
+        el('small', 'ae-hint', 'El registro de acciones se conserva aunque borres la memoria.'),
+        u.memClear, el('small', 'ae-hint', 'Olvidar la conversación borra las líneas guardadas de este chat; los proyectos recordados siguen igual.'),
+        u.memConvo, u.memStatus,
+      );
 
       u.node.append(auto, u.notes, log, mem);
       s.built = true;
@@ -160,6 +176,55 @@
       if (s.auditOpen) loadAudit();
     }
 
+    // ---- memory: what is remembered, one project at a time, and the two different ways to forget -------
+    // Nothing here reads the conversation: only the stored project summary and key are drawn, and only the
+    // summary row of one project is deleted at a time.
+    function renderMemProjects(failed) {
+      if (!s.built) return;
+      if (failed) { u.memList.replaceChildren(el('small', 'ae-hint', 'No se pudo leer la memoria de proyectos.')); return; }
+      if (!memProjects.length) { u.memList.replaceChildren(el('small', 'ae-hint', MEM_EMPTY)); return; }
+      u.memList.replaceChildren(...memProjects.map((p) => {
+        const key = str(p.projectKey);
+        const row = el('div', 'ae-audit-row ae-mem-row');
+        row.dataset.project = key;
+        const body = el('div', '');
+        body.append(el('b', '', shortName(key)), el('div', 'ae-hint', str(p.summary)));
+        const forget = el('button', 'btn ae-mem-forget', 'Olvidar'); forget.type = 'button';
+        forget.addEventListener('click', () => onProjectForget(key, forget));
+        row.append(body, forget);
+        return row;
+      }));
+    }
+    async function loadMemProjects() {
+      const my = ++memLoad;
+      let list = [], failed = false;
+      try { list = arr(await call('memory_projects')).filter((p) => p && typeof p === 'object'); } catch (e) { failed = true; }
+      if (my !== memLoad) return;
+      memProjects = list;
+      renderMemProjects(failed);
+    }
+    async function onProjectForget(key, button) {
+      if (button) button.disabled = true;
+      try {
+        await call('memory_forget_project', { project: key });
+        memProjects = memProjects.filter((p) => str(p.projectKey) !== key);
+        renderMemProjects(false);
+        u.memStatus.textContent = 'Olvidé ese proyecto.';
+      } catch (e) {
+        if (button) button.disabled = false;
+        u.memStatus.textContent = 'No se pudo olvidar ese proyecto: ' + (str(e && e.message || e) || 'error');
+      }
+    }
+    /** The AETHER view empties itself when Rust reports `cleared`; this only asks for it. */
+    async function onConversationForget() {
+      try {
+        await call('aether_forget');
+        u.memStatus.textContent = 'Olvidé la conversación.';
+      } catch (e) {
+        u.memStatus.textContent = 'No se pudo olvidar la conversación.';
+      }
+    }
+
     // ---- memory: one click to arm and one to confirm; it wipes the local database, never the live events -----
     function disarmMemory() { memArmed = false; memArm++; u.memClear.textContent = MEM_LABEL; }
     async function onMemoryClear() {
@@ -173,6 +238,7 @@
       try {
         await call('memory_clear');
         u.memStatus.textContent = 'Memoria local borrada.';
+        loadMemProjects();
         if (deps.onMemoryCleared) deps.onMemoryCleared();
       } catch (e) { u.memStatus.textContent = 'No se pudo borrar la memoria local.'; }
     }
@@ -184,7 +250,7 @@
         if (!s.built) build();
         const open = typeof on === 'boolean' ? on : u.node.hidden;
         u.node.hidden = !open;
-        if (open) { loadAutonomy(); renderNotes(); refreshAudit(); }
+        if (open) { loadAutonomy(); loadMemProjects(); renderNotes(); refreshAudit(); }
         return open;
       },
       refreshNotes: renderNotes,

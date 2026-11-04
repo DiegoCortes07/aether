@@ -259,6 +259,20 @@ fn memory_get_project(project_key: String, state: tauri::State<AppState>) -> Opt
     state.memory.as_ref()?.project(&project_key)
 }
 
+/// The remembered projects, newest first, capped so the drawer never becomes a history browser.
+/// Each entry is metadata: a summary built from session counts, agent names, touched paths and tool failures.
+#[tauri::command]
+fn memory_projects(state: tauri::State<AppState>) -> Vec<persistence::ProjectMemory> {
+    state.memory.as_ref().map(|m| m.top_projects(5)).unwrap_or_default()
+}
+
+/// Forgets one project's derived summary; `false` when there was nothing stored under that key.
+/// Session records and the AETHER conversation are separate data and are not touched.
+#[tauri::command]
+fn memory_forget_project(project: String, state: tauri::State<AppState>) -> Result<bool, String> {
+    match &state.memory { Some(m) => m.forget_project(&project), None => Ok(false) }
+}
+
 /// Wipes everything stored in `radar_memory.db`. Answers built with that memory are dropped too.
 #[tauri::command]
 fn memory_clear(state: tauri::State<AppState>) -> Result<(), String> {
@@ -563,6 +577,8 @@ pub fn run() {
             jarvis_settings_get,
             jarvis_settings_set,
             memory_get_project,
+            memory_projects,
+            memory_forget_project,
             memory_clear,
             assistant_status,
             assistant_projects,
