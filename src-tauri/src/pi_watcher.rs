@@ -931,6 +931,36 @@ mod tests {
     }
 
     #[test]
+    fn a_deepseek_parent_session_is_a_candidate_and_its_child_keeps_the_deepseek_card() {
+        let fx = Fx::new();
+        let sub = fx.root.join("gentle-agents/sessions");
+        std::fs::create_dir_all(&sub).unwrap();
+
+        let model = MODEL.replace("openai-codex", "deepseek").replace("gpt-6.1-sol", "deepseek-flash");
+        assert!(model.contains("deepseek-flash"), "fixture must really switch the model");
+        let parent_header = SESSION.replace("s-1", "parent-ds");
+        let spawn_call = r#"{"type":"message","timestamp":"2026-11-02T03:00:06.000Z","message":{"role":"assistant","provider":"deepseek","model":"deepseek-flash","stopReason":"toolUse","content":[{"type":"toolCall","id":"call-sub-1","name":"subagent_run","arguments":{"agent":"explore","task":"map repo"}}]}}"#;
+        fx.append("main.jsonl", &format!("{parent_header}\n{model}\n{USER}\n{spawn_call}\n"));
+
+        let child = sub.join("child.jsonl");
+        let child_header = SESSION.replace("s-1", "child-ds");
+        std::fs::write(&child, format!("{child_header}\n{USER}\n")).unwrap();
+
+        let w = PiWatcher::with_start(fx.sink.clone(), fx.capture.clone(), vec![fx.root.join("sessions"), sub], 0);
+        w.scan();
+        w.follow_once();
+
+        let seen = fx.seen.lock().unwrap();
+        let parent_evs: Vec<_> = seen.iter().filter(|e| e.session_id == "parent-ds").collect();
+        assert!(!parent_evs.is_empty(), "a DeepSeek session must emit events");
+        assert!(parent_evs.iter().all(|e| e.agent == crate::model::Agent::Deepseek));
+        let child_evs: Vec<_> = seen.iter().filter(|e| e.session_id == "child-ds").collect();
+        assert!(!child_evs.is_empty());
+        assert!(child_evs.iter().all(|e| e.agent == crate::model::Agent::Deepseek
+            && e.parent_session_id.as_deref() == Some("parent-ds")));
+    }
+
+    #[test]
     fn preexisting_parent_session_is_replayed_when_its_live_subagent_starts_even_in_worktree() {
         let fx = Fx::new();
         let sub = fx.root.join("gentle-agents/sessions");

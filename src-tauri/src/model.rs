@@ -9,6 +9,7 @@ pub enum Agent {
     Codex,
     Opencode,
     Agy,
+    Deepseek,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -153,6 +154,15 @@ mod tests {
         assert_eq!(serde_json::to_value(linked).unwrap()["parentSessionId"], "caller");
         let codex = AgentEvent::new(Agent::Codex, "native", 1, Kind::Prompt);
         assert!(serde_json::to_value(codex).unwrap().get("parentSessionId").is_none());
+    }
+
+    #[test]
+    fn deepseek_serializes_as_a_lowercase_wire_id() {
+        assert_eq!(serde_json::to_value(Agent::Deepseek).unwrap(), "deepseek");
+        assert_eq!(serde_json::from_value::<Agent>(serde_json::json!("deepseek")).unwrap(), Agent::Deepseek);
+        for (agent, id) in [(Agent::Claude, "claude"), (Agent::Codex, "codex"), (Agent::Opencode, "opencode"), (Agent::Agy, "agy")] {
+            assert_eq!(serde_json::to_value(agent).unwrap(), id);
+        }
     }
 
     #[test]

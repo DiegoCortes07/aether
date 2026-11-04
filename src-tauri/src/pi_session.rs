@@ -26,6 +26,7 @@ pub fn agent_for_provider(provider: &str) -> Option<Agent> {
         "openai-codex" | "openai" => Some(Agent::Codex),
         "claude-bridge" | "anthropic" => Some(Agent::Claude),
         "google" | "google-antigravity" | "gemini" => Some(Agent::Agy),
+        "deepseek" => Some(Agent::Deepseek),
         _ => None,
     }
 }
@@ -54,6 +55,8 @@ pub fn agent_for_model(model: &str) -> Option<Agent> {
         Some(Agent::Claude)
     } else if lower.starts_with("gemini-") || lower.starts_with("google") {
         Some(Agent::Agy)
+    } else if lower.starts_with("deepseek") {
+        Some(Agent::Deepseek)
     } else {
         None
     }
@@ -549,6 +552,37 @@ mod tests {
         assert_eq!(agent_for_provider("claude-bridge"), Some(Agent::Claude));
         assert_eq!(agent_for_provider("google"), Some(Agent::Agy));
         assert_eq!(agent_for_provider("something-new"), None);
+    }
+
+    #[test]
+    fn deepseek_is_recognised_by_provider_and_by_model_prefix() {
+        assert_eq!(agent_for_provider("deepseek"), Some(Agent::Deepseek));
+        assert_eq!(agent_for_model("deepseek/deepseek-flash"), Some(Agent::Deepseek));
+        assert_eq!(agent_for_model("deepseek-flash"), Some(Agent::Deepseek));
+        assert_eq!(agent_for_model("DeepSeek-Reasoner"), Some(Agent::Deepseek));
+        // Neighbours keep their cards.
+        assert_eq!(agent_for_model("gpt-6.1-sol"), Some(Agent::Codex));
+        assert_eq!(agent_for_model("claude-opus-5-5"), Some(Agent::Claude));
+        assert_eq!(agent_for_model("gemini-3.8-flash"), Some(Agent::Agy));
+        assert_eq!(agent_for_model("something-new"), None);
+    }
+
+    #[test]
+    fn a_deepseek_session_emits_events_for_the_deepseek_card() {
+        let mut p = PiParser::new("file-id");
+        p.parse_line(&json!({"type":"session","id":"ds-1","timestamp":T0,"cwd":"C:/work/proj"}).to_string(), 0, false);
+        p.parse_line(&json!({"type":"model_change","timestamp":T0,"provider":"deepseek","modelId":"deepseek-flash"}).to_string(), 0, false);
+        let evs = p.parse_line(&user_line("2026-11-02T03:00:05.000Z"), 0, false);
+        assert_eq!(kinds(&evs), vec![Kind::Prompt, Kind::ModelCall]);
+        assert!(evs.iter().all(|e| e.agent == Agent::Deepseek));
+        assert!(evs.iter().all(|e| e.session_id == "ds-1"));
+        assert_eq!(evs[1].model.as_deref(), Some("deepseek-flash"));
+        let reply = json!({"type":"message","timestamp":"2026-11-02T03:00:09.000Z","message":{
+            "role":"assistant","provider":"deepseek","model":"deepseek-flash","stopReason":"stop",
+            "usage":{"input":635,"output":272,"cacheRead":7040,"cacheWrite":0,"totalTokens":7947},
+            "content":[{"type":"text","text":"hola"}]}}).to_string();
+        let evs = p.parse_line(&reply, 0, false);
+        assert!(!evs.is_empty() && evs.iter().all(|e| e.agent == Agent::Deepseek));
     }
 
     #[test]
