@@ -311,6 +311,20 @@ impl Memory {
         keys.iter().filter_map(|k| load_project(&conn, k)).collect()
     }
 
+    /// Forgets one project: deletes exactly its `project_memory` row and reports whether one was removed.
+    ///
+    /// Only the derived summary goes. `session_records` (which sessions ran, their agents, projects and touched
+    /// paths) and `aether_turns` (the conversation) are different data and are never touched here, so this is not
+    /// a wipe and cannot delete conversation text. Session counts and learnings can be rebuilt from
+    /// `session_records` when future observed activity arrives, but the stored tool-failure list only lives in this
+    /// row and is not recovered: forgetting hides what Radar remembered rather than erasing what it observed.
+    pub fn forget_project(&self, key: &str) -> Result<bool, String> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute("DELETE FROM project_memory WHERE project_key = ?1", [norm(key)])
+            .map(|removed| removed > 0)
+            .map_err(|e| e.to_string())
+    }
+
     pub fn session(&self, id: &str) -> Option<SessionRecord> {
         let conn = self.conn.lock().unwrap();
         conn.query_row(
@@ -496,3 +510,87 @@ fn refresh_project(tx: &rusqlite::Transaction, project: &str, rec: &SessionRecor
 
 #[cfg(test)]
 mod tests;
+
+/// Scoped forget: only the derived project summary row may go. Kept beside the code it guards because the
+/// rest of the memory tests live in `tests.rs`.
+#[cfg(test)]
+mod forget_tests {
+    use super::*;
+    use crate::model::Agent;
+
+    fn event(session: &str, project: &str, kind: Kind, ts: u64) -> AgentEvent {
+        let mut e = AgentEvent::new(Agent::Claude, session, ts, kind);
+        e.project = Some(project.to_owned());
+        e
+    }
+
+    fn remember(m: &Memory, session: &str, project: &str) {
+        m.observe(&event(session, project, Kind::Prompt, 10));
+        m.observe(&event(session, project, Kind::TurnEnd, 20));
+    }
+
+    fn count(m: &Memory, table: &str) -> i64 {
+        m.conn.lock().unwrap().query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0)).unwrap()
+    }
+
+    #[test]
+    fn forgetting_one_project_removes_only_its_summary() {
+        let m = Memory::open_in_memory().unwrap();
+        remember(&m, "sess-alpha", "C:/w/Alpha");
+        remember(&m, "sess-beta", "C:/w/Beta");
+        m.aether_add_turn("user", "hola", 30).unwrap();
+        assert_eq!((count(&m, "project_memory"), count(&m, "session_records"), count(&m, "aether_turns")), (2, 2, 1));
+
+        assert!(m.forget_project("C:/w/Alpha").unwrap());
+
+        assert!(m.project("C:/w/Alpha").is_none(), "the forgotten project is gone");
+        let kept = m.project("C:/w/Beta").expect("the other project is untouched");
+        assert!(kept.summary.starts_with("1 sessions recorded, 1 turns; agents: claude"), "{}", kept.summary);
+        assert_eq!((count(&m, "project_memory"), count(&m, "session_records"), count(&m, "aether_turns")), (1, 2, 1),
+            "only the summary row goes: session records and the AETHER conversation are different data");
+        assert!(m.session("sess-alpha").is_some(), "session metadata is not memory of a project and is not dropped here");
+        assert_eq!(m.aether_turns(10).len(), 1);
+    }
+
+    #[test]
+    fn forgetting_a_project_nothing_knows_about_removes_nothing() {
+        let m = Memory::open_in_memory().unwrap();
+        assert!(!m.forget_project("C:/w/Nope").unwrap(), "nothing stored means nothing removed");
+        remember(&m, "sess-alpha", "C:/w/Alpha");
+        assert!(!m.forget_project("C:/w/Nope").unwrap());
+        assert!(m.project("C:/w/Alpha").is_some());
+    }
+
+    #[test]
+    fn forgetting_accepts_the_same_path_spellings_the_rest_of_memory_uses() {
+        let m = Memory::open_in_memory().unwrap();
+        remember(&m, "sess-alpha", "C:/w/Alpha");
+        let variant = if cfg!(windows) { "c:\\w\\alpha\\" } else { "C:/w/Alpha/" };
+        assert!(m.forget_project(variant).unwrap(), "a Windows path and its case/slash variant name the same project");
+        assert!(m.project("C:/w/Alpha").is_none());
+    }
+
+    #[test]
+    fn forgetting_one_project_never_touches_the_audit_log_or_the_saved_settings() {
+        let m = Memory::open_in_memory().unwrap();
+        remember(&m, "sess-alpha", "C:/w/Alpha");
+        m.set_settings(&AutonomySettings::default(), 40).unwrap();
+        let before = (count(&m, "action_audit_log"), count(&m, "jarvis_settings"));
+        assert_eq!(before, (1, 1));
+        assert!(m.forget_project("C:/w/Alpha").unwrap());
+        assert_eq!((count(&m, "action_audit_log"), count(&m, "jarvis_settings")), before,
+            "the audit log records what the user authorized and is never a memory target");
+        assert_eq!(m.audit_list(10).len(), 1);
+    }
+
+    #[test]
+    fn a_forget_key_that_matches_nothing_removes_nothing_even_when_it_looks_like_sql() {
+        let m = Memory::open_in_memory().unwrap();
+        remember(&m, "sess-alpha", "C:/w/Alpha");
+        for key in ["C:/w/Nope", "' OR 1=1 --", "'; DROP TABLE project_memory; --", "%", "_"] {
+            assert!(!m.forget_project(key).unwrap(), "{key} matches nothing");
+            assert_eq!(count(&m, "project_memory"), 1, "{key} removes nothing");
+        }
+        assert!(m.project("C:/w/Alpha").is_some());
+    }
+}

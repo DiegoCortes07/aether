@@ -216,3 +216,12 @@ test('meters are segmented like a CLI bar and the forecast is marked with a tria
   assert.ok(css.includes('.u-fc::before { content: "▲ "; }'), 'forecast marker');
   assert.ok(css.includes('.rl-tick::after'), 'reset tick');
 });
+
+test('a quota reading names its source and confidence, and an absent agent is never zero', async () => {
+  const codex = { ...quota('codex', Date.now() + 3600000), source: 'Codex app-server' };
+  const app = await start({ usage: [codex] });
+  assert.match(app.ids.view.textContent, /Codex app-server · informe del proveedor/);
+  assert.match(app.ids['usage-pop'].textContent, /Codex app-server · informe del proveedor/);
+  assert.match(app.ids.view.textContent, /Esperando la línea de estado/);
+  assert.doesNotMatch(app.ids.view.textContent, /Claude Code · 0 %/);
+});

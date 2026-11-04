@@ -259,6 +259,20 @@ fn memory_get_project(project_key: String, state: tauri::State<AppState>) -> Opt
     state.memory.as_ref()?.project(&project_key)
 }
 
+/// The remembered projects, newest first, capped so the drawer never becomes a history browser.
+/// Each entry is metadata: a summary built from session counts, agent names, touched paths and tool failures.
+#[tauri::command]
+fn memory_projects(state: tauri::State<AppState>) -> Vec<persistence::ProjectMemory> {
+    state.memory.as_ref().map(|m| m.top_projects(5)).unwrap_or_default()
+}
+
+/// Forgets one project's derived summary; `false` when there was nothing stored under that key.
+/// Session records and the AETHER conversation are separate data and are not touched.
+#[tauri::command]
+fn memory_forget_project(project: String, state: tauri::State<AppState>) -> Result<bool, String> {
+    match &state.memory { Some(m) => m.forget_project(&project), None => Ok(false) }
+}
+
 /// Wipes everything stored in `radar_memory.db`. Answers built with that memory are dropped too.
 #[tauri::command]
 fn memory_clear(state: tauri::State<AppState>) -> Result<(), String> {
@@ -341,6 +355,12 @@ async fn aether_say(text: String, voice: Option<bool>, session_id: Option<String
 #[tauri::command]
 fn aether_stop(state: tauri::State<AppState>) {
     state.aether.stop_all();
+}
+
+/// "Cancelar": cuts this turn (or the open question) without touching autonomy and without asking anything.
+#[tauri::command]
+fn aether_cancel(state: tauri::State<AppState>) -> String {
+    state.aether.cancel_turn()
 }
 
 #[tauri::command]
@@ -467,6 +487,17 @@ pub fn run() {
             let aether = aether::Aether::new(assistant.clone(), monitor.clone(), Arc::new(move |event: &aether::AetherEvent| {
                 let _ = aether_handle.emit("aether://event", event);
             }));
+            {
+                let quota_usage = usage.clone();
+                let quota_status = claude_usage_status.clone();
+                let quota_opencode = opencode_usage.clone();
+                aether.set_quota_source(Arc::new(move || aether::quota::brief(
+                    &quota_usage.all(),
+                    &quota_status.lock().unwrap().clone(),
+                    &quota_opencode.lock().unwrap(),
+                    collector::now_ms(),
+                )));
+            }
             // Every session list from the host (spawn, exit, forget, reconnect) also replays the
             // history of hosted sessions, like the `term_list` command does.
             let to_ui = terminal::commands::tauri_sink(app.handle().clone());
@@ -544,6 +575,7 @@ pub fn run() {
             jarvis_notes,
             aether_say,
             aether_stop,
+            aether_cancel,
             aether_history,
             aether_forget,
             action_execute,
@@ -552,6 +584,8 @@ pub fn run() {
             jarvis_settings_get,
             jarvis_settings_set,
             memory_get_project,
+            memory_projects,
+            memory_forget_project,
             memory_clear,
             assistant_status,
             assistant_projects,

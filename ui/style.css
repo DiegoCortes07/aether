@@ -241,6 +241,7 @@ button.chip:hover { background: color-mix(in srgb, var(--hue) 24%, transparent);
 .u-head b { font-weight: 600; }
 .u-head b::before { content: ""; display: inline-block; width: 9px; height: 9px; border-radius: 50%; background: var(--hue); margin-right: 9px; }
 .u-plan { color: var(--muted); font-size: 12.5px; text-transform: capitalize; }
+.u-src { color: var(--muted); font-size: 11.5px; }
 .u-none { margin: 6px 0 0; color: var(--muted); font-size: 13px; max-width: 42ch; }
 .u-row { display: grid; grid-template-columns: 64px 40px 1fr; gap: 3px 10px; align-items: center; margin-top: 10px; }
 .u-lbl { font-size: 13px; color: var(--muted); }
@@ -263,6 +264,7 @@ button.chip:hover { background: color-mix(in srgb, var(--hue) 24%, transparent);
 .usage-top .u-head b { font-size: 11.5px; color: color-mix(in srgb, var(--hue) 70%, var(--ink)); }
 .usage-top .u-head b::before { width: 7px; height: 7px; margin-right: 6px; }
 .usage-top .u-plan { font-size: 10.5px; }
+.usage-top .u-src { font-size: 10.5px; }
 .usage-top .u-warn { margin-left: auto; align-self: center; cursor: help; font: 700 9.5px/1 var(--mono);
   color: var(--red); border: 1px solid color-mix(in srgb, var(--red) 45%, transparent); border-radius: 999px; padding: 1px 4px; }
 .usage-top .u-none { margin: 3px 0 0; font-size: 11px; max-width: none; }
@@ -1651,6 +1653,18 @@ body[data-view="aether"] #view { padding: 0; }
 .ae-mic.on { background: rgba(255, 90, 90, 0.4); border-color: var(--ae-bad); color: #fff; }
 .ae-mute { background: transparent; color: var(--ae-dim); border-color: transparent; font-size: 12px; }
 .ae-mute[aria-pressed="true"] { color: #ffd0d0; }
+/* the pending bar: the open question stays fixed above the composer, and its only control cancels */
+.ae-pending { position: sticky; bottom: 0; display: flex; align-items: center; gap: 12px; width: 100%; max-width: 760px; box-sizing: border-box;
+  padding: 8px 10px 8px 14px; background: rgba(240, 180, 76, 0.2); border: 1px solid rgba(240, 180, 76, 0.55); color: #fff6e6;
+  font: 13.5px/1.45 var(--serif, Georgia, serif); clip-path: var(--notch-2); box-shadow: inset 0 0 22px rgba(240, 180, 76, 0.14); }
+.ae-pending[hidden] { display: none; }
+.ae-pending[data-danger="1"] { background: rgba(255, 107, 107, 0.22); border-color: rgba(255, 107, 107, 0.65); box-shadow: inset 0 0 22px rgba(255, 107, 107, 0.18); }
+.ae-pending-what { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.ae-pending-cancel { flex: none; background: transparent; color: #ffe9c9; border: 1px solid rgba(255, 214, 153, 0.6); padding: 5px 12px; cursor: pointer;
+  font: 600 11px var(--pix, "Silkscreen", sans-serif); letter-spacing: 0.04em; clip-path: var(--notch-2); }
+.ae-pending[data-danger="1"] .ae-pending-cancel { color: #ffd0d0; border-color: rgba(255, 138, 128, 0.65); }
+.ae-pending-cancel:hover { background: rgba(255, 255, 255, 0.12); }
+.ae-pending-cancel[hidden] { display: none; }
 @keyframes ae-blink { 0%, 49% { opacity: 1; } 50%, 100% { opacity: 0; } }
 
 /* Settings drawer: the former "Asistente" popover's switches, audit and memory */

@@ -22,6 +22,8 @@ pub struct WorldInput<'a> {
     pub roots: &'a [String],
     pub audit: &'a [AuditEntry],
     pub memory: &'a [ProjectMemory],
+    /// Provider-reported quota, already bounded and labelled with source and confidence.
+    pub quota: &'a str,
     pub now: u64,
 }
 
@@ -50,6 +52,8 @@ pub fn world_text(w: &WorldInput) -> String {
     let progs: Vec<String> = w.programs.iter().filter(|p| p.available && p.id != "shell" && p.id != "test-shell").map(|p| format!("{} ({})", line(&p.id, 30), line(&p.label, 30))).collect();
     out.push_str(&if progs.is_empty() { "(none available)\n\n".to_owned() } else { format!("{}\n\n", progs.join(", ")) });
     out.push_str("## Observation limits\nWorld/Hilo summarize the captured observation window, not lifetime history. Missing observations mean sin datos, not zero activity. Use source_coverage for capabilities and session_list/session_read for retained evidence; external terminal buffers are not attached.\n\n");
+    out.push_str(w.quota);
+    out.push('\n');
     out.push_str("## Agents and sessions\n");
     let waiting = assistant::waiting_sessions(w.events);
     let overview = assistant::global_overview(w.events, false, w.now);

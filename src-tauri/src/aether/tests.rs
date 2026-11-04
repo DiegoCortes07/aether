@@ -60,7 +60,27 @@ impl Rig {
 
 impl Drop for Rig { fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.folder); } }
 
+/// A provider that stays inside the model call until the test lets it go: a real turn in progress.
+struct Halt { started: Arc<AtomicBool>, release: Arc<AtomicBool> }
+impl Provider for Halt {
+    fn name(&self) -> &'static str { "agy" }
+    fn model(&self) -> String { "halt".into() }
+    fn readiness(&self) -> Result<(), String> { Ok(()) }
+    fn run(&self, _: &str, stop: &AtomicBool, _: &Limits) -> Result<ProviderReply, AssistantError> {
+        self.started.store(true, Ordering::SeqCst);
+        while !self.release.load(Ordering::SeqCst) && !stop.load(Ordering::SeqCst) { std::thread::sleep(Duration::from_millis(5)); }
+        if stop.load(Ordering::SeqCst) { return Err(AssistantError::new("cancelled", "detenido")); }
+        Ok(ProviderReply { response: r#"{"say":"Hola."}"#.into(), model: "halt".into() })
+    }
+}
+
 fn rig(replies: &[&str], settings: AutonomySettings) -> Rig {
+    let seq = Arc::new(Seq { replies: Mutex::new(replies.iter().map(|s| s.to_string()).collect()), prompts: Mutex::new(vec![]) });
+    rig_with(seq.clone() as Arc<dyn Provider>, seq, settings)
+}
+
+/// The same rig with any provider, so one test can keep the model call open while it cancels.
+fn rig_with(provider: Arc<dyn Provider>, seq: Arc<Seq>, settings: AutonomySettings) -> Rig {
     let folder = std::env::temp_dir().join(format!("agent-radar-aether-test-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&folder).unwrap();
     std::fs::write(folder.join("notes.md"), "FOUND_ME in the notes\n").unwrap();
@@ -69,8 +89,7 @@ fn rig(replies: &[&str], settings: AutonomySettings) -> Rig {
     let mut e = AgentEvent::new(Agent::Claude, "radar-1", crate::collector::now_ms(), Kind::Prompt);
     e.project = Some(cwd.clone());
     store.push(e);
-    let seq = Arc::new(Seq { replies: Mutex::new(replies.iter().map(|s| s.to_string()).collect()), prompts: Mutex::new(vec![]) });
-    let assistant = Arc::new(Assistant::new(store, seq.clone() as Arc<dyn Provider>, None, Limits::default()));
+    let assistant = Arc::new(Assistant::new(store, provider, None, Limits::default()));
     let host = Arc::new(Host { cwd, log: Mutex::new(vec![]) });
     assistant.set_terminals(host.clone());
     let memory = Arc::new(Memory::open_in_memory().unwrap());
@@ -92,11 +111,24 @@ fn msg_call(text: &str) -> String {
 
 #[test]
 fn world_labels_observation_gaps_instead_of_claiming_zero_or_full_history() {
-    let input=world::WorldInput{events:&[],terminals:&[],programs:&[],alerts:&[],settings:none(),roots:&[],audit:&[],memory:&[],now:1};
+    let input=world::WorldInput{events:&[],terminals:&[],programs:&[],alerts:&[],settings:none(),roots:&[],audit:&[],memory:&[],quota:"",now:1};
     let text=world::world_text(&input);
     assert!(text.contains("sin datos"));assert!(text.contains("source_coverage"));
     assert!(text.contains("observation window")&&text.contains("not lifetime"));
     assert!(text.contains("external terminal"));assert!(text.chars().count()<=9000);
+}
+
+#[test]
+fn quota_provider_reaches_the_world_and_missing_stays_sin_datos() {
+    let r = rig(&[], none());
+    let before = r.aether.world();
+    assert!(before.contains("## Quota") && before.contains("sin datos"), "no reports is sin datos");
+    assert!(!before.contains("0 %"), "absence is never zero");
+    r.aether.set_quota_source(Arc::new(|| "## Quota\nCodex · 5 hours: 37% usado · fuente: Codex app-server · confianza: informe del proveedor\n".to_owned()));
+    let after = r.aether.world();
+    assert!(after.contains("37% usado") && after.contains("fuente: Codex app-server"));
+    assert!(after.contains("confianza: informe del proveedor"));
+    assert!(!after.contains("este proceso no recibe informes"), "the provider replaces the default");
 }
 
 fn retained_fixture(r: &Rig, source: &str, child: bool, body: &str) {
@@ -404,6 +436,84 @@ fn stop_all_cuts_the_turn_switches_autonomy_off_and_the_next_turn_starts_clean()
     assert!(r.memory.audit_list(5).iter().any(|a| a.action_kind == "autonomy_settings"), "and the change is audited");
     assert_eq!(r.states().last(), Some(&"parado"));
     assert_eq!(r.aether.say("hola").unwrap().reply, "Hola.", "a new turn is not poisoned by the old stop");
+}
+
+#[test]
+fn cancelling_a_pending_dangerous_action_drops_it_without_authorizing_anything() {
+    let on = AutonomySettings { enabled: true, auto_message: true, ..Default::default() };
+    let r = rig(&[&msg_call("git push --force")], on);
+    let q = r.aether.say("haz push").unwrap().reply;
+    assert!(q.contains("AUTORIZO PELIGRO"), "{q}");
+    assert!(r.aether.pending.lock().unwrap().is_some(), "the dangerous question is open");
+    let audit_before: Vec<String> = r.memory.audit_list(50).into_iter().map(|a| a.id).collect();
+    assert_eq!(r.aether.cancel_turn(), "pending");
+    assert!(r.aether.pending.lock().unwrap().is_none(), "the question is gone");
+    assert!(r.host.log.lock().unwrap().is_empty(), "the action never ran");
+    let s = r.memory.settings();
+    assert!(s.enabled && s.auto_message, "cancelling a question never switches autonomy off");
+    let fresh: Vec<_> = r.memory.audit_list(50).into_iter().filter(|a| !audit_before.contains(&a.id)).collect();
+    assert_eq!(fresh.len(), 1, "only the rejection row appears");
+    assert_eq!(fresh[0].execution_status, "rejected", "the token went through the existing rejection path");
+    assert_eq!(fresh[0].action_kind, "term_write");
+    assert!(!fresh[0].approved_by_user, "cancelling never approves");
+    // The token is spent: the phrase is only an ordinary message now, so nothing runs.
+    let after = r.aether.say("AUTORIZO PELIGRO").unwrap().reply;
+    assert!(!after.starts_with("Hecho."), "{after}");
+    assert!(r.host.log.lock().unwrap().is_empty(), "the cancelled action cannot be resurrected by the phrase");
+    assert!(r.aether.history().iter().any(|t| t.text == "haz push"), "the conversation is kept");
+}
+
+#[test]
+fn cancelling_with_nothing_pending_is_idle_and_throws_nothing_away() {
+    let r = rig(&[r#"{"say":"Hola."}"#], none());
+    r.aether.say("hola").unwrap();
+    let turns = r.aether.history().len();
+    let audit = r.memory.audit_list(50).len();
+    let states = r.states().len();
+    assert_eq!(r.aether.cancel_turn(), "idle");
+    assert_eq!(r.aether.history().len(), turns, "the conversation is kept");
+    assert_eq!(r.memory.audit_list(50).len(), audit, "a no-op cancel writes nothing");
+    assert_eq!(r.states().len(), states, "and it announces nothing");
+    assert_eq!(r.aether.say("hola otra vez").unwrap().reply, "Hola.", "the next turn still works");
+}
+
+#[test]
+fn cancelling_a_turn_in_progress_stops_it_without_touching_autonomy_or_history() {
+    let started = Arc::new(AtomicBool::new(false));
+    let release = Arc::new(AtomicBool::new(false));
+    let halt = Arc::new(Halt { started: started.clone(), release: release.clone() });
+    let seq = Arc::new(Seq { replies: Mutex::new(VecDeque::new()), prompts: Mutex::new(vec![]) });
+    let on = AutonomySettings { enabled: true, auto_message: true, ..Default::default() };
+    let r = rig_with(halt as Arc<dyn Provider>, seq, on);
+    let audit = r.memory.audit_list(50).len();
+    let aether = r.aether.clone();
+    let turn = std::thread::spawn(move || aether.say("hola").unwrap().reply);
+    assert!(wait_for(|| started.load(Ordering::SeqCst)), "the turn reached the model");
+    assert_eq!(r.aether.cancel_turn(), "turn");
+    assert!(r.aether.stop.load(Ordering::SeqCst), "the same stop flag parar todo uses is set");
+    assert_eq!(r.aether.epoch.load(Ordering::SeqCst), 1, "and the epoch moves like that path");
+    assert!(wait_for(|| turn.is_finished()), "the cancelled turn ends instead of running on");
+    release.store(true, Ordering::SeqCst);
+    assert_eq!(turn.join().unwrap(), "Me detuve.");
+    assert!(r.memory.settings().enabled, "a cancelled turn never switches autonomy off");
+    assert_eq!(r.memory.audit_list(50).len(), audit, "and writes no audit row");
+    assert!(r.aether.history().iter().any(|t| t.text == "hola"), "the conversation is kept");
+    assert!(r.host.log.lock().unwrap().is_empty(), "nothing was typed into any terminal");
+}
+
+#[test]
+fn a_per_turn_cancel_leaves_autonomy_on_while_parar_todo_still_switches_it_off_and_audits_it() {
+    let on = AutonomySettings { enabled: true, ..Default::default() };
+    let r = rig(&[&msg_call("hola")], on);
+    let autonomy_rows = |m: &Memory| m.audit_list(50).into_iter().filter(|a| a.action_kind == "autonomy_settings").count();
+    r.aether.say("escríbele").unwrap();
+    let before = autonomy_rows(&r.memory);
+    assert_eq!(r.aether.cancel_turn(), "pending");
+    assert!(r.memory.settings().enabled, "a cancelled question never turns autonomy off");
+    assert_eq!(autonomy_rows(&r.memory), before, "and it writes no autonomy row");
+    r.aether.stop_all();
+    assert!(!r.memory.settings().enabled, "parar todo still switches it off");
+    assert_eq!(autonomy_rows(&r.memory), before + 1, "and it is still audited");
 }
 
 #[test]
