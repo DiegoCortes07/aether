@@ -144,7 +144,7 @@ impl TranscriptStore {
             if v["type"] == "session" { continue; }
             let msg = &v["message"];
             let mut item = Map::new();
-            for key in ["type", "id", "parentId"] { if let Some(x) = v.get(key) { item.insert(key.into(), x.clone()); } }
+            for key in ["type", "id", "parentId"] { if let Some(x) = v.get(key) { item.insert(key.into(), sanitize(x)); } }
             if msg.is_object() {
                 if msg["role"] == "toolResult" && msg["toolCallId"].as_str().is_some_and(|id| sensitive_calls.contains(id)) {
                     item.insert("message".into(), Value::String("[sensitive tool result withheld]".into()));
@@ -165,7 +165,7 @@ impl TranscriptStore {
                     if let Some(x) = v.get(key) { item.insert(key.into(), sanitize(x)); }
                 }
             }
-            text.push_str(&crate::assistant::redact(&Value::Object(item).to_string()));
+            text.push_str(&Value::Object(item).to_string());
             text.push('\n');
         }
         let offset = cursor.as_ref().map_or(0, |c| c.offset);
@@ -183,7 +183,7 @@ fn sensitive(s: &str) -> bool {
 fn sanitize_message(v: &Value) -> Value {
     let Some(m) = v.as_object() else { return sanitize(v); };
     Value::Object(m.iter().filter(|(k, _)| !matches!(k.to_ascii_lowercase().as_str(), "signature" | "thinkingsignature" | "provider" | "model" | "usage" | "headers" | "authorization" | "api_key" | "token"))
-        .map(|(k, v)| (k.clone(), if k == "content" { sanitize_content(v) } else { sanitize(v) })).collect())
+        .map(|(k, v)| (k.clone(), if k == "content" { sanitize_content(v) } else { sanitize_field(k, v) })).collect())
 }
 fn sanitize_content(v: &Value) -> Value {
     let Some(blocks) = v.as_array() else { return sanitize(v); };
@@ -191,13 +191,30 @@ fn sanitize_content(v: &Value) -> Value {
         let Some(m) = block.as_object() else { return sanitize(block); };
         if m.get("type").and_then(Value::as_str) == Some("image") { return Value::String("[image omitted]".into()); }
         Value::Object(m.iter().filter(|(k, _)| !matches!(k.to_ascii_lowercase().as_str(), "signature" | "thinkingsignature"))
-            .map(|(k, v)| (k.clone(), sanitize(v))).collect())
+            .map(|(k, v)| (k.clone(), sanitize_field(k, v))).collect())
     }).collect())
+}
+// Ask the shared filter whether this key masks a value, without filtering serialized JSON.
+fn sanitize_field(key: &str, value: &Value) -> Value {
+    const PROBE: &str = "transcriptvalue";
+    if !crate::assistant::redact(&format!("{key}: {PROBE}")).contains(PROBE) {
+        mask_text_leaves(value)
+    } else {
+        sanitize(value)
+    }
+}
+fn mask_text_leaves(value: &Value) -> Value {
+    match value {
+        Value::String(_) => Value::String("[redacted]".into()),
+        Value::Array(items) => Value::Array(items.iter().map(mask_text_leaves).collect()),
+        Value::Object(fields) => Value::Object(fields.iter().map(|(key, value)| (key.clone(), mask_text_leaves(value))).collect()),
+        _ => value.clone(),
+    }
 }
 fn sanitize(v: &Value) -> Value {
     match v {
         Value::Array(a) => Value::Array(a.iter().map(sanitize).collect()),
-        Value::Object(m) => Value::Object(m.iter().map(|(k, v)| (k.clone(), sanitize(v))).collect()),
+        Value::Object(m) => Value::Object(m.iter().map(|(k, v)| (k.clone(), sanitize_field(k, v))).collect()),
         Value::String(s) => Value::String(crate::assistant::redact(s)),
         _ => v.clone(),
     }

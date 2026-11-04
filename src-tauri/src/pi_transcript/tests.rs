@@ -99,6 +99,72 @@ fn preserves_tool_payloads_and_tree_summaries() {
     assert_eq!(std::fs::read(path).unwrap(), before);
 }
 #[test]
+fn escaped_edit_result_stays_json_across_pages_and_masks_credentials() {
+    let (root, path) = fixture();
+    let mut file = std::fs::File::create(&path).unwrap();
+    line(&mut file, serde_json::json!({"type":"session","id":"edit-session"}));
+    let payload = format!("{} {} {}", "escaped \\\"quote\\\" \\\\ path ".repeat(1200), r#"{"password":"syntheticsecret"}"#, "ordinary patch ".repeat(1200));
+    line(&mut file, serde_json::json!({"type":"message","id":"call","message":{"role":"assistant","content":[{"type":"toolCall","id":"edit-1","name":"edit","arguments":{"password":"nestedpass","api_key":"nestedkey","token":"nestedtoken","path":"file.txt"}}]}}));
+    line(&mut file, serde_json::json!({"type":"message","id":"result","parentId":"call","message":{"role":"toolResult","toolCallId":"edit-1","details":{"diff":payload,"patch":payload,"password":"resultpass","api_key":"resultkey","token":"resulttoken","note":"ghp_1234567890abcdefghij"},"content":[{"type":"text","text":"retained result"}]}}));
+    drop(file);
+    let before = std::fs::read(&path).unwrap();
+    let store = TranscriptStore::new(vec![root]);
+    let mut cursor = None;
+    let mut joined = String::new();
+    let mut pages = 0;
+    loop {
+        let page = store.read("edit-session", cursor, 1024).unwrap();
+        assert!(page.warnings.is_empty());
+        joined.push_str(&page.content);
+        pages += 1;
+        cursor = page.next;
+        if cursor.is_none() { assert!(page.eof); break; }
+        assert!(!page.eof);
+    }
+    assert!(pages > 2);
+    let records: Vec<Value> = joined.lines().map(|line| serde_json::from_str(line).expect("each joined record must be valid JSON")).collect();
+    assert_eq!(records.len(), 2);
+    assert_eq!(records[1]["parentId"], "call");
+    for key in ["diff", "patch"] {
+        let value = records[1]["message"]["details"][key].as_str().unwrap();
+        assert!(value.contains("escaped \\\"quote\\\" \\\\ path"));
+        assert!(value.contains(&"ordinary patch ".repeat(1200)));
+        assert_eq!(value, crate::assistant::redact(&payload));
+    }
+    assert!(joined.contains("retained result"));
+    for secret in ["syntheticsecret", "nestedpass", "nestedkey", "nestedtoken", "resultpass", "resultkey", "resulttoken", "ghp_1234567890abcdefghij"] { assert!(!joined.contains(secret), "leaked {secret}"); }
+    assert_eq!(std::fs::read(path).unwrap(), before);
+}
+#[test]
+fn sensitive_key_containers_mask_text_leaves_and_preserve_structure() {
+    let (root, path) = fixture();
+    let mut file = std::fs::File::create(&path).unwrap();
+    line(&mut file, serde_json::json!({"type":"session","id":"container-session"}));
+    line(&mut file, serde_json::json!({"type":"message","id":"result","parentId":"call","message":{"role":"toolResult","details":{"password":["shortsecret", {"nested":["anothersecret", 7, true, null]}], "ordinary":"retained sibling"}}}));
+    drop(file);
+    let before = std::fs::read(&path).unwrap();
+    let store = TranscriptStore::new(vec![root]);
+    let mut cursor = None;
+    let mut joined = String::new();
+    loop {
+        let page = store.read("container-session", cursor, 17).unwrap();
+        assert!(page.warnings.is_empty());
+        joined.push_str(&page.content);
+        cursor = page.next;
+        if cursor.is_none() { assert!(page.eof); break; }
+        assert!(!page.eof);
+    }
+    let records: Vec<Value> = joined.lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0]["id"], "result");
+    assert_eq!(records[0]["parentId"], "call");
+    assert_eq!(records[0]["message"]["details"]["ordinary"], "retained sibling");
+    assert_eq!(records[0]["message"]["details"]["password"], serde_json::json!(["[redacted]", {"nested":["[redacted]", 7, true, null]}]));
+    assert!(!joined.contains("shortsecret"));
+    assert!(!joined.contains("anothersecret"));
+    assert_eq!(std::fs::read(path).unwrap(), before);
+}
+#[test]
 fn append_during_paging_and_incomplete_line() {
     let (root, path) = fixture();
     let mut file = std::fs::File::create(&path).unwrap();
