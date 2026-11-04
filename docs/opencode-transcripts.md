@@ -1,6 +1,6 @@
 # OpenCode retained messages
 
-`opencode_transcript::OpenCodeTranscriptStore` is a read-only backend for OpenCode v2. It reads the provider's full retained `/api/session/{id}/message` records, not just `/context` or the activity watcher’s 4,000-character summaries. AETHER tool integration is a later T6 slice; this backend alone does not make the chat use these records.
+`opencode_transcript::OpenCodeTranscriptStore` is a read-only backend for OpenCode v2. It reads the provider's full retained `/api/session/{id}/message` records, not just `/context` or the activity watcher’s 4,000-character summaries. AETHER now requests it through source-specific `session_list/session_read`; see `docs/aether-retained-sources.md` for the independently tested bridge.
 
 ## API
 
@@ -26,4 +26,4 @@ Missing/failed/oversized CLI data returns `state: unavailable`, `eof: false` and
 
 **Real data (read-only, counts only):** the production reader read three retained sessions to EOF: 85, 13 and 60 records, zero invalid JSON lines, zero duplicate IDs. An independent raw GET count (50-record pages) returned exactly 85, 13 and 60 unique IDs. That probe exposed the trailing-empty-page defect described above, which the fixtures had missed; it is fixed and pinned by a regression test.
 
-**Untested:** sessions beyond the three sampled, histories larger than 8,192 messages, a session changing while it is read, and a new live model turn. AETHER does not call this backend yet.
+**Untested:** sessions beyond the three sampled, histories larger than 8,192 messages, a session changing while it is read, and a new live model turn. AETHER's source-specific bridge is independently verified using an owned synthetic CLI; a new live model conversation remains untested.

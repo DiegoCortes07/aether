@@ -1,6 +1,6 @@
 # Native retained transcripts (Claude Code, Codex, Antigravity)
 
-`native_transcript::NativeTranscriptStore` is a read-only backend for the JSONL transcripts that Claude Code, Codex and Antigravity keep on disk. Unlike the Thread, which shows activity summaries capped at 4,000 characters, it returns the **complete retained records**, filtered. Pi/Gentle Shell keeps its own reader (`pi_transcript`, see `docs/gentle-transcripts.md`). AETHER integration is a later T6 slice; this backend alone does not make the chat use these records.
+`native_transcript::NativeTranscriptStore` is a read-only backend for the JSONL transcripts that Claude Code, Codex and Antigravity keep on disk. Unlike the Thread, which shows activity summaries capped at 4,000 characters, it returns the **complete retained records**, filtered. Pi/Gentle Shell keeps its own reader (`pi_transcript`, see `docs/gentle-transcripts.md`). AETHER requests these records on demand with source-specific `session_list/session_read`; see `docs/aether-retained-sources.md` for the independently tested bridge and its limits.
 
 ## API
 
@@ -42,4 +42,4 @@ Claude's `parentUuid` links entries inside one transcript; it is not a session p
 
 **Real data on the corrected code (read-only, counts only):** nine retained files reached EOF. Claude: two roots with 163 and 1,094 records, one child with 64; Codex: 140, 101 and 26; Antigravity: 20, 2 and 70. Every count matched the raw complete JSONL records in an independent filesystem walk; zero invalid JSON lines, zero raw malformed/incomplete lines, original source prefixes unchanged. The second Claude root contained 39 sensitive-output withholding markers. Newest-first selection can change as sessions write; these numbers describe the sampled files, not global activity totals.
 
-**Untested:** transcripts outside those samples, files changing other than the append cases in fixtures, new live model turns, and histories larger than the explicit 16 MiB limit. AETHER still does not call this backend until the T6 bridge is implemented.
+**Untested:** transcripts outside those samples, files changing other than the append cases in fixtures, new live model turns, and histories larger than the explicit 16 MiB limit. The source-specific AETHER bridge is independently fixture-tested, not a new live model-turn acceptance claim.

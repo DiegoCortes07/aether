@@ -49,10 +49,12 @@ pub fn world_text(w: &WorldInput) -> String {
     out.push_str("## Programs you can start\n");
     let progs: Vec<String> = w.programs.iter().filter(|p| p.available && p.id != "shell" && p.id != "test-shell").map(|p| format!("{} ({})", line(&p.id, 30), line(&p.label, 30))).collect();
     out.push_str(&if progs.is_empty() { "(none available)\n\n".to_owned() } else { format!("{}\n\n", progs.join(", ")) });
+    out.push_str("## Observation limits\nWorld/Hilo summarize the captured observation window, not lifetime history. Missing observations mean sin datos, not zero activity. Use source_coverage for capabilities and session_list/session_read for retained evidence; external terminal buffers are not attached.\n\n");
     out.push_str("## Agents and sessions\n");
     let waiting = assistant::waiting_sessions(w.events);
     let overview = assistant::global_overview(w.events, false, w.now);
-    out.push_str(&cap(&overview, OVERVIEW_CHARS));
+    if w.events.is_empty() {out.push_str("sin datos: no captured agent events in this observation window.\n");}
+    else {out.push_str(&cap(&overview, OVERVIEW_CHARS));}
     if !waiting.is_empty() {
         let tags: Vec<String> = waiting.iter().map(|s| assistant::short_session(s)).collect();
         out.push_str(&format!("Waiting at their own permission prompt (never type into them): {}\n", tags.join(", ")));
@@ -60,7 +62,7 @@ pub fn world_text(w: &WorldInput) -> String {
     out.push('\n');
     out.push_str("## Terminals Radar hosts (use the ref as target)\n");
     let t = targets(w.terminals);
-    if t.is_empty() { out.push_str("(none)\n"); }
+    if t.is_empty() { out.push_str("sin datos de terminales alojadas en esta instantánea; no informa de terminales externas.\n"); }
     for t in t.iter().take(12) {
         out.push_str(&format!("- {}: {} · {} ({})\n", t.reference, line(&t.agent, 30), line(&t.cwd, 80), if t.owner.is_some() { "can receive text and be stopped" } else { "can only be stopped" }));
     }
