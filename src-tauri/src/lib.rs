@@ -6,6 +6,7 @@ pub mod assistant_opencode;
 pub mod agy_session;
 pub mod agy_watcher;
 pub mod opencode_process;
+pub mod opencode_transcript;
 pub mod opencode_session;
 pub mod opencode_watcher;
 pub mod codex_usage;
