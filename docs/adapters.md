@@ -251,13 +251,23 @@ Parser de producción en tres archivos reales retenidos: 563 DONE, 18 ERROR y 19
 
 ### Fase 2 — T6, parte 1: historial retenido de OpenCode
 
-Nuevo backend de solo lectura `opencode_transcript` (detalle en `docs/opencode-transcripts.md`). A diferencia del Hilo, que resume a 4000 caracteres desde `/context`, lee los mensajes **completos** que OpenCode retiene en `/api/session/{id}/message`, del más antiguo al más reciente, en páginas JSONL de hasta 16.384 caracteres con cursor ligado a fuente, sesión y prefijo. Solo rutas GET fijas con IDs/cursores validados; sin POST, modelos ni base de datos. Filtro de secretos de mejor esfuerzo sobre valores ya parseados; las salidas de herramientas con argumentos sensibles se retienen.
+Nuevo backend de solo lectura `opencode_transcript` (detalle en `docs/opencode-transcripts.md`). A diferencia del Hilo, que resume a 4000 caracteres desde `/context`, lee los mensajes **completos** que OpenCode retiene en `/api/session/{id}/message`, del más antiguo al más reciente, en páginas JSONL de hasta 16.384 caracteres con cursor ligado a fuente, sesión y prefijo. Solo rutas GET fijas con IDs/cursores validados; sin POST, modelos ni base de datos. Filtro de secretos de mejor esfuerzo sobre valores ya parseados; las salidas de herramientas con argumentos sensibles se ocultan.
 
 **Verificado con datos reales (solo conteos):** tres sesiones retenidas leídas hasta el final, 85/13/60 registros, cero líneas JSON inválidas y cero IDs duplicados; un conteo independiente por GET directo dio exactamente 85/13/60. Esa sonda reveló un defecto que los fixtures no veían: OpenCode termina con una página vacía tras un cursor `next`, y el lector llamaba «vacía» a una historia de 85 mensajes. Corregido con test RED→GREEN.
 
 **Verificado solo con fixtures:** paginación Unicode con escapes, rechazo de selectores/cursores sin ejecutar GET, filtro de secretos, distinción vacía/no disponible/limitada, comillas del URI en Windows. Verificación independiente: 5/5 en un arnés propio, retenido como test.
 
 **No probado / pendiente:** más de las tres sesiones muestreadas, historias de más de 8192 mensajes, sesiones que cambian durante la lectura y turnos nuevos en vivo. **AETHER todavía no usa este backend**; el lector JSONL nativo (Claude, Codex, Antigravity) y el puente con AETHER/cobertura siguen en T6.
+
+### Fase 2 — T6, parte 2: transcripciones JSONL nativas
+
+Backend de solo lectura `native_transcript` (detalle en `docs/native-transcripts.md`): Claude Code, Codex y Antigravity; Pi conserva su lector existente. La selección es por fuente, ID de sesión y, para hijos de Claude, `actorId`; nunca por una ruta libre. Devuelve los registros retenidos completos como JSONL filtrado, paginado por caracteres Unicode. Límite 16 MiB por archivo y 4096 entradas en el recorrido; fuentes ausentes, vacías, truncadas o limitadas se distinguen y no se convierten en cero actividad.
+
+**Verificado con datos reales, solo conteos:** nueve archivos hasta EOF. Claude: 163/1094 registros en dos padres y 64 en un hijo; Codex: 140/101/26; Antigravity: 20/2/70. Todos coinciden con un recorrido independiente de los registros JSONL crudos; cero JSON inválido, prefijos originales intactos. Las sesiones más recientes pueden cambiar entre sondas. El censo de formas detectó 175 copias de imagen Claude `toolUseResult.file.base64`; ahora se omiten, junto con las firmas y bloques opacos conocidos. El filtro conserva `data/model/provider/headers`, IDs y referencias de árbol benignos; no es una garantía de detectar todos los secretos.
+
+**Verificado solo con fixtures:** el verificador independiente reprodujo un pánico por nombre Codex multibyte y se fijó con RED→GREEN y validación UUID ASCII segura. La validación corregida pasó cinco casos: cinco junctions reales de Windows creadas y rechazadas (no omitidas), filtrado de copias de resultados/imágenes, BOM, reconstrucción Unicode y cursores ligados a fuente/sesión/actor/prefijo. El arnés completo se retuvo como test. Las formas anidadas `progress`, MCP y compaction se cubren con fixtures; el censo real no las encontró en los archivos disponibles.
+
+**Pendiente/no probado:** archivos fuera de la muestra, cambios concurrentes distintos de append, nuevos turnos reales y fuentes mayores de 16 MiB. **AETHER todavía no usa estos lectores**: el puente de herramientas/cobertura es la siguiente parte de T6. Leer salida capturada de un comando no es poseer ni controlar su terminal externa; las invariantes I1/Rust no cambian.
 
 ### Orden propuesto para la Fase 2
 

@@ -5,6 +5,7 @@ pub mod assistant_agy;
 pub mod assistant_opencode;
 pub mod agy_session;
 pub mod agy_watcher;
+pub mod native_transcript;
 pub mod opencode_process;
 pub mod opencode_transcript;
 pub mod opencode_session;

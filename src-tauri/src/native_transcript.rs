@@ -1,0 +1,274 @@
+//! Read-only, bounded access to retained Claude Code, Codex and Antigravity JSONL transcripts.
+//! Pi keeps its own reader (`pi_transcript`). Callers select a session by source, id and, for a
+//! Claude subagent, its actor id; they never pass filesystem paths, and none are returned.
+use crate::pi_transcript::{network, regular, safe_id, sanitize, sanitize_content, sensitive};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::{collections::HashSet, fs, io::Read, path::{Path, PathBuf}, time::UNIX_EPOCH};
+
+const MAX_FILES: usize = 4096;
+const MAX_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_PAGE: usize = 16_384;
+const WITHHELD: &str = "[sensitive tool result withheld]";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NativeSource { Claude, Codex, Agy }
+impl NativeSource {
+    fn parse(s: &str) -> Result<Self, String> {
+        match s { "claude" => Ok(Self::Claude), "codex" => Ok(Self::Codex), "agy" => Ok(Self::Agy), _ => Err("unsupported source".into()) }
+    }
+    fn name(self) -> &'static str { match self { Self::Claude => "claude", Self::Codex => "codex", Self::Agy => "agy" } }
+}
+
+struct Entry { id: String, actor: Option<String>, path: PathBuf, updated_ms: u64 }
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ListCursor { source: String, kind: String, skip: usize }
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReadCursor { source: String, kind: String, session_id: String, actor_id: Option<String>, offset: usize, prefix_hash: String }
+
+fn hash(s: &str) -> String {
+    format!("{:016x}", s.bytes().fold(14695981039346656037u64, |h, b| (h ^ u64::from(b)).wrapping_mul(1099511628211)))
+}
+fn unavailable(source: NativeSource, why: &str) -> Value {
+    json!({"source":source.name(),"state":"unavailable","next":null,"warnings":[format!("sin datos: {why}")]})
+}
+
+/// Bounded directory walk: counts every entry, keeps only plain local entries inside `base`.
+struct Walk { base: PathBuf, seen: usize, limited: bool }
+impl Walk {
+    fn entries(&mut self, dir: &Path) -> Vec<(PathBuf, bool)> {
+        let mut out = Vec::new();
+        let Ok(read) = fs::read_dir(dir) else { return out };
+        for entry in read.flatten() {
+            self.seen += 1;
+            if self.seen > MAX_FILES { self.limited = true; break; }
+            let p = entry.path();
+            if !regular(&p) || !p.canonicalize().is_ok_and(|c| c.starts_with(&self.base)) { continue; }
+            let Ok(kind) = entry.file_type() else { continue };
+            if kind.is_dir() || kind.is_file() { out.push((p, kind.is_dir())); }
+        }
+        out
+    }
+}
+fn stem(p: &Path) -> Option<&str> { p.file_name()?.to_str()?.strip_suffix(".jsonl") }
+/// The trailing `-<uuid>` of a Codex rollout name, only when it is a real ASCII 8-4-4-4-12 UUID.
+fn rollout_uuid(stem: &str) -> Option<&str> {
+    let rest = stem.strip_prefix("rollout-")?;
+    let split = rest.len().checked_sub(37)?;
+    if !rest.is_char_boundary(split) || !rest[split..].starts_with('-') { return None; }
+    let id = &rest[split + 1..];
+    let shape = id.bytes().enumerate().all(|(i, b)| if matches!(i, 8 | 13 | 18 | 23) { b == b'-' } else { b.is_ascii_hexdigit() });
+    shape.then_some(id)
+}
+fn modified(p: &Path) -> u64 {
+    fs::metadata(p).ok().and_then(|m| m.modified().ok()).and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map_or(0, |d| d.as_millis() as u64)
+}
+fn entry(id: &str, actor: Option<&str>, path: PathBuf) -> Option<Entry> {
+    (safe_id(id) && actor.is_none_or(safe_id)).then(|| Entry { id: id.into(), actor: actor.map(str::to_owned), updated_ms: modified(&path), path })
+}
+
+pub struct NativeTranscriptStore { roots: Vec<(NativeSource, PathBuf)> }
+impl NativeTranscriptStore {
+    pub fn new(roots: Vec<(NativeSource, PathBuf)>) -> Self { Self { roots } }
+    pub fn default_roots() -> Self {
+        let mut roots = vec![(NativeSource::Claude, crate::tailer::claude_projects_dir())];
+        roots.extend(crate::codex_watcher::default_roots().into_iter().map(|p| (NativeSource::Codex, p)));
+        roots.extend(crate::agy_watcher::default_roots().into_iter().map(|p| (NativeSource::Agy, p)));
+        Self::new(roots)
+    }
+
+    /// `None` when no configured root of this source exists: that is "sin datos", not zero sessions.
+    fn scan(&self, source: NativeSource) -> Option<(Vec<Entry>, bool)> {
+        let mut found = None::<(Vec<Entry>, bool)>;
+        for (_, root) in self.roots.iter().filter(|(s, _)| *s == source) {
+            if network(root) || !root.is_dir() || !regular(root) { continue; }
+            let Ok(base) = root.canonicalize() else { continue };
+            if network(&base) { continue; }
+            let (entries, limited) = found.get_or_insert_with(|| (Vec::new(), false));
+            let mut walk = Walk { base, seen: 0, limited: false };
+            match source {
+                // projects/<project>/<session>.jsonl and projects/<project>/<session>/subagents/agent-<actor>.jsonl
+                NativeSource::Claude => for (project, dir) in walk.entries(root) {
+                    if !dir { continue; }
+                    for (p, dir) in walk.entries(&project) {
+                        if !dir { if let Some(id) = stem(&p) { entries.extend(entry(id, None, p.clone())); } continue; }
+                        let Some(session) = p.file_name().and_then(|s| s.to_str()).map(str::to_owned) else { continue };
+                        let subagents = p.join("subagents");
+                        if !subagents.is_dir() || !regular(&subagents) { continue; }
+                        for (child, dir) in walk.entries(&subagents) {
+                            let actor = stem(&child).and_then(|s| s.strip_prefix("agent-")).map(str::to_owned);
+                            if let (false, Some(actor)) = (dir, actor) { entries.extend(entry(&session, Some(&actor), child.clone())); }
+                        }
+                    }
+                },
+                // sessions/<year>/<month>/<day>/rollout-<timestamp>-<uuid>.jsonl
+                NativeSource::Codex => for (y, d1) in walk.entries(root) {
+                    if !d1 { continue; }
+                    for (m, d2) in walk.entries(&y) {
+                        if !d2 { continue; }
+                        for (d, d3) in walk.entries(&m) {
+                            if !d3 { continue; }
+                            for (p, dir) in walk.entries(&d) {
+                                if let (false, Some(id)) = (dir, stem(&p).and_then(rollout_uuid)) { entries.extend(entry(id, None, p.clone())); }
+                            }
+                        }
+                    }
+                },
+                // brain/<conversation>/.system_generated/logs/transcript.jsonl
+                NativeSource::Agy => for (conversation, dir) in walk.entries(root) {
+                    if !dir { continue; }
+                    let p = conversation.join(".system_generated").join("logs").join("transcript.jsonl");
+                    let local = p.ancestors().take(3).all(regular) && p.is_file() && p.canonicalize().is_ok_and(|c| c.starts_with(&walk.base));
+                    if let (true, Some(id)) = (local, conversation.file_name().and_then(|s| s.to_str())) { entries.extend(entry(id, None, p.clone())); }
+                },
+            }
+            *limited |= walk.limited;
+        }
+        found
+    }
+
+    pub fn list(&self, source: &str, cursor: Option<Value>, limit: usize) -> Result<Value, String> {
+        let source = NativeSource::parse(source)?;
+        if !(1..=50).contains(&limit) { return Err("invalid list limit".into()); }
+        let skip = match cursor {
+            None => 0,
+            Some(v) => {
+                let c: ListCursor = serde_json::from_value(v).map_err(|_| "invalid list cursor")?;
+                if c.source != source.name() || c.kind != "list" { return Err("invalid list cursor".into()); }
+                c.skip
+            }
+        };
+        let Some((mut entries, limited)) = self.scan(source) else { return Ok(unavailable(source, "no retained source directory for this agent")) };
+        entries.sort_by(|a, b| b.updated_ms.cmp(&a.updated_ms).then_with(|| a.id.cmp(&b.id)).then_with(|| a.actor.cmp(&b.actor)));
+        if skip > entries.len() { return Err("invalid list cursor".into()); }
+        let end = skip.saturating_add(limit).min(entries.len());
+        let sessions: Vec<Value> = entries[skip..end].iter().map(|e| {
+            let mut row = json!({"source":source.name(),"id":e.id,"updatedMs":e.updated_ms});
+            if let Some(actor) = &e.actor { row["actorId"] = json!(actor); row["parentSessionId"] = json!(e.id); }
+            row
+        }).collect();
+        let next = (end < entries.len()).then(|| json!(ListCursor { source: source.name().into(), kind: "list".into(), skip: end }));
+        let state = if limited { "limited" } else if entries.is_empty() { "empty" } else { "available" };
+        let warnings: Vec<String> = if limited { vec![format!("sin datos: scan stopped after {MAX_FILES} entries; other sessions are not listed")] } else { vec![] };
+        Ok(json!({"source":source.name(),"state":state,"sessions":sessions,"next":next,"warnings":warnings}))
+    }
+
+    pub fn read(&self, source: &str, session_id: &str, actor_id: Option<&str>, cursor: Option<Value>, page_chars: usize) -> Result<Value, String> {
+        let source = NativeSource::parse(source)?;
+        if !safe_id(session_id) || !(1..=MAX_PAGE).contains(&page_chars) { return Err("invalid session id or page size".into()); }
+        if let Some(actor) = actor_id { if source != NativeSource::Claude || !safe_id(actor) { return Err("invalid actor id".into()); } }
+        let (offset, prefix) = match cursor {
+            None => (0, hash("")),
+            Some(v) => {
+                let c: ReadCursor = serde_json::from_value(v).map_err(|_| "invalid read cursor")?;
+                if c.source != source.name() || c.kind != "read" || c.session_id != session_id || c.actor_id.as_deref() != actor_id
+                    || c.prefix_hash.len() != 16 || !c.prefix_hash.bytes().all(|b| b.is_ascii_hexdigit()) { return Err("invalid read cursor".into()); }
+                (c.offset, c.prefix_hash)
+            }
+        };
+        let Some((entries, _)) = self.scan(source) else { return Ok(unavailable(source, "no retained source directory for this agent")) };
+        let mut matches = entries.into_iter().filter(|e| e.id == session_id && e.actor.as_deref() == actor_id);
+        let found = matches.next().ok_or("session not found")?;
+        if matches.next().is_some() { return Err("duplicate session id".into()); }
+        let session = |state: &str, content: &str, next: Value, eof: bool, warnings: Vec<String>| {
+            let mut v = json!({"source":source.name(),"sessionId":session_id,"state":state,"content":content,"next":next,"eof":eof,"warnings":warnings});
+            if let Some(actor) = actor_id { v["actorId"] = json!(actor); }
+            v
+        };
+        let file = fs::File::open(&found.path).map_err(|_| "source unreadable")?;
+        if file.metadata().map_err(|_| "source unreadable")?.len() > MAX_BYTES {
+            return Ok(session("limited", "", Value::Null, false, vec!["sin datos: retained source exceeds the 16 MiB read limit".into()]));
+        }
+        let mut bytes = Vec::new();
+        file.take(MAX_BYTES + 1).read_to_end(&mut bytes).map_err(|_| "source unreadable")?;
+        let (text, malformed, incomplete) = filtered_jsonl(source, &bytes);
+        if offset > text.len() || !text.is_char_boundary(offset) || hash(&text[..offset]) != prefix { return Err("invalid or stale cursor".into()); }
+        let end = text[offset..].char_indices().nth(page_chars).map_or(text.len(), |(i, _)| offset + i);
+        let eof = end == text.len();
+        let mut warnings = vec!["filtered retained text: best-effort secret filter; known opaque signatures, encrypted reasoning and images omitted".to_owned()];
+        if malformed > 0 { warnings.push(format!("{malformed} malformed record{} omitted", if malformed == 1 { "" } else { "s" })); }
+        if incomplete { warnings.push("incomplete final record (still being written) not shown".into()); }
+        let next = if eof { Value::Null } else {
+            json!(ReadCursor { source: source.name().into(), kind: "read".into(), session_id: session_id.into(), actor_id: actor_id.map(str::to_owned), offset: end, prefix_hash: hash(&text[..end]) })
+        };
+        Ok(session(if text.is_empty() { "empty" } else { "available" }, &text[offset..end], next, eof, warnings))
+    }
+}
+
+/// One filtered JSON object per retained record. Filtering runs on parsed values, never on serialized text.
+fn filtered_jsonl(source: NativeSource, bytes: &[u8]) -> (String, usize, bool) {
+    let (mut text, mut malformed, mut calls) = (String::new(), 0usize, HashSet::new());
+    let bytes = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes);
+    let mut lines: Vec<&[u8]> = bytes.split(|b| *b == b'\n').collect();
+    let tail = lines.pop().unwrap_or_default();
+    let incomplete = !tail.iter().all(u8::is_ascii_whitespace);
+    for line in lines {
+        let line = line.strip_suffix(b"\r").unwrap_or(line);
+        if line.iter().all(u8::is_ascii_whitespace) { continue; }
+        let Ok(raw) = serde_json::from_slice::<Value>(line) else { malformed += 1; continue };
+        let record = match source { NativeSource::Claude => claude(&raw, &mut calls), NativeSource::Codex => codex(&raw, &mut calls), NativeSource::Agy => sanitize(&raw) };
+        text.push_str(&record.to_string());
+        text.push('\n');
+    }
+    (text, malformed, incomplete)
+}
+
+fn claude(raw: &Value, calls: &mut HashSet<String>) -> Value {
+    let mut out = sanitize(raw);
+    // Subagent progress nests a whole record; filter it with the same call set.
+    if raw["type"] == "progress" && raw["data"]["message"].is_object() { out["data"]["message"] = claude(&raw["data"]["message"], calls); }
+    if out["toolUseResult"]["file"]["base64"].is_string() { out["toolUseResult"]["file"]["base64"] = json!("[image omitted]"); }
+    let Some(blocks) = raw["message"]["content"].as_array() else { return out };
+    let mut content = sanitize_content(&raw["message"]["content"]);
+    let mut withheld = false;
+    if let Some(parts) = content.as_array_mut() {
+        for (block, part) in blocks.iter().zip(parts.iter_mut()) {
+            match block["type"].as_str() {
+                Some("redacted_thinking") => *part = json!("[redacted thinking omitted]"),
+                Some("tool_use") => if sensitive(&block["input"].to_string()) { if let Some(id) = block["id"].as_str() { calls.insert(id.to_owned()); } },
+                Some("tool_result") => {
+                    if block["tool_use_id"].as_str().is_some_and(|id| calls.contains(id)) { part["content"] = json!(WITHHELD); withheld = true; }
+                    else if block["content"].is_array() { part["content"] = sanitize_content(&block["content"]); }
+                }
+                _ => {}
+            }
+        }
+    }
+    out["message"]["content"] = content;
+    // Claude repeats the tool output in `toolUseResult`; never let it bypass the withheld block.
+    if withheld && out.get("toolUseResult").is_some() { out["toolUseResult"] = json!(WITHHELD); }
+    out
+}
+
+fn codex(raw: &Value, calls: &mut HashSet<String>) -> Value {
+    let mut out = sanitize(raw);
+    let payload = &raw["payload"];
+    let call = payload["call_id"].as_str();
+    // Compaction repeats earlier items; run each through the same filter and call set.
+    let replaced = (raw["type"] == "compacted").then(|| payload["replacement_history"].as_array()).flatten()
+        .map(|items| items.iter().map(|item| codex(&json!({"type":"response_item","payload":item}), calls)["payload"].clone()).collect::<Vec<_>>());
+    let Some(fields) = out.get_mut("payload").and_then(Value::as_object_mut) else { return out };
+    if let Some(items) = replaced { fields.insert("replacement_history".into(), Value::Array(items)); }
+    if raw["type"] == "event_msg" && payload["type"] == "user_message" {
+        if let Some(images) = fields.get_mut("images").and_then(Value::as_array_mut) { for image in images { *image = json!("[image omitted]"); } }
+    }
+    match (raw["type"].as_str(), payload["type"].as_str()) {
+        (_, Some("reasoning")) => { fields.remove("encrypted_content"); }
+        (_, Some("function_call" | "custom_tool_call" | "local_shell_call")) => {
+            let args = [&payload["arguments"], &payload["input"], &payload["action"]].iter().map(|v| v.to_string()).collect::<String>();
+            if let (true, Some(id)) = (sensitive(&args), call) { calls.insert(id.to_owned()); }
+        }
+        (_, Some("function_call_output" | "custom_tool_call_output")) => if call.is_some_and(|id| calls.contains(id)) { fields.insert("output".into(), json!(WITHHELD)); },
+        (_, Some("message")) => if let (Some(raw), Some(parts)) = (payload["content"].as_array(), fields.get_mut("content").and_then(Value::as_array_mut)) {
+            for (block, part) in raw.iter().zip(parts.iter_mut()) { if block["type"] == "input_image" { *part = json!("[image omitted]"); } }
+        },
+        // Command events repeat a call's output; withhold them with the call.
+        (Some("event_msg"), _) => if call.is_some_and(|id| calls.contains(id)) {
+            for key in ["stdout", "stderr", "aggregated_output", "formatted_output", "output", "result"] { if fields.contains_key(key) { fields.insert(key.into(), json!(WITHHELD)); } }
+        },
+        _ => {}
+    }
+    out
+}
