@@ -20,8 +20,10 @@ pub mod linefeed;
 pub mod model;
 pub mod monitor;
 pub mod persistence;
+pub mod pi_live;
 pub mod pi_session;
 pub mod pi_watcher;
+pub mod pi_transcript;
 pub mod store;
 pub mod tailer;
 pub mod terminal;
@@ -159,6 +161,16 @@ async fn term_sessions(state: tauri::State<'_, AppState>) -> Result<Vec<terminal
         .map_err(|_| terminal::protocol::TermError::internal())??;
     replay_hosted(&state.pi, &state.agy, &list);
     Ok(list)
+}
+
+#[tauri::command]
+async fn pi_session_list() -> Result<Vec<pi_transcript::Session>, String> {
+    tauri::async_runtime::spawn_blocking(|| pi_transcript::TranscriptStore::default_roots().list()).await.map_err(|_| "session list failed".to_string())?
+}
+
+#[tauri::command]
+async fn pi_session_read(session_id: String, cursor: Option<pi_transcript::Cursor>, page_chars: Option<usize>) -> Result<pi_transcript::Page, String> {
+    tauri::async_runtime::spawn_blocking(move || pi_transcript::TranscriptStore::default_roots().read(&session_id, cursor, page_chars.unwrap_or(4000).clamp(1, 16384))).await.map_err(|_| "session read failed".to_string())?
 }
 
 #[tauri::command]
@@ -316,9 +328,9 @@ fn action_audit(limit: Option<usize>, state: tauri::State<AppState>) -> Vec<pers
 
 /// The user talks to AETHER. Blocking on the model, so off the async executor; progress goes out as events.
 #[tauri::command]
-async fn aether_say(text: String, voice: Option<bool>, state: tauri::State<'_, AppState>) -> Result<aether::TurnOutcome, assistant::AssistantError> {
+async fn aether_say(text: String, voice: Option<bool>, session_id: Option<String>, state: tauri::State<'_, AppState>) -> Result<aether::TurnOutcome, assistant::AssistantError> {
     let aether = state.aether.clone();
-    tauri::async_runtime::spawn_blocking(move || aether.say_with(&text, voice.unwrap_or(false)))
+    tauri::async_runtime::spawn_blocking(move || aether.say_scoped(&text, voice.unwrap_or(false), session_id.as_deref()))
         .await
         .map_err(|_| assistant::AssistantError::new("provider", "AETHER se interrumpió inesperadamente"))?
 }
@@ -413,7 +425,9 @@ pub fn run() {
                 let _ = status_handle.emit("claude-usage-status", status);
             });
             // Bind first: a setup failure must not leave polling/process workers behind.
-            let addr = collector::start_with_status(collector::DEFAULT_ADDR, sink.clone(), tailer.clone(), usage_sink.clone(), status_sink)
+            let live_handle = app.handle().clone();
+            let live_sink: collector::LiveSink = Arc::new(move |frame| { let _ = live_handle.emit("pi-live-event", frame); });
+            let addr = collector::start_with_live(collector::DEFAULT_ADDR, sink.clone(), tailer.clone(), usage_sink.clone(), status_sink, live_sink)
                 .map_err(|e| Box::<dyn std::error::Error>::from(e))?;
             let agy = agy_watcher::AgyWatcher::new(sink.clone(), capture_text.clone(), agy_watcher::default_roots());
             let agy_for_state = agy.clone();
@@ -516,6 +530,8 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             get_recent,
+            pi_session_list,
+            pi_session_read,
             backfill_session,
             clear_events,
             get_usage,

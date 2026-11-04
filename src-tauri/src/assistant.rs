@@ -1038,6 +1038,8 @@ impl Assistant {
     /// Folders where an agent may be started because a Radar terminal already works there.
     pub fn known_folders(&self) -> Vec<String> { self.known_projects() }
 
+    pub(crate) fn input_limit_bytes(&self) -> usize { self.limits.input_bytes }
+
     /// One model turn with the primary provider (no fallback, no cache), bounded by the input limit.
     pub fn complete(&self, prompt: &str, stop: &AtomicBool) -> Result<ProviderReply, AssistantError> {
         if prompt.len() > self.limits.input_bytes {

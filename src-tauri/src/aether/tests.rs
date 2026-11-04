@@ -80,6 +80,7 @@ fn rig(replies: &[&str], settings: AutonomySettings) -> Rig {
     let sink = events.clone();
     let monitor = Arc::new(Monitor::new(Arc::new(|_| {})));
     let aether = Aether::new(assistant, monitor, Arc::new(move |e: &AetherEvent| sink.lock().unwrap().push(e.clone())));
+    *aether.transcript_roots.lock().unwrap() = Some(vec![folder.clone()]);
     Rig { aether, seq, host, memory, events, folder }
 }
 
@@ -87,6 +88,85 @@ fn none() -> AutonomySettings { AutonomySettings::default() }
 
 fn msg_call(text: &str) -> String {
     format!(r#"{{"say":"","calls":[{{"tool":"message_agent","args":{{"target":"t-gs1","text":"{text}"}}}}]}}"#)
+}
+
+#[test]
+fn bounded_source_pages_remain_traversable_and_lists_keep_next() {
+    let r = rig(&[r#"{"say":"ok"}"#], none());
+    for i in 0..4 {
+        std::fs::write(r.folder.join(format!("s{i}.jsonl")), format!("{}\n{}\n", serde_json::json!({"type":"session","id":format!("s{i}"),"cwd":"😀".repeat(1000)}), serde_json::json!({"type":"message","id":"entry","message":{"role":"user","content":"😀".repeat(2000)}}))).unwrap();
+    }
+    let list = Call { tool:"session_list".into(), args:serde_json::json!({"limit":50}) };
+    let value: serde_json::Value = serde_json::from_str(&r.aether.session_tool_budget(&list, 2000).unwrap()).unwrap();
+    assert!(value["nextSkip"].as_u64().is_some());
+    assert!(!value["sessions"][0]["id"].as_str().unwrap().is_empty());
+    let mut cursor = serde_json::Value::Null;
+    let mut text = String::new();
+    loop {
+        let call = Call { tool:"session_read".into(), args:serde_json::json!({"sessionId":"s0","pageChars":16384,"cursor":cursor}) };
+        let page: serde_json::Value = serde_json::from_str(&r.aether.session_tool_budget(&call, 2000).unwrap()).unwrap();
+        text.push_str(page["content"].as_str().unwrap());
+        if page["eof"] == true { break; }
+        cursor = page["next"].clone();
+        assert!(cursor["prefix_hash"].is_string());
+    }
+    assert!(text.contains(&"😀".repeat(2000)));
+}
+
+#[test]
+fn large_unicode_tool_pages_fit_the_provider_prompt() {
+    let call = r#"{"say":"","calls":[{"tool":"session_read","args":{"sessionId":"child","pageChars":16384}},{"tool":"session_read","args":{"sessionId":"child","pageChars":16384}},{"tool":"session_read","args":{"sessionId":"child","pageChars":16384}}]}"#;
+    let r = rig(&[call, r#"{"say":"ok"}"#], none());
+    let data = format!("{}\n{}\n", serde_json::json!({"type":"session","id":"child"}), serde_json::json!({"type":"message","id":"entry","message":{"role":"user","content":"😀".repeat(25000)}}));
+    std::fs::write(r.folder.join("child.jsonl"), data).unwrap();
+    assert_eq!(r.aether.say("lee").unwrap().reply, "ok");
+    let prompts = r.prompts();
+    assert!(prompts.iter().all(|p| p.len() <= 64 * 1024));
+    assert!(prompts[1].contains("prefix_hash"));
+}
+
+#[test]
+fn source_session_tools_feed_paginated_results_into_next_prompt() {
+    let r = rig(&[r#"{"say":"","calls":[{"tool":"session_list","args":{"limit":1}},{"tool":"session_read","args":{"sessionId":"child","pageChars":30}}]}"#, r#"{"say":"ok"}"#], none());
+    std::fs::write(r.folder.join("parent.jsonl"), "{\"type\":\"session\",\"id\":\"parent\"}\n").unwrap();
+    std::fs::write(r.folder.join("child.jsonl"), "{\"type\":\"session\",\"id\":\"child\",\"parentSession\":\"parent.jsonl\"}\n{\"type\":\"message\",\"id\":\"entry\",\"message\":{\"role\":\"user\",\"content\":\"synthetic text\"}}\n").unwrap();
+    r.aether.say("lee").unwrap();
+    let prompts = r.prompts();
+    assert!(prompts[1].contains("nextSkip"));
+    assert!(prompts[1].contains("prefix_hash"));
+    assert!(prompts[1].contains("entry"));
+    let list = r.aether.session_tool(&Call { tool: "session_list".into(), args: serde_json::json!({"limit":50}) }).unwrap();
+    let v: serde_json::Value = serde_json::from_str(&list).unwrap();
+    let child = v["sessions"].as_array().unwrap().iter().find(|x| x["id"] == "child").unwrap();
+    assert_eq!(child["parentSessionId"], "parent");
+}
+
+#[test]
+fn session_tools_are_offered_and_unknown_session_fails_boundedly() {
+    let r = rig(&[r#"{"say":"","calls":[{"tool":"session_read","args":{"sessionId":"missing-id"}}]}"#, r#"{"say":"No encontrada"}"#], none());
+    r.aether.say("lee la sesión").unwrap();
+    let prompts = r.prompts();
+    assert!(prompts[0].contains("\"tool\":\"session_list\""));
+    assert!(prompts[1].contains("session not found"));
+    assert!(!prompts[1].contains("unknown tool"));
+}
+
+#[test]
+fn selected_session_is_context_data_with_known_descendants_and_raw_confirmation() {
+    let r = rig(&[r#"{"say":"Contexto consultable."}"#], none());
+    std::fs::write(r.folder.join("root.jsonl"), "{\"type\":\"session\",\"id\":\"scope-root\"}\n").unwrap();
+    std::fs::write(r.folder.join("child.jsonl"), "{\"type\":\"session\",\"id\":\"scope-child\",\"parentSession\":\"root.jsonl\"}\n").unwrap();
+    r.aether.say_scoped("¿Qué hizo?", false, Some("scope-root")).unwrap();
+    let prompt = &r.prompts()[0];
+    assert!(prompt.contains("## Selected session"));
+    assert!(prompt.contains("scope-root") && prompt.contains("scope-child"));
+    assert!(prompt.contains("User: ¿Qué hizo?"));
+    let r = rig(&[&msg_call("pasa los tests")], none());
+    r.aether.say_scoped("Pide las pruebas", false, Some("radar-1")).unwrap();
+    let count = r.prompts().len();
+    let out = r.aether.say_scoped("sí", false, Some("radar-1")).unwrap();
+    assert!(out.reply.starts_with("Hecho."));
+    assert_eq!(r.prompts().len(), count, "confirmation never becomes a model query");
 }
 
 #[test]

@@ -22,6 +22,7 @@ pub const DEFAULT_ADDR: &str = "127.0.0.1:47821";
 const MAX_BODY: u64 = 1024 * 1024;
 
 pub type Sink = Arc<dyn Fn(AgentEvent) + Send + Sync>;
+pub type LiveSink = Arc<dyn Fn(crate::pi_live::Frame) + Send + Sync>;
 
 pub fn now_ms() -> u64 {
     SystemTime::now()
@@ -43,6 +44,14 @@ pub fn start_with_status(
     usage: UsageSink,
     status: ClaudeStatusSink,
 ) -> Result<SocketAddr, String> {
+    start_inner(addr, sink, tailer, usage, status, None)
+}
+
+pub fn start_with_live(addr: &str, sink: Sink, tailer: Arc<Tailer>, usage: UsageSink, status: ClaudeStatusSink, live: LiveSink) -> Result<SocketAddr, String> {
+    start_inner(addr, sink, tailer, usage, status, Some(live))
+}
+
+fn start_inner(addr: &str, sink: Sink, tailer: Arc<Tailer>, usage: UsageSink, status: ClaudeStatusSink, live: Option<LiveSink>) -> Result<SocketAddr, String> {
     let server = Server::http(addr).map_err(|e| format!("cannot bind {addr}: {e}"))?;
     let bound = server
         .server_addr()
@@ -52,11 +61,39 @@ pub fn start_with_status(
 
     std::thread::spawn(move || {
         for mut req in server.incoming_requests() {
-            let response = handle(&mut req, &claude, &sink, &tailer, &usage, &status);
+            let response = if req.method() == &Method::Post && req.url().split('?').next() == Some("/hooks/pi-live") && live.is_some() {
+                handle_live(&mut req, bound, live.as_ref().unwrap())
+            } else {
+                handle(&mut req, &claude, &sink, &tailer, &usage, &status)
+            };
             let _ = req.respond(response);
         }
     });
     Ok(bound)
+}
+
+fn handle_live(req: &mut tiny_http::Request, bound: SocketAddr, sink: &LiveSink) -> Response<std::io::Cursor<Vec<u8>>> {
+    let reject = |code| Response::from_string("").with_status_code(StatusCode(code));
+    if !req.remote_addr().is_some_and(|a| a.ip().is_loopback()) {
+        return reject(403);
+    }
+    let headers = req.headers();
+    let hosts: Vec<_> = headers.iter().filter(|h| h.field.equiv("Host")).collect();
+    let types: Vec<_> = headers.iter().filter(|h| h.field.equiv("Content-Type")).collect();
+    let expected = format!("127.0.0.1:{}", bound.port());
+    if headers.iter().any(|h| h.field.equiv("Origin")) || hosts.len() != 1 || hosts[0].value.as_str() != expected {
+        return reject(403);
+    }
+    if types.len() != 1 || !types[0].value.as_str().split(';').next().unwrap_or("").trim().eq_ignore_ascii_case("application/json") {
+        return reject(415);
+    }
+    let mut body = Vec::new();
+    if req.as_reader().take(MAX_BODY + 1).read_to_end(&mut body).is_err() { return reject(400); }
+    if body.len() > MAX_BODY as usize { return reject(413); }
+    let Ok(text) = std::str::from_utf8(&body) else { return reject(400) };
+    let Ok(frame) = crate::pi_live::parse(text) else { return reject(400) };
+    sink(frame);
+    Response::from_string("")
 }
 
 fn handle(
@@ -161,6 +198,34 @@ mod tests {
     fn collect() -> (SocketAddr, Arc<Mutex<Vec<AgentEvent>>>) {
         let (addr, seen, _, _) = collect_with_tailer();
         (addr, seen)
+    }
+
+    #[test]
+    fn live_route_validates_before_emitting() {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let copy = seen.clone();
+        let sink: Sink = Arc::new(|_| {});
+        let root = std::env::temp_dir().join(format!("aether-live-{}", uuid::Uuid::new_v4()));
+        let tailer = Tailer::new(sink.clone(), Arc::new(std::sync::atomic::AtomicBool::new(false)), root);
+        let addr = start_with_live("127.0.0.1:0", sink, tailer, Arc::new(|_| {}), Arc::new(|_| {}), Arc::new(move |f| copy.lock().unwrap().push(f))).unwrap();
+        let body = r#"{"schema":"aether.pi-live/v1","observerId":"obs","sessionId":"session","cwd":"project","streamId":"stream","sequence":1,"kind":"message","phase":"update","text":"hello","truncated":false}"#;
+        let send = |host: &str, typ: &str, extra: &str, payload: &str| {
+            let mut s = TcpStream::connect(addr).unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            write!(s, "POST /hooks/pi-live HTTP/1.1\r\nHost: {host}\r\nContent-Type: {typ}\r\n{extra}Content-Length: {}\r\nConnection: close\r\n\r\n{payload}", payload.len()).unwrap();
+            let mut response = String::new(); s.read_to_string(&mut response).unwrap();
+            response.split_whitespace().nth(1).unwrap().parse::<u16>().unwrap()
+        };
+        let host = addr.to_string();
+        assert_eq!(send(&host, "application/json", "", body), 200);
+        assert_eq!(seen.lock().unwrap()[0].text, "hello");
+        assert_eq!(send(&host, "application/json", "Origin: http://localhost\r\n", body), 403);
+        assert_eq!(send("evil.example", "application/json", "", body), 403);
+        assert_eq!(send(&host, "text/plain", "", body), 415);
+        assert_eq!(send(&host, "application/json", "", "{"), 400);
+        assert_eq!(send(&host, "application/json", "", &body.replace("aether.pi-live/v1", "unknown")), 400);
+        assert_eq!(send(&host, "application/json", "", &"x".repeat(MAX_BODY as usize + 1)), 413);
+        assert_eq!(seen.lock().unwrap().len(), 1);
     }
 
     #[test]

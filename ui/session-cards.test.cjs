@@ -118,6 +118,147 @@ for (const view of ['thread']) test(`minimized header tracks working, waiting an
   assert.equal(zone(card(), 'sc-state').dataset.state, 'finished');
 });
 
+test('new replies start expanded while other sections stay compact and choices survive events', async () => {
+  const app = await start([
+    ev({ text: 'Short useful summary\n\nFull explanation with more detail.' }),
+    ev({ kind: 'tool.end', callId: 'compact-edit', tool: 'Edit', detail: 'src/compact.js', status: 'ok' }),
+    ev({ actor: 'Explore', actorId: 'compact-child', text: 'Child result' }),
+  ], 'thread');
+  let card = cards(app)[0];
+  for (const cls of ['sc-sent', 'sc-resp', 'sc-subs', 'sc-files']) {
+    const section = zone(card, cls);
+    assert.equal(section.tag, 'details');
+    assert.equal(section.open, cls === 'sc-resp');
+    assert.equal(section.firstElementChild.tag, 'summary');
+  }
+  assert.match(zone(card, 'sc-resp').firstElementChild.textContent, /Short useful summary/);
+  const rootFiles = c => zone(c, 'sc-content').children.find(n => has(n, 'sc-files'));
+  assert.match(rootFiles(card).firstElementChild.textContent, /1 modificado/);
+  assert.match(zone(card, 'sc-subs').firstElementChild.textContent, /1 subagente/);
+  const response = zone(card, 'sc-resp');
+  response.open = true; response.handlers.toggle();
+  const reply = zone(response, 'message-disclosure');
+  assert.equal(reply.open, true);
+  assert.match(reply.firstElementChild.textContent, /Short useful summary/);
+  reply.open = true; reply.handlers.toggle();
+  app.emit(ev({ kind: 'tool.end', callId: 'compact-read', tool: 'Read', detail: 'src/other.js', status: 'ok' }));
+  card = cards(app)[0];
+  assert.equal(zone(card, 'sc-resp').open, true);
+  assert.equal(zone(card, 'message-disclosure').open, true);
+  assert.equal(rootFiles(card).open, false);
+  assert.match(zone(card, 'tmsg').textContent, /Full explanation/);
+  const files = rootFiles(card);
+  files.open = true; files.handlers.toggle();
+  app.switchView('aether'); app.switchView('thread');
+  assert.equal(rootFiles(cards(app)[0]).open, true);
+});
+
+test('live replies open by default without reopening manually closed messages or overriding bulk collapse', async () => {
+  const app = await start([ev({ text: 'First answer' })], 'thread');
+  let response = zone(cards(app)[0], 'sc-resp');
+  const first = zone(response, 'message-disclosure');
+  assert.equal(response.open, true);
+  assert.equal(first.open, true);
+  first.open = false; first.handlers.toggle();
+  app.emit(ev({ text: 'New answer', ts: T + 1 }));
+  response = zone(cards(app)[0], 'sc-resp');
+  const replies = response.querySelectorAll('.message-disclosure');
+  assert.equal(response.open, true);
+  assert.equal(replies.find(n => n.textContent.includes('First answer')).open, false);
+  assert.equal(replies.find(n => n.textContent.includes('New answer')).open, true);
+  app.view.querySelectorAll('.thread-density-action').find(n => n.dataset.density === 'collapse').handlers.click(); app.flush();
+  app.emit(ev({ text: 'Answer while minimized', ts: T + 2 }));
+  assert.equal(zone(cards(app)[0], 'sc-content').hidden, true);
+  assert.equal(zone(cards(app)[0], 'sc-resp').open, false);
+  assert.ok(cards(app)[0].querySelectorAll('.message-disclosure').every(n => n.open === false));
+});
+
+test('large file lists have a short summary without dropping paths when expanded', async () => {
+  const events = [ev({ text: 'x'.repeat(400) + '\nDetailed explanation' })];
+  for (let i = 0; i < 35; i++) events.push(ev({ kind: 'tool.end', callId: `many-${i}`, tool: 'Edit', detail: `src/file-${i}.js`, status: 'ok' }));
+  const app = await start(events, 'thread');
+  const files = zone(cards(app)[0], 'sc-files');
+  assert.equal(files.open, false);
+  assert.match(files.firstElementChild.textContent, /35 modificados/);
+  assert.ok(files.firstElementChild.textContent.length < 150);
+  files.open = true; files.handlers.toggle();
+  assert.equal(files.querySelectorAll('.sc-file').length, 35);
+  for (let i = 0; i < 35; i++) assert.ok(files.querySelectorAll('.sc-file').some(n => n.textContent === `src/file-${i}.js`));
+  const reply = zone(cards(app)[0], 'message-disclosure');
+  assert.ok(reply.firstElementChild.textContent.length <= 120);
+  assert.match(zone(reply, 'tmsg').textContent, /Detailed explanation/);
+});
+
+test('bulk controls minimize and expand all levels, including newly arriving content', async () => {
+  const app = await start([
+    ev({ kind: 'prompt', text: 'Earlier prompt', ts: T - 5000 }),
+    ev({ text: 'Earlier response', ts: T - 4900 }),
+    ev({ kind: 'tool.end', tool: 'Read', detail: 'src/history.js', status: 'ok', ts: T - 4800 }),
+    ev({ kind: 'turn.end', ts: T - 4700 }),
+    ev({ kind: 'prompt', text: 'Latest prompt', ts: T - 4000 }),
+    ev({ text: 'Root summary\nMore root details' }),
+    ev({ actor: 'Explore', actorId: 'bulk-child', text: 'Child summary\nChild details' }),
+  ], 'thread');
+  const bulk = action => app.view.querySelectorAll('.thread-density-action').find(n => n.dataset.density === action);
+  assert.ok(bulk('collapse')); assert.ok(bulk('expand'));
+  bulk('expand').handlers.click(); app.flush();
+  assert.equal(zone(cards(app)[0], 'sc-content').hidden, false);
+  for (const cls of ['sc-resp', 'sc-files', 'sc-subs', 'thread-child', 'message-disclosure', 'sc-history', 'sc-turn']) {
+    assert.ok(app.view.querySelectorAll(`.${cls}`).every(n => n.open === true), cls);
+  }
+  assert.ok(app.view.querySelector('.unfolded'), 'bulk expansion includes tool detail');
+  assert.ok(app.view.querySelectorAll('.tprompt').every(n => has(n, 'open')), 'bulk expansion includes full prompts');
+  bulk('collapse').handlers.click(); app.flush();
+  assert.ok(app.view.querySelectorAll('.sc-history').every(n => n.open === false));
+  assert.equal(app.view.querySelectorAll('.unfolded').length, 0);
+  assert.equal(zone(cards(app)[0], 'sc-content').hidden, true);
+  assert.match(zone(cards(app)[0], 'sc-card-preview').textContent, /Root summary/);
+  app.emit(ev({ sessionId: 'new-session', text: 'New summary' }));
+  assert.ok(cards(app).every(c => zone(c, 'sc-content').hidden));
+  bulk('expand').handlers.click(); app.flush();
+  assert.ok(cards(app).every(c => zone(c, 'sc-content').hidden === false));
+  const section = zone(cards(app)[0], 'sc-resp');
+  section.open = false; section.handlers.toggle();
+  app.emit(ev({ sessionId: 'new-session', kind: 'tool.end', tool: 'Read', detail: 'src/live.js', status: 'ok' }));
+  assert.equal(zone(cards(app)[0], 'sc-resp').open, false, 'individual choice overrides bulk mode');
+});
+
+test('bulk expansion defaults live prompts, tools and new history open while manual closures survive', async () => {
+  const app = await start([
+    ev({ kind: 'prompt', text: 'First prompt', ts: T - 5000 }),
+    ev({ text: 'First reply', ts: T - 4900 }),
+    ev({ kind: 'turn.end', ts: T - 4800 }),
+  ], 'thread');
+  const expand = app.view.querySelectorAll('.thread-density-action').find(n => n.dataset.density === 'expand');
+  expand.handlers.click(); app.flush();
+  app.emit(ev({ kind: 'prompt', text: 'Live prompt\nFull prompt', ts: T - 4000 }));
+  app.emit(ev({ kind: 'tool.end', callId: 'live-expanded-tool', tool: 'Read', detail: 'src/live.js', status: 'ok', ts: T - 3900 }));
+  let card = cards(app)[0];
+  assert.ok(app.view.querySelectorAll('.tprompt').every(n => has(n, 'open')), 'new prompt opens');
+  assert.ok(zone(card, 'unfolded'), 'new turn tools open');
+  assert.equal(zone(card, 'sc-history').open, true, 'new history opens');
+  assert.equal(zone(card, 'sc-turn').open, true, 'previously latest turn opens in history');
+  const scroller = zone(app.view, 'tscroll');
+  const pointer = (attr, node) => scroller.handlers.pointerdown({ target: { closest: selector => selector === `[data-${attr}]` ? node : null } });
+  const livePrompt = app.view.querySelectorAll('.pbtn').find(n => n.textContent.includes('Live prompt'));
+  pointer('pid', livePrompt);
+  pointer('fold', zone(cards(app)[0], 'fold'));
+  card = cards(app)[0];
+  const history = zone(card, 'sc-history');
+  history.open = false; history.handlers.toggle();
+  app.emit(ev({ sessionId: 'unrelated', text: 'Unrelated live event', ts: T - 3800 }));
+  card = cards(app).find(c => c.dataset.card.includes('root'));
+  assert.equal(has(app.view.querySelectorAll('.pbtn').find(n => n.textContent.includes('Live prompt')).parentNode, 'open'), false, 'manual prompt closure remains');
+  assert.equal(zone(card, 'unfolded'), undefined, 'manual tool closure remains');
+  assert.equal(zone(card, 'sc-history').open, false, 'manual history closure remains');
+  app.emit(ev({ kind: 'turn.end', ts: T - 3700 }));
+  app.emit(ev({ kind: 'prompt', text: 'Third prompt', ts: T - 3600 }));
+  card = cards(app).find(c => c.dataset.card.includes('root'));
+  assert.equal(zone(card, 'sc-history').open, false, 'history choice survives another turn');
+  assert.ok(app.view.querySelectorAll('.pbtn').find(n => n.textContent.includes('Third prompt')).parentNode.className.includes('open'), 'later prompt opens');
+  assert.ok(card.querySelectorAll('.sc-turn').every(n => n.open), 'newly historical turns open');
+});
+
 test('one card per session: two sessions give two cards, turns of one session stay in one card', async () => {
   const app = await start([
     ev({ sessionId: 's1', kind: 'prompt', text: 'first prompt', ts: T - 5000 }),

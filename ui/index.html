@@ -18,6 +18,7 @@
     </div>
 
     <div class="tools">
+      <button id="sessions-toggle" class="btn" type="button" aria-expanded="false" aria-controls="sessions-panel" title="Inspeccionar registros; no es necesario abrirlos para preguntar a AETHER">Detalles</button>
       <button id="usage" class="btn" type="button" aria-expanded="false" aria-controls="usage-pop" title="Uso de la suscripción: límites y tiempo hasta el reinicio">Uso</button>
       <button id="terminals" class="btn" type="button" aria-expanded="false" aria-controls="terminals-pop" title="Terminales alojadas: siguen ejecutándose cuando Radar se cierra">Terminales <span class="term-count">0</span></button>
       <button id="sound" class="btn" type="button" aria-pressed="true" title="Sonidos de aviso: turno terminado, error y cuando un agente te necesita">Sonido</button>
@@ -32,6 +33,17 @@
     </div>
   </header>
 
+  <section id="sessions-panel" class="sessions-panel" aria-label="Sesiones de Gentle Shell" hidden>
+    <h2>Actividad en vivo</h2>
+    <div id="sessions-live" aria-live="polite"></div>
+    <h2>Historial de origen</h2>
+    <button id="sessions-refresh" class="sc-act" type="button">Actualizar sesiones</button>
+    <label for="sessions-select">Sesión</label>
+    <select id="sessions-select"><option value="">Selecciona una sesión</option></select>
+    <p id="sessions-status" role="status"></p>
+    <pre id="sessions-source"></pre>
+    <button id="sessions-load" class="sc-act" type="button" disabled>Cargar más</button>
+  </section>
   <main id="view" aria-live="off"></main>
   <div id="usage-pop" class="usage-pop" role="dialog" aria-label="Uso del plan" hidden></div>
 
@@ -46,5 +58,6 @@
   <script src="aether-settings.js"></script>
   <script src="aether.js"></script>
   <script src="app.js"></script>
+  <script src="pi-sessions.js"></script>
 </body>
 </html>
