@@ -1,3 +1,7 @@
+.sessions-panel { position: fixed; z-index: 100; right: 1rem; top: 4rem; width: min(42rem, 90vw); max-height: 80vh; overflow: auto; padding: 1rem; background: var(--sheet); color: var(--ink); border: 1px solid var(--rule); }
+.sessions-panel[hidden] { display: none; }
+.sessions-panel pre, #sessions-live > div { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 20rem; overflow: auto; }
+#sessions-live > div { border-bottom: 1px solid var(--rule); padding: .5rem 0; }
 /* ---- fonts (bundled; the app works offline) -------------------------------- */
 @font-face { font-family: "Instrument Sans"; font-weight: 400; src: url("fonts/instrument-sans-latin-400-normal.woff2") format("woff2"); font-display: swap; }
 @font-face { font-family: "Instrument Sans"; font-weight: 600; src: url("fonts/instrument-sans-latin-600-normal.woff2") format("woff2"); font-display: swap; }
