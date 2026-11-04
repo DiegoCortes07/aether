@@ -8,12 +8,6 @@ En el centro de la experiencia habita **AETHER**: una entidad de IA inspirada en
 
 ---
 
-## Sesiones de Gentle Shell
-
-Desde **Hilo → Preguntar a AETHER**, escribe tu pregunta: se abre el mismo asistente con el ID de la sesión y sus descendientes conocidos como contexto. Abrirlo no consume una consulta; el modelo recibe la pregunta solo al enviarla. La etiqueta **Sesión** indica el foco; **Consulta general** lo elimina. El foco no garantiza que todos los proveedores tengan un historial Pi consultable.
-
-La opción secundaria **Detalles** permite inspeccionar los registros e instantáneas en vivo; no necesitas abrirla para conversar con AETHER. Usa **Actualizar sesiones**, selecciona un ID y pulsa **Cargar más** para leer el historial disponible por páginas. La selección no envía contenido al modelo. La cobertura en vivo depende de dónde se cargue el observador; sin eventos es desconocida y puede requerir recargar Gentle Shell. Las instantáneas pueden truncarse o perderse; el filtrado de secretos es de mejor esfuerzo. Consulta [el observador](docs/gentle-live.md) para límites y privacidad.
-
 ## ¿Qué es Aether?
 
 Cuando trabajas con múltiples agentes de IA en paralelo, las terminales se dispersan, el contexto se fragmenta y pierdes la noción de qué está ejecutando cada modelo, cuánta cuota de tu plan te queda o si algún agente se quedó esperando permisos o en un bucle de errores.
@@ -62,7 +56,7 @@ Agent Hilo ofrece una visión consolidada estilo `git log --graph` de la activid
 | **Gentle Shell** | Configurador Pi | Archivos JSONL (`~/.gentle-shell/agent/sessions`) | Linaje recursivo de orquestadores y subagentes que cruza distintos proveedores de modelos. |
 
 - **Jerarquía y Linaje de Subagentes:** Los subagentes se ramifican visualmente del orquestador padre con identidades independientes; los hijos huérfanos se vinculan tan pronto aparece el padre.
-- **Control de Densidad:** Secciones colapsables (`Enviado`, `Respuesta`, `Subagentes`, `Archivos tocados`) con botones globales para **Minimizar todo** o **Ampliar todo**. Las respuestas nuevas se muestran abiertas por defecto; se respetan los cierres manuales y el modo **Minimizar todo**.
+- **Control de Densidad:** Secciones colapsables (`Enviado`, `Respuesta`, `Subagentes`, `Archivos tocados`) con botones globales para **Minimizar todo** o **Ampliar todo**.
 - **Panel de Atención:** Filtro prioritario que resalta agentes que requieren tu intervención («te necesita»), comandos bloqueados o herramientas con fallos en los últimos 30 minutos.
 - **Métricas de Hoy:** Resumen acumulado de turnos, tiempo de trabajo efectivo, herramientas ejecutadas y tasa de éxito desde que se abrió la aplicación.
 
@@ -178,13 +172,11 @@ Si Aether está cerrado, los hooks continuarán sin bloquear la ejecución norma
 Para más detalles sobre la arquitectura interna, protocolos y diseños:
 
 - [docs/aether-design-plan.md](docs/aether-design-plan.md): Especificación y diseño de AETHER como entidad global.
-- [docs/aether-copilot-plan.md](docs/aether-copilot-plan.md): Plan de producto e implementación del AETHER copiloto (Radar → Correlaciona → Despacha), con fases, criterios de aceptación y protocolo de verificación.
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md): Diagramas de flujo y arquitectura del colector y almacén de eventos.
 - [docs/terminal-host.md](docs/terminal-host.md): Protocolo ConPTY, aislamiento de procesos y modelo de seguridad del terminal host.
 - [docs/thread-hierarchy.md](docs/thread-hierarchy.md): Reglas de linaje y jerarquía de orquestadores y subagentes.
 - [design/system.md](design/system.md): Sistema de diseño visual, tokens, tipografías y metáforas de interfaz.
 - [odd/tasks/aether.md](odd/tasks/aether.md): Registro de requerimientos y tareas completadas de AETHER.
-- [odd/tasks/aether-copilot.md](odd/tasks/aether-copilot.md): Tracker del plan del copiloto, con estado y evidencia por requisito.
 
 ---
 
