@@ -26,6 +26,109 @@ fn watcher(root: &Fixture) -> (Arc<CodexWatcher>, Arc<Mutex<Vec<AgentEvent>>>) {
 }
 
 #[test]
+fn native_tools_and_aborted_turn_are_visible_without_reasoning() {
+    let root = Fixture::new(); let (w, seen) = watcher(&root);
+    let path = root.path("rollout-tools.jsonl");
+    append(&path, &format!("{META}{}", concat!(
+        "{\"type\":\"response_item\",\"payload\":{\"type\":\"custom_tool_call\",\"name\":\"exec\",\"call_id\":\"call-1\",\"input\":\"echo synthetic\"}}\n",
+        "{\"type\":\"response_item\",\"payload\":{\"type\":\"custom_tool_call_output\",\"call_id\":\"call-1\",\"output\":[{\"type\":\"text\",\"text\":\"synthetic result\"},{\"type\":\"image\",\"image_url\":\"not exposed\"}]}}\n",
+        "{\"type\":\"response_item\",\"payload\":{\"type\":\"function_call\",\"name\":\"apply_patch\",\"call_id\":\"call-2\",\"arguments\":\"*** Begin Patch\\n*** Update File: example.txt\\n@@\\n-old\\n+new\\n*** End Patch\"}}\n",
+        "{\"type\":\"response_item\",\"payload\":{\"type\":\"function_call_output\",\"call_id\":\"call-2\",\"output\":\"done\"}}\n",
+        "{\"type\":\"event_msg\",\"payload\":{\"type\":\"turn_aborted\",\"reason\":\"interrupted\"}}\n",
+        "{\"type\":\"response_item\",\"payload\":{\"type\":\"reasoning\",\"text\":\"PRIVATE REASONING\"}}\n"
+    )));
+    w.scan(); w.follow_once(); w.follow_once();
+    let events = seen.lock().unwrap();
+    assert_eq!(events.iter().map(|e| e.kind).collect::<Vec<_>>(), [Kind::SessionStart, Kind::ToolStart, Kind::ToolEnd, Kind::ToolStart, Kind::ToolEnd, Kind::TurnEnd]);
+    assert_eq!(events[1].tool.as_deref(), Some("exec"));
+    assert_eq!(events[1].call_id.as_deref(), Some("call-1"));
+    assert_eq!(events[1].text.as_deref(), Some("echo synthetic"));
+    assert_eq!(events[2].call_id.as_deref(), Some("call-1"));
+    assert_eq!(events[2].text.as_deref(), Some("synthetic result"));
+    assert_eq!(events[3].detail.as_deref(), Some("example.txt"));
+    assert_eq!(events[4].call_id.as_deref(), Some("call-2"));
+    assert_eq!(events[4].text.as_deref(), Some("done"));
+    assert_eq!(events[5].detail.as_deref(), Some("turn aborted"));
+    assert!(!serde_json::to_string(&*events).unwrap().contains("PRIVATE REASONING"));
+}
+
+#[test]
+fn native_input_text_results_are_retained_with_a_character_bound() {
+    let root = Fixture::new(); let (w, seen) = watcher(&root);
+    let path = root.path("rollout-native-output.jsonl");
+    let call = serde_json::json!({"type":"response_item","payload":{"type":"custom_tool_call","name":"exec","call_id":"native-call","input":"synthetic command"}});
+    let output = serde_json::json!({"type":"response_item","payload":{"type":"custom_tool_call_output","call_id":"native-call","output":[{"type":"input_text","text":"synthetic header"},{"type":"input_image","image_url":"OMITTED_IMAGE"},{"type":"input_text","text":"漢".repeat(4200)}]}});
+    append(&path, &format!("{META}{call}\n{output}\n"));
+    let before = std::fs::read(&path).unwrap();
+    w.scan(); w.follow_once(); w.follow_once();
+    let events = seen.lock().unwrap();
+    assert_eq!(events.len(), 3);
+    let result = &events[2];
+    assert_eq!(result.kind, Kind::ToolEnd);
+    assert_eq!(result.tool.as_deref(), Some("exec"));
+    assert_eq!(result.call_id.as_deref(), Some("native-call"));
+    assert!(result.text.as_ref().is_some_and(|s| s.starts_with("synthetic header\n漢") && s.chars().count() == 4000));
+    assert!(!serde_json::to_string(&*events).unwrap().contains("OMITTED_IMAGE"));
+    assert!(std::fs::read(path).unwrap() == before);
+}
+
+#[test]
+fn queued_tool_payloads_respect_capture_changes_without_executing_paths() {
+    let root = Fixture::new();
+    let path = root.path("rollout-toggle.jsonl");
+    let target = root.0.join("must-not-be-created.txt");
+    let input = format!("*** Begin Patch\n*** Add File: {}\n+NO_EXECUTION\n*** End Patch", target.display());
+    let call = |id: &str| serde_json::json!({"type":"response_item","payload":{"type":"custom_tool_call","name":"apply_patch","call_id":id,"input":input}});
+    let output = |id: &str| serde_json::json!({"type":"response_item","payload":{"type":"custom_tool_call_output","call_id":id,"output":[{"type":"text","text":"head"},{"type":"input_image","text":"HIDDEN_IMAGE"},{"type":"input_text","text":"漢".repeat(4100)}]}});
+    append(&path, &format!("{META}{}\n{}\n", call("old"), output("old")));
+    let capture = Arc::new(AtomicBool::new(true)); let toggle = capture.clone();
+    let seen = Arc::new(Mutex::new(Vec::new())); let copy = seen.clone();
+    let w = CodexWatcher::new(Arc::new(move |e: AgentEvent| {
+        if e.kind == Kind::SessionStart { toggle.store(false, Ordering::Relaxed); }
+        copy.lock().unwrap().push(e);
+    }), capture.clone(), vec![root.0.clone()]);
+    w.follow_once(); assert!(seen.lock().unwrap().is_empty());
+    append(&path, &format!("{}\n{}\n{{\"type\":\"response_item\",\"payload\":{{\"type\":\"reasoning\",\"text\":\"HIDDEN_REASONING\"}}}}\n", call("off"), output("off")));
+    let before = std::fs::read(&path).unwrap();
+    w.follow_once(); w.follow_once();
+    {
+        let events = seen.lock().unwrap();
+        assert_eq!(events.len(), 3);
+        assert!(events.iter().all(|e| e.text.is_none() && e.detail.is_none()));
+    }
+    assert!(std::fs::read(&path).unwrap() == before);
+    capture.store(true, Ordering::Relaxed);
+    append(&path, &format!("{}\n{}\n", call("on"), output("on")));
+    let before = std::fs::read(&path).unwrap();
+    w.follow_once(); w.follow_once();
+    let events = seen.lock().unwrap();
+    assert_eq!(events.len(), 5);
+    assert_eq!(events[3].text.as_deref(), Some(input.as_str()));
+    assert_eq!(events[3].detail.as_deref(), target.to_str());
+    assert!(events[4].text.as_ref().is_some_and(|s| s.starts_with("head\n漢") && s.chars().count() == 4000));
+    let json = serde_json::to_string(&*events).unwrap();
+    for hidden in ["HIDDEN_REASONING", "HIDDEN_IMAGE", "\"old\""] { assert!(!json.contains(hidden)); }
+    assert!(!target.exists());
+    assert!(std::fs::read(path).unwrap() == before);
+}
+
+#[test]
+fn tool_payloads_obey_capture_gate() {
+    let root = Fixture::new();
+    let seen = Arc::new(Mutex::new(Vec::new())); let copy = seen.clone();
+    let w = CodexWatcher::new(Arc::new(move |e| copy.lock().unwrap().push(e)), Arc::new(AtomicBool::new(false)), vec![root.0.clone()]);
+    append(&root.path("rollout-tools.jsonl"), &format!("{META}{}", concat!(
+        "{\"type\":\"response_item\",\"payload\":{\"type\":\"custom_tool_call\",\"name\":\"apply_patch\",\"call_id\":\"call-3\",\"input\":\"*** Begin Patch\\n*** Add File: secret-path.txt\\n+secret-input\\n*** End Patch\"}}\n",
+        "{\"type\":\"response_item\",\"payload\":{\"type\":\"custom_tool_call_output\",\"call_id\":\"call-3\",\"output\":[{\"type\":\"text\",\"text\":\"secret-result\"}]}}\n"
+    )));
+    w.scan(); w.follow_once();
+    let events = seen.lock().unwrap();
+    assert_eq!(events.iter().map(|e| e.kind).collect::<Vec<_>>(), [Kind::SessionStart, Kind::ToolStart, Kind::ToolEnd]);
+    let serialized = serde_json::to_string(&*events).unwrap();
+    for private in ["secret-path", "secret-input", "secret-result"] { assert!(!serialized.contains(private)); }
+}
+
+#[test]
 fn capture_flag_is_checked_before_each_event() {
     let root = Fixture::new();
     let capture = Arc::new(AtomicBool::new(true));

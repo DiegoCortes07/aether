@@ -34,6 +34,7 @@ struct Session {
     model: Option<String>,
     effort: Option<String>,
     announced: bool,
+    tools: HashMap<String, String>,
 }
 impl Session {
     fn event(&self, kind: Kind, ts: u64, text: Option<String>) -> Option<AgentEvent> {
@@ -84,6 +85,41 @@ impl Session {
                     if let Some(event) = self.event(Kind::ModelCall, ts, None) { events.push(event); }
                 }
             }
+            Some("response_item") if live => {
+                let typ = payload.get("type").and_then(Value::as_str).unwrap_or("");
+                let start = matches!(typ, "custom_tool_call" | "function_call");
+                let end = matches!(typ, "custom_tool_call_output" | "function_call_output");
+                if !start && !end { return events; }
+                let Some(call_id) = field("call_id") else { return events; };
+                if self.id.is_none() { return events; }
+                self.announce(ts, &mut events);
+                let mut event = self.event(if start { Kind::ToolStart } else { Kind::ToolEnd }, ts, None).unwrap();
+                event.call_id = Some(call_id.clone());
+                if start {
+                    event.tool = field("name");
+                    if let Some(name) = &event.tool {
+                        if self.tools.len() < 512 { self.tools.insert(call_id, name.clone()); }
+                    }
+                    let input = field(if typ == "function_call" { "arguments" } else { "input" });
+                    if event.tool.as_deref() == Some("apply_patch") {
+                        event.detail = input.as_deref().and_then(patch_path);
+                    }
+                    event.text = input.map(|s| bounded(&s));
+                } else {
+                    event.tool = self.tools.remove(&call_id);
+                    event.text = payload.get("output").and_then(output_text).map(|s| bounded(&s));
+                }
+                events.push(event);
+            }
+            Some("event_msg") if live && payload.get("type").and_then(Value::as_str) == Some("turn_aborted") => {
+                if self.id.is_some() {
+                    self.announce(ts, &mut events);
+                    if let Some(mut event) = self.event(Kind::TurnEnd, ts, None) {
+                        event.detail = Some("turn aborted".into());
+                        events.push(event);
+                    }
+                }
+            }
             Some("event_msg") if live && payload.get("type").and_then(Value::as_str) == Some("task_complete") => {
                 if self.id.is_some() {
                     self.announce(ts, &mut events);
@@ -102,6 +138,23 @@ impl Session {
             }
         }
     }
+}
+
+// Limits apply to characters, not bytes, so UTF-8 boundaries remain intact.
+fn bounded(text: &str) -> String { text.chars().take(4000).collect() }
+
+fn output_text(value: &Value) -> Option<String> {
+    if let Some(text) = value.as_str() { return Some(text.to_owned()); }
+    let parts = value.as_array()?;
+    let text = parts.iter().filter(|part| matches!(part.get("type").and_then(Value::as_str), Some("text" | "input_text")))
+        .filter_map(|part| part.get("text").and_then(Value::as_str)).collect::<Vec<_>>().join("\n");
+    if text.is_empty() { None } else { Some(text) }
+}
+
+fn patch_path(input: &str) -> Option<String> {
+    if !input.lines().next().is_some_and(|line| line == "*** Begin Patch") { return None; }
+    input.lines().find_map(|line| ["*** Add File: ", "*** Update File: ", "*** Delete File: "]
+        .iter().find_map(|prefix| line.strip_prefix(prefix)).filter(|path| !path.is_empty()).map(bounded))
 }
 
 struct Followed { cursor: Cursor, session: Session, last_len: u64 }
@@ -183,7 +236,10 @@ impl CodexWatcher {
             }
         }
         for mut event in pending {
-            if !self.capture_text.load(Ordering::Relaxed) { event.text = None; }
+            if !self.capture_text.load(Ordering::Relaxed) {
+                event.text = None;
+                if matches!(event.kind, Kind::ToolStart | Kind::ToolEnd) { event.detail = None; }
+            }
             (self.sink)(event);
         }
     }
