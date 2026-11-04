@@ -12,11 +12,24 @@ pub struct Session {
     pub id: String,
     pub cwd: Option<String>,
     pub parent: Option<String>,
+    #[serde(rename = "parentSessionId")]
+    pub parent_session_id: Option<String>,
     pub label: Option<String>,
     pub updated_ms: u64,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct Cursor { pub offset: usize, pub prefix_hash: u64 }
+pub struct Cursor { pub offset: usize, #[serde(with = "decimal_u64")] pub prefix_hash: u64 }
+
+mod decimal_u64 {
+    use serde::{Deserialize, Deserializer, Serializer};
+    pub fn serialize<S: Serializer>(value: &u64, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&value.to_string())
+    }
+    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<u64, D::Error> {
+        let value = String::deserialize(deserializer)?;
+        value.parse().map_err(serde::de::Error::custom)
+    }
+}
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Page { pub content: String, pub next: Option<Cursor>, pub eof: bool, pub warnings: Vec<String> }
 
@@ -50,6 +63,13 @@ fn header(path: &Path) -> Result<Value, String> {
     Ok(v)
 }
 fn optional(v: &Value, key: &str) -> Option<String> { v[key].as_str().map(crate::assistant::redact) }
+fn lexical(path: &Path) -> PathBuf {
+    let mut result = PathBuf::new();
+    for part in path.components() {
+        match part { std::path::Component::CurDir => {}, std::path::Component::ParentDir => { result.pop(); }, other => result.push(other.as_os_str()) }
+    }
+    result
+}
 
 impl TranscriptStore {
     pub fn new(roots: Vec<PathBuf>) -> Self { Self { roots } }
@@ -78,10 +98,24 @@ impl TranscriptStore {
     }
     pub fn list(&self) -> Result<Vec<Session>, String> {
         let mut sessions = Vec::new();
+        let mut paths = Vec::new();
         for path in self.files()? {
             let Ok(v) = header(&path) else { continue };
             let updated_ms = fs::metadata(&path).ok().and_then(|m| m.modified().ok()).and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map(|t| t.as_millis() as u64).unwrap_or(0);
-            sessions.push(Session { id: v["id"].as_str().unwrap().to_owned(), cwd: optional(&v, "cwd"), parent: optional(&v, "parentSession"), label: optional(&v, "name"), updated_ms });
+            let id = v["id"].as_str().unwrap().to_owned();
+            paths.push((Some(lexical(&path)), id.clone()));
+            sessions.push(Session { id, cwd: optional(&v, "cwd"), parent: optional(&v, "parentSession"), parent_session_id: None, label: optional(&v, "name"), updated_ms });
+        }
+        let ids: HashSet<_> = sessions.iter().map(|s| s.id.clone()).collect();
+        for (session, (child, _)) in sessions.iter_mut().zip(paths.iter()) {
+            if let Some(parent) = &session.parent {
+                if ids.contains(parent) { session.parent_session_id = Some(parent.clone()); }
+                else if let Some(child) = child {
+                    let candidate = lexical(&child.parent().unwrap_or(Path::new("")).join(parent));
+                    let matches: Vec<_> = paths.iter().filter(|(p, _)| p.as_ref().is_some_and(|p| *p == candidate)).collect();
+                    if matches.len() == 1 { session.parent_session_id = Some(matches[0].1.clone()); }
+                }
+            }
         }
         Ok(sessions)
     }

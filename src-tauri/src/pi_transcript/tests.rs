@@ -9,6 +9,33 @@ fn fixture() -> (PathBuf, PathBuf) {
 }
 fn line(file: &mut std::fs::File, value: Value) { writeln!(file, "{value}").unwrap(); }
 #[test]
+fn parent_path_must_match_the_actual_source_file() {
+    let (root, parent) = fixture();
+    let dir = root.join("child");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(&parent, "{\"type\":\"session\",\"id\":\"parent\"}\n").unwrap();
+    for (name, id, path) in [("good.jsonl", "good", "../synthetic.jsonl"), ("bad.jsonl", "bad", "../foreign/synthetic.jsonl")] {
+        std::fs::write(dir.join(name), format!("{}\n", serde_json::json!({"type":"session","id":id,"parentSession":path}))).unwrap();
+    }
+    std::fs::write(dir.join("absolute.jsonl"), format!("{}\n", serde_json::json!({"type":"session","id":"absolute","parentSession":parent.to_string_lossy()}))).unwrap();
+    let sessions = TranscriptStore::new(vec![root]).list().unwrap();
+    assert_eq!(sessions.iter().find(|s| s.id == "absolute").unwrap().parent_session_id.as_deref(), Some("parent"));
+    assert_eq!(sessions.iter().find(|s| s.id == "good").unwrap().parent_session_id.as_deref(), Some("parent"));
+    assert_eq!(sessions.iter().find(|s| s.id == "bad").unwrap().parent_session_id, None);
+}
+#[test]
+fn cursor_survives_javascript_json_roundtrip() {
+    let cursor = Cursor { offset: 42, prefix_hash: u64::MAX };
+    let json = serde_json::to_string(&cursor).unwrap();
+    let output = std::process::Command::new("node")
+        .args(["-e", "process.stdout.write(JSON.stringify(JSON.parse(process.argv[1])))", &json])
+        .output().unwrap();
+    assert!(output.status.success());
+    let returned: Cursor = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(returned.offset, cursor.offset);
+    assert_eq!(returned.prefix_hash, cursor.prefix_hash);
+}
+#[test]
 fn paging_retains_large_messages_and_results() {
     let (root, path) = fixture();
     let mut file = std::fs::File::create(&path).unwrap();
