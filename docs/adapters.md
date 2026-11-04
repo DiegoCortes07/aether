@@ -17,6 +17,10 @@
 
 El host de terminal de Aether controla únicamente sus terminales alojadas y aplica guardia de dueño; el mapa aportado indica scrollback de 1 MiB, 8 terminales vivas y 16 salidas, cola limitada a 400 líneas (100 para asistente). Una terminal externa no entrega automáticamente su buffer ni un canal de entrada a Aether: logs propios del agente, una integración explícita del dueño o ejecutar bajo el host son alternativas, no captura universal ni autorización para controlar procesos ajenos. Su comportamiento real de extremo a extremo no se probó en esta unidad.
 
+## Cuota y confianza (T8)
+
+AETHER recibe en su contexto una sección `Quota` acotada a 1.200 caracteres y ocho ventanas por agente. Solo describe lo que cada proveedor informó: fuente (`Claude Code status line`, `Codex app-server`, `Antigravity /usage`), etiqueta y duración de la ventana, porcentaje usado, reinicio, antigüedad de la lectura y confianza («informe del proveedor»). Si un agente o una ventana esperada no aparece, dice «sin datos», nunca 0 %. OpenCode no expone cuota de proveedor: sus cifras locales son gasto/uso, no cuota. El panel muestra la misma fuente y confianza, y el estado de Claude explica si espera la línea de estado o si está conectado sin límites informados. No se consultan credenciales ni se llama a un modelo para obtener estos datos.
+
 ## Archivo de evidencia de línea base (Fase 0, anterior a las correcciones)
 
 Este apartado conserva el diagnóstico inicial; no describe el estado actual del código. Las comprobaciones y correcciones posteriores están registradas por unidad más abajo. En particular, el JSON Pi ya se reparó y los lectores retenidos ya se contrastaron con fuentes reales.

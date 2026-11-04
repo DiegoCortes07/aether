@@ -467,6 +467,17 @@ pub fn run() {
             let aether = aether::Aether::new(assistant.clone(), monitor.clone(), Arc::new(move |event: &aether::AetherEvent| {
                 let _ = aether_handle.emit("aether://event", event);
             }));
+            {
+                let quota_usage = usage.clone();
+                let quota_status = claude_usage_status.clone();
+                let quota_opencode = opencode_usage.clone();
+                aether.set_quota_source(Arc::new(move || aether::quota::brief(
+                    &quota_usage.all(),
+                    &quota_status.lock().unwrap().clone(),
+                    &quota_opencode.lock().unwrap(),
+                    collector::now_ms(),
+                )));
+            }
             // Every session list from the host (spawn, exit, forget, reconnect) also replays the
             // history of hosted sessions, like the `term_list` command does.
             let to_ui = terminal::commands::tauri_sink(app.handle().clone());

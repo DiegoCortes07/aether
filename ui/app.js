@@ -1238,6 +1238,7 @@
       const head = el('div', 'u-head');
       head.append(el('b', '', meta.label));
       if (has && u.plan) head.append(el('span', 'u-plan', u.plan));
+      if (has && u.source) head.append(el('span', 'u-src', `${u.source} · informe del proveedor`));
       const fcs = has ? u.windows.map((w) => forecastFor(meta.id, w, now)) : [];
       const warn = fcs.find((f) => f && f.level === 'high');
       if (warn) {
@@ -1293,7 +1294,7 @@
           win.append(el('span', 'aeu-lbl', winLabel(w)), bar, el('span', 'aeu-pct', expired ? '—' : `${Math.round(w.usedPercent)}%`));
           if (reset) win.append(el('span', 'aeu-reset', `↻ ${reset}`));
           if (fc && fc.level === 'high') win.append(el('span', 'aeu-warn', '!'));
-          win.title = `${meta.label} · ${w.label} · ${expired ? 'ventana reiniciada' : `${Math.round(pct)}% usado · ${100 - Math.round(pct)}% restante`}${reset ? ` · reinicia en ${reset}` : ''}${fc ? ` · ${fc.text}` : ''}`;
+          win.title = `${meta.label} · ${w.label} · ${expired ? 'ventana reiniciada' : `${Math.round(pct)}% usado · ${100 - Math.round(pct)}% restante`}${reset ? ` · reinicia en ${reset}` : ''}${fc ? ` · ${fc.text}` : ''}${u.source ? ` · fuente: ${u.source} · informe del proveedor` : ''}`;
           sec.append(win);
         }
       }
@@ -1315,6 +1316,7 @@
       sec.style.setProperty('--hue', meta.hue);
       const head = el('div', 'u-head');
       head.append(el('b', '', meta.label), el('span', 'u-plan', u && u.plan ? u.plan : ''));
+      if (u && u.source) head.append(el('span', 'u-src', `${u.source} · informe del proveedor`));
       sec.append(head);
       if (meta.id === 'claude') {
         const state = claudeUsageStatus.state;

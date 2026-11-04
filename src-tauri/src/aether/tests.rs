@@ -92,11 +92,24 @@ fn msg_call(text: &str) -> String {
 
 #[test]
 fn world_labels_observation_gaps_instead_of_claiming_zero_or_full_history() {
-    let input=world::WorldInput{events:&[],terminals:&[],programs:&[],alerts:&[],settings:none(),roots:&[],audit:&[],memory:&[],now:1};
+    let input=world::WorldInput{events:&[],terminals:&[],programs:&[],alerts:&[],settings:none(),roots:&[],audit:&[],memory:&[],quota:"",now:1};
     let text=world::world_text(&input);
     assert!(text.contains("sin datos"));assert!(text.contains("source_coverage"));
     assert!(text.contains("observation window")&&text.contains("not lifetime"));
     assert!(text.contains("external terminal"));assert!(text.chars().count()<=9000);
+}
+
+#[test]
+fn quota_provider_reaches_the_world_and_missing_stays_sin_datos() {
+    let r = rig(&[], none());
+    let before = r.aether.world();
+    assert!(before.contains("## Quota") && before.contains("sin datos"), "no reports is sin datos");
+    assert!(!before.contains("0 %"), "absence is never zero");
+    r.aether.set_quota_source(Arc::new(|| "## Quota\nCodex · 5 hours: 37% usado · fuente: Codex app-server · confianza: informe del proveedor\n".to_owned()));
+    let after = r.aether.world();
+    assert!(after.contains("37% usado") && after.contains("fuente: Codex app-server"));
+    assert!(after.contains("confianza: informe del proveedor"));
+    assert!(!after.contains("este proceso no recibe informes"), "the provider replaces the default");
 }
 
 fn retained_fixture(r: &Rig, source: &str, child: bool, body: &str) {
