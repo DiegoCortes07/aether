@@ -1,0 +1,46 @@
+# AETHER retained-source tools
+
+AETHER can request the verified retained readers on demand; it does not load every conversation into every prompt. Tool results remain untrusted data and are not persisted as raw transcript pages in chat turns, Memory or audit events.
+
+## Tool calls
+
+Existing Pi callers are unchanged:
+
+```json
+{"tool":"session_list","args":{"skip":0,"limit":20}}
+{"tool":"session_read","args":{"sessionId":"pi-id","cursor":null,"pageChars":4000}}
+```
+
+Missing/null `source` or explicit `"pi"` uses the existing Pi reader, cursor, `skip` and `nextSkip` contract. Gentle Shell/Pi is a **source format**, not a model provider: a Claude or Codex model running inside Pi still uses `pi`.
+
+For native sources use `claude`, `codex`, `agy` or `opencode`:
+
+```json
+{"tool":"session_list","args":{"source":"claude","cursor":null,"limit":20}}
+{"tool":"session_read","args":{"source":"claude","sessionId":"native-id","actorId":null,"cursor":null,"pageChars":4000}}
+{"tool":"source_coverage","args":{}}
+```
+
+- Native lists return `next`; pass that value unchanged as `cursor`. They do not use `skip` (except zero). Read pages also return `next`/`eof`; never construct a cursor or carry it across sources/sessions/actors.
+- Claude subagents use the same session ID as their parent and a separate `actorId`. The other native readers reject actor selectors. Resolve native IDs through the source list; event ID prefixes are not native IDs.
+- No arbitrary filesystem paths, query URLs, HTTP methods or commands are accepted by these tools. Unknown sources or native argument fields fail rather than falling back to another source.
+- List limits and text page sizes shrink to the existing `tool_results` byte budget. JSON is serialized whole, never truncated or redacted after serialization. At most six model steps with three calls per step apply; unread pages are not evidence.
+- Missing/limited/error data is **sin datos**, not zero lifetime activity. Source availability is checked by the list/read result, not by the presence of a backend.
+
+## Verification
+
+Parent canned-provider tests observed RED (four new source-tool cases failed) then GREEN, preserving the legacy Pi calls and existing safety tests. The complete suite passed: 520 Rust tests (two live canaries ignored), 301 UI tests (12 skipped), and release build.
+
+Independent verification used the public production path `Assistant::complete → Aether::say → default source store → next canned-provider prompt`: four cases passed, including all sources, child selection, exact rejection messages, four-page Unicode/fence reconstruction, owned OpenCode shim GET arguments, unchanged fixture bytes and absence of raw tool pages in persisted turns/audit/emitted events. No model, private transcript or network request was used.
+
+The exact verified harness is retained at `src-tauri/tests/verification/aether_bridge_independent.rs` (SHA256 `a003353ab1c6b4c5ede087bb5d7c53f8dbd09fa7da2ea4ca8e98c6bab80fda9b`). It is deliberately standalone, not an automatic Cargo integration test: it changes its own isolated process environment and requires `BRIDGE_SCRATCH` with an owned `tmp` directory and `workspace/src-tauri/src/aether.rs` marker file. Compile it with `rustc --edition=2021 --test`, `-L dependency=<project>/src-tauri/target/debug/deps` and `--extern agent_radar_lib=<same directory>/libagent_radar_lib.rlib`; execute with `--test-threads=1`. Use a fresh scratch folder and a built matching library. Do not copy only part of the dependency tree, point it at a real home, or invoke real providers.
+
+## Coverage is not omniscience
+
+`source_coverage` reports **capabilities, not live evidence**. It does not inspect private sources or claim the observer is active. Pi/Claude/Codex/Antigravity files are bounded to 16 MiB; OpenCode CLI responses to 2 MiB/five seconds and 8,192 message pages. See `gentle-transcripts.md`, `native-transcripts.md` and `opencode-transcripts.md` for filtering, scan and cursor limits. Signatures, images and known sensitive outputs may be omitted; best-effort filtering cannot guarantee detection of every secret.
+
+Hilo and World describe the captured observation window, not all retained history. Pi child observer activation/nesting is still unverified with a new live child. Retained source files remain queryable where they exist even when no new events have arrived.
+
+Only AETHER-hosted target references are controllable under the existing Rust/I1 policy. External terminal buffers are not attached by these tools; retained command results are not a live terminal. OpenCode advertises provider-owned read-only shell/snapshot APIs, but they are not integrated or live-tested here. Other agents' ordinary consoles cannot be safely attached without ownership. No terminal write/kill, confirmation, autonomy or auditing rule changes.
+
+Git status/diff can expose project changes, but cannot attribute a concurrent edit to an agent merely by timestamp. This workspace itself contains independent user UI/research changes; the reader does not label them as agent-authored. No common git watcher is added, and it is not substituted for source evidence.

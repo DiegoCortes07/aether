@@ -35,20 +35,23 @@ pub struct Page { pub content: String, pub next: Option<Cursor>, pub eof: bool, 
 
 pub struct TranscriptStore { roots: Vec<PathBuf> }
 
-fn safe_id(id: &str) -> bool {
+/// Retained-source identifier guard; never accepts a filesystem path.
+pub fn safe_id(id: &str) -> bool {
     !id.is_empty() && id.len() <= 160 && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
 }
 fn hash(s: &str) -> u64 {
     s.bytes().fold(14695981039346656037u64, |h, b| (h ^ u64::from(b)).wrapping_mul(1099511628211))
 }
-fn regular(path: &Path) -> bool {
+/// Reject symbolic links and Windows reparse points before reading a known root.
+pub fn regular(path: &Path) -> bool {
     fs::symlink_metadata(path).map(|m| {
         #[cfg(windows)]
         { use std::os::windows::fs::MetadataExt; if m.file_attributes() & 0x400 != 0 { return false; } }
         !m.file_type().is_symlink()
     }).unwrap_or(false)
 }
-fn network(path: &Path) -> bool {
+/// Detect network paths, including canonical Windows UNC paths.
+pub fn network(path: &Path) -> bool {
     let p = path.to_string_lossy();
     let p = p.strip_prefix("\\\\?\\").unwrap_or(&p);
     p.starts_with("\\\\") || p.starts_with("//") || p.to_ascii_lowercase().starts_with("unc\\")
@@ -63,7 +66,8 @@ fn header(path: &Path) -> Result<Value, String> {
     Ok(v)
 }
 fn optional(v: &Value, key: &str) -> Option<String> { v[key].as_str().map(crate::assistant::redact) }
-fn lexical(path: &Path) -> PathBuf {
+/// Normalize components without granting access outside a caller's known roots.
+pub fn lexical(path: &Path) -> PathBuf {
     let mut result = PathBuf::new();
     for part in path.components() {
         match part { std::path::Component::CurDir => {}, std::path::Component::ParentDir => { result.pop(); }, other => result.push(other.as_os_str()) }
@@ -175,7 +179,8 @@ impl TranscriptStore {
         Ok(Page { content: text[offset..end].to_owned(), next: (!eof).then(|| Cursor { offset: end, prefix_hash: hash(&text[..end]) }), eof, warnings })
     }
 }
-fn sensitive(s: &str) -> bool {
+/// Best-effort sensitive tool-argument heuristic, not an access-control check.
+pub fn sensitive(s: &str) -> bool {
     let s = s.to_ascii_lowercase();
     [".env", "credentials", "id_rsa", "private_key", ".npmrc", ".netrc"].iter().any(|p| s.contains(p))
 }
@@ -185,7 +190,8 @@ fn sanitize_message(v: &Value) -> Value {
     Value::Object(m.iter().filter(|(k, _)| !matches!(k.to_ascii_lowercase().as_str(), "signature" | "thinkingsignature" | "provider" | "model" | "usage" | "headers" | "authorization" | "api_key" | "token"))
         .map(|(k, v)| (k.clone(), if k == "content" { sanitize_content(v) } else { sanitize_field(k, v) })).collect())
 }
-fn sanitize_content(v: &Value) -> Value {
+/// Filter parsed content blocks; tool payload containers remain ordinary data.
+pub fn sanitize_content(v: &Value) -> Value {
     let Some(blocks) = v.as_array() else { return sanitize(v); };
     Value::Array(blocks.iter().map(|block| {
         let Some(m) = block.as_object() else { return sanitize(block); };
@@ -195,7 +201,7 @@ fn sanitize_content(v: &Value) -> Value {
     }).collect())
 }
 // Ask the shared filter whether this key masks a value, without filtering serialized JSON.
-fn sanitize_field(key: &str, value: &Value) -> Value {
+pub fn sanitize_field(key: &str, value: &Value) -> Value {
     const PROBE: &str = "transcriptvalue";
     if !crate::assistant::redact(&format!("{key}: {PROBE}")).contains(PROBE) {
         mask_text_leaves(value)
@@ -211,7 +217,8 @@ fn mask_text_leaves(value: &Value) -> Value {
         _ => value.clone(),
     }
 }
-fn sanitize(v: &Value) -> Value {
+/// Filter parsed values before serialization, preserving containers and scalars.
+pub fn sanitize(v: &Value) -> Value {
     match v {
         Value::Array(a) => Value::Array(a.iter().map(sanitize).collect()),
         Value::Object(m) => Value::Object(m.iter().map(|(k, v)| (k.clone(), sanitize_field(k, v))).collect()),

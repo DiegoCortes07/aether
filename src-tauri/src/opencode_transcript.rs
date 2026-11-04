@@ -1,0 +1,155 @@
+//! Read-only OpenCode v2 retained messages, not the compacted live context.
+use crate::{opencode_process, pi_transcript};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::{process::Command, sync::atomic::AtomicBool, time::Duration};
+
+const CAP: usize = 2 * 1024 * 1024;
+const MAX_PAGES: usize = 8192;
+type Getter = dyn Fn(&str) -> Result<Value, String> + Send + Sync;
+pub struct OpenCodeTranscriptStore { get: Box<Getter> }
+#[derive(Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Cursor {
+    source: String, kind: String, session_id: String, page: Option<String>,
+    offset: usize, prefix_hash: String, message_id: String, pages: usize, recent: Vec<String>,
+}
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ListCursor { source: String, kind: String, page: String }
+fn token(s: &str, max: usize) -> bool {
+    !s.is_empty() && s.len() <= max && s.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'-')
+}
+fn hash(s: &str) -> String {
+    format!("{:016x}", s.bytes().fold(14695981039346656037u64, |h,b| (h ^ u64::from(b)).wrapping_mul(1099511628211)))
+}
+fn next(v: &Value) -> Result<Option<String>, String> {
+    match v.get("cursor").and_then(|c| c.get("next")) {
+        Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) if token(s,4096) => Ok(Some(s.clone())),
+        _ => Err("invalid provider pagination".into()),
+    }
+}
+fn rows(v: &Value) -> Result<&Vec<Value>, String> { v["data"].as_array().ok_or_else(|| "invalid provider records".into()) }
+fn unavailable(list: bool) -> Value {
+    let mut out=json!({"source":"opencode","state":"unavailable","next":null,"warnings":["sin datos: OpenCode retained source unavailable or exceeds read limits"]});
+    if list {out["sessions"]=json!([]);} else {out["content"]=json!("");out["eof"]=json!(false);}
+    out
+}
+impl Default for OpenCodeTranscriptStore { fn default() -> Self { Self::with_get(cli_get) } }
+impl OpenCodeTranscriptStore {
+    pub fn with_get<F>(get: F) -> Self where F: Fn(&str) -> Result<Value,String> + Send + Sync + 'static { Self {get:Box::new(get)} }
+    fn fetch(&self, uri: &str) -> Result<Value,String> {
+        let value=(self.get)(uri)?;
+        if value.to_string().len()>CAP {return Err("provider response exceeds read limit".into());}
+        Ok(value)
+    }
+    pub fn list(&self, cursor: Option<Value>, limit: usize) -> Result<Value,String> {
+        if !(1..=50).contains(&limit) {return Err("invalid list limit".into());}
+        let page=match cursor {
+            None=>None,
+            Some(v)=>{let c:ListCursor=serde_json::from_value(v).map_err(|_|"invalid list cursor")?;
+                if c.source!="opencode" || c.kind!="list" || !token(&c.page,4096) {return Err("invalid list cursor".into());} Some(c.page)}
+        };
+        let uri=format!("/api/session?limit={limit}{}",page.as_ref().map(|p|format!("&cursor={p}")).unwrap_or_default());
+        let v=match self.fetch(&uri) {Ok(v)=>v,Err(_)=>return Ok(unavailable(true))};
+        let records=rows(&v)?;let following=next(&v)?;
+        if records.len()>limit || (records.is_empty() && following.is_some()) || (following.is_some() && following==page) {return Err("nonprogressing provider pagination".into());}
+        let mut sessions=Vec::new();
+        for r in records {
+            let id=r["id"].as_str().filter(|s|token(s,128)).ok_or("invalid provider session")?;
+            let mut row=json!({"source":"opencode","id":id});
+            for (from,to) in [("title","title"),("directory","cwd")] {
+                if let Some(s)=r[from].as_str() {row[to]=pi_transcript::sanitize(&json!(s.chars().take(500).collect::<String>()));}
+            }
+            if let Some(parent)=r["parentID"].as_str().filter(|s|token(s,128)) {row["parentSessionId"]=json!(parent);}
+            sessions.push(row);
+        }
+        let continuation=following.map(|page|json!(ListCursor{source:"opencode".into(),kind:"list".into(),page}));
+        Ok(json!({"source":"opencode","state":if sessions.is_empty(){"empty"}else{"available"},"sessions":sessions,"next":continuation,"warnings":[]}))
+    }
+    pub fn read(&self, session_id: &str, cursor: Option<Value>, page_chars: usize) -> Result<Value,String> {
+        if !token(session_id,128) || !(1..=16384).contains(&page_chars) {return Err("invalid session or page size".into());}
+        let mut c=match cursor {
+            None=>Cursor{source:"opencode".into(),kind:"read".into(),session_id:session_id.into(),prefix_hash:hash(""),..Cursor::default()},
+            Some(v)=>serde_json::from_value(v).map_err(|_|"invalid read cursor")?,
+        };
+        if c.source!="opencode" || c.kind!="read" || c.session_id!=session_id || c.pages>=MAX_PAGES || c.recent.len()>8
+            || c.recent.iter().any(|s| s.len()!=16 || !s.bytes().all(|b|b.is_ascii_hexdigit()))
+            || c.page.as_ref().is_some_and(|p|!token(p,4096)) || c.offset>CAP
+            || c.prefix_hash.len()!=16 || !c.prefix_hash.bytes().all(|b|b.is_ascii_hexdigit())
+            || (!c.message_id.is_empty() && !token(&c.message_id,128)) {return Err("invalid read cursor".into());}
+        let query=c.page.as_ref().map(|p|format!("cursor={p}")).unwrap_or_else(||"order=asc".into());
+        let v=match self.fetch(&format!("/api/session/{session_id}/message?limit=1&{query}")) {Ok(v)=>v,Err(_)=>return Ok(unavailable(false))};
+        let records=rows(&v)?;let following=next(&v)?;
+        if records.is_empty() {
+            if following.is_some() || c.offset!=0 || !c.message_id.is_empty() {return Err("invalid or stale provider page".into());}
+            // OpenCode can end a non-empty history with an empty page after a next cursor.
+            let state=if c.pages==0 {"empty"} else {"available"};
+            return Ok(json!({"source":"opencode","sessionId":session_id,"state":state,"content":"","next":null,"eof":true,"warnings":[]}));
+        }
+        if records.len()!=1 || (following.is_some() && following==c.page) {return Err("nonprogressing provider pagination".into());}
+        let record=&records[0];
+        let id=record["id"].as_str().filter(|s|token(s,128)).ok_or("invalid provider message")?;
+        if !c.message_id.is_empty() && c.message_id!=id {return Err("stale provider message".into());}
+        if c.recent.contains(&hash(id)) {return Err("repeated provider message".into());}
+        let text=format!("{}\n",filter_message(record));
+        if c.offset>text.len() || !text.is_char_boundary(c.offset) || hash(&text[..c.offset])!=c.prefix_hash {return Err("invalid or stale cursor".into());}
+        let end=text[c.offset..].char_indices().nth(page_chars).map_or(text.len(),|(i,_)|c.offset+i);
+        let content=text[c.offset..end].to_owned();let finished=end==text.len();let eof=finished && following.is_none();
+        if finished {
+            let fingerprint=hash(id);
+            c.recent.push(fingerprint);if c.recent.len()>8 {c.recent.remove(0);}
+            c.pages+=1;c.page=following;c.offset=0;c.prefix_hash=hash("");c.message_id=String::new();
+        } else {c.offset=end;c.prefix_hash=hash(&text[..end]);c.message_id=id.into();}
+        Ok(json!({"source":"opencode","sessionId":session_id,"order":"asc","state":"available","content":content,
+            "next":if eof{Value::Null}else{json!(c)},"eof":eof,"warnings":["filtered retained text; opaque replay/image fields omitted; bounded to 8192 provider pages"]}))
+    }
+}
+// Only known envelope replay/image fields are removed; ordinary tool data is not metadata.
+fn filter_message(record: &Value) -> Value {
+    let mut out=pi_transcript::sanitize(record);
+    if let (Some(original),Some(parts))=(record["content"].as_array(),out.get_mut("content").and_then(Value::as_array_mut)) {
+        for (raw,part) in original.iter().zip(parts.iter_mut()) {
+            match raw["type"].as_str() {
+                Some("image") => {*part=json!("[image omitted]");},
+                Some("reasoning" | "thinking")=>{if let Some(m)=part.as_object_mut(){for key in ["signature","thinkingSignature","encrypted_content"]{m.remove(key);}}},
+                Some("tool")=>{
+                    let input=&raw["state"]["input"];
+                    if pi_transcript::sensitive(&input.to_string()) {
+                        if let Some(state)=part.get_mut("state").and_then(Value::as_object_mut){for key in ["content","output","error"] {if state.contains_key(key){state.insert(key.into(),json!("[sensitive tool result withheld]"));}}}
+                    } else if let Some(content)=raw["state"].get("content") {part["state"]["content"]=pi_transcript::sanitize_content(content);}
+                },_=>{}
+            }
+        }
+    }
+    out
+}
+/// URI input is private to the typed store; this validates again before the CLI boundary.
+fn cli_get(uri: &str) -> Result<Value,String> {
+    let command=command(uri)?;
+    let bytes=opencode_process::run(command,&AtomicBool::new(false),Duration::from_secs(5),CAP).map_err(|_|"OpenCode GET unavailable")?;
+    serde_json::from_slice(&bytes).map_err(|_|"invalid OpenCode JSON".into())
+}
+pub fn command(uri: &str) -> Result<Command,String> {
+    let (path,query)=uri.split_once('?').ok_or("invalid GET route")?;
+    let session_route=path=="/api/session";
+    if !session_route {
+        let id=path.strip_prefix("/api/session/").and_then(|p|p.strip_suffix("/message")).filter(|s|token(s,128)).ok_or("invalid GET route")?;
+        let _=id;
+    }
+    let fields:Vec<_>=query.split('&').collect();
+    let limit=fields.first().and_then(|s|s.strip_prefix("limit=")).and_then(|s|s.parse::<usize>().ok()).ok_or("invalid GET limit")?;
+    if !(1..=if session_route{50}else{1}).contains(&limit) || fields.len()>2 {return Err("invalid GET limit".into());}
+    if let Some(field)=fields.get(1) {
+        if let Some(cursor)=field.strip_prefix("cursor=") {if !token(cursor,4096){return Err("invalid GET cursor".into());}}
+        else if session_route || *field!="order=asc" {return Err("invalid GET query".into());}
+    } else if !session_route {return Err("missing GET order or cursor".into());}
+    // Reject alternative numeric syntax before interpolation into cmd.exe.
+    if fields[0]!=format!("limit={limit}") {return Err("invalid GET limit".into());}
+    #[cfg(windows)] {
+        use std::os::windows::process::CommandExt;
+        let mut cmd=Command::new("cmd.exe");cmd.args(["/d","/s","/c"]).raw_arg(format!("\"opencode.cmd api GET \"{uri}\"\""));Ok(cmd)
+    }
+    #[cfg(not(windows))] {let mut cmd=Command::new("opencode");cmd.args(["api","GET",uri]);Ok(cmd)}
+}
