@@ -23,6 +23,8 @@ pub enum Kind {
     ModelCall,
     #[serde(rename = "message")]
     Message,
+    #[serde(rename = "observation")]
+    Observation,
     #[serde(rename = "tool.start")]
     ToolStart,
     #[serde(rename = "tool.end")]

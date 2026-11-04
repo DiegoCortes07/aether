@@ -26,6 +26,33 @@ fn opencode_tool_events_reach_public_sink_without_private_parts_or_replay() {
 }
 
 #[test]
+fn agy_watcher_rechecks_capture_for_queued_generic_events() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../.tmp/native-activity").join(uuid::Uuid::new_v4().to_string());
+    let path = root.join("fixture/.system_generated/logs/transcript.jsonl");
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(&path, "").unwrap();
+    let capture = Arc::new(AtomicBool::new(true));
+    let gate = capture.clone();
+    let events = Arc::new(Mutex::new(Vec::<AgentEvent>::new()));
+    let copy = events.clone();
+    let watcher = AgyWatcher::new(Arc::new(move |e| {
+        if e.kind == Kind::Prompt { gate.store(false, Ordering::SeqCst); }
+        copy.lock().unwrap().push(e);
+    }), capture, vec![root]);
+    let mut file = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
+    for row in [
+        json!({"step_index":1,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","content":"prompt"}),
+        json!({"step_index":2,"source":"MODEL","type":"GENERIC","status":"DONE","content":"hidden output"}),
+        json!({"step_index":3,"source":"MODEL","type":"GENERIC","status":"ERROR","content":"hidden error"}),
+    ] { writeln!(file, "{row}").unwrap(); }
+    watcher.follow_once(); watcher.follow_once();
+    let events = events.lock().unwrap();
+    assert_eq!(events.iter().map(|e| e.kind).collect::<Vec<_>>(), vec![Kind::Prompt, Kind::Observation, Kind::Error]);
+    assert_eq!(events[0].text.as_deref(), Some("prompt"));
+    assert!(events[1..].iter().all(|e| e.text.is_none() && e.call_id.is_none() && e.tool.is_none() && e.tokens.is_none()));
+}
+
+#[test]
 fn native_watchers_share_store_and_public_ui_events() {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../.tmp/native-activity");
     std::fs::create_dir_all(&root).unwrap();
@@ -71,6 +98,16 @@ fn native_watchers_share_store_and_public_ui_events() {
     assert!(events.iter().filter(|e| e.agent == Agent::Opencode && e.kind == Kind::ModelCall).all(|e| e.model.as_deref() == Some("provider/oc-model")));
     let raw = serde_json::to_string(&events).unwrap();
     assert!(!raw.contains("SECRET") && !raw.contains("HISTORY"));
+    // Feed synthetic GENERIC records through the actual watcher for the UI fixture.
+    capture.store(true, Ordering::SeqCst);
+    writeln!(file, "{}", json!({"step_index":8,"source":"MODEL","type":"GENERIC","status":"DONE","content":"<b>literal</b>"})).unwrap();
+    writeln!(file, "{}", json!({"step_index":9,"source":"MODEL","type":"GENERIC","status":"ERROR","content":"<img src=x onerror=alert(1)>"})).unwrap();
+    agy.follow_once(); agy.follow_once();
+    let observed = store.snapshot();
+    assert_eq!(observed.len(), 23);
+    assert_eq!(observed[21].kind, Kind::Observation);
+    assert_eq!(observed[22].kind, Kind::Error);
+    assert!(observed[21..].iter().all(|e| e.call_id.is_none() && e.tool.is_none() && e.tokens.is_none()));
     // Preservation: existing collector/Pi/Codex events use this very same callback.
     let mut existing = AgentEvent::new(Agent::Agy, "agy:same", 1, Kind::Message);
     existing.source = Some("gentle-shell".into()); existing.model = Some("google/pi-model".into());

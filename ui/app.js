@@ -417,6 +417,9 @@
         pushItem(a, { type: 'message', ts: ev.ts, text: ev.text, detail: ev.detail, details: ev.detail ? [ev.detail] : [], sub: !!ev.actor, model: ev.model, effort: ev.effort || s.hookEffort, tool: ev.tool, req: isRequest, count: 1 });
         break;
       }
+      case 'observation':
+        pushItem(a, { type: 'observation', ts: ev.ts, text: ev.text, detail: ev.detail, source: ev.source });
+        break;
       case 'tool.start': case 'subagent.start': {
         const isSub = ev.kind === 'subagent.start';
         const it = pushItem(a, {
@@ -464,7 +467,12 @@
         s.turnStart = null; // a second Stop for the same prompt must not count twice
         break;
       }
-      case 'error': pushItem(a, { type: 'error', ts: ev.ts }); break;
+      case 'error':
+        pushItem(a, { type: 'error', ts: ev.ts });
+        if (ev.source === 'Antigravity CLI' && ev.detail?.startsWith('GENERIC ERROR')) {
+          pushItem(a, { type: 'observation', ts: ev.ts, text: ev.text, detail: ev.detail, source: ev.source });
+        }
+        break;
       default: break;
     }
   }
@@ -597,7 +605,7 @@
       }
       if (it.actor && (!cur.actor || cur.actor === 'subagent')) cur.actor = it.actor; // a specific kind beats the generic one
       itemGroup.set(it.id, cur.id);
-      if (it.type === 'message') {
+      if (it.type === 'message' || it.type === 'observation') {
         cur.msgs.push(it);
         if (it.req && it.tool) cur.touched.push(it);
       }
@@ -756,7 +764,7 @@
     if (g.tools.some((t) => t.status === 'error') || g.failed) meta.push('falló');
     if (meta.length) line.append(el('span', 'sc-turn-m', meta.join(' · ')));
     sum.append(line);
-    const reply = [...g.msgs].reverse().find((m) => m.text && !m.req)?.text;
+    const reply = [...g.msgs].reverse().find((m) => m.type === 'message' && m.text && !m.req)?.text;
     if (reply) sum.append(el('span', 'sc-turn-r', promptPreview(reply, 120)));
     d.append(sum);
     body(d);
@@ -1419,6 +1427,14 @@
     function chip(text, cls) { return el('span', 'chip' + (cls ? ' ' + cls : ''), text); }
 
     function messageNode(m) {
+      if (m.type === 'observation') {
+        const box = el('div', 'tmsg step-observation');
+        box.append(el('div', 'sc-label', 'Observación de paso (sin correlación de herramienta)'));
+        box.append(el('div', 'sc-label', `${m.source || 'Antigravity CLI'} · ${m.detail || ''}`));
+        if (m.text) box.append(el('pre', '', m.text));
+        else box.append(el('p', 'sc-none', 'Sin texto capturado'));
+        return box;
+      }
       if (m.req) return requestNode(m);
       let box = messageNodes.get(m.id);
       if (!box) {
@@ -1570,7 +1586,7 @@
         if (c.subs.length) for (const sub of c.subs) subs.append(disclosure(sub, false));
         else subs.append(el('p', 'sc-none', 'No se observaron subagentes'));
         const files = touchedFiles(c.own, c.subs);
-        const reply = [...(last?.msgs || [])].reverse().find(m => m.text && !m.req)?.text;
+        const reply = [...(last?.msgs || [])].reverse().find(m => m.type === 'message' && m.text && !m.req)?.text;
         const previews = [
           [sent, last?.prompt?.text ? promptPreview(last.prompt.text) : `${c.own.length} turnos`],
           [resp, reply ? promptPreview(reply, 120) : (cardState(c) === 'waiting' ? 'Te necesita' : 'Sin respuesta observada')],
@@ -1627,7 +1643,7 @@
         summary.replaceChildren(heading, el('span', 'thread-child-identity', identity));
         const note = childNote(c);
         if (note) summary.append(el('span', 'thread-child-note', note));
-        const lastText = [...c.own].reverse().flatMap(g => [...g.msgs].reverse()).find(m => m.text)?.text;
+        const lastText = [...c.own].reverse().flatMap(g => [...g.msgs].reverse()).find(m => m.type === 'message' && m.text)?.text;
         if (lastText) summary.append(el('span', 'thread-child-last', promptPreview(lastText, 100)));
         child.replaceChildren(summary, actionsRow(cardInfo(c, cardState(c))));
         openers.push(['c', c.key]);
@@ -1647,7 +1663,7 @@
         card.className += c.own.length && c.subs.length ? ' thread-session' : ' thread-entry';
         if (density === 'collapse' && !cardMinimizeChoices.has(c.key)) minimizedCards.add(c.key);
         card.append(cardHead(c, cardHeads));
-        const lastReply = [...c.own].reverse().flatMap(g => [...g.msgs].reverse()).find(m => m.text && !m.req)?.text;
+        const lastReply = [...c.own].reverse().flatMap(g => [...g.msgs].reverse()).find(m => m.type === 'message' && m.text && !m.req)?.text;
         const files = touchedFiles(c.own, c.subs);
         const preview = el('div', 'sc-card-preview', `${promptPreview(lastReply || c.own[c.own.length - 1]?.prompt?.text || 'Sin respuesta observada', 120)} · ${files.write.length + files.read.length} archivos · ${c.subs.length} subagentes`);
         preview.hidden = !minimizedCards.has(c.key);

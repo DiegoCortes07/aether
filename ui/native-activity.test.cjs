@@ -4,11 +4,13 @@ const { readFileSync } = require('node:fs');
 const vm = require('node:vm');
 
 class Element {
-  constructor() {
+  constructor(tagName = '') {
+    this.tagName = tagName.toLowerCase();
     this.children = []; this.dataset = {}; this.style = { setProperty() {} };
     this.classList = { add() {}, remove() {} }; this.handlers = {};
     this.scrollHeight = this.scrollTop = this.clientHeight = 0;
   }
+  set innerHTML(_) { throw new Error('innerHTML is forbidden in this test'); }
   set textContent(s) { this.text = String(s); this.children = []; }
   get textContent() { return (this.text || '') + this.children.map(n => n.textContent).join(''); }
   remove() { if (this.parentNode) this.parentNode.children = this.parentNode.children.filter(n => n !== this); }
@@ -28,7 +30,9 @@ test('Rust native watchers -> shared EventStore/emitter -> public Thread, includ
   // Required producer: cargo test --offline --manifest-path src-tauri/Cargo.toml.
   // No handwritten JS activity payloads: this file is emitted by the real Rust watchers.
   const events = JSON.parse(readFileSync('.tmp/native-activity/events.json', 'utf8'));
-  assert.equal(events.length, 22);
+  assert.equal(events.length, 24);
+  assert.deepEqual(events.slice(21, 23).map(e => e.kind), ['observation', 'error']);
+  assert.ok(events.slice(21, 23).every(e => !e.callId && !e.tool && !e.tokens));
   const ids = Object.fromEntries(['view', 'usage', 'usage-pop', 'theme', 'pause', 'clear', 'collector'].map(k => [k, new Element()]));
   const listeners = new Map(), timers = [];
   // Freeze elapsed labels: snapshot overlap must test duplication, not a clock tick.
@@ -39,7 +43,7 @@ test('Rust native watchers -> shared EventStore/emitter -> public Thread, includ
   };
   const document = {
     body: new Element(), documentElement: new Element(), getElementById: k => ids[k],
-    createElement: () => new Element(), createTextNode: s => { const n = new Element(); n.textContent = s; return n; },
+    createElement: tag => new Element(tag), createTextNode: s => { const n = new Element(); n.textContent = s; return n; },
     querySelectorAll: () => [], addEventListener() {},
   };
   vm.runInNewContext(readFileSync('ui/app.js', 'utf8'), {
@@ -64,6 +68,19 @@ test('Rust native watchers -> shared EventStore/emitter -> public Thread, includ
   const pi = chats.find(c => c.textContent.includes('Pi reply'));
   assert.notEqual(agy, pi); assert.notEqual(agy, oc);
   assert.doesNotMatch(agy.textContent, /oc-model|pi-model|Pi reply/);
+  assert.match(text, /Observación de paso \(sin correlación de herramienta\)/);
+  assert.match(text, /GENERIC DONE/);
+  assert.match(text, /GENERIC ERROR/);
+  assert.ok(text.includes('<b>literal</b>'));
+  assert.ok(text.includes('<img src=x onerror=alert(1)>'));
+  const observations = ids.view.querySelectorAll('.step-observation');
+  assert.equal(observations.length, 2);
+  assert.ok(observations.every(o => o.textContent.includes('Antigravity CLI') && o.textContent.includes('tool correlation unknown')));
+  for (const cls of ['.sc-turn-r', '.sc-card-preview', '.thread-child-last', '.message-summary']) {
+    assert.ok(ids.view.querySelectorAll(cls).every(n => !n.textContent.includes('<b>literal</b>') && !n.textContent.includes('<img src=x onerror=alert(1)>')), 'observations must not be presented as assistant answers');
+  }
+  const descendants = n => [n, ...n.children.flatMap(descendants)];
+  assert.ok(observations.flatMap(descendants).every(n => n.tagName !== 'b' && n.tagName !== 'img'), 'markup must not create elements');
   assert.match(oc.textContent, /oc-model/); assert.match(pi.textContent, /pi-model/);
   for (const payload of events) { listeners.get('agent-event')({ payload }); flush(); }
   assert.equal(ids.view.textContent, text, 'snapshot/event overlap must not duplicate Thread content');

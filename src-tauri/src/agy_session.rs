@@ -144,13 +144,12 @@ impl AgyParser {
         let error = v["status"] == "ERROR";
         let done = v["status"] == "DONE";
 
-        // Parent GENERIC tool result that registers a newly spawned subagent's conversationId.
-        if done && v["source"] == "MODEL" && v["type"] == "GENERIC" {
+        let generic = v["source"] == "MODEL" && v["type"] == "GENERIC";
+        // Do not register stale or duplicate creation records before the normal dedupe guard.
+        if done && generic && !self.seen.contains(&step) && !self.floor.is_some_and(|f| step <= f) {
             if let Some(content) = v["content"].as_str() {
                 if let Some((child_id, project)) = parse_created_subagent(content) {
                     if child_id != self.conversation && !self.seen.contains(&step) {
-                        self.seen.insert(step);
-                        if self.seen.len() > 8192 { self.floor = self.seen.pop_first(); }
                         let pending = if !self.pending_spawns.is_empty() {
                             Some(self.pending_spawns.remove(0))
                         } else {
@@ -178,9 +177,6 @@ impl AgyParser {
                         }
                     }
                 }
-            }
-            if !error {
-                return vec![];
             }
         }
 
@@ -223,7 +219,7 @@ impl AgyParser {
             }
         }
         let response = v["source"] == "MODEL" && v["type"] == "PLANNER_RESPONSE";
-        if (!error && (!done || (!user && !response)))
+        if (!error && (!done || (!user && !response && !generic)))
             || self.floor.is_some_and(|f| step <= f) || !self.seen.insert(step) { return vec![]; }
         if self.seen.len() > 8192 { self.floor = self.seen.pop_first(); }
         let ts = v["created_at"].as_str().and_then(parse_iso_ms).unwrap_or(now);
@@ -258,7 +254,14 @@ impl AgyParser {
         };
         if error {
             let mut e = make_event(self, Kind::Error, "error");
-            e.detail = Some("Native transcript record reported ERROR".into());
+            e.detail = Some(if generic { "GENERIC ERROR; tool correlation unknown" } else { "Native transcript record reported ERROR" }.into());
+            if generic && capture { e.text = v["content"].as_str().map(|s| cap(s, 4000)); }
+            return vec![e];
+        }
+        if generic {
+            let mut e = make_event(self, Kind::Observation, "observation");
+            e.detail = Some("GENERIC DONE; tool correlation unknown".into());
+            if capture { e.text = v["content"].as_str().map(|s| cap(s, 4000)); }
             return vec![e];
         }
         let mut out = Vec::new();
@@ -502,6 +505,60 @@ mod tests {
     pub const USER: &str = r#"{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":"2026-11-02T03:00:00Z","content":"synthetic prompt"}"#;
     pub const RESPONSE: &str = r#"{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","input_tokens":1,"cache_read_tokens":0,"output_tokens":2,"content":"synthetic response","thinking":"SECRET_THINKING","tool_calls":[{"name":"run_command","args":{"CommandLine":"SECRET_ARGS"}}]}"#;
     #[test]
+    fn agy_generic_observation_body_and_error_capture() {
+        for capture in [false, true] {
+            let mut p = AgyParser::new("synthetic");
+            let record = |step, status, body: &str| serde_json::json!({"step_index":step,"source":"MODEL","type":"GENERIC","status":status,"content":body,"thinking":"SECRET"}).to_string();
+            assert!(p.parse_line(&record(1, "RUNNING", "partial"), 1, capture).is_empty());
+            assert!(p.parse_line(&record(1, "UNKNOWN", "partial"), 1, capture).is_empty());
+            let done = p.parse_line(&record(1, "DONE", "<synthetic>"), 2, capture);
+            assert_eq!(done.len(), 1);
+            assert_eq!(serde_json::to_value(&done[0]).unwrap()["kind"], "observation");
+            assert_eq!(done[0].text.as_deref(), capture.then_some("<synthetic>"));
+            assert!(done[0].tool.is_none() && done[0].call_id.is_none() && done[0].tokens.is_none());
+            assert!(p.parse_line(&record(1, "DONE", "again"), 3, capture).is_empty());
+            let error = p.parse_line(&record(2, "ERROR", "failure body"), 4, capture);
+            assert_eq!(error.len(), 1);
+            assert_eq!(error[0].kind, Kind::Error);
+            assert_eq!(error[0].text.as_deref(), capture.then_some("failure body"));
+            assert!(!serde_json::to_string(&error).unwrap().contains("SECRET"));
+        }
+    }
+
+    #[test]
+    fn agy_generic_error_preserves_error_kind_and_captured_body() {
+        let line = r#"{"step_index":1,"source":"MODEL","type":"GENERIC","status":"ERROR","content":"synthetic error"}"#;
+        for capture in [false, true] {
+            let events = AgyParser::new("error").parse_line(line, 1, capture);
+            assert_eq!(events.len(), 1);
+            assert_eq!(events[0].kind, Kind::Error);
+            assert_eq!(events[0].text.as_deref(), capture.then_some("synthetic error"));
+            assert!(events[0].tool.is_none() && events[0].call_id.is_none());
+        }
+    }
+
+    #[test]
+    fn agy_generic_limits_pending_final_and_floor() {
+        let record = |step, status, content: &str| serde_json::json!({"step_index":step,"source":"MODEL","type":"GENERIC","status":status,"content":content}).to_string();
+        let mut p = AgyParser::new("limits");
+        for status in ["RUNNING", "UNKNOWN"] { assert!(p.parse_line(&record(1, status, "partial"), 1, true).is_empty()); }
+        let long = "🦀".repeat(4001);
+        let done = p.parse_line(&record(1, "DONE", &long), 2, true);
+        assert_eq!(done[0].text.as_ref().unwrap().chars().count(), 4000);
+        assert!(done[0].text.as_ref().unwrap().ends_with('…'));
+        assert!(p.parse_line(&record(2, "RUNNING", "partial"), 3, true).is_empty());
+        let error = p.parse_line(&record(2, "ERROR", &long), 4, true);
+        assert_eq!(error[0].kind, Kind::Error);
+        assert_eq!(error[0].text.as_ref().unwrap().chars().count(), 4000);
+        assert!(p.parse_line(&record(2, "DONE", "late"), 5, true).is_empty());
+        for step in 3..=8194 { assert_eq!(p.parse_line(&record(step, "DONE", "x"), 6, true).len(), 1); }
+        assert!(p.parse_line(&record(1, "DONE", "stale"), 7, true).is_empty());
+        assert!(p.parse_line(&record(2, "ERROR", "stale"), 7, true).is_empty());
+        assert!(p.parse_line(&record(3, "DONE", "duplicate"), 7, true).is_empty());
+        assert_eq!(p.parse_line(&record(8195, "DONE", "new"), 8, true).len(), 1);
+    }
+
+    #[test]
     fn agy_prompt_displays_user_request_without_native_metadata() {
         let envelope = "<USER_REQUEST>\ngimena te amo, no quieres ser mi novia?\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nThe current local time is: 2026-11-02T09:44:45-03:00.\n</ADDITIONAL_METADATA>";
         let record = |text: &str| serde_json::json!({"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","content":text}).to_string();
@@ -575,13 +632,13 @@ mod tests {
     #[test]
     fn agy_parser_rejects_unverified_records_caps_text_and_reports_errors() {
         let mut p = AgyParser::new("x");
-        for line in ["garbage", r#"{"step_index":0,"type":"GENERIC","source":"MODEL","status":"DONE","content":"private"}"#, r#"{"step_index":1,"type":"SYSTEM_MESSAGE","source":"SYSTEM","status":"DONE","content":"private"}"#, r#"{"step_index":2,"type":"PLANNER_RESPONSE","source":"MODEL","status":"RUNNING"}"#] {
+        for line in ["garbage", r#"{"step_index":1,"type":"SYSTEM_MESSAGE","source":"SYSTEM","status":"DONE","content":"private"}"#, r#"{"step_index":2,"type":"PLANNER_RESPONSE","source":"MODEL","status":"RUNNING"}"#] {
             assert!(p.parse_line(line, 1, true).is_empty());
         }
         let error = p.parse_line(r#"{"step_index":3,"source":"MODEL","type":"GENERIC","status":"ERROR","content":"private"}"#, 1, true);
         assert_eq!(error.len(), 1);
         assert_eq!(error[0].kind, Kind::Error);
-        assert!(error[0].text.is_none());
+        assert_eq!(error[0].text.as_deref(), Some("private"));
         let line = serde_json::json!({"step_index":4,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","content":"é".repeat(5000)}).to_string();
         assert!(p.parse_line(&line, 1, true)[1].text.as_ref().unwrap().chars().count() <= 4001);
         assert!(p.parse_line(&"x".repeat(1024 * 1024 + 1), 1, true).is_empty());
@@ -615,7 +672,10 @@ mod tests {
             "status": "DONE",
             "content": "Created At: 2026-11-02T23:49:35-03:00\nCompleted At: 2026-11-02T23:49:37-03:00\nCreated the following subagent:\n{\n  \"conversationId\":  \"child-uuid\",\n  \"logAbsoluteUri\":  \"file:///C:/Users/diego/.gemini/antigravity-cli/brain/child-uuid/.system_generated/logs/transcript.jsonl\",\n  \"workspaceUris\":  [\n    \"file:///C:/Users/diego/agent-radar\"\n  ]\n}\nThe subagent will send you a message when it has completed its task."
         }).to_string();
-        assert!(parent.parse_line(&created, 12, true).is_empty(), "GENERIC creation output stays internal");
+        let creation = parent.parse_line(&created, 12, true);
+        assert_eq!(creation.len(), 1);
+        assert_eq!(creation[0].kind, Kind::Observation);
+        assert!(parent.parse_line(&created, 13, true).is_empty());
         let meta = parent.spawned().get("child-uuid").expect("parent recorded spawned subagent metadata");
         assert_eq!(meta.parent_session_id, "agy:parent-uuid");
         assert_eq!(meta.actor, "Codebase Researcher");
