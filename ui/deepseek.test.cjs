@@ -31,7 +31,7 @@ class Node {
   }
   querySelector(selector) { return this.querySelectorAll(selector)[0] || null; }
 }
-async function start(events, view, now = Date.now(), store = {}, spend = null) {
+async function start(events, view, now = Date.now(), store = {}, spend = null, balance = null) {
   const invoked = [];
   const ids = Object.fromEntries(['view', 'usage', 'usage-pop', 'theme', 'pause', 'clear', 'collector'].map(id => [id, new Node()]));
   const listeners = new Map(); const timers = [];
@@ -47,7 +47,7 @@ async function start(events, view, now = Date.now(), store = {}, spend = null) {
   };
   const window = { __TAURI__: {
     event: { listen: async (name, fn) => listeners.set(name, fn) },
-    core: { invoke: async (name, args) => { invoked.push([name, args]); return name === 'get_recent' ? events : name === 'get_usage' ? [] : name === 'get_deepseek_usage' ? (typeof spend === 'function' ? spend() : spend) : ''; } },
+    core: { invoke: async (name, args) => { invoked.push([name, args]); return name === 'get_recent' ? events : name === 'get_usage' ? [] : name === 'get_deepseek_usage' ? (typeof spend === 'function' ? spend() : spend) : name === 'get_deepseek_balance' ? (typeof balance === 'function' ? balance() : balance) : ''; } },
   } };
   vm.runInNewContext(readFileSync('ui/app.js', 'utf8'), {
     document, window, location: { hash: '' }, console, Date: Clock,
@@ -127,4 +127,45 @@ test('tiny amounts keep enough decimals to be non-zero and garbage replies are i
   const bad = await start([], 'thread', Date.now(), {}, { calls: 'x', costUsd: NaN });
   bad.flush();
   assert.doesNotMatch(await pop(bad), /DeepSeek/);
+});
+
+const OKB = (extra = {}) => ({ state: 'ok', available: true, currency: 'USD', total: 12.34, granted: 2, toppedUp: 10.34, updatedMs: 1, ...extra });
+
+test('the card shows the remaining balance next to the spend of today', async () => {
+  const app = await start([], 'thread', Date.now(), {}, spend(), OKB());
+  app.flush();
+  const text = await pop(app);
+  assert.match(text, /Saldo/);
+  assert.match(text, /\$12\.34 USD/);
+  assert.match(text, /\$0\.18 USD/);
+  const ask = app.invoked.find(([n]) => n === 'get_deepseek_balance');
+  assert.equal(JSON.stringify(ask[1]), '{"refresh":false}', 'the background poll may use the backend cache');
+});
+
+test('a balance alone is enough to show the card, and an empty account is said plainly', async () => {
+  const app = await start([], 'thread', Date.now(), {}, null, OKB());
+  app.flush();
+  assert.match(await pop(app), /\$12\.34 USD/);
+  const empty = await start([], 'thread', Date.now(), {}, null, OKB({ available: false, total: 0 }));
+  empty.flush();
+  assert.match(await pop(empty), /sin saldo/i);
+});
+
+test('without a key the card hints where to add it, and rejected or offline keys say so', async () => {
+  const noKey = await start([], 'thread', Date.now(), {}, spend(), { state: 'noKey' });
+  noKey.flush();
+  assert.match(await pop(noKey), /Conecta tu clave en Ajustes de AETHER/);
+  for (const [reason, want] of [['unauthorized', /clave rechazada/i], ['network', /sin conexión/i], ['rate_limited', /demasiadas consultas/i]]) {
+    const app = await start([], 'thread', Date.now(), {}, spend(), { state: 'error', reason });
+    app.flush();
+    assert.match(await pop(app), want, reason);
+  }
+});
+
+test('no key and no spend: still no DeepSeek card; garbage balances are ignored', async () => {
+  for (const bad of [{ state: 'noKey' }, null, '', { state: 'ok', total: 'x' }, { state: 'ok', available: true, currency: 'USD', total: -1 }]) {
+    const app = await start([], 'thread', Date.now(), {}, null, bad);
+    app.flush();
+    assert.doesNotMatch(await pop(app), /DeepSeek/, JSON.stringify(bad));
+  }
 });

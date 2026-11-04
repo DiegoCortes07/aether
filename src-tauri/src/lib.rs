@@ -11,6 +11,7 @@ pub mod opencode_transcript;
 pub mod opencode_session;
 pub mod opencode_watcher;
 pub mod codex_usage;
+pub mod deepseek_balance;
 pub mod deepseek_usage;
 pub mod codex_watcher;
 pub mod agy_usage;
@@ -87,6 +88,8 @@ struct AppState {
     opencode_usage: Arc<Mutex<opencode_usage::Report>>,
     /// DeepSeek spend read from the Gentle Shell session files (see `deepseek_usage`).
     deepseek_usage: Arc<deepseek_usage::Reader>,
+    /// Remaining DeepSeek balance; the API key lives in the OS credential store and never reaches the UI.
+    deepseek_balance: Arc<deepseek_balance::Service>,
     collector_addr: String,
     native: Mutex<Option<NativeWorkers>>,
     assistant: Arc<assistant::Assistant>,
@@ -248,6 +251,28 @@ fn get_claude_usage_status(state: tauri::State<AppState>) -> ClaudeUsageStatus {
 #[tauri::command(async)]
 fn get_deepseek_usage(state: tauri::State<AppState>, since_ms: u64) -> deepseek_usage::Spend {
     state.deepseek_usage.since(since_ms)
+}
+
+/// Whether a DeepSeek API key is stored. The key itself is never sent to the window.
+#[tauri::command]
+fn deepseek_key_status(state: tauri::State<AppState>) -> bool {
+    state.deepseek_balance.configured()
+}
+
+#[tauri::command]
+fn deepseek_key_set(state: tauri::State<AppState>, key: String) -> Result<(), String> {
+    state.deepseek_balance.set_key(&key)
+}
+
+#[tauri::command]
+fn deepseek_key_clear(state: tauri::State<AppState>) -> Result<(), String> {
+    state.deepseek_balance.clear_key()
+}
+
+/// Remaining DeepSeek balance. `refresh` skips the short cache (a click, not the background poll).
+#[tauri::command(async)]
+fn get_deepseek_balance(state: tauri::State<AppState>, refresh: bool) -> deepseek_balance::Report {
+    state.deepseek_balance.report(deepseek_balance::now_ms(), refresh)
 }
 
 #[tauri::command]
@@ -565,6 +590,7 @@ pub fn run() {
                 claude_usage_status,
                 opencode_usage,
                 deepseek_usage: Arc::new(deepseek_usage::Reader::default_roots()),
+                deepseek_balance: Arc::new(deepseek_balance::Service::system()),
                 collector_addr: addr.to_string(),
                 native: Mutex::new(Some(native)),
                 sink,
@@ -582,6 +608,10 @@ pub fn run() {
             get_claude_usage_status,
             get_opencode_usage,
             get_deepseek_usage,
+            deepseek_key_status,
+            deepseek_key_set,
+            deepseek_key_clear,
+            get_deepseek_balance,
             collector_address,
             monitor_alerts,
             jarvis_notes,

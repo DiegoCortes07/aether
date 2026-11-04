@@ -1695,6 +1695,8 @@ body[data-view="aether"] #view { padding: 0; }
 .ae-set { display: flex; flex-direction: column; gap: 6px; }
 .ae-set label { display: flex; gap: 8px; align-items: flex-start; line-height: 1.35; cursor: pointer; }
 .ae-set .ae-hint { color: var(--ae-dim); font-size: 12px; }
+.ae-set .ae-ds-key { font: 12.5px var(--mono); padding: 6px 8px; border-radius: 6px; border: 1px solid var(--ae-line, var(--muted)); background: transparent; color: inherit; }
+.ae-set .ae-ds-save, .ae-set .ae-ds-clear { align-self: flex-start; }
 .ae-audit { display: flex; flex-direction: column; gap: 4px; font: 12px var(--ae-code); max-height: 200px; overflow-y: auto; }
 .ae-audit-row { display: flex; gap: 8px; padding: 3px 0; border-bottom: 1px solid rgba(196, 181, 253, 0.12); overflow-wrap: anywhere; }
 .ae-audit-row .ae-when { color: var(--ae-dim); flex: none; }
