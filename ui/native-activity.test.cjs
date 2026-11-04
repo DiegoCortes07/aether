@@ -31,6 +31,12 @@ test('Rust native watchers -> shared EventStore/emitter -> public Thread, includ
   assert.equal(events.length, 22);
   const ids = Object.fromEntries(['view', 'usage', 'usage-pop', 'theme', 'pause', 'clear', 'collector'].map(k => [k, new Element()]));
   const listeners = new Map(), timers = [];
+  // Freeze elapsed labels: snapshot overlap must test duplication, not a clock tick.
+  const now = Date.now();
+  const Clock = class extends Date {
+    constructor(...args) { super(...(args.length ? args : [now])); }
+    static now() { return now; }
+  };
   const document = {
     body: new Element(), documentElement: new Element(), getElementById: k => ids[k],
     createElement: () => new Element(), createTextNode: s => { const n = new Element(); n.textContent = s; return n; },
@@ -40,7 +46,7 @@ test('Rust native watchers -> shared EventStore/emitter -> public Thread, includ
     document, window: { __TAURI__: {
       event: { listen: async (k, fn) => listeners.set(k, fn) },
       core: { invoke: async k => k === 'get_recent' || k === 'get_usage' ? [] : '' },
-    } }, location: { hash: '' }, console,
+    } }, location: { hash: '' }, console, Date: Clock,
     localStorage: { getItem() {}, setItem() {} }, matchMedia: () => ({ matches: false }),
     setTimeout: fn => timers.push(fn), setInterval() {},
   });

@@ -3,6 +3,29 @@ use serde_json::{json, Value};
 use std::{io::Write, sync::{Arc, Mutex, atomic::{AtomicBool, Ordering}}};
 
 #[test]
+fn opencode_tool_events_reach_public_sink_without_private_parts_or_replay() {
+    let events = Arc::new(Mutex::new(Vec::<AgentEvent>::new())); let copy = events.clone();
+    let capture = Arc::new(AtomicBool::new(true));
+    let watcher = OpenCodeWatcher::new(Arc::new(move |e| copy.lock().unwrap().push(e)), capture.clone());
+    let list = json!({"data":[{"id":"child","parentID":"parent","time":{"created":1}}]});
+    let mut records = vec![];
+    watcher.poll_with(&mut |p| Ok(if p == "/api/session" { list.clone() } else { json!({"data":records}) }));
+    records.push(json!({"id":"m","type":"assistant","content":[{"type":"reasoning","text":"SECRET"},{"type":"tool","id":"t","name":"read","state":{"status":"pending","input":{"path":"fixture.txt","private":"SECRET"}}}]}));
+    watcher.poll_with(&mut |p| Ok(if p == "/api/session" { list.clone() } else { json!({"data":records}) }));
+    capture.store(false, Ordering::SeqCst);
+    records[0]["content"][1]["state"]["status"] = json!("error");
+    records[0]["content"][1]["state"]["content"] = json!([{"type":"text","text":"private result"}]);
+    watcher.poll_with(&mut |p| Ok(if p == "/api/session" { list.clone() } else { json!({"data":records}) }));
+    watcher.poll_with(&mut |p| Ok(if p == "/api/session" { list.clone() } else { json!({"data":records}) }));
+    let e = events.lock().unwrap();
+    assert_eq!(e.iter().map(|e| e.kind).collect::<Vec<_>>(), vec![Kind::ToolStart, Kind::ToolEnd]);
+    assert_eq!(e[0].text.as_deref(), Some("fixture.txt")); assert_eq!(e[1].text, None);
+    assert_eq!(e[1].status, Some(agent_radar_lib::model::Status::Error));
+    assert!(e.iter().all(|e| e.parent_session_id.as_deref() == Some("opencode:parent") && e.call_id.as_deref() == Some("t")));
+    assert!(!serde_json::to_string(&*e).unwrap().contains("SECRET"));
+}
+
+#[test]
 fn native_watchers_share_store_and_public_ui_events() {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../.tmp/native-activity");
     std::fs::create_dir_all(&root).unwrap();
