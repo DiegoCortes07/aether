@@ -1,6 +1,7 @@
 //! Background residency, pure decisions only: whether closing the window hides it or exits, what the OS login
 //! entry needs, and how long notifications stay muted. Nothing here touches a window, a tray icon or the OS.
 use crate::persistence::ResidencySettings;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 /// How long "silence for one hour" lasts.
 pub const MUTE_MS: u64 = 3_600_000;
@@ -37,6 +38,34 @@ pub fn muted_until(now_ms: u64) -> u64 {
 /// Whether notifications are muted at `now_ms` for a mute that lasts until `until_ms` (muted strictly before the end).
 pub fn is_muted(now_ms: u64, until_ms: u64) -> bool {
     now_ms < until_ms
+}
+
+/// The command-line flag that asks the running instance to quit.
+pub const QUIT_FLAG: &str = "--quit";
+
+/// Whether the arguments (the program path first) ask to quit.
+pub fn is_quit_request<S: AsRef<str>>(args: &[S]) -> bool {
+    args.iter().skip(1).any(|a| a.as_ref() == QUIT_FLAG)
+}
+
+/// What the tray and its menu share with the rest of the app. It starts not ready and not muted, so a
+/// tray that never came up lets the window close and nothing is silenced.
+#[derive(Default)]
+pub struct TrayState {
+    ready: AtomicBool,
+    muted_until: AtomicU64,
+}
+
+impl TrayState {
+    pub fn set_ready(&self, ready: bool) { self.ready.store(ready, Ordering::SeqCst); }
+    pub fn is_ready(&self) -> bool { self.ready.load(Ordering::SeqCst) }
+    /// Mutes for one hour from `now_ms` and returns the instant the mute ends.
+    pub fn mute(&self, now_ms: u64) -> u64 {
+        let until = muted_until(now_ms);
+        self.muted_until.store(until, Ordering::SeqCst);
+        until
+    }
+    pub fn muted(&self, now_ms: u64) -> bool { is_muted(now_ms, self.muted_until.load(Ordering::SeqCst)) }
 }
 
 #[cfg(test)]

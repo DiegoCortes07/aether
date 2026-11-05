@@ -45,3 +45,40 @@ fn a_mute_lasts_exactly_one_hour_saturates_and_ends_strictly_at_its_instant() {
     let now = 50_000;
     assert!(is_muted(now, muted_until(now)) && is_muted(now + MUTE_MS - 1, muted_until(now)) && !is_muted(now + MUTE_MS, muted_until(now)));
 }
+
+#[test]
+fn only_a_real_argument_after_the_program_path_asks_to_quit() {
+    assert!(is_quit_request(&["aether.exe", "--quit"]));
+    assert!(is_quit_request(&["aether.exe", "x", "--quit"]));
+    assert!(is_quit_request(&[String::from("aether.exe"), String::from("--quit")]));
+    assert!(!is_quit_request(&["aether.exe"]));
+    assert!(!is_quit_request::<&str>(&[]));
+    assert!(!is_quit_request(&["--quit"]), "the first slot is the program path, never a flag");
+    assert!(!is_quit_request(&["aether.exe", "--quit-now"]));
+    assert!(!is_quit_request(&["aether.exe", "--QUIT"]));
+    assert!(!is_quit_request(&["aether.exe", "quit"]));
+    assert_eq!(QUIT_FLAG, "--quit");
+}
+
+#[test]
+fn the_tray_state_starts_not_ready_and_not_muted_so_it_fails_open() {
+    let state = TrayState::default();
+    assert!(!state.is_ready(), "a tray that never came up must not keep the window from closing");
+    assert!(!state.muted(0) && !state.muted(u64::MAX));
+    state.set_ready(true);
+    assert!(state.is_ready());
+    state.set_ready(false);
+    assert!(!state.is_ready(), "the tray can be lost again");
+}
+
+#[test]
+fn muting_from_the_menu_lasts_one_hour_and_a_later_mute_replaces_it() {
+    let state = TrayState::default();
+    let until = state.mute(10_000);
+    assert_eq!(until, 10_000 + MUTE_MS);
+    assert!(state.muted(10_000) && state.muted(10_000 + MUTE_MS - 1));
+    assert!(!state.muted(10_000 + MUTE_MS), "over at its end instant");
+    let later = state.mute(50_000);
+    assert_eq!(later, 50_000 + MUTE_MS);
+    assert!(state.muted(10_000 + MUTE_MS), "the new mute covers what the old one no longer did");
+}
