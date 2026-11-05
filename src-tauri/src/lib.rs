@@ -1,3 +1,4 @@
+pub mod agent_digest;
 pub mod adapters;
 pub mod aether;
 pub mod assistant;

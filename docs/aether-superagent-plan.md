@@ -2,7 +2,7 @@
 
 Estado: v1.1 · 2026-11-05 · complementa `docs/aether-copilot-plan.md` (misiones) sin depender de él.
 Seguimiento: `odd/tasks/aether-superagent.md`.
-**Implementación actual:** Fase I / T8a parcial, con recuperación autorizada en tres unidades: corpus real persistido (R1), corrección de conservación de errores (R2) y benchmark/mutaciones (R3). R1 verificada (corpus persistido con integridad comprobada); R2 en curso y R3 pendiente. El destilador inicial tiene 5 pruebas verdes, pero aún no cumple I-01/I-05. T8b y T8c no iniciadas; no es una fase cerrada. Evidencia en el tracker, L16-L17; sin commit de implementación.
+**Implementación actual:** Fase I / T8a parcial, con recuperación autorizada en tres unidades: corpus real persistido (R1), corrección de conservación de errores (R2) y benchmark/mutaciones (R3). R1 verificada (corpus persistido con integridad comprobada); R2 verificada (preservación de errores y evidencia de éxito, 11 pruebas focalizadas); R3 en curso. Aún no se acredita I-01/I-05 completo ni sus umbrales de compresión. T8b y T8c no iniciadas; no es una fase cerrada. Evidencia en el tracker, L16-L17; sin commit de implementación.
 Cambios de v1.1: Fase E completada en código (§9); añadidos E-13 (streaming), la **Fase I** (inspección de agentes sin desperdicio), C-07 (autodescubrimiento en toda la máquina) y C-08 (lectura en toda la máquina, después de G); E-04 queda resuelto. Cada adición está analizada contra el código en §3.1.
 
 ## 0. Cómo usar este documento
