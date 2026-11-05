@@ -16,6 +16,7 @@ pub mod opencode_watcher;
 pub mod codex_usage;
 pub mod deepseek_balance;
 pub mod deepseek_usage;
+pub mod offline;
 pub mod file_diff;
 pub mod codex_watcher;
 pub mod agy_usage;
@@ -298,7 +299,7 @@ fn deepseek_key_clear(state: tauri::State<AppState>) -> Result<(), String> {
 /// Remaining DeepSeek balance. `refresh` skips the short cache (a click, not the background poll).
 #[tauri::command(async)]
 fn get_deepseek_balance(state: tauri::State<AppState>, refresh: bool) -> deepseek_balance::Report {
-    state.deepseek_balance.report(deepseek_balance::now_ms(), refresh)
+    offline::guarded_balance(offline::enabled(), &state.deepseek_balance, deepseek_balance::now_ms(), refresh)
 }
 
 /// What one file of a session's project changed against git HEAD (read only; see `file_diff`).
@@ -475,6 +476,10 @@ fn collector_address(state: tauri::State<AppState>) -> String {
 pub fn run() {
     tauri::Builder::default()
         .setup(|app| {
+            let offline = offline::enabled();
+            if offline {
+                eprintln!("AETHER_OFFLINE=1: balance, usage and CLI pollers are off");
+            }
             let store = Arc::new(EventStore::new(RING_CAPACITY));
             let handle = app.handle().clone();
             // Local memory is best effort: without a usable database Radar runs exactly as before.
@@ -538,7 +543,9 @@ pub fn run() {
             let codex = codex_watcher::CodexWatcher::new(sink.clone(), capture_text.clone(), codex_watcher::default_roots());
             let mut native = NativeWorkers { agy, opencode, codex, feed: None, handles: Vec::new() };
             native.handles.push(native.agy.spawn());
-            native.handles.push(native.opencode.spawn());
+            if !offline {
+                native.handles.push(native.opencode.spawn());
+            }
             native.handles.push(native.codex.spawn());
             if opencode_usage::ENABLED {
                 native.handles.push(opencode_usage::spawn(Arc::new(move |report| {
@@ -546,14 +553,18 @@ pub fn run() {
                     let _ = oc_handle.emit("opencode-usage", report);
                 })));
             }
-            native.handles.push(agy_usage::spawn(usage_sink.clone()));
+            if !offline {
+                native.handles.push(agy_usage::spawn(usage_sink.clone()));
+            }
             // Derived agent evidence (masked, bounded, cleared with local memory) is fed by a
             // low-priority thread over the same Memory; it never delays the window opening.
             if let Some(m) = &memory { native.feed = Some(agent_feed::worker::spawn(m.clone())); }
             tailer.spawn();
             let pi = pi_watcher::PiWatcher::new(sink.clone(), capture_text.clone(), pi_watcher::default_roots());
             pi.spawn();
-            codex_usage::spawn(usage_sink);
+            if !offline {
+                codex_usage::spawn(usage_sink);
+            }
             let assistant = Arc::new(assistant::Assistant::new(
                 store.clone(),
                 Arc::new(assistant_agy::AgyProvider::detect()),
