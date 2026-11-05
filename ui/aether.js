@@ -44,6 +44,26 @@
   }
 
   /** Builds the view. deps: { el, tauri, getSessions, getAlerts, getUsage, reducedMotion, colors, now, raf, visible, mascot } */
+  /**
+   * The chips under the input: what a copilot would offer next. Pure: the same scene gives the same chips, the
+   * most pressing first, never more than five. `state` = { summary: buildScene().summary, session: selected card }.
+   */
+  function chipSpecs(state) {
+    const count = (v) => (typeof v === 'number' && Number.isFinite(v) && v > 0 ? v : 0);
+    const summary = (state && state.summary) || {};
+    const out = [];
+    if (state && state.session && state.session.sessionId) out.push({ key: 'session', label: 'Resumir esta sesión', text: 'Resúmeme esta sesión: qué hizo, en qué punto está y cuál sería el siguiente paso.' });
+    if (count(summary.waiting)) out.push({ key: 'waiting', label: '¿Quién me necesita?', text: '¿Qué agentes me están esperando y qué necesita cada uno de mí?' });
+    if (count(summary.failed)) out.push({ key: 'failed', label: '¿Qué falló?', text: '¿Qué ha fallado y cuál es la causa más probable? Propón qué hacer.' });
+    if (count(summary.alerts)) out.push({ key: 'alerts', label: 'Revisar alertas', text: 'Revisa las alertas abiertas y dime cuáles importan de verdad.' });
+    out.push(
+      { key: 'diffs', label: 'Ver diffs recientes', text: 'Enséñame qué archivos han cambiado los agentes hace poco y qué cambió en lo más importante.' },
+      { key: 'quota', label: '¿Cómo van las cuotas?', text: '¿Cómo van las cuotas de mis suscripciones? Avísame si alguna se acaba pronto.' },
+      { key: 'tests', label: 'Comprobar tests', text: '¿Qué dicen las sesiones sobre los tests? Dime si hay alguno fallando o sin ejecutar.' },
+    );
+    return out.slice(0, 5);
+  }
+
   function create(deps) {
     const { el, tauri } = deps;
     const call = (name, args) => tauri.core.invoke(name, args);
@@ -143,11 +163,16 @@
       if (!ui.input) return;
       ui.input.disabled = on;
       ui.input.placeholder = on ? 'AETHER está en ello…' : 'Dime qué necesitas…';
+      if (ui.send) ui.send.disabled = on;
+      renderChips();
     }
 
     function onEvent(e) {
       if (!e || typeof e !== 'object') return;
-      if (e.type === 'state') setEntity(String(e.state || ''));
+      if (e.type === 'state') {
+        setEntity(String(e.state || ''));
+        if (['pensando', 'investigando', 'actuando', 'parado'].includes(String(e.state))) endConfirm();
+      }
       else if (e.type === 'say') {
         const text = String(e.text || '');
         if (!text) return;
@@ -159,14 +184,37 @@
         s.entity.boost = 0.12;
       } else if (e.type === 'confirm') {
         const danger = Array.isArray(e.danger) && e.danger.length;
+        s.confirming = true;
+        renderChips();
         addMessage('aether', danger ? `⚠ ${e.what}` : `¿${e.what}?`, danger ? 'confirm-danger' : 'confirm');
         if (!danger) renderQuick();
       } else if (e.type === 'cleared') {
+        endConfirm();
         s.thread = []; s.openTurns.clear(); s.openSteps.clear(); renderThread(); setSub('');
       }
     }
 
     // "Sí" / "No" are only shortcuts for typing the same word; the answer is read by Rust from the text.
+    function endConfirm() { if (s.confirming) { s.confirming = false; renderChips(); } }
+
+    /** The suggestions under the input: rebuilt only when they change (so focus stays), disabled while busy. */
+    function renderChips() {
+      if (!ui.chips) return;
+      ui.chips.hidden = !!s.confirming;
+      const specs = chipSpecs({ summary: s.scene && s.scene.summary, session: s.questionSession });
+      const sig = specs.map((c) => c.key).join('|');
+      if (sig !== s.chipSig) {
+        s.chipSig = sig;
+        ui.chips.replaceChildren(...specs.map((c) => {
+          const b = button('ae-chip-action', c.label, () => send(c.text));
+          b.dataset.chip = c.key;
+          b.setAttribute('title', c.text);
+          return b;
+        }));
+      }
+      for (const b of ui.chips.children) b.disabled = !!s.busy;
+    }
+
     function renderQuick() {
       if (!ui.quick) return;
       ui.quick.hidden = false;
@@ -180,6 +228,7 @@
       if (!s.voiceTurn) cancelSpeech();
       ui.input.value = '';
       if (ui.quick) { ui.quick.hidden = true; ui.quick.replaceChildren(); }
+      endConfirm();
       setBusy(true);
       addMessage('user', value);
       setEntity('escuchando');
@@ -448,6 +497,7 @@
     }
 
     function renderScope() {
+      renderChips();
       if (!ui.scope) return;
       ui.scope.hidden = !s.questionSession;
       ui.scope.replaceChildren();
@@ -477,7 +527,7 @@
         ui.log = el('aside', 'ae-log'); ui.log.hidden = true; ui.log.setAttribute('aria-label', 'Historial de AETHER');
         const logHead = el('div', 'ae-log-head');
         ui.logCount = el('span', 'ae-log-count', 'vacío');
-        const logTitle = el('h3', 'ae-log-title', 'git log --aether');
+        const logTitle = el('h3', 'ae-log-title', 'Conversación');
         logHead.append(logTitle, ui.logCount, button('ae-mini', 'Abrir todo', () => setAllTurns(true)), button('ae-mini', 'Cerrar todo', () => setAllTurns(false)));
         ui.log.append(logHead, ui.thread);
         // The party.
@@ -508,14 +558,16 @@
           onMemoryCleared: () => { s.thread = []; s.openTurns.clear(); s.openSteps.clear(); renderThread(); setSub(''); },
         }) : null;
         const prompt = el('span', 'ae-prompt', 'aether>'); prompt.setAttribute('aria-hidden', 'true');
-        const bar = el('div', 'ae-bar'); bar.append(prompt, ui.input, ui.mic, ui.mute);
+        ui.send = button('btn ae-send', '↑', () => send()); ui.send.setAttribute('aria-label', 'Enviar mensaje'); ui.send.setAttribute('title', 'Enviar (Enter)');
+        ui.chips = el('div', 'ae-chips'); ui.chips.setAttribute('role', 'group'); ui.chips.setAttribute('aria-label', 'Sugerencias para AETHER');
+        const bar = el('div', 'ae-bar'); bar.append(prompt, ui.input, ui.mic, ui.mute, ui.send);
         const brand = el('div', 'ae-brand'); brand.append(el('span', 'ae-logo', 'AETHER'), ui.status);
         const head = el('div', 'ae-head'); head.append(brand, ui.usage, ui.summary, ui.history, ui.gear, ui.stop);
         const dock = el('div', 'ae-dock');
         ui.scope = el('div', 'ae-scope');
         ui.scope.setAttribute('role', 'status');
         renderScope();
-        dock.append(ui.scope, ui.sub, ui.quick, bar);
+        dock.append(ui.scope, ui.sub, ui.quick, bar, ui.chips);
         ui.root.append(ui.canvas, head, ui.party, ui.log, dock);
         if (ui.settings) ui.root.append(ui.settings.node);
         rootNode.replaceChildren(ui.root);
@@ -525,11 +577,12 @@
         micState();
         renderThread();
         refreshScene();
+        renderChips(); // the scene is only known now: the chips must match it from the first paint
         loadHistory();
         start();
         if (ui.input.focus) ui.input.focus();
       },
-      update() { if (!s.mounted) return; refreshScene(); if (still()) frame(); },
+      update() { if (!s.mounted) return; refreshScene(); renderChips(); if (still()) frame(); },
       /** Asks AETHER something on the user's behalf (a clicked alert): it appears in the thread and is sent as typed. */
       ask(text) { if (s.mounted) return send(String(text || '')); },
       /** A note from AETHER about an alert arrived: the drawer shows it, and the thread says so once. */
@@ -542,5 +595,5 @@
     };
   }
 
-  return { buildScene, layout, drawFrame, effectiveState, create, exchanges, unit, STATE_LABEL, LOOK, RING };
+  return { buildScene, layout, drawFrame, effectiveState, create, exchanges, chipSpecs, unit, STATE_LABEL, LOOK, RING };
 });
