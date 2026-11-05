@@ -3,6 +3,11 @@
 use serde_json::Value;
 use std::collections::VecDeque;
 
+/// What `assistant::redact` leaves in place of a session UUID: the filtered reader masks the `sessionId` of every real
+/// line, so a masked id means "identity not verifiable" (the reader already scoped the file to this session), never
+/// "a foreign session". Any other id that differs is still a foreign line.
+const MASKED_ID: &str = "[redacted]";
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Source { Claude, Codex, Terminal, Unknown }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -47,7 +52,7 @@ impl Extractor {
         for object in [raw, &raw["payload"]] {
             for key in ["sessionId", "session_id"] {
                 if let Some(v) = object.get(key) {
-                    if v.as_str() != Some(self.session_id.as_str()) { return false; }
+                    if v.as_str() != Some(self.session_id.as_str()) && v.as_str() != Some(MASKED_ID) { return false; }
                 }
             }
             for key in ["agentId", "actorId", "actor_id", "agent_id"] {

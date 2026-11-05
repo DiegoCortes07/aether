@@ -660,3 +660,28 @@ fn agent_feed_real_reader_realignment_counts_chars_not_bytes() {
     assert_eq!(joined, whole, "char-count realignment must neither drop nor repeat text");
     std::fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn agent_feed_real_reader_feeds_lines_whose_session_id_the_reader_masks() {
+    // Real Claude lines carry the session UUID in `sessionId`; the filtered store masks it with `redact`.
+    // The smoke run (P0-3) found that the feeder then accepted nothing at all from real transcripts.
+    let with_id = |mut line: Value| { line["sessionId"] = json!(REAL_SESSION); line.to_string() };
+    let lines = vec![
+        with_id(serde_json::from_str(&use_line("tu1", "cargo build --offline")).unwrap()),
+        with_id(serde_json::from_str(&result_line("tu1", "error[E0425]: cannot find value `smoke` in this scope", true)).unwrap()),
+    ];
+    let (root, store) = real_claude_store(&lines);
+    let raw = store.read("claude", REAL_SESSION, None, None, PAGE_CHARS).unwrap();
+    assert!(raw["content"].as_str().unwrap().contains("\"sessionId\":\"[redacted]\""), "precondition: the store masks the id: {raw}");
+    let m = Memory::open_in_memory().unwrap();
+    let outcome = real_feed(&m, &NativeReader { store: &store, source: Source::Claude }, 4);
+    assert_eq!(outcome.coverage, Coverage::Complete, "{outcome:?}");
+    assert_eq!(outcome.records_accepted, 1, "{outcome:?}");
+    let all = rows(&m);
+    assert_eq!(all.len(), 1, "{all:?}");
+    assert_eq!(all[0].pointer.session_id, REAL_SESSION);
+    assert_eq!(all[0].pointer.call_id.as_deref(), Some("tu1"));
+    assert_eq!(all[0].command_head.as_deref(), Some("cargo build --offline"));
+    assert!(all[0].error_excerpt.contains("E0425"), "{all:?}");
+    let _ = std::fs::remove_dir_all(root);
+}

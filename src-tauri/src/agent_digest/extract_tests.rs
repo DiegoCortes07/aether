@@ -236,3 +236,45 @@ fn agent_extract_pending_calls_are_fifo_bounded_and_results_consume_them() {
     assert_eq!(e.push(&result(&newest, Some(false), "done")), vec![expected(Source::Claude, Some(&newest), Some(&command), None, &[], &[], &[], Confidence::Structured)]);
     assert_eq!(e.push(&result(&newest, Some(false), "done")), vec![expected(Source::Claude, Some(&newest), None, None, &[], &[], &[], Confidence::Structured)]);
 }
+
+// The sanctioned filtered reader masks a canonical UUID with `redact`, so every real Claude line reaches the
+// extractor with `"sessionId":"[redacted]"`. That is "identity not verifiable" (the reader already scoped the file
+// to this session), not a contradiction; any other different id is still a foreign line.
+#[test]
+fn agent_extract_a_masked_session_id_is_not_a_contradiction_but_a_different_one_still_is() {
+    let mut e = Extractor::new(Source::Claude, "session");
+    for key in ["sessionId", "session_id"] {
+        let mut masked_call = call("m", "Bash", json!({"command":"cargo build"}));
+        masked_call[key] = json!("[redacted]");
+        assert_eq!(e.push(&masked_call), vec![], "{key}: the call only opens a pending record");
+        let mut masked_result = result("m", Some(true), "error: boom");
+        masked_result[key] = json!("[redacted]");
+        let got = e.push(&masked_result);
+        assert_eq!(got.len(), 1, "{key}: a masked id must not drop the evidence: {got:?}");
+        assert_eq!(got[0].call_id.as_deref(), Some("m"));
+    }
+    for near_miss in ["[redacted]x", "x[redacted]", "[REDACTED]", "redacted", ""] {
+        let mut bad = call("n", "Bash", json!({"command":"foreign"}));
+        bad["sessionId"] = json!(near_miss);
+        assert_eq!(e.push(&bad), vec![], "{near_miss:?} is not the mask and does not match the session");
+        let mut bad_result = result("n", Some(true), "error: foreign");
+        bad_result["sessionId"] = json!(near_miss);
+        assert_eq!(e.push(&bad_result), vec![], "{near_miss:?}");
+    }
+}
+
+// The mask exemption concerns the session id only: the actor and source checks beside it stay strict.
+#[test]
+fn agent_extract_masked_session_id_with_the_right_actor_is_accepted_a_foreign_actor_is_not() {
+    let mut e = Extractor::for_actor(Source::Claude, "session", "child");
+    let mut c = call("a", "Bash", json!({"command":"cargo test"}));
+    c["sessionId"] = json!("[redacted]");
+    c["agentId"] = json!("child");
+    assert_eq!(e.push(&c), vec![]);
+    let mut r = result("a", Some(true), "error: boom");
+    r["sessionId"] = json!("[redacted]");
+    r["agentId"] = json!("child");
+    assert_eq!(e.push(&r).len(), 1);
+    r["agentId"] = json!("other");
+    assert_eq!(e.push(&r), vec![]);
+}
