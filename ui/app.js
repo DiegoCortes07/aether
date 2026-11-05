@@ -1304,7 +1304,7 @@
   // The backend sums the Gentle Shell session files since the local midnight we pass; the cache saving is
   // cacheRead / (input + cacheRead), reported by the backend as null when no prompt token was seen.
   const deepseek = (() => {
-    let spend = null; let balance = null; let timer = null;
+    let spend = null; let balance = null; let timer = null; let own = null;
     const num = (v) => typeof v === 'number' && Number.isFinite(v) && v >= 0;
     const valid = (s) => !!s && typeof s === 'object' && num(s.calls) && num(s.costUsd) && num(s.input) && num(s.output);
     const usd = (n) => `$${n === 0 || n >= 0.01 ? n.toFixed(2) : n.toFixed(4)}`;
@@ -1315,6 +1315,9 @@
       || (b.state === 'error' && typeof b.reason === 'string'));
     const money = (b) => (b.currency === 'USD' ? usd(b.total) : `${b.total.toFixed(2)} ${b.currency}`);
     const hasSpend = () => !!spend && spend.calls > 0;
+    // What AETHER's own turns spent: absent on an older backend, and ignored when malformed.
+    const validOwn = (a) => !!a && typeof a === 'object' && num(a.calls) && num(a.estUsd);
+    const hasOwn = () => !!own && own.calls > 0;
     const midnight = () => { const d = new Date(Date.now()); d.setHours(0, 0, 0, 0); return d.getTime(); };
     async function reload() {
       timer = null;
@@ -1322,6 +1325,7 @@
       try {
         const next = await tauri.core.invoke('get_deepseek_usage', { sinceMs: midnight() });
         spend = valid(next) ? next : null;
+        own = spend && validOwn(next.aether) ? next.aether : null;
       } catch (e) { /* older backend: no DeepSeek reader */ }
       try {
         const b = await tauri.core.invoke('get_deepseek_balance', { refresh: false });
@@ -1334,14 +1338,15 @@
       /** A DeepSeek call finished: refresh soon, once for a burst. */
       touch() { if (!timer) timer = setTimeout(reload, 1500); },
       /** The card exists once there is spend today, or a balance (good or failing) to show. */
-      has: () => hasSpend() || (!!balance && balance.state !== 'noKey'),
+      has: () => hasSpend() || hasOwn() || (!!balance && balance.state !== 'noKey'),
       /** Label/value pairs of the compact card. What is not known is said in the same grid, never hidden. */
       lines() {
         const rows = [];
         if (hasSpend()) rows.push(['Gasto hoy', usd(spend.costUsd)]);
         const left = this.balanceText();
         if (left) rows.push(['Saldo', left]);
-        else if (hasSpend()) rows.push(['Saldo', 'Conecta tu clave en Ajustes de AETHER']);
+        else if (hasSpend() || hasOwn()) rows.push(['Saldo', 'Conecta tu clave en Ajustes de AETHER']);
+        if (hasOwn()) rows.push(['AETHER', `≤ $${own.estUsd.toFixed(own.estUsd < 1 ? 4 : 2)} · ${own.calls} resp.`]);
         if (hasSpend()) rows.push(['Tokens', `${tok(spend.input)}↑ ${tok(spend.output)}↓${num(spend.cacheHitPercent) ? ` · caché ${Math.round(spend.cacheHitPercent)}%` : ''}`]);
         return rows;
       },

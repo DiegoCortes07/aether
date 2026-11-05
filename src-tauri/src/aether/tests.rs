@@ -1394,3 +1394,13 @@ fn every_hop_is_announced_even_when_the_previous_turn_already_ended_on_the_same_
     let hops: Vec<_> = engine_events(&r).into_iter().filter(|e| matches!(e, AetherEvent::Engine { fell_back_from: Some("deepseek"), reason: Some(_), .. })).collect();
     assert_eq!(hops.len(), 2, "the user is told each time DeepSeek could not answer");
 }
+
+#[test]
+fn the_start_of_every_prompt_is_the_same_so_a_cache_can_reuse_it() {
+    // Whatever changes between turns (the world, the talk, the results, the question) comes after the fixed instructions.
+    let a = build_prompt("WORLD ONE", &[("user".into(), "hola".into())], "¿cómo vamos?", "", false);
+    let b = build_prompt("otro mundo", &[], "otra pregunta", "resultado", true);
+    let fixed = format!("{INFERENCE_MARKER}\n{RULES}\n<world>\n");
+    assert!(a.starts_with(&fixed) && b.starts_with(&fixed));
+    assert!(fixed.len() > 1500, "the shared start is the whole rules text, not a stub: {}", fixed.len());
+}

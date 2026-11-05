@@ -1807,3 +1807,7 @@ body[data-view="aether"] #view { padding: 0; }
 @media (max-width: 1060px) { .ae-root[data-history="open"] .ae-party, .ae-root:has(.ae-drawer:not([hidden])) .ae-party { display: none; } }
 @media (max-width: 720px) { .ae-usage-slot, .ae-mute { display: none; } .ae-party, .ae-log, .ae-drawer { top: 66px; } .ae-party { width: calc(100% - 32px); max-height: 40%; } }
 @media (prefers-reduced-motion: no-preference) { .ae-status::after { animation: ae-blink 1.1s steps(1) infinite; } }
+
+/* The engine behind AETHER's answers: a quiet label next to the status, and the selector in Settings. */
+.ae-engine { font: 11.5px var(--ae-code); color: var(--ae-dim); white-space: nowrap; }
+.ae-set .ae-engine-pick { font: 12.5px var(--mono); padding: 6px 8px; border-radius: 6px; border: 1px solid var(--ae-line, var(--muted)); background: transparent; color: inherit; max-width: 100%; }

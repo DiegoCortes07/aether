@@ -10,7 +10,7 @@
 
   const AUTONOMY = [
     ['enabled', 'Autonomía activada (interruptor general)', 'Apagado, AETHER no hace nada por su cuenta, aunque lo demás esté marcado.'],
-    ['investigate', 'Investigar por su cuenta (solo lectura)', 'Puede pedir leer archivos del proyecto (nunca claves ni .env), buscar texto y leer el final de una terminal. Lo que lea se envía a AGY y queda anotado.'],
+    ['investigate', 'Investigar por su cuenta (solo lectura)', 'Puede pedir leer archivos del proyecto (nunca claves ni .env), buscar texto y leer el final de una terminal. Lo que lea se envía al motor de AETHER (DeepSeek o AGY) y queda anotado.'],
     ['proactive', 'Analizar solo las alertas del monitor', 'Cuando salta una alerta, AETHER la estudia y te deja una nota. Gasta cuota del modelo; con límite por hora.'],
     ['autoMessage', 'Enviar mensajes simples a los agentes sin pedirte clic', 'Solo texto corto, sin comandos, enlaces ni nada peligroso. Cada envío queda en el registro.'],
     ['autoSpawn', 'Iniciar agentes sin pedirte clic', 'Programas permitidos, en carpetas donde ya corre una terminal de Radar.'],
@@ -19,12 +19,38 @@
   ];
   const AUDIT_ACTION = {
     term_write: 'Escribir en una terminal', term_kill: 'Detener una terminal', term_spawn: 'Iniciar un agente',
-    autonomy_settings: 'Cambio de ajustes de autonomía', lookup: 'Consulta de solo lectura', create_project: 'Crear un proyecto', create_repo: 'Crear un repositorio',
+    autonomy_settings: 'Cambio de ajustes de autonomía', engine_settings: 'Cambio de motor de AETHER', lookup: 'Consulta de solo lectura', create_project: 'Crear un proyecto', create_repo: 'Crear un repositorio',
   };
   const AUDIT_STATUS = {
     ok: 'ejecutada', failed: 'falló', rejected: 'rechazada', expired: 'caducó', tampered: 'bloqueada: no coincidía con la propuesta',
     pending: 'sin confirmar el resultado', blocked: 'bloqueada por seguridad', auto_ok: 'ejecutada automáticamente (sin tu clic)', auto_failed: 'automática: falló',
   };
+  // The engine behind AETHER's own answers. The ids are the ones Rust uses; anything else is never drawn.
+  const ENGINES = [
+    ['auto', 'Automático (DeepSeek si hay clave guardada; si no, AGY)'],
+    ['deepseek', 'DeepSeek (API con tu clave)'],
+    ['agy', 'AGY'],
+  ];
+  const ENGINE_NAME = { deepseek: 'DeepSeek', agy: 'AGY' };
+  const ENGINE_HINT = 'Lo que AETHER lee de tus proyectos y terminales se envía al motor que elijas, para que pueda responderte. Con el respaldo activo, si el motor falla se prueba con el otro una sola vez y AETHER te lo dice.';
+  const engineName = (id) => ENGINE_NAME[id] || '';
+  /** One sentence for an answer that came from the other engine; empty when it did not. */
+  function hopNotice(e) {
+    const from = engineName(e && e.fellBackFrom), to = engineName(e && e.engine);
+    if (!from || !to) return '';
+    const why = str(e.reason).trim();
+    return `${from} no respondió${why ? ` (${why})` : ''}. Respondió ${to}.`;
+  }
+  /** Who answers now, and what happens when the chosen engine cannot. */
+  function engineLine(i) {
+    if (!i || typeof i !== 'object') return '';
+    const now = engineName(i.effective);
+    if (i.engine === 'deepseek' && !i.deepseekReady) {
+      return i.fallback ? 'DeepSeek no tiene clave guardada: responde AGY como respaldo.' : 'DeepSeek no tiene clave guardada y el respaldo está apagado: AETHER no podrá responder.';
+    }
+    return now ? `Ahora responde: ${now}.` : '';
+  }
+
   const MEM_LABEL = 'Borrar la memoria local de AETHER';
   const MEM_EMPTY = 'Sin datos: todavía no hay proyectos recordados.';
   const MEM_HINT = 'La memoria de proyectos guarda metadatos y rutas de archivos, nunca el texto de tus conversaciones.';
@@ -112,6 +138,18 @@
         u.memConvo, u.memStatus,
       );
 
+      const eng = el('div', 'ae-set');
+      eng.append(el('h3', '', 'Motor de AETHER'), el('small', 'ae-hint', ENGINE_HINT));
+      u.enginePick = el('select', 'ae-engine-pick'); u.enginePick.setAttribute('aria-label', 'Motor de AETHER');
+      for (const [id, label] of ENGINES) { const o = el('option', '', label); o.value = id; u.enginePick.append(o); }
+      u.enginePick.addEventListener('change', saveEngine);
+      const fbRow = el('label', '');
+      u.engineFb = el('input', 'ae-engine-fallback'); u.engineFb.type = 'checkbox'; u.engineFb.checked = true;
+      u.engineFb.addEventListener('change', saveEngine);
+      fbRow.append(u.engineFb, el('span', '', 'Si el motor falla, probar con el otro'));
+      u.engineStatus = el('small', 'ae-hint ae-engine-status'); u.engineStatus.setAttribute('aria-live', 'polite');
+      eng.append(u.enginePick, fbRow, u.engineStatus);
+
       const ds = el('div', 'ae-set');
       ds.append(el('h3', '', 'Saldo de DeepSeek'), el('small', 'ae-hint', DS_HINT));
       u.dsKey = el('input', 'ae-ds-key'); u.dsKey.type = 'password';
@@ -124,8 +162,39 @@
       u.dsStatus = el('small', 'ae-hint ae-ds-status'); u.dsStatus.setAttribute('aria-live', 'polite');
       ds.append(u.dsKey, u.dsSave, u.dsClear, u.dsStatus);
 
-      u.node.append(auto, ds, u.notes, log, mem);
+      u.node.append(auto, eng, ds, u.notes, log, mem);
       s.built = true;
+    }
+
+    // ---- engine: the choice is Rust's; this only asks and shows what came back ------------------------------
+    let engLoad = 0;
+    function renderEngine(info, extra) {
+      if (ENGINES.some(([id]) => id === info.engine)) u.enginePick.value = info.engine;
+      u.engineFb.checked = !!info.fallback;
+      u.enginePick.disabled = false; u.engineFb.disabled = false;
+      u.engineStatus.textContent = `${engineLine(info)}${extra ? ` ${extra}` : ''}`.trim();
+    }
+    async function loadEngine() {
+      const my = ++engLoad;
+      try {
+        const info = await call('aether_engine_get');
+        if (my === engLoad) renderEngine(info, '');
+      } catch (e) {
+        if (my !== engLoad) return;
+        u.engineStatus.textContent = 'No disponible en esta versión.';
+        u.enginePick.disabled = true; u.engineFb.disabled = true;
+      }
+    }
+    async function saveEngine() {
+      const my = ++engLoad;
+      try {
+        const info = await call('aether_engine_set', { engine: u.enginePick.value, fallback: !!u.engineFb.checked });
+        if (my === engLoad) { renderEngine(info || {}, 'Guardado. El cambio queda en el registro de acciones.'); refreshAudit(); }
+      } catch (e) {
+        if (my !== engLoad) return;
+        const msg = 'No se pudo guardar: ' + (str(e && e.message || e) || 'error');
+        try { renderEngine(await call('aether_engine_get'), msg); } catch (_) { u.engineStatus.textContent = msg; }
+      }
     }
 
     // ---- DeepSeek key: handed to Rust once and wiped from the field right away -----------------------------
@@ -144,14 +213,14 @@
       u.dsSave.disabled = true;
       try { await call('deepseek_key_set', { key }); }
       catch (e) { u.dsStatus.textContent = 'No se guardó la clave: ' + (str(e && e.message || e) || 'error'); u.dsSave.disabled = false; return; }
-      dsHas = true; renderDs('Consultando saldo…');
+      dsHas = true; renderDs('Consultando saldo…'); loadEngine();
       try { renderDs(balanceLine(await call('get_deepseek_balance', { refresh: true }))); }
       catch (e) { renderDs('Guardada, pero no se pudo consultar el saldo ahora.'); }
       u.dsSave.disabled = false;
     }
     async function clearDsKey() {
       u.dsClear.disabled = true;
-      try { await call('deepseek_key_clear'); dsHas = false; renderDs(''); }
+      try { await call('deepseek_key_clear'); dsHas = false; renderDs(''); loadEngine(); }
       catch (e) { u.dsClear.disabled = !dsHas; u.dsStatus.textContent = 'No se pudo quitar la clave: ' + (str(e && e.message || e) || 'error'); }
     }
 
@@ -309,7 +378,7 @@
         if (!s.built) build();
         const open = typeof on === 'boolean' ? on : u.node.hidden;
         u.node.hidden = !open;
-        if (open) { loadAutonomy(); loadMemProjects(); renderNotes(); refreshAudit(); loadDsKey(); }
+        if (open) { loadAutonomy(); loadMemProjects(); renderNotes(); refreshAudit(); loadDsKey(); loadEngine(); }
         return open;
       },
       refreshNotes: renderNotes,
@@ -318,5 +387,5 @@
     };
   }
 
-  return { create, AUTONOMY, AUDIT_ACTION, AUDIT_STATUS, balanceLine };
+  return { create, AUTONOMY, AUDIT_ACTION, AUDIT_STATUS, balanceLine, engineName, hopNotice, engineLine };
 });

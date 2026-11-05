@@ -12,7 +12,7 @@ Base antes de empezar: cargo 599 passed; node 422 passed / 12 skipped / 0 fail.
 ## Tasks
 - T1 (S1) E-01…E-05 `DeepseekProvider` (request shape, no `tools`, response, errors) — inline — done (RED 16 failing; 16 pass; 7 mutations caught; NOT exercised against the live API)
 - T2 (S1) E-06, E-07, E-12 engine setting, fallback orchestration, input limit — inline — done (cargo 645; mutations caught; the turn keeps the engine that worked and announces every hop)
-- T3 (S1) E-08, E-09, E-10, E-11 indicator and selector UI, own spend, stable prefix, provider copy — inline — pending
+- T3 (S1) E-08, E-09, E-10, E-11 indicator and selector UI, own spend, stable prefix, provider copy — inline — done (node 445 pass; cargo 646; mutations caught: hop notice, fallback flag, unknown-id guard, own-spend validation and card visibility)
 - T4 (S4) G-01…G-06 provenance, tainted turns, dangerous-command classifier, egress filter, audit — pending
 - T5 (S2) C-01…C-06 project cards, priority layer, local queries, pins, roots from chat — pending
 - T6 (S3) W-01…W-05 structured sources, web_fetch, web_search, watchlist, switch — pending
