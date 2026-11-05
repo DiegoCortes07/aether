@@ -1,12 +1,18 @@
 //! Incremental feeding of the agent-evidence store from a page reader. The core is synchronous and
 //! pure over its inputs: no thread, no sleeping, no hidden clock, and no Memory lock is held
 //! across a reader call or between pages (each insert/cursor write locks briefly).
+//! `worker` adds the one background thread that calls the pure pass on a timer; nothing else does.
 use crate::agent_digest::extract::{Extractor, Source};
 use crate::native_transcript::NativeTranscriptStore;
 use crate::persistence::agent_digest::{AgentDigestInput, AgentDigestPolicy, SourcePointer, INVALID_INPUT};
 use crate::persistence::agent_feed::FeedCursor;
 use crate::persistence::Memory;
 use serde_json::Value;
+
+// Both are public because their types appear in public signatures (`WorkerConfig::options`,
+// `FeedWorker::coverage`) and lib.rs wires `worker::spawn` through the shutdown path.
+pub mod schedule;
+pub mod worker;
 
 /// Characters requested per page (the reader's own maximum).
 pub const PAGE_CHARS: usize = 16_384;
@@ -233,4 +239,8 @@ fn record_sequence(line: u64, index: usize) -> Option<u64> {
 }
 
 #[cfg(test)]
+mod schedule_tests;
+#[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod worker_tests;

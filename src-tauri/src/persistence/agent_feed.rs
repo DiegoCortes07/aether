@@ -30,6 +30,24 @@ fn key(source: Source, session_id: &str, actor_id: Option<&str>) -> Result<(i64,
     Ok((code, actor_id.unwrap_or("").to_owned()))
 }
 
+/// The reader's own cursor keys (native_transcript.rs `ReadCursor`). Anything else could carry
+/// text from a non-native reader into the database, so unknown keys are refused outright.
+const NATIVE_CURSOR_KEYS: [&str; 6] = ["source", "kind", "session_id", "actor_id", "offset", "prefix_hash"];
+
+/// An object of the native cursor keys only, bounded in size. Test builds additionally accept the
+/// feed fakes' `{"page": n}` shape; production builds compile without that allowance.
+fn reader_cursor_ok(raw: &str) -> bool {
+    if raw.chars().count() > READER_CURSOR_CHARS { return false; }
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(raw) else { return false };
+    let Some(object) = value.as_object() else { return false };
+    // An empty object has no native key at all: `all` would accept it vacuously.
+    if object.is_empty() { return false; }
+    object.iter().all(|(key, value)| {
+        if NATIVE_CURSOR_KEYS.contains(&key.as_str()) { return true; }
+        cfg!(test) && key == "page" && value.as_u64().is_some()
+    })
+}
+
 impl Memory {
     /// `Ok(None)` when the stream has no stored cursor. Invalid identity is a fixed error.
     pub fn agent_feed_cursor_get(&self, source: Source, session_id: &str, actor_id: Option<&str>) -> Result<Option<FeedCursor>, String> {
@@ -56,9 +74,7 @@ impl Memory {
         let (code, actor) = key(source, session_id, actor_id)?;
         let line = i64::try_from(cursor.next_line).map_err(|_| INVALID_CURSOR.to_owned())?;
         let at = i64::try_from(cursor.updated_at).ok().filter(|n| *n > 0).ok_or(INVALID_CURSOR)?;
-        let shaped = cursor.reader_cursor.chars().count() <= READER_CURSOR_CHARS
-            && serde_json::from_str::<serde_json::Value>(&cursor.reader_cursor).is_ok_and(|v| v.is_object());
-        if !shaped { return Err(INVALID_CURSOR.into()); }
+        if !reader_cursor_ok(&cursor.reader_cursor) { return Err(INVALID_CURSOR.into()); }
         let mut conn = self.conn.lock().map_err(|_| UNAVAILABLE.to_owned())?;
         let tx = conn.transaction().map_err(|_| UNAVAILABLE.to_owned())?;
         tx.execute(

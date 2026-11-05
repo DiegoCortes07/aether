@@ -38,6 +38,35 @@ fn agent_feed_cursor_roundtrips_replaces_and_reopens() {
 }
 
 #[test]
+fn agent_feed_cursor_rejects_reader_cursor_text_outside_the_native_keys() {
+    // A non-native PageReader could try to smuggle transcript text into `reader_cursor`. Only the
+    // native ReadCursor keys are accepted, so nothing free-form can reach the database.
+    let m = Memory::open_in_memory().unwrap();
+    let good = FeedCursor {
+        next_line: 4,
+        reader_cursor: "{\"source\":\"claude\",\"kind\":\"read\",\"session_id\":\"s\",\"actor_id\":null,\"offset\":40,\"prefix_hash\":\"abc\"}".into(),
+        updated_at: NOW,
+    };
+    m.agent_feed_cursor_set(Source::Claude, "session-a", None, &good).unwrap();
+    for bad in [
+        format!("{{\"note\":\"hello transcript text {SECRET}\",\"page\":1}}"),
+        format!("{{\"source\":\"claude\",\"note\":\"{SECRET}\"}}"),
+        "{\"page\":1,\"note\":\"x\"}".to_string(),
+        format!("{{\"content\":\"{SECRET}\"}}"),
+        // An empty object carries no text, but it is not a native cursor either: refuse it so
+        // "only the native keys" is literally true.
+        "{}".to_string(),
+    ] {
+        let bad = FeedCursor { reader_cursor: bad.clone(), ..good.clone() };
+        assert_eq!(m.agent_feed_cursor_set(Source::Claude, "session-a", None, &bad), Err(INVALID_CURSOR.into()), "{bad:?}");
+        assert_eq!(get(&m, Source::Claude, "session-a", None), Some(good.clone()), "a rejected cursor must not replace the previous one");
+    }
+    // The reader's own paging shape keeps working (the feed's fakes use it).
+    m.agent_feed_cursor_set(Source::Claude, "session-a", None, &cursor(4, 2)).unwrap();
+    assert_eq!(get(&m, Source::Claude, "session-a", None), Some(cursor(4, 2)));
+}
+
+#[test]
 fn agent_feed_cursor_streams_are_isolated_by_source_session_and_actor() {
     let m = Memory::open_in_memory().unwrap();
     m.agent_feed_cursor_set(Source::Claude, "session-a", None, &cursor(1, 1)).unwrap();
@@ -69,7 +98,8 @@ fn agent_feed_cursor_invalid_input_is_rejected_without_echo_or_change() {
     let good = cursor(5, 1);
     m.agent_feed_cursor_set(Source::Claude, "session-a", None, &good).unwrap();
     let long = format!("{{\"page\":\"{}\"}}", "x".repeat(READER_CURSOR_CHARS));
-    let at_limit = format!("{{\"p\":\"{}\"}}", "x".repeat(READER_CURSOR_CHARS - 8));
+    // A native key, because invented keys are now refused: the size limit is still inclusive.
+    let at_limit = format!("{{\"prefix_hash\":\"{}\"}}", "x".repeat(READER_CURSOR_CHARS - 18));
     assert_eq!(at_limit.chars().count(), READER_CURSOR_CHARS);
     let mut cases: Vec<(Source, String, Option<String>, FeedCursor)> = vec![];
     for source in [Source::Terminal, Source::Unknown] {

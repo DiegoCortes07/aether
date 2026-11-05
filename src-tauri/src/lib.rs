@@ -60,6 +60,8 @@ struct NativeWorkers {
     agy: Arc<agy_watcher::AgyWatcher>,
     opencode: Arc<opencode_watcher::OpenCodeWatcher>,
     codex: Arc<codex_watcher::CodexWatcher>,
+    /// Derived agent evidence fed in the background; `None` when local memory could not be opened.
+    feed: Option<agent_feed::worker::FeedWorker>,
     handles: Vec<std::thread::JoinHandle<()>>,
 }
 impl NativeWorkers {
@@ -69,8 +71,10 @@ impl NativeWorkers {
         self.codex.stop();
         opencode_usage::stop();
         agy_usage::stop();
+        if let Some(feed) = &self.feed { feed.stop(); }
     }
     fn join(&mut self) {
+        if let Some(mut feed) = self.feed.take() { feed.stop_and_join(); }
         for handle in self.handles.drain(..) { let _ = handle.join(); }
     }
 }
@@ -78,9 +82,13 @@ impl Drop for NativeWorkers {
     fn drop(&mut self) {
         self.stop();
         let handles = std::mem::take(&mut self.handles);
-        if !handles.is_empty() {
+        let mut feed = self.feed.take();
+        if !handles.is_empty() || feed.is_some() {
             // Also covers setup/build unwinding without blocking the UI thread.
-            std::thread::spawn(move || { for h in handles { let _ = h.join(); } });
+            std::thread::spawn(move || {
+                if let Some(feed) = feed.as_mut() { feed.stop_and_join(); }
+                for h in handles { let _ = h.join(); }
+            });
         }
     }
 }
@@ -528,7 +536,7 @@ pub fn run() {
             let agy_for_state = agy.clone();
             let opencode = opencode_watcher::OpenCodeWatcher::new(sink.clone(), capture_text.clone());
             let codex = codex_watcher::CodexWatcher::new(sink.clone(), capture_text.clone(), codex_watcher::default_roots());
-            let mut native = NativeWorkers { agy, opencode, codex, handles: Vec::new() };
+            let mut native = NativeWorkers { agy, opencode, codex, feed: None, handles: Vec::new() };
             native.handles.push(native.agy.spawn());
             native.handles.push(native.opencode.spawn());
             native.handles.push(native.codex.spawn());
@@ -539,6 +547,9 @@ pub fn run() {
                 })));
             }
             native.handles.push(agy_usage::spawn(usage_sink.clone()));
+            // Derived agent evidence (masked, bounded, cleared with local memory) is fed by a
+            // low-priority thread over the same Memory; it never delays the window opening.
+            if let Some(m) = &memory { native.feed = Some(agent_feed::worker::spawn(m.clone())); }
             tailer.spawn();
             let pi = pi_watcher::PiWatcher::new(sink.clone(), capture_text.clone(), pi_watcher::default_roots());
             pi.spawn();
@@ -730,7 +741,7 @@ mod tests {
         let codex = codex_watcher::CodexWatcher::new(sink, capture, vec![]);
         opencode.stop(); // No real CLI invocation in this lifecycle check.
         let handles = vec![agy.spawn(), opencode.spawn(), codex.spawn()];
-        let mut owner = NativeWorkers { agy, opencode, codex, handles };
+        let mut owner = NativeWorkers { agy, opencode, codex, feed: None, handles };
         owner.stop();
         std::thread::spawn(move || { owner.join(); assert!(owner.handles.is_empty()); }).join().unwrap();
     }
