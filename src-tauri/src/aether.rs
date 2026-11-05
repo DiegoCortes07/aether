@@ -142,6 +142,8 @@ Reply with ONE JSON object and nothing else: {\"say\":\"text for the user\",\"ca
 - With no source (or source=pi), session_list keeps skip/limit/nextSkip and session_read keeps its existing Pi cursor. For other sources, session_list uses source/cursor/limit and returns next; session_read uses source/sessionId/optional actorId/cursor/pageChars. Claude subagents share the parent sessionId and need actorId. Echo returned cursors unchanged; follow only the needed pages.
 - source_coverage describes capabilities and limits, NOT actual source availability or live evidence. Missing observations mean sin datos, not zero activity. Hilo/World are bounded observation windows, not complete lifetime histories. Never claim unread pages were inspected.
 - External terminal buffers are not attached. Only Aether-hosted target refs can be controlled under I1; retained command results are not a live terminal. Git status/diff can show changed files, not which concurrent agent authored them. Pi live child-observer activation remains unverified.
+- You have no native function calling and no commands of your own: the only way to use a tool is to write it in \"calls\" in your JSON reply. Never try to invoke a function, run a command or open a file yourself; if you need data, ask for it in \"calls\".
+- The World lists sessions without what was asked in them. When the user wants to know what a session or terminal is doing or was asked, read it with session_read (the user's investigate switch gates it); if you cannot, say so in one natural sentence naming the setting (\"Investigar por su cuenta\" in AETHER's settings) and describe what you do see: agent, project and state. Never answer with capture flags such as \"text capture off\".
 - If you cannot do something, say so plainly.
 Tools:
 {\"tool\":\"session_list\",\"args\":{\"skip\":0,\"limit\":20}}
@@ -164,6 +166,41 @@ Tools:
 {\"tool\":\"memory\",\"args\":{\"folder\":\"...\"}}
 {\"tool\":\"audit\",\"args\":{}}
 ";
+
+/// A last line of defence in the instructions' own words, appended when the model tried a native tool anyway.
+const NO_NATIVE_TOOLS: &str = "
+REMINDER (no native tools): you cannot run anything yourself and you have no functions to call. Answer with ONE JSON object: put every request for data or action in \"calls\" and write the rest in \"say\".
+";
+
+/// What to say when the model gives no answer: why, and what AETHER does see right now.
+fn fallback_say(reason: &str, events: &[crate::model::AgentEvent], now: u64) -> String {
+    let agent = |id: &str| match id { "claude" => "Claude Code", "codex" => "Codex", "agy" => "Antigravity", "opencode" => "OpenCode", "deepseek" => "DeepSeek", other => other }.to_owned();
+    let state = |s: &str| match s { "working" => "trabajando", "running-tool" => "ejecutando una herramienta", "waiting-permission" => "esperando tu permiso", "idle" => "en reposo", "error" => "con un error", _ => "activo" };
+    let project = |p: &str| p.rsplit(['/', '\\']).find(|s| !s.is_empty()).unwrap_or(p).to_owned();
+    let mut out = format!("No pude pensar ahora: {}.
+", reason.trim().trim_end_matches('.'));
+    let live = crate::assistant::live_digest(events, now);
+    if live.is_empty() {
+        out.push_str("No veo agentes activos ahora mismo.");
+    } else {
+        out.push_str("Esto es lo que veo mientras tanto:
+");
+        for l in live.iter().take(5) {
+            let who = match &l.project { Some(p) => format!("{} · {}", project(p), agent(&l.agent)), None => agent(&l.agent) };
+            let last = l.prompt.as_deref().map(|p| format!(" — tu último mensaje: «{p}»")).unwrap_or_default();
+            out.push_str(&format!("• {who}: {}{last}
+", state(l.state)));
+        }
+        if live.len() > 5 {
+            let more = live.len() - 5;
+            out.push_str(&format!("…y {more} {} más.
+", if more == 1 { "sesión" } else { "sesiones" }));
+        }
+    }
+    out.push_str("
+Vuelve a preguntarme en un momento.");
+    out
+}
 
 /// The default working root when the user has not named one.
 pub fn default_root() -> String {
@@ -431,11 +468,20 @@ impl Aether {
             let base = build_prompt(&world, history, user, notice, true).len();
             let per_result = limit.saturating_sub(base).saturating_sub(256) / MAX_CALLS_PER_STEP;
             let per_result = per_result.min(12_000);
-            let reply = match self.assistant.complete(&prompt, &self.stop) {
+            let mut attempt = self.assistant.complete(&prompt, &self.stop);
+            if matches!(&attempt, Err(e) if e.code == "tool_use") && !self.stop.load(Ordering::SeqCst) {
+                // The model reached for a function of its own, which makes the provider drop the whole answer. It is
+                // chance more than a trend: say plainly, once, that it has none, and ask again.
+                let again = if prompt.len() + NO_NATIVE_TOOLS.len() <= limit { format!("{prompt}{NO_NATIVE_TOOLS}") } else { prompt.clone() };
+                attempt = self.assistant.complete(&again, &self.stop);
+            }
+            let reply = match attempt {
                 Ok(r) => parse_reply(&r.response),
                 Err(e) if e.code == "cancelled" => return Ok(self.finish("Me detuve.")),
                 Err(e) => {
-                    let msg = format!("No pude pensar ahora: {}", e.message);
+                    // Never just an apology: say why in plain words and what is visible right now.
+                    let why = if e.code == "tool_use" { "el modelo intentó usar una herramienta que no tiene y descarté su respuesta (lo intenté dos veces)".to_owned() } else { e.message };
+                    let msg = fallback_say(&why, &self.assistant.events(), crate::collector::now_ms());
                     return Ok(self.finish(&msg));
                 }
             };
