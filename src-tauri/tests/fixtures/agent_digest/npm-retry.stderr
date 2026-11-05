@@ -1,0 +1,37 @@
+npm verbose cli C:\nvm4w\nodejs\node.exe C:\nvm4w\nodejs\node_modules\npm\bin\npm-cli.js
+npm info using npm@11.6.2
+npm info using node@v24.12.0
+npm silly config load:file:C:\Users\diego\AppData\Local\nvm\v24.12.0\node_modules\npm\npmrc
+npm silly config load:file:<SCRATCH>\npm-fixture\.npmrc
+npm silly config load:file:<SCRATCH>\user-npmrc
+npm silly config load:file:<SCRATCH>\global-npmrc
+npm verbose title npm install
+npm verbose argv "install" "--offline" "--ignore-scripts" "--no-audit" "--no-fund" "--progress" "true" "--loglevel" "silly"
+npm verbose logfile logs-max:10 dir:<SCRATCH>\npm-cache\_logs\2026-11-05T04_58_22_857Z-
+npm verbose logfile <SCRATCH>\npm-cache\_logs\2026-11-05T04_58_22_857Z-debug-0.log
+npm silly logfile done cleaning log files
+npm silly packumentCache heap:4496293888 maxSize:1124073472 maxEntrySize:562036736
+npm silly idealTree buildDeps
+npm silly placeDep ROOT corpus-local-1@1.0.0 OK for: aether-offline-corpus@1.0.0 want: file:../corpus-local-1
+npm silly placeDep ROOT corpus-local-2@1.0.0 OK for: aether-offline-corpus@1.0.0 want: file:../corpus-local-2
+npm silly placeDep ROOT corpus-local-3@1.0.0 OK for: aether-offline-corpus@1.0.0 want: file:../corpus-local-3
+npm silly placeDep ROOT corpus-local-4@1.0.0 OK for: aether-offline-corpus@1.0.0 want: file:../corpus-local-4
+npm silly placeDep ROOT corpus-local-5@1.0.0 OK for: aether-offline-corpus@1.0.0 want: file:../corpus-local-5
+npm silly placeDep ROOT corpus-local-6@1.0.0 OK for: aether-offline-corpus@1.0.0 want: file:../corpus-local-6
+npm silly placeDep ROOT corpus-local-7@1.0.0 OK for: aether-offline-corpus@1.0.0 want: file:../corpus-local-7
+npm silly placeDep ROOT corpus-local-8@1.0.0 OK for: aether-offline-corpus@1.0.0 want: file:../corpus-local-8
+npm silly reify moves {}
+npm silly ADD node_modules/corpus-local-8
+npm silly ADD node_modules/corpus-local-7
+npm silly ADD node_modules/corpus-local-6
+npm silly ADD node_modules/corpus-local-5
+npm silly ADD node_modules/corpus-local-4
+npm silly ADD node_modules/corpus-local-3
+npm silly ADD node_modules/corpus-local-2
+npm silly ADD node_modules/corpus-local-1
+npm verbose cwd <SCRATCH>\npm-fixture
+npm verbose os Windows_NT 10.0.26200
+npm verbose node v24.12.0
+npm verbose npm  v11.6.2
+npm verbose exit 0
+npm info ok

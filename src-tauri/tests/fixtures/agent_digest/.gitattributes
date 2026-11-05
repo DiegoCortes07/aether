@@ -1,0 +1,2 @@
+# Preserve captured stdout/stderr and byte-count provenance across platforms.
+* -text

@@ -1,0 +1,280 @@
+{
+  "scratch": "<SCRATCH>",
+  "captures": [
+    {
+      "name": "cargo-build",
+      "command": "cargo",
+      "args": [
+        "build",
+        "--offline"
+      ],
+      "cwd": "<REPO>/src-tauri",
+      "exit": 0,
+      "signal": null
+    },
+    {
+      "name": "npm-install",
+      "command": "npm",
+      "args": [
+        "install",
+        "--offline",
+        "--ignore-scripts",
+        "--no-audit",
+        "--no-fund",
+        "--progress=true",
+        "--loglevel=silly"
+      ],
+      "cwd": "<SCRATCH>\\npm-fixture",
+      "exit": 1,
+      "signal": null
+    },
+    {
+      "name": "node-failure",
+      "command": "C:\\nvm4w\\nodejs\\node.exe",
+      "args": [
+        "--test",
+        "<SCRATCH>\\failing.test.cjs"
+      ],
+      "cwd": "<SCRATCH>",
+      "exit": 1,
+      "signal": null
+    },
+    {
+      "name": "node-repeat-01",
+      "command": "C:\\nvm4w\\nodejs\\node.exe",
+      "args": [
+        "--test",
+        "<SCRATCH>\\failing.test.cjs"
+      ],
+      "cwd": "<SCRATCH>",
+      "exit": 1,
+      "signal": null
+    },
+    {
+      "name": "node-repeat-02",
+      "command": "C:\\nvm4w\\nodejs\\node.exe",
+      "args": [
+        "--test",
+        "<SCRATCH>\\failing.test.cjs"
+      ],
+      "cwd": "<SCRATCH>",
+      "exit": 1,
+      "signal": null
+    },
+    {
+      "name": "node-repeat-03",
+      "command": "C:\\nvm4w\\nodejs\\node.exe",
+      "args": [
+        "--test",
+        "<SCRATCH>\\failing.test.cjs"
+      ],
+      "cwd": "<SCRATCH>",
+      "exit": 1,
+      "signal": null
+    },
+    {
+      "name": "node-repeat-04",
+      "command": "C:\\nvm4w\\nodejs\\node.exe",
+      "args": [
+        "--test",
+        "<SCRATCH>\\failing.test.cjs"
+      ],
+      "cwd": "<SCRATCH>",
+      "exit": 1,
+      "signal": null
+    },
+    {
+      "name": "node-repeat-05",
+      "command": "C:\\nvm4w\\nodejs\\node.exe",
+      "args": [
+        "--test",
+        "<SCRATCH>\\failing.test.cjs"
+      ],
+      "cwd": "<SCRATCH>",
+      "exit": 1,
+      "signal": null
+    },
+    {
+      "name": "node-repeat-06",
+      "command": "C:\\nvm4w\\nodejs\\node.exe",
+      "args": [
+        "--test",
+        "<SCRATCH>\\failing.test.cjs"
+      ],
+      "cwd": "<SCRATCH>",
+      "exit": 1,
+      "signal": null
+    },
+    {
+      "name": "node-repeat-07",
+      "command": "C:\\nvm4w\\nodejs\\node.exe",
+      "args": [
+        "--test",
+        "<SCRATCH>\\failing.test.cjs"
+      ],
+      "cwd": "<SCRATCH>",
+      "exit": 1,
+      "signal": null
+    },
+    {
+      "name": "node-repeat-08",
+      "command": "C:\\nvm4w\\nodejs\\node.exe",
+      "args": [
+        "--test",
+        "<SCRATCH>\\failing.test.cjs"
+      ],
+      "cwd": "<SCRATCH>",
+      "exit": 1,
+      "signal": null
+    },
+    {
+      "name": "node-repeat-09",
+      "command": "C:\\nvm4w\\nodejs\\node.exe",
+      "args": [
+        "--test",
+        "<SCRATCH>\\failing.test.cjs"
+      ],
+      "cwd": "<SCRATCH>",
+      "exit": 1,
+      "signal": null
+    },
+    {
+      "name": "node-repeat-10",
+      "command": "C:\\nvm4w\\nodejs\\node.exe",
+      "args": [
+        "--test",
+        "<SCRATCH>\\failing.test.cjs"
+      ],
+      "cwd": "<SCRATCH>",
+      "exit": 1,
+      "signal": null
+    },
+    {
+      "name": "node-repeat-11",
+      "command": "C:\\nvm4w\\nodejs\\node.exe",
+      "args": [
+        "--test",
+        "<SCRATCH>\\failing.test.cjs"
+      ],
+      "cwd": "<SCRATCH>",
+      "exit": 1,
+      "signal": null
+    },
+    {
+      "name": "node-repeat-12",
+      "command": "C:\\nvm4w\\nodejs\\node.exe",
+      "args": [
+        "--test",
+        "<SCRATCH>\\failing.test.cjs"
+      ],
+      "cwd": "<SCRATCH>",
+      "exit": 1,
+      "signal": null
+    },
+    {
+      "name": "node-repeat-13",
+      "command": "C:\\nvm4w\\nodejs\\node.exe",
+      "args": [
+        "--test",
+        "<SCRATCH>\\failing.test.cjs"
+      ],
+      "cwd": "<SCRATCH>",
+      "exit": 1,
+      "signal": null
+    },
+    {
+      "name": "node-repeat-14",
+      "command": "C:\\nvm4w\\nodejs\\node.exe",
+      "args": [
+        "--test",
+        "<SCRATCH>\\failing.test.cjs"
+      ],
+      "cwd": "<SCRATCH>",
+      "exit": 1,
+      "signal": null
+    },
+    {
+      "name": "node-repeat-15",
+      "command": "C:\\nvm4w\\nodejs\\node.exe",
+      "args": [
+        "--test",
+        "<SCRATCH>\\failing.test.cjs"
+      ],
+      "cwd": "<SCRATCH>",
+      "exit": 1,
+      "signal": null
+    },
+    {
+      "name": "node-repeat-16",
+      "command": "C:\\nvm4w\\nodejs\\node.exe",
+      "args": [
+        "--test",
+        "<SCRATCH>\\failing.test.cjs"
+      ],
+      "cwd": "<SCRATCH>",
+      "exit": 1,
+      "signal": null
+    },
+    {
+      "name": "node-repeat-17",
+      "command": "C:\\nvm4w\\nodejs\\node.exe",
+      "args": [
+        "--test",
+        "<SCRATCH>\\failing.test.cjs"
+      ],
+      "cwd": "<SCRATCH>",
+      "exit": 1,
+      "signal": null
+    },
+    {
+      "name": "node-repeat-18",
+      "command": "C:\\nvm4w\\nodejs\\node.exe",
+      "args": [
+        "--test",
+        "<SCRATCH>\\failing.test.cjs"
+      ],
+      "cwd": "<SCRATCH>",
+      "exit": 1,
+      "signal": null
+    },
+    {
+      "name": "node-repeat-19",
+      "command": "C:\\nvm4w\\nodejs\\node.exe",
+      "args": [
+        "--test",
+        "<SCRATCH>\\failing.test.cjs"
+      ],
+      "cwd": "<SCRATCH>",
+      "exit": 1,
+      "signal": null
+    },
+    {
+      "name": "node-repeat-20",
+      "command": "C:\\nvm4w\\nodejs\\node.exe",
+      "args": [
+        "--test",
+        "<SCRATCH>\\failing.test.cjs"
+      ],
+      "cwd": "<SCRATCH>",
+      "exit": 1,
+      "signal": null
+    },
+    {
+      "name": "git-clone",
+      "command": "git",
+      "args": [
+        "-c",
+        "protocol.file.allow=always",
+        "clone",
+        "--progress",
+        "--no-checkout",
+        "--no-local",
+        ".",
+        "<SCRATCH>\\clone"
+      ],
+      "cwd": "<REPO>",
+      "exit": 0,
+      "signal": null
+    }
+  ]
+}
