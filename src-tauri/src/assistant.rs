@@ -724,6 +724,18 @@ pub(crate) fn global_overview(events: &[AgentEvent], include_text: bool, now: u6
     out
 }
 
+/// One live session, in the words a person would use: for a fallback when the model cannot answer.
+pub(crate) struct LiveLine { pub agent: String, pub project: Option<String>, pub state: &'static str, pub prompt: Option<String> }
+
+/// The live top-level sessions, newest first: not ended, not a sub-agent, seen within the live window. The
+/// prompt is the user's own last message to that session when Radar captured it (redacted and kept short).
+pub(crate) fn live_digest(events: &[AgentEvent], now: u64) -> Vec<LiveLine> {
+    session_rows(events).into_iter()
+        .filter(|r| !r.ended && r.parent.is_none() && now.saturating_sub(r.last_ts) <= LIVE_WINDOW_MS)
+        .map(|r| LiveLine { agent: r.agent, project: r.project, state: r.state, prompt: r.prompt.map(|p| clean(&redact(&p), 90)).filter(|p| !p.is_empty()) })
+        .collect()
+}
+
 const MEMORY_CHARS: usize = 4_000;
 
 /// What Radar remembers about projects from earlier runs. Metadata only, and untrusted like the rest.

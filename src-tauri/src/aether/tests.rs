@@ -80,7 +80,10 @@ fn rig(replies: &[&str], settings: AutonomySettings) -> Rig {
 }
 
 /// The same rig with any provider, so one test can keep the model call open while it cancels.
-fn rig_with(provider: Arc<dyn Provider>, seq: Arc<Seq>, settings: AutonomySettings) -> Rig {
+fn rig_with(provider: Arc<dyn Provider>, seq: Arc<Seq>, settings: AutonomySettings) -> Rig { rig_events(provider, seq, settings, |_, _| {}) }
+
+/// `rig_with`, plus whatever the test wants the store to already hold (the second argument is the project folder).
+fn rig_events(provider: Arc<dyn Provider>, seq: Arc<Seq>, settings: AutonomySettings, more: impl FnOnce(&EventStore, &str)) -> Rig {
     let folder = std::env::temp_dir().join(format!("agent-radar-aether-test-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&folder).unwrap();
     std::fs::write(folder.join("notes.md"), "FOUND_ME in the notes\n").unwrap();
@@ -89,6 +92,7 @@ fn rig_with(provider: Arc<dyn Provider>, seq: Arc<Seq>, settings: AutonomySettin
     let mut e = AgentEvent::new(Agent::Claude, "radar-1", crate::collector::now_ms(), Kind::Prompt);
     e.project = Some(cwd.clone());
     store.push(e);
+    more(&store, &cwd);
     let assistant = Arc::new(Assistant::new(store, provider, None, Limits::default()));
     let host = Arc::new(Host { cwd, log: Mutex::new(vec![]) });
     assistant.set_terminals(host.clone());
@@ -1140,4 +1144,151 @@ fn the_built_prompt_still_carries_the_marker_the_rules_and_the_user_in_order() {
     let p = build_prompt("WORLD", &[("user".into(), "hola".into())], "¿cómo vamos?", "", false);
     let (m, r, w, u) = (p.find(INFERENCE_MARKER).unwrap(), p.find("staff engineer").unwrap(), p.find("<world>").unwrap(), p.find("User: ¿cómo vamos?").unwrap());
     assert!(m < r && r < w && w < u);
+}
+
+// ---- when the model cannot answer: retry once, then still say something useful ------------------------------------
+use std::sync::atomic::AtomicUsize;
+
+/// Fails with `code` for its first `fail` runs, then answers "Todo en orden.".
+struct Flaky { fail: usize, code: &'static str, runs: AtomicUsize, prompts: Mutex<Vec<String>> }
+impl Flaky {
+    fn new(fail: usize, code: &'static str) -> Arc<Self> { Arc::new(Self { fail, code, runs: AtomicUsize::new(0), prompts: Mutex::new(vec![]) }) }
+    fn runs(&self) -> usize { self.runs.load(Ordering::SeqCst) }
+}
+impl Provider for Flaky {
+    fn name(&self) -> &'static str { "agy" }
+    fn model(&self) -> String { "flaky".into() }
+    fn readiness(&self) -> Result<(), String> { Ok(()) }
+    fn run(&self, prompt: &str, _: &AtomicBool, _: &Limits) -> Result<ProviderReply, AssistantError> {
+        self.prompts.lock().unwrap().push(prompt.to_owned());
+        if self.runs.fetch_add(1, Ordering::SeqCst) < self.fail {
+            return Err(AssistantError::new(self.code, "AGY ejecutó una herramienta aunque el asistente no tiene ninguna; se descartó la respuesta"));
+        }
+        Ok(ProviderReply { response: r#"{"say":"Todo en orden."}"#.into(), model: "flaky".into() })
+    }
+}
+fn flaky_rig(p: &Arc<Flaky>) -> Rig {
+    let seq = Arc::new(Seq { replies: Mutex::new(VecDeque::new()), prompts: Mutex::new(vec![]) });
+    rig_with(p.clone() as Arc<dyn Provider>, seq, none())
+}
+
+fn ev(agent: Agent, session: &str, kind: Kind, ts: u64, project: Option<&str>, text: Option<&str>) -> AgentEvent {
+    let mut e = AgentEvent::new(agent, session, ts, kind);
+    e.project = project.map(str::to_owned);
+    e.text = text.map(str::to_owned);
+    e
+}
+
+#[test]
+fn the_rules_say_there_are_no_native_functions_only_the_json_calls() {
+    let r = RULES.to_lowercase();
+    assert!(r.contains("no native function calling") || r.contains("no native tools"), "the rules must say the model has no functions of its own");
+    assert!(r.contains("only way"), "tools exist only as entries in \"calls\"");
+}
+
+#[test]
+fn a_native_tool_attempt_is_retried_once_with_a_reminder() {
+    let p = Flaky::new(1, "tool_use");
+    let r = flaky_rig(&p);
+    assert_eq!(r.aether.say("¿cómo vamos?").unwrap().reply, "Todo en orden.");
+    assert_eq!(p.runs(), 2, "one retry, no more");
+    let prompts = p.prompts.lock().unwrap().clone();
+    assert!(!prompts[0].contains("REMINDER (no native tools)"));
+    assert!(prompts[1].contains("REMINDER (no native tools)"), "the second try says it plainly");
+    assert!(prompts[1].starts_with(&prompts[0][..200]), "same question, same world");
+}
+
+#[test]
+fn if_it_keeps_trying_a_native_tool_the_answer_is_still_useful() {
+    let p = Flaky::new(5, "tool_use");
+    let r = flaky_rig(&p);
+    let reply = r.aether.say("¿qué está haciendo el terminal?").unwrap().reply;
+    assert_eq!(p.runs(), 2, "never a third try");
+    assert!(reply.starts_with("No pude pensar ahora"), "{reply}");
+    assert!(reply.contains("intentó usar una herramienta"), "the reason, in plain words: {reply}");
+    assert!(reply.contains("Esto es lo que veo"), "and what it does see: {reply}");
+    assert!(reply.contains("Claude Code"), "the live session is named by agent: {reply}");
+    assert!(reply.contains("agent-radar-aether-test"), "and by project: {reply}");
+    assert!(!reply.contains("radar-1"), "never by raw session id: {reply}");
+    assert!(!reply.contains("AGY ejecutó"), "the provider's technical sentence is not shown");
+}
+
+#[test]
+fn another_failure_is_not_retried_but_is_just_as_helpful() {
+    let p = Flaky::new(9, "provider");
+    let r = flaky_rig(&p);
+    let reply = r.aether.say("hola").unwrap().reply;
+    assert_eq!(p.runs(), 1, "a quota or sign-in problem is not fixed by asking again");
+    assert!(reply.starts_with("No pude pensar ahora"));
+    assert!(reply.contains("AGY informó") || reply.contains("AGY ejecutó"), "the provider's own reason is kept: {reply}");
+    assert!(reply.contains("Esto es lo que veo"), "{reply}");
+}
+
+#[test]
+fn the_fallback_shows_what_each_live_session_is_doing_and_the_last_thing_you_asked_it() {
+    let now = crate::collector::now_ms();
+    let events = vec![
+        ev(Agent::Codex, "s-codex", Kind::Prompt, now - 5_000, Some("C:/work/mi-app"), Some("Arregla el parser\nde tablas del hilo")),
+        ev(Agent::Claude, "s-claude", Kind::Prompt, now - 9_000, Some("C:/work/otro"), None),
+        ev(Agent::Claude, "s-claude", Kind::PermissionRequest, now - 8_000, Some("C:/work/otro"), None),
+        ev(Agent::Deepseek, "s-ds", Kind::TurnEnd, now - 4_000, Some("C:/work/mi-app"), None),
+    ];
+    let text = fallback_say("el modelo falló", &events, now);
+    assert!(text.starts_with("No pude pensar ahora: el modelo falló."), "{text}");
+    assert!(text.contains("mi-app · Codex: trabajando"), "{text}");
+    assert!(text.contains("«Arregla el parser de tablas del hilo»"), "the prompt, on one line: {text}");
+    assert!(text.contains("otro · Claude Code: esperando tu permiso"), "{text}");
+    assert!(text.contains("mi-app · DeepSeek: en reposo"), "{text}");
+    for raw in ["s-codex", "s-claude", "s-ds"] { assert!(!text.contains(raw), "no raw ids: {raw}"); }
+    assert!(text.trim_end().ends_with("Vuelve a preguntarme en un momento."), "{text}");
+}
+
+#[test]
+fn the_fallback_skips_ended_old_and_sub_agent_sessions_and_caps_the_list() {
+    let now = crate::collector::now_ms();
+    let mut sub = ev(Agent::Claude, "s-sub", Kind::Prompt, now - 1_000, Some("C:/work/x"), None);
+    sub.parent_session_id = Some("s-main".into());
+    let mut events = vec![
+        ev(Agent::Claude, "s-done", Kind::SessionEnd, now - 2_000, Some("C:/work/hecho"), None),
+        ev(Agent::Claude, "s-old", Kind::Prompt, now - 3 * 60 * 60 * 1000, Some("C:/work/viejo"), None),
+        sub,
+    ];
+    for i in 0..8 { events.push(ev(Agent::Codex, &format!("s-{i}"), Kind::Prompt, now - 100 - i as u64, Some(&format!("C:/work/p{i}")), None)); }
+    let text = fallback_say("x", &events, now);
+    for gone in ["hecho", "viejo", "· Claude Code"] { assert!(!text.contains(gone), "{gone} should not be listed: {text}"); }
+    assert_eq!(text.matches("· Codex:").count(), 5, "five lines at most: {text}");
+    assert!(text.contains("y 3 sesiones más"), "{text}");
+}
+
+#[test]
+fn with_nothing_alive_the_fallback_says_so_instead_of_inventing() {
+    let text = fallback_say("x", &[], crate::collector::now_ms());
+    assert!(text.contains("No veo agentes activos ahora mismo."), "{text}");
+    assert!(!text.contains("•"), "no list when there is nothing to list");
+}
+
+#[test]
+fn a_secret_in_a_prompt_never_reaches_the_fallback() {
+    let now = crate::collector::now_ms();
+    let secret = "Usa esta clave sk-ant-api03-ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789 para entrar";
+    let events = vec![ev(Agent::Claude, "s1", Kind::Prompt, now - 1_000, Some("C:/work/app"), Some(secret))];
+    let text = fallback_say("x", &events, now);
+    assert!(!text.contains("ABCDEFGHIJKLMNOPQRSTUVWXYZ"), "redacted: {text}");
+}
+
+#[test]
+fn a_cancelled_turn_still_just_stops() {
+    let p = Flaky::new(5, "cancelled");
+    let r = flaky_rig(&p);
+    assert_eq!(r.aether.say("hola").unwrap().reply, "Me detuve.");
+    assert_eq!(p.runs(), 1);
+}
+
+#[test]
+fn the_rules_send_questions_about_a_session_to_its_history_and_never_to_capture_flags() {
+    let r = RULES.to_lowercase();
+    assert!(r.contains("read it with session_read"), "the way to know what a terminal was asked is its history");
+    assert!(r.contains("investigar por su cuenta"), "and when that is off, the setting is named");
+    assert!(r.contains("never answer with capture flags"), "no flag talk");
+    assert!(r.contains("agent, project and state"), "something is always said about what is visible");
 }
