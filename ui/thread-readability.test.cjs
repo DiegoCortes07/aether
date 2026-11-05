@@ -182,3 +182,46 @@ test('the stylesheet clamps the detail to one line and scrolls the full log insi
   assert.match(rule('.tl-log'), /overflow:\s*auto/);
   assert.match(rule('.tl-log'), /max-height:/);
 });
+
+// ---- S8: sub-agent progress in the compact card -----------------------------------------------------------
+const sub = (extra = {}) => ev({ sessionId: 's1', actor: 'Explore', actorId: 'sub1', model: 'claude-haiku', text: undefined, ...extra });
+const subEvents = (t0 = Date.now() - 60000, open = false) => [
+  ev({ sessionId: 's1', kind: 'prompt', text: 'map the repo', ts: t0 }),
+  ev({ sessionId: 's1', kind: 'subagent.start', tool: 'Explore', callId: 'a', ts: t0 + 1000, text: undefined }),
+  sub({ kind: 'prompt', text: 'list the files', ts: t0 + 2000 }),
+  sub({ kind: 'tool.start', tool: 'Read', detail: 'a.rs', callId: 'r1', ts: t0 + 3000 }),
+  sub({ kind: 'tool.end', tool: 'Read', callId: 'r1', status: 'ok', durationMs: 5, ts: t0 + 3100 }),
+  sub({ kind: 'tool.start', tool: 'Bash', detail: 'false', callId: 'r2', ts: t0 + 4000 }),
+  sub({ kind: 'tool.end', tool: 'Bash', callId: 'r2', status: 'error', durationMs: 7, ts: t0 + 4100 }),
+  ...(open ? [sub({ kind: 'tool.start', tool: 'Grep', detail: 'todo', callId: 'r3', ts: t0 + 5000 })] : []),
+];
+const progress = (app) => app.view.querySelector('.thread-child').querySelector('.thread-child-progress');
+
+test('a sub-agent card shows its role, model and progress in the closed summary', async () => {
+  const app = await startApp({ events: subEvents() });
+  const card = app.view.querySelector('.thread-child');
+  assert.ok(card, 'nested sub-agent card');
+  const summary = card.firstElementChild;
+  assert.equal(summary.tag, 'summary');
+  assert.match(summary.textContent, /Explore/);
+  assert.match(summary.textContent, /haiku/);
+  assert.equal(progress(app).textContent, '2 herramientas · 1 turno · 1 fallida');
+  assert.ok(summary.querySelector('.thread-child-progress'), 'progress lives in the summary, visible while closed');
+});
+
+test('progress follows the sub-agent as it works: a running tool is counted and then settles', async () => {
+  const app = await startApp({ events: subEvents(Date.now() - 60000, true) });
+  assert.equal(progress(app).textContent, '2 herramientas · 1 turno · 1 fallida · 1 en curso');
+  app.emit(sub({ kind: 'tool.end', tool: 'Grep', callId: 'r3', status: 'ok', durationMs: 9 }));
+  assert.equal(progress(app).textContent, '3 herramientas · 1 turno · 1 fallida');
+});
+
+test('a sub-agent that has only been prompted reports its turn and no invented tool counts', async () => {
+  const t0 = Date.now() - 5000;
+  const app = await startApp({ events: [
+    ev({ sessionId: 's1', kind: 'prompt', text: 'go', ts: t0 }),
+    ev({ sessionId: 's1', kind: 'subagent.start', tool: 'Explore', callId: 'a', ts: t0 + 100, text: undefined }),
+    sub({ kind: 'prompt', text: 'work', ts: t0 + 200 }),
+  ] });
+  assert.equal(progress(app).textContent, '1 turno');
+});
