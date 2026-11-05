@@ -417,3 +417,5 @@ mod tests {
         assert_eq!(seen[1].1.as_deref(), Some("Bearer sk-second-9876543210"));
     }
 }
+
+#[cfg(test)] mod live_tests;
