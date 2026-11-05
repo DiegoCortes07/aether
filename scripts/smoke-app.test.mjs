@@ -1,0 +1,325 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { join, sep } from 'node:path';
+import {
+  OFFLINE_VAR, PORT, SMOKE_SESSION_ID, SMOKE_PAIRS, TOOL_USE_ID, syntheticEnv, claudeTranscript, transcriptPath, diffSnapshots, descendants, decide, exitCode,
+} from './smoke-app.lib.mjs';
+
+test('constants match the collector port and the offline switch', () => {
+  assert.equal(OFFLINE_VAR, 'AETHER_OFFLINE');
+  assert.equal(PORT, 47821);
+});
+
+// ---- syntheticEnv ----
+const ROOT = join('C:', 'tmp', 'smoke-root');
+const realEnv = () => ({
+  PATH: 'C:\\Windows\\System32', SystemRoot: 'C:\\Windows', windir: 'C:\\Windows',
+  TEMP: 'C:\\Users\\REAL_USER_X\\AppData\\Local\\Temp', TMP: 'C:\\Users\\REAL_USER_X\\AppData\\Local\\Temp',
+  USERPROFILE: 'C:\\Users\\REAL_USER_X', APPDATA: 'C:\\Users\\REAL_USER_X\\AppData\\Roaming',
+  LOCALAPPDATA: 'C:\\Users\\REAL_USER_X\\AppData\\Local', HOME: 'C:\\Users\\REAL_USER_X',
+  CLAUDE_CONFIG_DIR: 'C:\\Users\\REAL_USER_X\\.claude', CODEX_HOME: 'C:\\Users\\REAL_USER_X\\.codex',
+  XDG_CONFIG_HOME: '/x/config', XDG_DATA_HOME: '/x/data', AGENT_RADAR_ANYTHING: 'secret', AGENT_RADAR_PORT: '1',
+});
+
+test('syntheticEnv points the profile variables under root', () => {
+  const env = syntheticEnv(realEnv(), ROOT);
+  assert.equal(env.USERPROFILE, join(ROOT, 'Home'));
+  assert.equal(env.HOME, join(ROOT, 'Home'));
+  assert.equal(env.APPDATA, join(ROOT, 'Home', 'AppData', 'Roaming'));
+  assert.equal(env.LOCALAPPDATA, join(ROOT, 'Home', 'AppData', 'Local'));
+  assert.equal(env.WEBVIEW2_USER_DATA_FOLDER, join(ROOT, 'webview2'));
+});
+
+test('syntheticEnv removes config, XDG and AGENT_RADAR_* variables', () => {
+  const env = syntheticEnv(realEnv(), ROOT);
+  for (const key of ['CLAUDE_CONFIG_DIR', 'CODEX_HOME', 'XDG_CONFIG_HOME', 'XDG_DATA_HOME', 'AGENT_RADAR_ANYTHING', 'AGENT_RADAR_PORT']) {
+    assert.equal(key in env, false, `${key} must be removed`);
+  }
+});
+
+test('syntheticEnv turns the offline switch on with exactly "1"', () => {
+  assert.equal(syntheticEnv(realEnv(), ROOT)[OFFLINE_VAR], '1');
+});
+
+test('syntheticEnv keeps PATH, SystemRoot, windir, TEMP and TMP unchanged', () => {
+  const real = realEnv();
+  const env = syntheticEnv(real, ROOT);
+  for (const key of ['PATH', 'SystemRoot', 'windir', 'TEMP', 'TMP']) assert.equal(env[key], real[key]);
+});
+
+test('syntheticEnv does not mutate the real environment object', () => {
+  const real = realEnv();
+  const copy = structuredClone(real);
+  syntheticEnv(real, ROOT);
+  assert.deepEqual(real, copy);
+});
+
+test('syntheticEnv never leaks the real profile values', () => {
+  const env = syntheticEnv(realEnv(), ROOT);
+  assert.notEqual(env.USERPROFILE, 'C:\\Users\\REAL_USER_X');
+  assert.notEqual(env.APPDATA, 'C:\\Users\\REAL_USER_X\\AppData\\Roaming');
+  assert.notEqual(env.LOCALAPPDATA, 'C:\\Users\\REAL_USER_X\\AppData\\Local');
+  // TEMP/TMP are kept on purpose; every other value must be free of the real user name.
+  for (const [key, value] of Object.entries(env)) {
+    if (key === 'TEMP' || key === 'TMP') continue;
+    assert.equal(String(value).includes('REAL_USER_X'), false, `${key} leaks the real profile`);
+  }
+});
+
+// ---- claudeTranscript ----
+// Shape taken from the Rust extractor and its tests:
+//   src-tauri/src/agent_digest/extract.rs:94-127 (`claude`): top-level `type` "assistant"/"user";
+//     `message.role` must equal `type`; `message.content` is an array of blocks; assistant `tool_use`
+//     needs `id` + `name` and an object `input` (`input.command` for Bash); user `tool_result` needs
+//     `tool_use_id`, `content` text and `is_error` (true => errors from the text lines).
+//   extract.rs:46-62 (`accepts`): a line's `sessionId`, when present, must equal the stream's session id or be the reader's mask `[redacted]`.
+//   src-tauri/src/agent_feed/tests.rs:60-67 (`use_line` / `result_line`) builds the same two lines.
+//   src-tauri/src/adapters/claude.rs:59 reads the project dir from `cwd`.
+const SID = '0b8e6c1a-1111-4222-8333-444455556666';
+const CWD = 'C:\\Users\\someone\\work\\proj';
+const parsed = () => claudeTranscript(SID, CWD).split('\n').slice(0, -1).map(l => JSON.parse(l));
+const blocks = (rows) => rows.flatMap(r => (Array.isArray(r.message?.content) ? r.message.content : []));
+
+test('claudeTranscript is newline-terminated JSONL where every line parses', () => {
+  const text = claudeTranscript(SID, CWD);
+  assert.ok(text.length > 0);
+  assert.ok(text.endsWith('\n'));
+  assert.ok(!text.endsWith('\n\n'));
+  for (const line of text.split('\n').slice(0, -1)) assert.doesNotThrow(() => JSON.parse(line));
+});
+
+test('claudeTranscript has prompt, tool_use, failing tool_result and final text in order', () => {
+  const rows = parsed();
+  assert.deepEqual(rows.map(r => r.type), ['user', 'assistant', 'user', 'assistant']);
+  for (const row of rows) assert.equal(row.message.role, row.type);
+  assert.equal(typeof rows[0].message.content, 'string');
+  const [use] = rows[1].message.content;
+  assert.equal(use.type, 'tool_use');
+  assert.equal(use.name, 'Bash');
+  assert.equal(typeof use.input.command, 'string');
+  assert.ok(use.input.command.length > 0);
+  const [res] = rows[2].message.content;
+  assert.equal(res.type, 'tool_result');
+  assert.equal(rows[3].message.content.at(-1).type, 'text');
+});
+
+test('claudeTranscript pairs exactly one tool_use with its failing tool_result', () => {
+  const all = blocks(parsed());
+  const uses = all.filter(b => b.type === 'tool_use');
+  const results = all.filter(b => b.type === 'tool_result');
+  assert.equal(uses.length, 1);
+  assert.equal(results.length, 1);
+  assert.ok(typeof uses[0].id === 'string' && uses[0].id.length > 0);
+  assert.equal(results[0].tool_use_id, uses[0].id);
+  assert.equal(results[0].is_error, true);
+  assert.ok(typeof results[0].content === 'string' && results[0].content.trim().length > 0);
+});
+
+test('claudeTranscript carries sessionId and cwd on every line', () => {
+  const rows = parsed();
+  assert.equal(rows.length, 4);
+  for (const row of rows) {
+    assert.equal(row.sessionId, SID);
+    assert.equal(row.cwd, CWD);
+  }
+});
+
+test('claudeTranscript is deterministic and depends on its inputs', () => {
+  assert.equal(claudeTranscript(SID, CWD), claudeTranscript(SID, CWD));
+  assert.notEqual(claudeTranscript(SID, CWD), claudeTranscript('another-session', CWD));
+});
+
+// The store drops rows older than its 30-day retention (agent_digest.rs: `DELETE ... WHERE timestamp_ms < now - retention`)
+// and the feeder skips streams older than it (schedule.rs), so the transcript must be dated relative to "now".
+test('claudeTranscript dates every line from the given "now", within one minute, in order', () => {
+  const now = Date.UTC(2031, 5, 15, 12, 0, 0);
+  const stamps = claudeTranscript(SID, CWD, now).split('\n').slice(0, -1).map(l => Date.parse(JSON.parse(l).timestamp));
+  assert.equal(stamps.length, 4);
+  for (const t of stamps) {
+    assert.ok(t <= now && now - t < 60_000, `${new Date(t).toISOString()} is not within a minute before now`);
+  }
+  assert.deepEqual([...stamps].sort((a, b) => a - b), stamps, 'timestamps keep the order of the lines');
+  assert.notEqual(claudeTranscript(SID, CWD, now), claudeTranscript(SID, CWD, now + 3_600_000), 'a different now gives different text');
+});
+
+// ---- transcriptPath ----
+// Tailer/store facts: the store lists `projects/<project>/<session>.jsonl`
+// (src-tauri/src/native_transcript.rs:92) and accepts only ids of [A-Za-z0-9-] (pi_transcript.rs:39);
+// `tailer.rs:43-51` fixes the root `<home>/.claude/projects`. Neither imposes the <project> name; the
+// repository only exemplifies it (src-tauri/tests/native_transcript.rs:25 uses `C--work-app`). The rule used
+// here is Claude Code's own: every non-alphanumeric character of the cwd becomes '-'.
+test('transcriptPath lies under <home>/.claude/projects and ends with <sessionId>.jsonl', () => {
+  const home = join('C:', 'tmp', 'smoke-root', 'Home');
+  const file = transcriptPath(home, CWD, SID);
+  const base = join(home, '.claude', 'projects') + sep;
+  assert.ok(file.startsWith(base), file);
+  assert.ok(file.endsWith(`${sep}${SID}.jsonl`), file);
+});
+
+test('transcriptPath names the project dir by replacing non-alphanumerics with "-"', () => {
+  const home = join('C:', 'tmp', 'smoke-root', 'Home');
+  const rest = transcriptPath(home, CWD, SID).slice((join(home, '.claude', 'projects') + sep).length);
+  assert.equal(rest, `C--Users-someone-work-proj${sep}${SID}.jsonl`);
+  // Digits are alphanumeric: they must survive (a rule that only keeps letters would rename this folder).
+  const withDigits = transcriptPath(home, 'C:\\Users\\dev2\\app_v3', SID).slice((join(home, '.claude', 'projects') + sep).length);
+  assert.equal(withDigits, `C--Users-dev2-app-v3${sep}${SID}.jsonl`);
+});
+
+// ---- diffSnapshots ----
+const snap = () => ({
+  'a.db': { size: 10, mtimeMs: 1000 },
+  'b.json': { size: 5, mtimeMs: 2000 },
+  'gone.txt': null,
+});
+
+test('diffSnapshots reports nothing for identical snapshots and for null -> null', () => {
+  assert.deepEqual(diffSnapshots(snap(), snap()), { changed: [] });
+});
+
+test('diffSnapshots reports a size change', () => {
+  const after = snap();
+  after['a.db'] = { size: 11, mtimeMs: 1000 };
+  assert.deepEqual(diffSnapshots(snap(), after), { changed: ['a.db'] });
+});
+
+test('diffSnapshots reports an mtime change', () => {
+  const after = snap();
+  after['b.json'] = { size: 5, mtimeMs: 2001 };
+  assert.deepEqual(diffSnapshots(snap(), after), { changed: ['b.json'] });
+});
+
+test('diffSnapshots reports a path that disappears', () => {
+  const after = snap();
+  after['a.db'] = null;
+  assert.deepEqual(diffSnapshots(snap(), after), { changed: ['a.db'] });
+});
+
+test('diffSnapshots reports a path that appears', () => {
+  const after = snap();
+  after['gone.txt'] = { size: 1, mtimeMs: 3000 };
+  assert.deepEqual(diffSnapshots(snap(), after), { changed: ['gone.txt'] });
+});
+
+test('diffSnapshots lists only the exact changed paths', () => {
+  const after = snap();
+  after['a.db'] = { size: 99, mtimeMs: 1000 };
+  after['gone.txt'] = { size: 1, mtimeMs: 3000 };
+  assert.deepEqual(diffSnapshots(snap(), after).changed.sort(), ['a.db', 'gone.txt']);
+});
+
+// ---- decide / exitCode ----
+const ok = { name: 'ok', ok: true, detail: '' };
+const bad = { name: 'bad', ok: false, detail: 'boom' };
+const unknown = { name: 'unknown', ok: null, detail: 'n/a' };
+
+test('decide returns PASS only when every check is true', () => {
+  assert.deepEqual(decide([ok, { ...ok, name: 'ok2' }]), { verdict: 'PASS', failed: [] });
+});
+
+test('decide returns FAIL and names exactly the failed checks', () => {
+  assert.deepEqual(decide([ok, bad, { ...bad, name: 'bad2' }]), { verdict: 'FAIL', failed: ['bad', 'bad2'] });
+});
+
+test('decide returns Unavailable when a check could not be determined', () => {
+  assert.deepEqual(decide([ok, unknown]), { verdict: 'Unavailable', failed: [] });
+});
+
+test('decide precedence: FAIL beats Unavailable beats PASS', () => {
+  assert.deepEqual(decide([ok, unknown, bad]), { verdict: 'FAIL', failed: ['bad'] });
+  assert.equal(decide([unknown, ok]).verdict, 'Unavailable');
+});
+
+test('decide treats an empty list as Unavailable, never PASS', () => {
+  assert.deepEqual(decide([]), { verdict: 'Unavailable', failed: [] });
+});
+
+test('exitCode maps PASS 0, FAIL 1, Unavailable 2', () => {
+  assert.equal(exitCode('PASS'), 0);
+  assert.equal(exitCode('FAIL'), 1);
+  assert.equal(exitCode('Unavailable'), 2);
+});
+
+test('exitCode throws on an unknown verdict', () => {
+  assert.throws(() => exitCode('MAYBE'));
+  assert.throws(() => exitCode(undefined));
+});
+
+// The digest store (agent_digest.rs: valid_identity) accepts only a canonical hexadecimal UUID or an id that
+// `redact` leaves unchanged; any other id is refused before a single page is read (found by the first real run).
+test('the smoke session id is a canonical hexadecimal UUID', () => {
+  assert.match(SMOKE_SESSION_ID, /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/);
+});
+
+// ---- descendants ----
+// A process whose ParentProcessId equals ours but that was created BEFORE us is a leftover of an earlier owner of
+// that (reused) PID, not our child (found by the second real run: a codex.exe of the user showed up as a "child").
+const T0 = Date.UTC(2031, 0, 1, 12, 0, 0);
+const iso = (ms) => new Date(ms).toISOString();
+const proc = (ProcessId, ParentProcessId, Name, ms) => ({ ProcessId, ParentProcessId, Name, Created: ms === undefined ? undefined : iso(ms) });
+
+test('descendants walks children and grandchildren created after their parent, as sorted unique names', () => {
+  const list = [
+    proc(100, 1, 'agent-radar.exe', T0),
+    proc(101, 100, 'msedgewebview2.exe', T0 + 1000),
+    proc(102, 101, 'msedgewebview2.exe', T0 + 2000),
+    proc(103, 102, 'conhost.exe', T0 + 3000),
+    proc(200, 1, 'unrelated.exe', T0 + 500),
+  ];
+  assert.deepEqual(descendants(list, 100), ['conhost.exe', 'msedgewebview2.exe']);
+});
+
+test('descendants ignores a process created before its supposed parent (PID reuse)', () => {
+  const list = [
+    proc(100, 1, 'agent-radar.exe', T0),
+    proc(300, 100, 'codex.exe', T0 - 5000),
+    proc(301, 300, 'codex-code-mode-host.exe', T0 - 4000),
+    proc(101, 100, 'msedgewebview2.exe', T0 + 1000),
+  ];
+  assert.deepEqual(descendants(list, 100), ['msedgewebview2.exe']);
+});
+
+test('descendants never counts a process whose creation time is unknown, and survives cycles', () => {
+  const list = [
+    proc(100, 1, 'agent-radar.exe', T0),
+    proc(101, 100, 'unknown-age.exe', undefined),
+    proc(102, 103, 'loop-a.exe', T0 + 10),
+    proc(103, 102, 'loop-b.exe', T0 + 20),
+    proc(104, 100, 'ok.exe', T0),
+  ];
+  assert.deepEqual(descendants(list, 100), ['ok.exe']);
+});
+
+test('descendants is null when the root process is not in the list or has no creation time', () => {
+  assert.equal(descendants([proc(1, 0, 'x.exe', T0)], 100), null);
+  assert.equal(descendants([proc(100, 1, 'agent-radar.exe', undefined)], 100), null);
+});
+
+// ---- a transcript larger than one page ----
+// agent_feed.rs persists the cursor only at intermediate page boundaries (a stream that ends inside its first page
+// never writes one), and PAGE_CHARS is 16384 with 2 pages per pass: to exercise the real paging and the cursor the
+// seeded transcript must be well over two pages (found by the third real run: one page => 0 cursor rows by design).
+test('SMOKE_PAIRS makes the seeded transcript longer than three feed pages', () => {
+  assert.ok(Buffer.byteLength(claudeTranscript(SID, CWD, T0, SMOKE_PAIRS)) > 3 * 16384, 'must exceed three pages');
+});
+
+test('claudeTranscript with N pairs has prompt, N unique tool_use/failing result pairs and a closing text', () => {
+  const n = 7;
+  const rows = claudeTranscript(SID, CWD, T0, n).split('\n').slice(0, -1).map(l => JSON.parse(l));
+  assert.equal(rows.length, 2 * n + 2);
+  const uses = rows.flatMap(r => (Array.isArray(r.message.content) ? r.message.content : []).filter(b => b.type === 'tool_use'));
+  const results = rows.flatMap(r => (Array.isArray(r.message.content) ? r.message.content : []).filter(b => b.type === 'tool_result'));
+  assert.equal(uses.length, n);
+  assert.equal(new Set(uses.map(u => u.id)).size, n, 'tool ids are unique');
+  assert.equal(uses[0].id, TOOL_USE_ID, 'the first id stays the one the runner checks');
+  assert.deepEqual(results.map(r => r.tool_use_id), uses.map(u => u.id), 'each result answers its own use, in order');
+  assert.ok(results.every(r => r.is_error === true));
+  assert.deepEqual(rows.map(r => Date.parse(r.timestamp)), rows.map(r => Date.parse(r.timestamp)).sort((a, b) => a - b), 'timestamps stay in order');
+  assert.ok(Date.parse(rows.at(-1).timestamp) <= T0 && T0 - Date.parse(rows[0].timestamp) < 60_000);
+  assert.equal(claudeTranscript(SID, CWD, T0, 1), claudeTranscript(SID, CWD, T0), 'one pair is the default');
+});
+
+// Both processes name the other as parent and were created at the same instant: each is reachable from the root.
+// Without the `seen` guard the walk never ends (the earlier "survives cycles" test never reached that guard).
+test('descendants terminates on a reachable parent cycle with equal creation times', () => {
+  assert.deepEqual(descendants([proc(100, 101, 'a.exe', T0), proc(101, 100, 'b.exe', T0)], 100), ['b.exe']);
+});
