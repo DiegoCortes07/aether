@@ -8,6 +8,7 @@
 use serde::Serialize;
 use serde_json::Value;
 use std::io::Read;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::Duration;
 
@@ -109,7 +110,7 @@ fn parse(body: &str, now_ms: u64) -> Report {
 }
 
 fn allowed(base: &str) -> bool {
-    base.starts_with("https://") || (cfg!(test) && base.starts_with("http://127.0.0.1:"))
+    base.trim_end_matches('/') == BASE || (cfg!(test) && base.starts_with("http://127.0.0.1:"))
 }
 
 /// One request. Redirects are never followed and the body is capped.
@@ -139,11 +140,13 @@ pub struct Service {
     store: Box<dyn KeyStore>,
     base: String,
     cache: Mutex<Option<(u64, Report)>>,
+    /// Bumped whenever the key changes, so an answer fetched with an old key is never cached.
+    generation: AtomicU64,
 }
 
 impl Service {
     pub fn new(store: Box<dyn KeyStore>, base: &str) -> Self {
-        Self { store, base: base.to_owned(), cache: Mutex::new(None) }
+        Self { store, base: base.to_owned(), cache: Mutex::new(None), generation: AtomicU64::new(0) }
     }
 
     pub fn system() -> Self {
@@ -157,12 +160,14 @@ impl Service {
     pub fn set_key(&self, raw: &str) -> Result<(), String> {
         let key = validate_key(raw)?;
         self.store.set(&key)?;
+        self.generation.fetch_add(1, Ordering::SeqCst);
         *self.cache.lock().unwrap() = None;
         Ok(())
     }
 
     pub fn clear_key(&self) -> Result<(), String> {
         self.store.clear()?;
+        self.generation.fetch_add(1, Ordering::SeqCst);
         *self.cache.lock().unwrap() = None;
         Ok(())
     }
@@ -181,8 +186,11 @@ impl Service {
                 }
             }
         }
+        let generation = self.generation.load(Ordering::SeqCst);
         let r = fetch(&self.base, &key, now_ms);
-        *self.cache.lock().unwrap() = Some((now_ms, r.clone()));
+        if generation == self.generation.load(Ordering::SeqCst) {
+            *self.cache.lock().unwrap() = Some((now_ms, r.clone()));
+        }
         r
     }
 }
@@ -287,7 +295,7 @@ mod tests {
         let dead = { let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap(); format!("http://{}", l.local_addr().unwrap()) };
         assert_eq!(fetch(&dead, KEY, 1), Report::Error { reason: "network".into() });
         // Decided before any I/O: these must never be contacted, so the check is on `allowed` itself.
-        for refused in ["http://api.deepseek.com", "http://127.0.0.1.evil.example", "ftp://api.deepseek.com", "api.deepseek.com", ""] {
+        for refused in ["https://api.deepseek.com.evil.example", "https://api.deepseek.com@evil.example", "https://api.deepseek.com:444", "https://evil.example", "http://api.deepseek.com", "http://127.0.0.1.evil.example", "ftp://api.deepseek.com", "api.deepseek.com", ""] {
             assert!(!allowed(refused), "{refused}");
         }
         assert!(allowed(BASE) && allowed("http://127.0.0.1:8080"));
@@ -338,6 +346,30 @@ mod tests {
         assert_eq!(svc.report(3, false), Report::NoKey);
         assert!(svc.set_key("no good").is_err());
         assert!(!svc.configured(), "an invalid key is not stored");
+    }
+
+    #[test]
+    fn an_answer_fetched_with_a_replaced_key_is_not_cached() {
+        // A server that answers slowly, so the key can change while the request is in flight.
+        let http = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", http.server_addr().to_ip().unwrap());
+        let hits = Arc::new(Mutex::new(0usize));
+        let h = hits.clone();
+        std::thread::spawn(move || {
+            for rq in http.incoming_requests() {
+                *h.lock().unwrap() += 1;
+                std::thread::sleep(Duration::from_millis(400));
+                let _ = rq.respond(tiny_http::Response::from_string(OK_BODY));
+            }
+        });
+        let svc = Arc::new(Service::new(Box::new(Arc::new(Mem::default())), &base));
+        svc.set_key(KEY).unwrap();
+        let inflight = { let s = svc.clone(); std::thread::spawn(move || s.report(1, false)) };
+        std::thread::sleep(Duration::from_millis(100));
+        svc.set_key("sk-another-key-9876543210").unwrap();
+        inflight.join().unwrap();
+        assert!(matches!(svc.report(2, false), Report::Ok { .. }));
+        assert_eq!(*hits.lock().unwrap(), 2, "the old key's answer must not satisfy the new key");
     }
 
     #[test]
