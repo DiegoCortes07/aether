@@ -1,3 +1,5 @@
+> **Congelado — ver `odd/tasks/aether-refocused.md`.** El orden y el alcance vigentes están en `docs/aether-refocused-roadmap.md`.
+
 # AETHER superagente: motor DeepSeek con respaldo AGY, contexto rápido y web
 Plan: `docs/aether-superagent-plan.md` (v1.1). Rama de trabajo: la local `feat/deepseek-support` (el plan previó `feat/aether-engine`, que no se creó); los PRs irán apilados sobre #15. Entrega: stacked PRs to main. Runners: `cargo test` (src-tauri), `npm test`.
 Base antes de empezar: cargo 599 passed; node 422 passed / 12 skipped / 0 fail.

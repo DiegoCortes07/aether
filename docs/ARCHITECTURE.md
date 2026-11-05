@@ -43,6 +43,34 @@ interface AgentEvent {
 - **Store**: SQLite for history; in-memory ring buffer for the live view.
 - **UI**: timeline, one card per agent, filters by agent/project/session.
 
+## Harnesses and how each is observed
+
+Five harnesses are observed, all passively (`src-tauri/src/lib.rs` wires them in `setup`). The diagram above predates Pi.
+
+| Harness | Observed through |
+|---|---|
+| Claude Code | `type: "http"` hooks POSTed to the collector (`POST /hooks/claude`, `collector.rs:5`, normalized in `adapters/claude.rs`) plus a transcript tailer over its projects folder (`tailer.rs`). `PermissionRequest` exists only here. |
+| Codex | Polling of rollout files (`codex_watcher.rs`); plan usage from its app-server (`codex_usage.rs`). |
+| OpenCode | Polling of its local `GET /api/session` (`opencode_watcher.rs`); SSE is announced by its schema but not connected. |
+| Antigravity (`agy`) | Polling of transcripts under `~/.gemini/antigravity-cli/brain` (`agy_watcher.rs`). |
+| Pi / Gentle Shell | Scan of its session JSONL files (`pi_watcher.rs`, `pi_session.rs`) plus live frames over the collector (`pi_live.rs`). The event model has no `pi` agent: events land on the card of the underlying provider (`agent_for_provider`, `pi_session.rs:24`). |
+
+Only Claude has an adapter module under `adapters/`; the rest are watchers. Per-capability coverage and its gaps: `docs/adapters.md`.
+
+## Hosted terminals (ConPTY)
+
+`agent-radar.exe --terminal-host` (`terminal/host.rs`) is a windowless process that owns every ConPTY session, so they survive closing the window. It listens on `127.0.0.1:<random>` and accepts only clients with the token from `host.json`. The app copies it to `agent-radar-host-<hash>.exe` (`terminal/client.rs:450`). Agent starts and ends are learned from window-title markers written by a PowerShell prelude (`terminal/console.rs`). Only hosted terminals can be read or written; an external terminal's buffer is not reachable. Details: `docs/terminal-host.md`.
+
+## AETHER
+
+`aether.rs` runs one turn: save the user's words, send world model + conversation to the model, run its tool calls through Rust gates, repeat at most `MAX_STEPS` (6, `aether.rs:32`). Gates live in `assistant/`: keyword `policy.rs` (a heuristic, not a boundary), per-kind autonomy switches that start off, rationing, audit before every action, and a pending confirmation answered in the user's own words, never decided by the model. Read-only lookups are confined to known folders and exclude a secret-name list (`assistant/lookups.rs`). The engine is `auto` (default), `deepseek` or `agy`, with a one-hop fallback (`assistant/engine.rs:69`). DeepSeek uses the user's key from Windows Credential Manager (`deepseek_balance.rs`); the prompt, including project content AETHER read, leaves the machine to `api.deepseek.com`. AGY uses the local Antigravity session.
+
+## Digest and local store
+
+The digest turns filtered transcripts into masked, bounded evidence (command head, exit code, error excerpt, files modified) via `agent_digest*` and a low-priority feeder (`agent_feed/worker.rs`). **Today it feeds only Claude and Codex** (`worker.rs:79`); Pi, OpenCode and Antigravity are not fed, so `agent_status` has no rows for them ("no data", not zero).
+
+The store is SQLite, `radar_memory.db` (`persistence.rs`). Tables: `project_memory`, `session_records`, `action_audit_log`, `jarvis_settings`, `aether_turns`, `aether_roots`, `agent_digest`, `agent_feed_cursor`. Observation keeps metadata only; AETHER's conversation lives in `aether_turns` until cleared.
+
 ## Why no proxy
 
 All agents are used with subscription logins (ChatGPT Plus, Claude Pro, Google AI Pro).
