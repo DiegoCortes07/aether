@@ -13,6 +13,7 @@ pub mod opencode_watcher;
 pub mod codex_usage;
 pub mod deepseek_balance;
 pub mod deepseek_usage;
+pub mod file_diff;
 pub mod codex_watcher;
 pub mod agy_usage;
 pub mod backfill;
@@ -273,6 +274,18 @@ fn deepseek_key_clear(state: tauri::State<AppState>) -> Result<(), String> {
 #[tauri::command(async)]
 fn get_deepseek_balance(state: tauri::State<AppState>, refresh: bool) -> deepseek_balance::Report {
     state.deepseek_balance.report(deepseek_balance::now_ms(), refresh)
+}
+
+/// What one file of a session's project changed against git HEAD (read only; see `file_diff`).
+#[tauri::command(async)]
+fn file_diff(project: String, path: String) -> Result<file_diff::FileDiff, String> {
+    file_diff::diff(&aether::workspace::SystemRunner, &project, &path)
+}
+
+/// Opens a file of the project in VS Code at `line` (the path is checked to be inside the project).
+#[tauri::command(async)]
+fn open_in_editor(project: String, path: String, line: Option<u32>) -> Result<(), String> {
+    file_diff::open_in_editor(&project, &path, line)
 }
 
 #[tauri::command]
@@ -612,6 +625,8 @@ pub fn run() {
             deepseek_key_set,
             deepseek_key_clear,
             get_deepseek_balance,
+            file_diff,
+            open_in_editor,
             collector_address,
             monitor_alerts,
             jarvis_notes,
