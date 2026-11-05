@@ -1700,9 +1700,15 @@ body[data-view="aether"] #view { padding: 0; }
 .ae-steps[open] > .ae-steps-sum::before { content: "\25BE  "; }
 .ae-steps-sum:focus-visible { outline: 2px solid var(--aether-soft); outline-offset: 1px; }
 .ae-steps > .ae-msg { margin-top: 2px; }
-.ae-msg { max-width: 92%; font-size: 13px; line-height: 1.5; padding: 6px 11px; overflow-wrap: anywhere; white-space: pre-wrap; clip-path: var(--notch-2); }
-.ae-msg[data-role="user"] { align-self: flex-end; background: rgba(139, 92, 246, 0.32); border-right: 2px solid var(--aether-soft); }
-.ae-msg[data-role="aether"] { align-self: flex-start; background: rgba(255, 255, 255, 0.07); font-family: var(--serif, Georgia, serif); font-size: 13.5px; }
+/* bubbles: each side has its own colour, shape and avatar (drawn in CSS, so the text stays exactly the message) */
+.ae-msg { position: relative; max-width: 90%; display: grid; grid-template-columns: 26px minmax(0, 1fr); column-gap: 9px; align-items: start; font: 14px/1.55 var(--sans, system-ui, sans-serif); padding: 9px 13px 9px 9px; overflow-wrap: anywhere; white-space: pre-wrap; border-radius: 16px; }
+.ae-msg[data-role="user"] { align-self: flex-end; grid-template-columns: minmax(0, 1fr) 26px; padding: 9px 9px 9px 13px; border-radius: 16px 16px 4px 16px; background: linear-gradient(135deg, #7c4dff, #5b34d6); color: #fff; box-shadow: 0 2px 10px rgba(91, 52, 214, 0.35); }
+.ae-msg[data-role="aether"] { align-self: flex-start; border-radius: 16px 16px 16px 4px; background: rgba(30, 22, 62, 0.92); border: 1px solid rgba(196, 181, 253, 0.22); color: #f4f1ff; font-size: 14px; line-height: 1.6; }
+.ae-msg[data-role="user"]::before { content: "Tú"; grid-column: 2; grid-row: 1; display: grid; place-items: center; width: 26px; height: 26px; border-radius: 50%; background: rgba(255, 255, 255, 0.22); font: 700 10px var(--sans, system-ui, sans-serif); }
+.ae-msg[data-role="aether"]::before { content: "\2726"; display: grid; place-items: center; width: 26px; height: 26px; border-radius: 50%; background: radial-gradient(circle at 35% 30%, #efe6ff, #8b5cf6 72%); color: #2a0f66; font-size: 13px; }
+/* steps, notes and tool lines are quiet asides, not bubbles */
+.ae-msg.ae-note, .ae-msg.ae-tool, .ae-msg.ae-tool-bad { display: block; max-width: 100%; border-radius: 8px; box-shadow: none; border: 0; }
+.ae-msg.ae-note::before, .ae-msg.ae-tool::before, .ae-msg.ae-tool-bad::before { display: none; }
 .ae-msg.ae-note { color: var(--ae-dim); font-style: italic; background: transparent; padding: 1px 4px; }
 .ae-msg.ae-tool, .ae-msg.ae-tool-bad { font: 12px var(--ae-code); color: var(--ae-ok); background: transparent; padding: 1px 4px; }
 .ae-msg.ae-tool-bad { color: #ff9e98; }
@@ -1746,6 +1752,29 @@ body[data-view="aether"] #view { padding: 0; }
 .ae-pending[data-danger="1"] .ae-pending-cancel { color: #ffd0d0; border-color: rgba(255, 138, 128, 0.65); }
 .ae-pending-cancel:hover { background: rgba(255, 255, 255, 0.12); }
 .ae-pending-cancel[hidden] { display: none; }
+
+/* the copilot composer: a rounded input with a send button, the pending bar joined to it from above, chips below */
+.ae-bar { clip-path: none; border-radius: 18px; background: rgba(20, 13, 46, 0.92); padding: 6px 6px 6px 12px; }
+.ae-prompt { font-size: 0; }
+.ae-prompt::before { content: "\2726"; font-size: 15px; color: var(--aether-soft); }
+.ae-input { font-family: var(--sans, system-ui, sans-serif); font-size: 14.5px; }
+.ae-send { flex: none; width: 34px; height: 34px; padding: 0; border: 0; border-radius: 50%; display: grid; place-items: center; background: linear-gradient(135deg, #8b5cf6, #6d3df0); color: #fff; font: 700 17px/1 var(--sans, system-ui, sans-serif); cursor: pointer; }
+.ae-send:hover { filter: brightness(1.12); }
+.ae-send:focus-visible { outline: 2px solid var(--aether-soft); outline-offset: 2px; }
+.ae-send:disabled { opacity: 0.4; cursor: default; filter: none; }
+.ae-pending { clip-path: none; border-radius: 16px; font-family: var(--sans, system-ui, sans-serif); font-size: 13.5px; }
+.ae-pending:not([hidden]) { margin-bottom: -9px; border-bottom-left-radius: 0; border-bottom-right-radius: 0; padding-bottom: 12px; }
+.ae-pending:not([hidden]) + .ae-bar { border-top-left-radius: 0; border-top-right-radius: 0; }
+.ae-chips { display: flex; flex-wrap: wrap; justify-content: center; gap: 8px; width: 100%; max-width: 760px; }
+.ae-chips[hidden] { display: none; }
+.ae-chip-action { border-radius: 999px; padding: 5px 13px; font: 500 12.5px var(--sans, system-ui, sans-serif); color: #efe9ff; background: rgba(139, 92, 246, 0.16); border: 1px solid rgba(196, 181, 253, 0.38); cursor: pointer; }
+.ae-chip-action:hover { background: rgba(139, 92, 246, 0.34); border-color: rgba(196, 181, 253, 0.7); }
+.ae-chip-action:focus-visible { outline: 2px solid var(--aether-soft); outline-offset: 2px; }
+.ae-chip-action:disabled { opacity: 0.45; cursor: default; }
+/* the log panel reads as a conversation */
+.ae-log-title::before { content: none; }
+.ae-turn { clip-path: none; border-radius: 14px; }
+.ae-log { border-radius: 16px; }
 @keyframes ae-blink { 0%, 49% { opacity: 1; } 50%, 100% { opacity: 0; } }
 
 /* Settings drawer: the former "Asistente" popover's switches, audit and memory */
