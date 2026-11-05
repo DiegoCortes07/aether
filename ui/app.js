@@ -171,17 +171,68 @@
     if (last < text.length) parent.append(document.createTextNode(text.slice(last)));
   }
 
-  /** Paragraphs, headings, lists, quotes and fenced code; inline code, bold and italics. */
+  /** Cells of a `| a | b |` row: an escaped `|` stays inside its cell. Null when the line is not a pipe row. */
+  function tableCells(line) {
+    const m = /^\s*\|(.*)\|\s*$/.exec(line);
+    if (!m) return null;
+    const cells = []; let cur = '';
+    for (let k = 0; k < m[1].length; k += 1) {
+      const ch = m[1][k];
+      if (ch === '\\' && m[1][k + 1] === '|') { cur += '|'; k += 1; }
+      else if (ch === '|') { cells.push(cur.trim()); cur = ''; }
+      else cur += ch;
+    }
+    cells.push(cur.trim());
+    return cells;
+  }
+  /** Column alignments of a separator row (`|:--|--:|`), or null if the line is not one. */
+  function tableAligns(line) {
+    const cells = tableCells(line);
+    if (!cells || !cells.every((c) => /^:?-+:?$/.test(c))) return null;
+    return cells.map((c) => (c.startsWith(':') && c.endsWith(':') ? 'center' : c.endsWith(':') ? 'right' : c.startsWith(':') ? 'left' : ''));
+  }
+
+  /** Paragraphs, headings, lists, quotes, tables and fenced code; inline code, bold and italics. */
   function renderMarkdown(text) {
     const rootNode = el('div', 'md');
     const lines = String(text).replace(/\r/g, '').split('\n');
     const bullet = /^\s*[-*•]\s+/;
     const numbered = /^\s*\d+[.)]\s+/;
     const special = (l) => /^```/.test(l) || /^#{1,4}\s/.test(l) || bullet.test(l) || numbered.test(l) || /^>\s?/.test(l);
+    // A table is a pipe row followed by a separator row with the same number of columns.
+    const tableAt = (j) => {
+      const head = j + 1 < lines.length ? tableCells(lines[j]) : null;
+      const aligns = head ? tableAligns(lines[j + 1]) : null;
+      return aligns && aligns.length === head.length ? { head, aligns } : null;
+    };
     let i = 0;
     while (i < lines.length) {
       const line = lines[i];
-      if (/^```/.test(line)) {
+      const table = tableAt(i);
+      if (table) {
+        const wrap = el('div', 'md-table-wrap');
+        const grid = el('table', 'md-table');
+        const cell = (tag, value, col) => {
+          const c = el(tag);
+          if (table.aligns[col]) c.dataset.align = table.aligns[col];
+          renderInline(value, c);
+          return c;
+        };
+        const headRow = el('tr');
+        table.head.forEach((value, col) => headRow.append(cell('th', value, col)));
+        const thead = el('thead'); thead.append(headRow);
+        const tbody = el('tbody');
+        i += 2;
+        for (let cells = i < lines.length ? tableCells(lines[i]) : null; cells; cells = i < lines.length ? tableCells(lines[i]) : null) {
+          const row = el('tr');
+          table.head.forEach((_, col) => row.append(cell('td', cells[col] ?? '', col)));
+          tbody.append(row);
+          i += 1;
+        }
+        grid.append(thead, tbody);
+        wrap.append(grid);
+        rootNode.append(wrap);
+      } else if (/^```/.test(line)) {
         const code = [];
         i += 1;
         while (i < lines.length && !/^```/.test(lines[i])) { code.push(lines[i]); i += 1; }
@@ -214,7 +265,7 @@
         i += 1;
       } else {
         const para = [];
-        while (i < lines.length && lines[i].trim() && (para.length === 0 || !special(lines[i]))) { para.push(lines[i]); i += 1; }
+        while (i < lines.length && lines[i].trim() && (para.length === 0 || (!special(lines[i]) && !tableAt(i)))) { para.push(lines[i]); i += 1; }
         const p = el('p', 'md-p');
         renderInline(para.join('\n'), p);
         rootNode.append(p);
@@ -1457,6 +1508,8 @@
   const thread = (() => {
     let root; let scroller; let agentsBox; let usageBox; let attBox; let todayBox; let tickN = 0;
     const unfolded = new Set();
+    const openToolLogs = new Set(); // tool item ids whose full command is shown in its scrollable block
+    const TOOL_DETAIL_INLINE = 72; // longer commands get a "Ver completo" button
     const childOpen = new Map(); // sub-agent card key -> open, once the reader toggled it
     const openHistory = new Set(); // card keys whose earlier turns are expanded
     const openMore = new Set(); // turn ids whose earlier messages are expanded
@@ -1623,10 +1676,24 @@
           const r = el('div', 'tl');
           r.dataset.status = t.status;
           r.dataset.k = toolKind(t.tool);
+          const detail = String(t.detail || '');
+          // The line shows the first line of the command, clamped by CSS; the whole text opens in a scrollable block.
+          const long = detail.length > TOOL_DETAIL_INLINE || detail.includes('\n');
+          const logOpen = long && openToolLogs.has(t.id);
           const tx = el('span', 'tx');
-          tx.append(el('b', 'tn', toolLabel(t.tool)), document.createTextNode(t.detail ? ' ' + t.detail : ''));
-          r.append(el('span', 'ic', t.status === 'error' ? '✕' : '✓'), tx, el('span', 'dur', fmtDur(t.durationMs)));
+          // The plain space keeps "Read file.rs" readable for screen readers and copy/paste (the gap is CSS).
+          tx.append(el('b', 'tn', toolLabel(t.tool)), document.createTextNode(detail ? ' ' : ''), el('span', 'td', detail.split('\n')[0]));
+          r.append(el('span', 'ic', t.status === 'error' ? '✕' : '✓'), tx, el('span', 'dur', fmtDur(t.durationMs)),
+            el('span', 'ts', t.status === 'error' ? 'Falló' : 'Exitoso'));
+          if (long) {
+            const more = el('button', 'tl-more', logOpen ? 'Ocultar' : 'Ver completo');
+            more.type = 'button';
+            more.dataset.toolMore = t.id;
+            more.setAttribute('aria-expanded', String(logOpen));
+            r.append(more);
+          }
           list.append(r);
+          if (logOpen) list.append(el('pre', 'tl-log', detail));
         }
         body.append(list);
       }
@@ -2054,6 +2121,13 @@
               const it = ag.feed.find((i) => i.id === p.dataset.pid);
               if (it) { it.open = !it.open; draw(); break; }
             }
+            return;
+          }
+          const more = e.target.closest('[data-tool-more]');
+          if (more) {
+            const id = more.dataset.toolMore;
+            if (openToolLogs.has(id)) openToolLogs.delete(id); else openToolLogs.add(id);
+            draw();
             return;
           }
           const b = e.target.closest('[data-fold]');
