@@ -21,6 +21,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use workspace::Runner;
 
+#[cfg(test)] mod egress; // pure egress policy seam (G-05/G-06); W-02 (web_fetch) drops the cfg when it calls it
 pub mod protocol;
 mod push_safety;
 pub mod quota;
