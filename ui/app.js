@@ -967,11 +967,20 @@
     bar.dataset.mn = '-'.repeat(w - plus);
     return bar;
   }
-  function fileList(items, kind) {
+  function fileList(items, kind, project) {
     const list = el('ul', 'sc-filelist');
     for (const item of items) {
       const p = typeof item === 'string' ? item : item.path;
-      const li = el('li', 'sc-file', p);
+      // A written file with a known project can show its diff; the path itself is the button.
+      const canOpen = kind === 'write' && !!project && !!diffView;
+      const li = el('li', 'sc-file', canOpen ? '' : p);
+      if (canOpen) {
+        const open = el('button', 'sc-file-open', p);
+        open.type = 'button';
+        open.setAttribute('aria-label', `Ver cambios de ${p}`);
+        open.addEventListener('click', () => diffView.open({ project, path: p, opener: open }));
+        li.append(open);
+      }
       li.dataset.k = kind;
       if (item && typeof item === 'object') {
         if (item.ops) li.dataset.ops = item.ops;
@@ -987,10 +996,10 @@
     }
     return list;
   }
-  function filesZone(groups, subs = []) {
+  function filesZone(groups, subs = [], project = '') {
     const { write, read } = touchedFiles(groups, subs);
     const z = zone('sc-files', 'Archivos');
-    z.append(write.length ? fileList(write, 'write') : el('p', 'sc-none', 'No se observaron cambios en archivos'));
+    z.append(write.length ? fileList(write, 'write', project) : el('p', 'sc-none', 'No se observaron cambios en archivos'));
     if (read.length) z.append(el('div', 'sc-sublabel', 'Leídos'), fileList(read, 'read'));
     return z;
   }
@@ -1854,7 +1863,7 @@
           [sent, last?.prompt?.text ? promptPreview(last.prompt.text) : `${c.own.length} turnos`],
           [resp, reply ? promptPreview(reply, 120) : (cardState(c) === 'waiting' ? 'Te necesita' : 'Sin respuesta observada')],
           [subs, `${c.subs.length} ${plural(c.subs.length, 'subagente', 'subagentes')}`],
-          [filesZone(c.own, c.subs), `${files.write.length} ${plural(files.write.length, 'modificado', 'modificados')} · ${files.read.length} ${plural(files.read.length, 'leído', 'leídos')}${files.write.length + files.read.length ? ' · ' + [...files.write, ...files.read].slice(0, 2).map(f => baseName(f.path)).join(', ') : ''}`],
+          [filesZone(c.own, c.subs, c.s?.project), `${files.write.length} ${plural(files.write.length, 'modificado', 'modificados')} · ${files.read.length} ${plural(files.read.length, 'leído', 'leídos')}${files.write.length + files.read.length ? ' · ' + [...files.write, ...files.read].slice(0, 2).map(f => baseName(f.path)).join(', ') : ''}`],
         ];
         target.append(...previews.map(([node, preview]) => compactZone(node, `${c.key}:${node.className}`, preview)));
         const ask = cardAsk.node(cardInfo(c, cardState(c)));
@@ -2274,6 +2283,8 @@
   let lastFull = localStorage.getItem('view');
   if (!FULL_VIEWS.includes(lastFull)) lastFull = 'thread';
   const tauri = window.__TAURI__;
+  // The drawer that shows what a session changed in one file (ui/diff-view.js); Rust computes the diff.
+  const diffView = window.DiffView && tauri ? window.DiffView.create({ el, call: (name, args) => tauri.core.invoke(name, args) }) : null;
 
   // ===== view: AETHER (the assistant's own screen; see ui/aether.js) =============================
   function aetherSessions() {
@@ -3985,6 +3996,7 @@
   }
 
   async function init() {
+    if (diffView) document.body.append(diffView.node);
     $('usage').addEventListener('click', () => { terms.closeDock(); usageOpen = !usageOpen; drawUsagePop(); });
     $('terminals')?.addEventListener('click', () => { if (terms.toggleDock()) { closeUsagePop(); } });
     registerCardAction({
