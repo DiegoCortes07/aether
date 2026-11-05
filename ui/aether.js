@@ -151,7 +151,10 @@
       renderThread();
     }
 
-    function setSub(text) { if (ui.sub) ui.sub.textContent = text || ''; }
+    function setSub(text) {
+      if (ui.sub) ui.sub.textContent = text || '';
+      if (ui.subClose) ui.subClose.hidden = !text;
+    }
 
     function setEntity(state) {
       s.entity.state = LOOK[state] ? state : 'reposo';
@@ -552,6 +555,12 @@
         ui.stop = button('btn ae-stop', 'Parar todo', stopAll);
         ui.stop.setAttribute('title', 'Corta lo que AETHER esté haciendo y apaga su autonomía');
         ui.sub = el('div', 'ae-sub'); ui.sub.setAttribute('aria-live', 'polite');
+        ui.subClose = button('ae-sub-close', '✕', () => setSub(''));
+        ui.subClose.setAttribute('title', 'Cerrar mensaje (Esc)');
+        ui.subClose.setAttribute('aria-label', 'Cerrar mensaje');
+        ui.subClose.hidden = true;
+        const subBox = el('div', 'ae-sub-box');
+        subBox.append(ui.sub, ui.subClose);
         // The log: a side panel with one disclosure per exchange.
         ui.thread = el('div', 'ae-thread'); ui.thread.setAttribute('role', 'log'); ui.thread.setAttribute('aria-label', 'Conversación con AETHER');
         ui.log = el('aside', 'ae-log'); ui.log.hidden = true; ui.log.setAttribute('aria-label', 'Historial de AETHER');
@@ -605,8 +614,9 @@
         ui.scope = el('div', 'ae-scope');
         ui.scope.setAttribute('role', 'status');
         renderScope();
-        dock.append(ui.scope, ui.sub, ui.quick, bar, ui.chips);
+        dock.append(ui.scope, subBox, ui.quick, bar, ui.chips);
         ui.root.append(ui.canvas, head, ui.party, ui.log, dock);
+        ui.root.addEventListener('keydown', (e) => { if (e.key === 'Escape' && ui.sub && ui.sub.textContent) setSub(''); });
         if (ui.settings) ui.root.append(ui.settings.node);
         rootNode.replaceChildren(ui.root);
         s.mounted = true;
