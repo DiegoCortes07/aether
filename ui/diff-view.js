@@ -17,6 +17,9 @@
     missing: 'El archivo ya no existe y git no lo conocía.',
     binary: 'Archivo binario: no se muestra su contenido.',
     tooLarge: 'El diff es demasiado grande para mostrarlo aquí. Ábrelo en el editor.',
+    notUtf8: 'El archivo no está en UTF-8, así que no se puede mostrar aquí. Ábrelo en el editor.',
+    filtered: 'Este archivo usa un filtro de git (por ejemplo LFS) y Radar no ejecuta filtros, por seguridad. Ábrelo en el editor.',
+    ignored: 'Git ignora este archivo (por ejemplo .env o la salida de una compilación): Radar no muestra su contenido. Ábrelo en el editor si lo necesitas.',
   };
   const SIGN = { add: '+', del: '-' };
   const num = (v) => (typeof v === 'number' && Number.isFinite(v) ? String(v) : '');
