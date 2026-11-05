@@ -2,7 +2,7 @@
 
 Estado: v1.1 · 2026-11-05 · complementa `docs/aether-copilot-plan.md` (misiones) sin depender de él.
 Seguimiento: `odd/tasks/aether-superagent.md`.
-**Implementación actual:** T8a (I-01/I-05) verificada sobre el corpus local, con 20 pruebas focalizadas, umbrales cumplidos, 100 % de recuperación en los casos comprobados y tres mutaciones atrapadas/restauradas (§9.3). Corpus: `bee672c`; preservación de errores: `68e4f95`; R3 se entrega en su propia unidad local. T8b/T8c no iniciadas: la Fase I aún no está cerrada. Los fallos y timeouts anteriores permanecen en el tracker como evidencia histórica.
+**Implementación actual:** T8a (I-01/I-05) verificada sobre el corpus local, con 20 pruebas focalizadas, umbrales cumplidos, 100 % de recuperación en los casos comprobados y tres mutaciones atrapadas/restauradas (§9.3). Corpus: `bee672c`; preservación de errores: `68e4f95`; R3: `369c74e` (279 líneas añadidas/9 borradas, código y pruebas con documentación). T8b/T8c no iniciadas: la Fase I aún no está cerrada. Los fallos y timeouts anteriores permanecen en el tracker como evidencia histórica.
 Cambios de v1.1: Fase E completada en código (§9); añadidos E-13 (streaming), la **Fase I** (inspección de agentes sin desperdicio), C-07 (autodescubrimiento en toda la máquina) y C-08 (lectura en toda la máquina, después de G); E-04 queda resuelto. Cada adición está analizada contra el código en §3.1.
 
 ## 0. Cómo usar este documento
@@ -246,6 +246,8 @@ Rama local `feat/deepseek-support`; **sin push ni PR** todavía. Suites al cierr
 Añadidas por solicitud del usuario y analizadas en §3.1: **E-13** (streaming), **Fase I** (I-01…I-07) y **C-07** (autodescubrimiento). **E-04** pasa a hecho. No se escribió código nuevo: solo plan y tracker. Siguiente paso propuesto: cerrar la Fase E (PR) y empezar por I-01 junto con I-05 (destilador y su benchmark), porque el benchmark es lo que decide si el destilador mejora de verdad el volcado crudo. Cada fase termina en PRs de ≤ 400 líneas o con `size:exception` justificado.
 
 ### 9.3 T8a — destilador y benchmark local verificados
+
+Commits locales: corpus `bee672c`, preservación de errores `68e4f95`, benchmark y familias npm/Node `369c74e`. El tracker conserva sus identificadores completos.
 
 Trabajo aislado en `feat/aether-superagent`; no se publicó, no se usaron claves ni API reales. La autorización vigente es cerrar T8a mediante commits locales, no afirmar que el almacén ni las herramientas de consulta de T8b/T8c estén implementados.
 
