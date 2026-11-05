@@ -21,7 +21,7 @@ Baseline before changes: cargo 482 pass / 2 ignored; node 318 pass / 12 skipped 
 - T5 (S6) Markdown tables in renderMarkdown + CSS — inline — done (RED 7/8 failing; GREEN thread-readability 9)
 - T6 (S7) Tool rows: status word, clamped detail, scrollable full detail — inline — done (npm test 350 pass; an existing test caught a lost space, fixed and pinned)
 - T7 (S8) Sub-agent progress in the compact card — inline — done (RED 3 null progress; npm 353 pass)
-- T8 (S9) Project Hub: cluster by project, pills with state badges, select agent — inline — pending
+- T8 (S9) Project Hub: cluster by project, pills with state badges, select agent — inline — done (RED 8 failing; npm all green)
 - T9..T10 Units 3, 4 — pending
 
 ## Log
