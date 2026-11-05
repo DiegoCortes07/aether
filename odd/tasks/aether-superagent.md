@@ -10,7 +10,7 @@ Base antes de empezar: cargo 599 passed; node 422 passed / 12 skipped / 0 fail.
 - Assumptions (not the user's words): `auto` engine = DeepSeek when a key exists, else AGY; the fallback is on by default; AETHER keeps no shell of its own (it only types into agent terminals); web access is on by default once the guards exist; the "Preguntar a AGY" cards keep AGY for now (only AETHER's own chat uses the selectable engine).
 
 ## Tasks
-- T1 (S1) E-01…E-05 `DeepseekProvider` (request shape, no `tools`, response, errors) — inline — pending
+- T1 (S1) E-01…E-05 `DeepseekProvider` (request shape, no `tools`, response, errors) — inline — done (RED 16 failing; 16 pass; 7 mutations caught; NOT exercised against the live API)
 - T2 (S1) E-06, E-07, E-12 engine setting, fallback orchestration, input limit — inline — pending
 - T3 (S1) E-08, E-09, E-10, E-11 indicator and selector UI, own spend, stable prefix, provider copy — inline — pending
 - T4 (S4) G-01…G-06 provenance, tainted turns, dangerous-command classifier, egress filter, audit — pending

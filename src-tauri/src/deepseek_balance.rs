@@ -109,7 +109,7 @@ fn parse(body: &str, now_ms: u64) -> Report {
     Report::Ok { available, currency: currency.to_owned(), total, granted, topped_up, updated_ms: now_ms }
 }
 
-fn allowed(base: &str) -> bool {
+pub(crate) fn allowed(base: &str) -> bool {
     base.trim_end_matches('/') == BASE || (cfg!(test) && base.starts_with("http://127.0.0.1:"))
 }
 

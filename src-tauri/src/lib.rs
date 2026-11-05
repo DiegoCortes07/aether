@@ -2,6 +2,7 @@ pub mod adapters;
 pub mod aether;
 pub mod assistant;
 pub mod assistant_agy;
+pub mod assistant_deepseek;
 pub mod assistant_opencode;
 pub mod agy_session;
 pub mod agy_watcher;
