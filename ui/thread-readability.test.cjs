@@ -245,9 +245,55 @@ test('two agents in the same project share one hub with one pill per agent and n
   assert.match(app.view.querySelector('.phub-name').textContent, /app/);
 });
 
-test('hubs need two different agents in one known project', async () => {
-  const none = await hubApp([at('claude', 's1', 'C:/work/app'), at('claude', 's2', 'C:/work/app')]);
-  assert.equal(none.view.querySelectorAll('.phub').length, 0, 'two sessions of the same agent are not a hub');
+test('two sessions of the same agent in one project are a hub too, with numbered pills', async () => {
+  const same = await hubApp([at('claude', 's1', 'C:/work/app', { text: 'first' }), at('claude', 's2', 'C:/work/app', { text: 'second' })]);
+  assert.equal(same.view.querySelectorAll('.phub').length, 1);
+  assert.deepEqual(tabs(same).map((t) => t.querySelector('.phub-label').textContent).sort(), ['Claude Code 1', 'Claude Code 2']);
+  assert.equal(same.view.querySelectorAll('.scard').length, 2);
+  assert.equal(shown(same).length, 1);
+});
+
+test('the hub does not come and go as other agents start and finish', async () => {
+  const claudes = [at('claude', 's1', 'C:/work/app'), at('claude', 's2', 'C:/work/app')];
+  const app = await hubApp(claudes);
+  const before = app.view.querySelectorAll('.phub').length;
+  assert.equal(before, 1);
+  app.emit(at('codex', 's3', 'C:/work/app', { kind: 'prompt', text: 'joins' }));
+  assert.equal(app.view.querySelectorAll('.phub').length, 1, 'still one hub, now with three pills');
+  assert.equal(tabs(app).length, 3);
+  app.emit(at('codex', 's3', 'C:/work/app', { kind: 'turn.end', text: undefined }));
+  assert.equal(app.view.querySelectorAll('.phub').length, 1, 'a finished agent does not dissolve it');
+  assert.equal(app.view.querySelectorAll('.scard').length, 3);
+});
+
+test('a session keeps its project when a later event does not carry one', async () => {
+  const app = await hubApp([at('claude', 's1', 'C:/work/app'), at('codex', 's2', 'C:/work/app')]);
+  assert.equal(app.view.querySelectorAll('.phub').length, 1);
+  app.emit(at('claude', 's1', undefined, { kind: 'prompt', text: 'turn start without a cwd' }));
+  app.emit(at('codex', 's2', null, { kind: 'message', text: 'no project either' }));
+  assert.equal(app.view.querySelectorAll('.phub').length, 1);
+  assert.equal(tabs(app).length, 2);
+});
+
+test('a card with only sub-agent events still belongs to its project hub', async () => {
+  const app = await hubApp([
+    at('claude', 's1', 'C:/work/app'),
+    at('codex', 's2', 'C:/work/app', { actor: 'Explore', actorId: 'only-sub', kind: 'prompt', text: 'child before its parent' }),
+  ]);
+  assert.equal(app.view.querySelectorAll('.phub').length, 1, 'the second card has no root events but a known project');
+  assert.equal(tabs(app).length, 2);
+});
+
+test('a long session whose first events left the feed window keeps its place in the hub', async () => {
+  const events = [at('claude', 's1', 'C:/work/app', { text: 'root of the long session' }), at('codex', 's2', 'C:/work/app')];
+  for (let i = 0; i < 320; i += 1) events.push(at('claude', 's1', 'C:/work/app', { actor: 'Explore', actorId: 'long', kind: 'message', text: `child ${i}` }));
+  const app = await hubApp(events);
+  assert.ok(!app.view.textContent.includes('root of the long session'), 'the root event really left the feed window');
+  assert.equal(app.view.querySelectorAll('.phub').length, 1);
+  assert.equal(tabs(app).length, 2);
+});
+
+test('hubs need a known project and two sessions in the same one', async () => {
   const apart = await hubApp([at('claude', 's1', 'C:/work/app'), at('codex', 's2', 'C:/work/other')]);
   assert.equal(apart.view.querySelectorAll('.phub').length, 0);
   const unknown = await hubApp([at('claude', 's1', undefined), at('codex', 's2', undefined)]);
