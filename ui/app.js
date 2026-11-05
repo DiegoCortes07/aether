@@ -1276,6 +1276,7 @@
         const parts = [];
         if (hasSpend()) parts.push(`${usd(spend.costUsd)}${num(spend.cacheHitPercent) ? ` · ${Math.round(spend.cacheHitPercent)}% caché` : ''}`);
         if (balance && balance.state === 'ok') parts.push(balance.available ? `saldo ${money(balance)}` : 'sin saldo');
+        else if (balance && balance.state === 'error') parts.push(`saldo: ${WHY[balance.reason] || WHY.unexpected}`);
         return parts.join(' · ');
       },
       title: () => (spend ? `${spend.calls} respuestas desde las 00:00 · costo informado por DeepSeek en cada respuesta` : ''),
