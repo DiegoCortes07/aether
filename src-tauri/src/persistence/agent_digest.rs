@@ -252,7 +252,7 @@ fn component_boundary(c: char) -> bool {
 /// Redaction is not idempotent for e.g. token=[redacted]; calling clean again would remask the
 /// placeholder. This lets us redact complete traces before selecting their first lines, and
 /// complete file names before platform path normalization, without applying the masker twice.
-fn finish_redacted(s: &str, max: usize) -> String {
+pub(crate) fn finish_redacted(s: &str, max: usize) -> String {
     let flat: String = s.chars().map(|c| if c.is_control() { ' ' } else if c == '"' { '\'' } else { c }).collect();
     let flat = flat.split_whitespace().collect::<Vec<_>>().join(" ");
     if flat.chars().count() <= max { flat } else {
