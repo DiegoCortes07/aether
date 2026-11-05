@@ -160,7 +160,7 @@ pub fn default_roots() -> Vec<PathBuf> {
     vec![base.join("sessions"), base.join("gentle-agents").join("sessions")]
 }
 
-fn modified_ms(path: &Path) -> Option<u64> {
+pub(crate) fn modified_ms(path: &Path) -> Option<u64> {
     let t = std::fs::metadata(path).ok()?.modified().ok()?;
     Some(t.duration_since(UNIX_EPOCH).ok()?.as_millis() as u64)
 }
@@ -170,7 +170,7 @@ fn created_ms(path: &Path) -> Option<u64> {
     Some(t.duration_since(UNIX_EPOCH).ok()?.as_millis() as u64)
 }
 
-fn collect_jsonl(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
+pub(crate) fn collect_jsonl(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
     let Ok(rd) = std::fs::read_dir(dir) else {
         return;
     };
@@ -928,6 +928,36 @@ mod tests {
         assert_eq!(last.parent_session_id.as_deref(), Some("parent-1"));
         assert_eq!(last.actor.as_deref(), Some("explore"));
         assert_eq!(last.actor_id.as_deref(), Some("task-1"));
+    }
+
+    #[test]
+    fn a_deepseek_parent_session_is_a_candidate_and_its_child_keeps_the_deepseek_card() {
+        let fx = Fx::new();
+        let sub = fx.root.join("gentle-agents/sessions");
+        std::fs::create_dir_all(&sub).unwrap();
+
+        let model = MODEL.replace("openai-codex", "deepseek").replace("gpt-6.1-sol", "deepseek-flash");
+        assert!(model.contains("deepseek-flash"), "fixture must really switch the model");
+        let parent_header = SESSION.replace("s-1", "parent-ds");
+        let spawn_call = r#"{"type":"message","timestamp":"2026-11-02T03:00:06.000Z","message":{"role":"assistant","provider":"deepseek","model":"deepseek-flash","stopReason":"toolUse","content":[{"type":"toolCall","id":"call-sub-1","name":"subagent_run","arguments":{"agent":"explore","task":"map repo"}}]}}"#;
+        fx.append("main.jsonl", &format!("{parent_header}\n{model}\n{USER}\n{spawn_call}\n"));
+
+        let child = sub.join("child.jsonl");
+        let child_header = SESSION.replace("s-1", "child-ds");
+        std::fs::write(&child, format!("{child_header}\n{USER}\n")).unwrap();
+
+        let w = PiWatcher::with_start(fx.sink.clone(), fx.capture.clone(), vec![fx.root.join("sessions"), sub], 0);
+        w.scan();
+        w.follow_once();
+
+        let seen = fx.seen.lock().unwrap();
+        let parent_evs: Vec<_> = seen.iter().filter(|e| e.session_id == "parent-ds").collect();
+        assert!(!parent_evs.is_empty(), "a DeepSeek session must emit events");
+        assert!(parent_evs.iter().all(|e| e.agent == crate::model::Agent::Deepseek));
+        let child_evs: Vec<_> = seen.iter().filter(|e| e.session_id == "child-ds").collect();
+        assert!(!child_evs.is_empty());
+        assert!(child_evs.iter().all(|e| e.agent == crate::model::Agent::Deepseek
+            && e.parent_session_id.as_deref() == Some("parent-ds")));
     }
 
     #[test]

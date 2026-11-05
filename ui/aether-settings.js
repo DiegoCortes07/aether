@@ -29,6 +29,25 @@
   const MEM_EMPTY = 'Sin datos: todavía no hay proyectos recordados.';
   const MEM_HINT = 'La memoria de proyectos guarda metadatos y rutas de archivos, nunca el texto de tus conversaciones.';
 
+  const DS_HINT = 'Pega tu API key de DeepSeek para ver cuánto saldo te queda. Se guarda en el Administrador de credenciales de Windows, se envía solo a api.deepseek.com y esta pantalla no vuelve a mostrarla.';
+  const DS_ERROR = {
+    unauthorized: 'DeepSeek rechazó la clave. Revisa que esté completa y activa.',
+    network: 'Sin conexión con DeepSeek; se reintentará.',
+    rate_limited: 'Demasiadas consultas a DeepSeek; espera un momento.',
+    unexpected: 'DeepSeek devolvió una respuesta inesperada.',
+    store: 'No se pudo leer el Administrador de credenciales de Windows.',
+  };
+  const money = (n, currency) => (currency === 'USD' ? `$${n.toFixed(2)} USD` : `${n.toFixed(2)} ${currency}`);
+  /** One plain sentence for a balance report from Rust; empty when there is nothing to say. */
+  function balanceLine(r) {
+    if (!r || typeof r !== 'object') return '';
+    if (r.state === 'ok' && Number.isFinite(r.total)) {
+      return r.available ? `Saldo: ${money(r.total, r.currency)}.` : 'Saldo agotado: DeepSeek no permite más llamadas.';
+    }
+    if (r.state === 'error') return DS_ERROR[r.reason] || DS_ERROR.unexpected;
+    return '';
+  }
+
   const str = (v) => (typeof v === 'string' ? v : v == null ? '' : String(v));
   const arr = (v) => (Array.isArray(v) ? v : []);
   /** The last segment of a stored project key, for a label short enough to read in the drawer. */
@@ -48,6 +67,7 @@
     const { el, call } = deps;
     const u = { autoBoxes: {} };
     const s = { auditOpen: false, built: false };
+    let dsHas = false;
     let autoLoad = 0, auditReq = 0, memArmed = false, memArm = 0, memLoad = 0, memProjects = [];
 
     function build() {
@@ -92,8 +112,47 @@
         u.memConvo, u.memStatus,
       );
 
-      u.node.append(auto, u.notes, log, mem);
+      const ds = el('div', 'ae-set');
+      ds.append(el('h3', '', 'Saldo de DeepSeek'), el('small', 'ae-hint', DS_HINT));
+      u.dsKey = el('input', 'ae-ds-key'); u.dsKey.type = 'password';
+      u.dsKey.setAttribute('autocomplete', 'off'); u.dsKey.setAttribute('spellcheck', 'false');
+      u.dsKey.setAttribute('aria-label', 'API key de DeepSeek'); u.dsKey.setAttribute('placeholder', 'sk-…');
+      u.dsSave = el('button', 'btn ae-ds-save', 'Guardar clave'); u.dsSave.type = 'button';
+      u.dsSave.addEventListener('click', saveDsKey);
+      u.dsClear = el('button', 'btn ae-ds-clear', 'Quitar clave'); u.dsClear.type = 'button'; u.dsClear.disabled = true;
+      u.dsClear.addEventListener('click', clearDsKey);
+      u.dsStatus = el('small', 'ae-hint ae-ds-status'); u.dsStatus.setAttribute('aria-live', 'polite');
+      ds.append(u.dsKey, u.dsSave, u.dsClear, u.dsStatus);
+
+      u.node.append(auto, ds, u.notes, log, mem);
       s.built = true;
+    }
+
+    // ---- DeepSeek key: handed to Rust once and wiped from the field right away -----------------------------
+    function renderDs(extra) {
+      u.dsStatus.textContent = `${dsHas ? 'Clave guardada.' : 'Sin clave guardada.'}${extra ? ` ${extra}` : ''}`;
+      u.dsClear.disabled = !dsHas;
+    }
+    async function loadDsKey() {
+      try { dsHas = !!(await call('deepseek_key_status')); renderDs(''); }
+      catch (e) { u.dsStatus.textContent = 'No disponible en esta versión.'; u.dsSave.disabled = true; u.dsClear.disabled = true; }
+    }
+    async function saveDsKey() {
+      const key = u.dsKey.value.trim();
+      u.dsKey.value = '';
+      if (!key) { u.dsStatus.textContent = 'Pega tu clave de API antes de guardar.'; return; }
+      u.dsSave.disabled = true;
+      try { await call('deepseek_key_set', { key }); }
+      catch (e) { u.dsStatus.textContent = 'No se guardó la clave: ' + (str(e && e.message || e) || 'error'); u.dsSave.disabled = false; return; }
+      dsHas = true; renderDs('Consultando saldo…');
+      try { renderDs(balanceLine(await call('get_deepseek_balance', { refresh: true }))); }
+      catch (e) { renderDs('Guardada, pero no se pudo consultar el saldo ahora.'); }
+      u.dsSave.disabled = false;
+    }
+    async function clearDsKey() {
+      u.dsClear.disabled = true;
+      try { await call('deepseek_key_clear'); dsHas = false; renderDs(''); }
+      catch (e) { u.dsClear.disabled = !dsHas; u.dsStatus.textContent = 'No se pudo quitar la clave: ' + (str(e && e.message || e) || 'error'); }
     }
 
     // ---- autonomy ------------------------------------------------------------------------------------------
@@ -250,7 +309,7 @@
         if (!s.built) build();
         const open = typeof on === 'boolean' ? on : u.node.hidden;
         u.node.hidden = !open;
-        if (open) { loadAutonomy(); loadMemProjects(); renderNotes(); refreshAudit(); }
+        if (open) { loadAutonomy(); loadMemProjects(); renderNotes(); refreshAudit(); loadDsKey(); }
         return open;
       },
       refreshNotes: renderNotes,
@@ -259,5 +318,5 @@
     };
   }
 
-  return { create, AUTONOMY, AUDIT_ACTION, AUDIT_STATUS };
+  return { create, AUTONOMY, AUDIT_ACTION, AUDIT_STATUS, balanceLine };
 });
