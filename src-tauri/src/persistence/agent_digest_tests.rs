@@ -3,6 +3,7 @@ use super::agent_digest::*;
 use super::{AutonomySettings, EngineSettings, Memory, DB_FILE};
 use crate::agent_digest::extract::{Confidence, Record, Source};
 use crate::model::{Agent, AgentEvent, Kind};
+use std::time::{Duration, Instant};
 
 const NOW: u64 = 4_000_000_000;
 const SECRET: &str = "sk-syntheticCredential987654321";
@@ -460,4 +461,239 @@ fn agent_store_clear_removes_derived_and_old_memory_but_keeps_audit_settings_roo
     m.observe(&e);
     assert_eq!(m.session("metadata-session").unwrap().turn_count, 1);
     assert_eq!(m.project("C:/w/project").unwrap().summary.split(';').next(), Some("1 sessions recorded, 1 turns"));
+}
+
+// ---------------------------------------------------------------------------
+// I-04 quick local queries. Rows are only ever seeded through `agent_store_insert`
+// and only ever read back through the public store/query view, never through SQL.
+// ---------------------------------------------------------------------------
+
+/// One synthetic row of an arbitrary (source, session, actor) stream with an explicit outcome.
+/// Commands, exits and errors are the caller's facts; nothing here is inferred from text.
+fn stream_row(source: Source, session_id: &str, actor_id: Option<&str>, sequence: u64,
+    timestamp_ms: u64, exit_code: Option<i64>, errors: &[&str]) -> AgentDigestInput {
+    AgentDigestInput {
+        pointer: SourcePointer { source, session_id: session_id.into(),
+            actor_id: actor_id.map(Into::into), call_id: Some(format!("call-{sequence}")), sequence },
+        timestamp_ms,
+        record: Record { source, session_id: session_id.into(), call_id: Some(format!("call-{sequence}")),
+            command: Some("cargo test --quiet".into()), exit_code,
+            errors: errors.iter().map(|s| s.to_string()).collect(), traces: vec![],
+            files_modified: vec!["src/lib.rs".into()], confidence: Confidence::Structured },
+    }
+}
+fn sequences(rows: &[AgentDigestRow]) -> Vec<u64> {
+    rows.iter().map(|r| r.pointer.sequence).collect()
+}
+
+#[test]
+fn agent_digest_query_status_orders_newest_first_and_bounds_limit() {
+    let m = Memory::open_in_memory().unwrap();
+    // Arrival order is not event age: the newest row is inserted second, not last.
+    for (sequence, age) in [(0u64, 300u64), (3, 0), (1, 200), (2, 100)] {
+        insert(&m, &stream_row(Source::Claude, "session-a", Some("actor-a"), sequence, NOW - age, Some(0), &[]));
+    }
+    let newest_two = m.agent_digest_status(DigestFilter::all(), 2).unwrap();
+    assert_eq!(sequences(&newest_two), vec![3, 2], "newest first by timestamp, not by arrival or row id");
+    assert_eq!(newest_two[0].timestamp_ms, NOW);
+    assert!(m.agent_digest_status(DigestFilter::all(), 0).unwrap().is_empty(), "limit 0 returns no rows");
+    // Equal timestamps are broken by row id, so a bounded page is still deterministic.
+    insert(&m, &stream_row(Source::Claude, "session-a", Some("actor-a"), 4, NOW, Some(0), &[]));
+    insert(&m, &stream_row(Source::Claude, "session-b", Some("actor-a"), 0, NOW, Some(0), &[]));
+    let tied = m.agent_digest_status(DigestFilter::all(), 2).unwrap();
+    assert_eq!(tied.iter().map(|r| (r.timestamp_ms, r.id)).collect::<Vec<_>>(), vec![(NOW, 6), (NOW, 5)]);
+    // A limit above the hard ceiling clamps instead of erroring (the ceiling itself is pinned
+    // against 10,000 real rows in the latency test below).
+    for limit in [1_001usize, 100_000, usize::MAX] {
+        assert_eq!(m.agent_digest_status(DigestFilter::all(), limit).unwrap().len(), 6);
+    }
+}
+
+#[test]
+fn agent_digest_query_status_filters_by_source_session_and_actor() {
+    let m = Memory::open_in_memory().unwrap();
+    insert(&m, &stream_row(Source::Claude, "session-a", Some("actor-a"), 0, NOW - 60, Some(0), &[]));
+    insert(&m, &stream_row(Source::Claude, "session-a", Some("actor-a"), 1, NOW - 50, Some(1), &["error: build failed"]));
+    insert(&m, &stream_row(Source::Claude, "session-a", Some("actor-b"), 0, NOW - 40, Some(0), &[]));
+    insert(&m, &stream_row(Source::Codex, "session-b", None, 0, NOW - 30, Some(0), &[]));
+    let count = |filter: DigestFilter<'_>| m.agent_digest_status(filter, 100).unwrap().len();
+    assert_eq!(count(DigestFilter::all()), 4);
+    assert_eq!(count(DigestFilter { source: Some(Source::Codex), ..DigestFilter::all() }), 1);
+    assert_eq!(count(DigestFilter { session_id: Some("session-a"), ..DigestFilter::all() }), 3);
+    assert_eq!(count(DigestFilter { actor_id: Some("actor-a"), ..DigestFilter::all() }), 2);
+    let narrowed = m.agent_digest_status(DigestFilter { source: Some(Source::Claude),
+        session_id: Some("session-a"), actor_id: Some("actor-b") }, 100).unwrap();
+    assert_eq!(narrowed.len(), 1);
+    assert_eq!(narrowed[0].pointer.actor_id.as_deref(), Some("actor-b"));
+    assert_eq!(narrowed[0].pointer.source, Source::Claude);
+    assert_eq!(narrowed[0].pointer.session_id, "session-a");
+    assert_eq!(sequences(&m.agent_digest_status(DigestFilter { actor_id: Some("actor-a"), ..DigestFilter::all() }, 100).unwrap()), vec![1, 0]);
+    // Unknown values narrow to nothing; they never widen the result to the whole store.
+    for filter in [DigestFilter { session_id: Some("session-zzz"), ..DigestFilter::all() },
+        DigestFilter { actor_id: Some("actor-zzz"), ..DigestFilter::all() },
+        DigestFilter { source: Some(Source::Terminal), ..DigestFilter::all() },
+        DigestFilter { source: Some(Source::Unknown), ..DigestFilter::all() }] {
+        assert!(m.agent_digest_status(filter, 100).unwrap().is_empty());
+    }
+    assert_eq!(DigestFilter::default(), DigestFilter::all(), "Default is the unfiltered view");
+}
+
+#[test]
+fn agent_digest_query_failure_filter_does_not_leak_other_sources_failures() {
+    // The failure predicate must stay one parenthesized group when joined with AND filters,
+    // otherwise `source = ? AND exit != 0 OR excerpt <> ''` would return foreign failures.
+    let m = Memory::open_in_memory().unwrap();
+    insert(&m, &stream_row(Source::Claude, "session-a", None, 0, NOW, Some(0), &[]));
+    insert(&m, &stream_row(Source::Codex, "codex-b", None, 1, NOW - 10, None, &["error: from codex"]));
+    let claude_only = DigestFilter { source: Some(Source::Claude), ..DigestFilter::all() };
+    assert!(m.agent_digest_last_failure(claude_only, 50).unwrap().is_empty(), "a Codex failure leaked into a Claude-only filter");
+    let all = m.agent_digest_last_failure(DigestFilter::all(), 50).unwrap();
+    assert_eq!(all.len(), 1, "the Codex failure is still reported without a source filter");
+    assert_eq!(all[0].pointer.source, Source::Codex);
+}
+
+#[test]
+fn agent_digest_query_status_rejects_invalid_identity_without_leaking() {
+    let m = Memory::open_in_memory().unwrap();
+    insert(&m, &stream_row(Source::Claude, "session-a", Some("actor-a"), 0, NOW, Some(0), &[]));
+    let before = rows(&m);
+    let oversized = "界".repeat(257);
+    let rejected = [SECRET, "C:/private/session.jsonl", "..\\private", "bad\nidentity",
+        "bad identity", " ", "", oversized.as_str()];
+    for bad in rejected {
+        for filter in [DigestFilter { session_id: Some(bad), ..DigestFilter::all() },
+            DigestFilter { actor_id: Some(bad), ..DigestFilter::all() }] {
+            for err in [m.agent_digest_status(filter, 100).expect_err("invalid identity must be rejected"),
+                m.agent_digest_last_failure(filter, 100).expect_err("invalid identity must be rejected")] {
+                assert_eq!(err, INVALID_INPUT, "the existing fixed error is reused");
+                // The fixed sentence contains spaces, so only a value long enough to be
+                // distinguishable from ordinary prose can prove absence.
+                if bad.trim().chars().count() > 3 { assert!(!err.contains(bad), "the error echoed the rejected value"); }
+                assert!(!err.contains("session.jsonl") && !err.contains("sk-s"), "the error leaked the value shape");
+            }
+        }
+    }
+    // Rejection is atomic for readers too: no partial page and no change to what is stored.
+    assert_eq!(rows(&m), before);
+    assert_eq!(m.agent_digest_status(DigestFilter::all(), 100).unwrap(), before);
+}
+
+#[test]
+fn agent_digest_query_last_failure_selects_only_failures() {
+    let m = Memory::open_in_memory().unwrap();
+    let seed = |sequence: u64, exit: Option<i64>, errors: &[&str]| insert(&m,
+        &stream_row(Source::Claude, "session-a", Some("actor-a"), sequence, NOW - (60 - sequence), exit, errors));
+    seed(0, Some(0), &[]);                                  // success: never a failure
+    seed(1, Some(1), &["error: build failed"]);            // nonzero exit
+    seed(2, Some(0), &[]);                                  // success: never a failure
+    seed(3, Some(-9), &[]);                                 // signed nonzero exit, no error text
+    seed(4, None, &["error: no exit metadata"]);            // errors only
+    seed(5, None, &[]);                                     // no exit and no error: no failure evidence
+    seed(6, Some(0), &["error: reported without a failing exit"]); // exit 0 but an explicit error
+    assert_eq!(sequences(&m.agent_digest_status(DigestFilter::all(), 100).unwrap()), vec![6, 5, 4, 3, 2, 1, 0],
+        "agent_status is not failure-restricted");
+    let failures = m.agent_digest_last_failure(DigestFilter::all(), 100).unwrap();
+    assert_eq!(sequences(&failures), vec![6, 4, 3, 1], "newest first, only real failure evidence");
+    assert_eq!(failures.iter().map(|r| r.exit_code).collect::<Vec<_>>(), vec![Some(0), None, Some(-9), Some(1)]);
+    assert!(failures.windows(2).all(|w| w[0].id > w[1].id), "row ids follow the newest-first order here");
+    assert!(failures.iter().all(|r| r.exit_code.is_some_and(|c| c != 0) || !r.error_excerpt.is_empty()));
+}
+
+#[test]
+fn agent_digest_query_last_failure_respects_filters_and_limit() {
+    let m = Memory::open_in_memory().unwrap();
+    // Interleaved streams and one success: a filter must not fall back to the global list.
+    insert(&m, &stream_row(Source::Claude, "session-a", Some("actor-a"), 0, NOW - 50, Some(1), &[]));
+    insert(&m, &stream_row(Source::Codex, "session-b", None, 0, NOW - 40, Some(2), &[]));
+    insert(&m, &stream_row(Source::Claude, "session-a", Some("actor-a"), 1, NOW - 30, Some(0), &[]));
+    insert(&m, &stream_row(Source::Claude, "session-a", Some("actor-a"), 2, NOW - 20, None, &["error: late"]));
+    insert(&m, &stream_row(Source::Codex, "session-b", None, 1, NOW - 10, Some(-1), &[]));
+    let claude = m.agent_digest_last_failure(DigestFilter { source: Some(Source::Claude), ..DigestFilter::all() }, 100).unwrap();
+    assert_eq!(sequences(&claude), vec![2, 0]);
+    let session_a = m.agent_digest_last_failure(DigestFilter { session_id: Some("session-a"), ..DigestFilter::all() }, 100).unwrap();
+    assert_eq!(sequences(&session_a), vec![2, 0]);
+    let codex = m.agent_digest_last_failure(DigestFilter { source: Some(Source::Codex), ..DigestFilter::all() }, 100).unwrap();
+    assert_eq!(sequences(&codex), vec![1, 0]);
+    let limited = m.agent_digest_last_failure(DigestFilter::all(), 1).unwrap();
+    assert_eq!(sequences(&limited), vec![1]);
+    assert_eq!(limited[0].pointer.source, Source::Codex);
+    assert!(m.agent_digest_last_failure(DigestFilter::all(), 0).unwrap().is_empty(), "limit 0 returns no rows");
+    assert_eq!(m.agent_digest_last_failure(DigestFilter::all(), usize::MAX).unwrap().len(), 4, "above the ceiling clamps");
+    assert!(m.agent_digest_last_failure(DigestFilter { actor_id: Some("actor-b"), ..DigestFilter::all() }, 100)
+        .unwrap().is_empty());
+}
+
+#[test]
+fn agent_digest_query_reads_only_the_store() {
+    let m = Memory::open_in_memory().unwrap();
+    const TAIL: &str = "TAIL_OF_A_LONG_DIAGNOSTIC_MUST_NEVER_BE_READABLE";
+    let mut long = stream_row(Source::Claude, "session-a", Some("actor-a"), 0, NOW - 10, Some(1), &[]);
+    long.record.errors = vec![format!("error: synthetic {}", "界".repeat(300)), TAIL.into()];
+    long.record.traces = vec!["at run (src/lib.rs:7)\nPRIVATE_SECOND_TRACE_LINE".into()];
+    insert(&m, &long);
+    insert(&m, &stream_row(Source::Claude, "session-a", Some("actor-a"), 1, NOW, Some(0), &[]));
+    // Only rows seeded through the store can come back: the queries invent nothing and, having no
+    // other source, they cannot depend on another table, a file or a terminal.
+    let stored = m.agent_store_rows(100).unwrap();
+    assert_eq!(stored.len(), 2);
+    assert_eq!(m.agent_digest_status(DigestFilter::all(), 100).unwrap(), stored);
+    assert_eq!(m.agent_digest_last_failure(DigestFilter::all(), 100).unwrap(), vec![stored[1].clone()]);
+    assert_eq!(m.agent_store_rows(100).unwrap(), stored, "a read must not write, prune or insert");
+    // Unrelated memory activity leaves the derived view untouched.
+    m.set_settings(&AutonomySettings::default(), NOW).unwrap();
+    m.aether_add_turn("user", "synthetic conversation text", NOW).unwrap();
+    assert_eq!(m.agent_digest_status(DigestFilter::all(), 100).unwrap(), stored);
+    let visible = format!("{:?}", m.agent_digest_status(DigestFilter::all(), 100).unwrap());
+    assert!(!visible.contains(TAIL), "Debug must not carry text beyond the excerpt cap");
+    assert!(!visible.contains("PRIVATE_SECOND_TRACE_LINE"));
+    for row in m.agent_digest_status(DigestFilter::all(), 100).unwrap() {
+        assert!(row.error_excerpt.chars().count() <= EXCERPT_CHARS);
+        assert!(row.command_head.map_or(true, |c| c.chars().count() <= COMMAND_CHARS));
+        assert!(row.files_modified.len() <= MAX_FILES);
+    }
+}
+
+#[test]
+fn agent_digest_query_latency_on_ten_thousand_rows() {
+    // I-06: the < 1 s target covers the local lookup that hands prepared data to the model, never
+    // the model call. Seeding and the ceiling check happen BEFORE any measurement.
+    const ROWS: u64 = 10_000;
+    const LIMIT: usize = 50;
+    let m = Memory::open_in_memory().unwrap();
+    for n in 0..ROWS {
+        let (source, session, actor) = if n % 2 == 0 {
+            (Source::Claude, "session-a", Some("actor-a"))
+        } else {
+            (Source::Codex, "session-b", None)
+        };
+        // Failure by default; three of every four rows succeed so both queries stay meaningful.
+        let mut i = stream_row(source, session, actor, n / 2, NOW - (ROWS - n), Some(1), &[]);
+        if n % 4 != 0 {
+            i.record.exit_code = Some(0);
+            i.record.errors.clear();
+        }
+        insert(&m, &i);
+    }
+    assert_eq!(m.agent_store_rows(20_000).unwrap().len(), ROWS as usize, "exactly 10,000 seeded rows");
+    assert_eq!(m.agent_digest_status(DigestFilter::all(), usize::MAX).unwrap().len(), 1_000,
+        "the hard read ceiling is 1000 rows whatever the caller asks for");
+    let mut samples: Vec<Duration> = Vec::with_capacity(40);
+    for _ in 0..20 {
+        let start = Instant::now();
+        let status = m.agent_digest_status(DigestFilter::all(), LIMIT).unwrap();
+        samples.push(start.elapsed());
+        assert_eq!(status.len(), LIMIT);
+        let start = Instant::now();
+        let failures = m.agent_digest_last_failure(DigestFilter::all(), LIMIT).unwrap();
+        samples.push(start.elapsed());
+        assert_eq!(failures.len(), LIMIT);
+    }
+    // Only the two local calls above are timed: no sleeps, no model call, default policy kept.
+    samples.sort();
+    let median = samples[(samples.len() - 1) / 2];
+    let rank = (samples.len() * 95 + 99) / 100;
+    let p95 = samples[rank.clamp(1, samples.len()) - 1];
+    let worst = *samples.last().unwrap();
+    println!("agent_digest_query on {ROWS} rows (limit {LIMIT}): median {median:?}, p95 {p95:?}, worst {worst:?}");
+    assert!(worst < Duration::from_secs(1), "worst measured local query was {worst:?}");
 }

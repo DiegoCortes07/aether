@@ -2,10 +2,18 @@
 use super::Memory;
 use crate::agent_digest::extract::{Confidence, Record, Source};
 use crate::assistant::{norm, redact};
-use rusqlite::params;
+use rusqlite::{params, params_from_iter, types::Value};
 
 pub const INVALID_INPUT: &str = "Invalid agent evidence";
 const UNAVAILABLE: &str = "Agent evidence store unavailable";
+/// Hard read ceiling for the I-04 queries, independent of the store's row cap.
+const MAX_QUERY_ROWS: usize = 1_000;
+/// Column order consumed by `row_from`; every read of the store uses this exact list.
+const ROW_COLUMNS: &str = "id,source,session_id,actor_id,call_id,sequence,timestamp_ms,command_head,exit_code,summary,error_excerpt,files_modified,confidence";
+/// Failure evidence, and nothing else: an explicit nonzero exit, or a nonempty error excerpt.
+/// Never copied from a value. Wrapped in one outer pair of parentheses so that joining it with
+/// AND-ed narrowing clauses keeps its `OR` inside the group.
+const FAILURE_CONDITION: &str = "((exit_code IS NOT NULL AND exit_code <> 0) OR error_excerpt <> '')";
 pub const COMMAND_CHARS: usize = 120;
 pub const EXCERPT_CHARS: usize = 300;
 pub const FILE_CHARS: usize = 260;
@@ -59,6 +67,23 @@ pub struct AgentDigestRow {
     pub error_excerpt: String,
     pub files_modified: Vec<String>,
     pub confidence: Confidence,
+}
+
+/// Narrowing filter for the local read-only digest queries (I-04). Every field is optional and
+/// `DigestFilter::all()` (also `Default`) reads the whole store. A filter value can only narrow:
+/// an identity that matches no stream returns no rows instead of widening to everything, and a
+/// source that is never persistable (`Source::Unknown`) matches no row rather than erroring.
+/// Identities are opaque and validated with the same rules as the store; paths and credentials
+/// are rejected with the fixed store error, never echoed back.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DigestFilter<'a> {
+    pub source: Option<Source>,
+    pub session_id: Option<&'a str>,
+    pub actor_id: Option<&'a str>,
+}
+impl<'a> DigestFilter<'a> {
+    /// The unfiltered view: identical to `DigestFilter::default()`.
+    pub fn all() -> Self { Self::default() }
 }
 
 impl Memory {
@@ -119,11 +144,64 @@ impl Memory {
     pub fn agent_store_rows(&self, limit: usize) -> Result<Vec<AgentDigestRow>, String> {
         if limit == 0 { return Ok(vec![]); }
         let conn = self.conn.lock().map_err(|_| UNAVAILABLE.to_owned())?;
-        let mut stmt = conn.prepare(
-            "SELECT id,source,session_id,actor_id,call_id,sequence,timestamp_ms,command_head,exit_code,summary,error_excerpt,files_modified,confidence
-             FROM agent_digest ORDER BY timestamp_ms DESC,id DESC LIMIT ?1",
-        ).map_err(|_| UNAVAILABLE.to_owned())?;
+        let mut stmt = conn.prepare(&format!(
+            "SELECT {ROW_COLUMNS} FROM agent_digest ORDER BY timestamp_ms DESC,id DESC LIMIT ?1",
+        )).map_err(|_| UNAVAILABLE.to_owned())?;
         let mapped = stmt.query_map([limit.min(20_000) as i64], row_from)
+            .map_err(|_| UNAVAILABLE.to_owned())?;
+        mapped.collect::<rusqlite::Result<Vec<_>>>().map_err(|_| UNAVAILABLE.to_owned())
+    }
+
+    /// `agent_status`: newest timestamp/row ID first, at most `limit` rows, hard ceiling 1000.
+    /// Zero `limit` returns no rows. Optional filter fields only narrow, and each one is bound as a
+    /// query parameter; an invalid identity is the fixed INVALID_INPUT (never echoed, never a
+    /// partial result). A source that is never persistable (`Source::Unknown`) yields no rows
+    /// rather than an error. Reads the derived store alone: no file, terminal or transcript access.
+    pub fn agent_digest_status(&self, filter: DigestFilter<'_>, limit: usize) -> Result<Vec<AgentDigestRow>, String> {
+        self.digest_query(filter, limit, false)
+    }
+
+    /// `last_failure`: the same bounded newest-first read restricted to failures, meaning an exit
+    /// code is present and nonzero, or the error excerpt is nonempty. A row with exit 0 and no
+    /// error is never a failure; a row with neither exit nor error is not evidence of failure.
+    pub fn agent_digest_last_failure(&self, filter: DigestFilter<'_>, limit: usize) -> Result<Vec<AgentDigestRow>, String> {
+        self.digest_query(filter, limit, true)
+    }
+
+    /// Both I-04 queries share this path so ordering, bounds, validation and row mapping cannot
+    /// drift apart. Identity is validated before the connection lock is taken, so a rejected filter
+    /// can never produce a partial page. Only the clause SHAPE is assembled here from fixed text;
+    /// every filter value travels as a bind parameter.
+    fn digest_query(&self, filter: DigestFilter<'_>, limit: usize, failures_only: bool) -> Result<Vec<AgentDigestRow>, String> {
+        if filter.session_id.is_some_and(|id| !valid_identity(id))
+            || filter.actor_id.is_some_and(|id| !valid_identity(id))
+        { return Err(INVALID_INPUT.into()); }
+        let mut clauses: Vec<&'static str> = Vec::new();
+        let mut binds: Vec<Value> = Vec::new();
+        if let Some(source) = filter.source {
+            // Unknown has no persistable code, so no stored row can match it: answer with no rows
+            // instead of inventing an error the caller cannot fix.
+            let Some(code) = source_code(source) else { return Ok(vec![]); };
+            clauses.push("source = ?");
+            binds.push(Value::Integer(code));
+        }
+        if let Some(session_id) = filter.session_id {
+            clauses.push("session_id = ?");
+            binds.push(Value::Text(session_id.to_owned()));
+        }
+        if let Some(actor_id) = filter.actor_id {
+            clauses.push("actor_id = ?");
+            binds.push(Value::Text(actor_id.to_owned()));
+        }
+        if failures_only { clauses.push(FAILURE_CONDITION); }
+        // Zero rows requested needs neither the lock nor a prepared statement.
+        if limit == 0 { return Ok(vec![]); }
+        let narrowing = if clauses.is_empty() { String::new() } else { format!(" WHERE {}", clauses.join(" AND ")) };
+        let sql = format!("SELECT {ROW_COLUMNS} FROM agent_digest{narrowing} ORDER BY timestamp_ms DESC,id DESC LIMIT ?");
+        binds.push(Value::Integer(limit.min(MAX_QUERY_ROWS) as i64));
+        let conn = self.conn.lock().map_err(|_| UNAVAILABLE.to_owned())?;
+        let mut stmt = conn.prepare(&sql).map_err(|_| UNAVAILABLE.to_owned())?;
+        let mapped = stmt.query_map(params_from_iter(binds), row_from)
             .map_err(|_| UNAVAILABLE.to_owned())?;
         mapped.collect::<rusqlite::Result<Vec<_>>>().map_err(|_| UNAVAILABLE.to_owned())
     }
