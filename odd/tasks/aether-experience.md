@@ -24,7 +24,7 @@ Baseline before changes: cargo 482 pass / 2 ignored; node 318 pass / 12 skipped 
 - T7 (S8) Sub-agent progress in the compact card — inline — done (RED 3 null progress; npm 353 pass)
 - T8 (S9) Project Hub: cluster by project, pills with state badges, select agent — inline — done (RED 8 failing; npm all green)
 - T9 (S10) Rust file_diff: safe path resolution, git diff vs HEAD parsed into numbered hunks, commands file_diff + open_in_editor — inline — done (20 tests; mutations on ext-diff/textconv, .git, literal pathspecs caught; real repo: aether.js +3/-2 matches git --stat)
-- T10 (S10) UI diff drawer (GitHub-style, line numbers, +green/-red) + clickable files in the Archivos zone + "Abrir en Editor" — inline — pending
+- T10 (S10) UI diff drawer (GitHub-style, line numbers, +green/-red) + clickable files in the Archivos zone + "Abrir en Editor" — inline — done (RED 13 failing; npm 375 pass; visual check in a browser with mocked Tauri)
 - T11 Unit 4 — pending
 
 ## Log
