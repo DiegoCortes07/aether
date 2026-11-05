@@ -1307,7 +1307,7 @@
     let spend = null; let balance = null; let timer = null;
     const num = (v) => typeof v === 'number' && Number.isFinite(v) && v >= 0;
     const valid = (s) => !!s && typeof s === 'object' && num(s.calls) && num(s.costUsd) && num(s.input) && num(s.output);
-    const usd = (n) => `$${n === 0 || n >= 0.01 ? n.toFixed(2) : n.toFixed(4)} USD`;
+    const usd = (n) => `$${n === 0 || n >= 0.01 ? n.toFixed(2) : n.toFixed(4)}`;
     const tok = (n) => (n < 1000 ? String(n) : n < 1e6 ? `${(n / 1000).toFixed(1)}k` : `${(n / 1e6).toFixed(2)}M`);
     const WHY = { unauthorized: 'clave rechazada', network: 'sin conexión', rate_limited: 'demasiadas consultas', unexpected: 'respuesta inesperada', store: 'credenciales no disponibles' };
     const validBalance = (b) => !!b && typeof b === 'object' && (b.state === 'noKey'
@@ -1335,24 +1335,24 @@
       touch() { if (!timer) timer = setTimeout(reload, 1500); },
       /** The card exists once there is spend today, or a balance (good or failing) to show. */
       has: () => hasSpend() || (!!balance && balance.state !== 'noKey'),
+      /** Label/value pairs of the compact card. What is not known is said in the same grid, never hidden. */
       lines() {
         const rows = [];
-        if (hasSpend()) {
-          const cache = num(spend.cacheHitPercent) ? `${Math.round(spend.cacheHitPercent)}% de ahorro` : 'sin datos de caché';
-          rows.push(['Gasto hoy', usd(spend.costUsd)], ['Tokens', `${tok(spend.input)} entrada · ${tok(spend.output)} salida`], ['Caché', cache]);
-        }
-        if (balance && balance.state === 'ok') rows.push(['Saldo', balance.available ? money(balance) : 'sin saldo']);
-        else if (balance && balance.state === 'error') rows.push(['Saldo', WHY[balance.reason] || WHY.unexpected]);
+        if (hasSpend()) rows.push(['Gasto hoy', usd(spend.costUsd)]);
+        const left = this.balanceText();
+        if (left) rows.push(['Saldo', left]);
         else if (hasSpend()) rows.push(['Saldo', 'Conecta tu clave en Ajustes de AETHER']);
+        if (hasSpend()) rows.push(['Tokens', `${tok(spend.input)}↑ ${tok(spend.output)}↓${num(spend.cacheHitPercent) ? ` · caché ${Math.round(spend.cacheHitPercent)}%` : ''}`]);
         return rows;
       },
-      brief() {
-        const parts = [];
-        if (hasSpend()) parts.push(`${usd(spend.costUsd)}${num(spend.cacheHitPercent) ? ` · ${Math.round(spend.cacheHitPercent)}% caché` : ''}`);
-        if (balance && balance.state === 'ok') parts.push(balance.available ? `saldo ${money(balance)}` : 'sin saldo');
-        else if (balance && balance.state === 'error') parts.push(`saldo: ${WHY[balance.reason] || WHY.unexpected}`);
-        return parts.join(' · ');
+      /** The balance as one short phrase, or '' when there is nothing to say yet. */
+      balanceText() {
+        if (balance && balance.state === 'ok') return balance.available ? money(balance) : 'sin saldo';
+        if (balance && balance.state === 'error') return WHY[balance.reason] || WHY.unexpected;
+        return '';
       },
+      /** What the AETHER header strip shows: today's spend and what is left. */
+      strip() { return { spend: hasSpend() ? usd(spend.costUsd) : '', balance: this.balanceText() }; },
       title: () => (spend ? `${spend.calls} respuestas desde las 00:00 · costo informado por DeepSeek en cada respuesta` : ''),
     };
   })();
@@ -1364,13 +1364,11 @@
     sec.style.setProperty('--hue', meta.hue);
     sec.title = deepseek.title();
     const head = el('div', 'u-head');
-    head.append(el('b', '', meta.label), el('span', 'u-plan', 'prepago · hoy'));
+    head.append(el('b', '', meta.label));
     sec.append(head);
-    for (const [label, value] of deepseek.lines()) {
-      const row = el('div', 'u-ds-row');
-      row.append(el('span', 'u-ds-k', label), el('span', 'u-ds-v', value));
-      sec.append(row);
-    }
+    const grid = el('div', 'u-ds-grid');
+    for (const [label, value] of deepseek.lines()) grid.append(el('span', 'u-ds-k', label), el('span', 'u-ds-v', value));
+    sec.append(grid);
     return sec;
   }
 
@@ -1390,7 +1388,7 @@
       const head = el('div', 'u-head');
       head.append(el('b', '', meta.label));
       if (has && u.plan) head.append(el('span', 'u-plan', u.plan));
-      if (has && u.source) head.append(el('span', 'u-src', `${u.source} · informe del proveedor`));
+      if (has && u.source) sec.title = `Fuente: ${u.source}`;
       const fcs = has ? u.windows.map((w) => forecastFor(meta.id, w, now)) : [];
       const warn = fcs.find((f) => f && f.level === 'high');
       if (warn) {
@@ -1421,6 +1419,12 @@
   }
 
   /** The same subscription limits as the Thread rail, laid out in one horizontal line for the AETHER header. */
+  /** A window as the strip writes it: "5h", "Sem" for the week, otherwise the usual label. */
+  function stripLabel(w) {
+    if (w.windowMins === 10080) return 'Sem';
+    return winLabel(w);
+  }
+  const STRIP_NAME = { claude: 'Claude' };
   function usageStrip() {
     const box = el('div', 'ae-usage');
     box.setAttribute('aria-label', 'Límites de uso de las suscripciones');
@@ -1432,7 +1436,8 @@
       const sec = el('div', 'aeu-agent');
       sec.dataset.key = meta.id;
       sec.style.setProperty('--hue', meta.hue);
-      sec.append(el('b', 'aeu-name', meta.label));
+      sec.append(el('b', 'aeu-name', STRIP_NAME[meta.id] || meta.label));
+      if (u && u.source) sec.title = `Fuente: ${u.source}`;
       if (!has) {
         const waiting = meta.id === 'claude' && claudeUsageStatus.state === 'connectedWithoutLimits' ? 'sin límites informados' : 'esperando…';
         sec.append(el('span', 'aeu-none', waiting));
@@ -1445,10 +1450,9 @@
           win.dataset.level = pct >= 90 ? 'high' : pct >= 70 ? 'mid' : 'ok';
           const bar = el('span', 'aeu-bar'); const fill = el('i'); fill.style.width = `${pct}%`; bar.append(fill);
           const reset = w.resetsAt && w.resetsAt > now ? fmtIn(w.resetsAt - now) : '';
-          win.append(el('span', 'aeu-lbl', winLabel(w)), bar, el('span', 'aeu-pct', expired ? '—' : `${Math.round(w.usedPercent)}%`));
-          if (reset) win.append(el('span', 'aeu-reset', `↻ ${reset}`));
+          win.append(el('span', 'aeu-lbl', stripLabel(w)), bar, el('span', 'aeu-pct', expired ? '—' : `${Math.round(w.usedPercent)}%`));
           if (fc && fc.level === 'high') win.append(el('span', 'aeu-warn', '!'));
-          win.title = `${meta.label} · ${w.label} · ${expired ? 'ventana reiniciada' : `${Math.round(pct)}% usado · ${100 - Math.round(pct)}% restante`}${reset ? ` · reinicia en ${reset}` : ''}${fc ? ` · ${fc.text}` : ''}${u.source ? ` · fuente: ${u.source} · informe del proveedor` : ''}`;
+          win.title = `${meta.label} · ${w.label} · ${expired ? 'ventana reiniciada' : `${Math.round(pct)}% usado · ${100 - Math.round(pct)}% restante`}${reset ? ` · reinicia en ${reset}` : ''}${fc ? ` · ${fc.text}` : ''}`;
           sec.append(win);
         }
       }
@@ -1459,7 +1463,12 @@
       sec.dataset.key = 'deepseek';
       sec.style.setProperty('--hue', 'var(--deepseek)');
       sec.title = deepseek.title();
-      sec.append(el('b', 'aeu-name', 'DeepSeek'), el('span', 'aeu-pct', deepseek.brief()));
+      sec.append(el('b', 'aeu-name', 'DeepSeek'));
+      const { spend: today, balance: left } = deepseek.strip();
+      const pair = (k, v) => { const kv = el('span', 'aeu-kv'); kv.append(el('span', 'aeu-k', k), el('span', 'aeu-v', v)); return kv; };
+      if (today) sec.append(pair('Hoy', today));
+      if (today && left) sec.append(el('span', 'aeu-sep', '|'));
+      if (left) sec.append(pair('Saldo', left));
       box.append(sec);
     }
     if (!box.children.length) box.append(el('span', 'aeu-none', 'Aún no hay datos de uso.'));
@@ -1478,7 +1487,7 @@
       sec.style.setProperty('--hue', meta.hue);
       const head = el('div', 'u-head');
       head.append(el('b', '', meta.label), el('span', 'u-plan', u && u.plan ? u.plan : ''));
-      if (u && u.source) head.append(el('span', 'u-src', `${u.source} · informe del proveedor`));
+      if (u && u.source) sec.title = `Fuente: ${u.source}`;
       sec.append(head);
       if (meta.id === 'claude') {
         const state = claudeUsageStatus.state;
