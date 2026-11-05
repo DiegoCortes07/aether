@@ -161,6 +161,19 @@ impl EngineSettings {
     pub fn is_valid(&self) -> bool { matches!(self.engine.as_str(), "auto" | "deepseek" | "agy") }
 }
 
+/// Whether AETHER stays resident in the background: closing the window hides it to the tray instead of quitting
+/// (`close_to_tray`), and whether it starts with the user's login (`autostart`, off until the user asks).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct ResidencySettings {
+    pub close_to_tray: bool,
+    pub autostart: bool,
+}
+
+impl Default for ResidencySettings {
+    fn default() -> Self { Self { close_to_tray: true, autostart: false } }
+}
+
 /// master switch: with it off, none of the others has any effect.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
@@ -428,6 +441,28 @@ impl Memory {
             params![uuid::Uuid::new_v4().to_string(), now as i64, json],
         ).map_err(|e| e.to_string())?;
         tx.execute("INSERT OR REPLACE INTO jarvis_settings (key, value) VALUES ('engine', ?1)", [&json]).map_err(|e| e.to_string())?;
+        tx.commit().map_err(|e| e.to_string())
+    }
+
+    /// The saved residency choice (the default when nothing was saved or the stored value is unreadable).
+    pub fn residency_settings(&self) -> ResidencySettings {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row("SELECT value FROM jarvis_settings WHERE key = 'residency'", [], |r| r.get::<_, String>(0))
+            .optional().ok().flatten()
+            .and_then(|v| serde_json::from_str::<ResidencySettings>(&v).ok())
+            .unwrap_or_default()
+    }
+
+    /// Saves the residency choice and logs it in the audit log, in one step.
+    pub fn set_residency_settings(&self, s: &ResidencySettings, now: u64) -> Result<(), String> {
+        let json = serde_json::to_string(s).map_err(|e| e.to_string())?;
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction().map_err(|e| e.to_string())?;
+        tx.execute(
+            "INSERT INTO action_audit_log (id, timestamp, action_kind, target_session, payload, approved_by_user, execution_status) VALUES (?1,?2,'residency_settings',NULL,?3,1,'ok')",
+            params![uuid::Uuid::new_v4().to_string(), now as i64, json],
+        ).map_err(|e| e.to_string())?;
+        tx.execute("INSERT OR REPLACE INTO jarvis_settings (key, value) VALUES ('residency', ?1)", [&json]).map_err(|e| e.to_string())?;
         tx.commit().map_err(|e| e.to_string())
     }
 

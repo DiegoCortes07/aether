@@ -38,6 +38,7 @@ pub mod tailer;
 pub mod terminal;
 pub mod timeutil;
 pub mod transcript;
+pub mod tray;
 pub mod usage;
 
 use model::AgentEvent;

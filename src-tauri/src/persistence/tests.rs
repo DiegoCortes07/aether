@@ -280,3 +280,75 @@ fn a_partial_engine_value_fills_in_the_defaults() {
     m.conn.lock().unwrap().execute("INSERT OR REPLACE INTO jarvis_settings VALUES ('engine', '{\"engine\":\"agy\"}')", []).unwrap();
     assert_eq!(m.engine_settings(), EngineSettings { engine: "agy".into(), fallback: true });
 }
+
+#[test]
+fn residency_stays_in_the_tray_and_starts_with_the_user_only_when_asked_by_default() {
+    let m = Memory::open_in_memory().unwrap();
+    assert_eq!(m.residency_settings(), ResidencySettings { close_to_tray: true, autostart: false });
+    assert_eq!(m.residency_settings(), ResidencySettings::default());
+    assert!(m.audit_list(5).is_empty(), "reading the defaults logs nothing");
+}
+
+#[test]
+fn residency_saved_values_are_read_back_and_every_save_is_one_audit_row_that_leaves_the_other_settings_alone() {
+    let m = Memory::open_in_memory().unwrap();
+    let on = AutonomySettings { enabled: true, auto_message: true, ..Default::default() };
+    let engine = EngineSettings { engine: "agy".into(), fallback: false };
+    m.set_settings(&on, 1).unwrap();
+    m.set_engine_settings(&engine, 2).unwrap();
+    let base = m.audit_list(50).len();
+    let residency_rows = |m: &Memory| m.audit_list(50).into_iter().filter(|a| a.action_kind == "residency_settings").collect::<Vec<_>>();
+
+    let first = ResidencySettings { close_to_tray: false, autostart: true };
+    m.set_residency_settings(&first, 3_000).unwrap();
+    assert_eq!(m.residency_settings(), first);
+    let rows = residency_rows(&m);
+    assert_eq!(rows.len(), 1);
+    assert_eq!((rows[0].approved_by_user, rows[0].execution_status.as_str(), rows[0].target_session.as_deref()), (true, "ok", None));
+    assert!(rows[0].payload.contains("\"closeToTray\":false") && rows[0].payload.contains("\"autostart\":true"));
+    assert_eq!(m.audit_list(50).len(), base + 1);
+
+    let second = ResidencySettings { close_to_tray: true, autostart: true };
+    m.set_residency_settings(&second, 4_000).unwrap();
+    assert_eq!(m.residency_settings(), second);
+    assert_eq!(residency_rows(&m).len(), 2, "each save is its own row");
+    assert_eq!(m.audit_list(50).len(), base + 2);
+
+    assert_eq!(m.settings(), on, "residency leaves the autonomy switches alone");
+    assert_eq!(m.engine_settings(), engine, "and the engine choice");
+    m.set_settings(&AutonomySettings::default(), 5_000).unwrap();
+    m.set_engine_settings(&EngineSettings::default(), 6_000).unwrap();
+    assert_eq!(m.residency_settings(), second, "and the other way round");
+}
+
+#[test]
+fn residency_unreadable_stored_values_read_as_the_defaults() {
+    let m = Memory::open_in_memory().unwrap();
+    for junk in ["not json", "[]", "null", "\"text\"", "{\"closeToTray\":\"yes\"}"] {
+        m.conn.lock().unwrap().execute("INSERT OR REPLACE INTO jarvis_settings VALUES ('residency', ?1)", [junk]).unwrap();
+        assert_eq!(m.residency_settings(), ResidencySettings::default(), "{junk}");
+    }
+}
+
+#[test]
+fn residency_a_partial_stored_value_fills_in_the_defaults() {
+    let m = Memory::open_in_memory().unwrap();
+    m.conn.lock().unwrap().execute("INSERT OR REPLACE INTO jarvis_settings VALUES ('residency', '{\"autostart\":true}')", []).unwrap();
+    assert_eq!(m.residency_settings(), ResidencySettings { close_to_tray: true, autostart: true });
+}
+
+#[test]
+fn residency_survives_reopening_the_database_file_and_a_memory_reset() {
+    let dir = scratch("residency");
+    let path = dir.join(DB_FILE);
+    let chosen = ResidencySettings { close_to_tray: false, autostart: true };
+    {
+        let m = Memory::open(&path).unwrap();
+        m.set_residency_settings(&chosen, 9_000).unwrap();
+        m.clear().unwrap();
+        assert_eq!(m.residency_settings(), chosen, "resetting the memory does not change residency");
+    }
+    let m = Memory::open(&path).unwrap();
+    assert_eq!(m.residency_settings(), chosen);
+    let _ = std::fs::remove_dir_all(dir);
+}
