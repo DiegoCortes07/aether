@@ -1523,6 +1523,7 @@
     let root; let scroller; let agentsBox; let usageBox; let attBox; let todayBox; let tickN = 0;
     const unfolded = new Set();
     const openToolLogs = new Set(); // tool item ids whose full command is shown in its scrollable block
+    const hubChoice = new Map(); // project key -> card key the reader picked in that project's hub
     const TOOL_DETAIL_INLINE = 72; // longer commands get a "Ver completo" button
     const childOpen = new Map(); // sub-agent card key -> open, once the reader toggled it
     const openHistory = new Set(); // card keys whose earlier turns are expanded
@@ -1716,6 +1717,82 @@
       return wrap;
     }
 
+    // ---- project hub: several agents working in one folder share one container ---------------------------
+    // The same folder can be written with another case, slash direction or a trailing slash.
+    const projectKey = (p) => String(p || '').replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
+    const hubKeyOf = (c) => (c.isSub ? '' : projectKey(c.s?.project));
+    const HUB_STATE = { active: ['●', 'trabajando'], waiting: ['!', 'te necesita'], idle: ['○', 'reposo'], finished: ['✓', 'listo'], failed: ['✕', 'falló'] };
+    /** Which card of a hub is open: the reader's choice while it exists, else who needs you, else who is working. */
+    function hubPick(key, list, states) {
+      const chosen = hubChoice.get(key);
+      if (list.some((c) => c.key === chosen)) return chosen;
+      for (const wanted of ['waiting', 'active']) {
+        const i = states.lastIndexOf(wanted);
+        if (i >= 0) return list[i].key;
+      }
+      return list[list.length - 1].key;
+    }
+    function renderHub(key, list, renderCard) {
+      const states = list.map(cardState);
+      const picked = hubPick(key, list, states);
+      const hub = el('section', 'phub');
+      hub.dataset.project = key;
+      const head = el('div', 'phub-head');
+      const name = el('b', 'phub-name', baseName(list[0].s.project));
+      name.title = list[0].s.project;
+      const tabs = el('div', 'phub-tabs');
+      tabs.setAttribute('role', 'tablist');
+      tabs.setAttribute('aria-label', 'Agentes de este proyecto');
+      const total = new Map();
+      for (const c of list) total.set(c.a.meta.id, (total.get(c.a.meta.id) || 0) + 1);
+      const ordinal = new Map();
+      list.forEach((c, i) => {
+        const id = c.a.meta.id;
+        ordinal.set(id, (ordinal.get(id) || 0) + 1);
+        const label = total.get(id) > 1 ? `${c.a.meta.label} ${ordinal.get(id)}` : c.a.meta.label;
+        const [icon, word] = HUB_STATE[states[i]] || HUB_STATE.idle;
+        const tab = el('button', 'phub-tab');
+        tab.type = 'button';
+        tab.setAttribute('role', 'tab');
+        tab.setAttribute('aria-selected', String(c.key === picked));
+        tab.dataset.agent = id;
+        tab.dataset.state = states[i];
+        tab.dataset.hubPick = c.key;
+        tab.title = `${label} · ${word}`;
+        sourceIdentity(tab, c.source, c.a.meta.hue);
+        tab.append(el('span', 'phub-label', label), el('span', 'phub-badge', icon));
+        tab.addEventListener('click', () => { hubChoice.set(key, c.key); draw(); });
+        tabs.append(tab);
+      });
+      head.append(name, el('span', 'phub-count', `${list.length} agentes`), tabs);
+      const body = el('div', 'phub-body');
+      for (const c of list) {
+        const node = renderCard(c);
+        node.hidden = c.key !== picked;
+        body.append(node);
+      }
+      hub.append(head, body);
+      return hub;
+    }
+    /** Cards in order; a project with two or more different agents becomes one hub at its first card's place. */
+    function hubNodes(cards, renderCard) {
+      const byProject = new Map();
+      for (const c of cards) {
+        const key = hubKeyOf(c);
+        if (key) byProject.set(key, [...(byProject.get(key) || []), c]);
+      }
+      const hubs = new Map([...byProject].filter(([, list]) => new Set(list.map((c) => c.a.meta.id)).size >= 2));
+      const placed = new Set();
+      const out = [];
+      for (const c of cards) {
+        const key = hubKeyOf(c);
+        const list = hubs.get(key);
+        if (!list) out.push(renderCard(c));
+        else if (!placed.has(key)) { placed.add(key); out.push(renderHub(key, list, renderCard)); }
+      }
+      return out;
+    }
+
     // One card per session. Session ownership is explicit; ownership of a particular parent turn is
     // not, so a session's turns stay together rather than guessing a caller by timestamp or model.
     function renderTree(groups) {
@@ -1849,7 +1926,7 @@
         card.append(content);
         return card;
       };
-      const nodes = cardOrder(tops).map(sessionCard).map(visibleCard).filter(Boolean).map(renderCard);
+      const nodes = hubNodes(cardOrder(tops).map(sessionCard).map(visibleCard).filter(Boolean), renderCard);
       for (const key of childNodes.keys()) if (!retainedChildren.has(key)) childNodes.delete(key);
       return nodes;
     }
@@ -2015,7 +2092,8 @@
         for (const cls of ['sc-sent', 'sc-resp', 'sc-subs']) disclosureChoices.set(`${card.key}:sc-zone ${cls}`, true);
         return true;
       };
-      sessionBuckets(lastGroups).tops.map(sessionCard).forEach(reveal);
+      // A target inside a hub opens that agent's tab, so Attention never lands on a hidden card.
+      sessionBuckets(lastGroups).tops.map(sessionCard).forEach((card) => { if (reveal(card) && hubKeyOf(card)) hubChoice.set(hubKeyOf(card), card.key); });
       draw();
       const node = scroller.querySelector(`[data-gid="${gid}"]`);
       if (!node) return;

@@ -225,3 +225,112 @@ test('a sub-agent that has only been prompted reports its turn and no invented t
   ] });
   assert.equal(progress(app).textContent, '1 turno');
 });
+
+// ---- S9: project hub -------------------------------------------------------------------------------------
+const NOW = Date.now();
+const at = (agent, session, project, extra = {}) => ev({ agent, sessionId: session, project, ts: NOW - 1000, model: `${agent}-m`, source: undefined, ...extra });
+const hubApp = (events) => startApp({ events, now: NOW });
+const tabs = (app) => app.view.querySelectorAll('.phub-tab');
+const shown = (app) => app.view.querySelectorAll('.scard').filter((c) => !c.hidden);
+
+test('two agents in the same project share one hub with one pill per agent and no duplicated cards', async () => {
+  const app = await hubApp([
+    at('claude', 's1', 'C:/work/app', { text: 'claude here' }),
+    at('codex', 's2', 'C:/work/app', { text: 'codex here' }),
+  ]);
+  assert.equal(app.view.querySelectorAll('.phub').length, 1);
+  assert.deepEqual(tabs(app).map((t) => t.dataset.agent).sort(), ['claude', 'codex']);
+  assert.equal(app.view.querySelectorAll('.scard').length, 2, 'one card per session, none repeated');
+  assert.equal(shown(app).length, 1, 'only the chosen agent is open');
+  assert.match(app.view.querySelector('.phub-name').textContent, /app/);
+});
+
+test('hubs need two different agents in one known project', async () => {
+  const none = await hubApp([at('claude', 's1', 'C:/work/app'), at('claude', 's2', 'C:/work/app')]);
+  assert.equal(none.view.querySelectorAll('.phub').length, 0, 'two sessions of the same agent are not a hub');
+  const apart = await hubApp([at('claude', 's1', 'C:/work/app'), at('codex', 's2', 'C:/work/other')]);
+  assert.equal(apart.view.querySelectorAll('.phub').length, 0);
+  const unknown = await hubApp([at('claude', 's1', undefined), at('codex', 's2', undefined)]);
+  assert.equal(unknown.view.querySelectorAll('.phub').length, 0, 'no project, no guessing');
+  assert.equal(unknown.view.querySelectorAll('.scard').length, 2);
+});
+
+test('the same folder written with another case, slashes or a trailing slash is one project', async () => {
+  const app = await hubApp([at('claude', 's1', 'C:\\Work\\App'), at('codex', 's2', 'c:/work/app/')]);
+  assert.equal(app.view.querySelectorAll('.phub').length, 1);
+  assert.equal(tabs(app).length, 2);
+});
+
+test('each pill carries a state badge and a plain-language title', async () => {
+  const app = await hubApp([
+    at('claude', 's1', 'C:/work/app', { kind: 'prompt', text: 'working' }),
+    at('codex', 's2', 'C:/work/app', { ts: NOW - 20 * 60000 }),
+    at('deepseek', 's3', 'C:/work/app', { kind: 'permission.request', tool: 'Bash', detail: 'ls', text: undefined }),
+  ]);
+  const by = (agent) => tabs(app).find((t) => t.dataset.agent === agent);
+  assert.equal(by('claude').dataset.state, 'active');
+  assert.equal(by('codex').dataset.state, 'idle');
+  assert.equal(by('deepseek').dataset.state, 'waiting');
+  assert.match(by('claude').querySelector('.phub-badge').textContent, /●/);
+  assert.match(by('codex').querySelector('.phub-badge').textContent, /○/);
+  assert.match(by('deepseek').querySelector('.phub-badge').textContent, /!/);
+  assert.match(by('codex').title, /Codex.*reposo/);
+  assert.match(by('deepseek').title, /te necesita/);
+});
+
+test('with no choice made, the agent that needs you is open, then the one at work', async () => {
+  const waiting = await hubApp([
+    at('claude', 's1', 'C:/work/app', { kind: 'prompt', text: 'busy' }),
+    at('codex', 's2', 'C:/work/app', { kind: 'permission.request', tool: 'Bash', detail: 'ls', text: undefined }),
+  ]);
+  assert.equal(tabs(waiting).find((t) => t.attrs['aria-selected'] === 'true').dataset.agent, 'codex');
+  const working = await hubApp([
+    at('claude', 's1', 'C:/work/app', { ts: NOW - 20 * 60000 }),
+    at('codex', 's2', 'C:/work/app', { kind: 'prompt', text: 'busy' }),
+  ]);
+  assert.equal(tabs(working).find((t) => t.attrs['aria-selected'] === 'true').dataset.agent, 'codex');
+});
+
+test('clicking a pill shows that agent only, and the choice survives new activity', async () => {
+  const app = await hubApp([
+    at('claude', 's1', 'C:/work/app', { text: 'claude here', kind: 'prompt' }),
+    at('codex', 's2', 'C:/work/app', { text: 'codex here', ts: NOW - 20 * 60000 }),
+  ]);
+  const pick = (agent) => tabs(app).find((t) => t.dataset.agent === agent);
+  assert.match(shown(app)[0].textContent, /claude here/);
+  pick('codex').handlers.click(); app.flush();
+  assert.equal(shown(app).length, 1);
+  assert.match(shown(app)[0].textContent, /codex here/);
+  assert.equal(pick('codex').attrs['aria-selected'], 'true');
+  assert.equal(pick('claude').attrs['aria-selected'], 'false');
+  app.emit(at('claude', 's1', 'C:/work/app', { text: 'claude keeps talking' }));
+  assert.match(shown(app)[0].textContent, /codex here/, 'new activity does not steal the view');
+  assert.equal(pick('claude').dataset.state === 'active' || pick('claude').dataset.state === 'idle', true);
+});
+
+test('pills are real buttons in a tablist, so the keyboard works', async () => {
+  const app = await hubApp([at('claude', 's1', 'C:/work/app'), at('codex', 's2', 'C:/work/app')]);
+  const list = app.view.querySelector('.phub-tabs');
+  assert.equal(list.attrs.role, 'tablist');
+  for (const t of tabs(app)) {
+    assert.equal(t.tag, 'button');
+    assert.equal(t.type, 'button');
+    assert.equal(t.attrs.role, 'tab');
+  }
+});
+
+test('a sub-agent never becomes a pill, and two sessions of one agent get numbered pills', async () => {
+  const app = await hubApp([
+    at('claude', 's1', 'C:/work/app'),
+    at('claude', 's3', 'C:/work/app'),
+    at('codex', 's2', 'C:/work/app'),
+    at('claude', 's1', 'C:/work/app', { actor: 'Explore', actorId: 'k1', kind: 'prompt', text: 'sub work' }),
+  ]);
+  assert.equal(tabs(app).length, 3, 'three top-level sessions');
+  assert.deepEqual(tabs(app).map((t) => t.querySelector('.phub-label').textContent).sort(), ['Claude Code 1', 'Claude Code 2', 'Codex']);
+});
+
+test('the stylesheet keeps hidden hub cards hidden', () => {
+  const css = require('node:fs').readFileSync('ui/style.css', 'utf8');
+  assert.match(css, /\.phub-body\s*>\s*\[hidden\]\s*\{[^}]*display:\s*none/);
+});

@@ -383,6 +383,20 @@ button.chip:hover { background: color-mix(in srgb, var(--hue) 24%, transparent);
 .thread-child-status[data-state="active"] { color: color-mix(in srgb, var(--ok) 75%, var(--ink)); }
 .thread-child-status[data-state="waiting"] { color: color-mix(in srgb, var(--amber) 75%, var(--ink)); }
 .thread-child-identity, .thread-child-note { display: block; margin: 5px 0 0 16px; color: var(--muted); font: 400 10px var(--mono); overflow-wrap: anywhere; }
+/* project hub: one container per folder, one pill per agent, one card open at a time */
+.phub { display: grid; gap: 8px; }
+.phub-head { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; padding: 4px 2px; }
+.phub-name { font: 600 13px var(--sans); }
+.phub-count { color: var(--muted); font: 400 11.5px var(--mono); }
+.phub-tabs { display: flex; flex-wrap: wrap; gap: 6px; margin-left: auto; }
+.phub-tab { --hue: var(--muted); display: inline-flex; align-items: center; gap: 7px; padding: 3px 11px; border: 1px solid color-mix(in srgb, var(--hue) 40%, transparent); border-radius: 999px; font: 500 12px var(--sans); color: var(--ink); background: transparent; cursor: pointer; }
+.phub-tab[aria-selected="true"] { background: color-mix(in srgb, var(--hue) 18%, transparent); border-color: var(--hue); }
+.phub-tab:focus-visible { outline: 2px solid var(--hue); outline-offset: 2px; }
+.phub-badge { font-size: 11px; line-height: 1; color: var(--hue); }
+.phub-tab[data-state="waiting"] .phub-badge { color: var(--amber, var(--hue)); font-weight: 700; }
+.phub-tab[data-state="failed"] .phub-badge { color: var(--red); }
+.phub-body { display: grid; }
+.phub-body > [hidden] { display: none !important; }
 .thread-child-progress { display: block; margin: 3px 0 0 16px; color: var(--muted); font: 500 11.5px var(--mono); font-variant-numeric: tabular-nums; }
 .thread-child-note { font-family: var(--sans); color: var(--amber); }
 .thread-child:not([open]) { padding-bottom: 0; }
