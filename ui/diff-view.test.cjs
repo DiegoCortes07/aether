@@ -80,6 +80,9 @@ test('each state without a diff says plainly why', async () => {
     ['missing', /ya no existe/],
     ['binary', /binario/],
     ['tooLarge', /demasiado grande/],
+    ['notUtf8', /no está en UTF-8/],
+    ['filtered', /filtro de git.*no ejecuta filtros/],
+    ['ignored', /Git ignora este archivo.*no muestra su contenido/],
   ];
   for (const [s, want] of cases) {
     const app = start({ file_diff: () => state(s) });

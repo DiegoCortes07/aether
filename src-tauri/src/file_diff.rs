@@ -37,7 +37,7 @@ pub struct Hunk {
 pub struct FileDiff {
     /// Path relative to the project, with forward slashes.
     pub path: String,
-    /// modified | added | deleted | untracked | unchanged | binary | tooLarge | notRepo | missing
+    /// modified | added | deleted | untracked | unchanged | binary | notUtf8 | tooLarge | filtered | ignored | notRepo | missing
     pub state: &'static str,
     pub additions: u32,
     pub deletions: u32,
@@ -158,7 +158,11 @@ fn empty(rel: &str, state: &'static str) -> FileDiff {
 
 fn git(runner: &dyn Runner, dir: &Path, args: &[&str]) -> Result<(i32, String), String> {
     // The runner merges stderr into the text we parse: git's line-ending warnings must not be able to appear in it.
-    let mut full = vec!["--literal-pathspecs".to_owned(), "-c".to_owned(), "core.safecrlf=false".to_owned()];
+    let mut full = vec!["-c".to_owned(), "core.safecrlf=false".to_owned()];
+    // `check-ignore` takes plain path names and refuses pathspec magic; the others are told to read `[1]` literally.
+    if args.first() != Some(&"check-ignore") {
+        full.insert(0, "--literal-pathspecs".to_owned());
+    }
     full.extend(args.iter().map(|a| (*a).to_owned()));
     runner.run("git", &full, dir)
 }
@@ -170,7 +174,8 @@ pub fn diff(runner: &dyn Runner, project: &str, path: &str) -> Result<FileDiff, 
     let rel = t.rel.as_str();
     match git(runner, &t.root, &["rev-parse", "--is-inside-work-tree"]) {
         Ok((0, out)) if out.trim() == "true" => {}
-        _ => return Ok(empty(rel, "notRepo")),
+        Ok(_) => return Ok(empty(rel, "notRepo")),
+        Err(e) => return Err(e), // git could not run: say so, do not claim the folder is not a repository
     }
     let base = match git(runner, &t.root, &["rev-parse", "--verify", "-q", "HEAD"]) {
         Ok((0, _)) => "HEAD",
@@ -178,11 +183,24 @@ pub fn diff(runner: &dyn Runner, project: &str, path: &str) -> Result<FileDiff, 
     };
     let tracked = matches!(git(runner, &t.root, &["ls-files", "--error-unmatch", "--", rel]), Ok((0, _)));
     if !tracked {
+        // A file git ignores (.env, build output) is not read: it is the likeliest place for a secret.
+        if t.abs.is_file() && matches!(git(runner, &t.root, &["check-ignore", "-q", "--", rel]), Ok((0, _))) {
+            return Ok(empty(rel, "ignored"));
+        }
         return untracked(&t);
+    }
+    // `git diff` converts a worktree file through `filter.<driver>.clean/process`: code the repository, and so
+    // an agent working in it, chooses. A file that selects any filter (macros included) is not diffed by git.
+    // `-z` output is "path filter value ", exact whatever the path looks like.
+    match git(runner, &t.root, &["check-attr", "-z", "filter", "--", rel]) {
+        Ok((0, out)) if matches!(out.split(' ').nth(2), Some("unspecified" | "unset")) => {}
+        Ok(_) => return Ok(empty(rel, "filtered")),
+        Err(e) => return Err(e),
     }
     let out = match git(runner, &t.root, &["diff", "--no-color", "--no-ext-diff", "--no-textconv", "--no-renames", "-U3", base, "--", rel]) {
         Ok((0, out)) => out,
         Err(e) if e.contains("excedió el límite") => return Ok(empty(rel, "tooLarge")),
+        Err(e) if e.contains("UTF-8") => return Ok(empty(rel, "notUtf8")),
         _ => return Err("git no pudo calcular el diff de ese archivo.".into()),
     };
     if out.trim().is_empty() {
@@ -222,6 +240,23 @@ fn untracked(t: &Target) -> Result<FileDiff, String> {
     Ok(FileDiff { path: rel.to_owned(), state: "untracked", additions, deletions, truncated, first_line, hunks })
 }
 
+/// A folder as a comparable list of components, or None when it does not exist.
+fn canonical_parts(folder: &str) -> Option<Vec<String>> {
+    let p = std::fs::canonicalize(folder).map(strip_verbatim).ok().filter(|p| p.is_dir())?;
+    Some(p.components().map(|c| key(&c)).collect())
+}
+
+/// Only a project the app has already seen in its events may be asked for: the webview supplies the path, and
+/// without this any folder on disk that is a git repository could be read through it.
+pub fn allowed_project(project: &str, known: &[String]) -> Result<(), String> {
+    let want = canonical_parts(project).ok_or_else(|| "El proyecto no existe.".to_owned())?;
+    if known.iter().take(500).filter_map(|k| canonical_parts(k)).any(|k| k == want) {
+        Ok(())
+    } else {
+        Err("Ese proyecto no es uno de los que Radar está observando.".into())
+    }
+}
+
 /// Arguments for `code`: one path argument, as a vector element, never through a shell.
 pub fn editor_args(abs: &Path, line: Option<u32>) -> Vec<String> {
     let target = match line.filter(|n| *n > 0) {
@@ -236,7 +271,8 @@ pub fn editor_args(abs: &Path, line: Option<u32>) -> Vec<String> {
 pub fn locate_vscode(path_var: &std::ffi::OsStr, extra: &[PathBuf]) -> Option<PathBuf> {
     let launcher = if cfg!(windows) { "code.cmd" } else { "code" };
     for dir in std::env::split_paths(path_var) {
-        if !dir.join(launcher).is_file() {
+        // A relative entry means "whatever is in the current folder": never something to launch.
+        if !dir.is_absolute() || !dir.join(launcher).is_file() {
             continue;
         }
         if cfg!(windows) {
@@ -510,6 +546,114 @@ mod tests {
         assert!(d.hunks.iter().flat_map(|h| &h.lines).any(|l| l.text == "two"), "plain text diff, not converted");
     }
 
+    #[test]
+    fn a_git_filter_configured_by_the_repository_is_never_run() {
+        // `git diff HEAD` converts worktree files through `filter.<driver>.clean/process`, which is code the
+        // repository (and so an agent working in it) chooses. A file that selects a filter is not diffed.
+        for kind in ["clean", "process"] {
+            let r = Repo::new();
+            r.init();
+            r.write("a.txt", "one\n");
+            r.commit_all();
+            r.write("a.txt", "two\n");
+            let marker = r.0.join("MARKER_RAN");
+            let m = marker.to_str().unwrap().replace('\\', "/");
+            r.write(".gitattributes", "a.txt filter=evil\n");
+            r.git(&["config", &format!("filter.evil.{kind}"), &format!("sh -c 'echo ran > {m}; cat'")]);
+            let _ = Command::new("git").args(["diff", "HEAD", "--", "a.txt"]).current_dir(&r.0).output();
+            assert!(marker.exists(), "sanity ({kind}): plain git diff must run the filter, else this proves nothing");
+            std::fs::remove_file(&marker).unwrap();
+            let d = r.diff("a.txt");
+            assert_eq!(d.state, "filtered", "{kind}");
+            assert!(d.hunks.is_empty());
+            assert!(!marker.exists(), "the repository's {kind} filter ran");
+        }
+    }
+
+    #[test]
+    fn a_macro_that_hides_the_filter_attribute_is_still_seen() {
+        let r = Repo::new();
+        r.init();
+        r.write("a.txt", "one\n");
+        r.commit_all();
+        r.write("a.txt", "two\n");
+        let marker = r.0.join("MARKER_RAN");
+        let m = marker.to_str().unwrap().replace('\\', "/");
+        r.write(".gitattributes", "[attr]sneaky filter=evil\na.txt sneaky\n");
+        r.git(&["config", "filter.evil.clean", &format!("sh -c 'echo ran > {m}; cat'")]);
+        assert_eq!(r.diff("a.txt").state, "filtered");
+        assert!(!marker.exists());
+    }
+
+    #[test]
+    fn attributes_that_run_nothing_do_not_block_the_diff() {
+        let r = Repo::new();
+        r.init();
+        r.write("a.txt", "one\n");
+        r.write(".gitattributes", "*.txt text eol=lf\n");
+        r.commit_all();
+        r.write("a.txt", "two\n");
+        let d = r.diff("a.txt");
+        assert_eq!((d.state, d.additions, d.deletions), ("modified", 1, 1));
+    }
+
+    #[test]
+    fn a_tracked_file_that_is_not_utf8_says_so_instead_of_failing() {
+        let r = Repo::new();
+        r.init();
+        std::fs::write(r.0.join("l.txt"), b"caf\xe9\n").unwrap();
+        r.commit_all();
+        std::fs::write(r.0.join("l.txt"), b"caf\xe9 au lait\n").unwrap();
+        assert_eq!(r.diff("l.txt").state, "notUtf8");
+    }
+
+    struct NoGit;
+    impl Runner for NoGit {
+        fn run(&self, program: &str, _: &[String], _: &Path) -> Result<(i32, String), String> {
+            Err(format!("no se pudo ejecutar {program}: ¿está instalado?"))
+        }
+    }
+
+    #[test]
+    fn a_missing_git_is_an_error_and_not_a_claim_that_this_is_no_repository() {
+        let r = Repo::new();
+        r.write("a.txt", "x\n");
+        let e = diff(&NoGit, r.0.to_str().unwrap(), "a.txt").unwrap_err();
+        assert!(e.contains("git"), "{e}");
+    }
+
+    #[test]
+    fn a_file_git_ignores_is_not_read_whole() {
+        let r = Repo::new();
+        r.init();
+        r.write(".gitignore", ".env\nbuild/\n");
+        r.write("seed.txt", "s\n");
+        r.commit_all();
+        r.write(".env", "API_KEY=abc\n");
+        r.write("build/out.txt", "x\n");
+        for p in [".env", "build/out.txt"] {
+            let d = r.diff(p);
+            assert_eq!((d.state, d.hunks.len()), ("ignored", 0), "{p}");
+        }
+        r.write("fresh.txt", "not ignored\n");
+        assert_eq!(r.diff("fresh.txt").state, "untracked");
+    }
+
+    #[test]
+    fn only_projects_the_app_already_knows_can_be_asked_for() {
+        let r = Repo::new();
+        let known = vec![r.0.to_str().unwrap().to_owned()];
+        assert!(allowed_project(r.0.to_str().unwrap(), &known).is_ok());
+        let spelled = format!("{}{}", r.0.display(), std::path::MAIN_SEPARATOR);
+        assert!(allowed_project(&spelled, &known).is_ok(), "a trailing separator is the same folder");
+        assert!(allowed_project(&r.0.to_string_lossy().to_uppercase(), &known).is_ok() || !cfg!(windows), "Windows ignores case");
+        assert!(allowed_project(std::env::temp_dir().to_str().unwrap(), &known).is_err(), "another folder");
+        assert!(allowed_project(r.0.to_str().unwrap(), &[]).is_err(), "nothing known, nothing allowed");
+        assert!(allowed_project("", &known).is_err());
+        let gone = vec!["C:/definitely/not/a/dir/zzz".to_owned()];
+        assert!(allowed_project("C:/definitely/not/a/dir/zzz", &gone).is_err(), "a folder that does not exist");
+    }
+
     // ---- path safety ---------------------------------------------------------------------------------
     #[test]
     fn paths_stay_inside_the_project() {
@@ -584,6 +728,14 @@ mod tests {
             let path_var = std::env::join_paths([PathBuf::from("/nowhere"), bin.clone()]).unwrap();
             assert_eq!(locate_vscode(&path_var, &[]), Some(bin.join(launcher)));
         }
+        // A relative PATH entry means "whatever is in the current folder": never an editor to launch.
+        let rel = PathBuf::from(format!("target/agent-radar-vsc-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(rel.join("bin")).unwrap();
+        std::fs::write(rel.join("bin").join(launcher), "").unwrap();
+        std::fs::write(rel.join(exe), "").unwrap();
+        let relative_var = std::env::join_paths([rel.join("bin")]).unwrap();
+        assert_eq!(locate_vscode(&relative_var, &[]), None, "relative PATH entries are ignored");
+        let _ = std::fs::remove_dir_all(&rel);
         let none = std::env::join_paths([PathBuf::from("C:/nowhere")]).unwrap();
         assert_eq!(locate_vscode(&none, &[]), None);
         assert_eq!(locate_vscode(&none, &[dir.join(exe)]), Some(dir.join(exe)), "an extra known location");

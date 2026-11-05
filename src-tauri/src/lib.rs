@@ -278,14 +278,22 @@ fn get_deepseek_balance(state: tauri::State<AppState>, refresh: bool) -> deepsee
 
 /// What one file of a session's project changed against git HEAD (read only; see `file_diff`).
 #[tauri::command(async)]
-fn file_diff(project: String, path: String) -> Result<file_diff::FileDiff, String> {
+fn file_diff(state: tauri::State<AppState>, project: String, path: String) -> Result<file_diff::FileDiff, String> {
+    file_diff::allowed_project(&project, &observed_projects(&state))?;
     file_diff::diff(&aether::workspace::SystemRunner, &project, &path)
 }
 
 /// Opens a file of the project in VS Code at `line` (the path is checked to be inside the project).
 #[tauri::command(async)]
-fn open_in_editor(project: String, path: String, line: Option<u32>) -> Result<(), String> {
+fn open_in_editor(state: tauri::State<AppState>, project: String, path: String, line: Option<u32>) -> Result<(), String> {
+    file_diff::allowed_project(&project, &observed_projects(&state))?;
     file_diff::open_in_editor(&project, &path, line)
+}
+
+/// The projects Radar has seen in agent events: the only folders the file commands accept from the window.
+fn observed_projects(state: &AppState) -> Vec<String> {
+    let mut seen = std::collections::HashSet::new();
+    state.store.snapshot().into_iter().filter_map(|e| e.project).filter(|p| seen.insert(p.clone())).collect()
 }
 
 #[tauri::command]
