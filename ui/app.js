@@ -766,6 +766,20 @@
     };
   }
 
+  /** What a sub-agent has done so far, from observed events only: "2 herramientas · 1 turno · 1 fallida · 1 en curso". */
+  function subProgress(c) {
+    const tools = c.own.reduce((n, g) => n + g.tools.length, 0);
+    const failed = c.own.reduce((n, g) => n + g.tools.filter((t) => t.status === 'error').length, 0);
+    const running = c.own.reduce((n, g) => n + g.live.filter((l) => !l.cls).length, 0);
+    const turns = c.own.length;
+    return [
+      tools && `${tools} ${plural(tools, 'herramienta', 'herramientas')}`,
+      turns && `${turns} ${plural(turns, 'turno', 'turnos')}`,
+      failed && `${failed} ${plural(failed, 'fallida', 'fallidas')}`,
+      running && `${running} en curso`,
+    ].filter(Boolean).join(' · ');
+  }
+
   /** Identity notes of a sub-agent card: what is not known is said, never guessed. */
   function childNote(c) {
     const identified = !!c.s?.actorId || hasChildSessions(c.s?.source);
@@ -1800,6 +1814,8 @@
         heading.dataset.state = state; // the sub-agent's character poses with it (CSS)
         heading.append(status);
         summary.replaceChildren(heading, el('span', 'thread-child-identity', identity));
+        const progress = subProgress(c);
+        if (progress) summary.append(el('span', 'thread-child-progress', progress));
         const note = childNote(c);
         if (note) summary.append(el('span', 'thread-child-note', note));
         const lastText = [...c.own].reverse().flatMap(g => [...g.msgs].reverse()).find(m => m.type === 'message' && m.text)?.text;

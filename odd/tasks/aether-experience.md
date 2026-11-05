@@ -20,7 +20,7 @@ Baseline before changes: cargo 482 pass / 2 ignored; node 318 pass / 12 skipped 
 - T4 (S4) Balance: ureq + keyring (Windows Credential Manager), settings field, card line — inline — done (cargo 504, node 335; Risk items 2 and 5; unauthenticated GET /user/balance -> 401; NOT verified with a real key)
 - T5 (S6) Markdown tables in renderMarkdown + CSS — inline — done (RED 7/8 failing; GREEN thread-readability 9)
 - T6 (S7) Tool rows: status word, clamped detail, scrollable full detail — inline — done (npm test 350 pass; an existing test caught a lost space, fixed and pinned)
-- T7 (S8) Sub-agent progress in the compact card — inline — pending
+- T7 (S8) Sub-agent progress in the compact card — inline — done (RED 3 null progress; npm 353 pass)
 - T8 (S9) Project Hub: cluster by project, pills with state badges, select agent — inline — pending
 - T9..T10 Units 3, 4 — pending
 
