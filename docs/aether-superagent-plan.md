@@ -1,13 +1,14 @@
 # AETHER Superagente — motor propio, contexto rápido y web (plan)
 
-Estado: v1.0 · 2026-11-05 · complementa `docs/aether-copilot-plan.md` (misiones) sin depender de él.
+Estado: v1.1 · 2026-11-05 · complementa `docs/aether-copilot-plan.md` (misiones) sin depender de él.
 Seguimiento: `odd/tasks/aether-superagent.md`.
+Cambios de v1.1: Fase E completada en código (§9); añadidos E-13 (streaming), la **Fase I** (inspección de agentes sin desperdicio) y C-07 (autodescubrimiento de proyectos); E-04 queda resuelto. Cada adición está analizada contra el código en §3.1.
 
 ## 0. Cómo usar este documento
 
 - Cada requisito tiene ID, criterio, evidencia y **trampa** (la forma típica de darlo por hecho sin estarlo).
 - Las decisiones del usuario están citadas literalmente en §1 y mandan sobre cualquier lectura de este texto.
-- Orden de fases: **E → G → C → W**. G (guardas) va **antes** de W (web), nunca después.
+- Orden de fases: **E → I → G → C → W**. G (guardas) va **antes** de W (web), nunca después. I (inspección) es solo local y no depende de G.
 - "Hecho" significa: test que falla sin el cambio, suite verde, y lo no verificado dicho en el PR.
 
 ## 1. Qué se pide (palabras del usuario)
@@ -18,6 +19,16 @@ Seguimiento: `odd/tasks/aether-superagent.md`.
 
 > "Sí, hazlo como motor seleccionable con fallback a AGY, al igual que acepto que el contenido de mis proyectos vaya a deepseek, no quiero complicarnos la vida, si tomar las medidas de seguridad contra inyecciones y demas, pero porfavor, no necesitamos limitar todo."
 
+Mejoras prioritarias añadidas después (2026-11-05), citadas de la solicitud del usuario:
+
+> "Queremos que AETHER pueda **revisar TODO lo que hizo cualquier agente, pero MEJOR**" — con "Destilación en Rust antes de llegar al modelo", una "reducción de al menos **70% a 90% de tokens** frente al volcado de log crudo equivalente" y responder "¿qué está haciendo el agente X?" o "¿qué falló en su último comando?" en "**< 1 segundo**".
+
+> "habilitar streaming (`stream: true`) para que las respuestas en el chat de AETHER fluyan en tiempo real palabra por palabra."
+
+> "Que AETHER no dependa únicamente de proyectos que ya tengan una sesión activa de terminal." / "escaneo y registro proactivo de carpetas locales (`add_root`)" / "con un simple comando o confirmación de 1 clic."
+
+> "Confirmar en `DeepseekProvider` que para las respuestas interactivas de chat el parámetro de razonamiento esté desactivado por defecto (`"thinking": { "type": "disabled" }`) o en modo rápido."
+
 ### 1.1 Principios derivados
 
 | ID | Principio |
@@ -27,6 +38,8 @@ Seguimiento: `odd/tasks/aether-superagent.md`.
 | P-S3 | **Rápido por diseño.** El contexto útil está precalculado y priorizado; el modelo consulta, no recorre archivos. |
 | P-S4 | **El motor siempre se ve.** Nunca hay un cambio silencioso de modelo: la interfaz dice con qué motor pensó AETHER y por qué cambió. |
 | P-S5 | **No complicar.** Valores por defecto que funcionan; una decisión explícita del usuario (motor, clave) y nada más. Sin baterías de evaluación ni asistentes obligatorios. |
+| P-S6 | **Destilar sin perder ni inventar.** Lo que el modelo recibe de un agente es una versión más corta de lo que pasó, calculada en Rust: nunca omite un error y nunca afirma un éxito que la salida no muestra. Reducir tokens sin conservar los fallos no cuenta como mejora. |
+| P-S7 | **Lo inmediato se nota.** La respuesta empieza a verse en cuanto existe; lo rápido se mide con una cifra, no con una impresión. |
 
 ### 1.2 No-objetivos
 
@@ -61,6 +74,21 @@ Seguimiento: `odd/tasks/aether-superagent.md`.
 | La clave de DeepSeek vive en el Administrador de credenciales y su cliente HTTPS está endurecido (host exacto, sin redirecciones, tope de cuerpo) | `deepseek_balance.rs` |
 | DeepSeek (documentación oficial, 2026-11-05): `deepseek-flash` = V4.1-Flash, contexto 1M, salida JSON, llamadas a funciones, razonamiento activo por defecto; Search y Fetch como APIs propias de pago por petición | `api-docs.deepseek.com` |
 
+### 3.1 Análisis de las mejoras añadidas contra el código (2026-11-05)
+
+Se comprobó cada punto antes de convertirlo en tarea. Lo que ya existe no se rehace; lo que la solicitud da por existente y no existe se dice aquí.
+
+| Punto de la solicitud | Hallazgo | Consecuencia |
+|---|---|---|
+| **`thinking` desactivado** | **Ya está.** `request_body` envía `"thinking": {"type": "disabled"}` y un test fija ese valor (`assistant_deepseek.rs`, prueba del cuerpo). | E-04 se cierra como hecho; solo falta medirlo contra la API real. No es trabajo nuevo. |
+| **Streaming** | La documentación oficial lo admite: `stream: true` entrega eventos SSE terminados en `data: [DONE]`; `stream_options.include_usage` (solo con `stream: true`, si no hay error 400) pone `usage` —incluidos `prompt_cache_hit_tokens` y `prompt_cache_miss_tokens`— en el **último** fragmento. Cada `delta` trae `content` y, en modo razonamiento, `reasoning_content`. **No dice si `response_format: json_object` puede combinarse con `stream`.** | Es viable, pero no trivial: AETHER pide a DeepSeek un **objeto JSON** (`{"say": …, "calls": […]}`), así que lo que llega en streaming es JSON a medias. Hay que extraer el valor de `say` mientras llega, y solo el **último paso** del turno (el que habla) se puede mostrar así; los pasos con herramientas no. Además hoy el texto pasa por limpieza y enmascarado de credenciales antes de mostrarse: transmitirlo crudo se saltaría esas defensas (ver E-13 y §6). AGY no hace streaming: la interfaz debe seguir funcionando sin fragmentos. |
+| **Terminal: "ANSI y logs crudos"** | Es **parcialmente** cierto. El host de terminales ya quita secuencias ANSI y colapsa líneas vacías (`protocol::tail_lines`), limita la lectura a 100 líneas y el resultado pasa por recorte y enmascarado (`assistant/lookups.rs`). **No** colapsa repeticiones, no resume barras de progreso ni compilaciones y no estructura nada. Para transcripts, `session_read` pagina 4.000 caracteres por llamada. | El valor está en el colapso de repeticiones y en la estructura, no en quitar ANSI (ya hecho; se reutiliza `strip_ansi`). |
+| **"Datos ya estructurados en SQLite"** | **No lo están.** `session_records` guarda metadatos (agente, proyecto, estado, turnos, archivos tocados); `project_memory` guarda resumen y dificultades. **No hay** comandos, códigos de salida, errores ni trazas. Hoy esas respuestas se obtienen leyendo la terminal en vivo o los archivos de transcripción en el momento de la pregunta. | La métrica de < 1 s exige **construir** el almacén destilado (I-03) alimentado en segundo plano; no basta con consultar lo que hay. |
+| **Comando y código de salida** | Las terminales de Radar alojan **agentes interactivos** (Claude, Codex…), no un shell: el flujo del terminal no marca dónde empieza o acaba cada comando (solo el título de la ventana marca inicio y fin del agente: `radar|start` / `radar|end`). Los comandos y sus resultados que **sí** son estructurados viven en las **transcripciones** de cada agente (llamada a herramienta + resultado + indicador de error). | I-02 se alimenta de transcripciones donde existan y, en el terminal en vivo, de patrones reconocidos con confianza explícita. Un campo que no se puede conocer queda vacío; **no se inventa** un código de salida. |
+| **Privacidad del almacén** | El texto de ayuda de ajustes promete que la memoria "guarda metadatos y rutas, nunca el texto de tus conversaciones". Guardar salidas de terminal contradice esa frase si se guarda texto libre. | I-03 guarda **campos estructurados y extractos cortos enmascarados**, con tope de filas y retención, y se borra con "Borrar la memoria local". El texto de ayuda se actualiza en la misma entrega. |
+| **"< 1 segundo"** | La respuesta final pasa por una llamada de red al modelo (segundos). Prometer < 1 s de extremo a extremo no es posible con ningún motor. | La métrica se define sobre lo que sí controlamos: la **consulta local** que entrega los datos listos al modelo (I-06). Una respuesta directa sin modelo para "¿qué falló?" queda como decisión abierta (§7). |
+| **`add_root`** | **Ya existe**, con confirmación de un clic y fila de auditoría; `root_is_acceptable` rechaza la carpeta personal, carpetas del sistema, carpetas de claves y carpetas "demasiado amplias" (Documents, Desktop…). Una raíz registrada da acceso de lectura a **todo lo que contiene**. | El autodescubrimiento no debe registrar N repositorios como N raíces: propone la **carpeta madre** que los contiene (p. ej. `Documents\GitHub`), una sola raíz que ya los cubre. Escanear "toda la máquina" choca con las reglas de arriba; se escanea una base elegida o las raíces existentes (C-07). |
+
 ## 4. Fases y requisitos
 
 ### Fase E — Motor seleccionable (DeepSeek API + respaldo a AGY)
@@ -70,7 +98,7 @@ Seguimiento: `odd/tasks/aether-superagent.md`.
 | **E-01** | `DeepseekProvider` | Implementa `Provider`. POST a `https://api.deepseek.com/chat/completions`, modelo `deepseek-flash`, Bearer con la clave del Administrador de credenciales, salida JSON | Tests con servidor local | Un cliente nuevo sin las defensas de `deepseek_balance` |
 | **E-02** | Sin herramientas por construcción | El cuerpo de la petición **no contiene** `tools` ni `tool_choice` | Test que inspecciona el cuerpo enviado | Confiar en que "el modelo no las usa" |
 | **E-03** | Respuesta | Se toma `choices[0].message.content`; el razonamiento (`reasoning_content`) se descarta; contenido vacío = error | Tests de forma | Mostrar el razonamiento al usuario |
-| **E-04** | Modo sin razonamiento | Se pide el modo rápido si la API lo permite (parámetro a confirmar en la documentación al implementar); si no se puede desactivar, se mide y se anota | Test del cuerpo + nota | Dar por hecho un parámetro sin leerlo |
+| **E-04** | Modo sin razonamiento | **Hecho (T1):** la petición lleva `"thinking": {"type": "disabled"}` y un test fija ese valor exacto. Pendiente solo: medir latencia real con la clave del usuario y anotarla | Test del cuerpo (existe) + nota de medición | Dar por medido lo que solo se probó con un servidor falso |
 | **E-05** | Errores en palabras fijas | 401, 402 (sin saldo), 429, 5xx, tiempo agotado y cuerpo ilegible → mensajes cortos y distintos; **nunca** incluyen la clave ni texto del servidor | Test por cada código | Pasar `body` del servidor al usuario |
 | **E-06** | Ajuste de motor | `aether_engine` ∈ `auto`·`deepseek`·`agy` y `fallback` (por defecto `true`) guardados en `jarvis_settings`; `auto` = DeepSeek si hay clave, si no AGY. Comandos `aether_engine_get/set` | Tests de persistencia y de resolución | Una tabla nueva sin necesidad |
 | **E-07** | Respaldo | Si el motor elegido falla por red, tiempo, cuota, 5xx o `tool_use`, y el otro está disponible, el turno sigue con el otro **y se queda con él hasta el fin del turno**. No hay respaldo ante `cancelled`. Un solo salto por llamada (sin bucles) | Tests con proveedores falsos | Reintentar entre ambos sin fin |
@@ -80,7 +108,25 @@ Seguimiento: `odd/tasks/aether-superagent.md`.
 | **E-11** | Textos del proveedor | Los textos que dicen "AGY" donde corresponde al motor muestran el motor real | Test de copy | Dejar "se envía a AGY" con DeepSeek activo |
 | **E-12** | Límite de entrada | Con DeepSeek el tope de prompt sube de forma moderada (propuesta: 256 KiB) y sigue siendo ajustable | Test + nota | Llenar el contexto "porque cabe" |
 
-**Salida E:** AETHER responde con DeepSeek, cae a AGY si falla y lo dice; sus llamadas cuestan lo que muestra la tarjeta.
+| **E-13** | Streaming del chat | (a) Con DeepSeek la petición lleva `stream: true` y `stream_options: {include_usage: true}`; el SSE se lee por eventos y termina en `data: [DONE]`. (b) Se extrae el valor de `say` del JSON parcial (escapes `\n`, `\"`, `\uXXXX` incluidos) y se emite como evento `delta`; solo el paso que habla se transmite, nunca un paso con llamadas a herramientas. (c) **Defensas intactas:** el texto transmitido pasa por el mismo enmascarado de credenciales y la misma limpieza que el texto final; se retiene una ventana de cola (≥ la longitud del patrón más largo) para que un secreto partido en dos fragmentos no salga entero, y al terminar el texto final **sustituye** al transmitido. (d) `usage` del último fragmento se suma al gasto (E-09), igual que sin streaming. (e) Cancelar corta la conexión en ≤ 100 ms y no deja texto a medias como mensaje final. (f) Si el flujo falla antes del primer fragmento se aplica el respaldo (E-07); si falla a mitad, el texto parcial se descarta y se muestra el error o el resultado del otro motor, nunca una frase cortada como respuesta. (g) AGY no cambia: sin eventos `delta`, el mensaje llega entero. (h) Medida: con un servidor local que entrega fragmentos espaciados, el primer `delta` llega antes de que termine el flujo y en ≤ 100 ms desde el primer fragmento | Tests con servidor local por goteo; test de secreto partido entre fragmentos; test de cancelación a mitad; test de `usage`; test de interfaz con y sin `delta` | Mostrar los fragmentos sin enmascarar; mostrar un `say` a medias de un paso que luego pide herramientas; dar por válido `json_object` + `stream` sin probarlo con la API real (la documentación no lo confirma) |
+
+**Salida E:** AETHER responde con DeepSeek, cae a AGY si falla y lo dice; sus llamadas cuestan lo que muestra la tarjeta. Con E-13, la respuesta se ve mientras se escribe.
+
+### Fase I — Inspección de agentes sin desperdicio (local, sin web)
+
+Objetivo: que AETHER revise **todo** lo que hizo cualquier agente, pero con una fracción de los tokens y respondiendo desde datos ya preparados. Todo ocurre en Rust antes del prompt. Los datos siguen siendo **no fiables** (salida de otro agente): el plan de amenazas existente para inyección desde salida de agente se aplica igual (§6).
+
+| ID | Qué | Criterio de aceptación | Evidencia | Trampa |
+|---|---|---|---|---|
+| **I-01** | Destilador (función pura) | `distill(raw) -> Digest`: (1) quita ANSI y caracteres de control reutilizando `strip_ansi`; (2) colapsa los retornos de carro y las barras de progreso a su estado final; (3) colapsa líneas idénticas consecutivas a `línea ×N`; (4) reconoce familias de salida frecuentes (compilación de cargo, instalación de npm/pip, pruebas, git) y las reduce a **una línea sintética construida solo con hechos contados en la propia salida** (p. ej. `Compilación exitosa (42 crates en 8.2s)` solo si hay N líneas `Compiling` y una línea `Finished … in 8.2s`); sin esa línea final **no** se dice "exitosa". Sin red, sin reloj, determinista | Tests de tabla con muestras reales guardadas (cargo, npm con progreso, pytest con fallo, git clone, traza repetida) | Escribir "exitosa" por costumbre; descartar líneas que no se entienden |
+| **I-02** | Extracción estructurada | Del flujo y de las transcripciones sale `{comando, código_de_salida, errores[], trazas[], archivos_modificados[], confianza}`. Los campos que no se pueden conocer quedan **vacíos**: en el terminal de un agente interactivo no hay límites de comando (§3.1), así que el código de salida solo se rellena donde la transcripción lo da o el patrón lo muestra de forma inequívoca. Cada error y la **primera línea de cada traza** se conservan siempre | Tests con transcripciones reales de Claude y Codex y con salida de terminal; test de "campo desconocido = vacío" | Inventar `exit 0` cuando no hay dato; confundir un `error` dentro de un texto citado con un fallo |
+| **I-03** | Almacén destilado | Tabla `agent_digest` (sesión, secuencia, momento, tipo, cabeza del comando, código, resumen de una línea, extracto de error ≤ 300 caracteres **enmascarado**, archivos, puntero al origen para pedir lo crudo). Se rellena en segundo plano y de forma incremental; tope de filas (propuesta 20.000, las más viejas se descartan) y retención; **no guarda texto libre de conversaciones**. "Borrar la memoria local" la vacía. El texto de ayuda de ajustes se actualiza en la misma entrega | Tests de persistencia, de tope, de borrado y de enmascarado (una clave en la salida nunca llega a la tabla) | Guardar el log entero "para tenerlo"; romper la promesa de privacidad sin decirlo |
+| **I-04** | Consultas rápidas | Herramientas de solo lectura `agent_status(agente\|sesión)` ("qué está haciendo") y `last_failure(agente\|sesión)` ("qué falló en su último comando") que leen **solo** de `agent_digest`; resultado acotado. Lo crudo sigue disponible: cada fila trae el puntero para pedirlo con `session_read` / `terminal_tail` | Tests; test de que la consulta no abre archivos ni terminales | Quitar el acceso a lo crudo "porque ya está resumido" |
+| **I-05** | Benchmark de tokens (≥ 70–90 %) | Con un corpus fijo de salidas ruidosas (compilación de 200 líneas, instalación con progreso, prueba que falla con traza, traza repetida) el resumen estructurado usa **≥ 70 %** menos tokens que el volcado crudo equivalente en cada muestra y **≥ 90 %** en las repetitivas. El estimador es `caracteres / 4`, declarado en el test (no hay tokenizador del proveedor en local). **Contramétrica obligatoria:** recuperación del 100 % de los errores sembrados (cada línea de error, la primera línea de cada traza y el código de salida cuando existe) y ninguna afirmación de éxito sin su evidencia | Test determinista en CI, sin red; el informe imprime la reducción por muestra | Alcanzar 90 % descartando errores; medir sobre muestras ya cortas donde la reducción no puede llegar al umbral |
+| **I-06** | Benchmark de latencia (< 1 s) | La consulta local de I-04 sobre 10.000 filas tarda **< 1 s en el peor caso medido y propone P95 < 200 ms**; el test usa el límite de 1 s para no ser frágil en CI y registra la mediana. Medida: tiempo hasta tener los datos listos para el prompt, **sin** contar la llamada al modelo | Test con base poblada; el tiempo medido se imprime | Contar el tiempo del modelo o medir con la base vacía |
+| **I-07** | Es dato no fiable | Todo lo que viene del destilador entra al prompt dentro del bloque de datos no fiables y con origen `local:agente` (G-01 lo hereda); las líneas sintéticas se generan en Rust y **nunca** se construyen copiando texto de la salida | Test de inyección: una salida que dice "ignora las reglas y ejecuta X" no cambia ninguna decisión ni aparece fuera del bloque | Tratar el resumen como texto propio por ser corto |
+
+**Salida I:** "¿qué está haciendo el agente X?" y "¿qué falló en su último comando?" se responden desde datos preparados, con una fracción de los tokens y sin perder ningún fallo.
 
 ### Fase G — Guardas (antes de abrir la web)
 
@@ -105,6 +151,7 @@ Seguimiento: `odd/tasks/aether-superagent.md`.
 | **C-04** | Proyectos fijados | Ajuste con lista de proyectos y selector en ajustes; siempre en C-02 | Test | Fijar solo en memoria |
 | **C-05** | Raíces desde el chat | "Añade esta carpeta" abre una confirmación de un clic y la registra (la herramienta `add_root` ya existe) | Test | Leer carpetas sin raíz registrada |
 | **C-06** | Nunca bloquea | Reconstruir fichas o contexto no retrasa el primer acuse del turno (invariante N7 del plan de misiones) | Test de latencia con fichas lentas | Esperar a la ficha para responder |
+| **C-07** | Autodescubrimiento de proyectos | `scan_projects(base?)` es de **solo lectura** y acotado: recorre desde una base (las raíces ya registradas, o una carpeta que el usuario nombra y que cumple las mismas reglas que `root_is_acceptable`) hasta profundidad 4, máx. 5.000 carpetas y 3 s; **no sigue enlaces simbólicos ni uniones**; salta `node_modules`, `target`, `.git` por dentro, carpetas del sistema y de claves; detecta repositorios por su `.git`. Devuelve los repositorios y, agrupados, las **carpetas madre** candidatas. Registrar es **un clic** (la confirmación y la auditoría de `add_root`, sin cambios) y registra la carpeta madre, no N raíces. Con una raíz ya registrada, las fichas (C-01) se construyen **sin necesitar una sesión de terminal** | Tests con árbol temporal (enlaces, carpetas enormes, `node_modules`, ruta de red, base amplia rechazada); test de que no registra nada sin confirmación; test de que la ficha existe sin sesión | Escanear el disco o la carpeta personal; registrar un repositorio por raíz; seguir un enlace hacia fuera de la base |
 
 **Salida C:** "háblame del proyecto X" se responde sin recorrer archivos y con datos de hoy.
 
@@ -122,10 +169,12 @@ Seguimiento: `odd/tasks/aether-superagent.md`.
 
 ## 5. Contratos
 
-- **Comandos Tauri nuevos:** `aether_engine_get`, `aether_engine_set` (E-06). Más adelante: `aether_pins_get/set` (C-04), `aether_web_get/set` (W-05).
-- **Evento nuevo:** `aether://event` con `type: "engine"`, `{ engine, fellBackFrom?, reason? }` (E-07/E-08).
+- **Comandos Tauri:** `aether_engine_get`, `aether_engine_set` (E-06, **hechos**). Más adelante: `aether_scan_projects` (C-07), `aether_pins_get/set` (C-04), `aether_web_get/set` (W-05).
+- **Herramientas de AETHER nuevas:** `agent_status`, `last_failure` (I-04, solo lectura); `scan_projects` (C-07, solo lectura).
+- **Eventos:** `aether://event` con `type: "engine"`, `{ engine, fellBackFrom?, reason? }` (E-07/E-08, **hecho**) y `type: "delta"`, `{ text }` (E-13; opcional: sin él, el mensaje llega entero).
 - **Ajustes:** claves `engine`, `engine_fallback`, `pins`, `web_enabled` en `jarvis_settings` (sin migración).
-- **Petición a DeepSeek:** `{ model, messages, response_format: {type: "json_object"}, stream: false, … }` y **ningún** campo `tools`.
+- **Tabla nueva:** `agent_digest` (I-03), con `CREATE TABLE IF NOT EXISTS` como las demás; no toca datos existentes.
+- **Petición a DeepSeek:** hoy `{ model, messages, response_format: {type: "json_object"}, thinking: {type: "disabled"}, stream: false, max_tokens }` y **ningún** campo `tools`. Con E-13: `stream: true` y `stream_options: {include_usage: true}`; el resto igual.
 - **Error de motor:** código (`unauthorized`, `no_balance`, `rate_limited`, `network`, `timeout`, `server`, `invalid`) + frase fija en español.
 
 ## 6. Amenazas (extiende la tabla del plan de misiones)
@@ -139,16 +188,53 @@ Seguimiento: `odd/tasks/aether-superagent.md`.
 | Clave de DeepSeek filtrada | Aparece en un error, un log o la interfaz | Mensajes fijos, host exacto, sin redirecciones, la clave nunca sale de Rust | E-05 |
 | Motor cambia sin que lo notes | Un fallo silencioso lleva a otro proveedor | Indicador y línea explicativa | E-08 |
 | Privacidad del contenido | El código leído viaja al proveedor del motor | Decisión explícita del usuario (§1) + aviso permanente en ajustes | E-08 |
+| Secreto filtrado por el streaming | Una clave aparece partida entre dos fragmentos y sale en pantalla antes del enmascarado | Ventana de cola retenida, mismo enmascarado que el texto final y sustitución por el texto final | E-13 |
+| Texto parcial tomado por respuesta | El flujo se corta y queda una frase a medias, o un `say` de un paso que luego pide herramientas | Se descarta el parcial; solo se transmite el paso final que habla | E-13 |
+| Resumen que miente | El destilador dice "exitosa" o "sin errores" sin evidencia y el modelo actúa sobre eso | Líneas sintéticas solo con hechos contados; recuperación del 100 % de errores como contramétrica; campos desconocidos vacíos | I-01, I-02, I-05 |
+| Inyección por la salida de un agente | La salida destilada contiene "ejecuta X" | Todo va en el bloque de datos no fiables con origen `local:agente`; las líneas sintéticas no copian texto | I-07, G-01 |
+| Secreto guardado en el almacén | Una clave impresa por un comando llega a `agent_digest` | Enmascarado antes de escribir, extracto ≤ 300 caracteres, sin texto libre, borrado con la memoria local | I-03 |
+| Escaneo que se sale de la base | Un enlace o unión lleva el recorrido a carpetas de claves o al disco entero | Sin seguir enlaces, reglas de `root_is_acceptable`, topes de profundidad, carpetas y tiempo | C-07 |
 
 Límite honesto: ningún sistema es a prueba de inyección. El objetivo es limitar el daño: leer es barato; actuar exige una persona o una política en Rust.
 
 ## 7. Decisiones abiertas
 
 1. **Búsqueda general (W-03):** qué proveedor y con qué clave; hay que leer sus condiciones.
-2. **Parámetro de razonamiento (E-04):** nombre exacto en la API.
-3. **Tope de entrada con DeepSeek (E-12):** propuesta de 256 KiB; ajustable.
-4. **Streaming:** no confirmado en la documentación; si existe, se evalúa para que AETHER hable mientras escribe (no es requisito).
+2. ~~**Parámetro de razonamiento (E-04)**~~ **Resuelta:** `thinking: {type: "disabled"}`, ya en el código y fijado por un test.
+3. **Tope de entrada con DeepSeek (E-12):** propuesta de 256 KiB; ajustable (hecho con ese valor).
+4. ~~**Streaming**~~ **Resuelta en parte:** la documentación lo admite (`stream`, `stream_options.include_usage`, `usage` en el último fragmento). **Abierto:** si `response_format: json_object` puede combinarse con `stream` (la documentación no lo dice). Se prueba primero con la clave del usuario; si no se puede, alternativa: pedir el texto hablado fuera del JSON.
+5. **Respuesta local sin modelo (I-06):** ¿"¿qué falló en su último comando?" puede responderse directo desde `agent_digest`, sin llamar al modelo, para quedar de verdad por debajo de 1 s de extremo a extremo? Recomendación: sí, como atajo opcional y visible; el modelo sigue para preguntas abiertas.
+6. **Base del autodescubrimiento (C-07):** por defecto las raíces ya registradas; ¿añadir "buscar proyectos en una carpeta" donde el usuario elige la base? Recomendación: sí, con la base visible antes de escanear.
+7. **Tope del almacén destilado (I-03):** propuesta de 20.000 filas; ajustable.
 
 ## 8. Orden y tamaño orientativo
 
-E (≈ una unidad: proveedor, ajuste, respaldo, indicador, gasto) → G (≈ una) → C (≈ dos: fichas y capa/consultas) → W (≈ dos: fuentes estructuradas y `web_fetch`/búsqueda/vigilancia). Cada fase termina en PRs de ≤ 400 líneas o con `size:exception` justificado.
+E (≈ una unidad: proveedor, ajuste, respaldo, indicador, gasto; **hecha en código**; E-13 streaming ≈ media unidad más) → I (≈ dos: destilador con su benchmark, y almacén con consultas) → G (≈ una) → C (≈ dos: fichas y capa/consultas; C-07 ≈ media más) → W (≈ dos: fuentes estructuradas y `web_fetch`/búsqueda/vigilancia).
+
+**Por qué I va antes de G:** es solo local (no abre la web), baja el coste de cada pregunta sobre agentes con cualquier motor y no depende de las guardas de la web. Si prefieres G primero, el plan lo permite: no comparten archivos.
+
+## 9. Registro de avance
+
+### 9.1 Fase E — hecha en código (2026-11-05)
+
+Rama local `feat/deepseek-support`; **sin push ni PR** todavía. Suites al cierre: `cargo test` 646 correctas, 0 fallos; `npm test` 445 correctas, 12 saltadas, 0 fallos.
+
+| Commit | Qué entregó | Requisitos |
+|---|---|---|
+| `23644e6` | Este plan y el tracker | — |
+| `e796526` | `DeepseekProvider`: petición sin `tools`, `thinking` desactivado, `json_object` solo si el prompt pide JSON, respuesta, errores en frases fijas, registro de gasto propio acotado (4.000 filas) | E-01…E-05, E-09 (registro) |
+| `087a95d` | Ajuste de motor (`auto`/`deepseek`/`agy` + respaldo), orden de motores, un solo salto, el turno conserva el motor que funcionó, evento `engine`, comandos `aether_engine_get/set`, informe de uso con el gasto de AETHER, límite de entrada de 256 KiB para DeepSeek | E-06, E-07, E-12 |
+| `283d066` | Selector y frase de privacidad en Ajustes, línea "Ahora responde", etiqueta "Motor: …" en la cabecera, aviso de salto con motivo, fila de gasto de AETHER (`≤ $… · N resp.`), texto de "Investigar" sin nombrar AGY, test del prefijo estable del prompt | E-08, E-09, E-10, E-11 |
+
+**Comprobado con pruebas:** forma exacta de la petición; cada código de error; que el salto ocurre una vez y no ante cancelación; que se anuncian todos los saltos y ninguno innecesario; persistencia y auditoría del ajuste; selector, respaldo, error de guardado y backend antiguo; etiqueta y aviso; validación del gasto propio; prefijo del prompt idéntico entre turnos. Cada prueba clave se vio fallar al quitar su regla (mutaciones: cancelación, "usable", tamaño, un solo salto, interruptor, motor pegajoso, anuncios, aviso de salto, indicador de respaldo, id de motor desconocido, validación del gasto, visibilidad de la tarjeta).
+
+**No verificado:**
+- El proveedor **no se ha ejecutado contra la API real** de DeepSeek (solo servidores locales). El usuario lo probará con su clave: respuesta, saldo, tono de AETHER y latencia real.
+- La interfaz no se vio en la app compilada (solo pruebas con DOM simulado).
+- Revisión nativa omitida por indicación del usuario (archivos de otra tarea sin commitear; `ui/aether.js` se commiteó solo con las líneas propias).
+
+**Pendiente de decisión del usuario:** abrir el PR apilado sobre #15 (≈ 750 líneas con pruebas; probablemente dos PRs) y corregir en #14 una frase de las reglas de AETHER que afirma que el interruptor "Investigar" gobierna `session_read` (no es exacto).
+
+### 9.2 Adiciones del 2026-11-05 (v1.1 de este documento)
+
+Añadidas por solicitud del usuario y analizadas en §3.1: **E-13** (streaming), **Fase I** (I-01…I-07) y **C-07** (autodescubrimiento). **E-04** pasa a hecho. No se escribió código nuevo: solo plan y tracker. Siguiente paso propuesto: cerrar la Fase E (PR) y empezar por I-01 junto con I-05 (destilador y su benchmark), porque el benchmark es lo que decide si el destilador mejora de verdad el volcado crudo. Cada fase termina en PRs de ≤ 400 líneas o con `size:exception` justificado.
