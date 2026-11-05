@@ -171,17 +171,68 @@
     if (last < text.length) parent.append(document.createTextNode(text.slice(last)));
   }
 
-  /** Paragraphs, headings, lists, quotes and fenced code; inline code, bold and italics. */
+  /** Cells of a `| a | b |` row: an escaped `|` stays inside its cell. Null when the line is not a pipe row. */
+  function tableCells(line) {
+    const m = /^\s*\|(.*)\|\s*$/.exec(line);
+    if (!m) return null;
+    const cells = []; let cur = '';
+    for (let k = 0; k < m[1].length; k += 1) {
+      const ch = m[1][k];
+      if (ch === '\\' && m[1][k + 1] === '|') { cur += '|'; k += 1; }
+      else if (ch === '|') { cells.push(cur.trim()); cur = ''; }
+      else cur += ch;
+    }
+    cells.push(cur.trim());
+    return cells;
+  }
+  /** Column alignments of a separator row (`|:--|--:|`), or null if the line is not one. */
+  function tableAligns(line) {
+    const cells = tableCells(line);
+    if (!cells || !cells.every((c) => /^:?-+:?$/.test(c))) return null;
+    return cells.map((c) => (c.startsWith(':') && c.endsWith(':') ? 'center' : c.endsWith(':') ? 'right' : c.startsWith(':') ? 'left' : ''));
+  }
+
+  /** Paragraphs, headings, lists, quotes, tables and fenced code; inline code, bold and italics. */
   function renderMarkdown(text) {
     const rootNode = el('div', 'md');
     const lines = String(text).replace(/\r/g, '').split('\n');
     const bullet = /^\s*[-*•]\s+/;
     const numbered = /^\s*\d+[.)]\s+/;
     const special = (l) => /^```/.test(l) || /^#{1,4}\s/.test(l) || bullet.test(l) || numbered.test(l) || /^>\s?/.test(l);
+    // A table is a pipe row followed by a separator row with the same number of columns.
+    const tableAt = (j) => {
+      const head = j + 1 < lines.length ? tableCells(lines[j]) : null;
+      const aligns = head ? tableAligns(lines[j + 1]) : null;
+      return aligns && aligns.length === head.length ? { head, aligns } : null;
+    };
     let i = 0;
     while (i < lines.length) {
       const line = lines[i];
-      if (/^```/.test(line)) {
+      const table = tableAt(i);
+      if (table) {
+        const wrap = el('div', 'md-table-wrap');
+        const grid = el('table', 'md-table');
+        const cell = (tag, value, col) => {
+          const c = el(tag);
+          if (table.aligns[col]) c.dataset.align = table.aligns[col];
+          renderInline(value, c);
+          return c;
+        };
+        const headRow = el('tr');
+        table.head.forEach((value, col) => headRow.append(cell('th', value, col)));
+        const thead = el('thead'); thead.append(headRow);
+        const tbody = el('tbody');
+        i += 2;
+        for (let cells = i < lines.length ? tableCells(lines[i]) : null; cells; cells = i < lines.length ? tableCells(lines[i]) : null) {
+          const row = el('tr');
+          table.head.forEach((_, col) => row.append(cell('td', cells[col] ?? '', col)));
+          tbody.append(row);
+          i += 1;
+        }
+        grid.append(thead, tbody);
+        wrap.append(grid);
+        rootNode.append(wrap);
+      } else if (/^```/.test(line)) {
         const code = [];
         i += 1;
         while (i < lines.length && !/^```/.test(lines[i])) { code.push(lines[i]); i += 1; }
@@ -214,7 +265,7 @@
         i += 1;
       } else {
         const para = [];
-        while (i < lines.length && lines[i].trim() && (para.length === 0 || !special(lines[i]))) { para.push(lines[i]); i += 1; }
+        while (i < lines.length && lines[i].trim() && (para.length === 0 || (!special(lines[i]) && !tableAt(i)))) { para.push(lines[i]); i += 1; }
         const p = el('p', 'md-p');
         renderInline(para.join('\n'), p);
         rootNode.append(p);
@@ -713,6 +764,20 @@
       key: isSub ? b.roots[0].sk : b.key, a: b.a, s, own: b.roots, subs, isSub, linked: !!b.parent, cycle: !!b.cycle,
       sessionId: b.session?.sessionId, source: b.session?.source || '',
     };
+  }
+
+  /** What a sub-agent has done so far, from observed events only: "2 herramientas · 1 turno · 1 fallida · 1 en curso". */
+  function subProgress(c) {
+    const tools = c.own.reduce((n, g) => n + g.tools.length, 0);
+    const failed = c.own.reduce((n, g) => n + g.tools.filter((t) => t.status === 'error').length, 0);
+    const running = c.own.reduce((n, g) => n + g.live.filter((l) => !l.cls).length, 0);
+    const turns = c.own.length;
+    return [
+      tools && `${tools} ${plural(tools, 'herramienta', 'herramientas')}`,
+      turns && `${turns} ${plural(turns, 'turno', 'turnos')}`,
+      failed && `${failed} ${plural(failed, 'fallida', 'fallidas')}`,
+      running && `${running} en curso`,
+    ].filter(Boolean).join(' · ');
   }
 
   /** Identity notes of a sub-agent card: what is not known is said, never guessed. */
@@ -1457,6 +1522,9 @@
   const thread = (() => {
     let root; let scroller; let agentsBox; let usageBox; let attBox; let todayBox; let tickN = 0;
     const unfolded = new Set();
+    const openToolLogs = new Set(); // tool item ids whose full command is shown in its scrollable block
+    const hubChoice = new Map(); // project key -> card key the reader picked in that project's hub
+    const TOOL_DETAIL_INLINE = 72; // longer commands get a "Ver completo" button
     const childOpen = new Map(); // sub-agent card key -> open, once the reader toggled it
     const openHistory = new Set(); // card keys whose earlier turns are expanded
     const openMore = new Set(); // turn ids whose earlier messages are expanded
@@ -1623,16 +1691,119 @@
           const r = el('div', 'tl');
           r.dataset.status = t.status;
           r.dataset.k = toolKind(t.tool);
+          const detail = String(t.detail || '');
+          // The line shows the first line of the command, clamped by CSS; the whole text opens in a scrollable block.
+          const long = detail.length > TOOL_DETAIL_INLINE || detail.includes('\n');
+          const logOpen = long && openToolLogs.has(t.id);
           const tx = el('span', 'tx');
-          tx.append(el('b', 'tn', toolLabel(t.tool)), document.createTextNode(t.detail ? ' ' + t.detail : ''));
-          r.append(el('span', 'ic', t.status === 'error' ? '✕' : '✓'), tx, el('span', 'dur', fmtDur(t.durationMs)));
+          // The plain space keeps "Read file.rs" readable for screen readers and copy/paste (the gap is CSS).
+          tx.append(el('b', 'tn', toolLabel(t.tool)), document.createTextNode(detail ? ' ' : ''), el('span', 'td', detail.split('\n')[0]));
+          r.append(el('span', 'ic', t.status === 'error' ? '✕' : '✓'), tx, el('span', 'dur', fmtDur(t.durationMs)),
+            el('span', 'ts', t.status === 'error' ? 'Falló' : 'Exitoso'));
+          if (long) {
+            const more = el('button', 'tl-more', logOpen ? 'Ocultar' : 'Ver completo');
+            more.type = 'button';
+            more.dataset.toolMore = t.id;
+            more.setAttribute('aria-expanded', String(logOpen));
+            r.append(more);
+          }
           list.append(r);
+          if (logOpen) list.append(el('pre', 'tl-log', detail));
         }
         body.append(list);
       }
       if (!body.children.length) body.append(el('div', 'tmsg hint', g.failed ? 'Algo salió mal.' : 'Prompt enviado.'));
       wrap.append(head, body);
       return wrap;
+    }
+
+    // ---- project hub: several agents working in one folder share one container ---------------------------
+    // The same folder can be written with another case, slash direction or a trailing slash.
+    const projectKey = (p) => String(p || '').replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
+    // A card keeps the project it was last seen with: a redraw where its root session is momentarily absent
+    // (only sub-agent events so far, a turn start with no cwd) must not make it leave and rejoin its hub.
+    const knownProject = new Map(); // card key -> last known project
+    function cardProject(c) {
+      const seen = [c.s?.project, ...c.own.map((g) => g.session?.project).reverse(), ...c.subs.map((sub) => sub.s?.project)].find(Boolean);
+      if (seen) {
+        if (knownProject.size > 2000) knownProject.clear();
+        knownProject.set(c.key, seen);
+      }
+      return seen || knownProject.get(c.key) || '';
+    }
+    const hubKeyOf = (c) => (c.isSub ? '' : projectKey(cardProject(c)));
+    const HUB_STATE = { active: ['●', 'trabajando'], waiting: ['!', 'te necesita'], idle: ['○', 'reposo'], finished: ['✓', 'listo'], failed: ['✕', 'falló'] };
+    /** Which card of a hub is open: the reader's choice while it exists, else who needs you, else who is working. */
+    function hubPick(key, list, states) {
+      const chosen = hubChoice.get(key);
+      if (list.some((c) => c.key === chosen)) return chosen;
+      for (const wanted of ['waiting', 'active']) {
+        const i = states.lastIndexOf(wanted);
+        if (i >= 0) return list[i].key;
+      }
+      return list[list.length - 1].key;
+    }
+    function renderHub(key, list, renderCard) {
+      const states = list.map(cardState);
+      const picked = hubPick(key, list, states);
+      const hub = el('section', 'phub');
+      hub.dataset.project = key;
+      const head = el('div', 'phub-head');
+      const projectPath = cardProject(list[0]);
+      const name = el('b', 'phub-name', baseName(projectPath));
+      name.title = projectPath;
+      const tabs = el('div', 'phub-tabs');
+      tabs.setAttribute('role', 'tablist');
+      tabs.setAttribute('aria-label', 'Agentes de este proyecto');
+      const total = new Map();
+      for (const c of list) total.set(c.a.meta.id, (total.get(c.a.meta.id) || 0) + 1);
+      const ordinal = new Map();
+      list.forEach((c, i) => {
+        const id = c.a.meta.id;
+        ordinal.set(id, (ordinal.get(id) || 0) + 1);
+        const label = total.get(id) > 1 ? `${c.a.meta.label} ${ordinal.get(id)}` : c.a.meta.label;
+        const [icon, word] = HUB_STATE[states[i]] || HUB_STATE.idle;
+        const tab = el('button', 'phub-tab');
+        tab.type = 'button';
+        tab.setAttribute('role', 'tab');
+        tab.setAttribute('aria-selected', String(c.key === picked));
+        tab.dataset.agent = id;
+        tab.dataset.state = states[i];
+        tab.dataset.hubPick = c.key;
+        tab.title = `${label} · ${word}`;
+        sourceIdentity(tab, c.source, c.a.meta.hue);
+        tab.append(el('span', 'phub-label', label), el('span', 'phub-badge', icon));
+        tab.addEventListener('click', () => { hubChoice.set(key, c.key); draw(); });
+        tabs.append(tab);
+      });
+      head.append(name, el('span', 'phub-count', `${list.length} agentes`), tabs);
+      const body = el('div', 'phub-body');
+      for (const c of list) {
+        const node = renderCard(c);
+        node.hidden = c.key !== picked;
+        body.append(node);
+      }
+      hub.append(head, body);
+      return hub;
+    }
+    /** Cards in order; two or more sessions in one project, of the same agent or not, are always one hub, placed
+     *  where its first card was. Stable on purpose: another agent starting or finishing never changes it. */
+    function hubNodes(cards, renderCard) {
+      const byProject = new Map();
+      for (const c of cards) {
+        const key = hubKeyOf(c);
+        if (key) byProject.set(key, [...(byProject.get(key) || []), c]);
+      }
+      const hubs = new Map([...byProject].filter(([, list]) => list.length >= 2));
+      const placed = new Set();
+      const out = [];
+      for (const c of cards) {
+        const key = hubKeyOf(c);
+        const list = hubs.get(key);
+        if (!list) out.push(renderCard(c));
+        else if (!placed.has(key)) { placed.add(key); out.push(renderHub(key, list, renderCard)); }
+      }
+      return out;
     }
 
     // One card per session. Session ownership is explicit; ownership of a particular parent turn is
@@ -1733,6 +1904,8 @@
         heading.dataset.state = state; // the sub-agent's character poses with it (CSS)
         heading.append(status);
         summary.replaceChildren(heading, el('span', 'thread-child-identity', identity));
+        const progress = subProgress(c);
+        if (progress) summary.append(el('span', 'thread-child-progress', progress));
         const note = childNote(c);
         if (note) summary.append(el('span', 'thread-child-note', note));
         const lastText = [...c.own].reverse().flatMap(g => [...g.msgs].reverse()).find(m => m.type === 'message' && m.text)?.text;
@@ -1766,7 +1939,7 @@
         card.append(content);
         return card;
       };
-      const nodes = cardOrder(tops).map(sessionCard).map(visibleCard).filter(Boolean).map(renderCard);
+      const nodes = hubNodes(cardOrder(tops).map(sessionCard).map(visibleCard).filter(Boolean), renderCard);
       for (const key of childNodes.keys()) if (!retainedChildren.has(key)) childNodes.delete(key);
       return nodes;
     }
@@ -1932,7 +2105,8 @@
         for (const cls of ['sc-sent', 'sc-resp', 'sc-subs']) disclosureChoices.set(`${card.key}:sc-zone ${cls}`, true);
         return true;
       };
-      sessionBuckets(lastGroups).tops.map(sessionCard).forEach(reveal);
+      // A target inside a hub opens that agent's tab, so Attention never lands on a hidden card.
+      sessionBuckets(lastGroups).tops.map(sessionCard).forEach((card) => { if (reveal(card) && hubKeyOf(card)) hubChoice.set(hubKeyOf(card), card.key); });
       draw();
       const node = scroller.querySelector(`[data-gid="${gid}"]`);
       if (!node) return;
@@ -2054,6 +2228,13 @@
               const it = ag.feed.find((i) => i.id === p.dataset.pid);
               if (it) { it.open = !it.open; draw(); break; }
             }
+            return;
+          }
+          const more = e.target.closest('[data-tool-more]');
+          if (more) {
+            const id = more.dataset.toolMore;
+            if (openToolLogs.has(id)) openToolLogs.delete(id); else openToolLogs.add(id);
+            draw();
             return;
           }
           const b = e.target.closest('[data-fold]');

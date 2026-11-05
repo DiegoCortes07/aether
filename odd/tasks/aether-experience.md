@@ -7,17 +7,28 @@ Baseline before changes: cargo 482 pass / 2 ignored; node 318 pass / 12 skipped 
 - S2 A DeepSeek JSONL emits events and links to parent/child sessions (pi_watcher candidates).
 - S3 Header card for DeepSeek: "Gasto acumulado (ej. `$0.18 USD`)", "Tokens totales (Input / Output)", "Porcentaje de ahorro por Cache Hit". Source: `usage: { input, output, cacheRead, cost }` of each assistant message (real files: `cost` is an object, total in `cost.total`). Period approved by the user: "hoy" (local day), all-time total in the tooltip.
 - S4 User asked: "si necesito que implementes cuanto saldo restante de uso queda para deepseek". Remaining balance via DeepSeek `GET /user/balance` (`is_available`, `balance_infos[{currency,total_balance,granted_balance,topped_up_balance}]`). Key source chosen by the user: field in Aether settings, stored in the Windows credential store, sent only to api.deepseek.com, never logged nor shown.
-- S5 (Units 2-4, not started) Project Hub, tables/collapsible tools/subagents, diff viewer, AETHER chat redesign.
+- S5 (Units 3-4, not started) diff viewer, AETHER chat redesign.
+- S6 (Unit 2) "Tablas: Renderizar las tablas Markdown dentro de un contenedor con `overflow-x: auto`, tipografía tabular (`JetBrains Mono` / `Fira Code` a 12px), cabecera sutilmente oscurecida y bordes limpios para que nunca rompan el ancho del contenedor."
+- S7 (Unit 2) "Herramientas plegables: Salidas extensas de comandos (`Bash`, `read_file`, `grep`) deben colapsarse por defecto en un chip minimalista: `[Icono] Bash: cargo test ... (4.8s) [✓ Exitoso]` Con un botón sutil para desplegar el log completo con scroll interno." Assumption: Radar events carry only a short `detail` (command / path), never tool output, so "log completo" = the full detail text in a scrollable block; the existing "N herramientas · tiempo" fold chip stays.
+- S8 (Unit 2) "Subagentes limpios: ... tarjetas anidadas compactas con su rol, modelo y progreso, expandibles bajo demanda." The nested `thread-child` cards already exist; add progress.
+- S9 (Unit 2) "Cuando se detecten 2 o más agentes en el mismo `project`, agruparlos en un contenedor unificado de proyecto. Incluir una barra de pestañas/píldoras compacta en la cabecera del contenedor: `[Claude ●] [Codex ○] [DeepSeek ●]` con badges de estado (activo/pensando/reposo). Al hacer clic en un agente, el hilo visualiza la actividad de ese agente específico sin desordenar la pantalla ni duplicar tarjetas de proyecto." Assumption (revised by L6): two or more top-level sessions with the same known project are ALWAYS one hub, whether they are different agents or several sessions of one agent (pills are numbered when an agent repeats); a card keeps the last project it was seen with.
 
 ## Tasks
 - T1 (S1,S2) Rust agent support — inline — done (RED: E0599 no variant Deepseek; GREEN: cargo 486 pass)
 - T2 (S1) UI AGENTS + CSS identity — inline — done (RED: 2 node tests dropped event; GREEN: npm 320 pass)
 - T3 (S3) Spend meter: Rust reader `deepseek_usage` (since local midnight passed by the UI) + usage card — inline — done (cargo 493, node 324; real files: Rust and independent Node sum agree: 512 calls, $1.1438)
 - T4 (S4) Balance: ureq + keyring (Windows Credential Manager), settings field, card line — inline — done (cargo 504, node 335; Risk items 2 and 5; unauthenticated GET /user/balance -> 401; NOT verified with a real key)
-- T5..T7 Units 2, 3, 4 — pending
+- T5 (S6) Markdown tables in renderMarkdown + CSS — inline — done (RED 7/8 failing; GREEN thread-readability 9)
+- T6 (S7) Tool rows: status word, clamped detail, scrollable full detail — inline — done (npm test 350 pass; an existing test caught a lost space, fixed and pinned)
+- T7 (S8) Sub-agent progress in the compact card — inline — done (RED 3 null progress; npm 353 pass)
+- T8 (S9) Project Hub: cluster by project, pills with state badges, select agent — inline — done (RED 8 failing; npm all green)
+- T9..T10 Units 3, 4 — pending
 
 ## Log
 - L1 (user, 2026-11-04) Mission: "Fundamentos de Experiencia, Soporte DeepSeek y Preparación para el Plan Copiloto v1.1", 6 improvements, Unit 1 = DeepSeek in Rust + UI + usage/cost meter in header.
 - L2 (user) "Apruebo el plan de periodo con lo de 'hoy', pero si necesito que implementes cuanto saldo restante de uso queda para deepseek."
 - L3 (user) API key source: "Campo en ajustes de Aether".
 - Route: all tasks inline (no Writer trigger: units are sequential and small).
+- L4 (user) "Respecto a la revisión nativa, omítela para no enredarnos con los archivos de la otra tarea. Yo probaré la clave en la app. Puedes continuar directamente con la Unidad 2 (Project Hub por proyecto, herramientas colapsables, tablas con scroll y subagentes limpios)"
+- Native review of Unit 1 (e807319) skipped by the user's explicit decision.
+- L6 (user) Bug report on the Project Hub: with the same-agent rule, two Claude sessions in one folder showed as separate cards and then merged into a hub as soon as any other agent became active, and split again when it finished. Asked for: `list.length >= 2` in hubNodes; a card must not lose its known project when an event has no cwd; the test that said two sessions of one agent form no hub must now assert they do (numbered pills); npm test and cargo test green.
