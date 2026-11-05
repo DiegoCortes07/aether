@@ -1,0 +1,184 @@
+const { test } = require('node:test');
+const assert = require('node:assert/strict');
+const { startApp, ev } = require('./app-harness.cjs');
+
+// Unit 2 of odd/tasks/aether-experience.md: S6 tables, S7 tool rows, S8 sub-agent progress, S9 project hub.
+/** The declaration block of a top-level rule whose selector is exactly `selector`, or '' (a stylesheet guard). */
+const cssRule = (css) => (selector) => {
+  const escaped = selector.replace(/[.*+?^${}()|[\]\\"=]/g, (c) => `\\${c}`);
+  return new RegExp(`^${escaped}\\s*\\{([^}]*)\\}`, 'm').exec(css)?.[1] || '';
+};
+const reply = async (text, extra = {}) => {
+  const app = await startApp({ events: [ev({ sessionId: 's1', text, ...extra })] });
+  return app.view;
+};
+
+// ---- S6: markdown tables -------------------------------------------------------------------------------
+const TABLE = [
+  'Resumen del día:',
+  '| Agente | Tests | Estado |',
+  '|:--|--:|---|',
+  '| Claude | 12 | ok |',
+  '| Codex | 3 | `fail` |',
+  '',
+  'Fin.',
+].join('\n');
+
+test('a markdown table is drawn as a real table inside a horizontally scrollable wrapper', async () => {
+  const view = await reply(TABLE);
+  const wrap = view.querySelector('.md-table-wrap');
+  assert.ok(wrap, 'wrapper that owns the horizontal scroll');
+  const table = wrap.querySelector('.md-table');
+  assert.equal(table.tag, 'table');
+  assert.deepEqual(table.querySelectorAll('th').map((n) => n.textContent), ['Agente', 'Tests', 'Estado']);
+  const rows = table.querySelectorAll('tr');
+  assert.equal(rows.length, 3, 'one header row and two body rows');
+  assert.deepEqual(rows[1].querySelectorAll('td').map((n) => n.textContent), ['Claude', '12', 'ok']);
+  assert.equal(rows[2].querySelectorAll('td')[2].querySelectorAll('.md-code').length, 1, 'inline code inside a cell');
+});
+
+test('column alignment comes from the separator row', async () => {
+  const view = await reply(TABLE);
+  const head = view.querySelectorAll('th');
+  assert.deepEqual(head.map((n) => n.dataset.align || ''), ['left', 'right', '']);
+  assert.deepEqual(view.querySelectorAll('td').slice(0, 3).map((n) => n.dataset.align || ''), ['left', 'right', '']);
+});
+
+test('the paragraph before a table and the text after it stay paragraphs', async () => {
+  const view = await reply(TABLE);
+  const paragraphs = view.querySelectorAll('.md-p').map((n) => n.textContent);
+  assert.ok(paragraphs.includes('Resumen del día:'), paragraphs.join('|'));
+  assert.ok(paragraphs.includes('Fin.'));
+});
+
+test('an escaped pipe stays in its cell and ragged rows are padded or cut to the header width', async () => {
+  const view = await reply(['| a | b |', '|---|---|', '| x \\| y | z |', '| solo |', '| 1 | 2 | 3 |'].join('\n'));
+  const rows = view.querySelectorAll('tr');
+  assert.deepEqual(rows[1].querySelectorAll('td').map((n) => n.textContent), ['x | y', 'z']);
+  assert.deepEqual(rows[2].querySelectorAll('td').map((n) => n.textContent), ['solo', '']);
+  assert.deepEqual(rows[3].querySelectorAll('td').map((n) => n.textContent), ['1', '2']);
+});
+
+test('a header with no body rows is still a table', async () => {
+  const view = await reply('| a | b |\n|---|---|');
+  assert.equal(view.querySelectorAll('th').length, 2);
+  assert.equal(view.querySelectorAll('td').length, 0);
+});
+
+test('lines with pipes that are not a table stay plain text', async () => {
+  for (const text of ['a | b | c', '| a | b |\nno separator here', '| a | b |\n|--|\n| 1 | 2 |']) {
+    const view = await reply(text);
+    assert.equal(view.querySelectorAll('.md-table-wrap').length, 0, JSON.stringify(text));
+    assert.match(view.textContent, /a/);
+  }
+});
+
+test('cell text is never interpreted as markup', async () => {
+  const view = await reply('| x |\n|---|\n| <img src=x onerror=alert(1)> |');
+  assert.equal(view.querySelectorAll('td')[0].textContent, '<img src=x onerror=alert(1)>');
+});
+
+test('lists, code fences and quotes still render as before next to a table', async () => {
+  const view = await reply(['- uno', '- dos', '', '| a |', '|---|', '| 1 |', '', '```', 'code', '```', '> cita'].join('\n'));
+  assert.equal(view.querySelectorAll('.md-list').length, 1);
+  assert.equal(view.querySelectorAll('.md-pre').length, 1);
+  assert.equal(view.querySelectorAll('.md-quote').length, 1);
+  assert.equal(view.querySelectorAll('.md-table-wrap').length, 1);
+});
+
+test('the stylesheet gives tables their own horizontal scroll, a 12px tabular mono face and a darker header', () => {
+  const css = require('node:fs').readFileSync('ui/style.css', 'utf8');
+  const rule = cssRule(css);
+  assert.match(rule('.md-table-wrap'), /overflow-x:\s*auto/);
+  assert.match(rule('.md-table-wrap'), /max-width:\s*100%/);
+  const table = rule('.md-table');
+  assert.match(table, /12px/);
+  assert.match(table, /JetBrains Mono/);
+  assert.match(table, /Fira Code/);
+  assert.match(table, /tabular-nums/);
+  assert.match(rule('.md-table th'), /background:/, 'header is tinted');
+});
+
+// ---- S7: tool rows ---------------------------------------------------------------------------------------
+const LONG = 'cargo test --workspace --all-features -- --nocapture --test-threads=1 2>&1 | tail -n 50';
+const toolEvents = (t0 = Date.now() - 60000) => [
+  ev({ sessionId: 's1', kind: 'prompt', text: 'run the tests', ts: t0 }),
+  ev({ sessionId: 's1', kind: 'tool.start', tool: 'Bash', detail: LONG, callId: 'c1', ts: t0 + 1000, text: undefined }),
+  ev({ sessionId: 's1', kind: 'tool.end', tool: 'Bash', callId: 'c1', status: 'ok', durationMs: 4800, ts: t0 + 5800, text: undefined }),
+  ev({ sessionId: 's1', kind: 'tool.start', tool: 'Read', detail: 'src/a.rs', callId: 'c2', ts: t0 + 6000, text: undefined }),
+  ev({ sessionId: 's1', kind: 'tool.end', tool: 'Read', callId: 'c2', status: 'ok', durationMs: 12, ts: t0 + 6100, text: undefined }),
+  ev({ sessionId: 's1', kind: 'tool.start', tool: 'Bash', detail: 'false', callId: 'c3', ts: t0 + 7000, text: undefined }),
+  ev({ sessionId: 's1', kind: 'tool.end', tool: 'Bash', callId: 'c3', status: 'error', durationMs: 30, ts: t0 + 7100, text: undefined }),
+];
+const toolApp = async () => {
+  const app = await startApp({ events: toolEvents() });
+  return app;
+};
+const unfold = (app) => app.press(app.view.querySelector('.fold'));
+
+test('tools stay folded behind one chip until asked, and the chip says how many and for how long', async () => {
+  const app = await toolApp();
+  assert.equal(app.view.querySelectorAll('.tl').length, 0);
+  assert.match(app.view.querySelector('.fold').textContent, /3 herramientas/);
+});
+
+test('an unfolded tool is one compact row: name, short detail, duration and a plain status word', async () => {
+  const app = await toolApp();
+  unfold(app);
+  const rows = app.view.querySelectorAll('.tl');
+  assert.equal(rows.length, 3);
+  assert.equal(rows[0].querySelector('.tn').textContent, 'Bash');
+  assert.match(rows[0].querySelector('.td').textContent, /cargo test/);
+  assert.equal(rows[0].querySelector('.dur').textContent, '4.8 s');
+  assert.equal(rows[0].querySelector('.ts').textContent, 'Exitoso');
+  assert.equal(rows[1].querySelector('.ts').textContent, 'Exitoso');
+  assert.equal(rows[2].querySelector('.ts').textContent, 'Falló');
+  assert.equal(rows[2].dataset.status, 'error');
+  assert.match(rows[1].querySelector('.tx').textContent, /^Read src\/a\.rs$/, 'name and detail stay separated for screen readers and copy');
+});
+
+test('a long command gets a button for its full text in a scrollable block; short ones do not', async () => {
+  const app = await toolApp();
+  unfold(app);
+  const [long, short] = app.view.querySelectorAll('.tl');
+  assert.equal(short.querySelectorAll('.tl-more').length, 0);
+  assert.equal(app.view.querySelectorAll('.tl-log').length, 0, 'closed by default');
+  const more = long.querySelector('.tl-more');
+  assert.equal(more.tag, 'button');
+  assert.equal(more.attrs['aria-expanded'], 'false');
+  app.press(more);
+  const log = app.view.querySelector('.tl-log');
+  assert.equal(log.textContent, LONG);
+  assert.equal(app.view.querySelector('.tl-more').attrs['aria-expanded'], 'true');
+  app.press(app.view.querySelector('.tl-more'));
+  assert.equal(app.view.querySelectorAll('.tl-log').length, 0, 'it folds again');
+});
+
+test('an opened log and the unfolded list survive new activity in the thread', async () => {
+  const app = await toolApp();
+  unfold(app);
+  app.press(app.view.querySelector('.tl-more'));
+  app.emit(ev({ sessionId: 's1', kind: 'message', text: 'more news' }));
+  assert.equal(app.view.querySelectorAll('.tl').length, 3);
+  assert.equal(app.view.querySelectorAll('.tl-log').length, 1);
+});
+
+test('tool details are text, never markup', async () => {
+  const evil = '<img src=x onerror=alert(1)> ' + 'x'.repeat(120);
+  const app = await startApp({ events: [
+    ev({ sessionId: 's1', kind: 'prompt', text: 'go', ts: Date.now() - 5000 }),
+    ev({ sessionId: 's1', kind: 'tool.start', tool: 'Bash', detail: evil, callId: 'e1', ts: Date.now() - 4000, text: undefined }),
+    ev({ sessionId: 's1', kind: 'tool.end', tool: 'Bash', callId: 'e1', status: 'ok', durationMs: 5, ts: Date.now() - 3000, text: undefined }),
+  ] });
+  unfold(app);
+  app.press(app.view.querySelector('.tl-more'));
+  assert.equal(app.view.querySelector('.tl-log').textContent, evil);
+});
+
+test('the stylesheet clamps the detail to one line and scrolls the full log inside the card', () => {
+  const css = require('node:fs').readFileSync('ui/style.css', 'utf8');
+  const rule = cssRule(css);
+  assert.match(rule('.tl .td'), /text-overflow:\s*ellipsis/);
+  assert.match(rule('.tl-log'), /overflow:\s*auto/);
+  assert.match(rule('.tl-log'), /max-height:/);
+});
