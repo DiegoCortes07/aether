@@ -1729,7 +1729,18 @@
     // ---- project hub: several agents working in one folder share one container ---------------------------
     // The same folder can be written with another case, slash direction or a trailing slash.
     const projectKey = (p) => String(p || '').replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
-    const hubKeyOf = (c) => (c.isSub ? '' : projectKey(c.s?.project));
+    // A card keeps the project it was last seen with: a redraw where its root session is momentarily absent
+    // (only sub-agent events so far, a turn start with no cwd) must not make it leave and rejoin its hub.
+    const knownProject = new Map(); // card key -> last known project
+    function cardProject(c) {
+      const seen = [c.s?.project, ...c.own.map((g) => g.session?.project).reverse(), ...c.subs.map((sub) => sub.s?.project)].find(Boolean);
+      if (seen) {
+        if (knownProject.size > 2000) knownProject.clear();
+        knownProject.set(c.key, seen);
+      }
+      return seen || knownProject.get(c.key) || '';
+    }
+    const hubKeyOf = (c) => (c.isSub ? '' : projectKey(cardProject(c)));
     const HUB_STATE = { active: ['●', 'trabajando'], waiting: ['!', 'te necesita'], idle: ['○', 'reposo'], finished: ['✓', 'listo'], failed: ['✕', 'falló'] };
     /** Which card of a hub is open: the reader's choice while it exists, else who needs you, else who is working. */
     function hubPick(key, list, states) {
@@ -1747,8 +1758,9 @@
       const hub = el('section', 'phub');
       hub.dataset.project = key;
       const head = el('div', 'phub-head');
-      const name = el('b', 'phub-name', baseName(list[0].s.project));
-      name.title = list[0].s.project;
+      const projectPath = cardProject(list[0]);
+      const name = el('b', 'phub-name', baseName(projectPath));
+      name.title = projectPath;
       const tabs = el('div', 'phub-tabs');
       tabs.setAttribute('role', 'tablist');
       tabs.setAttribute('aria-label', 'Agentes de este proyecto');
@@ -1783,14 +1795,15 @@
       hub.append(head, body);
       return hub;
     }
-    /** Cards in order; a project with two or more different agents becomes one hub at its first card's place. */
+    /** Cards in order; two or more sessions in one project, of the same agent or not, are always one hub, placed
+     *  where its first card was. Stable on purpose: another agent starting or finishing never changes it. */
     function hubNodes(cards, renderCard) {
       const byProject = new Map();
       for (const c of cards) {
         const key = hubKeyOf(c);
         if (key) byProject.set(key, [...(byProject.get(key) || []), c]);
       }
-      const hubs = new Map([...byProject].filter(([, list]) => new Set(list.map((c) => c.a.meta.id)).size >= 2));
+      const hubs = new Map([...byProject].filter(([, list]) => list.length >= 2));
       const placed = new Set();
       const out = [];
       for (const c of cards) {
