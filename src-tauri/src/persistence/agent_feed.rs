@@ -1,0 +1,70 @@
+//! Per-stream resume cursor for the agent feed, on Memory's shared connection.
+//! Stores a position only (line index + opaque reader cursor), never page text.
+use super::agent_digest::{source_code, valid_identity};
+use super::Memory;
+use crate::agent_digest::extract::Source;
+use rusqlite::{params, OptionalExtension};
+
+pub const INVALID_CURSOR: &str = "Invalid agent feed cursor";
+const UNAVAILABLE: &str = "Agent feed cursor unavailable";
+/// Upper bound for the opaque reader cursor, as serialized JSON.
+pub const READER_CURSOR_CHARS: usize = 2048;
+
+/// Resume position of one (source, session, actor) stream.
+/// `next_line` is the 0-based filtered-line index that the cursor's first line will have.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FeedCursor {
+    pub next_line: u64,
+    /// The reader's opaque cursor, serialized JSON object.
+    pub reader_cursor: String,
+    pub updated_at: u64,
+}
+
+/// Only the two sources the feed can read are persistable; identity follows the evidence store rules.
+fn key(source: Source, session_id: &str, actor_id: Option<&str>) -> Result<(i64, String), String> {
+    let code = match source { Source::Claude | Source::Codex => source_code(source), _ => None };
+    let code = code.ok_or(INVALID_CURSOR)?;
+    if !valid_identity(session_id) || actor_id.is_some_and(|id| !valid_identity(id)) {
+        return Err(INVALID_CURSOR.into());
+    }
+    Ok((code, actor_id.unwrap_or("").to_owned()))
+}
+
+impl Memory {
+    /// `Ok(None)` when the stream has no stored cursor. Invalid identity is a fixed error.
+    pub fn agent_feed_cursor_get(&self, source: Source, session_id: &str, actor_id: Option<&str>) -> Result<Option<FeedCursor>, String> {
+        let (code, actor) = key(source, session_id, actor_id)?;
+        let conn = self.conn.lock().map_err(|_| UNAVAILABLE.to_owned())?;
+        let row = conn.query_row(
+            "SELECT next_line,reader_cursor,updated_at FROM agent_feed_cursor WHERE source=?1 AND session_id=?2 AND actor_id=?3",
+            params![code, session_id, actor],
+            |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?)),
+        ).optional().map_err(|_| UNAVAILABLE.to_owned())?;
+        match row {
+            None => Ok(None),
+            Some((line, reader_cursor, at)) => Ok(Some(FeedCursor {
+                next_line: u64::try_from(line).map_err(|_| UNAVAILABLE.to_owned())?,
+                reader_cursor,
+                updated_at: u64::try_from(at).map_err(|_| UNAVAILABLE.to_owned())?,
+            })),
+        }
+    }
+
+    /// Validates source, identity, line index, timestamp and cursor shape before any write; the
+    /// whole record replaces the previous cursor of the stream. Errors are fixed, never echoed.
+    pub fn agent_feed_cursor_set(&self, source: Source, session_id: &str, actor_id: Option<&str>, cursor: &FeedCursor) -> Result<(), String> {
+        let (code, actor) = key(source, session_id, actor_id)?;
+        let line = i64::try_from(cursor.next_line).map_err(|_| INVALID_CURSOR.to_owned())?;
+        let at = i64::try_from(cursor.updated_at).ok().filter(|n| *n > 0).ok_or(INVALID_CURSOR)?;
+        let shaped = cursor.reader_cursor.chars().count() <= READER_CURSOR_CHARS
+            && serde_json::from_str::<serde_json::Value>(&cursor.reader_cursor).is_ok_and(|v| v.is_object());
+        if !shaped { return Err(INVALID_CURSOR.into()); }
+        let mut conn = self.conn.lock().map_err(|_| UNAVAILABLE.to_owned())?;
+        let tx = conn.transaction().map_err(|_| UNAVAILABLE.to_owned())?;
+        tx.execute(
+            "INSERT OR REPLACE INTO agent_feed_cursor (source,session_id,actor_id,next_line,reader_cursor,updated_at) VALUES (?1,?2,?3,?4,?5,?6)",
+            params![code, session_id, actor, line, cursor.reader_cursor, at],
+        ).map_err(|_| UNAVAILABLE.to_owned())?;
+        tx.commit().map_err(|_| UNAVAILABLE.to_owned())
+    }
+}

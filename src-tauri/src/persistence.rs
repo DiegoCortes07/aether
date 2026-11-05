@@ -16,6 +16,9 @@ use std::sync::Mutex;
 pub(crate) mod agent_digest;
 #[cfg(test)]
 mod agent_digest_tests;
+pub(crate) mod agent_feed;
+#[cfg(test)]
+mod agent_feed_tests;
 
 pub const DB_FILE: &str = "radar_memory.db";
 /// Sessions tracked in memory at once; the least recently active one is flushed and dropped beyond this.
@@ -88,6 +91,15 @@ CREATE TABLE IF NOT EXISTS agent_digest (
   UNIQUE(source, session_id, actor_id, sequence)
 );
 CREATE INDEX IF NOT EXISTS agent_digest_recent ON agent_digest(timestamp_ms DESC, id DESC);
+CREATE TABLE IF NOT EXISTS agent_feed_cursor (
+  source INTEGER NOT NULL,
+  session_id TEXT NOT NULL,
+  actor_id TEXT NOT NULL DEFAULT '',
+  next_line INTEGER NOT NULL,
+  reader_cursor TEXT NOT NULL,
+  updated_at INTEGER NOT NULL,
+  PRIMARY KEY(source, session_id, actor_id)
+);
 ";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -493,7 +505,7 @@ impl Memory {
     pub fn clear(&self) -> Result<(), String> {
         self.acc.lock().unwrap().clear();
         let conn = self.conn.lock().unwrap();
-        conn.execute_batch("DELETE FROM project_memory; DELETE FROM session_records; DELETE FROM aether_turns; DELETE FROM agent_digest; VACUUM;").map_err(|e| e.to_string())
+        conn.execute_batch("DELETE FROM project_memory; DELETE FROM session_records; DELETE FROM aether_turns; DELETE FROM agent_digest; DELETE FROM agent_feed_cursor; VACUUM;").map_err(|e| e.to_string())
     }
 }
 

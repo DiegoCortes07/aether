@@ -182,7 +182,7 @@ fn finish_redacted(s: &str, max: usize) -> String {
     }
 }
 
-fn source_code(source: Source) -> Option<i64> {
+pub(super) fn source_code(source: Source) -> Option<i64> {
     match source { Source::Claude => Some(0), Source::Codex => Some(1), Source::Terminal => Some(2), Source::Unknown => None }
 }
 fn confidence_code(confidence: Confidence) -> i64 {
@@ -197,7 +197,7 @@ fn canonical_uuid(id: &str) -> bool {
     }) && uuid::Uuid::parse_str(id).is_ok()
 }
 
-fn valid_identity(id: &str) -> bool {
+pub(super) fn valid_identity(id: &str) -> bool {
     // Bounds/path/control checks apply even to UUIDs. Only strict UUIDs bypass secret-shape
     // checks; all other opaque IDs use the stronger store masker, including dotted credentials.
     !id.is_empty() && id.chars().count() <= IDENTITY_CHARS && !matches!(id, "." | "..")
