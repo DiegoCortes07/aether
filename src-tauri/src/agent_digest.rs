@@ -1,3 +1,7 @@
+pub mod extract;
+#[cfg(test)]
+mod extract_tests;
+
 #[derive(Debug, PartialEq, Eq)]
 pub struct Digest {
     pub summary: String,
