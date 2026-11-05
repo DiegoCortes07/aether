@@ -225,3 +225,58 @@ fn the_master_switch_turns_every_autonomy_off_and_a_damaged_value_reads_as_all_o
     m.conn.lock().unwrap().execute("UPDATE jarvis_settings SET value = '{\"enabled\":true}'", []).unwrap();
     assert_eq!(m.settings(), AutonomySettings { enabled: true, ..Default::default() });
 }
+
+#[test]
+fn the_engine_is_automatic_with_a_fallback_until_chosen_and_the_choice_survives_restarts_and_is_audited() {
+    let dir = scratch("engine");
+    let path = dir.join(DB_FILE);
+    {
+        let m = Memory::open(&path).unwrap();
+        assert_eq!(m.engine_settings(), EngineSettings { engine: "auto".into(), fallback: true });
+        let chosen = EngineSettings { engine: "deepseek".into(), fallback: false };
+        m.set_engine_settings(&chosen, 7_000).unwrap();
+        assert_eq!(m.engine_settings(), chosen);
+        let audit = m.audit_list(5);
+        assert_eq!((audit.len(), audit[0].action_kind.as_str(), audit[0].approved_by_user, audit[0].execution_status.as_str()), (1, "engine_settings", true, "ok"));
+        assert!(audit[0].payload.contains("\"engine\":\"deepseek\"") && audit[0].payload.contains("\"fallback\":false"));
+        m.clear().unwrap();
+        assert_eq!(m.engine_settings(), chosen, "resetting the memory does not change the engine");
+    }
+    let m = Memory::open(&path).unwrap();
+    assert_eq!(m.engine_settings().engine, "deepseek");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn an_unknown_engine_is_refused_and_changes_nothing() {
+    let m = Memory::open_in_memory().unwrap();
+    let agy = EngineSettings { engine: "agy".into(), fallback: true };
+    m.set_engine_settings(&agy, 1).unwrap();
+    for bad in ["", "gpt", "DeepSeek", "agy ", "auto;drop table"] {
+        assert!(m.set_engine_settings(&EngineSettings { engine: bad.into(), fallback: false }, 2).is_err(), "{bad:?}");
+    }
+    assert_eq!(m.engine_settings(), agy);
+    assert_eq!(m.audit_list(10).len(), 1, "a refused change is not logged as a change");
+}
+
+#[test]
+fn a_damaged_engine_value_reads_as_the_default_and_the_two_settings_do_not_touch_each_other() {
+    let m = Memory::open_in_memory().unwrap();
+    for junk in ["not json", "{\"engine\":\"made-up\",\"fallback\":true}", "[]", "null"] {
+        m.conn.lock().unwrap().execute("INSERT OR REPLACE INTO jarvis_settings VALUES ('engine', ?1)", [junk]).unwrap();
+        assert_eq!(m.engine_settings(), EngineSettings::default(), "{junk}");
+    }
+    let on = AutonomySettings { enabled: true, auto_message: true, ..Default::default() };
+    m.set_settings(&on, 1).unwrap();
+    m.set_engine_settings(&EngineSettings { engine: "agy".into(), fallback: false }, 2).unwrap();
+    assert_eq!(m.settings(), on, "choosing an engine leaves the autonomy switches alone");
+    m.set_settings(&AutonomySettings::default(), 3).unwrap();
+    assert_eq!(m.engine_settings().engine, "agy", "and the other way round");
+}
+
+#[test]
+fn a_partial_engine_value_fills_in_the_defaults() {
+    let m = Memory::open_in_memory().unwrap();
+    m.conn.lock().unwrap().execute("INSERT OR REPLACE INTO jarvis_settings VALUES ('engine', '{\"engine\":\"agy\"}')", []).unwrap();
+    assert_eq!(m.engine_settings(), EngineSettings { engine: "agy".into(), fallback: true });
+}

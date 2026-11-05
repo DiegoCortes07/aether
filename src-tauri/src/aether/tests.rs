@@ -1292,3 +1292,105 @@ fn the_rules_send_questions_about_a_session_to_its_history_and_never_to_capture_
     assert!(r.contains("never answer with capture flags"), "no flag talk");
     assert!(r.contains("agent, project and state"), "something is always said about what is visible");
 }
+
+// ---- the engine: DeepSeek first, AGY as the visible fallback --------------------------------------------------------
+fn engine_events(r: &Rig) -> Vec<AetherEvent> {
+    r.events.lock().unwrap().iter().filter(|e| matches!(e, AetherEvent::Engine { .. })).cloned().collect()
+}
+fn with_deepseek(p: &Arc<Flaky>, agy_replies: &[&str], engine: &str) -> (Rig, Arc<Seq>) {
+    let seq = Arc::new(Seq { replies: Mutex::new(agy_replies.iter().map(|s| s.to_string()).collect()), prompts: Mutex::new(vec![]) });
+    let r = rig_with(seq.clone() as Arc<dyn Provider>, seq.clone(), none());
+    r.aether.assistant.set_deepseek(p.clone() as Arc<dyn Provider>);
+    r.memory.set_engine_settings(&crate::persistence::EngineSettings { engine: engine.into(), fallback: true }, 1).unwrap();
+    (r, seq)
+}
+
+#[test]
+fn the_engine_event_has_a_small_stable_shape() {
+    let plain = serde_json::to_value(AetherEvent::Engine { engine: "deepseek", fell_back_from: None, reason: None }).unwrap();
+    assert_eq!(plain, serde_json::json!({"type": "engine", "engine": "deepseek"}));
+    let hop = serde_json::to_value(AetherEvent::Engine { engine: "agy", fell_back_from: Some("deepseek"), reason: Some("DeepSeek no está disponible ahora".into()) }).unwrap();
+    assert_eq!(hop, serde_json::json!({"type": "engine", "engine": "agy", "fellBackFrom": "deepseek", "reason": "DeepSeek no está disponible ahora"}));
+}
+
+#[test]
+fn a_turn_thinks_with_deepseek_when_it_is_the_engine_and_says_so_once() {
+    let ds = Flaky::new(0, "network");
+    let (r, agy) = with_deepseek(&ds, &[r#"{"say":"desde AGY"}"#], "auto");
+    // a two-step turn: the first reply asks for a tool, the second answers
+    let reply = r.aether.say("¿cómo vamos?").unwrap().reply;
+    assert_eq!(reply, "Todo en orden.");
+    assert_eq!(agy.prompts.lock().unwrap().len(), 0, "AGY was not asked");
+    assert_eq!(ds.runs(), 1);
+    assert_eq!(engine_events(&r), vec![AetherEvent::Engine { engine: "deepseek", fell_back_from: None, reason: None }]);
+    r.aether.say("otra cosa").unwrap();
+    assert_eq!(engine_events(&r).len(), 1, "the engine did not change, so it is not announced again");
+}
+
+#[test]
+fn when_deepseek_fails_the_turn_goes_on_with_agy_and_the_user_is_told_why() {
+    let ds = Flaky::new(9, "no_balance");
+    let (r, agy) = with_deepseek(&ds, &[r#"{"say":"Sigo aquí, desde AGY."}"#], "deepseek");
+    let reply = r.aether.say("hola").unwrap().reply;
+    assert_eq!(reply, "Sigo aquí, desde AGY.");
+    assert_eq!((ds.runs(), agy.prompts.lock().unwrap().len()), (1, 1));
+    let events = engine_events(&r);
+    assert_eq!(events.len(), 1);
+    match &events[0] {
+        AetherEvent::Engine { engine, fell_back_from, reason } => {
+            assert_eq!((*engine, *fell_back_from), ("agy", Some("deepseek")));
+            assert!(reason.as_deref().is_some_and(|s| !s.is_empty()), "the reason is never empty");
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn after_a_hop_the_rest_of_the_turn_stays_on_the_engine_that_answered_and_the_next_turn_starts_over() {
+    let ds = Flaky::new(1, "network"); // fails once, then would answer
+    let two_steps = format!("{}", call("list_workspaces", "{}"));
+    let (r, agy) = with_deepseek(&ds, &[&two_steps, r#"{"say":"Listo desde AGY."}"#], "deepseek");
+    assert_eq!(r.aether.say("mira los espacios").unwrap().reply, "Listo desde AGY.");
+    assert_eq!(ds.runs(), 1, "DeepSeek was not asked again within the turn");
+    assert_eq!(agy.prompts.lock().unwrap().len(), 2, "both steps went to AGY");
+    // the next turn goes back to the first choice
+    assert_eq!(r.aether.say("otra").unwrap().reply, "Todo en orden.");
+    assert_eq!(ds.runs(), 2);
+    assert_eq!(engine_events(&r).len(), 2, "the hop was announced, and so was the return");
+}
+
+#[test]
+fn when_both_engines_fail_the_answer_still_says_why_and_what_is_visible() {
+    let ds = Flaky::new(9, "network");
+    let seq = Arc::new(Seq { replies: Mutex::new(VecDeque::new()), prompts: Mutex::new(vec![]) });
+    let bad = Flaky::new(9, "provider");
+    let r = rig_with(bad.clone() as Arc<dyn Provider>, seq, none());
+    r.aether.assistant.set_deepseek(ds.clone() as Arc<dyn Provider>);
+    r.memory.set_engine_settings(&crate::persistence::EngineSettings { engine: "deepseek".into(), fallback: true }, 1).unwrap();
+    let reply = r.aether.say("hola").unwrap().reply;
+    assert!(reply.starts_with("No pude pensar ahora"), "{reply}");
+    assert!(reply.contains("Esto es lo que veo"), "{reply}");
+    assert_eq!((ds.runs(), bad.runs()), (1, 1), "one hop, no ping-pong");
+}
+
+#[test]
+fn a_native_tool_attempt_by_agy_hops_to_deepseek_before_any_reminder_is_needed() {
+    let ds = Flaky::new(0, "network");
+    let agy = Flaky::new(9, "tool_use");
+    let seq = Arc::new(Seq { replies: Mutex::new(VecDeque::new()), prompts: Mutex::new(vec![]) });
+    let r = rig_with(agy.clone() as Arc<dyn Provider>, seq, none());
+    r.aether.assistant.set_deepseek(ds.clone() as Arc<dyn Provider>);
+    r.memory.set_engine_settings(&crate::persistence::EngineSettings { engine: "agy".into(), fallback: true }, 1).unwrap();
+    assert_eq!(r.aether.say("hola").unwrap().reply, "Todo en orden.");
+    assert_eq!((agy.runs(), ds.runs()), (1, 1));
+}
+
+#[test]
+fn every_hop_is_announced_even_when_the_previous_turn_already_ended_on_the_same_engine() {
+    let ds = Flaky::new(9, "server");
+    let (r, _) = with_deepseek(&ds, &[r#"{"say":"desde AGY"}"#], "deepseek");
+    r.aether.say("uno").unwrap();
+    r.aether.say("dos").unwrap();
+    let hops: Vec<_> = engine_events(&r).into_iter().filter(|e| matches!(e, AetherEvent::Engine { fell_back_from: Some("deepseek"), reason: Some(_), .. })).collect();
+    assert_eq!(hops.len(), 2, "the user is told each time DeepSeek could not answer");
+}

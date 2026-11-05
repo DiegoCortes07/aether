@@ -153,6 +153,9 @@ impl Service {
         Self::new(Box::new(OsKeyStore), BASE)
     }
 
+    /// The saved key, for the one other place that sends it to DeepSeek (AETHER's own model turns). It never leaves Rust.
+    pub(crate) fn stored_key(&self) -> Option<String> { self.store.get().ok().flatten() }
+
     pub fn configured(&self) -> bool {
         matches!(self.store.get(), Ok(Some(_)))
     }
@@ -380,6 +383,16 @@ mod tests {
         svc.report(1, false);
         svc.report(2, false);
         assert_eq!(s.seen.lock().unwrap().len(), 2, "a rejected key is retried, not remembered");
+    }
+
+    #[test]
+    fn the_stored_key_is_what_the_other_sender_reads_and_follows_changes() {
+        let svc = Service::new(Box::new(Arc::new(Mem::default())), "http://127.0.0.1:1");
+        assert_eq!(svc.stored_key(), None);
+        svc.set_key(KEY).unwrap();
+        assert_eq!(svc.stored_key().as_deref(), Some(KEY));
+        svc.clear_key().unwrap();
+        assert_eq!(svc.stored_key(), None);
     }
 
     #[test]

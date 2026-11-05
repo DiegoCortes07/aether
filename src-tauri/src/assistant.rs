@@ -7,6 +7,7 @@
 pub mod actions;
 pub mod policy;
 pub mod lookups;
+pub mod engine;
 use crate::model::{AgentEvent, Kind, Status as EventStatus};
 use crate::store::EventStore;
 use serde::{Deserialize, Serialize};
@@ -1019,6 +1020,8 @@ pub struct Assistant {
     memory: Mutex<Option<Arc<crate::persistence::Memory>>>,
     terminals: Mutex<Option<Arc<dyn actions::Terminals>>>,
     actions: actions::Registry,
+    /// The DeepSeek engine, when it was wired in (see `engine`).
+    deepseek: Mutex<Option<Arc<dyn Provider>>>,
 }
 
 /// Returns the plain-text tail of the Radar-hosted terminal linked to a session id, if there is one.
@@ -1029,7 +1032,7 @@ impl Drop for Busy<'_> { fn drop(&mut self) { *self.0.lock().unwrap() = None; } 
 
 impl Assistant {
     pub fn new(store: Arc<EventStore>, primary: Arc<dyn Provider>, fallback: Option<Arc<dyn Provider>>, limits: Limits) -> Self {
-        Self { store, primary, fallback, limits, running: Mutex::new(None), seq: AtomicU64::new(0), cache: Mutex::new(VecDeque::new()), terminal_tail: Mutex::new(None), memory: Mutex::new(None), terminals: Mutex::new(None), actions: actions::Registry::new() }
+        Self { store, primary, fallback, limits, running: Mutex::new(None), seq: AtomicU64::new(0), cache: Mutex::new(VecDeque::new()), terminal_tail: Mutex::new(None), memory: Mutex::new(None), terminals: Mutex::new(None), actions: actions::Registry::new(), deepseek: Mutex::new(None) }
     }
 
     /// Wires the terminal host in; until then a requested terminal tail reads as "not attached".
@@ -1049,8 +1052,6 @@ impl Assistant {
 
     /// Folders where an agent may be started because a Radar terminal already works there.
     pub fn known_folders(&self) -> Vec<String> { self.known_projects() }
-
-    pub(crate) fn input_limit_bytes(&self) -> usize { self.limits.input_bytes }
 
     /// One model turn with the primary provider (no fallback, no cache), bounded by the input limit.
     pub fn complete(&self, prompt: &str, stop: &AtomicBool) -> Result<ProviderReply, AssistantError> {

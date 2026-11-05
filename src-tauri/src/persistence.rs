@@ -110,6 +110,24 @@ pub struct SessionRecord {
 }
 
 /// What Jarvis may do on its own. Everything is off until the user turns it on, and `enabled` is the
+/// Which model AETHER thinks with: "auto" (DeepSeek when its key is saved, else AGY), "deepseek" or "agy"; and whether it
+/// may fall back to the other one when the chosen one fails. Not part of the autonomy switches: it does not let AETHER
+/// do anything new, it only chooses who answers.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct EngineSettings {
+    pub engine: String,
+    pub fallback: bool,
+}
+
+impl Default for EngineSettings {
+    fn default() -> Self { Self { engine: "auto".into(), fallback: true } }
+}
+
+impl EngineSettings {
+    pub fn is_valid(&self) -> bool { matches!(self.engine.as_str(), "auto" | "deepseek" | "agy") }
+}
+
 /// master switch: with it off, none of the others has any effect.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
@@ -353,6 +371,30 @@ impl Memory {
             params![uuid::Uuid::new_v4().to_string(), now as i64, json],
         ).map_err(|e| e.to_string())?;
         tx.execute("INSERT OR REPLACE INTO jarvis_settings (key, value) VALUES ('autonomy', ?1)", [&json]).map_err(|e| e.to_string())?;
+        tx.commit().map_err(|e| e.to_string())
+    }
+
+    /// The saved engine choice (the default when nothing was saved or the stored value is unreadable or unknown).
+    pub fn engine_settings(&self) -> EngineSettings {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row("SELECT value FROM jarvis_settings WHERE key = 'engine'", [], |r| r.get::<_, String>(0))
+            .optional().ok().flatten()
+            .and_then(|v| serde_json::from_str::<EngineSettings>(&v).ok())
+            .filter(EngineSettings::is_valid)
+            .unwrap_or_default()
+    }
+
+    /// Saves the engine choice and logs it in the audit log, in one step. An unknown engine changes nothing.
+    pub fn set_engine_settings(&self, s: &EngineSettings, now: u64) -> Result<(), String> {
+        if !s.is_valid() { return Err("Motor desconocido".into()); }
+        let json = serde_json::to_string(s).map_err(|e| e.to_string())?;
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction().map_err(|e| e.to_string())?;
+        tx.execute(
+            "INSERT INTO action_audit_log (id, timestamp, action_kind, target_session, payload, approved_by_user, execution_status) VALUES (?1,?2,'engine_settings',NULL,?3,1,'ok')",
+            params![uuid::Uuid::new_v4().to_string(), now as i64, json],
+        ).map_err(|e| e.to_string())?;
+        tx.execute("INSERT OR REPLACE INTO jarvis_settings (key, value) VALUES ('engine', ?1)", [&json]).map_err(|e| e.to_string())?;
         tx.commit().map_err(|e| e.to_string())
     }
 

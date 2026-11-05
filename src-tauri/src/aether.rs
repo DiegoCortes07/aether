@@ -44,6 +44,14 @@ pub enum AetherEvent {
     /// A question that only the user's own words can answer.
     Confirm { title: String, what: String, danger: Vec<String>, #[serde(rename = "expiresAt")] expires_at: u64 },
     Cleared,
+    /// Which engine answered, and, when it was not the first choice, which one failed and why.
+    Engine {
+        engine: &'static str,
+        #[serde(rename = "fellBackFrom", skip_serializing_if = "Option::is_none")]
+        fell_back_from: Option<&'static str>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+    },
 }
 
 pub type EventSink = Arc<dyn Fn(&AetherEvent) + Send + Sync>;
@@ -119,6 +127,8 @@ pub struct Aether {
     creates: Mutex<Vec<u64>>,
     turn: Mutex<()>,
     pending: Mutex<Option<Pending>>,
+    /// The engine the user was last told about, so a change (or a hop) is announced and a steady engine is not.
+    last_engine: Mutex<Option<&'static str>>,
     /// Provider-reported quota text; `None` until the host wires its stores.
     quota: Mutex<Option<Arc<dyn Fn() -> String + Send + Sync>>>,
     #[cfg(test)]
@@ -252,7 +262,7 @@ impl Aether {
     }
 
     pub fn with(assistant: Arc<Assistant>, monitor: Arc<Monitor>, sink: EventSink, runner: Arc<dyn Runner>, task_wait: Duration) -> Arc<Self> {
-        Arc::new(Self { assistant, monitor, sink, runner, task_wait, stop: Arc::new(AtomicBool::new(false)), epoch: Arc::new(AtomicU64::new(0)), creates: Mutex::new(vec![]), turn: Mutex::new(()), pending: Mutex::new(None), quota: Mutex::new(None), #[cfg(test)] transcript_roots: Mutex::new(None), #[cfg(test)] retained_get: Mutex::new(None) })
+        Arc::new(Self { assistant, monitor, sink, runner, task_wait, stop: Arc::new(AtomicBool::new(false)), epoch: Arc::new(AtomicU64::new(0)), creates: Mutex::new(vec![]), turn: Mutex::new(()), pending: Mutex::new(None), last_engine: Mutex::new(None), quota: Mutex::new(None), #[cfg(test)] transcript_roots: Mutex::new(None), #[cfg(test)] retained_get: Mutex::new(None) })
     }
 
     /// Provider for the quota section: bounded text with source, window and confidence.
@@ -451,12 +461,14 @@ impl Aether {
         let mut results: Vec<String> = Vec::new();
         let mut omitted = false;
         let mut last_say = String::new();
+        // The engine that answered this turn so far: after a hop it stays, so a failing one is not asked again every step.
+        let mut sticky: Option<&'static str> = None;
         for step in 1..=MAX_STEPS {
             if self.stop.load(Ordering::SeqCst) { return Ok(self.finish("Me detuve.")); }
             self.state("pensando");
             let world = format!("{}{}", self.world(), self.selected_session(session_id));
             let last = step == MAX_STEPS;
-            let limit = self.assistant.input_limit_bytes();
+            let limit = self.assistant.engine_input_limit(sticky);
             let notice = "[tool results omitted due to context limit]\n";
             let prompt = loop {
                 let text = format!("{}{}", if omitted { notice } else { "" }, results.concat());
@@ -468,13 +480,15 @@ impl Aether {
             let base = build_prompt(&world, history, user, notice, true).len();
             let per_result = limit.saturating_sub(base).saturating_sub(256) / MAX_CALLS_PER_STEP;
             let per_result = per_result.min(12_000);
-            let mut attempt = self.assistant.complete(&prompt, &self.stop);
+            let (mut attempt, mut used) = self.assistant.complete_engine(&prompt, &self.stop, sticky);
             if matches!(&attempt, Err(e) if e.code == "tool_use") && !self.stop.load(Ordering::SeqCst) {
                 // The model reached for a function of its own, which makes the provider drop the whole answer. It is
                 // chance more than a trend: say plainly, once, that it has none, and ask again.
                 let again = if prompt.len() + NO_NATIVE_TOOLS.len() <= limit { format!("{prompt}{NO_NATIVE_TOOLS}") } else { prompt.clone() };
-                attempt = self.assistant.complete(&again, &self.stop);
+                (attempt, used) = self.assistant.complete_engine(&again, &self.stop, Some(used.engine));
             }
+            self.note_engine(&used);
+            if attempt.is_ok() { sticky = Some(used.engine); }
             let reply = match attempt {
                 Ok(r) => parse_reply(&r.response),
                 Err(e) if e.code == "cancelled" => return Ok(self.finish("Me detuve.")),
@@ -503,6 +517,16 @@ impl Aether {
             }
         }
         Ok(self.finish("No llegué a una conclusión."))
+    }
+
+    /// Tells the screen which engine answered when it changed, or whenever it was a hop (with the reason).
+    fn note_engine(&self, used: &crate::assistant::engine::EngineUse) {
+        let mut last = self.last_engine.lock().unwrap();
+        if used.fell_back_from.is_some() || *last != Some(used.engine) {
+            *last = Some(used.engine);
+            drop(last);
+            self.emit(AetherEvent::Engine { engine: used.engine, fell_back_from: used.fell_back_from, reason: used.reason.clone() });
+        }
     }
 
     fn finish(&self, text: &str) -> String {

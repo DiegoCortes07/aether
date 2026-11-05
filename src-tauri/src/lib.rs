@@ -92,6 +92,8 @@ struct AppState {
     deepseek_usage: Arc<deepseek_usage::Reader>,
     /// Remaining DeepSeek balance; the API key lives in the OS credential store and never reaches the UI.
     deepseek_balance: Arc<deepseek_balance::Service>,
+    /// What AETHER's own model turns spent with DeepSeek (kept apart from the Gentle Shell sessions' spend).
+    aether_spend: Arc<assistant_deepseek::SpendLog>,
     collector_addr: String,
     native: Mutex<Option<NativeWorkers>>,
     assistant: Arc<assistant::Assistant>,
@@ -251,8 +253,20 @@ fn get_claude_usage_status(state: tauri::State<AppState>) -> ClaudeUsageStatus {
 /// DeepSeek tokens and USD spent since `since_ms` (the UI passes its local midnight). Reads files, so it
 /// runs off the main thread.
 #[tauri::command(async)]
-fn get_deepseek_usage(state: tauri::State<AppState>, since_ms: u64) -> deepseek_usage::Spend {
-    state.deepseek_usage.since(since_ms)
+fn get_deepseek_usage(state: tauri::State<AppState>, since_ms: u64) -> deepseek_usage::Report {
+    deepseek_usage::Report { spend: state.deepseek_usage.since(since_ms), aether: state.aether_spend.since(since_ms) }
+}
+
+/// Which engine AETHER thinks with, whether it may fall back, and who answers right now.
+#[tauri::command]
+fn aether_engine_get(state: tauri::State<AppState>) -> assistant::engine::EngineInfo {
+    state.assistant.engine_info()
+}
+
+/// Chooses the engine ("auto", "deepseek" or "agy") and the fallback; the change is audited.
+#[tauri::command]
+fn aether_engine_set(state: tauri::State<AppState>, engine: String, fallback: bool) -> Result<assistant::engine::EngineInfo, String> {
+    state.assistant.set_engine(&engine, fallback, deepseek_balance::now_ms())
 }
 
 /// Whether a DeepSeek API key is stored. The key itself is never sent to the window.
@@ -535,6 +549,11 @@ pub fn run() {
                 assistant::Limits::from_env(),
             ));
             if let Some(m) = &memory { assistant.set_memory(m.clone()); }
+            // DeepSeek as a second engine: the key is the one the balance client keeps, read for each request.
+            let deepseek_balance = Arc::new(deepseek_balance::Service::system());
+            let aether_spend = Arc::new(assistant_deepseek::SpendLog::new());
+            let key_reader = deepseek_balance.clone();
+            assistant.set_deepseek(Arc::new(assistant_deepseek::DeepseekProvider::new(Arc::new(move || key_reader.stored_key()), aether_spend.clone())));
             let note_handle = app.handle().clone();
             let jarvis = jarvis::Jarvis::new(assistant.clone(), Arc::new(move |note: &jarvis::Note| {
                 let _ = note_handle.emit("radar://jarvis", note);
@@ -612,7 +631,8 @@ pub fn run() {
                 claude_usage_status,
                 opencode_usage,
                 deepseek_usage: Arc::new(deepseek_usage::Reader::default_roots()),
-                deepseek_balance: Arc::new(deepseek_balance::Service::system()),
+                deepseek_balance,
+                aether_spend,
                 collector_addr: addr.to_string(),
                 native: Mutex::new(Some(native)),
                 sink,
@@ -630,6 +650,8 @@ pub fn run() {
             get_claude_usage_status,
             get_opencode_usage,
             get_deepseek_usage,
+            aether_engine_get,
+            aether_engine_set,
             deepseek_key_status,
             deepseek_key_set,
             deepseek_key_clear,
