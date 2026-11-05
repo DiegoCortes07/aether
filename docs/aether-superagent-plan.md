@@ -2,7 +2,7 @@
 
 Estado: v1.1 · 2026-11-05 · complementa `docs/aether-copilot-plan.md` (misiones) sin depender de él.
 Seguimiento: `odd/tasks/aether-superagent.md`.
-**Implementación actual:** Fase I / T8a parcial, con recuperación autorizada en tres unidades: corpus real persistido (R1), corrección de conservación de errores (R2) y benchmark/mutaciones (R3). R1 verificada (corpus persistido con integridad comprobada); R2 verificada (preservación de errores y evidencia de éxito, 11 pruebas focalizadas); R3 en curso. Aún no se acredita I-01/I-05 completo ni sus umbrales de compresión. T8b y T8c no iniciadas; no es una fase cerrada. Evidencia en el tracker, L16-L17; sin commit de implementación.
+**Implementación actual:** T8a (I-01/I-05) verificada sobre el corpus local, con 20 pruebas focalizadas, umbrales cumplidos, 100 % de recuperación en los casos comprobados y tres mutaciones atrapadas/restauradas (§9.3). Corpus: `bee672c`; preservación de errores: `68e4f95`; R3 se entrega en su propia unidad local. T8b/T8c no iniciadas: la Fase I aún no está cerrada. Los fallos y timeouts anteriores permanecen en el tracker como evidencia histórica.
 Cambios de v1.1: Fase E completada en código (§9); añadidos E-13 (streaming), la **Fase I** (inspección de agentes sin desperdicio), C-07 (autodescubrimiento en toda la máquina) y C-08 (lectura en toda la máquina, después de G); E-04 queda resuelto. Cada adición está analizada contra el código en §3.1.
 
 ## 0. Cómo usar este documento
@@ -244,3 +244,22 @@ Rama local `feat/deepseek-support`; **sin push ni PR** todavía. Suites al cierr
 ### 9.2 Adiciones del 2026-11-05 (v1.1 de este documento)
 
 Añadidas por solicitud del usuario y analizadas en §3.1: **E-13** (streaming), **Fase I** (I-01…I-07) y **C-07** (autodescubrimiento). **E-04** pasa a hecho. No se escribió código nuevo: solo plan y tracker. Siguiente paso propuesto: cerrar la Fase E (PR) y empezar por I-01 junto con I-05 (destilador y su benchmark), porque el benchmark es lo que decide si el destilador mejora de verdad el volcado crudo. Cada fase termina en PRs de ≤ 400 líneas o con `size:exception` justificado.
+
+### 9.3 T8a — destilador y benchmark local verificados
+
+Trabajo aislado en `feat/aether-superagent`; no se publicó, no se usaron claves ni API reales. La autorización vigente es cerrar T8a mediante commits locales, no afirmar que el almacén ni las herramientas de consulta de T8b/T8c estén implementados.
+
+| Muestra auténtica | Caracteres crudos → resumen | Reducción |
+|---|---:|---:|
+| Cargo | 8.597 → 42 | 99,51 % |
+| npm verboso, instalación local sin red | 2.292 → 42 | 98,17 % |
+| Prueba Node fallida | 781 → 197 | 74,78 % |
+| 20 ejecuciones Node fallidas | 15.650 → 201 | 98,72 % |
+| Git con progreso CR | 19.697 → 359 | 98,18 % |
+| Fallo inicial de configuración npm (diagnóstico suplementario) | 831 → 830 | 0,12 % |
+
+Estimador declarado: caracteres Unicode / 4, no un tokenizador del proveedor. Los casos ruidosos exigidos superan 70 % y el repetitivo supera 90 %. El diagnóstico npm no se recorta para aparentar una mejora: conserva sus errores/traza y no se cuenta como instalación ruidosa exitosa.
+
+**Pruebas observadas:** RED 13 correctas/4 fallidas antes de las reglas; GREEN final 20/20. Recuperación de errores/primera traza: npm 9/9, Node 4/4, repetidas 4/4 y semillas 8/8; las 21 salidas Node fallidas tienen código 1 en la procedencia, no inferido del texto. Tres mutaciones (guarda npm, contador de repeticiones y primera traza) causaron los fallos esperados y fueron restauradas. Después, suites completas: Rust 666 correctas/2 ignoradas/0 fallos; Node 441 correctas/12 omitidas/0 fallos. Evidencia: tracker L26-L27 y job-4 del orquestador.
+
+**Límites:** reconocimiento conservador de los formatos comprobados; salida desconocida se conserva. pip tiene casos deterministas, no una captura real (Python no disponible). No hay integración de la nueva API pura con el turno de AETHER todavía, ni benchmark I-06 de SQLite, ni prueba visual/API real. Risk: none para esta unidad: no cambia lectores/ayudantes compartidos ni tiene consumidores de producción existentes.
