@@ -89,10 +89,10 @@ test('the usage popover shows the DeepSeek spend of today, tokens and cache savi
   app.flush();
   const text = await pop(app);
   assert.match(text, /DeepSeek/);
-  assert.match(text, /\$0\.18 USD/);
-  assert.match(text, /12\.3k entrada/);
-  assert.match(text, /4\.1k salida/);
-  assert.match(text, /67% de ahorro/);
+  assert.match(text, /\$0\.18/);
+  assert.match(text, /12\.3k↑/);
+  assert.match(text, /4\.1k↓/);
+  assert.match(text, /caché 67%/);
 });
 
 test('without DeepSeek activity there is no DeepSeek card and no wrong "Esperando a Codex"', async () => {
@@ -113,17 +113,17 @@ test('a day-local cut is requested and a live DeepSeek call refreshes the number
   assert.ok(first, 'asked the backend for the spend');
   const midnight = new Date(); midnight.setHours(0, 0, 0, 0);
   assert.equal(first[1].sinceMs, midnight.getTime(), 'since local midnight');
-  assert.match(await pop(app), /\$0\.01 USD/);
+  assert.match(await pop(app), /\$0\.01/);
   current = spend({ calls: 2, costUsd: 0.25 });
   app.emit(ev({ id: 'mc-1', kind: 'model.call', status: 'ok', text: undefined, tokens: { input: 1, output: 1, cached: 0 } }));
   await new Promise(r => setImmediate(r)); app.flush();
-  assert.match(app.ids['usage-pop'].textContent, /\$0\.25 USD/);
+  assert.match(app.ids['usage-pop'].textContent, /\$0\.25/);
 });
 
 test('tiny amounts keep enough decimals to be non-zero and garbage replies are ignored', async () => {
   const app = await start([], 'thread', Date.now(), {}, spend({ costUsd: 0.00056, calls: 1 }));
   app.flush();
-  assert.match(await pop(app), /\$0\.0006 USD/);
+  assert.match(await pop(app), /\$0\.0006/);
   const bad = await start([], 'thread', Date.now(), {}, { calls: 'x', costUsd: NaN });
   bad.flush();
   assert.doesNotMatch(await pop(bad), /DeepSeek/);
@@ -136,8 +136,8 @@ test('the card shows the remaining balance next to the spend of today', async ()
   app.flush();
   const text = await pop(app);
   assert.match(text, /Saldo/);
-  assert.match(text, /\$12\.34 USD/);
-  assert.match(text, /\$0\.18 USD/);
+  assert.match(text, /\$12\.34/);
+  assert.match(text, /\$0\.18/);
   const ask = app.invoked.find(([n]) => n === 'get_deepseek_balance');
   assert.equal(JSON.stringify(ask[1]), '{"refresh":false}', 'the background poll may use the backend cache');
 });
@@ -145,7 +145,7 @@ test('the card shows the remaining balance next to the spend of today', async ()
 test('a balance alone is enough to show the card, and an empty account is said plainly', async () => {
   const app = await start([], 'thread', Date.now(), {}, null, OKB());
   app.flush();
-  assert.match(await pop(app), /\$12\.34 USD/);
+  assert.match(await pop(app), /\$12\.34/);
   const empty = await start([], 'thread', Date.now(), {}, null, OKB({ available: false, total: 0 }));
   empty.flush();
   assert.match(await pop(empty), /sin saldo/i);

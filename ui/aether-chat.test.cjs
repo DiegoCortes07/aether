@@ -230,3 +230,174 @@ test('the chips are right from the first paint, not only after the next update',
   await scoped.mount();
   assert.equal(scoped.chips()[0].textContent, 'Revisar alertas');
 });
+
+// ---- a conversation that keeps flowing -----------------------------------------------------------------------
+// The input is disabled while AETHER answers, which makes a browser drop its focus: the next question must be
+// typeable the moment the answer lands, with no click.
+function flowView(extra = {}) {
+  const calls = [];
+  const live = { sessions: [], alerts: [], active: null };
+  const tauri = { core: { invoke: async (name, args) => { calls.push({ name, args }); const h = (extra.handlers || {})[name]; return h ? h(args) : undefined; } } };
+  const deps = { el, tauri, getSessions: () => live.sessions, getAlerts: () => live.alerts, reducedMotion: () => true, now: () => 5000, raf() {}, visible: () => true, colors: (h) => h, activeElement: () => live.active };
+  const v = AetherUI.create(deps);
+  const root = new Node();
+  const all = (cls) => walk(root).filter((x) => (x.className || '').split(' ').includes(cls));
+  return { v, root, calls, live, all, q: (cls) => { const n = all(cls)[0]; assert.ok(n, `missing .${cls}`); return n; },
+    named: (n) => calls.filter((c) => c.name === n),
+    async mount() { v.mount(root); await settle(); }, chips: () => all('ae-chip-action') };
+}
+
+test('when the answer lands the input has the focus again, with no click', async () => {
+  const t = flowView();
+  await t.mount();
+  const input = t.q('ae-input');
+  input.value = 'primera pregunta';
+  input.focused = false; // the browser dropped it when the field was disabled
+  fire(input, 'keydown', { key: 'Enter' });
+  await settle();
+  assert.equal(input.disabled, false);
+  assert.equal(input.focused, true, 'focus is back on the input');
+});
+
+test('a conversation of several turns needs no click between them', async () => {
+  const t = flowView();
+  await t.mount();
+  const input = t.q('ae-input');
+  for (const q of ['uno', 'dos', 'tres']) {
+    assert.equal(input.disabled, false, `ready for "${q}"`);
+    input.focused = false;
+    input.value = q;
+    fire(input, 'keydown', { key: 'Enter' });
+    await settle();
+    assert.equal(input.focused, true);
+  }
+  assert.deepEqual(t.named('aether_say').map((c) => c.args.text), ['uno', 'dos', 'tres']);
+  assert.equal(t.all('ae-msg').filter((m) => m.dataset.role === 'user').length, 3);
+});
+
+test('clicking a chip does not strand the keyboard: after the answer the input has the focus', async () => {
+  const t = flowView();
+  await t.mount();
+  const chip = t.chips()[0];
+  chip.focused = true;
+  fire(chip, 'click');
+  chip.focused = false; // disabled while busy
+  const input = t.q('ae-input');
+  input.focused = false;
+  await settle();
+  assert.equal(input.focused, true);
+  assert.ok(t.chips().every((b) => !b.disabled));
+});
+
+test('a failed turn also gives the keyboard back', async () => {
+  const t = flowView({ handlers: { aether_say: () => { throw new Error('sin conexión'); } } });
+  await t.mount();
+  const input = t.q('ae-input');
+  input.value = 'hola'; input.focused = false;
+  fire(input, 'keydown', { key: 'Enter' });
+  await settle();
+  assert.equal(input.focused, true);
+  assert.equal(input.disabled, false);
+});
+
+test('focus the user moved on purpose is left alone', async () => {
+  const t = flowView();
+  await t.mount();
+  const elsewhere = new Node('input');
+  t.live.active = elsewhere; // e.g. a field in the settings drawer
+  const input = t.q('ae-input');
+  input.value = 'hola'; input.focused = false;
+  fire(input, 'keydown', { key: 'Enter' });
+  await settle();
+  assert.equal(input.focused, false, 'the answer does not steal the focus');
+  t.live.active = { tagName: 'BODY' };
+  input.value = 'otra'; fire(input, 'keydown', { key: 'Enter' });
+  await settle();
+  assert.equal(input.focused, true, 'nowhere in particular: the input gets it');
+});
+
+test('chips that change while one has the keyboard focus keep the focus on the same suggestion', async () => {
+  const t = flowView();
+  t.live.sessions = [S({ state: 'active' })];
+  await t.mount();
+  const diffs = t.chips().find((b) => b.dataset.chip === 'diffs');
+  fire(t.q('ae-chips'), 'focusin', { target: diffs });
+  t.live.sessions = [S({ state: 'waiting' })];
+  t.v.update();
+  const again = t.chips().find((b) => b.dataset.chip === 'diffs');
+  assert.notEqual(again, diffs, 'the row was rebuilt');
+  assert.equal(again.focused, true, 'the keyboard did not fall out of the chips');
+});
+
+test('if the focused chip goes away the focus goes to the input, never to nothing', async () => {
+  const t = flowView();
+  t.live.sessions = [S({ state: 'waiting' })];
+  await t.mount();
+  const waiting = t.chips().find((b) => b.dataset.chip === 'waiting');
+  fire(t.q('ae-chips'), 'focusin', { target: waiting });
+  t.q('ae-input').focused = false;
+  t.live.sessions = [S({ state: 'idle' })];
+  t.v.update();
+  assert.ok(!t.chips().some((b) => b.dataset.chip === 'waiting'));
+  assert.equal(t.q('ae-input').focused, true);
+});
+
+test('leaving the chips forgets which one had the focus', async () => {
+  const t = flowView();
+  t.live.sessions = [S({ state: 'active' })];
+  await t.mount();
+  const input = t.q('ae-input');
+  input.focused = false;
+  const diffs = t.chips().find((b) => b.dataset.chip === 'diffs');
+  fire(t.q('ae-chips'), 'focusin', { target: diffs });
+  fire(t.q('ae-chips'), 'focusout', { target: diffs });
+  t.live.sessions = [S({ state: 'waiting' })];
+  t.v.update();
+  assert.equal(input.focused, false, 'a chip the user left does not pull the focus back');
+  assert.ok(t.chips().every((b) => !b.focused));
+});
+
+test('the side panels follow the real height of the header, one line of pills or two', async () => {
+  const t = view();
+  await t.mount();
+  const seen = {};
+  t.q('ae-root').style = { setProperty: (k, v) => { seen[k] = v; } };
+  t.v.update();
+  assert.equal(seen['--ae-head-bottom'], '524px', '12px above + the header (500px in the fake DOM) + 12px of air');
+});
+
+test('resizing the window re-measures the header, so the panels never sit under a wrapped strip', async () => {
+  const observers = [];
+  globalThis.ResizeObserver = class { constructor(cb) { this.cb = cb; this.disconnected = false; observers.push(this); } observe(n) { this.target = n; } disconnect() { this.disconnected = true; } };
+  try {
+    const t = view();
+    await t.mount();
+    assert.equal(observers.length, 1, 'the header is observed');
+    assert.equal(observers[0].target, t.q('ae-head'));
+    const seen = {};
+    t.q('ae-root').style = { setProperty: (k, v) => { seen[k] = v; } };
+    observers[0].cb();
+    assert.equal(seen['--ae-head-bottom'], '524px');
+    await t.mount(); // the view is built again on every visit
+    assert.equal(observers[0].disconnected, true, 'the old observer is released');
+    assert.equal(observers.length, 2);
+  } finally { delete globalThis.ResizeObserver; }
+});
+
+test('without ResizeObserver the view still mounts', async () => {
+  assert.equal(typeof globalThis.ResizeObserver, 'undefined');
+  const t = view();
+  await t.mount();
+  assert.ok(t.q('ae-head'));
+});
+
+test('the chips are drawn again every time the view is built, not only the first time', async () => {
+  const t = view({ sessions: [S({ state: 'idle' })] });
+  await t.mount();
+  assert.equal(t.chips().length, 3);
+  await t.mount(); // Hilo → AETHER again: the view is built from scratch on every visit
+  assert.equal(t.chips().length, 3, 'the new row is not left empty');
+  t.v.focusSession({ sessionId: 'sa' });
+  await t.mount();
+  assert.equal(t.chips()[0].textContent, 'Resumir esta sesión', 'and it still follows the scope after a third visit');
+});

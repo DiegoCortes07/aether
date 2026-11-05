@@ -217,11 +217,13 @@ test('meters are segmented like a CLI bar and the forecast is marked with a tria
   assert.ok(css.includes('.rl-tick::after'), 'reset tick');
 });
 
-test('a quota reading names its source and confidence, and an absent agent is never zero', async () => {
+test('a quota reading keeps its source one hover away, not on the card, and an absent agent is never zero', async () => {
   const codex = { ...quota('codex', Date.now() + 3600000), source: 'Codex app-server' };
   const app = await start({ usage: [codex] });
-  assert.match(app.ids.view.textContent, /Codex app-server · informe del proveedor/);
-  assert.match(app.ids['usage-pop'].textContent, /Codex app-server · informe del proveedor/);
+  assert.doesNotMatch(app.ids.view.textContent, /informe del proveedor|app-server/);
+  assert.doesNotMatch(app.ids['usage-pop'].textContent, /informe del proveedor|app-server/);
+  const section = app.ids['usage-pop'].querySelectorAll('.u-agent').find((n) => /Codex/.test(n.textContent));
+  assert.match(section.title, /Codex app-server/, 'the source is the hover text of its section');
   assert.match(app.ids.view.textContent, /Esperando la línea de estado/);
   assert.doesNotMatch(app.ids.view.textContent, /Claude Code · 0 %/);
 });
