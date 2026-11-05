@@ -46,11 +46,12 @@ class Node {
 }
 
 /**
- * opts: { events, view = 'thread', now, store, spend, balance, commands }. `commands[name](args)` answers other Tauri commands; `calls` records every one. Returns the DOM root of the view and helpers.
+ * opts: { events, view = 'thread', now, store, spend, balance, usage, aether, commands }. `usage` answers get_usage; `aether: true` stands in for the AETHER canvas view and exposes the deps app.js gives it (`app.aetherDeps.getUsage()` is the header strip). `commands[name](args)` answers other Tauri commands; `calls` records every one. Returns the DOM root of the view and helpers.
  * `emit` feeds a live agent event; `flush` runs the timers the app scheduled.
  */
-async function startApp({ events = [], view = 'thread', now = Date.now(), store = {}, spend = null, balance = null, commands = {} } = {}) {
+async function startApp({ events = [], view = 'thread', now = Date.now(), store = {}, spend = null, balance = null, usage = [], aether = false, commands = {} } = {}) {
   const calls = [];
+  const captured = {};
   const ids = Object.fromEntries(['view', 'usage', 'usage-pop', 'theme', 'pause', 'clear', 'collector'].map((id) => [id, new Node()]));
   const listeners = new Map(); const timers = [];
   const viewButtons = ['thread', 'aether'].map((name) => { const n = new Node('button'); n.dataset.view = name; return n; });
@@ -64,8 +65,9 @@ async function startApp({ events = [], view = 'thread', now = Date.now(), store 
     createTextNode: (text) => { const n = new Node('#text'); n.textContent = text; return n; },
     querySelectorAll: (selector) => (selector === '#views button' ? viewButtons : []), addEventListener() {},
   };
-  const invoke = async (name, args) => (calls.push([name, args]), commands[name]) ? commands[name](args) : (name === 'get_recent' ? events : name === 'get_usage' ? [] : name === 'get_deepseek_usage' ? spend : name === 'get_deepseek_balance' ? balance : '');
-  const window = { __TAURI__: { event: { listen: async (name, fn) => listeners.set(name, fn) }, core: { invoke } } };
+  const invoke = async (name, args) => (calls.push([name, args]), commands[name]) ? commands[name](args) : (name === 'get_recent' ? events : name === 'get_usage' ? usage : name === 'get_deepseek_usage' ? spend : name === 'get_deepseek_balance' ? balance : '');
+  const stub = { mount() {}, update() {}, tick() {}, onEvent() {}, refreshNotes() {}, ask() {}, focusSession() {}, state: () => ({}) };
+  const window = { ...(aether ? { AetherUI: { create: (deps) => { captured.deps = deps; return stub; } } } : {}), __TAURI__: { event: { listen: async (name, fn) => listeners.set(name, fn) }, core: { invoke } } };
   const sandbox = vm.createContext({
     document, window, location: { hash: '' }, console, Date: Clock,
     localStorage: { getItem: (k) => (k === 'view' ? view : store[k]), setItem: (k, v) => { store[k] = v; } },
@@ -76,7 +78,7 @@ async function startApp({ events = [], view = 'thread', now = Date.now(), store 
   const flush = () => { while (timers.length) timers.shift()(); };
   flush();
   return {
-    ids, view: ids.view, document, store, flush, calls,
+    ids, view: ids.view, document, store, flush, calls, get aetherDeps() { return captured.deps; },
     emit(ev) { assert.ok(listeners.has('agent-event'), 'subscribed to agent-event'); listeners.get('agent-event')({ payload: ev }); flush(); },
     /** A pointerdown on a node, the way the thread view listens for fold and prompt toggles (delegated). */
     press(node) { ids.view.querySelector('.tscroll').handlers.pointerdown({ target: node }); flush(); },

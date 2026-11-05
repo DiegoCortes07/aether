@@ -43,7 +43,6 @@
     return out;
   }
 
-  /** Builds the view. deps: { el, tauri, getSessions, getAlerts, getUsage, reducedMotion, colors, now, raf, visible, mascot } */
   /**
    * The chips under the input: what a copilot would offer next. Pure: the same scene gives the same chips, the
    * most pressing first, never more than five. `state` = { summary: buildScene().summary, session: selected card }.
@@ -64,6 +63,10 @@
     return out.slice(0, 5);
   }
 
+  /**
+   * Builds the view. deps: { el, tauri, getSessions, getAlerts, getUsage, reducedMotion, colors, now, raf, visible, mascot,
+   * activeElement } (`activeElement` says where the keyboard focus is; it defaults to the document's).
+   */
   function create(deps) {
     const { el, tauri } = deps;
     const call = (name, args) => tauri.core.invoke(name, args);
@@ -158,13 +161,25 @@
       if (ui.root) ui.root.dataset.state = effectiveState(s.entity.state, s.scene);
     }
 
+    /** Puts the keyboard back in the input after a turn, unless the user moved it on purpose somewhere else. */
+    function restoreFocus() {
+      s.chipFocus = null;
+      if (!ui.input || !ui.input.focus || !s.mounted || !visible()) return;
+      const active = deps.activeElement ? deps.activeElement() : (typeof document !== 'undefined' ? document.activeElement : null);
+      const inComposer = (n) => n === ui.input || n === ui.send || !!(ui.chips && ui.chips.contains && ui.chips.contains(n));
+      const nowhere = !active || active.disabled || String(active.tagName || '').toUpperCase() === 'BODY' || inComposer(active);
+      if (nowhere) ui.input.focus({ preventScroll: true });
+    }
+
     function setBusy(on) {
+      const was = s.busy;
       s.busy = on;
       if (!ui.input) return;
       ui.input.disabled = on;
       ui.input.placeholder = on ? 'AETHER está en ello…' : 'Dime qué necesitas…';
       if (ui.send) ui.send.disabled = on;
       renderChips();
+      if (was && !on) restoreFocus();
     }
 
     function onEvent(e) {
@@ -204,6 +219,7 @@
       const specs = chipSpecs({ summary: s.scene && s.scene.summary, session: s.questionSession });
       const sig = specs.map((c) => c.key).join('|');
       if (sig !== s.chipSig) {
+        const refocus = s.chipFocus;
         s.chipSig = sig;
         ui.chips.replaceChildren(...specs.map((c) => {
           const b = button('ae-chip-action', c.label, () => send(c.text));
@@ -211,6 +227,12 @@
           b.setAttribute('title', c.text);
           return b;
         }));
+        if (refocus) {
+          s.chipFocus = null;
+          const same = [...ui.chips.children].find((b) => b.dataset.chip === refocus);
+          const target = same && !same.disabled ? same : ui.input;
+          if (target && target.focus) target.focus();
+        }
       }
       for (const b of ui.chips.children) b.disabled = !!s.busy;
     }
@@ -423,11 +445,19 @@
     }
 
     // ---- the header: state, subscription limits in one line, and the summary in words ---------------------------
+    /** The usage strip can take one or two lines: the panels under the header follow its real height. */
+    function syncHeadSpace() {
+      if (!ui.head || !ui.root || !ui.root.style || !ui.head.getBoundingClientRect) return;
+      const box = ui.head.getBoundingClientRect();
+      if (box && box.height) ui.root.style.setProperty('--ae-head-bottom', `${Math.ceil(12 + box.height + 12)}px`);
+    }
+
     /** The app shell supplies the usage strip (the same data as the Thread rail); without it the slot stays empty. */
     function renderUsage() {
       if (!ui.usage) return;
       const strip = deps.getUsage ? deps.getUsage() : null;
       ui.usage.replaceChildren(...(strip ? [strip] : []));
+      syncHeadSpace();
     }
 
     function refreshScene() {
@@ -559,10 +589,18 @@
         }) : null;
         const prompt = el('span', 'ae-prompt', 'aether>'); prompt.setAttribute('aria-hidden', 'true');
         ui.send = button('btn ae-send', '↑', () => send()); ui.send.setAttribute('aria-label', 'Enviar mensaje'); ui.send.setAttribute('title', 'Enviar (Enter)');
+        s.chipSig = ''; s.chipFocus = null; // a new row starts empty: the next renderChips must fill it
         ui.chips = el('div', 'ae-chips'); ui.chips.setAttribute('role', 'group'); ui.chips.setAttribute('aria-label', 'Sugerencias para AETHER');
+        ui.chips.addEventListener('focusin', (e) => { const k = e && e.target && e.target.dataset && e.target.dataset.chip; s.chipFocus = k || null; });
+        ui.chips.addEventListener('focusout', () => { s.chipFocus = null; });
         const bar = el('div', 'ae-bar'); bar.append(prompt, ui.input, ui.mic, ui.mute, ui.send);
         const brand = el('div', 'ae-brand'); brand.append(el('span', 'ae-logo', 'AETHER'), ui.status);
         const head = el('div', 'ae-head'); head.append(brand, ui.usage, ui.summary, ui.history, ui.gear, ui.stop);
+        ui.head = head;
+        // a window resize can wrap the usage strip onto a second line: re-measure whenever the header changes size
+        if (ui.headObserver) ui.headObserver.disconnect();
+        ui.headObserver = typeof ResizeObserver !== 'undefined' ? new ResizeObserver(() => syncHeadSpace()) : null;
+        if (ui.headObserver) ui.headObserver.observe(head);
         const dock = el('div', 'ae-dock');
         ui.scope = el('div', 'ae-scope');
         ui.scope.setAttribute('role', 'status');
