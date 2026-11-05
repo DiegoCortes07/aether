@@ -1,10 +1,10 @@
 //! Lightweight local memory: what Radar remembers across restarts, in `radar_memory.db`.
 //!
-//! Only metadata is ever written: agent, source, model, project, turn counts, file *paths* with their
-//! +/- deltas, tool *names* that failed, and short structured summaries built from those. Prompt text,
-//! replies, commands and terminal output never reach this file, whatever the text-capture setting is.
-//! Everything here is best effort: a database that cannot be opened or written must never stop the
-//! live event path, so `observe` swallows its own failures.
+//! `observe` remembers metadata, never event prompts/replies/commands or terminal dumps. The separate
+//! typed agent store saves bounded, masked tool facts, not conversation bodies or complete logs.
+//! AETHER's own conversation is stored separately in `aether_turns` until cleared.
+//! Live observation is best effort: a database failure must never stop the event path, so `observe`
+//! swallows its own failures; explicit store operations return fixed errors.
 use crate::assistant::{classify_file_tool, clean, fmt_utc, norm, short_session, split_detail_path, INFERENCE_MARKER};
 use crate::model::{AgentEvent, Kind, Status};
 use rusqlite::{params, Connection, OptionalExtension};
@@ -12,6 +12,10 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Mutex;
+
+pub(crate) mod agent_digest;
+#[cfg(test)]
+mod agent_digest_tests;
 
 pub const DB_FILE: &str = "radar_memory.db";
 /// Sessions tracked in memory at once; the least recently active one is flushed and dropped beyond this.
@@ -67,6 +71,23 @@ CREATE TABLE IF NOT EXISTS aether_roots (
   path TEXT PRIMARY KEY,
   added_at INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS agent_digest (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  source INTEGER NOT NULL,
+  session_id TEXT NOT NULL,
+  actor_id TEXT NOT NULL,
+  call_id TEXT,
+  sequence INTEGER NOT NULL,
+  timestamp_ms INTEGER NOT NULL,
+  command_head TEXT,
+  exit_code INTEGER,
+  summary TEXT NOT NULL,
+  error_excerpt TEXT NOT NULL,
+  files_modified TEXT NOT NULL,
+  confidence INTEGER NOT NULL,
+  UNIQUE(source, session_id, actor_id, sequence)
+);
+CREATE INDEX IF NOT EXISTS agent_digest_recent ON agent_digest(timestamp_ms DESC, id DESC);
 ";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -467,12 +488,12 @@ impl Memory {
         tx.commit().map_err(|e| e.to_string())
     }
 
-    /// Wipes the project memory and session records and what is being counted for live sessions.
+    /// Wipes derived tool evidence, project/session memory, AETHER turns and live counters.
     /// The audit log of supervised actions is a record of what the user authorized: it is never wiped here.
     pub fn clear(&self) -> Result<(), String> {
         self.acc.lock().unwrap().clear();
         let conn = self.conn.lock().unwrap();
-        conn.execute_batch("DELETE FROM project_memory; DELETE FROM session_records; DELETE FROM aether_turns; VACUUM;").map_err(|e| e.to_string())
+        conn.execute_batch("DELETE FROM project_memory; DELETE FROM session_records; DELETE FROM aether_turns; DELETE FROM agent_digest; VACUUM;").map_err(|e| e.to_string())
     }
 }
 

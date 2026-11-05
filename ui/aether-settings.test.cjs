@@ -79,6 +79,24 @@ test('every autonomy switch starts off, the others wait for the master switch, a
   assert.equal(saved.box('autoKill').disabled, false);
 });
 
+test('agent_store privacy help explains bounded masked tool evidence and local clearing', async () => {
+  const app = start();
+  await app.open();
+  const help = app.node.textContent;
+  assert.match(help, /campos estructurados de herramientas/i);
+  assert.match(help, /extractos cortos enmascarados/i);
+  assert.match(help, /20[.\u00a0 ]?000 filas/);
+  assert.match(help, /30 días/);
+  assert.match(help, /sin (?:guardar )?(?:logs completos|registros completos)/i);
+  assert.match(help, /sin (?:guardar )?texto libre de conversaciones/i);
+  assert.match(help, /(?:evidencia|datos) de herramientas se borra[n]? con la memoria local/i);
+  assert.match(help, /El registro de acciones se conserva aunque borres la memoria\./);
+  assert.match(help, /junto con el historial del chat de AETHER/);
+  assert.match(help, /Los ajustes y las carpetas raíz se conservan\./);
+  assert.doesNotMatch(help, /nunca el texto de tus conversaciones/i);
+  assert.equal(app.named('memory_clear').length, 0, 'reading privacy help never clears anything');
+});
+
 test('changing a switch saves all of them through Rust and shows what Rust kept', async () => {
   let kept = null;
   const app = start({ handlers: { jarvis_settings_set: ({ settings }) => (kept = { ...settings, autoKill: false }) } });
@@ -189,7 +207,7 @@ test('opening the drawer lists the remembered projects with their stored summary
   assert.match(rows[1].textContent, /Beta/);
   assert.equal(app.named('aether_history').length, 0, 'no conversation is read to draw this list');
   assert.match(app.node.textContent, /Memoria local/);
-  assert.match(app.node.textContent, /guarda metadatos y rutas de archivos, nunca el texto de tus conversaciones/i);
+  assert.match(app.node.textContent, /La memoria de proyectos guarda metadatos y rutas de archivos\./i);
 });
 
 test('forgetting one project asks for that exact key and removes only its row', async () => {
