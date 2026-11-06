@@ -18,6 +18,7 @@ pub mod git;
 pub mod integrity;
 pub mod snapshot;
 pub mod trigger;
+pub mod worker;
 
 pub use baseline::{Baseline, Entry};
 pub use git::{GitOutput, GitReader, SystemGit};
@@ -135,3 +136,5 @@ mod snapshot_tests;
 mod tests;
 #[cfg(test)]
 mod trigger_tests;
+#[cfg(test)]
+mod worker_tests;
