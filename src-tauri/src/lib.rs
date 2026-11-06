@@ -685,7 +685,11 @@ pub fn run() {
                 });
                 let receipts_memory = memory.clone();
                 let receipts_handle = app.handle().clone();
+                let verdict_notifier = notifier.clone();
                 let on_receipt: verify::scheduler::OnReceipt = Arc::new(move |_id, receipt| {
+                    // The toast of a finished turn waits for this verdict: only the verdict and a count travel, never text.
+                    let verdict = notify::Verdict::from_receipt(&receipt.verdict, receipt.exit_code, receipt.test_count, &receipt.integrity);
+                    verdict_notifier.on_verification(&receipt.session_id, &receipt.agent, Some(&receipt.project), verdict, collector::now_ms());
                     // The UI gets the stored (masked) row, never the raw one.
                     let filter = persistence::verify_receipts::ReceiptFilter { session_id: Some(&receipt.session_id), project: None };
                     if let Some(row) = receipts_memory.as_ref().and_then(|m| m.verify_receipts(filter, 1).ok()).and_then(|rows| rows.into_iter().next()) {
@@ -697,9 +701,17 @@ pub fn run() {
             if let Some(scheduler) = &started.scheduler {
                 // "verificando…" in the UI: told when a check starts and how it ended.
                 let state_handle = app.handle().clone();
+                let state_notifier = notifier.clone();
                 scheduler.set_on_state(Arc::new(move |event| {
                     let _ = state_handle.emit("verify://state", verify::runtime::state_json(event));
+                    // A job that ended without a receipt (nothing changed, or it failed before saving) is "sin verificar".
+                    if let verify::scheduler::Phase::Finished(verify::scheduler::Finish::Skipped | verify::scheduler::Finish::Failed) = &event.phase {
+                        state_notifier.on_verification(&event.session_id, "", Some(&event.project), notify::Verdict::Unverified, collector::now_ms());
+                    }
                 }));
+                // Only a project that can really be verified holds its "terminó" toast for the verdict.
+                let enabled_config = started.config.clone();
+                notifier.set_verifier(Arc::new(move |project: &str| enabled_config.enabled(project)));
             }
             let verify = started.verify.clone();
             let verify_config = started.config.clone();
