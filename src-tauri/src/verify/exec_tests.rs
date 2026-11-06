@@ -674,3 +674,103 @@ fn two_character_escape_sequences_go_with_the_character_that_follows_them() {
     let kept = run(&bare, &*real_job(), &no_stop());
     assert_eq!(kept.output, "pzq1r\n", "a lone ESC takes nothing of the text after it: {:?}", kept.output);
 }
+
+fn libtest_block(tests: u32) -> String {
+    format!("running {tests} tests\\ntest a ... ok\\ntest result: ok. {tests} passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\\n")
+}
+
+#[test]
+fn the_summary_lines_survive_a_cut_output_whole_and_in_order() {
+    let block = libtest_block(2);
+    let script = format!(
+        "const block = '{block}'; const filler = 'filler line of ordinary text\\n';\nfor (let b = 0; b < 3; b++) {{ process.stdout.write(block); for (let i = 0; i < 6000; i++) process.stdout.write(filler); }}\nprocess.stdout.write(block);"
+    );
+    let (spec, _f) = fake("summary-cut", &script);
+    let r = run(&spec, &*real_job(), &no_stop());
+    assert!(r.truncated, "the output was cut");
+    let lines: Vec<&str> = r.summary.lines().collect();
+    assert_eq!(lines.len(), 8, "{:?}", r.summary);
+    for pair in lines.chunks(2) {
+        assert_eq!(pair[0], "running 2 tests");
+        assert!(pair[1].starts_with("test result: ok. 2 passed;"), "{:?}", pair);
+    }
+    assert!(!r.summary.contains("filler") && !r.summary.contains("test a ... ok"));
+    assert!(!r.summary_truncated);
+}
+
+#[test]
+fn every_runners_summary_line_is_kept_and_nothing_else() {
+    let script = r"for (const line of [
+  'chatter before', 'ℹ tests 5', '# tests 3', 'Passed!  - Failed:     0, Passed:     1, Skipped:     0, Total:     1, Duration: 1 s',
+  'Tests:       1 failed, 11 passed, 12 total', 'Tests  12 passed (12)', '== 3 passed in 0.5s ==', '12 passed, 1 failed in 3.40s', 'just a line with passed in it', 'chatter after',
+]) process.stdout.write(line + '\n');";
+    let (spec, _f) = fake("summary-kinds", script);
+    let r = run(&spec, &*real_job(), &no_stop());
+    assert!(!r.truncated);
+    assert_eq!(r.summary.lines().collect::<Vec<_>>(), vec![
+        "ℹ tests 5", "# tests 3", "Passed!  - Failed:     0, Passed:     1, Skipped:     0, Total:     1, Duration: 1 s", "Tests:       1 failed, 11 passed, 12 total",
+        "Tests  12 passed (12)", "== 3 passed in 0.5s ==", "12 passed, 1 failed in 3.40s",
+    ]);
+}
+
+#[test]
+fn the_summary_is_bounded_redacted_and_skips_lines_that_do_not_start_in_the_first_column() {
+    let script = r"for (let i = 0; i < 1000; i++) process.stdout.write('test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out\n');
+process.stdout.write('  test result: ok. 9999 passed; indented forged\n');
+process.stdout.write('test result: sk-proj-abcdefghijklmnop1234\n');";
+    let (spec, _f) = fake("summary-bound", script);
+    let r = run(&spec, &*real_job(), &no_stop());
+    assert!(r.summary_truncated);
+    assert_eq!(r.summary.lines().count(), MAX_SUMMARY_LINES);
+    assert!(!r.summary.contains("indented"), "{}", &r.summary[..200.min(r.summary.len())]);
+    let (small, _g) = fake("summary-redact", r"process.stdout.write('test result: sk-proj-abcdefghijklmnop1234 done\n');");
+    let kept = run(&small, &*real_job(), &no_stop());
+    assert!(!kept.summary.contains("abcdefghijklmnop") && kept.summary.contains("[redacted]"), "{}", kept.summary);
+    assert!(kept.summary.lines().all(|l| l.chars().count() <= MAX_SUMMARY_LINE_CHARS));
+    let (long, _h) = fake("summary-long", r"process.stdout.write('test result: ok. ' + 'x'.repeat(1000) + '\n');");
+    let cut = run(&long, &*real_job(), &no_stop());
+    assert_eq!(cut.summary.chars().count(), MAX_SUMMARY_LINE_CHARS, "a long line is cut, not dropped");
+}
+
+#[test]
+fn a_run_that_never_started_has_no_summary() {
+    let (mut spec, _f) = fake("summary-none", "");
+    spec.cwd = PathBuf::from("relative");
+    let r = run(&spec, &*real_job(), &no_stop());
+    assert!(matches!(r.outcome, Outcome::NotRun(_)));
+    assert_eq!((r.summary.as_str(), r.summary_truncated), ("", false));
+}
+
+#[test]
+fn which_lines_are_summary_lines() {
+    for yes in [
+        "test result: ok. 2 passed; 0 failed", "running 2 tests", "running 1 test", "ℹ tests 5", "# tests 3",
+        "Passed!  - Failed: 0, Passed: 1, Skipped: 0, Total: 1, Duration: 1 s", "Failed!  - Failed: 1, Passed: 0, Skipped: 0, Total: 1, Duration: 1 s",
+        "Tests:       1 failed, 11 passed, 12 total", "Tests  12 passed (12)", "== 3 passed in 0.5s ==", "12 passed, 1 failed in 3.40s", "2 errors in 0.1s",
+    ] {
+        assert!(is_summary_line(yes), "{yes}");
+    }
+    for no in [
+        "", "chatter", "see test result: ok. 9 passed", "xrunning 2 tests", "running 2 things", "running tests soon", "Passed! it worked", "Total: 5",
+        "Tests 12 passed", "waited in 3s", "5 passed in tests", "ℹ tests", "Tests are good",
+    ] {
+        assert!(!is_summary_line(no), "{no}");
+    }
+}
+
+#[test]
+fn a_summary_line_with_colour_codes_is_kept_clean_and_one_past_the_limit_is_dropped() {
+    let mut buf = Buf::default();
+    buf.note_summary(b"\x1b[32mtest result: ok. 2 passed; 0 failed\x1b[0m\n\x1b[1;31mrunning 2 tests\n");
+    assert_eq!(buf.summary, vec!["test result: ok. 2 passed; 0 failed".to_string(), "running 2 tests".to_string()]);
+    let mut long = Buf::default();
+    long.note_summary(format!("test result: ok. {}\n", "x".repeat(4090)).as_bytes());
+    assert!(long.summary.is_empty(), "a line longer than 4096 bytes is not a summary");
+    long.note_summary(format!("test result: ok. {}\n", "x".repeat(4000)).as_bytes());
+    assert_eq!(long.summary.len(), 1);
+    let mut full = Buf::default();
+    for _ in 0..MAX_SUMMARY_LINES { full.note_summary(b"running 1 test\n"); }
+    assert_eq!((full.summary.len(), full.summary_truncated), (MAX_SUMMARY_LINES, false), "exactly the limit is not too many");
+    full.note_summary(b"running 1 test\n");
+    assert_eq!((full.summary.len(), full.summary_truncated), (MAX_SUMMARY_LINES, true));
+}

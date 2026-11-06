@@ -31,6 +31,9 @@ pub const MAX_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 /// Output kept from the start and from the end of a run, in bytes, before redaction.
 pub const HEAD_BYTES: usize = 8 * 1024;
 pub const TAIL_BYTES: usize = 56 * 1024;
+/// Summary lines kept, and the most of one: a run that writes more has them cut and says so.
+pub const MAX_SUMMARY_LINES: usize = 400;
+pub const MAX_SUMMARY_LINE_CHARS: usize = 300;
 
 /// The variables a check may see, by name (case-insensitive on Windows). Nothing else of the app's environment passes:
 /// no API key, no token, no `NODE_OPTIONS`, no `GIT_*`.
@@ -77,6 +80,11 @@ pub struct Run {
     pub output: String,
     pub total_bytes: u64,
     pub truncated: bool,
+    /// The lines that look like a test summary (`test result: ...`, `running N tests`, `ℹ tests N`...), kept whole even when the
+    /// output was cut, one per line, redacted.
+    pub summary: String,
+    /// More summary lines were written than are kept.
+    pub summary_truncated: bool,
 }
 
 /// What keeps a process tree from outliving the run.
@@ -213,13 +221,58 @@ pub fn effective_timeout(asked: Duration) -> Duration { asked.min(MAX_TIMEOUT) }
 
 /// What the program wrote: the first bytes, the last bytes and how many there were in all.
 #[derive(Default)]
-struct Buf {
+pub(super) struct Buf {
     head: Vec<u8>,
     tail: Vec<u8>,
     total: u64,
+    pub(super) summary: Vec<String>,
+    pub(super) summary_truncated: bool,
+}
+
+/// A line that says how many tests ran, in the first column: libtest's `running N tests` and `test result:`, node's `ℹ tests N`
+/// and TAP's `# tests N`, dotnet's `Passed! ... Total: N`, jest's and vitest's `Tests ...`, pytest's `12 passed in 0.5s`.
+pub(super) fn is_summary_line(text: &str) -> bool {
+    if text.starts_with("test result:") || text.starts_with("ℹ tests ") || text.starts_with("# tests ") || text.starts_with("Tests:") {
+        return true;
+    }
+    if text.starts_with("running ") && (text.ends_with(" tests") || text.ends_with(" test")) {
+        return true;
+    }
+    if (text.contains("Passed!") || text.contains("Failed!")) && text.contains("Total:") {
+        return true;
+    }
+    if text.starts_with("Tests ") && text.ends_with(')') {
+        return true;
+    }
+    let words: Vec<&str> = text.split_whitespace().collect();
+    let counted = text.contains(" passed") || text.contains(" failed") || text.contains(" error");
+    counted && words.windows(2).any(|w| {
+        w[0] == "in" && {
+            let time = w[1].trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '.');
+            time.ends_with('s') && time.chars().next().is_some_and(|c| c.is_ascii_digit())
+        }
+    })
 }
 
 impl Buf {
+    /// Keeps the summary lines of whole lines of output, redacted and cut, up to `MAX_SUMMARY_LINES`.
+    pub(super) fn note_summary(&mut self, data: &[u8]) {
+        for line in data.split(|b| *b == b'\n') {
+            if line.len() > 4096 {
+                continue;
+            }
+            let text = plain(line);
+            if !is_summary_line(&text) {
+                continue;
+            }
+            if self.summary.len() >= MAX_SUMMARY_LINES {
+                self.summary_truncated = true;
+                return;
+            }
+            self.summary.push(crate::assistant::redact(&text).chars().take(MAX_SUMMARY_LINE_CHARS).collect());
+        }
+    }
+
     fn push(&mut self, data: &[u8]) {
         self.total += data.len() as u64;
         let room = HEAD_BYTES - self.head.len();
@@ -345,7 +398,11 @@ const MAX_PENDING_LINE: usize = 64 * 1024;
 /// Reads one pipe and hands the buffer whole lines, so that what the other pipe writes never lands in the middle of one.
 fn reader<R: Read + Send + 'static>(mut pipe: R, buf: Arc<Mutex<Buf>>) -> JoinHandle<()> {
     std::thread::spawn(move || {
-        let push = |bytes: &[u8]| buf.lock().unwrap_or_else(|p| p.into_inner()).push(bytes);
+        let push = |bytes: &[u8]| {
+            let mut buf = buf.lock().unwrap_or_else(|p| p.into_inner());
+            buf.note_summary(bytes);
+            buf.push(bytes);
+        };
         let mut chunk = [0u8; 8192];
         let mut pending: Vec<u8> = Vec::new();
         loop {
@@ -383,11 +440,11 @@ fn join_within(handle: JoinHandle<()>, limit: Duration) {
 fn finished(outcome: Outcome, started: Instant, buf: &Mutex<Buf>) -> Run {
     let buf = buf.lock().unwrap_or_else(|p| p.into_inner());
     let (output, truncated) = buf.render();
-    Run { outcome, duration_ms: started.elapsed().as_millis() as u64, output, total_bytes: buf.total, truncated }
+    Run { outcome, duration_ms: started.elapsed().as_millis() as u64, output, total_bytes: buf.total, truncated, summary: buf.summary.join("\n"), summary_truncated: buf.summary_truncated }
 }
 
 fn not_run(why: impl Into<String>) -> Run {
-    Run { outcome: Outcome::NotRun(why.into()), duration_ms: 0, output: String::new(), total_bytes: 0, truncated: false }
+    Run { outcome: Outcome::NotRun(why.into()), duration_ms: 0, output: String::new(), total_bytes: 0, truncated: false, summary: String::new(), summary_truncated: false }
 }
 
 /// Runs the program contained. Nothing is started unless the container exists and the process is inside it before it
@@ -427,7 +484,7 @@ pub fn run(spec: &Spec, new_containment: &NewContainment, stop: &AtomicBool) -> 
         .creation_flags(CREATE_NO_WINDOW | CREATE_SUSPENDED | BELOW_NORMAL_PRIORITY_CLASS);
     let mut child = match command.spawn() {
         Ok(child) => child,
-        Err(e) => return Run { outcome: Outcome::Failed(format!("no se pudo iniciar el programa ({})", e.kind())), duration_ms: 0, output: String::new(), total_bytes: 0, truncated: false },
+        Err(e) => return Run { outcome: Outcome::Failed(format!("no se pudo iniciar el programa ({})", e.kind())), duration_ms: 0, output: String::new(), total_bytes: 0, truncated: false, summary: String::new(), summary_truncated: false },
     };
     if let Err(e) = contain.assign(child.as_raw_handle()) {
         // Still suspended: it has not run anything, and it never will.
