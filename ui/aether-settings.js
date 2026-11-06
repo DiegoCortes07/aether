@@ -574,6 +574,7 @@
         const next = { project, command: str(saved && saved.command) || command, enabled: saved && typeof saved.enabled === 'boolean' ? saved.enabled : enabled,
           confirmedMs: Number(saved && saved.confirmedMs) || 0, updatedMs: Number(saved && saved.updatedMs) || 0 };
         vpConfig = [...vpConfig.filter((c) => vpKey(c.project) !== key), next];
+        vpReq += 1; // a list asked before this change is older than it: when it arrives it must not overwrite it
         st.confirm = null; st.msg = '';
         u.vpStatus.textContent = next.enabled ? 'Verificación activada' : 'Verificación desactivada';
         refreshAudit();

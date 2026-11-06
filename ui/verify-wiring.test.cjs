@@ -198,3 +198,30 @@ test('the forced run names the agent of the card, not a fixed one', async () => 
   await settle();
   assert.deepEqual(app.calls.find(([n]) => n === 'verify_run_now')[1], { sessionId: 'cx', agent: 'codex', project: PROJECT, force: true });
 });
+
+test('a card whose session worked again after its receipt says it is from an earlier turn, and a later receipt makes it current', async () => {
+  const app = await boot([prompt('root')], { receipts: [receipt({ sessionId: 'root', createdMs: T - 1000 })] });
+  assert.equal(lines(cardOf(app, 'root'))[0].dataset.state, 'passed');
+  app.emit(ev({ sessionId: 'root', project: PROJECT, kind: 'tool.start', tool: 'Bash', ts: T + 5000 }));
+  const old = lines(cardOf(app, 'root'));
+  assert.equal(old.length, 1);
+  assert.equal(old[0].dataset.state, 'stale');
+  assert.match(old[0].querySelector('.vr-text').textContent, /^Turno anterior: 412 tests · 0 archivos de test tocados/);
+  assert.ok(!old[0].textContent.includes('✔'), 'an old pass is not green');
+  app.emitTauri('verify://receipt', receipt({ sessionId: 'root', createdMs: T + 9000 }));
+  assert.equal(lines(cardOf(app, 'root'))[0].dataset.state, 'passed');
+});
+
+test('events of a sub-agent do not make the parent session receipt old', async () => {
+  const app = await boot([prompt('root')], { receipts: [receipt({ sessionId: 'root', createdMs: T - 1000 })] });
+  app.emit(ev({ sessionId: 'root', project: PROJECT, kind: 'tool.start', tool: 'Read', actorId: 'sub-1', actor: 'Explore', ts: T + 5000 }));
+  assert.equal(lines(cardOf(app, 'root'))[0].dataset.state, 'passed');
+});
+
+test('style.css colours the earlier-turn state like an unknown one, never like a pass', () => {
+  const css = readFileSync('ui/style.css', 'utf8');
+  const rules = css.match(/\.vr-line\[data-state="stale"\][^{]*\{[^}]*\}/g) || [];
+  assert.ok(rules.length > 0, 'a rule for the stale state');
+  const all = rules.join(' ');
+  assert.ok(/var\(--(amber|muted)\)/.test(all) && !all.includes('--ok'), all);
+});

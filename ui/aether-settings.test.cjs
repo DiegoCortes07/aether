@@ -1035,3 +1035,25 @@ test('verification: an answer that arrives after a newer one is ignored', async 
   await settle();
   assert.deepEqual(vpRows(app).map((r) => r.dataset.project), ['/w/New'], 'the slow, older answer did not overwrite the newer one');
 });
+
+test('verification: a list asked before a change was saved does not wipe that change when it arrives late', async () => {
+  let asked = 0;
+  let release;
+  const app = start({ handlers: {
+    memory_projects: () => PROJECTS,
+    verify_config_list: () => { asked += 1; return asked === 1 ? [] : new Promise((r) => { release = () => r([]); }); },
+    verify_config_set: ({ project, command }) => ({ project, command, enabled: true, confirmedMs: 1, updatedMs: 2 }),
+  } });
+  await app.open();
+  await app.settings.toggle(false);
+  await app.settings.toggle(true);
+  await settle();
+  assert.equal(asked, 2, 'the second list is in flight');
+  vpType(vpRow(app, '/w/Beta'), 'npm test');
+  await vpClick(vpRow(app, '/w/Beta').find('ae-vp-activate'));
+  await vpClick(vpRow(app, '/w/Beta').find('ae-vp-confirm'));
+  assert.equal(vpRow(app, '/w/Beta').find('ae-vp-state').textContent, 'Activada · npm test');
+  release();
+  await settle();
+  assert.equal(vpRow(app, '/w/Beta').find('ae-vp-state').textContent, 'Activada · npm test', 'the older list did not overwrite the saved change');
+});

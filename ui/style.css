@@ -1847,3 +1847,5 @@ body[data-view="aether"] #view { padding: 0; }
 .vr-line[data-state="unverified"] .vr-glyph { color: var(--amber); }
 .vr-line[data-state="notRun"] .vr-glyph { color: var(--amber); }
 .vr-line[data-state="running"] .vr-glyph { color: var(--muted); }
+.vr-line[data-state="stale"] { opacity: .75; }
+.vr-line[data-state="stale"] .vr-glyph { color: var(--amber); }

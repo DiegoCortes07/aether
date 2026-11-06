@@ -539,3 +539,110 @@ test('a subscriber that throws does not stop the others', async () => {
   t.c.onState({ phase: 'started', sessionId: 'q', project: 'p' });
   assert.equal(reached, 2);
 });
+
+// ---- Findings of the independent check of P2-7 ---------------------------------------------------------------------
+const work = (kind, sessionId, ts, extra = {}) => ({ kind, sessionId, ts, ...extra });
+
+test('a receipt stops reading as the verdict once its session works again, and a newer receipt brings it back', async () => {
+  const t = ctl({ receipts: [row({ id: 5, sessionId: 'a', createdMs: 1000, verdict: 'passed', testCount: 5, integrity: integ(0, 0, 0) })] });
+  await t.c.load();
+  assert.equal(t.c.viewFor('a', 'p').state, 'passed');
+  let changes = 0;
+  t.c.subscribe(() => { changes += 1; });
+  // none of these is the session going back to work after that receipt
+  for (const e of [
+    work('message', 'a', 5000), work('tool.end', 'a', 5000), work('turn.end', 'a', 5000), work('session.end', 'a', 5000), work('model.call', 'a', 5000),
+    work('prompt', 'a', 1000), work('tool.start', 'a', 900),
+    work('tool.start', 'a', 5000, { parentSessionId: 'main' }), work('tool.start', 'a', 5000, { actorId: 'sub-1' }), work('tool.start', 'a', 5000, { actor: 'Explore' }),
+    work('prompt', 'other', 5000), null, 7, 'x', { kind: 'prompt' }, { kind: 'prompt', sessionId: 'a', ts: 'late' },
+  ]) t.c.onActivity(e);
+  assert.equal(t.c.viewFor('a', 'p').state, 'passed', 'still the verdict');
+  assert.equal(changes, 0, 'and nobody was told for nothing');
+  t.c.onActivity(work('tool.start', 'a', 1001));
+  const stale = t.c.viewFor('a', 'p');
+  assert.equal(stale.state, 'stale');
+  assert.equal(stale.glyph, '◌');
+  assert.match(stale.headline, /^Turno anterior: 5 tests · 0 archivos de test tocados/);
+  assert.ok(!stale.headline.includes('✔') && !stale.glyph.includes('✔'), 'an old pass is never green');
+  assert.equal(stale.canForce, false);
+  assert.equal(changes, 1);
+  t.c.onActivity(work('prompt', 'a', 9000));
+  assert.equal(changes, 1, 'already old: nobody is told again');
+  t.c.onReceipt(row({ id: 6, sessionId: 'a', createdMs: 20000, verdict: 'failed', exitCode: 2 }));
+  assert.equal(t.c.viewFor('a', 'p').state, 'failed', 'a receipt made after the work is current');
+});
+
+test('each resuming kind makes the receipt old, however the work arrived relative to the receipt', async () => {
+  for (const kind of ['prompt', 'tool.start', 'subagent.start', 'permission.request']) {
+    const t = ctl({ receipts: [] });
+    t.c.onActivity(work(kind, 's', 5000)); // the work is known before the receipt is
+    t.c.onReceipt(row({ id: 1, sessionId: 's', createdMs: 4000, verdict: 'passed', integrity: integ() }));
+    assert.equal(t.c.viewFor('s', 'p').state, 'stale', kind);
+    t.c.onReceipt(row({ id: 2, sessionId: 's', createdMs: 6000, verdict: 'passed', integrity: integ() }));
+    assert.equal(t.c.viewFor('s', 'p').state, 'passed', `${kind}: a receipt after the work is current`);
+  }
+});
+
+test('an old receipt that was not green stays what it was, only marked as from an earlier turn', async () => {
+  const t = ctl({ receipts: [row({ id: 3, sessionId: 'f', createdMs: 100, verdict: 'failed', exitCode: 4 })] });
+  await t.c.load();
+  t.c.onActivity(work('prompt', 'f', 200));
+  const v = t.c.viewFor('f', 'p');
+  assert.equal(v.state, 'stale');
+  assert.equal(v.headline, 'Turno anterior: La verificación falló (exit 4)');
+  assert.equal(t.c.viewFor('nobody', 'p'), null);
+});
+
+test('the running view wins over an old receipt and the memory of work is bounded', async () => {
+  const t = ctl({ receipts: [row({ id: 1, sessionId: 'r', createdMs: 100, verdict: 'passed', integrity: integ() })] });
+  await t.c.load();
+  t.c.onActivity(work('prompt', 'r', 200));
+  t.c.onState({ phase: 'started', sessionId: 'r', project: 'p' });
+  assert.equal(t.c.viewFor('r', 'p').state, 'running');
+  for (let i = 0; i < 2000; i++) t.c.onActivity(work('prompt', `s${i}`, 300));
+  t.c.onReceipt(row({ id: 9, sessionId: 's0', createdMs: 100, verdict: 'passed', integrity: integ() }));
+  assert.ok(['passed', 'stale'].includes(t.c.viewFor('s0', 'p').state), 'forgetting the oldest work only ever errs towards green for very old sessions, never throws');
+});
+
+test('a check that finished while load() was still asking is not left running', async () => {
+  let release;
+  const gate = new Promise((r) => { release = r; });
+  const call = async (name) => (name === 'verify_receipts_list' ? [] : name === 'verify_running' ? gate.then(() => ({ sessionId: 's', project: 'p' })) : null);
+  const c = VR.createController({ call });
+  const loading = c.load();
+  await settle();
+  c.onState({ phase: 'started', sessionId: 's', project: 'p' });
+  c.onState({ phase: 'finished', sessionId: 's', project: 'p', outcome: 'skipped' });
+  release();
+  await loading;
+  assert.equal(c.viewFor('s', 'p'), null, 'the finished event is newer than the answer of load');
+  const other = VR.createController({ call: async (name) => (name === 'verify_running' ? { sessionId: 'z', project: 'p' } : []) });
+  await other.load();
+  assert.equal(other.viewFor('z', 'p').state, 'running', 'without a later event the running check is shown');
+});
+
+test('events that arrive out of order never make an old receipt look current again', async () => {
+  const t = ctl({ receipts: [row({ id: 1, sessionId: 'o', createdMs: 1000, verdict: 'passed', integrity: integ() })] });
+  await t.c.load();
+  t.c.onActivity(work('tool.start', 'o', 3000));
+  assert.equal(t.c.viewFor('o', 'p').state, 'stale');
+  t.c.onActivity(work('prompt', 'o', 1500)); // an older event, delivered late
+  t.c.onActivity(work('prompt', 'o', 500));
+  assert.equal(t.c.viewFor('o', 'p').state, 'stale');
+});
+
+test('an earlier-turn view keeps what the receipt said (the reason) and never offers to run again', async () => {
+  const t = ctl({ receipts: [
+    row({ id: 1, sessionId: 'f', createdMs: 100, verdict: 'failed', exitCode: 2, excerpt: 'assertion failed in a.test.js' }),
+    row({ id: 2, sessionId: 'n', createdMs: 100, verdict: 'not_run', exitCode: null, integrity: '', testCount: null, excerpt: 'entradas de verificación modificadas: build.rs' }),
+  ] });
+  await t.c.load();
+  assert.equal(t.c.viewFor('n', 'p').canForce, true, 'current: the user can force it');
+  t.c.onActivity(work('prompt', 'f', 200));
+  t.c.onActivity(work('prompt', 'n', 200));
+  assert.equal(t.c.viewFor('f', 'p').detail, 'assertion failed in a.test.js');
+  const old = t.c.viewFor('n', 'p');
+  assert.equal(old.state, 'stale');
+  assert.equal(old.canForce, false, 'the receipt is about a turn that is over: forcing it would verify the wrong thing');
+  assert.match(old.headline, /^Turno anterior: No ejecutado: entradas de verificación modificadas: build\.rs$/);
+});

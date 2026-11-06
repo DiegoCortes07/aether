@@ -13,6 +13,8 @@
   const PARTIAL_PREFIX = 'copia parcial';
   const FORCE_ERROR = 'No se pudo ejecutar la verificación.';
   const VERDICTS = ['passed', 'failed', 'not_run', 'unavailable', 'timeout'];
+  const MAX_REMEMBERED = 1000;
+  const RESUMING = new Set(['prompt', 'tool.start', 'subagent.start', 'permission.request']);
   const OUTSIDE = 'fuera de los eventos de esta sesión (¿tú u otro agente?)';
 
   const isObject = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
@@ -65,6 +67,8 @@
   const view = (state, glyph, headline, detail, canForce) => ({ state, glyph, headline, detail: detail || '', canForce: !!canForce });
   const unreadable = () => view('unverified', '?', 'Sin verificar: recibo ilegible', '', false);
   const runningView = () => view('running', '…', 'verificando…', '', false);
+  // The same words, from an earlier turn, and without the check mark: an old pass must not read as the current state.
+  const staleView = (v) => view('stale', '◌', `Turno anterior: ${String(v.headline).replace(/\s*\u2714\ufe0f?/g, '')}`, v.detail, false);
 
   function describePassed(row, excerpt) {
     const integrity = parseIntegrity(row.integrity);
@@ -125,6 +129,17 @@
     const running = new Set();
     const failedBeforeSave = new Set();
     const listeners = new Set();
+    // The session's latest event that put it back to work, and the order in which state events arrived (both bounded).
+    const lastWork = new Map();
+    const lastState = new Map();
+    let stateSeq = 0;
+    const remember = (map, key, value) => {
+      map.delete(key);
+      map.set(key, value);
+      if (map.size > MAX_REMEMBERED) map.delete(map.keys().next().value);
+    };
+    // A receipt is about a turn: once its session works again, it is the verdict of an earlier turn, never a current one.
+    const isOld = (sessionId, cur) => (lastWork.has(sessionId) ? lastWork.get(sessionId) : -Infinity) > cur.createdMs;
 
     function notify() {
       for (const fn of [...listeners]) { try { fn(); } catch (_) { /* a listener must not break the others */ } }
@@ -145,20 +160,36 @@
     return {
       async load() {
         let changed = false;
+        const startedAt = stateSeq;
         try {
           const rows = await call('verify_receipts_list', { limit: 50 });
           if (Array.isArray(rows)) for (const r of rows) if (accept(r)) changed = true;
         } catch (_) { /* nothing stored yet is a valid state */ }
         try {
           const r = await call('verify_running', {});
-          if (isObject(r) && isText(r.sessionId) && !running.has(r.sessionId)) { running.add(r.sessionId); changed = true; }
+          // An event that arrived while we were asking is newer than the answer: the check may already be over.
+          if (isObject(r) && isText(r.sessionId) && !running.has(r.sessionId) && !((lastState.get(r.sessionId) || 0) > startedAt)) { running.add(r.sessionId); changed = true; }
         } catch (_) { /* unknown means not running */ }
         if (changed) notify();
       },
       onReceipt(row) { if (accept(row)) notify(); },
+      // A root session going back to work (not a sub-agent, not the end of a turn) after a receipt makes that receipt old.
+      onActivity(event) {
+        if (!isObject(event) || !RESUMING.has(event.kind) || !isText(event.sessionId)) return;
+        if (event.parentSessionId || event.actorId || event.actor) return;
+        const ts = num(event.ts);
+        if (ts === null) return;
+        if (lastWork.has(event.sessionId) && lastWork.get(event.sessionId) >= ts) return;
+        const cur = latest.get(event.sessionId);
+        const wasOld = cur ? isOld(event.sessionId, cur) : false;
+        remember(lastWork, event.sessionId, ts);
+        if (cur && !wasOld && isOld(event.sessionId, cur)) notify();
+      },
       onState(event) {
         if (!isObject(event) || !isText(event.sessionId)) return;
         const id = event.sessionId;
+        if (event.phase !== 'started' && event.phase !== 'finished') return;
+        remember(lastState, id, ++stateSeq);
         if (event.phase === 'started') {
           running.add(id);
           failedBeforeSave.delete(id);
@@ -173,7 +204,8 @@
         if (running.has(sessionId)) return runningView();
         if (failedBeforeSave.has(sessionId)) return view('unverified', '?', 'Sin verificar: la verificación falló antes de guardarse', '', false);
         const cur = latest.get(sessionId);
-        return cur ? { ...cur.view } : null;
+        if (!cur) return null;
+        return isOld(sessionId, cur) ? staleView(cur.view) : { ...cur.view };
       },
       subscribe(fn) {
         if (typeof fn !== 'function') return () => {};

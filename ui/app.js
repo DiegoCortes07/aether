@@ -19,6 +19,8 @@
   };
   const SOURCE_NAME = { 'gentle-shell': 'Gentle Shell' };
   const MAX_FEED = 300;
+  // The verification receipt controller (ui/verify-receipt.js); null until it is created, or when the module/bridge is missing.
+  let verifyReceipts = null;
   const STALE_MS = 15 * 60 * 1000; // a session silent this long is shown as idle
 
   // ===== helpers ================================================================
@@ -576,6 +578,8 @@
   function ingest(ev) {
     if (seen.has(ev.id)) return; // can arrive both live and in the initial snapshot
     seen.add(ev.id);
+    // A receipt is the verdict of a turn: any work after it (live or from the history) makes it an earlier turn's.
+    if (verifyReceipts) verifyReceipts.onActivity(ev);
     const a = store.get(ev.agent);
     if (!a) return;
     if (ev.agent === 'deepseek' && ev.kind === 'model.call' && ev.status !== 'pending') deepseek.touch();
@@ -2319,7 +2323,7 @@
   }
 
   // The verification receipt line of each session card (ui/verify-receipt.js); Rust runs the check and saves the receipt.
-  const verifyReceipts = window.VerifyReceipt && tauri ? window.VerifyReceipt.createController({ call: (name, args) => tauri.core.invoke(name, args) }) : null;
+  verifyReceipts = window.VerifyReceipt && tauri ? window.VerifyReceipt.createController({ call: (name, args) => tauri.core.invoke(name, args) }) : null;
   if (verifyReceipts) verifyReceipts.subscribe(() => schedule());
 
   // ===== view: AETHER (the assistant's own screen; see ui/aether.js) =============================
