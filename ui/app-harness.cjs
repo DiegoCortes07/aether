@@ -52,7 +52,7 @@ class Node {
 async function startApp({ events = [], view = 'thread', now = Date.now(), store = {}, spend = null, balance = null, usage = [], aether = false, commands = {} } = {}) {
   const calls = [];
   const captured = {};
-  const ids = Object.fromEntries(['view', 'usage', 'usage-pop', 'theme', 'pause', 'clear', 'collector'].map((id) => [id, new Node()]));
+  const ids = Object.fromEntries(['view', 'usage', 'usage-pop', 'theme', 'pause', 'clear', 'collector', 'away-slot'].map((id) => [id, new Node()]));
   const listeners = new Map(); const timers = [];
   const docHandlers = {}; const counts = { update: 0 };
   const viewButtons = ['thread', 'aether'].map((name) => { const n = new Node('button'); n.dataset.view = name; return n; });
@@ -73,9 +73,9 @@ async function startApp({ events = [], view = 'thread', now = Date.now(), store 
   const sandbox = vm.createContext({
     document, window, location: { hash: '' }, console, Date: Clock,
     localStorage: { getItem: (k) => (k === 'view' ? view : store[k]), setItem: (k, v) => { store[k] = v; } },
-    matchMedia: () => ({ matches: false }), setTimeout: (fn) => { timers.push(fn); return timers.length; }, setInterval() {},
+    matchMedia: () => ({ matches: false }), setTimeout: (fn) => { timers.push(fn); return timers.length; }, clearTimeout() {}, setInterval() {},
   });
-  for (const script of ['ui/diff-view.js', 'ui/app.js']) vm.runInContext(readFileSync(script, 'utf8'), sandbox);
+  for (const script of ['ui/diff-view.js', 'ui/away-summary.js', 'ui/app.js']) vm.runInContext(readFileSync(script, 'utf8'), sandbox);
   await new Promise((resolve) => setImmediate(resolve));
   const flush = () => { while (timers.length) timers.shift()(); };
   flush();

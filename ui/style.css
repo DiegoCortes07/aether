@@ -1811,3 +1811,9 @@ body[data-view="aether"] #view { padding: 0; }
 /* The engine behind AETHER's answers: a quiet label next to the status, and the selector in Settings. */
 .ae-engine { font: 11.5px var(--ae-code); color: var(--ae-dim); white-space: nowrap; }
 .ae-set .ae-engine-pick { font: 12.5px var(--mono); padding: 6px 8px; border-radius: 6px; border: 1px solid var(--ae-line, var(--muted)); background: transparent; color: inherit; max-width: 100%; }
+.away { margin: .5rem 1rem; padding: .75rem 1rem; background: var(--sheet); color: var(--ink); border: 1px solid var(--rule); }
+.away[hidden] { display: none; }
+.away-title { margin: 0 0 .5rem; font-size: 1rem; }
+.away-row { margin-bottom: .5rem; }
+.away-evidence, .away-line { opacity: .8; overflow-wrap: anywhere; }
+.away-ok { margin-top: .5rem; }

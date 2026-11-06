@@ -2300,6 +2300,15 @@
   // The drawer that shows what a session changed in one file (ui/diff-view.js); Rust computes the diff.
   const diffView = window.DiffView && tauri ? window.DiffView.create({ el, call: (name, args) => tauri.core.invoke(name, args) }) : null;
 
+  // «Mientras no estabas» (ui/away-summary.js): Rust decides the rows; the panel sits above the main view.
+  const awaySummary = window.AwaySummary && tauri ? window.AwaySummary.create({ el, call: (name, args) => tauri.core.invoke(name, args) }) : null;
+  const awaySlot = $('away-slot');
+  if (awaySummary && awaySlot) awaySlot.append(awaySummary.node);
+  if (awaySummary) {
+    awaySummary.onVisibility(!document.hidden);
+    document.addEventListener('visibilitychange', () => awaySummary.onVisibility(!document.hidden));
+  }
+
   // ===== view: AETHER (the assistant's own screen; see ui/aether.js) =============================
   function aetherSessions() {
     const out = [];
