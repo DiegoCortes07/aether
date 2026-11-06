@@ -325,14 +325,162 @@ fn the_same_open_alert_announced_twice_gives_one_toast() {
 }
 
 #[test]
-fn only_the_blocked_alert_is_wired_in_this_task() {
+fn file_collision_and_stalled_session_never_notify() {
     let fake = Fake::new();
     let n = notifier(&fake);
-    for kind in [AlertKind::ExecutionLoop, AlertKind::StalledSession, AlertKind::FileCollision] {
+    for kind in [AlertKind::StalledSession, AlertKind::FileCollision] {
         n.on_alert(&alert(kind, AlertState::Open, "s1"), T0);
     }
     assert_eq!(n.tick(T0 + GRACE_MS), 0);
     assert!(fake.shown().is_empty());
+}
+
+// ---- the three critical events through the notifier ------------------------------------------------------------
+
+use crate::model::{Agent, Kind};
+use crate::usage::UsageWindow;
+
+const PROJECT: &str = "C:\\Users\\diego\\secret\\proj";
+
+fn event(session: &str, ts: u64, kind: Kind, tool: Option<&str>) -> AgentEvent {
+    let mut e = AgentEvent::new(Agent::Claude, session, ts, kind);
+    e.project = Some(PROJECT.into());
+    e.tool = tool.map(str::to_string);
+    e
+}
+
+/// A root turn that edits a file and ends at `T0`, all seen at `now = T0`.
+fn finish_a_turn(n: &Notifier, session: &str) {
+    n.on_event(&event(session, T0 - 5_000, Kind::Prompt, None), T0);
+    n.on_event(&event(session, T0 - 3_000, Kind::ToolStart, Some("Edit")), T0);
+    n.on_event(&event(session, T0, Kind::TurnEnd, None), T0);
+}
+
+fn quota(percent: f64, updated_ms: u64) -> PlanUsage {
+    PlanUsage {
+        agent: Agent::Claude,
+        plan: None,
+        windows: vec![UsageWindow { label: "5 hours".into(), used_percent: percent, window_mins: Some(300), resets_at: Some(T0 + HOUR_MS) }],
+        updated_ms,
+        source: "test".into(),
+    }
+}
+
+#[test]
+fn a_finished_turn_becomes_one_toast_after_its_grace_and_is_audited() {
+    let fake = Fake::new();
+    let n = notifier(&fake);
+    finish_a_turn(&n, "s1");
+    assert_eq!(n.tick(T0 + GRACE_MS - 1), 0, "not yet");
+    assert_eq!(n.tick(T0 + GRACE_MS), 1);
+    let shown = fake.shown();
+    assert_eq!(shown.len(), 1);
+    assert_eq!((shown[0].title.as_str(), shown[0].body.as_str()), ("Claude Code - proj", PHRASE_FINISHED));
+    assert_eq!(fake.recorded(), vec![(shown[0].clone(), true)]);
+    assert_eq!(n.tick(T0 + 2 * GRACE_MS), 0, "each toast goes out once");
+}
+
+#[test]
+fn a_sub_agent_turn_end_or_a_silent_short_turn_gives_no_toast() {
+    let fake = Fake::new();
+    let n = notifier(&fake);
+    n.on_event(&event("s1", T0 - 5_000, Kind::Prompt, None), T0);
+    n.on_event(&event("s1", T0 - 3_000, Kind::ToolStart, Some("Edit")), T0);
+    let mut sub = event("s1", T0, Kind::TurnEnd, None);
+    sub.actor = Some("Explore".into());
+    n.on_event(&sub, T0);
+    n.on_event(&event("s2", T0 - 5_000, Kind::Prompt, None), T0);
+    n.on_event(&event("s2", T0 - 3_000, Kind::ToolStart, Some("Read")), T0);
+    n.on_event(&event("s2", T0, Kind::TurnEnd, None), T0);
+    assert_eq!(n.tick(T0 + GRACE_MS), 0);
+    assert!(fake.shown().is_empty() && fake.recorded().is_empty());
+}
+
+#[test]
+fn a_replayed_turn_gives_no_toast() {
+    let fake = Fake::new();
+    let n = notifier(&fake);
+    let now = T0 + FRESH_MS + 1;
+    n.on_event(&event("s1", T0 - 5_000, Kind::Prompt, None), now);
+    n.on_event(&event("s1", T0 - 3_000, Kind::ToolStart, Some("Edit")), now);
+    n.on_event(&event("s1", T0, Kind::TurnEnd, None), now);
+    assert_eq!(n.tick(now + GRACE_MS), 0);
+}
+
+#[test]
+fn a_loop_alert_becomes_a_red_toast_and_resolving_it_before_the_grace_cancels_it() {
+    let fake = Fake::new();
+    let n = notifier(&fake);
+    n.on_alert(&alert(AlertKind::ExecutionLoop, AlertState::Open, "s1"), T0);
+    assert_eq!(n.tick(T0 + GRACE_MS - 1), 0, "not yet");
+    assert_eq!(n.tick(T0 + GRACE_MS), 1);
+    let shown = fake.shown();
+    assert_eq!((shown[0].title.as_str(), shown[0].body.as_str()), ("Claude Code - proj", PHRASE_RED));
+
+    n.on_alert(&alert(AlertKind::ExecutionLoop, AlertState::Open, "s2"), T0 + 10_000);
+    n.on_alert(&alert(AlertKind::ExecutionLoop, AlertState::Resolved, "s2"), T0 + 11_000);
+    assert_eq!(n.tick(T0 + 10_000 + GRACE_MS), 0, "resolved before its grace");
+    assert_eq!(fake.shown().len(), 1);
+}
+
+#[test]
+fn a_nearly_spent_quota_becomes_one_red_toast_without_a_folder() {
+    let fake = Fake::new();
+    let n = notifier(&fake);
+    n.on_usage(&quota(95.0, T0), T0);
+    assert_eq!(n.tick(T0 + GRACE_MS), 1);
+    let shown = fake.shown();
+    assert_eq!((shown[0].title.as_str(), shown[0].body.as_str()), ("Claude Code", PHRASE_RED));
+    assert_eq!(fake.recorded(), vec![(shown[0].clone(), true)]);
+
+    n.on_usage(&quota(95.0, T0 + 1_000), T0 + 1_000);
+    n.on_usage(&quota(96.0, T0 + 2_000), T0 + 2_000);
+    assert_eq!(n.tick(T0 + 2 * GRACE_MS), 0, "the same period announces once");
+    assert_eq!(fake.shown().len(), 1);
+}
+
+#[test]
+fn a_quota_below_the_threshold_or_stale_gives_no_toast() {
+    let fake = Fake::new();
+    let n = notifier(&fake);
+    n.on_usage(&quota(85.0, T0), T0);
+    n.on_usage(&quota(f64::NAN, T0), T0);
+    n.on_usage(&quota(99.0, T0 - QUOTA_FRESH_MS - 1), T0);
+    assert_eq!(n.tick(T0 + GRACE_MS), 0);
+    assert!(fake.shown().is_empty() && fake.recorded().is_empty());
+}
+
+#[test]
+fn blocked_finished_and_quota_share_one_hourly_budget() {
+    let fake = Fake::new();
+    let n = Notifier::new(settings(2), fake.clone() as Arc<dyn Surface>);
+    n.on_alert(&blocked(AlertState::Open, "s1"), T0);
+    finish_a_turn(&n, "s2");
+    n.on_usage(&quota(95.0, T0), T0);
+    assert_eq!(n.tick(T0 + GRACE_MS), 2, "two of the three");
+    assert!(fake.shown().iter().all(|t| t.grouped == 0), "{:?}", fake.shown());
+
+    n.on_alert(&blocked(AlertState::Open, "s3"), T0 + HOUR_MS);
+    assert_eq!(n.tick(T0 + HOUR_MS + GRACE_MS + 1), 1);
+    let last = fake.shown().pop().unwrap();
+    assert_eq!(last.grouped, 1, "the third notice is folded into the next toast");
+    assert_eq!(last.body, format!("{PHRASE_BLOCKED} (+1 más)"));
+}
+
+#[test]
+fn no_toast_carries_a_subject_a_command_a_path_or_the_quota_percentage() {
+    let fake = Fake::new();
+    let n = Notifier::new(settings(10), fake.clone() as Arc<dyn Surface>);
+    n.on_alert(&alert(AlertKind::ExecutionLoop, AlertState::Open, "s1"), T0);
+    finish_a_turn(&n, "s2");
+    n.on_usage(&quota(95.0, T0), T0);
+    assert_eq!(n.tick(T0 + GRACE_MS), 3);
+    let all = format!("{:?}", fake.shown()) + &format!("{:?}", fake.recorded());
+    assert!(all.contains("proj"), "{all}");
+    for forbidden in ["rm -rf", "curl", "evil", "secret", "C:", "stuff", "95", "%"] {
+        assert!(!all.contains(forbidden), "{forbidden} leaked into {all}");
+    }
+    assert!(!all.contains("\\\\"), "no path separator survives: {all}");
 }
 
 #[test]
@@ -409,4 +557,51 @@ fn a_panic_inside_the_surface_is_contained_and_later_alerts_still_notify() {
     fake.panic_on_show.store(false, Ordering::SeqCst);
     n.on_alert(&blocked(AlertState::Open, "s2"), T0 + 10_000);
     assert_eq!(n.tick_safely(T0 + 10_000 + GRACE_MS), 1, "the notifier is still alive");
+}
+
+#[test]
+fn routine_finished_toasts_cannot_starve_a_blocked_or_red_one() {
+    let fake = Fake::new();
+    let n = Notifier::new(settings(2), fake.clone() as Arc<dyn Surface>);
+    for session in ["s1", "s2", "s3"] { finish_a_turn(&n, session); }
+    n.on_alert(&blocked(AlertState::Open, "s9"), T0);
+    n.on_usage(&quota(95.0, T0), T0);
+    n.tick(T0 + GRACE_MS);
+    let shown = fake.shown();
+    assert_eq!(shown.len(), 2, "the budget is 2: {shown:?}");
+    assert!(shown.iter().any(|t| t.body.starts_with(PHRASE_BLOCKED)), "the block got through: {shown:?}");
+    assert_eq!(shown.iter().filter(|t| t.body.starts_with(PHRASE_FINISHED)).count(), 1, "only one routine toast: {shown:?}");
+}
+
+#[test]
+fn finished_toasts_keep_slots_free_for_urgent_ones_at_every_budget() {
+    for (per_hour, finished_allowed) in [(1u32, 0usize), (2, 1), (3, 2), (6, 4), (60, 40)] {
+        let fake = Fake::new();
+        let n = Notifier::new(settings(per_hour), fake.clone() as Arc<dyn Surface>);
+        for i in 0..70 { finish_a_turn(&n, &format!("f{i}")); }
+        n.tick(T0 + GRACE_MS);
+        let shown = fake.shown();
+        assert_eq!(shown.len(), finished_allowed, "per_hour {per_hour}: {shown:?}");
+    }
+}
+
+#[test]
+fn the_notifier_does_not_depend_on_the_autonomy_switches() {
+    use crate::persistence::{AutonomySettings, Memory};
+    let everything_on = AutonomySettings { enabled: true, auto_message: true, auto_spawn: true, auto_kill: true, auto_create: true, ..Default::default() };
+    let run = |autonomy: AutonomySettings| {
+        let memory = Memory::open_in_memory().unwrap();
+        memory.set_settings(&autonomy, 1).unwrap();
+        let fake = Fake::new();
+        let n = Notifier::new(memory.notify_settings(), fake.clone() as Arc<dyn Surface>);
+        n.on_alert(&blocked(AlertState::Open, "s1"), T0);
+        finish_a_turn(&n, "s2");
+        n.on_usage(&quota(95.0, T0), T0);
+        n.tick(T0 + GRACE_MS);
+        fake.shown().into_iter().map(|t| (t.title, t.body)).collect::<Vec<_>>()
+    };
+    let off = run(AutonomySettings::default());
+    let on = run(everything_on);
+    assert_eq!(off.len(), 3, "{off:?}");
+    assert_eq!(off, on, "the same toasts whatever the autonomy switches say");
 }

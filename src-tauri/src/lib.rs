@@ -428,6 +428,12 @@ fn notify_get(state: tauri::State<AppState>) -> persistence::NotifySettings {
     state.memory.as_ref().map(|m| m.notify_settings()).unwrap_or_default()
 }
 
+/// Which notices each agent can really give (what is wired for it), so the window can say what it will never tell you.
+#[tauri::command]
+fn notify_coverage() -> Vec<notify::Coverage> {
+    notify::coverage()
+}
+
 /// Saves the notification choice (audited, per hour clamped to 1..60) and applies it right away.
 #[tauri::command]
 fn notify_set(settings: persistence::NotifySettings, state: tauri::State<AppState>) -> Result<persistence::NotifySettings, String> {
@@ -573,6 +579,8 @@ pub fn run() {
                 tick_notifier.tick_safely(collector::now_ms());
             });
             let alert_notifier = notifier.clone();
+            let event_notifier = notifier.clone();
+            let usage_notifier = notifier.clone();
             // Anomaly rules run in plain Rust on every live event (no model, no tokens).
             let alert_handle = app.handle().clone();
             // Filled once the assistant exists: the monitor starts first so no event is missed.
@@ -588,6 +596,7 @@ pub fn run() {
             let watched = monitor.clone();
             let sink = event_sink(store.clone(), Arc::new(move |event| {
                 watched.observe(&event);
+                event_notifier.on_event(&event, collector::now_ms());
                 if let Some(m) = &observed { m.observe(&event); }
                 let _ = handle.emit("agent-event", event);
             }));
@@ -605,6 +614,7 @@ pub fn run() {
             let usage_store = usage.clone();
             let usage_sink: UsageSink = Arc::new(move |u: PlanUsage| {
                 usage_store.set(u.clone());
+                usage_notifier.on_usage(&u, collector::now_ms());
                 let _ = usage_handle.emit("usage-update", u);
             });
 
@@ -787,6 +797,7 @@ pub fn run() {
             residency_set,
             notify_get,
             notify_set,
+            notify_coverage,
             memory_get_project,
             memory_projects,
             memory_forget_project,

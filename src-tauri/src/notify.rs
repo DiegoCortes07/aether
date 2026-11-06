@@ -4,7 +4,9 @@ use std::collections::{HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
 
 use crate::monitor::{Alert, AlertKind, AlertState};
+use crate::model::AgentEvent;
 use crate::persistence::NotifySettings;
+use crate::usage::PlanUsage;
 
 /// An offered notice waits this long before it may show.
 pub const GRACE_MS: u64 = 3_000;
@@ -75,7 +77,7 @@ pub struct Policy {
     /// Ids offered and not resolved yet, whether pending, shown or dropped.
     remembered: HashSet<String>,
     /// When the toasts of the last hour were shown.
-    shown: VecDeque<u64>,
+    shown: VecDeque<(u64, NoticeKind)>,
     /// Notices held back by the budget since the last toast.
     folded: u32,
 }
@@ -115,11 +117,16 @@ impl Policy {
             if !self.settings.enabled || view.in_view || now_ms < view.muted_until_ms {
                 continue;
             }
-            while self.shown.front().is_some_and(|t| now_ms.saturating_sub(*t) >= HOUR_MS) {
+            while self.shown.front().is_some_and(|(t, _)| now_ms.saturating_sub(*t) >= HOUR_MS) {
                 self.shown.pop_front();
             }
-            if self.shown.len() < self.settings.per_hour as usize {
-                self.shown.push_back(now_ms);
+            // Routine "finished" toasts never take the last slots: a block or a red alert must always be able to get through.
+            let per_hour = self.settings.per_hour as usize;
+            let routine_cap = per_hour.saturating_sub((per_hour / 3).max(1));
+            let routine_shown = self.shown.iter().filter(|(_, kind)| *kind == NoticeKind::Finished).count();
+            let room = self.shown.len() < per_hour && (notice.kind != NoticeKind::Finished || routine_shown < routine_cap);
+            if room {
+                self.shown.push_back((now_ms, notice.kind));
                 toasts.push(notice.toast(self.folded));
                 self.folded = 0;
             } else {
@@ -143,26 +150,48 @@ pub trait Surface: Send + Sync {
     fn record(&self, toast: &Toast, shown: bool);
 }
 
-/// Turns monitor alerts into native toasts through the policy. Only the blocked-on-permission alert is wired here;
-/// the other critical events are added by the next task.
+/// Turns the critical events (blocked on permission, finished turn, loop or quota nearly spent) into native toasts
+/// through the policy.
 pub struct Notifier {
     policy: Mutex<Policy>,
+    tracker: Mutex<TurnTracker>,
     surface: Arc<dyn Surface>,
 }
 
 impl Notifier {
     pub fn new(settings: NotifySettings, surface: Arc<dyn Surface>) -> Notifier {
-        Notifier { policy: Mutex::new(Policy::new(settings)), surface }
+        Notifier { policy: Mutex::new(Policy::new(settings)), tracker: Mutex::new(TurnTracker::default()), surface }
     }
 
     pub fn set_settings(&self, settings: NotifySettings) { self.policy.lock().unwrap().set_settings(settings); }
 
     pub fn on_alert(&self, alert: &Alert, now_ms: u64) {
-        if alert.kind != AlertKind::UnattendedBlock { return; }
+        let kind = match alert.kind {
+            AlertKind::UnattendedBlock => NoticeKind::Blocked,
+            AlertKind::ExecutionLoop => NoticeKind::Red,
+            _ => return,
+        };
         let mut policy = self.policy.lock().unwrap();
         match alert.state {
-            AlertState::Open => { policy.offer(now_ms, Notice::new(&alert.id, NoticeKind::Blocked, &alert.agent, alert.project.as_deref())); }
+            AlertState::Open => { policy.offer(now_ms, Notice::new(&alert.id, kind, &alert.agent, alert.project.as_deref())); }
             AlertState::Resolved => policy.resolve(&alert.id),
+        }
+    }
+
+    /// Feeds one event to the turn tracker; a finished turn worth looking at becomes a notice.
+    pub fn on_event(&self, e: &AgentEvent, now_ms: u64) {
+        let notice = self.tracker.lock().unwrap().observe(e, now_ms);
+        if let Some(notice) = notice {
+            self.policy.lock().unwrap().offer(now_ms, notice);
+        }
+    }
+
+    /// Offers a red notice for every quota window nearly spent in a fresh snapshot.
+    pub fn on_usage(&self, u: &PlanUsage, now_ms: u64) {
+        let notices = events::quota_notices(u, now_ms);
+        let mut policy = self.policy.lock().unwrap();
+        for notice in notices {
+            policy.offer(now_ms, notice);
         }
     }
 
@@ -186,6 +215,8 @@ impl Notifier {
     }
 }
 
+mod events;
+pub use events::{agent_key, coverage, quota_notices, Coverage, Support, TurnTracker, FRESH_MS, QUOTA_FRESH_MS, QUOTA_RED_PERCENT, RELEVANT_MS};
 mod surface;
 pub use surface::TauriSurface;
 
