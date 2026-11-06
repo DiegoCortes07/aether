@@ -164,3 +164,44 @@ export function parseSeconds(text) {
 // The single-instance lock is keyed on the app identifier, not on the synthetic profile, so a running Aether of the user
 // (it holds the port) would receive that --quit.
 export function idleQuitAllowed(portOpen) { return portOpen === false; }
+
+// ---- the toast check (opt-in `--toast`) ---------------------------------------------------------------------
+export const TOAST_SESSION_ID = 'toast-smoke-session-1';
+export const TOAST_CWD = 'C:\\Users\\smoke\\work\\toastproj';
+// A command that must never reach a toast or the audit log.
+export const TOAST_SECRET_COMMAND = 'echo smoke-toast-secret-9f3';
+export const TOAST_TITLE = 'Claude Code - toastproj';
+export const TOAST_BODY = 'Está esperando tu respuesta.';
+
+// The hook body Claude Code sends when it asks for a permission (the format of docs/claude-code-hooks.json).
+export function permissionRequestPayload() {
+  return JSON.stringify({
+    hook_event_name: 'PermissionRequest',
+    session_id: TOAST_SESSION_ID,
+    cwd: TOAST_CWD,
+    tool_name: 'Bash',
+    tool_use_id: 'toolu_toast_0001',
+    tool_input: { command: TOAST_SECRET_COMMAND },
+  });
+}
+
+// Whether the `notification_sent` rows of the audit log ({execution_status, payload}) show exactly one good toast: sent, with
+// the fixed text, and with nothing of the command or the path anywhere in the row.
+export function toastVerdict(rows) {
+  const list = Array.isArray(rows) ? rows : [];
+  if (list.length === 0) return { ok: false, detail: 'ninguna fila notification_sent' };
+  if (list.length > 1) return { ok: false, detail: `${list.length} filas notification_sent (se esperaba 1)` };
+  const [row] = list;
+  if (row.execution_status !== 'ok') return { ok: false, detail: `estado ${row.execution_status}` };
+  const text = String(row.payload ?? '');
+  let payload;
+  try { payload = JSON.parse(text); } catch { return { ok: false, detail: 'payload ilegible' }; }
+  if (payload === null || typeof payload !== 'object') return { ok: false, detail: 'payload ilegible' };
+  if (payload.title !== TOAST_TITLE || payload.body !== TOAST_BODY) return { ok: false, detail: `texto inesperado: ${payload.title} / ${payload.body}` };
+  const leaks = ['smoke-toast-secret', 'echo ', 'C:', 'work\\', 'users', '\\'].filter(piece => text.toLowerCase().includes(piece.toLowerCase()));
+  if (leaks.length > 0) return { ok: false, detail: `fuga en la fila: ${leaks.join(', ')}` };
+  return { ok: true, detail: `${payload.title}: ${payload.body}` };
+}
+
+// How long the monitor waits for a permission answer before it calls the request unattended (tied to monitor.rs by a test).
+export const BLOCK_MS = 3 * 60_000;

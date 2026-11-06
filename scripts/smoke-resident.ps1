@@ -7,12 +7,16 @@
 # changes. That is why the runner refuses to start while port 47821 is taken: if your own Aether is
 # open, close it first and nothing is sent to it.
 #
-# Usage: powershell -File scripts/smoke-resident.ps1 [-NoBuild]
-param([switch]$NoBuild)
+# -Toast also checks the native notification: a permission request nobody answers must end in one toast recorded in the
+# audit log. It takes about four minutes and shows one real notification on this screen.
+#
+# Usage: powershell -File scripts/smoke-resident.ps1 [-NoBuild] [-Toast]
+param([switch]$NoBuild, [switch]$Toast)
 
 $ErrorActionPreference = 'Stop'
 Set-Location (Split-Path -Parent $PSScriptRoot)
 $arguments = @('scripts/smoke-app.mjs')
 if ($NoBuild) { $arguments += '--no-build' }
+if ($Toast) { $arguments += '--toast' }
 & node @arguments
 exit $LASTEXITCODE

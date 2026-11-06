@@ -8,7 +8,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
-  PORT, TOOL_USE_ID, SMOKE_SESSION_ID, SMOKE_PAIRS, descendants, descendantPids, visibleTauriWindow, idleQuitAllowed, cpuPercent, parseSeconds, syntheticEnv, claudeTranscript, transcriptPath, diffSnapshots, decide, exitCode,
+  PORT, TOOL_USE_ID, SMOKE_SESSION_ID, SMOKE_PAIRS, descendants, descendantPids, visibleTauriWindow, idleQuitAllowed, permissionRequestPayload, toastVerdict, BLOCK_MS, cpuPercent, parseSeconds, syntheticEnv, claudeTranscript, transcriptPath, diffSnapshots, decide, exitCode,
 } from './smoke-app.lib.mjs';
 
 const REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -27,7 +27,7 @@ const WEBVIEW2_KEYS = [
   `HKCU\\Software\\Microsoft\\EdgeUpdate\\Clients\\${WEBVIEW2_GUID}`,
 ];
 
-const HELP = `Uso: node scripts/smoke-app.mjs [--no-build] [--help]
+const HELP = `Uso: node scripts/smoke-app.mjs [--no-build] [--toast] [--help]
 
 Compila la app (cargo build --release --offline --target-dir target/smoke-build), la lanza con un perfil
 sintetico en una carpeta temporal y comprueba el digest vivo, la ausencia de CLIs externos y la residencia: cerrar la ventana la oculta (sigue vivo, bajo consumo), una segunda ejecucion reutiliza la instancia y --quit la cierra con codigo 0.
@@ -35,6 +35,8 @@ Una ventana de Aether aparece unos segundos. Resultado final: SMOKE RESULT: PASS
 (codigos de salida 0, 1, 2).
 
   --no-build   no compila; usa el exe existente de target/smoke-build
+  --toast      ademas comprueba el aviso nativo: una peticion de permiso sin responder debe acabar en un aviso
+               registrado en la auditoria (tarda unos 4 minutos y muestra una notificacion real)
   --help       muestra esta ayuda`;
 
 const sleep = (ms) => new Promise(resolve => setTimeout(resolve, ms));
@@ -217,7 +219,7 @@ async function main(state, args) {
   if (!alive()) {
     record('close-to-tray', null, `la app ya habia salido (codigo ${child.exitCode})`);
   } else {
-    await residentChecks({ child, env, root: state.root, alive, waitExit, debugPort });
+    await residentChecks({ child, env, root: state.root, alive, waitExit, debugPort, toast: args.toast, dbPath: path.join(home, 'AppData', 'Roaming', APP_ID, 'radar_memory.db') });
   }
 
   // 13 no orphan WAL
@@ -267,6 +269,49 @@ async function measureCpu(pid, ms) {
   return cpu0 === null || cpu1 === null ? null : cpuPercent(cpu1 - cpu0, (Date.now() - t0) / 1000);
 }
 
+// The `notification_sent` rows of the audit log, or null when the database cannot be read yet.
+function readToastRows(DatabaseSync, dbPath) {
+  let db;
+  try {
+    db = new DatabaseSync(dbPath, { readOnly: true });
+    return db.prepare("SELECT execution_status, payload FROM action_audit_log WHERE action_kind = 'notification_sent'").all();
+  } catch {
+    return null;
+  } finally {
+    try { db?.close(); } catch { /* ignore */ }
+  }
+}
+
+// Opt-in (--toast): while the window sits hidden in the tray, a permission request that nobody answers must end in exactly one
+// native toast, left in the audit log with the fixed text and without the command or the path. Takes about four minutes
+// (the monitor waits BLOCK_MS before it calls the request unattended) and shows one real notification on this screen.
+async function toastCheck({ alive, dbPath }) {
+  let DatabaseSync;
+  try { ({ DatabaseSync } = await import('node:sqlite')); } catch {
+    record('toast-sent', null, 'node:sqlite no disponible (se requiere Node 24)');
+    return;
+  }
+  let posted;
+  try {
+    posted = await fetch(`http://127.0.0.1:${PORT}/hooks/claude`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: permissionRequestPayload(), signal: AbortSignal.timeout(5000) });
+  } catch { posted = null; }
+  if (!posted || !posted.ok) {
+    record('toast-sent', null, 'el colector no acepto la peticion de permiso sintetica');
+    return;
+  }
+  const started = Date.now();
+  let rows = [];
+  for (const deadline = started + BLOCK_MS + 60_000; Date.now() < deadline && alive();) {
+    rows = readToastRows(DatabaseSync, dbPath) ?? rows;
+    if (rows.length > 0) break;
+    await sleep(5000);
+  }
+  // Give a possible duplicate time to show up before judging "exactly one".
+  if (rows.length > 0) { await sleep(20_000); rows = readToastRows(DatabaseSync, dbPath) ?? rows; }
+  const verdict = toastVerdict(rows);
+  record('toast-sent', verdict.ok, `${verdict.detail} (${Math.round((Date.now() - started) / 1000)} s)`);
+}
+
 // A free loopback port.
 function freePort() {
   return new Promise((resolve, reject) => {
@@ -294,7 +339,7 @@ async function pageHidden(port) {
   } catch { return null; }
 }
 
-async function residentChecks({ child, env, root, alive, waitExit, debugPort }) {
+async function residentChecks({ child, env, root, alive, waitExit, debugPort, toast, dbPath }) {
   const visiblePercent = await measureCpu(child.pid, 5000);
   const hiddenBefore = await pageHidden(debugPort);
   const close = powershell(`(Get-Process -Id ${child.pid}).CloseMainWindow()`, process.env);
@@ -315,6 +360,9 @@ async function residentChecks({ child, env, root, alive, waitExit, debugPort }) 
   const reference = visiblePercent === null ? 'sin referencia' : `con la ventana visible: ${visiblePercent.toFixed(2)}%`;
   record('hidden-cpu', percent === null ? null : percent < HIDDEN_CPU_LIMIT_PERCENT,
     percent === null ? 'no se pudo medir' : `${percent.toFixed(2)}% de un nucleo en ${HIDDEN_CPU_WINDOW_MS / 1000} s (limite ${HIDDEN_CPU_LIMIT_PERCENT}%; ${reference})`);
+
+  if (toast) await toastCheck({ alive, dbPath });
+  if (!alive()) return;
 
   // A second launch ends by itself, leaves the first instance alive and brings its window back.
   const again = await launchAgain(env, root, [], 20_000);
@@ -393,12 +441,12 @@ function cleanup(state) {
 
 const argv = process.argv.slice(2);
 if (argv.includes('--help')) { console.log(HELP); process.exit(0); }
-const unknown = argv.filter(a => a !== '--no-build');
+const unknown = argv.filter(a => a !== '--no-build' && a !== '--toast');
 if (unknown.length > 0) { console.log(`Argumento desconocido: ${unknown.join(' ')}\n\n${HELP}`); process.exit(2); }
 
 const state = { root: null, child: null, stderrPath: null };
 try {
-  await main(state, { noBuild: argv.includes('--no-build') });
+  await main(state, { noBuild: argv.includes('--no-build'), toast: argv.includes('--toast') });
 } catch (e) {
   record('runner', false, `error inesperado: ${e?.code ?? e?.name ?? 'error'}`);
 } finally {

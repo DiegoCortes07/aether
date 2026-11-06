@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { join, sep } from 'node:path';
 import {
-  OFFLINE_VAR, PORT, SMOKE_SESSION_ID, SMOKE_PAIRS, TOOL_USE_ID, syntheticEnv, claudeTranscript, transcriptPath, diffSnapshots, descendants, decide, exitCode, visibleTauriWindow, idleQuitAllowed, cpuPercent, descendantPids, parseSeconds,
+  OFFLINE_VAR, PORT, SMOKE_SESSION_ID, SMOKE_PAIRS, TOOL_USE_ID, syntheticEnv, claudeTranscript, transcriptPath, diffSnapshots, descendants, decide, exitCode, visibleTauriWindow, idleQuitAllowed, permissionRequestPayload, toastVerdict, BLOCK_MS, TOAST_SESSION_ID, TOAST_CWD, TOAST_SECRET_COMMAND, TOAST_TITLE, TOAST_BODY, cpuPercent, descendantPids, parseSeconds,
 } from './smoke-app.lib.mjs';
 
 test('constants match the collector port and the offline switch', () => {
@@ -397,4 +397,63 @@ test('a --quit with no instance of ours is sent only when the collector port is 
   assert.equal(idleQuitAllowed(undefined), false);
   assert.equal(idleQuitAllowed('false'), false);
   assert.equal(idleQuitAllowed(0), false);
+});
+
+test('permissionRequestPayload is the Claude hook body for a permission request, carrying a command that must not leak', () => {
+  const body = JSON.parse(permissionRequestPayload());
+  assert.equal(body.hook_event_name, 'PermissionRequest');
+  assert.equal(body.session_id, TOAST_SESSION_ID);
+  assert.equal(body.cwd, TOAST_CWD);
+  assert.equal(body.tool_name, 'Bash');
+  assert.deepEqual(body.tool_input, { command: TOAST_SECRET_COMMAND });
+  assert.ok(typeof body.tool_use_id === 'string' && body.tool_use_id.length > 0);
+});
+
+const goodRow = (extra = {}) => ({ execution_status: 'ok', payload: JSON.stringify({ title: TOAST_TITLE, body: TOAST_BODY, grouped: 0 }), ...extra });
+
+test('toastVerdict accepts exactly one good toast', () => {
+  const v = toastVerdict([goodRow()]);
+  assert.equal(v.ok, true, v.detail);
+});
+
+test('toastVerdict rejects no row, several rows, a failed toast and unreadable payloads', () => {
+  assert.equal(toastVerdict([]).ok, false);
+  assert.equal(toastVerdict(undefined).ok, false);
+  assert.equal(toastVerdict([goodRow(), goodRow()]).ok, false, 'two toasts for one alert');
+  assert.equal(toastVerdict([goodRow({ execution_status: 'failed' })]).ok, false);
+  assert.equal(toastVerdict([goodRow({ payload: 'not json' })]).ok, false);
+  assert.equal(toastVerdict([goodRow({ payload: null })]).ok, false);
+});
+
+test('toastVerdict rejects a toast with the wrong text', () => {
+  const wrongTitle = JSON.stringify({ title: 'Claude Code - other', body: TOAST_BODY, grouped: 0 });
+  const wrongBody = JSON.stringify({ title: TOAST_TITLE, body: 'Terminó.', grouped: 0 });
+  assert.equal(toastVerdict([goodRow({ payload: wrongTitle })]).ok, false);
+  assert.equal(toastVerdict([goodRow({ payload: wrongBody })]).ok, false);
+});
+
+test('toastVerdict rejects any leak of the command, the path or a separator, even inside the right fields', () => {
+  for (const leak of [TOAST_SECRET_COMMAND, 'smoke-toast-secret', 'C:', 'work\\toastproj', 'users']) {
+    const payload = JSON.stringify({ title: TOAST_TITLE, body: TOAST_BODY, grouped: 0, extra: leak });
+    const v = toastVerdict([goodRow({ payload })]);
+    assert.equal(v.ok, false, `${leak} should be rejected`);
+  }
+  const inBody = JSON.stringify({ title: TOAST_TITLE, body: TOAST_BODY + ' ' + TOAST_SECRET_COMMAND, grouped: 0 });
+  assert.equal(toastVerdict([goodRow({ payload: inBody })]).ok, false);
+});
+
+test('BLOCK_MS is the unattended-block wait that monitor.rs really uses', async () => {
+  const { readFileSync } = await import('node:fs');
+  const source = readFileSync(new URL('../src-tauri/src/monitor.rs', import.meta.url), 'utf8');
+  const m = /pub const BLOCK_MS: u64 = (\d+) \* ([\d_]+);/.exec(source);
+  assert.ok(m, 'monitor.rs still declares BLOCK_MS as <n> * <ms>');
+  assert.equal(Number(m[1]) * Number(m[2].replace(/_/g, '')), BLOCK_MS);
+});
+
+test('TOAST_BODY is the fixed phrase that notify.rs really uses for a blocked agent', async () => {
+  const { readFileSync } = await import('node:fs');
+  const source = readFileSync(new URL('../src-tauri/src/notify.rs', import.meta.url), 'utf8');
+  const m = /pub const PHRASE_BLOCKED: &str = "([^"]+)";/.exec(source);
+  assert.ok(m, 'notify.rs still declares PHRASE_BLOCKED');
+  assert.equal(m[1], TOAST_BODY);
 });
