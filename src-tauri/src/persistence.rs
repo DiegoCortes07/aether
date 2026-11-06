@@ -22,6 +22,9 @@ mod agent_feed_tests;
 pub(crate) mod ledger;
 #[cfg(test)]
 mod ledger_tests;
+pub(crate) mod verify_config;
+#[cfg(test)]
+mod verify_config_tests;
 pub(crate) mod verify_receipts;
 #[cfg(test)]
 mod verify_receipts_tests;
@@ -122,6 +125,13 @@ CREATE TABLE IF NOT EXISTS verify_receipts (
 );
 CREATE INDEX IF NOT EXISTS verify_receipts_recent ON verify_receipts(created_ms DESC, id DESC);
 CREATE INDEX IF NOT EXISTS verify_receipts_project ON verify_receipts(project);
+CREATE TABLE IF NOT EXISTS verify_projects (
+  project_key TEXT PRIMARY KEY,
+  command TEXT NOT NULL,
+  enabled INTEGER NOT NULL,
+  confirmed_ms INTEGER NOT NULL,
+  updated_ms INTEGER NOT NULL
+);
 CREATE TABLE IF NOT EXISTS agent_feed_cursor (
   source INTEGER NOT NULL,
   session_id TEXT NOT NULL,

@@ -12,6 +12,7 @@ use crate::model::AgentEvent;
 
 pub mod allowlist;
 pub mod baseline;
+pub mod config;
 pub mod exec;
 pub mod git;
 pub mod integrity;
@@ -122,6 +123,8 @@ impl Drop for Verify {
 mod allowlist_tests;
 #[cfg(test)]
 mod baseline_tests;
+#[cfg(test)]
+mod config_tests;
 #[cfg(test)]
 mod exec_tests;
 #[cfg(test)]
