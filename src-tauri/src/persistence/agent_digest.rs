@@ -210,7 +210,7 @@ impl Memory {
 /// Store-only strengthening: the shared masker handles complete PEM/header/assignment/userinfo
 /// values first. Its remaining path components need separate inspection: `/tmp/sk-....log` and
 /// `backup.sk-....txt` otherwise hide a key from a whole-token prefix/entropy check.
-fn store_redact(input: &str) -> String {
+pub(super) fn store_redact(input: &str) -> String {
     let masked = redact(input);
     let mut rest = masked.as_str();
     let mut out = String::with_capacity(masked.len());
