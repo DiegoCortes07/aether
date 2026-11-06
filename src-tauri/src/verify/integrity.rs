@@ -180,14 +180,17 @@ pub fn input_kind(path: &str) -> Option<InputKind> {
         "makefile" | "gnumakefile" => Some(InputKind::Makefile),
         "justfile" | ".justfile" => Some(InputKind::Justfile),
         "conftest.py" => Some(InputKind::Conftest),
-        "pytest.ini" | "tox.ini" => Some(InputKind::PytestConfig),
+        "pytest.ini" | "tox.ini" | "setup.cfg" => Some(InputKind::PytestConfig),
+        ".mocharc" | ".babelrc" => Some(InputKind::JsTestConfig),
         ".npmrc" => Some(InputKind::NpmConfig),
         ".pnpmfile.cjs" => Some(InputKind::PnpmFile),
         "rust-toolchain" | "rust-toolchain.toml" => Some(InputKind::ToolchainPin),
         "go.work" => Some(InputKind::GoWork),
         "pyproject.toml" => Some(InputKind::PythonProject),
         ".gitignore" => Some(InputKind::IgnoreRules),
-        _ if with_rest("jest.config.") || with_rest("vitest.config.") => Some(InputKind::JsTestConfig),
+        _ if ["jest.config.", "vitest.config.", "playwright.config.", "karma.conf.", "ava.config.", "babel.config.", ".mocharc.", ".babelrc."].iter().any(|p| with_rest(p)) => {
+            Some(InputKind::JsTestConfig)
+        }
         _ if with_rest("directory.build.") => Some(InputKind::DirectoryBuild),
         _ => None,
     }

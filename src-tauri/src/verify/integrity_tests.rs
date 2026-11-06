@@ -728,3 +728,18 @@ fn a_tool_of_an_mcp_server_is_partial_whatever_its_prefix_looks_like() {
     }
     assert!(!evidence_from_events(&[tool(Agent::Claude, "mymcpish:read", Some("a.rs"))], Agent::Claude, "C:/w", "").partial, "only a tool that starts as an mcp one");
 }
+
+#[test]
+fn the_config_files_of_other_test_runners_are_inputs_too() {
+    for (path, kind) in [
+        (".mocharc.json", InputKind::JsTestConfig), (".mocharc.js", InputKind::JsTestConfig), (".mocharc", InputKind::JsTestConfig), ("sub/.mocharc.yml", InputKind::JsTestConfig),
+        (".babelrc", InputKind::JsTestConfig), (".babelrc.json", InputKind::JsTestConfig), ("babel.config.js", InputKind::JsTestConfig),
+        ("playwright.config.ts", InputKind::JsTestConfig), ("karma.conf.js", InputKind::JsTestConfig), ("ava.config.mjs", InputKind::JsTestConfig),
+        ("setup.cfg", InputKind::PytestConfig), ("pkg/setup.cfg", InputKind::PytestConfig),
+    ] {
+        assert_eq!(input_kind(path), Some(kind), "{path}");
+    }
+    for no in [".mocharcx", ".mocharc.", "babel.config", "playwright.config", "karma.conf", "setup.cfg.bak", "mysetup.cfg", "ava.config", "babel.configs.js"] {
+        assert_eq!(input_kind(no), None, "{no}");
+    }
+}
