@@ -14,6 +14,7 @@ pub mod allowlist;
 pub mod baseline;
 pub mod exec;
 pub mod git;
+pub mod integrity;
 pub mod snapshot;
 pub mod trigger;
 
@@ -123,6 +124,8 @@ mod allowlist_tests;
 mod baseline_tests;
 #[cfg(test)]
 mod exec_tests;
+#[cfg(test)]
+mod integrity_tests;
 #[cfg(test)]
 mod snapshot_tests;
 #[cfg(test)]
