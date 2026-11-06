@@ -160,14 +160,24 @@ pub struct Suggestion {
     pub command: String,
 }
 
+/// A runner that never starts a program. The suggestions only read the project's manifests, so the card is built without
+/// git: a repository can configure git to run programs (filters, fsmonitor...) and merely opening the settings must not.
+struct NoPrograms;
+
+impl crate::aether::workspace::Runner for NoPrograms {
+    fn run(&self, _program: &str, _args: &[String], _cwd: &Path) -> Result<(i32, String), String> {
+        Err("no se ejecuta ningún programa para sugerir comandos".to_string())
+    }
+}
+
 /// The commands of the project's card that the allowlist accepts, in canonical form, without repeats, at most 8.
-#[allow(dead_code)] // No production caller until the wiring in lib.rs.
+/// Reads manifests only; it never starts a program.
 pub fn suggest_commands(project: &str) -> Vec<Suggestion> {
     let dir = Path::new(project);
     if !dir.is_absolute() || !dir.is_dir() {
         return Vec::new();
     }
-    let Ok(card) = crate::aether::project_card::build_card(&crate::aether::workspace::SystemRunner, dir) else { return Vec::new() };
+    let Ok(card) = crate::aether::project_card::build_card(&NoPrograms, dir) else { return Vec::new() };
     let mut out: Vec<Suggestion> = Vec::new();
     for (name, line) in card.commands {
         let Ok(checked) = super::allowlist::check(&line) else { continue };

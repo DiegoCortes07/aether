@@ -926,3 +926,33 @@ fn the_state_of_a_job_is_sent_to_the_ui_as_exactly_these_keys() {
         assert_eq!(state_json(&ev(Phase::Finished(finish))), json!({"phase": "finished", "outcome": outcome, "sessionId": "s1", "project": "C:/p"}));
     }
 }
+
+// ---- Opening the settings must never run what a repository configures ----------------------------------------
+
+#[test]
+fn asking_for_suggestions_never_runs_a_filter_the_repository_configures() {
+    node_is_there();
+    let root = scratch("suggest-filter");
+    let project = root.join("project");
+    std::fs::create_dir_all(&project).unwrap();
+    let slashed = |p: &Path| text(p).replace(std::path::MAIN_SEPARATOR, "/");
+    let marker = root.join("filter-ran.marker");
+    let script = root.join("filter.js");
+    std::fs::write(&script, format!("require('fs').writeFileSync('{}', 'x');\nprocess.stdin.pipe(process.stdout);\n", slashed(&marker))).unwrap();
+    git_in(&project, &["init", "-q"]);
+    std::fs::write(project.join("package.json"), PACKAGE_JSON).unwrap();
+    std::fs::write(project.join("a.txt"), "one\n").unwrap();
+    git_in(&project, &["add", "-A"]);
+    git_in(&project, &["commit", "-q", "-m", "c"]);
+    // From here on the repository asks git to run a program for every file it looks at.
+    std::fs::write(project.join(".gitattributes"), "* filter=evil\n").unwrap();
+    git_in(&project, &["config", "filter.evil.clean", &format!("node {}", slashed(&script))]);
+    std::fs::write(project.join("a.txt"), "one\ntwo and more\n").unwrap();
+    assert!(!marker.exists(), "nothing has run yet");
+
+    let got = suggest_commands(&text(&project));
+
+    assert!(!marker.exists(), "opening the settings ran a program the repository configured");
+    assert_eq!(got, vec![suggestion("test", "node --test")], "the suggestions come from the manifests alone");
+    let _ = std::fs::remove_dir_all(root);
+}
