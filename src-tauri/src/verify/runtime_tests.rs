@@ -809,3 +809,120 @@ fn a_project_that_was_never_enabled_gets_no_git_no_snapshot_and_no_receipt() {
     assert!(!project.join("marker.txt").exists());
 }
 
+// ---- the commands the UI suggests ------------------------------------------------------------------------------
+
+fn suggestion(name: &str, command: &str) -> Suggestion { Suggestion { name: name.into(), command: command.into() } }
+
+fn project_with(tag: &str, files: &[(&str, &str)]) -> PathBuf {
+    let dir = scratch(tag);
+    for (name, body) in files {
+        std::fs::write(dir.join(name), body).unwrap();
+    }
+    dir
+}
+
+fn package_with_scripts(scripts: &[(&str, &str)]) -> String {
+    let scripts: serde_json::Map<String, Value> = scripts.iter().map(|(n, b)| (n.to_string(), json!(b))).collect();
+    json!({ "scripts": scripts }).to_string()
+}
+
+const CARGO_TOML: &str = "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n";
+
+#[test]
+fn only_the_scripts_the_allowlist_accepts_are_suggested() {
+    let package = package_with_scripts(&[("test", "node --test"), ("build", "tsc"), ("lint", "eslint ."), ("chain", "npm run a && npm run b")]);
+    let dir = project_with("suggest-scripts", &[("package.json", &package)]);
+    assert_eq!(suggest_commands(&text(&dir)), vec![suggestion("test", "node --test")]);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn a_cargo_project_gets_cargo_test_and_never_cargo_build() {
+    let dir = project_with("suggest-cargo", &[("Cargo.toml", CARGO_TOML)]);
+    assert_eq!(suggest_commands(&text(&dir)), vec![suggestion("cargo test", "cargo test")]);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn scripts_come_first_and_cargo_test_after_them() {
+    let package = package_with_scripts(&[("unit", "node --test unit.test.js"), ("e2e", "playwright test")]);
+    let dir = project_with("suggest-both", &[("package.json", &package), ("Cargo.toml", CARGO_TOML)]);
+    assert_eq!(suggest_commands(&text(&dir)), vec![suggestion("unit", "node --test unit.test.js"), suggestion("cargo test", "cargo test")]);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn a_folder_with_neither_manifest_has_no_suggestions() {
+    let dir = project_with("suggest-none", &[("README.md", "# demo\n")]);
+    assert_eq!(suggest_commands(&text(&dir)), Vec::<Suggestion>::new());
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn a_path_that_is_not_an_absolute_directory_has_no_suggestions() {
+    let dir = project_with("suggest-paths", &[("Cargo.toml", CARGO_TOML)]);
+    let file = dir.join("Cargo.toml");
+    let missing = dir.join("does-not-exist");
+    // The tests run from the crate folder, which has a Cargo.toml: "." must still give nothing.
+    assert!(Path::new("Cargo.toml").is_file());
+    for bad in [text(&file), text(&missing), ".".to_string(), "relative/dir".to_string(), String::new()] {
+        assert_eq!(suggest_commands(&bad), Vec::<Suggestion>::new(), "{bad:?}");
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn the_command_is_reported_in_its_canonical_form() {
+    let package = package_with_scripts(&[("spaced", "node   --test    a.test.js")]);
+    let dir = project_with("suggest-canonical", &[("package.json", &package)]);
+    assert_eq!(suggest_commands(&text(&dir)), vec![suggestion("spaced", "node --test a.test.js")]);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn a_command_is_suggested_once_and_the_first_name_wins() {
+    let package = package_with_scripts(&[
+        ("a", "node --test"),
+        ("b", "node --test"),
+        ("c", "node   --test"),
+        ("d", "node --test other.test.js"),
+        ("e", "node --test other.test.js"),
+    ]);
+    let dir = project_with("suggest-dedupe", &[("package.json", &package)]);
+    assert_eq!(suggest_commands(&text(&dir)), vec![suggestion("a", "node --test"), suggestion("d", "node --test other.test.js")]);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn at_most_eight_are_suggested_counted_after_the_filter() {
+    let mut scripts: Vec<(String, String)> = (1..=5).map(|i| (format!("a{i}"), "tsc".to_string())).collect();
+    scripts.extend((1..=12).map(|i| (format!("s{i:02}"), format!("node --test t{i:02}.test.js"))));
+    let pairs: Vec<(&str, &str)> = scripts.iter().map(|(n, b)| (n.as_str(), b.as_str())).collect();
+    let dir = project_with("suggest-cap", &[("package.json", &package_with_scripts(&pairs))]);
+    let expected: Vec<Suggestion> = (1..=8).map(|i| suggestion(&format!("s{i:02}"), &format!("node --test t{i:02}.test.js"))).collect();
+    assert_eq!(suggest_commands(&text(&dir)), expected);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn a_suggestion_is_sent_to_the_ui_with_exactly_name_and_command() {
+    let v = serde_json::to_value(suggestion("test", "node --test")).unwrap();
+    assert_eq!(v, json!({ "name": "test", "command": "node --test" }));
+}
+
+
+// ---- The state event the UI listens to ---------------------------------------------------------------------
+
+#[test]
+fn the_state_of_a_job_is_sent_to_the_ui_as_exactly_these_keys() {
+    use super::scheduler::{Finish, Phase, StateEvent};
+    let ev = |phase| StateEvent { session_id: "s1".into(), project: "C:/p".into(), phase };
+    assert_eq!(state_json(&ev(Phase::Started)), json!({"phase": "started", "sessionId": "s1", "project": "C:/p"}));
+    assert_eq!(
+        state_json(&ev(Phase::Finished(Finish::Receipt(7)))),
+        json!({"phase": "finished", "outcome": "receipt", "id": 7, "sessionId": "s1", "project": "C:/p"})
+    );
+    for (finish, outcome) in [(Finish::Skipped, "skipped"), (Finish::Aborted, "aborted"), (Finish::Failed, "failed")] {
+        assert_eq!(state_json(&ev(Phase::Finished(finish))), json!({"phase": "finished", "outcome": outcome, "sessionId": "s1", "project": "C:/p"}));
+    }
+}

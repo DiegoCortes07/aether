@@ -821,3 +821,269 @@ fn stop_returns_only_after_the_running_job_has_ended() {
     r.sched.stop();
     assert!(finished.load(Ordering::SeqCst), "stop waited for the job and the thread");
 }
+
+// ---- 11. the state of the jobs, for the screen -----------------------------------------------------------------
+
+type States = Arc<Mutex<Vec<StateEvent>>>;
+
+/// Sets a callback that records every state event, in the order they arrive.
+fn record_states(r: &Rig) -> States {
+    let states: States = Arc::new(Mutex::new(Vec::new()));
+    let sink = states.clone();
+    r.sched.set_on_state(Arc::new(move |e: &StateEvent| lock(&sink).push(e.clone())));
+    states
+}
+
+fn state(session: &str, project: &str, phase: Phase) -> StateEvent { StateEvent { session_id: session.into(), project: project.into(), phase } }
+fn started(session: &str) -> StateEvent { state(session, PROJECT, Phase::Started) }
+fn finished(session: &str, finish: Finish) -> StateEvent { state(session, PROJECT, Phase::Finished(finish)) }
+
+fn seen(states: &States) -> Vec<StateEvent> { lock(states).clone() }
+
+#[test]
+fn a_stored_receipt_gives_started_then_finished_with_the_id_the_store_gave() {
+    let r = Rig::new(passes());
+    let states = record_states(&r);
+    r.turn_end("s1", T0);
+    r.turn_end("s2", T0 + 1);
+    assert_eq!(r.sched.step(T0 + 1 + DEBOUNCE_MS), 2);
+    assert_eq!(
+        seen(&states),
+        vec![started("s1"), finished("s1", Finish::Receipt(101)), started("s2"), finished("s2", Finish::Receipt(102))],
+        "per job Started then Finished, one job after the other, each with its own id"
+    );
+}
+
+#[test]
+fn started_is_emitted_while_the_job_is_running_and_before_the_pipeline_is_entered() {
+    let entered = Arc::new(AtomicUsize::new(0));
+    let counter = entered.clone();
+    let r = Rig::new(Box::new(move |job, _, _, _| {
+        counter.fetch_add(1, Ordering::SeqCst);
+        Done::Receipt(receipt(&job.session_id))
+    }));
+    let probes: Arc<Mutex<Vec<(Phase, Option<(String, String)>, usize)>>> = Arc::new(Mutex::new(Vec::new()));
+    let (sink, weak, count) = (probes.clone(), Arc::downgrade(&r.sched), entered.clone());
+    r.sched.set_on_state(Arc::new(move |e: &StateEvent| {
+        let running = weak.upgrade().and_then(|s| s.running_job());
+        lock(&sink).push((e.phase.clone(), running, count.load(Ordering::SeqCst)));
+    }));
+    r.turn_end("s1", T0);
+    assert_eq!(r.sched.step(T0 + DEBOUNCE_MS), 1);
+    let running = Some(("s1".to_string(), PROJECT.to_string()));
+    let probes = lock(&probes);
+    assert_eq!(probes.len(), 2);
+    assert_eq!(probes[0], (Phase::Started, running, 0), "Started: marked running, the pipeline not entered yet");
+    assert_eq!(probes[1].2, 1, "Finished comes after the pipeline ran");
+}
+
+#[test]
+fn finished_with_a_receipt_comes_after_the_receipt_was_stored_and_announced() {
+    let r = Rig::new(passes());
+    let at_finish: Arc<Mutex<Vec<(Phase, usize, usize)>>> = Arc::new(Mutex::new(Vec::new()));
+    let (sink, store, emitted) = (at_finish.clone(), r.store.clone(), r.emitted.clone());
+    r.sched.set_on_state(Arc::new(move |e: &StateEvent| {
+        lock(&sink).push((e.phase.clone(), lock(&store.inserted).len(), lock(&emitted).len()));
+    }));
+    r.turn_end("s1", T0);
+    assert_eq!(r.sched.step(T0 + DEBOUNCE_MS), 1);
+    assert_eq!(*lock(&at_finish), vec![(Phase::Started, 0, 0), (Phase::Finished(Finish::Receipt(101)), 1, 1)]);
+}
+
+#[test]
+fn a_skipped_job_finishes_as_skipped_and_stores_nothing() {
+    let r = Rig::new(skips());
+    let states = record_states(&r);
+    r.turn_end("s1", T0);
+    assert_eq!(r.sched.step(T0 + DEBOUNCE_MS), 1);
+    assert_eq!(seen(&states), vec![started("s1"), finished("s1", Finish::Skipped)]);
+    assert_eq!((r.stored(), r.emitted()), (0, 0));
+}
+
+#[test]
+fn a_job_aborted_by_a_resumed_session_finishes_as_aborted_without_a_receipt() {
+    let b = Arc::new(Blocker::default());
+    let r = Rig::new(blocking(b.clone()));
+    let states = record_states(&r);
+    r.turn_end("s1", T0);
+    let step = r.step_in_thread(T0 + DEBOUNCE_MS);
+    wait_for("the job to start", || b.entered.load(Ordering::SeqCst).then_some(()));
+    assert_eq!(seen(&states), vec![started("s1")], "Started was told before the pipeline finished");
+    r.sched.on_event(&ev("s1", T0 + DEBOUNCE_MS + 1, Kind::Prompt));
+    join_within(step, "the aborted step");
+    assert_eq!(seen(&states), vec![started("s1"), finished("s1", Finish::Aborted)]);
+    assert_eq!((r.stored(), r.emitted()), (0, 0));
+}
+
+#[test]
+fn stop_finishes_the_running_job_as_aborted_and_a_job_that_never_began_says_nothing() {
+    let b = Arc::new(Blocker::default());
+    let r = Rig::new(blocking(b.clone()));
+    let states = record_states(&r);
+    r.turn_end("s1", T0);
+    r.turn_end("s2", T0 + 1);
+    let step = r.step_in_thread(T0 + DEBOUNCE_MS + 1);
+    wait_for("the first job to start", || b.entered.load(Ordering::SeqCst).then_some(()));
+    let sched = r.sched.clone();
+    join_within(std::thread::spawn(move || sched.stop()), "stop");
+    join_within(step, "the step");
+    assert_eq!(seen(&states), vec![started("s1"), finished("s1", Finish::Aborted)], "nothing at all for s2");
+    assert_eq!((r.stored(), r.emitted()), (0, 0));
+}
+
+#[test]
+fn a_job_that_fails_finishes_as_failed_and_the_next_one_still_reports() {
+    for which in ["pipeline", "previous", "insert", "insert_error"] {
+        let run: RunFn = if which == "pipeline" {
+            Box::new(|job, _, _, _| {
+                if job.session_id == "s1" { panic!("the pipeline blew up") }
+                Done::Receipt(receipt(&job.session_id))
+            })
+        } else {
+            passes()
+        };
+        let r = Rig::new(run);
+        let states = record_states(&r);
+        match which {
+            "previous" | "insert" => arm(&r, which).store(true, Ordering::SeqCst),
+            "insert_error" => r.store.fail.store(true, Ordering::SeqCst),
+            _ => {}
+        }
+        r.turn_end("s1", T0);
+        assert_eq!(r.sched.step(T0 + DEBOUNCE_MS), 1, "{which}");
+        r.store.fail.store(false, Ordering::SeqCst);
+        r.turn_end("s2", T0 + 2 * DEBOUNCE_MS);
+        assert_eq!(r.sched.step(T0 + 3 * DEBOUNCE_MS), 1, "{which}");
+        assert_eq!(
+            seen(&states),
+            vec![started("s1"), finished("s1", Finish::Failed), started("s2"), finished("s2", Finish::Receipt(101))],
+            "{which}: the failure is told once, and s2 got the first id because s1 stored nothing"
+        );
+    }
+}
+
+#[test]
+fn a_job_dropped_because_its_project_was_disabled_says_nothing() {
+    let r = Rig::new(passes());
+    let states = record_states(&r);
+    r.sched.request("s1", Agent::Claude, PROJECT, false).unwrap();
+    r.config.apply(&VerifyConfig { project: PROJECT.into(), command: COMMAND.into(), enabled: false, confirmed_ms: T0, updated_ms: T0 + 1 });
+    assert_eq!(r.sched.step(T0), 0);
+    assert_eq!(seen(&states), vec![], "no Started and no Finished for a job that never ran");
+    r.sched.request("s2", Agent::Claude, OTHER, false).unwrap();
+    assert_eq!(r.sched.step(T0 + 1), 1);
+    assert_eq!(
+        seen(&states),
+        vec![state("s2", OTHER, Phase::Started), state("s2", OTHER, Phase::Finished(Finish::Receipt(101)))],
+        "the callback still works"
+    );
+}
+
+#[test]
+fn state_events_come_one_job_at_a_time_and_never_interleave() {
+    let r = Rig::new(passes());
+    let states: States = Arc::new(Mutex::new(Vec::new()));
+    let (inside, widest) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+    let (sink, i, w) = (states.clone(), inside.clone(), widest.clone());
+    r.sched.set_on_state(Arc::new(move |e: &StateEvent| {
+        let now = i.fetch_add(1, Ordering::SeqCst) + 1;
+        w.fetch_max(now, Ordering::SeqCst);
+        std::thread::sleep(Duration::from_millis(5));
+        lock(&sink).push(e.clone());
+        i.fetch_sub(1, Ordering::SeqCst);
+    }));
+    for (n, s) in ["s1", "s2", "s3"].iter().enumerate() {
+        r.turn_end(s, T0 + n as u64);
+    }
+    // Two threads race for the same drain: only one of them runs the jobs.
+    let (a, b) = (r.step_in_thread(T0 + 2 + DEBOUNCE_MS), r.step_in_thread(T0 + 2 + DEBOUNCE_MS));
+    let ran = join_within(a, "step a") + join_within(b, "step b");
+    assert_eq!(ran, 3);
+    assert_eq!(widest.load(Ordering::SeqCst), 1, "never two callbacks at once");
+    assert_eq!(
+        seen(&states),
+        vec![
+            started("s1"), finished("s1", Finish::Receipt(101)),
+            started("s2"), finished("s2", Finish::Receipt(102)),
+            started("s3"), finished("s3", Finish::Receipt(103)),
+        ]
+    );
+}
+
+type LockProbe = (Phase, Option<(String, String)>, Option<String>, Option<Result<(), String>>);
+
+#[test]
+fn the_state_callback_runs_with_no_scheduler_lock_held() {
+    let r = Rig::new(passes());
+    let probes: Arc<Mutex<Vec<LockProbe>>> = Arc::new(Mutex::new(Vec::new()));
+    let (sink, weak) = (probes.clone(), Arc::downgrade(&r.sched));
+    let once = AtomicBool::new(true);
+    r.sched.set_on_state(Arc::new(move |e: &StateEvent| {
+        let sched = weak.upgrade().unwrap();
+        sched.on_event(&ev("s7", T0 + DEBOUNCE_MS, Kind::Prompt));
+        let requested = once.swap(false, Ordering::SeqCst).then(|| sched.request("s9", Agent::Claude, PROJECT, false));
+        lock(&sink).push((e.phase.clone(), sched.running_job(), sched.running(), requested));
+    }));
+    r.turn_end("s1", T0);
+    let step = r.step_in_thread(T0 + DEBOUNCE_MS);
+    assert_eq!(join_within(step, "a step whose callback calls back into the scheduler"), 2, "the request made from the callback was drained by the same step");
+    let probes = lock(&probes);
+    assert_eq!(probes.len(), 4, "s1 and s9, each Started and Finished");
+    assert_eq!(probes[0], (Phase::Started, Some(("s1".into(), PROJECT.into())), Some("s1".into()), Some(Ok(()))));
+    assert_eq!(probes[2].1, Some(("s9".into(), PROJECT.into())), "the second job is the one running when its Started is told");
+}
+
+#[test]
+fn a_panicking_state_callback_costs_nothing() {
+    for phase in ["started", "finished"] {
+        let r = Rig::new(passes());
+        let states: States = Arc::new(Mutex::new(Vec::new()));
+        let (sink, armed) = (states.clone(), AtomicBool::new(true));
+        let wanted_started = phase == "started";
+        r.sched.set_on_state(Arc::new(move |e: &StateEvent| {
+            lock(&sink).push(e.clone());
+            if matches!(e.phase, Phase::Started) == wanted_started && armed.swap(false, Ordering::SeqCst) {
+                panic!("the state callback blew up");
+            }
+        }));
+        r.turn_end("s1", T0);
+        r.turn_end("s2", T0 + 1);
+        assert_eq!(r.sched.step(T0 + 1 + DEBOUNCE_MS), 2, "{phase}: both jobs ran");
+        assert_eq!(r.sessions(), vec!["s1", "s2"], "{phase}");
+        assert_eq!((r.stored(), r.emitted()), (2, 2), "{phase}: the receipts were stored and announced all the same");
+        assert_eq!((r.sched.running(), r.sched.running_job()), (None, None), "{phase}");
+        assert_eq!(
+            seen(&states),
+            vec![started("s1"), finished("s1", Finish::Receipt(101)), started("s2"), finished("s2", Finish::Receipt(102))],
+            "{phase}: the callback is still told after it panicked"
+        );
+        r.turn_end("s3", T0 + 2 * DEBOUNCE_MS);
+        assert_eq!(r.sched.step(T0 + 3 * DEBOUNCE_MS), 1, "{phase}: the scheduler keeps working");
+        assert_eq!(seen(&states).len(), 6, "{phase}");
+    }
+}
+
+#[test]
+fn without_a_state_callback_a_job_runs_as_always() {
+    let r = Rig::new(passes());
+    assert_eq!(r.sched.running_job(), None, "idle");
+    r.turn_end("s1", T0);
+    assert_eq!(r.sched.step(T0 + DEBOUNCE_MS), 1);
+    assert_eq!((r.stored(), r.emitted()), (1, 1));
+    assert_eq!(r.sched.running_job(), None);
+}
+
+#[test]
+fn running_job_is_the_session_and_the_project_being_verified_and_none_otherwise() {
+    let b = Arc::new(Blocker::default());
+    let r = Rig::new(blocking(b.clone()));
+    assert_eq!(r.sched.running_job(), None, "idle");
+    r.sched.request("s2", Agent::Codex, OTHER, false).unwrap();
+    let step = r.step_in_thread(T0);
+    wait_for("the job to start", || b.entered.load(Ordering::SeqCst).then_some(()));
+    assert_eq!(r.sched.running_job(), Some(("s2".to_string(), OTHER.to_string())));
+    assert_eq!(r.sched.running().as_deref(), Some("s2"), "the same job as `running`");
+    b.release.store(true, Ordering::SeqCst);
+    assert_eq!(join_within(step, "the step"), 1);
+    assert_eq!(r.sched.running_job(), None, "finished");
+}

@@ -472,6 +472,21 @@ fn verify_receipts_list(session_id: Option<String>, project: Option<String>, lim
     memory.verify_receipts(filter, limit.unwrap_or(50))
 }
 
+/// The check running now (so a window that opens mid-check can show "verificando…").
+#[tauri::command]
+fn verify_running(state: tauri::State<AppState>) -> Option<serde_json::Value> {
+    let (session_id, project) = state.verify_scheduler.as_ref()?.running_job()?;
+    Some(serde_json::json!({ "sessionId": session_id, "project": project }))
+}
+
+/// The checks of a project that could be confirmed as they are (the user still has to confirm one).
+#[tauri::command]
+async fn verify_suggest(project: String) -> Result<Vec<verify::runtime::Suggestion>, String> {
+    tauri::async_runtime::spawn_blocking(move || verify::runtime::suggest_commands(&project))
+        .await
+        .map_err(|_| "No se pudieron leer los comandos del proyecto.".to_owned())
+}
+
 /// Whether native notifications are on and how many may show per hour.
 #[tauri::command]
 fn notify_get(state: tauri::State<AppState>) -> persistence::NotifySettings {
@@ -679,6 +694,13 @@ pub fn run() {
                 });
                 verify::runtime::assemble(memory.clone(), events, verify::runtime::default_base(), on_receipt, std::time::Duration::from_secs(1))
             };
+            if let Some(scheduler) = &started.scheduler {
+                // "verificando…" in the UI: told when a check starts and how it ended.
+                let state_handle = app.handle().clone();
+                scheduler.set_on_state(Arc::new(move |event| {
+                    let _ = state_handle.emit("verify://state", verify::runtime::state_json(event));
+                }));
+            }
             let verify = started.verify.clone();
             let verify_config = started.config.clone();
             let verify_scheduler = started.scheduler.clone();
@@ -913,6 +935,8 @@ pub fn run() {
             verify_config_set,
             verify_run_now,
             verify_receipts_list,
+            verify_running,
+            verify_suggest,
             notify_get,
             notify_set,
             notify_coverage,

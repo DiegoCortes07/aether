@@ -22,7 +22,8 @@ use std::time::Duration;
 use workspace::Runner;
 
 #[cfg(test)] mod egress; // pure egress policy seam (G-05/G-06); W-02 (web_fetch) drops the cfg when it calls it
-#[cfg(test)] mod project_card; // pure card builder (C-01a); P3-6 (on-demand card tool) wires it in and drops the cfg
+#[allow(dead_code)] // the card is only read for the verification command suggestions (P3-6 wires the rest)
+pub(crate) mod project_card; // pure card builder (C-01a)
 pub mod protocol;
 mod push_safety;
 pub mod quota;

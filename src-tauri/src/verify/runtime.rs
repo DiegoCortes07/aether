@@ -153,6 +153,36 @@ pub fn set_config(memory: &Memory, config: &Config, project: &str, command: &str
     Ok(row)
 }
 
+/// A check command the UI can offer for a project.
+#[derive(Clone, Debug, PartialEq, serde::Serialize)]
+pub struct Suggestion {
+    pub name: String,
+    pub command: String,
+}
+
+/// The commands of the project's card that the allowlist accepts, in canonical form, without repeats, at most 8.
+#[allow(dead_code)] // No production caller until the wiring in lib.rs.
+pub fn suggest_commands(project: &str) -> Vec<Suggestion> {
+    let dir = Path::new(project);
+    if !dir.is_absolute() || !dir.is_dir() {
+        return Vec::new();
+    }
+    let Ok(card) = crate::aether::project_card::build_card(&crate::aether::workspace::SystemRunner, dir) else { return Vec::new() };
+    let mut out: Vec<Suggestion> = Vec::new();
+    for (name, line) in card.commands {
+        let Ok(checked) = super::allowlist::check(&line) else { continue };
+        let command = checked.display();
+        if out.iter().any(|s| s.command == command) {
+            continue;
+        }
+        out.push(Suggestion { name, command });
+        if out.len() == 8 {
+            break;
+        }
+    }
+    out
+}
+
 /// The agent a receipt names (the lowercase name `Agent` is written with), or `None`.
 #[allow(dead_code)] // No production caller until the wiring in lib.rs.
 pub fn parse_agent(text: &str) -> Option<Agent> {
@@ -166,4 +196,25 @@ pub fn parse_agent(text: &str) -> Option<Agent> {
         .into_iter()
         .map(listed)
         .find(|agent| format!("{agent:?}").to_lowercase() == text)
+}
+
+/// The `verify://state` payload: which job started or finished, and how (the UI shows "verificando…" from it).
+#[allow(dead_code)] // Used by the event wiring in lib.rs.
+pub fn state_json(event: &super::scheduler::StateEvent) -> serde_json::Value {
+    use super::scheduler::{Finish, Phase};
+    let mut out = serde_json::json!({ "sessionId": event.session_id, "project": event.project });
+    let map = out.as_object_mut().expect("an object");
+    match &event.phase {
+        Phase::Started => { map.insert("phase".into(), "started".into()); }
+        Phase::Finished(finish) => {
+            map.insert("phase".into(), "finished".into());
+            match finish {
+                Finish::Receipt(id) => { map.insert("outcome".into(), "receipt".into()); map.insert("id".into(), (*id).into()); }
+                Finish::Skipped => { map.insert("outcome".into(), "skipped".into()); }
+                Finish::Aborted => { map.insert("outcome".into(), "aborted".into()); }
+                Finish::Failed => { map.insert("outcome".into(), "failed".into()); }
+            }
+        }
+    }
+    out
 }

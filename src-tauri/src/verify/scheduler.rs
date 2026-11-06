@@ -36,6 +36,36 @@ pub trait Store: Send + Sync {
 /// Told after a receipt was stored: its id and content.
 pub type OnReceipt = Arc<dyn Fn(i64, &ReceiptInput) + Send + Sync>;
 
+/// How a job ended, as the screen needs to tell it.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Finish {
+    /// A receipt was stored (its id) and announced.
+    Receipt(i64),
+    /// The pipeline found nothing to check.
+    Skipped,
+    /// A resumed session or `stop` discarded the job.
+    Aborted,
+    /// The pipeline, the store or the insert failed.
+    Failed,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Phase {
+    Started,
+    Finished(Finish),
+}
+
+/// One step in the life of a job: it started, or it ended.
+#[derive(Clone, Debug, PartialEq)]
+pub struct StateEvent {
+    pub session_id: String,
+    pub project: String,
+    pub phase: Phase,
+}
+
+/// Told when a job starts and when it ends; never called with a scheduler lock held.
+pub type OnState = Arc<dyn Fn(&StateEvent) + Send + Sync>;
+
 /// A lock that survives a panic of whoever held it; the guarded values are left consistent.
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> { m.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) }
 
@@ -52,6 +82,7 @@ struct Queued {
 /// The job inside the pipeline; `stop` is the flag the pipeline watches.
 struct Running {
     session_id: String,
+    project: String,
     stop: Arc<AtomicBool>,
     turn_end_ts: u64,
 }
@@ -75,6 +106,7 @@ pub struct Scheduler {
     pipeline: Arc<dyn Pipeline>,
     store: Arc<dyn Store>,
     on_receipt: OnReceipt,
+    on_state: Mutex<Option<OnState>>,
     inner: Mutex<Inner>,
     stepping: AtomicBool,
     stopped: AtomicBool,
@@ -89,6 +121,7 @@ impl Scheduler {
             pipeline,
             store,
             on_receipt,
+            on_state: Mutex::new(None),
             inner: Mutex::new(Inner::default()),
             stepping: AtomicBool::new(false),
             stopped: AtomicBool::new(false),
@@ -130,13 +163,15 @@ impl Scheduler {
                 let mut inner = lock(&self.inner);
                 let Some(job) = inner.queue.pop_front() else { break };
                 let stop = Arc::new(AtomicBool::new(self.stopped.load(Ordering::SeqCst)));
-                inner.running = Some(Running { session_id: job.session_id.clone(), stop: stop.clone(), turn_end_ts: job.turn_end_ts });
+                inner.running = Some(Running { session_id: job.session_id.clone(), project: job.project.clone(), stop: stop.clone(), turn_end_ts: job.turn_end_ts });
                 (job, stop)
             };
             let Some(command) = self.config.command_for(&job.project) else {
                 lock(&self.inner).running = None; // disabled meanwhile: dropped, not counted
                 continue;
             };
+            let (session_id, project) = (job.session_id.clone(), job.project.clone());
+            self.emit(StateEvent { session_id: session_id.clone(), project: project.clone(), phase: Phase::Started });
             // Everything that calls out may panic: it costs this job, never the scheduler (and `running` is always cleared).
             let guarded = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 let previous = self.store.previous(&job.project);
@@ -147,16 +182,25 @@ impl Scheduler {
             let done = guarded;
             lock(&self.inner).running = None;
             ran += 1;
-            if stop.load(Ordering::SeqCst) {
-                continue; // aborted by a resumed session or by `stop`: the receipt is discarded
-            }
-            if let Ok(Done::Receipt(receipt)) = done {
-                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    if let Ok(id) = self.store.insert(&receipt, now_ms) {
-                        (self.on_receipt)(id, &receipt);
+            let finish = if stop.load(Ordering::SeqCst) {
+                Finish::Aborted // by a resumed session or by `stop`: the receipt is discarded
+            } else {
+                match done {
+                    Ok(Done::Receipt(receipt)) => {
+                        let stored = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.store.insert(&receipt, now_ms)));
+                        match stored {
+                            Ok(Ok(id)) => {
+                                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (self.on_receipt)(id, &receipt)));
+                                Finish::Receipt(id)
+                            }
+                            _ => Finish::Failed,
+                        }
                     }
-                }));
-            }
+                    Ok(Done::Skipped(_)) => Finish::Skipped,
+                    Err(_) => Finish::Failed,
+                }
+            };
+            self.emit(StateEvent { session_id, project, phase: Phase::Finished(finish) });
         }
         ran
     }
@@ -184,6 +228,22 @@ impl Scheduler {
         }
         self.enqueue(Queued { session_id: session_id.into(), agent, project: project.into(), force, turn_end_ts: 0 });
         Ok(())
+    }
+
+    /// Sets the callback told when a job starts and ends.
+    pub fn set_on_state(&self, cb: OnState) { *lock(&self.on_state) = Some(cb); }
+
+    /// Tells the callback; it is cloned out so no lock is held while it runs, and a panic in it costs nothing.
+    fn emit(&self, ev: StateEvent) {
+        let cb = lock(&self.on_state).clone();
+        if let Some(cb) = cb {
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| cb(&ev)));
+        }
+    }
+
+    /// The (session, project) being verified now.
+    pub fn running_job(&self) -> Option<(String, String)> {
+        lock(&self.inner).running.as_ref().map(|r| (r.session_id.clone(), r.project.clone()))
     }
 
     /// The session being verified now.
