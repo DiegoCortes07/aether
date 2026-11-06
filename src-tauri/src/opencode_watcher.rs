@@ -19,6 +19,14 @@ struct Followed {
     parser: Session,
     baseline: bool,
     parent: Option<String>,
+    /// The folder the session works in (its `directory`), so every event says which project it belongs to.
+    project: Option<String>,
+}
+
+/// A usable directory from the session list: one line of text, not empty and not absurdly long.
+fn clean_directory(v: &Value) -> Option<String> {
+    let s = v.as_str()?;
+    (!s.trim().is_empty() && s.chars().count() <= 1024 && !s.chars().any(|c| c.is_control())).then(|| s.to_string())
 }
 #[derive(Default)]
 struct State {
@@ -65,11 +73,12 @@ impl OpenCodeWatcher {
             if self.stop.load(Ordering::SeqCst) { return; }
             let Some(id) = v["id"].as_str().filter(|s| valid_id(s)) else { continue; };
             let parent = v["parentID"].as_str().filter(|p| valid_id(p)).map(|p| format!("opencode:{p}"));
+            let project = clean_directory(&v["directory"]);
             if !state.sessions.contains_key(id) && state.sessions.len() < TRACK_CAP {
                 let created = v["time"]["created"].as_u64();
                 let baseline = reconnect || !created.is_some_and(|t| t >= self.started);
                 state.sessions.insert(id.into(), Followed {
-                    parser: Session::default(), baseline, parent: parent.clone(),
+                    parser: Session::default(), baseline, parent: parent.clone(), project: project.clone(),
                 });
                 if !baseline {
                     let mut event = AgentEvent::new(
@@ -79,10 +88,14 @@ impl OpenCodeWatcher {
                     event.id = format!("opencode:{id}:start");
                     event.source = Some("OpenCode CLI".into());
                     event.parent_session_id = parent.clone();
+                    event.project = project.clone();
                     if !self.stop.load(Ordering::SeqCst) { (self.sink)(event); }
                 }
             }
-            if let Some(s) = state.sessions.get_mut(id) { s.parent = parent; }
+            if let Some(s) = state.sessions.get_mut(id) {
+                s.parent = parent;
+                if project.is_some() { s.project = project; }
+            }
             if state.sessions.contains_key(id) && !ids.iter().any(|i| i == id) { ids.push(id.to_owned()); }
         }
         for id in &ids { if !state.scan_ids.contains(id) { state.scan_ids.push(id.clone()); } }
@@ -118,6 +131,7 @@ impl OpenCodeWatcher {
                 if self.stop.load(Ordering::SeqCst) { return; }
                 if !self.capture.load(Ordering::SeqCst) { e.text = None; }
                 e.parent_session_id = s.parent.clone();
+                if e.project.is_none() { e.project = s.project.clone(); }
                 (self.sink)(e);
             }
         }
@@ -469,5 +483,67 @@ mod independent_security {
             }
             assert!(s.apply("s", &[r], false, true, 2).is_empty());
         }
+    }
+}
+
+#[cfg(test)]
+mod project_tests {
+    use super::*;
+    use crate::model::{AgentEvent, Kind};
+    use serde_json::json;
+    use std::sync::{Mutex, atomic::Ordering};
+
+    fn watcher() -> (Arc<OpenCodeWatcher>, Arc<Mutex<Vec<AgentEvent>>>) {
+        let events = Arc::new(Mutex::new(Vec::<AgentEvent>::new()));
+        let copy = events.clone();
+        (OpenCodeWatcher::new(Arc::new(move |e| copy.lock().unwrap().push(e)), Arc::new(AtomicBool::new(true))), events)
+    }
+    fn session(directory: Value) -> Value {
+        json!({"data":[{"id":"ses_a","directory":directory,"time":{"created":u64::MAX}}]})
+    }
+    fn context(records: Value) -> Value { json!({"data": records}) }
+    fn turn() -> Value {
+        context(json!([
+            {"id":"m1","type":"user","text":"edit it","time":{"created":1000}},
+            {"id":"m2","type":"idle","time":{"created":2000}},
+        ]))
+    }
+    fn run(directory: Value) -> Vec<AgentEvent> {
+        let (w, events) = watcher();
+        w.poll_with(&mut |path| Ok(if path == "/api/session" { json!({"data":[]}) } else { unreachable!() }));
+        w.poll_with(&mut |path| Ok(if path == "/api/session" { session(directory.clone()) } else { turn() }));
+        let got = events.lock().unwrap().clone();
+        got
+    }
+
+    #[test]
+    fn every_event_of_a_session_carries_its_directory_as_the_project_the_turn_end_included() {
+        let got = run(json!("C:/work/proj"));
+        let kinds: Vec<Kind> = got.iter().map(|e| e.kind).collect();
+        assert!(kinds.contains(&Kind::SessionStart) && kinds.contains(&Kind::Prompt) && kinds.contains(&Kind::TurnEnd), "{kinds:?}");
+        assert!(got.iter().all(|e| e.project.as_deref() == Some("C:/work/proj")), "{:?}", got.iter().map(|e| (e.kind, e.project.clone())).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn a_missing_or_unusable_directory_leaves_the_project_empty_instead_of_inventing_one() {
+        for directory in [json!(null), json!(7), json!(""), json!("   "), json!("C:/a\nb"), json!("x".repeat(1025)), json!(["C:/x"])] {
+            let got = run(directory.clone());
+            assert!(!got.is_empty());
+            assert!(got.iter().all(|e| e.project.is_none()), "{directory}: {:?}", got.iter().map(|e| e.project.clone()).collect::<Vec<_>>());
+        }
+        let longest = "x".repeat(1024);
+        assert!(run(json!(longest.clone())).iter().all(|e| e.project.as_deref() == Some(longest.as_str())), "exactly the limit is fine");
+    }
+
+    #[test]
+    fn a_session_that_moves_to_another_directory_is_followed() {
+        let (w, events) = watcher();
+        w.poll_with(&mut |path| Ok(if path == "/api/session" { json!({"data":[]}) } else { unreachable!() }));
+        w.poll_with(&mut |path| Ok(if path == "/api/session" { session(json!("C:/first")) } else { context(json!([{"id":"m1","type":"user","text":"a","time":{"created":1000}}])) }));
+        w.poll_with(&mut |path| Ok(if path == "/api/session" { session(json!("C:/second")) } else { context(json!([{"id":"m1","type":"user","text":"a","time":{"created":1000}},{"id":"m2","type":"idle","time":{"created":2000}}])) }));
+        let got = events.lock().unwrap();
+        let end = got.iter().find(|e| e.kind == Kind::TurnEnd).expect("a turn end");
+        assert_eq!(end.project.as_deref(), Some("C:/second"));
+        assert!(!w.stop.load(Ordering::SeqCst));
     }
 }
