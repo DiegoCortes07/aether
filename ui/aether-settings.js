@@ -53,6 +53,10 @@
     return now ? `Ahora responde: ${now}.` : '';
   }
 
+  const LEDGER_HINT = 'Es una señal de uso, no de calidad: solo cuenta las veces que marcaste «Me sirvió».';
+  const LEDGER_FAILED = 'No se pudo leer el contador.';
+  const ledgerLine = (n) => `Aether cambió tu decisión ${n} ${n === 1 ? 'vez' : 'veces'}.`;
+
   const MEM_LABEL = 'Borrar la memoria local de AETHER';
   const MEM_EMPTY = 'Sin datos: todavía no hay proyectos recordados.';
   const MEM_HINT = 'La memoria de proyectos guarda metadatos y rutas de archivos. La evidencia local guarda campos estructurados de herramientas y extractos cortos enmascarados, sin logs completos y sin texto libre de conversaciones en ese almacén. Límite predeterminado: 20.000 filas y 30 días; se depura al incorporar nueva evidencia. La evidencia de herramientas se borra con la memoria local, junto con el historial del chat de AETHER. Los ajustes y las carpetas raíz se conservan.';
@@ -182,6 +186,10 @@
       u.covList = el('div', 'ae-notify-coverage');
       notif.append(onRow, perRow, u.notifyStatus, el('small', 'ae-hint', 'Qué avisa cada agente:'), u.covList, u.covStatus);
 
+      const util = el('div', 'ae-set');
+      u.ledger = el('div', 'ae-ledger-count'); u.ledger.setAttribute('aria-live', 'polite');
+      util.append(el('h3', '', 'Utilidad de Aether'), u.ledger, el('small', 'ae-hint', LEDGER_HINT));
+
       const ds = el('div', 'ae-set');
       ds.append(el('h3', '', 'Saldo de DeepSeek'), el('small', 'ae-hint', DS_HINT));
       u.dsKey = el('input', 'ae-ds-key'); u.dsKey.type = 'password';
@@ -194,7 +202,7 @@
       u.dsStatus = el('small', 'ae-hint ae-ds-status'); u.dsStatus.setAttribute('aria-live', 'polite');
       ds.append(u.dsKey, u.dsSave, u.dsClear, u.dsStatus);
 
-      u.node.append(auto, eng, res, notif, ds, u.notes, log, mem);
+      u.node.append(auto, eng, res, notif, util, ds, u.notes, log, mem);
       s.built = true;
     }
 
@@ -330,6 +338,18 @@
         u.covList.replaceChildren();
         u.covStatus.textContent = 'No se pudo leer qué avisos da cada agente.';
       }
+    }
+
+    // ---- ledger: how many times the user said «Me sirvió»; Rust counts, this only words it -------------------
+    let ledgerLoad = 0;
+    async function loadLedger() {
+      const my = ++ledgerLoad;
+      let text;
+      try {
+        const n = await call('ledger_count');
+        text = typeof n === 'number' && Number.isSafeInteger(n) && n >= 0 ? ledgerLine(n) : LEDGER_FAILED;
+      } catch (_) { text = LEDGER_FAILED; }
+      if (my === ledgerLoad) u.ledger.textContent = text;
     }
 
     // ---- DeepSeek key: handed to Rust once and wiped from the field right away -----------------------------
@@ -502,6 +522,7 @@
         await call('memory_clear');
         u.memStatus.textContent = 'Memoria local borrada.';
         loadMemProjects();
+        loadLedger();
         if (deps.onMemoryCleared) deps.onMemoryCleared();
       } catch (e) { u.memStatus.textContent = 'No se pudo borrar la memoria local.'; }
     }
@@ -513,7 +534,7 @@
         if (!s.built) build();
         const open = typeof on === 'boolean' ? on : u.node.hidden;
         u.node.hidden = !open;
-        if (open) { loadAutonomy(); loadMemProjects(); renderNotes(); refreshAudit(); loadDsKey(); loadEngine(); loadResidency(); loadNotify(); loadCoverage(); }
+        if (open) { loadAutonomy(); loadMemProjects(); renderNotes(); refreshAudit(); loadDsKey(); loadEngine(); loadResidency(); loadNotify(); loadCoverage(); loadLedger(); }
         return open;
       },
       refreshNotes: renderNotes,

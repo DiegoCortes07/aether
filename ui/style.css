@@ -1817,3 +1817,7 @@ body[data-view="aether"] #view { padding: 0; }
 .away-row { margin-bottom: .5rem; }
 .away-evidence, .away-line { opacity: .8; overflow-wrap: anywhere; }
 .away-ok { margin-top: .5rem; }
+.away-useful { margin-top: .25rem; padding: 2px 10px; font-size: 12px; }
+.away-useful:disabled { opacity: .6; cursor: default; }
+.away-useful-status { min-height: 1em; font-size: 12px; opacity: .7; }
+.ae-set .ae-ledger-count { color: var(--ae-dim); line-height: 1.35; }

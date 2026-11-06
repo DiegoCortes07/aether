@@ -584,3 +584,76 @@ test('coverage: a read that fails after a good one clears the old lines instead 
   assert.deepEqual(covLines(app), [], 'the stale lines are gone');
   assert.equal(app.node.find('ae-notify-cov-status').textContent, 'No se pudo leer qué avisos da cada agente.');
 });
+
+const ledgerText = (app) => app.node.find('ae-ledger-count').textContent;
+const LEDGER_BAD = 'No se pudo leer el contador.';
+
+test('ledger: nothing is asked before the drawer opens, then the section has its title, a polite line and the hint', async () => {
+  const app = start({ handlers: { ledger_count: () => 2 } });
+  assert.equal(app.named('ledger_count').length, 0);
+  await app.open();
+  assert.equal(app.named('ledger_count').length, 1);
+  assert.match(app.node.textContent, /Utilidad de Aether/);
+  assert.equal(app.node.find('ae-ledger-count').attrs['aria-live'], 'polite');
+  assert.match(app.node.textContent, /Es una señal de uso, no de calidad: solo cuenta las veces que marcaste «Me sirvió»\./);
+});
+
+test('ledger: the counter is one exact sentence for 0, 1, 2 and 1000', async () => {
+  const want = { 0: 'Aether cambió tu decisión 0 veces.', 1: 'Aether cambió tu decisión 1 vez.', 2: 'Aether cambió tu decisión 2 veces.', 1000: 'Aether cambió tu decisión 1000 veces.' };
+  for (const [n, sentence] of Object.entries(want)) {
+    const app = start({ handlers: { ledger_count: () => Number(n) } });
+    await app.open();
+    assert.equal(ledgerText(app), sentence);
+  }
+});
+
+test('ledger: a failure shows the fixed sentence and never the raw error', async () => {
+  const app = start({ handlers: { ledger_count: () => { throw new Error('C:\\secret sk-live-SECRET123'); } } });
+  await app.open();
+  assert.equal(ledgerText(app), LEDGER_BAD);
+  assert.equal(app.node.textContent.includes('SECRET123'), false);
+});
+
+test('ledger: an answer that is not a non-negative safe integer shows the fixed sentence and never the value', async () => {
+  for (const bad of [-1, 1.5, '3', null, NaN, Infinity, 2 ** 60]) {
+    const app = start({ handlers: { ledger_count: () => bad } });
+    await app.open();
+    assert.equal(ledgerText(app), LEDGER_BAD, String(bad));
+  }
+});
+
+test('ledger: a slower older load never overwrites a newer one', async () => {
+  const gates = [];
+  const app = start({ handlers: { ledger_count: () => new Promise((res, rej) => gates.push({ res, rej })) } });
+  app.settings.toggle(true);
+  app.settings.toggle(true);
+  await settle();
+  assert.equal(gates.length, 2);
+  gates[1].res(5);
+  await settle();
+  gates[0].res(1);
+  await settle();
+  assert.equal(ledgerText(app), 'Aether cambió tu decisión 5 veces.');
+  gates[0].rej(new Error('late'));
+  await settle();
+  assert.equal(ledgerText(app), 'Aether cambió tu decisión 5 veces.');
+});
+
+test('ledger: wiping the local memory reloads the counter', async () => {
+  let total = 3;
+  const timers = [];
+  const realSet = global.setTimeout;
+  global.setTimeout = (fn) => { timers.push(fn); return timers.length; };
+  try {
+    const app = start({ handlers: { ledger_count: () => total } });
+    await app.open();
+    assert.equal(ledgerText(app), 'Aether cambió tu decisión 3 veces.');
+    total = 0;
+    await app.click('ae-danger');
+    assert.equal(app.named('ledger_count').length, 1, 'arming does not reload it');
+    await app.click('ae-danger');
+    assert.equal(app.named('memory_clear').length, 1);
+    assert.equal(app.named('ledger_count').length, 2);
+    assert.equal(ledgerText(app), 'Aether cambió tu decisión 0 veces.');
+  } finally { global.setTimeout = realSet; }
+});

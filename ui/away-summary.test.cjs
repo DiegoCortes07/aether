@@ -413,3 +413,127 @@ test('the timer and «Entendido» together still tell rust only once for the sam
   u.fire();
   assert.equal(u.seen(), 1, 'the timer after dismissing does not repeat it either');
 });
+
+const SECRET = 'C:\\secret sk-live-SECRET123';
+function startMark({ mark = () => ({ counted: true, total: 1 }), rows = [row()] } = {}) {
+  const calls = [];
+  const state = { mark };
+  const call = async (name, args) => {
+    calls.push({ name, args });
+    if (name === 'away_summary_get') return answer({ rows });
+    if (name === 'ledger_mark') return state.mark(args);
+    return null;
+  };
+  const away = Away.create({ el, call });
+  return {
+    away, node: away.node, calls, state,
+    marks: () => calls.filter((c) => c.name === 'ledger_mark'),
+    btns: () => away.node.findAll('away-useful'),
+    statuses: () => away.node.findAll('away-useful-status'),
+    async show() { await away.refresh(); await settle(); },
+    press(i = 0) { for (const fn of this.btns()[i].handlers.click || []) fn(); },
+    async click(i = 0) { this.press(i); await settle(); },
+  };
+}
+
+test('mark: every drawn row has a «Me sirvió» button with the exact aria-label of its head', async () => {
+  const t = startMark({ rows: [row({ id: 'a', folder: 'a' }), row({ id: 'b', kind: 'red', folder: 'b', count: 3 })] });
+  await t.show();
+  assert.equal(t.btns().length, 2);
+  const heads = t.node.findAll('away-head').map((n) => n.textContent);
+  t.btns().forEach((b, i) => {
+    assert.equal(b.tag, 'button');
+    assert.equal(b.type, 'button');
+    assert.equal(b.textContent, 'Me sirvió');
+    assert.equal(b.attrs['aria-label'], `Me sirvió: ${heads[i]}`);
+  });
+  assert.equal(t.btns()[0].attrs['aria-label'], 'Me sirvió: Claude Code · a: esperaba tu permiso');
+  assert.equal(t.statuses()[0].attrs['aria-live'], 'polite');
+});
+
+test('mark: one click calls ledger_mark once with the row kind and id', async () => {
+  const t = startMark({ rows: [row({ id: 'quota:claude:5h:99', kind: 'red' })] });
+  await t.show();
+  await t.click();
+  assert.deepEqual(t.marks().map((c) => c.args), [{ kind: 'red', reference: 'quota:claude:5h:99' }]);
+});
+
+test('mark: a second click while the first is pending does not call again, and the button is disabled meanwhile', async () => {
+  const gates = [];
+  const t = startMark({ mark: () => new Promise((res) => gates.push(res)) });
+  await t.show();
+  t.press();
+  t.press();
+  await settle();
+  assert.equal(t.marks().length, 1);
+  assert.equal(t.btns()[0].disabled, true);
+  gates[0]({ counted: true, total: 1 });
+  await settle();
+  assert.equal(t.marks().length, 1);
+});
+
+test('mark: success stays disabled and reads «Anotado», whether it counted or not', async () => {
+  for (const counted of [true, false]) {
+    const t = startMark({ mark: () => ({ counted, total: 4 }) });
+    await t.show();
+    await t.click();
+    assert.equal(t.btns()[0].disabled, true, String(counted));
+    assert.equal(t.btns()[0].textContent, 'Anotado', String(counted));
+    await t.click();
+    assert.equal(t.marks().length, 1, 'a marked row is not marked again');
+  }
+});
+
+test('mark: a rejection enables the button again with the fixed sentence and never the raw error; a later success clears it', async () => {
+  const t = startMark({ mark: () => { throw new Error(SECRET); } });
+  await t.show();
+  await t.click();
+  assert.equal(t.btns()[0].disabled, false);
+  assert.equal(t.btns()[0].textContent, 'Me sirvió');
+  assert.equal(t.statuses()[0].textContent, 'No se pudo anotar.');
+  assert.equal(t.node.textContent.includes('SECRET123'), false);
+  assert.equal(t.node.textContent.includes('secret'), false);
+  t.state.mark = () => ({ counted: true, total: 1 });
+  await t.click();
+  assert.equal(t.marks().length, 2);
+  assert.equal(t.statuses()[0].textContent, '');
+  assert.equal(t.btns()[0].textContent, 'Anotado');
+});
+
+test('mark: the row stays visible and away_seen is never called by a mark', async () => {
+  const t = startMark();
+  await t.show();
+  await t.click();
+  assert.equal(t.node.hidden, false);
+  assert.equal(t.node.findAll('away-head').length, 1);
+  assert.equal(t.calls.filter((c) => c.name === 'away_seen').length, 0);
+});
+
+test('mark: a row with an empty id gets no button', async () => {
+  const t = startMark({ rows: [row({ id: '' }), row({ id: 'ok', folder: 'b' })] });
+  await t.show();
+  assert.equal(t.node.findAll('away-head').length, 2);
+  assert.equal(t.btns().length, 1);
+  assert.equal(t.btns()[0].attrs['aria-label'], 'Me sirvió: Claude Code · b: esperaba tu permiso');
+});
+
+test('mark: a new draw resets the buttons', async () => {
+  const t = startMark();
+  await t.show();
+  await t.click();
+  assert.equal(t.btns()[0].textContent, 'Anotado');
+  await t.show();
+  assert.equal(t.btns().length, 1);
+  assert.equal(t.btns()[0].textContent, 'Me sirvió');
+  assert.equal(!!t.btns()[0].disabled, false);
+  assert.equal(t.statuses()[0].textContent, '');
+});
+
+test('mark: each row sends its own kind, blocked and finished included, not a fixed one', async () => {
+  const t = startMark({ rows: [row({ id: 'b1', kind: 'blocked' }), row({ id: 'f1', kind: 'finished' }), row({ id: 'r1', kind: 'red' })] });
+  await t.show();
+  await t.click(0); await t.click(1); await t.click(2);
+  assert.deepEqual(t.marks().map((c) => c.args), [
+    { kind: 'blocked', reference: 'b1' }, { kind: 'finished', reference: 'f1' }, { kind: 'red', reference: 'r1' },
+  ]);
+});

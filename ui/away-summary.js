@@ -12,6 +12,9 @@
   const SEEN_AFTER_MS = 3000;
   const TITLE = 'Mientras no estabas';
   const FAILED = 'No se pudo leer el resumen.';
+  const USEFUL = 'Me sirvió';
+  const USEFUL_DONE = 'Anotado';
+  const USEFUL_FAILED = 'No se pudo anotar.';
   const EMPTY_OBSERVED = 'Sin novedades.';
   const EMPTY_PARTIAL = 'Sin novedades desde que arrancó Aether; antes no estaba vigilando.';
   const PARTIAL_NOTE = 'Solo lo visto desde que arrancó Aether, más las sesiones cerradas que quedaron guardadas.';
@@ -81,7 +84,7 @@
     return parts.length ? `No observado: ${parts.join('; ')}.` : '';
   }
 
-  /** What to draw for an answer: { lines, rows, show }. `rows` are [head, evidence] pairs. */
+  /** What to draw for an answer: { lines, rows, show }. `rows` are [head, evidence, kind, id] tuples. */
   function view(a) {
     if (!a || typeof a !== 'object') return { show: false, lines: [], rows: [] };
     const valid = (Array.isArray(a.rows) ? a.rows : []).map(cleanRow).filter(Boolean);
@@ -89,7 +92,7 @@
     const more = (num(a.more) || 0) + (valid.length - shown.length);
     const partial = a.partial === true;
     const lines = [];
-    const rows = shown.map((r) => [head(r), evidence(r, a.now)]);
+    const rows = shown.map((r) => [head(r), evidence(r, a.now), r.kind, r.id]);
     if (!shown.length) {
       if (a.firstRun === true) return { show: false, lines: [], rows: [] };
       if (a.observed === true && !partial) lines.push(EMPTY_OBSERVED);
@@ -118,12 +121,42 @@
     let timer = null;
     let seenSent = false;
 
+    /** The «Me sirvió» control of one drawn row. Per drawn row: a new draw builds a fresh one. */
+    function usefulControl(kind, id, h) {
+      const wrap = el('div', 'away-useful-wrap');
+      const btn = el('button', 'btn away-useful', USEFUL);
+      btn.type = 'button';
+      btn.setAttribute('aria-label', `${USEFUL}: ${h}`);
+      const status = el('div', 'away-useful-status');
+      status.setAttribute('aria-live', 'polite');
+      let busy = false;
+      let done = false;
+      btn.addEventListener('click', async () => {
+        if (busy || done) return;
+        busy = true;
+        btn.disabled = true;
+        try {
+          await call('ledger_mark', { kind, reference: id });
+          done = true;
+          btn.textContent = USEFUL_DONE;
+          status.textContent = '';
+        } catch (e) {
+          // Never the raw error: it can carry a path or a secret.
+          btn.disabled = false;
+          status.textContent = USEFUL_FAILED;
+        } finally { busy = false; }
+      });
+      wrap.append(btn, status);
+      return wrap;
+    }
+
     function draw(v) {
       body.replaceChildren(
-        ...v.rows.map(([h, e]) => {
+        ...v.rows.map(([h, e, kind, id]) => {
           const row = el('div', 'away-row');
           row.append(el('div', 'away-head', h));
           if (e) row.append(el('div', 'away-evidence', e));
+          if (id) row.append(usefulControl(kind, id, h));
           return row;
         }),
         ...v.lines.map((l) => el('div', 'away-line', l)),
