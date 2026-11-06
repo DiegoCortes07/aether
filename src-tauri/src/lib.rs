@@ -437,6 +437,21 @@ fn away_summary_get(state: tauri::State<AppState>) -> away::AwaySummary {
     away::current(state.memory.as_deref(), &state.away, collector::now_ms())
 }
 
+/// The user marked a row of the summary as having changed a decision (once per row, audited; see `persistence::ledger`).
+#[tauri::command]
+fn ledger_mark(state: tauri::State<AppState>, kind: String, reference: String) -> Result<persistence::ledger::Mark, String> {
+    match &state.memory {
+        Some(m) => m.ledger_mark(&kind, &reference, collector::now_ms()),
+        None => Err("Ledger unavailable".to_string()),
+    }
+}
+
+/// How many rows were marked. An error without a database: a count of zero would be a made-up number.
+#[tauri::command]
+fn ledger_count(state: tauri::State<AppState>) -> Result<u64, String> {
+    state.memory.as_ref().map(|m| m.ledger_count()).ok_or_else(|| "Ledger unavailable".to_string())
+}
+
 /// The window has been looked at: the next summary starts from now. Only moves forward, never audited.
 #[tauri::command]
 fn away_seen(state: tauri::State<AppState>) {
@@ -823,6 +838,8 @@ pub fn run() {
             notify_coverage,
             away_summary_get,
             away_seen,
+            ledger_mark,
+            ledger_count,
             memory_get_project,
             memory_projects,
             memory_forget_project,

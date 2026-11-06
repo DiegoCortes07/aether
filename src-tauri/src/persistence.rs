@@ -19,6 +19,9 @@ mod agent_digest_tests;
 pub(crate) mod agent_feed;
 #[cfg(test)]
 mod agent_feed_tests;
+pub(crate) mod ledger;
+#[cfg(test)]
+mod ledger_tests;
 
 pub const DB_FILE: &str = "radar_memory.db";
 /// Sessions tracked in memory at once; the least recently active one is flushed and dropped beyond this.
@@ -73,6 +76,11 @@ CREATE TABLE IF NOT EXISTS aether_turns (
 CREATE TABLE IF NOT EXISTS aether_roots (
   path TEXT PRIMARY KEY,
   added_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS decision_ledger (
+  reference TEXT PRIMARY KEY,
+  kind TEXT NOT NULL,
+  ts INTEGER NOT NULL
 );
 CREATE TABLE IF NOT EXISTS agent_digest (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -609,7 +617,7 @@ impl Memory {
     pub fn clear(&self) -> Result<(), String> {
         self.acc.lock().unwrap().clear();
         let conn = self.conn.lock().unwrap();
-        conn.execute_batch("DELETE FROM project_memory; DELETE FROM session_records; DELETE FROM aether_turns; DELETE FROM agent_digest; DELETE FROM agent_feed_cursor; VACUUM;").map_err(|e| e.to_string())
+        conn.execute_batch("DELETE FROM project_memory; DELETE FROM session_records; DELETE FROM aether_turns; DELETE FROM agent_digest; DELETE FROM agent_feed_cursor; DELETE FROM decision_ledger; VACUUM;").map_err(|e| e.to_string())
     }
 }
 
