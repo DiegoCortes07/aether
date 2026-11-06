@@ -502,3 +502,85 @@ test('notifications: a number that is not a whole number from 1 to 60 is not sen
     assert.equal(app.node.find(NOTIFY_STATUS).textContent, 'Escribe un número entero entre 1 y 60.');
   }
 });
+
+// ---- which notices each agent can really give (Rust says what is wired; the window only words it) ----------------
+
+const COVERAGE = [
+  { agent: 'claude', label: 'Claude Code', blocked: true, finished: true, loops: 'yes', quota: true },
+  { agent: 'codex', label: 'Codex', blocked: false, finished: true, loops: 'unmeasured', quota: true },
+  { agent: 'opencode', label: 'OpenCode', blocked: false, finished: true, loops: 'unmeasured', quota: false },
+  { agent: 'agy', label: 'Antigravity', blocked: false, finished: true, loops: 'unmeasured', quota: true },
+];
+const covLines = (app) => app.node.findAll('ae-notify-cov-row').map((n) => n.textContent);
+
+test('coverage: nothing is asked before the drawer opens, then each agent gets one exact sentence', async () => {
+  const app = start({ handlers: { notify_coverage: () => COVERAGE } });
+  assert.equal(app.named('notify_coverage').length, 0);
+  await app.open();
+  assert.equal(app.named('notify_coverage').length, 1);
+  assert.deepEqual(covLines(app), [
+    'Claude Code: avisa de bloqueos, turnos terminados, bucles y cuota casi agotada.',
+    'Codex: avisa de turnos terminados y cuota casi agotada. No reporta bloqueos; los bucles aún no se han medido.',
+    'OpenCode: avisa de turnos terminados. No reporta bloqueos ni cuota; los bucles aún no se han medido.',
+    'Antigravity: avisa de turnos terminados y cuota casi agotada. No reporta bloqueos; los bucles aún no se han medido.',
+  ]);
+});
+
+test('coverage: only an exact "yes" claims loops, an agent with nothing says so, and the line count is capped', async () => {
+  const rows = [
+    { agent: 'a', label: 'Uno', blocked: false, finished: false, loops: 'no', quota: false },
+    { agent: 'b', label: 'Dos', blocked: true, finished: false, loops: 'YES', quota: false },
+    ...Array.from({ length: 12 }, (_, i) => ({ agent: 'x' + i, label: 'Extra ' + i, blocked: false, finished: true, loops: 'unmeasured', quota: false })),
+  ];
+  const app = start({ handlers: { notify_coverage: () => rows } });
+  await app.open();
+  const lines = covLines(app);
+  assert.equal(lines.length, 8, 'a defensive cap');
+  assert.equal(lines[0], 'Uno: todavía no avisa de nada. No reporta bloqueos ni cuota; no reporta bucles.');
+  assert.equal(lines[1], 'Dos: avisa de bloqueos. No reporta cuota; los bucles aún no se han medido.');
+});
+
+test('coverage: rows that are not objects are skipped and every text goes through textContent', async () => {
+  const rows = [null, 7, 'x', { agent: 'claude', label: '<b>Claude</b>', blocked: true, finished: true, loops: 'yes', quota: true }, { agent: 'no-label' }];
+  const app = start({ handlers: { notify_coverage: () => rows } });
+  await app.open();
+  const lines = covLines(app);
+  assert.equal(lines[0], '<b>Claude</b>: avisa de bloqueos, turnos terminados, bucles y cuota casi agotada.', 'shown as literal text');
+  assert.ok(lines.every((l) => typeof l === 'string'));
+  assert.equal(lines.length, 2, 'a row without a label still gets its line, the junk rows do not');
+});
+
+test('coverage: a read that fails shows one fixed sentence and never the raw error', async () => {
+  const app = start({ handlers: { notify_coverage: () => { throw 'C:\\secret\\path sk-live-SECRET123'; } } });
+  await app.open();
+  assert.deepEqual(covLines(app), []);
+  const status = app.node.find('ae-notify-cov-status');
+  assert.ok(status, 'a status line exists');
+  assert.equal(status.textContent, 'No se pudo leer qué avisos da cada agente.');
+  assert.equal(app.node.textContent.includes('SECRET123'), false);
+});
+
+test('coverage: an empty answer says nothing is known instead of inventing lines', async () => {
+  const app = start({ handlers: { notify_coverage: () => [] } });
+  await app.open();
+  assert.deepEqual(covLines(app), []);
+  assert.equal(app.node.find('ae-notify-cov-status').textContent, 'Sin datos de cobertura todavía.');
+});
+
+test('coverage: only an exact true claims a notice, so a truthy string or number never does', async () => {
+  const rows = [{ agent: 'q', label: 'Q', blocked: 1, finished: 'true', loops: 'yes', quota: 'yes' }];
+  const app = start({ handlers: { notify_coverage: () => rows } });
+  await app.open();
+  assert.deepEqual(covLines(app), ['Q: avisa de bucles. No reporta bloqueos ni cuota.']);
+});
+
+test('coverage: a read that fails after a good one clears the old lines instead of showing them as current', async () => {
+  let reads = 0;
+  const app = start({ handlers: { notify_coverage: () => { if (++reads > 1) throw 'gone'; return COVERAGE; } } });
+  await app.open();
+  assert.equal(covLines(app).length, 4);
+  await app.open();
+  assert.equal(reads, 2, 'the drawer asked again');
+  assert.deepEqual(covLines(app), [], 'the stale lines are gone');
+  assert.equal(app.node.find('ae-notify-cov-status').textContent, 'No se pudo leer qué avisos da cada agente.');
+});

@@ -178,7 +178,9 @@
       const perRow = el('label', '');
       perRow.append(el('span', '', 'Máximo de avisos por hora'), u.notifyPer);
       u.notifyStatus = el('small', 'ae-hint ae-notify-status'); u.notifyStatus.setAttribute('aria-live', 'polite');
-      notif.append(onRow, perRow, u.notifyStatus);
+      u.covStatus = el('small', 'ae-hint ae-notify-cov-status'); u.covStatus.setAttribute('aria-live', 'polite');
+      u.covList = el('div', 'ae-notify-coverage');
+      notif.append(onRow, perRow, u.notifyStatus, el('small', 'ae-hint', 'Qué avisa cada agente:'), u.covList, u.covStatus);
 
       const ds = el('div', 'ae-set');
       ds.append(el('h3', '', 'Saldo de DeepSeek'), el('small', 'ae-hint', DS_HINT));
@@ -291,6 +293,42 @@
       } catch (_) {
         // Never the raw error: it can carry a path or a secret. Show what is really stored.
         if (my === notifyLoad) renderNotify(notifySaved, 'No se pudo guardar el ajuste.');
+      }
+    }
+
+    // ---- coverage: which notices each agent can really give (Rust says it; this only words it) ------------------
+    const joinEs = (parts) => (parts.length < 2 ? parts.join('') : `${parts.slice(0, -1).join(', ')} y ${parts[parts.length - 1]}`);
+    function coverageLine(row) {
+      const label = str(row.label) || str(row.agent) || 'Agente';
+      const gives = [];
+      if (row.blocked === true) gives.push('bloqueos');
+      if (row.finished === true) gives.push('turnos terminados');
+      if (row.loops === 'yes') gives.push('bucles');
+      if (row.quota === true) gives.push('cuota casi agotada');
+      const lacks = [];
+      if (row.blocked !== true) lacks.push('bloqueos');
+      if (row.quota !== true) lacks.push('cuota');
+      const parts = [];
+      if (lacks.length) parts.push(`No reporta ${lacks.join(' ni ')}`);
+      if (row.loops === 'no') parts.push('no reporta bucles');
+      else if (row.loops !== 'yes') parts.push('los bucles aún no se han medido');
+      const head = gives.length ? `${label}: avisa de ${joinEs(gives)}.` : `${label}: todavía no avisa de nada.`;
+      if (!parts.length) return head;
+      const tail = parts.join('; ');
+      return `${head} ${tail.charAt(0).toUpperCase()}${tail.slice(1)}.`;
+    }
+    let covLoad = 0;
+    async function loadCoverage() {
+      const my = ++covLoad;
+      try {
+        const rows = arr(await call('notify_coverage')).filter((r) => r && typeof r === 'object' && !Array.isArray(r)).slice(0, 8);
+        if (my !== covLoad) return;
+        u.covList.replaceChildren(...rows.map((r) => el('div', 'ae-notify-cov-row', coverageLine(r))));
+        u.covStatus.textContent = rows.length ? '' : 'Sin datos de cobertura todavía.';
+      } catch (_) {
+        if (my !== covLoad) return;
+        u.covList.replaceChildren();
+        u.covStatus.textContent = 'No se pudo leer qué avisos da cada agente.';
       }
     }
 
@@ -475,7 +513,7 @@
         if (!s.built) build();
         const open = typeof on === 'boolean' ? on : u.node.hidden;
         u.node.hidden = !open;
-        if (open) { loadAutonomy(); loadMemProjects(); renderNotes(); refreshAudit(); loadDsKey(); loadEngine(); loadResidency(); loadNotify(); }
+        if (open) { loadAutonomy(); loadMemProjects(); renderNotes(); refreshAudit(); loadDsKey(); loadEngine(); loadResidency(); loadNotify(); loadCoverage(); }
         return open;
       },
       refreshNotes: renderNotes,
