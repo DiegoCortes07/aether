@@ -318,6 +318,7 @@ const CSP_PROBE = `(async () => {
   try {
     const pause = (ms) => new Promise(r => setTimeout(r, ms));
     const view = (name) => document.querySelector('#views button[data-view="' + name + '"]')?.click();
+    const original = document.body.dataset.view || 'thread';
     view('aether'); await pause(700);
     if (typeof Terminal !== 'function') return 'no-terminal-library';
     const host = document.createElement('div');
@@ -325,7 +326,7 @@ const CSP_PROBE = `(async () => {
     document.body.appendChild(host);
     const term = new Terminal({ cols: 24, rows: 4 });
     term.open(host); term.write('csp probe\\r\\n'); await pause(700);
-    term.dispose(); host.remove(); view('thread');
+    term.dispose(); host.remove(); view(original);
     return 'ok';
   } catch (e) { return 'error:' + (e && e.name); }
 })()`;

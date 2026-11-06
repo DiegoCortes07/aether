@@ -482,3 +482,10 @@ test('cspViolations is tolerant of bad input, removes duplicates and shortens lo
   const long = one + ' ' + 'x'.repeat(2000);
   assert.ok(cspViolations([long])[0].length <= 240, 'cut so a log line stays readable');
 });
+
+test('cspViolations also reports the eval wording', () => {
+  const m = "Refused to evaluate a string as JavaScript because 'unsafe-eval' is not an allowed source of script in the following Content Security Policy directive: \"script-src 'self'\".";
+  assert.equal(cspViolations([m]).length, 1);
+  const wasm = "Refused to compile or instantiate WebAssembly module because 'wasm-unsafe-eval' is not an allowed source of script in the following Content Security Policy directive: \"script-src 'self'\".";
+  assert.equal(cspViolations([wasm]).length, 1);
+});

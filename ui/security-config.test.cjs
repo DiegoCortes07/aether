@@ -122,3 +122,24 @@ test('style-src allows inline styles only because of the vendored terminal; the 
   const xterm = read('ui/vendor/xterm/xterm.js');
   assert.match(xterm, /createElement\("style"\)/, 'if xterm stops injecting styles, tighten style-src back to self only');
 });
+
+test('the policy has no repeated, unknown or risky directive', () => {
+  const names = String(csp).split(';').map((p) => p.trim().split(/\s+/)[0].toLowerCase()).filter(Boolean);
+  assert.equal(new Set(names).size, names.length, 'a directive appears twice (browsers keep the first, the parser here keeps the last)');
+  assert.deepEqual([...names].sort(), ['base-uri', 'connect-src', 'default-src', 'font-src', 'form-action', 'frame-ancestors', 'img-src', 'object-src', 'script-src', 'style-src'], 'only the ten pinned directives');
+  const withoutIpc = String(csp).replace(/http:\/\/ipc\.localhost/g, '');
+  assert.ok(!/'unsafe-(?:eval|hashes)'|'strict-dynamic'|\bblob:|filesystem:|\bwss?:|https?:|\*/i.test(withoutIpc), 'no eval, hashes, strict-dynamic, blob:, filesystem:, websocket, remote scheme or wildcard');
+  assert.ok(!/unsafe-inline/i.test(String(csp).replace(/style-src[^;]*/i, '')), "'unsafe-inline' appears only in style-src");
+});
+
+test('Tauri is not told to skip its CSP handling, in any form', () => {
+  assert.equal(conf.app.security.dangerousDisableAssetCspModification === undefined || conf.app.security.dangerousDisableAssetCspModification === false, true, 'neither true nor a list of directives');
+});
+
+test('page scripts have no HTML sink at all', () => {
+  for (const name of pageScripts) {
+    const src = read('ui/' + name);
+    assert.ok(!/\b(?:inner|outer)HTML\b|\bDOMParser\b|createContextualFragment|\bsrcdoc\b/.test(src), name + ' has an HTML sink');
+    assert.ok(!/setAttribute\s*\(\s*['"]style['"]/i.test(src), name + ' sets a style attribute');
+  }
+});
