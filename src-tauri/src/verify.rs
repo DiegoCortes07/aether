@@ -16,6 +16,7 @@ pub mod config;
 pub mod exec;
 pub mod git;
 pub mod integrity;
+pub mod scheduler;
 pub mod snapshot;
 pub mod trigger;
 pub mod worker;
@@ -130,6 +131,8 @@ mod config_tests;
 mod exec_tests;
 #[cfg(test)]
 mod integrity_tests;
+#[cfg(test)]
+mod scheduler_tests;
 #[cfg(test)]
 mod snapshot_tests;
 #[cfg(test)]
