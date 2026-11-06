@@ -474,3 +474,22 @@ fn creating_a_project_does_not_adopt_a_folder_that_appears_or_overwrite_files() 
     assert!(root.join("race").exists());
     let _ = std::fs::remove_dir_all(root);
 }
+
+#[test]
+fn pin_git_env_sets_exactly_the_pinned_environment_the_runner_always_used() {
+    let mut cmd = std::process::Command::new("git");
+    pin_git_env(&mut cmd);
+    let env: std::collections::BTreeMap<String, Option<String>> = cmd
+        .get_envs()
+        .map(|(k, v)| (k.to_string_lossy().into_owned(), v.map(|v| v.to_string_lossy().into_owned())))
+        .collect();
+    let mut expected: std::collections::BTreeMap<String, Option<String>> = std::collections::BTreeMap::new();
+    for var in ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR", "GIT_OBJECT_DIRECTORY"] { expected.insert(var.into(), None); }
+    for (k, v) in [
+        ("GIT_NO_REPLACE_OBJECTS", "1"), ("GIT_NO_LAZY_FETCH", "1"), ("GIT_CONFIG_COUNT", "3"),
+        ("GIT_CONFIG_KEY_0", "core.hooksPath"), ("GIT_CONFIG_VALUE_0", null_device()),
+        ("GIT_CONFIG_KEY_1", "core.fsmonitor"), ("GIT_CONFIG_VALUE_1", "false"),
+        ("GIT_CONFIG_KEY_2", "core.sshCommand"), ("GIT_CONFIG_VALUE_2", "ssh"),
+    ] { expected.insert(k.into(), Some(v.into())); }
+    assert_eq!(env, expected);
+}
