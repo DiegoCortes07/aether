@@ -1,0 +1,514 @@
+//! Runs a project's confirmed check on a snapshot, contained: in a job object that kills the whole process tree, at low
+//! priority, with a minimal environment, a time limit, and an output that is bounded and redacted. It is not a sandbox: the
+//! check runs the project's code with the user's permissions and no network isolation, and the window says so.
+use std::io::{self, Read};
+use std::os::windows::io::AsRawHandle;
+use std::os::windows::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+use super::allowlist::{self, Program};
+
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+const CREATE_SUSPENDED: u32 = 0x0000_0004;
+const BELOW_NORMAL_PRIORITY_CLASS: u32 = 0x0000_4000;
+/// After the program ends its output pipes are closed by killing the container; this is how long we wait for them.
+const DRAIN_WAIT: Duration = Duration::from_secs(5);
+
+#[link(name = "ntdll")]
+extern "system" {
+    /// Resumes every thread of a process created suspended.
+    fn NtResumeProcess(process: *mut std::ffi::c_void) -> i32;
+}
+
+/// The default and the longest time a check may run.
+pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+pub const MAX_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+/// Output kept from the start and from the end of a run, in bytes, before redaction.
+pub const HEAD_BYTES: usize = 8 * 1024;
+pub const TAIL_BYTES: usize = 56 * 1024;
+
+/// The variables a check may see, by name (case-insensitive on Windows). Nothing else of the app's environment passes:
+/// no API key, no token, no `NODE_OPTIONS`, no `GIT_*`.
+pub const ENV_ALLOW: [&str; 27] = [
+    "PATH", "PATHEXT", "SystemRoot", "SystemDrive", "windir", "ComSpec", "USERPROFILE", "HOMEDRIVE", "HOMEPATH", "APPDATA", "LOCALAPPDATA",
+    "ProgramData", "ProgramFiles", "ProgramFiles(x86)", "ProgramW6432", "CommonProgramFiles", "NUMBER_OF_PROCESSORS", "PROCESSOR_ARCHITECTURE",
+    "OS", "USERNAME", "CARGO_HOME", "RUSTUP_HOME", "RUSTUP_TOOLCHAIN", "GOPATH", "GOROOT", "GOCACHE", "DOTNET_ROOT",
+];
+
+#[derive(Debug, Clone)]
+pub struct Spec {
+    /// Absolute path of the program (see `resolve_program`).
+    pub program: PathBuf,
+    pub args: Vec<String>,
+    /// The snapshot folder the check runs in.
+    pub cwd: PathBuf,
+    /// A folder outside the snapshot for the run's temporary files (`TEMP` and `TMP` point inside it).
+    pub scratch: PathBuf,
+    /// Build output shared between runs, outside both the project and the snapshot.
+    pub target_dir: Option<PathBuf>,
+    /// The environment of the app; only `ENV_ALLOW` names are passed on.
+    pub host_env: Vec<(String, String)>,
+    pub timeout: Duration,
+    /// Folders the `PATH` of the check must not include (the snapshot and the project).
+    pub forbidden: Vec<PathBuf>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Outcome {
+    Exited(i32),
+    TimedOut,
+    Stopped,
+    /// Nothing was started: the reason is why it was refused.
+    NotRun(String),
+    /// It was started and could not be completed.
+    Failed(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Run {
+    pub outcome: Outcome,
+    pub duration_ms: u64,
+    /// Redacted, one run of text, cut at line boundaries with a marker where bytes were left out.
+    pub output: String,
+    pub total_bytes: u64,
+    pub truncated: bool,
+}
+
+/// What keeps a process tree from outliving the run.
+pub trait Containment: Send {
+    /// Puts the (still suspended) process in the container.
+    fn assign(&self, process: std::os::windows::io::RawHandle) -> io::Result<()>;
+    /// Kills everything in the container.
+    fn terminate(&self);
+}
+
+pub type NewContainment = dyn Fn() -> io::Result<Box<dyn Containment>>;
+
+/// The job object the terminal host already uses: it kills every process in it when terminated or closed.
+struct JobContainment(crate::terminal::win::Job);
+
+impl Containment for JobContainment {
+    fn assign(&self, process: std::os::windows::io::RawHandle) -> io::Result<()> { self.0.assign(process) }
+    fn terminate(&self) { let _ = self.0.terminate(1); }
+}
+
+pub fn job_containment() -> io::Result<Box<dyn Containment>> {
+    Ok(Box::new(JobContainment(crate::terminal::win::Job::new()?)))
+}
+
+/// Where a path is and why it may not be used: a network share, a UNC or device path or something that is not absolute.
+pub fn location_problem(path: &Path, is_remote: &dyn Fn(char) -> bool) -> Option<String> {
+    if !path.is_absolute() {
+        return Some("debe ser una ruta absoluta".to_string());
+    }
+    let text = path.to_string_lossy().replace('/', "\\");
+    let lower = text.to_ascii_lowercase();
+    let rest = if lower.starts_with("\\\\?\\unc\\") {
+        return Some("es una ruta de red (UNC)".to_string());
+    } else if let Some(rest) = text.strip_prefix("\\\\?\\") {
+        rest
+    } else if text.starts_with("\\\\.\\") {
+        return Some("es una ruta de dispositivo".to_string());
+    } else if text.starts_with("\\\\") {
+        return Some("es una ruta de red (UNC)".to_string());
+    } else {
+        text.as_str()
+    };
+    let mut chars = rest.chars();
+    match (chars.next(), chars.next()) {
+        (Some(letter), Some(':')) if letter.is_ascii_alphabetic() => is_remote(letter).then(|| "está en una unidad de red".to_string()),
+        _ => Some("no es una ruta local con letra de unidad".to_string()),
+    }
+}
+
+/// `location_problem` on the path as written and on the place it really is (links and junctions followed): a folder on a
+/// local drive can be a link to a network share. A folder that does not exist yet is judged by the part that does.
+pub fn canonical_location_problem(path: &Path, is_remote: &dyn Fn(char) -> bool) -> Option<String> {
+    if let Some(why) = location_problem(path, is_remote) {
+        return Some(why);
+    }
+    let mut existing = path.to_path_buf();
+    while !existing.exists() {
+        if !existing.pop() {
+            break;
+        }
+    }
+    match std::fs::canonicalize(&existing) {
+        Ok(real) => location_problem(&real, is_remote).map(|why| format!("{why} (su ubicación real)")),
+        Err(_) => Some("no se pudo comprobar dónde está".to_string()),
+    }
+}
+
+fn real_location_problem(path: &Path) -> Option<String> { canonical_location_problem(path, &crate::terminal::win::is_remote_drive) }
+
+/// True when `path` is `base` or inside it (case-insensitive, links resolved when they can be).
+fn inside(path: &Path, base: &Path) -> bool {
+    let parts = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf()).components().map(|c| c.as_os_str().to_string_lossy().to_lowercase()).collect::<Vec<_>>();
+    let (p, b) = (parts(path), parts(base));
+    p.len() >= b.len() && p[..b.len()] == b[..]
+}
+
+fn good_dirs(path_var: &str, forbidden: &[&Path]) -> Vec<PathBuf> {
+    let mut seen = std::collections::HashSet::new();
+    path_var
+        .split(';')
+        .map(str::trim)
+        .filter(|entry| !entry.is_empty())
+        .map(PathBuf::from)
+        .filter(|dir| real_location_problem(dir).is_none() && dir.is_dir() && !forbidden.iter().any(|f| inside(dir, f)))
+        .filter(|dir| seen.insert(dir.to_string_lossy().to_lowercase()))
+        .collect()
+}
+
+/// The first folder of `path_var` with the program in it: absolute folders that exist, outside `forbidden`.
+pub fn resolve_program(program: Program, path_var: &str, forbidden: &[&Path]) -> Option<PathBuf> {
+    let files: &[&str] = match program {
+        Program::Cargo => &["cargo.exe"],
+        Program::Node => &["node.exe"],
+        Program::Npm => &["npm.cmd"],
+        Program::Pnpm => &["pnpm.exe", "pnpm.cmd"],
+        Program::Pytest => &["pytest.exe"],
+        Program::Go => &["go.exe"],
+        Program::Dotnet => &["dotnet.exe"],
+    };
+    good_dirs(path_var, forbidden).into_iter().find_map(|dir| files.iter().map(|f| dir.join(f)).find(|candidate| candidate.is_file()))
+}
+
+/// `PATH` reduced to absolute local folders that exist and are not inside `forbidden`.
+pub fn clean_path(path_var: &str, forbidden: &[&Path]) -> String {
+    good_dirs(path_var, forbidden).iter().map(|d| d.to_string_lossy().into_owned()).collect::<Vec<_>>().join(";")
+}
+
+/// The environment the check gets: the listed names of the app's own, a clean `PATH`, and a few fixed ones.
+pub fn build_env(spec: &Spec) -> Vec<(String, String)> {
+    let forbidden: Vec<&Path> = spec.forbidden.iter().map(PathBuf::as_path).collect();
+    let mut out: Vec<(String, String)> = Vec::new();
+    for (name, value) in &spec.host_env {
+        if name.is_empty() || !ENV_ALLOW.iter().any(|allowed| allowed.eq_ignore_ascii_case(name)) || out.iter().any(|(n, _)| n.eq_ignore_ascii_case(name)) {
+            continue;
+        }
+        let value = if name.eq_ignore_ascii_case("PATH") { clean_path(value, &forbidden) } else { value.clone() };
+        out.push((name.clone(), value));
+    }
+    let tmp = spec.scratch.join("tmp").to_string_lossy().into_owned();
+    let mut fixed = vec![
+        ("TEMP", tmp.clone()), ("TMP", tmp), ("CI", "1".to_string()), ("NO_COLOR", "1".to_string()), ("TERM", "dumb".to_string()),
+        ("CARGO_TERM_COLOR", "never".to_string()), ("DOTNET_CLI_TELEMETRY_OPTOUT", "1".to_string()), ("DOTNET_NOLOGO", "1".to_string()),
+        ("NoDefaultCurrentDirectoryInExePath", "1".to_string()),
+    ];
+    if let Some(target) = &spec.target_dir {
+        fixed.push(("CARGO_TARGET_DIR", target.to_string_lossy().into_owned()));
+    }
+    out.extend(fixed.into_iter().map(|(n, v)| (n.to_string(), v)));
+    out
+}
+
+/// The time a check really gets: what was asked, never more than `MAX_TIMEOUT`.
+pub fn effective_timeout(asked: Duration) -> Duration { asked.min(MAX_TIMEOUT) }
+
+/// What the program wrote: the first bytes, the last bytes and how many there were in all.
+#[derive(Default)]
+struct Buf {
+    head: Vec<u8>,
+    tail: Vec<u8>,
+    total: u64,
+}
+
+impl Buf {
+    fn push(&mut self, data: &[u8]) {
+        self.total += data.len() as u64;
+        let room = HEAD_BYTES - self.head.len();
+        let (first, rest) = data.split_at(room.min(data.len()));
+        self.head.extend_from_slice(first);
+        self.tail.extend_from_slice(rest);
+        if self.tail.len() > 2 * TAIL_BYTES {
+            let cut = self.tail.len() - TAIL_BYTES;
+            self.tail.drain(..cut);
+        }
+    }
+
+    /// The text to show and whether bytes were left out. Control characters go first (an escape code stuck to a token must
+    /// not hide it from the redaction). Where bytes were left out the cut falls on a line boundary, a private key block the
+    /// window cut in two is dropped on the side that has half of it, and each side is redacted on its own.
+    fn render(&self) -> (String, bool) {
+        let tail = &self.tail[self.tail.len().saturating_sub(TAIL_BYTES)..];
+        let kept = (self.head.len() + tail.len()) as u64;
+        if kept == self.total {
+            let mut all = self.head.clone();
+            all.extend_from_slice(tail);
+            return (crate::assistant::redact(&plain(&all)), false);
+        }
+        let head_end = self.head.iter().rposition(|b| *b == b'\n').map_or(0, |i| i + 1);
+        let tail_start = tail.iter().position(|b| *b == b'\n').map_or(tail.len(), |i| i + 1);
+        let head_text = plain(&self.head[..head_end]);
+        let tail_text = plain(&tail[tail_start..]);
+        let (head, tail) = (head_before_open_key(&head_text), tail_after_stray_end(&tail_text));
+        let omitted = self.total - (head.len() + tail.len()) as u64;
+        let joined = format!("{}[… {omitted} bytes omitidos …]\n{}", crate::assistant::redact(head), crate::assistant::redact(tail));
+        (joined, true)
+    }
+}
+
+/// The longest operating-system command (the text between ESC ] and its end) that is skipped as one piece.
+const MAX_OSC_CHARS: usize = 4096;
+
+/// The text of some bytes as plain text: terminal escape sequences removed WHOLE (the printable rest of one, like `[32m`,
+/// would otherwise stick to a token and hide it from the redaction) and the other control characters dropped. A tab and a
+/// new line are text.
+fn plain(bytes: &[u8]) -> String {
+    let text = String::from_utf8_lossy(bytes);
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\u{1b}' {
+            match chars.peek().copied() {
+                // CSI: parameter and intermediate bytes, then one final byte. A new line ends it without being eaten.
+                Some('[') => {
+                    chars.next();
+                    while let Some(&n) = chars.peek() {
+                        if ('\u{20}'..='\u{3f}').contains(&n) {
+                            chars.next();
+                        } else {
+                            if ('\u{40}'..='\u{7e}').contains(&n) {
+                                chars.next();
+                            }
+                            break;
+                        }
+                    }
+                }
+                // OSC: up to BEL or ST (ESC \); never past a new line, never more than MAX_OSC_CHARS.
+                Some(']') => {
+                    chars.next();
+                    for _ in 0..MAX_OSC_CHARS {
+                        match chars.peek().copied() {
+                            Some('\u{7}') => { chars.next(); break; }
+                            Some('\u{1b}') => {
+                                chars.next();
+                                if chars.peek() == Some(&'\\') { chars.next(); }
+                                break;
+                            }
+                            Some('\n') | None => break,
+                            Some(_) => { chars.next(); }
+                        }
+                    }
+                }
+                // Two-character sequences (ESC c, ESC 7, ESC =...): the character after ESC goes with it.
+                Some(n) if ('\u{40}'..='\u{5f}').contains(&n) => { chars.next(); }
+                _ => {}
+            }
+        } else if !c.is_control() || c == '\n' || c == '\t' {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// The start of a text without a private key block that begins in it and does not end in it.
+fn head_before_open_key(text: &str) -> &str {
+    let (mut open, mut offset) = (None, 0);
+    for line in text.split_inclusive('\n') {
+        if line.contains("-----BEGIN ") {
+            open = Some(offset);
+        } else if line.contains("-----END ") {
+            open = None;
+        }
+        offset += line.len();
+    }
+    &text[..open.unwrap_or(text.len())]
+}
+
+/// The end of a text without the tail of a private key block that began before it.
+fn tail_after_stray_end(text: &str) -> &str {
+    let (mut began, mut offset) = (false, 0);
+    for line in text.split_inclusive('\n') {
+        offset += line.len();
+        if line.contains("-----BEGIN ") {
+            began = true;
+        } else if line.contains("-----END ") {
+            if !began {
+                return &text[offset..];
+            }
+            began = false;
+        }
+    }
+    text
+}
+
+/// A line longer than this is pushed in pieces: there is no end of line to wait for.
+const MAX_PENDING_LINE: usize = 64 * 1024;
+
+/// Reads one pipe and hands the buffer whole lines, so that what the other pipe writes never lands in the middle of one.
+fn reader<R: Read + Send + 'static>(mut pipe: R, buf: Arc<Mutex<Buf>>) -> JoinHandle<()> {
+    std::thread::spawn(move || {
+        let push = |bytes: &[u8]| buf.lock().unwrap_or_else(|p| p.into_inner()).push(bytes);
+        let mut chunk = [0u8; 8192];
+        let mut pending: Vec<u8> = Vec::new();
+        loop {
+            match pipe.read(&mut chunk) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    pending.extend_from_slice(&chunk[..n]);
+                    if let Some(end) = pending.iter().rposition(|b| *b == b'\n') {
+                        let rest = pending.split_off(end + 1);
+                        push(&pending);
+                        pending = rest;
+                    } else if pending.len() >= MAX_PENDING_LINE {
+                        push(&pending);
+                        pending.clear();
+                    }
+                }
+            }
+        }
+        if !pending.is_empty() {
+            push(&pending);
+        }
+    })
+}
+
+fn join_within(handle: JoinHandle<()>, limit: Duration) {
+    let end = Instant::now() + limit;
+    while !handle.is_finished() && Instant::now() < end {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    if handle.is_finished() {
+        let _ = handle.join();
+    }
+}
+
+fn finished(outcome: Outcome, started: Instant, buf: &Mutex<Buf>) -> Run {
+    let buf = buf.lock().unwrap_or_else(|p| p.into_inner());
+    let (output, truncated) = buf.render();
+    Run { outcome, duration_ms: started.elapsed().as_millis() as u64, output, total_bytes: buf.total, truncated }
+}
+
+fn not_run(why: impl Into<String>) -> Run {
+    Run { outcome: Outcome::NotRun(why.into()), duration_ms: 0, output: String::new(), total_bytes: 0, truncated: false }
+}
+
+/// Runs the program contained. Nothing is started unless the container exists and the process is inside it before it
+/// executes a single instruction (it is created suspended, put in the container and only then resumed).
+pub fn run(spec: &Spec, new_containment: &NewContainment, stop: &AtomicBool) -> Run {
+    if stop.load(Ordering::SeqCst) {
+        return not_run("la ejecución fue detenida antes de empezar");
+    }
+    for (what, path) in [("la carpeta de trabajo", Some(&spec.cwd)), ("la carpeta temporal", Some(&spec.scratch)), ("la carpeta de compilación", spec.target_dir.as_ref())] {
+        if let Some(why) = path.and_then(|p| real_location_problem(p)) {
+            return not_run(format!("{what} {why}"));
+        }
+    }
+    if !spec.cwd.is_dir() {
+        return not_run("la carpeta de trabajo no existe");
+    }
+    if !spec.program.is_absolute() || !spec.program.is_file() {
+        return not_run("el programa no se encontró en una carpeta de confianza");
+    }
+    let contain = match new_containment() {
+        Ok(contain) => contain,
+        Err(e) => return not_run(format!("no se pudo crear el contenedor de procesos ({}): no se ejecuta", e.kind())),
+    };
+    if let Err(e) = std::fs::create_dir_all(spec.scratch.join("tmp")) {
+        return not_run(format!("no se pudo crear la carpeta temporal ({}): no se ejecuta", e.kind()));
+    }
+    let started = Instant::now();
+    let mut command = Command::new(&spec.program);
+    command
+        .args(&spec.args)
+        .current_dir(&spec.cwd)
+        .env_clear()
+        .envs(build_env(spec))
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .creation_flags(CREATE_NO_WINDOW | CREATE_SUSPENDED | BELOW_NORMAL_PRIORITY_CLASS);
+    let mut child = match command.spawn() {
+        Ok(child) => child,
+        Err(e) => return Run { outcome: Outcome::Failed(format!("no se pudo iniciar el programa ({})", e.kind())), duration_ms: 0, output: String::new(), total_bytes: 0, truncated: false },
+    };
+    if let Err(e) = contain.assign(child.as_raw_handle()) {
+        // Still suspended: it has not run anything, and it never will.
+        let _ = child.kill();
+        let _ = child.wait();
+        return not_run(format!("no se pudo meter el proceso en el contenedor ({}): no se ejecuta", e.kind()));
+    }
+    if unsafe { NtResumeProcess(child.as_raw_handle()) } < 0 {
+        contain.terminate();
+        let _ = child.wait();
+        return not_run("no se pudo reanudar el proceso: no se ejecuta");
+    }
+    let buf = Arc::new(Mutex::new(Buf::default()));
+    let mut readers = Vec::new();
+    if let Some(pipe) = child.stdout.take() { readers.push(reader(pipe, buf.clone())); }
+    if let Some(pipe) = child.stderr.take() { readers.push(reader(pipe, buf.clone())); }
+    let deadline = started + effective_timeout(spec.timeout);
+    let outcome = loop {
+        if stop.load(Ordering::SeqCst) {
+            contain.terminate();
+            let _ = child.wait();
+            break Outcome::Stopped;
+        }
+        match child.try_wait() {
+            Ok(Some(status)) => break Outcome::Exited(status.code().unwrap_or(-1)),
+            Ok(None) if Instant::now() >= deadline => {
+                contain.terminate();
+                let _ = child.wait();
+                break Outcome::TimedOut;
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(20)),
+            Err(_) => {
+                contain.terminate();
+                break Outcome::Failed("no se pudo esperar al programa".to_string());
+            }
+        }
+    };
+    // Whatever the program left running dies with the run, which also closes the pipes the readers are waiting on.
+    contain.terminate();
+    for handle in readers {
+        join_within(handle, DRAIN_WAIT);
+    }
+    finished(outcome, started, &buf)
+}
+
+/// Everything the app decides about one run, for `execute`.
+#[derive(Debug, Clone)]
+pub struct Context {
+    pub cwd: PathBuf,
+    pub scratch: PathBuf,
+    pub target_dir: Option<PathBuf>,
+    pub host_env: Vec<(String, String)>,
+    pub timeout: Duration,
+    /// Folders the program must not be taken from (the snapshot and the project).
+    pub forbidden: Vec<PathBuf>,
+}
+
+/// The confirmed command, checked against the list, resolved to a program in a trusted folder and run.
+pub fn execute(command: &str, ctx: &Context, new_containment: &NewContainment, stop: &AtomicBool) -> Run {
+    let checked = match allowlist::check(command) {
+        Ok(checked) => checked,
+        Err(why) => return not_run(why),
+    };
+    let path_var = ctx.host_env.iter().find(|(name, _)| name.eq_ignore_ascii_case("PATH")).map_or("", |(_, value)| value.as_str());
+    let forbidden: Vec<&Path> = ctx.forbidden.iter().map(PathBuf::as_path).collect();
+    let Some(program) = resolve_program(checked.program, path_var, &forbidden) else {
+        return not_run(format!("no se encontró `{}` en el PATH", checked.program.name()));
+    };
+    run(&spec_from(program, checked.args, ctx), new_containment, stop)
+}
+
+/// The spec of one run: the resolved program and the checked arguments with everything the app decided in \`ctx\`.
+pub fn spec_from(program: PathBuf, args: Vec<String>, ctx: &Context) -> Spec {
+    Spec {
+        program,
+        args,
+        cwd: ctx.cwd.clone(),
+        scratch: ctx.scratch.clone(),
+        target_dir: ctx.target_dir.clone(),
+        host_env: ctx.host_env.clone(),
+        timeout: ctx.timeout,
+        forbidden: ctx.forbidden.clone(),
+    }
+}
