@@ -10,7 +10,9 @@ use std::thread::JoinHandle;
 
 use crate::model::AgentEvent;
 
+pub mod allowlist;
 pub mod baseline;
+pub mod exec;
 pub mod git;
 pub mod snapshot;
 pub mod trigger;
@@ -116,7 +118,11 @@ impl Drop for Verify {
 }
 
 #[cfg(test)]
+mod allowlist_tests;
+#[cfg(test)]
 mod baseline_tests;
+#[cfg(test)]
+mod exec_tests;
 #[cfg(test)]
 mod snapshot_tests;
 #[cfg(test)]
