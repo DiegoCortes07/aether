@@ -5,22 +5,29 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Mutex;
 
 pub(super) struct FakeGit {
+    pub head: Mutex<Result<Option<String>, String>>,
+    pub order: Mutex<Vec<&'static str>>,
     pub answer: Mutex<Result<GitOutput, String>>,
     pub calls: AtomicUsize,
     pub dirs: Mutex<Vec<PathBuf>>,
 }
 impl FakeGit {
     pub fn with(bytes: &[u8]) -> FakeGit {
-        FakeGit { answer: Mutex::new(Ok(GitOutput { bytes: bytes.to_vec(), truncated: false })), calls: AtomicUsize::new(0), dirs: Mutex::new(vec![]) }
+        FakeGit { order: Mutex::new(vec![]), head: Mutex::new(Ok(None)), answer: Mutex::new(Ok(GitOutput { bytes: bytes.to_vec(), truncated: false })), calls: AtomicUsize::new(0), dirs: Mutex::new(vec![]) }
     }
     pub fn failing(message: &str) -> FakeGit {
-        FakeGit { answer: Mutex::new(Err(message.to_string())), calls: AtomicUsize::new(0), dirs: Mutex::new(vec![]) }
+        FakeGit { order: Mutex::new(vec![]), head: Mutex::new(Ok(None)), answer: Mutex::new(Err(message.to_string())), calls: AtomicUsize::new(0), dirs: Mutex::new(vec![]) }
     }
     pub fn calls(&self) -> usize { self.calls.load(Ordering::SeqCst) }
 }
 impl GitReader for FakeGit {
+    fn head(&self, _dir: &Path, _stop: &AtomicBool) -> Result<Option<String>, String> {
+        self.order.lock().unwrap().push("head");
+        self.head.lock().unwrap().clone()
+    }
     fn status(&self, dir: &Path, _stop: &AtomicBool) -> Result<GitOutput, String> {
         self.calls.fetch_add(1, Ordering::SeqCst);
+        self.order.lock().unwrap().push("status");
         self.dirs.lock().unwrap().push(dir.to_path_buf());
         self.answer.lock().unwrap().clone()
     }
@@ -349,5 +356,122 @@ fn the_real_reader_gives_up_at_once_when_asked_to_stop() {
     assert!(err.contains("detenid"), "{err}");
     assert!(SystemGit.toplevel(&dir, &stop).is_err());
     assert!(started.elapsed() < std::time::Duration::from_secs(2));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn the_baseline_remembers_the_commit_the_tree_was_on_and_none_before_the_first_commit() {
+    let dir = scratch("head");
+    let git = FakeGit::with(b"");
+    *git.head.lock().unwrap() = Ok(Some("0123456789abcdef0123456789abcdef01234567".into()));
+    assert_eq!(go(&git, &dir).head.as_deref(), Some("0123456789abcdef0123456789abcdef01234567"));
+    *git.head.lock().unwrap() = Ok(None);
+    let unborn = go(&git, &dir);
+    assert_eq!((unborn.head, unborn.unavailable), (None, None), "no commit yet is a real answer");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn a_baseline_whose_head_cannot_be_read_is_unavailable_with_the_reason() {
+    let dir = scratch("headfail");
+    let git = FakeGit::with(b"? a.txt\0");
+    *git.head.lock().unwrap() = Err("git se colgó".into());
+    let b = go(&git, &dir);
+    assert_eq!(b.unavailable.as_deref(), Some("git se colgó"));
+    assert!(b.entries.is_empty() && b.head.is_none());
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn the_real_reader_gives_the_head_and_the_files_two_commits_differ_in() {
+    let dir = scratch("realhead");
+    git_in(&dir, &["init", "-q"]);
+    let stop = AtomicBool::new(false);
+    assert_eq!(SystemGit.head(&dir, &stop), Ok(None), "an empty repository has no head");
+    std::fs::write(dir.join("a.txt"), "one\n").unwrap();
+    std::fs::write(dir.join("gone.txt"), "x\n").unwrap();
+    git_in(&dir, &["add", "-A"]);
+    git_in(&dir, &["commit", "-q", "-m", "one"]);
+    let first = SystemGit.head(&dir, &stop).unwrap().unwrap();
+    assert!(first.len() == 40 && first.chars().all(|c| c.is_ascii_hexdigit()), "{first}");
+    std::fs::write(dir.join("a.txt"), "one\ntwo\n").unwrap();
+    std::fs::write(dir.join("ñandú nuevo.txt"), "n").unwrap();
+    std::fs::remove_file(dir.join("gone.txt")).unwrap();
+    git_in(&dir, &["add", "-A"]);
+    git_in(&dir, &["commit", "-q", "-m", "two"]);
+    let second = SystemGit.head(&dir, &stop).unwrap().unwrap();
+    assert_ne!(first, second);
+    let listing = SystemGit.changed_between(&dir, &first, &second, &stop).unwrap();
+    let mut names: Vec<String> = listing.bytes.split(|b| *b == 0).filter(|r| !r.is_empty()).map(|r| String::from_utf8_lossy(r).into_owned()).collect();
+    names.sort();
+    assert_eq!(names, vec!["A", "D", "M", "a.txt", "gone.txt", "ñandú nuevo.txt"]);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn only_commit_ids_reach_git_when_two_commits_are_compared() {
+    let dir = scratch("badids");
+    git_in(&dir, &["init", "-q"]);
+    let stop = AtomicBool::new(false);
+    let good = "0123456789abcdef0123456789abcdef01234567";
+    for bad in ["", "HEAD", "HEAD~1", "--output=x", "-p", "0123456789abcdef0123456789abcdef0123456", "0123456789ABCDEF0123456789ABCDEF01234567", "main", "a b", "0123456789abcdef0123456789abcdef01234567\n--stat"] {
+        assert!(SystemGit.changed_between(&dir, bad, good, &stop).is_err(), "from {bad:?}");
+        assert!(SystemGit.changed_between(&dir, good, bad, &stop).is_err(), "to {bad:?}");
+    }
+    assert!(SystemGit.changed_between(&dir, good, good, &AtomicBool::new(true)).is_err(), "a stop request");
+    assert!(SystemGit.head(&dir, &AtomicBool::new(true)).is_err());
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn only_full_lower_case_commit_ids_are_commit_ids() {
+    let sha1 = "0123456789abcdef0123456789abcdef01234567";
+    let sha256 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    assert!(is_commit_id(sha1) && is_commit_id(sha256));
+    for bad in ["", "abc", &sha1[..39], &sha1[1..], &sha256[..63], "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0", "0123456789ABCDEF0123456789abcdef01234567", "g123456789abcdef0123456789abcdef01234567", "0123456789abcdef0123456789abcdef0123456 ", "0123456789abcdef0123456789abcdef0123456-"] {
+        assert!(!is_commit_id(bad), "{bad:?}");
+    }
+    assert_eq!(head_id(format!("{sha1}\n").as_bytes()), Ok(sha1.to_string()));
+    assert!(head_id(b"HEAD\n").is_err() && head_id(b"").is_err() && head_id(b"--output=x").is_err());
+}
+
+#[test]
+fn git_failing_to_read_the_head_or_to_compare_is_an_error_not_an_empty_answer() {
+    let stop = AtomicBool::new(false);
+    let outside = scratch("notarepo");
+    assert!(SystemGit.head(&outside, &stop).is_err(), "not a repository");
+    let ghost = "0123456789abcdef0123456789abcdef01234567";
+    assert!(SystemGit.changed_between(&outside, ghost, ghost, &stop).is_err());
+    let repo = scratch("ghostids");
+    git_in(&repo, &["init", "-q"]);
+    assert!(SystemGit.changed_between(&repo, ghost, ghost, &stop).is_err(), "commits that do not exist");
+    let _ = std::fs::remove_dir_all(outside);
+    let _ = std::fs::remove_dir_all(repo);
+}
+
+#[test]
+fn a_value_that_is_not_a_commit_id_never_reaches_git_even_beside_a_real_one() {
+    let dir = scratch("realbeside");
+    git_in(&dir, &["init", "-q"]);
+    std::fs::write(dir.join("a.txt"), "x\n").unwrap();
+    git_in(&dir, &["add", "-A"]);
+    git_in(&dir, &["commit", "-q", "-m", "one"]);
+    let stop = AtomicBool::new(false);
+    let real = SystemGit.head(&dir, &stop).unwrap().unwrap();
+    for bad in ["--output=pwned.txt", "HEAD", "-p"] {
+        assert!(SystemGit.changed_between(&dir, bad, &real, &stop).is_err(), "from {bad}");
+        assert!(SystemGit.changed_between(&dir, &real, bad, &stop).is_err(), "to {bad}");
+    }
+    assert!(!dir.join("pwned.txt").exists(), "git was never given the option");
+    assert!(SystemGit.changed_between(&dir, &real, &real, &stop).unwrap().bytes.is_empty(), "the same commit differs in nothing");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn the_tree_is_read_before_the_head_so_a_commit_in_between_shows_as_a_moved_branch() {
+    let dir = scratch("order");
+    let git = FakeGit::with(b"");
+    let _ = go(&git, &dir);
+    assert_eq!(*git.order.lock().unwrap(), vec!["status", "head"]);
     let _ = std::fs::remove_dir_all(dir);
 }

@@ -31,6 +31,18 @@ pub trait GitReader: Send + Sync {
         Ok(dir.to_path_buf())
     }
 
+    /// The commit the work tree is on, or `None` when there is none yet.
+    fn head(&self, dir: &Path, stop: &AtomicBool) -> Result<Option<String>, String> {
+        let _ = (dir, stop);
+        Ok(None)
+    }
+
+    /// The files that differ between two commits (`git diff --name-status -z --no-renames from to`).
+    fn changed_between(&self, dir: &Path, from: &str, to: &str, stop: &AtomicBool) -> Result<GitOutput, String> {
+        let _ = (dir, from, to, stop);
+        Err("no se puede comparar commits".to_string())
+    }
+
     /// Where the folder sits inside its work tree, with forward slashes and a trailing slash (empty at the root).
     fn prefix(&self, dir: &Path, stop: &AtomicBool) -> Result<String, String> {
         let _ = (dir, stop);
@@ -43,6 +55,17 @@ pub trait GitReader: Send + Sync {
         let _ = (root, stop);
         Err("no se puede listar los archivos".to_string())
     }
+}
+
+/// A full commit id: 40 (SHA-1) or 64 (SHA-256) lower case hexadecimal digits. Nothing else is ever handed to git as a commit.
+pub fn is_commit_id(text: &str) -> bool {
+    matches!(text.len(), 40 | 64) && text.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+/// The commit id `git rev-parse HEAD` printed, or an error when it is not one.
+pub fn head_id(bytes: &[u8]) -> Result<String, String> {
+    let id = String::from_utf8_lossy(bytes).trim().to_string();
+    if is_commit_id(&id) { Ok(id) } else { Err("git no dio un identificador de commit".to_string()) }
 }
 
 pub struct SystemGit;
@@ -125,6 +148,27 @@ impl GitReader for SystemGit {
         let (code, bytes, truncated) = run_git(dir, &["status", "--porcelain=v2", "-z", "--untracked-files=all", "--no-renames"], MAX_STATUS_BYTES, stop)?;
         if code != 0 {
             return Err(format!("la carpeta no es un repositorio git o git falló (código {code})"));
+        }
+        Ok(GitOutput { bytes, truncated })
+    }
+
+    fn head(&self, dir: &Path, stop: &AtomicBool) -> Result<Option<String>, String> {
+        let (code, bytes, _) = run_git(dir, &["rev-parse", "--verify", "--quiet", "HEAD"], SMALL_BYTES, stop)?;
+        match code {
+            0 => head_id(&bytes).map(Some),
+            1 => Ok(None), // an empty repository has no HEAD yet
+            other => Err(format!("git no pudo leer el commit actual (código {other})")),
+        }
+    }
+
+    fn changed_between(&self, dir: &Path, from: &str, to: &str, stop: &AtomicBool) -> Result<GitOutput, String> {
+        if !is_commit_id(from) || !is_commit_id(to) {
+            return Err("no es un identificador de commit".to_string());
+        }
+        let args = ["diff", "--name-status", "-z", "--no-renames", "--no-textconv", "--no-ext-diff", from, to, "--"];
+        let (code, bytes, truncated) = run_git(dir, &args, MAX_LIST_BYTES, stop)?;
+        if code != 0 {
+            return Err(format!("git no pudo comparar los commits (código {code})"));
         }
         Ok(GitOutput { bytes, truncated })
     }

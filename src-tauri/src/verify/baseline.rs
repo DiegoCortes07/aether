@@ -24,6 +24,8 @@ pub struct Baseline {
     pub truncated: bool,
     /// Why there is no usable baseline (not a repository, git failed, folder gone).
     pub unavailable: Option<String>,
+    /// The commit the work tree was on (`None` before the first commit).
+    pub head: Option<String>,
 }
 
 /// The `(path, status)` pairs of a `git status --porcelain=v2 -z --no-renames` listing. Unknown records are skipped.
@@ -83,8 +85,14 @@ pub fn capture(git: &dyn GitReader, dir: &Path, stop: &AtomicBool) -> Baseline {
         Ok(root) => root,
         Err(reason) => return unavailable(reason),
     };
+    // The tree first and the head after it: a commit that lands between the two reads then shows as a branch that moved
+    // (and its files are listed) instead of a clean tree on an unmoved branch.
     let output = match git.status(dir, stop) {
         Ok(output) => output,
+        Err(reason) => return unavailable(reason),
+    };
+    let head = match git.head(dir, stop) {
+        Ok(head) => head,
         Err(reason) => return unavailable(reason),
     };
     let pairs = parse_status(&output.bytes);
@@ -97,5 +105,5 @@ pub fn capture(git: &dyn GitReader, dir: &Path, stop: &AtomicBool) -> Baseline {
             Entry { path, status, size, mtime_ms }
         })
         .collect();
-    Baseline { entries, truncated, unavailable: None }
+    Baseline { entries, truncated, unavailable: None, head }
 }
