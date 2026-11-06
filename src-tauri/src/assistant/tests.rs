@@ -1093,3 +1093,20 @@ fn the_global_prompt_asks_about_all_agents_not_one_project() {
     assert!(prompt.contains("agents running on this machine") && prompt.contains("who is blocked?"));
     assert!(!prompt.contains("about the project:"));
 }
+
+#[test]
+fn a_private_key_after_another_pem_block_is_still_redacted() {
+    let cert = "-----BEGIN CERTIFICATE-----\nCERTLINE\n-----END CERTIFICATE-----\n";
+    let key = "-----BEGIN PRIVATE KEY-----\n/KEYLINEONE\nKEYLINETWO\n-----END PRIVATE KEY-----\n";
+    let out = redact(&format!("{cert}{key}done"));
+    assert!(!out.contains("KEYLINE"), "{out}");
+    assert!(out.contains("CERTLINE") && out.ends_with("done"), "{out}");
+    let two = redact(&format!("{key}mid\n{}end", key.replace("KEYLINE", "OTHERLINE").replace("PRIVATE KEY", "RSA PRIVATE KEY")));
+    assert!(!two.contains("KEYLINE") && !two.contains("OTHERLINE"), "{two}");
+    assert!(two.contains("mid") && two.ends_with("end"), "{two}");
+    let several = redact(&format!("{cert}{cert}{key}{cert}{key}tail"));
+    assert!(!several.contains("KEYLINE") && several.ends_with("tail"), "{several}");
+    assert_eq!(several.matches("CERTLINE").count(), 3, "public blocks stay: {several}");
+    let only_public = format!("{cert}{cert}");
+    assert_eq!(redact(&only_public), only_public);
+}

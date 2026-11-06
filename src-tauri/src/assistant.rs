@@ -163,13 +163,21 @@ fn looks_secret(token: &str) -> bool {
 const SCHEMES: [&str; 5] = ["bearer", "basic", "token", "digest", "negotiate"];
 
 fn strip_pem(input: &str) -> String {
+    const MARK: &str = "[redacted private key]";
     let mut text = input.to_owned();
-    // PEM blocks: drop everything from the header to the footer (or the end).
-    while let Some(start) = text.find("-----BEGIN") {
+    let mut from = 0;
+    // PEM blocks: drop everything from the header to the footer (or the end). A block that is not a private key (a
+    // certificate) stays, and the search goes on after it: a key can follow.
+    while let Some(found) = text[from..].find("-----BEGIN") {
+        let start = from + found;
         let tail = &text[start..];
-        if !tail.lines().next().is_some_and(|l| l.contains("PRIVATE KEY")) { break; }
+        if !tail.lines().next().is_some_and(|l| l.contains("PRIVATE KEY")) {
+            from = start + "-----BEGIN".len();
+            continue;
+        }
         let end = tail.find("-----END").and_then(|e| tail[e + 8..].find("-----").map(|c| start + e + 8 + c + 5)).unwrap_or(text.len());
-        text.replace_range(start..end, "[redacted private key]");
+        text.replace_range(start..end, MARK);
+        from = start + MARK.len();
     }
     text
 }
