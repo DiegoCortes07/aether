@@ -352,3 +352,99 @@ fn residency_survives_reopening_the_database_file_and_a_memory_reset() {
     assert_eq!(m.residency_settings(), chosen);
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[test]
+fn notify_is_on_with_six_toasts_an_hour_by_default() {
+    let m = Memory::open_in_memory().unwrap();
+    assert_eq!(m.notify_settings(), NotifySettings { enabled: true, per_hour: 6 });
+    assert_eq!(m.notify_settings(), NotifySettings::default());
+    assert!(m.audit_list(5).is_empty(), "reading the defaults logs nothing");
+}
+
+#[test]
+fn notify_saved_values_are_read_back_and_every_save_is_one_audit_row_that_leaves_the_other_settings_alone() {
+    let m = Memory::open_in_memory().unwrap();
+    let on = AutonomySettings { enabled: true, auto_message: true, ..Default::default() };
+    let engine = EngineSettings { engine: "agy".into(), fallback: false };
+    let residency = ResidencySettings { close_to_tray: false, autostart: true };
+    m.set_settings(&on, 1).unwrap();
+    m.set_engine_settings(&engine, 2).unwrap();
+    m.set_residency_settings(&residency, 3).unwrap();
+    let base = m.audit_list(50).len();
+    let notify_rows = |m: &Memory| m.audit_list(50).into_iter().filter(|a| a.action_kind == "notify_settings").collect::<Vec<_>>();
+
+    let first = NotifySettings { enabled: false, per_hour: 3 };
+    m.set_notify_settings(&first, 3_000).unwrap();
+    assert_eq!(m.notify_settings(), first);
+    let rows = notify_rows(&m);
+    assert_eq!(rows.len(), 1);
+    assert_eq!((rows[0].approved_by_user, rows[0].execution_status.as_str(), rows[0].target_session.as_deref()), (true, "ok", None));
+    assert!(rows[0].payload.contains("\"enabled\":false") && rows[0].payload.contains("\"perHour\":3"));
+    assert_eq!(m.audit_list(50).len(), base + 1);
+
+    let second = NotifySettings { enabled: true, per_hour: 10 };
+    m.set_notify_settings(&second, 4_000).unwrap();
+    assert_eq!(m.notify_settings(), second);
+    assert_eq!(notify_rows(&m).len(), 2, "each save is its own row");
+    assert_eq!(m.audit_list(50).len(), base + 2);
+
+    assert_eq!(m.settings(), on, "notify leaves the autonomy switches alone");
+    assert_eq!(m.engine_settings(), engine, "and the engine choice");
+    assert_eq!(m.residency_settings(), residency, "and residency");
+    m.set_settings(&AutonomySettings::default(), 5_000).unwrap();
+    m.set_engine_settings(&EngineSettings::default(), 6_000).unwrap();
+    m.set_residency_settings(&ResidencySettings::default(), 7_000).unwrap();
+    assert_eq!(m.notify_settings(), second, "and the other way round");
+}
+
+#[test]
+fn notify_per_hour_is_stored_within_one_to_sixty_and_the_audit_row_holds_the_same_values() {
+    let m = Memory::open_in_memory().unwrap();
+    let stored = |m: &Memory| m.conn.lock().unwrap().query_row("SELECT value FROM jarvis_settings WHERE key = 'notify'", [], |r| r.get::<_, String>(0)).unwrap();
+    for (step, (asked, kept)) in [(0u32, 1u32), (1, 1), (60, 60), (1000, 60)].into_iter().enumerate() {
+        m.set_notify_settings(&NotifySettings { enabled: false, per_hour: asked }, 100 + step as u64).unwrap();
+        assert_eq!(m.notify_settings(), NotifySettings { enabled: false, per_hour: kept }, "{asked}");
+        let raw = stored(&m);
+        assert!(raw.contains(&format!("\"perHour\":{kept}")), "{asked}: {raw}");
+        let rows = m.audit_list(50).into_iter().filter(|a| a.action_kind == "notify_settings").collect::<Vec<_>>();
+        assert_eq!(rows[0].payload, raw, "{asked}: the newest audit row holds the sanitized JSON");
+    }
+    assert_eq!(NotifySettings { enabled: true, per_hour: 0 }.sanitized(), NotifySettings { enabled: true, per_hour: 1 });
+    assert_eq!(NotifySettings { enabled: false, per_hour: 1000 }.sanitized(), NotifySettings { enabled: false, per_hour: 60 });
+    assert_eq!(NotifySettings { enabled: true, per_hour: 7 }.sanitized(), NotifySettings { enabled: true, per_hour: 7 });
+
+    m.conn.lock().unwrap().execute("INSERT OR REPLACE INTO jarvis_settings VALUES ('notify', '{\"perHour\":1000}')", []).unwrap();
+    assert_eq!(m.notify_settings().per_hour, 60, "an out-of-range stored value is clamped on read");
+}
+
+#[test]
+fn notify_unreadable_stored_values_read_as_the_defaults() {
+    let m = Memory::open_in_memory().unwrap();
+    for junk in ["not json", "[]", "null", "\"text\"", "{\"enabled\":\"yes\"}", "{\"perHour\":\"many\"}", "{\"perHour\":-2}"] {
+        m.conn.lock().unwrap().execute("INSERT OR REPLACE INTO jarvis_settings VALUES ('notify', ?1)", [junk]).unwrap();
+        assert_eq!(m.notify_settings(), NotifySettings::default(), "{junk}");
+    }
+}
+
+#[test]
+fn notify_a_partial_stored_value_fills_in_the_defaults() {
+    let m = Memory::open_in_memory().unwrap();
+    m.conn.lock().unwrap().execute("INSERT OR REPLACE INTO jarvis_settings VALUES ('notify', '{\"perHour\":3}')", []).unwrap();
+    assert_eq!(m.notify_settings(), NotifySettings { enabled: true, per_hour: 3 });
+}
+
+#[test]
+fn notify_survives_reopening_the_database_file_and_a_memory_reset() {
+    let dir = scratch("notify");
+    let path = dir.join(DB_FILE);
+    let chosen = NotifySettings { enabled: false, per_hour: 12 };
+    {
+        let m = Memory::open(&path).unwrap();
+        m.set_notify_settings(&chosen, 9_000).unwrap();
+        m.clear().unwrap();
+        assert_eq!(m.notify_settings(), chosen, "resetting the memory does not change notifications");
+    }
+    let m = Memory::open(&path).unwrap();
+    assert_eq!(m.notify_settings(), chosen);
+    let _ = std::fs::remove_dir_all(dir);
+}

@@ -28,6 +28,7 @@ pub mod jarvis;
 pub mod linefeed;
 pub mod model;
 pub mod monitor;
+pub mod notify;
 pub mod persistence;
 pub mod pi_live;
 pub mod pi_session;

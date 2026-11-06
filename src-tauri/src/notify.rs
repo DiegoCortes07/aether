@@ -1,0 +1,129 @@
+//! Native notification policy, pure decisions only: which offered notices become a toast, when, and with what
+//! text. Nothing here touches a window or the OS; the clock is passed in as `now_ms`.
+use std::collections::{HashSet, VecDeque};
+
+use crate::persistence::NotifySettings;
+
+/// An offered notice waits this long before it may show.
+pub const GRACE_MS: u64 = 3_000;
+pub const HOUR_MS: u64 = 3_600_000;
+pub const PHRASE_BLOCKED: &str = "Esta esperando tu respuesta.";
+pub const PHRASE_FINISHED: &str = "Termino. Revisa el resultado antes de darlo por bueno.";
+pub const PHRASE_RED: &str = "Necesita atencion: bucle o cuota casi agotada.";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NoticeKind { Blocked, Finished, Red }
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Notice {
+    pub id: String,
+    pub kind: NoticeKind,
+    pub agent: String,
+    pub folder: String,
+}
+
+impl Notice {
+    /// `folder` is ONLY the last path segment of `project` (split on '/' and '\'), control characters removed,
+    /// trimmed, at most 40 chars; empty when there is no project.
+    pub fn new(id: &str, kind: NoticeKind, agent: &str, project: Option<&str>) -> Notice {
+        let segment = project.unwrap_or("").split(['/', '\\']).filter(|s| !s.is_empty()).next_back().unwrap_or("");
+        let cleaned: String = segment.chars().filter(|c| !c.is_control()).collect();
+        let folder = cleaned.trim().chars().take(40).collect();
+        Notice { id: id.to_string(), kind, agent: agent.to_string(), folder }
+    }
+
+    fn toast(&self, grouped: u32) -> Toast {
+        let label = match self.agent.as_str() {
+            "claude" => "Claude Code",
+            "codex" => "Codex",
+            "opencode" => "OpenCode",
+            "agy" => "Antigravity",
+            "deepseek" => "DeepSeek",
+            _ => "Agente",
+        };
+        let title = if self.folder.is_empty() { label.to_string() } else { format!("{label} - {}", self.folder) };
+        let phrase = match self.kind {
+            NoticeKind::Blocked => PHRASE_BLOCKED,
+            NoticeKind::Finished => PHRASE_FINISHED,
+            NoticeKind::Red => PHRASE_RED,
+        };
+        let body = if grouped > 0 { format!("{phrase} (+{grouped} mas)") } else { phrase.to_string() };
+        Toast { title, body, grouped }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Toast {
+    pub title: String,
+    pub body: String,
+    pub grouped: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct View {
+    /// The window is visible, focused and not minimised.
+    pub in_view: bool,
+    pub muted_until_ms: u64,
+}
+
+pub struct Policy {
+    settings: NotifySettings,
+    /// Offered notices with the instant they become due, oldest first.
+    pending: Vec<(Notice, u64)>,
+    /// Ids offered and not resolved yet, whether pending, shown or dropped.
+    remembered: HashSet<String>,
+    /// When the toasts of the last hour were shown.
+    shown: VecDeque<u64>,
+    /// Notices held back by the budget since the last toast.
+    folded: u32,
+}
+
+impl Policy {
+    pub fn new(settings: NotifySettings) -> Policy {
+        Policy { settings, pending: Vec::new(), remembered: HashSet::new(), shown: VecDeque::new(), folded: 0 }
+    }
+
+    pub fn set_settings(&mut self, settings: NotifySettings) { self.settings = settings; }
+
+    /// Registers a condition. False (and nothing queued) when the id is already pending or was already
+    /// shown/dropped and has not been resolved.
+    pub fn offer(&mut self, now_ms: u64, notice: Notice) -> bool {
+        if !self.remembered.insert(notice.id.clone()) {
+            return false;
+        }
+        self.pending.push((notice, now_ms + GRACE_MS));
+        true
+    }
+
+    /// The condition cleared: cancels a pending notice and forgets the id.
+    pub fn resolve(&mut self, id: &str) {
+        self.pending.retain(|(n, _)| n.id != id);
+        self.remembered.remove(id);
+    }
+
+    /// Notices whose grace has passed, oldest first, each returned at most once.
+    pub fn poll(&mut self, now_ms: u64, view: View) -> Vec<Toast> {
+        let (due, waiting): (Vec<_>, Vec<_>) = std::mem::take(&mut self.pending).into_iter().partition(|(_, at)| *at <= now_ms);
+        self.pending = waiting;
+        let mut toasts = Vec::new();
+        for (notice, _) in due {
+            if !self.settings.enabled || view.in_view || now_ms < view.muted_until_ms {
+                continue;
+            }
+            while self.shown.front().is_some_and(|t| now_ms.saturating_sub(*t) >= HOUR_MS) {
+                self.shown.pop_front();
+            }
+            if self.shown.len() < self.settings.per_hour as usize {
+                self.shown.push_back(now_ms);
+                toasts.push(notice.toast(self.folded));
+                self.folded = 0;
+            } else {
+                self.folded += 1;
+            }
+        }
+        toasts
+    }
+}
+
+#[cfg(test)]
+mod tests;
