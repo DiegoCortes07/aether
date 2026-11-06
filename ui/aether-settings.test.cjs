@@ -97,6 +97,10 @@ test('agent_store privacy help explains bounded masked tool evidence and local c
   assert.match(help, /junto con el historial del chat de AETHER/);
   assert.match(help, /Los ajustes y las carpetas raíz se conservan\./);
   assert.doesNotMatch(help, /nunca el texto de tus conversaciones/i);
+  assert.match(help, /recibos de verificación guardan el veredicto, el comando, la duración y un extracto enmascarado de hasta 300 caracteres, sin la salida completa/);
+  assert.match(help, /junto con la sesión, el agente, la carpeta del proyecto, el commit y la huella del árbol/);
+  assert.match(help, /Límite: 2[.\u00a0 ]?000 recibos y 90 días; se depuran al guardar un recibo nuevo/);
+  assert.match(help, /Los recibos de verificación se borran con la memoria local/);
   assert.equal(app.named('memory_clear').length, 0, 'reading privacy help never clears anything');
 });
 

@@ -59,7 +59,7 @@
 
   const MEM_LABEL = 'Borrar la memoria local de AETHER';
   const MEM_EMPTY = 'Sin datos: todavía no hay proyectos recordados.';
-  const MEM_HINT = 'La memoria de proyectos guarda metadatos y rutas de archivos. La evidencia local guarda campos estructurados de herramientas y extractos cortos enmascarados, sin logs completos y sin texto libre de conversaciones en ese almacén. Límite predeterminado: 20.000 filas y 30 días; se depura al incorporar nueva evidencia. La evidencia de herramientas se borra con la memoria local, junto con el historial del chat de AETHER. Los ajustes y las carpetas raíz se conservan.';
+  const MEM_HINT = 'La memoria de proyectos guarda metadatos y rutas de archivos. La evidencia local guarda campos estructurados de herramientas y extractos cortos enmascarados, sin logs completos y sin texto libre de conversaciones en ese almacén. Límite predeterminado: 20.000 filas y 30 días; se depura al incorporar nueva evidencia. Los recibos de verificación guardan el veredicto, el comando, la duración y un extracto enmascarado de hasta 300 caracteres, sin la salida completa, junto con la sesión, el agente, la carpeta del proyecto, el commit y la huella del árbol. Límite: 2.000 recibos y 90 días; se depuran al guardar un recibo nuevo. Los recibos de verificación se borran con la memoria local. La evidencia de herramientas se borra con la memoria local, junto con el historial del chat de AETHER. Los ajustes y las carpetas raíz se conservan.';
 
   const DS_HINT = 'Pega tu API key de DeepSeek para ver cuánto saldo te queda. Se guarda en el Administrador de credenciales de Windows, se envía solo a api.deepseek.com y esta pantalla no vuelve a mostrarla.';
   const DS_ERROR = {
