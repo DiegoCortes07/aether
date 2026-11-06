@@ -7,6 +7,7 @@ use super::agent_digest::{finish_redacted, store_redact, valid_identity};
 use super::Memory;
 use crate::assistant::norm;
 use rusqlite::params;
+use serde::Serialize;
 
 pub use super::agent_digest::{COMMAND_CHARS, EXCERPT_CHARS, IDENTITY_CHARS};
 
@@ -19,7 +20,8 @@ pub const FINGERPRINT_CHARS: usize = 128;
 pub const MAX_QUERY_ROWS: usize = 200;
 
 /// Where the receipt came from: a kind label plus an opaque reference, never a path or a transcript.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ReceiptSource {
     pub kind: String,
     pub reference: String,
@@ -49,7 +51,8 @@ pub struct ReceiptInput {
 }
 
 /// A stored receipt, already masked and normalized (project is `norm`-alized).
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ReceiptRow {
     pub id: i64,
     pub created_ms: u64,

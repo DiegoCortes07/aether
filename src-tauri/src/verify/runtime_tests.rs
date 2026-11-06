@@ -378,3 +378,392 @@ fn the_time_limit_of_the_pipeline_is_the_one_the_executor_gets() {
     let r = receipt_of(pipeline.run(&rig.job(false), Some(rig.before.clone()), None, &AtomicBool::new(false)));
     assert_eq!(r.verdict, "passed", "a check of three seconds fits a limit of thirty: {}", r.excerpt);
 }
+
+// ---- the wiring: IPC shapes, agent names, configuration, assembly -----------------------------------------------
+
+use super::config::Config;
+use super::scheduler::OnReceipt;
+use super::DEBOUNCE_MS;
+use crate::persistence::verify_config::VerifyConfig;
+use crate::persistence::verify_receipts::{ReceiptFilter, ReceiptRow};
+use serde_json::{json, Value};
+use std::collections::BTreeSet;
+use std::sync::Mutex;
+use std::time::Instant;
+
+fn keys(v: &Value) -> BTreeSet<String> { v.as_object().expect("a JSON object").keys().cloned().collect() }
+
+fn names(list: &[&str]) -> BTreeSet<String> { list.iter().map(|s| s.to_string()).collect() }
+
+#[test]
+fn a_verify_config_is_sent_to_the_ui_with_exactly_the_camel_case_keys() {
+    let row = VerifyConfig { project: "c:/work/a".into(), command: "cargo test".into(), enabled: true, confirmed_ms: 5, updated_ms: 7 };
+    let value = serde_json::to_value(&row).unwrap();
+    assert_eq!(keys(&value), names(&["project", "command", "enabled", "confirmedMs", "updatedMs"]));
+    assert_eq!(value, json!({ "project": "c:/work/a", "command": "cargo test", "enabled": true, "confirmedMs": 5, "updatedMs": 7 }));
+}
+
+#[test]
+fn a_receipt_row_is_sent_to_the_ui_with_exactly_the_camel_case_keys_and_nulls_for_what_is_missing() {
+    let full = ReceiptRow {
+        id: 3, created_ms: 11, session_id: "s1".into(), agent: "claude".into(), project: "c:/work/a".into(), head: Some(H1.into()),
+        fingerprint: FP1.into(), command: "cargo test".into(), verdict: "failed".into(), exit_code: Some(101), duration_ms: 42,
+        test_count: Some(9), integrity: "changed=1".into(), excerpt: "boom".into(),
+        source: ReceiptSource { kind: "verify_run".into(), reference: "r".into() },
+    };
+    let value = serde_json::to_value(&full).unwrap();
+    assert_eq!(keys(&value), names(&[
+        "id", "createdMs", "sessionId", "agent", "project", "head", "fingerprint", "command", "verdict", "exitCode", "durationMs",
+        "testCount", "integrity", "excerpt", "source",
+    ]));
+    assert_eq!(keys(&value["source"]), names(&["kind", "reference"]));
+    assert_eq!(value, json!({
+        "id": 3, "createdMs": 11, "sessionId": "s1", "agent": "claude", "project": "c:/work/a", "head": H1, "fingerprint": FP1,
+        "command": "cargo test", "verdict": "failed", "exitCode": 101, "durationMs": 42, "testCount": 9, "integrity": "changed=1",
+        "excerpt": "boom", "source": { "kind": "verify_run", "reference": "r" },
+    }));
+
+    let sparse = ReceiptRow { head: None, exit_code: None, test_count: None, ..full };
+    let value = serde_json::to_value(&sparse).unwrap();
+    assert_eq!((&value["head"], &value["exitCode"], &value["testCount"]), (&Value::Null, &Value::Null, &Value::Null));
+    assert!(value.as_object().unwrap().keys().all(|k| !k.contains('_')), "no snake_case key may leak: {value}");
+}
+
+#[test]
+fn parse_agent_accepts_exactly_the_names_the_receipts_use() {
+    for agent in [Agent::Claude, Agent::Codex, Agent::Opencode, Agent::Agy, Agent::Deepseek] {
+        let text = format!("{agent:?}").to_lowercase();
+        assert_eq!(parse_agent(&text), Some(agent), "{text}");
+    }
+    for bad in ["unknown", "cursor", "Claude", "CLAUDE", "Codex", "", " ", " claude", "claude ", "claude\n", "claud", "claude2"] {
+        assert_eq!(parse_agent(bad), None, "{bad:?}");
+    }
+}
+
+fn audit_rows(m: &Memory) -> usize { m.audit_list(1_000).into_iter().filter(|a| a.action_kind == "verify_config").count() }
+
+fn new_repo(root: &Path, name: &str) -> PathBuf {
+    let dir = root.join(name);
+    std::fs::create_dir_all(&dir).unwrap();
+    git_in(&dir, &["init", "-q"]);
+    dir
+}
+
+fn text(p: &Path) -> String { p.to_string_lossy().into_owned() }
+
+#[test]
+fn enabling_a_missing_folder_a_file_or_a_folder_without_git_is_refused_and_leaves_no_trace() {
+    let root = scratch("cfg-refuse");
+    let file = root.join("file.txt");
+    std::fs::write(&file, "x").unwrap();
+    let plain = root.join("plain");
+    std::fs::create_dir_all(&plain).unwrap();
+    let missing = root.join("missing");
+    let memory = Memory::open_in_memory().unwrap();
+    let config = Arc::new(Config::new());
+    for path in [missing, file, plain] {
+        let project = text(&path);
+        let err = set_config(&memory, &config, &project, "cargo test", true, NOW).unwrap_err();
+        assert!(!err.is_empty(), "{project}");
+        assert!(!config.enabled(&project) && !config.predicate()(&project), "{project}: the config must not change");
+        assert_eq!(memory.verify_config_list().unwrap(), vec![], "{project}: nothing is stored");
+        assert_eq!(memory.verify_config_get(&project), Ok(None));
+        assert_eq!(audit_rows(&memory), 0, "{project}: no audit row");
+    }
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn enabling_a_git_repository_stores_applies_and_audits_the_choice() {
+    let root = scratch("cfg-enable");
+    let project = text(&new_repo(&root, "repo"));
+    let memory = Memory::open_in_memory().unwrap();
+    let config = Arc::new(Config::new());
+    let row = set_config(&memory, &config, &project, "cargo test", true, NOW).unwrap();
+    assert!(row.enabled);
+    assert_eq!((row.command.as_str(), row.confirmed_ms, row.updated_ms), ("cargo test", NOW, NOW));
+    assert_eq!(row.project, crate::assistant::norm(&project));
+    assert_eq!(memory.verify_config_get(&project).unwrap(), Some(row.clone()), "the returned row is the stored one");
+    assert_eq!(memory.verify_config_list().unwrap(), vec![row]);
+    assert!(config.enabled(&project), "the in-memory config sees it at once");
+    assert_eq!(config.command_for(&project).as_deref(), Some("cargo test"));
+    assert!(config.predicate()(&project), "so does the predicate");
+    assert_eq!(audit_rows(&memory), 1);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn a_command_outside_the_allowlist_is_refused_even_for_a_real_repository() {
+    let root = scratch("cfg-command");
+    let project = text(&new_repo(&root, "repo"));
+    let memory = Memory::open_in_memory().unwrap();
+    let config = Arc::new(Config::new());
+    let err = set_config(&memory, &config, &project, "rm -rf x", true, NOW).unwrap_err();
+    assert!(!err.is_empty());
+    assert!(!config.enabled(&project));
+    assert_eq!(memory.verify_config_list().unwrap(), vec![]);
+    assert_eq!(audit_rows(&memory), 0);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn disabling_switches_the_project_off_in_the_store_the_config_and_the_audit_log() {
+    let root = scratch("cfg-disable");
+    let project = text(&new_repo(&root, "repo"));
+    let memory = Memory::open_in_memory().unwrap();
+    let config = Arc::new(Config::new());
+    set_config(&memory, &config, &project, "cargo test", true, NOW).unwrap();
+    let off = set_config(&memory, &config, &project, "cargo test", false, NOW + 1).unwrap();
+    assert!(!off.enabled);
+    assert_eq!(off.updated_ms, NOW + 1);
+    assert_eq!(memory.verify_config_get(&project).unwrap(), Some(off));
+    assert!(!config.enabled(&project) && !config.predicate()(&project));
+    assert_eq!(config.command_for(&project), None);
+    assert_eq!(audit_rows(&memory), 2, "one row for the enabling, one for the disabling");
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn a_folder_that_no_longer_exists_can_still_be_switched_off() {
+    let root = scratch("cfg-gone");
+    let repo = new_repo(&root, "repo");
+    let project = text(&repo);
+    let memory = Memory::open_in_memory().unwrap();
+    let config = Arc::new(Config::new());
+    set_config(&memory, &config, &project, "cargo test", true, NOW).unwrap();
+    std::fs::remove_dir_all(&repo).unwrap();
+    assert!(!repo.exists());
+    let off = set_config(&memory, &config, &project, "cargo test", false, NOW + 1).unwrap();
+    assert!(!off.enabled);
+    assert!(!config.enabled(&project));
+    assert!(!memory.verify_config_get(&project).unwrap().unwrap().enabled);
+    assert_eq!(audit_rows(&memory), 2);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn enabling_twice_with_the_same_command_writes_a_single_audit_row() {
+    let root = scratch("cfg-twice");
+    let project = text(&new_repo(&root, "repo"));
+    let memory = Memory::open_in_memory().unwrap();
+    let config = Arc::new(Config::new());
+    let first = set_config(&memory, &config, &project, "cargo test", true, NOW).unwrap();
+    let second = set_config(&memory, &config, &project, "cargo test", true, NOW + 5).unwrap();
+    assert_eq!(second, first, "an identical request changes nothing, not even the timestamps");
+    assert_eq!(audit_rows(&memory), 1);
+    assert!(config.enabled(&project));
+    let _ = std::fs::remove_dir_all(root);
+}
+
+// ---- assemble --------------------------------------------------------------------------------------------------
+
+const TICK: Duration = Duration::from_millis(20);
+
+fn no_receipts() -> OnReceipt { Arc::new(|_, _| {}) }
+
+fn no_events() -> Arc<dyn Fn(&str) -> Vec<AgentEvent> + Send + Sync> { Arc::new(|_| Vec::new()) }
+
+fn wait_until(limit: Duration, what: &str, mut done: impl FnMut() -> bool) {
+    let started = Instant::now();
+    while !done() {
+        assert!(started.elapsed() < limit, "timed out after {limit:?} waiting for {what}");
+        std::thread::sleep(Duration::from_millis(25));
+    }
+}
+
+fn event_in(kind: Kind, project: &str, ts: u64) -> AgentEvent {
+    let mut e = AgentEvent::new(Agent::Claude, "s1", ts, kind);
+    e.project = Some(project.to_string());
+    e
+}
+
+/// Feeds an event the way the app does: the verifier first, then the scheduler.
+fn feed(started: &Started, e: &AgentEvent, now: u64) {
+    started.verify.on_event(e, now);
+    if let Some(scheduler) = &started.scheduler {
+        scheduler.on_event(e);
+    }
+}
+
+/// Stops the threads of a started verifier and removes the scratch folder, even when a test fails.
+struct Guard {
+    started: Started,
+    root: PathBuf,
+}
+
+impl Drop for Guard {
+    fn drop(&mut self) {
+        if let Some(scheduler) = &self.started.scheduler {
+            scheduler.stop();
+        }
+        self.started.verify.stop();
+        let _ = std::fs::remove_dir_all(&self.root);
+    }
+}
+
+#[test]
+fn without_a_memory_nothing_can_ever_run_and_nothing_is_created() {
+    let root = scratch("asm-nomemory");
+    let base = root.join("data");
+    let guard = Guard { started: assemble(None, no_events(), Some(base.clone()), no_receipts(), TICK), root: root.clone() };
+    assert!(guard.started.scheduler.is_none());
+    for project in [text(&root), "C:/work/a".to_string(), String::new()] {
+        assert!(!guard.started.config.enabled(&project), "{project:?}");
+        assert!(!guard.started.config.predicate()(&project), "{project:?}");
+    }
+    assert!(!base.exists(), "no folder may be created without a memory to keep receipts in");
+}
+
+#[test]
+fn without_a_base_folder_nothing_can_ever_run() {
+    let root = scratch("asm-nobase");
+    let memory = Arc::new(Memory::open_in_memory().unwrap());
+    let guard = Guard { started: assemble(Some(memory), no_events(), None, no_receipts(), TICK), root: root.clone() };
+    assert!(guard.started.scheduler.is_none());
+    assert!(!guard.started.config.enabled(&text(&root)));
+    assert_eq!(count(&root), 0, "nothing is created anywhere");
+}
+
+#[test]
+fn with_a_memory_and_a_base_the_folders_exist_the_stale_ones_are_swept_and_a_scheduler_runs() {
+    let root = scratch("asm-full");
+    let base = root.join("data");
+    let dirs = data_dirs(&base);
+    std::fs::create_dir_all(dirs.snapshots.join("old").join("deep")).unwrap();
+    std::fs::write(dirs.snapshots.join("old").join("deep").join("f.txt"), "x").unwrap();
+    std::fs::create_dir_all(dirs.scratch.join("older")).unwrap();
+    let memory = Arc::new(Memory::open_in_memory().unwrap());
+    let guard = Guard { started: assemble(Some(memory), no_events(), Some(base), no_receipts(), TICK), root };
+    assert!(guard.started.scheduler.is_some());
+    assert!(dirs.snapshots.is_dir() && dirs.scratch.is_dir() && dirs.target.is_dir(), "prepare ran");
+    assert_eq!((count(&dirs.snapshots), count(&dirs.scratch)), (0, 0), "what an earlier run left is gone");
+}
+
+#[test]
+fn a_project_enabled_before_assembling_is_enabled_in_the_result_and_gets_its_baseline() {
+    let root = scratch("asm-loaded");
+    let project = text(&new_repo(&root, "repo"));
+    let memory = Arc::new(Memory::open_in_memory().unwrap());
+    memory.verify_config_set(&project, "cargo test", true, NOW).unwrap();
+    let guard = Guard { started: assemble(Some(memory), no_events(), Some(root.join("data")), no_receipts(), TICK), root };
+    let started = &guard.started;
+    assert!(started.config.enabled(&project), "the config was loaded from the memory");
+    assert_eq!(started.config.command_for(&project).as_deref(), Some("cargo test"));
+    assert!(!started.config.enabled("C:/somewhere/else"));
+    // The verifier's own predicate is the config's: a prompt in that project fixes a baseline.
+    let now = crate::collector::now_ms();
+    feed(started, &event_in(Kind::Prompt, &project, now), now);
+    wait_until(Duration::from_secs(10), "the baseline of the enabled project", || started.verify.baseline("s1").is_some());
+}
+
+// ---- the whole chain, with everything real ---------------------------------------------------------------------
+
+/// A real repository with one commit holding a passing node test.
+fn node_repo(root: &Path) -> PathBuf {
+    node_is_there();
+    let project = root.join("project");
+    std::fs::create_dir_all(project.join("test")).unwrap();
+    git_in(&project, &["init", "-q"]);
+    std::fs::write(project.join("package.json"), PACKAGE_JSON).unwrap();
+    std::fs::write(project.join("test").join("a.test.js"), PASSING_TEST).unwrap();
+    git_in(&project, &["add", "-A"]);
+    git_in(&project, &["commit", "-q", "-m", "c"]);
+    project
+}
+
+type Recorded = Arc<Mutex<Vec<(i64, ReceiptInput)>>>;
+
+/// Assembles the verifier over an in-memory `Memory` and a temp base; the "agent" edits `src/new.js`.
+fn orchestra(root: PathBuf) -> (Guard, Arc<Memory>, Recorded) {
+    let memory = Arc::new(Memory::open_in_memory().unwrap());
+    let recorded: Recorded = Arc::new(Mutex::new(Vec::new()));
+    let sink = recorded.clone();
+    let on_receipt: OnReceipt = Arc::new(move |id, receipt| sink.lock().unwrap().push((id, receipt.clone())));
+    let mut edit = AgentEvent::new(Agent::Claude, "s1", 1, Kind::ToolStart);
+    edit.tool = Some("Edit".into());
+    edit.detail = Some("src/new.js".into());
+    let events: Arc<dyn Fn(&str) -> Vec<AgentEvent> + Send + Sync> = Arc::new(move |_| vec![edit.clone()]);
+    let started = assemble(Some(memory.clone()), events, Some(root.join("data")), on_receipt, TICK);
+    (Guard { started, root }, memory, recorded)
+}
+
+fn recorded_count(recorded: &Recorded) -> usize { recorded.lock().unwrap().len() }
+
+/// A turn end that is already past its debounce when the verifier hears of it.
+fn feed_turn_end(started: &Started, project: &str) {
+    let ts = crate::collector::now_ms() - DEBOUNCE_MS - 1_000;
+    feed(started, &event_in(Kind::TurnEnd, project, ts), ts);
+}
+
+#[test]
+fn an_enabled_project_goes_from_prompt_to_stored_receipt_and_an_unchanged_turn_gives_no_second_one() {
+    let root = scratch("orchestra");
+    let project = node_repo(&root);
+    let project_text = text(&project);
+    let (guard, memory, recorded) = orchestra(root);
+    let started = &guard.started;
+    let scheduler = started.scheduler.clone().expect("a scheduler runs");
+    set_config(&memory, &started.config, &project_text, "node --test", true, crate::collector::now_ms()).unwrap();
+
+    let now = crate::collector::now_ms();
+    feed(started, &event_in(Kind::Prompt, &project_text, now - 20_000), now);
+    wait_until(Duration::from_secs(10), "the baseline of the turn", || started.verify.baseline("s1").is_some());
+
+    std::fs::create_dir_all(project.join("src")).unwrap();
+    std::fs::write(project.join("src").join("new.js"), "module.exports = 1;\n").unwrap();
+    feed_turn_end(started, &project_text);
+    wait_until(Duration::from_secs(60), "the receipt", || recorded_count(&recorded) >= 1);
+
+    let (id, receipt) = recorded.lock().unwrap()[0].clone();
+    assert_eq!(receipt.verdict, "passed", "excerpt: {}", receipt.excerpt);
+    assert_eq!(receipt.test_count, Some(1));
+    assert_eq!(receipt.command, "node --test");
+    assert_eq!(receipt.agent, "claude");
+    assert_eq!(receipt.session_id, "s1");
+    let stored = memory.verify_receipts(ReceiptFilter::default(), 10).unwrap();
+    assert_eq!(stored.len(), 1, "stored once");
+    assert_eq!((stored[0].id, stored[0].verdict.as_str(), stored[0].test_count), (id, "passed", Some(1)));
+    assert!(!project.join("marker.txt").exists(), "the check ran on a copy, the project is untouched");
+
+    // The same tree after another turn is skipped as unchanged.
+    feed_turn_end(started, &project_text);
+    let watch = Instant::now();
+    while watch.elapsed() < Duration::from_secs(3) {
+        assert_eq!(recorded_count(&recorded), 1, "an unchanged tree must not get a second receipt");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert_eq!(memory.verify_receipts_count().unwrap(), 1);
+
+    let stopping = Instant::now();
+    scheduler.stop();
+    assert!(stopping.elapsed() < Duration::from_secs(5), "stop must return promptly: {:?}", stopping.elapsed());
+    assert_eq!(recorded_count(&recorded), 1);
+}
+
+#[test]
+fn a_project_that_was_never_enabled_gets_no_git_no_snapshot_and_no_receipt() {
+    let root = scratch("orchestra-off");
+    let project = node_repo(&root);
+    let project_text = text(&project);
+    let dirs = data_dirs(&root.join("data"));
+    let (guard, memory, recorded) = orchestra(root);
+    let started = &guard.started;
+    assert!(started.scheduler.is_some(), "the scheduler runs; it just has nothing to do");
+
+    let now = crate::collector::now_ms();
+    feed(started, &event_in(Kind::Prompt, &project_text, now - 20_000), now);
+    std::fs::create_dir_all(project.join("src")).unwrap();
+    std::fs::write(project.join("src").join("new.js"), "module.exports = 1;\n").unwrap();
+    feed_turn_end(started, &project_text);
+
+    let watch = Instant::now();
+    while watch.elapsed() < Duration::from_secs(3) {
+        assert_eq!(recorded_count(&recorded), 0, "no receipt for a project nobody enabled");
+        assert!(started.verify.baseline("s1").is_none(), "git must not even be read");
+        assert_eq!((count(&dirs.snapshots), count(&dirs.scratch)), (0, 0), "no snapshot folder was ever made");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert_eq!(memory.verify_receipts_count().unwrap(), 0);
+    assert!(!project.join("marker.txt").exists());
+}
+

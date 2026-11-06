@@ -124,8 +124,12 @@ struct AppState {
     notifier: Arc<notify::Notifier>,
     /// What happened since this run started, for the "while you were away" summary.
     away: Arc<away::AwayLog>,
-    /// Notices the end of a turn and fixes the baseline of enabled projects (nothing is enabled yet: see `verify`).
+    /// Notices the end of a turn and fixes the baseline of enabled projects (only the ones the user confirmed).
     verify: Arc<verify::Verify>,
+    /// The projects the user enabled for verification, in memory (the `Enabled` predicate reads it without I/O).
+    verify_config: Arc<verify::config::Config>,
+    /// Runs one verification at a time; `None` without a local database, so nothing can ever run.
+    verify_scheduler: Option<Arc<verify::scheduler::Scheduler>>,
     /// Connects to the persistent terminal host on first use; closing Radar only detaches.
     terminal: Arc<terminal::client::TerminalClient>,
     /// Kept so hosted sessions can ask for their earlier history (see `replay_hosted`).
@@ -428,6 +432,46 @@ fn jarvis_settings_set(settings: persistence::AutonomySettings, state: tauri::St
     Ok(memory.settings())
 }
 
+/// The verification opt-in of one project (`None` when the user never configured it).
+#[tauri::command]
+fn verify_config_get(project: String, state: tauri::State<AppState>) -> Result<Option<persistence::verify_config::VerifyConfig>, String> {
+    let memory = state.memory.as_ref().ok_or_else(|| "No hay base de datos local.".to_owned())?;
+    memory.verify_config_get(&project)
+}
+
+/// Every project configured for verification.
+#[tauri::command]
+fn verify_config_list(state: tauri::State<AppState>) -> Result<Vec<persistence::verify_config::VerifyConfig>, String> {
+    let memory = state.memory.as_ref().ok_or_else(|| "No hay base de datos local.".to_owned())?;
+    memory.verify_config_list()
+}
+
+/// Enables (with the complete check command the user confirmed) or disables verification for a project. Audited.
+#[tauri::command]
+async fn verify_config_set(project: String, command: String, enabled: bool, state: tauri::State<'_, AppState>) -> Result<persistence::verify_config::VerifyConfig, String> {
+    let memory = state.memory.clone().ok_or_else(|| "No hay base de datos local: la verificación no se puede activar.".to_owned())?;
+    let config = state.verify_config.clone();
+    tauri::async_runtime::spawn_blocking(move || verify::runtime::set_config(&memory, &config, &project, &command, enabled, collector::now_ms()))
+        .await
+        .map_err(|_| "La configuración no se pudo guardar.".to_owned())?
+}
+
+/// Runs the verification of a project now ("Ejecutar de todos modos" when `force`). Only for an enabled project.
+#[tauri::command]
+fn verify_run_now(session_id: String, agent: String, project: String, force: bool, state: tauri::State<AppState>) -> Result<(), String> {
+    let agent = verify::runtime::parse_agent(&agent).ok_or_else(|| "Agente desconocido.".to_owned())?;
+    let scheduler = state.verify_scheduler.as_ref().ok_or_else(|| "La verificación no está disponible.".to_owned())?;
+    scheduler.request(&session_id, agent, &project, force)
+}
+
+/// The latest receipts, newest first, optionally of one session or project.
+#[tauri::command]
+fn verify_receipts_list(session_id: Option<String>, project: Option<String>, limit: Option<usize>, state: tauri::State<AppState>) -> Result<Vec<persistence::verify_receipts::ReceiptRow>, String> {
+    let memory = state.memory.as_ref().ok_or_else(|| "No hay base de datos local.".to_owned())?;
+    let filter = persistence::verify_receipts::ReceiptFilter { session_id: session_id.as_deref(), project: project.as_deref() };
+    memory.verify_receipts(filter, limit.unwrap_or(50))
+}
+
 /// Whether native notifications are on and how many may show per hour.
 #[tauri::command]
 fn notify_get(state: tauri::State<AppState>) -> persistence::NotifySettings {
@@ -618,9 +662,28 @@ pub fn run() {
             let alert_away = away.clone();
             let event_away = away.clone();
             let usage_away = away.clone();
-            // No project can be enabled until the per-project confirmation exists, so this is inert and runs no git.
-            let verify = Arc::new(verify::Verify::new(Arc::new(|_| false), Arc::new(verify::SystemGit)));
+            // Only projects the user confirmed (with their check) are ever verified; with no database nothing can be.
+            let started = {
+                let events_of = store.clone();
+                let events: Arc<dyn Fn(&str) -> Vec<AgentEvent> + Send + Sync> = Arc::new(move |session: &str| {
+                    events_of.snapshot().into_iter().filter(|e| e.session_id == session || e.parent_session_id.as_deref() == Some(session)).collect()
+                });
+                let receipts_memory = memory.clone();
+                let receipts_handle = app.handle().clone();
+                let on_receipt: verify::scheduler::OnReceipt = Arc::new(move |_id, receipt| {
+                    // The UI gets the stored (masked) row, never the raw one.
+                    let filter = persistence::verify_receipts::ReceiptFilter { session_id: Some(&receipt.session_id), project: None };
+                    if let Some(row) = receipts_memory.as_ref().and_then(|m| m.verify_receipts(filter, 1).ok()).and_then(|rows| rows.into_iter().next()) {
+                        let _ = receipts_handle.emit("verify://receipt", row);
+                    }
+                });
+                verify::runtime::assemble(memory.clone(), events, verify::runtime::default_base(), on_receipt, std::time::Duration::from_secs(1))
+            };
+            let verify = started.verify.clone();
+            let verify_config = started.config.clone();
+            let verify_scheduler = started.scheduler.clone();
             let event_verify = verify.clone();
+            let event_scheduler = verify_scheduler.clone();
             // Anomaly rules run in plain Rust on every live event (no model, no tokens).
             let alert_handle = app.handle().clone();
             // Filled once the assistant exists: the monitor starts first so no event is missed.
@@ -640,6 +703,8 @@ pub fn run() {
                 event_notifier.on_event(&event, collector::now_ms());
                 event_away.on_event(&event, collector::now_ms());
                 event_verify.on_event(&event, collector::now_ms());
+                // After `Verify` has seen it: a resumed session aborts the check that is running for it.
+                if let Some(scheduler) = &event_scheduler { scheduler.on_event(&event); }
                 if let Some(m) = &observed { m.observe(&event); }
                 let _ = handle.emit("agent-event", event);
             }));
@@ -794,6 +859,8 @@ pub fn run() {
                 notifier,
                 away,
                 verify,
+                verify_config,
+                verify_scheduler,
                 store,
                 usage,
                 claude_usage_status,
@@ -841,6 +908,11 @@ pub fn run() {
             jarvis_settings_set,
             residency_get,
             residency_set,
+            verify_config_get,
+            verify_config_list,
+            verify_config_set,
+            verify_run_now,
+            verify_receipts_list,
             notify_get,
             notify_set,
             notify_coverage,
@@ -884,6 +956,8 @@ pub fn run() {
                 app.state::<AppState>().assistant.cancel();
                 // Only disconnect: hosted terminals must outlive Radar.
                 app.state::<AppState>().terminal.close();
+                // The running check is aborted and its thread joined before the verifier itself stops.
+                if let Some(scheduler) = &app.state::<AppState>().verify_scheduler { scheduler.stop(); }
                 app.state::<AppState>().verify.stop();
                 if let Some(mut workers) = app.state::<AppState>().native.lock().unwrap().take() {
                     api.prevent_exit();

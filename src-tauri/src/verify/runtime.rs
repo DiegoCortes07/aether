@@ -7,12 +7,15 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use super::baseline::Baseline;
+use super::config::Config;
 use super::exec;
-use super::git::GitReader;
-use super::scheduler::{Pipeline, Store};
+use super::git::{GitReader, SystemGit};
+use super::scheduler::{OnReceipt, Pipeline, Scheduler, Store};
 use super::snapshot;
 use super::worker::{self, Dirs, Done, Env, Job, Previous};
-use crate::model::AgentEvent;
+use super::Verify;
+use crate::model::{Agent, AgentEvent};
+use crate::persistence::verify_config::VerifyConfig;
 use crate::persistence::verify_receipts::{ReceiptInput, ReceiptPolicy};
 use crate::persistence::Memory;
 
@@ -94,3 +97,68 @@ pub fn prepare(dirs: &Dirs) -> usize {
 /// The environment of this process, for the executor to filter.
 #[allow(dead_code)] // No production caller until the wiring in lib.rs.
 pub fn host_env_now() -> Vec<(String, String)> { std::env::vars().collect() }
+
+/// Everything the app keeps running for the verifier. `scheduler` is `None` when nothing can ever run.
+#[allow(dead_code)] // No production caller until the wiring in lib.rs.
+pub struct Started {
+    pub verify: Arc<Verify>,
+    pub config: Arc<Config>,
+    pub scheduler: Option<Arc<Scheduler>>,
+}
+
+/// Builds the verifier from its parts. Without a `Memory` or a base folder nothing is ever scheduled (fail closed).
+#[allow(dead_code)] // No production caller until the wiring in lib.rs.
+pub fn assemble(
+    memory: Option<Arc<Memory>>,
+    events: Arc<dyn Fn(&str) -> Vec<AgentEvent> + Send + Sync>,
+    base: Option<PathBuf>,
+    on_receipt: OnReceipt,
+    tick: Duration,
+) -> Started {
+    let config = Arc::new(Config::new());
+    if let Some(memory) = &memory {
+        config.load(memory);
+    }
+    let verify = Arc::new(Verify::new(config.predicate(), Arc::new(SystemGit)));
+    let scheduler = match (memory, base) {
+        (Some(memory), Some(base)) => {
+            let dirs = data_dirs(&base);
+            prepare(&dirs);
+            let pipeline = ProdPipeline { git: Arc::new(SystemGit), events, dirs, host_env: host_env_now(), timeout: DEFAULT_TIMEOUT };
+            let scheduler = Scheduler::new(verify.clone(), config.clone(), Arc::new(pipeline), Arc::new(MemoryStore(memory)), on_receipt);
+            scheduler.start(tick);
+            Some(scheduler)
+        }
+        _ => None,
+    };
+    Started { verify, config, scheduler }
+}
+
+/// Saves the user's choice for a project and makes it effective at once. Enabling needs a real git work tree.
+#[allow(dead_code)] // No production caller until the wiring in lib.rs.
+pub fn set_config(memory: &Memory, config: &Config, project: &str, command: &str, enabled: bool, now_ms: u64) -> Result<VerifyConfig, String> {
+    if enabled {
+        let dir = Path::new(project);
+        if !dir.is_dir() || SystemGit.toplevel(dir, &AtomicBool::new(false)).is_err() {
+            return Err("El proyecto debe ser una carpeta con un repositorio git.".to_string());
+        }
+    }
+    let row = memory.verify_config_set(project, command, enabled, now_ms)?;
+    config.apply(&row);
+    Ok(row)
+}
+
+/// The agent a receipt names (the lowercase name `Agent` is written with), or `None`.
+#[allow(dead_code)] // No production caller until the wiring in lib.rs.
+pub fn parse_agent(text: &str) -> Option<Agent> {
+    // The exhaustive match makes a new `Agent` variant a compile error here until it is listed.
+    fn listed(agent: Agent) -> Agent {
+        match agent {
+            Agent::Claude | Agent::Codex | Agent::Opencode | Agent::Agy | Agent::Deepseek => agent,
+        }
+    }
+    [Agent::Claude, Agent::Codex, Agent::Opencode, Agent::Agy, Agent::Deepseek]
+        .into_iter()
+        .map(listed)
+        .find(|agent| format!("{agent:?}").to_lowercase() == text)
+}

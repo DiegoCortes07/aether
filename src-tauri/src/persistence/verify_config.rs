@@ -3,6 +3,7 @@
 // No production caller until P2-6 wires the verify flow; the tests exercise every item.
 #![allow(dead_code)]
 use rusqlite::{params, OptionalExtension};
+use serde::Serialize;
 
 use super::Memory;
 
@@ -13,7 +14,8 @@ pub const MAX_PROJECTS: usize = 200;
 pub const MAX_PROJECT_CHARS: usize = 512;
 
 /// One project's opt-in as stored: `project` is `norm`-alized and `command` is the canonical `Checked::display()`.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct VerifyConfig {
     pub project: String,
     pub command: String,
