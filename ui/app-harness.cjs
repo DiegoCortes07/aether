@@ -54,19 +54,21 @@ async function startApp({ events = [], view = 'thread', now = Date.now(), store 
   const captured = {};
   const ids = Object.fromEntries(['view', 'usage', 'usage-pop', 'theme', 'pause', 'clear', 'collector'].map((id) => [id, new Node()]));
   const listeners = new Map(); const timers = [];
+  const docHandlers = {}; const counts = { update: 0 };
   const viewButtons = ['thread', 'aether'].map((name) => { const n = new Node('button'); n.dataset.view = name; return n; });
   const Clock = class extends Date {
     constructor(...args) { super(...(args.length ? args : [now])); }
     static now() { return now; }
   };
   const document = {
-    body: new Node(), documentElement: new Node(), getElementById: (id) => ids[id],
+    hidden: false, body: new Node(), documentElement: new Node(), getElementById: (id) => ids[id],
     createElement: (tag) => { const n = new Node(tag); n.ownerDocument = document; return n; },
     createTextNode: (text) => { const n = new Node('#text'); n.textContent = text; return n; },
-    querySelectorAll: (selector) => (selector === '#views button' ? viewButtons : []), addEventListener() {},
+    querySelectorAll: (selector) => (selector === '#views button' ? viewButtons : []),
+    addEventListener(name, fn) { (docHandlers[name] ||= []).push(fn); },
   };
   const invoke = async (name, args) => (calls.push([name, args]), commands[name]) ? commands[name](args) : (name === 'get_recent' ? events : name === 'get_usage' ? usage : name === 'get_deepseek_usage' ? spend : name === 'get_deepseek_balance' ? balance : '');
-  const stub = { mount() {}, update() {}, tick() {}, onEvent() {}, refreshNotes() {}, ask() {}, focusSession() {}, state: () => ({}) };
+  const stub = { mount() {}, update() { counts.update++; }, tick() {}, onEvent() {}, refreshNotes() {}, ask() {}, focusSession() {}, state: () => ({}) };
   const window = { ...(aether ? { AetherUI: { create: (deps) => { captured.deps = deps; return stub; } } } : {}), __TAURI__: { event: { listen: async (name, fn) => listeners.set(name, fn) }, core: { invoke } } };
   const sandbox = vm.createContext({
     document, window, location: { hash: '' }, console, Date: Clock,
@@ -78,7 +80,11 @@ async function startApp({ events = [], view = 'thread', now = Date.now(), store 
   const flush = () => { while (timers.length) timers.shift()(); };
   flush();
   return {
-    ids, view: ids.view, document, store, flush, calls, get aetherDeps() { return captured.deps; },
+    ids, view: ids.view, document, store, flush, calls, counts, get aetherDeps() { return captured.deps; },
+    /** The window is hidden or shown: only flips `document.hidden`; fire `visibilitychange` with `fireDocument`. */
+    setHidden(hidden) { document.hidden = !!hidden; },
+    /** Calls the handlers the app registered on `document` for this event name. */
+    fireDocument(name) { for (const fn of docHandlers[name] || []) fn({}); },
     emit(ev) { assert.ok(listeners.has('agent-event'), 'subscribed to agent-event'); listeners.get('agent-event')({ payload: ev }); flush(); },
     /** A pointerdown on a node, the way the thread view listens for fold and prompt toggles (delegated). */
     press(node) { ids.view.querySelector('.tscroll').handlers.pointerdown({ target: node }); flush(); },

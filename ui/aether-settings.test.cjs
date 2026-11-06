@@ -39,6 +39,7 @@ function start({ handlers = {}, notes = [], onMemoryCleared } = {}) {
   const defaults = {
     jarvis_settings_get: () => ({ enabled: false }), action_audit: () => [], memory_clear: () => null,
     memory_projects: () => [], memory_forget_project: () => true, aether_forget: () => null,
+    residency_get: () => ({ closeToTray: true, autostart: false }),
   };
   const call = async (name, args) => { calls.push({ name, args }); return (handlers[name] || defaults[name] || (() => null))(args); };
   const settings = Settings.create({ el, call, getNotes: () => notes, onMemoryCleared });
@@ -50,6 +51,7 @@ function start({ handlers = {}, notes = [], onMemoryCleared } = {}) {
     async tick(key, on = true) { const b = node.all().find((n) => n.dataset && n.dataset.key === key); b.checked = on; fire(b, 'change'); await settle(); },
     async click(cls) { fire(node.find(cls), 'click'); await settle(); },
     rows: () => node.findAll('ae-mem-row'),
+    async toggleRes(cls, on) { const b = node.find(cls); b.checked = on; fire(b, 'change'); await settle(); },
     async forgetRow(i = 0) { fire(node.findAll('ae-mem-row')[i].find('ae-mem-forget'), 'click'); await settle(); },
   };
 }
@@ -281,4 +283,103 @@ test('a project record never carries conversation text into the drawer, and the 
   await app.forgetRow(1);
   assert.deepEqual(app.named('memory_forget_project').map((c) => c.args), [{ project: 'C:\w\Ördner "q"' }], 'the exact key, not the short name');
   assert.equal(app.named('memory_clear').length, 0);
+});
+
+// ---- residency: close to tray and start with the session (Rust stores and applies it) ----------------------
+const TRAY = 'ae-res-tray', AUTOSTART = 'ae-res-autostart', RES_STATUS = 'ae-res-status';
+
+test('residency: the drawer shows the two checkboxes with their labels, as Rust returned them', async () => {
+  const app = start({ handlers: { residency_get: () => ({ closeToTray: false, autostart: true }) } });
+  assert.equal(app.named('residency_get').length, 0, 'nothing is read before the drawer opens');
+  await app.open();
+  assert.equal(app.named('residency_get').length, 1);
+  const tray = app.node.find(TRAY), auto = app.node.find(AUTOSTART);
+  assert.ok(tray && auto, 'both checkboxes exist');
+  assert.equal(tray.type, 'checkbox');
+  assert.equal(auto.type, 'checkbox');
+  assert.equal(tray.checked, false);
+  assert.equal(auto.checked, true);
+  assert.equal(tray.disabled, false);
+  assert.equal(auto.disabled, false);
+  assert.match(app.node.textContent, /Al cerrar, seguir en la bandeja/);
+  assert.match(app.node.textContent, /Abrir Aether al iniciar sesión/);
+});
+
+test('residency: toggling one saves both current values and shows what Rust returned', async () => {
+  const app = start({ handlers: { residency_set: () => ({ closeToTray: false, autostart: true }) } });
+  await app.open();
+  await app.toggleRes(AUTOSTART, true);
+  const sets = app.named('residency_set');
+  assert.equal(sets.length, 1, 'one save per change');
+  assert.deepEqual(sets[0].args, { settings: { closeToTray: true, autostart: true } }, 'both values travel, the untouched one included');
+  assert.equal(app.node.find(TRAY).checked, false, 'what Rust reports is what is shown');
+  assert.equal(app.node.find(AUTOSTART).checked, true);
+  await app.toggleRes(TRAY, true);
+  assert.deepEqual(app.named('residency_set')[1].args, { settings: { closeToTray: true, autostart: true } }, 'the second save carries the values Rust kept');
+});
+
+test('residency: a save that fails restores the stored value and says so without the raw error', async () => {
+  const raw = 'C:\\Users\\diego\\AppData\\settings.json denied token sk-live-SECRET123';
+  const app = start({ handlers: { residency_set: () => { throw raw; } } });
+  await app.open();
+  await app.toggleRes(TRAY, false);
+  assert.equal(app.node.find(TRAY).checked, true, 'back to the last stored value');
+  assert.equal(app.node.find(AUTOSTART).checked, false);
+  const status = app.node.find(RES_STATUS);
+  assert.ok(status, 'a status node exists');
+  assert.equal(status.attrs['aria-live'], 'polite');
+  assert.equal(status.textContent, 'No se pudo guardar el ajuste.');
+  const text = app.node.textContent;
+  assert.equal(text.includes('AppData'), false, 'no path from the error');
+  assert.equal(text.includes('settings.json'), false);
+  assert.equal(text.includes('SECRET123'), false, 'no secret-looking text from the error');
+  assert.equal(text.includes('sk-live'), false);
+});
+
+test('residency: when the setting cannot be read both checkboxes are disabled and the status says so', async () => {
+  const app = start({ handlers: { residency_get: () => { throw 'C:\\secret\\path sk-live-SECRET123'; } } });
+  await app.open();
+  assert.equal(app.node.find(TRAY).disabled, true);
+  assert.equal(app.node.find(AUTOSTART).disabled, true);
+  const status = app.node.find(RES_STATUS);
+  assert.equal(status.attrs['aria-live'], 'polite');
+  assert.equal(status.textContent, 'No se pudo leer el ajuste.');
+  assert.equal(app.node.textContent.includes('SECRET123'), false);
+  assert.equal(app.named('residency_set').length, 0, 'nothing is saved when nothing could be read');
+});
+
+test('residency: the autostart row says it is optional', async () => {
+  const app = start();
+  await app.open();
+  const row = app.node.all().find((n) => n.tag === 'label' && n.all().includes(app.node.find(AUTOSTART)));
+  assert.ok(row, 'the autostart checkbox sits in its own row');
+  assert.match(row.textContent, /Abrir Aether al iniciar sesión/);
+  assert.match(row.textContent, /opcional/i);
+});
+
+test('residency: a stored value that is not a boolean is drawn as the default', async () => {
+  for (const bad of ['yes', 1, null, 'true', {}]) {
+    const app = start({ handlers: { residency_get: () => ({ closeToTray: bad, autostart: bad }) } });
+    await app.open();
+    assert.equal(app.node.find(TRAY).checked, true, `closeToTray ${JSON.stringify(bad)} falls back to checked`);
+    assert.equal(app.node.find(AUTOSTART).checked, false, `autostart ${JSON.stringify(bad)} falls back to unchecked`);
+  }
+  const missing = start({ handlers: { residency_get: () => ({}) } });
+  await missing.open();
+  assert.equal(missing.node.find(TRAY).checked, true);
+  assert.equal(missing.node.find(AUTOSTART).checked, false);
+});
+
+test('residency: both checkboxes stay disabled until the setting has been read, so an early click cannot overwrite the other value', async () => {
+  let answer;
+  const app = start({ handlers: { residency_get: () => new Promise((resolve) => { answer = resolve; }) } });
+  await app.open();
+  assert.equal(app.node.find(TRAY).disabled, true, 'not usable before Rust answered');
+  assert.equal(app.node.find(AUTOSTART).disabled, true);
+  answer({ closeToTray: false, autostart: true });
+  await settle();
+  assert.equal(app.node.find(TRAY).disabled, false);
+  assert.equal(app.node.find(AUTOSTART).disabled, false);
+  assert.equal(app.node.find(TRAY).checked, false);
+  assert.equal(app.node.find(AUTOSTART).checked, true);
 });

@@ -19,7 +19,7 @@
   ];
   const AUDIT_ACTION = {
     term_write: 'Escribir en una terminal', term_kill: 'Detener una terminal', term_spawn: 'Iniciar un agente',
-    autonomy_settings: 'Cambio de ajustes de autonomía', engine_settings: 'Cambio de motor de AETHER', lookup: 'Consulta de solo lectura', create_project: 'Crear un proyecto', create_repo: 'Crear un repositorio',
+    autonomy_settings: 'Cambio de ajustes de autonomía', engine_settings: 'Cambio de motor de AETHER', residency_settings: 'Cambio de residencia de Aether', lookup: 'Consulta de solo lectura', create_project: 'Crear un proyecto', create_repo: 'Crear un repositorio',
   };
   const AUDIT_STATUS = {
     ok: 'ejecutada', failed: 'falló', rejected: 'rechazada', expired: 'caducó', tampered: 'bloqueada: no coincidía con la propuesta',
@@ -31,6 +31,7 @@
     ['deepseek', 'DeepSeek (API con tu clave)'],
     ['agy', 'AGY'],
   ];
+  const RES_HINT = 'Con la ventana cerrada, Aether sigue en la bandeja del sistema para vigilar tus agentes. Para salir del todo, usa «Salir» en el menú de la bandeja.';
   const ENGINE_NAME = { deepseek: 'DeepSeek', agy: 'AGY' };
   const ENGINE_HINT = 'Lo que AETHER lee de tus proyectos y terminales se envía al motor que elijas, para que pueda responderte. Con el respaldo activo, si el motor falla se prueba con el otro una sola vez y AETHER te lo dice.';
   const engineName = (id) => ENGINE_NAME[id] || '';
@@ -150,6 +151,20 @@
       u.engineStatus = el('small', 'ae-hint ae-engine-status'); u.engineStatus.setAttribute('aria-live', 'polite');
       eng.append(u.enginePick, fbRow, u.engineStatus);
 
+      const res = el('div', 'ae-set');
+      res.append(el('h3', '', 'Segundo plano'), el('small', 'ae-hint', RES_HINT));
+      u.resTray = el('input', 'ae-res-tray'); u.resTray.type = 'checkbox'; u.resTray.checked = true; u.resTray.disabled = true;
+      u.resTray.addEventListener('change', saveResidency);
+      const trayRow = el('label', '');
+      trayRow.append(u.resTray, el('span', '', 'Al cerrar, seguir en la bandeja'));
+      u.resAuto = el('input', 'ae-res-autostart'); u.resAuto.type = 'checkbox'; u.resAuto.checked = false; u.resAuto.disabled = true;
+      u.resAuto.addEventListener('change', saveResidency);
+      const autoRow = el('label', '');
+      const autoText = el('span', ''); autoText.append(el('span', '', 'Abrir Aether al iniciar sesión'), el('div', 'ae-hint', 'Es opcional y está desactivado por defecto. Se puede quitar aquí en cualquier momento.'));
+      autoRow.append(u.resAuto, autoText);
+      u.resStatus = el('small', 'ae-hint ae-res-status'); u.resStatus.setAttribute('aria-live', 'polite');
+      res.append(trayRow, autoRow, u.resStatus);
+
       const ds = el('div', 'ae-set');
       ds.append(el('h3', '', 'Saldo de DeepSeek'), el('small', 'ae-hint', DS_HINT));
       u.dsKey = el('input', 'ae-ds-key'); u.dsKey.type = 'password';
@@ -162,7 +177,7 @@
       u.dsStatus = el('small', 'ae-hint ae-ds-status'); u.dsStatus.setAttribute('aria-live', 'polite');
       ds.append(u.dsKey, u.dsSave, u.dsClear, u.dsStatus);
 
-      u.node.append(auto, eng, ds, u.notes, log, mem);
+      u.node.append(auto, eng, res, ds, u.notes, log, mem);
       s.built = true;
     }
 
@@ -194,6 +209,38 @@
         if (my !== engLoad) return;
         const msg = 'No se pudo guardar: ' + (str(e && e.message || e) || 'error');
         try { renderEngine(await call('aether_engine_get'), msg); } catch (_) { u.engineStatus.textContent = msg; }
+      }
+    }
+
+    // ---- residency: Rust stores and applies it; this only asks, shows and sends both values ---------------------
+    let resSaved = { closeToTray: true, autostart: false };
+    let resLoad = 0;
+    const bool = (v, fallback) => (typeof v === 'boolean' ? v : fallback);
+    function renderResidency(v, message) {
+      resSaved = { closeToTray: bool(v && v.closeToTray, true), autostart: bool(v && v.autostart, false) };
+      u.resTray.checked = resSaved.closeToTray; u.resAuto.checked = resSaved.autostart;
+      u.resTray.disabled = false; u.resAuto.disabled = false;
+      u.resStatus.textContent = message || '';
+    }
+    async function loadResidency() {
+      const my = ++resLoad;
+      try {
+        const v = await call('residency_get');
+        if (my === resLoad) renderResidency(v, '');
+      } catch (_) {
+        if (my !== resLoad) return;
+        u.resTray.disabled = true; u.resAuto.disabled = true;
+        u.resStatus.textContent = 'No se pudo leer el ajuste.';
+      }
+    }
+    async function saveResidency() {
+      const my = ++resLoad;
+      try {
+        const v = await call('residency_set', { settings: { closeToTray: !!u.resTray.checked, autostart: !!u.resAuto.checked } });
+        if (my === resLoad) { renderResidency(v, 'Guardado. El cambio queda en el registro de acciones.'); refreshAudit(); }
+      } catch (_) {
+        // Never the raw error: it can carry a path or a secret. Show what is really stored.
+        if (my === resLoad) renderResidency(resSaved, 'No se pudo guardar el ajuste.');
       }
     }
 
@@ -378,7 +425,7 @@
         if (!s.built) build();
         const open = typeof on === 'boolean' ? on : u.node.hidden;
         u.node.hidden = !open;
-        if (open) { loadAutonomy(); loadMemProjects(); renderNotes(); refreshAudit(); loadDsKey(); loadEngine(); }
+        if (open) { loadAutonomy(); loadMemProjects(); renderNotes(); refreshAudit(); loadDsKey(); loadEngine(); loadResidency(); }
         return open;
       },
       refreshNotes: renderNotes,

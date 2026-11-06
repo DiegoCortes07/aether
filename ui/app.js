@@ -2469,8 +2469,18 @@
   }
   let frame = 0;
 
+  // While the window sits hidden in the tray the event-driven redraw is suspended and the first show draws once, however many events
+  // came. The few fixed timers (usage, attention, deepseek) keep running, throttled by the browser engine once the page is hidden.
+  let dirtyWhileHidden = false;
+  document.addEventListener('visibilitychange', () => {
+    if (!dirtyWhileHidden) return; // still hidden? schedule() below keeps it pending
+    dirtyWhileHidden = false;
+    schedule();
+  });
+
   function schedule() {
     if (frame) return;
+    if (document.hidden) { dirtyWhileHidden = true; return; }
     // A short timer instead of requestAnimationFrame: rAF is paused while the window is hidden or
     // minimised, which would leave a stale flag and block later redraws.
     frame = setTimeout(() => {
