@@ -61,7 +61,8 @@
     const partialRaw = map.get('partial');
     if ([testsTouched, inputs, outside, changed].includes(null)) return null;
     if (partialRaw !== 'true' && partialRaw !== 'false') return null;
-    return { testsTouched, inputs, outside, partial: partialRaw === 'true', changed };
+    // Optional: how many tests the previous verdict counted. A bad value only loses this, never the rest.
+    return { testsTouched, inputs, outside, partial: partialRaw === 'true', changed, testsBefore: readCount('tests_before') };
   }
 
   const view = (state, glyph, headline, detail, canForce) => ({ state, glyph, headline, detail: detail || '', canForce: !!canForce });
@@ -77,6 +78,12 @@
     }
     const n = count(row.testCount);
     const parts = [n === null ? 'Check ✔ (sin recuento de tests)' : `${n} ${n === 1 ? 'test' : 'tests'} ✔`];
+    // A suite that shrank between two verdicts is visible: the pass is real, but a deleted test deserves a look.
+    const before = integrity.testsBefore;
+    if (n !== null && before !== null && n < before) {
+      const d = before - n;
+      parts.push(`${d} ${d === 1 ? 'test' : 'tests'} menos que en la verificación anterior (había ${before})`);
+    }
     const t = integrity.testsTouched;
     parts.push(`${t} ${t === 1 ? 'archivo de test tocado' : 'archivos de test tocados'}`);
     const o = integrity.outside;

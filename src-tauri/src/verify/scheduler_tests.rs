@@ -76,7 +76,7 @@ fn receipt(session: &str) -> ReceiptInput {
     }
 }
 
-fn previous() -> Previous { Previous { head: Some("a".repeat(40)), fingerprint: "00ff".into(), command: COMMAND.into() } }
+fn previous() -> Previous { Previous { head: Some("a".repeat(40)), fingerprint: "00ff".into(), command: COMMAND.into(), tests: None } }
 
 type RunFn = Box<dyn Fn(&Job, Option<Baseline>, Option<Previous>, &AtomicBool) -> Done + Send + Sync>;
 
@@ -149,7 +149,7 @@ struct MemoryStore(Arc<Memory>);
 impl Store for MemoryStore {
     fn previous(&self, project: &str) -> Option<Previous> {
         let row = self.0.verify_receipt_last_for_project(project).ok().flatten()?;
-        matches!(row.verdict.as_str(), "passed" | "failed").then(|| Previous { head: row.head, fingerprint: row.fingerprint, command: row.command })
+        matches!(row.verdict.as_str(), "passed" | "failed").then(|| Previous { head: row.head, fingerprint: row.fingerprint, command: row.command, tests: row.test_count })
     }
     fn insert(&self, receipt: &ReceiptInput, now_ms: u64) -> Result<i64, String> {
         self.0.verify_receipt_insert(receipt, now_ms, ReceiptPolicy::default())

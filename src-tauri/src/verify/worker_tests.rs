@@ -355,7 +355,7 @@ fn a_verification_input_committed_during_the_turn_stops_the_run() {
 
 fn previous_of(rig: &Rig, job: &Job) -> Previous {
     let after = after_of(rig);
-    Previous { head: after.head.clone(), fingerprint: tree_fingerprint(&job.project, &after), command: job.command.chars().take(120).collect() }
+    Previous { head: after.head.clone(), fingerprint: tree_fingerprint(&job.project, &after), command: job.command.chars().take(120).collect(), tests: None }
 }
 
 #[test]
@@ -916,4 +916,99 @@ fn the_sweep_counts_only_the_folders_it_really_removed() {
     drop(held);
     assert_eq!(sweep_snapshots(&root), 1);
     let _ = std::fs::remove_dir_all(&root);
+}
+
+// ---- the previous test count ---------------------------------------------------------------------------------------
+
+const PLAIN_INTEGRITY: &str = "tests_touched=1;inputs=0;outside=1;partial=false;changed=2";
+
+/// A previous receipt of another tree (so the job runs) that counted `tests`.
+fn previous_counting(tests: Option<u64>) -> Previous { Previous { head: Some(H2.into()), fingerprint: "0".repeat(32), command: "cargo test".into(), tests } }
+
+fn counting(n: u64) -> exec::Run {
+    exec::Run { summary: format!("running {n} tests\ntest result: ok. {n} passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n"), ..run_with(exec::Outcome::Exited(0)) }
+}
+
+#[test]
+fn a_pass_after_a_receipt_that_counted_ten_tests_records_tests_before() {
+    let mut rig = Rig::new("tests-before-pass");
+    rig.previous = Some(previous_counting(Some(10)));
+    rig.set_exec(Exec::Returns(counting(7)));
+    let r = receipt(rig.run(&rig.job(false)));
+    assert_eq!((r.verdict.as_str(), r.test_count), ("passed", Some(7)));
+    assert_eq!(r.integrity, format!("{PLAIN_INTEGRITY};tests_before=10"));
+}
+
+#[test]
+fn a_previous_without_a_count_adds_nothing_to_the_integrity() {
+    let mut rig = Rig::new("tests-before-none");
+    rig.previous = Some(previous_counting(None));
+    let r = receipt(rig.run(&rig.job(false)));
+    assert_eq!(r.verdict, "passed");
+    assert_eq!(r.integrity, PLAIN_INTEGRITY);
+}
+
+#[test]
+fn no_previous_at_all_adds_nothing_to_the_integrity() {
+    let rig = Rig::new("tests-before-no-previous");
+    let r = receipt(rig.run(&rig.job(false)));
+    assert_eq!(r.verdict, "passed");
+    assert_eq!(r.integrity, PLAIN_INTEGRITY);
+}
+
+#[test]
+fn a_failed_run_after_a_counted_receipt_records_tests_before() {
+    let mut rig = Rig::new("tests-before-failed");
+    rig.previous = Some(previous_counting(Some(3)));
+    rig.set_exec(Exec::Returns(run_with(exec::Outcome::Exited(1))));
+    let r = receipt(rig.run(&rig.job(false)));
+    assert_eq!(r.verdict, "failed");
+    assert_eq!(r.integrity, format!("{PLAIN_INTEGRITY};tests_before=3"));
+}
+
+#[test]
+fn a_timeout_after_a_counted_receipt_records_tests_before() {
+    let mut rig = Rig::new("tests-before-timeout");
+    rig.previous = Some(previous_counting(Some(3)));
+    rig.set_exec(Exec::Returns(run_with(exec::Outcome::TimedOut)));
+    let r = receipt(rig.run(&rig.job(false)));
+    assert_eq!(r.verdict, "timeout");
+    assert_eq!(r.integrity, format!("{PLAIN_INTEGRITY};tests_before=3"));
+}
+
+#[test]
+fn a_not_run_receipt_never_records_tests_before() {
+    let mut rig = Rig::new("tests-before-not-run");
+    rig.previous = Some(previous_counting(Some(3)));
+    rig.set_status(&["? src/a.rs", "? build.rs"]);
+    rig.forbid_running();
+    let r = receipt(rig.run(&rig.job(false)));
+    assert_eq!(r.verdict, "not_run");
+    assert!(!r.integrity.contains("tests_before"), "{:?}", r.integrity);
+}
+
+#[test]
+fn an_unavailable_receipt_never_records_tests_before() {
+    let mut rig = Rig::new("tests-before-unavailable");
+    rig.previous = Some(previous_counting(Some(3)));
+    rig.set_snapshot(Snap::Unstable);
+    rig.set_exec(Exec::Never);
+    let r = receipt(rig.run(&rig.job(false)));
+    assert_eq!(r.verdict, "unavailable");
+    assert!(!r.integrity.contains("tests_before"), "{:?}", r.integrity);
+}
+
+#[test]
+fn an_executor_that_refused_or_failed_never_records_tests_before() {
+    for (tag, outcome, verdict) in [
+        ("refused", exec::Outcome::NotRun("el comando no está permitido".into()), "not_run"),
+        ("broke", exec::Outcome::Failed("no arrancó".into()), "unavailable"),
+    ] {
+        let mut rig = Rig::new(&format!("tests-before-{tag}"));
+        rig.previous = Some(previous_counting(Some(3)));
+        rig.set_exec(Exec::Returns(run_with(outcome)));
+        let r = receipt(rig.run(&rig.job(false)));
+        assert_eq!(r.verdict, verdict);
+        assert!(!r.integrity.contains("tests_before"), "{tag}: {}", r.integrity);
+    }
 }

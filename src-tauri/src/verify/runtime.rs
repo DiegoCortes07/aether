@@ -31,7 +31,7 @@ impl Store for MemoryStore {
     fn previous(&self, project: &str) -> Option<Previous> {
         let row = self.0.verify_receipt_last_for_project(project).ok()??;
         // Only a receipt that judged the tree can make an identical tree be skipped.
-        matches!(row.verdict.as_str(), "passed" | "failed").then(|| Previous { head: row.head, fingerprint: row.fingerprint, command: row.command })
+        matches!(row.verdict.as_str(), "passed" | "failed").then(|| Previous { head: row.head, fingerprint: row.fingerprint, command: row.command, tests: row.test_count })
     }
 
     fn insert(&self, receipt: &ReceiptInput, now_ms: u64) -> Result<i64, String> {

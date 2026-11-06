@@ -35,13 +35,13 @@ const row = (over = {}) => ({
 // ---- parseIntegrity -----------------------------------------------------------------------------------------
 test('parseIntegrity reads the five fields of a well-formed text', () => {
   assert.deepEqual(VR.parseIntegrity('tests_touched=2;inputs=1;outside=4;partial=true;changed=7'),
-    { testsTouched: 2, inputs: 1, outside: 4, partial: true, changed: 7 });
+    { testsTouched: 2, inputs: 1, outside: 4, partial: true, changed: 7, testsBefore: null });
   assert.equal(VR.parseIntegrity(integ(0, 0, 0, false, 0)).partial, false);
 });
 
 test('parseIntegrity ignores unknown extra keys and key order', () => {
   assert.deepEqual(VR.parseIntegrity('extra=9;changed=1;partial=false;outside=0;inputs=0;tests_touched=0'),
-    { testsTouched: 0, inputs: 0, outside: 0, partial: false, changed: 1 });
+    { testsTouched: 0, inputs: 0, outside: 0, partial: false, changed: 1, testsBefore: null });
 });
 
 test('parseIntegrity returns null when a field is missing, non-numeric, negative or partial is not a boolean', () => {
@@ -52,6 +52,58 @@ test('parseIntegrity returns null when a field is missing, non-numeric, negative
     'tests_touched=0;inputs=0;outside=0;partial=1;changed=0', 'tests_touched=;inputs=0;outside=0;partial=false;changed=0',
     '', 'garbage', null, undefined, 42, {},
   ]) assert.equal(VR.parseIntegrity(bad), null, String(bad));
+});
+
+test('parseIntegrity reads tests_before as a whole non-negative number', () => {
+  assert.equal(VR.parseIntegrity(integ(0, 0, 0, false, 0) + ';tests_before=412').testsBefore, 412);
+  assert.equal(VR.parseIntegrity(integ(0, 0, 0, false, 0) + ';tests_before=0').testsBefore, 0);
+});
+
+test('parseIntegrity gives testsBefore null when the key is absent', () => {
+  assert.equal(VR.parseIntegrity(integ()).testsBefore, null);
+});
+
+test('parseIntegrity: an invalid tests_before is null and does not make the rest unreadable', () => {
+  for (const bad of ['x', '-1', '1.5', '', '1e3']) {
+    assert.deepEqual(VR.parseIntegrity(integ(2, 1, 4, false, 7) + ';tests_before=' + bad),
+      { testsTouched: 2, inputs: 1, outside: 4, partial: false, changed: 7, testsBefore: null }, bad);
+  }
+});
+
+// ---- describe: fewer tests than before -------------------------------------------------------------------------
+const withBefore = (before, over = {}) => row({ integrity: integ(0, 0, 2, false, 2) + ';tests_before=' + before, ...over });
+
+test('describe passed: one test fewer than before says so in the singular, right after the count, and stays passed', () => {
+  const v = VR.describe(withBefore(412, { testCount: 411 }));
+  assert.equal(v.headline, '411 tests ✔ · 1 test menos que en la verificación anterior (había 412) · 0 archivos de test tocados · 2 archivos cambiados fuera de los eventos de esta sesión (¿tú u otro agente?)');
+  assert.equal(v.state, 'passed');
+  assert.equal(v.glyph, '✔');
+});
+
+test('describe passed: five tests fewer than before says so in the plural', () => {
+  const v = VR.describe(withBefore(10, { testCount: 5 }));
+  assert.equal(v.headline, '5 tests ✔ · 5 tests menos que en la verificación anterior (había 10) · 0 archivos de test tocados · 2 archivos cambiados fuera de los eventos de esta sesión (¿tú u otro agente?)');
+  assert.equal(v.state, 'passed');
+});
+
+test('describe passed: the same or more tests than before add no segment', () => {
+  for (const [n, b] of [[10, 10], [11, 10]]) {
+    const v = VR.describe(withBefore(b, { testCount: n }));
+    assert.equal(v.headline, `${n} tests ✔ · 0 archivos de test tocados · 2${OUTSIDE}`, `${n} vs ${b}`);
+  }
+});
+
+test('describe passed: an unknown count now or before adds no segment', () => {
+  assert.equal(VR.describe(withBefore(10, { testCount: null })).headline, 'Check ✔ (sin recuento de tests) · 0 archivos de test tocados · 2' + OUTSIDE);
+  const invalid = row({ testCount: 5, integrity: integ(0, 0, 0, false, 0) + ';tests_before=x' });
+  assert.equal(VR.describe(invalid).headline, '5 tests ✔ · 0 archivos de test tocados');
+  assert.equal(VR.describe(row({ testCount: 5, integrity: integ(0, 0, 0, false, 0) })).headline, '5 tests ✔ · 0 archivos de test tocados');
+});
+
+test('describe: a partial pass is unaffected by tests_before', () => {
+  const v = VR.describe(row({ testCount: 5, excerpt: 'copia incompleta', integrity: integ(0, 0, 0, true, 0) + ';tests_before=10' }));
+  assert.equal(v.state, 'partial');
+  assert.equal(v.headline, 'Verificación parcial: copia incompleta');
 });
 
 // ---- describe: passed -----------------------------------------------------------------------------------------

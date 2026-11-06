@@ -49,7 +49,7 @@ fn store() -> (MemoryStore, Arc<Memory>) {
     (MemoryStore(memory.clone()), memory)
 }
 
-fn previous_of(head: &str, fingerprint: &str) -> Previous { Previous { head: Some(head.into()), fingerprint: fingerprint.into(), command: "cargo test".into() } }
+fn previous_of(head: &str, fingerprint: &str) -> Previous { Previous { head: Some(head.into()), fingerprint: fingerprint.into(), command: "cargo test".into(), tests: None } }
 
 #[test]
 fn a_project_without_receipts_has_no_previous() {
@@ -348,7 +348,7 @@ fn a_changed_package_json_blocks_the_check_unless_forced() {
 fn the_same_tree_after_a_receipt_is_skipped_by_the_whole_chain() {
     let rig = Rig::new("skip", PASSING_TEST);
     let first = receipt_of(rig.run(false, None));
-    let previous = Previous { head: first.head.clone(), fingerprint: first.fingerprint.clone(), command: first.command.clone() };
+    let previous = Previous { head: first.head.clone(), fingerprint: first.fingerprint.clone(), command: first.command.clone(), tests: first.test_count };
     match rig.run(false, Some(previous.clone())) {
         Done::Skipped(_) => {}
         Done::Receipt(r) => panic!("an unchanged tree must be skipped, got a {} receipt", r.verdict),
@@ -955,4 +955,40 @@ fn asking_for_suggestions_never_runs_a_filter_the_repository_configures() {
     assert!(!marker.exists(), "opening the settings ran a program the repository configured");
     assert_eq!(got, vec![suggestion("test", "node --test")], "the suggestions come from the manifests alone");
     let _ = std::fs::remove_dir_all(root);
+}
+
+// ---- the previous test count ---------------------------------------------------------------------------------------
+
+#[test]
+fn the_previous_carries_the_test_count_of_a_passed_and_of_a_failed_receipt() {
+    for verdict in ["passed", "failed"] {
+        let (store, _) = store();
+        let mut r = receipt("C:/work/a", verdict, H1, FP1);
+        r.test_count = Some(412);
+        store.insert(&r, NOW).unwrap();
+        assert_eq!(store.previous("C:/work/a").unwrap().tests, Some(412), "{verdict}");
+    }
+}
+
+#[test]
+fn the_previous_has_no_count_when_the_stored_receipt_had_none() {
+    let (store, _) = store();
+    store.insert(&receipt("C:/work/a", "passed", H1, FP1), NOW).unwrap();
+    assert_eq!(store.previous("C:/work/a").unwrap().tests, None);
+}
+
+const TWO_TESTS: &str = "const test = require('node:test');\ntest('one', () => {});\ntest('two', () => {});\n";
+const ONE_TEST: &str = "const test = require('node:test');\ntest('one', () => {});\n";
+
+#[test]
+fn a_test_deleted_between_two_real_runs_leaves_tests_before_in_the_second_receipt() {
+    let rig = Rig::new("deleted-test", TWO_TESTS);
+    let first = receipt_of(rig.run(false, None));
+    assert_eq!((first.verdict.as_str(), first.test_count), ("passed", Some(2)), "excerpt: {}", first.excerpt);
+    assert!(!first.integrity.contains("tests_before"), "{}", first.integrity);
+    let previous = Previous { head: first.head.clone(), fingerprint: first.fingerprint.clone(), command: first.command.clone(), tests: first.test_count };
+    std::fs::write(rig.project.join("test").join("a.test.js"), ONE_TEST).unwrap();
+    let second = receipt_of(rig.run(false, Some(previous)));
+    assert_eq!((second.verdict.as_str(), second.test_count), ("passed", Some(1)), "excerpt: {}", second.excerpt);
+    assert!(second.integrity.ends_with(";tests_before=2"), "{}", second.integrity);
 }

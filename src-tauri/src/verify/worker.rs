@@ -42,6 +42,8 @@ pub struct Previous {
     pub fingerprint: String,
     /// The command text stored in that receipt (capped like `Frame::receipt` caps it).
     pub command: String,
+    /// The test count of that receipt, when it had one.
+    pub tests: Option<u64>,
 }
 
 pub struct Env<'a> {
@@ -77,6 +79,8 @@ struct Frame<'a> {
     head: Option<String>,
     fingerprint: String,
     integrity: String,
+    /// How many tests the previous judged receipt of the project counted, to show a suite that shrank.
+    tests_before: Option<u64>,
 }
 
 impl Frame<'_> {
@@ -123,7 +127,7 @@ fn integrity_text(report: Option<&Report>, snapshot_partial: bool) -> String {
 
 /// A receipt for a job that never got to look at the tree after the turn.
 fn blind(job: &Job, why: &str) -> Done {
-    let frame = Frame { job, head: None, fingerprint: tree_fingerprint(&job.project, &Baseline::default()), integrity: integrity_text(None, false) };
+    let frame = Frame { job, head: None, fingerprint: tree_fingerprint(&job.project, &Baseline::default()), integrity: integrity_text(None, false), tests_before: None };
     frame.done("unavailable", why)
 }
 
@@ -168,7 +172,7 @@ pub fn run_job(job: &Job, env: &Env, stop: &AtomicBool) -> Done {
     let committed = integrity::committed_changes(env.git, dir, before, &after, stop);
     let fingerprint = tree_fingerprint(&job.project, &after);
     let Some(changes) = integrity::turn_changes(before, &after, committed.as_deref()) else {
-        let frame = Frame { job, head: after.head.clone(), fingerprint, integrity: integrity_text(None, false) };
+        let frame = Frame { job, head: after.head.clone(), fingerprint, integrity: integrity_text(None, false), tests_before: None };
         return frame.done("unavailable", "no se pudo saber qué cambió el turno");
     };
     // Same tree AND the same check: another command on an unchanged tree is a new question, not a repeat.
@@ -178,7 +182,8 @@ pub fn run_job(job: &Job, env: &Env, stop: &AtomicBool) -> Done {
     }
     let evidence = evidence_of(job, env, dir, stop);
     let report = integrity::analyse(&changes, &evidence, None, None);
-    let mut frame = Frame { job, head: after.head.clone(), fingerprint, integrity: integrity_text(Some(&report), false) };
+    let tests_before = env.previous.as_ref().and_then(|p| p.tests);
+    let mut frame = Frame { job, head: after.head.clone(), fingerprint, integrity: integrity_text(Some(&report), false), tests_before };
     if report.blocks_auto_run() && !job.force {
         return frame.done("not_run", &blocked_by_inputs(&report));
     }
@@ -249,6 +254,11 @@ fn verdict_of(frame: &Frame, run: &exec::Run, partial: bool) -> Done {
     receipt.exit_code = exit_code;
     receipt.duration_ms = run.duration_ms;
     receipt.test_count = test_count;
+    // A verdict about the code (not a refusal to run it) says how many tests the last verdict counted: a suite that
+    // shrank between two green runs is something the user should see.
+    if let (Some(before), true) = (frame.tests_before, matches!(verdict, "passed" | "failed" | "timeout")) {
+        receipt.integrity.push_str(&format!(";tests_before={before}"));
+    }
     Done::Receipt(receipt)
 }
 
