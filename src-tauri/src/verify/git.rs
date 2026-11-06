@@ -9,6 +9,8 @@ pub const MAX_STATUS_BYTES: usize = 1 << 20;
 pub const STATUS_TIMEOUT: Duration = Duration::from_secs(20);
 /// The answer of the small commands (`rev-parse`, `config`) is a line or a few; more is not an answer.
 const SMALL_BYTES: usize = 8 * 1024;
+/// The list of files of a work tree: tens of thousands of paths are an answer, an endless one is not.
+pub const MAX_LIST_BYTES: usize = 16 * 1024 * 1024;
 const STOPPED: &str = "la lectura de git fue detenida";
 const FILTERS: &str = "el repositorio define filtros de git (filter.*) que podrían ejecutar programas; no se lee su estado";
 
@@ -28,6 +30,19 @@ pub trait GitReader: Send + Sync {
         let _ = stop;
         Ok(dir.to_path_buf())
     }
+
+    /// Where the folder sits inside its work tree, with forward slashes and a trailing slash (empty at the root).
+    fn prefix(&self, dir: &Path, stop: &AtomicBool) -> Result<String, String> {
+        let _ = (dir, stop);
+        Ok(String::new())
+    }
+
+    /// The files of the work tree at `root` that exist or may exist: tracked, plus untracked and not ignored, NUL separated,
+    /// relative to `root`. Reads names only: no file content, so no filter or other program of the repository runs.
+    fn list_files(&self, root: &Path, stop: &AtomicBool) -> Result<GitOutput, String> {
+        let _ = (root, stop);
+        Err("no se puede listar los archivos".to_string())
+    }
 }
 
 pub struct SystemGit;
@@ -42,7 +57,7 @@ fn run_git(dir: &Path, args: &[&str], cap: usize, stop: &AtomicBool) -> Result<(
     }
     let mut cmd = Command::new("git");
     // `--no-optional-locks`: a plain read must not refresh (rewrite) the index of the user's repository.
-    cmd.args(["--no-optional-locks", "--literal-pathspecs", "-c", "core.safecrlf=false"])
+    cmd.args(["--no-optional-locks", "--literal-pathspecs", "-c", "core.safecrlf=false", "-c", "core.longpaths=true"])
         .args(args)
         .current_dir(dir)
         .stdin(Stdio::null())
@@ -110,6 +125,22 @@ impl GitReader for SystemGit {
         let (code, bytes, truncated) = run_git(dir, &["status", "--porcelain=v2", "-z", "--untracked-files=all", "--no-renames"], MAX_STATUS_BYTES, stop)?;
         if code != 0 {
             return Err(format!("la carpeta no es un repositorio git o git falló (código {code})"));
+        }
+        Ok(GitOutput { bytes, truncated })
+    }
+
+    fn prefix(&self, dir: &Path, stop: &AtomicBool) -> Result<String, String> {
+        let (code, bytes, _) = run_git(dir, &["rev-parse", "--show-prefix"], SMALL_BYTES, stop)?;
+        if code != 0 {
+            return Err("la carpeta no es un repositorio git".to_string());
+        }
+        Ok(String::from_utf8_lossy(&bytes).trim().to_string())
+    }
+
+    fn list_files(&self, root: &Path, stop: &AtomicBool) -> Result<GitOutput, String> {
+        let (code, bytes, truncated) = run_git(root, &["ls-files", "-z", "--cached", "--others", "--exclude-standard", "--deduplicate"], MAX_LIST_BYTES, stop)?;
+        if code != 0 {
+            return Err(format!("git no pudo listar los archivos (código {code})"));
         }
         Ok(GitOutput { bytes, truncated })
     }

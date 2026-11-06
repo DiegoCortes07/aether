@@ -12,6 +12,7 @@ use crate::model::AgentEvent;
 
 pub mod baseline;
 pub mod git;
+pub mod snapshot;
 pub mod trigger;
 
 pub use baseline::{Baseline, Entry};
@@ -116,6 +117,8 @@ impl Drop for Verify {
 
 #[cfg(test)]
 mod baseline_tests;
+#[cfg(test)]
+mod snapshot_tests;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
