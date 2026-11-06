@@ -1,7 +1,17 @@
 //! Background residency, pure decisions only: whether closing the window hides it or exits, what the OS login
 //! entry needs, and how long notifications stay muted. Nothing here touches a window, a tray icon or the OS.
 use crate::persistence::ResidencySettings;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
+use tauri::menu::{Menu, MenuItem};
+use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+use tauri::{AppHandle, Manager};
+
+/// The label of the one window the tray brings back.
+pub const MAIN_WINDOW: &str = "main";
+const TRAY_ID: &str = "aether";
+const MENU_OPEN: &str = "tray-open";
+const MENU_MUTE: &str = "tray-mute";
+const MENU_QUIT: &str = "tray-quit";
 
 /// How long "silence for one hour" lasts.
 pub const MUTE_MS: u64 = 3_600_000;
@@ -66,6 +76,110 @@ impl TrayState {
         until
     }
     pub fn muted(&self, now_ms: u64) -> bool { is_muted(now_ms, self.muted_until.load(Ordering::SeqCst)) }
+}
+
+/// What an exit request should do given how far the shutdown has gone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShutdownStep {
+    /// The first request: run the whole shutdown.
+    Begin,
+    /// A shutdown is already running: keep the process alive until it finishes.
+    Wait,
+    /// The shutdown is over: let the process exit.
+    Exit,
+}
+
+/// Lets only one exit request run the shutdown. The tray's Salir, a second `--quit` and the window can all ask
+/// to exit; a repeated request during the join must not end the process before the workers and the Codex child stop.
+pub struct ShutdownGate(AtomicU8);
+
+const IDLE: u8 = 0;
+const RUNNING: u8 = 1;
+const OVER: u8 = 2;
+
+impl ShutdownGate {
+    pub const fn new() -> Self { Self(AtomicU8::new(IDLE)) }
+    pub fn request(&self) -> ShutdownStep {
+        match self.0.compare_exchange(IDLE, RUNNING, Ordering::SeqCst, Ordering::SeqCst) {
+            Ok(_) => ShutdownStep::Begin,
+            Err(RUNNING) => ShutdownStep::Wait,
+            Err(_) => ShutdownStep::Exit,
+        }
+    }
+
+    /// Marks the running shutdown as over. Without a running one it changes nothing.
+    pub fn finished(&self) {
+        let _ = self.0.compare_exchange(RUNNING, OVER, Ordering::SeqCst, Ordering::SeqCst);
+    }
+}
+
+pub static SHUTDOWN: ShutdownGate = ShutdownGate::new();
+
+/// Tells the browser engine whether the page is on screen. Hiding the window alone leaves the page "visible" to
+/// WebView2 (`document.hidden` stays false), so its timers and animations would keep running for nobody.
+#[cfg(windows)]
+pub fn set_page_visible(window: &tauri::WebviewWindow, visible: bool) {
+    let _ = window.with_webview(move |webview| {
+        // SAFETY: a plain COM call on this window's WebView2 controller, made on the thread `with_webview` runs on.
+        unsafe { let _ = webview.controller().SetIsVisible(visible); }
+    });
+}
+
+#[cfg(not(windows))]
+pub fn set_page_visible(_window: &tauri::WebviewWindow, _visible: bool) {}
+
+/// Hides the main window into the tray and lets the page know it is no longer on screen.
+pub fn hide_main(window: &tauri::WebviewWindow) {
+    let _ = window.hide();
+    set_page_visible(window, false);
+}
+
+/// Shows, restores and focuses the main window.
+pub fn show_main(app: &AppHandle) {
+    if let Some(window) = app.get_webview_window(MAIN_WINDOW) {
+        set_page_visible(&window, true);
+        let _ = window.show();
+        let _ = window.unminimize();
+        let _ = window.set_focus();
+    }
+}
+
+/// Builds the tray icon with its menu (Abrir, Silenciar 1 h, Salir) and says whether it works. A tray
+/// that cannot be built returns false, and then closing the window really closes the app.
+pub fn install(app: &AppHandle) -> bool {
+    let build = || -> tauri::Result<()> {
+        let open = MenuItem::with_id(app, MENU_OPEN, "Abrir", true, None::<&str>)?;
+        let mute = MenuItem::with_id(app, MENU_MUTE, "Silenciar 1 h", true, None::<&str>)?;
+        let quit = MenuItem::with_id(app, MENU_QUIT, "Salir", true, None::<&str>)?;
+        let menu = Menu::with_items(app, &[&open, &mute, &quit])?;
+        let mut builder = TrayIconBuilder::with_id(TRAY_ID)
+            .tooltip("Aether")
+            .menu(&menu)
+            .show_menu_on_left_click(false)
+            .on_menu_event(|app, event| match event.id.as_ref() {
+                MENU_OPEN => show_main(app),
+                MENU_MUTE => {
+                    if let Some(state) = app.try_state::<TrayState>() { state.mute(crate::collector::now_ms()); }
+                }
+                MENU_QUIT => app.exit(0),
+                _ => {}
+            })
+            .on_tray_icon_event(|tray, event| {
+                if let TrayIconEvent::Click { button: MouseButton::Left, button_state: MouseButtonState::Up, .. } = event {
+                    show_main(tray.app_handle());
+                }
+            });
+        if let Some(icon) = app.default_window_icon() { builder = builder.icon(icon.clone()); }
+        builder.build(app)?;
+        Ok(())
+    };
+    match build() {
+        Ok(()) => true,
+        Err(error) => {
+            eprintln!("tray: not available ({error}); closing the window will close the app");
+            false
+        }
+    }
 }
 
 #[cfg(test)]

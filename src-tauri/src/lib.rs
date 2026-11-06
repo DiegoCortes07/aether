@@ -419,6 +419,38 @@ fn jarvis_settings_set(settings: persistence::AutonomySettings, state: tauri::St
     Ok(memory.settings())
 }
 
+/// Whether closing the window keeps AETHER in the tray, and whether it starts with the user's session.
+#[tauri::command]
+fn residency_get(state: tauri::State<AppState>) -> persistence::ResidencySettings {
+    state.memory.as_ref().map(|m| m.residency_settings()).unwrap_or_default()
+}
+
+/// Saves the residency choice (audited) and makes the login entry match it. The entry is only touched here,
+/// when the user changes the setting, never at startup.
+#[tauri::command]
+fn residency_set(settings: persistence::ResidencySettings, app: tauri::AppHandle, state: tauri::State<AppState>) -> Result<persistence::ResidencySettings, String> {
+    use tauri_plugin_autostart::ManagerExt;
+    let memory = state.memory.as_ref().ok_or_else(|| "No hay base de datos local: el ajuste no se puede guardar".to_owned())?;
+    let launcher = app.autolaunch();
+    let registered = launcher.is_enabled().unwrap_or(false);
+    let change = tray::autostart_change(registered, settings.autostart);
+    match change {
+        Some(tray::AutostartChange::Enable) => launcher.enable().map_err(|e| e.to_string())?,
+        Some(tray::AutostartChange::Disable) => launcher.disable().map_err(|e| e.to_string())?,
+        None => {}
+    }
+    if let Err(e) = memory.set_residency_settings(&settings, collector::now_ms()) {
+        // Do not leave the login entry changed when the choice was not saved.
+        match change {
+            Some(tray::AutostartChange::Enable) => { let _ = launcher.disable(); }
+            Some(tray::AutostartChange::Disable) => { let _ = launcher.enable(); }
+            None => {}
+        }
+        return Err(e);
+    }
+    Ok(memory.residency_settings())
+}
+
 /// The newest audit entries (approved and rejected actions), for the user to review.
 #[tauri::command]
 fn action_audit(limit: Option<usize>, state: tauri::State<AppState>) -> Vec<persistence::AuditEntry> {
@@ -476,7 +508,29 @@ fn collector_address(state: tauri::State<AppState>) -> String {
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
+        // First, so a second launch is answered before anything else starts: it shows the window, or quits with --quit.
+        .plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
+            if tray::is_quit_request(&args) { app.exit(0); } else { tray::show_main(app); }
+        }))
+        .plugin(tauri_plugin_autostart::init(tauri_plugin_autostart::MacosLauncher::LaunchAgent, None))
+        .on_window_event(|window, event| {
+            if window.label() != tray::MAIN_WINDOW { return; }
+            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                let app = window.app_handle();
+                let settings = app.try_state::<AppState>().and_then(|s| s.memory.as_ref().map(|m| m.residency_settings())).unwrap_or_default();
+                let ready = app.try_state::<tray::TrayState>().map_or(false, |t| t.is_ready());
+                if tray::close_policy(&settings, ready, tray::CloseOrigin::WindowClose) == tray::CloseAction::Hide {
+                    api.prevent_close();
+                    if let Some(page) = app.get_webview_window(tray::MAIN_WINDOW) { tray::hide_main(&page); }
+                }
+            }
+        })
         .setup(|app| {
+            // "--quit" as the first instance: there is nothing to stop, so leave before starting anything.
+            if tray::is_quit_request(&std::env::args().collect::<Vec<_>>()) { std::process::exit(0); }
+            let tray_state = tray::TrayState::default();
+            tray_state.set_ready(tray::install(app.handle()));
+            app.manage(tray_state);
             let offline = offline::enabled();
             if offline {
                 eprintln!("AETHER_OFFLINE=1: balance, usage and CLI pollers are off");
@@ -696,6 +750,8 @@ pub fn run() {
             action_audit,
             jarvis_settings_get,
             jarvis_settings_set,
+            residency_get,
+            residency_set,
             memory_get_project,
             memory_projects,
             memory_forget_project,
@@ -723,6 +779,12 @@ pub fn run() {
         .expect("error while building Agent Radar")
         .run(|app, event| {
             if let tauri::RunEvent::ExitRequested { api, code, .. } = event {
+                // Only the first request runs the shutdown; a repeat during the join must not end the process early.
+                match tray::SHUTDOWN.request() {
+                    tray::ShutdownStep::Wait => { api.prevent_exit(); return; }
+                    tray::ShutdownStep::Exit => return,
+                    tray::ShutdownStep::Begin => {}
+                }
                 app.state::<AppState>().assistant.cancel();
                 // Only disconnect: hosted terminals must outlive Radar.
                 app.state::<AppState>().terminal.close();
@@ -733,8 +795,11 @@ pub fn run() {
                     std::thread::spawn(move || {
                         workers.join();
                         codex_usage::stop();
+                        tray::SHUTDOWN.finished();
                         app.exit(code.unwrap_or(0));
                     });
+                } else {
+                    tray::SHUTDOWN.finished();
                 }
             }
         });

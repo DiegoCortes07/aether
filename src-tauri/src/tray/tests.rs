@@ -82,3 +82,32 @@ fn muting_from_the_menu_lasts_one_hour_and_a_later_mute_replaces_it() {
     assert_eq!(later, 50_000 + MUTE_MS);
     assert!(state.muted(10_000 + MUTE_MS), "the new mute covers what the old one no longer did");
 }
+
+#[test]
+fn only_the_first_exit_request_runs_the_shutdown_and_repeats_wait_until_it_is_over() {
+    let gate = ShutdownGate::new();
+    assert_eq!(gate.request(), ShutdownStep::Begin);
+    assert_eq!(gate.request(), ShutdownStep::Wait, "a second Salir or --quit during the join");
+    assert_eq!(gate.request(), ShutdownStep::Wait);
+    gate.finished();
+    assert_eq!(gate.request(), ShutdownStep::Exit, "the app's own final exit must go through");
+    assert_eq!(gate.request(), ShutdownStep::Exit);
+}
+
+#[test]
+fn finishing_twice_or_before_anything_began_changes_nothing() {
+    let gate = ShutdownGate::new();
+    gate.finished();
+    assert_eq!(gate.request(), ShutdownStep::Begin, "nothing was running, so nothing finished");
+    gate.finished();
+    gate.finished();
+    assert_eq!(gate.request(), ShutdownStep::Exit);
+}
+
+#[test]
+fn each_gate_has_its_own_state() {
+    let (a, b) = (ShutdownGate::new(), ShutdownGate::new());
+    assert_eq!(a.request(), ShutdownStep::Begin);
+    assert_eq!(b.request(), ShutdownStep::Begin);
+    assert_eq!(a.request(), ShutdownStep::Wait);
+}
