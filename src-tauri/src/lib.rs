@@ -118,6 +118,8 @@ struct AppState {
     jarvis: Arc<jarvis::Jarvis>,
     /// The conversation with AETHER (its own screen).
     aether: Arc<aether::Aether>,
+    /// Native toasts for the alerts that need the user.
+    notifier: Arc<notify::Notifier>,
     /// Connects to the persistent terminal host on first use; closing Radar only detaches.
     terminal: Arc<terminal::client::TerminalClient>,
     /// Kept so hosted sessions can ask for their earlier history (see `replay_hosted`).
@@ -420,6 +422,22 @@ fn jarvis_settings_set(settings: persistence::AutonomySettings, state: tauri::St
     Ok(memory.settings())
 }
 
+/// Whether native notifications are on and how many may show per hour.
+#[tauri::command]
+fn notify_get(state: tauri::State<AppState>) -> persistence::NotifySettings {
+    state.memory.as_ref().map(|m| m.notify_settings()).unwrap_or_default()
+}
+
+/// Saves the notification choice (audited, per hour clamped to 1..60) and applies it right away.
+#[tauri::command]
+fn notify_set(settings: persistence::NotifySettings, state: tauri::State<AppState>) -> Result<persistence::NotifySettings, String> {
+    let memory = state.memory.as_ref().ok_or_else(|| "No hay base de datos local: el ajuste no se puede guardar".to_owned())?;
+    memory.set_notify_settings(&settings, collector::now_ms())?;
+    let saved = memory.notify_settings();
+    state.notifier.set_settings(saved);
+    Ok(saved)
+}
+
 /// Whether closing the window keeps AETHER in the tray, and whether it starts with the user's session.
 #[tauri::command]
 fn residency_get(state: tauri::State<AppState>) -> persistence::ResidencySettings {
@@ -514,6 +532,7 @@ pub fn run() {
             if tray::is_quit_request(&args) { app.exit(0); } else { tray::show_main(app); }
         }))
         .plugin(tauri_plugin_autostart::init(tauri_plugin_autostart::MacosLauncher::LaunchAgent, None))
+        .plugin(tauri_plugin_notification::init())
         .on_window_event(|window, event| {
             if window.label() != tray::MAIN_WINDOW { return; }
             if let tauri::WindowEvent::CloseRequested { api, .. } = event {
@@ -543,6 +562,17 @@ pub fn run() {
                 .and_then(|dir| persistence::Memory::open(&dir.join(persistence::DB_FILE)).ok())
                 .map(Arc::new);
             let observed = memory.clone();
+            // Native toasts for the alerts that need the user, only while the window is out of view.
+            let notifier = Arc::new(notify::Notifier::new(
+                memory.as_ref().map(|m| m.notify_settings()).unwrap_or_default(),
+                Arc::new(notify::TauriSurface::new(app.handle().clone(), memory.clone())),
+            ));
+            let tick_notifier = notifier.clone();
+            std::thread::spawn(move || loop {
+                std::thread::sleep(std::time::Duration::from_secs(1));
+                tick_notifier.tick_safely(collector::now_ms());
+            });
+            let alert_notifier = notifier.clone();
             // Anomaly rules run in plain Rust on every live event (no model, no tokens).
             let alert_handle = app.handle().clone();
             // Filled once the assistant exists: the monitor starts first so no event is missed.
@@ -550,6 +580,7 @@ pub fn run() {
             let alert_jarvis = jarvis_slot.clone();
             let monitor = Arc::new(monitor::Monitor::new(Arc::new(move |alert: &monitor::Alert| {
                 let _ = alert_handle.emit("radar://alert", alert);
+                alert_notifier.on_alert(alert, collector::now_ms());
                 // Proactive Jarvis (off unless the user turned it on) studies the alert on its own thread.
                 if let Some(j) = alert_jarvis.get() { j.on_alert(alert); }
             })));
@@ -706,6 +737,7 @@ pub fn run() {
                 monitor,
                 jarvis,
                 aether,
+                notifier,
                 store,
                 usage,
                 claude_usage_status,
@@ -753,6 +785,8 @@ pub fn run() {
             jarvis_settings_set,
             residency_get,
             residency_set,
+            notify_get,
+            notify_set,
             memory_get_project,
             memory_projects,
             memory_forget_project,

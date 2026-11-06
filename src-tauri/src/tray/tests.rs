@@ -111,3 +111,13 @@ fn each_gate_has_its_own_state() {
     assert_eq!(b.request(), ShutdownStep::Begin);
     assert_eq!(a.request(), ShutdownStep::Wait);
 }
+
+#[test]
+fn the_tray_state_exposes_the_instant_the_mute_ends_for_the_notifier() {
+    let state = TrayState::default();
+    assert_eq!(state.muted_until(), 0, "never muted");
+    state.mute(20_000);
+    assert_eq!(state.muted_until(), 20_000 + MUTE_MS);
+    state.mute(90_000);
+    assert_eq!(state.muted_until(), 90_000 + MUTE_MS, "the latest mute wins");
+}

@@ -32,7 +32,7 @@ fn the_budget_limits_toasts_per_hour_and_folds_the_rest_into_the_next_one() {
     let later = p.poll(T0 + HOUR_MS + GRACE_MS + 1, away());
     assert_eq!(later.len(), 1, "{later:?}");
     assert_eq!(later[0].grouped, 1, "the folded notice is reported once");
-    assert_eq!(later[0].body, format!("{PHRASE_BLOCKED} (+1 mas)"));
+    assert_eq!(later[0].body, format!("{PHRASE_BLOCKED} (+1 más)"));
 }
 
 #[test]
@@ -140,9 +140,9 @@ fn each_kind_has_its_exact_phrase() {
         let toast = one_toast(Notice::new("id", kind, "claude", Some("/w/app")));
         assert_eq!(toast.body, phrase, "{kind:?}");
     }
-    assert_eq!(PHRASE_BLOCKED, "Esta esperando tu respuesta.");
-    assert_eq!(PHRASE_FINISHED, "Termino. Revisa el resultado antes de darlo por bueno.");
-    assert_eq!(PHRASE_RED, "Necesita atencion: bucle o cuota casi agotada.");
+    assert_eq!(PHRASE_BLOCKED, "Está esperando tu respuesta.");
+    assert_eq!(PHRASE_FINISHED, "Terminó. Revisa el resultado antes de darlo por bueno.");
+    assert_eq!(PHRASE_RED, "Necesita atención: bucle o cuota casi agotada.");
 }
 
 #[test]
@@ -225,28 +225,31 @@ fn the_folded_count_is_reported_once_and_the_next_toast_starts_clean() {
 // ---- the notifier: alerts in, toasts out, through a fake surface ---------------------------------------------
 
 use crate::monitor::{Alert, AlertKind, AlertState};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 struct Fake {
     in_view: AtomicBool,
     muted_until: AtomicU64,
     fail: AtomicBool,
+    panic_on_show: AtomicBool,
+    queries: AtomicUsize,
     shown: Mutex<Vec<Toast>>,
     recorded: Mutex<Vec<(Toast, bool)>>,
 }
 
 impl Fake {
     fn new() -> Arc<Fake> {
-        Arc::new(Fake { in_view: AtomicBool::new(false), muted_until: AtomicU64::new(0), fail: AtomicBool::new(false), shown: Mutex::new(vec![]), recorded: Mutex::new(vec![]) })
+        Arc::new(Fake { in_view: AtomicBool::new(false), muted_until: AtomicU64::new(0), fail: AtomicBool::new(false), panic_on_show: AtomicBool::new(false), queries: AtomicUsize::new(0), shown: Mutex::new(vec![]), recorded: Mutex::new(vec![]) })
     }
     fn shown(&self) -> Vec<Toast> { self.shown.lock().unwrap().clone() }
     fn recorded(&self) -> Vec<(Toast, bool)> { self.recorded.lock().unwrap().clone() }
 }
 
 impl Surface for Fake {
-    fn in_view(&self) -> bool { self.in_view.load(Ordering::SeqCst) }
-    fn muted_until_ms(&self) -> u64 { self.muted_until.load(Ordering::SeqCst) }
+    fn in_view(&self) -> bool { self.queries.fetch_add(1, Ordering::SeqCst); self.in_view.load(Ordering::SeqCst) }
+    fn muted_until_ms(&self) -> u64 { self.queries.fetch_add(1, Ordering::SeqCst); self.muted_until.load(Ordering::SeqCst) }
     fn show(&self, toast: &Toast) -> Result<(), String> {
+        if self.panic_on_show.load(Ordering::SeqCst) { panic!("the window system blew up"); }
         if self.fail.load(Ordering::SeqCst) { return Err("C:\\secret\\path denied sk-live-TOKEN".into()); }
         self.shown.lock().unwrap().push(toast.clone());
         Ok(())
@@ -374,4 +377,36 @@ fn settings_can_switch_the_notifier_off_and_on_while_it_runs() {
     n.set_settings(NotifySettings { enabled: true, per_hour: 6 });
     n.on_alert(&blocked(AlertState::Open, "s2"), T0 + 10_000);
     assert_eq!(n.tick(T0 + 10_000 + GRACE_MS), 1);
+}
+
+#[test]
+fn the_fixed_phrases_are_spelled_with_their_accents() {
+    assert_eq!(PHRASE_BLOCKED, "Está esperando tu respuesta.");
+    assert_eq!(PHRASE_FINISHED, "Terminó. Revisa el resultado antes de darlo por bueno.");
+    assert_eq!(PHRASE_RED, "Necesita atención: bucle o cuota casi agotada.");
+}
+
+#[test]
+fn an_idle_tick_does_not_ask_the_screen_anything() {
+    let fake = Fake::new();
+    let n = notifier(&fake);
+    assert_eq!(n.tick(T0), 0);
+    assert_eq!(fake.queries.load(Ordering::SeqCst), 0, "nothing is pending, so nothing is asked");
+    n.on_alert(&blocked(AlertState::Open, "s1"), T0);
+    assert_eq!(n.tick(T0 + GRACE_MS - 1), 0);
+    assert_eq!(fake.queries.load(Ordering::SeqCst), 0, "pending but not due yet: still nothing is asked");
+    assert_eq!(n.tick(T0 + GRACE_MS), 1);
+    assert!(fake.queries.load(Ordering::SeqCst) > 0, "once something is due the window and the mute are read");
+}
+
+#[test]
+fn a_panic_inside_the_surface_is_contained_and_later_alerts_still_notify() {
+    let fake = Fake::new();
+    let n = notifier(&fake);
+    fake.panic_on_show.store(true, Ordering::SeqCst);
+    n.on_alert(&blocked(AlertState::Open, "s1"), T0);
+    assert_eq!(n.tick_safely(T0 + GRACE_MS), 0, "the panic does not escape");
+    fake.panic_on_show.store(false, Ordering::SeqCst);
+    n.on_alert(&blocked(AlertState::Open, "s2"), T0 + 10_000);
+    assert_eq!(n.tick_safely(T0 + 10_000 + GRACE_MS), 1, "the notifier is still alive");
 }

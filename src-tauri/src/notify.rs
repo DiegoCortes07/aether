@@ -9,9 +9,9 @@ use crate::persistence::NotifySettings;
 /// An offered notice waits this long before it may show.
 pub const GRACE_MS: u64 = 3_000;
 pub const HOUR_MS: u64 = 3_600_000;
-pub const PHRASE_BLOCKED: &str = "Esta esperando tu respuesta.";
-pub const PHRASE_FINISHED: &str = "Termino. Revisa el resultado antes de darlo por bueno.";
-pub const PHRASE_RED: &str = "Necesita atencion: bucle o cuota casi agotada.";
+pub const PHRASE_BLOCKED: &str = "Está esperando tu respuesta.";
+pub const PHRASE_FINISHED: &str = "Terminó. Revisa el resultado antes de darlo por bueno.";
+pub const PHRASE_RED: &str = "Necesita atención: bucle o cuota casi agotada.";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NoticeKind { Blocked, Finished, Red }
@@ -49,7 +49,7 @@ impl Notice {
             NoticeKind::Finished => PHRASE_FINISHED,
             NoticeKind::Red => PHRASE_RED,
         };
-        let body = if grouped > 0 { format!("{phrase} (+{grouped} mas)") } else { phrase.to_string() };
+        let body = if grouped > 0 { format!("{phrase} (+{grouped} más)") } else { phrase.to_string() };
         Toast { title, body, grouped }
     }
 }
@@ -86,6 +86,9 @@ impl Policy {
     }
 
     pub fn set_settings(&mut self, settings: NotifySettings) { self.settings = settings; }
+
+    /// Whether any offered notice has passed its grace. Lets the caller skip asking the screen when nothing is due.
+    pub fn has_due(&self, now_ms: u64) -> bool { self.pending.iter().any(|(_, at)| *at <= now_ms) }
 
     /// Registers a condition. False (and nothing queued) when the id is already pending or was already
     /// shown/dropped and has not been resolved.
@@ -135,7 +138,8 @@ pub trait Surface: Send + Sync {
     /// The instant until which the user muted notifications from the tray (0 when never).
     fn muted_until_ms(&self) -> u64;
     fn show(&self, toast: &Toast) -> Result<(), String>;
-    /// Leaves the toast in the audit log, with only whether it reached the screen (an OS error text never goes in).
+    /// Leaves the toast in the audit log, with only whether the system accepted it (an OS error text never goes in). On Windows the
+    /// plugin answers before the toast is drawn, so "accepted" is not "seen".
     fn record(&self, toast: &Toast, shown: bool);
 }
 
@@ -164,6 +168,7 @@ impl Notifier {
 
     /// Shows what is due and returns how many toasts went out.
     pub fn tick(&self, now_ms: u64) -> usize {
+        if !self.policy.lock().unwrap().has_due(now_ms) { return 0; }
         let view = View { in_view: self.surface.in_view(), muted_until_ms: self.surface.muted_until_ms() };
         let toasts = self.policy.lock().unwrap().poll(now_ms, view);
         let mut shown = 0;
@@ -174,7 +179,15 @@ impl Notifier {
         }
         shown
     }
+
+    /// `tick` that never lets a panic out, so one bad toast cannot end the notifications of the whole session.
+    pub fn tick_safely(&self, now_ms: u64) -> usize {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.tick(now_ms))).unwrap_or(0)
+    }
 }
+
+mod surface;
+pub use surface::TauriSurface;
 
 #[cfg(test)]
 mod tests;

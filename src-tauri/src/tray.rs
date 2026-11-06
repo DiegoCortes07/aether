@@ -76,6 +76,8 @@ impl TrayState {
         until
     }
     pub fn muted(&self, now_ms: u64) -> bool { is_muted(now_ms, self.muted_until.load(Ordering::SeqCst)) }
+    /// The instant the current mute ends (0 when the user never muted).
+    pub fn muted_until(&self) -> u64 { self.muted_until.load(Ordering::SeqCst) }
 }
 
 /// What an exit request should do given how far the shutdown has gone.
