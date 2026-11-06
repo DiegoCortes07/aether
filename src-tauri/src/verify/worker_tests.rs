@@ -355,7 +355,7 @@ fn a_verification_input_committed_during_the_turn_stops_the_run() {
 
 fn previous_of(rig: &Rig, job: &Job) -> Previous {
     let after = after_of(rig);
-    Previous { head: after.head.clone(), fingerprint: tree_fingerprint(&job.project, &after) }
+    Previous { head: after.head.clone(), fingerprint: tree_fingerprint(&job.project, &after), command: job.command.chars().take(120).collect() }
 }
 
 #[test]
@@ -388,6 +388,31 @@ fn a_different_fingerprint_since_the_last_receipt_runs() {
     let r = receipt(rig.run(&job));
     assert_eq!(r.verdict, "passed");
     assert_eq!(rig.executed(), 1);
+}
+
+#[test]
+fn the_same_tree_checked_by_another_command_runs() {
+    let mut rig = Rig::new("other-command");
+    let job = rig.job(false);
+    let mut previous = previous_of(&rig, &job);
+    previous.command = "cargo clippy".into();
+    rig.previous = Some(previous);
+    let r = receipt(rig.run(&job));
+    assert_eq!(r.verdict, "passed");
+    assert_eq!(rig.executed(), 1, "a changed command is not 'unchanged'");
+}
+
+#[test]
+fn the_same_tree_and_a_long_command_whose_stored_form_is_capped_is_skipped() {
+    let mut rig = Rig::new("long-command");
+    let mut job = rig.job(false);
+    job.command = format!("cargo test {}", "x".repeat(200));
+    let previous = previous_of(&rig, &job);
+    assert_eq!(previous.command.chars().count(), 120, "the stored command is capped");
+    rig.previous = Some(previous);
+    rig.forbid_running();
+    assert_skipped(rig.run(&job));
+    assert_eq!((rig.executed(), rig.snapshots_taken()), (0, 0));
 }
 
 #[test]
@@ -597,14 +622,39 @@ fn an_unavailable_snapshot_is_unavailable_with_its_reason() {
 }
 
 #[test]
-fn a_partial_snapshot_still_runs_but_the_receipt_says_partial() {
+fn a_partial_snapshot_still_runs_but_a_pass_on_it_is_never_green() {
     let rig = Rig::new("partial");
     rig.set_snapshot(Snap::Partial);
     let r = receipt(rig.run(&rig.job(false)));
-    assert_eq!(r.verdict, "passed");
+    assert_eq!(r.verdict, "unavailable", "a pass on a partial copy proves nothing");
+    assert!(r.excerpt.contains("copia parcial"), "{:?}", r.excerpt);
+    assert_eq!(r.exit_code, Some(0), "what the check returned is kept");
+    assert_eq!(r.test_count, Some(2), "and so is the test count");
     assert_eq!(r.integrity, "tests_touched=1;inputs=0;outside=1;partial=true;changed=2");
     assert_eq!(rig.executed(), 1);
     assert_eq!(rig.leftovers(), 0, "a partial snapshot is discarded too");
+}
+
+#[test]
+fn a_failure_on_a_partial_snapshot_stays_failed() {
+    let rig = Rig::new("partial-failed");
+    rig.set_snapshot(Snap::Partial);
+    rig.set_exec(Exec::Returns(exec::Run { output: "boom".into(), ..run_with(exec::Outcome::Exited(2)) }));
+    let r = receipt(rig.run(&rig.job(false)));
+    assert_eq!(r.verdict, "failed", "a red result is never hidden");
+    assert_eq!(r.exit_code, Some(2));
+    assert!(r.excerpt.contains("boom"), "{:?}", r.excerpt);
+    assert!(r.integrity.contains("partial=true"), "{:?}", r.integrity);
+}
+
+#[test]
+fn a_timeout_on_a_partial_snapshot_stays_timeout() {
+    let rig = Rig::new("partial-timeout");
+    rig.set_snapshot(Snap::Partial);
+    rig.set_exec(Exec::Returns(run_with(exec::Outcome::TimedOut)));
+    let r = receipt(rig.run(&rig.job(false)));
+    assert_eq!(r.verdict, "timeout");
+    assert!(r.integrity.contains("partial=true"), "{:?}", r.integrity);
 }
 
 // ---- 8. cleanup --------------------------------------------------------------------------------------------------

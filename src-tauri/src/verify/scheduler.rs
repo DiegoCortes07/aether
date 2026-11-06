@@ -45,12 +45,15 @@ struct Queued {
     agent: Agent,
     project: String,
     force: bool,
+    /// The end of the verified turn; 0 for a manual run.
+    turn_end_ts: u64,
 }
 
 /// The job inside the pipeline; `stop` is the flag the pipeline watches.
 struct Running {
     session_id: String,
     stop: Arc<AtomicBool>,
+    turn_end_ts: u64,
 }
 
 #[derive(Default)]
@@ -116,7 +119,7 @@ impl Scheduler {
         loop {
             for fire in self.verify.due(now_ms) {
                 if self.config.command_for(&fire.project).is_some() {
-                    self.enqueue(Queued { session_id: fire.session_id, agent: fire.agent, project: fire.project, force: false });
+                    self.enqueue(Queued { session_id: fire.session_id, agent: fire.agent, project: fire.project, force: false, turn_end_ts: fire.turn_end_ts });
                 }
             }
             if self.stopped.load(Ordering::SeqCst) {
@@ -127,26 +130,32 @@ impl Scheduler {
                 let mut inner = lock(&self.inner);
                 let Some(job) = inner.queue.pop_front() else { break };
                 let stop = Arc::new(AtomicBool::new(self.stopped.load(Ordering::SeqCst)));
-                inner.running = Some(Running { session_id: job.session_id.clone(), stop: stop.clone() });
+                inner.running = Some(Running { session_id: job.session_id.clone(), stop: stop.clone(), turn_end_ts: job.turn_end_ts });
                 (job, stop)
             };
             let Some(command) = self.config.command_for(&job.project) else {
                 lock(&self.inner).running = None; // disabled meanwhile: dropped, not counted
                 continue;
             };
-            let previous = self.store.previous(&job.project);
-            let before = self.verify.baseline(&job.session_id);
-            let work = Job { session_id: job.session_id, agent: job.agent, project: job.project, command, force: job.force };
-            let done = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.pipeline.run(&work, before, previous, &stop)));
+            // Everything that calls out may panic: it costs this job, never the scheduler (and `running` is always cleared).
+            let guarded = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let previous = self.store.previous(&job.project);
+                let before = self.verify.baseline(&job.session_id);
+                let work = Job { session_id: job.session_id, agent: job.agent, project: job.project, command, force: job.force };
+                self.pipeline.run(&work, before, previous, &stop)
+            }));
+            let done = guarded;
             lock(&self.inner).running = None;
             ran += 1;
             if stop.load(Ordering::SeqCst) {
                 continue; // aborted by a resumed session or by `stop`: the receipt is discarded
             }
             if let Ok(Done::Receipt(receipt)) = done {
-                if let Ok(id) = self.store.insert(&receipt, now_ms) {
-                    (self.on_receipt)(id, &receipt);
-                }
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    if let Ok(id) = self.store.insert(&receipt, now_ms) {
+                        (self.on_receipt)(id, &receipt);
+                    }
+                }));
             }
         }
         ran
@@ -154,15 +163,18 @@ impl Scheduler {
 
     /// A root session that does anything but end a turn aborts its running job and drops its queued one.
     pub fn on_event(&self, e: &AgentEvent) {
+        // The same events, and the same "after the turn end" rule, with which the trigger cancels a pending fire: the
+        // trailing events of the very turn being verified (a message, a tool result, the session closing) resume nothing.
         let root = e.actor.is_none() && e.actor_id.is_none() && e.parent_session_id.is_none();
-        if e.kind == Kind::TurnEnd || !root {
+        let resumes = matches!(e.kind, Kind::Prompt | Kind::ToolStart | Kind::SubagentStart | Kind::PermissionRequest);
+        if !resumes || !root {
             return;
         }
         let mut inner = lock(&self.inner);
-        if let Some(running) = inner.running.as_ref().filter(|r| r.session_id == e.session_id) {
+        if let Some(running) = inner.running.as_ref().filter(|r| r.session_id == e.session_id && e.ts > r.turn_end_ts) {
             running.stop.store(true, Ordering::SeqCst);
         }
-        inner.queue.retain(|q| q.session_id != e.session_id);
+        inner.queue.retain(|q| !(q.session_id == e.session_id && e.ts > q.turn_end_ts));
     }
 
     /// A manual run. Only for a project the user enabled.
@@ -170,7 +182,7 @@ impl Scheduler {
         if self.config.command_for(project).is_none() {
             return Err("La verificación no está activada para este proyecto.".into());
         }
-        self.enqueue(Queued { session_id: session_id.into(), agent, project: project.into(), force });
+        self.enqueue(Queued { session_id: session_id.into(), agent, project: project.into(), force, turn_end_ts: 0 });
         Ok(())
     }
 

@@ -40,6 +40,8 @@ pub struct Dirs {
 pub struct Previous {
     pub head: Option<String>,
     pub fingerprint: String,
+    /// The command text stored in that receipt (capped like `Frame::receipt` caps it).
+    pub command: String,
 }
 
 pub struct Env<'a> {
@@ -169,7 +171,9 @@ pub fn run_job(job: &Job, env: &Env, stop: &AtomicBool) -> Done {
         let frame = Frame { job, head: after.head.clone(), fingerprint, integrity: integrity_text(None, false) };
         return frame.done("unavailable", "no se pudo saber qué cambió el turno");
     };
-    if !job.force && env.previous.as_ref().is_some_and(|p| p.head == after.head && p.fingerprint == fingerprint) {
+    // Same tree AND the same check: another command on an unchanged tree is a new question, not a repeat.
+    let stored_command: String = job.command.chars().take(COMMAND_CHARS).collect();
+    if !job.force && env.previous.as_ref().is_some_and(|p| p.head == after.head && p.fingerprint == fingerprint && p.command == stored_command) {
         return Done::Skipped("el árbol no cambió desde el último recibo".into());
     }
     let evidence = evidence_of(job, env, dir, stop);
@@ -206,7 +210,7 @@ fn check_on_snapshot(frame: &mut Frame, report: &Report, env: &Env, stop: &Atomi
     match ran {
         Err(why) => frame.done("unavailable", &why),
         Ok(_) if stop.load(Ordering::SeqCst) => Done::Skipped("la sesión se reanudó durante la verificación".into()),
-        Ok(run) => verdict_of(frame, &run),
+        Ok(run) => verdict_of(frame, &run, partial),
     }
 }
 
@@ -223,12 +227,17 @@ fn run_in(job: &Job, env: &Env, taken: &snapshot::Snapshot, scratch: &Path, stop
     catch_unwind(AssertUnwindSafe(|| (env.execute)(&job.command, &ctx, stop))).map_err(|_| "el ejecutor falló".to_string())
 }
 
-fn verdict_of(frame: &Frame, run: &exec::Run) -> Done {
+fn verdict_of(frame: &Frame, run: &exec::Run, partial: bool) -> Done {
     let count = || integrity::count_tests(&run.summary, run.summary_truncated);
     let (verdict, exit_code, excerpt, test_count) = match &run.outcome {
         exec::Outcome::Exited(0) => {
             let last = run.summary.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("");
-            ("passed", Some(0), tail_of(last), count())
+            if partial {
+                // A pass on a copy that lacks files proves nothing: never green. A failure or a timeout stays what it was.
+                ("unavailable", Some(0), "copia parcial: el check pasó, pero no se copiaron todos los archivos".to_string(), count())
+            } else {
+                ("passed", Some(0), tail_of(last), count())
+            }
         }
         exec::Outcome::Exited(n) => ("failed", Some(i64::from(*n)), tail_of(&run.output), count()),
         exec::Outcome::TimedOut => ("timeout", None, tail_of(&run.output), count()),

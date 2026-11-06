@@ -49,7 +49,7 @@ fn store() -> (MemoryStore, Arc<Memory>) {
     (MemoryStore(memory.clone()), memory)
 }
 
-fn previous_of(head: &str, fingerprint: &str) -> Previous { Previous { head: Some(head.into()), fingerprint: fingerprint.into() } }
+fn previous_of(head: &str, fingerprint: &str) -> Previous { Previous { head: Some(head.into()), fingerprint: fingerprint.into(), command: "cargo test".into() } }
 
 #[test]
 fn a_project_without_receipts_has_no_previous() {
@@ -62,6 +62,17 @@ fn a_passed_receipt_is_the_previous_with_its_head_and_fingerprint() {
     let (store, _) = store();
     store.insert(&receipt("C:/work/a", "passed", H1, FP1), NOW).unwrap();
     assert_eq!(store.previous("C:/work/a"), Some(previous_of(H1, FP1)));
+}
+
+#[test]
+fn the_previous_carries_the_command_stored_in_the_receipt() {
+    let (store, _) = store();
+    let mut r = receipt("C:/work/a", "passed", H1, FP1);
+    r.command = "cargo clippy".into();
+    store.insert(&r, NOW).unwrap();
+    let previous = store.previous("C:/work/a").unwrap();
+    assert_eq!(previous.command, "cargo clippy");
+    assert_eq!((previous.head.as_deref(), previous.fingerprint.as_str()), (Some(H1), FP1));
 }
 
 #[test]
@@ -337,7 +348,7 @@ fn a_changed_package_json_blocks_the_check_unless_forced() {
 fn the_same_tree_after_a_receipt_is_skipped_by_the_whole_chain() {
     let rig = Rig::new("skip", PASSING_TEST);
     let first = receipt_of(rig.run(false, None));
-    let previous = Previous { head: first.head.clone(), fingerprint: first.fingerprint.clone() };
+    let previous = Previous { head: first.head.clone(), fingerprint: first.fingerprint.clone(), command: first.command.clone() };
     match rig.run(false, Some(previous.clone())) {
         Done::Skipped(_) => {}
         Done::Receipt(r) => panic!("an unchanged tree must be skipped, got a {} receipt", r.verdict),
@@ -538,6 +549,37 @@ fn a_folder_that_no_longer_exists_can_still_be_switched_off() {
     assert!(!config.enabled(&project));
     assert!(!memory.verify_config_get(&project).unwrap().unwrap().enabled);
     assert_eq!(audit_rows(&memory), 2);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn concurrent_enable_and_disable_never_leave_the_config_and_the_store_disagreeing() {
+    let root = scratch("cfg-race");
+    let project = text(&new_repo(&root, "repo"));
+    let memory = Arc::new(Memory::open_in_memory().unwrap());
+    let config = Arc::new(Config::new());
+    let handles: Vec<_> = (0..8u64)
+        .map(|t| {
+            let (memory, config, project) = (memory.clone(), config.clone(), project.clone());
+            std::thread::spawn(move || {
+                let mut results = Vec::new();
+                for i in 0..25u64 {
+                    let enabled = (t + i) % 2 == 0;
+                    results.push(set_config(&memory, &config, &project, "cargo test", enabled, NOW + t * 100 + i));
+                }
+                results
+            })
+        })
+        .collect();
+    for handle in handles {
+        for result in handle.join().unwrap() {
+            assert!(result.is_ok(), "a valid repository never fails to switch: {result:?}");
+        }
+    }
+    let stored = memory.verify_config_get(&project).unwrap().expect("the project has a stored choice");
+    assert_eq!(config.enabled(&project), stored.enabled, "the config and the store must agree");
+    assert_eq!(config.command_for(&project).is_some(), stored.enabled);
+    assert!(audit_rows(&memory) >= 1);
     let _ = std::fs::remove_dir_all(root);
 }
 

@@ -76,7 +76,7 @@ fn receipt(session: &str) -> ReceiptInput {
     }
 }
 
-fn previous() -> Previous { Previous { head: Some("a".repeat(40)), fingerprint: "00ff".into() } }
+fn previous() -> Previous { Previous { head: Some("a".repeat(40)), fingerprint: "00ff".into(), command: COMMAND.into() } }
 
 type RunFn = Box<dyn Fn(&Job, Option<Baseline>, Option<Previous>, &AtomicBool) -> Done + Send + Sync>;
 
@@ -117,14 +117,23 @@ struct FakeStore {
     asked: Mutex<Vec<String>>,
     inserted: Mutex<Vec<(ReceiptInput, u64)>>,
     fail: AtomicBool,
+    /// Armed by a test: the next call panics, once.
+    panic_previous: AtomicBool,
+    panic_insert: AtomicBool,
 }
 
 impl Store for FakeStore {
     fn previous(&self, project: &str) -> Option<Previous> {
+        if self.panic_previous.swap(false, Ordering::SeqCst) {
+            panic!("the store blew up reading the previous receipt");
+        }
         lock(&self.asked).push(project.to_string());
         lock(&self.previous).clone()
     }
     fn insert(&self, receipt: &ReceiptInput, now_ms: u64) -> Result<i64, String> {
+        if self.panic_insert.swap(false, Ordering::SeqCst) {
+            panic!("the store blew up inserting a receipt");
+        }
         if self.fail.load(Ordering::SeqCst) {
             return Err("disco lleno".into());
         }
@@ -140,7 +149,7 @@ struct MemoryStore(Arc<Memory>);
 impl Store for MemoryStore {
     fn previous(&self, project: &str) -> Option<Previous> {
         let row = self.0.verify_receipt_last_for_project(project).ok().flatten()?;
-        matches!(row.verdict.as_str(), "passed" | "failed").then(|| Previous { head: row.head, fingerprint: row.fingerprint })
+        matches!(row.verdict.as_str(), "passed" | "failed").then(|| Previous { head: row.head, fingerprint: row.fingerprint, command: row.command })
     }
     fn insert(&self, receipt: &ReceiptInput, now_ms: u64) -> Result<i64, String> {
         self.0.verify_receipt_insert(receipt, now_ms, ReceiptPolicy::default())
@@ -191,6 +200,8 @@ struct Rig {
     pipeline: Arc<FakePipeline>,
     store: Arc<FakeStore>,
     emitted: Arc<Mutex<Vec<(i64, ReceiptInput)>>>,
+    /// Armed by a test: the next `OnReceipt` call panics, once, before it records anything.
+    panic_on_receipt: Arc<AtomicBool>,
     sched: Arc<Scheduler>,
 }
 
@@ -204,9 +215,16 @@ impl Rig {
         let pipeline = Arc::new(FakePipeline { calls: Mutex::new(vec![]), run });
         let emitted = Arc::new(Mutex::new(Vec::new()));
         let sink = emitted.clone();
-        let on_receipt: OnReceipt = Arc::new(move |id, r| lock(&sink).push((id, r.clone())));
+        let panic_on_receipt = Arc::new(AtomicBool::new(false));
+        let armed = panic_on_receipt.clone();
+        let on_receipt: OnReceipt = Arc::new(move |id, r| {
+            if armed.swap(false, Ordering::SeqCst) {
+                panic!("the callback blew up");
+            }
+            lock(&sink).push((id, r.clone()));
+        });
         let sched = Scheduler::new(verify.clone(), config.clone(), pipeline.clone(), store, on_receipt);
-        Rig { verify, config, pipeline, store: fake, emitted, sched }
+        Rig { verify, config, pipeline, store: fake, emitted, panic_on_receipt, sched }
     }
 
     /// PROJECT and OTHER are enabled; the store is a fake.
@@ -372,7 +390,7 @@ fn a_session_that_is_requested_and_fired_is_queued_once() {
 
 #[test]
 fn a_root_session_that_resumes_aborts_its_running_job_and_the_receipt_is_discarded() {
-    for kind in [Kind::Prompt, Kind::ToolStart, Kind::ToolEnd, Kind::Message, Kind::SubagentStart, Kind::PermissionRequest] {
+    for kind in [Kind::Prompt, Kind::ToolStart, Kind::SubagentStart, Kind::PermissionRequest] {
         let b = Arc::new(Blocker::default());
         let r = Rig::new(blocking(b.clone()));
         r.turn_end("s1", T0);
@@ -386,6 +404,64 @@ fn a_root_session_that_resumes_aborts_its_running_job_and_the_receipt_is_discard
         assert_eq!(r.emitted(), 0, "{kind:?}: nor announced");
         assert_eq!(r.sched.running(), None, "{kind:?}");
     }
+}
+
+#[test]
+fn trailing_events_of_the_finished_turn_do_not_abort_a_check() {
+    let b = Arc::new(Blocker::default());
+    let r = Rig::new(blocking(b.clone()));
+    r.turn_end("s1", T0);
+    let step = r.step_in_thread(T0 + DEBOUNCE_MS);
+    wait_for("the job to start", || b.entered.load(Ordering::SeqCst).then_some(()));
+    let later = T0 + DEBOUNCE_MS + 1;
+    // Events that are not work of a new turn, even when they arrive after the turn end.
+    for kind in [Kind::Message, Kind::ToolEnd, Kind::ModelCall, Kind::Observation, Kind::Error, Kind::SessionEnd] {
+        r.sched.on_event(&ev("s1", later, kind));
+    }
+    // Work events stamped at or before the turn end belong to the verified turn itself.
+    for kind in [Kind::Prompt, Kind::ToolStart, Kind::SubagentStart, Kind::PermissionRequest] {
+        r.sched.on_event(&ev("s1", T0, kind));
+        r.sched.on_event(&ev("s1", T0 - 1, kind));
+    }
+    assert_eq!(r.sched.running().as_deref(), Some("s1"));
+    b.release.store(true, Ordering::SeqCst);
+    assert_eq!(join_within(step, "the step"), 1);
+    assert!(!b.saw_stop.load(Ordering::SeqCst), "none of those events aborts the job");
+    assert_eq!((r.stored(), r.emitted()), (1, 1), "the receipt is stored and announced");
+}
+
+#[test]
+fn a_manual_run_has_no_turn_end_so_any_later_work_event_aborts_it() {
+    for kind in [Kind::Prompt, Kind::ToolStart, Kind::SubagentStart, Kind::PermissionRequest] {
+        let b = Arc::new(Blocker::default());
+        let r = Rig::new(blocking(b.clone()));
+        r.sched.request("s1", Agent::Claude, PROJECT, false).unwrap();
+        let step = r.step_in_thread(T0);
+        wait_for("the job to start", || b.entered.load(Ordering::SeqCst).then_some(()));
+        r.sched.on_event(&ev("s1", 1, kind));
+        join_within(step, "the aborted step");
+        assert!(b.saw_stop.load(Ordering::SeqCst), "{kind:?}: the pipeline's stop flag was set");
+        assert_eq!((r.stored(), r.emitted()), (0, 0), "{kind:?}");
+    }
+}
+
+#[test]
+fn a_queued_job_is_dropped_only_by_work_after_its_turn_end() {
+    let b = Arc::new(Blocker::default());
+    let r = Rig::new(blocking(b.clone()));
+    r.turn_end("s1", T0);
+    r.turn_end("s2", T0 + 5);
+    r.turn_end("s3", T0 + 6);
+    let step = r.step_in_thread(T0 + 6 + DEBOUNCE_MS);
+    wait_for("s1 to start", || b.entered.load(Ordering::SeqCst).then_some(()));
+    let later = T0 + 6 + DEBOUNCE_MS;
+    r.sched.on_event(&ev("s2", later, Kind::Message)); // not work: s2 keeps its job
+    r.sched.on_event(&ev("s2", later, Kind::ToolEnd));
+    r.sched.on_event(&ev("s2", T0 + 5, Kind::ToolStart)); // not after its turn end: s2 keeps its job
+    r.sched.on_event(&ev("s3", T0 + 7, Kind::ToolStart)); // after its turn end: s3 loses its job
+    b.release.store(true, Ordering::SeqCst);
+    assert_eq!(join_within(step, "the step"), 2);
+    assert_eq!(r.sessions(), vec!["s1", "s2"], "s3 never ran");
 }
 
 #[test]
@@ -474,6 +550,53 @@ fn a_panicking_pipeline_costs_that_job_only() {
     assert_eq!(r.sched.running(), None);
     r.turn_end("s3", T0 + 2 * DEBOUNCE_MS);
     assert_eq!(r.sched.step(T0 + 3 * DEBOUNCE_MS), 1, "the scheduler keeps working after a panic");
+}
+
+// ---- 5b. a panic costs only its job ----------------------------------------------------------------------------
+
+/// The one-shot panic switch of a collaborator: where the scheduler calls out to code that may panic.
+fn arm<'a>(r: &'a Rig, which: &str) -> &'a AtomicBool {
+    match which {
+        "previous" => &r.store.panic_previous,
+        "insert" => &r.store.panic_insert,
+        _ => &r.panic_on_receipt,
+    }
+}
+
+#[test]
+fn a_panic_in_the_store_or_the_callback_costs_only_that_job() {
+    for which in ["previous", "insert", "on_receipt"] {
+        let r = Rig::new(passes());
+        arm(&r, which).store(true, Ordering::SeqCst);
+        r.turn_end("s1", T0);
+        r.turn_end("s2", T0 + 1);
+        assert_eq!(r.sched.step(T0 + 1 + DEBOUNCE_MS), 2, "{which}: the job that panicked and the next one both ran");
+        assert_eq!(r.sched.running(), None, "{which}: nothing is left marked as running");
+        let (stored, announced) = match which {
+            "on_receipt" => (2, 1), // the receipt was stored before the callback panicked
+            _ => (1, 1),
+        };
+        assert_eq!((r.stored(), r.emitted()), (stored, announced), "{which}");
+        assert_eq!(lock(&r.store.inserted).last().unwrap().0.session_id, "s2", "{which}: the next job's receipt was stored");
+        assert_eq!(lock(&r.emitted).last().unwrap().1.session_id, "s2", "{which}: and announced");
+        r.turn_end("s3", T0 + 2 * DEBOUNCE_MS);
+        assert_eq!(r.sched.step(T0 + 3 * DEBOUNCE_MS), 1, "{which}: the scheduler keeps working");
+    }
+}
+
+#[test]
+fn a_started_scheduler_thread_survives_a_panic_and_runs_a_later_job() {
+    for which in ["previous", "insert", "on_receipt"] {
+        let r = Rig::new(passes());
+        r.sched.start(Duration::from_millis(10));
+        arm(&r, which).store(true, Ordering::SeqCst);
+        fire_now(&r, "s1");
+        wait_for("the panic to happen", || (!arm(&r, which).load(Ordering::SeqCst)).then_some(()));
+        wait_for("the failed job to end", || r.sched.running().is_none().then_some(()));
+        fire_now(&r, "s2");
+        wait_for("the later job's receipt", || lock(&r.emitted).iter().any(|(_, x)| x.session_id == "s2").then_some(()));
+        assert_eq!(r.sched.running(), None, "{which}");
+    }
 }
 
 // ---- 6. manual runs --------------------------------------------------------------------------------------------

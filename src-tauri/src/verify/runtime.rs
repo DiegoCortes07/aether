@@ -31,7 +31,7 @@ impl Store for MemoryStore {
     fn previous(&self, project: &str) -> Option<Previous> {
         let row = self.0.verify_receipt_last_for_project(project).ok()??;
         // Only a receipt that judged the tree can make an identical tree be skipped.
-        matches!(row.verdict.as_str(), "passed" | "failed").then(|| Previous { head: row.head, fingerprint: row.fingerprint })
+        matches!(row.verdict.as_str(), "passed" | "failed").then(|| Previous { head: row.head, fingerprint: row.fingerprint, command: row.command })
     }
 
     fn insert(&self, receipt: &ReceiptInput, now_ms: u64) -> Result<i64, String> {
@@ -134,6 +134,9 @@ pub fn assemble(
     Started { verify, config, scheduler }
 }
 
+/// Serializes `set_config` (the store write plus the cache update).
+static SET_CONFIG: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// Saves the user's choice for a project and makes it effective at once. Enabling needs a real git work tree.
 #[allow(dead_code)] // No production caller until the wiring in lib.rs.
 pub fn set_config(memory: &Memory, config: &Config, project: &str, command: &str, enabled: bool, now_ms: u64) -> Result<VerifyConfig, String> {
@@ -143,6 +146,8 @@ pub fn set_config(memory: &Memory, config: &Config, project: &str, command: &str
             return Err("El proyecto debe ser una carpeta con un repositorio git.".to_string());
         }
     }
+    // The store write and the cache update are one step: two calls racing can no longer leave them in different orders.
+    let _one_at_a_time = SET_CONFIG.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     let row = memory.verify_config_set(project, command, enabled, now_ms)?;
     config.apply(&row);
     Ok(row)
