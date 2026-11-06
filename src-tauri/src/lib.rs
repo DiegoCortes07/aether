@@ -42,6 +42,7 @@ pub mod timeutil;
 pub mod transcript;
 pub mod tray;
 pub mod usage;
+pub mod verify;
 
 use model::AgentEvent;
 use std::sync::atomic::AtomicBool;
@@ -123,6 +124,8 @@ struct AppState {
     notifier: Arc<notify::Notifier>,
     /// What happened since this run started, for the "while you were away" summary.
     away: Arc<away::AwayLog>,
+    /// Notices the end of a turn and fixes the baseline of enabled projects (nothing is enabled yet: see `verify`).
+    verify: Arc<verify::Verify>,
     /// Connects to the persistent terminal host on first use; closing Radar only detaches.
     terminal: Arc<terminal::client::TerminalClient>,
     /// Kept so hosted sessions can ask for their earlier history (see `replay_hosted`).
@@ -615,6 +618,9 @@ pub fn run() {
             let alert_away = away.clone();
             let event_away = away.clone();
             let usage_away = away.clone();
+            // No project can be enabled until the per-project confirmation exists, so this is inert and runs no git.
+            let verify = Arc::new(verify::Verify::new(Arc::new(|_| false), Arc::new(verify::SystemGit)));
+            let event_verify = verify.clone();
             // Anomaly rules run in plain Rust on every live event (no model, no tokens).
             let alert_handle = app.handle().clone();
             // Filled once the assistant exists: the monitor starts first so no event is missed.
@@ -633,6 +639,7 @@ pub fn run() {
                 watched.observe(&event);
                 event_notifier.on_event(&event, collector::now_ms());
                 event_away.on_event(&event, collector::now_ms());
+                event_verify.on_event(&event, collector::now_ms());
                 if let Some(m) = &observed { m.observe(&event); }
                 let _ = handle.emit("agent-event", event);
             }));
@@ -786,6 +793,7 @@ pub fn run() {
                 aether,
                 notifier,
                 away,
+                verify,
                 store,
                 usage,
                 claude_usage_status,
@@ -876,6 +884,7 @@ pub fn run() {
                 app.state::<AppState>().assistant.cancel();
                 // Only disconnect: hosted terminals must outlive Radar.
                 app.state::<AppState>().terminal.close();
+                app.state::<AppState>().verify.stop();
                 if let Some(mut workers) = app.state::<AppState>().native.lock().unwrap().take() {
                     api.prevent_exit();
                     workers.stop();
