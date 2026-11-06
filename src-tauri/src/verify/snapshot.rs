@@ -54,9 +54,26 @@ pub enum Outcome {
 impl Snapshot {
     /// Deletes the copy.
     pub fn discard(self) {
-        let _ = std::fs::remove_dir_all(&self.root);
+        remove_tree(&self.root);
     }
 }
+
+/// Deletes a folder tree and says whether it is gone. A process that was just killed can keep holding its working folder for a
+/// moment, so a refusal is retried for a bounded time before giving up (the startup sweep removes whatever is left).
+pub fn remove_tree(path: &Path) -> bool {
+    for attempt in 0..REMOVE_ATTEMPTS {
+        if std::fs::remove_dir_all(path).is_ok() || !path.exists() {
+            return true;
+        }
+        if attempt + 1 < REMOVE_ATTEMPTS {
+            std::thread::sleep(std::time::Duration::from_millis(REMOVE_PAUSE_MS));
+        }
+    }
+    false
+}
+
+const REMOVE_ATTEMPTS: u32 = 30;
+const REMOVE_PAUSE_MS: u64 = 100;
 
 /// A path built from the components of a relative name with forward slashes, refusing anything that could leave the root.
 fn join_rel(root: &Path, rel: &str) -> Option<PathBuf> {

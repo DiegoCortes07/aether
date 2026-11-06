@@ -317,6 +317,46 @@ fn discarding_deletes_the_copy_and_only_the_copy() {
     let _ = std::fs::remove_dir_all(dest.parent().unwrap());
 }
 
+/// What a process that is exiting does to its working folder: an open handle that does not let it be deleted.
+fn hold_folder(dir: &Path) -> std::fs::File {
+    use std::os::windows::fs::OpenOptionsExt;
+    const FILE_SHARE_READ_WRITE: u32 = 0x3;
+    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+    std::fs::OpenOptions::new().read(true).share_mode(FILE_SHARE_READ_WRITE).custom_flags(FILE_FLAG_BACKUP_SEMANTICS).open(dir).unwrap()
+}
+
+#[test]
+fn discarding_waits_for_a_process_that_is_still_letting_go_of_the_copy() {
+    // A killed check can hold its working folder for a moment after the job is terminated: the copy must still go.
+    let dir = repo("discard-held", &[("a.txt", "a\n")]);
+    let dest = dest_for("discard-held-dest");
+    let snapshot = ready(take(&SystemGit, &dir, &dest, &no_stop()));
+    let held = hold_folder(&dest);
+    let release = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(400));
+        drop(held);
+    });
+    snapshot.discard();
+    release.join().unwrap();
+    assert!(!dest.exists(), "the copy of the tree must not outlive the run");
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(dest.parent().unwrap());
+}
+
+#[test]
+fn removing_a_tree_that_cannot_go_reports_it_after_a_bounded_wait() {
+    let dir = scratch("remove-held");
+    std::fs::write(dir.join("locked.txt"), "x").unwrap();
+    let held = hold_folder(&dir);
+    let started = std::time::Instant::now();
+    assert!(!remove_tree(&dir), "a folder somebody holds is reported as not removed");
+    assert!(started.elapsed() < std::time::Duration::from_secs(10), "the wait is bounded");
+    drop(held);
+    assert!(remove_tree(&dir));
+    assert!(!dir.exists());
+    assert!(remove_tree(&dir), "a folder that is already gone counts as removed");
+}
+
 /// A reader that answers what it is told, to feed the snapshot lists real git would never write.
 struct Listing { top: PathBuf, names: Vec<u8>, truncated: bool }
 impl GitReader for Listing {

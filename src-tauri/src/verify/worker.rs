@@ -199,11 +199,11 @@ fn check_on_snapshot(frame: &mut Frame, report: &Report, env: &Env, stop: &Atomi
         snapshot::Outcome::Ready(s) => (s, false),
         snapshot::Outcome::Partial(s) => (s, true),
         snapshot::Outcome::Unstable => {
-            let _ = std::fs::remove_dir_all(&dest);
+            snapshot::remove_tree(&dest);
             return frame.done("unavailable", "los archivos cambiaban mientras se hacía la copia");
         }
         snapshot::Outcome::Unavailable(why) => {
-            let _ = std::fs::remove_dir_all(&dest);
+            snapshot::remove_tree(&dest);
             return frame.done("unavailable", &why);
         }
     };
@@ -211,7 +211,7 @@ fn check_on_snapshot(frame: &mut Frame, report: &Report, env: &Env, stop: &Atomi
     let scratch = env.dirs.scratch.join(&id);
     let ran = run_in(job, env, &taken, &scratch, stop);
     taken.discard();
-    let _ = std::fs::remove_dir_all(&scratch);
+    snapshot::remove_tree(&scratch);
     match ran {
         Err(why) => frame.done("unavailable", &why),
         Ok(_) if stop.load(Ordering::SeqCst) => Done::Skipped("la sesión se reanudó durante la verificación".into()),
