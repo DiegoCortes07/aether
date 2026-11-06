@@ -205,3 +205,15 @@ export function toastVerdict(rows) {
 
 // How long the monitor waits for a permission answer before it calls the request unattended (tied to monitor.rs by a test).
 export const BLOCK_MS = 3 * 60_000;
+
+// The console messages that are content security policy violations (Chromium words them "Refused to ... because it violates the
+// following Content Security Policy directive: ..."), each once and cut short so a log line stays readable.
+export function cspViolations(messages) {
+  const found = new Set();
+  for (const m of Array.isArray(messages) ? messages : []) {
+    if (typeof m !== 'string') continue;
+    if (!/violates the following Content Security Policy directive/i.test(m)) continue;
+    found.add(m.length > 240 ? `${m.slice(0, 237)}...` : m);
+  }
+  return [...found];
+}

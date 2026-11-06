@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { join, sep } from 'node:path';
 import {
-  OFFLINE_VAR, PORT, SMOKE_SESSION_ID, SMOKE_PAIRS, TOOL_USE_ID, syntheticEnv, claudeTranscript, transcriptPath, diffSnapshots, descendants, decide, exitCode, visibleTauriWindow, idleQuitAllowed, permissionRequestPayload, toastVerdict, BLOCK_MS, TOAST_SESSION_ID, TOAST_CWD, TOAST_SECRET_COMMAND, TOAST_TITLE, TOAST_BODY, cpuPercent, descendantPids, parseSeconds,
+  OFFLINE_VAR, PORT, SMOKE_SESSION_ID, SMOKE_PAIRS, TOOL_USE_ID, syntheticEnv, claudeTranscript, transcriptPath, diffSnapshots, descendants, decide, exitCode, visibleTauriWindow, idleQuitAllowed, permissionRequestPayload, toastVerdict, BLOCK_MS, cspViolations, TOAST_SESSION_ID, TOAST_CWD, TOAST_SECRET_COMMAND, TOAST_TITLE, TOAST_BODY, cpuPercent, descendantPids, parseSeconds,
 } from './smoke-app.lib.mjs';
 
 test('constants match the collector port and the offline switch', () => {
@@ -456,4 +456,29 @@ test('TOAST_BODY is the fixed phrase that notify.rs really uses for a blocked ag
   const m = /pub const PHRASE_BLOCKED: &str = "([^"]+)";/.exec(source);
   assert.ok(m, 'notify.rs still declares PHRASE_BLOCKED');
   assert.equal(m[1], TOAST_BODY);
+});
+
+test('cspViolations keeps only the messages that are content security policy violations', () => {
+  const style = "Refused to apply inline style because it violates the following Content Security Policy directive: \"style-src 'self'\". Either the 'unsafe-inline' keyword, a hash ('sha256-x'), or a nonce is required to enable inline execution.";
+  const script = "Refused to execute inline script because it violates the following Content Security Policy directive: \"script-src 'self'\".";
+  const connect = "Refused to connect to 'https://example.com/' because it violates the following Content Security Policy directive: \"connect-src ipc: http://ipc.localhost\".";
+  const out = cspViolations(['hello', style, 'Failed to load resource: the server responded with a status of 404', script, 'TypeError: x is not a function', connect]);
+  assert.equal(out.length, 3);
+  assert.ok(out.some(m => m.includes('style-src')) && out.some(m => m.includes('script-src')) && out.some(m => m.includes('connect-src')));
+});
+
+test('cspViolations ignores ordinary console noise, even when it mentions policies or refusing', () => {
+  for (const noise of ['', 'policy changed', 'I refused to quit', 'Failed to load resource', 'Uncaught ReferenceError: Terminal is not defined', 'Download the React DevTools']) {
+    assert.deepEqual(cspViolations([noise]), [], JSON.stringify(noise));
+  }
+});
+
+test('cspViolations is tolerant of bad input, removes duplicates and shortens long messages', () => {
+  assert.deepEqual(cspViolations(undefined), []);
+  assert.deepEqual(cspViolations(null), []);
+  assert.deepEqual(cspViolations([null, undefined, 42, {}]), []);
+  const one = "Refused to apply inline style because it violates the following Content Security Policy directive: \"style-src 'self'\".";
+  assert.equal(cspViolations([one, one, one]).length, 1, 'the same message once');
+  const long = one + ' ' + 'x'.repeat(2000);
+  assert.ok(cspViolations([long])[0].length <= 240, 'cut so a log line stays readable');
 });

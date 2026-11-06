@@ -8,7 +8,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
-  PORT, TOOL_USE_ID, SMOKE_SESSION_ID, SMOKE_PAIRS, descendants, descendantPids, visibleTauriWindow, idleQuitAllowed, permissionRequestPayload, toastVerdict, BLOCK_MS, cpuPercent, parseSeconds, syntheticEnv, claudeTranscript, transcriptPath, diffSnapshots, decide, exitCode,
+  PORT, TOOL_USE_ID, SMOKE_SESSION_ID, SMOKE_PAIRS, descendants, descendantPids, visibleTauriWindow, idleQuitAllowed, permissionRequestPayload, toastVerdict, BLOCK_MS, cspViolations, cpuPercent, parseSeconds, syntheticEnv, claudeTranscript, transcriptPath, diffSnapshots, decide, exitCode,
 } from './smoke-app.lib.mjs';
 
 const REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -312,6 +312,59 @@ async function toastCheck({ alive, dbPath }) {
   record('toast-sent', verdict.ok, `${verdict.detail} (${Math.round((Date.now() - started) / 1000)} s)`);
 }
 
+// What the run does inside the page to exercise the two places a strict policy can break: the AETHER view (canvas) and an
+// xterm terminal (it injects styles). The terminal is throwaway and lives off screen; the original view is restored.
+const CSP_PROBE = `(async () => {
+  try {
+    const pause = (ms) => new Promise(r => setTimeout(r, ms));
+    const view = (name) => document.querySelector('#views button[data-view="' + name + '"]')?.click();
+    view('aether'); await pause(700);
+    if (typeof Terminal !== 'function') return 'no-terminal-library';
+    const host = document.createElement('div');
+    host.style.cssText = 'position:fixed;left:-9999px;top:0;width:480px;height:120px';
+    document.body.appendChild(host);
+    const term = new Terminal({ cols: 24, rows: 4 });
+    term.open(host); term.write('csp probe\\r\\n'); await pause(700);
+    term.dispose(); host.remove(); view('thread');
+    return 'ok';
+  } catch (e) { return 'error:' + (e && e.name); }
+})()`;
+
+// Content security policy violations the page reports, asked through WebView2's debugging port. Log.enable replays what was
+// already logged; then the probe runs and the log is read again. Null when the page cannot be asked.
+async function pageCspViolations(port) {
+  try {
+    const targets = await (await fetch(`http://127.0.0.1:${port}/json`, { signal: AbortSignal.timeout(5000) })).json();
+    const page = targets.find(t => t.type === 'page');
+    if (!page) return null;
+    const ws = new WebSocket(page.webSocketDebuggerUrl);
+    await new Promise((resolve, reject) => { ws.onopen = resolve; ws.onerror = reject; setTimeout(() => reject(new Error('timeout')), 5000); });
+    const messages = [];
+    const waiting = new Map();
+    let nextId = 0;
+    ws.onmessage = (m) => {
+      const d = JSON.parse(m.data);
+      if (d.id !== undefined && waiting.has(d.id)) { waiting.get(d.id)(d.result ?? null); waiting.delete(d.id); }
+      else if (d.method === 'Log.entryAdded') messages.push(String(d.params?.entry?.text ?? ''));
+      else if (d.method === 'Runtime.consoleAPICalled') messages.push((d.params?.args ?? []).map(a => String(a.value ?? a.description ?? '')).join(' '));
+      else if (d.method === 'Runtime.exceptionThrown') messages.push(String(d.params?.exceptionDetails?.exception?.description ?? d.params?.exceptionDetails?.text ?? ''));
+    };
+    const send = (method, params = {}) => new Promise((resolve) => {
+      const id = ++nextId;
+      waiting.set(id, resolve);
+      ws.send(JSON.stringify({ id, method, params }));
+      setTimeout(() => { if (waiting.delete(id)) resolve(null); }, 8000);
+    });
+    await send('Log.enable');
+    await send('Runtime.enable');
+    await sleep(1500);
+    const probe = await send('Runtime.evaluate', { expression: CSP_PROBE, returnByValue: true, awaitPromise: true });
+    await sleep(1500);
+    ws.close();
+    return { violations: cspViolations(messages), probe: probe?.result?.value ?? 'sin respuesta' };
+  } catch { return null; }
+}
+
 // A free loopback port.
 function freePort() {
   return new Promise((resolve, reject) => {
@@ -342,6 +395,9 @@ async function pageHidden(port) {
 async function residentChecks({ child, env, root, alive, waitExit, debugPort, toast, dbPath }) {
   const visiblePercent = await measureCpu(child.pid, 5000);
   const hiddenBefore = await pageHidden(debugPort);
+  const csp = await pageCspViolations(debugPort);
+  const cspOk = csp === null || csp.probe !== 'ok' ? null : csp.violations.length === 0;
+  record('csp-clean', cspOk, csp === null ? 'la pagina no respondio' : csp.probe !== 'ok' ? `la sonda no se completo (${csp.probe})` : cspOk ? 'ninguna violacion (vista AETHER y terminal xterm abiertas)' : csp.violations.join(' | '));
   const close = powershell(`(Get-Process -Id ${child.pid}).CloseMainWindow()`, process.env);
   if ((close.stdout || '').trim() !== 'True') {
     record('close-to-tray', null, 'sin ventana principal que cerrar: no verificable');
