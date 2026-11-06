@@ -185,6 +185,38 @@ export function permissionRequestPayload() {
   });
 }
 
+// Whether two answers of `away_summary_get` (the second one after `away_seen`) are what the window needs: every field there,
+// the second look recorded and never backwards, at most five rows with a folder name and never a path, and a non-empty
+// list of what cannot be observed (Codex gives no blocks, so that must be said).
+const AWAY_KEYS = ['since', 'now', 'firstRun', 'observed', 'partial', 'observedFrom', 'rows', 'more', 'notObserved'];
+const AWAY_KINDS = ['red', 'blocked', 'finished'];
+const AWAY_WHAT = ['blocked', 'loops', 'quota'];
+export function awayVerdict(first, second) {
+  const isObject = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
+  if (!isObject(first) || !isObject(second)) return { ok: false, detail: 'respuesta que no es un objeto' };
+  for (const [name, answer] of [['primera', first], ['segunda', second]]) {
+    const missing = AWAY_KEYS.filter(key => !(key in answer));
+    if (missing.length > 0) return { ok: false, detail: `falta en la ${name} respuesta: ${missing.join(', ')}` };
+  }
+  if (second.firstRun !== false) return { ok: false, detail: 'tras away_seen sigue siendo la primera vez' };
+  if (typeof second.since !== 'number') return { ok: false, detail: 'la segunda respuesta no dice desde cuando' };
+  if (typeof first.since === 'number' && second.since < first.since) return { ok: false, detail: `la ultima mirada retrocedio (${first.since} -> ${second.since})` };
+  if (!Array.isArray(second.rows) || second.rows.length > 5) return { ok: false, detail: `filas: ${Array.isArray(second.rows) ? second.rows.length : 'no es una lista'} (maximo 5)` };
+  for (const row of second.rows) {
+    if (!isObject(row) || !AWAY_KINDS.includes(row.kind)) return { ok: false, detail: 'fila con tipo desconocido' };
+    if (/[\\/:]/.test(String(row.folder ?? ''))) return { ok: false, detail: `la carpeta parece una ruta: ${row.folder}` };
+  }
+  if (typeof second.now !== 'number' || typeof second.observedFrom !== 'number' || second.observedFrom > second.now) return { ok: false, detail: 'observedFrom posterior a now' };
+  const lines = second.notObserved;
+  if (!Array.isArray(lines) || lines.length === 0) return { ok: false, detail: 'no dice que no puede observar (Codex no da bloqueos)' };
+  for (const line of lines) {
+    if (!isObject(line) || !AWAY_WHAT.includes(line.what) || !Array.isArray(line.agents) || line.agents.length === 0 || !line.agents.every(a => typeof a === 'string' && a.trim())) {
+      return { ok: false, detail: 'linea de no observado mal formada' };
+    }
+  }
+  return { ok: true, detail: `${second.rows.length} filas, desde ${second.since}, ${lines.length} avisos de no observado` };
+}
+
 // Whether the `notification_sent` rows of the audit log ({execution_status, payload}) show exactly one good toast: sent, with
 // the fixed text, and with nothing of the command or the path anywhere in the row.
 export function toastVerdict(rows) {

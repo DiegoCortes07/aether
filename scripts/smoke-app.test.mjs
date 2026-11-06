@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { join, sep } from 'node:path';
 import {
-  OFFLINE_VAR, PORT, SMOKE_SESSION_ID, SMOKE_PAIRS, TOOL_USE_ID, syntheticEnv, claudeTranscript, transcriptPath, diffSnapshots, descendants, decide, exitCode, visibleTauriWindow, idleQuitAllowed, permissionRequestPayload, toastVerdict, BLOCK_MS, cspViolations, TOAST_SESSION_ID, TOAST_CWD, TOAST_SECRET_COMMAND, TOAST_TITLE, TOAST_BODY, cpuPercent, descendantPids, parseSeconds,
+  OFFLINE_VAR, PORT, SMOKE_SESSION_ID, SMOKE_PAIRS, TOOL_USE_ID, syntheticEnv, claudeTranscript, transcriptPath, diffSnapshots, descendants, decide, exitCode, visibleTauriWindow, idleQuitAllowed, permissionRequestPayload, toastVerdict, awayVerdict, BLOCK_MS, cspViolations, TOAST_SESSION_ID, TOAST_CWD, TOAST_SECRET_COMMAND, TOAST_TITLE, TOAST_BODY, cpuPercent, descendantPids, parseSeconds,
 } from './smoke-app.lib.mjs';
 
 test('constants match the collector port and the offline switch', () => {
@@ -488,4 +488,71 @@ test('cspViolations also reports the eval wording', () => {
   assert.equal(cspViolations([m]).length, 1);
   const wasm = "Refused to compile or instantiate WebAssembly module because 'wasm-unsafe-eval' is not an allowed source of script in the following Content Security Policy directive: \"script-src 'self'\".";
   assert.equal(cspViolations([wasm]).length, 1);
+});
+
+// ---- awayVerdict ----
+const awayAnswer = (extra = {}) => ({
+  since: 1_000, now: 90_000, firstRun: false, observed: true, partial: true, observedFrom: 50_000,
+  rows: [{ id: 'blocked:s1', kind: 'blocked', ts: 60_000, agent: 'claude', folder: 'toastproj', subject: 'Bash', count: null, files: null, turns: null, resolved: false, fromStorage: false }],
+  more: 0, notObserved: [{ what: 'blocked', agents: ['Codex'] }, { what: 'quota', agents: ['OpenCode'] }], ...extra,
+});
+
+test('awayVerdict accepts a well-formed pair of answers where the second look moved forward', () => {
+  const v = awayVerdict(awayAnswer({ since: 1_000 }), awayAnswer({ since: 80_000 }));
+  assert.equal(v.ok, true, v.detail);
+  assert.equal(awayVerdict(awayAnswer({ since: 5_000 }), awayAnswer({ since: 5_000 })).ok, true, 'the same instant is not backwards');
+  assert.equal(awayVerdict(awayAnswer({ since: null, firstRun: true }), awayAnswer({ since: 80_000 })).ok, true, 'a first answer may be the first run');
+  assert.equal(awayVerdict(awayAnswer({ rows: [], more: 0 }), awayAnswer({ rows: [] })).ok, true, 'no rows is fine when nothing happened');
+});
+
+test('awayVerdict rejects answers that are not objects or miss a field', () => {
+  for (const bad of [null, undefined, 'x', 7, [], {}]) {
+    assert.equal(awayVerdict(bad, awayAnswer()).ok, false, JSON.stringify(bad));
+    assert.equal(awayVerdict(awayAnswer(), bad).ok, false, JSON.stringify(bad));
+  }
+  for (const key of ['since', 'now', 'firstRun', 'observed', 'partial', 'observedFrom', 'rows', 'more', 'notObserved']) {
+    const answer = awayAnswer();
+    delete answer[key];
+    assert.equal(awayVerdict(awayAnswer(), answer).ok, false, `${key} missing in the second answer`);
+  }
+});
+
+test('awayVerdict rejects a second answer that is still the first run or looks backwards', () => {
+  assert.equal(awayVerdict(awayAnswer(), awayAnswer({ firstRun: true, since: null })).ok, false, 'the look was recorded, so it is not the first run');
+  assert.equal(awayVerdict(awayAnswer(), awayAnswer({ firstRun: true, since: 80_000 })).ok, false, 'a first run cannot come with a recorded look');
+  assert.equal(awayVerdict(awayAnswer(), awayAnswer({ firstRun: 'no' })).ok, false, 'only a real false counts');
+  assert.equal(awayVerdict(awayAnswer({ since: 80_000 }), awayAnswer({ since: 79_999 })).ok, false, 'never backwards');
+});
+
+test('awayVerdict rejects too many rows, a leaked path, junk kinds and an impossible clock', () => {
+  const rows = Array.from({ length: 6 }, (_, i) => ({ id: `r${i}`, kind: 'red', folder: 'p' }));
+  assert.equal(awayVerdict(awayAnswer(), awayAnswer({ rows })).ok, false, 'six rows');
+  for (const folder of ['C:\\Users\\x\\proj', 'a/b', 'c:proj']) {
+    const leak = awayAnswer({ rows: [{ id: 'r', kind: 'red', folder }] });
+    assert.equal(awayVerdict(awayAnswer(), leak).ok, false, folder);
+  }
+  assert.equal(awayVerdict(awayAnswer(), awayAnswer({ rows: [{ id: 'r', kind: 'weird', folder: 'p' }] })).ok, false);
+  assert.equal(awayVerdict(awayAnswer(), awayAnswer({ rows: [null] })).ok, false);
+  assert.equal(awayVerdict(awayAnswer(), awayAnswer({ observedFrom: 90_001 })).ok, false, 'watching since the future');
+});
+
+test('awayVerdict rejects an empty or malformed list of what could not be observed', () => {
+  assert.equal(awayVerdict(awayAnswer(), awayAnswer({ notObserved: [] })).ok, false, 'Codex gives no blocks: it must be said');
+  assert.equal(awayVerdict(awayAnswer(), awayAnswer({ notObserved: [{ what: 'blocked', agents: [] }] })).ok, false);
+  assert.equal(awayVerdict(awayAnswer(), awayAnswer({ notObserved: [{ what: 'other', agents: ['Codex'] }] })).ok, false);
+  assert.equal(awayVerdict(awayAnswer(), awayAnswer({ notObserved: [{ what: 'blocked', agents: [3] }] })).ok, false);
+});
+
+test('awayVerdict rejects fields of the wrong type instead of trusting or crashing on them', () => {
+  for (const since of [null, 'yesterday', undefined, '5']) {
+    assert.equal(awayVerdict(awayAnswer(), awayAnswer({ since })).ok, false, `since ${since}`);
+  }
+  for (const rows of [null, {}, 5, 'abc']) {
+    assert.equal(awayVerdict(awayAnswer(), awayAnswer({ rows })).ok, false, `rows ${JSON.stringify(rows)}`);
+  }
+  for (const now of ['abc', null, undefined, {}]) {
+    assert.equal(awayVerdict(awayAnswer(), awayAnswer({ now })).ok, false, `now ${now}`);
+  }
+  const backslash = awayAnswer({ rows: [{ id: 'r', kind: 'red', folder: 'a\\b' }] });
+  assert.equal(awayVerdict(awayAnswer(), backslash).ok, false, 'a backslash alone makes it a path');
 });

@@ -8,7 +8,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
-  PORT, TOOL_USE_ID, SMOKE_SESSION_ID, SMOKE_PAIRS, descendants, descendantPids, visibleTauriWindow, idleQuitAllowed, permissionRequestPayload, toastVerdict, BLOCK_MS, cspViolations, cpuPercent, parseSeconds, syntheticEnv, claudeTranscript, transcriptPath, diffSnapshots, decide, exitCode,
+  PORT, TOOL_USE_ID, SMOKE_SESSION_ID, SMOKE_PAIRS, descendants, descendantPids, visibleTauriWindow, idleQuitAllowed, permissionRequestPayload, toastVerdict, awayVerdict, BLOCK_MS, cspViolations, cpuPercent, parseSeconds, syntheticEnv, claudeTranscript, transcriptPath, diffSnapshots, decide, exitCode,
 } from './smoke-app.lib.mjs';
 
 const REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -366,6 +366,37 @@ async function pageCspViolations(port) {
   } catch { return null; }
 }
 
+// What the page gets from the two "while you were away" commands: a summary, a look recorded, a summary again. Null when the
+// page cannot be asked.
+const AWAY_PROBE = `(async () => {
+  try {
+    const invoke = window.__TAURI__.core.invoke;
+    const first = await invoke('away_summary_get');
+    await invoke('away_seen');
+    const second = await invoke('away_summary_get');
+    return JSON.stringify({ first, second });
+  } catch (e) { return 'error:' + (e && e.name); }
+})()`;
+
+async function pageAway(port) {
+  try {
+    const targets = await (await fetch(`http://127.0.0.1:${port}/json`, { signal: AbortSignal.timeout(5000) })).json();
+    const page = targets.find(t => t.type === 'page');
+    if (!page) return null;
+    const ws = new WebSocket(page.webSocketDebuggerUrl);
+    await new Promise((resolve, reject) => { ws.onopen = resolve; ws.onerror = reject; setTimeout(() => reject(new Error('timeout')), 5000); });
+    const answer = await new Promise((resolve, reject) => {
+      ws.onmessage = (m) => { const d = JSON.parse(m.data); if (d.id === 1) resolve(d.result); };
+      ws.send(JSON.stringify({ id: 1, method: 'Runtime.evaluate', params: { expression: AWAY_PROBE, returnByValue: true, awaitPromise: true } }));
+      setTimeout(() => reject(new Error('timeout')), 8000);
+    });
+    ws.close();
+    const value = answer?.result?.value;
+    if (typeof value !== 'string' || value.startsWith('error:')) return { error: String(value ?? 'sin respuesta') };
+    return JSON.parse(value);
+  } catch { return null; }
+}
+
 // A free loopback port.
 function freePort() {
   return new Promise((resolve, reject) => {
@@ -399,6 +430,9 @@ async function residentChecks({ child, env, root, alive, waitExit, debugPort, to
   const csp = await pageCspViolations(debugPort);
   const cspOk = csp === null || csp.probe !== 'ok' ? null : csp.violations.length === 0;
   record('csp-clean', cspOk, csp === null ? 'la pagina no respondio' : csp.probe !== 'ok' ? `la sonda no se completo (${csp.probe})` : cspOk ? 'ninguna violacion (vista AETHER y terminal xterm abiertas)' : csp.violations.join(' | '));
+  const away = await pageAway(debugPort);
+  const awayResult = away === null ? null : away.error ? { ok: false, detail: `la sonda fallo (${away.error})` } : awayVerdict(away.first, away.second);
+  record('away-summary', awayResult === null ? null : awayResult.ok, awayResult === null ? 'la pagina no respondio' : awayResult.detail);
   const close = powershell(`(Get-Process -Id ${child.pid}).CloseMainWindow()`, process.env);
   if ((close.stdout || '').trim() !== 'True') {
     record('close-to-tray', null, 'sin ventana principal que cerrar: no verificable');
