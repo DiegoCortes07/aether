@@ -12,6 +12,18 @@
 //! some other repository.
 use std::path::{Path, PathBuf};
 
+/// Pins git for a folder we do not trust: nothing from `GIT_*` in our own environment, and command-line level settings
+/// (they beat the repository's own) with no hooks, no fsmonitor program and no custom ssh command. One source of truth for
+/// every place that runs git on a user folder (`SystemRunner`, the verification reader).
+pub(crate) fn pin_git_env(cmd: &mut std::process::Command) {
+    for var in ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR", "GIT_OBJECT_DIRECTORY"] { cmd.env_remove(var); }
+    cmd.env("GIT_NO_REPLACE_OBJECTS", "1").env("GIT_NO_LAZY_FETCH", "1");
+    cmd.env("GIT_CONFIG_COUNT", "3")
+        .env("GIT_CONFIG_KEY_0", "core.hooksPath").env("GIT_CONFIG_VALUE_0", null_device())
+        .env("GIT_CONFIG_KEY_1", "core.fsmonitor").env("GIT_CONFIG_VALUE_1", "false")
+        .env("GIT_CONFIG_KEY_2", "core.sshCommand").env("GIT_CONFIG_VALUE_2", "ssh");
+}
+
 /// Runs a program in a folder and returns (exit code, stdout+stderr).
 pub trait Runner: Send + Sync {
     fn run(&self, program: &str, args: &[String], cwd: &Path) -> Result<(i32, String), String>;
@@ -32,13 +44,7 @@ impl Runner for SystemRunner {
         use std::sync::{Arc, Mutex};
         let mut cmd = Command::new(program);
         cmd.args(args).current_dir(cwd).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
-        for var in ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR", "GIT_OBJECT_DIRECTORY"] { cmd.env_remove(var); }
-        // Command-line level settings beat the repository's own: no hooks and no fsmonitor program from the folder.
-        cmd.env("GIT_NO_REPLACE_OBJECTS", "1").env("GIT_NO_LAZY_FETCH", "1");
-        cmd.env("GIT_CONFIG_COUNT", "3")
-            .env("GIT_CONFIG_KEY_0", "core.hooksPath").env("GIT_CONFIG_VALUE_0", null_device())
-            .env("GIT_CONFIG_KEY_1", "core.fsmonitor").env("GIT_CONFIG_VALUE_1", "false")
-            .env("GIT_CONFIG_KEY_2", "core.sshCommand").env("GIT_CONFIG_VALUE_2", "ssh");
+        pin_git_env(&mut cmd);
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;
@@ -91,7 +97,7 @@ impl Runner for SystemRunner {
 }
 
 /// Ends the program and everything it started.
-fn kill_tree(child: &mut std::process::Child) {
+pub(crate) fn kill_tree(child: &mut std::process::Child) {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;

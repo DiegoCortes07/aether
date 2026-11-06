@@ -225,3 +225,318 @@ fn the_master_switch_turns_every_autonomy_off_and_a_damaged_value_reads_as_all_o
     m.conn.lock().unwrap().execute("UPDATE jarvis_settings SET value = '{\"enabled\":true}'", []).unwrap();
     assert_eq!(m.settings(), AutonomySettings { enabled: true, ..Default::default() });
 }
+
+#[test]
+fn the_engine_is_automatic_with_a_fallback_until_chosen_and_the_choice_survives_restarts_and_is_audited() {
+    let dir = scratch("engine");
+    let path = dir.join(DB_FILE);
+    {
+        let m = Memory::open(&path).unwrap();
+        assert_eq!(m.engine_settings(), EngineSettings { engine: "auto".into(), fallback: true });
+        let chosen = EngineSettings { engine: "deepseek".into(), fallback: false };
+        m.set_engine_settings(&chosen, 7_000).unwrap();
+        assert_eq!(m.engine_settings(), chosen);
+        let audit = m.audit_list(5);
+        assert_eq!((audit.len(), audit[0].action_kind.as_str(), audit[0].approved_by_user, audit[0].execution_status.as_str()), (1, "engine_settings", true, "ok"));
+        assert!(audit[0].payload.contains("\"engine\":\"deepseek\"") && audit[0].payload.contains("\"fallback\":false"));
+        m.clear().unwrap();
+        assert_eq!(m.engine_settings(), chosen, "resetting the memory does not change the engine");
+    }
+    let m = Memory::open(&path).unwrap();
+    assert_eq!(m.engine_settings().engine, "deepseek");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn an_unknown_engine_is_refused_and_changes_nothing() {
+    let m = Memory::open_in_memory().unwrap();
+    let agy = EngineSettings { engine: "agy".into(), fallback: true };
+    m.set_engine_settings(&agy, 1).unwrap();
+    for bad in ["", "gpt", "DeepSeek", "agy ", "auto;drop table"] {
+        assert!(m.set_engine_settings(&EngineSettings { engine: bad.into(), fallback: false }, 2).is_err(), "{bad:?}");
+    }
+    assert_eq!(m.engine_settings(), agy);
+    assert_eq!(m.audit_list(10).len(), 1, "a refused change is not logged as a change");
+}
+
+#[test]
+fn a_damaged_engine_value_reads_as_the_default_and_the_two_settings_do_not_touch_each_other() {
+    let m = Memory::open_in_memory().unwrap();
+    for junk in ["not json", "{\"engine\":\"made-up\",\"fallback\":true}", "[]", "null"] {
+        m.conn.lock().unwrap().execute("INSERT OR REPLACE INTO jarvis_settings VALUES ('engine', ?1)", [junk]).unwrap();
+        assert_eq!(m.engine_settings(), EngineSettings::default(), "{junk}");
+    }
+    let on = AutonomySettings { enabled: true, auto_message: true, ..Default::default() };
+    m.set_settings(&on, 1).unwrap();
+    m.set_engine_settings(&EngineSettings { engine: "agy".into(), fallback: false }, 2).unwrap();
+    assert_eq!(m.settings(), on, "choosing an engine leaves the autonomy switches alone");
+    m.set_settings(&AutonomySettings::default(), 3).unwrap();
+    assert_eq!(m.engine_settings().engine, "agy", "and the other way round");
+}
+
+#[test]
+fn a_partial_engine_value_fills_in_the_defaults() {
+    let m = Memory::open_in_memory().unwrap();
+    m.conn.lock().unwrap().execute("INSERT OR REPLACE INTO jarvis_settings VALUES ('engine', '{\"engine\":\"agy\"}')", []).unwrap();
+    assert_eq!(m.engine_settings(), EngineSettings { engine: "agy".into(), fallback: true });
+}
+
+#[test]
+fn residency_stays_in_the_tray_and_starts_with_the_user_only_when_asked_by_default() {
+    let m = Memory::open_in_memory().unwrap();
+    assert_eq!(m.residency_settings(), ResidencySettings { close_to_tray: true, autostart: false });
+    assert_eq!(m.residency_settings(), ResidencySettings::default());
+    assert!(m.audit_list(5).is_empty(), "reading the defaults logs nothing");
+}
+
+#[test]
+fn residency_saved_values_are_read_back_and_every_save_is_one_audit_row_that_leaves_the_other_settings_alone() {
+    let m = Memory::open_in_memory().unwrap();
+    let on = AutonomySettings { enabled: true, auto_message: true, ..Default::default() };
+    let engine = EngineSettings { engine: "agy".into(), fallback: false };
+    m.set_settings(&on, 1).unwrap();
+    m.set_engine_settings(&engine, 2).unwrap();
+    let base = m.audit_list(50).len();
+    let residency_rows = |m: &Memory| m.audit_list(50).into_iter().filter(|a| a.action_kind == "residency_settings").collect::<Vec<_>>();
+
+    let first = ResidencySettings { close_to_tray: false, autostart: true };
+    m.set_residency_settings(&first, 3_000).unwrap();
+    assert_eq!(m.residency_settings(), first);
+    let rows = residency_rows(&m);
+    assert_eq!(rows.len(), 1);
+    assert_eq!((rows[0].approved_by_user, rows[0].execution_status.as_str(), rows[0].target_session.as_deref()), (true, "ok", None));
+    assert!(rows[0].payload.contains("\"closeToTray\":false") && rows[0].payload.contains("\"autostart\":true"));
+    assert_eq!(m.audit_list(50).len(), base + 1);
+
+    let second = ResidencySettings { close_to_tray: true, autostart: true };
+    m.set_residency_settings(&second, 4_000).unwrap();
+    assert_eq!(m.residency_settings(), second);
+    assert_eq!(residency_rows(&m).len(), 2, "each save is its own row");
+    assert_eq!(m.audit_list(50).len(), base + 2);
+
+    assert_eq!(m.settings(), on, "residency leaves the autonomy switches alone");
+    assert_eq!(m.engine_settings(), engine, "and the engine choice");
+    m.set_settings(&AutonomySettings::default(), 5_000).unwrap();
+    m.set_engine_settings(&EngineSettings::default(), 6_000).unwrap();
+    assert_eq!(m.residency_settings(), second, "and the other way round");
+}
+
+#[test]
+fn residency_unreadable_stored_values_read_as_the_defaults() {
+    let m = Memory::open_in_memory().unwrap();
+    for junk in ["not json", "[]", "null", "\"text\"", "{\"closeToTray\":\"yes\"}"] {
+        m.conn.lock().unwrap().execute("INSERT OR REPLACE INTO jarvis_settings VALUES ('residency', ?1)", [junk]).unwrap();
+        assert_eq!(m.residency_settings(), ResidencySettings::default(), "{junk}");
+    }
+}
+
+#[test]
+fn residency_a_partial_stored_value_fills_in_the_defaults() {
+    let m = Memory::open_in_memory().unwrap();
+    m.conn.lock().unwrap().execute("INSERT OR REPLACE INTO jarvis_settings VALUES ('residency', '{\"autostart\":true}')", []).unwrap();
+    assert_eq!(m.residency_settings(), ResidencySettings { close_to_tray: true, autostart: true });
+}
+
+#[test]
+fn residency_survives_reopening_the_database_file_and_a_memory_reset() {
+    let dir = scratch("residency");
+    let path = dir.join(DB_FILE);
+    let chosen = ResidencySettings { close_to_tray: false, autostart: true };
+    {
+        let m = Memory::open(&path).unwrap();
+        m.set_residency_settings(&chosen, 9_000).unwrap();
+        m.clear().unwrap();
+        assert_eq!(m.residency_settings(), chosen, "resetting the memory does not change residency");
+    }
+    let m = Memory::open(&path).unwrap();
+    assert_eq!(m.residency_settings(), chosen);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn notify_is_on_with_six_toasts_an_hour_by_default() {
+    let m = Memory::open_in_memory().unwrap();
+    assert_eq!(m.notify_settings(), NotifySettings { enabled: true, per_hour: 6 });
+    assert_eq!(m.notify_settings(), NotifySettings::default());
+    assert!(m.audit_list(5).is_empty(), "reading the defaults logs nothing");
+}
+
+#[test]
+fn notify_saved_values_are_read_back_and_every_save_is_one_audit_row_that_leaves_the_other_settings_alone() {
+    let m = Memory::open_in_memory().unwrap();
+    let on = AutonomySettings { enabled: true, auto_message: true, ..Default::default() };
+    let engine = EngineSettings { engine: "agy".into(), fallback: false };
+    let residency = ResidencySettings { close_to_tray: false, autostart: true };
+    m.set_settings(&on, 1).unwrap();
+    m.set_engine_settings(&engine, 2).unwrap();
+    m.set_residency_settings(&residency, 3).unwrap();
+    let base = m.audit_list(50).len();
+    let notify_rows = |m: &Memory| m.audit_list(50).into_iter().filter(|a| a.action_kind == "notify_settings").collect::<Vec<_>>();
+
+    let first = NotifySettings { enabled: false, per_hour: 3 };
+    m.set_notify_settings(&first, 3_000).unwrap();
+    assert_eq!(m.notify_settings(), first);
+    let rows = notify_rows(&m);
+    assert_eq!(rows.len(), 1);
+    assert_eq!((rows[0].approved_by_user, rows[0].execution_status.as_str(), rows[0].target_session.as_deref()), (true, "ok", None));
+    assert!(rows[0].payload.contains("\"enabled\":false") && rows[0].payload.contains("\"perHour\":3"));
+    assert_eq!(m.audit_list(50).len(), base + 1);
+
+    let second = NotifySettings { enabled: true, per_hour: 10 };
+    m.set_notify_settings(&second, 4_000).unwrap();
+    assert_eq!(m.notify_settings(), second);
+    assert_eq!(notify_rows(&m).len(), 2, "each save is its own row");
+    assert_eq!(m.audit_list(50).len(), base + 2);
+
+    assert_eq!(m.settings(), on, "notify leaves the autonomy switches alone");
+    assert_eq!(m.engine_settings(), engine, "and the engine choice");
+    assert_eq!(m.residency_settings(), residency, "and residency");
+    m.set_settings(&AutonomySettings::default(), 5_000).unwrap();
+    m.set_engine_settings(&EngineSettings::default(), 6_000).unwrap();
+    m.set_residency_settings(&ResidencySettings::default(), 7_000).unwrap();
+    assert_eq!(m.notify_settings(), second, "and the other way round");
+}
+
+#[test]
+fn notify_per_hour_is_stored_within_one_to_sixty_and_the_audit_row_holds_the_same_values() {
+    let m = Memory::open_in_memory().unwrap();
+    let stored = |m: &Memory| m.conn.lock().unwrap().query_row("SELECT value FROM jarvis_settings WHERE key = 'notify'", [], |r| r.get::<_, String>(0)).unwrap();
+    for (step, (asked, kept)) in [(0u32, 1u32), (1, 1), (60, 60), (1000, 60)].into_iter().enumerate() {
+        m.set_notify_settings(&NotifySettings { enabled: false, per_hour: asked }, 100 + step as u64).unwrap();
+        assert_eq!(m.notify_settings(), NotifySettings { enabled: false, per_hour: kept }, "{asked}");
+        let raw = stored(&m);
+        assert!(raw.contains(&format!("\"perHour\":{kept}")), "{asked}: {raw}");
+        let rows = m.audit_list(50).into_iter().filter(|a| a.action_kind == "notify_settings").collect::<Vec<_>>();
+        assert_eq!(rows[0].payload, raw, "{asked}: the newest audit row holds the sanitized JSON");
+    }
+    assert_eq!(NotifySettings { enabled: true, per_hour: 0 }.sanitized(), NotifySettings { enabled: true, per_hour: 1 });
+    assert_eq!(NotifySettings { enabled: false, per_hour: 1000 }.sanitized(), NotifySettings { enabled: false, per_hour: 60 });
+    assert_eq!(NotifySettings { enabled: true, per_hour: 7 }.sanitized(), NotifySettings { enabled: true, per_hour: 7 });
+
+    m.conn.lock().unwrap().execute("INSERT OR REPLACE INTO jarvis_settings VALUES ('notify', '{\"perHour\":1000}')", []).unwrap();
+    assert_eq!(m.notify_settings().per_hour, 60, "an out-of-range stored value is clamped on read");
+}
+
+#[test]
+fn notify_unreadable_stored_values_read_as_the_defaults() {
+    let m = Memory::open_in_memory().unwrap();
+    for junk in ["not json", "[]", "null", "\"text\"", "{\"enabled\":\"yes\"}", "{\"perHour\":\"many\"}", "{\"perHour\":-2}"] {
+        m.conn.lock().unwrap().execute("INSERT OR REPLACE INTO jarvis_settings VALUES ('notify', ?1)", [junk]).unwrap();
+        assert_eq!(m.notify_settings(), NotifySettings::default(), "{junk}");
+    }
+}
+
+#[test]
+fn notify_a_partial_stored_value_fills_in_the_defaults() {
+    let m = Memory::open_in_memory().unwrap();
+    m.conn.lock().unwrap().execute("INSERT OR REPLACE INTO jarvis_settings VALUES ('notify', '{\"perHour\":3}')", []).unwrap();
+    assert_eq!(m.notify_settings(), NotifySettings { enabled: true, per_hour: 3 });
+}
+
+#[test]
+fn notify_survives_reopening_the_database_file_and_a_memory_reset() {
+    let dir = scratch("notify");
+    let path = dir.join(DB_FILE);
+    let chosen = NotifySettings { enabled: false, per_hour: 12 };
+    {
+        let m = Memory::open(&path).unwrap();
+        m.set_notify_settings(&chosen, 9_000).unwrap();
+        m.clear().unwrap();
+        assert_eq!(m.notify_settings(), chosen, "resetting the memory does not change notifications");
+    }
+    let m = Memory::open(&path).unwrap();
+    assert_eq!(m.notify_settings(), chosen);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+// ---- the last time the window was looked at, and the sessions that closed while nobody watched --------------
+
+fn close_session(m: &Memory, session: &str, parent: Option<&str>, ts: u64) {
+    let mut start = ev(session, Some("C:/w/Alpha"), Kind::SessionStart, ts - 10);
+    start.parent_session_id = parent.map(str::to_owned);
+    m.observe(&start);
+    let mut end = ev(session, Some("C:/w/Alpha"), Kind::SessionEnd, ts);
+    end.parent_session_id = parent.map(str::to_owned);
+    m.observe(&end);
+}
+
+#[test]
+fn nothing_is_known_about_the_last_look_until_one_is_recorded_and_it_never_moves_backwards() {
+    let m = Memory::open_in_memory().unwrap();
+    assert_eq!(m.last_seen(), None, "never looked: not zero");
+    m.set_last_seen(5_000).unwrap();
+    assert_eq!(m.last_seen(), Some(5_000));
+    m.set_last_seen(9_000).unwrap();
+    assert_eq!(m.last_seen(), Some(9_000));
+    m.set_last_seen(2_000).unwrap();
+    assert_eq!(m.last_seen(), Some(9_000), "an older look never rewinds it");
+    m.set_last_seen(9_000).unwrap();
+    assert_eq!(m.last_seen(), Some(9_000));
+}
+
+#[test]
+fn recording_the_last_look_leaves_the_audit_log_and_every_setting_alone_and_survives_a_reopen() {
+    let dir = scratch("last-seen");
+    let path = dir.join("memory.db");
+    let on = AutonomySettings { enabled: true, ..Default::default() };
+    {
+        let m = Memory::open(&path).unwrap();
+        m.set_settings(&on, 1_000).unwrap();
+        let before = m.audit_list(50).len();
+        m.set_last_seen(7_000).unwrap();
+        assert_eq!(m.audit_list(50).len(), before, "a look is not a decision the user made");
+        assert_eq!(m.settings(), on);
+        assert_eq!(m.notify_settings(), NotifySettings::default());
+    }
+    let m = Memory::open(&path).unwrap();
+    assert_eq!(m.last_seen(), Some(7_000));
+    m.clear().unwrap();
+    assert_eq!(m.last_seen(), Some(7_000), "wiping the memory does not make you look again");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn an_unreadable_stored_last_look_is_treated_as_never_looked() {
+    let m = Memory::open_in_memory().unwrap();
+    for junk in ["", "abc", "-5", "1.5", "99999999999999999999999"] {
+        m.conn.lock().unwrap().execute("INSERT OR REPLACE INTO jarvis_settings (key, value) VALUES ('away_last_seen', ?1)", [junk]).unwrap();
+        assert_eq!(m.last_seen(), None, "{junk:?}");
+    }
+    m.set_last_seen(3_000).unwrap();
+    assert_eq!(m.last_seen(), Some(3_000), "a good value replaces the junk");
+}
+
+#[test]
+fn closed_root_sessions_between_two_instants_come_back_newest_first_and_nothing_else() {
+    let m = Memory::open_in_memory().unwrap();
+    close_session(&m, "before", None, 1_000);
+    close_session(&m, "edge-low", None, 2_000);
+    close_session(&m, "a", None, 3_000);
+    close_session(&m, "b", None, 4_000);
+    close_session(&m, "edge-high", None, 5_000);
+    close_session(&m, "after", None, 6_000);
+    close_session(&m, "child", Some("a"), 3_500);
+    m.observe(&ev("idle", Some("C:/w/Alpha"), Kind::TurnEnd, 3_200));
+    let got: Vec<String> = m.closed_roots_between(2_000, 5_000).into_iter().map(|r| r.session_id).collect();
+    assert_eq!(got, vec!["edge-high", "b", "a"], "after the first instant, up to the second, roots only, closed only");
+    assert!(m.closed_roots_between(5_000, 2_000).is_empty(), "an upside-down range is empty");
+    assert!(m.closed_roots_between(0, 0).is_empty());
+}
+
+#[test]
+fn closed_roots_carry_the_turns_and_modified_files_and_are_capped() {
+    let m = Memory::open_in_memory().unwrap();
+    m.observe(&ev("s1", Some("C:/w/Alpha"), Kind::SessionStart, 100));
+    m.observe(&edit("s1", "C:/w/Alpha", "src/lib.rs (+1/-0)", 150));
+    m.observe(&ev("s1", Some("C:/w/Alpha"), Kind::TurnEnd, 200));
+    m.observe(&ev("s1", Some("C:/w/Alpha"), Kind::SessionEnd, 300));
+    let got = m.closed_roots_between(0, 1_000);
+    assert_eq!(got.len(), 1);
+    assert_eq!((got[0].turn_count, got[0].closed_at, got[0].project.as_deref()), (1, Some(300), Some("c:/w/alpha")));
+    assert_eq!(got[0].touched_files.iter().filter(|f| f.kind == "modified").count(), 1);
+    for i in 0..80u64 {
+        close_session(&m, &format!("many{i}"), None, 2_000 + i);
+    }
+    assert_eq!(m.closed_roots_between(0, 10_000).len(), 50, "never an unbounded list");
+    assert_eq!(m.closed_roots_between(0, 10_000)[0].session_id, "many79", "the newest are the ones kept");
+}

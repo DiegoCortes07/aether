@@ -206,10 +206,23 @@
         renderChips();
         addMessage('aether', danger ? `⚠ ${e.what}` : `¿${e.what}?`, danger ? 'confirm-danger' : 'confirm');
         if (!danger) renderQuick();
+      } else if (e.type === 'engine') {
+        onEngine(e);
       } else if (e.type === 'cleared') {
         endConfirm();
         s.thread = []; s.openTurns.clear(); s.openSteps.clear(); renderThread(); setSub('');
       }
+    }
+
+    /** Which engine answers, in the header; and, when the answer came from the other one, a line saying so. */
+    function onEngine(e) {
+      const name = Settings ? Settings.engineName(e.engine) : '';
+      if (!name || !ui.engine) return;
+      const hop = !!(Settings && Settings.engineName(e.fellBackFrom));
+      ui.engine.textContent = `Motor: ${name}${hop ? ' (respaldo)' : ''}`;
+      ui.engine.hidden = false;
+      const notice = Settings ? Settings.hopNotice(e) : '';
+      if (notice) addMessage('aether', notice, 'note');
     }
 
     // "Sí" / "No" are only shortcuts for typing the same word; the answer is read by Rust from the text.
@@ -550,6 +563,8 @@
         ui.canvas.addEventListener('click', onCanvasClick);
         ui.ctx = ui.canvas.getContext ? ui.canvas.getContext('2d') : null;
         ui.status = el('div', 'ae-status'); ui.status.setAttribute('aria-live', 'polite');
+        ui.engine = el('div', 'ae-engine'); ui.engine.hidden = true;
+        ui.engine.setAttribute('title', 'El motor que respondió por última vez; se cambia en Ajustes');
         ui.summary = el('div', 'ae-summary');
         ui.usage = el('div', 'ae-usage-slot');
         ui.stop = button('btn ae-stop', 'Parar todo', stopAll);
@@ -603,7 +618,7 @@
         ui.chips.addEventListener('focusin', (e) => { const k = e && e.target && e.target.dataset && e.target.dataset.chip; s.chipFocus = k || null; });
         ui.chips.addEventListener('focusout', () => { s.chipFocus = null; });
         const bar = el('div', 'ae-bar'); bar.append(prompt, ui.input, ui.mic, ui.mute, ui.send);
-        const brand = el('div', 'ae-brand'); brand.append(el('span', 'ae-logo', 'AETHER'), ui.status);
+        const brand = el('div', 'ae-brand'); brand.append(el('span', 'ae-logo', 'AETHER'), ui.status, ui.engine);
         const head = el('div', 'ae-head'); head.append(brand, ui.usage, ui.summary, ui.history, ui.gear, ui.stop);
         ui.head = head;
         // a window resize can wrap the usage strip onto a second line: re-measure whenever the header changes size

@@ -46,40 +46,51 @@ class Node {
 }
 
 /**
- * opts: { events, view = 'thread', now, store, spend, balance, usage, aether, commands }. `usage` answers get_usage; `aether: true` stands in for the AETHER canvas view and exposes the deps app.js gives it (`app.aetherDeps.getUsage()` is the header strip). `commands[name](args)` answers other Tauri commands; `calls` records every one. Returns the DOM root of the view and helpers.
+ * opts: { events, view = 'thread', now, store, spend, balance, usage, aether, commands, verifyReceipt = true, tauri = true } (the last two false leave out ui/verify-receipt.js or the Tauri bridge). `usage` answers get_usage; `aether: true` stands in for the AETHER canvas view and exposes the deps app.js gives it (`app.aetherDeps.getUsage()` is the header strip). `commands[name](args)` answers other Tauri commands; `calls` records every one. Returns the DOM root of the view and helpers.
  * `emit` feeds a live agent event; `flush` runs the timers the app scheduled.
  */
-async function startApp({ events = [], view = 'thread', now = Date.now(), store = {}, spend = null, balance = null, usage = [], aether = false, commands = {} } = {}) {
+async function startApp({ events = [], view = 'thread', now = Date.now(), store = {}, spend = null, balance = null, usage = [], aether = false, commands = {}, verifyReceipt = true, tauri = true } = {}) {
   const calls = [];
   const captured = {};
-  const ids = Object.fromEntries(['view', 'usage', 'usage-pop', 'theme', 'pause', 'clear', 'collector'].map((id) => [id, new Node()]));
+  const ids = Object.fromEntries(['view', 'usage', 'usage-pop', 'theme', 'pause', 'clear', 'collector', 'away-slot'].map((id) => [id, new Node()]));
   const listeners = new Map(); const timers = [];
+  const docHandlers = {}; const counts = { update: 0 };
   const viewButtons = ['thread', 'aether'].map((name) => { const n = new Node('button'); n.dataset.view = name; return n; });
   const Clock = class extends Date {
     constructor(...args) { super(...(args.length ? args : [now])); }
     static now() { return now; }
   };
   const document = {
-    body: new Node(), documentElement: new Node(), getElementById: (id) => ids[id],
+    hidden: false, body: new Node(), documentElement: new Node(), getElementById: (id) => ids[id],
     createElement: (tag) => { const n = new Node(tag); n.ownerDocument = document; return n; },
     createTextNode: (text) => { const n = new Node('#text'); n.textContent = text; return n; },
-    querySelectorAll: (selector) => (selector === '#views button' ? viewButtons : []), addEventListener() {},
+    querySelectorAll: (selector) => (selector === '#views button' ? viewButtons : []),
+    addEventListener(name, fn) { (docHandlers[name] ||= []).push(fn); },
   };
-  const invoke = async (name, args) => (calls.push([name, args]), commands[name]) ? commands[name](args) : (name === 'get_recent' ? events : name === 'get_usage' ? usage : name === 'get_deepseek_usage' ? spend : name === 'get_deepseek_balance' ? balance : '');
-  const stub = { mount() {}, update() {}, tick() {}, onEvent() {}, refreshNotes() {}, ask() {}, focusSession() {}, state: () => ({}) };
-  const window = { ...(aether ? { AetherUI: { create: (deps) => { captured.deps = deps; return stub; } } } : {}), __TAURI__: { event: { listen: async (name, fn) => listeners.set(name, fn) }, core: { invoke } } };
+  // Arguments built inside the vm context carry that context's Object.prototype: record a host-realm copy so strict deepEqual works.
+  const hostCopy = (value) => (value === undefined ? value : JSON.parse(JSON.stringify(value)));
+  const invoke = async (name, args) => (calls.push([name, hostCopy(args)]), commands[name]) ? commands[name](args) : (name === 'get_recent' ? events : name === 'get_usage' ? usage : name === 'get_deepseek_usage' ? spend : name === 'get_deepseek_balance' ? balance : '');
+  const stub = { mount() {}, update() { counts.update++; }, tick() {}, onEvent() {}, refreshNotes() {}, ask() {}, focusSession() {}, state: () => ({}) };
+  const bridge = { event: { listen: async (name, fn) => listeners.set(name, fn) }, core: { invoke } };
+  const window = { ...(aether ? { AetherUI: { create: (deps) => { captured.deps = deps; return stub; } } } : {}), ...(tauri ? { __TAURI__: bridge } : {}) };
   const sandbox = vm.createContext({
     document, window, location: { hash: '' }, console, Date: Clock,
     localStorage: { getItem: (k) => (k === 'view' ? view : store[k]), setItem: (k, v) => { store[k] = v; } },
-    matchMedia: () => ({ matches: false }), setTimeout: (fn) => { timers.push(fn); return timers.length; }, setInterval() {},
+    matchMedia: () => ({ matches: false }), setTimeout: (fn) => { timers.push(fn); return timers.length; }, clearTimeout() {}, setInterval() {},
   });
-  for (const script of ['ui/diff-view.js', 'ui/app.js']) vm.runInContext(readFileSync(script, 'utf8'), sandbox);
+  for (const script of ['ui/diff-view.js', 'ui/away-summary.js', ...(verifyReceipt ? ['ui/verify-receipt.js'] : []), 'ui/app.js']) vm.runInContext(readFileSync(script, 'utf8'), sandbox);
   await new Promise((resolve) => setImmediate(resolve));
   const flush = () => { while (timers.length) timers.shift()(); };
   flush();
   return {
-    ids, view: ids.view, document, store, flush, calls, get aetherDeps() { return captured.deps; },
+    ids, view: ids.view, document, store, flush, calls, counts, get aetherDeps() { return captured.deps; },
+    /** The window is hidden or shown: only flips `document.hidden`; fire `visibilitychange` with `fireDocument`. */
+    setHidden(hidden) { document.hidden = !!hidden; },
+    /** Calls the handlers the app registered on `document` for this event name. */
+    fireDocument(name) { for (const fn of docHandlers[name] || []) fn({}); },
     emit(ev) { assert.ok(listeners.has('agent-event'), 'subscribed to agent-event'); listeners.get('agent-event')({ payload: ev }); flush(); },
+    /** Feeds a live event of any name (e.g. 'verify://receipt') to the listener the app registered for it. */
+    emitTauri(name, payload) { assert.ok(listeners.has(name), `subscribed to ${name}`); listeners.get(name)({ payload }); flush(); },
     /** A pointerdown on a node, the way the thread view listens for fold and prompt toggles (delegated). */
     press(node) { ids.view.querySelector('.tscroll').handlers.pointerdown({ target: node }); flush(); },
   };

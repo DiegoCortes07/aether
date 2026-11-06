@@ -47,6 +47,15 @@ pub struct Spend {
     pub cache_hit_percent: Option<f64>,
 }
 
+/// What the window asks for: the Gentle Shell sessions' spend plus what AETHER's own turns used.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Report {
+    #[serde(flatten)]
+    pub spend: Spend,
+    pub aether: crate::assistant_deepseek::AetherSpend,
+}
+
 pub struct Reader {
     roots: Vec<PathBuf>,
     files: Mutex<HashMap<PathBuf, Tracked>>,
@@ -255,6 +264,20 @@ mod tests {
         let s = d.reader().since(T0);
         assert_eq!(s.calls, 3);
         assert!((s.cost_usd - 0.5).abs() < 1e-9, "negative cost is ignored, a missing one is zero");
+    }
+
+    #[test]
+    fn the_report_carries_aethers_own_spend_next_to_the_sessions() {
+        let d = Dir::new();
+        let log = crate::assistant_deepseek::SpendLog::new();
+        log.add(5_000, crate::assistant_deepseek::Usage { cache_hit: 100, cache_miss: 50, output: 10 });
+        let report = Report { spend: d.reader().since(T0), aether: log.since(0) };
+        let v = serde_json::to_value(&report).unwrap();
+        for k in ["sinceMs", "calls", "costUsd", "cacheHitPercent", "aether"] { assert!(v.get(k).is_some(), "missing {k}"); }
+        assert_eq!(v["aether"]["calls"], 1);
+        assert_eq!(v["aether"]["input"], 150);
+        assert_eq!(v["aether"]["cacheHit"], 100);
+        assert!(v["aether"]["estUsd"].as_f64().is_some_and(|c| c > 0.0));
     }
 
     #[test]

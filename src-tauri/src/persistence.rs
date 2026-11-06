@@ -1,10 +1,10 @@
 //! Lightweight local memory: what Radar remembers across restarts, in `radar_memory.db`.
 //!
-//! Only metadata is ever written: agent, source, model, project, turn counts, file *paths* with their
-//! +/- deltas, tool *names* that failed, and short structured summaries built from those. Prompt text,
-//! replies, commands and terminal output never reach this file, whatever the text-capture setting is.
-//! Everything here is best effort: a database that cannot be opened or written must never stop the
-//! live event path, so `observe` swallows its own failures.
+//! `observe` remembers metadata, never event prompts/replies/commands or terminal dumps. The separate
+//! typed agent store saves bounded, masked tool facts, not conversation bodies or complete logs.
+//! AETHER's own conversation is stored separately in `aether_turns` until cleared.
+//! Live observation is best effort: a database failure must never stop the event path, so `observe`
+//! swallows its own failures; explicit store operations return fixed errors.
 use crate::assistant::{classify_file_tool, clean, fmt_utc, norm, short_session, split_detail_path, INFERENCE_MARKER};
 use crate::model::{AgentEvent, Kind, Status};
 use rusqlite::{params, Connection, OptionalExtension};
@@ -12,6 +12,22 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Mutex;
+
+pub(crate) mod agent_digest;
+#[cfg(test)]
+mod agent_digest_tests;
+pub(crate) mod agent_feed;
+#[cfg(test)]
+mod agent_feed_tests;
+pub(crate) mod ledger;
+#[cfg(test)]
+mod ledger_tests;
+pub(crate) mod verify_config;
+#[cfg(test)]
+mod verify_config_tests;
+pub(crate) mod verify_receipts;
+#[cfg(test)]
+mod verify_receipts_tests;
 
 pub const DB_FILE: &str = "radar_memory.db";
 /// Sessions tracked in memory at once; the least recently active one is flushed and dropped beyond this.
@@ -67,6 +83,64 @@ CREATE TABLE IF NOT EXISTS aether_roots (
   path TEXT PRIMARY KEY,
   added_at INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS decision_ledger (
+  reference TEXT PRIMARY KEY,
+  kind TEXT NOT NULL,
+  ts INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS agent_digest (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  source INTEGER NOT NULL,
+  session_id TEXT NOT NULL,
+  actor_id TEXT NOT NULL,
+  call_id TEXT,
+  sequence INTEGER NOT NULL,
+  timestamp_ms INTEGER NOT NULL,
+  command_head TEXT,
+  exit_code INTEGER,
+  summary TEXT NOT NULL,
+  error_excerpt TEXT NOT NULL,
+  files_modified TEXT NOT NULL,
+  confidence INTEGER NOT NULL,
+  UNIQUE(source, session_id, actor_id, sequence)
+);
+CREATE INDEX IF NOT EXISTS agent_digest_recent ON agent_digest(timestamp_ms DESC, id DESC);
+CREATE TABLE IF NOT EXISTS verify_receipts (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  created_ms INTEGER NOT NULL,
+  session_id TEXT NOT NULL,
+  agent TEXT NOT NULL,
+  project TEXT NOT NULL,
+  head TEXT,
+  fingerprint TEXT NOT NULL,
+  command TEXT NOT NULL,
+  verdict TEXT NOT NULL,
+  exit_code INTEGER,
+  duration_ms INTEGER NOT NULL,
+  test_count INTEGER,
+  integrity TEXT NOT NULL,
+  excerpt TEXT NOT NULL,
+  source_kind TEXT NOT NULL,
+  source_ref TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS verify_receipts_recent ON verify_receipts(created_ms DESC, id DESC);
+CREATE INDEX IF NOT EXISTS verify_receipts_project ON verify_receipts(project);
+CREATE TABLE IF NOT EXISTS verify_projects (
+  project_key TEXT PRIMARY KEY,
+  command TEXT NOT NULL,
+  enabled INTEGER NOT NULL,
+  confirmed_ms INTEGER NOT NULL,
+  updated_ms INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS agent_feed_cursor (
+  source INTEGER NOT NULL,
+  session_id TEXT NOT NULL,
+  actor_id TEXT NOT NULL DEFAULT '',
+  next_line INTEGER NOT NULL,
+  reader_cursor TEXT NOT NULL,
+  updated_at INTEGER NOT NULL,
+  PRIMARY KEY(source, session_id, actor_id)
+);
 ";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -110,6 +184,54 @@ pub struct SessionRecord {
 }
 
 /// What Jarvis may do on its own. Everything is off until the user turns it on, and `enabled` is the
+/// Which model AETHER thinks with: "auto" (DeepSeek when its key is saved, else AGY), "deepseek" or "agy"; and whether it
+/// may fall back to the other one when the chosen one fails. Not part of the autonomy switches: it does not let AETHER
+/// do anything new, it only chooses who answers.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct EngineSettings {
+    pub engine: String,
+    pub fallback: bool,
+}
+
+impl Default for EngineSettings {
+    fn default() -> Self { Self { engine: "auto".into(), fallback: true } }
+}
+
+impl EngineSettings {
+    pub fn is_valid(&self) -> bool { matches!(self.engine.as_str(), "auto" | "deepseek" | "agy") }
+}
+
+/// Whether AETHER stays resident in the background: closing the window hides it to the tray instead of quitting
+/// (`close_to_tray`), and whether it starts with the user's login (`autostart`, off until the user asks).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct ResidencySettings {
+    pub close_to_tray: bool,
+    pub autostart: bool,
+}
+
+impl Default for ResidencySettings {
+    fn default() -> Self { Self { close_to_tray: true, autostart: false } }
+}
+
+/// Native notifications: the master switch (`enabled`) and how many toasts may show per hour (`per_hour`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct NotifySettings {
+    pub enabled: bool,
+    pub per_hour: u32,
+}
+
+impl Default for NotifySettings {
+    fn default() -> Self { Self { enabled: true, per_hour: 6 } }
+}
+
+impl NotifySettings {
+    /// `per_hour` clamped to 1..=60; `enabled` is kept.
+    pub fn sanitized(self) -> Self { Self { per_hour: self.per_hour.clamp(1, 60), ..self } }
+}
+
 /// master switch: with it off, none of the others has any effect.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
@@ -356,6 +478,104 @@ impl Memory {
         tx.commit().map_err(|e| e.to_string())
     }
 
+    /// The saved engine choice (the default when nothing was saved or the stored value is unreadable or unknown).
+    pub fn engine_settings(&self) -> EngineSettings {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row("SELECT value FROM jarvis_settings WHERE key = 'engine'", [], |r| r.get::<_, String>(0))
+            .optional().ok().flatten()
+            .and_then(|v| serde_json::from_str::<EngineSettings>(&v).ok())
+            .filter(EngineSettings::is_valid)
+            .unwrap_or_default()
+    }
+
+    /// Saves the engine choice and logs it in the audit log, in one step. An unknown engine changes nothing.
+    pub fn set_engine_settings(&self, s: &EngineSettings, now: u64) -> Result<(), String> {
+        if !s.is_valid() { return Err("Motor desconocido".into()); }
+        let json = serde_json::to_string(s).map_err(|e| e.to_string())?;
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction().map_err(|e| e.to_string())?;
+        tx.execute(
+            "INSERT INTO action_audit_log (id, timestamp, action_kind, target_session, payload, approved_by_user, execution_status) VALUES (?1,?2,'engine_settings',NULL,?3,1,'ok')",
+            params![uuid::Uuid::new_v4().to_string(), now as i64, json],
+        ).map_err(|e| e.to_string())?;
+        tx.execute("INSERT OR REPLACE INTO jarvis_settings (key, value) VALUES ('engine', ?1)", [&json]).map_err(|e| e.to_string())?;
+        tx.commit().map_err(|e| e.to_string())
+    }
+
+    /// The saved residency choice (the default when nothing was saved or the stored value is unreadable).
+    pub fn residency_settings(&self) -> ResidencySettings {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row("SELECT value FROM jarvis_settings WHERE key = 'residency'", [], |r| r.get::<_, String>(0))
+            .optional().ok().flatten()
+            .and_then(|v| serde_json::from_str::<ResidencySettings>(&v).ok())
+            .unwrap_or_default()
+    }
+
+    /// Saves the residency choice and logs it in the audit log, in one step.
+    pub fn set_residency_settings(&self, s: &ResidencySettings, now: u64) -> Result<(), String> {
+        let json = serde_json::to_string(s).map_err(|e| e.to_string())?;
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction().map_err(|e| e.to_string())?;
+        tx.execute(
+            "INSERT INTO action_audit_log (id, timestamp, action_kind, target_session, payload, approved_by_user, execution_status) VALUES (?1,?2,'residency_settings',NULL,?3,1,'ok')",
+            params![uuid::Uuid::new_v4().to_string(), now as i64, json],
+        ).map_err(|e| e.to_string())?;
+        tx.execute("INSERT OR REPLACE INTO jarvis_settings (key, value) VALUES ('residency', ?1)", [&json]).map_err(|e| e.to_string())?;
+        tx.commit().map_err(|e| e.to_string())
+    }
+
+    /// The saved notification choice (the default when nothing was saved or the stored value is unreadable).
+    pub fn notify_settings(&self) -> NotifySettings {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row("SELECT value FROM jarvis_settings WHERE key = 'notify'", [], |r| r.get::<_, String>(0))
+            .optional().ok().flatten()
+            .and_then(|v| serde_json::from_str::<NotifySettings>(&v).ok())
+            .unwrap_or_default()
+            .sanitized()
+    }
+
+    /// Saves the sanitized notification choice and logs it in the audit log, in one step.
+    pub fn set_notify_settings(&self, s: &NotifySettings, now: u64) -> Result<(), String> {
+        let json = serde_json::to_string(&s.sanitized()).map_err(|e| e.to_string())?;
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction().map_err(|e| e.to_string())?;
+        tx.execute(
+            "INSERT INTO action_audit_log (id, timestamp, action_kind, target_session, payload, approved_by_user, execution_status) VALUES (?1,?2,'notify_settings',NULL,?3,1,'ok')",
+            params![uuid::Uuid::new_v4().to_string(), now as i64, json],
+        ).map_err(|e| e.to_string())?;
+        tx.execute("INSERT OR REPLACE INTO jarvis_settings (key, value) VALUES ('notify', ?1)", [&json]).map_err(|e| e.to_string())?;
+        tx.commit().map_err(|e| e.to_string())
+    }
+
+    /// When the window was last looked at; `None` if it never was (or the stored value is unreadable).
+    pub fn last_seen(&self) -> Option<u64> {
+        let conn = self.conn.lock().unwrap();
+        read_last_seen(&conn)
+    }
+
+    /// Records a look at the window. It only moves forward and is not a decision, so it is not audited.
+    pub fn set_last_seen(&self, now: u64) -> Result<(), String> {
+        let conn = self.conn.lock().unwrap();
+        if read_last_seen(&conn).is_some_and(|seen| seen >= now) {
+            return Ok(());
+        }
+        conn.execute("INSERT OR REPLACE INTO jarvis_settings (key, value) VALUES ('away_last_seen', ?1)", [now.to_string()]).map(|_| ()).map_err(|e| e.to_string())
+    }
+
+    /// Root sessions stored as closed after `after_ms` and up to `until_ms`, newest first, at most 50.
+    pub fn closed_roots_between(&self, after_ms: u64, until_ms: u64) -> Vec<SessionRecord> {
+        let conn = self.conn.lock().unwrap();
+        let Ok(mut stmt) = conn.prepare(
+            "SELECT parent_session_id, agent, source, project, model, turn_count, touched_files, status, started_at, closed_at, session_id FROM session_records \
+             WHERE parent_session_id IS NULL AND status = 'closed' AND closed_at > ?1 AND closed_at <= ?2 ORDER BY closed_at DESC, session_id LIMIT 50",
+        ) else { return Vec::new() };
+        let rows = stmt.query_map([after_ms as i64, until_ms as i64], |r| {
+            let id: String = r.get(10)?;
+            record_from(&id, r)
+        });
+        rows.map(|rows| rows.flatten().collect()).unwrap_or_default()
+    }
+
     /// Records the decision about a supervised action before anything runs. A failure here must stop the action.
     pub fn audit_insert(&self, e: &AuditEntry) -> Result<(), String> {
         let conn = self.conn.lock().unwrap();
@@ -425,13 +645,19 @@ impl Memory {
         tx.commit().map_err(|e| e.to_string())
     }
 
-    /// Wipes the project memory and session records and what is being counted for live sessions.
+    /// Wipes derived tool evidence, project/session memory, AETHER turns and live counters.
     /// The audit log of supervised actions is a record of what the user authorized: it is never wiped here.
     pub fn clear(&self) -> Result<(), String> {
         self.acc.lock().unwrap().clear();
         let conn = self.conn.lock().unwrap();
-        conn.execute_batch("DELETE FROM project_memory; DELETE FROM session_records; DELETE FROM aether_turns; VACUUM;").map_err(|e| e.to_string())
+        conn.execute_batch("DELETE FROM project_memory; DELETE FROM session_records; DELETE FROM aether_turns; DELETE FROM agent_digest; DELETE FROM agent_feed_cursor; DELETE FROM decision_ledger; DELETE FROM verify_receipts; VACUUM;").map_err(|e| e.to_string())
     }
+}
+
+fn read_last_seen(conn: &Connection) -> Option<u64> {
+    conn.query_row("SELECT value FROM jarvis_settings WHERE key = 'away_last_seen'", [], |r| r.get::<_, String>(0))
+        .optional().ok().flatten()
+        .and_then(|v| v.parse::<u64>().ok())
 }
 
 fn record_from(id: &str, r: &rusqlite::Row) -> rusqlite::Result<SessionRecord> {

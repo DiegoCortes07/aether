@@ -10,7 +10,7 @@
 
   const AUTONOMY = [
     ['enabled', 'Autonomía activada (interruptor general)', 'Apagado, AETHER no hace nada por su cuenta, aunque lo demás esté marcado.'],
-    ['investigate', 'Investigar por su cuenta (solo lectura)', 'Puede pedir leer archivos del proyecto (nunca claves ni .env), buscar texto y leer el final de una terminal. Lo que lea se envía a AGY y queda anotado.'],
+    ['investigate', 'Investigar por su cuenta (solo lectura)', 'Puede pedir leer archivos del proyecto (nunca claves ni .env), buscar texto y leer el final de una terminal. Lo que lea se envía al motor de AETHER (DeepSeek o AGY) y queda anotado.'],
     ['proactive', 'Analizar solo las alertas del monitor', 'Cuando salta una alerta, AETHER la estudia y te deja una nota. Gasta cuota del modelo; con límite por hora.'],
     ['autoMessage', 'Enviar mensajes simples a los agentes sin pedirte clic', 'Solo texto corto, sin comandos, enlaces ni nada peligroso. Cada envío queda en el registro.'],
     ['autoSpawn', 'Iniciar agentes sin pedirte clic', 'Programas permitidos, en carpetas donde ya corre una terminal de Radar.'],
@@ -19,16 +19,49 @@
   ];
   const AUDIT_ACTION = {
     term_write: 'Escribir en una terminal', term_kill: 'Detener una terminal', term_spawn: 'Iniciar un agente',
-    autonomy_settings: 'Cambio de ajustes de autonomía', lookup: 'Consulta de solo lectura', create_project: 'Crear un proyecto', create_repo: 'Crear un repositorio',
+    autonomy_settings: 'Cambio de ajustes de autonomía', engine_settings: 'Cambio de motor de AETHER', residency_settings: 'Cambio de residencia de Aether', notify_settings: 'Cambio de avisos de Aether', notification_sent: 'Aviso del sistema', lookup: 'Consulta de solo lectura', create_project: 'Crear un proyecto', create_repo: 'Crear un repositorio', verify_config: 'Cambio de verificación por proyecto',
   };
   const AUDIT_STATUS = {
     ok: 'ejecutada', failed: 'falló', rejected: 'rechazada', expired: 'caducó', tampered: 'bloqueada: no coincidía con la propuesta',
     pending: 'sin confirmar el resultado', blocked: 'bloqueada por seguridad', auto_ok: 'ejecutada automáticamente (sin tu clic)', auto_failed: 'automática: falló',
   };
+  // The engine behind AETHER's own answers. The ids are the ones Rust uses; anything else is never drawn.
+  const ENGINES = [
+    ['auto', 'Automático (DeepSeek si hay clave guardada; si no, AGY)'],
+    ['deepseek', 'DeepSeek (API con tu clave)'],
+    ['agy', 'AGY'],
+  ];
+  const NOTIFY_HINT = 'Aether te avisa con una notificación del sistema cuando un agente te necesita y no estás mirando la ventana. El texto es solo el agente, el nombre de la carpeta y una frase fija; nunca comandos ni rutas. Como cualquier aviso del sistema, puede verse en la pantalla bloqueada y quedar en el centro de notificaciones. Se calla si la silencias desde la bandeja.';
+  const RES_HINT = 'Con la ventana cerrada, Aether sigue en la bandeja del sistema para vigilar tus agentes. Para salir del todo, usa «Salir» en el menú de la bandeja.';
+  const ENGINE_NAME = { deepseek: 'DeepSeek', agy: 'AGY' };
+  const ENGINE_HINT = 'Lo que AETHER lee de tus proyectos y terminales se envía al motor que elijas, para que pueda responderte. Con el respaldo activo, si el motor falla se prueba con el otro una sola vez y AETHER te lo dice.';
+  const engineName = (id) => ENGINE_NAME[id] || '';
+  /** One sentence for an answer that came from the other engine; empty when it did not. */
+  function hopNotice(e) {
+    const from = engineName(e && e.fellBackFrom), to = engineName(e && e.engine);
+    if (!from || !to) return '';
+    const why = str(e.reason).trim();
+    return `${from} no respondió${why ? ` (${why})` : ''}. Respondió ${to}.`;
+  }
+  /** Who answers now, and what happens when the chosen engine cannot. */
+  function engineLine(i) {
+    if (!i || typeof i !== 'object') return '';
+    const now = engineName(i.effective);
+    if (i.engine === 'deepseek' && !i.deepseekReady) {
+      return i.fallback ? 'DeepSeek no tiene clave guardada: responde AGY como respaldo.' : 'DeepSeek no tiene clave guardada y el respaldo está apagado: AETHER no podrá responder.';
+    }
+    return now ? `Ahora responde: ${now}.` : '';
+  }
+
+  const LEDGER_HINT = 'Es una señal de uso, no de calidad: solo cuenta las veces que marcaste «Me sirvió».';
+  const LEDGER_FAILED = 'No se pudo leer el contador.';
+  const ledgerLine = (n) => `Aether cambió tu decisión ${n} ${n === 1 ? 'vez' : 'veces'}.`;
+
   const MEM_LABEL = 'Borrar la memoria local de AETHER';
   const MEM_EMPTY = 'Sin datos: todavía no hay proyectos recordados.';
-  const MEM_HINT = 'La memoria de proyectos guarda metadatos y rutas de archivos, nunca el texto de tus conversaciones.';
+  const MEM_HINT = 'La memoria de proyectos guarda metadatos y rutas de archivos. La evidencia local guarda campos estructurados de herramientas y extractos cortos enmascarados, sin logs completos y sin texto libre de conversaciones en ese almacén. Límite predeterminado: 20.000 filas y 30 días; se depura al incorporar nueva evidencia. Los recibos de verificación guardan el veredicto, el comando, la duración y un extracto enmascarado de hasta 300 caracteres, sin la salida completa, junto con la sesión, el agente, la carpeta del proyecto, el commit y la huella del árbol. Límite: 2.000 recibos y 90 días; se depuran al guardar un recibo nuevo. Los recibos de verificación se borran con la memoria local. La evidencia de herramientas se borra con la memoria local, junto con el historial del chat de AETHER. Los ajustes y las carpetas raíz se conservan.';
 
+  const VP_HINT = 'AETHER solo verifica los proyectos que actives aquí. Ejecuta el comando que confirmes en una copia del proyecto, con tus permisos, sin aislamiento de red: no es un sandbox. Revisa el comando antes de activarlo.';
   const DS_HINT = 'Pega tu API key de DeepSeek para ver cuánto saldo te queda. Se guarda en el Administrador de credenciales de Windows, se envía solo a api.deepseek.com y esta pantalla no vuelve a mostrarla.';
   const DS_ERROR = {
     unauthorized: 'DeepSeek rechazó la clave. Revisa que esté completa y activa.',
@@ -69,6 +102,8 @@
     const s = { auditOpen: false, built: false };
     let dsHas = false;
     let autoLoad = 0, auditReq = 0, memArmed = false, memArm = 0, memLoad = 0, memProjects = [];
+    let vpConfig = [], vpFailed = false, vpLoaded = false, vpReq = 0;
+    const vpUi = {};
 
     function build() {
       u.node = el('section', 'ae-drawer'); u.node.hidden = true;
@@ -112,6 +147,52 @@
         u.memConvo, u.memStatus,
       );
 
+      const eng = el('div', 'ae-set');
+      eng.append(el('h3', '', 'Motor de AETHER'), el('small', 'ae-hint', ENGINE_HINT));
+      u.enginePick = el('select', 'ae-engine-pick'); u.enginePick.setAttribute('aria-label', 'Motor de AETHER');
+      for (const [id, label] of ENGINES) { const o = el('option', '', label); o.value = id; u.enginePick.append(o); }
+      u.enginePick.addEventListener('change', saveEngine);
+      const fbRow = el('label', '');
+      u.engineFb = el('input', 'ae-engine-fallback'); u.engineFb.type = 'checkbox'; u.engineFb.checked = true;
+      u.engineFb.addEventListener('change', saveEngine);
+      fbRow.append(u.engineFb, el('span', '', 'Si el motor falla, probar con el otro'));
+      u.engineStatus = el('small', 'ae-hint ae-engine-status'); u.engineStatus.setAttribute('aria-live', 'polite');
+      eng.append(u.enginePick, fbRow, u.engineStatus);
+
+      const res = el('div', 'ae-set');
+      res.append(el('h3', '', 'Segundo plano'), el('small', 'ae-hint', RES_HINT));
+      u.resTray = el('input', 'ae-res-tray'); u.resTray.type = 'checkbox'; u.resTray.checked = true; u.resTray.disabled = true;
+      u.resTray.addEventListener('change', saveResidency);
+      const trayRow = el('label', '');
+      trayRow.append(u.resTray, el('span', '', 'Al cerrar, seguir en la bandeja'));
+      u.resAuto = el('input', 'ae-res-autostart'); u.resAuto.type = 'checkbox'; u.resAuto.checked = false; u.resAuto.disabled = true;
+      u.resAuto.addEventListener('change', saveResidency);
+      const autoRow = el('label', '');
+      const autoText = el('span', ''); autoText.append(el('span', '', 'Abrir Aether al iniciar sesión'), el('div', 'ae-hint', 'Es opcional y está desactivado por defecto. Se puede quitar aquí en cualquier momento.'));
+      autoRow.append(u.resAuto, autoText);
+      u.resStatus = el('small', 'ae-hint ae-res-status'); u.resStatus.setAttribute('aria-live', 'polite');
+      res.append(trayRow, autoRow, u.resStatus);
+
+      const notif = el('div', 'ae-set');
+      notif.append(el('h3', '', 'Avisos'), el('small', 'ae-hint', NOTIFY_HINT));
+      u.notifyOn = el('input', 'ae-notify-on'); u.notifyOn.type = 'checkbox'; u.notifyOn.checked = true; u.notifyOn.disabled = true;
+      u.notifyOn.addEventListener('change', saveNotify);
+      const onRow = el('label', '');
+      onRow.append(u.notifyOn, el('span', '', 'Avisarme cuando un agente me necesite'));
+      u.notifyPer = el('input', 'ae-notify-per-hour'); u.notifyPer.type = 'number'; u.notifyPer.value = '6'; u.notifyPer.disabled = true;
+      u.notifyPer.setAttribute('min', '1'); u.notifyPer.setAttribute('max', '60'); u.notifyPer.setAttribute('aria-label', 'Máximo de avisos por hora');
+      u.notifyPer.addEventListener('change', saveNotify);
+      const perRow = el('label', '');
+      perRow.append(el('span', '', 'Máximo de avisos por hora'), u.notifyPer);
+      u.notifyStatus = el('small', 'ae-hint ae-notify-status'); u.notifyStatus.setAttribute('aria-live', 'polite');
+      u.covStatus = el('small', 'ae-hint ae-notify-cov-status'); u.covStatus.setAttribute('aria-live', 'polite');
+      u.covList = el('div', 'ae-notify-coverage');
+      notif.append(onRow, perRow, u.notifyStatus, el('small', 'ae-hint', 'Qué avisa cada agente:'), u.covList, u.covStatus);
+
+      const util = el('div', 'ae-set');
+      u.ledger = el('div', 'ae-ledger-count'); u.ledger.setAttribute('aria-live', 'polite');
+      util.append(el('h3', '', 'Utilidad de Aether'), u.ledger, el('small', 'ae-hint', LEDGER_HINT));
+
       const ds = el('div', 'ae-set');
       ds.append(el('h3', '', 'Saldo de DeepSeek'), el('small', 'ae-hint', DS_HINT));
       u.dsKey = el('input', 'ae-ds-key'); u.dsKey.type = 'password';
@@ -124,8 +205,160 @@
       u.dsStatus = el('small', 'ae-hint ae-ds-status'); u.dsStatus.setAttribute('aria-live', 'polite');
       ds.append(u.dsKey, u.dsSave, u.dsClear, u.dsStatus);
 
-      u.node.append(auto, ds, u.notes, log, mem);
+      const vp = el('div', 'ae-set');
+      vp.append(el('h3', '', 'Verificación por proyecto'), el('small', 'ae-hint', VP_HINT));
+      u.vpList = el('div', 'ae-vp-list');
+      u.vpStatus = el('small', 'ae-hint ae-vp-status'); u.vpStatus.setAttribute('aria-live', 'polite');
+      vp.append(u.vpList, u.vpStatus);
+
+      u.node.append(auto, eng, res, notif, util, ds, vp, u.notes, log, mem);
       s.built = true;
+    }
+
+    // ---- engine: the choice is Rust's; this only asks and shows what came back ------------------------------
+    let engLoad = 0;
+    function renderEngine(info, extra) {
+      if (ENGINES.some(([id]) => id === info.engine)) u.enginePick.value = info.engine;
+      u.engineFb.checked = !!info.fallback;
+      u.enginePick.disabled = false; u.engineFb.disabled = false;
+      u.engineStatus.textContent = `${engineLine(info)}${extra ? ` ${extra}` : ''}`.trim();
+    }
+    async function loadEngine() {
+      const my = ++engLoad;
+      try {
+        const info = await call('aether_engine_get');
+        if (my === engLoad) renderEngine(info, '');
+      } catch (e) {
+        if (my !== engLoad) return;
+        u.engineStatus.textContent = 'No disponible en esta versión.';
+        u.enginePick.disabled = true; u.engineFb.disabled = true;
+      }
+    }
+    async function saveEngine() {
+      const my = ++engLoad;
+      try {
+        const info = await call('aether_engine_set', { engine: u.enginePick.value, fallback: !!u.engineFb.checked });
+        if (my === engLoad) { renderEngine(info || {}, 'Guardado. El cambio queda en el registro de acciones.'); refreshAudit(); }
+      } catch (e) {
+        if (my !== engLoad) return;
+        const msg = 'No se pudo guardar: ' + (str(e && e.message || e) || 'error');
+        try { renderEngine(await call('aether_engine_get'), msg); } catch (_) { u.engineStatus.textContent = msg; }
+      }
+    }
+
+    // ---- residency: Rust stores and applies it; this only asks, shows and sends both values ---------------------
+    let resSaved = { closeToTray: true, autostart: false };
+    let resLoad = 0;
+    const bool = (v, fallback) => (typeof v === 'boolean' ? v : fallback);
+    function renderResidency(v, message) {
+      resSaved = { closeToTray: bool(v && v.closeToTray, true), autostart: bool(v && v.autostart, false) };
+      u.resTray.checked = resSaved.closeToTray; u.resAuto.checked = resSaved.autostart;
+      u.resTray.disabled = false; u.resAuto.disabled = false;
+      u.resStatus.textContent = message || '';
+    }
+    async function loadResidency() {
+      const my = ++resLoad;
+      try {
+        const v = await call('residency_get');
+        if (my === resLoad) renderResidency(v, '');
+      } catch (_) {
+        if (my !== resLoad) return;
+        u.resTray.disabled = true; u.resAuto.disabled = true;
+        u.resStatus.textContent = 'No se pudo leer el ajuste.';
+      }
+    }
+    async function saveResidency() {
+      const my = ++resLoad;
+      try {
+        const v = await call('residency_set', { settings: { closeToTray: !!u.resTray.checked, autostart: !!u.resAuto.checked } });
+        if (my === resLoad) { renderResidency(v, 'Guardado. El cambio queda en el registro de acciones.'); refreshAudit(); }
+      } catch (_) {
+        // Never the raw error: it can carry a path or a secret. Show what is really stored.
+        if (my === resLoad) renderResidency(resSaved, 'No se pudo guardar el ajuste.');
+      }
+    }
+
+    // ---- notifications: Rust stores and applies it; this only asks, shows and sends both values --------------------
+    let notifySaved = { enabled: true, perHour: 6 };
+    let notifyLoad = 0;
+    const perHourOf = (v) => (typeof v === 'number' && Number.isInteger(v) && v >= 1 && v <= 60 ? v : 6);
+    function renderNotify(v, message) {
+      notifySaved = { enabled: typeof (v && v.enabled) === 'boolean' ? v.enabled : true, perHour: perHourOf(v && v.perHour) };
+      u.notifyOn.checked = notifySaved.enabled; u.notifyPer.value = String(notifySaved.perHour);
+      u.notifyOn.disabled = false; u.notifyPer.disabled = false;
+      u.notifyStatus.textContent = message || '';
+    }
+    async function loadNotify() {
+      const my = ++notifyLoad;
+      try {
+        const v = await call('notify_get');
+        if (my === notifyLoad) renderNotify(v, '');
+      } catch (_) {
+        if (my !== notifyLoad) return;
+        u.notifyOn.disabled = true; u.notifyPer.disabled = true;
+        u.notifyStatus.textContent = 'No se pudo leer el ajuste.';
+      }
+    }
+    async function saveNotify() {
+      const typed = u.notifyPer.value;
+      const perHour = /^[0-9]+$/.test(String(typed).trim()) ? Number(typed) : NaN;
+      if (!(perHour >= 1 && perHour <= 60)) { renderNotify(notifySaved, 'Escribe un número entero entre 1 y 60.'); return; }
+      const my = ++notifyLoad;
+      try {
+        const v = await call('notify_set', { settings: { enabled: !!u.notifyOn.checked, perHour } });
+        if (my === notifyLoad) { renderNotify(v, 'Guardado. El cambio queda en el registro de acciones.'); refreshAudit(); }
+      } catch (_) {
+        // Never the raw error: it can carry a path or a secret. Show what is really stored.
+        if (my === notifyLoad) renderNotify(notifySaved, 'No se pudo guardar el ajuste.');
+      }
+    }
+
+    // ---- coverage: which notices each agent can really give (Rust says it; this only words it) ------------------
+    const joinEs = (parts) => (parts.length < 2 ? parts.join('') : `${parts.slice(0, -1).join(', ')} y ${parts[parts.length - 1]}`);
+    function coverageLine(row) {
+      const label = str(row.label) || str(row.agent) || 'Agente';
+      const gives = [];
+      if (row.blocked === true) gives.push('bloqueos');
+      if (row.finished === true) gives.push('turnos terminados');
+      if (row.loops === 'yes') gives.push('bucles');
+      if (row.quota === true) gives.push('cuota casi agotada');
+      const lacks = [];
+      if (row.blocked !== true) lacks.push('bloqueos');
+      if (row.quota !== true) lacks.push('cuota');
+      const parts = [];
+      if (lacks.length) parts.push(`No reporta ${lacks.join(' ni ')}`);
+      if (row.loops === 'no') parts.push('no reporta bucles');
+      else if (row.loops !== 'yes') parts.push('los bucles aún no se han medido');
+      const head = gives.length ? `${label}: avisa de ${joinEs(gives)}.` : `${label}: todavía no avisa de nada.`;
+      if (!parts.length) return head;
+      const tail = parts.join('; ');
+      return `${head} ${tail.charAt(0).toUpperCase()}${tail.slice(1)}.`;
+    }
+    let covLoad = 0;
+    async function loadCoverage() {
+      const my = ++covLoad;
+      try {
+        const rows = arr(await call('notify_coverage')).filter((r) => r && typeof r === 'object' && !Array.isArray(r)).slice(0, 8);
+        if (my !== covLoad) return;
+        u.covList.replaceChildren(...rows.map((r) => el('div', 'ae-notify-cov-row', coverageLine(r))));
+        u.covStatus.textContent = rows.length ? '' : 'Sin datos de cobertura todavía.';
+      } catch (_) {
+        if (my !== covLoad) return;
+        u.covList.replaceChildren();
+        u.covStatus.textContent = 'No se pudo leer qué avisos da cada agente.';
+      }
+    }
+
+    // ---- ledger: how many times the user said «Me sirvió»; Rust counts, this only words it -------------------
+    let ledgerLoad = 0;
+    async function loadLedger() {
+      const my = ++ledgerLoad;
+      let text;
+      try {
+        const n = await call('ledger_count');
+        text = typeof n === 'number' && Number.isSafeInteger(n) && n >= 0 ? ledgerLine(n) : LEDGER_FAILED;
+      } catch (_) { text = LEDGER_FAILED; }
+      if (my === ledgerLoad) u.ledger.textContent = text;
     }
 
     // ---- DeepSeek key: handed to Rust once and wiped from the field right away -----------------------------
@@ -144,14 +377,14 @@
       u.dsSave.disabled = true;
       try { await call('deepseek_key_set', { key }); }
       catch (e) { u.dsStatus.textContent = 'No se guardó la clave: ' + (str(e && e.message || e) || 'error'); u.dsSave.disabled = false; return; }
-      dsHas = true; renderDs('Consultando saldo…');
+      dsHas = true; renderDs('Consultando saldo…'); loadEngine();
       try { renderDs(balanceLine(await call('get_deepseek_balance', { refresh: true }))); }
       catch (e) { renderDs('Guardada, pero no se pudo consultar el saldo ahora.'); }
       u.dsSave.disabled = false;
     }
     async function clearDsKey() {
       u.dsClear.disabled = true;
-      try { await call('deepseek_key_clear'); dsHas = false; renderDs(''); }
+      try { await call('deepseek_key_clear'); dsHas = false; renderDs(''); loadEngine(); }
       catch (e) { u.dsClear.disabled = !dsHas; u.dsStatus.textContent = 'No se pudo quitar la clave: ' + (str(e && e.message || e) || 'error'); }
     }
 
@@ -235,6 +468,138 @@
       if (s.auditOpen) loadAudit();
     }
 
+    // ---- per-project verification: opt-in, one project at a time; Rust stores, validates and enforces it -------
+    // Rows are the union of the remembered projects and the stored configurations. Nothing is enabled without the
+    // second click on the exact command.
+    const vpKey = (p) => str(p).replace(/\\/g, '/').toLowerCase();
+    function vpState(key) { return vpUi[key] || (vpUi[key] = { value: null, sugg: null, suggBusy: false, confirm: null, busy: false, msg: '' }); }
+    function vpRowsData() {
+      const cfgByKey = new Map(vpConfig.map((c) => [vpKey(c.project), c]));
+      const seen = new Set();
+      const rows = [];
+      for (const p of memProjects) {
+        const key = vpKey(p.projectKey);
+        if (!str(p.projectKey) || seen.has(key)) continue;
+        seen.add(key);
+        const cfg = cfgByKey.get(key);
+        rows.push({ key, project: cfg ? cfg.project : str(p.projectKey), cfg });
+      }
+      for (const c of vpConfig) {
+        const key = vpKey(c.project);
+        if (seen.has(key)) continue;
+        seen.add(key);
+        rows.push({ key, project: c.project, cfg: cfgByKey.get(key) });
+      }
+      return rows;
+    }
+    function renderVerify() {
+      if (!s.built) return;
+      if (vpFailed) { u.vpList.replaceChildren(el('small', 'ae-hint', 'No se pudo leer la configuración')); return; }
+      if (!vpLoaded) { u.vpList.replaceChildren(); return; }
+      const data = vpRowsData();
+      if (!data.length) { u.vpList.replaceChildren(el('small', 'ae-hint', 'Aún no hay proyectos para verificar.')); return; }
+      u.vpList.replaceChildren(...data.map(vpRow));
+    }
+    function vpRow({ key, project, cfg }) {
+      const st = vpState(key);
+      const on = !!(cfg && cfg.enabled);
+      const row = el('div', 'ae-vp-row');
+      row.dataset.project = project;
+      const name = el('div', 'ae-vp-name', shortName(project)); name.setAttribute('title', project);
+      row.append(name, el('div', 'ae-vp-state', on ? `Activada · ${str(cfg.command)}` : 'Desactivada'));
+      if (st.msg) row.append(el('div', 'ae-vp-msg', st.msg));
+      if (on) {
+        const off = el('button', 'btn ae-vp-off', 'Desactivar'); off.type = 'button'; off.disabled = st.busy;
+        off.addEventListener('click', () => vpSet(key, project, str(cfg.command), false, off));
+        const actions = el('div', 'ae-vp-actions'); actions.append(off);
+        row.append(actions);
+        return row;
+      }
+      const field = el('input', 'ae-vp-cmd'); field.type = 'text';
+      field.setAttribute('aria-label', `Comando de verificación de ${shortName(project)}`);
+      field.value = st.value != null ? st.value : (cfg ? str(cfg.command) : '');
+      const activate = el('button', 'btn ae-vp-activate', 'Activar'); activate.type = 'button';
+      activate.disabled = !field.value.trim() || st.busy;
+      field.addEventListener('input', () => { st.value = field.value; activate.disabled = !field.value.trim() || st.busy; });
+      activate.addEventListener('click', () => {
+        const cmd = field.value.trim();
+        if (!cmd || st.busy) return;
+        st.value = field.value; st.confirm = cmd; st.msg = '';
+        renderVerify();
+      });
+      const pick = el('button', 'btn ae-vp-pick', 'Elegir comando'); pick.type = 'button'; pick.disabled = st.suggBusy;
+      pick.addEventListener('click', () => vpSuggest(key, project));
+      const actions = el('div', 'ae-vp-actions'); actions.append(pick);
+      row.append(actions, field);
+      if (st.sugg) {
+        if (!st.sugg.length) row.append(el('small', 'ae-hint', 'Sin sugerencias: escribe el comando completo'));
+        else {
+          const box = el('div', 'ae-vp-actions');
+          for (const cmd of st.sugg) {
+            const b = el('button', 'btn ae-vp-suggest', cmd); b.type = 'button';
+            b.addEventListener('click', () => { st.value = cmd; renderVerify(); });
+            box.append(b);
+          }
+          row.append(box);
+        }
+      }
+      if (st.confirm) {
+        const confirm = el('button', 'btn ae-vp-confirm', 'Confirmar y activar'); confirm.type = 'button'; confirm.disabled = st.busy;
+        confirm.addEventListener('click', () => vpSet(key, project, st.confirm, true, confirm));
+        const cancel = el('button', 'ae-vp-cancel', 'Cancelar'); cancel.type = 'button';
+        cancel.addEventListener('click', () => { st.confirm = null; renderVerify(); });
+        const ask = el('div', 'ae-vp-actions'); ask.append(confirm, cancel);
+        row.append(el('div', 'ae-vp-run', `Se ejecutará: ${st.confirm}`), ask);
+      } else actions.append(activate);
+      return row;
+    }
+    async function vpSuggest(key, project) {
+      const st = vpState(key);
+      if (st.sugg || st.suggBusy) return;
+      st.suggBusy = true;
+      let list = [];
+      try {
+        list = arr(await call('verify_suggest', { project }))
+          .map((x) => str(x && x.command).trim()).filter(Boolean).slice(0, 12);
+      } catch (_) { list = []; }
+      st.suggBusy = false; st.sugg = list;
+      renderVerify();
+    }
+    async function vpSet(key, project, command, enabled, button) {
+      const st = vpState(key);
+      if (st.busy) return;
+      st.busy = true; if (button) button.disabled = true;
+      try {
+        const saved = await call('verify_config_set', { project, command, enabled });
+        const next = { project, command: str(saved && saved.command) || command, enabled: saved && typeof saved.enabled === 'boolean' ? saved.enabled : enabled,
+          confirmedMs: Number(saved && saved.confirmedMs) || 0, updatedMs: Number(saved && saved.updatedMs) || 0 };
+        vpConfig = [...vpConfig.filter((c) => vpKey(c.project) !== key), next];
+        vpReq += 1; // a list asked before this change is older than it: when it arrives it must not overwrite it
+        st.confirm = null; st.msg = '';
+        u.vpStatus.textContent = next.enabled ? 'Verificación activada' : 'Verificación desactivada';
+        refreshAudit();
+      } catch (e) {
+        st.confirm = null;
+        const raw = typeof e === 'string' ? e : (e && typeof e.message === 'string' ? e.message : '');
+        st.msg = (raw.replace(/\s+/g, ' ').trim() || 'No se pudo guardar el cambio').slice(0, 200);
+        u.vpStatus.textContent = '';
+      }
+      st.busy = false;
+      renderVerify();
+    }
+    async function loadVerify() {
+      const my = ++vpReq;
+      let list = [], failed = false;
+      try {
+        list = arr(await call('verify_config_list'))
+          .filter((c) => c && typeof c === 'object' && str(c.project))
+          .map((c) => ({ ...c, project: str(c.project), command: str(c.command), enabled: c.enabled === true }));
+      } catch (_) { failed = true; }
+      if (my !== vpReq) return;
+      vpConfig = list; vpFailed = failed; vpLoaded = true;
+      renderVerify();
+    }
+
     // ---- memory: what is remembered, one project at a time, and the two different ways to forget -------
     // Nothing here reads the conversation: only the stored project summary and key are drawn, and only the
     // summary row of one project is deleted at a time.
@@ -261,6 +626,7 @@
       if (my !== memLoad) return;
       memProjects = list;
       renderMemProjects(failed);
+      renderVerify();
     }
     async function onProjectForget(key, button) {
       if (button) button.disabled = true;
@@ -268,6 +634,7 @@
         await call('memory_forget_project', { project: key });
         memProjects = memProjects.filter((p) => str(p.projectKey) !== key);
         renderMemProjects(false);
+        renderVerify();
         u.memStatus.textContent = 'Olvidé ese proyecto.';
       } catch (e) {
         if (button) button.disabled = false;
@@ -298,6 +665,7 @@
         await call('memory_clear');
         u.memStatus.textContent = 'Memoria local borrada.';
         loadMemProjects();
+        loadLedger();
         if (deps.onMemoryCleared) deps.onMemoryCleared();
       } catch (e) { u.memStatus.textContent = 'No se pudo borrar la memoria local.'; }
     }
@@ -309,7 +677,7 @@
         if (!s.built) build();
         const open = typeof on === 'boolean' ? on : u.node.hidden;
         u.node.hidden = !open;
-        if (open) { loadAutonomy(); loadMemProjects(); renderNotes(); refreshAudit(); loadDsKey(); }
+        if (open) { loadAutonomy(); loadMemProjects(); u.vpStatus.textContent = ''; loadVerify(); renderNotes(); refreshAudit(); loadDsKey(); loadEngine(); loadResidency(); loadNotify(); loadCoverage(); loadLedger(); }
         return open;
       },
       refreshNotes: renderNotes,
@@ -318,5 +686,5 @@
     };
   }
 
-  return { create, AUTONOMY, AUDIT_ACTION, AUDIT_STATUS, balanceLine };
+  return { create, AUTONOMY, AUDIT_ACTION, AUDIT_STATUS, balanceLine, engineName, hopNotice, engineLine };
 });

@@ -1,7 +1,11 @@
+pub mod agent_digest;
+pub mod agent_feed;
 pub mod adapters;
 pub mod aether;
+pub mod away;
 pub mod assistant;
 pub mod assistant_agy;
+pub mod assistant_deepseek;
 pub mod assistant_opencode;
 pub mod agy_session;
 pub mod agy_watcher;
@@ -13,6 +17,7 @@ pub mod opencode_watcher;
 pub mod codex_usage;
 pub mod deepseek_balance;
 pub mod deepseek_usage;
+pub mod offline;
 pub mod file_diff;
 pub mod codex_watcher;
 pub mod agy_usage;
@@ -24,6 +29,7 @@ pub mod jarvis;
 pub mod linefeed;
 pub mod model;
 pub mod monitor;
+pub mod notify;
 pub mod persistence;
 pub mod pi_live;
 pub mod pi_session;
@@ -34,7 +40,9 @@ pub mod tailer;
 pub mod terminal;
 pub mod timeutil;
 pub mod transcript;
+pub mod tray;
 pub mod usage;
+pub mod verify;
 
 use model::AgentEvent;
 use std::sync::atomic::AtomicBool;
@@ -57,6 +65,8 @@ struct NativeWorkers {
     agy: Arc<agy_watcher::AgyWatcher>,
     opencode: Arc<opencode_watcher::OpenCodeWatcher>,
     codex: Arc<codex_watcher::CodexWatcher>,
+    /// Derived agent evidence fed in the background; `None` when local memory could not be opened.
+    feed: Option<agent_feed::worker::FeedWorker>,
     handles: Vec<std::thread::JoinHandle<()>>,
 }
 impl NativeWorkers {
@@ -66,8 +76,10 @@ impl NativeWorkers {
         self.codex.stop();
         opencode_usage::stop();
         agy_usage::stop();
+        if let Some(feed) = &self.feed { feed.stop(); }
     }
     fn join(&mut self) {
+        if let Some(mut feed) = self.feed.take() { feed.stop_and_join(); }
         for handle in self.handles.drain(..) { let _ = handle.join(); }
     }
 }
@@ -75,9 +87,13 @@ impl Drop for NativeWorkers {
     fn drop(&mut self) {
         self.stop();
         let handles = std::mem::take(&mut self.handles);
-        if !handles.is_empty() {
+        let mut feed = self.feed.take();
+        if !handles.is_empty() || feed.is_some() {
             // Also covers setup/build unwinding without blocking the UI thread.
-            std::thread::spawn(move || { for h in handles { let _ = h.join(); } });
+            std::thread::spawn(move || {
+                if let Some(feed) = feed.as_mut() { feed.stop_and_join(); }
+                for h in handles { let _ = h.join(); }
+            });
         }
     }
 }
@@ -91,6 +107,8 @@ struct AppState {
     deepseek_usage: Arc<deepseek_usage::Reader>,
     /// Remaining DeepSeek balance; the API key lives in the OS credential store and never reaches the UI.
     deepseek_balance: Arc<deepseek_balance::Service>,
+    /// What AETHER's own model turns spent with DeepSeek (kept apart from the Gentle Shell sessions' spend).
+    aether_spend: Arc<assistant_deepseek::SpendLog>,
     collector_addr: String,
     native: Mutex<Option<NativeWorkers>>,
     assistant: Arc<assistant::Assistant>,
@@ -102,6 +120,16 @@ struct AppState {
     jarvis: Arc<jarvis::Jarvis>,
     /// The conversation with AETHER (its own screen).
     aether: Arc<aether::Aether>,
+    /// Native toasts for the alerts that need the user.
+    notifier: Arc<notify::Notifier>,
+    /// What happened since this run started, for the "while you were away" summary.
+    away: Arc<away::AwayLog>,
+    /// Notices the end of a turn and fixes the baseline of enabled projects (only the ones the user confirmed).
+    verify: Arc<verify::Verify>,
+    /// The projects the user enabled for verification, in memory (the `Enabled` predicate reads it without I/O).
+    verify_config: Arc<verify::config::Config>,
+    /// Runs one verification at a time; `None` without a local database, so nothing can ever run.
+    verify_scheduler: Option<Arc<verify::scheduler::Scheduler>>,
     /// Connects to the persistent terminal host on first use; closing Radar only detaches.
     terminal: Arc<terminal::client::TerminalClient>,
     /// Kept so hosted sessions can ask for their earlier history (see `replay_hosted`).
@@ -250,8 +278,20 @@ fn get_claude_usage_status(state: tauri::State<AppState>) -> ClaudeUsageStatus {
 /// DeepSeek tokens and USD spent since `since_ms` (the UI passes its local midnight). Reads files, so it
 /// runs off the main thread.
 #[tauri::command(async)]
-fn get_deepseek_usage(state: tauri::State<AppState>, since_ms: u64) -> deepseek_usage::Spend {
-    state.deepseek_usage.since(since_ms)
+fn get_deepseek_usage(state: tauri::State<AppState>, since_ms: u64) -> deepseek_usage::Report {
+    deepseek_usage::Report { spend: state.deepseek_usage.since(since_ms), aether: state.aether_spend.since(since_ms) }
+}
+
+/// Which engine AETHER thinks with, whether it may fall back, and who answers right now.
+#[tauri::command]
+fn aether_engine_get(state: tauri::State<AppState>) -> assistant::engine::EngineInfo {
+    state.assistant.engine_info()
+}
+
+/// Chooses the engine ("auto", "deepseek" or "agy") and the fallback; the change is audited.
+#[tauri::command]
+fn aether_engine_set(state: tauri::State<AppState>, engine: String, fallback: bool) -> Result<assistant::engine::EngineInfo, String> {
+    state.assistant.set_engine(&engine, fallback, deepseek_balance::now_ms())
 }
 
 /// Whether a DeepSeek API key is stored. The key itself is never sent to the window.
@@ -273,7 +313,7 @@ fn deepseek_key_clear(state: tauri::State<AppState>) -> Result<(), String> {
 /// Remaining DeepSeek balance. `refresh` skips the short cache (a click, not the background poll).
 #[tauri::command(async)]
 fn get_deepseek_balance(state: tauri::State<AppState>, refresh: bool) -> deepseek_balance::Report {
-    state.deepseek_balance.report(deepseek_balance::now_ms(), refresh)
+    offline::guarded_balance(offline::enabled(), &state.deepseek_balance, deepseek_balance::now_ms(), refresh)
 }
 
 /// What one file of a session's project changed against git HEAD (read only; see `file_diff`).
@@ -392,6 +432,142 @@ fn jarvis_settings_set(settings: persistence::AutonomySettings, state: tauri::St
     Ok(memory.settings())
 }
 
+/// The verification opt-in of one project (`None` when the user never configured it).
+#[tauri::command]
+fn verify_config_get(project: String, state: tauri::State<AppState>) -> Result<Option<persistence::verify_config::VerifyConfig>, String> {
+    let memory = state.memory.as_ref().ok_or_else(|| "No hay base de datos local.".to_owned())?;
+    memory.verify_config_get(&project)
+}
+
+/// Every project configured for verification.
+#[tauri::command]
+fn verify_config_list(state: tauri::State<AppState>) -> Result<Vec<persistence::verify_config::VerifyConfig>, String> {
+    let memory = state.memory.as_ref().ok_or_else(|| "No hay base de datos local.".to_owned())?;
+    memory.verify_config_list()
+}
+
+/// Enables (with the complete check command the user confirmed) or disables verification for a project. Audited.
+#[tauri::command]
+async fn verify_config_set(project: String, command: String, enabled: bool, state: tauri::State<'_, AppState>) -> Result<persistence::verify_config::VerifyConfig, String> {
+    let memory = state.memory.clone().ok_or_else(|| "No hay base de datos local: la verificación no se puede activar.".to_owned())?;
+    let config = state.verify_config.clone();
+    tauri::async_runtime::spawn_blocking(move || verify::runtime::set_config(&memory, &config, &project, &command, enabled, collector::now_ms()))
+        .await
+        .map_err(|_| "La configuración no se pudo guardar.".to_owned())?
+}
+
+/// Runs the verification of a project now ("Ejecutar de todos modos" when `force`). Only for an enabled project.
+#[tauri::command]
+fn verify_run_now(session_id: String, agent: String, project: String, force: bool, state: tauri::State<AppState>) -> Result<(), String> {
+    let agent = verify::runtime::parse_agent(&agent).ok_or_else(|| "Agente desconocido.".to_owned())?;
+    let scheduler = state.verify_scheduler.as_ref().ok_or_else(|| "La verificación no está disponible.".to_owned())?;
+    scheduler.request(&session_id, agent, &project, force)
+}
+
+/// The latest receipts, newest first, optionally of one session or project.
+#[tauri::command]
+fn verify_receipts_list(session_id: Option<String>, project: Option<String>, limit: Option<usize>, state: tauri::State<AppState>) -> Result<Vec<persistence::verify_receipts::ReceiptRow>, String> {
+    let memory = state.memory.as_ref().ok_or_else(|| "No hay base de datos local.".to_owned())?;
+    let filter = persistence::verify_receipts::ReceiptFilter { session_id: session_id.as_deref(), project: project.as_deref() };
+    memory.verify_receipts(filter, limit.unwrap_or(50))
+}
+
+/// The check running now (so a window that opens mid-check can show "verificando…").
+#[tauri::command]
+fn verify_running(state: tauri::State<AppState>) -> Option<serde_json::Value> {
+    let (session_id, project) = state.verify_scheduler.as_ref()?.running_job()?;
+    Some(serde_json::json!({ "sessionId": session_id, "project": project }))
+}
+
+/// The checks of a project that could be confirmed as they are (the user still has to confirm one).
+#[tauri::command]
+async fn verify_suggest(project: String) -> Result<Vec<verify::runtime::Suggestion>, String> {
+    tauri::async_runtime::spawn_blocking(move || verify::runtime::suggest_commands(&project))
+        .await
+        .map_err(|_| "No se pudieron leer los comandos del proyecto.".to_owned())
+}
+
+/// Whether native notifications are on and how many may show per hour.
+#[tauri::command]
+fn notify_get(state: tauri::State<AppState>) -> persistence::NotifySettings {
+    state.memory.as_ref().map(|m| m.notify_settings()).unwrap_or_default()
+}
+
+/// What happened since the window was last looked at (at most five rows, worst first, and what could not be seen).
+#[tauri::command]
+fn away_summary_get(state: tauri::State<AppState>) -> away::AwaySummary {
+    away::current(state.memory.as_deref(), &state.away, collector::now_ms())
+}
+
+/// The user marked a row of the summary as having changed a decision (once per row, audited; see `persistence::ledger`).
+#[tauri::command]
+fn ledger_mark(state: tauri::State<AppState>, kind: String, reference: String) -> Result<persistence::ledger::Mark, String> {
+    match &state.memory {
+        Some(m) => m.ledger_mark(&kind, &reference, collector::now_ms()),
+        None => Err("Ledger unavailable".to_string()),
+    }
+}
+
+/// How many rows were marked. An error without a database: a count of zero would be a made-up number.
+#[tauri::command]
+fn ledger_count(state: tauri::State<AppState>) -> Result<u64, String> {
+    state.memory.as_ref().map(|m| m.ledger_count()).ok_or_else(|| "Ledger unavailable".to_string())
+}
+
+/// The window has been looked at: the next summary starts from now. Only moves forward, never audited.
+#[tauri::command]
+fn away_seen(state: tauri::State<AppState>) {
+    if let Some(m) = &state.memory { let _ = m.set_last_seen(collector::now_ms()); }
+}
+
+/// Which notices each agent can really give (what is wired for it), so the window can say what it will never tell you.
+#[tauri::command]
+fn notify_coverage() -> Vec<notify::Coverage> {
+    notify::coverage()
+}
+
+/// Saves the notification choice (audited, per hour clamped to 1..60) and applies it right away.
+#[tauri::command]
+fn notify_set(settings: persistence::NotifySettings, state: tauri::State<AppState>) -> Result<persistence::NotifySettings, String> {
+    let memory = state.memory.as_ref().ok_or_else(|| "No hay base de datos local: el ajuste no se puede guardar".to_owned())?;
+    memory.set_notify_settings(&settings, collector::now_ms())?;
+    let saved = memory.notify_settings();
+    state.notifier.set_settings(saved);
+    Ok(saved)
+}
+
+/// Whether closing the window keeps AETHER in the tray, and whether it starts with the user's session.
+#[tauri::command]
+fn residency_get(state: tauri::State<AppState>) -> persistence::ResidencySettings {
+    state.memory.as_ref().map(|m| m.residency_settings()).unwrap_or_default()
+}
+
+/// Saves the residency choice (audited) and makes the login entry match it. The entry is only touched here,
+/// when the user changes the setting, never at startup.
+#[tauri::command]
+fn residency_set(settings: persistence::ResidencySettings, app: tauri::AppHandle, state: tauri::State<AppState>) -> Result<persistence::ResidencySettings, String> {
+    use tauri_plugin_autostart::ManagerExt;
+    let memory = state.memory.as_ref().ok_or_else(|| "No hay base de datos local: el ajuste no se puede guardar".to_owned())?;
+    let launcher = app.autolaunch();
+    let registered = launcher.is_enabled().unwrap_or(false);
+    let change = tray::autostart_change(registered, settings.autostart);
+    match change {
+        Some(tray::AutostartChange::Enable) => launcher.enable().map_err(|e| e.to_string())?,
+        Some(tray::AutostartChange::Disable) => launcher.disable().map_err(|e| e.to_string())?,
+        None => {}
+    }
+    if let Err(e) = memory.set_residency_settings(&settings, collector::now_ms()) {
+        // Do not leave the login entry changed when the choice was not saved.
+        match change {
+            Some(tray::AutostartChange::Enable) => { let _ = launcher.disable(); }
+            Some(tray::AutostartChange::Disable) => { let _ = launcher.enable(); }
+            None => {}
+        }
+        return Err(e);
+    }
+    Ok(memory.residency_settings())
+}
+
 /// The newest audit entries (approved and rejected actions), for the user to review.
 #[tauri::command]
 fn action_audit(limit: Option<usize>, state: tauri::State<AppState>) -> Vec<persistence::AuditEntry> {
@@ -449,7 +625,34 @@ fn collector_address(state: tauri::State<AppState>) -> String {
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
+        // First, so a second launch is answered before anything else starts: it shows the window, or quits with --quit.
+        .plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
+            if tray::is_quit_request(&args) { app.exit(0); } else { tray::show_main(app); }
+        }))
+        .plugin(tauri_plugin_autostart::init(tauri_plugin_autostart::MacosLauncher::LaunchAgent, None))
+        .plugin(tauri_plugin_notification::init())
+        .on_window_event(|window, event| {
+            if window.label() != tray::MAIN_WINDOW { return; }
+            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                let app = window.app_handle();
+                let settings = app.try_state::<AppState>().and_then(|s| s.memory.as_ref().map(|m| m.residency_settings())).unwrap_or_default();
+                let ready = app.try_state::<tray::TrayState>().map_or(false, |t| t.is_ready());
+                if tray::close_policy(&settings, ready, tray::CloseOrigin::WindowClose) == tray::CloseAction::Hide {
+                    api.prevent_close();
+                    if let Some(page) = app.get_webview_window(tray::MAIN_WINDOW) { tray::hide_main(&page); }
+                }
+            }
+        })
         .setup(|app| {
+            // "--quit" as the first instance: there is nothing to stop, so leave before starting anything.
+            if tray::is_quit_request(&std::env::args().collect::<Vec<_>>()) { std::process::exit(0); }
+            let tray_state = tray::TrayState::default();
+            tray_state.set_ready(tray::install(app.handle()));
+            app.manage(tray_state);
+            let offline = offline::enabled();
+            if offline {
+                eprintln!("AETHER_OFFLINE=1: balance, usage and CLI pollers are off");
+            }
             let store = Arc::new(EventStore::new(RING_CAPACITY));
             let handle = app.handle().clone();
             // Local memory is best effort: without a usable database Radar runs exactly as before.
@@ -457,6 +660,64 @@ pub fn run() {
                 .and_then(|dir| persistence::Memory::open(&dir.join(persistence::DB_FILE)).ok())
                 .map(Arc::new);
             let observed = memory.clone();
+            // Native toasts for the alerts that need the user, only while the window is out of view.
+            let notifier = Arc::new(notify::Notifier::new(
+                memory.as_ref().map(|m| m.notify_settings()).unwrap_or_default(),
+                Arc::new(notify::TauriSurface::new(app.handle().clone(), memory.clone())),
+            ));
+            let tick_notifier = notifier.clone();
+            std::thread::spawn(move || loop {
+                std::thread::sleep(std::time::Duration::from_secs(1));
+                tick_notifier.tick_safely(collector::now_ms());
+            });
+            let alert_notifier = notifier.clone();
+            let event_notifier = notifier.clone();
+            let usage_notifier = notifier.clone();
+            let away = Arc::new(away::AwayLog::new(collector::now_ms()));
+            let alert_away = away.clone();
+            let event_away = away.clone();
+            let usage_away = away.clone();
+            // Only projects the user confirmed (with their check) are ever verified; with no database nothing can be.
+            let started = {
+                let events_of = store.clone();
+                let events: Arc<dyn Fn(&str) -> Vec<AgentEvent> + Send + Sync> = Arc::new(move |session: &str| {
+                    events_of.snapshot().into_iter().filter(|e| e.session_id == session || e.parent_session_id.as_deref() == Some(session)).collect()
+                });
+                let receipts_memory = memory.clone();
+                let receipts_handle = app.handle().clone();
+                let verdict_notifier = notifier.clone();
+                let on_receipt: verify::scheduler::OnReceipt = Arc::new(move |_id, receipt| {
+                    // The toast of a finished turn waits for this verdict: only the verdict and a count travel, never text.
+                    let verdict = notify::Verdict::from_receipt(&receipt.verdict, receipt.exit_code, receipt.test_count, &receipt.integrity);
+                    verdict_notifier.on_verification(&receipt.session_id, &receipt.agent, Some(&receipt.project), verdict, collector::now_ms());
+                    // The UI gets the stored (masked) row, never the raw one.
+                    let filter = persistence::verify_receipts::ReceiptFilter { session_id: Some(&receipt.session_id), project: None };
+                    if let Some(row) = receipts_memory.as_ref().and_then(|m| m.verify_receipts(filter, 1).ok()).and_then(|rows| rows.into_iter().next()) {
+                        let _ = receipts_handle.emit("verify://receipt", row);
+                    }
+                });
+                verify::runtime::assemble(memory.clone(), events, verify::runtime::default_base(), on_receipt, std::time::Duration::from_secs(1))
+            };
+            if let Some(scheduler) = &started.scheduler {
+                // "verificando…" in the UI: told when a check starts and how it ended.
+                let state_handle = app.handle().clone();
+                let state_notifier = notifier.clone();
+                scheduler.set_on_state(Arc::new(move |event| {
+                    let _ = state_handle.emit("verify://state", verify::runtime::state_json(event));
+                    // A job that ended without a receipt (nothing changed, or it failed before saving) is "sin verificar".
+                    if let verify::scheduler::Phase::Finished(verify::scheduler::Finish::Skipped | verify::scheduler::Finish::Failed) = &event.phase {
+                        state_notifier.on_verification(&event.session_id, "", Some(&event.project), notify::Verdict::Unverified, collector::now_ms());
+                    }
+                }));
+                // Only a project that can really be verified holds its "terminó" toast for the verdict.
+                let enabled_config = started.config.clone();
+                notifier.set_verifier(Arc::new(move |project: &str| enabled_config.enabled(project)));
+            }
+            let verify = started.verify.clone();
+            let verify_config = started.config.clone();
+            let verify_scheduler = started.scheduler.clone();
+            let event_verify = verify.clone();
+            let event_scheduler = verify_scheduler.clone();
             // Anomaly rules run in plain Rust on every live event (no model, no tokens).
             let alert_handle = app.handle().clone();
             // Filled once the assistant exists: the monitor starts first so no event is missed.
@@ -464,6 +725,8 @@ pub fn run() {
             let alert_jarvis = jarvis_slot.clone();
             let monitor = Arc::new(monitor::Monitor::new(Arc::new(move |alert: &monitor::Alert| {
                 let _ = alert_handle.emit("radar://alert", alert);
+                alert_notifier.on_alert(alert, collector::now_ms());
+                alert_away.on_alert(alert);
                 // Proactive Jarvis (off unless the user turned it on) studies the alert on its own thread.
                 if let Some(j) = alert_jarvis.get() { j.on_alert(alert); }
             })));
@@ -471,6 +734,11 @@ pub fn run() {
             let watched = monitor.clone();
             let sink = event_sink(store.clone(), Arc::new(move |event| {
                 watched.observe(&event);
+                event_notifier.on_event(&event, collector::now_ms());
+                event_away.on_event(&event, collector::now_ms());
+                event_verify.on_event(&event, collector::now_ms());
+                // After `Verify` has seen it: a resumed session aborts the check that is running for it.
+                if let Some(scheduler) = &event_scheduler { scheduler.on_event(&event); }
                 if let Some(m) = &observed { m.observe(&event); }
                 let _ = handle.emit("agent-event", event);
             }));
@@ -488,6 +756,8 @@ pub fn run() {
             let usage_store = usage.clone();
             let usage_sink: UsageSink = Arc::new(move |u: PlanUsage| {
                 usage_store.set(u.clone());
+                usage_notifier.on_usage(&u, collector::now_ms());
+                usage_away.on_usage(&u, collector::now_ms());
                 let _ = usage_handle.emit("usage-update", u);
             });
 
@@ -511,9 +781,11 @@ pub fn run() {
             let agy_for_state = agy.clone();
             let opencode = opencode_watcher::OpenCodeWatcher::new(sink.clone(), capture_text.clone());
             let codex = codex_watcher::CodexWatcher::new(sink.clone(), capture_text.clone(), codex_watcher::default_roots());
-            let mut native = NativeWorkers { agy, opencode, codex, handles: Vec::new() };
+            let mut native = NativeWorkers { agy, opencode, codex, feed: None, handles: Vec::new() };
             native.handles.push(native.agy.spawn());
-            native.handles.push(native.opencode.spawn());
+            if !offline {
+                native.handles.push(native.opencode.spawn());
+            }
             native.handles.push(native.codex.spawn());
             if opencode_usage::ENABLED {
                 native.handles.push(opencode_usage::spawn(Arc::new(move |report| {
@@ -521,11 +793,18 @@ pub fn run() {
                     let _ = oc_handle.emit("opencode-usage", report);
                 })));
             }
-            native.handles.push(agy_usage::spawn(usage_sink.clone()));
+            if !offline {
+                native.handles.push(agy_usage::spawn(usage_sink.clone()));
+            }
+            // Derived agent evidence (masked, bounded, cleared with local memory) is fed by a
+            // low-priority thread over the same Memory; it never delays the window opening.
+            if let Some(m) = &memory { native.feed = Some(agent_feed::worker::spawn(m.clone())); }
             tailer.spawn();
             let pi = pi_watcher::PiWatcher::new(sink.clone(), capture_text.clone(), pi_watcher::default_roots());
             pi.spawn();
-            codex_usage::spawn(usage_sink);
+            if !offline {
+                codex_usage::spawn(usage_sink);
+            }
             let assistant = Arc::new(assistant::Assistant::new(
                 store.clone(),
                 Arc::new(assistant_agy::AgyProvider::detect()),
@@ -534,6 +813,11 @@ pub fn run() {
                 assistant::Limits::from_env(),
             ));
             if let Some(m) = &memory { assistant.set_memory(m.clone()); }
+            // DeepSeek as a second engine: the key is the one the balance client keeps, read for each request.
+            let deepseek_balance = Arc::new(deepseek_balance::Service::system());
+            let aether_spend = Arc::new(assistant_deepseek::SpendLog::new());
+            let key_reader = deepseek_balance.clone();
+            assistant.set_deepseek(Arc::new(assistant_deepseek::DeepseekProvider::new(Arc::new(move || key_reader.stored_key()), aether_spend.clone())));
             let note_handle = app.handle().clone();
             let jarvis = jarvis::Jarvis::new(assistant.clone(), Arc::new(move |note: &jarvis::Note| {
                 let _ = note_handle.emit("radar://jarvis", note);
@@ -606,12 +890,18 @@ pub fn run() {
                 monitor,
                 jarvis,
                 aether,
+                notifier,
+                away,
+                verify,
+                verify_config,
+                verify_scheduler,
                 store,
                 usage,
                 claude_usage_status,
                 opencode_usage,
                 deepseek_usage: Arc::new(deepseek_usage::Reader::default_roots()),
-                deepseek_balance: Arc::new(deepseek_balance::Service::system()),
+                deepseek_balance,
+                aether_spend,
                 collector_addr: addr.to_string(),
                 native: Mutex::new(Some(native)),
                 sink,
@@ -629,6 +919,8 @@ pub fn run() {
             get_claude_usage_status,
             get_opencode_usage,
             get_deepseek_usage,
+            aether_engine_get,
+            aether_engine_set,
             deepseek_key_status,
             deepseek_key_set,
             deepseek_key_clear,
@@ -648,6 +940,22 @@ pub fn run() {
             action_audit,
             jarvis_settings_get,
             jarvis_settings_set,
+            residency_get,
+            residency_set,
+            verify_config_get,
+            verify_config_list,
+            verify_config_set,
+            verify_run_now,
+            verify_receipts_list,
+            verify_running,
+            verify_suggest,
+            notify_get,
+            notify_set,
+            notify_coverage,
+            away_summary_get,
+            away_seen,
+            ledger_mark,
+            ledger_count,
             memory_get_project,
             memory_projects,
             memory_forget_project,
@@ -675,9 +983,18 @@ pub fn run() {
         .expect("error while building Agent Radar")
         .run(|app, event| {
             if let tauri::RunEvent::ExitRequested { api, code, .. } = event {
+                // Only the first request runs the shutdown; a repeat during the join must not end the process early.
+                match tray::SHUTDOWN.request() {
+                    tray::ShutdownStep::Wait => { api.prevent_exit(); return; }
+                    tray::ShutdownStep::Exit => return,
+                    tray::ShutdownStep::Begin => {}
+                }
                 app.state::<AppState>().assistant.cancel();
                 // Only disconnect: hosted terminals must outlive Radar.
                 app.state::<AppState>().terminal.close();
+                // The running check is aborted and its thread joined before the verifier itself stops.
+                if let Some(scheduler) = &app.state::<AppState>().verify_scheduler { scheduler.stop(); }
+                app.state::<AppState>().verify.stop();
                 if let Some(mut workers) = app.state::<AppState>().native.lock().unwrap().take() {
                     api.prevent_exit();
                     workers.stop();
@@ -685,8 +1002,11 @@ pub fn run() {
                     std::thread::spawn(move || {
                         workers.join();
                         codex_usage::stop();
+                        tray::SHUTDOWN.finished();
                         app.exit(code.unwrap_or(0));
                     });
+                } else {
+                    tray::SHUTDOWN.finished();
                 }
             }
         });
@@ -705,7 +1025,7 @@ mod tests {
         let codex = codex_watcher::CodexWatcher::new(sink, capture, vec![]);
         opencode.stop(); // No real CLI invocation in this lifecycle check.
         let handles = vec![agy.spawn(), opencode.spawn(), codex.spawn()];
-        let mut owner = NativeWorkers { agy, opencode, codex, handles };
+        let mut owner = NativeWorkers { agy, opencode, codex, feed: None, handles };
         owner.stop();
         std::thread::spawn(move || { owner.join(); assert!(owner.handles.is_empty()); }).join().unwrap();
     }

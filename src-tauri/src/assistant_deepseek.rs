@@ -1,0 +1,421 @@
+//! DeepSeek API provider: the engine AETHER can think with instead of (or before) AGY.
+//!
+//! One non-streaming `POST /chat/completions` per model turn, with the user's own key (the one the balance
+//! client already keeps in the Windows Credential Manager). The request never carries `tools`: a plain
+//! completion cannot run anything, so "the model has no tools" holds by construction. Errors are short fixed
+//! Spanish sentences; nothing the server sends back is shown, and the key never appears in any of them.
+
+use crate::assistant::{AssistantError, Limits, Provider, ProviderReply};
+use serde::Serialize;
+use serde_json::{json, Value};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+pub const MODEL: &str = "deepseek-flash";
+/// Replies are short JSON objects; this only has to be "reasonable" so JSON mode is not cut midway.
+const MAX_TOKENS: u32 = 4096;
+const SPEND_ROWS: usize = 4000;
+
+/// Where the key comes from (the credential store in the app, a closure in tests).
+pub type KeySource = Arc<dyn Fn() -> Option<String> + Send + Sync>;
+
+/// Tokens of one answer, split the way DeepSeek bills them.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Usage { pub cache_hit: u64, pub cache_miss: u64, pub output: u64 }
+
+/// What AETHER's own calls have used since a given instant.
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AetherSpend { pub calls: u64, pub input: u64, pub output: u64, pub cache_hit: u64, pub est_usd: f64 }
+
+/// Every answer's usage with its time (bounded). Kept apart from the Gentle Shell sessions' spend.
+#[derive(Default)]
+pub struct SpendLog { rows: Mutex<Vec<(u64, Usage)>> }
+
+impl SpendLog {
+    pub fn new() -> Self { Self::default() }
+
+    pub fn add(&self, ts: u64, usage: Usage) {
+        let mut rows = self.rows.lock().unwrap();
+        rows.push((ts, usage));
+        if rows.len() > SPEND_ROWS {
+            let extra = rows.len() - SPEND_ROWS;
+            rows.drain(..extra);
+        }
+    }
+
+    pub fn since(&self, since_ms: u64) -> AetherSpend {
+        let rows = self.rows.lock().unwrap();
+        let (mut calls, mut hit, mut miss, mut output) = (0u64, 0u64, 0u64, 0u64);
+        for (_, u) in rows.iter().filter(|(ts, _)| *ts >= since_ms) {
+            calls += 1;
+            hit += u.cache_hit;
+            miss += u.cache_miss;
+            output += u.output;
+        }
+        // An upper bound: the peak-hour prices of DeepSeek's pricing page, in USD per million tokens
+        // (cache hit 0.006, cache miss 0.30, output 1.20). Off-peak is half of that.
+        let est_usd = (hit as f64 * 0.006 + miss as f64 * 0.30 + output as f64 * 1.20) / 1e6;
+        AetherSpend { calls, input: hit + miss, output, cache_hit: hit, est_usd }
+    }
+}
+
+pub struct DeepseekProvider { base: String, key: KeySource, spend: Arc<SpendLog> }
+
+impl DeepseekProvider {
+    pub fn new(key: KeySource, spend: Arc<SpendLog>) -> Self { Self { base: crate::deepseek_balance::BASE.to_owned(), key, spend } }
+    #[cfg(test)]
+    fn with_base(base: &str, key: KeySource, spend: Arc<SpendLog>) -> Self { Self { base: base.to_owned(), key, spend } }
+    fn stored_key(&self) -> Option<String> { (self.key)().map(|k| k.trim().to_owned()).filter(|k| !k.is_empty()) }
+}
+
+fn fail(code: &'static str, message: &str) -> AssistantError { AssistantError::new(code, message) }
+fn invalid() -> AssistantError { fail("invalid", "DeepSeek devolvió una respuesta que no se pudo usar") }
+
+/// The body of one request. `thinking` is off (a chat answer does not need the chain of thought, which is slower and
+/// dearer), JSON mode is on only when the prompt says "json" (the API requires it), and there is no `tools`.
+pub fn request_body(prompt: &str) -> Value {
+    let mut body = json!({
+        "model": MODEL,
+        "messages": [{ "role": "user", "content": prompt }],
+        "stream": false,
+        "thinking": { "type": "disabled" },
+        "max_tokens": MAX_TOKENS,
+    });
+    if prompt.to_ascii_lowercase().contains("json") {
+        body["response_format"] = json!({ "type": "json_object" });
+    }
+    body
+}
+
+/// Reads an answer: the content, never the reasoning; blank content (JSON mode's way of saying "that was not
+/// JSON") is an error. Returns the text and the usage.
+pub fn parse_answer(body: &str) -> Result<(String, Usage), AssistantError> {
+    let v: Value = serde_json::from_str(body).map_err(|_| invalid())?;
+    let content = v["choices"][0]["message"]["content"].as_str().map(str::trim).filter(|c| !c.is_empty()).ok_or_else(invalid)?;
+    let n = |k: &str| v["usage"][k].as_u64();
+    let output = n("completion_tokens").unwrap_or(0);
+    let usage = match (n("prompt_cache_hit_tokens"), n("prompt_cache_miss_tokens")) {
+        (None, None) => Usage { cache_hit: 0, cache_miss: n("prompt_tokens").unwrap_or(0), output },
+        (hit, miss) => Usage { cache_hit: hit.unwrap_or(0), cache_miss: miss.unwrap_or(0), output },
+    };
+    Ok((content.to_owned(), usage))
+}
+
+/// A fixed sentence per failure; the server's own text is never passed on.
+pub fn status_error(status: u16) -> AssistantError {
+    match status {
+        401 | 403 => fail("unauthorized", "DeepSeek rechazó la clave; revísala en los ajustes de AETHER"),
+        402 => fail("no_balance", "A tu cuenta de DeepSeek no le queda saldo"),
+        429 => fail("rate_limited", "DeepSeek pidió esperar: hay demasiadas peticiones"),
+        500..=599 => fail("server", "DeepSeek no está disponible ahora"),
+        _ => invalid(),
+    }
+}
+
+/// One blocking request. Redirects are not followed, so the key can only ever reach the host it was sent to.
+fn post(url: &str, key: &str, body: &str, timeout: Duration, cap: u64) -> Result<String, AssistantError> {
+    use std::io::Read;
+    let agent = ureq::AgentBuilder::new().redirects(0).timeout(timeout).user_agent("aether-radar").build();
+    let sent = agent.post(url)
+        .set("Authorization", &format!("Bearer {key}"))
+        .set("Content-Type", "application/json")
+        .set("Accept", "application/json")
+        .send_string(body);
+    match sent {
+        Ok(resp) if resp.status() == 200 => {
+            let mut text = String::new();
+            let read = resp.into_reader().take(cap + 1).read_to_string(&mut text);
+            if read.is_err() || text.len() as u64 > cap { Err(invalid()) } else { Ok(text) }
+        }
+        Ok(resp) => Err(status_error(resp.status())),
+        Err(ureq::Error::Status(code, _)) => Err(status_error(code)),
+        Err(ureq::Error::Transport(t)) => {
+            // The system's own wording is translated, so the kind of the I/O error in the chain decides, not its text.
+            let mut timed_out = false;
+            let mut cause: Option<&(dyn std::error::Error + 'static)> = std::error::Error::source(&t);
+            while let Some(e) = cause {
+                if e.downcast_ref::<std::io::Error>().is_some_and(|io| matches!(io.kind(), std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock)) { timed_out = true; }
+                cause = e.source();
+            }
+            if timed_out {
+                Err(fail("timeout", "DeepSeek no respondió dentro del límite de tiempo"))
+            } else {
+                Err(fail("network", "No se pudo conectar con DeepSeek"))
+            }
+        }
+    }
+}
+
+impl Provider for DeepseekProvider {
+    fn name(&self) -> &'static str { "deepseek" }
+    fn model(&self) -> String { MODEL.into() }
+
+    fn readiness(&self) -> Result<(), String> {
+        if self.stored_key().is_some() { Ok(()) } else { Err("No hay una clave de DeepSeek guardada".into()) }
+    }
+
+    fn run(&self, prompt: &str, stop: &AtomicBool, limits: &Limits) -> Result<ProviderReply, AssistantError> {
+        let cancelled = || fail("cancelled", "Cancelado");
+        if stop.load(Ordering::SeqCst) { return Err(cancelled()); }
+        let Some(key) = self.stored_key() else { return Err(fail("no_key", "No hay una clave de DeepSeek guardada")) };
+        if prompt.len() > limits.input_bytes { return Err(fail("oversize", "El contexto supera el límite de entrada de DeepSeek")); }
+        if !crate::deepseek_balance::allowed(&self.base) { return Err(invalid()); }
+
+        let url = format!("{}/chat/completions", self.base.trim_end_matches('/'));
+        let body = request_body(prompt).to_string();
+        let (timeout, cap) = (limits.timeout, limits.output_bytes as u64);
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || { let _ = tx.send(post(&url, &key, &body, timeout, cap)); });
+        // Wait in short slices so a cancel is noticed at once; the request thread ends by itself at the timeout.
+        let started = std::time::Instant::now();
+        let text = loop {
+            if stop.load(Ordering::SeqCst) { return Err(cancelled()); }
+            match rx.recv_timeout(Duration::from_millis(50)) {
+                Ok(done) => break done?,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                    if started.elapsed() > timeout + Duration::from_secs(2) { return Err(fail("timeout", "DeepSeek no respondió dentro del límite de tiempo")); }
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return Err(fail("network", "No se pudo conectar con DeepSeek")),
+            }
+        };
+        let (response, usage) = parse_answer(&text)?;
+        self.spend.add(crate::deepseek_balance::now_ms(), usage);
+        Ok(ProviderReply { response, model: MODEL.into() })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+
+    const KEY: &str = "sk-test-0123456789abcdef";
+    const PROMPT: &str = "Reply with ONE JSON object: {\"say\":\"hola\"}\nUser: ¿cómo vamos?";
+
+    fn limits() -> Limits { Limits { input_bytes: 64 * 1024, output_bytes: 64 * 1024, timeout: Duration::from_secs(5) } }
+    fn key() -> KeySource { Arc::new(|| Some(KEY.to_owned())) }
+    fn answer(content: &str) -> String {
+        json!({"id":"x","model":"deepseek-flash","choices":[{"index":0,"finish_reason":"stop","message":{"role":"assistant","content":content,"reasoning_content":"PENSANDO EN SECRETO"}}],
+               "usage":{"prompt_tokens":1000,"prompt_cache_hit_tokens":800,"prompt_cache_miss_tokens":200,"completion_tokens":50}}).to_string()
+    }
+
+    /// A one-route local server. Records (url, authorization, content-type, body) of every request.
+    struct Server { base: String, seen: Arc<Mutex<Vec<(String, Option<String>, Option<String>, String)>>>, hits: Arc<AtomicUsize> }
+    fn serve(status: u16, headers: Vec<(&'static str, String)>, body: String, delay_ms: u64) -> Server {
+        let http = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", http.server_addr().to_ip().unwrap());
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let hits = Arc::new(AtomicUsize::new(0));
+        let (log, count) = (seen.clone(), hits.clone());
+        std::thread::spawn(move || {
+            for mut rq in http.incoming_requests() {
+                fn header(rq: &tiny_http::Request, name: &'static str) -> Option<String> {
+                    rq.headers().iter().find(|h| h.field.equiv(name)).map(|h| h.value.to_string())
+                }
+                let (auth, ctype) = (header(&rq, "Authorization"), header(&rq, "Content-Type"));
+                let mut text = String::new();
+                let _ = std::io::Read::read_to_string(rq.as_reader(), &mut text);
+                log.lock().unwrap().push((rq.url().to_owned(), auth, ctype, text));
+                count.fetch_add(1, Ordering::SeqCst);
+                if delay_ms > 0 { std::thread::sleep(Duration::from_millis(delay_ms)); }
+                let mut resp = tiny_http::Response::from_string(body.clone()).with_status_code(status);
+                for (k, v) in &headers { resp.add_header(tiny_http::Header::from_bytes(k.as_bytes(), v.as_bytes()).unwrap()); }
+                let _ = rq.respond(resp);
+            }
+        });
+        Server { base, seen, hits }
+    }
+    fn provider(s: &Server) -> (DeepseekProvider, Arc<SpendLog>) {
+        let spend = Arc::new(SpendLog::new());
+        (DeepseekProvider::with_base(&s.base, key(), spend.clone()), spend)
+    }
+    fn run(p: &DeepseekProvider, prompt: &str) -> Result<ProviderReply, AssistantError> { p.run(prompt, &AtomicBool::new(false), &limits()) }
+
+    // ---- the request -------------------------------------------------------------------------------------------
+    #[test]
+    fn the_request_is_a_plain_json_completion_with_the_users_key_and_no_tools() {
+        let s = serve(200, vec![], answer(r#"{"say":"hola"}"#), 0);
+        let (p, _) = provider(&s);
+        run(&p, PROMPT).unwrap();
+        let seen = s.seen.lock().unwrap();
+        assert_eq!(seen.len(), 1);
+        let (url, auth, ctype, body) = &seen[0];
+        assert_eq!(url, "/chat/completions");
+        assert_eq!(auth.as_deref(), Some(format!("Bearer {KEY}").as_str()));
+        assert_eq!(ctype.as_deref(), Some("application/json"));
+        let v: Value = serde_json::from_str(body).unwrap();
+        assert_eq!(v["model"], "deepseek-flash");
+        assert_eq!(v["messages"], json!([{"role": "user", "content": PROMPT}]));
+        assert_eq!(v["stream"], false);
+        assert_eq!(v["response_format"], json!({"type": "json_object"}));
+        assert_eq!(v["thinking"], json!({"type": "disabled"}));
+        assert!(v["max_tokens"].as_u64().is_some_and(|n| (256..=8192).contains(&n)));
+        for forbidden in ["tools", "tool_choice", "functions", "function_call"] {
+            assert!(v.get(forbidden).is_none() && !body.contains(&format!("\"{forbidden}\"")), "{forbidden} must never be sent");
+        }
+    }
+
+    #[test]
+    fn json_mode_is_asked_for_only_when_the_prompt_mentions_json() {
+        assert!(request_body("answer in JSON please").get("response_format").is_some());
+        assert!(request_body("Return a json object").get("response_format").is_some());
+        assert!(request_body("¿cómo vamos?").get("response_format").is_none(), "the API rejects JSON mode without the word");
+        assert!(request_body("¿cómo vamos?").get("tools").is_none());
+    }
+
+    // ---- the answer --------------------------------------------------------------------------------------------
+    #[test]
+    fn the_content_is_the_answer_and_the_reasoning_never_is() {
+        let s = serve(200, vec![], answer(r#"  {"say":"hola"}  "#), 0);
+        let (p, _) = provider(&s);
+        let reply = run(&p, PROMPT).unwrap();
+        assert_eq!(reply.response, r#"{"say":"hola"}"#);
+        assert_eq!(reply.model, "deepseek-flash");
+        assert!(!reply.response.contains("SECRETO"));
+    }
+
+    #[test]
+    fn blank_or_missing_content_is_an_error_not_an_empty_answer() {
+        for body in [answer("   "), answer(""), r#"{"choices":[]}"#.to_owned(), r#"{"choices":[{"message":{}}]}"#.to_owned(), "not json".to_owned(), "{}".to_owned()] {
+            let e = parse_answer(&body).unwrap_err();
+            assert_eq!(e.code, "invalid", "{body}");
+        }
+    }
+
+    #[test]
+    fn usage_is_recorded_with_the_cache_split_and_summed_since_a_time() {
+        let s = serve(200, vec![], answer(r#"{"say":"hola"}"#), 0);
+        let (p, spend) = provider(&s);
+        run(&p, PROMPT).unwrap();
+        run(&p, PROMPT).unwrap();
+        let all = spend.since(0);
+        assert_eq!((all.calls, all.input, all.output, all.cache_hit), (2, 2000, 100, 1600));
+        // an upper bound at peak prices: 400 miss * 0.30 + 1600 hit * 0.006 + 100 out * 1.20, per million tokens
+        assert!((all.est_usd - (400.0 * 0.30 + 1600.0 * 0.006 + 100.0 * 1.20) / 1e6).abs() < 1e-9, "{}", all.est_usd);
+        assert_eq!(spend.since(u64::MAX).calls, 0, "nothing is newer than the end of time");
+    }
+
+    #[test]
+    fn usage_without_the_cache_split_counts_the_whole_prompt_as_a_miss() {
+        let (_, u) = parse_answer(&json!({"choices":[{"message":{"content":"{}"}}],"usage":{"prompt_tokens":500,"completion_tokens":7}}).to_string()).unwrap();
+        assert_eq!(u, Usage { cache_hit: 0, cache_miss: 500, output: 7 });
+        let (_, none) = parse_answer(&json!({"choices":[{"message":{"content":"{}"}}]}).to_string()).unwrap();
+        assert_eq!(none, Usage::default());
+    }
+
+    #[test]
+    fn the_spend_log_is_bounded() {
+        let log = SpendLog::new();
+        for i in 0..(SPEND_ROWS as u64 + 500) { log.add(i, Usage { cache_hit: 0, cache_miss: 1, output: 1 }); }
+        let all = log.since(0);
+        assert_eq!(all.calls, SPEND_ROWS as u64, "the oldest rows are dropped");
+    }
+
+    // ---- failures ----------------------------------------------------------------------------------------------
+    #[test]
+    fn every_failure_has_its_own_fixed_sentence_and_never_the_servers_text_or_the_key() {
+        let cases = [(401, "unauthorized"), (403, "unauthorized"), (402, "no_balance"), (429, "rate_limited"), (500, "server"), (502, "server"), (503, "server"), (400, "invalid"), (422, "invalid"), (404, "invalid")];
+        for (status, code) in cases {
+            let s = serve(status, vec![], format!("{{\"error\":{{\"message\":\"echo {KEY} and secrets\"}}}}"), 0);
+            let (p, _) = provider(&s);
+            let e = run(&p, PROMPT).unwrap_err();
+            assert_eq!(e.code, code, "status {status}");
+            assert!(!e.message.contains(KEY) && !e.message.contains("echo") && !e.message.contains("secrets"), "{}", e.message);
+            assert_eq!(e.message, status_error(status).message);
+        }
+        let messages: std::collections::HashSet<String> = cases.iter().map(|(st, _)| status_error(*st).message).collect();
+        assert!(messages.len() >= 5, "401/402/429/5xx/invalid are told apart");
+        assert!(status_error(402).message.contains("saldo"));
+    }
+
+    #[test]
+    fn no_key_means_no_request() {
+        let s = serve(200, vec![], answer("{}"), 0);
+        let p = DeepseekProvider::with_base(&s.base, Arc::new(|| None), Arc::new(SpendLog::new()));
+        assert!(p.readiness().is_err());
+        let e = run(&p, PROMPT).unwrap_err();
+        assert_eq!(e.code, "no_key");
+        assert_eq!(s.hits.load(Ordering::SeqCst), 0);
+        let ready = DeepseekProvider::with_base(&s.base, key(), Arc::new(SpendLog::new()));
+        assert!(ready.readiness().is_ok());
+    }
+
+    #[test]
+    fn an_oversize_prompt_is_refused_before_anything_is_sent() {
+        let s = serve(200, vec![], answer("{}"), 0);
+        let (p, _) = provider(&s);
+        let big = format!("json {}", "x".repeat(70 * 1024));
+        assert_eq!(run(&p, &big).unwrap_err().code, "oversize");
+        assert_eq!(s.hits.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn a_redirect_is_not_followed_so_the_key_never_goes_elsewhere() {
+        let other = serve(200, vec![], answer("{}"), 0);
+        let first = serve(302, vec![("Location", format!("{}/chat/completions", other.base))], String::new(), 0);
+        let (p, _) = provider(&first);
+        assert_eq!(run(&p, PROMPT).unwrap_err().code, "invalid");
+        assert_eq!(other.hits.load(Ordering::SeqCst), 0, "the second server saw a request");
+    }
+
+    #[test]
+    fn only_the_real_host_is_ever_used() {
+        for base in ["http://api.deepseek.com", "https://api.deepseek.com.evil.example", "https://api.deepseek.com@evil.example", "ftp://api.deepseek.com", ""] {
+            let p = DeepseekProvider::with_base(base, key(), Arc::new(SpendLog::new()));
+            assert_eq!(run(&p, PROMPT).unwrap_err().code, "invalid", "{base}");
+        }
+        assert!(crate::deepseek_balance::BASE.starts_with("https://api.deepseek.com"));
+    }
+
+    #[test]
+    fn a_slow_server_times_out_and_a_closed_port_is_a_network_error() {
+        let slow = serve(200, vec![], answer("{}"), 1500);
+        let (p, _) = provider(&slow);
+        let l = Limits { timeout: Duration::from_millis(300), ..limits() };
+        let t = std::time::Instant::now();
+        assert_eq!(p.run(PROMPT, &AtomicBool::new(false), &l).unwrap_err().code, "timeout");
+        assert!(t.elapsed() < Duration::from_millis(1400), "it did not wait for the slow answer");
+        let dead = { let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap(); format!("http://{}", l.local_addr().unwrap()) };
+        let p = DeepseekProvider::with_base(&dead, key(), Arc::new(SpendLog::new()));
+        assert_eq!(run(&p, PROMPT).unwrap_err().code, "network");
+    }
+
+    #[test]
+    fn cancelling_returns_at_once_even_while_the_server_is_still_thinking() {
+        let slow = serve(200, vec![], answer("{}"), 3000);
+        let (p, _) = provider(&slow);
+        let stop = Arc::new(AtomicBool::new(false));
+        let flag = stop.clone();
+        std::thread::spawn(move || { std::thread::sleep(Duration::from_millis(150)); flag.store(true, Ordering::SeqCst); });
+        let t = std::time::Instant::now();
+        let e = p.run(PROMPT, &stop, &limits()).unwrap_err();
+        assert_eq!(e.code, "cancelled");
+        assert!(t.elapsed() < Duration::from_millis(1500));
+    }
+
+    #[test]
+    fn an_answer_bigger_than_the_output_limit_is_not_accepted() {
+        let s = serve(200, vec![], answer(&"x".repeat(100 * 1024)), 0);
+        let (p, spend) = provider(&s);
+        assert_eq!(run(&p, PROMPT).unwrap_err().code, "invalid");
+        assert_eq!(spend.since(0).calls, 0, "a rejected answer is not counted as spend");
+    }
+
+    #[test]
+    fn the_key_is_read_for_each_request_so_changing_it_takes_effect() {
+        let s = serve(200, vec![], answer(r#"{"say":"x"}"#), 0);
+        let current = Arc::new(Mutex::new("sk-first-0123456789".to_owned()));
+        let source = current.clone();
+        let p = DeepseekProvider::with_base(&s.base, Arc::new(move || Some(source.lock().unwrap().clone())), Arc::new(SpendLog::new()));
+        run(&p, PROMPT).unwrap();
+        *current.lock().unwrap() = "sk-second-9876543210".to_owned();
+        run(&p, PROMPT).unwrap();
+        let seen = s.seen.lock().unwrap();
+        assert_eq!(seen[0].1.as_deref(), Some("Bearer sk-first-0123456789"));
+        assert_eq!(seen[1].1.as_deref(), Some("Bearer sk-second-9876543210"));
+    }
+}
+
+#[cfg(test)] mod live_tests;

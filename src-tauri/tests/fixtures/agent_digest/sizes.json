@@ -1,0 +1,226 @@
+{
+  "capture.cjs": {
+    "bytes": 3243,
+    "lines": 40
+  },
+  "cargo-build.stderr": {
+    "bytes": 8597,
+    "lines": 267
+  },
+  "cargo-build.stdout": {
+    "bytes": 0,
+    "lines": 0
+  },
+  "git-clone.stderr": {
+    "bytes": 19697,
+    "lines": 7
+  },
+  "git-clone.stdout": {
+    "bytes": 0,
+    "lines": 0
+  },
+  "node-failure.stderr": {
+    "bytes": 0,
+    "lines": 0
+  },
+  "node-failure.stdout": {
+    "bytes": 803,
+    "lines": 30
+  },
+  "node-repeat-01.stderr": {
+    "bytes": 0,
+    "lines": 0
+  },
+  "node-repeat-01.stdout": {
+    "bytes": 804,
+    "lines": 30
+  },
+  "node-repeat-02.stderr": {
+    "bytes": 0,
+    "lines": 0
+  },
+  "node-repeat-02.stdout": {
+    "bytes": 805,
+    "lines": 30
+  },
+  "node-repeat-03.stderr": {
+    "bytes": 0,
+    "lines": 0
+  },
+  "node-repeat-03.stdout": {
+    "bytes": 805,
+    "lines": 30
+  },
+  "node-repeat-04.stderr": {
+    "bytes": 0,
+    "lines": 0
+  },
+  "node-repeat-04.stdout": {
+    "bytes": 804,
+    "lines": 30
+  },
+  "node-repeat-05.stderr": {
+    "bytes": 0,
+    "lines": 0
+  },
+  "node-repeat-05.stdout": {
+    "bytes": 804,
+    "lines": 30
+  },
+  "node-repeat-06.stderr": {
+    "bytes": 0,
+    "lines": 0
+  },
+  "node-repeat-06.stdout": {
+    "bytes": 805,
+    "lines": 30
+  },
+  "node-repeat-07.stderr": {
+    "bytes": 0,
+    "lines": 0
+  },
+  "node-repeat-07.stdout": {
+    "bytes": 805,
+    "lines": 30
+  },
+  "node-repeat-08.stderr": {
+    "bytes": 0,
+    "lines": 0
+  },
+  "node-repeat-08.stdout": {
+    "bytes": 803,
+    "lines": 30
+  },
+  "node-repeat-09.stderr": {
+    "bytes": 0,
+    "lines": 0
+  },
+  "node-repeat-09.stdout": {
+    "bytes": 802,
+    "lines": 30
+  },
+  "node-repeat-10.stderr": {
+    "bytes": 0,
+    "lines": 0
+  },
+  "node-repeat-10.stdout": {
+    "bytes": 805,
+    "lines": 30
+  },
+  "node-repeat-11.stderr": {
+    "bytes": 0,
+    "lines": 0
+  },
+  "node-repeat-11.stdout": {
+    "bytes": 804,
+    "lines": 30
+  },
+  "node-repeat-12.stderr": {
+    "bytes": 0,
+    "lines": 0
+  },
+  "node-repeat-12.stdout": {
+    "bytes": 805,
+    "lines": 30
+  },
+  "node-repeat-13.stderr": {
+    "bytes": 0,
+    "lines": 0
+  },
+  "node-repeat-13.stdout": {
+    "bytes": 805,
+    "lines": 30
+  },
+  "node-repeat-14.stderr": {
+    "bytes": 0,
+    "lines": 0
+  },
+  "node-repeat-14.stdout": {
+    "bytes": 805,
+    "lines": 30
+  },
+  "node-repeat-15.stderr": {
+    "bytes": 0,
+    "lines": 0
+  },
+  "node-repeat-15.stdout": {
+    "bytes": 805,
+    "lines": 30
+  },
+  "node-repeat-16.stderr": {
+    "bytes": 0,
+    "lines": 0
+  },
+  "node-repeat-16.stdout": {
+    "bytes": 804,
+    "lines": 30
+  },
+  "node-repeat-17.stderr": {
+    "bytes": 0,
+    "lines": 0
+  },
+  "node-repeat-17.stdout": {
+    "bytes": 805,
+    "lines": 30
+  },
+  "node-repeat-18.stderr": {
+    "bytes": 0,
+    "lines": 0
+  },
+  "node-repeat-18.stdout": {
+    "bytes": 805,
+    "lines": 30
+  },
+  "node-repeat-19.stderr": {
+    "bytes": 0,
+    "lines": 0
+  },
+  "node-repeat-19.stdout": {
+    "bytes": 805,
+    "lines": 30
+  },
+  "node-repeat-20.stderr": {
+    "bytes": 0,
+    "lines": 0
+  },
+  "node-repeat-20.stdout": {
+    "bytes": 805,
+    "lines": 30
+  },
+  "node-repeated.stdout": {
+    "bytes": 16090,
+    "lines": 600
+  },
+  "npm-install.stderr": {
+    "bytes": 831,
+    "lines": 9
+  },
+  "npm-install.stdout": {
+    "bytes": 0,
+    "lines": 0
+  },
+  "npm-retry.cjs": {
+    "bytes": 2091,
+    "lines": 27
+  },
+  "npm-retry.json": {
+    "bytes": 242,
+    "lines": 15
+  },
+  "npm-retry.stderr": {
+    "bytes": 2268,
+    "lines": 37
+  },
+  "npm-retry.stdout": {
+    "bytes": 24,
+    "lines": 2
+  },
+  "provenance.json": {
+    "bytes": 5907,
+    "lines": 280
+  },
+  "README.md": {
+    "bytes": 3359,
+    "lines": 14
+  }
+}

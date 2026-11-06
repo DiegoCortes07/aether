@@ -1,7 +1,7 @@
 //! Bounded, fail-closed inspection of the exact history sent by the initial push.
 use std::path::Path;
 use super::workspace::Runner;
-use crate::assistant::policy::{danger, Danger};
+use crate::assistant::policy::{content_danger, Danger};
 
 const ERROR: &str = "no se pudo comprobar de forma segura todo el historial; no se subió nada";
 const SECRET: &str = "el historial contiene posibles credenciales o rutas sensibles; no se subió nada";
@@ -65,7 +65,7 @@ pub(super) fn inspect(runner: &dyn Runner, dir: &Path) -> Result<(String, String
                     let (headers, message) = content.split_once("\n\n").ok_or(ERROR)?;
                     format!("{}\n\n{}", headers.lines().filter(|line| !line.starts_with("tree ") && !line.starts_with("parent ")).collect::<Vec<_>>().join("\n"), message)
                 } else { content };
-                if matches!(danger(&checked), Danger::Deny(_)) { return Err(SECRET.into()); }
+                if matches!(content_danger(&checked), Danger::Deny(_)) { return Err(SECRET.into()); }
             }
             _ => return Err(ERROR.into()),
         }

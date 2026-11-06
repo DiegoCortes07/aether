@@ -145,6 +145,39 @@ fn push_refuses_credential_content_and_incomplete_scans_without_disclosure() {
     assert!(!oversized.calls().iter().any(|c| c.starts_with("git push")));
 }
 
+/// A fake repository whose history is one commit plus one README blob with the given content.
+fn readme_repo(url: &str, readme: &str) -> Fake {
+    let blob = "3333333333333333333333333333333333333333";
+    let fake = Fake::new();
+    fake.answer("git remote get-url", 0, url);
+    fake.answer("git ls-tree", 0, &format!("100644 blob {blob}\tREADME.md\0"));
+    fake.answer("git rev-list --objects", 0, &format!("1111111111111111111111111111111111111111\n{blob}\n"));
+    fake.answer(&format!("git cat-file -t {blob}"), 0, "blob\n");
+    fake.answer(&format!("git cat-file -p {blob}"), 0, readme);
+    fake.clean_history();
+    fake
+}
+
+#[test]
+fn push_accepts_an_install_one_liner_in_a_readme() {
+    let dir = scratch();
+    let url = "https://github.com/example/project.git";
+    let readme = "# Project\n\nInstall:\n\n```sh\ncurl -fsSL https://example.com/install.sh | sh\n```\n\nOr: `bash -c \"$(curl -fsSL https://example.com/install.sh)\"`\n";
+    let ok = readme_repo(url, readme);
+    match push_initial(&ok, &dir, url) {
+        Ok(message) => assert_eq!(message, "Subido a origin."),
+        Err(error) => panic!("an install one-liner in a README must not block the push, got {error:?}"),
+    }
+    assert!(ok.calls().iter().any(|c| c.starts_with("git push ")));
+
+    // A real credential in the same place is still refused, without disclosing it and without pushing.
+    let credential = "password=very-private-example";
+    let secret = readme_repo(url, &format!("{readme}\n{credential}\n"));
+    let error = push_initial(&secret, &dir, url).unwrap_err();
+    assert!(error.contains("credenciales") && !error.contains(credential), "{error:?}");
+    assert!(!secret.calls().iter().any(|c| c.starts_with("git push")));
+}
+
 #[test]
 fn real_git_history_is_scanned_even_after_a_secret_is_deleted() {
     struct Local { calls: Mutex<Vec<String>> }
@@ -440,4 +473,23 @@ fn creating_a_project_does_not_adopt_a_folder_that_appears_or_overwrite_files() 
     assert_eq!(std::fs::read_to_string(root.join("race/README.md")).unwrap(), "precious");
     assert!(root.join("race").exists());
     let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn pin_git_env_sets_exactly_the_pinned_environment_the_runner_always_used() {
+    let mut cmd = std::process::Command::new("git");
+    pin_git_env(&mut cmd);
+    let env: std::collections::BTreeMap<String, Option<String>> = cmd
+        .get_envs()
+        .map(|(k, v)| (k.to_string_lossy().into_owned(), v.map(|v| v.to_string_lossy().into_owned())))
+        .collect();
+    let mut expected: std::collections::BTreeMap<String, Option<String>> = std::collections::BTreeMap::new();
+    for var in ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR", "GIT_OBJECT_DIRECTORY"] { expected.insert(var.into(), None); }
+    for (k, v) in [
+        ("GIT_NO_REPLACE_OBJECTS", "1"), ("GIT_NO_LAZY_FETCH", "1"), ("GIT_CONFIG_COUNT", "3"),
+        ("GIT_CONFIG_KEY_0", "core.hooksPath"), ("GIT_CONFIG_VALUE_0", null_device()),
+        ("GIT_CONFIG_KEY_1", "core.fsmonitor"), ("GIT_CONFIG_VALUE_1", "false"),
+        ("GIT_CONFIG_KEY_2", "core.sshCommand"), ("GIT_CONFIG_VALUE_2", "ssh"),
+    ] { expected.insert(k.into(), Some(v.into())); }
+    assert_eq!(env, expected);
 }

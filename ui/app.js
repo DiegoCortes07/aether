@@ -19,6 +19,8 @@
   };
   const SOURCE_NAME = { 'gentle-shell': 'Gentle Shell' };
   const MAX_FEED = 300;
+  // The verification receipt controller (ui/verify-receipt.js); null until it is created, or when the module/bridge is missing.
+  let verifyReceipts = null;
   const STALE_MS = 15 * 60 * 1000; // a session silent this long is shown as idle
 
   // ===== helpers ================================================================
@@ -576,6 +578,8 @@
   function ingest(ev) {
     if (seen.has(ev.id)) return; // can arrive both live and in the initial snapshot
     seen.add(ev.id);
+    // A receipt is the verdict of a turn: any work after it (live or from the history) makes it an earlier turn's.
+    if (verifyReceipts) verifyReceipts.onActivity(ev);
     const a = store.get(ev.agent);
     if (!a) return;
     if (ev.agent === 'deepseek' && ev.kind === 'model.call' && ev.status !== 'pending') deepseek.touch();
@@ -1304,7 +1308,7 @@
   // The backend sums the Gentle Shell session files since the local midnight we pass; the cache saving is
   // cacheRead / (input + cacheRead), reported by the backend as null when no prompt token was seen.
   const deepseek = (() => {
-    let spend = null; let balance = null; let timer = null;
+    let spend = null; let balance = null; let timer = null; let own = null;
     const num = (v) => typeof v === 'number' && Number.isFinite(v) && v >= 0;
     const valid = (s) => !!s && typeof s === 'object' && num(s.calls) && num(s.costUsd) && num(s.input) && num(s.output);
     const usd = (n) => `$${n === 0 || n >= 0.01 ? n.toFixed(2) : n.toFixed(4)}`;
@@ -1315,6 +1319,9 @@
       || (b.state === 'error' && typeof b.reason === 'string'));
     const money = (b) => (b.currency === 'USD' ? usd(b.total) : `${b.total.toFixed(2)} ${b.currency}`);
     const hasSpend = () => !!spend && spend.calls > 0;
+    // What AETHER's own turns spent: absent on an older backend, and ignored when malformed.
+    const validOwn = (a) => !!a && typeof a === 'object' && num(a.calls) && num(a.estUsd);
+    const hasOwn = () => !!own && own.calls > 0;
     const midnight = () => { const d = new Date(Date.now()); d.setHours(0, 0, 0, 0); return d.getTime(); };
     async function reload() {
       timer = null;
@@ -1322,6 +1329,7 @@
       try {
         const next = await tauri.core.invoke('get_deepseek_usage', { sinceMs: midnight() });
         spend = valid(next) ? next : null;
+        own = spend && validOwn(next.aether) ? next.aether : null;
       } catch (e) { /* older backend: no DeepSeek reader */ }
       try {
         const b = await tauri.core.invoke('get_deepseek_balance', { refresh: false });
@@ -1334,14 +1342,15 @@
       /** A DeepSeek call finished: refresh soon, once for a burst. */
       touch() { if (!timer) timer = setTimeout(reload, 1500); },
       /** The card exists once there is spend today, or a balance (good or failing) to show. */
-      has: () => hasSpend() || (!!balance && balance.state !== 'noKey'),
+      has: () => hasSpend() || hasOwn() || (!!balance && balance.state !== 'noKey'),
       /** Label/value pairs of the compact card. What is not known is said in the same grid, never hidden. */
       lines() {
         const rows = [];
         if (hasSpend()) rows.push(['Gasto hoy', usd(spend.costUsd)]);
         const left = this.balanceText();
         if (left) rows.push(['Saldo', left]);
-        else if (hasSpend()) rows.push(['Saldo', 'Conecta tu clave en Ajustes de AETHER']);
+        else if (hasSpend() || hasOwn()) rows.push(['Saldo', 'Conecta tu clave en Ajustes de AETHER']);
+        if (hasOwn()) rows.push(['AETHER', `≤ $${own.estUsd.toFixed(own.estUsd < 1 ? 4 : 2)} · ${own.calls} resp.`]);
         if (hasSpend()) rows.push(['Tokens', `${tok(spend.input)}↑ ${tok(spend.output)}↓${num(spend.cacheHitPercent) ? ` · caché ${Math.round(spend.cacheHitPercent)}%` : ''}`]);
         return rows;
       },
@@ -1875,6 +1884,15 @@
           [filesZone(c.own, c.subs, c.s?.project), `${files.write.length} ${plural(files.write.length, 'modificado', 'modificados')} · ${files.read.length} ${plural(files.read.length, 'leído', 'leídos')}${files.write.length + files.read.length ? ' · ' + [...files.write, ...files.read].slice(0, 2).map(f => baseName(f.path)).join(', ') : ''}`],
         ];
         target.append(...previews.map(([node, preview]) => compactZone(node, `${c.key}:${node.className}`, preview)));
+        if (!c.isSub && verifyReceipts) {
+          const info = cardInfo(c, cardState(c));
+          const project = info.project || '';
+          const v = info.sessionId ? verifyReceipts.viewFor(info.sessionId, project) : null;
+          const line = v && window.VerifyReceipt.buildLine(el, project ? v : { ...v, canForce: false }, {
+            onForce: () => { verifyReceipts.force(info.sessionId, info.agent, project); },
+          });
+          if (line) target.append(line);
+        }
         const ask = cardAsk.node(cardInfo(c, cardState(c)));
         if (ask) target.append(ask);
         if (!c.isSub) target.append(cardAsk.composer(cardInfo(c, cardState(c))));
@@ -2295,6 +2313,19 @@
   // The drawer that shows what a session changed in one file (ui/diff-view.js); Rust computes the diff.
   const diffView = window.DiffView && tauri ? window.DiffView.create({ el, call: (name, args) => tauri.core.invoke(name, args) }) : null;
 
+  // «Mientras no estabas» (ui/away-summary.js): Rust decides the rows; the panel sits above the main view.
+  const awaySummary = window.AwaySummary && tauri ? window.AwaySummary.create({ el, call: (name, args) => tauri.core.invoke(name, args) }) : null;
+  const awaySlot = $('away-slot');
+  if (awaySummary && awaySlot) awaySlot.append(awaySummary.node);
+  if (awaySummary) {
+    awaySummary.onVisibility(!document.hidden);
+    document.addEventListener('visibilitychange', () => awaySummary.onVisibility(!document.hidden));
+  }
+
+  // The verification receipt line of each session card (ui/verify-receipt.js); Rust runs the check and saves the receipt.
+  verifyReceipts = window.VerifyReceipt && tauri ? window.VerifyReceipt.createController({ call: (name, args) => tauri.core.invoke(name, args) }) : null;
+  if (verifyReceipts) verifyReceipts.subscribe(() => schedule());
+
   // ===== view: AETHER (the assistant's own screen; see ui/aether.js) =============================
   function aetherSessions() {
     const out = [];
@@ -2464,8 +2495,18 @@
   }
   let frame = 0;
 
+  // While the window sits hidden in the tray the event-driven redraw is suspended and the first show draws once, however many events
+  // came. The few fixed timers (usage, attention, deepseek) keep running, throttled by the browser engine once the page is hidden.
+  let dirtyWhileHidden = false;
+  document.addEventListener('visibilitychange', () => {
+    if (!dirtyWhileHidden) return; // still hidden? schedule() below keeps it pending
+    dirtyWhileHidden = false;
+    schedule();
+  });
+
   function schedule() {
     if (frame) return;
+    if (document.hidden) { dirtyWhileHidden = true; return; }
     // A short timer instead of requestAnimationFrame: rAF is paused while the window is hidden or
     // minimised, which would leave a stale flag and block later redraws.
     frame = setTimeout(() => {
@@ -4087,6 +4128,11 @@
     $('clear').addEventListener('click', async () => { cardAsk.clear(); await tauri.core.invoke('clear_events'); resetAll(); });
     await tauri.event.listen('agent-event', (e) => onLive(e.payload));
     await tauri.event.listen('aether://event', (e) => { aetherPending.apply(e.payload); aetherView.onEvent(e.payload); });
+    if (verifyReceipts) {
+      await tauri.event.listen('verify://receipt', (e) => verifyReceipts.onReceipt(e.payload));
+      await tauri.event.listen('verify://state', (e) => verifyReceipts.onState(e.payload));
+      verifyReceipts.load();
+    }
     await tauri.event.listen('radar://alert', (e) => { if (radarAlerts.apply(e.payload)) { views[current]?.update(); schedule(); } });
     try { radarAlerts.reset(await tauri.core.invoke('monitor_alerts')); } catch (e) { /* older backend: no alerts */ }
     await tauri.event.listen('radar://jarvis', (e) => { if (jarvisNotes.apply(e.payload)) { aetherView.refreshNotes && aetherView.refreshNotes(); views[current]?.update(); schedule(); } });

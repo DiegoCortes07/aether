@@ -1,0 +1,15 @@
+{
+  "command": "npm",
+  "args": [
+    "install",
+    "--offline",
+    "--ignore-scripts",
+    "--no-audit",
+    "--no-fund",
+    "--progress=true",
+    "--loglevel=silly"
+  ],
+  "cwd": "<SCRATCH>/npm-fixture",
+  "exit": 0,
+  "signal": null
+}
