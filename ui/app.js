@@ -1880,6 +1880,15 @@
           [filesZone(c.own, c.subs, c.s?.project), `${files.write.length} ${plural(files.write.length, 'modificado', 'modificados')} · ${files.read.length} ${plural(files.read.length, 'leído', 'leídos')}${files.write.length + files.read.length ? ' · ' + [...files.write, ...files.read].slice(0, 2).map(f => baseName(f.path)).join(', ') : ''}`],
         ];
         target.append(...previews.map(([node, preview]) => compactZone(node, `${c.key}:${node.className}`, preview)));
+        if (!c.isSub && verifyReceipts) {
+          const info = cardInfo(c, cardState(c));
+          const project = info.project || '';
+          const v = info.sessionId ? verifyReceipts.viewFor(info.sessionId, project) : null;
+          const line = v && window.VerifyReceipt.buildLine(el, project ? v : { ...v, canForce: false }, {
+            onForce: () => { verifyReceipts.force(info.sessionId, info.agent, project); },
+          });
+          if (line) target.append(line);
+        }
         const ask = cardAsk.node(cardInfo(c, cardState(c)));
         if (ask) target.append(ask);
         if (!c.isSub) target.append(cardAsk.composer(cardInfo(c, cardState(c))));
@@ -2308,6 +2317,10 @@
     awaySummary.onVisibility(!document.hidden);
     document.addEventListener('visibilitychange', () => awaySummary.onVisibility(!document.hidden));
   }
+
+  // The verification receipt line of each session card (ui/verify-receipt.js); Rust runs the check and saves the receipt.
+  const verifyReceipts = window.VerifyReceipt && tauri ? window.VerifyReceipt.createController({ call: (name, args) => tauri.core.invoke(name, args) }) : null;
+  if (verifyReceipts) verifyReceipts.subscribe(() => schedule());
 
   // ===== view: AETHER (the assistant's own screen; see ui/aether.js) =============================
   function aetherSessions() {
@@ -4111,6 +4124,11 @@
     $('clear').addEventListener('click', async () => { cardAsk.clear(); await tauri.core.invoke('clear_events'); resetAll(); });
     await tauri.event.listen('agent-event', (e) => onLive(e.payload));
     await tauri.event.listen('aether://event', (e) => { aetherPending.apply(e.payload); aetherView.onEvent(e.payload); });
+    if (verifyReceipts) {
+      await tauri.event.listen('verify://receipt', (e) => verifyReceipts.onReceipt(e.payload));
+      await tauri.event.listen('verify://state', (e) => verifyReceipts.onState(e.payload));
+      verifyReceipts.load();
+    }
     await tauri.event.listen('radar://alert', (e) => { if (radarAlerts.apply(e.payload)) { views[current]?.update(); schedule(); } });
     try { radarAlerts.reset(await tauri.core.invoke('monitor_alerts')); } catch (e) { /* older backend: no alerts */ }
     await tauri.event.listen('radar://jarvis', (e) => { if (jarvisNotes.apply(e.payload)) { aetherView.refreshNotes && aetherView.refreshNotes(); views[current]?.update(); schedule(); } });

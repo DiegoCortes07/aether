@@ -1834,3 +1834,16 @@ body[data-view="aether"] #view { padding: 0; }
 .ae-vp-suggest { font: 12px var(--ae-code); }
 .ae-vp-cancel { background: none; border: 0; padding: 0; color: var(--ae-dim); text-decoration: underline; cursor: pointer; font: inherit; }
 .ae-vp-row button:disabled { opacity: .6; cursor: default; }
+
+/* Verification receipt line inside a session card (ui/verify-receipt.js). */
+.vr-line { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 8px; margin: 6px 0; font-size: 12px; color: var(--ink); }
+.vr-glyph { font-weight: 600; }
+.vr-detail { flex: 1 1 100%; min-width: 0; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.vr-force { font-size: 11px; padding: 2px 8px; }
+.vr-line[data-state="passed"] .vr-glyph { color: var(--ok); }
+.vr-line[data-state="failed"] .vr-glyph { color: var(--red); }
+.vr-line[data-state="timeout"] .vr-glyph { color: var(--red); }
+.vr-line[data-state="partial"] .vr-glyph { color: var(--amber); }
+.vr-line[data-state="unverified"] .vr-glyph { color: var(--amber); }
+.vr-line[data-state="notRun"] .vr-glyph { color: var(--amber); }
+.vr-line[data-state="running"] .vr-glyph { color: var(--muted); }
