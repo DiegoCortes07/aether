@@ -506,6 +506,35 @@ impl Memory {
         tx.commit().map_err(|e| e.to_string())
     }
 
+    /// When the window was last looked at; `None` if it never was (or the stored value is unreadable).
+    pub fn last_seen(&self) -> Option<u64> {
+        let conn = self.conn.lock().unwrap();
+        read_last_seen(&conn)
+    }
+
+    /// Records a look at the window. It only moves forward and is not a decision, so it is not audited.
+    pub fn set_last_seen(&self, now: u64) -> Result<(), String> {
+        let conn = self.conn.lock().unwrap();
+        if read_last_seen(&conn).is_some_and(|seen| seen >= now) {
+            return Ok(());
+        }
+        conn.execute("INSERT OR REPLACE INTO jarvis_settings (key, value) VALUES ('away_last_seen', ?1)", [now.to_string()]).map(|_| ()).map_err(|e| e.to_string())
+    }
+
+    /// Root sessions stored as closed after `after_ms` and up to `until_ms`, newest first, at most 50.
+    pub fn closed_roots_between(&self, after_ms: u64, until_ms: u64) -> Vec<SessionRecord> {
+        let conn = self.conn.lock().unwrap();
+        let Ok(mut stmt) = conn.prepare(
+            "SELECT parent_session_id, agent, source, project, model, turn_count, touched_files, status, started_at, closed_at, session_id FROM session_records \
+             WHERE parent_session_id IS NULL AND status = 'closed' AND closed_at > ?1 AND closed_at <= ?2 ORDER BY closed_at DESC, session_id LIMIT 50",
+        ) else { return Vec::new() };
+        let rows = stmt.query_map([after_ms as i64, until_ms as i64], |r| {
+            let id: String = r.get(10)?;
+            record_from(&id, r)
+        });
+        rows.map(|rows| rows.flatten().collect()).unwrap_or_default()
+    }
+
     /// Records the decision about a supervised action before anything runs. A failure here must stop the action.
     pub fn audit_insert(&self, e: &AuditEntry) -> Result<(), String> {
         let conn = self.conn.lock().unwrap();
@@ -582,6 +611,12 @@ impl Memory {
         let conn = self.conn.lock().unwrap();
         conn.execute_batch("DELETE FROM project_memory; DELETE FROM session_records; DELETE FROM aether_turns; DELETE FROM agent_digest; DELETE FROM agent_feed_cursor; VACUUM;").map_err(|e| e.to_string())
     }
+}
+
+fn read_last_seen(conn: &Connection) -> Option<u64> {
+    conn.query_row("SELECT value FROM jarvis_settings WHERE key = 'away_last_seen'", [], |r| r.get::<_, String>(0))
+        .optional().ok().flatten()
+        .and_then(|v| v.parse::<u64>().ok())
 }
 
 fn record_from(id: &str, r: &rusqlite::Row) -> rusqlite::Result<SessionRecord> {

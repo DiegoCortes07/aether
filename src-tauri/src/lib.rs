@@ -2,6 +2,7 @@ pub mod agent_digest;
 pub mod agent_feed;
 pub mod adapters;
 pub mod aether;
+pub mod away;
 pub mod assistant;
 pub mod assistant_agy;
 pub mod assistant_deepseek;
@@ -120,6 +121,8 @@ struct AppState {
     aether: Arc<aether::Aether>,
     /// Native toasts for the alerts that need the user.
     notifier: Arc<notify::Notifier>,
+    /// What happened since this run started, for the "while you were away" summary.
+    away: Arc<away::AwayLog>,
     /// Connects to the persistent terminal host on first use; closing Radar only detaches.
     terminal: Arc<terminal::client::TerminalClient>,
     /// Kept so hosted sessions can ask for their earlier history (see `replay_hosted`).
@@ -428,6 +431,18 @@ fn notify_get(state: tauri::State<AppState>) -> persistence::NotifySettings {
     state.memory.as_ref().map(|m| m.notify_settings()).unwrap_or_default()
 }
 
+/// What happened since the window was last looked at (at most five rows, worst first, and what could not be seen).
+#[tauri::command]
+fn away_summary_get(state: tauri::State<AppState>) -> away::AwaySummary {
+    away::current(state.memory.as_deref(), &state.away, collector::now_ms())
+}
+
+/// The window has been looked at: the next summary starts from now. Only moves forward, never audited.
+#[tauri::command]
+fn away_seen(state: tauri::State<AppState>) {
+    if let Some(m) = &state.memory { let _ = m.set_last_seen(collector::now_ms()); }
+}
+
 /// Which notices each agent can really give (what is wired for it), so the window can say what it will never tell you.
 #[tauri::command]
 fn notify_coverage() -> Vec<notify::Coverage> {
@@ -581,6 +596,10 @@ pub fn run() {
             let alert_notifier = notifier.clone();
             let event_notifier = notifier.clone();
             let usage_notifier = notifier.clone();
+            let away = Arc::new(away::AwayLog::new(collector::now_ms()));
+            let alert_away = away.clone();
+            let event_away = away.clone();
+            let usage_away = away.clone();
             // Anomaly rules run in plain Rust on every live event (no model, no tokens).
             let alert_handle = app.handle().clone();
             // Filled once the assistant exists: the monitor starts first so no event is missed.
@@ -589,6 +608,7 @@ pub fn run() {
             let monitor = Arc::new(monitor::Monitor::new(Arc::new(move |alert: &monitor::Alert| {
                 let _ = alert_handle.emit("radar://alert", alert);
                 alert_notifier.on_alert(alert, collector::now_ms());
+                alert_away.on_alert(alert);
                 // Proactive Jarvis (off unless the user turned it on) studies the alert on its own thread.
                 if let Some(j) = alert_jarvis.get() { j.on_alert(alert); }
             })));
@@ -597,6 +617,7 @@ pub fn run() {
             let sink = event_sink(store.clone(), Arc::new(move |event| {
                 watched.observe(&event);
                 event_notifier.on_event(&event, collector::now_ms());
+                event_away.on_event(&event, collector::now_ms());
                 if let Some(m) = &observed { m.observe(&event); }
                 let _ = handle.emit("agent-event", event);
             }));
@@ -615,6 +636,7 @@ pub fn run() {
             let usage_sink: UsageSink = Arc::new(move |u: PlanUsage| {
                 usage_store.set(u.clone());
                 usage_notifier.on_usage(&u, collector::now_ms());
+                usage_away.on_usage(&u, collector::now_ms());
                 let _ = usage_handle.emit("usage-update", u);
             });
 
@@ -748,6 +770,7 @@ pub fn run() {
                 jarvis,
                 aether,
                 notifier,
+                away,
                 store,
                 usage,
                 claude_usage_status,
@@ -798,6 +821,8 @@ pub fn run() {
             notify_get,
             notify_set,
             notify_coverage,
+            away_summary_get,
+            away_seen,
             memory_get_project,
             memory_projects,
             memory_forget_project,

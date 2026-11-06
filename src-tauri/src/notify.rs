@@ -26,14 +26,17 @@ pub struct Notice {
     pub folder: String,
 }
 
+/// ONLY the last path segment of `project` (split on '/' and '\'), control characters removed, trimmed, at most
+/// 40 chars; empty when there is no project. Shared by the toast and the "while you were away" rows.
+pub fn folder_name(project: Option<&str>) -> String {
+    let segment = project.unwrap_or("").split(['/', '\\']).filter(|s| !s.is_empty()).next_back().unwrap_or("");
+    let cleaned: String = segment.chars().filter(|c| !c.is_control()).collect();
+    cleaned.trim().chars().take(40).collect()
+}
+
 impl Notice {
-    /// `folder` is ONLY the last path segment of `project` (split on '/' and '\'), control characters removed,
-    /// trimmed, at most 40 chars; empty when there is no project.
     pub fn new(id: &str, kind: NoticeKind, agent: &str, project: Option<&str>) -> Notice {
-        let segment = project.unwrap_or("").split(['/', '\\']).filter(|s| !s.is_empty()).next_back().unwrap_or("");
-        let cleaned: String = segment.chars().filter(|c| !c.is_control()).collect();
-        let folder = cleaned.trim().chars().take(40).collect();
-        Notice { id: id.to_string(), kind, agent: agent.to_string(), folder }
+        Notice { id: id.to_string(), kind, agent: agent.to_string(), folder: folder_name(project) }
     }
 
     fn toast(&self, grouped: u32) -> Toast {

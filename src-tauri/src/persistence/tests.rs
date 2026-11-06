@@ -448,3 +448,95 @@ fn notify_survives_reopening_the_database_file_and_a_memory_reset() {
     assert_eq!(m.notify_settings(), chosen);
     let _ = std::fs::remove_dir_all(dir);
 }
+
+// ---- the last time the window was looked at, and the sessions that closed while nobody watched --------------
+
+fn close_session(m: &Memory, session: &str, parent: Option<&str>, ts: u64) {
+    let mut start = ev(session, Some("C:/w/Alpha"), Kind::SessionStart, ts - 10);
+    start.parent_session_id = parent.map(str::to_owned);
+    m.observe(&start);
+    let mut end = ev(session, Some("C:/w/Alpha"), Kind::SessionEnd, ts);
+    end.parent_session_id = parent.map(str::to_owned);
+    m.observe(&end);
+}
+
+#[test]
+fn nothing_is_known_about_the_last_look_until_one_is_recorded_and_it_never_moves_backwards() {
+    let m = Memory::open_in_memory().unwrap();
+    assert_eq!(m.last_seen(), None, "never looked: not zero");
+    m.set_last_seen(5_000).unwrap();
+    assert_eq!(m.last_seen(), Some(5_000));
+    m.set_last_seen(9_000).unwrap();
+    assert_eq!(m.last_seen(), Some(9_000));
+    m.set_last_seen(2_000).unwrap();
+    assert_eq!(m.last_seen(), Some(9_000), "an older look never rewinds it");
+    m.set_last_seen(9_000).unwrap();
+    assert_eq!(m.last_seen(), Some(9_000));
+}
+
+#[test]
+fn recording_the_last_look_leaves_the_audit_log_and_every_setting_alone_and_survives_a_reopen() {
+    let dir = scratch("last-seen");
+    let path = dir.join("memory.db");
+    let on = AutonomySettings { enabled: true, ..Default::default() };
+    {
+        let m = Memory::open(&path).unwrap();
+        m.set_settings(&on, 1_000).unwrap();
+        let before = m.audit_list(50).len();
+        m.set_last_seen(7_000).unwrap();
+        assert_eq!(m.audit_list(50).len(), before, "a look is not a decision the user made");
+        assert_eq!(m.settings(), on);
+        assert_eq!(m.notify_settings(), NotifySettings::default());
+    }
+    let m = Memory::open(&path).unwrap();
+    assert_eq!(m.last_seen(), Some(7_000));
+    m.clear().unwrap();
+    assert_eq!(m.last_seen(), Some(7_000), "wiping the memory does not make you look again");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn an_unreadable_stored_last_look_is_treated_as_never_looked() {
+    let m = Memory::open_in_memory().unwrap();
+    for junk in ["", "abc", "-5", "1.5", "99999999999999999999999"] {
+        m.conn.lock().unwrap().execute("INSERT OR REPLACE INTO jarvis_settings (key, value) VALUES ('away_last_seen', ?1)", [junk]).unwrap();
+        assert_eq!(m.last_seen(), None, "{junk:?}");
+    }
+    m.set_last_seen(3_000).unwrap();
+    assert_eq!(m.last_seen(), Some(3_000), "a good value replaces the junk");
+}
+
+#[test]
+fn closed_root_sessions_between_two_instants_come_back_newest_first_and_nothing_else() {
+    let m = Memory::open_in_memory().unwrap();
+    close_session(&m, "before", None, 1_000);
+    close_session(&m, "edge-low", None, 2_000);
+    close_session(&m, "a", None, 3_000);
+    close_session(&m, "b", None, 4_000);
+    close_session(&m, "edge-high", None, 5_000);
+    close_session(&m, "after", None, 6_000);
+    close_session(&m, "child", Some("a"), 3_500);
+    m.observe(&ev("idle", Some("C:/w/Alpha"), Kind::TurnEnd, 3_200));
+    let got: Vec<String> = m.closed_roots_between(2_000, 5_000).into_iter().map(|r| r.session_id).collect();
+    assert_eq!(got, vec!["edge-high", "b", "a"], "after the first instant, up to the second, roots only, closed only");
+    assert!(m.closed_roots_between(5_000, 2_000).is_empty(), "an upside-down range is empty");
+    assert!(m.closed_roots_between(0, 0).is_empty());
+}
+
+#[test]
+fn closed_roots_carry_the_turns_and_modified_files_and_are_capped() {
+    let m = Memory::open_in_memory().unwrap();
+    m.observe(&ev("s1", Some("C:/w/Alpha"), Kind::SessionStart, 100));
+    m.observe(&edit("s1", "C:/w/Alpha", "src/lib.rs (+1/-0)", 150));
+    m.observe(&ev("s1", Some("C:/w/Alpha"), Kind::TurnEnd, 200));
+    m.observe(&ev("s1", Some("C:/w/Alpha"), Kind::SessionEnd, 300));
+    let got = m.closed_roots_between(0, 1_000);
+    assert_eq!(got.len(), 1);
+    assert_eq!((got[0].turn_count, got[0].closed_at, got[0].project.as_deref()), (1, Some(300), Some("c:/w/alpha")));
+    assert_eq!(got[0].touched_files.iter().filter(|f| f.kind == "modified").count(), 1);
+    for i in 0..80u64 {
+        close_session(&m, &format!("many{i}"), None, 2_000 + i);
+    }
+    assert_eq!(m.closed_roots_between(0, 10_000).len(), 50, "never an unbounded list");
+    assert_eq!(m.closed_roots_between(0, 10_000)[0].session_id, "many79", "the newest are the ones kept");
+}
