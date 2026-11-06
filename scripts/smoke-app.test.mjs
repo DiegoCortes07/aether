@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { join, sep } from 'node:path';
 import {
-  OFFLINE_VAR, PORT, SMOKE_SESSION_ID, SMOKE_PAIRS, TOOL_USE_ID, syntheticEnv, claudeTranscript, transcriptPath, diffSnapshots, descendants, decide, exitCode, visibleTauriWindow, idleQuitAllowed, permissionRequestPayload, toastVerdict, awayVerdict, BLOCK_MS, cspViolations, TOAST_SESSION_ID, TOAST_CWD, TOAST_SECRET_COMMAND, TOAST_TITLE, TOAST_BODY, cpuPercent, descendantPids, parseSeconds,
+  OFFLINE_VAR, PORT, SMOKE_SESSION_ID, SMOKE_PAIRS, TOOL_USE_ID, syntheticEnv, claudeTranscript, transcriptPath, diffSnapshots, descendants, decide, exitCode, visibleTauriWindow, idleQuitAllowed, permissionRequestPayload, toastVerdict, awayVerdict, ledgerVerdict, BLOCK_MS, cspViolations, TOAST_SESSION_ID, TOAST_CWD, TOAST_SECRET_COMMAND, TOAST_TITLE, TOAST_BODY, cpuPercent, descendantPids, parseSeconds,
 } from './smoke-app.lib.mjs';
 
 test('constants match the collector port and the offline switch', () => {
@@ -555,4 +555,47 @@ test('awayVerdict rejects fields of the wrong type instead of trusting or crashi
   }
   const backslash = awayAnswer({ rows: [{ id: 'r', kind: 'red', folder: 'a\\b' }] });
   assert.equal(awayVerdict(awayAnswer(), backslash).ok, false, 'a backslash alone makes it a path');
+});
+
+// ---- ledgerVerdict ----
+const ledgerAnswer = (extra = {}) => ({
+  before: 0, first: { counted: true, total: 1 }, second: { counted: false, total: 1 }, after: 1, refused: 'refused', ...extra,
+});
+
+test('ledgerVerdict accepts a new mark that counts once, a repeat that does not and a refused kind', () => {
+  const v = ledgerVerdict(ledgerAnswer());
+  assert.equal(v.ok, true, v.detail);
+  assert.equal(ledgerVerdict(ledgerAnswer({ before: 4, first: { counted: true, total: 5 }, second: { counted: false, total: 5 }, after: 5 })).ok, true, 'it works from any starting count');
+});
+
+test('ledgerVerdict rejects anything that is not an object or lacks a field', () => {
+  for (const bad of [null, undefined, 3, 'x', [], {}]) assert.equal(ledgerVerdict(bad).ok, false, JSON.stringify(bad));
+  for (const key of ['before', 'first', 'second', 'after', 'refused']) {
+    const answer = ledgerAnswer();
+    delete answer[key];
+    assert.equal(ledgerVerdict(answer).ok, false, `${key} missing`);
+  }
+});
+
+test('ledgerVerdict rejects a first mark that did not count or a total that is not one more', () => {
+  assert.equal(ledgerVerdict(ledgerAnswer({ first: { counted: false, total: 1 } })).ok, false);
+  assert.equal(ledgerVerdict(ledgerAnswer({ first: { counted: true, total: 2 }, second: { counted: false, total: 2 }, after: 2 })).ok, false, 'one more than before');
+  assert.equal(ledgerVerdict(ledgerAnswer({ first: { counted: true, total: 0 }, second: { counted: false, total: 0 }, after: 0 })).ok, false);
+  assert.equal(ledgerVerdict(ledgerAnswer({ before: -1, first: { counted: true, total: 0 }, second: { counted: false, total: 0 }, after: 0 })).ok, false, 'a negative count');
+  assert.equal(ledgerVerdict(ledgerAnswer({ before: 0.5 })).ok, false);
+  assert.equal(ledgerVerdict(ledgerAnswer({ before: 0.5, first: { counted: true, total: 1.5 }, second: { counted: false, total: 1.5 }, after: 1.5 })).ok, false, 'a fractional count that is otherwise consistent');
+  assert.equal(ledgerVerdict(ledgerAnswer({ first: null })).ok, false);
+});
+
+test('ledgerVerdict rejects a repeat that counts again or moves the total, and a count that disagrees', () => {
+  assert.equal(ledgerVerdict(ledgerAnswer({ second: { counted: true, total: 1 } })).ok, false, 'idempotent');
+  assert.equal(ledgerVerdict(ledgerAnswer({ second: { counted: false, total: 2 } })).ok, false, 'the total does not move');
+  assert.equal(ledgerVerdict(ledgerAnswer({ second: null })).ok, false);
+  assert.equal(ledgerVerdict(ledgerAnswer({ after: 2 })).ok, false, 'the count agrees with the last total');
+  assert.equal(ledgerVerdict(ledgerAnswer({ after: '1' })).ok, false);
+});
+
+test('ledgerVerdict rejects an unknown kind that was accepted', () => {
+  assert.equal(ledgerVerdict(ledgerAnswer({ refused: 'accepted' })).ok, false);
+  assert.equal(ledgerVerdict(ledgerAnswer({ refused: undefined })).ok, false);
 });

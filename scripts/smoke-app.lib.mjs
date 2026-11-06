@@ -217,6 +217,24 @@ export function awayVerdict(first, second) {
   return { ok: true, detail: `${second.rows.length} filas, desde ${second.since}, ${lines.length} avisos de no observado` };
 }
 
+// Whether the answers of the two ledger commands, run in the page against the throwaway profile, behave: a new mark counts
+// once, the same reference again does not, the count agrees, and an unknown kind is refused.
+export function ledgerVerdict(answer) {
+  const isObject = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
+  const count = (v) => Number.isSafeInteger(v) && v >= 0;
+  if (!isObject(answer)) return { ok: false, detail: 'respuesta que no es un objeto' };
+  const missing = ['before', 'first', 'second', 'after', 'refused'].filter(key => !(key in answer));
+  if (missing.length > 0) return { ok: false, detail: `falta: ${missing.join(', ')}` };
+  const { before, first, second, after, refused } = answer;
+  if (!count(before)) return { ok: false, detail: `contador inicial invalido: ${before}` };
+  if (!isObject(first) || !isObject(second)) return { ok: false, detail: 'una marca no devolvio un objeto' };
+  if (first.counted !== true || first.total !== before + 1) return { ok: false, detail: `la primera marca no sumo uno (${before} -> ${first.total}, counted ${first.counted})` };
+  if (second.counted !== false || second.total !== first.total) return { ok: false, detail: `repetir la marca no fue idempotente (counted ${second.counted}, total ${second.total})` };
+  if (after !== first.total) return { ok: false, detail: `el contador (${after}) no coincide con el total (${first.total})` };
+  if (refused !== 'refused') return { ok: false, detail: 'un tipo desconocido fue aceptado' };
+  return { ok: true, detail: `${before} -> ${after}; repetir no suma; un tipo desconocido se rechaza` };
+}
+
 // Whether the `notification_sent` rows of the audit log ({execution_status, payload}) show exactly one good toast: sent, with
 // the fixed text, and with nothing of the command or the path anywhere in the row.
 export function toastVerdict(rows) {
