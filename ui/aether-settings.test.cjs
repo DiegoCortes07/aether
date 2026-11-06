@@ -40,6 +40,7 @@ function start({ handlers = {}, notes = [], onMemoryCleared } = {}) {
     jarvis_settings_get: () => ({ enabled: false }), action_audit: () => [], memory_clear: () => null,
     memory_projects: () => [], memory_forget_project: () => true, aether_forget: () => null,
     residency_get: () => ({ closeToTray: true, autostart: false }),
+    notify_get: () => ({ enabled: true, perHour: 6 }),
   };
   const call = async (name, args) => { calls.push({ name, args }); return (handlers[name] || defaults[name] || (() => null))(args); };
   const settings = Settings.create({ el, call, getNotes: () => notes, onMemoryCleared });
@@ -382,4 +383,122 @@ test('residency: both checkboxes stay disabled until the setting has been read, 
   assert.equal(app.node.find(AUTOSTART).disabled, false);
   assert.equal(app.node.find(TRAY).checked, false);
   assert.equal(app.node.find(AUTOSTART).checked, true);
+});
+
+// ---- notifications: native toasts while the window is out of view (Rust stores and applies the choice) ------------
+
+const NOTIFY_ON = 'ae-notify-on', NOTIFY_PER_HOUR = 'ae-notify-per-hour', NOTIFY_STATUS = 'ae-notify-status';
+
+test('notifications: the drawer shows the switch and the hourly limit as Rust returned them', async () => {
+  const app = start({ handlers: { notify_get: () => ({ enabled: false, perHour: 12 }) } });
+  assert.equal(app.named('notify_get').length, 0, 'nothing is read before the drawer opens');
+  await app.open();
+  assert.equal(app.named('notify_get').length, 1);
+  const on = app.node.find(NOTIFY_ON), per = app.node.find(NOTIFY_PER_HOUR);
+  assert.ok(on && per, 'both controls exist');
+  assert.equal(on.type, 'checkbox');
+  assert.equal(on.checked, false);
+  assert.equal(String(per.value), '12');
+  assert.equal(on.disabled, false);
+  assert.equal(per.disabled, false);
+  assert.match(app.node.textContent, /Avisarme cuando un agente me necesite/);
+});
+
+test('notifications: changing either control saves both values and shows what Rust kept', async () => {
+  const app = start({ handlers: { notify_set: ({ settings }) => ({ enabled: settings.enabled, perHour: Math.min(settings.perHour, 30) }) } });
+  await app.open();
+  const per = app.node.find(NOTIFY_PER_HOUR);
+  per.value = '45'; fire(per, 'change'); await settle();
+  assert.equal(app.named('notify_set').length, 1);
+  assert.deepEqual(app.named('notify_set')[0].args, { settings: { enabled: true, perHour: 45 } }, 'both values travel together');
+  assert.equal(String(app.node.find(NOTIFY_PER_HOUR).value), '30', 'what Rust returned is what is drawn');
+  assert.match(app.node.find(NOTIFY_STATUS).textContent, /Guardado/);
+  const on = app.node.find(NOTIFY_ON);
+  on.checked = false; fire(on, 'change'); await settle();
+  assert.deepEqual(app.named('notify_set')[1].args, { settings: { enabled: false, perHour: 30 } });
+});
+
+test('notifications: a save that fails restores the stored values and says so without the raw error', async () => {
+  const raw = 'C:\\Users\\diego\\AppData\\settings.json denied token sk-live-SECRET123';
+  const app = start({ handlers: { notify_set: () => { throw raw; } } });
+  await app.open();
+  const on = app.node.find(NOTIFY_ON);
+  on.checked = false; fire(on, 'change'); await settle();
+  assert.equal(app.node.find(NOTIFY_ON).checked, true, 'back to the last stored value');
+  assert.equal(String(app.node.find(NOTIFY_PER_HOUR).value), '6');
+  const status = app.node.find(NOTIFY_STATUS);
+  assert.equal(status.attrs['aria-live'], 'polite');
+  assert.equal(status.textContent, 'No se pudo guardar el ajuste.');
+  const text = app.node.textContent;
+  for (const leaked of ['AppData', 'settings.json', 'SECRET123', 'sk-live']) assert.equal(text.includes(leaked), false, leaked);
+});
+
+test('notifications: when the setting cannot be read both controls are disabled and the status says so', async () => {
+  const app = start({ handlers: { notify_get: () => { throw 'C:\\secret\\path sk-live-SECRET123'; } } });
+  await app.open();
+  assert.equal(app.node.find(NOTIFY_ON).disabled, true);
+  assert.equal(app.node.find(NOTIFY_PER_HOUR).disabled, true);
+  assert.equal(app.node.find(NOTIFY_STATUS).textContent, 'No se pudo leer el ajuste.');
+  assert.equal(app.node.textContent.includes('SECRET123'), false);
+  assert.equal(app.named('notify_set').length, 0);
+});
+
+test('notifications: both controls stay disabled until the setting has been read', async () => {
+  let answer;
+  const app = start({ handlers: { notify_get: () => new Promise((resolve) => { answer = resolve; }) } });
+  await app.open();
+  assert.equal(app.node.find(NOTIFY_ON).disabled, true);
+  assert.equal(app.node.find(NOTIFY_PER_HOUR).disabled, true);
+  answer({ enabled: false, perHour: 3 });
+  await settle();
+  assert.equal(app.node.find(NOTIFY_ON).disabled, false);
+  assert.equal(app.node.find(NOTIFY_PER_HOUR).disabled, false);
+  assert.equal(app.node.find(NOTIFY_ON).checked, false);
+  assert.equal(String(app.node.find(NOTIFY_PER_HOUR).value), '3');
+});
+
+test('notifications: a stored value that is not valid is drawn as the default', async () => {
+  for (const bad of ['yes', null, {}, 'true']) {
+    const app = start({ handlers: { notify_get: () => ({ enabled: bad, perHour: bad }) } });
+    await app.open();
+    assert.equal(app.node.find(NOTIFY_ON).checked, true, `enabled ${JSON.stringify(bad)} falls back to on`);
+    assert.equal(String(app.node.find(NOTIFY_PER_HOUR).value), '6', `perHour ${JSON.stringify(bad)} falls back to 6`);
+  }
+  for (const bad of [0, -3, 7.5, 1000, NaN]) {
+    const app = start({ handlers: { notify_get: () => ({ enabled: true, perHour: bad }) } });
+    await app.open();
+    assert.equal(String(app.node.find(NOTIFY_PER_HOUR).value), '6', `perHour ${bad} is outside 1..60 or not an integer`);
+  }
+});
+
+test('notifications: the hint says the text of a toast is only the agent, the folder and a fixed phrase', async () => {
+  const app = start();
+  await app.open();
+  assert.match(app.node.textContent, /solo el agente, el nombre de la carpeta y una frase fija/i);
+  assert.match(app.node.textContent, /pantalla bloqueada/i, 'it says the toast can be seen on the lock screen');
+  assert.match(app.node.textContent, /nombre de la carpeta/i, 'and that the folder name is what is shown');
+});
+
+test('notifications: a read that fails after a good one disables the controls again instead of keeping stale values', async () => {
+  let reads = 0;
+  const app = start({ handlers: { notify_get: () => { if (++reads > 1) throw 'C:\gone'; return { enabled: false, perHour: 3 }; } } });
+  await app.open();
+  assert.equal(app.node.find(NOTIFY_ON).disabled, false);
+  await app.open();
+  assert.equal(reads, 2, 'the drawer asked again');
+  assert.equal(app.node.find(NOTIFY_ON).disabled, true);
+  assert.equal(app.node.find(NOTIFY_PER_HOUR).disabled, true);
+  assert.equal(app.node.find(NOTIFY_STATUS).textContent, 'No se pudo leer el ajuste.');
+});
+
+test('notifications: a number that is not a whole number from 1 to 60 is not sent and the stored value is shown again', async () => {
+  for (const bad of ['', '2.5', '0', '61', '-3', 'abc']) {
+    const app = start();
+    await app.open();
+    const per = app.node.find(NOTIFY_PER_HOUR);
+    per.value = bad; fire(per, 'change'); await settle();
+    assert.equal(app.named('notify_set').length, 0, JSON.stringify(bad) + ' must not reach Rust');
+    assert.equal(String(app.node.find(NOTIFY_PER_HOUR).value), '6', 'the stored value is back');
+    assert.equal(app.node.find(NOTIFY_STATUS).textContent, 'Escribe un número entero entre 1 y 60.');
+  }
 });

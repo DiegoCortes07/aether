@@ -19,7 +19,7 @@
   ];
   const AUDIT_ACTION = {
     term_write: 'Escribir en una terminal', term_kill: 'Detener una terminal', term_spawn: 'Iniciar un agente',
-    autonomy_settings: 'Cambio de ajustes de autonomía', engine_settings: 'Cambio de motor de AETHER', residency_settings: 'Cambio de residencia de Aether', lookup: 'Consulta de solo lectura', create_project: 'Crear un proyecto', create_repo: 'Crear un repositorio',
+    autonomy_settings: 'Cambio de ajustes de autonomía', engine_settings: 'Cambio de motor de AETHER', residency_settings: 'Cambio de residencia de Aether', notify_settings: 'Cambio de avisos de Aether', notification_sent: 'Aviso del sistema', lookup: 'Consulta de solo lectura', create_project: 'Crear un proyecto', create_repo: 'Crear un repositorio',
   };
   const AUDIT_STATUS = {
     ok: 'ejecutada', failed: 'falló', rejected: 'rechazada', expired: 'caducó', tampered: 'bloqueada: no coincidía con la propuesta',
@@ -31,6 +31,7 @@
     ['deepseek', 'DeepSeek (API con tu clave)'],
     ['agy', 'AGY'],
   ];
+  const NOTIFY_HINT = 'Aether te avisa con una notificación del sistema cuando un agente te necesita y no estás mirando la ventana. El texto es solo el agente, el nombre de la carpeta y una frase fija; nunca comandos ni rutas. Como cualquier aviso del sistema, puede verse en la pantalla bloqueada y quedar en el centro de notificaciones. Se calla si la silencias desde la bandeja.';
   const RES_HINT = 'Con la ventana cerrada, Aether sigue en la bandeja del sistema para vigilar tus agentes. Para salir del todo, usa «Salir» en el menú de la bandeja.';
   const ENGINE_NAME = { deepseek: 'DeepSeek', agy: 'AGY' };
   const ENGINE_HINT = 'Lo que AETHER lee de tus proyectos y terminales se envía al motor que elijas, para que pueda responderte. Con el respaldo activo, si el motor falla se prueba con el otro una sola vez y AETHER te lo dice.';
@@ -165,6 +166,20 @@
       u.resStatus = el('small', 'ae-hint ae-res-status'); u.resStatus.setAttribute('aria-live', 'polite');
       res.append(trayRow, autoRow, u.resStatus);
 
+      const notif = el('div', 'ae-set');
+      notif.append(el('h3', '', 'Avisos'), el('small', 'ae-hint', NOTIFY_HINT));
+      u.notifyOn = el('input', 'ae-notify-on'); u.notifyOn.type = 'checkbox'; u.notifyOn.checked = true; u.notifyOn.disabled = true;
+      u.notifyOn.addEventListener('change', saveNotify);
+      const onRow = el('label', '');
+      onRow.append(u.notifyOn, el('span', '', 'Avisarme cuando un agente me necesite'));
+      u.notifyPer = el('input', 'ae-notify-per-hour'); u.notifyPer.type = 'number'; u.notifyPer.value = '6'; u.notifyPer.disabled = true;
+      u.notifyPer.setAttribute('min', '1'); u.notifyPer.setAttribute('max', '60'); u.notifyPer.setAttribute('aria-label', 'Máximo de avisos por hora');
+      u.notifyPer.addEventListener('change', saveNotify);
+      const perRow = el('label', '');
+      perRow.append(el('span', '', 'Máximo de avisos por hora'), u.notifyPer);
+      u.notifyStatus = el('small', 'ae-hint ae-notify-status'); u.notifyStatus.setAttribute('aria-live', 'polite');
+      notif.append(onRow, perRow, u.notifyStatus);
+
       const ds = el('div', 'ae-set');
       ds.append(el('h3', '', 'Saldo de DeepSeek'), el('small', 'ae-hint', DS_HINT));
       u.dsKey = el('input', 'ae-ds-key'); u.dsKey.type = 'password';
@@ -177,7 +192,7 @@
       u.dsStatus = el('small', 'ae-hint ae-ds-status'); u.dsStatus.setAttribute('aria-live', 'polite');
       ds.append(u.dsKey, u.dsSave, u.dsClear, u.dsStatus);
 
-      u.node.append(auto, eng, res, ds, u.notes, log, mem);
+      u.node.append(auto, eng, res, notif, ds, u.notes, log, mem);
       s.built = true;
     }
 
@@ -241,6 +256,41 @@
       } catch (_) {
         // Never the raw error: it can carry a path or a secret. Show what is really stored.
         if (my === resLoad) renderResidency(resSaved, 'No se pudo guardar el ajuste.');
+      }
+    }
+
+    // ---- notifications: Rust stores and applies it; this only asks, shows and sends both values --------------------
+    let notifySaved = { enabled: true, perHour: 6 };
+    let notifyLoad = 0;
+    const perHourOf = (v) => (typeof v === 'number' && Number.isInteger(v) && v >= 1 && v <= 60 ? v : 6);
+    function renderNotify(v, message) {
+      notifySaved = { enabled: typeof (v && v.enabled) === 'boolean' ? v.enabled : true, perHour: perHourOf(v && v.perHour) };
+      u.notifyOn.checked = notifySaved.enabled; u.notifyPer.value = String(notifySaved.perHour);
+      u.notifyOn.disabled = false; u.notifyPer.disabled = false;
+      u.notifyStatus.textContent = message || '';
+    }
+    async function loadNotify() {
+      const my = ++notifyLoad;
+      try {
+        const v = await call('notify_get');
+        if (my === notifyLoad) renderNotify(v, '');
+      } catch (_) {
+        if (my !== notifyLoad) return;
+        u.notifyOn.disabled = true; u.notifyPer.disabled = true;
+        u.notifyStatus.textContent = 'No se pudo leer el ajuste.';
+      }
+    }
+    async function saveNotify() {
+      const typed = u.notifyPer.value;
+      const perHour = /^[0-9]+$/.test(String(typed).trim()) ? Number(typed) : NaN;
+      if (!(perHour >= 1 && perHour <= 60)) { renderNotify(notifySaved, 'Escribe un número entero entre 1 y 60.'); return; }
+      const my = ++notifyLoad;
+      try {
+        const v = await call('notify_set', { settings: { enabled: !!u.notifyOn.checked, perHour } });
+        if (my === notifyLoad) { renderNotify(v, 'Guardado. El cambio queda en el registro de acciones.'); refreshAudit(); }
+      } catch (_) {
+        // Never the raw error: it can carry a path or a secret. Show what is really stored.
+        if (my === notifyLoad) renderNotify(notifySaved, 'No se pudo guardar el ajuste.');
       }
     }
 
@@ -425,7 +475,7 @@
         if (!s.built) build();
         const open = typeof on === 'boolean' ? on : u.node.hidden;
         u.node.hidden = !open;
-        if (open) { loadAutonomy(); loadMemProjects(); renderNotes(); refreshAudit(); loadDsKey(); loadEngine(); loadResidency(); }
+        if (open) { loadAutonomy(); loadMemProjects(); renderNotes(); refreshAudit(); loadDsKey(); loadEngine(); loadResidency(); loadNotify(); }
         return open;
       },
       refreshNotes: renderNotes,
