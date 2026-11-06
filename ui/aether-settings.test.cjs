@@ -41,6 +41,7 @@ function start({ handlers = {}, notes = [], onMemoryCleared } = {}) {
     memory_projects: () => [], memory_forget_project: () => true, aether_forget: () => null,
     residency_get: () => ({ closeToTray: true, autostart: false }),
     notify_get: () => ({ enabled: true, perHour: 6 }),
+    verify_config_list: () => [], verify_suggest: () => [],
   };
   const call = async (name, args) => { calls.push({ name, args }); return (handlers[name] || defaults[name] || (() => null))(args); };
   const settings = Settings.create({ el, call, getNotes: () => notes, onMemoryCleared });
@@ -129,7 +130,9 @@ test('a switch that could not be saved is reported and the saved state is shown 
 });
 
 test('the audit log is a collapsed list that loads when opened, newest first, as literal text', async () => {
-  const app = start({ handlers: { action_audit: () => AUDIT } });
+  const verifyEntry = { actionKind: 'verify_config', executionStatus: 'ok', approvedByUser: true, targetSession: '', payload: '', timestamp: 1700000050000 };
+  assert.equal(Settings.AUDIT_ACTION.verify_config, 'Cambio de verificación por proyecto');
+  const app = start({ handlers: { action_audit: () => [...AUDIT, verifyEntry] } });
   await app.open();
   assert.equal(app.named('action_audit').length, 0, 'nothing is read until it is opened');
   assert.equal(app.node.find('ae-audit').hidden, true);
@@ -137,7 +140,8 @@ test('the audit log is a collapsed list that loads when opened, newest first, as
   await app.click('ae-headbtn');
   assert.deepEqual(app.named('action_audit')[0].args, { limit: 50 });
   const rows = app.node.findAll('ae-audit-row');
-  assert.deepEqual(rows.map((r) => r.dataset.status), ['rejected', 'ok']);
+  assert.deepEqual(rows.map((r) => r.dataset.status), ['rejected', 'ok', 'ok']);
+  assert.match(rows[2].textContent, /Cambio de verificación por proyecto.*ejecutada/, 'a verification change has its own label');
   assert.match(rows[0].textContent, /Detener una terminal.*rechazada/);
   assert.match(rows[0].textContent, /Sin autorización · t-gs1/);
   assert.match(rows[1].textContent, /Escribir en una terminal.*ejecutada/);
@@ -660,4 +664,374 @@ test('ledger: wiping the local memory reloads the counter', async () => {
     assert.equal(app.named('ledger_count').length, 2);
     assert.equal(ledgerText(app), 'Aether cambió tu decisión 0 veces.');
   } finally { global.setTimeout = realSet; }
+});
+
+// ---- per-project verification: opt-in, one project at a time (Rust stores and enforces it) --------------------------
+
+const VP_CONFIG = [
+  { project: 'c:/w/alpha', command: 'npm test', enabled: true, confirmedMs: 1700000400000, updatedMs: 1700000400000 },
+  { project: '/W/beta', command: 'make test', enabled: false, confirmedMs: 0, updatedMs: 1700000300000 },
+  { project: '/w/Gamma', command: 'cargo test', enabled: true, confirmedMs: 1700000100000, updatedMs: 1700000100000 },
+];
+const vpRows = (app) => app.node.findAll('ae-vp-row');
+const vpRow = (app, project) => vpRows(app).find((r) => r.dataset.project === project);
+const vpClick = async (node) => { fire(node, 'click'); await settle(); };
+const vpType = (row, text) => { const f = row.find('ae-vp-cmd'); f.value = text; fire(f, 'input'); };
+
+test('verification: the section has its heading and an always-visible honest hint (not a sandbox, opt-in, no network isolation)', async () => {
+  const app = start();
+  await app.open();
+  const text = app.node.textContent;
+  assert.match(text, /Verificación por proyecto/);
+  assert.match(text, /solo verifica los proyectos que actives/);
+  assert.match(text, /copia del proyecto/);
+  assert.match(text, /con tus permisos/);
+  assert.match(text, /sin aislamiento de red/);
+  assert.match(text, /no es un sandbox/);
+  const some = start({ handlers: { verify_config_list: () => VP_CONFIG } });
+  await some.open();
+  assert.match(some.node.textContent, /no es un sandbox/, 'the hint does not depend on there being rows');
+});
+
+test('verification: opening the drawer reads both lists once and draws one row per project, deduplicated by path', async () => {
+  const app = start({ handlers: { memory_projects: () => PROJECTS, verify_config_list: () => VP_CONFIG } });
+  assert.equal(app.named('verify_config_list').length, 0, 'nothing is read before the drawer opens');
+  await app.open();
+  assert.equal(app.named('memory_projects').length, 1, 'the memory list is shared, not read twice');
+  assert.equal(app.named('verify_config_list').length, 1);
+  assert.deepEqual(vpRows(app).map((r) => r.dataset.project), ['c:/w/alpha', '/W/beta', '/w/Gamma'],
+    'memory order first, spelling-insensitive dedupe (/ equals \\), stored spelling wins, enabled-only projects last');
+  const [alpha, beta, gamma] = vpRows(app);
+  assert.equal(alpha.find('ae-vp-name').textContent, 'alpha');
+  assert.equal(alpha.find('ae-vp-name').attrs.title, 'c:/w/alpha', 'the full path is the title');
+  assert.equal(alpha.find('ae-vp-state').textContent, 'Activada · npm test');
+  assert.equal(beta.find('ae-vp-state').textContent, 'Desactivada');
+  assert.equal(gamma.find('ae-vp-state').textContent, 'Activada · cargo test');
+  assert.equal(gamma.find('ae-vp-name').textContent, 'Gamma');
+  assert.equal(app.named('verify_config_set').length, 0, 'drawing rows enables nothing');
+});
+
+test('verification: a memory project with no stored configuration is a disabled row that uses its own key', async () => {
+  const app = start({ handlers: { memory_projects: () => PROJECTS } });
+  await app.open();
+  assert.deepEqual(vpRows(app).map((r) => r.dataset.project), ['C:\\w\\Alpha', '/w/Beta']);
+  for (const r of vpRows(app)) {
+    assert.equal(r.find('ae-vp-state').textContent, 'Desactivada');
+    assert.ok(r.find('ae-vp-pick') && r.find('ae-vp-cmd') && r.find('ae-vp-activate'));
+    assert.equal(r.find('ae-vp-off'), undefined, 'a disabled row has nothing to turn off');
+  }
+  assert.equal(vpRows(app)[0].find('ae-vp-pick').textContent, 'Elegir comando');
+});
+
+test('verification: "Elegir comando" asks for suggestions once and shows the canonical commands; picking one fills the field and enables nothing', async () => {
+  const app = start({ handlers: { memory_projects: () => PROJECTS, verify_suggest: () => [{ name: 'test', command: 'npm test' }, { name: 'check', command: 'cargo test' }] } });
+  await app.open();
+  const row = vpRow(app, '/w/Beta');
+  assert.equal(app.named('verify_suggest').length, 0, 'suggestions are asked for on click only');
+  await vpClick(row.find('ae-vp-pick'));
+  assert.deepEqual(app.named('verify_suggest').map((c) => c.args), [{ project: '/w/Beta' }]);
+  const sug = vpRow(app, '/w/Beta').findAll('ae-vp-suggest');
+  assert.deepEqual(sug.map((b) => b.textContent), ['npm test', 'cargo test']);
+  assert.ok(sug.every((b) => b.tag === 'button'));
+  assert.equal(vpRow(app, '/w/Beta').find('ae-vp-activate').disabled, true, 'suggesting is not choosing');
+  await vpClick(sug[1]);
+  const after = vpRow(app, '/w/Beta');
+  assert.equal(after.find('ae-vp-cmd').value, 'cargo test');
+  assert.equal(after.find('ae-vp-activate').disabled, false);
+  assert.equal(app.named('verify_config_set').length, 0, 'picking a suggestion never enables anything');
+  assert.equal(vpRow(app, 'C:\\w\\Alpha').find('ae-vp-cmd').value, '', 'the other row is untouched');
+});
+
+test('verification: with no suggestions the row says to type the full command, and a typed command is accepted', async () => {
+  const app = start({ handlers: { memory_projects: () => PROJECTS, verify_suggest: () => [] } });
+  await app.open();
+  await vpClick(vpRow(app, '/w/Beta').find('ae-vp-pick'));
+  const row = vpRow(app, '/w/Beta');
+  assert.match(row.textContent, /Sin sugerencias: escribe el comando completo/);
+  assert.equal(row.findAll('ae-vp-suggest').length, 0);
+  assert.equal(app.named('verify_suggest').length, 1);
+  vpType(row, 'pytest -q');
+  assert.equal(row.find('ae-vp-cmd').value, 'pytest -q');
+  assert.equal(row.find('ae-vp-activate').disabled, false);
+  assert.equal(app.named('verify_config_set').length, 0);
+});
+
+test('verification: "Activar" stays disabled until the command has text besides whitespace', async () => {
+  const app = start({ handlers: { memory_projects: () => PROJECTS } });
+  await app.open();
+  const row = vpRow(app, '/w/Beta');
+  const activate = () => vpRow(app, '/w/Beta').find('ae-vp-activate');
+  assert.equal(activate().textContent, 'Activar');
+  assert.equal(activate().disabled, true, 'empty field');
+  vpType(row, '   \t ');
+  assert.equal(activate().disabled, true, 'whitespace only');
+  vpType(row, ' npm test ');
+  assert.equal(activate().disabled, false);
+  vpType(row, '');
+  assert.equal(activate().disabled, true, 'emptied again');
+  await vpClick(activate());
+  assert.equal(app.named('verify_config_set').length, 0, 'a disabled button does nothing');
+  assert.equal(vpRow(app, '/w/Beta').find('ae-vp-confirm'), undefined);
+});
+
+test('verification: activating needs a second click on the exact command, and "Cancelar" aborts without calling Rust', async () => {
+  const app = start({ handlers: { memory_projects: () => PROJECTS } });
+  await app.open();
+  vpType(vpRow(app, '/w/Beta'), '  npm run test:unit ');
+  await vpClick(vpRow(app, '/w/Beta').find('ae-vp-activate'));
+  let row = vpRow(app, '/w/Beta');
+  assert.equal(app.named('verify_config_set').length, 0, 'the first click only asks');
+  assert.match(row.find('ae-vp-run').textContent, /^Se ejecutará: npm run test:unit$/, 'the trimmed command, exactly');
+  assert.equal(row.find('ae-vp-confirm').textContent, 'Confirmar y activar');
+  assert.equal(row.find('ae-vp-cancel').textContent, 'Cancelar');
+  await vpClick(row.find('ae-vp-cancel'));
+  row = vpRow(app, '/w/Beta');
+  assert.equal(app.named('verify_config_set').length, 0, 'cancelling never reaches Rust');
+  assert.equal(row.find('ae-vp-confirm'), undefined);
+  assert.equal(row.find('ae-vp-run'), undefined);
+  assert.equal(row.find('ae-vp-state').textContent, 'Desactivada');
+  assert.equal(row.find('ae-vp-cmd').value, '  npm run test:unit ', 'the typed text is kept');
+});
+
+test('verification: only the confirm saves; the row shows the command Rust kept and the status says it is on', async () => {
+  const app = start({ handlers: { memory_projects: () => PROJECTS, verify_config_set: ({ project, command }) => ({ project, command: command.replace(/\s+/g, ' '), enabled: true, confirmedMs: 1700000500000, updatedMs: 1700000500000 }) } });
+  await app.open();
+  vpType(vpRow(app, '/w/Beta'), '  npm   test ');
+  await vpClick(vpRow(app, '/w/Beta').find('ae-vp-activate'));
+  await vpClick(vpRow(app, '/w/Beta').find('ae-vp-confirm'));
+  assert.deepEqual(app.named('verify_config_set').map((c) => c.args), [{ project: '/w/Beta', command: 'npm   test', enabled: true }]);
+  const row = vpRow(app, '/w/Beta');
+  assert.equal(row.find('ae-vp-state').textContent, 'Activada · npm test', "Rust's canonical form, not the typed one");
+  assert.equal(row.find('ae-vp-confirm'), undefined);
+  assert.equal(row.find('ae-vp-activate'), undefined);
+  assert.equal(row.find('ae-vp-off').textContent, 'Desactivar');
+  const status = app.node.find('ae-vp-status');
+  assert.equal(status.textContent, 'Verificación activada');
+  assert.equal(status.attrs['aria-live'], 'polite');
+  assert.equal(vpRow(app, 'C:\\w\\Alpha').find('ae-vp-state').textContent, 'Desactivada', 'the other project is untouched');
+});
+
+test('verification: a rejection shows the fixed string on one line (max 200 chars) and the row stays disabled', async () => {
+  const fixed = 'Ese comando no está permitido: usa solo el ejecutor de pruebas del proyecto.';
+  const app = start({ handlers: { memory_projects: () => PROJECTS, verify_config_set: () => { throw new Error(fixed); } } });
+  await app.open();
+  vpType(vpRow(app, '/w/Beta'), 'rm -rf /');
+  await vpClick(vpRow(app, '/w/Beta').find('ae-vp-activate'));
+  await vpClick(vpRow(app, '/w/Beta').find('ae-vp-confirm'));
+  let row = vpRow(app, '/w/Beta');
+  assert.equal(app.named('verify_config_set').length, 1);
+  assert.equal(row.find('ae-vp-msg').textContent, fixed);
+  assert.equal(row.find('ae-vp-state').textContent, 'Desactivada');
+  assert.equal(row.find('ae-vp-off'), undefined);
+  assert.equal(row.find('ae-vp-confirm'), undefined, 'the confirmation is closed');
+  assert.equal(row.find('ae-vp-activate').disabled, false, 'the user can fix the command and try again');
+  assert.equal(row.find('ae-vp-cmd').value, 'rm -rf /');
+  assert.notEqual(app.node.find('ae-vp-status').textContent, 'Verificación activada');
+  const long = start({ handlers: { memory_projects: () => PROJECTS, verify_config_set: () => { throw new Error(`línea uno\n${'x'.repeat(500)}`); } } });
+  await long.open();
+  vpType(vpRow(long, '/w/Beta'), 'npm test');
+  await vpClick(vpRow(long, '/w/Beta').find('ae-vp-activate'));
+  await vpClick(vpRow(long, '/w/Beta').find('ae-vp-confirm'));
+  row = vpRow(long, '/w/Beta');
+  const msg = row.find('ae-vp-msg').textContent;
+  assert.ok(msg.length > 0 && msg.length <= 200, `length ${msg.length}`);
+  assert.equal(/[\r\n]/.test(msg), false, 'single line');
+  assert.equal(row.find('ae-vp-state').textContent, 'Desactivada');
+});
+
+test('verification: a double click on the confirm calls Rust once and the button is disabled while it is pending', async () => {
+  let finish;
+  const app = start({ handlers: { memory_projects: () => PROJECTS, verify_config_set: ({ project, command }) => new Promise((resolve) => { finish = () => resolve({ project, command, enabled: true, confirmedMs: 1, updatedMs: 1 }); }) } });
+  await app.open();
+  vpType(vpRow(app, '/w/Beta'), 'npm test');
+  await vpClick(vpRow(app, '/w/Beta').find('ae-vp-activate'));
+  const confirm = vpRow(app, '/w/Beta').find('ae-vp-confirm');
+  fire(confirm, 'click'); fire(confirm, 'click');
+  await settle();
+  assert.equal(app.named('verify_config_set').length, 1);
+  assert.equal(confirm.disabled, true, 'disabled while pending');
+  finish(); await settle();
+  assert.equal(app.named('verify_config_set').length, 1);
+  assert.equal(vpRow(app, '/w/Beta').find('ae-vp-state').textContent, 'Activada · npm test');
+});
+
+test('verification: "Desactivar" turns it off with one click, sending the stored command, and the row says Desactivada', async () => {
+  const app = start({ handlers: { memory_projects: () => PROJECTS, verify_config_list: () => VP_CONFIG, verify_config_set: ({ project, command, enabled }) => ({ project, command, enabled, confirmedMs: 1700000400000, updatedMs: 1700000600000 }) } });
+  await app.open();
+  const off = vpRow(app, 'c:/w/alpha').find('ae-vp-off');
+  assert.equal(off.textContent, 'Desactivar');
+  await vpClick(off);
+  assert.deepEqual(app.named('verify_config_set').map((c) => c.args), [{ project: 'c:/w/alpha', command: 'npm test', enabled: false }]);
+  const row = vpRow(app, 'c:/w/alpha');
+  assert.equal(row.find('ae-vp-state').textContent, 'Desactivada');
+  assert.doesNotMatch(row.textContent, /Activada ·/);
+  assert.equal(row.find('ae-vp-confirm'), undefined, 'turning off needs no confirmation');
+  assert.equal(row.find('ae-vp-off'), undefined);
+  assert.ok(row.find('ae-vp-activate'), 'it can be turned on again');
+  assert.equal(vpRow(app, '/w/Gamma').find('ae-vp-state').textContent, 'Activada · cargo test', 'the other enabled project is untouched');
+});
+
+test('verification: when the configuration cannot be read the section says so and the rest of the drawer still works', async () => {
+  const app = start({ handlers: { memory_projects: () => PROJECTS, verify_config_list: () => { throw new Error('C:\\secret sk-live-SECRET123'); }, ledger_count: () => 2 } });
+  await app.open();
+  assert.equal(app.node.find('ae-vp-list').textContent, 'No se pudo leer la configuración');
+  assert.equal(vpRows(app).length, 0, 'no rows that could be mistaken for a saved state');
+  assert.equal(app.node.textContent.includes('SECRET123'), false);
+  assert.equal(app.rows().length, 2, 'the memory section still loads');
+  assert.equal(app.node.find('ae-ledger-count').textContent, 'Aether cambió tu decisión 2 veces.');
+  await app.tick('enabled');
+  assert.equal(app.named('jarvis_settings_set').length, 1);
+  const both = start({ handlers: { memory_projects: () => { throw new Error('db'); }, verify_config_list: () => { throw new Error('db'); } } });
+  await both.open();
+  assert.equal(both.node.find('ae-vp-list').textContent, 'No se pudo leer la configuración');
+  assert.match(both.node.find('ae-mem-list').textContent, /No se pudo leer la memoria de proyectos\./);
+});
+
+test('verification: paths, commands and suggestions are literal text, never markup', async () => {
+  const evil = '/w/<img src=x onerror=alert(1)>';
+  const cfg = [{ project: evil, command: '<script>alert(1)</script>', enabled: true, confirmedMs: 1, updatedMs: 1 }];
+  const app = start({ handlers: { memory_projects: () => [{ projectKey: '/w/<b>Mem', summary: 's' }], verify_config_list: () => cfg, verify_suggest: () => [{ name: '<i>n</i>', command: '<u>make test</u>' }] } });
+  await app.open();
+  const [mem, enabled] = vpRows(app);
+  assert.equal(mem.find('ae-vp-name').textContent, '<b>Mem');
+  assert.equal(mem.find('ae-vp-name').attrs.title, '/w/<b>Mem');
+  assert.equal(enabled.find('ae-vp-state').textContent, 'Activada · <script>alert(1)</script>');
+  assert.equal(enabled.find('ae-vp-name').textContent, '<img src=x onerror=alert(1)>');
+  await vpClick(mem.find('ae-vp-pick'));
+  assert.deepEqual(vpRows(app)[0].findAll('ae-vp-suggest').map((b) => b.textContent), ['<u>make test</u>']);
+  vpType(vpRows(app)[0], '<svg onload=1>');
+  await vpClick(vpRows(app)[0].find('ae-vp-activate'));
+  assert.equal(vpRows(app)[0].find('ae-vp-run').textContent, 'Se ejecutará: <svg onload=1>');
+});
+
+// ---- Gaps found by mutation (verification section) ----------------------------------------------------------------
+test('verification: with no project anywhere the section says there is nothing to verify yet', async () => {
+  const app = start({ handlers: { memory_projects: () => [], verify_config_list: () => [] } });
+  await app.open();
+  assert.equal(vpRows(app).length, 0);
+  assert.match(app.node.find('ae-vp-list').textContent, /Aún no hay proyectos para verificar\./);
+});
+
+test('verification: a disabled row remembers its stored command in the field and lets the user activate it', async () => {
+  const app = start({ handlers: { memory_projects: () => PROJECTS, verify_config_list: () => [{ project: '/w/Beta', command: 'npm test', enabled: false, confirmedMs: 1, updatedMs: 2 }] } });
+  await app.open();
+  const row = vpRow(app, '/w/Beta');
+  assert.equal(row.find('ae-vp-cmd').value, 'npm test');
+  assert.equal(row.find('ae-vp-activate').disabled, false);
+});
+
+test('verification: activating with an empty field does nothing even if the click gets through', async () => {
+  const app = start({ handlers: { memory_projects: () => PROJECTS } });
+  await app.open();
+  const row = vpRow(app, '/w/Beta');
+  vpType(row, '   ');
+  await vpClick(row.find('ae-vp-activate'));
+  assert.equal(vpRow(app, '/w/Beta').find('ae-vp-run'), undefined, 'no confirmation line for nothing');
+  await vpClick(vpRow(app, '/w/Beta').find('ae-vp-activate'));
+  assert.equal(app.named('verify_config_set').length, 0);
+});
+
+test('verification: suggestions are asked once however often the button is pressed, trimmed, capped at twelve, and a failure reads as none', async () => {
+  const many = Array.from({ length: 20 }, (_, i) => ({ name: `s${i}`, command: `  node --test t${i}.js  ` }));
+  const app = start({ handlers: { memory_projects: () => PROJECTS, verify_suggest: () => many } });
+  await app.open();
+  await vpClick(vpRow(app, '/w/Beta').find('ae-vp-pick'));
+  await vpClick(vpRow(app, '/w/Beta').find('ae-vp-pick'));
+  assert.equal(app.named('verify_suggest').length, 1);
+  const buttons = vpRow(app, '/w/Beta').findAll('ae-vp-suggest');
+  assert.equal(buttons.length, 12);
+  assert.equal(buttons[0].textContent, 'node --test t0.js', 'trimmed');
+  const broken = start({ handlers: { memory_projects: () => PROJECTS, verify_suggest: () => { throw new Error('no'); } } });
+  await broken.open();
+  await vpClick(vpRow(broken, '/w/Beta').find('ae-vp-pick'));
+  assert.match(vpRow(broken, '/w/Beta').textContent, /Sin sugerencias: escribe el comando completo/);
+});
+
+test('verification: the pick button is disabled while the suggestions are being fetched', async () => {
+  let release;
+  const gate = new Promise((r) => { release = r; });
+  const app = start({ handlers: { memory_projects: () => PROJECTS, verify_suggest: () => gate.then(() => [{ command: 'npm test' }]) } });
+  await app.open();
+  const pick = vpRow(app, '/w/Beta').find('ae-vp-pick');
+  fire(pick, 'click');
+  await settle();
+  release();
+  await settle();
+  assert.equal(vpRow(app, '/w/Beta').findAll('ae-vp-suggest').length, 1);
+  assert.equal(app.named('verify_suggest').length, 1);
+});
+
+test('verification: the status, the row and the log follow what Rust really saved, and a later failure clears the old status', async () => {
+  let enabledAnswer = true;
+  let fail = false;
+  const app = start({ handlers: {
+    memory_projects: () => PROJECTS,
+    verify_config_set: ({ project, command, enabled }) => {
+      if (fail) throw new Error('');
+      return { project, command, enabled: enabled && enabledAnswer, confirmedMs: 1, updatedMs: 2 };
+    },
+  } });
+  await app.open();
+  await app.click('ae-headbtn');
+  const auditCalls = () => app.named('action_audit').length;
+  const before = auditCalls();
+  vpType(vpRow(app, '/w/Beta'), 'npm test');
+  await vpClick(vpRow(app, '/w/Beta').find('ae-vp-activate'));
+  await vpClick(vpRow(app, '/w/Beta').find('ae-vp-confirm'));
+  assert.equal(app.node.find('ae-vp-status').textContent, 'Verificación activada');
+  assert.ok(auditCalls() > before, 'the action log is refreshed after a change');
+  await vpClick(vpRow(app, '/w/Beta').find('ae-vp-off'));
+  assert.equal(app.node.find('ae-vp-status').textContent, 'Verificación desactivada', 'turning it off says so');
+  assert.equal(vpRow(app, '/w/Beta').find('ae-vp-state').textContent, 'Desactivada');
+  enabledAnswer = false;
+  vpType(vpRow(app, '/w/Beta'), 'npm test');
+  await vpClick(vpRow(app, '/w/Beta').find('ae-vp-activate'));
+  await vpClick(vpRow(app, '/w/Beta').find('ae-vp-confirm'));
+  assert.equal(vpRow(app, '/w/Beta').find('ae-vp-state').textContent, 'Desactivada', "Rust said it stayed off: the row does not claim otherwise");
+  assert.equal(app.node.find('ae-vp-status').textContent, 'Verificación desactivada');
+  fail = true;
+  vpType(vpRow(app, '/w/Beta'), 'npm test');
+  await vpClick(vpRow(app, '/w/Beta').find('ae-vp-activate'));
+  await vpClick(vpRow(app, '/w/Beta').find('ae-vp-confirm'));
+  assert.equal(app.node.find('ae-vp-status').textContent, '', 'the old status does not outlive a failure');
+  assert.equal(vpRow(app, '/w/Beta').find('ae-vp-msg').textContent, 'No se pudo guardar el cambio', 'an empty rejection gets a plain sentence');
+});
+
+test('verification: a success wipes the earlier rejection message', async () => {
+  let fail = true;
+  const app = start({ handlers: { memory_projects: () => PROJECTS, verify_config_set: ({ project, command }) => { if (fail) throw new Error('No.'); return { project, command, enabled: true }; } } });
+  await app.open();
+  vpType(vpRow(app, '/w/Beta'), 'npm test');
+  await vpClick(vpRow(app, '/w/Beta').find('ae-vp-activate'));
+  await vpClick(vpRow(app, '/w/Beta').find('ae-vp-confirm'));
+  assert.equal(vpRow(app, '/w/Beta').find('ae-vp-msg').textContent, 'No.');
+  fail = false;
+  vpType(vpRow(app, '/w/Beta'), 'npm test');
+  await vpClick(vpRow(app, '/w/Beta').find('ae-vp-activate'));
+  await vpClick(vpRow(app, '/w/Beta').find('ae-vp-confirm'));
+  assert.equal(vpRow(app, '/w/Beta').find('ae-vp-msg'), undefined);
+});
+
+test('verification: configuration rows that are not proper (no project, not an object) are ignored and "enabled" must be exactly true', async () => {
+  const app = start({ handlers: { memory_projects: () => [], verify_config_list: () => [null, 5, { enabled: true }, { project: '', enabled: true }, { project: '/w/Odd', command: 'npm test', enabled: 'yes' }, { project: '/w/One', command: 'npm test', enabled: 1 }, { project: '/w/Good', command: 'cargo test', enabled: true }] } });
+  await app.open();
+  assert.deepEqual(vpRows(app).map((r) => r.dataset.project), ['/w/Odd', '/w/One', '/w/Good']);
+  assert.equal(vpRow(app, '/w/Odd').find('ae-vp-state').textContent, 'Desactivada');
+  assert.equal(vpRow(app, '/w/One').find('ae-vp-state').textContent, 'Desactivada');
+  assert.equal(vpRow(app, '/w/Good').find('ae-vp-state').textContent, 'Activada · cargo test');
+});
+
+test('verification: an answer that arrives after a newer one is ignored', async () => {
+  const gates = [];
+  const lists = [[{ project: '/w/Old', command: 'x', enabled: true }], [{ project: '/w/New', command: 'y', enabled: true }]];
+  let n = 0;
+  const app = start({ handlers: { memory_projects: () => [], verify_config_list: () => { const i = n++; return new Promise((r) => { gates[i] = () => r(lists[i]); }); } } });
+  await app.settings.toggle(true); await settle();
+  await app.settings.toggle(false);
+  await app.settings.toggle(true); await settle();
+  gates[1]();
+  await settle();
+  gates[0]();
+  await settle();
+  assert.deepEqual(vpRows(app).map((r) => r.dataset.project), ['/w/New'], 'the slow, older answer did not overwrite the newer one');
 });

@@ -19,7 +19,7 @@
   ];
   const AUDIT_ACTION = {
     term_write: 'Escribir en una terminal', term_kill: 'Detener una terminal', term_spawn: 'Iniciar un agente',
-    autonomy_settings: 'Cambio de ajustes de autonomía', engine_settings: 'Cambio de motor de AETHER', residency_settings: 'Cambio de residencia de Aether', notify_settings: 'Cambio de avisos de Aether', notification_sent: 'Aviso del sistema', lookup: 'Consulta de solo lectura', create_project: 'Crear un proyecto', create_repo: 'Crear un repositorio',
+    autonomy_settings: 'Cambio de ajustes de autonomía', engine_settings: 'Cambio de motor de AETHER', residency_settings: 'Cambio de residencia de Aether', notify_settings: 'Cambio de avisos de Aether', notification_sent: 'Aviso del sistema', lookup: 'Consulta de solo lectura', create_project: 'Crear un proyecto', create_repo: 'Crear un repositorio', verify_config: 'Cambio de verificación por proyecto',
   };
   const AUDIT_STATUS = {
     ok: 'ejecutada', failed: 'falló', rejected: 'rechazada', expired: 'caducó', tampered: 'bloqueada: no coincidía con la propuesta',
@@ -61,6 +61,7 @@
   const MEM_EMPTY = 'Sin datos: todavía no hay proyectos recordados.';
   const MEM_HINT = 'La memoria de proyectos guarda metadatos y rutas de archivos. La evidencia local guarda campos estructurados de herramientas y extractos cortos enmascarados, sin logs completos y sin texto libre de conversaciones en ese almacén. Límite predeterminado: 20.000 filas y 30 días; se depura al incorporar nueva evidencia. Los recibos de verificación guardan el veredicto, el comando, la duración y un extracto enmascarado de hasta 300 caracteres, sin la salida completa, junto con la sesión, el agente, la carpeta del proyecto, el commit y la huella del árbol. Límite: 2.000 recibos y 90 días; se depuran al guardar un recibo nuevo. Los recibos de verificación se borran con la memoria local. La evidencia de herramientas se borra con la memoria local, junto con el historial del chat de AETHER. Los ajustes y las carpetas raíz se conservan.';
 
+  const VP_HINT = 'AETHER solo verifica los proyectos que actives aquí. Ejecuta el comando que confirmes en una copia del proyecto, con tus permisos, sin aislamiento de red: no es un sandbox. Revisa el comando antes de activarlo.';
   const DS_HINT = 'Pega tu API key de DeepSeek para ver cuánto saldo te queda. Se guarda en el Administrador de credenciales de Windows, se envía solo a api.deepseek.com y esta pantalla no vuelve a mostrarla.';
   const DS_ERROR = {
     unauthorized: 'DeepSeek rechazó la clave. Revisa que esté completa y activa.',
@@ -101,6 +102,8 @@
     const s = { auditOpen: false, built: false };
     let dsHas = false;
     let autoLoad = 0, auditReq = 0, memArmed = false, memArm = 0, memLoad = 0, memProjects = [];
+    let vpConfig = [], vpFailed = false, vpLoaded = false, vpReq = 0;
+    const vpUi = {};
 
     function build() {
       u.node = el('section', 'ae-drawer'); u.node.hidden = true;
@@ -202,7 +205,13 @@
       u.dsStatus = el('small', 'ae-hint ae-ds-status'); u.dsStatus.setAttribute('aria-live', 'polite');
       ds.append(u.dsKey, u.dsSave, u.dsClear, u.dsStatus);
 
-      u.node.append(auto, eng, res, notif, util, ds, u.notes, log, mem);
+      const vp = el('div', 'ae-set');
+      vp.append(el('h3', '', 'Verificación por proyecto'), el('small', 'ae-hint', VP_HINT));
+      u.vpList = el('div', 'ae-vp-list');
+      u.vpStatus = el('small', 'ae-hint ae-vp-status'); u.vpStatus.setAttribute('aria-live', 'polite');
+      vp.append(u.vpList, u.vpStatus);
+
+      u.node.append(auto, eng, res, notif, util, ds, vp, u.notes, log, mem);
       s.built = true;
     }
 
@@ -459,6 +468,137 @@
       if (s.auditOpen) loadAudit();
     }
 
+    // ---- per-project verification: opt-in, one project at a time; Rust stores, validates and enforces it -------
+    // Rows are the union of the remembered projects and the stored configurations. Nothing is enabled without the
+    // second click on the exact command.
+    const vpKey = (p) => str(p).replace(/\\/g, '/').toLowerCase();
+    function vpState(key) { return vpUi[key] || (vpUi[key] = { value: null, sugg: null, suggBusy: false, confirm: null, busy: false, msg: '' }); }
+    function vpRowsData() {
+      const cfgByKey = new Map(vpConfig.map((c) => [vpKey(c.project), c]));
+      const seen = new Set();
+      const rows = [];
+      for (const p of memProjects) {
+        const key = vpKey(p.projectKey);
+        if (!str(p.projectKey) || seen.has(key)) continue;
+        seen.add(key);
+        const cfg = cfgByKey.get(key);
+        rows.push({ key, project: cfg ? cfg.project : str(p.projectKey), cfg });
+      }
+      for (const c of vpConfig) {
+        const key = vpKey(c.project);
+        if (seen.has(key)) continue;
+        seen.add(key);
+        rows.push({ key, project: c.project, cfg: cfgByKey.get(key) });
+      }
+      return rows;
+    }
+    function renderVerify() {
+      if (!s.built) return;
+      if (vpFailed) { u.vpList.replaceChildren(el('small', 'ae-hint', 'No se pudo leer la configuración')); return; }
+      if (!vpLoaded) { u.vpList.replaceChildren(); return; }
+      const data = vpRowsData();
+      if (!data.length) { u.vpList.replaceChildren(el('small', 'ae-hint', 'Aún no hay proyectos para verificar.')); return; }
+      u.vpList.replaceChildren(...data.map(vpRow));
+    }
+    function vpRow({ key, project, cfg }) {
+      const st = vpState(key);
+      const on = !!(cfg && cfg.enabled);
+      const row = el('div', 'ae-vp-row');
+      row.dataset.project = project;
+      const name = el('div', 'ae-vp-name', shortName(project)); name.setAttribute('title', project);
+      row.append(name, el('div', 'ae-vp-state', on ? `Activada · ${str(cfg.command)}` : 'Desactivada'));
+      if (st.msg) row.append(el('div', 'ae-vp-msg', st.msg));
+      if (on) {
+        const off = el('button', 'btn ae-vp-off', 'Desactivar'); off.type = 'button'; off.disabled = st.busy;
+        off.addEventListener('click', () => vpSet(key, project, str(cfg.command), false, off));
+        const actions = el('div', 'ae-vp-actions'); actions.append(off);
+        row.append(actions);
+        return row;
+      }
+      const field = el('input', 'ae-vp-cmd'); field.type = 'text';
+      field.setAttribute('aria-label', `Comando de verificación de ${shortName(project)}`);
+      field.value = st.value != null ? st.value : (cfg ? str(cfg.command) : '');
+      const activate = el('button', 'btn ae-vp-activate', 'Activar'); activate.type = 'button';
+      activate.disabled = !field.value.trim() || st.busy;
+      field.addEventListener('input', () => { st.value = field.value; activate.disabled = !field.value.trim() || st.busy; });
+      activate.addEventListener('click', () => {
+        const cmd = field.value.trim();
+        if (!cmd || st.busy) return;
+        st.value = field.value; st.confirm = cmd; st.msg = '';
+        renderVerify();
+      });
+      const pick = el('button', 'btn ae-vp-pick', 'Elegir comando'); pick.type = 'button'; pick.disabled = st.suggBusy;
+      pick.addEventListener('click', () => vpSuggest(key, project));
+      const actions = el('div', 'ae-vp-actions'); actions.append(pick);
+      row.append(actions, field);
+      if (st.sugg) {
+        if (!st.sugg.length) row.append(el('small', 'ae-hint', 'Sin sugerencias: escribe el comando completo'));
+        else {
+          const box = el('div', 'ae-vp-actions');
+          for (const cmd of st.sugg) {
+            const b = el('button', 'btn ae-vp-suggest', cmd); b.type = 'button';
+            b.addEventListener('click', () => { st.value = cmd; renderVerify(); });
+            box.append(b);
+          }
+          row.append(box);
+        }
+      }
+      if (st.confirm) {
+        const confirm = el('button', 'btn ae-vp-confirm', 'Confirmar y activar'); confirm.type = 'button'; confirm.disabled = st.busy;
+        confirm.addEventListener('click', () => vpSet(key, project, st.confirm, true, confirm));
+        const cancel = el('button', 'ae-vp-cancel', 'Cancelar'); cancel.type = 'button';
+        cancel.addEventListener('click', () => { st.confirm = null; renderVerify(); });
+        const ask = el('div', 'ae-vp-actions'); ask.append(confirm, cancel);
+        row.append(el('div', 'ae-vp-run', `Se ejecutará: ${st.confirm}`), ask);
+      } else actions.append(activate);
+      return row;
+    }
+    async function vpSuggest(key, project) {
+      const st = vpState(key);
+      if (st.sugg || st.suggBusy) return;
+      st.suggBusy = true;
+      let list = [];
+      try {
+        list = arr(await call('verify_suggest', { project }))
+          .map((x) => str(x && x.command).trim()).filter(Boolean).slice(0, 12);
+      } catch (_) { list = []; }
+      st.suggBusy = false; st.sugg = list;
+      renderVerify();
+    }
+    async function vpSet(key, project, command, enabled, button) {
+      const st = vpState(key);
+      if (st.busy) return;
+      st.busy = true; if (button) button.disabled = true;
+      try {
+        const saved = await call('verify_config_set', { project, command, enabled });
+        const next = { project, command: str(saved && saved.command) || command, enabled: saved && typeof saved.enabled === 'boolean' ? saved.enabled : enabled,
+          confirmedMs: Number(saved && saved.confirmedMs) || 0, updatedMs: Number(saved && saved.updatedMs) || 0 };
+        vpConfig = [...vpConfig.filter((c) => vpKey(c.project) !== key), next];
+        st.confirm = null; st.msg = '';
+        u.vpStatus.textContent = next.enabled ? 'Verificación activada' : 'Verificación desactivada';
+        refreshAudit();
+      } catch (e) {
+        st.confirm = null;
+        const raw = typeof e === 'string' ? e : (e && typeof e.message === 'string' ? e.message : '');
+        st.msg = (raw.replace(/\s+/g, ' ').trim() || 'No se pudo guardar el cambio').slice(0, 200);
+        u.vpStatus.textContent = '';
+      }
+      st.busy = false;
+      renderVerify();
+    }
+    async function loadVerify() {
+      const my = ++vpReq;
+      let list = [], failed = false;
+      try {
+        list = arr(await call('verify_config_list'))
+          .filter((c) => c && typeof c === 'object' && str(c.project))
+          .map((c) => ({ ...c, project: str(c.project), command: str(c.command), enabled: c.enabled === true }));
+      } catch (_) { failed = true; }
+      if (my !== vpReq) return;
+      vpConfig = list; vpFailed = failed; vpLoaded = true;
+      renderVerify();
+    }
+
     // ---- memory: what is remembered, one project at a time, and the two different ways to forget -------
     // Nothing here reads the conversation: only the stored project summary and key are drawn, and only the
     // summary row of one project is deleted at a time.
@@ -485,6 +625,7 @@
       if (my !== memLoad) return;
       memProjects = list;
       renderMemProjects(failed);
+      renderVerify();
     }
     async function onProjectForget(key, button) {
       if (button) button.disabled = true;
@@ -492,6 +633,7 @@
         await call('memory_forget_project', { project: key });
         memProjects = memProjects.filter((p) => str(p.projectKey) !== key);
         renderMemProjects(false);
+        renderVerify();
         u.memStatus.textContent = 'Olvidé ese proyecto.';
       } catch (e) {
         if (button) button.disabled = false;
@@ -534,7 +676,7 @@
         if (!s.built) build();
         const open = typeof on === 'boolean' ? on : u.node.hidden;
         u.node.hidden = !open;
-        if (open) { loadAutonomy(); loadMemProjects(); renderNotes(); refreshAudit(); loadDsKey(); loadEngine(); loadResidency(); loadNotify(); loadCoverage(); loadLedger(); }
+        if (open) { loadAutonomy(); loadMemProjects(); u.vpStatus.textContent = ''; loadVerify(); renderNotes(); refreshAudit(); loadDsKey(); loadEngine(); loadResidency(); loadNotify(); loadCoverage(); loadLedger(); }
         return open;
       },
       refreshNotes: renderNotes,

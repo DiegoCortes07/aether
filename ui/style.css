@@ -1821,3 +1821,16 @@ body[data-view="aether"] #view { padding: 0; }
 .away-useful:disabled { opacity: .6; cursor: default; }
 .away-useful-status { min-height: 1em; font-size: 12px; opacity: .7; }
 .ae-set .ae-ledger-count { color: var(--ae-dim); line-height: 1.35; }
+
+/* Per-project verification in Settings: one row per project, the command and its two-step confirmation. */
+.ae-vp-list { display: flex; flex-direction: column; gap: 6px; }
+.ae-vp-row { display: flex; flex-direction: column; gap: 4px; padding: 4px 0; border-bottom: 1px solid rgba(196, 181, 253, 0.12); overflow-wrap: anywhere; }
+.ae-vp-name { font-weight: 600; }
+.ae-vp-state, .ae-vp-run, .ae-vp-msg { color: var(--ae-dim); font-size: 12px; }
+.ae-vp-run { color: inherit; font-family: var(--ae-code); }
+.ae-vp-msg { color: #ffd0d0; }
+.ae-vp-actions { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+.ae-set .ae-vp-cmd { font: 12.5px var(--mono); padding: 6px 8px; border-radius: 6px; border: 1px solid var(--ae-line, var(--muted)); background: transparent; color: inherit; max-width: 100%; }
+.ae-vp-suggest { font: 12px var(--ae-code); }
+.ae-vp-cancel { background: none; border: 0; padding: 0; color: var(--ae-dim); text-decoration: underline; cursor: pointer; font: inherit; }
+.ae-vp-row button:disabled { opacity: .6; cursor: default; }
