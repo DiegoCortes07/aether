@@ -1,7 +1,9 @@
 //! Native notification policy, pure decisions only: which offered notices become a toast, when, and with what
 //! text. Nothing here touches a window or the OS; the clock is passed in as `now_ms`.
 use std::collections::{HashSet, VecDeque};
+use std::sync::{Arc, Mutex};
 
+use crate::monitor::{Alert, AlertKind, AlertState};
 use crate::persistence::NotifySettings;
 
 /// An offered notice waits this long before it may show.
@@ -122,6 +124,55 @@ impl Policy {
             }
         }
         toasts
+    }
+}
+
+
+/// Where a toast is shown and what is known about the screen. The real one talks to Tauri; the tests use a fake.
+pub trait Surface: Send + Sync {
+    /// The main window is visible, focused and not minimised.
+    fn in_view(&self) -> bool;
+    /// The instant until which the user muted notifications from the tray (0 when never).
+    fn muted_until_ms(&self) -> u64;
+    fn show(&self, toast: &Toast) -> Result<(), String>;
+    /// Leaves the toast in the audit log, with only whether it reached the screen (an OS error text never goes in).
+    fn record(&self, toast: &Toast, shown: bool);
+}
+
+/// Turns monitor alerts into native toasts through the policy. Only the blocked-on-permission alert is wired here;
+/// the other critical events are added by the next task.
+pub struct Notifier {
+    policy: Mutex<Policy>,
+    surface: Arc<dyn Surface>,
+}
+
+impl Notifier {
+    pub fn new(settings: NotifySettings, surface: Arc<dyn Surface>) -> Notifier {
+        Notifier { policy: Mutex::new(Policy::new(settings)), surface }
+    }
+
+    pub fn set_settings(&self, settings: NotifySettings) { self.policy.lock().unwrap().set_settings(settings); }
+
+    pub fn on_alert(&self, alert: &Alert, now_ms: u64) {
+        if alert.kind != AlertKind::UnattendedBlock { return; }
+        let mut policy = self.policy.lock().unwrap();
+        match alert.state {
+            AlertState::Open => { policy.offer(now_ms, Notice::new(&alert.id, NoticeKind::Blocked, &alert.agent, alert.project.as_deref())); }
+            AlertState::Resolved => policy.resolve(&alert.id),
+        }
+    }
+
+    /// Shows what is due and returns how many toasts went out.
+    pub fn tick(&self, now_ms: u64) -> usize {
+        let view = View { in_view: self.surface.in_view(), muted_until_ms: self.surface.muted_until_ms() };
+        let toasts = self.policy.lock().unwrap().poll(now_ms, view);
+        let mut shown = 0;
+        for toast in toasts {
+            let reached = self.surface.show(&toast).is_ok();
+            if reached { shown += 1; }
+            self.surface.record(&toast, reached);
+        }
+        shown
     }
 }
 

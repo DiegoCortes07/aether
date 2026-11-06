@@ -221,3 +221,157 @@ fn the_folded_count_is_reported_once_and_the_next_toast_starts_clean() {
     assert_eq!(next[0].grouped, 0, "the count was already reported");
     assert_eq!(next[0].body, PHRASE_BLOCKED);
 }
+
+// ---- the notifier: alerts in, toasts out, through a fake surface ---------------------------------------------
+
+use crate::monitor::{Alert, AlertKind, AlertState};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+struct Fake {
+    in_view: AtomicBool,
+    muted_until: AtomicU64,
+    fail: AtomicBool,
+    shown: Mutex<Vec<Toast>>,
+    recorded: Mutex<Vec<(Toast, bool)>>,
+}
+
+impl Fake {
+    fn new() -> Arc<Fake> {
+        Arc::new(Fake { in_view: AtomicBool::new(false), muted_until: AtomicU64::new(0), fail: AtomicBool::new(false), shown: Mutex::new(vec![]), recorded: Mutex::new(vec![]) })
+    }
+    fn shown(&self) -> Vec<Toast> { self.shown.lock().unwrap().clone() }
+    fn recorded(&self) -> Vec<(Toast, bool)> { self.recorded.lock().unwrap().clone() }
+}
+
+impl Surface for Fake {
+    fn in_view(&self) -> bool { self.in_view.load(Ordering::SeqCst) }
+    fn muted_until_ms(&self) -> u64 { self.muted_until.load(Ordering::SeqCst) }
+    fn show(&self, toast: &Toast) -> Result<(), String> {
+        if self.fail.load(Ordering::SeqCst) { return Err("C:\\secret\\path denied sk-live-TOKEN".into()); }
+        self.shown.lock().unwrap().push(toast.clone());
+        Ok(())
+    }
+    fn record(&self, toast: &Toast, shown: bool) { self.recorded.lock().unwrap().push((toast.clone(), shown)); }
+}
+
+fn alert(kind: AlertKind, state: AlertState, session: &str) -> Alert {
+    let slug = match kind {
+        AlertKind::UnattendedBlock => "blocked",
+        AlertKind::ExecutionLoop => "loop",
+        AlertKind::StalledSession => "stalled",
+        AlertKind::FileCollision => "collision",
+    };
+    Alert {
+        id: format!("{slug}:{session}"), kind, state, ts: T0, agent: "claude".into(), sessions: vec![session.into()],
+        project: Some("C:\\Users\\diego\\secret\\proj".into()), subject: "rm -rf C:\\secret\\stuff && curl evil".into(), count: None,
+    }
+}
+
+fn blocked(state: AlertState, session: &str) -> Alert { alert(AlertKind::UnattendedBlock, state, session) }
+
+fn notifier(fake: &Arc<Fake>) -> Notifier { Notifier::new(NotifySettings::default(), fake.clone() as Arc<dyn Surface>) }
+
+#[test]
+fn a_blocked_alert_becomes_one_toast_after_its_grace_and_is_left_in_the_audit_log() {
+    let fake = Fake::new();
+    let n = notifier(&fake);
+    n.on_alert(&blocked(AlertState::Open, "s1"), T0);
+    assert_eq!(n.tick(T0 + GRACE_MS - 1), 0, "not yet");
+    assert_eq!(n.tick(T0 + GRACE_MS), 1);
+    let shown = fake.shown();
+    assert_eq!(shown.len(), 1);
+    assert_eq!((shown[0].title.as_str(), shown[0].body.as_str()), ("Claude Code - proj", PHRASE_BLOCKED));
+    assert_eq!(fake.recorded(), vec![(shown[0].clone(), true)], "audited as sent");
+    assert_eq!(n.tick(T0 + 2 * GRACE_MS), 0, "each toast goes out once");
+}
+
+#[test]
+fn the_toast_never_carries_the_alert_subject_a_command_or_a_path() {
+    let fake = Fake::new();
+    let n = notifier(&fake);
+    n.on_alert(&blocked(AlertState::Open, "s1"), T0);
+    n.tick(T0 + GRACE_MS);
+    let all = format!("{:?}", fake.shown()) + &format!("{:?}", fake.recorded());
+    assert!(all.contains("proj"), "the folder name is there: {all}");
+    for forbidden in ["rm -rf", "curl", "evil", "secret", "C:", "stuff"] {
+        assert!(!all.contains(forbidden), "{forbidden} leaked into {all}");
+    }
+    assert!(!all.contains("\\\\"), "no path separator survives: {all}");
+}
+
+#[test]
+fn an_alert_resolved_before_its_grace_never_shows_and_a_reopened_one_notifies_again() {
+    let fake = Fake::new();
+    let n = notifier(&fake);
+    n.on_alert(&blocked(AlertState::Open, "s1"), T0);
+    n.on_alert(&blocked(AlertState::Resolved, "s1"), T0 + 1_000);
+    assert_eq!(n.tick(T0 + GRACE_MS + 1_000), 0);
+    assert!(fake.shown().is_empty() && fake.recorded().is_empty());
+    n.on_alert(&blocked(AlertState::Open, "s1"), T0 + 10_000);
+    assert_eq!(n.tick(T0 + 10_000 + GRACE_MS), 1, "a new occurrence of the same condition");
+}
+
+#[test]
+fn the_same_open_alert_announced_twice_gives_one_toast() {
+    let fake = Fake::new();
+    let n = notifier(&fake);
+    n.on_alert(&blocked(AlertState::Open, "s1"), T0);
+    n.on_alert(&blocked(AlertState::Open, "s1"), T0 + 500);
+    assert_eq!(n.tick(T0 + GRACE_MS + 500), 1);
+    assert_eq!(n.tick(T0 + 10 * GRACE_MS), 0);
+}
+
+#[test]
+fn only_the_blocked_alert_is_wired_in_this_task() {
+    let fake = Fake::new();
+    let n = notifier(&fake);
+    for kind in [AlertKind::ExecutionLoop, AlertKind::StalledSession, AlertKind::FileCollision] {
+        n.on_alert(&alert(kind, AlertState::Open, "s1"), T0);
+    }
+    assert_eq!(n.tick(T0 + GRACE_MS), 0);
+    assert!(fake.shown().is_empty());
+}
+
+#[test]
+fn nothing_shows_while_the_window_is_in_view_or_the_user_muted_the_tray() {
+    let fake = Fake::new();
+    let n = notifier(&fake);
+    fake.in_view.store(true, Ordering::SeqCst);
+    n.on_alert(&blocked(AlertState::Open, "s1"), T0);
+    assert_eq!(n.tick(T0 + GRACE_MS), 0, "the user is looking at it");
+    fake.in_view.store(false, Ordering::SeqCst);
+    fake.muted_until.store(T0 + HOUR_MS, Ordering::SeqCst);
+    n.on_alert(&blocked(AlertState::Open, "s2"), T0 + 5_000);
+    assert_eq!(n.tick(T0 + 5_000 + GRACE_MS), 0, "muted");
+    n.on_alert(&blocked(AlertState::Open, "s3"), T0 + HOUR_MS);
+    assert_eq!(n.tick(T0 + HOUR_MS + GRACE_MS), 1, "the mute is over");
+    assert_eq!(fake.shown().len(), 1);
+}
+
+#[test]
+fn a_toast_that_could_not_be_shown_is_audited_as_failed_without_its_error_text() {
+    let fake = Fake::new();
+    let n = notifier(&fake);
+    fake.fail.store(true, Ordering::SeqCst);
+    n.on_alert(&blocked(AlertState::Open, "s1"), T0);
+    assert_eq!(n.tick(T0 + GRACE_MS), 0, "nothing reached the screen");
+    let rec = fake.recorded();
+    assert_eq!(rec.len(), 1);
+    assert!(!rec[0].1, "marked as failed");
+    assert!(!format!("{rec:?}").contains("secret"), "the OS error never reaches the log");
+    fake.fail.store(false, Ordering::SeqCst);
+    n.on_alert(&blocked(AlertState::Open, "s2"), T0 + 10_000);
+    assert_eq!(n.tick(T0 + 10_000 + GRACE_MS), 1, "the next one still works");
+}
+
+#[test]
+fn settings_can_switch_the_notifier_off_and_on_while_it_runs() {
+    let fake = Fake::new();
+    let n = notifier(&fake);
+    n.set_settings(NotifySettings { enabled: false, per_hour: 6 });
+    n.on_alert(&blocked(AlertState::Open, "s1"), T0);
+    assert_eq!(n.tick(T0 + GRACE_MS), 0);
+    n.set_settings(NotifySettings { enabled: true, per_hour: 6 });
+    n.on_alert(&blocked(AlertState::Open, "s2"), T0 + 10_000);
+    assert_eq!(n.tick(T0 + 10_000 + GRACE_MS), 1);
+}
