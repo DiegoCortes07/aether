@@ -8,7 +8,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
-  PORT, TOOL_USE_ID, SMOKE_SESSION_ID, SMOKE_PAIRS, descendants, syntheticEnv, claudeTranscript, transcriptPath, diffSnapshots, decide, exitCode,
+  PORT, TOOL_USE_ID, SMOKE_SESSION_ID, SMOKE_PAIRS, descendants, descendantPids, visibleTauriWindow, idleQuitAllowed, cpuPercent, parseSeconds, syntheticEnv, claudeTranscript, transcriptPath, diffSnapshots, decide, exitCode,
 } from './smoke-app.lib.mjs';
 
 const REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -17,6 +17,9 @@ const EXE = path.join(SRC_TAURI, 'target', 'smoke-build', 'release', 'agent-rada
 const APP_ID = 'dev.diegocortes.agentradar';
 const SESSION_ID = SMOKE_SESSION_ID;
 const SESSION_CWD = 'C:\\Users\\smoke\\work\\proj';
+// A window hidden in the tray should be nearly idle. The limit is a ceiling, not a target.
+const HIDDEN_CPU_WINDOW_MS = 10_000;
+const HIDDEN_CPU_LIMIT_PERCENT = 3;
 const OFFLINE_LINE = 'AETHER_OFFLINE=1: balance, usage and CLI pollers are off';
 const WEBVIEW2_GUID = '{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}';
 const WEBVIEW2_KEYS = [
@@ -27,7 +30,7 @@ const WEBVIEW2_KEYS = [
 const HELP = `Uso: node scripts/smoke-app.mjs [--no-build] [--help]
 
 Compila la app (cargo build --release --offline --target-dir target/smoke-build), la lanza con un perfil
-sintetico en una carpeta temporal y comprueba el digest vivo, la ausencia de CLIs externos y el cierre limpio.
+sintetico en una carpeta temporal y comprueba el digest vivo, la ausencia de CLIs externos y la residencia: cerrar la ventana la oculta (sigue vivo, bajo consumo), una segunda ejecucion reutiliza la instancia y --quit la cierra con codigo 0.
 Una ventana de Aether aparece unos segundos. Resultado final: SMOKE RESULT: PASS | FAIL | Unavailable
 (codigos de salida 0, 1, 2).
 
@@ -94,13 +97,18 @@ function readDigest(DatabaseSync, dbPath) {
   }
 }
 
-function descendantNames(pid) {
+// Every process with its parent and creation instant, or null when it cannot be listed.
+function processTable() {
   const out = powershell("Get-CimInstance Win32_Process | Select-Object ProcessId,ParentProcessId,Name,@{n='Created';e={if ($_.CreationDate) { $_.CreationDate.ToUniversalTime().ToString('o') }}} | ConvertTo-Json -Compress", process.env, 60_000);
   if (out.status !== 0) return null;
-  let list;
-  try { list = JSON.parse(out.stdout); } catch { return null; }
-  return descendants(Array.isArray(list) ? list : [list], pid);
+  try { const list = JSON.parse(out.stdout); return Array.isArray(list) ? list : [list]; } catch { return null; }
 }
+
+function descendantNames(pid) {
+  const table = processTable();
+  return table === null ? null : descendants(table, pid);
+}
+
 
 function safeToRemove(root) {
   const resolved = path.resolve(root);
@@ -133,6 +141,9 @@ async function main(state, args) {
   fs.mkdirSync(path.join(home, 'AppData', 'Local'), { recursive: true });
   fs.mkdirSync(path.join(state.root, 'webview2'), { recursive: true });
   const env = syntheticEnv(process.env, state.root);
+  // WebView2 debugging on a loopback port, only inside this synthetic profile: lets the run ask the page whether it knows it is hidden.
+  const debugPort = await freePort();
+  env.WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS = `--remote-debugging-port=${debugPort}`;
   record('synthetic-root', true, state.root);
 
   // 5 profile preflight: a fresh child must resolve APPDATA under the synthetic home.
@@ -202,21 +213,11 @@ async function main(state, args) {
     else record('no-external-clis', !names.some(n => /codex|agy|opencode/i.test(n)), `descendientes: ${names.join(', ') || '(ninguno)'}`);
   }
 
-  // 12 clean close
+  // 12 residency: closing the window only hides it, a second launch reuses the instance, --quit ends it
   if (!alive()) {
-    record('clean-close', null, `la app ya habia salido (codigo ${child.exitCode})`);
+    record('close-to-tray', null, `la app ya habia salido (codigo ${child.exitCode})`);
   } else {
-    const close = powershell(`(Get-Process -Id ${child.pid}).CloseMainWindow()`, process.env);
-    if ((close.stdout || '').trim() !== 'True') {
-      record('clean-close', null, 'sin ventana principal que cerrar: no verificable');
-    } else {
-      await waitExit(20_000);
-      if (!alive() && child.exitCode === 0) record('clean-close', true, 'salio con codigo 0');
-      else {
-        record('clean-close', false, alive() ? 'no salio en 20 s' : `codigo de salida ${child.exitCode}`);
-        if (alive()) spawnSync('taskkill', ['/PID', String(child.pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore' });
-      }
-    }
+    await residentChecks({ child, env, root: state.root, alive, waitExit, debugPort });
   }
 
   // 13 no orphan WAL
@@ -230,6 +231,126 @@ async function main(state, args) {
   // 14 real data, after
   const { changed } = diffSnapshots(before, realSnapshot());
   record('real-data-untouched', changed.length === 0, changed.length === 0 ? 'sin cambios' : `cambiaron: ${changed.join(', ')}`);
+}
+
+// The top-level windows of a process, one line each (scripts/window-list.ps1). MainWindowHandle is not used: it can pick a helper window.
+const windowListing = (pid) => spawnSync('powershell', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', path.join(REPO, 'scripts', 'window-list.ps1'), '-ProcessId', String(pid)], { encoding: 'utf8', timeout: 30_000, windowsHide: true }).stdout;
+
+// CPU seconds spent so far by the app and everything below it (null when it cannot be read).
+function treeCpuSeconds(rootPid) {
+  const table = processTable();
+  const pids = table && descendantPids(table, rootPid);
+  if (!pids) return null;
+  const all = [rootPid, ...pids].join(',');
+  const out = powershell(`$s = (Get-Process -Id ${all} -ErrorAction SilentlyContinue | ForEach-Object { $_.TotalProcessorTime.TotalSeconds } | Measure-Object -Sum).Sum; if ($null -ne $s) { $s.ToString([cultureinfo]::InvariantCulture) }`, process.env, 30_000);
+  return parseSeconds(out.stdout);
+}
+
+// Starts the app again with the same profile (a second launch) and waits for it to end.
+async function launchAgain(env, root, args, ms) {
+  const second = spawn(EXE, args, { env, cwd: root, windowsHide: false, stdio: 'ignore' });
+  let error = null;
+  second.once('error', (e) => { error = e?.code ?? 'error'; });
+  const ended = new Promise(resolve => second.once('exit', resolve));
+  await Promise.race([ended, sleep(ms)]);
+  const done = second.exitCode !== null || second.signalCode !== null;
+  if (!done) spawnSync('taskkill', ['/PID', String(second.pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore' });
+  return { done, code: second.exitCode, error };
+}
+
+// Percent of one core used by the app and everything below it during `ms` (null when it cannot be measured).
+async function measureCpu(pid, ms) {
+  const t0 = Date.now();
+  const cpu0 = treeCpuSeconds(pid);
+  await sleep(ms);
+  const cpu1 = treeCpuSeconds(pid);
+  return cpu0 === null || cpu1 === null ? null : cpuPercent(cpu1 - cpu0, (Date.now() - t0) / 1000);
+}
+
+// A free loopback port.
+function freePort() {
+  return new Promise((resolve, reject) => {
+    const server = net.createServer();
+    server.once('error', reject);
+    server.listen(0, '127.0.0.1', () => { const { port } = server.address(); server.close(() => resolve(port)); });
+  });
+}
+
+// What the page itself says about being hidden (document.hidden), asked through WebView2's debugging port; null when it cannot be asked.
+async function pageHidden(port) {
+  try {
+    const targets = await (await fetch(`http://127.0.0.1:${port}/json`, { signal: AbortSignal.timeout(5000) })).json();
+    const page = targets.find(t => t.type === 'page');
+    if (!page) return null;
+    const ws = new WebSocket(page.webSocketDebuggerUrl);
+    await new Promise((resolve, reject) => { ws.onopen = resolve; ws.onerror = reject; setTimeout(() => reject(new Error('timeout')), 5000); });
+    const answer = await new Promise((resolve, reject) => {
+      ws.onmessage = (m) => { const d = JSON.parse(m.data); if (d.id === 1) resolve(d.result); };
+      ws.send(JSON.stringify({ id: 1, method: 'Runtime.evaluate', params: { expression: 'document.hidden', returnByValue: true } }));
+      setTimeout(() => reject(new Error('timeout')), 5000);
+    });
+    ws.close();
+    return typeof answer?.result?.value === 'boolean' ? answer.result.value : null;
+  } catch { return null; }
+}
+
+async function residentChecks({ child, env, root, alive, waitExit, debugPort }) {
+  const visiblePercent = await measureCpu(child.pid, 5000);
+  const hiddenBefore = await pageHidden(debugPort);
+  const close = powershell(`(Get-Process -Id ${child.pid}).CloseMainWindow()`, process.env);
+  if ((close.stdout || '').trim() !== 'True') {
+    record('close-to-tray', null, 'sin ventana principal que cerrar: no verificable');
+    return;
+  }
+  await sleep(3000);
+  const stillListening = alive() && await tcpOpen(PORT, 1000);
+  const shownNow = alive() ? visibleTauriWindow(windowListing(child.pid)) : null;
+  record('close-to-tray', !alive() ? false : shownNow === null ? null : stillListening && shownNow === false,
+    !alive() ? `la app salio al cerrar la ventana (codigo ${child.exitCode})` : `viva: ${stillListening ? 'colector responde' : 'colector mudo'}; ventana ${shownNow === null ? 'Tauri no listada' : shownNow ? 'visible' : 'oculta'}`);
+  if (!alive()) return;
+  const hiddenInTray = await pageHidden(debugPort);
+
+  // The hidden window must cost (almost) nothing.
+  const percent = await measureCpu(child.pid, HIDDEN_CPU_WINDOW_MS);
+  const reference = visiblePercent === null ? 'sin referencia' : `con la ventana visible: ${visiblePercent.toFixed(2)}%`;
+  record('hidden-cpu', percent === null ? null : percent < HIDDEN_CPU_LIMIT_PERCENT,
+    percent === null ? 'no se pudo medir' : `${percent.toFixed(2)}% de un nucleo en ${HIDDEN_CPU_WINDOW_MS / 1000} s (limite ${HIDDEN_CPU_LIMIT_PERCENT}%; ${reference})`);
+
+  // A second launch ends by itself, leaves the first instance alive and brings its window back.
+  const again = await launchAgain(env, root, [], 20_000);
+  let shown = false;
+  for (const deadline = Date.now() + 8000; Date.now() < deadline && alive() && !shown;) {
+    shown = visibleTauriWindow(windowListing(child.pid)) === true;
+    if (!shown) await sleep(500);
+  }
+  let hiddenAfter = null;
+  for (const deadline = Date.now() + 5000; Date.now() < deadline && alive();) {
+    hiddenAfter = await pageHidden(debugPort);
+    if (hiddenAfter === false) break;
+    await sleep(500);
+  }
+  const pages = [hiddenBefore, hiddenInTray, hiddenAfter];
+  record('page-visibility', pages.some(v => v === null) ? null : pages[0] === false && pages[1] === true && pages[2] === false,
+    `document.hidden: abierta ${pages[0]}, en la bandeja ${pages[1]}, tras reabrir ${pages[2]}`);
+  record('second-instance', again.done && again.code === 0 && alive() && shown,
+    again.error ? `no se pudo lanzar (${again.error})` : `2.a ejecucion: ${again.done ? `codigo ${again.code}` : 'no termino en 20 s'}; la primera ${alive() ? 'sigue viva' : 'murio'}; ventana ${shown ? 'visible' : 'oculta'}`);
+  if (!alive()) return;
+
+  // --quit from a second launch stops the running instance with exit code 0.
+  const quit = await launchAgain(env, root, ['--quit'], 20_000);
+  await waitExit(20_000);
+  record('clean-close', quit.done && quit.code === 0 && !alive() && child.exitCode === 0,
+    `--quit: codigo ${quit.done ? quit.code : 'sin terminar'}; la app ${alive() ? 'sigue viva' : `salio con codigo ${child.exitCode}`}`);
+  if (alive()) return;
+
+  // --quit with nothing running just ends. Only sent when the port is known to be free: otherwise another Aether
+  // (maybe the user's own, sharing the single-instance lock) would receive it.
+  if (!idleQuitAllowed(await tcpOpen(PORT, 1000))) {
+    record('quit-without-instance', null, `${PORT} ocupado: hay otro Aether abierto, no se envia --quit`);
+    return;
+  }
+  const idle = await launchAgain(env, root, ['--quit'], 20_000);
+  record('quit-without-instance', idle.done && idle.code === 0, `codigo ${idle.done ? idle.code : 'sin terminar'}`);
 }
 
 // Polls the synthetic DB (<= 150 s, every 2 s). Returns true when the DB was readable at least once.

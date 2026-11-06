@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { join, sep } from 'node:path';
 import {
-  OFFLINE_VAR, PORT, SMOKE_SESSION_ID, SMOKE_PAIRS, TOOL_USE_ID, syntheticEnv, claudeTranscript, transcriptPath, diffSnapshots, descendants, decide, exitCode,
+  OFFLINE_VAR, PORT, SMOKE_SESSION_ID, SMOKE_PAIRS, TOOL_USE_ID, syntheticEnv, claudeTranscript, transcriptPath, diffSnapshots, descendants, decide, exitCode, visibleTauriWindow, idleQuitAllowed, cpuPercent, descendantPids, parseSeconds,
 } from './smoke-app.lib.mjs';
 
 test('constants match the collector port and the offline switch', () => {
@@ -322,4 +322,79 @@ test('claudeTranscript with N pairs has prompt, N unique tool_use/failing result
 // Without the `seen` guard the walk never ends (the earlier "survives cycles" test never reached that guard).
 test('descendants terminates on a reachable parent cycle with equal creation times', () => {
   assert.deepEqual(descendants([proc(100, 101, 'a.exe', T0), proc(101, 100, 'b.exe', T0)], 100), ['b.exe']);
+});
+
+
+test('visibleTauriWindow reads the Tauri window of the process, not the helper windows around it', () => {
+  const row = (handle, visible, cls, title = '') => handle + ' visible=' + visible + ' owner=0 class=' + cls + ' title=' + title;
+  const shown = [row(1, 'False', 'tray_icon_app'), row(2, 'True', 'Tauri Window', 'Aether'), row(3, 'True', 'dev.diegocortes.agentradar-sic', 'dev.diegocortes.agentradar-siw')].join('\n');
+  const hidden = [row(1, 'False', 'tray_icon_app'), row(2, 'False', 'Tauri Window', 'Aether'), row(3, 'True', 'dev.diegocortes.agentradar-sic', 'dev.diegocortes.agentradar-siw'), row(4, 'True', 'Tao Thread Event Target')].join('\r\n');
+  assert.equal(visibleTauriWindow(shown), true);
+  assert.equal(visibleTauriWindow(hidden), false, 'a visible helper window does not count');
+  assert.equal(visibleTauriWindow(hidden + '\r\nMAINWINDOWHANDLE=3'), false);
+  assert.equal(visibleTauriWindow(row(9, 'True', 'Tauri Windows')), null, 'a different class is not the window');
+  assert.equal(visibleTauriWindow(row(9, 'True', 'Other', 'Tauri Window')), null, 'the title is not the class');
+  assert.equal(visibleTauriWindow(row(9, 'false', 'Tauri Window')), false, 'only the exact visible=True counts');
+  assert.equal(visibleTauriWindow(row(9, 'True', 'Tauri Window') + '\n' + row(8, 'False', 'Tauri Window')), true, 'any visible Tauri window');
+  assert.equal(visibleTauriWindow('MAINWINDOWHANDLE=5'), null, 'no Tauri window listed: nothing can be said');
+  assert.equal(visibleTauriWindow(''), null);
+  assert.equal(visibleTauriWindow('   '), null);
+  assert.equal(visibleTauriWindow(undefined), null);
+  assert.equal(visibleTauriWindow(null), null);
+});
+
+test('cpuPercent is CPU seconds over wall seconds, as a percentage of one core', () => {
+  assert.equal(cpuPercent(2, 10), 20);
+  assert.equal(cpuPercent(0, 10), 0);
+  assert.equal(cpuPercent(15, 10), 150, 'several cores can exceed one');
+  assert.equal(cpuPercent(1, 0), null, 'no time elapsed: nothing to say');
+  assert.equal(cpuPercent(1, -3), null);
+  assert.equal(cpuPercent(-1, 10), null, 'a process that restarted has no meaningful delta');
+  assert.equal(cpuPercent(NaN, 10), null);
+  assert.equal(cpuPercent(1, NaN), null);
+  assert.equal(cpuPercent(null, 10), null);
+  assert.equal(cpuPercent(Infinity, 10), null);
+});
+
+test('descendantPids lists pids below the root, sorted, without the root, honouring PID reuse', () => {
+  const list = [
+    proc(100, 1, 'agent-radar.exe', T0),
+    proc(205, 100, 'msedgewebview2.exe', T0 + 1000),
+    proc(150, 205, 'msedgewebview2.exe', T0 + 2000),
+    proc(300, 100, 'codex.exe', T0 - 5000),
+    proc(400, 999, 'other.exe', T0 + 1000),
+  ];
+  assert.deepEqual(descendantPids(list, 100), [150, 205]);
+  assert.deepEqual(descendantPids(list, 150), []);
+});
+
+test('descendantPids is null when the root is unknown or undated, and survives cycles', () => {
+  assert.equal(descendantPids([proc(1, 0, 'a.exe', T0)], 99), null);
+  assert.equal(descendantPids([{ ProcessId: 5, ParentProcessId: 0, Name: 'a.exe' }], 5), null);
+  const cyc = [proc(10, 11, 'a.exe', T0), proc(11, 10, 'b.exe', T0)];
+  assert.deepEqual(descendantPids(cyc, 10), [11]);
+});
+
+test('parseSeconds reads a non-negative decimal number and nothing else', () => {
+  assert.equal(parseSeconds('12.5\r\n'), 12.5);
+  assert.equal(parseSeconds('0'), 0);
+  assert.equal(parseSeconds(' 3 '), 3);
+  assert.equal(parseSeconds('12,5'), null, 'a decimal comma is not trusted');
+  assert.equal(parseSeconds(''), null);
+  assert.equal(parseSeconds('abc'), null);
+  assert.equal(parseSeconds('-1'), null);
+  assert.equal(parseSeconds('1e3'), null);
+  assert.equal(parseSeconds('Infinity'), null);
+  assert.equal(parseSeconds(undefined), null);
+});
+
+test('a --quit with no instance of ours is sent only when the collector port is known to be free', () => {
+  // The single-instance lock is keyed on the app identifier, not on the synthetic profile: if the port answers,
+  // another Aether (maybe the user's own) is running and would receive the --quit.
+  assert.equal(idleQuitAllowed(false), true);
+  assert.equal(idleQuitAllowed(true), false);
+  assert.equal(idleQuitAllowed(null), false);
+  assert.equal(idleQuitAllowed(undefined), false);
+  assert.equal(idleQuitAllowed('false'), false);
+  assert.equal(idleQuitAllowed(0), false);
 });

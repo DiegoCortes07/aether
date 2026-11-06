@@ -107,11 +107,11 @@ export const SMOKE_SESSION_ID = '5a0e1c2d-3b4f-4a6b-8c7d-9e0f1a2b3c4d';
 // with Created an ISO instant. A process counts only if it was created at or after its parent: Windows reuses PIDs, so a
 // stale row whose ParentProcessId equals ours is a leftover of an earlier owner of that PID, not our child.
 // Null when the root itself is unknown or has no creation time (nothing can be said).
-export function descendants(procs, rootPid) {
+function walk(procs, rootPid) {
   const born = (p) => (p && p.Created ? Date.parse(p.Created) : NaN);
   const root = procs.find(p => p.ProcessId === rootPid);
   if (!Number.isFinite(born(root))) return null;
-  const names = new Set();
+  const found = [];
   const seen = new Set([rootPid]);
   const queue = [root];
   while (queue.length > 0) {
@@ -120,9 +120,47 @@ export function descendants(procs, rootPid) {
       if (p.ParentProcessId !== parent.ProcessId || seen.has(p.ProcessId)) continue;
       if (!Number.isFinite(born(p)) || born(p) < born(parent)) continue;
       seen.add(p.ProcessId);
-      names.add(String(p.Name));
+      found.push(p);
       queue.push(p);
     }
   }
-  return [...names].sort();
+  return found;
 }
+
+export function descendants(procs, rootPid) {
+  const found = walk(procs, rootPid);
+  return found === null ? null : [...new Set(found.map(p => String(p.Name)))].sort();
+}
+
+// Pids of the same descendants, sorted; the root itself is not included. Null when the root is unknown.
+export function descendantPids(procs, rootPid) {
+  const found = walk(procs, rootPid);
+  return found === null ? null : found.map(p => p.ProcessId).sort((a, b) => a - b);
+}
+
+// Whether the Tauri window of the app is shown, from a listing with one `<handle> visible=<True|False> ... class=<class> ...`
+// line per top-level window of the process. The helper windows around it (single instance, tray, event loop) are ignored:
+// .NET's MainWindowHandle picks one of them, so it says nothing about the real window. Null when no Tauri window is listed.
+export function visibleTauriWindow(listing) {
+  const rows = String(listing ?? '').split(/\r?\n/).filter(line => /\bclass=Tauri Window(?: |$)/.test(line));
+  if (rows.length === 0) return null;
+  return rows.some(line => /\bvisible=True\b/.test(line));
+}
+
+// Percent of one core: CPU seconds spent over wall seconds elapsed. Null when it cannot be said.
+export function cpuPercent(cpuSeconds, wallSeconds) {
+  if (!Number.isFinite(cpuSeconds) || !Number.isFinite(wallSeconds)) return null;
+  if (wallSeconds <= 0 || cpuSeconds < 0) return null;
+  return (cpuSeconds / wallSeconds) * 100;
+}
+
+// A non-negative decimal number of seconds printed by PowerShell, or null.
+export function parseSeconds(text) {
+  const t = String(text ?? '').trim();
+  return /^[0-9]+(\.[0-9]+)?$/.test(t) ? Number(t) : null;
+}
+
+// Whether a `--quit` may be sent when none of our own instances is running: only when the collector port is KNOWN to be free.
+// The single-instance lock is keyed on the app identifier, not on the synthetic profile, so a running Aether of the user
+// (it holds the port) would receive that --quit.
+export function idleQuitAllowed(portOpen) { return portOpen === false; }
