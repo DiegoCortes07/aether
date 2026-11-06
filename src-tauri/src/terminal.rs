@@ -11,7 +11,7 @@ pub mod commands;
 pub mod console;
 pub mod host;
 pub mod protocol;
-mod win;
+pub(crate) mod win;
 
 use std::path::PathBuf;
 
