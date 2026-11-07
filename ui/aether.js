@@ -10,7 +10,7 @@
   'use strict';
 
   const R = (typeof module === 'object' && module.exports) ? require('./aether-render.js') : (typeof window !== 'undefined' ? window.AetherRender : globalThis.AetherRender);
-  const { buildScene, layout, drawFrame, effectiveState, makeSprites, unit, hitTest, EXIT, STATE_LABEL, LOOK, RING } = R;
+  const { buildScene, carryTransitions, layout, drawFrame, effectiveState, makeSprites, unit, hitTest, EXIT, STATE_LABEL, LOOK, RING } = R;
   const Settings = (typeof module === 'object' && module.exports) ? require('./aether-settings.js') : (typeof window !== 'undefined' ? window.AetherSettings : globalThis.AetherSettings);
 
   // Steps are what AETHER did on the way (notes, tool calls); everything else is an answer and stays in view.
@@ -489,7 +489,8 @@
     }
 
     function refreshScene() {
-      s.scene = buildScene(deps.getSessions ? deps.getSessions() : [], deps.getAlerts ? deps.getAlerts() : []);
+      // an agent that changes state glides to its new ring: the scene remembers where it came from
+      s.scene = carryTransitions(s.scene, buildScene(deps.getSessions ? deps.getSessions() : [], deps.getAlerts ? deps.getAlerts() : []), (now() - s.started) / 1000);
       if (ui.root) {
         ui.root.dataset.agents = String(s.scene.summary.total);
         ui.root.dataset.alerts = String(s.scene.summary.alerts);
