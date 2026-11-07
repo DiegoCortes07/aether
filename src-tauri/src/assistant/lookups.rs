@@ -92,7 +92,7 @@ pub fn context_section(folders: &[String], list: &[crate::terminal::protocol::Se
     out
 }
 
-fn secretish(name: &str) -> bool {
+pub(crate) fn secretish(name: &str) -> bool {
     let n = name.to_lowercase();
     n == ".env" || n.starts_with(".env.") || n.ends_with(".env")
         || [".pem", ".key", ".p12", ".pfx", ".jks", ".keystore", ".kdbx", ".ppk", ".gpg", ".asc"].iter().any(|e| n.ends_with(e))
@@ -102,13 +102,13 @@ fn secretish(name: &str) -> bool {
 }
 
 const SECRET_DIRS: &[&str] = &[".git", ".ssh", ".aws", ".gnupg", ".kube", ".docker", ".azure", ".gcloud", ".gemini", ".claude", ".config", ".terraform", ".password-store", "appdata", ".codex", ".gentle-shell"];
-const SKIP_DIRS: &[&str] = &["node_modules", "target", "dist", "build", ".next", ".venv", "__pycache__"];
+pub(crate) const SKIP_DIRS: &[&str] = &["node_modules", "target", "dist", "build", ".next", ".venv", "__pycache__"];
 
-fn secret_dir(name: &str) -> bool { SECRET_DIRS.contains(&name.to_lowercase().as_str()) }
+pub(crate) fn secret_dir(name: &str) -> bool { SECRET_DIRS.contains(&name.to_lowercase().as_str()) }
 
 /// New agent credential roots: match components, not substrings or all of `.local`.
 /// Also check the selected project itself and canonical alias targets.
-fn agent_data_path(path: &Path) -> bool {
+pub(crate) fn agent_data_path(path: &Path) -> bool {
     let names: Vec<_> = path.components().filter_map(|part| match part {
         Component::Normal(name) => Some(name.to_string_lossy().to_lowercase()), _ => None,
     }).collect();
@@ -127,7 +127,7 @@ fn too_broad(root: &Path) -> bool {
 }
 
 /// `rel` inside the folder `project`, resolved on disk and guaranteed to stay inside it.
-fn resolve(env: &LookupEnv, project: &str, rel: &str) -> Result<(PathBuf, PathBuf), String> {
+pub(crate) fn resolve(env: &LookupEnv, project: &str, rel: &str) -> Result<(PathBuf, PathBuf), String> {
     let wanted = norm(project);
     let in_roots = || {
         let real = Path::new(project).canonicalize().ok().filter(|p| p.is_dir())?;

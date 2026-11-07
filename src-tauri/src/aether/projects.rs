@@ -1,0 +1,156 @@
+//! Explicit, bounded project queries. No periodic worker or persistent discovery index.
+use super::{Aether, Call, ToolOutcome, project_card, workspace::Runner};
+use crate::assistant::lookups::{self, LookupEnv};
+use serde_json::{Value, json};
+use std::{collections::{BTreeSet, VecDeque}, path::{Path, PathBuf}, sync::{Arc, Mutex, atomic::{AtomicBool, Ordering}}, time::{Duration, Instant, SystemTime}};
+const LIMIT: Duration = Duration::from_secs(2);
+const FILES: &[&str] = &["package.json", "Cargo.toml", "pyproject.toml", "go.mod", "README.md"];
+#[derive(Default)]
+pub(super) struct State { busy: AtomicBool, cache: Mutex<VecDeque<Entry>> }
+struct Entry { path: PathBuf, head: String, stamps: Vec<Option<(u64,SystemTime)>>, card: project_card::ProjectCard }
+fn missing(state: &str) -> Value { json!({"origin":"local:project","state":state,"note":"sin datos: consulta incompleta o no disponible"}) }
+fn expired(deadline: Instant, stop: &AtomicBool) -> bool { Instant::now() >= deadline || stop.load(Ordering::SeqCst) }
+struct DeadlineRunner { runner: Arc<dyn Runner>, deadline: Instant, stop: Arc<AtomicBool> }
+impl Runner for DeadlineRunner {
+    fn run(&self, program: &str, args: &[String], cwd: &Path) -> Result<(i32,String),String> {
+        if expired(self.deadline,&self.stop) { return Err("project query stopped".into()); }
+        self.runner.run(program,args,cwd)
+    }
+}
+impl Aether {
+    /// In-memory sources only; do not canonicalize, stat, or discover directories here.
+    fn known_projects(&self) -> Vec<String> {
+        let mut paths: BTreeSet<String> = self.roots().into_iter().collect();
+        paths.extend(self.assistant.events().into_iter().filter_map(|e|e.project));
+        if let Some(memory)=self.assistant.memory() { paths.extend(memory.top_projects(64).into_iter().map(|p|p.project_key)); }
+        paths.into_iter().filter(|p|!p.trim().is_empty()).collect()
+    }
+    pub(super) fn project_tool(&self, call: &Call, budget: usize) -> ToolOutcome {
+        let known=self.known_projects();
+        let value=if call.tool=="list_projects" {
+            if !call.args.is_null() && !call.args.as_object().is_some_and(|args|args.is_empty()) { missing("refused") }
+            else { json!({"origin":"local:project","state":"available","projects":known.iter().take(64).map(|p|crate::assistant::redact(p)).collect::<Vec<_>>(),"truncated":known.len()>64}) }
+        } else {
+            let key=if call.tool=="project_card" {"path"} else {"base"};
+            let path=call.args.as_object().filter(|args|args.len()==1).and_then(|args|args.get(key)).and_then(Value::as_str);
+            match path {
+                Some(path) if !path.trim().is_empty() => self.project_job(path.to_owned(),call.tool=="scan_projects",known),
+                _ => missing("refused"),
+            }
+        };
+        let mut value=value;
+        loop {
+            let text=value.to_string();
+            if super::block(&text,"tool_results").len()<=budget { return ToolOutcome::Result(text); }
+            if let Some(rows)=value.get_mut("projects").and_then(Value::as_array_mut).filter(|rows|!rows.is_empty()) {
+                rows.pop();value["truncated"]=json!(true);continue;
+            }
+            if let Some(card)=value.get_mut("card").filter(|v|v.as_str().is_some_and(|s|!s.is_empty())) {
+                let text=card.as_str().unwrap();*card=json!(text.chars().take(text.chars().count()/2).collect::<String>());
+                value["truncated"]=json!(true);continue;
+            }
+            return ToolOutcome::Result(missing("partial").to_string());
+        }
+    }
+    fn project_job(&self, requested: String, scan: bool, known: Vec<String>) -> Value {
+        if self.stop.load(Ordering::SeqCst) || self.projects.busy.swap(true,Ordering::SeqCst) { return missing("partial"); }
+        let state=self.projects.clone();let runner=self.runner.clone();let stop=self.stop.clone();
+        let deadline=Instant::now()+LIMIT;
+        let (sender,receiver)=std::sync::mpsc::sync_channel(1);
+        let reset=state.clone();
+        let started=std::thread::Builder::new().name("aether-project-query".into()).spawn(move || {
+            struct Release(Arc<State>);
+            impl Drop for Release {fn drop(&mut self){self.0.busy.store(false,Ordering::SeqCst);}}
+            let _release=Release(state.clone());
+            let value=match guarded(&requested,&known) {
+                Some(path) if !expired(deadline,&stop) => {
+                    if scan { scan_once(&path,deadline,&stop) }
+                    else { card(&state,&path,DeadlineRunner{runner,deadline,stop:stop.clone()}) }
+                },
+                Some(_) => missing("partial"),None => missing("refused"),
+            };
+            drop(_release);
+            let _=sender.send(value);
+        });
+        if started.is_err() {reset.busy.store(false,Ordering::SeqCst);return missing("partial");}
+        receiver.recv_timeout(deadline.saturating_duration_since(Instant::now())).unwrap_or_else(|_|missing("partial"))
+    }
+}
+fn plain(path: &Path) -> bool {
+    let Ok(metadata)=std::fs::symlink_metadata(path) else {return false;};
+    if metadata.file_type().is_symlink() {return false;}
+    #[cfg(windows)] {
+        use std::os::windows::fs::MetadataExt;
+        if metadata.file_attributes() & 0x400 != 0 {return false;}
+    }
+    true
+}
+fn guarded(requested: &str, known: &[String]) -> Option<PathBuf> {
+    let path=Path::new(requested);
+    if !path.is_absolute() || requested.replace('\\',"/").starts_with("//") || requested.chars().any(char::is_control) {return None;}
+    #[cfg(windows)] {
+        let bytes=requested.as_bytes();
+        if bytes.get(1)==Some(&b':') && crate::terminal::win::is_remote_drive(bytes[0] as char) {return None;}
+    }
+    let mut prefix=PathBuf::new();
+    for component in path.components() {
+        prefix.push(component.as_os_str());
+        match component {
+            std::path::Component::ParentDir => return None,
+            std::path::Component::Normal(_) if !plain(&prefix) => return None,
+            _=>(),
+        }
+    }
+    let env=LookupEnv{folders:vec![],roots:known.to_vec(),terminals:None,memory:None};
+    lookups::resolve(&env,requested,"").ok().map(|(_,path)|path)
+}
+fn display_path(path: &Path) -> String {
+    let raw=path.to_string_lossy();
+    let text=raw.strip_prefix("\\\\?\\").filter(|rest|rest.as_bytes().get(1)==Some(&b':')).unwrap_or(&raw);
+    crate::assistant::redact(text)
+}
+fn card(state: &State, path: &Path, runner: DeadlineRunner) -> Value {
+    let head=runner.run("git",&["rev-parse".into(),"--verify".into(),"HEAD".into()],path)
+        .ok().filter(|(code,_)|*code==0).map(|(_,text)|text).unwrap_or_default();
+    if expired(runner.deadline,&runner.stop) {return missing("partial");}
+    let stamps:Vec<_>=FILES.iter().map(|name|std::fs::symlink_metadata(path.join(name)).ok()
+        .and_then(|m|Some((m.len(),m.modified().ok()?)))).collect();
+    if expired(runner.deadline,&runner.stop) {return missing("partial");}
+    if let Ok(cache)=state.cache.lock() {
+        if let Some(entry)=cache.iter().find(|e|e.path==path && e.head==head && e.stamps==stamps) {
+            return json!({"origin":"local:project","state":"available","cached":true,"card":project_card::card_text(&entry.card,6000)});
+        }
+    }
+    let Ok(mut card)=project_card::build_card(&runner,path) else {return missing("partial");};
+    card.path=display_path(path);
+    if expired(runner.deadline,&runner.stop) {return missing("partial");}
+    let value=json!({"origin":"local:project","state":"available","cached":false,"card":project_card::card_text(&card,6000)});
+    if let Ok(mut cache)=state.cache.lock() {
+        cache.retain(|e|e.path!=path);cache.push_back(Entry{path:path.into(),head,stamps,card});
+        while cache.len()>16 {cache.pop_front();}
+    }
+    value
+}
+fn scan_once(base: &Path, deadline: Instant, stop: &AtomicBool) -> Value {
+    let mut pending=vec![(base.to_path_buf(),0)];let mut projects=Vec::new();let mut entries=0;let mut partial=false;
+    'scan: while let Some((dir,depth))=pending.pop() {
+        if expired(deadline,stop) {partial=true;break;}
+        if ["package.json","Cargo.toml","pyproject.toml","go.mod",".git"].iter().any(|name|plain(&dir.join(name))) {
+            projects.push(display_path(&dir));
+            if projects.len()>=64 {partial=true;break;}
+        }
+        let Ok(children)=std::fs::read_dir(&dir) else {partial=true;continue;};
+        for child in children {
+            entries+=1;if entries>2000 || expired(deadline,stop) {partial=true;break 'scan;}
+            let Ok(child)=child else {partial=true;continue;};
+            let path=child.path();let name=child.file_name().to_string_lossy().into_owned();
+            if lookups::secretish(&name) || lookups::secret_dir(&name) || lookups::agent_data_path(&path)
+                || lookups::SKIP_DIRS.contains(&name.as_str()) || !plain(&path) {continue;}
+            if child.file_type().is_ok_and(|kind|kind.is_dir()) {
+                if depth<4 {pending.push((path,depth+1));} else {partial=true;}
+            }
+        }
+    }
+    projects.sort();json!({"origin":"local:project","state":if partial {"partial"} else {"available"},"projects":projects,
+        "truncated":partial,"note":if partial {"sin datos: recorrido limitado o cancelado"} else {"una pasada explícita; no es un inventario completo"}})
+}

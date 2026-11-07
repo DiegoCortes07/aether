@@ -197,6 +197,97 @@ fn retained_pages_preserve_budget_and_native_list_continuations() {
 }
 
 #[test]
+fn project_card_tool_is_on_demand_cached_and_invalidates_manifests() {
+    let r=rig(&[r#"{"say":"ok"}"#],none());
+    std::fs::write(r.folder.join("README.md"),"# Demo\napi_key=sk-syntheticCredential987654321\n").unwrap();
+    let args=serde_json::json!({"path":r.folder});
+    let first=evidence(&r,"project_card",args.clone());
+    assert_eq!(first["origin"],"local:project");assert_eq!(first["state"],"available");
+    assert_eq!(first["cached"],false);assert!(!first.to_string().contains("sk-synthetic"));
+    assert_eq!(evidence(&r,"project_card",args.clone())["cached"],true);
+    std::fs::write(r.folder.join("package.json"),r#"{"dependencies":{"next":"15"}}"#).unwrap();
+    let changed=evidence(&r,"project_card",args);assert_eq!(changed["cached"],false);
+    assert!(changed["card"].as_str().unwrap().to_lowercase().contains("next"));
+}
+#[test]
+fn project_card_tool_lists_known_projects_and_scans_only_explicit_safe_base() {
+    let r=rig(&[r#"{"say":"ok"}"#],none());
+    for relative in ["child","node_modules/hidden",".codex/hidden",".local/share/opencode/hidden"] {
+        let dir=r.folder.join(relative);std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("package.json"),"{}").unwrap();
+    }
+    let before=evidence(&r,"list_projects",serde_json::json!({}));
+    assert!(before["projects"].as_array().unwrap().iter().any(|v|v==&serde_json::json!(r.folder)));
+    assert!(!before.to_string().contains("child"));
+    assert_eq!(evidence(&r,"scan_projects",serde_json::json!({}))["state"],"refused");
+    let found=evidence(&r,"scan_projects",serde_json::json!({"base":r.folder}));
+    assert_eq!(found["state"],"available");
+    assert_eq!(found["projects"].as_array().unwrap(),&vec![serde_json::json!(r.folder.join("child"))]);
+    assert_eq!(evidence(&r,"list_projects",serde_json::json!({})),before,"no discovery database/crawler");
+    let denied=evidence(&r,"project_card",serde_json::json!({"path":r.folder.join(".codex/hidden")}));
+    assert_eq!(denied["state"],"refused");
+    r.aether.stop.store(true,Ordering::SeqCst);
+    assert_eq!(evidence(&r,"scan_projects",serde_json::json!({"base":r.folder}))["state"],"partial");
+}
+#[test]
+fn project_card_tool_cache_tracks_head_and_scan_reports_depth_limit() {
+    struct Head(Arc<std::sync::atomic::AtomicU64>);
+    impl Runner for Head {
+        fn run(&self,_: &str,args: &[String],_: &std::path::Path)->Result<(i32,String),String> {
+            Ok((0,if args.first().is_some_and(|s|s=="rev-parse") {format!("{:040x}",self.0.load(Ordering::SeqCst))} else {String::new()}))
+        }
+    }
+    let mut r=rig(&[r#"{"say":"ok"}"#],none());
+    let head=Arc::new(std::sync::atomic::AtomicU64::new(1));
+    Arc::get_mut(&mut r.aether).unwrap().runner=Arc::new(Head(head.clone()));
+    let args=serde_json::json!({"path":r.folder});
+    assert_eq!(evidence(&r,"project_card",args.clone())["cached"],false);
+    assert_eq!(evidence(&r,"project_card",args.clone())["cached"],true);
+    head.store(2,Ordering::SeqCst);
+    assert_eq!(evidence(&r,"project_card",args)["cached"],false);
+    let deep=r.folder.join("a/b/c/d/e");std::fs::create_dir_all(&deep).unwrap();
+    std::fs::write(deep.join("Cargo.toml"),"").unwrap();
+    let scan=evidence(&r,"scan_projects",serde_json::json!({"base":r.folder}));
+    assert_eq!(scan["state"],"partial");assert_eq!(scan["projects"],serde_json::json!([]));
+    assert_eq!(evidence(&r,"scan_projects",serde_json::json!({"base":"//server/share"}))["state"],"refused");
+    assert_eq!(evidence(&r,"project_card",serde_json::json!({"path":r.folder,"extra":true}))["state"],"refused");
+}
+#[test]
+fn project_card_tool_scan_caps_results_and_directory_entries() {
+    for count in [65,2001] {
+        let r=rig(&[r#"{"say":"ok"}"#],none());
+        for n in 0..count {
+            let path=r.folder.join(format!("item-{n}"));
+            if count==65 {std::fs::create_dir(&path).unwrap();std::fs::write(path.join("Cargo.toml"),"").unwrap();}
+            else {std::fs::write(path,"").unwrap();}
+        }
+        let scan=evidence(&r,"scan_projects",serde_json::json!({"base":r.folder}));
+        assert_eq!(scan["state"],"partial");assert_eq!(scan["truncated"],true);
+        assert_eq!(scan["projects"].as_array().unwrap().len(),if count==65 {64} else {0});
+    }
+    let native=include_str!("../lib.rs");
+    let owner=native.split("struct NativeWorkers {").nth(1).unwrap().split('}').next().unwrap();
+    assert!(!owner.contains("project"),"no persistent project scanner in NativeWorkers");
+}
+#[test]
+fn project_card_tool_returns_partial_within_two_seconds_without_queuing_jobs() {
+    struct Slow;
+    impl Runner for Slow {
+        fn run(&self,_: &str,_: &[String],_: &std::path::Path)->Result<(i32,String),String> {
+            std::thread::sleep(Duration::from_secs(4));Ok((0,"head".into()))
+        }
+    }
+    let mut r=rig(&[r#"{"say":"ok"}"#],none());
+    Arc::get_mut(&mut r.aether).unwrap().runner=Arc::new(Slow);
+    let began=std::time::Instant::now();
+    let args=serde_json::json!({"path":r.folder});
+    let value=evidence(&r,"project_card",args.clone());
+    assert_eq!(value["state"],"partial");assert!(value.to_string().contains("sin datos"));
+    assert!(began.elapsed()<Duration::from_secs(3),"two-second response plus scheduling tolerance");
+    assert_eq!(evidence(&r,"project_card",args)["state"],"partial","do not queue another blocked job");
+    std::thread::sleep(Duration::from_millis(2300)); // let the already-running synthetic operation finish
+}
+#[test]
 fn coverage_digest_preserves_last_failure_contract() {
     let r=rig(&[r#"{"say":"ok"}"#],none());
     let value=evidence(&r,"last_failure",serde_json::json!({"source":"claude"}));
@@ -1202,6 +1293,7 @@ fn the_safety_rules_and_every_tool_survive_the_rewrite() {
         "session_list", "session_read", "source_coverage", "message_agent", "stop_agent", "start_agent", "create_project",
         "create_github_repo", "push_initial", "add_root", "list_workspaces", "list_dir", "read_file", "search",
         "terminal_tail", "memory", "audit", "agent_status", "last_failure", "verification_status",
+        "project_card", "list_projects", "scan_projects",
     ] {
         assert!(RULES.contains(&format!("\"tool\":\"{tool}\"")), "tool missing from the prompt: {tool}");
     }
