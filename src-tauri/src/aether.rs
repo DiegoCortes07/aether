@@ -1108,6 +1108,7 @@ fn source_text(source: Source) -> &'static str {
         Source::Codex => "codex",
         Source::Pi => "pi",
         Source::OpenCode => "opencode",
+        Source::Agy => "agy",
         Source::Terminal => "terminal",
         Source::Unknown => "unknown",
     }

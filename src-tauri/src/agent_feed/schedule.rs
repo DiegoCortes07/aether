@@ -36,8 +36,9 @@ impl StreamKey {
             Source::Codex => 1,
             Source::Pi => 2,
             Source::OpenCode => 3,
-            Source::Terminal => 4,
-            Source::Unknown => 5,
+            Source::Agy => 4,
+            Source::Terminal => 5,
+            Source::Unknown => 6,
         }
     }
 }
@@ -140,7 +141,7 @@ impl Scheduler {
         self.coverage.iter().map(|(key, seen)| (key.clone(), *seen)).collect()
     }
 
-    /// One scheduling pass. Sources cycle through [Claude, Codex, Pi, OpenCode]. When one consumes the
+    /// One scheduling pass. Sources cycle through [Claude, Codex, Pi, OpenCode, Agy]. When one consumes the
     /// remaining budget, the next pass starts at its successor, so no source monopolizes ticks.
     /// Order of operations:
     ///
@@ -175,7 +176,7 @@ impl Scheduler {
         // for more than what is left.
         let mut budget = opts.max_sessions;
         let mut queue: Vec<(StreamKey, u64)> = Vec::new();
-        let sources = [Source::Claude, Source::Codex, Source::Pi, Source::OpenCode];
+        let sources = [Source::Claude, Source::Codex, Source::Pi, Source::OpenCode, Source::Agy];
         let start = self.next_source;
         for step in 0..sources.len() {
             let index = (start + step) % sources.len();

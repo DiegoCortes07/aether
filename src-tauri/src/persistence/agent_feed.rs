@@ -22,9 +22,10 @@ pub struct FeedCursor {
 
 /// Only supported feed sources are persistable; identity follows the evidence store rules.
 fn key(source: Source, session_id: &str, actor_id: Option<&str>) -> Result<(i64, String), String> {
-    let code = match source { Source::Claude | Source::Codex | Source::Pi | Source::OpenCode => source_code(source), _ => None };
+    let code = match source { Source::Claude | Source::Codex | Source::Pi | Source::OpenCode | Source::Agy => source_code(source), _ => None };
     let code = code.ok_or(INVALID_CURSOR)?;
-    if !valid_identity(session_id) || actor_id.is_some_and(|id| !valid_identity(id)) {
+    if !valid_identity(session_id) || actor_id.is_some_and(|id| !valid_identity(id))
+        || (source == Source::Agy && actor_id.is_some()) {
         return Err(INVALID_CURSOR.into());
     }
     Ok((code, actor_id.unwrap_or("").to_owned()))
@@ -47,6 +48,15 @@ fn reader_cursor_ok(source: Source, session_id: &str, raw: &str) -> bool {
     let Some(object) = value.as_object() else { return false };
     // An empty object has no native key at all: `all` would accept it vacuously.
     if object.is_empty() { return false; }
+    if source == Source::Agy {
+        return object.keys().all(|key| NATIVE_CURSOR_KEYS.contains(&key.as_str()))
+            && value["source"] == "agy" && value["kind"] == "read"
+            && value["session_id"].as_str() == Some(session_id)
+            && object.get("actor_id").is_some_and(serde_json::Value::is_null)
+            && value["offset"].as_u64().is_some()
+            && value["prefix_hash"].as_str().is_some_and(|hash|
+                hash.len() == 16 && hash.bytes().all(|b| b.is_ascii_hexdigit()));
+    }
     object.iter().all(|(key, value)| {
         if NATIVE_CURSOR_KEYS.contains(&key.as_str()) { return true; }
         cfg!(test) && key == "page" && value.as_u64().is_some()

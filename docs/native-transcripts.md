@@ -32,6 +32,16 @@ Claude's `parentUuid` links entries inside one transcript; it is not a session p
 - Cursors are bound to source, session, actor and the filtered prefix: appending to the transcript keeps a cursor valid; rewriting earlier content makes it stale.
 - Nothing is persisted to Memory or the audit log, and source files are only read.
 
+## Antigravity digest feed
+
+The fair background scheduler also lists `agy` conversations using transcript mtime for freshness and feeds the existing filtered native reader. It retains the global 200-session and per-source 50-row listing bounds and rotates the starting source when the budget is exhausted.
+
+- Only records with unsigned `step_index` and status `ERROR` or `DONE` produce observations. `RUNNING`, unknown states and invalid step indices produce none.
+- `ERROR` retains the filtered `content` as a bounded diagnostic (or a fixed missing-diagnostic marker). `DONE` retains an observation, not a claim that a command succeeded.
+- No tool call ID, command, exit code, trace or modified file is inferred. The AGY `source` field identifies the step producer (`MODEL`/`USER`), not the harness. Stream identity comes from the reader; idempotency uses the existing filtered-line sequence, never fabricated tool correlation.
+- AGY rows have `Step observation` summaries and persisted source code 5; existing source codes 0–4 are unchanged. Only cursor metadata and masked bounded digest fields enter Memory; transcript bodies are not copied wholesale. The reader itself remains read-only.
+- AGY cursors must be source/session-bound native read cursors with no actor, numeric offset, 16-digit hexadecimal prefix hash and no unknown keys. Other sources retain their existing cursor rules. Pagination, oversized-source `limited`, stale-prefix and confinement behavior remain the native reader's responsibility.
+
 ## Evidence
 
 **Fixtures only:** synthetic tests cover identity (root, subagent, Codex, Antigravity) without paths, unavailable versus empty roots, list paging, complete Unicode records across pages, value filtering and linked withholding in Claude and Codex, duplicated-output withholding, invalid selectors and foreign/stale cursors, append, the 16 MiB limit, malformed and incomplete lines. RED was observed against a stub (0/7). The duplicated-output test passed on first run, so two mutations proved it: disabling either guard leaked the synthetic copy.
