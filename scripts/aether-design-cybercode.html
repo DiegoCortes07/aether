@@ -1,0 +1,700 @@
+<!doctype html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>AETHER · 8-Bit Pixel Cyber Terminal</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Press+Start+2P&family=VT323&display=swap" rel="stylesheet">
+<style>
+  :root {
+    --grid-bg: #050b07;
+    --grid-line: rgba(34, 197, 94, 0.12);
+    --grid-bright: rgba(74, 222, 128, 0.25);
+    --neon-green: #4ade80;
+    --dark-green: #15803d;
+    --terminal-bg: #09120c;
+    --terminal-border: #22c55e;
+    --amber: #fbbf24;
+    --cyan: #38bdf8;
+    --rose: #f43f5e;
+    --purple: #a855f7;
+    --white: #f8fafc;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body {
+    width: 100%; height: 100%;
+    background-color: var(--grid-bg);
+    color: var(--neon-green);
+    font-family: 'Press Start 2P', monospace;
+    overflow-x: hidden;
+    overflow-y: auto;
+    image-rendering: pixelated;
+  }
+
+  /* RETRO CRT SCANLINE & GRID BACKGROUND */
+  .grid-background {
+    position: fixed; inset: 0;
+    background-image:
+      linear-gradient(to right, var(--grid-line) 1px, transparent 1px),
+      linear-gradient(to bottom, var(--grid-line) 1px, transparent 1px);
+    background-size: 32px 32px;
+    z-index: 0;
+  }
+  .grid-glow {
+    position: fixed; inset: 0;
+    background: radial-gradient(circle at 50% 40%, rgba(34, 197, 94, 0.15) 0%, transparent 70%);
+    z-index: 0; pointer-events: none;
+  }
+  .crt-scanlines {
+    position: fixed; inset: 0;
+    background: linear-gradient(rgba(18, 16, 16, 0) 50%, rgba(0, 0, 0, 0.35) 50%);
+    background-size: 100% 4px;
+    z-index: 20; pointer-events: none; opacity: 0.7;
+  }
+  .vignette {
+    position: fixed; inset: 0;
+    background: radial-gradient(circle at 50% 50%, transparent 65%, rgba(0, 0, 0, 0.9) 100%);
+    z-index: 19; pointer-events: none;
+  }
+
+  /* LAYOUT */
+  #workspace {
+    position: relative; z-index: 1;
+    max-width: 1500px; margin: 0 auto;
+    padding: 24px; display: flex; flex-direction: column; gap: 20px;
+  }
+
+  /* TOP PILL BANNER (JUST LIKE THE REFERENCE IMAGE) */
+  .top-banner {
+    display: flex; justify-content: space-between; align-items: center;
+    flex-wrap: wrap; gap: 16px;
+  }
+  .pill-group {
+    display: flex; align-items: center; gap: 12px;
+  }
+  .pill-title {
+    font-size: 20px; color: #fff; text-shadow: 0 0 10px rgba(74, 222, 128, 0.5);
+    letter-spacing: 1px;
+  }
+  .pill-tag {
+    background: var(--neon-green);
+    color: #050b07;
+    font-size: 14px; font-weight: 800;
+    padding: 8px 16px; border-radius: 20px;
+    box-shadow: 0 0 20px rgba(74, 222, 128, 0.6);
+    display: inline-flex; align-items: center; gap: 8px;
+    border: 2px solid #86efac;
+    animation: pillBounce 2s infinite ease-in-out;
+  }
+  @keyframes pillBounce {
+    0%, 100% { transform: translateY(0); }
+    50% { transform: translateY(-3px); box-shadow: 0 0 28px rgba(74, 222, 128, 0.9); }
+  }
+  .sys-badge {
+    font-size: 10px; color: #86efac; background: rgba(34, 197, 94, 0.1);
+    border: 1px solid var(--terminal-border); padding: 8px 14px; border-radius: 6px;
+    display: flex; align-items: center; gap: 8px;
+  }
+  .blink-dot {
+    width: 8px; height: 8px; background: var(--neon-green);
+    border-radius: 50%; box-shadow: 0 0 8px var(--neon-green);
+    animation: blink 1s steps(1) infinite;
+  }
+  @keyframes blink { 0%, 50% { opacity: 1; } 51%, 100% { opacity: 0; } }
+
+  /* 3-COLUMN RETRO COCKPIT */
+  .cockpit-grid {
+    display: grid;
+    grid-template-columns: 320px 1fr 340px;
+    gap: 20px; align-items: start;
+  }
+  @media (max-width: 1200px) {
+    .cockpit-grid { grid-template-columns: 1fr; }
+  }
+
+  /* RETRO TERMINAL WINDOW (STYLE FROM IMAGE) */
+  .retro-win {
+    background: var(--terminal-bg);
+    border: 2px solid var(--terminal-border);
+    border-radius: 12px;
+    box-shadow: 0 0 25px rgba(34, 197, 94, 0.25), inset 0 0 15px rgba(0,0,0,0.8);
+    overflow: hidden; display: flex; flex-direction: column;
+    position: relative;
+  }
+  .win-header {
+    background: rgba(34, 197, 94, 0.15);
+    border-bottom: 2px solid var(--terminal-border);
+    padding: 8px 12px; display: flex; align-items: center; justify-content: space-between;
+  }
+  .win-dots {
+    display: flex; gap: 6px;
+  }
+  .win-dot {
+    width: 10px; height: 10px; border-radius: 50%;
+  }
+  .dot-red { background: #ef4444; box-shadow: 0 0 6px #ef4444; }
+  .dot-yellow { background: #eab308; box-shadow: 0 0 6px #eab308; }
+  .dot-green { background: #22c55e; box-shadow: 0 0 6px #22c55e; }
+  .win-title {
+    font-size: 10px; color: #86efac; text-align: center; letter-spacing: 1px;
+  }
+  .win-body {
+    padding: 16px; display: flex; flex-direction: column; gap: 14px;
+    font-size: 10px; line-height: 1.8;
+  }
+
+  /* CENTRAL SHIELD WINDOW */
+  .center-stage {
+    display: flex; flex-direction: column; gap: 16px;
+  }
+  .shield-showcase {
+    display: flex; flex-direction: column; align-items: center; justify-content: center;
+    padding: 30px 20px; background: rgba(5, 11, 7, 0.85);
+    border: 2px solid var(--terminal-border); border-radius: 12px;
+    box-shadow: 0 0 35px rgba(74, 222, 128, 0.3);
+    position: relative;
+  }
+
+  /* CANVAS FOR 8-BIT PIXEL SHIELD */
+  #pixel-shield-canvas {
+    width: 220px; height: 240px;
+    image-rendering: pixelated;
+    filter: drop-shadow(0 0 16px rgba(74, 222, 128, 0.8));
+    animation: shieldFloat 3s ease-in-out infinite;
+  }
+  @keyframes shieldFloat {
+    0%, 100% { transform: translateY(0); }
+    50% { transform: translateY(-8px); filter: drop-shadow(0 0 25px rgba(74, 222, 128, 1)); }
+  }
+
+  .shield-meta {
+    margin-top: 16px; text-align: center;
+  }
+  .shield-headline {
+    font-size: 13px; color: #fff; text-shadow: 0 0 10px var(--neon-green);
+    margin-bottom: 6px; letter-spacing: 1px;
+  }
+  .shield-desc {
+    font-size: 9px; color: #86efac; opacity: 0.8;
+  }
+
+  /* 8-BIT PIXEL AGENT CARDS */
+  .agent-card-8bit {
+    background: rgba(0, 0, 0, 0.5);
+    border: 2px solid rgba(74, 222, 128, 0.3);
+    border-radius: 8px; padding: 12px;
+    display: flex; align-items: center; gap: 14px;
+    transition: all 0.2s; cursor: pointer;
+  }
+  .agent-card-8bit:hover {
+    border-color: var(--neon-green);
+    transform: translateX(4px);
+    background: rgba(34, 197, 94, 0.1);
+    box-shadow: 0 0 15px rgba(74, 222, 128, 0.3);
+  }
+  .agent-card-8bit.active-turn {
+    border-color: #f43f5e;
+    box-shadow: 0 0 15px rgba(244, 63, 94, 0.4);
+  }
+
+  /* PIXEL AVATARS */
+  .pixel-avatar {
+    width: 48px; height: 48px; min-width: 48px;
+    background: #000; border: 2px solid var(--terminal-border);
+    border-radius: 6px; display: flex; align-items: center; justify-content: center;
+    image-rendering: pixelated;
+    position: relative;
+  }
+  .pixel-avatar canvas {
+    width: 40px; height: 40px; image-rendering: pixelated;
+  }
+
+  .agent-info {
+    flex: 1; display: flex; flex-direction: column; gap: 4px;
+  }
+  .agent-name-row {
+    display: flex; justify-content: space-between; align-items: center;
+  }
+  .agent-name {
+    font-size: 10px; font-weight: 800; color: #fff;
+  }
+  .agent-state-pill {
+    font-size: 7px; padding: 2px 6px; border-radius: 3px; font-weight: 700;
+  }
+  .st-working { background: #f43f5e; color: #fff; }
+  .st-ready { background: #15803d; color: #86efac; }
+  .st-standby { background: #334155; color: #94a3b8; }
+
+  .agent-sub {
+    font-size: 8px; color: #86efac; opacity: 0.75;
+    font-family: 'VT323', monospace; font-size: 14px;
+  }
+
+  /* INTERACTIVE CONSOLE WINDOW AT THE BOTTOM */
+  .cli-feed-box {
+    background: #040805;
+    border: 2px solid var(--terminal-border);
+    border-radius: 10px; padding: 14px;
+    display: flex; flex-direction: column; gap: 8px;
+    height: 180px; overflow-y: hidden;
+    box-shadow: inset 0 0 20px rgba(0,0,0,0.9);
+  }
+  .cli-output {
+    flex: 1; display: flex; flex-direction: column; gap: 4px;
+    font-family: 'VT323', monospace; font-size: 16px; line-height: 1.3;
+    overflow-y: hidden;
+  }
+  .cli-line { display: flex; gap: 8px; }
+  .cli-pfx { color: #22c55e; }
+  .cli-msg { color: #f8fafc; }
+  .cli-highlight { color: #facc15; }
+
+  .cli-input-row {
+    display: flex; align-items: center; gap: 8px;
+    border-top: 1px dashed rgba(74, 222, 128, 0.3); padding-top: 8px;
+    font-family: 'VT323', monospace; font-size: 18px;
+  }
+  .cli-prompt { color: var(--neon-green); font-weight: bold; }
+  #cli-input {
+    background: transparent; border: none; outline: none;
+    color: #fff; font-family: inherit; font-size: inherit; flex: 1;
+    caret-color: var(--neon-green);
+  }
+
+  /* ACTION CHIPS */
+  .chip-row {
+    display: flex; gap: 10px; flex-wrap: wrap; justify-content: center;
+  }
+  .pixel-btn {
+    background: #0b1c10;
+    color: var(--neon-green);
+    border: 2px solid var(--terminal-border);
+    padding: 8px 14px; font-family: 'Press Start 2P', monospace; font-size: 9px;
+    cursor: pointer; transition: all 0.15s;
+    box-shadow: 3px 3px 0px #064e3b;
+  }
+  .pixel-btn:hover {
+    background: var(--neon-green); color: #050b07;
+    transform: translate(2px, 2px); box-shadow: 1px 1px 0px #064e3b;
+  }
+  .pixel-btn:active {
+    transform: translate(3px, 3px); box-shadow: none;
+  }
+
+  /* BIG MASCOT IN CORNER (INSPIRED BY REFERENCE IMAGE) */
+  .pixel-mascot-container {
+    display: flex; align-items: center; justify-content: center;
+    padding: 12px; background: rgba(0,0,0,0.4); border-radius: 8px;
+    border: 1px dashed rgba(74, 222, 128, 0.3);
+  }
+  #mascot-canvas {
+    width: 64px; height: 80px; image-rendering: pixelated;
+    animation: mascotBreath 2s infinite ease-in-out;
+  }
+  @keyframes mascotBreath {
+    0%, 100% { transform: scale(1); }
+    50% { transform: scale(1.05) translateY(-2px); }
+  }
+</style>
+</head>
+<body>
+
+<div class="grid-background"></div>
+<div class="grid-glow"></div>
+<div class="crt-scanlines"></div>
+<div class="vignette"></div>
+
+<div id="workspace">
+  <!-- TOP BANNER (REFERENCE STYLE) -->
+  <div class="top-banner">
+    <div class="pill-group">
+      <div class="pill-title">AETHER RADAR</div>
+      <div class="pill-tag">
+        <span>⚡</span> PIDES 1 BOTÓN
+      </div>
+    </div>
+    <div class="sys-badge">
+      <div class="blink-dot"></div>
+      TRAY RESIDENT: 0.1% CPU · 127.0.0.1:47821
+    </div>
+  </div>
+
+  <!-- 3 COLUMNS -->
+  <div class="cockpit-grid">
+    <!-- LEFT COLUMN: AGENTS 1, 2 & 3 -->
+    <div class="retro-win">
+      <div class="win-header">
+        <div class="win-dots">
+          <div class="win-dot dot-red"></div>
+          <div class="win-dot dot-yellow"></div>
+          <div class="win-dot dot-green"></div>
+        </div>
+        <div class="win-title">AGENTS_MONITOR.EXE</div>
+      </div>
+      <div class="win-body">
+        <!-- AGENT 1: CLAUDE CODE (MATCHING REFERENCE IMAGE CHARACTER) -->
+        <div class="agent-card-8bit" onclick="playBeep(440, 0.1); selectAgent('Claude Code')">
+          <div class="pixel-avatar"><canvas id="avatar-claude" width="16" height="16"></canvas></div>
+          <div class="agent-info">
+            <div class="agent-name-row">
+              <span class="agent-name" style="color:#f97316;">CLAUDE CODE</span>
+              <span class="agent-state-pill st-ready">LISTO</span>
+            </div>
+            <div class="agent-sub">Sesión activa · Cache 705k tok</div>
+          </div>
+        </div>
+
+        <!-- AGENT 2: GENTLE SHELL -->
+        <div class="agent-card-8bit active-turn" onclick="playBeep(523, 0.1); selectAgent('Gentle Shell')">
+          <div class="pixel-avatar"><canvas id="avatar-gentle" width="16" height="16"></canvas></div>
+          <div class="agent-info">
+            <div class="agent-name-row">
+              <span class="agent-name" style="color:#f43f5e;">GENTLE SHELL</span>
+              <span class="agent-state-pill st-working">TURNO P1-3</span>
+            </div>
+            <div class="agent-sub">Tests: 958 ✔ · slice/r21</div>
+          </div>
+        </div>
+
+        <!-- AGENT 3: CODEX -->
+        <div class="agent-card-8bit" onclick="playBeep(659, 0.1); selectAgent('Codex')">
+          <div class="pixel-avatar"><canvas id="avatar-codex" width="16" height="16"></canvas></div>
+          <div class="agent-info">
+            <div class="agent-name-row">
+              <span class="agent-name" style="color:#34d399;">CODEX SERVER</span>
+              <span class="agent-state-pill st-standby">IDLE</span>
+            </div>
+            <div class="agent-sub">task_complete · port loop</div>
+          </div>
+        </div>
+
+        <!-- COLLISION SENSOR WIDGET -->
+        <div style="background: rgba(0,0,0,0.6); border: 1px dashed var(--terminal-border); padding: 8px; border-radius: 4px; font-size: 8px; color: #86efac;">
+          <div style="display:flex; justify-content:space-between; margin-bottom:4px;">
+            <span>COLLISION_GUARD</span>
+            <span style="color:var(--neon-green)">0 CONFLICTS</span>
+          </div>
+          <div style="font-family:'VT323'; font-size:14px; opacity:0.8;">
+            Ventana 5m activa: Cero choques en archivos compartidos.
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- CENTER COLUMN: THE 8-BIT SHIELD & SHOWCASE -->
+    <div class="center-stage">
+      <div class="shield-showcase">
+        <!-- PIXEL ART SHIELD DRAWN ON CANVAS -->
+        <canvas id="pixel-shield-canvas" width="32" height="36"></canvas>
+
+        <div class="shield-meta">
+          <div class="shield-headline">AETHER SENTINEL SHIELD</div>
+          <div class="shield-desc">VERIFICADOR UNIVERSAL · INSOBORNABLE</div>
+        </div>
+
+        <!-- ACTION CHIPS -->
+        <div class="chip-row" style="margin-top: 18px;">
+          <button class="pixel-btn" onclick="executeCommand('verify')">RUN VERIFY</button>
+          <button class="pixel-btn" onclick="executeCommand('status')">FLEET STATUS</button>
+          <button class="pixel-btn" onclick="executeCommand('ping')">PING 127.0.0.1</button>
+        </div>
+      </div>
+
+      <!-- BOTTOM INTERACTIVE TERMINAL -->
+      <div class="cli-feed-box">
+        <div class="cli-output" id="cli-output">
+          <div class="cli-line"><span class="cli-pfx">[SYSTEM]</span><span class="cli-msg">Aether Sentinel Kernel v1.0 initialized in memory.</span></div>
+          <div class="cli-line"><span class="cli-pfx">[TRAY]</span><span class="cli-msg">Residency active: WebView2 sleeping (0.12% CPU).</span></div>
+          <div class="cli-line"><span class="cli-pfx">[RADAR]</span><span class="cli-highlight">Gentle Shell: 958 tests passed · 0 failed · Puerta 1 superada.</span></div>
+          <div class="cli-line"><span class="cli-pfx">[READY]</span><span class="cli-msg">Escribe un comando ('help', 'radar', 'tests', 'clear') o presiona los botones.</span></div>
+        </div>
+        <div class="cli-input-row">
+          <span class="cli-prompt">&gt; AETHER_</span>
+          <input type="text" id="cli-input" placeholder="escribe aqui..." autocomplete="off">
+        </div>
+      </div>
+    </div>
+
+    <!-- RIGHT COLUMN: OPENCODE, AGY & BIG PIXEL MASCOT -->
+    <div class="retro-win">
+      <div class="win-header">
+        <div class="win-dots">
+          <div class="win-dot dot-red"></div>
+          <div class="win-dot dot-yellow"></div>
+          <div class="win-dot dot-green"></div>
+        </div>
+        <div class="win-title">INSPECTOR.SYS</div>
+      </div>
+      <div class="win-body">
+        <!-- AGENT 4: OPENCODE -->
+        <div class="agent-card-8bit" onclick="playBeep(392, 0.1); selectAgent('OpenCode')">
+          <div class="pixel-avatar"><canvas id="avatar-opencode" width="16" height="16"></canvas></div>
+          <div class="agent-info">
+            <div class="agent-name-row">
+              <span class="agent-name" style="color:#f59e0b;">OPENCODE</span>
+              <span class="agent-state-pill st-standby">STANDBY</span>
+            </div>
+            <div class="agent-sub">Paso 3 digest · manual</div>
+          </div>
+        </div>
+
+        <!-- AGENT 5: ANTIGRAVITY -->
+        <div class="agent-card-8bit" onclick="playBeep(587, 0.1); selectAgent('Antigravity')">
+          <div class="pixel-avatar"><canvas id="avatar-agy" width="16" height="16"></canvas></div>
+          <div class="agent-info">
+            <div class="agent-name-row">
+              <span class="agent-name" style="color:#38bdf8;">ANTIGRAVITY</span>
+              <span class="agent-state-pill st-ready">LISTO</span>
+            </div>
+            <div class="agent-sub">Subagentes aislados · safe</div>
+          </div>
+        </div>
+
+        <!-- BIG PIXEL MASCOT (INSPIRED DIRECTLY BY DIEGOS UPLOADED IMAGE) -->
+        <div class="pixel-mascot-container">
+          <canvas id="mascot-canvas" width="16" height="20"></canvas>
+          <div style="margin-left: 10px; font-family: 'VT323', monospace; font-size: 15px; color:#86efac;">
+            <div style="font-weight:bold; color:#fff;">DIEGO / CENTINELA</div>
+            <div>"1 BOTÓN: CERO BUGS"</div>
+          </div>
+        </div>
+
+        <!-- QUICK METRICS PILL -->
+        <div style="background: rgba(34, 197, 94, 0.08); border: 1px solid var(--terminal-border); border-radius: 6px; padding: 10px; font-size: 8px;">
+          <div>VERIFICADOR: <span style="color:#fff;">PASO 2 READY</span></div>
+          <div style="margin-top:4px;">REGLA: <span style="color:#facc15;">El agente no es su juez</span></div>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<script>
+  // AUDIO SYNTHESIZER FOR 8-BIT RETRO SOUNDS
+  let audioCtx = null;
+  function playBeep(freq = 440, duration = 0.08, type = 'square') {
+    if (!audioCtx) audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+    const osc = audioCtx.createOscillator();
+    const gain = audioCtx.createGain();
+    osc.type = type;
+    osc.frequency.setValueAtTime(freq, audioCtx.currentTime);
+    gain.gain.setValueAtTime(0.08, audioCtx.currentTime);
+    gain.gain.exponentialRampToValueAtTime(0.0001, audioCtx.currentTime + duration);
+    osc.connect(gain);
+    gain.connect(audioCtx.destination);
+    osc.start();
+    osc.stop(audioCtx.currentTime + duration);
+  }
+
+  // DRAW PIXEL ART SHIELD ON 32x36 CANVAS
+  const sCv = document.getElementById('pixel-shield-canvas');
+  const sCtx = sCv.getContext('2d');
+
+  function drawPixelShield(tick) {
+    sCtx.clearRect(0, 0, 32, 36);
+
+    // Shield pattern array (32x36)
+    // 0: transparent, 1: outer border, 2: inner fill, 3: glow core, 4: emblem
+    const green = '#4ade80';
+    const darkGreen = '#15803d';
+    const highlight = (tick % 30 < 15) ? '#86efac' : '#22c55e';
+    const coreColor = '#ffffff';
+
+    for (let y = 2; y < 34; y++) {
+      for (let x = 2; x < 30; x++) {
+        // Shield curve logic
+        const dx = Math.abs(x - 15.5);
+        const topLimit = 4;
+        let bottomLimit;
+        if (y < 20) {
+          bottomLimit = 30;
+        } else {
+          bottomLimit = 34 - (dx * 1.6);
+        }
+
+        if (y >= topLimit && y <= bottomLimit && dx <= 13) {
+          // Border
+          if (dx >= 12 || y === topLimit || y === Math.floor(bottomLimit)) {
+            sCtx.fillStyle = highlight;
+            sCtx.fillRect(x, y, 1, 1);
+          } else if (dx === 11 || y === topLimit + 1) {
+            sCtx.fillStyle = green;
+            sCtx.fillRect(x, y, 1, 1);
+          } else {
+            // Inside
+            if ((x + y) % 2 === 0) {
+              sCtx.fillStyle = 'rgba(21, 128, 61, 0.4)';
+            } else {
+              sCtx.fillStyle = 'rgba(5, 11, 7, 0.8)';
+            }
+            sCtx.fillRect(x, y, 1, 1);
+          }
+        }
+      }
+    }
+
+    // AETHER Monogram 'A' in the center (Pixel art)
+    const aetherPixels = [
+      [15, 11], [16, 11],
+      [14, 12], [17, 12],
+      [13, 13], [18, 13],
+      [13, 14], [14, 14], [15, 14], [16, 14], [17, 14], [18, 14],
+      [12, 15], [19, 15],
+      [12, 16], [19, 16],
+      [12, 17], [19, 17],
+      [11, 18], [20, 18],
+    ];
+
+    sCtx.fillStyle = coreColor;
+    for (let [px, py] of aetherPixels) {
+      sCtx.fillRect(px, py, 1, 1);
+    }
+
+    // Scanning horizontal beam across the shield
+    const scanY = 4 + (Math.floor(tick * 0.8) % 26);
+    sCtx.fillStyle = 'rgba(134, 239, 172, 0.6)';
+    sCtx.fillRect(4, scanY, 24, 1);
+  }
+
+  // DRAW THE PIXEL MASCOT (CHARACTER WITH GLASSES FROM IMAGE)
+  const mCv = document.getElementById('mascot-canvas');
+  const mCtx = mCv.getContext('2d');
+  function drawMascot() {
+    mCtx.clearRect(0, 0, 16, 20);
+    // Hair
+    mCtx.fillStyle = '#1e1b18';
+    mCtx.fillRect(4, 2, 8, 3);
+    mCtx.fillRect(3, 3, 10, 2);
+    // Skin
+    mCtx.fillStyle = '#c68642';
+    mCtx.fillRect(4, 5, 8, 6);
+    // Glasses & Eyes (Black frames + white reflection)
+    mCtx.fillStyle = '#000000';
+    mCtx.fillRect(4, 6, 3, 3);
+    mCtx.fillRect(9, 6, 3, 3);
+    mCtx.fillRect(7, 7, 2, 1);
+    mCtx.fillStyle = '#ffffff';
+    mCtx.fillRect(5, 7, 1, 1);
+    mCtx.fillRect(10, 7, 1, 1);
+    // Beard
+    mCtx.fillStyle = '#1e1b18';
+    mCtx.fillRect(5, 9, 6, 2);
+    mCtx.fillRect(6, 11, 4, 1);
+    // Suit / Grey Jacket
+    mCtx.fillStyle = '#475569';
+    mCtx.fillRect(3, 12, 10, 6);
+    // Shirt (Black)
+    mCtx.fillStyle = '#0f172a';
+    mCtx.fillRect(7, 12, 2, 4);
+    // Pants
+    mCtx.fillStyle = '#1e293b';
+    mCtx.fillRect(5, 18, 3, 2);
+    mCtx.fillRect(9, 18, 3, 2);
+  }
+  drawMascot();
+
+  // DRAW LITTLE AGENT AVATARS (16x16 PIXEL ART)
+  function drawAgentAvatars() {
+    // Claude
+    const cCv = document.getElementById('avatar-claude').getContext('2d');
+    cCv.fillStyle = '#f97316'; cCv.fillRect(3, 3, 10, 10);
+    cCv.fillStyle = '#fff'; cCv.fillRect(5, 6, 2, 2); cCv.fillRect(9, 6, 2, 2);
+    cCv.fillStyle = '#000'; cCv.fillRect(6, 7, 1, 1); cCv.fillRect(10, 7, 1, 1);
+
+    // Gentle Shell (Rose + petal)
+    const gCv = document.getElementById('avatar-gentle').getContext('2d');
+    gCv.fillStyle = '#f43f5e'; gCv.fillRect(3, 4, 10, 9);
+    gCv.fillStyle = '#fda4af'; gCv.fillRect(7, 2, 2, 2); // Petal
+    gCv.fillStyle = '#fff'; gCv.fillRect(5, 7, 2, 2); gCv.fillRect(9, 7, 2, 2);
+
+    // Codex
+    const cxCv = document.getElementById('avatar-codex').getContext('2d');
+    cxCv.fillStyle = '#10b981'; cxCv.fillRect(4, 4, 8, 8);
+    cxCv.fillStyle = '#052e16'; cxCv.fillRect(6, 6, 4, 2);
+
+    // OpenCode
+    const oCv = document.getElementById('avatar-opencode').getContext('2d');
+    oCv.fillStyle = '#f59e0b'; oCv.fillRect(4, 3, 8, 10);
+    oCv.fillStyle = '#fff'; oCv.fillRect(7, 5, 2, 5); // Lightning bolt
+
+    // Antigravity
+    const aCv = document.getElementById('avatar-agy').getContext('2d');
+    aCv.fillStyle = '#0ea5e9'; aCv.fillRect(3, 4, 10, 8);
+    aCv.fillStyle = '#e0f2fe'; aCv.fillRect(6, 7, 4, 2); // visor
+  }
+  drawAgentAvatars();
+
+  // ANIMATION LOOP FOR SHIELD
+  let tick = 0;
+  function animate() {
+    tick++;
+    drawPixelShield(tick);
+    requestAnimationFrame(animate);
+  }
+  animate();
+
+  // INTERACTIVE CLI CONSOLE
+  const cliOutput = document.getElementById('cli-output');
+  const cliInput = document.getElementById('cli-input');
+
+  function logToCli(pfx, msg, isHighlight = false) {
+    const row = document.createElement('div');
+    row.className = 'cli-line';
+    row.innerHTML = `<span class="cli-pfx">[${pfx}]</span> <span class="${isHighlight ? 'cli-highlight' : 'cli-msg'}">${msg}</span>`;
+    cliOutput.appendChild(row);
+    cliOutput.scrollTop = cliOutput.scrollHeight;
+    if (cliOutput.children.length > 8) cliOutput.removeChild(cliOutput.children[0]);
+  }
+
+  cliInput.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') {
+      const val = cliInput.value.trim().toLowerCase();
+      if (!val) return;
+      playBeep(600, 0.05);
+      logToCli('USER', '> ' + val);
+      cliInput.value = '';
+      handleCommand(val);
+    }
+  });
+
+  function handleCommand(cmd) {
+    switch (cmd) {
+      case 'help':
+        logToCli('HELP', 'Comandos: status, verify, ping, radar, clear, agents');
+        break;
+      case 'status':
+        logToCli('STATUS', 'Paso 1: Puerta 1 CERRADA. Tests: 958 Rust / 547 Node. CPU: 0.1%.', true);
+        break;
+      case 'verify':
+        playBeep(880, 0.15);
+        logToCli('VERIFY', 'Ejecutando snapshot a %LOCALAPPDATA%... Tests en copia: PASS ✔', true);
+        break;
+      case 'ping':
+        playBeep(700, 0.1);
+        logToCli('PING', '127.0.0.1:47821 responde en 0.8ms. Cero colisiones detectadas.');
+        break;
+      case 'radar':
+        logToCli('RADAR', 'Flota observada: Claude, Gentle, Codex, OpenCode, AGY.');
+        break;
+      case 'clear':
+        cliOutput.innerHTML = '';
+        break;
+      default:
+        logToCli('WARN', `Comando '${cmd}' desconocido. Escribe 'help'.`);
+    }
+  }
+
+  function executeCommand(cmd) {
+    playBeep(550, 0.08);
+    logToCli('BTN', '> ' + cmd);
+    handleCommand(cmd);
+  }
+
+  function selectAgent(name) {
+    logToCli('INSPECT', `Agente seleccionado: ${name}. Cobertura activa en SQLite digest.`, true);
+  }
+</script>
+</body>
+</html>
