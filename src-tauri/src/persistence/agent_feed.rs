@@ -20,9 +20,9 @@ pub struct FeedCursor {
     pub updated_at: u64,
 }
 
-/// Only the two sources the feed can read are persistable; identity follows the evidence store rules.
+/// Only supported feed sources are persistable; identity follows the evidence store rules.
 fn key(source: Source, session_id: &str, actor_id: Option<&str>) -> Result<(i64, String), String> {
-    let code = match source { Source::Claude | Source::Codex | Source::Pi => source_code(source), _ => None };
+    let code = match source { Source::Claude | Source::Codex | Source::Pi | Source::OpenCode => source_code(source), _ => None };
     let code = code.ok_or(INVALID_CURSOR)?;
     if !valid_identity(session_id) || actor_id.is_some_and(|id| !valid_identity(id)) {
         return Err(INVALID_CURSOR.into());
@@ -36,7 +36,12 @@ const NATIVE_CURSOR_KEYS: [&str; 6] = ["source", "kind", "session_id", "actor_id
 
 /// An object of the native cursor keys only, bounded in size. Test builds additionally accept the
 /// feed fakes' `{"page": n}` shape; production builds compile without that allowance.
-fn reader_cursor_ok(raw: &str) -> bool {
+fn reader_cursor_ok(source: Source, session_id: &str, raw: &str) -> bool {
+    if source == Source::OpenCode {
+        // A provider token may contain 4096 characters; all remaining fields are typed and bounded.
+        if raw.chars().count() > 8192 { return false; }
+        return serde_json::from_str(raw).is_ok_and(|v| crate::opencode_transcript::valid_read_cursor(session_id, &v));
+    }
     if raw.chars().count() > READER_CURSOR_CHARS { return false; }
     let Ok(value) = serde_json::from_str::<serde_json::Value>(raw) else { return false };
     let Some(object) = value.as_object() else { return false };
@@ -74,7 +79,7 @@ impl Memory {
         let (code, actor) = key(source, session_id, actor_id)?;
         let line = i64::try_from(cursor.next_line).map_err(|_| INVALID_CURSOR.to_owned())?;
         let at = i64::try_from(cursor.updated_at).ok().filter(|n| *n > 0).ok_or(INVALID_CURSOR)?;
-        if !reader_cursor_ok(&cursor.reader_cursor) { return Err(INVALID_CURSOR.into()); }
+        if !reader_cursor_ok(source, session_id, &cursor.reader_cursor) { return Err(INVALID_CURSOR.into()); }
         let mut conn = self.conn.lock().map_err(|_| UNAVAILABLE.to_owned())?;
         let tx = conn.transaction().map_err(|_| UNAVAILABLE.to_owned())?;
         tx.execute(

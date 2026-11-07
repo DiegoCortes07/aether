@@ -3,13 +3,17 @@
 use serde_json::Value;
 use std::collections::VecDeque;
 
+#[cfg(test)]
+#[path = "opencode_tests.rs"]
+mod opencode;
+
 /// What `assistant::redact` leaves in place of a session UUID: the filtered reader masks the `sessionId` of every real
 /// line, so a masked id means "identity not verifiable" (the reader already scoped the file to this session), never
 /// "a foreign session". Any other id that differs is still a foreign line.
 const MASKED_ID: &str = "[redacted]";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Source { Claude, Codex, Pi, Terminal, Unknown }
+pub enum Source { Claude, Codex, Pi, OpenCode, Terminal, Unknown }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Confidence { Unknown, Structured, TerminalPattern }
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -61,7 +65,7 @@ impl Extractor {
                 }
             }
             if let Some(v) = object.get("source") {
-                let name = match self.source { Source::Claude => "claude", Source::Codex => "codex", Source::Pi => "pi", Source::Terminal => "terminal", Source::Unknown => "unknown" };
+                let name = match self.source { Source::Claude => "claude", Source::Codex => "codex", Source::Pi => "pi", Source::OpenCode => "opencode", Source::Terminal => "terminal", Source::Unknown => "unknown" };
                 if v.as_str() != Some(name) { return false; }
             }
         }
@@ -94,6 +98,7 @@ impl Extractor {
             Source::Claude => self.claude(raw),
             Source::Codex => self.codex(raw),
             Source::Pi => self.pi(raw),
+            Source::OpenCode => self.opencode(raw),
             _ => vec![],
         }
     }
@@ -168,6 +173,35 @@ impl Extractor {
             record.files_modified.extend(file);
         }
         vec![record]
+    }
+    /// Retained OpenCode tool parts contain input and outcome together; adjacency is not pairing.
+    fn opencode(&self, raw: &Value) -> Vec<Record> {
+        let mut records = Vec::new();
+        for part in raw["content"].as_array().into_iter().flatten() {
+            if part["type"] != "tool" { continue; }
+            let state = &part["state"];
+            let Some(status @ ("completed" | "error")) = state["status"].as_str() else { continue; };
+            let id = if part.get("callID").is_some() { identifier(&part["callID"]) } else { identifier(&part["id"]) };
+            let Some(id) = id else { continue; };
+            let Some(tool) = part["tool"].as_str().or_else(|| part["name"].as_str()) else { continue; };
+            let mut record = self.empty();
+            record.call_id = Some(id.into());
+            record.confidence = Confidence::Structured;
+            if tool == "bash" { record.command = string(&state["input"]["command"]); }
+            if status == "completed" && matches!(tool, "edit" | "write") {
+                record.files_modified.extend(string(&state["input"]["filePath"]));
+            }
+            let output = state.get("output").or_else(|| state.get("content")).unwrap_or(&Value::Null);
+            diagnostics(&output_text(output), &mut record);
+            if status == "error" {
+                let error = output_text(&state["error"]);
+                if !error.trim().is_empty() { record.errors.push(error); }
+                if record.errors.is_empty() { record.errors.push("tool reported failure without diagnostic text".into()); }
+            }
+            // No documented numeric exit metadata in this retained format; prose stays prose.
+            records.push(record);
+        }
+        records
     }
     fn codex(&mut self, raw: &Value) -> Vec<Record> {
         let p = &raw["payload"];
