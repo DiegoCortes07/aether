@@ -77,27 +77,37 @@ impl Drop for FeedWorker {
 }
 
 /// The real path's sources: the sanctioned filtered store over its default roots, used both to
-/// list retained sessions and to read them, plus the Pi transcript store for Pi. Claude, Codex and Pi
-/// are supported by the feed; any other source gets a reader that only refuses.
+/// list retained sessions and to read them, plus the Pi and fixed-GET OpenCode retained readers.
+/// Unsupported sources receive a reader that only refuses.
 #[derive(Clone)]
 pub struct NativeSources {
     store: Arc<NativeTranscriptStore>,
     claude: OwnedNativeReader,
     codex: OwnedNativeReader,
     pi: PiSource,
+    opencode: super::opencode::OpenCodeSource,
     unsupported: UnsupportedReader,
 }
 impl NativeSources {
     pub fn default_roots() -> Self {
-        Self::with_stores(Arc::new(NativeTranscriptStore::default_roots()), PiSource::default_roots())
+        Self::with_all_stores(Arc::new(NativeTranscriptStore::default_roots()), PiSource::default_roots(),
+            super::opencode::OpenCodeSource::new(Arc::new(crate::opencode_transcript::OpenCodeTranscriptStore::default())))
     }
     /// Injectable form, so tests use temp roots instead of the user's home.
     pub fn with_stores(store: Arc<NativeTranscriptStore>, pi: PiSource) -> Self {
+        // Preserve isolated callers: this constructor never invokes a real OpenCode CLI implicitly.
+        Self::with_all_stores(store, pi, super::opencode::OpenCodeSource::new(Arc::new(
+            crate::opencode_transcript::OpenCodeTranscriptStore::with_get(|_| Err("OpenCode store not supplied".into())))))
+    }
+    /// Injectable registration of all retained stores, without mutating process-global settings.
+    pub fn with_all_stores(store: Arc<NativeTranscriptStore>, pi: PiSource,
+        opencode: super::opencode::OpenCodeSource) -> Self {
         Self {
             claude: OwnedNativeReader { store: store.clone(), source: Source::Claude },
             codex: OwnedNativeReader { store: store.clone(), source: Source::Codex },
             store,
             pi,
+            opencode,
             unsupported: UnsupportedReader,
         }
     }
@@ -109,6 +119,7 @@ impl NativeSources {
 impl SessionLister for NativeSources {
     fn list(&self, source: Source, cursor: Option<Value>, limit: usize) -> Result<Value, String> {
         if source == Source::Pi { return self.pi.list(source, cursor, limit); }
+        if source == Source::OpenCode { return self.opencode.list(source, cursor, limit); }
         let name = Self::name(source).ok_or_else(|| super::UNSUPPORTED_SOURCE.to_owned())?;
         self.store.list(name, cursor, limit)
     }
@@ -120,6 +131,7 @@ impl ReaderFactory for NativeSources {
             Source::Claude => &self.claude,
             Source::Codex => &self.codex,
             Source::Pi => &self.pi,
+            Source::OpenCode => &self.opencode,
             Source::Terminal | Source::Unknown => &self.unsupported,
         }
     }
