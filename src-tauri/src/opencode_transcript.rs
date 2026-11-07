@@ -20,6 +20,20 @@ struct ListCursor { source: String, kind: String, page: String }
 fn token(s: &str, max: usize) -> bool {
     !s.is_empty() && s.len() <= max && s.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'-')
 }
+impl Cursor {
+    fn valid(&self, session_id: &str) -> bool {
+        self.source == "opencode" && self.kind == "read" && self.session_id == session_id
+            && token(session_id,128) && self.pages <= MAX_PAGES && self.recent.len() <= 8
+            && self.recent.iter().all(|s| s.len()==16 && s.bytes().all(|b|b.is_ascii_hexdigit()))
+            && self.page.as_ref().is_none_or(|p|token(p,4096)) && self.offset <= CAP
+            && self.prefix_hash.len()==16 && self.prefix_hash.bytes().all(|b|b.is_ascii_hexdigit())
+            && (self.message_id.is_empty() || token(&self.message_id,128))
+    }
+}
+/// Shared source-specific shape check: persistence must never admit arbitrary tool text as a cursor.
+pub(crate) fn valid_read_cursor(session_id: &str, raw: &Value) -> bool {
+    serde_json::from_value::<Cursor>(raw.clone()).is_ok_and(|c| c.valid(session_id))
+}
 fn hash(s: &str) -> String {
     format!("{:016x}", s.bytes().fold(14695981039346656037u64, |h,b| (h ^ u64::from(b)).wrapping_mul(1099511628211)))
 }
@@ -63,6 +77,7 @@ impl OpenCodeTranscriptStore {
                 if let Some(s)=r[from].as_str() {row[to]=pi_transcript::sanitize(&json!(s.chars().take(500).collect::<String>()));}
             }
             if let Some(parent)=r["parentID"].as_str().filter(|s|token(s,128)) {row["parentSessionId"]=json!(parent);}
+            if let Some(updated) = r["time"]["updated"].as_u64() { row["updatedMs"] = json!(updated); }
             sessions.push(row);
         }
         let continuation=following.map(|page|json!(ListCursor{source:"opencode".into(),kind:"list".into(),page}));
@@ -74,11 +89,7 @@ impl OpenCodeTranscriptStore {
             None=>Cursor{source:"opencode".into(),kind:"read".into(),session_id:session_id.into(),prefix_hash:hash(""),..Cursor::default()},
             Some(v)=>serde_json::from_value(v).map_err(|_|"invalid read cursor")?,
         };
-        if c.source!="opencode" || c.kind!="read" || c.session_id!=session_id || c.pages>=MAX_PAGES || c.recent.len()>8
-            || c.recent.iter().any(|s| s.len()!=16 || !s.bytes().all(|b|b.is_ascii_hexdigit()))
-            || c.page.as_ref().is_some_and(|p|!token(p,4096)) || c.offset>CAP
-            || c.prefix_hash.len()!=16 || !c.prefix_hash.bytes().all(|b|b.is_ascii_hexdigit())
-            || (!c.message_id.is_empty() && !token(&c.message_id,128)) {return Err("invalid read cursor".into());}
+        if !c.valid(session_id) { return Err("invalid read cursor".into()); }
         let query=c.page.as_ref().map(|p|format!("cursor={p}")).unwrap_or_else(||"order=asc".into());
         let v=match self.fetch(&format!("/api/session/{session_id}/message?limit=1&{query}")) {Ok(v)=>v,Err(_)=>return Ok(unavailable(false))};
         let records=rows(&v)?;let following=next(&v)?;
@@ -89,6 +100,11 @@ impl OpenCodeTranscriptStore {
             return Ok(json!({"source":"opencode","sessionId":session_id,"state":state,"content":"","next":null,"eof":true,"warnings":[]}));
         }
         if records.len()!=1 || (following.is_some() && following==c.page) {return Err("nonprogressing provider pagination".into());}
+        // Probe the provider's final empty page even at the bound; a further real message is Limited.
+        if c.pages == MAX_PAGES {
+            return Ok(json!({"source":"opencode","sessionId":session_id,"state":"limited",
+                "content":"","next":null,"eof":false,"warnings":["sin datos: OpenCode history exceeds 8192 messages"]}));
+        }
         let record=&records[0];
         let id=record["id"].as_str().filter(|s|token(s,128)).ok_or("invalid provider message")?;
         if !c.message_id.is_empty() && c.message_id!=id {return Err("stale provider message".into());}

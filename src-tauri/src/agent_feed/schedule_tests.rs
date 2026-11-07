@@ -20,7 +20,7 @@ fn key(source: Source, session: &str, actor: Option<&str>) -> StreamKey {
 }
 
 fn source_name(source: Source) -> &'static str {
-    match source { Source::Claude => "claude", Source::Codex => "codex", Source::Pi => "pi", Source::Terminal => "terminal", Source::Unknown => "unknown" }
+    match source { Source::Claude => "claude", Source::Codex => "codex", Source::Pi => "pi", Source::OpenCode => "opencode", Source::Terminal => "terminal", Source::Unknown => "unknown" }
 }
 
 /// One row the lister reports: a session id, an optional subagent actor and its `updatedMs`.
@@ -743,7 +743,7 @@ fn agent_schedule_pi_is_listed_after_claude_and_codex_and_sorts_between_codex_an
     );
     let report = tick(&mut scheduler, &memory, &lister, &readers, NOW, &TickOptions::default());
     let listed: Vec<Source> = lister.calls().iter().map(|(source, _, _)| *source).collect();
-    assert_eq!(listed, vec![Source::Claude, Source::Codex, Source::Pi], "one listing per source, in this order");
+    assert_eq!(listed, vec![Source::Claude, Source::Codex, Source::Pi, Source::OpenCode], "one listing per source, in this order");
     assert_eq!((report.streams_listed, report.streams_fed, report.complete), (3, 3, 3));
     let order: Vec<Source> = scheduler.coverage().iter().map(|(stream, _)| stream.source).collect();
     assert_eq!(order, vec![Source::Claude, Source::Codex, Source::Pi]);

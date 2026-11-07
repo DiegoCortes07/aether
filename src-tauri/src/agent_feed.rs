@@ -12,6 +12,7 @@ use serde_json::Value;
 // Both are public because their types appear in public signatures (`WorkerConfig::options`,
 // `FeedWorker::coverage`) and lib.rs wires `worker::spawn` through the shutdown path.
 pub mod pi;
+pub mod opencode;
 pub mod schedule;
 pub mod worker;
 
@@ -38,7 +39,7 @@ impl PageReader for NativeReader<'_> {
             Source::Claude => "claude",
             Source::Codex => "codex",
             // Pi has its own reader (`pi::PiSource`); the native store does not know it.
-            Source::Pi | Source::Terminal | Source::Unknown => return Err(UNSUPPORTED_SOURCE.into()),
+            Source::Pi | Source::OpenCode | Source::Terminal | Source::Unknown => return Err(UNSUPPORTED_SOURCE.into()),
         };
         let page = self.store.read(name, session_id, actor_id, cursor.clone(), page_chars)?;
         let Some(aligned) = misaligned_prefix(&page) else { return Ok(page) };
@@ -108,7 +109,7 @@ fn extractor(source: Source, session_id: &str, actor_id: Option<&str>) -> Extrac
 /// The reader's wording for a cursor that no longer matches the retained content.
 fn stale_cursor(error: &str) -> bool { matches!(error, "invalid or stale cursor" | "invalid read cursor") }
 
-/// Feed one stream until end of data or `max_pages` pages. `source` must be Claude, Codex or Pi.
+/// Feed one stream until end of data or `max_pages` pages. Supported sources include OpenCode.
 ///
 /// Line math: the stored `next_line` is the number of filtered lines before the stored reader
 /// cursor, so the first complete line after resuming has index `next_line`. Each complete line
@@ -123,7 +124,7 @@ pub fn feed_once(
 ) -> FeedOutcome {
     let mut out = FeedOutcome { records_accepted: 0, records_rejected: 0, lines_seen: 0, pages_read: 0,
         reached_eof: false, coverage: Coverage::Partial };
-    if !matches!(source, Source::Claude | Source::Codex | Source::Pi) {
+    if !matches!(source, Source::Claude | Source::Codex | Source::Pi | Source::OpenCode) {
         out.coverage = Coverage::Unavailable(UNSUPPORTED_SOURCE);
         return out;
     }

@@ -351,6 +351,38 @@ mod native {
     }
 
     #[test]
+    fn agent_feed_native_sources_feed_opencode_through_a_real_tick() {
+        use crate::agent_feed::opencode::OpenCodeSource;
+        use crate::opencode_transcript::OpenCodeTranscriptStore;
+        const NOW: u64 = 4_000_000_000;
+        let opencode = OpenCodeSource::new(Arc::new(OpenCodeTranscriptStore::with_get(|uri| {
+            if uri.starts_with("/api/session?") {
+                Ok(json!({"data":[{"id":"opencode-session","time":{"updated":NOW}}],"cursor":{"next":null}}))
+            } else {
+                Ok(json!({"data":[{"id":"message","content":[{"id":"tool","type":"tool","tool":"bash",
+                    "state":{"status":"completed","input":{"command":"cargo test"},"output":"ok"}}]}],"cursor":{"next":null}}))
+            }
+        })));
+        let sources = NativeSources::with_all_stores(Arc::new(NativeTranscriptStore::new(vec![])),
+            PiSource::new(Arc::new(TranscriptStore::new(vec![]))), opencode);
+        let memory = Memory::open_in_memory().unwrap();
+        let mut scheduler = Scheduler::new();
+        let stop = AtomicBool::new(false);
+        let report = scheduler.tick(&memory, &sources, &sources, NOW, AgentDigestPolicy::default(),
+            &TickOptions::default(), &stop, &|| {});
+        assert_eq!((report.streams_fed, report.complete, report.records_accepted), (1,1,1));
+        let rows = memory.agent_store_rows(10).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].pointer.source, Source::OpenCode);
+        assert_eq!(rows[0].command_head.as_deref(), Some("cargo test"));
+        assert_eq!(rows[0].exit_code, None);
+        let again = scheduler.tick(&memory, &sources, &sources, NOW, AgentDigestPolicy::default(),
+            &TickOptions::default(), &stop, &|| {});
+        assert_eq!((again.streams_fed, again.streams_skipped_unchanged), (0,1));
+        assert_eq!(memory.agent_store_rows(10).unwrap(), rows);
+    }
+
+    #[test]
     fn agent_feed_native_sources_feed_a_pi_session_through_a_real_tick() {
         let (root, sources) = fixture();
         let updated = sources.list(Source::Pi, None, 10).unwrap()["sessions"][0]["updatedMs"].as_u64().unwrap();
