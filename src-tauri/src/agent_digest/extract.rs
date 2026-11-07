@@ -9,7 +9,7 @@ use std::collections::VecDeque;
 const MASKED_ID: &str = "[redacted]";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Source { Claude, Codex, Terminal, Unknown }
+pub enum Source { Claude, Codex, Pi, Terminal, Unknown }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Confidence { Unknown, Structured, TerminalPattern }
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -61,7 +61,7 @@ impl Extractor {
                 }
             }
             if let Some(v) = object.get("source") {
-                let name = match self.source { Source::Claude => "claude", Source::Codex => "codex", Source::Terminal => "terminal", Source::Unknown => "unknown" };
+                let name = match self.source { Source::Claude => "claude", Source::Codex => "codex", Source::Pi => "pi", Source::Terminal => "terminal", Source::Unknown => "unknown" };
                 if v.as_str() != Some(name) { return false; }
             }
         }
@@ -93,6 +93,7 @@ impl Extractor {
         match self.source {
             Source::Claude => self.claude(raw),
             Source::Codex => self.codex(raw),
+            Source::Pi => self.pi(raw),
             _ => vec![],
         }
     }
@@ -132,6 +133,41 @@ impl Extractor {
             }
         }
         records
+    }
+    /// Pi (Gentle Shell) transcript records. Preserve exact signed integer job exit metadata;
+    /// never infer an exit from output prose or coerce strings/objects into a code.
+    /// Reasoning (`thinking`), assistant `text` and `image` blocks are never read.
+    fn pi(&mut self, raw: &Value) -> Vec<Record> {
+        if raw["type"].as_str() != Some("message") { return vec![] }
+        let message = &raw["message"];
+        let Some(role @ ("assistant" | "toolResult")) = message["role"].as_str() else { return vec![] };
+        if role == "assistant" {
+            for block in message["content"].as_array().into_iter().flatten() {
+                if block["type"].as_str() != Some("toolCall") { continue; }
+                let (Some(id), Some(tool)) = (identifier(&block["id"]), block["name"].as_str()) else { continue };
+                let arguments = &block["arguments"];
+                if !arguments.is_object() { continue; }
+                self.remember(Pending { id: id.into(),
+                    command: (tool == "bash").then(|| string(&arguments["command"])).flatten(),
+                    file: matches!(tool, "edit" | "write").then(|| string(&arguments["path"])).flatten() });
+            }
+            return vec![];
+        }
+        let Some(id) = identifier(&message["toolCallId"]) else { return vec![] };
+        let (mut record, file) = self.finish(id);
+        record.exit_code = message["details"]["gentleJobs"]["exitCode"].as_i64();
+        let text = output_text(&message["content"]);
+        diagnostics(&text, &mut record);
+        if message["isError"] == true && record.errors.is_empty() {
+            record.errors.extend(text.lines().filter(|s| !s.trim().is_empty()).map(str::to_owned));
+            if record.errors.is_empty() {
+                record.errors.push("tool reported failure without diagnostic text".into());
+            }
+        }
+        if message["isError"] == false {
+            record.files_modified.extend(file);
+        }
+        vec![record]
     }
     fn codex(&mut self, raw: &Value) -> Vec<Record> {
         let p = &raw["payload"];

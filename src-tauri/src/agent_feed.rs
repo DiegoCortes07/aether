@@ -11,6 +11,7 @@ use serde_json::Value;
 
 // Both are public because their types appear in public signatures (`WorkerConfig::options`,
 // `FeedWorker::coverage`) and lib.rs wires `worker::spawn` through the shutdown path.
+pub mod pi;
 pub mod schedule;
 pub mod worker;
 
@@ -26,7 +27,7 @@ pub trait PageReader {
     fn read(&self, session_id: &str, actor_id: Option<&str>, cursor: Option<Value>, page_chars: usize) -> Result<Value, String>;
 }
 
-/// Thin adapter over the sanctioned filtered reader for one source (Claude or Codex).
+/// Thin adapter over the sanctioned filtered reader for one source (Claude or Codex; Pi has its own, `pi::PiSource`).
 pub struct NativeReader<'a> {
     pub store: &'a NativeTranscriptStore,
     pub source: Source,
@@ -36,7 +37,8 @@ impl PageReader for NativeReader<'_> {
         let name = match self.source {
             Source::Claude => "claude",
             Source::Codex => "codex",
-            _ => return Err(UNSUPPORTED_SOURCE.into()),
+            // Pi has its own reader (`pi::PiSource`); the native store does not know it.
+            Source::Pi | Source::Terminal | Source::Unknown => return Err(UNSUPPORTED_SOURCE.into()),
         };
         let page = self.store.read(name, session_id, actor_id, cursor.clone(), page_chars)?;
         let Some(aligned) = misaligned_prefix(&page) else { return Ok(page) };
@@ -106,7 +108,7 @@ fn extractor(source: Source, session_id: &str, actor_id: Option<&str>) -> Extrac
 /// The reader's wording for a cursor that no longer matches the retained content.
 fn stale_cursor(error: &str) -> bool { matches!(error, "invalid or stale cursor" | "invalid read cursor") }
 
-/// Feed one stream until end of data or `max_pages` pages. `source` must be Claude or Codex.
+/// Feed one stream until end of data or `max_pages` pages. `source` must be Claude, Codex or Pi.
 ///
 /// Line math: the stored `next_line` is the number of filtered lines before the stored reader
 /// cursor, so the first complete line after resuming has index `next_line`. Each complete line
@@ -121,7 +123,7 @@ pub fn feed_once(
 ) -> FeedOutcome {
     let mut out = FeedOutcome { records_accepted: 0, records_rejected: 0, lines_seen: 0, pages_read: 0,
         reached_eof: false, coverage: Coverage::Partial };
-    if !matches!(source, Source::Claude | Source::Codex) {
+    if !matches!(source, Source::Claude | Source::Codex | Source::Pi) {
         out.coverage = Coverage::Unavailable(UNSUPPORTED_SOURCE);
         return out;
     }

@@ -34,8 +34,9 @@ impl StreamKey {
         match self.source {
             Source::Claude => 0,
             Source::Codex => 1,
-            Source::Terminal => 2,
-            Source::Unknown => 3,
+            Source::Pi => 2,
+            Source::Terminal => 3,
+            Source::Unknown => 4,
         }
     }
 }
@@ -73,7 +74,7 @@ pub trait ReaderFactory {
     fn reader(&self, source: Source) -> &dyn PageReader;
 }
 
-/// Per-pass bounds. `max_sessions` caps how many listed sessions one pass looks at (shared by both
+/// Per-pass bounds. `max_sessions` caps how many listed sessions one pass looks at (shared by all
 /// sources); `max_pages` is the page budget handed to `feed_once` for each stream.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TickOptions {
@@ -115,6 +116,8 @@ pub struct TickReport {
 /// the feed cursor table keeps positions, and this keeps only what the decision needs.
 #[derive(Debug, Default)]
 pub struct Scheduler {
+    /// After budget exhaustion, the next source gets first access on the next pass.
+    next_source: usize,
     /// Last `updatedMs` fed per stream and the coverage that feed produced. Coverage decides
     /// whether an unchanged stream may be skipped: Partial still has data to read.
     marks: BTreeMap<StreamKey, (u64, Coverage)>,
@@ -129,18 +132,20 @@ fn skip_eligible(last: Coverage) -> bool {
 }
 
 impl Scheduler {
-    pub fn new() -> Self { Self { marks: BTreeMap::new(), coverage: BTreeMap::new() } }
+    pub fn new() -> Self { Self::default() }
 
     /// Coverage observed so far, sorted deterministically by stream key.
     pub fn coverage(&self) -> Vec<(StreamKey, Coverage)> {
         self.coverage.iter().map(|(key, seen)| (key.clone(), *seen)).collect()
     }
 
-    /// One scheduling pass. Order of operations, per source in [Claude, Codex]:
+    /// One scheduling pass. Sources cycle through [Claude, Codex, Pi]. When one consumes the
+    /// remaining budget, the next pass starts at its successor, so no source monopolizes ticks.
+    /// Order of operations:
     ///
     /// 1. Return immediately with `stopped == true` when `stop` is already set — no lister call.
     /// 2. Page the lister with `limit = min(50, remaining)` until `opts.max_sessions` is reached or
-    ///    `next` is null. `max_sessions` is one budget shared by both sources. A lister error is
+    ///    `next` is null. `max_sessions` is one budget shared by all sources. A lister error is
     ///    reported as `listing_error` (fixed text) and the other source still runs.
     /// 3. Per row: `StreamKey{source, session_id, actor_id}` with a missing `actorId` (or null)
     ///    meaning the parent stream. `streams_listed` counts the rows accepted within the bound.
@@ -169,7 +174,11 @@ impl Scheduler {
         // for more than what is left.
         let mut budget = opts.max_sessions;
         let mut queue: Vec<(StreamKey, u64)> = Vec::new();
-        for source in [Source::Claude, Source::Codex] {
+        let sources = [Source::Claude, Source::Codex, Source::Pi];
+        let start = self.next_source;
+        for step in 0..sources.len() {
+            let index = (start + step) % sources.len();
+            let source = sources[index];
             if stop.load(Ordering::SeqCst) { report.stopped = true; return report; }
             let mut cursor: Option<Value> = None;
             while budget > 0 {
@@ -186,6 +195,7 @@ impl Scheduler {
                 for row in page["sessions"].as_array().into_iter().flatten().take(limit) {
                     taken += 1;
                     budget -= 1;
+                    if budget == 0 { self.next_source = (index + 1) % sources.len(); }
                     let Some(id) = row["id"].as_str().filter(|id| !id.is_empty()) else { continue };
                     report.streams_listed += 1;
                     // Missing `actorId` and `"actorId": null` are the same: the parent stream.

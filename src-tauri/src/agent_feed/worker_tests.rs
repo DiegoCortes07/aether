@@ -291,3 +291,80 @@ fn agent_feed_worker_contains_a_panicking_reader() {
     assert!(memory.agent_store_rows(10).unwrap().is_empty(), "a panicking reader claimed rows");
     assert_eq!(worker.0.coverage(), Vec::new(), "coverage was invented");
 }
+
+// --- NativeSources: the real factory and lister, over temp roots (never the user's home). ---
+
+mod native {
+    use super::*;
+    use crate::agent_feed::pi::PiSource;
+    use crate::agent_feed::schedule::{ReaderFactory, Scheduler};
+    use crate::agent_feed::{PAGE_CHARS, UNSUPPORTED_SOURCE};
+    use crate::agent_feed::worker::NativeSources;
+    use crate::native_transcript::NativeTranscriptStore;
+    use crate::persistence::agent_digest::AgentDigestPolicy;
+    use crate::pi_transcript::TranscriptStore;
+    use std::sync::atomic::AtomicBool;
+
+    const PI_SESSION: &str = "0198a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b";
+
+    /// A temp Pi root with one session holding one failing bash call, plus `NativeSources` over it and
+    /// an empty native store (no Claude or Codex data at all).
+    fn fixture() -> (std::path::PathBuf, NativeSources) {
+        let root = std::env::temp_dir().join(format!("agent-feed-worker-pi-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(root.join("sessions")).unwrap();
+        let text = [
+            json!({"type":"session","id":PI_SESSION}),
+            json!({"type":"message","id":"a","message":{"role":"assistant","content":[
+                {"type":"toolCall","id":"t1","name":"bash","arguments":{"command":"cargo test"}}]}}),
+            json!({"type":"message","id":"b","message":{"role":"toolResult","toolCallId":"t1","toolName":"bash",
+                "isError":true,"content":[{"type":"text","text":"error: boom"}]}}),
+        ].iter().map(|v| format!("{v}\n")).collect::<String>();
+        std::fs::write(root.join("sessions").join(format!("{PI_SESSION}.jsonl")), text).unwrap();
+        let pi = PiSource::new(Arc::new(TranscriptStore::new(vec![root.join("sessions")])));
+        (root, NativeSources::with_stores(Arc::new(NativeTranscriptStore::new(vec![])), pi))
+    }
+
+    #[test]
+    fn agent_feed_native_sources_give_every_source_its_own_reader_and_never_fall_back() {
+        let (root, sources) = fixture();
+        let pi = sources.reader(Source::Pi).read(PI_SESSION, None, None, PAGE_CHARS).unwrap();
+        assert_eq!(pi["state"], "available");
+        assert!(pi["content"].as_str().unwrap().contains("toolCall"), "{pi}");
+        // The Claude and Codex readers go to the native store, which knows no such session.
+        for source in [Source::Claude, Source::Codex] {
+            let page = sources.reader(source).read(PI_SESSION, None, None, PAGE_CHARS);
+            assert!(page.as_ref().map_or(true, |p| p["state"] != "available"), "{source:?} read Pi data: {page:?}");
+        }
+        for source in [Source::Terminal, Source::Unknown] {
+            assert_eq!(sources.reader(source).read(PI_SESSION, None, None, PAGE_CHARS), Err(UNSUPPORTED_SOURCE.to_owned()));
+            assert_eq!(sources.list(source, None, 10), Err(UNSUPPORTED_SOURCE.to_owned()));
+        }
+        let listed = sources.list(Source::Pi, None, 10).unwrap();
+        assert_eq!(listed["sessions"][0]["id"], PI_SESSION);
+        // Claude and Codex listings still answer from the native store alone (previous behaviour).
+        for source in [Source::Claude, Source::Codex] {
+            let page = sources.list(source, None, 10).unwrap();
+            assert!(page["sessions"].as_array().map_or(true, |rows| rows.is_empty()), "{page}");
+            assert_ne!(page["state"], "available", "{page}");
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn agent_feed_native_sources_feed_a_pi_session_through_a_real_tick() {
+        let (root, sources) = fixture();
+        let updated = sources.list(Source::Pi, None, 10).unwrap()["sessions"][0]["updatedMs"].as_u64().unwrap();
+        let memory = Memory::open_in_memory().unwrap();
+        let mut scheduler = Scheduler::new();
+        let stop = AtomicBool::new(false);
+        let report = scheduler.tick(&memory, &sources, &sources, updated + 1_000, AgentDigestPolicy::default(),
+            &TickOptions::default(), &stop, &|| {});
+        assert_eq!((report.streams_fed, report.complete, report.records_accepted), (1, 1, 1), "{report:?}");
+        let stream = StreamKey { source: Source::Pi, session_id: PI_SESSION.into(), actor_id: None };
+        assert_eq!(scheduler.coverage(), vec![(stream, Coverage::Complete)]);
+        let rows = memory.agent_store_rows(10).unwrap();
+        assert_eq!((rows.len(), rows[0].pointer.source, rows[0].command_head.as_deref()), (1, Source::Pi, Some("cargo test")));
+        assert_eq!(rows[0].error_excerpt, "error: boom");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+}

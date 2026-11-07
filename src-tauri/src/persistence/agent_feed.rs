@@ -22,7 +22,7 @@ pub struct FeedCursor {
 
 /// Only the two sources the feed can read are persistable; identity follows the evidence store rules.
 fn key(source: Source, session_id: &str, actor_id: Option<&str>) -> Result<(i64, String), String> {
-    let code = match source { Source::Claude | Source::Codex => source_code(source), _ => None };
+    let code = match source { Source::Claude | Source::Codex | Source::Pi => source_code(source), _ => None };
     let code = code.ok_or(INVALID_CURSOR)?;
     if !valid_identity(session_id) || actor_id.is_some_and(|id| !valid_identity(id)) {
         return Err(INVALID_CURSOR.into());

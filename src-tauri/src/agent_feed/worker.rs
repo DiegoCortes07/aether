@@ -8,8 +8,9 @@
 //! write locks briefly inside `feed_once`), the stop flag is observed within one `idle_slice`, and
 //! nothing here reports to the UI. Coverage is the only observable, and it is never inferred:
 //! it is the scheduler's own per-stream verdict. No start-up work blocks on the first pass.
+use super::pi::PiSource;
 use super::schedule::{ReaderFactory, Scheduler, SessionLister, Source, StreamKey, TickOptions};
-use super::{Coverage, NativeReader, PageReader};
+use super::{Coverage, NativeReader, PageReader, UNSUPPORTED_SOURCE};
 use crate::native_transcript::NativeTranscriptStore;
 use crate::persistence::agent_digest::AgentDigestPolicy;
 use crate::persistence::Memory;
@@ -76,20 +77,28 @@ impl Drop for FeedWorker {
 }
 
 /// The real path's sources: the sanctioned filtered store over its default roots, used both to
-/// list retained sessions and to read them. Only Claude and Codex are supported by the feed.
+/// list retained sessions and to read them, plus the Pi transcript store for Pi. Claude, Codex and Pi
+/// are supported by the feed; any other source gets a reader that only refuses.
 #[derive(Clone)]
 pub struct NativeSources {
     store: Arc<NativeTranscriptStore>,
     claude: OwnedNativeReader,
     codex: OwnedNativeReader,
+    pi: PiSource,
+    unsupported: UnsupportedReader,
 }
 impl NativeSources {
     pub fn default_roots() -> Self {
-        let store = Arc::new(NativeTranscriptStore::default_roots());
+        Self::with_stores(Arc::new(NativeTranscriptStore::default_roots()), PiSource::default_roots())
+    }
+    /// Injectable form, so tests use temp roots instead of the user's home.
+    pub fn with_stores(store: Arc<NativeTranscriptStore>, pi: PiSource) -> Self {
         Self {
             claude: OwnedNativeReader { store: store.clone(), source: Source::Claude },
             codex: OwnedNativeReader { store: store.clone(), source: Source::Codex },
             store,
+            pi,
+            unsupported: UnsupportedReader,
         }
     }
     /// The reader's own source name; anything else is unsupported and never listed.
@@ -99,13 +108,29 @@ impl NativeSources {
 }
 impl SessionLister for NativeSources {
     fn list(&self, source: Source, cursor: Option<Value>, limit: usize) -> Result<Value, String> {
+        if source == Source::Pi { return self.pi.list(source, cursor, limit); }
         let name = Self::name(source).ok_or_else(|| super::UNSUPPORTED_SOURCE.to_owned())?;
         self.store.list(name, cursor, limit)
     }
 }
 impl ReaderFactory for NativeSources {
     fn reader(&self, source: Source) -> &dyn PageReader {
-        match source { Source::Codex => &self.codex, _ => &self.claude }
+        // Every source is explicit: nothing can fall back to another harness's reader.
+        match source {
+            Source::Claude => &self.claude,
+            Source::Codex => &self.codex,
+            Source::Pi => &self.pi,
+            Source::Terminal | Source::Unknown => &self.unsupported,
+        }
+    }
+}
+
+/// The reader for a source the feed cannot read: always the fixed unsupported text, no store touched.
+#[derive(Clone)]
+struct UnsupportedReader;
+impl PageReader for UnsupportedReader {
+    fn read(&self, _session_id: &str, _actor_id: Option<&str>, _cursor: Option<Value>, _page_chars: usize) -> Result<Value, String> {
+        Err(UNSUPPORTED_SOURCE.into())
     }
 }
 
