@@ -84,6 +84,7 @@ pub struct NativeSources {
     store: Arc<NativeTranscriptStore>,
     claude: OwnedNativeReader,
     codex: OwnedNativeReader,
+    agy: OwnedNativeReader,
     pi: PiSource,
     opencode: super::opencode::OpenCodeSource,
     unsupported: UnsupportedReader,
@@ -105,6 +106,7 @@ impl NativeSources {
         Self {
             claude: OwnedNativeReader { store: store.clone(), source: Source::Claude },
             codex: OwnedNativeReader { store: store.clone(), source: Source::Codex },
+            agy: OwnedNativeReader { store: store.clone(), source: Source::Agy },
             store,
             pi,
             opencode,
@@ -113,7 +115,7 @@ impl NativeSources {
     }
     /// The reader's own source name; anything else is unsupported and never listed.
     fn name(source: Source) -> Option<&'static str> {
-        match source { Source::Claude => Some("claude"), Source::Codex => Some("codex"), _ => None }
+        match source { Source::Claude => Some("claude"), Source::Codex => Some("codex"), Source::Agy => Some("agy"), _ => None }
     }
 }
 impl SessionLister for NativeSources {
@@ -132,6 +134,7 @@ impl ReaderFactory for NativeSources {
             Source::Codex => &self.codex,
             Source::Pi => &self.pi,
             Source::OpenCode => &self.opencode,
+            Source::Agy => &self.agy,
             Source::Terminal | Source::Unknown => &self.unsupported,
         }
     }
