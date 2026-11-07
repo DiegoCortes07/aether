@@ -7,6 +7,8 @@ Cambios de v1.1: Fase E completada en código (§9); añadidos E-13 (streaming),
 
 ## Estado tras la hoja de ruta reenfocada (2026-11-05)
 
+**C-08a / P3-5 — lista dorada de secretos.** Las consultas genéricas conservan las denegaciones existentes (`.git`, `.ssh`, `.aws`, `.gnupg`, `.kube`, `.docker`, `.azure`, `.gcloud`, `.gemini`, `.claude`, `.config`, `.terraform`, `.password-store`, `appdata` y todos los patrones de `secretish`, incluidos `.npmrc`, `.netrc`, `.pypirc` y `.git-credentials`). Se añaden `.codex`, `.gentle-shell` y la secuencia exacta `.local/share/opencode`, insensibles a mayúsculas, tanto en rutas solicitadas como resueltas. Listado y búsqueda omiten estas raíces; `.local/share/other`, un proyecto `opencode` y `opencode-notes.txt` siguen permitidos. No se abre la lectura fuera del confinamiento: las rutas absolutas continúan rechazadas por esa regla, no por una nueva autorización. La matriz `assistant::lookups::golden_denylist` usa únicamente fixtures y enlaces/junctions reales; no accede a credenciales del usuario. `session_read` conserva su lector filtrado independiente. La heurística amplia que también bloquea `password_hasher.rs`, `credential_store.rs` o `history.md` se mantiene deliberadamente; corregir esos falsos positivos no pertenece a esta unidad.
+
 El orden y el alcance vigentes los fijan `docs/aether-refocused-roadmap.md` y `odd/tasks/aether-refocused.md`; donde este plan los contradiga, mandan esos dos. Estados copiados de la sección 0.2 de la hoja de ruta (el ID se conserva):
 
 | Qué | Estado | Motivo |

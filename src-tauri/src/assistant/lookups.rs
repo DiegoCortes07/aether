@@ -101,10 +101,20 @@ fn secretish(name: &str) -> bool {
         || [".npmrc", ".netrc", ".pypirc", ".git-credentials", ".htpasswd", ".dockercfg", "auth.json", ".claude.json", ".pgpass", ".vault-token", ".dev.vars", "hosts.yml", ".s3cfg", ".boto", "settings.local.json"].contains(&n.as_str())
 }
 
-const SECRET_DIRS: &[&str] = &[".git", ".ssh", ".aws", ".gnupg", ".kube", ".docker", ".azure", ".gcloud", ".gemini", ".claude", ".config", ".terraform", ".password-store", "appdata"];
+const SECRET_DIRS: &[&str] = &[".git", ".ssh", ".aws", ".gnupg", ".kube", ".docker", ".azure", ".gcloud", ".gemini", ".claude", ".config", ".terraform", ".password-store", "appdata", ".codex", ".gentle-shell"];
 const SKIP_DIRS: &[&str] = &["node_modules", "target", "dist", "build", ".next", ".venv", "__pycache__"];
 
 fn secret_dir(name: &str) -> bool { SECRET_DIRS.contains(&name.to_lowercase().as_str()) }
+
+/// New agent credential roots: match components, not substrings or all of `.local`.
+/// Also check the selected project itself and canonical alias targets.
+fn agent_data_path(path: &Path) -> bool {
+    let names: Vec<_> = path.components().filter_map(|part| match part {
+        Component::Normal(name) => Some(name.to_string_lossy().to_lowercase()), _ => None,
+    }).collect();
+    names.iter().any(|name| matches!(name.as_str(), ".codex" | ".gentle-shell"))
+        || names.windows(3).any(|parts| parts == [".local", "share", "opencode"])
+}
 
 /// A folder that holds far more than one project: a drive root, the user's home, or anything above it.
 /// Lookups there would reach every other program's files.
@@ -125,7 +135,7 @@ fn resolve(env: &LookupEnv, project: &str, rel: &str) -> Result<(PathBuf, PathBu
         // The folder itself may sit on a secret path inside the root (`<root>/app/.git`): same names, same refusal.
         let below = real.strip_prefix(&root).ok()?;
         let secret = below.components().any(|c| matches!(c, Component::Normal(n) if secret_dir(&n.to_string_lossy()) || secretish(&n.to_string_lossy())));
-        (!secret).then(|| project.to_owned())
+        (!secret && !agent_data_path(&real)).then(|| project.to_owned())
     };
     let folder = env.folders.iter().find(|f| norm(f) == wanted).cloned().or_else(in_roots).ok_or("esa carpeta no está disponible para consultas")?;
     let folder = &folder;
@@ -145,8 +155,10 @@ fn resolve(env: &LookupEnv, project: &str, rel: &str) -> Result<(PathBuf, PathBu
             _ => return Err("solo se permiten rutas relativas dentro de la carpeta".into()),
         }
     }
+    if agent_data_path(&root.join(rel_path)) { return Err("ese archivo o carpeta puede contener secretos y no se consulta".into()); }
     let full = root.join(rel_path).canonicalize().map_err(|_| "no existe".to_owned())?;
     if !full.starts_with(&root) { return Err("la ruta sale de la carpeta".into()); }
+    if agent_data_path(&full) { return Err("ese archivo o carpeta puede contener secretos y no se consulta".into()); }
     // A symlink may have pointed, from inside the folder, at something secret.
     if let Ok(inside) = full.strip_prefix(&root) {
         for c in inside.components() {
@@ -183,7 +195,7 @@ fn list_dir(env: &LookupEnv, l: &RawLookup) -> Result<String, String> {
         .flatten()
         .filter_map(|e| {
             let name = e.file_name().to_string_lossy().into_owned();
-            if secret_dir(&name) || secretish(&name) { return None; }
+            if secret_dir(&name) || secretish(&name) || agent_data_path(&e.path()) { return None; }
             Some(if e.file_type().map(|t| t.is_dir()).unwrap_or(false) { format!("{name}/") } else { name })
         })
         .collect();
@@ -214,7 +226,7 @@ fn search(env: &LookupEnv, l: &RawLookup) -> Result<String, String> {
         for e in entries {
             let name = e.file_name().to_string_lossy().into_owned();
             let Ok(ft) = e.file_type() else { continue };
-            if ft.is_symlink() || secret_dir(&name) || secretish(&name) { continue; }
+            if ft.is_symlink() || secret_dir(&name) || secretish(&name) || agent_data_path(&e.path()) { continue; }
             let path = e.path();
             if ft.is_dir() {
                 if !SKIP_DIRS.contains(&name.as_str()) { stack.push(path); }
@@ -306,3 +318,6 @@ pub fn run_round(lookups: &[RawLookup], env: &LookupEnv) -> (String, Vec<LookupL
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+#[path = "lookups/golden_denylist.rs"]
+mod golden_denylist;
