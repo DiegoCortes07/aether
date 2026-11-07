@@ -201,7 +201,12 @@ fn safe_id(s: &str) -> bool {
     !s.is_empty() && s.len() <= 160 && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
 }
 
+// Admit larger ignored thread payloads without increasing the previous total byte allowance.
+const MAX_TASK_METADATA_BYTES: u64 = 1024 * 1024;
+const TASK_METADATA_SCAN_BYTES: u64 = 32 * 1024 * 1024;
+
 fn task_lineage(roots: &[PathBuf]) -> LineageIndex {
+    let mut remaining_bytes = TASK_METADATA_SCAN_BYTES;
     let mut out = HashMap::new();
     let mut conflicts = HashSet::new();
     for root in roots {
@@ -217,9 +222,22 @@ fn task_lineage(roots: &[PathBuf]) -> LineageIndex {
         for entry in records.into_iter().take(128) {
             let path = entry.path();
             if entry.file_type().map(|t| !t.is_file()).unwrap_or(true) { continue; }
-            if entry.metadata().map(|m| m.len() > 256 * 1024).unwrap_or(true) { continue; }
+            let Ok(metadata) = entry.metadata() else { continue; };
+            if metadata.len() > MAX_TASK_METADATA_BYTES { continue; }
+            if metadata.len() > remaining_bytes || remaining_bytes == 0 { break; }
             let Ok(file) = std::fs::File::open(&path) else { continue; };
-            let Ok(stored) = serde_json::from_reader::<_, StoredMetadata>(std::io::BufReader::new(std::io::Read::take(file, 256 * 1024 + 1))) else { continue; };
+            // Bound the underlying reader (before buffering), including a growth-detection byte
+            // when the shared budget permits it. Charge malformed inputs and read-ahead too.
+            let limit = (MAX_TASK_METADATA_BYTES + 1).min(remaining_bytes);
+            let mut reader = std::io::BufReader::new(std::io::Read::take(file, limit));
+            let parsed = serde_json::from_reader::<_, StoredMetadata>(&mut reader);
+            let read = limit - reader.get_ref().limit();
+            remaining_bytes -= read;
+            if read > MAX_TASK_METADATA_BYTES
+                || reader.get_ref().get_ref().metadata().map(|m| m.len() > limit).unwrap_or(true) {
+                continue;
+            }
+            let Ok(stored) = parsed else { continue; };
             let task = stored.task;
             let target = Path::new(&task.session_path);
             let canon_target = if target.is_absolute() { target.canonicalize().ok() } else { None };
@@ -579,6 +597,92 @@ mod tests {
         fx.append(name, &format!("{USER}\n"));
         w.follow_once();
         assert_eq!(fx.seen.lock().unwrap().len(), count + 2, "new live prompt still followed");
+    }
+
+    fn sized_task(id: &str, child: &Path, bytes: usize) -> String {
+        let mut record = serde_json::json!({"task": {
+            "id":id, "agent":"verify", "parentSessionId":"parent",
+            "sessionPath":child, "model":"declared-fallback"
+        }, "thread":{"items":[{"text":"PRIVATE_THREAD_MARKER"}]}});
+        let padding = bytes.checked_sub(record.to_string().len()).unwrap();
+        record["thread"]["items"][0]["text"] = serde_json::json!(format!("PRIVATE_THREAD_MARKER{}", "x".repeat(padding)));
+        let text = record.to_string();
+        assert_eq!(text.len(), bytes);
+        text
+    }
+
+    #[test]
+    fn lineage_large_metadata_keeps_parent_without_exporting_thread() {
+        for size in [286_713, 1024 * 1024, 1024 * 1024 + 1] {
+            let fx = Fx::new();
+            fx.capture.store(false, Ordering::Relaxed);
+            let sub = fx.root.join("gentle-agents/sessions");
+            let tasks = fx.root.join("gentle-agents/tasks");
+            std::fs::create_dir_all(&sub).unwrap();
+            std::fs::create_dir_all(&tasks).unwrap();
+            let child = sub.join("child.jsonl");
+            std::fs::write(&child, format!("{SESSION}\n{MODEL}\n{USER}\n")).unwrap();
+            let task = tasks.join("task-large.json");
+            std::fs::write(&task, sized_task("task-large", &child, size)).unwrap();
+            let w = PiWatcher::with_start(fx.sink.clone(), fx.capture.clone(), vec![sub], 0);
+            w.scan(); w.follow_once();
+            {
+                let seen = fx.seen.lock().unwrap();
+                assert!(!seen.is_empty());
+                let serialized = serde_json::to_value(&*seen).unwrap();
+                let linked = serialized.as_array().unwrap().iter().any(|e| e["parentSessionId"] == "parent");
+                assert_eq!(linked, size <= 1024 * 1024, "metadata bytes={size}");
+                assert!(!serialized.to_string().contains("PRIVATE_THREAD_MARKER"));
+                assert!(seen.iter().all(|e| e.text.is_none()));
+            }
+            if size == 286_713 {
+                let count = fx.seen.lock().unwrap().len();
+                std::fs::write(&task, sized_task("task-large", &child, 600_000)).unwrap();
+                w.scan(); w.follow_once();
+                assert_eq!(fx.seen.lock().unwrap().len(), count, "growth must not replay events");
+                let mut file = std::fs::OpenOptions::new().append(true).open(&child).unwrap();
+                writeln!(file, "{USER}").unwrap();
+                w.follow_once();
+                let seen = fx.seen.lock().unwrap();
+                assert!(seen.len() > count);
+                for event in &seen[count..] {
+                    let value = serde_json::to_value(event).unwrap();
+                    assert_eq!(value["parentSessionId"], "parent");
+                    assert_eq!(value["actorId"], "task-large");
+                    assert_eq!(value["source"], "gentle-shell");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn lineage_large_metadata_scan_has_a_shared_byte_budget() {
+        let fx = Fx::new();
+        fx.capture.store(false, Ordering::Relaxed);
+        let sub = fx.root.join("gentle-agents/sessions");
+        let tasks = fx.root.join("gentle-agents/tasks");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::create_dir_all(&tasks).unwrap();
+        for n in 0..33 {
+            let id = format!("task-{n:02}");
+            let child = sub.join(format!("child-{n:02}.jsonl"));
+            let header = SESSION.replace("s-1", &format!("child-{n:02}"));
+            std::fs::write(&child, format!("{header}\n{MODEL}\n{USER}\n")).unwrap();
+            let task = tasks.join(format!("{id}.json"));
+            std::fs::write(&task, sized_task(&id, &child, 1024 * 1024)).unwrap();
+            std::fs::File::options().write(true).open(task).unwrap()
+                .set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(100 + n)).unwrap();
+        }
+        let w = PiWatcher::with_start(fx.sink.clone(), fx.capture.clone(), vec![sub], 0);
+        w.scan(); w.follow_once();
+        let seen = fx.seen.lock().unwrap();
+        let linked: HashSet<String> = seen.iter().filter_map(|e| {
+            let value = serde_json::to_value(e).unwrap();
+            (value["parentSessionId"] == "parent").then(|| e.session_id.clone())
+        }).collect();
+        assert_eq!(linked.len(), 32, "32MiB admits 32 complete 1MiB records, not the 33rd");
+        assert!(!linked.contains("child-00"), "oldest candidate lies outside the shared budget");
+        assert!(!serde_json::to_string(&*seen).unwrap().contains("PRIVATE_THREAD_MARKER"));
     }
 
     #[test]
