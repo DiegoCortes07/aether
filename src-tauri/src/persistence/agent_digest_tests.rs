@@ -697,3 +697,20 @@ fn agent_digest_query_latency_on_ten_thousand_rows() {
     println!("agent_digest_query on {ROWS} rows (limit {LIMIT}): median {median:?}, p95 {p95:?}, worst {worst:?}");
     assert!(worst < Duration::from_secs(1), "worst measured local query was {worst:?}");
 }
+
+#[test]
+fn agent_store_pi_source_code_roundtrips_and_stays_apart_from_the_others() {
+    let m = Memory::open_in_memory().unwrap();
+    let pi = stream_row(Source::Pi, "session-a", None, 0, NOW - 10, None, &["error: boom"]);
+    let claude = stream_row(Source::Claude, "session-a", None, 0, NOW - 20, Some(0), &[]);
+    let codex = stream_row(Source::Codex, "session-a", None, 0, NOW - 30, Some(1), &[]);
+    for row in [&pi, &claude, &codex] { insert(&m, row); }
+    // Same session id and sequence in three sources: three rows, none merged by the source code.
+    assert_eq!(rows(&m).len(), 3);
+    let only = |source| m.agent_digest_status(DigestFilter { source: Some(source), ..DigestFilter::all() }, 10).unwrap();
+    let stored = only(Source::Pi);
+    assert_eq!(stored.len(), 1);
+    assert_eq!((stored[0].pointer.source, stored[0].exit_code), (Source::Pi, None));
+    assert_eq!(only(Source::Claude)[0].pointer.source, Source::Claude);
+    assert_eq!(only(Source::Codex)[0].pointer.source, Source::Codex);
+}

@@ -20,7 +20,7 @@ fn key(source: Source, session: &str, actor: Option<&str>) -> StreamKey {
 }
 
 fn source_name(source: Source) -> &'static str {
-    match source { Source::Claude => "claude", Source::Codex => "codex", Source::Terminal => "terminal", Source::Unknown => "unknown" }
+    match source { Source::Claude => "claude", Source::Codex => "codex", Source::Pi => "pi", Source::Terminal => "terminal", Source::Unknown => "unknown" }
 }
 
 /// One row the lister reports: a session id, an optional subagent actor and its `updatedMs`.
@@ -682,4 +682,71 @@ fn agent_schedule_large_budget_is_clamped_to_the_lister_limit() {
         remaining -= *limit; // each page came back full up to its requested limit
     }
     assert_eq!(remaining, 0, "the allowance was spent exactly on the listed sessions");
+}
+
+#[test]
+fn agent_schedule_pi_gets_a_turn_despite_full_native_source_budgets() {
+    for budget in [1, 200] {
+        for old in [false, true] {
+            let memory = Memory::open_in_memory().unwrap();
+            let mut scheduler = Scheduler::new();
+            let updated = if old { NOW - AgentDigestPolicy::default().retention_ms - 1 } else { NOW };
+            let mut sessions = Vec::new();
+            let mut claude = Vec::new();
+            let mut codex = Vec::new();
+            for (source, streams) in [(Source::Claude, &mut claude), (Source::Codex, &mut codex)] {
+                for n in 0..200 {
+                    let id = format!("{}-{n:03}", source_name(source));
+                    sessions.push(session(source, &id, updated));
+                    streams.push((key(source, &id, None), vec![String::new()]));
+                }
+            }
+            let pi = key(Source::Pi, "pi-session", None);
+            sessions.push(session(Source::Pi, "pi-session", NOW));
+            claude.push((pi.clone(), vec![String::new()]));
+            let readers = FakeFactory::new(FakeReader::new(&claude), FakeReader::new(&codex));
+            let lister = FakeLister::new(&sessions);
+            let opts = TickOptions { max_sessions: budget, ..TickOptions::default() };
+            let mut skipped_unchanged = 0;
+            for _ in 0..6 {
+                let report = tick(&mut scheduler, &memory, &lister, &readers, NOW, &opts);
+                assert!(report.streams_listed <= budget);
+                assert!(report.streams_fed <= budget);
+                assert_eq!(report.unavailable, 0);
+                skipped_unchanged += report.streams_skipped_unchanged;
+            }
+            assert!(scheduler.coverage().contains(&(pi.clone(), Coverage::Complete)),
+                "Pi needs a turn even with full Claude/Codex listings: budget={budget}, old={old}");
+            assert_eq!(readers.claude.reads_for(&pi), 1, "unchanged complete Pi is not refed");
+            assert!(skipped_unchanged > 0, "unchanged streams still use their existing skip rule");
+            assert!(lister.calls().iter().all(|(_, _, limit)| (1..=50).contains(limit)));
+            assert!(rows(&memory).is_empty(), "empty streams create no digest records");
+        }
+    }
+}
+
+#[test]
+fn agent_schedule_pi_is_listed_after_claude_and_codex_and_sorts_between_codex_and_terminal() {
+    let memory = Memory::open_in_memory().unwrap();
+    let mut scheduler = Scheduler::new();
+    let lister = FakeLister::new(&[
+        session(Source::Pi, "s-pi", NOW - 1_000),
+        session(Source::Codex, "s-codex", NOW - 2_000),
+        session(Source::Claude, "s-claude", NOW - 3_000),
+    ]);
+    let readers = FakeFactory::new(
+        FakeReader::new(&[
+            (key(Source::Claude, "s-claude", None), vec![claude_page("c1", "cargo test")]),
+            (key(Source::Pi, "s-pi", None), vec![lines(&[chat_line()])]),
+        ]),
+        FakeReader::new(&[(key(Source::Codex, "s-codex", None), vec![codex_page("x1", "npm test")])]),
+    );
+    let report = tick(&mut scheduler, &memory, &lister, &readers, NOW, &TickOptions::default());
+    let listed: Vec<Source> = lister.calls().iter().map(|(source, _, _)| *source).collect();
+    assert_eq!(listed, vec![Source::Claude, Source::Codex, Source::Pi], "one listing per source, in this order");
+    assert_eq!((report.streams_listed, report.streams_fed, report.complete), (3, 3, 3));
+    let order: Vec<Source> = scheduler.coverage().iter().map(|(stream, _)| stream.source).collect();
+    assert_eq!(order, vec![Source::Claude, Source::Codex, Source::Pi]);
+    assert!(key(Source::Codex, "z", None) < key(Source::Pi, "a", None));
+    assert!(key(Source::Pi, "z", None) < key(Source::Terminal, "a", None));
 }

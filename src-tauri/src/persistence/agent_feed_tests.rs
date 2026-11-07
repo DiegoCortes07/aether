@@ -179,3 +179,21 @@ fn agent_feed_clear_removes_cursor_and_rows_but_keeps_audit_settings_roots() {
     m.agent_feed_cursor_set(Source::Claude, "session-a", None, &cursor(9, 3)).unwrap();
     assert_eq!(get(&m, Source::Claude, "session-a", None), Some(cursor(9, 3)));
 }
+
+#[test]
+fn agent_feed_cursor_pi_roundtrips_in_its_own_stream() {
+    let m = Memory::open_in_memory().unwrap();
+    let pi = FeedCursor {
+        next_line: 9,
+        reader_cursor: "{\"source\":\"pi\",\"kind\":\"read\",\"session_id\":\"session-a\",\"actor_id\":null,\"offset\":120,\"prefix_hash\":\"18446744073709551615\"}".into(),
+        updated_at: NOW,
+    };
+    m.agent_feed_cursor_set(Source::Pi, "session-a", None, &pi).unwrap();
+    assert_eq!(get(&m, Source::Pi, "session-a", None), Some(pi.clone()));
+    assert_eq!(get(&m, Source::Claude, "session-a", None), None, "Pi shares no stream with Claude");
+    assert_eq!(get(&m, Source::Codex, "session-a", None), None, "Pi shares no stream with Codex");
+    // Terminal and Unknown stay refused.
+    for source in [Source::Terminal, Source::Unknown] {
+        assert_eq!(m.agent_feed_cursor_set(source, "session-a", None, &pi), Err(INVALID_CURSOR.into()));
+    }
+}

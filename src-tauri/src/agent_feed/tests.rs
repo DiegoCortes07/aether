@@ -685,3 +685,16 @@ fn agent_feed_real_reader_feeds_lines_whose_session_id_the_reader_masks() {
     assert!(all[0].error_excerpt.contains("E0425"), "{all:?}");
     let _ = std::fs::remove_dir_all(root);
 }
+
+#[test]
+fn agent_feed_native_reader_adapter_never_reads_pi_through_the_native_store() {
+    // Pi has its own reader; the native adapter must refuse it instead of reading another harness.
+    let (root, store) = real_claude_store(&[use_line("tu1", "cargo test"), result_line("tu1", "error: x", true)]);
+    let reader = NativeReader { store: &store, source: Source::Pi };
+    assert_eq!(reader.read(REAL_SESSION, None, None, PAGE_CHARS), Err(UNSUPPORTED_SOURCE.to_owned()));
+    let m = Memory::open_in_memory().unwrap();
+    let outcome = feed_once(&m, &reader, Source::Pi, REAL_SESSION, None, NOW, AgentDigestPolicy::default(), 4);
+    assert_eq!(outcome.coverage, Coverage::Unavailable(READER_UNAVAILABLE));
+    assert!(rows(&m).is_empty());
+    std::fs::remove_dir_all(root).unwrap();
+}

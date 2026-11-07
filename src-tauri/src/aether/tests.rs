@@ -2002,3 +2002,12 @@ fn verification_status_drops_rows_one_at_a_time_and_says_so() {
     assert_eq!(answer["rows"].as_array().unwrap().len(), 2, "exactly the rows that fit: {answer}");
     assert_eq!(answer["truncated"], true);
 }
+
+#[test]
+fn source_text_names_pi_and_keeps_the_other_harnesses() {
+    assert_eq!(source_text(Source::Pi), "pi");
+    assert_eq!(
+        [Source::Claude, Source::Codex, Source::Terminal, Source::Unknown].map(source_text),
+        ["claude", "codex", "terminal", "unknown"],
+    );
+}

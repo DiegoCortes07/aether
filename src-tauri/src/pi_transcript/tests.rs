@@ -184,3 +184,57 @@ fn append_during_paging_and_incomplete_line() {
     }
     assert!(text.contains("appended"));
 }
+
+/// P3-1b measurement (L28): a SYNTHETIC session shaped like the census (call/result pairs, thinking, text)
+/// at the size of the largest child session below the read limit, read page by page to EOF. Never reads
+/// real sessions. Run once: `cargo test pi_transcript -- --ignored --nocapture read_cost_of_the_largest_child_size`.
+#[test]
+#[ignore = "measurement for P3-1b; takes tens of seconds"]
+fn read_cost_of_the_largest_child_size() {
+    const TARGET: usize = 10_472_610;
+    let id = "0198a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b";
+    let (root, path) = fixture();
+    let words = ["alpha", "build", "cargo", "diff", "error", "file", "graph", "handle", "index", "join", "kernel", "layer"];
+    let prose = |n: usize, len: usize| -> String {
+        let mut out = String::with_capacity(len + 8);
+        let mut i = n;
+        while out.len() < len { out.push_str(words[i % words.len()]); out.push(' '); i = i.wrapping_mul(31).wrapping_add(7); }
+        out.truncate(len);
+        out
+    };
+    let mut text = format!("{}\n", serde_json::json!({"type":"session","id":id,"cwd":"C:/work/demo"}));
+    let mut n = 0usize;
+    while text.len() < TARGET - 40_000 {
+        let call = format!("tc{n}");
+        text.push_str(&format!("{}\n", serde_json::json!({"type":"message","id":format!("c{n}"),"message":{"role":"assistant","content":[
+            {"type":"thinking","thinking":prose(n, 2_000),"thinkingSignature":prose(n + 1, 300)},
+            {"type":"text","text":prose(n + 2, 400)},
+            {"type":"toolCall","id":call,"name":"bash","arguments":{"command":format!("cargo test --quiet {}", prose(n + 3, 120)),"timeout":120}}],
+            "usage":{"input":1000,"output":200}}})));
+        text.push_str(&format!("{}\n", serde_json::json!({"type":"message","id":format!("r{n}"),"message":{"role":"toolResult","toolCallId":call,
+            "toolName":"bash","isError":n % 7 == 0,"content":[{"type":"text","text":prose(n + 4, 9_000)}],"durationMs":42}})));
+        n += 1;
+    }
+    let empty = serde_json::json!({"type":"custom","customType":"pad","content":""}).to_string().len() + 1;
+    let pad = TARGET - text.len() - empty;
+    text.push_str(&format!("{}\n", serde_json::json!({"type":"custom","customType":"pad","content":"x".repeat(pad)})));
+    assert_eq!(text.len(), TARGET);
+    std::fs::write(&path, &text).unwrap();
+    assert_eq!(std::fs::metadata(&path).unwrap().len() as usize, TARGET);
+
+    let store = TranscriptStore::new(vec![root.clone()]);
+    let (mut cursor, mut pages, mut max, mut chars) = (None, 0usize, std::time::Duration::ZERO, 0usize);
+    let start = std::time::Instant::now();
+    loop {
+        let t = std::time::Instant::now();
+        let page = store.read(id, cursor, 16_384).unwrap();
+        max = max.max(t.elapsed());
+        pages += 1;
+        chars += page.content.len();
+        if page.eof { break; }
+        cursor = page.next;
+    }
+    let total = start.elapsed();
+    println!("PI_MEASURE bytes={TARGET} filtered_bytes={chars} pairs={n} pages={pages} max_page_ms={} total_ms={}", max.as_millis(), total.as_millis());
+    std::fs::remove_dir_all(root).unwrap();
+}
