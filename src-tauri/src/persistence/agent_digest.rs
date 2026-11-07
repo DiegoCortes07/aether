@@ -261,7 +261,7 @@ pub(crate) fn finish_redacted(s: &str, max: usize) -> String {
 }
 
 pub(super) fn source_code(source: Source) -> Option<i64> {
-    match source { Source::Claude => Some(0), Source::Codex => Some(1), Source::Terminal => Some(2), Source::Unknown => None }
+    match source { Source::Claude => Some(0), Source::Codex => Some(1), Source::Terminal => Some(2), Source::Pi => Some(3), Source::Unknown => None }
 }
 fn confidence_code(confidence: Confidence) -> i64 {
     match confidence { Confidence::Unknown => 0, Confidence::Structured => 1, Confidence::TerminalPattern => 2 }
@@ -300,7 +300,7 @@ fn validate(input: &AgentDigestInput, now: u64, policy: AgentDigestPolicy) -> Re
 fn row_from(r: &rusqlite::Row<'_>) -> rusqlite::Result<AgentDigestRow> {
     // Malformed persisted values fail closed with a fixed public error, not a partial query result.
     let invalid = || rusqlite::Error::InvalidQuery;
-    let source = match r.get::<_, i64>(1)? { 0 => Source::Claude, 1 => Source::Codex, 2 => Source::Terminal, _ => return Err(invalid()) };
+    let source = match r.get::<_, i64>(1)? { 0 => Source::Claude, 1 => Source::Codex, 2 => Source::Terminal, 3 => Source::Pi, _ => return Err(invalid()) };
     let confidence = match r.get::<_, i64>(12)? { 0 => Confidence::Unknown, 1 => Confidence::Structured, 2 => Confidence::TerminalPattern, _ => return Err(invalid()) };
     let actor: String = r.get(3)?;
     let sequence = u64::try_from(r.get::<_, i64>(5)?).map_err(|_| invalid())?;

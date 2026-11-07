@@ -278,3 +278,118 @@ fn agent_extract_masked_session_id_with_the_right_actor_is_accepted_a_foreign_ac
     r["agentId"] = json!("other");
     assert_eq!(e.push(&r), vec![]);
 }
+
+// --- Pi (Gentle Shell): shapes fixed by the real census (L28); fixtures are synthetic. ---
+
+fn pi_call(id: &str, tool: &str, arguments: Value) -> Value {
+    json!({"type":"message","id":"m","message":{"role":"assistant","content":[
+        {"type":"toolCall","id":id,"name":tool,"arguments":arguments}]}})
+}
+fn pi_result(id: &str, tool: &str, is_error: Option<bool>, text: &str) -> Value {
+    let mut message = json!({"role":"toolResult","toolCallId":id,"toolName":tool,"content":[{"type":"text","text":text}]});
+    if let Some(flag) = is_error { message["isError"] = json!(flag); }
+    json!({"type":"message","id":"r","message":message})
+}
+fn pi_expected(call: &str, command: Option<&str>, errors: &[&str], files: &[&str]) -> Record {
+    expected(Source::Pi, Some(call), command, None, errors, &[], files, Confidence::Structured)
+}
+
+#[test]
+fn agent_extract_pi_correlates_calls_and_results_by_id_even_out_of_order() {
+    let mut e = Extractor::new(Source::Pi, "session");
+    assert_eq!(e.push(&pi_call("a", "bash", json!({"command":"cargo test","timeout":30}))), vec![]);
+    assert_eq!(e.push(&pi_call("b", "bash", json!({"command":"npm test"}))), vec![]);
+    assert_eq!(e.push(&pi_result("b", "bash", Some(true), "permission denied")), vec![pi_expected("b", Some("npm test"), &["permission denied"], &[])]);
+    assert_eq!(e.push(&pi_result("a", "bash", Some(false), "Finished dev profile")), vec![pi_expected("a", Some("cargo test"), &[], &[])]);
+    // Association is consumed; an orphan result never invents a command.
+    assert_eq!(e.push(&pi_result("a", "bash", Some(false), "again")), vec![pi_expected("a", None, &[], &[])]);
+    assert_eq!(e.push(&pi_result("zz", "bash", Some(true), "boom")), vec![pi_expected("zz", None, &["boom"], &[])]);
+}
+
+#[test]
+fn agent_extract_pi_failure_and_exit_metadata_are_not_inferred_from_prose() {
+    let mut e = Extractor::new(Source::Pi, "session");
+    e.push(&pi_call("a", "bash", json!({"command":"false"})));
+    // Output that says "exit code 1" in prose, with no isError: not a failure, not an exit.
+    assert_eq!(e.push(&pi_result("a", "bash", None, "process exited with exit code 1")), vec![pi_expected("a", Some("false"), &[], &[])]);
+    e.push(&pi_call("b", "bash", json!({"command":"false"})));
+    assert_eq!(e.push(&pi_result("b", "bash", Some(true), "")), vec![pi_expected("b", Some("false"), &["tool reported failure without diagnostic text"], &[])]);
+    // Only exact signed JSON integer metadata is retained; no coercion or prose parsing.
+    for (exit, expected_exit) in [
+        (json!(0), Some(0)), (json!(7), Some(7)), (json!(-2), Some(-2)),
+        (json!(i64::MIN), Some(i64::MIN)), (json!(i64::MAX), Some(i64::MAX)),
+        (json!(u64::MAX), None), (json!("7"), None), (json!(7.5), None),
+        (json!({"code":2}), None), (json!(true), None), (Value::Null, None),
+    ] {
+        let mut e = Extractor::new(Source::Pi, "session");
+        e.push(&pi_call("j", "bash_background", json!({"command":"sleep 1"})));
+        let mut line = pi_result("j", "bash_background", Some(true), "stopped");
+        line["message"]["details"] = json!({"gentleJobs":{"exitCode":exit}});
+        let records = e.push(&line);
+        let mut expected = pi_expected("j", None, &["stopped"], &[]);
+        expected.exit_code = expected_exit;
+        assert_eq!(records, vec![expected], "metadata: {exit}");
+    }
+}
+
+#[test]
+fn agent_extract_pi_reasoning_text_and_images_never_produce_or_alter_a_record() {
+    let mut e = Extractor::new(Source::Pi, "session");
+    let chatter = json!({"type":"message","message":{"role":"assistant","content":[
+        {"type":"thinking","thinking":"error: pretend failure"},
+        {"type":"text","text":"Traceback (most recent call last):\nValueError: nope"}]}});
+    assert_eq!(e.push(&chatter), vec![]);
+    assert_eq!(e.push(&json!({"type":"message","message":{"role":"user","content":[{"type":"text","text":"error: user says"}]}})), vec![]);
+    assert_eq!(e.push(&json!({"type":"model_change","id":"x"})), vec![]);
+    assert_eq!(e.push(&json!({"type":"custom","customType":"x","content":"error: nope"})), vec![]);
+    e.push(&pi_call("a", "bash", json!({"command":"ls"})));
+    let mixed = json!({"type":"message","message":{"role":"toolResult","toolCallId":"a","toolName":"bash","isError":false,"content":[
+        {"type":"image","data":"error: hidden in an image"},"[image omitted]",{"type":"text","text":"ok"}]}});
+    assert_eq!(e.push(&mixed), vec![pi_expected("a", Some("ls"), &[], &[])]);
+}
+
+#[test]
+fn agent_extract_pi_captures_bash_command_and_edit_write_paths_only() {
+    let mut e = Extractor::new(Source::Pi, "session");
+    for (id, tool, args) in [
+        ("w", "write", json!({"path":"src/a.rs","content":"x"})),
+        ("e", "edit", json!({"path":"src/b.rs","edits":[]})),
+        ("r", "read", json!({"path":"src/c.rs"})),
+        ("g", "grep", json!({"pattern":"x","path":"src"})),
+        ("t", "todo", json!({"command":"not a shell command"})),
+        ("f", "write", json!({"path":"src/failed.rs"})),
+    ] { e.push(&pi_call(id, tool, args)); }
+    assert_eq!(e.push(&pi_result("w", "write", Some(false), "wrote")), vec![pi_expected("w", None, &[], &["src/a.rs"])]);
+    assert_eq!(e.push(&pi_result("e", "edit", Some(false), "edited")), vec![pi_expected("e", None, &[], &["src/b.rs"])]);
+    assert_eq!(e.push(&pi_result("r", "read", Some(false), "content")), vec![pi_expected("r", None, &[], &[])]);
+    assert_eq!(e.push(&pi_result("g", "grep", Some(false), "hit")), vec![pi_expected("g", None, &[], &[])]);
+    assert_eq!(e.push(&pi_result("t", "todo", Some(false), "ok")), vec![pi_expected("t", None, &[], &[])]);
+    // A failed write, or one without an explicit isError, is not a confirmed modification.
+    assert_eq!(e.push(&pi_result("f", "write", Some(true), "EACCES")), vec![pi_expected("f", None, &["EACCES"], &[])]);
+    e.push(&pi_call("n", "write", json!({"path":"src/n.rs"})));
+    assert_eq!(e.push(&pi_result("n", "write", None, "wrote")), vec![pi_expected("n", None, &[], &[])]);
+}
+
+#[test]
+fn agent_extract_pi_is_scoped_to_its_session_and_bounded_like_the_others() {
+    let mut e = Extractor::new(Source::Pi, "session");
+    let mut foreign = pi_call("a", "bash", json!({"command":"ls"}));
+    foreign["sessionId"] = json!("other");
+    assert_eq!(e.push(&foreign), vec![]);
+    assert_eq!(e.push(&pi_result("a", "bash", Some(false), "ok")), vec![pi_expected("a", None, &[], &[])]);
+    // Source field of another harness is a contradiction.
+    let mut other = pi_call("b", "bash", json!({"command":"ls"}));
+    other["source"] = json!("claude");
+    assert_eq!(e.push(&other), vec![]);
+    // Duplicate call ids stay conservative; the pending queue is FIFO bounded.
+    e.push(&pi_call("d", "bash", json!({"command":"one"})));
+    e.push(&pi_call("d", "bash", json!({"command":"two"})));
+    assert_eq!(e.push(&pi_result("d", "bash", Some(false), "ok")), vec![pi_expected("d", None, &[], &[])]);
+    for n in 0..=Extractor::MAX_PENDING_CALLS {
+        e.push(&pi_call(&n.to_string(), "bash", json!({"command":format!("echo {n}")})));
+    }
+    assert_eq!(e.push(&pi_result("0", "bash", Some(false), "ok")), vec![pi_expected("0", None, &[], &[])]);
+    let newest = Extractor::MAX_PENDING_CALLS.to_string();
+    let command = format!("echo {newest}");
+    assert_eq!(e.push(&pi_result(&newest, "bash", Some(false), "ok")), vec![pi_expected(&newest, Some(&command), &[], &[])]);
+}

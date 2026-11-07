@@ -13,7 +13,7 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Mutex;
 
-pub(crate) mod agent_digest;
+pub mod agent_digest;
 #[cfg(test)]
 mod agent_digest_tests;
 pub(crate) mod agent_feed;

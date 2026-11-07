@@ -6,6 +6,8 @@ use std::{collections::HashSet, fs, io::{BufRead, BufReader, Read}, path::{Path,
 const MAX_FILES: usize = 4096;
 const MAX_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_PAGE: usize = 16_384;
+/// The error `read` returns for a session over `MAX_BYTES`; callers match it to report a limit.
+pub const READ_LIMIT_ERROR: &str = "session exceeds read limit";
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Session {
@@ -134,7 +136,7 @@ impl TranscriptStore {
         }
         let path = found.ok_or("session not found")?;
         let file = fs::File::open(path).map_err(|e| e.to_string())?;
-        if file.metadata().map_err(|e| e.to_string())?.len() > MAX_BYTES { return Err("session exceeds read limit".into()); }
+        if file.metadata().map_err(|e| e.to_string())?.len() > MAX_BYTES { return Err(READ_LIMIT_ERROR.into()); }
         let mut reader = BufReader::new(file.take(MAX_BYTES + 1));
         let mut line = Vec::new();
         let mut text = String::new();
