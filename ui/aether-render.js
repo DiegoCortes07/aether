@@ -74,11 +74,37 @@
     return { bodies, links, alerts: marks, summary: { total: bodies.length, active: count('active'), waiting: count('waiting'), failed: count('failed'), alerts: marks.length } };
   }
 
+  // How long an agent takes to glide from one ring to another when its state changes, and how long the burst lasts.
+  const GLIDE = 1.2, BURST = 1.6;
+  const ease = (u) => (u < 0.5 ? 4 * u * u * u : 1 - Math.pow(-2 * u + 2, 3) / 2);
+
+  /**
+   * Marks the bodies of `next` whose state differs from the same body in `prev`: `from` (the old state) and
+   * `changedAt` (seconds). A change still under way is carried over; new bodies and the first scene never animate.
+   */
+  function carryTransitions(prev, next, t) {
+    const old = new Map((prev && prev.bodies ? prev.bodies : []).map((b) => [b.id, b]));
+    for (const b of next.bodies) {
+      const was = old.get(b.id);
+      if (!was) continue;
+      if (was.state !== b.state) { b.from = was.state; b.changedAt = t; } else if (was.from && t - was.changedAt < Math.max(GLIDE, BURST)) { b.from = was.from; b.changedAt = was.changedAt; }
+    }
+    return next;
+  }
+
   /** Where one body is at time `t`. */
   function place(b, index, cx, cy, R, t, still) {
-    const ring = RING[b.state] ?? RING.idle;
-    const base = index * GOLDEN + unit(b.id) * 0.6;
-    const angle = base + (still ? 0 : t * (SPEED[b.state] ?? SPEED.idle) * TAU);
+    const at = (state) => {
+      const angle = index * GOLDEN + unit(b.id) * 0.6 + (still ? 0 : t * (SPEED[state] ?? SPEED.idle) * TAU);
+      return { ring: RING[state] ?? RING.idle, angle };
+    };
+    let { ring, angle } = at(b.state);
+    // a fresh change: glide from the old ring (and the old place on it) to the new one
+    if (!still && b.from && Number.isFinite(b.changedAt) && t - b.changedAt < GLIDE) {
+      const was = at(b.from), u = ease(Math.max(0, (t - b.changedAt) / GLIDE));
+      const turn = ((angle - was.angle) % TAU + TAU * 1.5) % TAU - Math.PI; // the short way round
+      ring = was.ring + (ring - was.ring) * u; angle = was.angle + turn * u;
+    }
     const wobble = still ? 0 : Math.sin(t * 0.4 + unit(b.id) * TAU) * 0.012;
     const r = (ring + wobble) * R;
     return { x: cx + Math.cos(angle) * r, y: cy + Math.sin(angle) * r * 0.8, size: 8 + Math.min(6, b.subs.length * 2), angle };
@@ -1153,6 +1179,28 @@
         drawSprite(ctx, spriteOf(sub.agent || b.agent, sub.source || b.source), mx, my, 2, color, sub.state);
         ctx.globalAlpha = 1;
       });
+      // a fresh change of state: a ring of pixels bursting out in the new state's colour, and the new state rising
+      const age = b.from && Number.isFinite(b.changedAt) ? t - b.changedAt : -1;
+      if (!still && age >= 0 && age < BURST) {
+        const k = age / BURST, col = EXIT_COLOR[b.state] || '#ffffff', cs = Math.max(2, Math.round(px * 0.6));
+        ctx.fillStyle = col;
+        const rr = 14 + ease(Math.min(1, k * 1.6)) * 46, n = 20;
+        ctx.globalAlpha = Math.max(0, 1 - k * 1.2);
+        for (let q = 0; q < n; q++) {
+          if ((q + Math.floor(age * 12)) % 2) continue; // it twinkles as it spreads
+          const a = q * TAU / n;
+          ctx.fillRect(Math.round((p.x + Math.cos(a) * rr) / cs) * cs, Math.round((p.y + Math.sin(a) * rr * 0.8) / cs) * cs, cs, cs);
+        }
+        ctx.globalAlpha = Math.max(0, 1 - k);
+        const word = '→ ' + (EXIT[b.state] || EXIT.idle)[1];
+        const ty = box.top - 16 - ease(Math.min(1, k * 1.4)) * 18;
+        ctx.font = '10px "Silkscreen", "Geist Mono", ui-monospace, monospace'; ctx.textAlign = 'center';
+        const tw = (ctx.measureText && ctx.measureText(word).width) || word.length * 7;
+        notch(ctx, p.x - tw / 2 - 6, ty - 10, tw + 12, 14, 2); ctx.fillStyle = 'rgba(8, 5, 22, 0.85)'; ctx.fill();
+        ctx.strokeStyle = col; ctx.stroke();
+        ctx.fillStyle = col; ctx.fillText(word, p.x, ty);
+        ctx.globalAlpha = 1;
+      }
       // the target lock of the selected body
       if (selected === b.id) {
         const s = 9 * px + (still ? 0 : Math.sin(t * 4) * 2), k = 7;
@@ -1409,5 +1457,5 @@
     return lay;
   }
 
-  return { buildScene, layout, place, hitTest, drawFrame, drawSprite, spriteOf, effectiveState, makeSprites, GALAXY_STYLES, GALAXY_LABEL, unit, hsl, withAlpha, shade, STATE_LABEL, LOOK, RING, EXIT, SPRITES };
+  return { buildScene, carryTransitions, layout, place, hitTest, drawFrame, drawSprite, spriteOf, effectiveState, makeSprites, GALAXY_STYLES, GALAXY_LABEL, unit, hsl, withAlpha, shade, STATE_LABEL, LOOK, RING, EXIT, SPRITES };
 });

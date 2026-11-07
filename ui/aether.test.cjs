@@ -749,3 +749,15 @@ test('Aether header mounts the horizontal subscription usage strip from the app 
   assert.ok(slot, 'usage slot mounted in Aether header');
   assert.match(slot.textContent, /Claude 5h 20%/);
 });
+
+test('the AETHER view carries agent state transitions across scene refreshes', async () => {
+  let sessions = [S({ state: 'idle' })];
+  let clock = 5000;
+  const v = AetherUI.create({ el, tauri: { core: { invoke: async () => undefined } }, getSessions: () => sessions, getAlerts: () => [], reducedMotion: () => true, now: () => clock, raf: () => {}, visible: () => true, colors: h => h });
+  v.mount(new Node());
+  await settle();
+  assert.equal(v.state().scene.bodies[0].from, undefined, 'nothing animates when the view opens');
+  sessions = [S({ state: 'waiting' })]; clock = 8000;
+  v.update();
+  assert.deepEqual([v.state().scene.bodies[0].from, v.state().scene.bodies[0].changedAt], ['idle', 3]);
+});

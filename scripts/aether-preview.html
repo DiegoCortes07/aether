@@ -20,13 +20,14 @@
 <script>
   const R = window.AetherRender, cv = document.getElementById('c'), ctx = cv.getContext('2d');
   const sprites = R.makeSprites((w, h) => { const c = document.createElement('canvas'); c.width = w; c.height = h; return c; });
-  const scene = R.buildScene([
+  const AGENTS = [
     { id: 'a', label: 'claude · agent-radar', agent: 'claude', hue: '#7dd3fc', state: 'active', project: 'radar' },
     { id: 'b', label: 'codex · api', agent: 'codex', hue: '#86efac', state: 'waiting', project: 'radar' },
     { id: 'c', label: 'opencode · docs', agent: 'opencode', hue: '#fcd34d', state: 'idle', project: 'web' },
     { id: 'd', label: 'gentle shell', agent: 'claude', source: 'gentle-shell', hue: '#f9a8d4', state: 'finished', project: 'radar' },
     { id: 'e', label: 'agy · tests', agent: 'agy', hue: '#fca5a5', state: 'failed', project: 'web' },
-  ], []);
+  ];
+  let scene = R.buildScene(AGENTS, []);
   const states = Object.keys(R.LOOK);
   const q = new URLSearchParams(location.search);
   let state = q.get('state') || 'reposo', style = R.GALAXY_STYLES.includes(q.get('style')) ? q.get('style') : 'dither', still = false;
@@ -36,7 +37,12 @@
   const br = document.createElement('div'); br.style.flexBasis = '100%'; bar.appendChild(br);
   const btns = states.map((s) => [s, mk(s, () => { state = s; })]);
   const stillBtn = mk('movimiento reducido', () => { still = !still; });
-  function sync() { styleBtns.forEach(([g, b]) => b.classList.toggle('on', g === style)); btns.forEach(([s, b]) => b.classList.toggle('on', s === state)); stillBtn.classList.toggle('on', still); }
+  // cycles one agent's state every few seconds, the way the app sees agents change
+  let cycling = q.get('cycle') === '1';
+  const cycleBtn = mk('simular cambios de estado', () => { cycling = !cycling; });
+  const CYCLE = ['active', 'waiting', 'idle', 'finished', 'failed'];
+  let lastCycle = 0, turnN = 0;
+  function sync() { styleBtns.forEach(([g, b]) => b.classList.toggle('on', g === style)); btns.forEach(([s, b]) => b.classList.toggle('on', s === state)); stillBtn.classList.toggle('on', still); cycleBtn.classList.toggle('on', cycling); }
   sync();
   const t0 = performance.now(); let last = t0, acc = 0, frames = 0;
   function frame(now) {
@@ -44,6 +50,12 @@
     if (cv.width !== Math.floor(w * dpr) || cv.height !== Math.floor(h * dpr)) { cv.width = Math.floor(w * dpr); cv.height = Math.floor(h * dpr); }
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     const t = (now - t0) / 1000;
+    if (cycling && t - lastCycle > 3) {
+      lastCycle = t; turnN++;
+      const k = turnN % AGENTS.length;
+      AGENTS[k] = { ...AGENTS[k], state: CYCLE[(CYCLE.indexOf(AGENTS[k].state) + 1) % CYCLE.length] };
+      scene = R.carryTransitions(scene, R.buildScene(AGENTS, []), t);
+    }
     R.drawFrame(ctx, w, h, t, scene, { state, ripples: [] }, { still, galaxy: style, layers: q.get('bare') ? 'galaxy' : undefined, sprites, colors: (c) => c });
     acc += now - last; last = now; frames++;
     if (acc > 1000) { document.getElementById('fps').textContent = Math.round(frames * 1000 / acc) + ' fps'; acc = 0; frames = 0; }
