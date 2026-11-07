@@ -13,6 +13,8 @@ use serde_json::Value;
 // `FeedWorker::coverage`) and lib.rs wires `worker::spawn` through the shutdown path.
 pub mod pi;
 pub mod opencode;
+#[cfg(test)]
+mod agy;
 pub mod schedule;
 pub mod worker;
 
@@ -28,7 +30,7 @@ pub trait PageReader {
     fn read(&self, session_id: &str, actor_id: Option<&str>, cursor: Option<Value>, page_chars: usize) -> Result<Value, String>;
 }
 
-/// Thin adapter over the sanctioned filtered reader for one source (Claude or Codex; Pi has its own, `pi::PiSource`).
+/// Thin adapter over the sanctioned filtered reader for Claude, Codex or AGY. Pi/OpenCode have their own readers.
 pub struct NativeReader<'a> {
     pub store: &'a NativeTranscriptStore,
     pub source: Source,
@@ -38,6 +40,7 @@ impl PageReader for NativeReader<'_> {
         let name = match self.source {
             Source::Claude => "claude",
             Source::Codex => "codex",
+            Source::Agy => "agy",
             // Pi has its own reader (`pi::PiSource`); the native store does not know it.
             Source::Pi | Source::OpenCode | Source::Terminal | Source::Unknown => return Err(UNSUPPORTED_SOURCE.into()),
         };
@@ -124,7 +127,7 @@ pub fn feed_once(
 ) -> FeedOutcome {
     let mut out = FeedOutcome { records_accepted: 0, records_rejected: 0, lines_seen: 0, pages_read: 0,
         reached_eof: false, coverage: Coverage::Partial };
-    if !matches!(source, Source::Claude | Source::Codex | Source::Pi | Source::OpenCode) {
+    if !matches!(source, Source::Claude | Source::Codex | Source::Pi | Source::OpenCode | Source::Agy) {
         out.coverage = Coverage::Unavailable(UNSUPPORTED_SOURCE);
         return out;
     }

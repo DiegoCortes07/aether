@@ -6,6 +6,9 @@ use std::collections::VecDeque;
 #[cfg(test)]
 #[path = "opencode_tests.rs"]
 mod opencode;
+#[cfg(test)]
+#[path = "agy_tests.rs"]
+mod agy;
 
 /// What `assistant::redact` leaves in place of a session UUID: the filtered reader masks the `sessionId` of every real
 /// line, so a masked id means "identity not verifiable" (the reader already scoped the file to this session), never
@@ -13,7 +16,7 @@ mod opencode;
 const MASKED_ID: &str = "[redacted]";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Source { Claude, Codex, Pi, OpenCode, Terminal, Unknown }
+pub enum Source { Claude, Codex, Pi, OpenCode, Agy, Terminal, Unknown }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Confidence { Unknown, Structured, TerminalPattern }
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -64,8 +67,9 @@ impl Extractor {
                     if v.as_str().is_none() || v.as_str() != self.actor.as_deref() { return false; }
                 }
             }
-            if let Some(v) = object.get("source") {
-                let name = match self.source { Source::Claude => "claude", Source::Codex => "codex", Source::Pi => "pi", Source::OpenCode => "opencode", Source::Terminal => "terminal", Source::Unknown => "unknown" };
+            // AGY's `source` is the step producer (MODEL/USER), not a harness discriminator.
+            if let Some(v) = object.get("source").filter(|_| self.source != Source::Agy) {
+                let name = match self.source { Source::Claude => "claude", Source::Codex => "codex", Source::Pi => "pi", Source::OpenCode => "opencode", Source::Agy => "agy", Source::Terminal => "terminal", Source::Unknown => "unknown" };
                 if v.as_str() != Some(name) { return false; }
             }
         }
@@ -99,6 +103,7 @@ impl Extractor {
             Source::Codex => self.codex(raw),
             Source::Pi => self.pi(raw),
             Source::OpenCode => self.opencode(raw),
+            Source::Agy => self.agy(raw),
             _ => vec![],
         }
     }
@@ -171,6 +176,20 @@ impl Extractor {
         }
         if message["isError"] == false {
             record.files_modified.extend(file);
+        }
+        vec![record]
+    }
+    /// AGY records are step observations, never adjacent tool-call/result associations.
+    fn agy(&self, raw: &Value) -> Vec<Record> {
+        if raw["step_index"].as_u64().is_none() { return vec![]; }
+        let Some(status @ ("ERROR" | "DONE")) = raw["status"].as_str() else { return vec![]; };
+        let mut record = self.empty();
+        record.confidence = Confidence::Structured;
+        if status == "ERROR" {
+            let text = output_text(&raw["content"]);
+            record.errors.push(if text.trim().is_empty() {
+                "step reported an error without diagnostic text".into()
+            } else { text });
         }
         vec![record]
     }

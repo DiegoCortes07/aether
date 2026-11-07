@@ -109,8 +109,12 @@ impl Memory {
             .map(|s| finish_redacted(&norm(&store_redact(s)), FILE_CHARS)).collect::<Vec<_>>();
         let files = serde_json::to_string(&files).map_err(|_| UNAVAILABLE.to_owned())?;
         let exit = record.exit_code.map(|v| v.to_string()).unwrap_or_else(|| "unknown".into());
-        let summary = format!("Tool evidence: exit {exit}; errors {}; traces {}; files {}",
-            record.errors.len(), record.traces.len(), record.files_modified.len());
+        let summary = if record.source == Source::Agy {
+            format!("Step observation: errors {}; traces {}", record.errors.len(), record.traces.len())
+        } else {
+            format!("Tool evidence: exit {exit}; errors {}; traces {}; files {}",
+                record.errors.len(), record.traces.len(), record.files_modified.len())
+        };
         let confidence = confidence_code(record.confidence);
         let mut conn = self.conn.lock().map_err(|_| UNAVAILABLE.to_owned())?;
         let tx = conn.transaction().map_err(|_| UNAVAILABLE.to_owned())?;
@@ -261,7 +265,7 @@ pub(crate) fn finish_redacted(s: &str, max: usize) -> String {
 }
 
 pub(super) fn source_code(source: Source) -> Option<i64> {
-    match source { Source::Claude => Some(0), Source::Codex => Some(1), Source::Terminal => Some(2), Source::Pi => Some(3), Source::OpenCode => Some(4), Source::Unknown => None }
+    match source { Source::Claude => Some(0), Source::Codex => Some(1), Source::Terminal => Some(2), Source::Pi => Some(3), Source::OpenCode => Some(4), Source::Agy => Some(5), Source::Unknown => None }
 }
 fn confidence_code(confidence: Confidence) -> i64 {
     match confidence { Confidence::Unknown => 0, Confidence::Structured => 1, Confidence::TerminalPattern => 2 }
@@ -300,7 +304,7 @@ fn validate(input: &AgentDigestInput, now: u64, policy: AgentDigestPolicy) -> Re
 fn row_from(r: &rusqlite::Row<'_>) -> rusqlite::Result<AgentDigestRow> {
     // Malformed persisted values fail closed with a fixed public error, not a partial query result.
     let invalid = || rusqlite::Error::InvalidQuery;
-    let source = match r.get::<_, i64>(1)? { 0 => Source::Claude, 1 => Source::Codex, 2 => Source::Terminal, 3 => Source::Pi, 4 => Source::OpenCode, _ => return Err(invalid()) };
+    let source = match r.get::<_, i64>(1)? { 0 => Source::Claude, 1 => Source::Codex, 2 => Source::Terminal, 3 => Source::Pi, 4 => Source::OpenCode, 5 => Source::Agy, _ => return Err(invalid()) };
     let confidence = match r.get::<_, i64>(12)? { 0 => Confidence::Unknown, 1 => Confidence::Structured, 2 => Confidence::TerminalPattern, _ => return Err(invalid()) };
     let actor: String = r.get(3)?;
     let sequence = u64::try_from(r.get::<_, i64>(5)?).map_err(|_| invalid())?;
