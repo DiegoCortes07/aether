@@ -37,6 +37,10 @@ The exact verified harness is retained at `src-tauri/tests/verification/aether_b
 
 ## Coverage is not omniscience
 
+The additive `digestCoverage` field on `source_coverage` and `agent_status` describes **last-known observed streams**, separately from the unchanged capability fields. Settings uses the read-only `digest_coverage` command to show Claude Code, Codex, Pi/Gentle Shell, OpenCode and Antigravity. Opening Settings reads the existing worker snapshot only: no transcript reads, model calls or new background polling.
+
+Each source reports `status` and `observedStreams`. Status is the most restrictive observed verdict: `unavailable`, `stalled`, `limited`, `partial`, then `complete`. No observed stream (including startup, missing worker or an unreadable snapshot) gives `status: null` / “Sin datos”, never an invented successful run. The count is observed streams, **not failures**. The map does not guarantee freshness or include every skipped/unlisted session; even `complete` applies only to the streams represented. `agent_status` scopes this coverage to its source/session/actor filters and accepts `claude`, `codex`, `pi`, `opencode` and `agy`; insufficient context budget yields an explicit unavailable coverage marker. IDs and raw reader-error messages never enter the coverage summary.
+
 `source_coverage` reports **capabilities, not live evidence**. It does not inspect private sources or claim the observer is active. Pi/Claude/Codex/Antigravity files are bounded to 16 MiB; OpenCode CLI responses to 2 MiB/five seconds and 8,192 message pages. See `gentle-transcripts.md`, `native-transcripts.md` and `opencode-transcripts.md` for filtering, scan and cursor limits. Signatures, images and known sensitive outputs may be omitted; best-effort filtering cannot guarantee detection of every secret.
 
 Hilo and World describe the captured observation window, not all retained history. Pi child observer activation/nesting is still unverified with a new live child. Retained source files remain queryable where they exist even when no new events have arrived.

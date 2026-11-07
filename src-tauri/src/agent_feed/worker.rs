@@ -47,12 +47,17 @@ impl Default for WorkerConfig {
 
 /// The running feed. `coverage` holds the snapshot of the last completed pass, so a later
 /// read-only status tool can describe what was seen without re-reading any source.
+pub type CoverageSnapshot = Arc<Mutex<Vec<(StreamKey, Coverage)>>>;
+
 pub struct FeedWorker {
     stop: Arc<AtomicBool>,
     handle: Option<JoinHandle<()>>,
-    coverage: Arc<Mutex<Vec<(StreamKey, Coverage)>>>,
+    coverage: CoverageSnapshot,
 }
 impl FeedWorker {
+    /// Shared last-known coverage only; does not expose or restart the reader/thread.
+    pub fn coverage_snapshot(&self) -> CoverageSnapshot { self.coverage.clone() }
+
     /// Asks the thread to finish. Safe to call repeatedly and from any thread.
     pub fn stop(&self) { self.stop.store(true, Ordering::SeqCst); }
 

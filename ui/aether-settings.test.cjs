@@ -23,6 +23,31 @@ const el = (tag, cls, text) => { const n = new Node(tag); n.className = cls || '
 const fire = (n, name) => (n.handlers[name] || []).map((fn) => fn({ target: n }));
 const settle = async () => { for (let i = 0; i < 6; i++) await new Promise((r) => setImmediate(r)); };
 
+test('digest coverage lists five harnesses and never interprets missing coverage as success', async () => {
+  const sources = ['claude', 'codex', 'pi', 'opencode', 'agy'].map((source, i) => ({ source,
+    status: ['complete', 'partial', 'limited', 'stalled', 'unavailable'][i], observedStreams: 1 }));
+  const app = start({ handlers: { digest_coverage: () => ({ sources }) } });
+  assert.equal(app.named('digest_coverage').length, 0);
+  await app.open();
+  const rows = app.node.findAll('ae-digest-cov-row');
+  assert.equal(rows.length, 5);
+  for (const [i, label] of ['Completo', 'Parcial', 'Limitado', 'Atascado', 'No disponible'].entries()) {
+    assert.match(rows[i].textContent, new RegExp(label));
+  }
+  assert.match(rows[2].textContent, /Pi/);
+  assert.match(app.node.find('ae-digest-coverage').textContent, /no equivale a cero fallos/);
+});
+test('digest coverage failure and malformed payload remain unknown and hide raw errors', async () => {
+  for (const handler of [() => null, () => { throw Error('private-secret'); },
+    () => ({ sources: [{ source: 'pi', status: '<img onerror=bad>', observedStreams: -3 }] })]) {
+    const app = start({ handlers: { digest_coverage: handler } }); await app.open();
+    const section = app.node.find('ae-digest-coverage');
+    assert.ok(section);assert.equal(app.node.findAll('ae-digest-cov-row').length, 5);
+    assert.match(section.textContent, /Sin datos/);
+    assert.doesNotMatch(section.textContent, /private-secret|<img|\b-3\b/);
+  }
+});
+
 const KEYS = Settings.AUTONOMY.map(([k]) => k);
 const AUDIT = [
   { actionKind: 'term_kill', executionStatus: 'rejected', approvedByUser: false, targetSession: 't-gs1', payload: '', timestamp: 1700000200000 },
