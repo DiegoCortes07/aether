@@ -1,5 +1,5 @@
 //! Pi (Gentle Shell) as a feed source: a read adapter over `pi_transcript::TranscriptStore`, which
-//! already filters and masks. Pi children are sessions of their own, so a stream never has an actor.
+//! filters and masks through bounded incremental feed checkpoints. Pi children are sessions of their own, so a stream never has an actor.
 use super::schedule::{SessionLister, Source};
 use super::{misaligned_prefix, PageReader, UNSUPPORTED_SOURCE};
 use crate::pi_transcript::{Cursor, Page, TranscriptStore, READ_LIMIT_ERROR};
@@ -50,7 +50,7 @@ impl PageReader for PiSource {
     fn read(&self, session_id: &str, actor_id: Option<&str>, cursor: Option<Value>, page_chars: usize) -> Result<Value, String> {
         if actor_id.is_some() { return Err(ACTOR_REFUSED.into()); }
         let cursor = cursor.map(|raw| decode(session_id, &raw)).transpose()?;
-        let page = match self.store.read(session_id, cursor.clone(), page_chars) {
+        let page = match self.store.read_feed(session_id, cursor.clone(), page_chars) {
             Ok(page) => page_json(session_id, page),
             Err(error) if error == READ_LIMIT_ERROR => return Ok(limited_page(session_id)),
             Err(error) => return Err(error),
@@ -59,7 +59,7 @@ impl PageReader for PiSource {
         // Same realignment as the native reader: pages are cut at character offsets, so re-read with
         // the line-aligned length to get a `next` cursor that sits on a line boundary. Any doubt keeps
         // the original page, which `feed_once` already handles.
-        match self.store.read(session_id, cursor, aligned.chars).map(|again| page_json(session_id, again)) {
+        match self.store.read_feed(session_id, cursor, aligned.chars).map(|again| page_json(session_id, again)) {
             Ok(again) if again["state"] == "available" && again["eof"] == false && again["next"].is_object()
                 && again["content"].as_str() == Some(aligned.text) => Ok(again),
             _ => Ok(page),

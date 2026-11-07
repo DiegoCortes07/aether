@@ -238,3 +238,92 @@ fn read_cost_of_the_largest_child_size() {
     println!("PI_MEASURE bytes={TARGET} filtered_bytes={chars} pairs={n} pages={pages} max_page_ms={} total_ms={}", max.as_millis(), total.as_millis());
     std::fs::remove_dir_all(root).unwrap();
 }
+
+mod p31b_verifier {
+    use super::*;
+    use serde_json::json;
+    const STALE: &str = "invalid or stale cursor";
+    fn read(s: &TranscriptStore, c: Option<Cursor>, n: usize) -> Result<Page,String> {
+        s.read_feed("probe", c, n)
+    }
+    fn seed() -> (PathBuf,PathBuf,String) {
+        let (root,path)=fixture();
+        let text=[
+            json!({"type":"session","id":"probe"}),
+            json!({"type":"message","message":{"role":"assistant","content":[{"type":"toolCall","id":"private-call","name":"read","arguments":{"path":".env"}},{"type":"text","text":"á🦀 ordinary ".repeat(40)}]}}),
+            json!({"type":"message","message":{"role":"toolResult","toolCallId":"private-call","content":"private-body-marker"}}),
+            json!({"type":"message","message":{"role":"user","content":"password=firstsecret"}}),
+            json!({"type":"custom","content":"tail ".repeat(80)})
+        ].iter().map(|v|format!("{v}\n")).collect::<String>();
+        fs::write(&path,&text).unwrap(); (root,path,text)
+    }
+    #[test]
+    fn feed_incremental_verifier_compatibility_and_tails() {
+        let (root,path,text)=seed();
+        let store=TranscriptStore::new(vec![root.clone()]);
+        let mut joined=String::new(); let mut cursor=None;
+        for n in [1,17,128,16384] {
+            let actual=read(&store,cursor.clone(),n).unwrap();
+            let expected=store.read("probe",cursor.clone(),n).unwrap();
+            assert_eq!(serde_json::to_value(&actual).unwrap(),serde_json::to_value(&expected).unwrap());
+            let cold=TranscriptStore::new(vec![root.clone()]);
+            assert_eq!(read(&cold,cursor.clone(),n).unwrap().content,expected.content);
+            joined.push_str(&actual.content); cursor=actual.next;
+            if actual.eof { break; }
+        }
+        assert!(!joined.contains("private-body-marker"));
+        assert!(joined.contains("sensitive tool result withheld"));
+        assert!(!joined.contains("firstsecret"));
+        println!("COMPAT_HASH={}",hash(&joined));
+        fs::write(&path,format!("{text}{{\"type\":" )).unwrap();
+        let first=read(&store,None,17).unwrap();
+        fs::write(&path,format!("{text}{}\n",json!({"type":"custom","content":"completed á🦀"}))).unwrap();
+        let mut out=first.content; let mut c=first.next;
+        while let Some(next)=c { let p=read(&store,Some(next),128).unwrap();out.push_str(&p.content);c=p.next; }
+        assert!(out.contains("completed á🦀"));
+        let before=hash(&fs::read_to_string(&path).unwrap());
+        for (id,n) in [("../probe",128),("probe",0),("probe",16385)] {
+            assert_eq!(store.read_feed(id,None,n).unwrap_err(),"invalid session id or page size");
+            assert_eq!(before,hash(&fs::read_to_string(&path).unwrap()));
+        }
+        fs::write(&path,format!("{text}{{\"type\":" )).unwrap();
+        let all=read(&store,None,16384).unwrap();
+        assert_eq!(all.warnings,vec!["incomplete final record"]); assert!(all.eof);
+        fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn feed_incremental_verifier_raw_integrity_and_guards() {
+        let (root,path,text)=seed();let s=TranscriptStore::new(vec![root.clone()]);
+        let cursor=read(&s,None,1000).unwrap().next.unwrap();
+        // The consumed secret is changed but its sanitized representation is identical.
+        fs::write(&path,text.replace("firstsecret","othersecret")).unwrap();
+        let before=hash(&fs::read_to_string(&path).unwrap());
+        let raw=read(&s,Some(cursor.clone()),17);
+        assert_eq!(raw.unwrap_err(),STALE);
+        assert_eq!(before,hash(&fs::read_to_string(&path).unwrap()));
+        fs::write(&path,&text).unwrap();fs::write(root.join("duplicate.jsonl"),&text).unwrap();
+        let before=hash(&fs::read_to_string(&path).unwrap());
+        assert_eq!(read(&s,Some(cursor.clone()),17).unwrap_err(),"duplicate session id");
+        assert_eq!(before,hash(&fs::read_to_string(&path).unwrap()));
+        fs::remove_file(root.join("duplicate.jsonl")).unwrap();
+        fs::write(&path,"{\"type\":\"session\",\"id\":\"probe\"}\n").unwrap();
+        let before=hash(&fs::read_to_string(&path).unwrap());
+        assert_eq!(read(&s,Some(cursor),17).unwrap_err(),STALE);
+        assert_eq!(before,hash(&fs::read_to_string(&path).unwrap()));
+        fs::remove_dir_all(root).unwrap();
+    }
+    #[cfg(windows)]
+    #[test]
+    fn feed_incremental_verifier_warm_root_junction_is_refused() {
+        let (root,path,_)=seed(); let s=TranscriptStore::new(vec![root.clone()]);
+        let c=read(&s,None,17).unwrap().next;
+        let moved=root.with_extension("moved");fs::rename(&root,&moved).unwrap();
+        let result=std::process::Command::new("cmd").args(["/D","/C","mklink","/J"])
+            .arg(&root).arg(&moved).output().unwrap();assert!(result.status.success());
+        let moved_file=moved.join(path.file_name().unwrap());
+        let before=hash(&fs::read_to_string(&moved_file).unwrap());
+        assert_eq!(read(&s,c,17).unwrap_err(),"session not found");
+        assert_eq!(before,hash(&fs::read_to_string(&moved_file).unwrap()));
+        fs::remove_dir(&root).unwrap();fs::remove_dir_all(moved).unwrap();
+    }
+}

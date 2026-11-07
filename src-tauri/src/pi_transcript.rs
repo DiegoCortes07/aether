@@ -35,7 +35,14 @@ mod decimal_u64 {
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Page { pub content: String, pub next: Option<Cursor>, pub eof: bool, pub warnings: Vec<String> }
 
-pub struct TranscriptStore { roots: Vec<PathBuf> }
+mod incremental;
+
+pub struct TranscriptStore {
+    roots: Vec<PathBuf>,
+    feed_cache: std::sync::Mutex<incremental::Cache>,
+    #[cfg(test)]
+    parsed_records: std::sync::atomic::AtomicUsize,
+}
 
 /// Retained-source identifier guard; never accepts a filesystem path.
 pub fn safe_id(id: &str) -> bool {
@@ -78,7 +85,14 @@ pub fn lexical(path: &Path) -> PathBuf {
 }
 
 impl TranscriptStore {
-    pub fn new(roots: Vec<PathBuf>) -> Self { Self { roots } }
+    pub fn new(roots: Vec<PathBuf>) -> Self {
+        Self { roots, feed_cache: std::sync::Mutex::new(incremental::Cache::default()),
+            #[cfg(test)] parsed_records: std::sync::atomic::AtomicUsize::new(0) }
+    }
+    /// Feed-specific entry point; the public UI reader remains independently usable.
+    pub(crate) fn read_feed(&self, id: &str, cursor: Option<Cursor>, page_chars: usize) -> Result<Page, String> {
+        incremental::read(self, id, cursor, page_chars)
+    }
     pub fn default_roots() -> Self { Self::new(crate::pi_watcher::default_roots()) }
     fn files(&self) -> Result<Vec<PathBuf>, String> {
         let mut result = Vec::new();
@@ -146,6 +160,8 @@ impl TranscriptStore {
             line.clear();
             if reader.read_until(b'\n', &mut line).map_err(|e| e.to_string())? == 0 { break; }
             if line.last() != Some(&b'\n') { warnings.push("incomplete final record".into()); break; }
+            #[cfg(test)]
+            self.parsed_records.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let v: Value = serde_json::from_slice(&line).map_err(|_| "malformed JSONL record")?;
             if v["type"] == "session" { continue; }
             let msg = &v["message"];
@@ -230,3 +246,5 @@ pub fn sanitize(v: &Value) -> Value {
 }
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod incremental_tests;
