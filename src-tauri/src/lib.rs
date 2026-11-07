@@ -526,6 +526,12 @@ fn notify_coverage() -> Vec<notify::Coverage> {
     notify::coverage()
 }
 
+/// Last-known observed digest streams, not capability or a claim of complete history.
+#[tauri::command]
+fn digest_coverage(state: tauri::State<AppState>) -> serde_json::Value {
+    state.aether.digest_coverage()
+}
+
 /// Saves the notification choice (audited, per hour clamped to 1..60) and applies it right away.
 #[tauri::command]
 fn notify_set(settings: persistence::NotifySettings, state: tauri::State<AppState>) -> Result<persistence::NotifySettings, String> {
@@ -827,6 +833,7 @@ pub fn run() {
             let aether = aether::Aether::new(assistant.clone(), monitor.clone(), Arc::new(move |event: &aether::AetherEvent| {
                 let _ = aether_handle.emit("aether://event", event);
             }));
+            if let Some(feed) = &native.feed { aether.set_feed_coverage(feed.coverage_snapshot()); }
             {
                 let quota_usage = usage.clone();
                 let quota_status = claude_usage_status.clone();
@@ -952,6 +959,7 @@ pub fn run() {
             notify_get,
             notify_set,
             notify_coverage,
+            digest_coverage,
             away_summary_get,
             away_seen,
             ledger_mark,

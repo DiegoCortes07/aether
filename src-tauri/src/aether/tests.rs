@@ -197,6 +197,55 @@ fn retained_pages_preserve_budget_and_native_list_continuations() {
 }
 
 #[test]
+fn coverage_digest_preserves_last_failure_contract() {
+    let r=rig(&[r#"{"say":"ok"}"#],none());
+    let value=evidence(&r,"last_failure",serde_json::json!({"source":"claude"}));
+    assert!(value.get("digestCoverage").is_none());
+    for source in ["pi","opencode","agy"] {
+        let value=evidence(&r,"last_failure",serde_json::json!({"source":source}));
+        assert_eq!(value["state"],"refused");
+        assert_eq!(value["reason"],"source must be claude or codex");
+    }
+}
+#[test]
+fn coverage_digest_is_additive_and_empty_is_unknown_not_success() {
+    let r=rig(&[r#"{"say":"ok"}"#],none());
+    let data=evidence(&r,"source_coverage",serde_json::json!({}));
+    assert_eq!(data["scope"],"capabilities_not_live_evidence");
+    assert_eq!(data["sources"].as_array().unwrap().len(),5);
+    let sources=data["digestCoverage"]["sources"].as_array().expect("five digest sources");
+    assert_eq!(sources.len(),5);
+    assert!(sources.iter().all(|v|v["status"].is_null() && v["observedStreams"]==0));
+    assert!(data["digestCoverage"]["note"].as_str().unwrap().contains("no equivale a cero fallos"));
+}
+#[test]
+fn coverage_digest_states_are_scoped_and_never_echo_stream_ids_or_errors() {
+    use crate::agent_feed::{Coverage, schedule::StreamKey};
+    let r=rig(&[r#"{"say":"ok"}"#],none());
+    let cases=[(Source::Claude,"claude",Coverage::Complete,"complete"),
+        (Source::Codex,"codex",Coverage::Partial,"partial"),(Source::Pi,"pi",Coverage::Limited,"limited"),
+        (Source::OpenCode,"opencode",Coverage::Stalled,"stalled"),
+        (Source::Agy,"agy",Coverage::Unavailable("private diagnostic"),"unavailable")];
+    let snapshot=Arc::new(Mutex::new(cases.iter().map(|(source,_,coverage,_)|
+        (StreamKey{source:*source,session_id:"private-session".into(),actor_id:None},*coverage)).collect()));
+    *r.aether.feed_coverage.lock().unwrap()=Some(snapshot.clone());
+    let full=evidence(&r,"source_coverage",serde_json::json!({}));
+    assert!(!full.to_string().contains("private"));
+    for (_,source,_,status) in cases {
+        let value=evidence(&r,"agent_status",serde_json::json!({"source":source}));
+        assert_eq!(value["state"],"derived_evidence");
+        assert_eq!(value["rows"],serde_json::json!([]));
+        let sources=value["digestCoverage"]["sources"].as_array().expect("scoped coverage");
+        assert_eq!(sources.len(),1);assert_eq!(sources[0]["source"],source);
+        assert_eq!(sources[0]["status"],status);assert_eq!(sources[0]["observedStreams"],1);
+    }
+    snapshot.lock().unwrap().push((StreamKey{source:Source::Claude,session_id:"other".into(),actor_id:None},Coverage::Limited));
+    let mixed=evidence(&r,"agent_status",serde_json::json!({"source":"claude"}));
+    assert_eq!(mixed["digestCoverage"]["sources"][0]["status"],"limited");
+    let unknown=evidence(&r,"agent_status",serde_json::json!({"source":"claude","sessionId":"unobserved"}));
+    assert!(unknown["digestCoverage"]["sources"][0]["status"].is_null());
+}
+#[test]
 fn coverage_distinguishes_capability_from_evidence_and_preserves_legacy_pi() {
     let r=rig(&[r#"{"say":"ok"}"#],none());
     std::fs::write(r.folder.join("pi.jsonl"),"{\"type\":\"session\",\"id\":\"legacy-pi\"}\n{\"type\":\"message\",\"id\":\"e1\",\"message\":{\"role\":\"user\",\"content\":\"legacy\"}}\n").unwrap();

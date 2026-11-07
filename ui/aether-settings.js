@@ -188,6 +188,12 @@
       u.covStatus = el('small', 'ae-hint ae-notify-cov-status'); u.covStatus.setAttribute('aria-live', 'polite');
       u.covList = el('div', 'ae-notify-coverage');
       notif.append(onRow, perRow, u.notifyStatus, el('small', 'ae-hint', 'Qué avisa cada agente:'), u.covList, u.covStatus);
+      const digest = el('div', 'ae-digest-coverage');
+      u.digestList = el('div', 'ae-digest-cov-list'); u.digestList.setAttribute('aria-live', 'polite');
+      digest.append(el('h3', '', 'Cobertura del digest'), u.digestList,
+        el('small', 'ae-hint', 'Última cobertura de los flujos observados; no garantiza todas las sesiones ni su frescura. Sin datos no equivale a cero fallos.'));
+      notif.append(digest);
+      renderDigest(null);
 
       const util = el('div', 'ae-set');
       u.ledger = el('div', 'ae-ledger-count'); u.ledger.setAttribute('aria-live', 'polite');
@@ -347,6 +353,28 @@
         u.covList.replaceChildren();
         u.covStatus.textContent = 'No se pudo leer qué avisos da cada agente.';
       }
+    }
+
+    // Digest evidence is separate from notification capabilities. Never render provider text.
+    function renderDigest(value) {
+      const sources = arr(value && value.sources);
+      const labels = { complete: 'Completo', partial: 'Parcial', limited: 'Limitado', stalled: 'Atascado', unavailable: 'No disponible' };
+      const harnesses = [['claude', 'Claude Code'], ['codex', 'Codex'], ['pi', 'Pi / Gentle Shell'], ['opencode', 'OpenCode'], ['agy', 'Antigravity']];
+      u.digestList.replaceChildren(...harnesses.map(([source, name]) => {
+        const row = sources.find((r) => r && r.source === source);
+        const known = row && typeof row.status === 'string' && Object.hasOwn(labels, row.status) && Number.isSafeInteger(row.observedStreams) && row.observedStreams > 0;
+        const text = known ? `${labels[row.status]} · ${row.observedStreams} flujos observados` : 'Sin datos · sin cobertura observada';
+        return el('div', 'ae-digest-cov-row', `${name}: ${text}`);
+      }));
+    }
+    let digestLoad = 0;
+    async function loadDigestCoverage() {
+      const my = ++digestLoad;
+      renderDigest(null);
+      try {
+        const value = await call('digest_coverage');
+        if (my === digestLoad) renderDigest(value);
+      } catch (_) { if (my === digestLoad) renderDigest(null); }
     }
 
     // ---- ledger: how many times the user said «Me sirvió»; Rust counts, this only words it -------------------
@@ -677,7 +705,7 @@
         if (!s.built) build();
         const open = typeof on === 'boolean' ? on : u.node.hidden;
         u.node.hidden = !open;
-        if (open) { loadAutonomy(); loadMemProjects(); u.vpStatus.textContent = ''; loadVerify(); renderNotes(); refreshAudit(); loadDsKey(); loadEngine(); loadResidency(); loadNotify(); loadCoverage(); loadLedger(); }
+        if (open) { loadAutonomy(); loadMemProjects(); u.vpStatus.textContent = ''; loadVerify(); renderNotes(); refreshAudit(); loadDsKey(); loadEngine(); loadResidency(); loadNotify(); loadCoverage(); loadDigestCoverage(); loadLedger(); }
         return open;
       },
       refreshNotes: renderNotes,
