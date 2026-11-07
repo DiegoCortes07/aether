@@ -90,7 +90,7 @@ fn rig_with(provider: Arc<dyn Provider>, seq: Arc<Seq>, settings: AutonomySettin
 
 /// `rig_with`, plus whatever the test wants the store to already hold (the second argument is the project folder).
 fn rig_events(provider: Arc<dyn Provider>, seq: Arc<Seq>, settings: AutonomySettings, more: impl FnOnce(&EventStore, &str)) -> Rig {
-    let folder = std::env::temp_dir().join(format!("agent-radar-aether-test-{}", uuid::Uuid::new_v4()));
+    let folder = std::env::current_dir().unwrap().join(".tmp").join(format!("agent-radar-aether-test-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&folder).unwrap();
     std::fs::write(folder.join("notes.md"), "FOUND_ME in the notes\n").unwrap();
     let cwd = folder.to_string_lossy().into_owned();
@@ -196,6 +196,142 @@ fn retained_pages_preserve_budget_and_native_list_continuations() {
     let record:serde_json::Value=serde_json::from_str(&text).unwrap();assert_eq!(record["message"]["content"],"é🦀".repeat(2000));
 }
 
+struct OutsideReadFixture(std::path::PathBuf);
+impl OutsideReadFixture {
+    fn new() -> Self {
+        let path=std::env::current_dir().unwrap().join(".tmp").join(format!("outside-read-{}",uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&path).unwrap();Self(path)
+    }
+    fn write(&self, relative: &str) -> std::path::PathBuf {
+        let path=self.0.join(relative);std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path,"OUTSIDE_LOCAL_MARKER api_key=sk-syntheticCredential987654321").unwrap();path
+    }
+}
+impl Drop for OutsideReadFixture {fn drop(&mut self){let _=std::fs::remove_dir_all(&self.0);}}
+fn local_read(r: &Rig,args: serde_json::Value) -> String {local_tool(r,"read_file",args)}
+fn local_tool(r: &Rig,tool: &str,args: serde_json::Value) -> String {
+    match r.aether.run_tool(&Call{tool:tool.into(),args},12000) {ToolOutcome::Result(text)=>text,_=>panic!("read-only result required")}
+}
+#[test]
+fn read_anywhere_reads_outside_known_projects_with_masking_and_class_only_audit() {
+    let r=rig(&[r#"{"say":"ok"}"#],none());let fixture=OutsideReadFixture::new();let file=fixture.write("note.txt");
+    let before=std::fs::read(&file).unwrap();
+    let audit_before=r.memory.audit_list(100);
+    for args in [serde_json::json!({"path":file}),serde_json::json!({"folder":fixture.0,"path":"note.txt"})] {
+        let text=local_read(&r,args);assert!(text.contains("OUTSIDE_LOCAL_MARKER"),"{text}");
+        assert!(!text.contains("sk-synthetic"));
+    }
+    let rows=r.memory.audit_list(100);assert_eq!(rows.len(),audit_before.len()+2);
+    let rows=rows.into_iter().filter(|row|!audit_before.iter().any(|old|old.id==row.id));
+    for row in rows {
+        assert_eq!(row.action_kind,"read_outside_project");assert_eq!(row.target_session.as_deref(),Some("local_file"));
+        assert!(row.payload.is_empty());assert_eq!(row.execution_status,"ok");assert!(!row.approved_by_user);
+    }
+    let read_count:u64=r.events.lock().unwrap().iter().map(|event|serde_json::to_value(event).unwrap())
+        .filter(|event|event["type"]=="outsideRead").map(|event|event["count"].as_u64().unwrap()).sum();
+    assert_eq!(read_count,2);assert_eq!(std::fs::read(file).unwrap(),before);
+}
+#[test]
+fn read_anywhere_denies_secret_and_ambiguous_paths_without_audit_or_content() {
+    let r=rig(&[r#"{"say":"ok"}"#],none());let fixture=OutsideReadFixture::new();
+    let audit_before=serde_json::to_value(r.memory.audit_list(100)).unwrap();
+    for relative in [".ssh/payload.txt",".gemini/payload.txt",".codex/payload.txt",".gentle-shell/payload.txt",
+        ".local/share/opencode/payload.txt","appdata/payload.txt","auth.json",".netrc"] {
+        let file=fixture.write(relative);let before=std::fs::read(&file).unwrap();
+        let text=local_read(&r,serde_json::json!({"path":file}));assert!(!text.contains("OUTSIDE_LOCAL_MARKER"));
+        assert!(text.contains("refused"));assert_eq!(std::fs::read(file).unwrap(),before);
+    }
+    for path in ["//server/share/file.txt","C:foo:stream","../outside.txt","note.txt:stream",".ssh./payload.txt",".ssh /payload.txt"] {
+        let text=local_read(&r,serde_json::json!({"folder":fixture.0,"path":path}));
+        assert!(text.contains("refused"));assert!(!text.contains("OUTSIDE_LOCAL_MARKER"));
+    }
+    assert_eq!(serde_json::to_value(r.memory.audit_list(100)).unwrap(),audit_before,"rejected paths never reach audit/read execution");
+    assert!(!r.events.lock().unwrap().iter().any(|event|serde_json::to_value(event).unwrap()["type"]=="outsideRead"));
+}
+#[test]
+fn read_anywhere_keeps_known_lookup_audit_and_counts_search_files_not_directories() {
+    let r=rig(&[r#"{"say":"ok"}"#],none());let before=r.memory.audit_list(100).len();
+    assert!(local_read(&r,serde_json::json!({"folder":r.folder,"path":"notes.md"})).contains("FOUND_ME"));
+    assert_eq!(r.memory.audit_list(100).len(),before+1,"existing known-project lookup remains audited");
+    assert_eq!(r.memory.audit_list(1)[0].action_kind,"lookup");
+    let fixture=OutsideReadFixture::new();fixture.write("a.txt");fixture.write("b.txt");fixture.write(".ssh/hidden.txt");
+    std::fs::write(fixture.0.join("binary.bin"),b"OUTSIDE_LOCAL_MARKER\0").unwrap();
+    let listing=local_tool(&r,"list_dir",serde_json::json!({"folder":fixture.0}));
+    assert!(listing.contains("a.txt")&&listing.contains("b.txt"));assert!(!listing.contains(".ssh"));
+    let search=local_tool(&r,"search",serde_json::json!({"folder":fixture.0,"pattern":"OUTSIDE_LOCAL_MARKER"}));
+    assert!(search.contains("a.txt:1:")&&search.contains("b.txt:1:"));assert!(!search.contains("hidden.txt")&&!search.contains("sk-synthetic"));
+    let rows=r.memory.audit_list(100);let external:Vec<_>=rows.iter().filter(|row|row.action_kind=="read_outside_project").collect();
+    assert_eq!(external.iter().filter(|row|row.target_session.as_deref()==Some("local_file")).count(),3);
+    assert_eq!(external.iter().filter(|row|row.target_session.as_deref()==Some("local_directory")).count(),2);
+    assert!(external.iter().all(|row|row.payload.is_empty()));
+    let count:u64=r.events.lock().unwrap().iter().map(|event|serde_json::to_value(event).unwrap()).filter(|v|v["type"]=="outsideRead").map(|v|v["count"].as_u64().unwrap()).sum();
+    assert_eq!(count,3,"two text files and one binary were read; directory metadata is not a file read");
+    assert!(r.host.log.lock().unwrap().is_empty());
+}
+#[test]
+fn read_anywhere_accepts_broad_bases_without_reading_unowned_documents() {
+    let r=rig(&[r#"{"say":"ok"}"#],none());let fixture=OutsideReadFixture::new();let file=fixture.write("note.txt");
+    let root:std::path::PathBuf=file.components().take(if cfg!(windows){2}else{1}).collect();
+    let mut bases=vec![root];
+    if let Some(home)=std::env::var_os("USERPROFILE").or_else(||std::env::var_os("HOME")) {
+        let home=std::path::PathBuf::from(home);
+        if file.starts_with(&home) {bases.push(home);} else {eprintln!("home-base case unavailable: owned fixture is not under the profile");}
+    }
+    for base in bases {let relative=file.strip_prefix(&base).unwrap();
+        assert!(local_read(&r,serde_json::json!({"folder":base,"path":relative})).contains("OUTSIDE_LOCAL_MARKER"));}
+}
+#[test]
+fn read_anywhere_refuses_external_content_without_an_audit_store() {
+    let fixture=OutsideReadFixture::new();let file=fixture.write("note.txt");
+    let seq=Arc::new(Seq{replies:Mutex::new(VecDeque::new()),prompts:Mutex::new(vec![])});
+    let assistant=Arc::new(Assistant::new(Arc::new(EventStore::new(1)),seq,None,Limits::default()));
+    let events=Arc::new(Mutex::new(Vec::new()));let sink=events.clone();
+    let aether=Aether::new(assistant,Arc::new(Monitor::new(Arc::new(|_|{}))),Arc::new(move|e:&AetherEvent|sink.lock().unwrap().push(e.clone())));
+    for (tool,args) in [("read_file",serde_json::json!({"path":file})),("list_dir",serde_json::json!({"folder":fixture.0})),("search",serde_json::json!({"folder":fixture.0,"pattern":"OUTSIDE_LOCAL_MARKER"}))] {
+        match aether.run_tool(&Call{tool:tool.into(),args},12000) {ToolOutcome::Result(text)=>{assert!(text.contains("refused: auditoría no disponible"));assert!(!text.contains("OUTSIDE_LOCAL_MARKER"));},_=>panic!("no actions")}
+    }
+    assert!(!events.lock().unwrap().iter().any(|event|serde_json::to_value(event).unwrap()["type"]=="outsideRead"));
+}
+#[cfg(windows)]
+#[test]
+fn read_anywhere_rejects_junctions_short_secret_aliases_and_device_prefixes() {
+    use std::os::windows::ffi::{OsStrExt,OsStringExt};
+    struct Junction(std::path::PathBuf);impl Drop for Junction {fn drop(&mut self){let _=std::fs::remove_dir(&self.0);}}
+    let r=rig(&[r#"{"say":"ok"}"#],none());let fixture=OutsideReadFixture::new();
+    let audit_before=serde_json::to_value(r.memory.audit_list(100)).unwrap();
+    let secret=fixture.write(".ssh/note.txt");let safe=fixture.write("safe/note.txt");
+    let mut links=Vec::new();
+    for (name,target) in [("innocuous",secret.parent().unwrap()),(".codex",safe.parent().unwrap())] {
+        let alias=fixture.0.join(name);
+        let status=std::process::Command::new("cmd").args(["/D","/C","mklink","/J"]).arg(&alias).arg(target).output().unwrap();
+        assert!(status.status.success(),"junction setup: {}",String::from_utf8_lossy(&status.stderr));links.push(Junction(alias.clone()));
+        let text=local_read(&r,serde_json::json!({"path":alias.join("note.txt")}));assert!(text.contains("refused"));assert!(!text.contains("OUTSIDE_LOCAL_MARKER"));
+    }
+    let file=fixture.write(".gentle-shell/note.txt");
+    #[link(name="kernel32")]
+    unsafe extern "system" {fn GetShortPathNameW(long:*const u16,short:*mut u16,len:u32)->u32;}
+    let wide:Vec<u16>=file.as_os_str().encode_wide().chain(Some(0)).collect();let mut buffer=vec![0u16;32768];
+    let n=unsafe{GetShortPathNameW(wide.as_ptr(),buffer.as_mut_ptr(),buffer.len() as u32)} as usize;
+    assert!(n>0 && n<buffer.len());let short=std::path::PathBuf::from(std::ffi::OsString::from_wide(&buffer[..n]));
+    if short.to_string_lossy().to_lowercase().contains(".gentle-shell") {eprintln!("protected-component 8.3 alias unavailable on this volume");}
+    assert!(local_read(&r,serde_json::json!({"path":short})).contains("refused"));
+    assert!(local_read(&r,serde_json::json!({"path":safe.canonicalize().unwrap()})).contains("refused"));
+    assert_eq!(serde_json::to_value(r.memory.audit_list(100)).unwrap(),audit_before);
+    assert_eq!(std::fs::read_to_string(secret).unwrap(),"OUTSIDE_LOCAL_MARKER api_key=sk-syntheticCredential987654321");
+    drop(links);
+}
+#[test]
+fn catalogue_never_combines_unconfined_reads_with_free_text_web() {
+    let catalogue:String=RULES.chars().filter(|c|!c.is_whitespace()).collect();
+    assert!(catalogue.contains("\"tool\":\"read_file\""));
+    for tool in ["web_fetch","web_search"] {
+        assert!(!catalogue.contains(&format!("\"tool\":\"{tool}\"")));
+        let r=rig(&[r#"{"say":"ok"}"#],none());
+        match r.aether.run_tool(&Call{tool:tool.into(),args:serde_json::json!({})},12000) {
+            ToolOutcome::Result(text)=>assert!(text.starts_with("refused: unknown tool")),_=>panic!("web must be absent"),
+        }
+    }
+}
 #[test]
 fn project_card_tool_is_on_demand_cached_and_invalidates_manifests() {
     let r=rig(&[r#"{"say":"ok"}"#],none());

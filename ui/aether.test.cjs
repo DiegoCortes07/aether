@@ -190,6 +190,18 @@ test('typing a sentence and pressing Enter sends it as is, shows it, and locks t
   assert.equal(t.named('aether_say').length, 1, 'empty input sends nothing');
 });
 
+test('outside reads are counted visibly per turn, never as tool totals or raw paths', async () => {
+  const t = view(); await t.mount(); await t.type('primera consulta');
+  t.v.onEvent({ type: 'outsideRead', count: 2 });
+  t.v.onEvent({ type: 'outsideRead', count: 1 });
+  assert.deepEqual(t.all('ae-outside-read').map(n => n.textContent), ['leyó 3 archivos fuera de tus proyectos']);
+  await t.type('segunda consulta');
+  t.v.onEvent({ type: 'outsideRead', count: 1 });
+  for (const count of ['2', -1, 0, 1.5, '<img>']) t.v.onEvent({ type: 'outsideRead', count });
+  assert.deepEqual(t.all('ae-outside-read').map(n => n.textContent), ['leyó 3 archivos fuera de tus proyectos', 'leyó 1 archivo fuera de tus proyectos']);
+  t.v.onEvent({ type: 'cleared' }); assert.equal(t.all('ae-outside-read').length, 0);
+});
+
 test('what AETHER says, does and asks arrives as events and is written as literal text', async () => {
   const t = view();
   await t.mount();
