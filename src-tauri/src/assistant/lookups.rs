@@ -8,6 +8,8 @@
 //! * files that hold secrets (`.env`, keys, credentials, `.git`, `.ssh`...) are never listed, read or searched,
 //! * everything is cut to a size, stripped of control characters and passed through the credential masker,
 //! * every lookup is reported to the user and written to the audit log.
+pub(crate) mod local;
+
 use super::actions::{targets, Terminals, MAX_TARGETS_PUBLIC};
 use super::{clean, fmt_utc, is_network_path, norm, redact};
 use crate::persistence::Memory;

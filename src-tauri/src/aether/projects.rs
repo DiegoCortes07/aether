@@ -19,7 +19,7 @@ impl Runner for DeadlineRunner {
 }
 impl Aether {
     /// In-memory sources only; do not canonicalize, stat, or discover directories here.
-    fn known_projects(&self) -> Vec<String> {
+    pub(super) fn known_projects(&self) -> Vec<String> {
         let mut paths: BTreeSet<String> = self.roots().into_iter().collect();
         paths.extend(self.assistant.events().into_iter().filter_map(|e|e.project));
         if let Some(memory)=self.assistant.memory() { paths.extend(memory.top_projects(64).into_iter().map(|p|p.project_key)); }

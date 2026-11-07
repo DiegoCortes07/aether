@@ -83,7 +83,7 @@
     const s = {
       listening: false, rec: null, voiceTurn: false, muted: false, held: 0, mounted: false, scene: buildScene([], []),
       entity: { state: 'reposo', target: null, boost: 0, since: 0 }, busy: false, thread: [], seq: 0, loop: 0, started: now(), loaded: false, ripples: [],
-      openTurns: new Map(), openSteps: new Map(), selected: null, partyHidden: false, partySig: '', questionSession: null,
+      outsideReads: new Map(), openTurns: new Map(), openSteps: new Map(), selected: null, partyHidden: false, partySig: '', questionSession: null,
     };
     const sprites = makeSprites(deps.makeCanvas || (typeof document !== 'undefined' ? (w, h) => { const c = document.createElement('canvas'); c.width = w; c.height = h; return c; } : null));
     const ripple = () => { s.ripples.push((now() - s.started) / 1000); while (s.ripples.length > 4) s.ripples.shift(); };
@@ -106,6 +106,8 @@
     function renderThread() {
       if (!ui.thread) return;
       const list = exchanges(s.thread);
+      const keys = new Set(list.map(x => x.key));
+      for (const key of s.outsideReads.keys()) if (!keys.has(key)) s.outsideReads.delete(key);
       const lastKey = list.length ? list[list.length - 1].key : null;
       const nodes = list.map((x, i) => {
         const latest = x.key === lastKey;
@@ -120,9 +122,12 @@
           el('span', 'ae-turn-q', x.user ? preview(x.user.text, 80) : 'AETHER'));
         const meta = el('span', 'ae-turn-meta');
         meta.append(el('span', 'ae-turn-st', x.status));
+        const outside = s.outsideReads.get(x.key) || 0;
+
         if (x.steps) meta.append(el('span', 'ae-turn-steps', `${plural(x.steps, 'paso', 'pasos')}${x.failed ? ` · ${x.failed} ${x.failed === 1 ? 'falló' : 'fallaron'}` : ''}`));
         top.append(meta);
         sum.append(top);
+        if (outside) sum.append(el('span', 'ae-outside-read', `leyó ${plural(outside, 'archivo', 'archivos')} fuera de tus proyectos`));
         if (x.reply) sum.append(el('span', 'ae-turn-a', preview(x.reply, 110)));
         d.append(sum);
         const body = el('div', 'ae-turn-body');
@@ -200,6 +205,13 @@
       } else if (e.type === 'tool') {
         addMessage('aether', `${e.ok ? '✓' : '✕'} ${String(e.summary || e.tool || '')}`, e.ok ? 'tool' : 'tool-bad');
         s.entity.boost = 0.12;
+      } else if (e.type === 'outsideRead') {
+        const turn = exchanges(s.thread).at(-1);
+        if (!turn || !Number.isSafeInteger(e.count) || e.count <= 0) return;
+        const total = (s.outsideReads.get(turn.key) || 0) + e.count;
+        if (!Number.isSafeInteger(total)) return;
+        s.outsideReads.set(turn.key, total);
+        renderThread();
       } else if (e.type === 'confirm') {
         const danger = Array.isArray(e.danger) && e.danger.length;
         s.confirming = true;
