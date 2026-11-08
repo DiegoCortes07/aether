@@ -68,7 +68,8 @@ $running = Get-Process agent-radar -ErrorAction SilentlyContinue
 if ($running) {
     Write-Host "Cerrando instancia actual de agent-radar (PID: $($running.Id -join ', '))..." -ForegroundColor Yellow
     $running | Stop-Process -Force -ErrorAction SilentlyContinue
-    Start-Sleep -Milliseconds 700
+    $running | Wait-Process -Timeout 5 -ErrorAction SilentlyContinue
+    Start-Sleep -Seconds 1
 }
 
 # Guardar copia de seguridad del ejecutable anterior
