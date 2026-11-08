@@ -18,6 +18,7 @@ pub mod codex_usage;
 pub mod deepseek_balance;
 pub mod deepseek_usage;
 pub mod offline;
+pub mod observer;
 pub mod file_diff;
 pub mod codex_watcher;
 pub mod agy_usage;
@@ -55,13 +56,8 @@ use tauri::{Emitter, Manager};
 
 const RING_CAPACITY: usize = 5000;
 
-/// The single storage/emission path shared by collector and native watchers.
-pub fn event_sink(store: Arc<EventStore>, emit: collector::Sink) -> collector::Sink {
-    Arc::new(move |event| {
-        store.push(event.clone());
-        emit(event);
-    })
-}
+// Preserve the existing entry point for callers sharing the desktop event path.
+pub use observer::event_sink;
 
 struct NativeWorkers {
     agy: Arc<agy_watcher::AgyWatcher>,
@@ -764,13 +760,11 @@ pub fn run() {
             // Plan usage: Claude arrives through the collector, Codex is polled from its app-server.
             let usage = Arc::new(UsageStore::new());
             let usage_handle = app.handle().clone();
-            let usage_store = usage.clone();
-            let usage_sink: UsageSink = Arc::new(move |u: PlanUsage| {
-                usage_store.set(u.clone());
+            let usage_sink: UsageSink = observer::usage_sink(usage.clone(), Arc::new(move |u: PlanUsage| {
                 usage_notifier.on_usage(&u, collector::now_ms());
                 usage_away.on_usage(&u, collector::now_ms());
                 let _ = usage_handle.emit("usage-update", u);
-            });
+            }));
 
             let opencode_usage = Arc::new(Mutex::new(opencode_usage::Report::default()));
             let oc_store = opencode_usage.clone();

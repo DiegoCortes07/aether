@@ -1,7 +1,28 @@
-# AETHER terminal: staged engine groundwork
+# AETHER terminal: staged shared groundwork
 
-This is T5a/T5b groundwork for a future standalone terminal client. No TUI binary,
-provider modal, login command or shared observer service is delivered here.
+This is T5a/T5b engine groundwork and T6a preparatory observation extraction for a
+future standalone terminal client. No TUI binary, provider modal, login command
+or shared observer service is delivered here.
+
+## Preparatory observation seam
+
+`observer::event_sink` and `observer::usage_sink` compose the existing shared
+`EventStore` and `UsageStore` with caller-supplied callbacks. Desktop uses both;
+the root `event_sink` entry point remains available to existing callers. Assembly
+starts no collectors, threads or model calls and creates no second buffer.
+
+Each input is stored before its callback runs synchronously, unchanged and once.
+Events retain the existing bounded oldest-first ring (desktop capacity 5000).
+Usage retains the latest arrival per agent, even if its timestamp is older;
+missing usage remains absent, never a fabricated zero. Event callbacks keep their
+existing order: origin tracking, monitor, notification, away log, verification,
+scheduler, persistence, then Tauri emission. Usage callbacks retain notification,
+away log, then Tauri emission. Tauri-specific adapters stay in desktop setup.
+
+This supports S1/S13 extraction only: observation still belongs solely to desktop,
+and classification remains `assistant::session_rows`. It does not implement D2's
+persistent process, IPC, stop/join ownership or observation after UI exit. Those
+require later lifecycle and client migration work; no second observer is started.
 
 ## Saved selection versus availability
 
