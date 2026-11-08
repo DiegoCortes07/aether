@@ -1,6 +1,6 @@
 //! Explicit storage input; resolution belongs to the host, not the observer.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// An absolute path, not a permission guard or canonical singleton identity.
 /// Preserves spelling (including `..` and non-Unicode) without filesystem IO.
@@ -24,6 +24,10 @@ impl DataRoot {
             return Err(RelativeDataRoot);
         }
         Ok(Self(path))
+    }
+
+    pub(crate) fn as_path(&self) -> &Path {
+        &self.0
     }
 
     pub(crate) fn memory_path(&self) -> PathBuf {

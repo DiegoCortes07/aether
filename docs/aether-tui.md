@@ -45,6 +45,36 @@ cover legacy join equivalence and absence of constructor filesystem mutation.
 A future observer caller must inject the same resolved root; no headless default,
 root migration, endpoint/token path, singleton identity or service is delivered.
 
+## Inert observer ownership (T6c3a / U9a; S1/S4/S12 groundwork)
+
+Crate-private `Ownership::try_acquire(&DataRoot)` opens the stable `observer.lock`
+file read/write/create without truncation, then uses standard `File::try_lock`
+(exclusive, nonblocking). Building now requires Rust 1.89 or newer. The directory
+must already exist: no root discovery, directory creation or canonicalization is
+performed. `Ok(Some(Guard))` owns the private file handle; contention is `Ok(None)`;
+other open/lock IO errors propagate. Contents are never interpreted or modified.
+The handle is not cloned/exposed or unlocked early. Drop closes it without deleting
+the file; process exit also releases its OS lock without running Rust destructors.
+
+This requires advisory cooperation, not a permission/ACL or root-trust boundary.
+Windows locks can also block IO through other handles while held; content tests
+check exact bytes after release (and accept Windows error 33 while held). Ordinary
+aliases naming the same physical lock file contend; distinct roots are independent.
+Removing/replacing a locked file can defeat that identity, so cooperating callers
+must retain the stable file. No PID/staleness guessing, path hashing, case folding
+or lossy text conversion is used. The primitive is inert: desktop startup and the
+existing DB path join are unchanged. Future process assembly must acquire it before
+DB/capture startup. No daemon, token, port, authenticated transport, model path or
+complete singleton service is delivered here; S1/S4/S12 integration remains pending.
+
+Synthetic tests cover two-handle exclusion, drop/reacquire, independent roots,
+missing-root errors, unchanged contents and `child/..` aliases with an existing
+child. The ignored child-fixture test is explicitly run by the cross-process test:
+it signals readiness while holding the lock, waits for stdin EOF and calls
+`process::exit(0)` without Drop. Parent observes contention before requesting exit,
+then reacquires after exit. Readiness/exit have deadlines; cleanup targets only the
+owned child. UUID fixture data remains under the ignored build tree.
+
 ## Shared observation state (T6c2b3; S1/S4/S12/S18 groundwork)
 
 Desktop uses Tauri-free `observer::state::State::new` with the existing EventStore,

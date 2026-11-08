@@ -8,6 +8,7 @@ pub(crate) mod backend;
 pub(crate) mod capture;
 pub(crate) mod state;
 pub(crate) mod data_root;
+pub(crate) mod ownership;
 
 use crate::collector::Sink;
 use crate::store::EventStore;
