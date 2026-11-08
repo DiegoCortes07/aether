@@ -698,3 +698,97 @@ fn agent_feed_native_reader_adapter_never_reads_pi_through_the_native_store() {
     assert!(rows(&m).is_empty());
     std::fs::remove_dir_all(root).unwrap();
 }
+
+// --- Pi: the ~129 KB `system` record at the head of every Gentle Shell session. ---
+
+const PI_SYSTEM_SESSION: &str = "0198a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b";
+
+fn pi_system_store(extra_pairs: usize) -> (std::path::PathBuf, std::sync::Arc<crate::pi_transcript::TranscriptStore>) {
+    let root = std::env::temp_dir().join(format!("agent-feed-pi-system-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(root.join("sessions")).unwrap();
+    let sections: serde_json::Map<String, Value> = (0..30).map(|n| (format!("section-{n}"), Value::String("s".repeat(4000)))).collect();
+    let mut body = vec![
+        json!({"type":"session","version":3,"id":PI_SYSTEM_SESSION}),
+        json!({"type":"message","id":"sys","message":{"role":"system","content":"","sections":sections}}),
+        json!({"type":"message","id":"u1","message":{"role":"user","content":"first prompt"}}),
+        json!({"type":"message","id":"a1","message":{"role":"assistant","content":[
+            {"type":"toolCall","id":"tc1","name":"bash","arguments":{"command":"cargo test","timeout":30}}]}}),
+        json!({"type":"message","id":"r1","message":{"role":"toolResult","toolCallId":"tc1","toolName":"bash","isError":true,
+            "content":[{"type":"text","text":"error: boom"}]}}),
+    ];
+    for n in 0..extra_pairs {
+        body.push(json!({"type":"message","id":format!("xa{n}"),"message":{"role":"assistant","content":[{"type":"toolCall","id":format!("x{n}"),"name":"bash","arguments":{"command":format!("echo {n}")}}]}}));
+        body.push(json!({"type":"message","id":format!("xr{n}"),"message":{"role":"toolResult","toolCallId":format!("x{n}"),"toolName":"bash","isError":true,"content":[{"type":"text","text":format!("error: failure {n}")}]}}));
+    }
+    let text: String = body.iter().map(|v| format!("{v}\n")).collect();
+    assert!(text.len() > 100_000);
+    std::fs::write(root.join("sessions").join(format!("{PI_SYSTEM_SESSION}.jsonl")), text).unwrap();
+    (root.clone(), std::sync::Arc::new(crate::pi_transcript::TranscriptStore::new(vec![root.join("sessions")])))
+}
+fn pi_feed(m: &Memory, r: &dyn PageReader, max_pages: usize) -> FeedOutcome {
+    feed_once(m, r, Source::Pi, PI_SYSTEM_SESSION, None, NOW, AgentDigestPolicy::default(), max_pages)
+}
+fn pi_cursor(m: &Memory) -> Option<FeedCursor> { m.agent_feed_cursor_get(Source::Pi, PI_SYSTEM_SESSION, None).unwrap() }
+
+#[test]
+fn agent_feed_pi_oversized_system_record_does_not_stall_and_later_evidence_is_extracted() {
+    let (root, store) = pi_system_store(0);
+    let reader = pi::PiSource::new(store);
+    let m = Memory::open_in_memory().unwrap();
+    let outcome = pi_feed(&m, &reader, 2);
+    assert_ne!(outcome.coverage, Coverage::Stalled, "{outcome:?}");
+    assert_eq!((outcome.coverage, outcome.reached_eof), (Coverage::Complete, true), "{outcome:?}");
+    assert_eq!(outcome.lines_seen, 4, "system, user, assistant and toolResult lines");
+    let evidence = rows(&m);
+    assert_eq!(evidence.len() as u64, outcome.records_accepted);
+    assert!(!evidence.is_empty(), "the toolCall/toolResult evidence is extracted");
+    assert!(evidence.iter().all(|r| r.pointer.call_id.as_deref() == Some("tc1")), "{evidence:?}");
+    // The reader's EOF page carries no cursor, so a session that fits two pages persists none (see feed_once docs).
+    assert_eq!(pi_cursor(&m), None);
+    let again = pi_feed(&m, &reader, 2);
+    assert_eq!(again.coverage, Coverage::Complete);
+    assert_eq!(rows(&m), evidence, "a rerun is idempotent");
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn agent_feed_pi_cursor_saved_against_the_old_full_system_stream_resets_once_without_duplicates() {
+    let (root, store) = pi_system_store(0);
+    let reader = pi::PiSource::new(store);
+    let m = Memory::open_in_memory().unwrap();
+    // Shape of a cursor persisted before system records were compacted: its offset lies past the
+    // (now much shorter) stream and its hash cannot match.
+    let old = json!({"source":"pi","kind":"read","session_id":PI_SYSTEM_SESSION,"actor_id":null,"offset":130_000,"prefix_hash":"12345"});
+    m.agent_feed_cursor_set(Source::Pi, PI_SYSTEM_SESSION, None,
+        &FeedCursor { next_line: 3, reader_cursor: old.to_string(), updated_at: NOW }).unwrap();
+    let outcome = pi_feed(&m, &reader, 2);
+    assert_eq!(outcome.coverage, Coverage::Complete, "{outcome:?}");
+    let first = rows(&m);
+    assert!(!first.is_empty());
+    // The reset re-reads from line 0, so sequences are the filtered line indexes again (no stale 3-based keys).
+    let again = pi_feed(&m, &reader, 2);
+    assert_eq!(again.coverage, Coverage::Complete);
+    assert_eq!(rows(&m), first, "no duplicate rows after the reset");
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn agent_feed_pi_system_record_then_a_longer_session_advances_and_persists_the_cursor() {
+    let (root, store) = pi_system_store(200);
+    let reader = pi::PiSource::new(store);
+    let m = Memory::open_in_memory().unwrap();
+    let first = pi_feed(&m, &reader, 2);
+    assert_eq!((first.coverage, first.pages_read), (Coverage::Partial, 2), "{first:?}");
+    let saved = pi_cursor(&m).expect("the cursor moved past the compacted system record");
+    assert!(saved.next_line >= 1 && saved.next_line <= first.lines_seen, "{saved:?} {first:?}");
+    assert!(!rows(&m).is_empty(), "assistant/toolResult evidence from the first pages");
+    let mut done = first;
+    for _ in 0..20 {
+        if done.coverage == Coverage::Complete { break; }
+        done = pi_feed(&m, &reader, 2);
+        assert_ne!(done.coverage, Coverage::Stalled, "{done:?}");
+    }
+    assert_eq!(done.coverage, Coverage::Complete);
+    assert_eq!(rows(&m).len(), 201, "tc1 plus 200 extra pairs, one row each");
+    std::fs::remove_dir_all(root).unwrap();
+}

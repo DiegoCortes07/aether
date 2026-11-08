@@ -101,3 +101,22 @@ fn feed_incremental_preserves_sensitive_result_withholding_and_incomplete_tail()
     assert_eq!(output, collect(&store, false));
     fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn feed_compacts_system_and_developer_records_identically_to_the_public_reader() {
+    for role in ["system", "developer"] {
+        let (root, path) = setup();
+        let sections: serde_json::Map<String, Value> = (0..30).map(|n| (format!("s{n}"), Value::String("s".repeat(4000)))).collect();
+        let mut text = format!("{}\n", json!({"type":"session","id":"test"}));
+        text.push_str(&format!("{}\n", json!({"type":"message","id":"sys","message":{"role":role,"content":"","sections":sections}})));
+        text.push_str(&format!("{}\n", json!({"type":"message","id":"u","message":{"role":"user","content":"hello"}})));
+        fs::write(&path, text).unwrap();
+        let store = TranscriptStore::new(vec![root.clone()]);
+        let feed = store.read_feed("test", None, 4000).unwrap();
+        assert!(feed.eof, "{role}: the stream fits one page");
+        assert!(feed.content.lines().next().unwrap().len() < 256);
+        assert!(feed.content.contains("[system prompt omitted]") && feed.content.contains("hello"));
+        assert_eq!(feed.content, store.read("test", None, 4000).unwrap().content);
+        fs::remove_dir_all(root).unwrap();
+    }
+}

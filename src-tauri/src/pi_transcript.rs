@@ -226,6 +226,10 @@ pub fn sensitive(s: &str) -> bool {
 // Message transport fields and content-block replay metadata are not tool payloads.
 fn sanitize_message(v: &Value) -> Value {
     let Some(m) = v.as_object() else { return sanitize(v); };
+    // The harness prompt dump is one ~129 KB line; keep the record and its role, drop the body.
+    if let Some(role @ ("system" | "developer")) = m.get("role").and_then(Value::as_str) {
+        return serde_json::json!({"role": role, "content": "[system prompt omitted]"});
+    }
     Value::Object(m.iter().filter(|(k, _)| !matches!(k.to_ascii_lowercase().as_str(), "signature" | "thinkingsignature" | "provider" | "model" | "usage" | "headers" | "authorization" | "api_key" | "token"))
         .map(|(k, v)| (k.clone(), if k == "content" { sanitize_content(v) } else { sanitize_field(k, v) })).collect())
 }

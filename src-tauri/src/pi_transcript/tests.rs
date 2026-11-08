@@ -374,3 +374,52 @@ fn tail_of_a_short_session_is_the_whole_stream_and_an_oversized_last_record_is_c
     assert!(store.read_tail("long-session", 0).is_err() && store.read_tail("../x", 10).is_err());
     let _ = std::fs::remove_dir_all(root);
 }
+
+/// A real Gentle Shell session starts with one ~129 KB `system` record: header, system, user, tool activity.
+fn system_session(role: &str) -> (PathBuf, TranscriptStore) {
+    let (root, path) = fixture();
+    let mut file = std::fs::File::create(&path).unwrap();
+    line(&mut file, serde_json::json!({"type":"session","id":"sys-session"}));
+    let sections: serde_json::Map<String, Value> = (0..30).map(|n| (format!("section-{n}"), Value::String("s".repeat(4000)))).collect();
+    line(&mut file, serde_json::json!({"type":"message","id":"sys","message":{"role":role,"content":"","sections":sections}}));
+    line(&mut file, serde_json::json!({"type":"message","id":"u1","parentId":"sys","message":{"role":"user","content":"FIRST PROMPT"}}));
+    line(&mut file, serde_json::json!({"type":"message","id":"a1","message":{"role":"assistant","content":[
+        {"type":"toolCall","id":"tc1","name":"bash","arguments":{"command":"echo hi"}}]}}));
+    line(&mut file, serde_json::json!({"type":"message","id":"r1","message":{"role":"toolResult","toolCallId":"tc1","toolName":"bash","content":[{"type":"text","text":"hi"}]}}));
+    drop(file);
+    assert!(std::fs::metadata(&path).unwrap().len() > 100_000);
+    (root.clone(), TranscriptStore::new(vec![root]))
+}
+
+#[test]
+fn system_and_developer_records_are_compacted_to_a_stub_and_the_first_page_reaches_the_activity() {
+    for role in ["system", "developer"] {
+        let (root, store) = system_session(role);
+        let page = store.read("sys-session", None, 4000).unwrap();
+        let first = page.content.lines().next().unwrap();
+        assert!(first.len() < 256, "{role}: sanitized system line is {} bytes", first.len());
+        let stub: Value = serde_json::from_str(first).unwrap();
+        assert_eq!((stub["type"].as_str(), stub["id"].as_str(), stub["message"]["role"].as_str()), (Some("message"), Some("sys"), Some(role)));
+        assert_eq!(stub["message"]["content"], "[system prompt omitted]");
+        assert!(stub["message"].get("sections").is_none());
+        assert!(page.content.contains("FIRST PROMPT"), "{role}: the user prompt is on page 1");
+        assert!(page.content.contains("\"toolCall\"") && page.content.contains("echo hi"), "{role}: the tool call is on page 1");
+        assert!(page.content.contains("\"toolResult\""), "{role}: the tool result is on page 1");
+        assert!(page.eof, "{role}: the whole stream fits the first page");
+        let _ = std::fs::remove_dir_all(root);
+    }
+}
+
+#[test]
+fn ordinary_user_and_assistant_messages_are_not_compacted() {
+    let (root, path) = fixture();
+    let mut file = std::fs::File::create(&path).unwrap();
+    line(&mut file, serde_json::json!({"type":"session","id":"plain"}));
+    line(&mut file, serde_json::json!({"type":"message","id":"u","message":{"role":"user","content":"x".repeat(2000)}}));
+    line(&mut file, serde_json::json!({"type":"message","id":"a","message":{"role":"assistant","content":"short answer","sections":{"k":"kept"}}}));
+    drop(file);
+    let page = TranscriptStore::new(vec![root.clone()]).read("plain", None, 4000).unwrap();
+    assert!(page.content.contains(&"x".repeat(2000)) && page.content.contains("short answer") && page.content.contains("\"sections\":{\"k\":\"kept\"}"));
+    assert!(!page.content.contains("system prompt omitted"));
+    let _ = std::fs::remove_dir_all(root);
+}
