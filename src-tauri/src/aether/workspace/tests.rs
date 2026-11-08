@@ -230,6 +230,10 @@ fn real_git_history_is_scanned_even_after_a_secret_is_deleted() {
 #[test]
 fn project_refuses_an_approved_root_replaced_by_a_symlink() {
     let base = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target").join(format!("ws-drift-{}", uuid::Uuid::new_v4()));
+    // Removed even when an assertion fails; remove_dir_all deletes the junction itself, never its target.
+    struct Cleanup(PathBuf);
+    impl Drop for Cleanup { fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); } }
+    let _cleanup = Cleanup(base.clone());
     let root = base.join("root");
     let outside = base.join("outside");
     std::fs::create_dir_all(&root).unwrap();
