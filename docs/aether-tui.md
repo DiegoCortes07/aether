@@ -75,6 +75,40 @@ it signals readiness while holding the lock, waits for stdin EOF and calls
 then reacquires after exit. Readiness/exit have deadlines; cleanup targets only the
 owned child. UUID fixture data remains under the ignored build tree.
 
+## Inert wire protocol (T6c3b / U9b; S1/S4/S12 groundwork)
+
+Crate-private `observer::protocol::Session<S: Read + Write>` owns one connection.
+`accept` and `connect` require a fallible, once-only peer checker, called before
+any wire IO/allocation. Rejection is `PermissionDenied: observer peer rejected`,
+with no callback diagnostics or IO. Production must supply a future OS-backed
+checker, never an unconditional-success fallback. This unit provides no actual
+OS authentication, secure transport, pipe/socket, token file or process adapter.
+Same-user Windows named-pipe identity/ACL proof remains future work.
+
+Client sends hello then validates the server acknowledgment; server validates
+hello before acknowledging. Both use exactly `{"protocol":"aether-observer","version":1}`;
+unknown fields, other versions/protocols and commands as first frames fail.
+Only then is a Session returned, with generic serde message reads/writes on the
+same private stream. There is no dispatcher, handler, history/control operation,
+raw stream accessor/rebinding or generic Read/Write implementation for Session.
+
+Frames are a four-byte little-endian byte length followed by JSON, limited to
+1..=1,048,576 bytes (header excluded). Invalid lengths fail before body allocation
+or reading with `InvalidData: invalid observer frame size`. Truncation, empty EOF,
+invalid UTF-8/JSON and read IO errors use `InvalidData: invalid observer frame`;
+handshake errors use `InvalidData: invalid observer handshake`. Outgoing JSON is
+serialized into a limited writer before transport IO; oversize/serialization
+failure returns `InvalidData: invalid observer outgoing frame`, leaving transport
+unchanged. Successful writes use write_all for header/body and flush.
+
+Every session read/write error poisons it, even pre-IO outgoing rejection.
+Subsequent operations return `NotConnected: observer session closed` without IO
+or reauthentication. Transport write/flush errors retain their IO kind with
+`observer transport failure`; partial writes are not atomic and the connection
+must be discarded, never resynchronized. The transport adapter owns deadlines.
+Synthetic duplex tests prove framing/sequencing only, not endpoint security.
+Desktop ownership and AETHER routing are unchanged; S1/S4/S12 integration remains pending.
+
 ## Shared observation state (T6c2b3; S1/S4/S12/S18 groundwork)
 
 Desktop uses Tauri-free `observer::state::State::new` with the existing EventStore,
