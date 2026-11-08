@@ -247,3 +247,98 @@ mod verifier_probes {
         assert_eq!(level, 1, "TokenImpersonationLevel must be SecurityIdentification");
     }
 }
+
+mod peer {
+    use super::*;
+    use crate::observer::protocol::Session;
+
+    fn denied() -> io::Error { io::Error::new(io::ErrorKind::PermissionDenied, "test") }
+
+    #[test]
+    fn same_process_pair_verifies_both_roles() {
+        let (server, client, _) = pair(LONG);
+        server.verify_peer_user().unwrap();
+        client.verify_peer_user().unwrap();
+    }
+
+    #[test]
+    fn session_handshake_and_frames_over_real_pipe() {
+        let name = label();
+        let endpoint = LocalPipeEndpoint::create(&name).unwrap();
+        let server = std::thread::spawn(move || {
+            let stream = endpoint.accept(LONG)?;
+            let mut session = Session::accept(stream, |s| s.verify_peer_user())?;
+            let got: serde_json::Value = session.read()?;
+            session.write(&serde_json::json!({"echo": got}))?;
+            io::Result::Ok(())
+        });
+        let client = PipeStream::connect(&name, LONG).unwrap();
+        let mut session = Session::connect(client, |s| s.verify_peer_user()).unwrap();
+        session.write(&serde_json::json!({"n": 7})).unwrap();
+        let reply: serde_json::Value = session.read().unwrap();
+        assert_eq!(reply, serde_json::json!({"echo": {"n": 7}}));
+        server.join().unwrap().unwrap();
+    }
+
+    #[test]
+    fn failing_client_checker_sends_no_hello_and_server_sees_eof() {
+        let (mut server, client, _) = pair(LONG);
+        let error = Session::connect(client, |_| Err(denied())).err().unwrap();
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(error.to_string(), "observer peer rejected");
+        // The rejected client was dropped without writing: the server reads EOF, not a hello.
+        let mut byte = [0u8; 1];
+        assert_eq!(server.read(&mut byte).unwrap(), 0);
+    }
+
+    #[test]
+    fn failing_server_checker_sends_no_hello_and_client_sees_eof() {
+        let (server, mut client, _) = pair(LONG);
+        let error = Session::accept(server, |_| Err(denied())).err().unwrap();
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(error.to_string(), "observer peer rejected");
+        let mut byte = [0u8; 1];
+        assert_eq!(client.read(&mut byte).unwrap(), 0);
+    }
+
+    #[test]
+    fn verify_rejects_non_pipe_handle_in_both_roles() {
+        for role in [Role::Server, Role::Client] {
+            let file = std::fs::File::open("NUL").unwrap();
+            let stream = PipeStream::new(OwnedHandle::from(file), role, SHORT);
+            let error = stream.verify_peer_user().unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+            assert_eq!(error.to_string(), "observer peer rejected");
+        }
+    }
+
+    const CHILD_TEST: &str = "observer::windows_pipe::tests::peer::cross_process_role_mapping";
+
+    /// Re-executes this test binary: the child is the pipe client, the parent the server.
+    #[test]
+    fn cross_process_role_mapping() {
+        if let Ok(name) = std::env::var("AETHER_TEST_PIPE") {
+            let parent: u32 = std::env::var("AETHER_TEST_PARENT").unwrap().parse().unwrap();
+            let client = PipeStream::connect(&name, LONG).unwrap();
+            assert_eq!(client.peer_pid().unwrap(), parent);
+            client.verify_peer_user().unwrap();
+            return;
+        }
+        let name = label();
+        let endpoint = LocalPipeEndpoint::create(&name).unwrap();
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", CHILD_TEST, "--test-threads=1"])
+            .env("AETHER_TEST_PIPE", &name)
+            .env("AETHER_TEST_PARENT", std::process::id().to_string())
+            .spawn().unwrap();
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let server = endpoint.accept(LONG).unwrap();
+            assert_eq!(server.peer_pid().unwrap(), child.id());
+            server.verify_peer_user().unwrap();
+        }));
+        if result.is_err() { let _ = child.kill(); }
+        let status = child.wait().unwrap();
+        if let Err(panic) = result { std::panic::resume_unwind(panic); }
+        assert!(status.success());
+    }
+}

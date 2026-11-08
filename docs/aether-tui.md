@@ -484,3 +484,25 @@ with a fresh snapshot per call; multi-step AETHER turns share one snapshot.
 
 HUD implementation, interactive commands, CLI authentication diagnostics and
 Windows terminal operational validation are not claimed by this stage.
+
+## OS-backed peer user check (T6c3f / U9f; S1/S4/S12)
+
+`PipeStream` privately records its role (server end from `accept`, client end from
+`connect`). `verify_peer_user()` reads the peer PID with `GetNamedPipeClientProcessId`
+(server) or `GetNamedPipeServerProcessId` (client), queries it with
+`ProcessIdentity::query` (which retains a process handle), compares `same_user` with
+`ProcessIdentity::current()`, then re-reads the PID from the pipe and requires it unchanged (the pipe records the PID at connect time, so this almost always matches and does not detect PID reuse before the process query).
+Any mismatch or OS failure is `PermissionDenied: observer peer rejected`; no PID, SID or
+user name is printed. It is designed as the checker for `Session::accept/connect`
+(`|s| s.verify_peer_user()`), which runs it before any wire IO.
+
+The private DACL remains the primary gate. This check is defense in depth: it does not make
+same-user processes untrusted, and PID-based identity keeps a residual reuse window.
+
+Tests use real local pipes in one process: both roles verify, the Session hello handshake
+and a framed JSON roundtrip complete both ways, and a failing checker on either side yields
+`PermissionDenied` with the peer reading EOF (no hello). Cross-account and remote peers are
+not exercised. Fail-closed after peer disconnect is not asserted: a server end still reports
+the client PID after the client closes, and a same-process peer is still alive and same-user,
+so `Ok` is the observed result there; it would not be a deterministic rejection.
+No daemon, server loop or app startup wiring exists yet (U9g).

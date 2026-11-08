@@ -1,12 +1,12 @@
 //! Local pipe endpoint plus an owned overlapped stream with per-operation deadlines.
 //!
-//! No worker, discovery or Session wiring. Owner/DACL metadata is not peer authentication
-//! (process-user checks are U9f); same-user processes remain trusted.
+//! No worker or discovery. Owner/DACL metadata is not peer authentication; `PipeStream::
+//! verify_peer_user` adds the OS-backed process-user check. Same-user processes remain trusted.
 //!
 //! Creates only the first instance of `\\.\pipe\aether-observer-<label>` and checks the
 //! live handle's owner/DACL metadata. The label is injected: 1..=96 ASCII alphanumeric
 //! or `-` characters (so the full name stays far below the 256-character pipe limit).
-use super::windows_security::{PrivatePipeDescriptor, validate_pipe_metadata};
+use super::windows_security::{PrivatePipeDescriptor, ProcessIdentity, validate_pipe_metadata};
 use std::os::windows::io::{AsHandle, AsRawHandle, BorrowedHandle, FromRawHandle, OwnedHandle};
 use std::time::{Duration, Instant};
 use std::{ffi::c_void, io, io::{Read, Write}, ptr::null_mut};
@@ -33,6 +33,9 @@ unsafe extern "system" {
         wait: i32) -> i32;
     fn CancelIoEx(file: *mut c_void, overlapped: *mut Overlapped) -> i32;
     fn WaitNamedPipeW(name: *const u16, millis: u32) -> i32;
+    // Valid only for a named-pipe instance handle of the matching end.
+    fn GetNamedPipeClientProcessId(pipe: *mut c_void, pid: *mut u32) -> i32;
+    fn GetNamedPipeServerProcessId(pipe: *mut c_void, pid: *mut u32) -> i32;
 }
 // Native OVERLAPPED layout (the offset union is unused for pipes).
 #[repr(C)]
@@ -110,11 +113,46 @@ unsafe fn run_overlapped(handle: *mut c_void, timeout: Duration,
 
 /// An owned, connected pipe end with one deadline applied to every read/write. All kernel
 /// IO targets the stream-owned buffer, never the caller's; data is copied after completion.
-pub(crate) struct PipeStream { handle: OwnedHandle, timeout: Duration, buffer: Box<[u8]> }
+pub(crate) struct PipeStream { handle: OwnedHandle, role: Role, timeout: Duration, buffer: Box<[u8]> }
+
+/// Which end of the pipe this stream is; selects the peer-PID query.
+#[derive(Clone, Copy)]
+enum Role { Server, Client }
 
 impl PipeStream {
-    fn new(handle: OwnedHandle, timeout: Duration) -> Self {
-        Self { handle, timeout, buffer: vec![0; BUFFER].into_boxed_slice() }
+    fn new(handle: OwnedHandle, role: Role, timeout: Duration) -> Self {
+        Self { handle, role, timeout, buffer: vec![0; BUFFER].into_boxed_slice() }
+    }
+
+    fn peer_pid(&self) -> io::Result<u32> {
+        let (raw, mut pid) = (self.handle.as_raw_handle(), 0u32);
+        let ok = unsafe { match self.role {
+            Role::Server => GetNamedPipeClientProcessId(raw, &mut pid),
+            Role::Client => GetNamedPipeServerProcessId(raw, &mut pid),
+        } };
+        if ok == 0 || pid == 0 { return Err(io::Error::last_os_error()); }
+        Ok(pid)
+    }
+
+    /// OS-backed peer check, meant for `Session::accept/connect`'s checker. Sequence: read the
+    /// peer PID from the pipe, query that process (the identity retains a process handle),
+    /// compare its user with ours, then re-read the PID and require it unchanged. The pipe
+    /// records the peer PID at connect time, so the re-read almost always matches and does not
+    /// detect PID reuse before `OpenProcess`. Any mismatch or OS failure is the static
+    /// `PermissionDenied: observer peer rejected`; no PID, SID or user name is exposed. A peer
+    /// that has disconnected is not guaranteed to be rejected (its recorded PID may still
+    /// resolve to a live same-user process).
+    ///
+    /// The private DACL is the primary gate (only the current user may open the pipe). This is
+    /// defense in depth: it does not make same-user processes untrusted, and PID-based
+    /// identity keeps a residual reuse window. Cross-account peers are not tested.
+    pub(crate) fn verify_peer_user(&self) -> io::Result<()> {
+        let rejected = || io::Error::new(io::ErrorKind::PermissionDenied, "observer peer rejected");
+        let pid = self.peer_pid().map_err(|_| rejected())?;
+        let peer = ProcessIdentity::query(pid).map_err(|_| rejected())?;
+        let me = ProcessIdentity::current().map_err(|_| rejected())?;
+        if !peer.same_user(&me) || self.peer_pid().ok() != Some(pid) { return Err(rejected()); }
+        Ok(())
     }
 
     /// Connects to `\\.\pipe\aether-observer-<label>` with identification-only impersonation
@@ -135,7 +173,7 @@ impl PipeStream {
                 if raw.is_null() { return Err(io::Error::other("invalid pipe handle")); }
                 let handle = unsafe { OwnedHandle::from_raw_handle(raw) };
                 validate_pipe_metadata(handle.as_handle())?; // Drop closes on rejection.
-                return Ok(Self::new(handle, timeout));
+                return Ok(Self::new(handle, Role::Client, timeout));
             }
             let error = io::Error::last_os_error();
             if error.raw_os_error() != Some(BUSY) { return Err(error); }
@@ -225,7 +263,7 @@ impl LocalPipeEndpoint {
             Err(error) if error.raw_os_error() == Some(CONNECTED) => {}
             Err(error) => return Err(error),
         }
-        Ok(PipeStream::new(self.0, timeout))
+        Ok(PipeStream::new(self.0, Role::Server, timeout))
     }
 
     /// Borrowed for future unsafe IO only; ownership stays with the endpoint.
