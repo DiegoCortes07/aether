@@ -11,7 +11,15 @@ Existing Pi callers are unchanged:
 {"tool":"session_read","args":{"sessionId":"pi-id","cursor":null,"pageChars":4000}}
 ```
 
-Missing/null `source` or explicit `"pi"` uses the existing Pi reader, cursor, `skip` and `nextSkip` contract. Gentle Shell/Pi is a **source format**, not a model provider: a Claude or Codex model running inside Pi still uses `pi`.
+Missing/null `source` or explicit `"pi"` uses the existing Pi reader, cursor, `skip` and `nextSkip` contract. Gentle Shell/Pi is a **source format**, not a model provider: a Claude or Codex model running inside Pi still uses `pi`. `"gentle-shell"` (the source label World shows for those sessions) is a transparent alias of `"pi"` in `session_list`, `session_read`, `agent_status` and `last_failure`; it never reaches the native `codex` or `claude` store.
+
+To see what a running Pi session is doing now, read its tail instead of the first page:
+
+```json
+{"tool":"session_read","args":{"source":"pi","sessionId":"pi-id","tail":true,"pageChars":4000}}
+```
+
+A tail page holds the last `pageChars` of the sanitized stream, starting at a record boundary unless the final record alone is longer than the page. It has `eof: true`, no `next`, and `skippedChars` counting the earlier text. `tail` takes no `cursor`; forward pages keep their cursor contract and never carry `skippedChars`. A first page (`offset 0`, `eof: false`) is the start of the session, not evidence that nothing is happening now.
 
 For native sources use `claude`, `codex`, `agy` or `opencode`:
 

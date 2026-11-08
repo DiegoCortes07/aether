@@ -2326,3 +2326,32 @@ fn rules_route_gentle_shell_sessions_to_the_pi_store() {
     assert!(RULES.contains("source=gentle-shell belongs to the Gentle Shell/Pi harness"), "RULES must route gentle-shell to pi");
     assert!(RULES.contains("never the native codex or claude store"));
 }
+
+#[test]
+fn session_read_tail_returns_the_recent_activity_of_a_long_pi_session() {
+    let r = rig(&[r#"{"say":"ok"}"#], none());
+    let mut text = String::from("{\"type\":\"session\",\"id\":\"busy\"}\n");
+    text.push_str(&format!("{}\n", serde_json::json!({"type":"message","id":"boot","message":{"role":"user","content":format!("BOOTSTRAP {}", "b".repeat(9000))}})));
+    text.push_str(&format!("{}\n", serde_json::json!({"type":"message","id":"now","message":{"role":"assistant","content":"CURRENT WORK"}})));
+    std::fs::write(r.folder.join("busy.jsonl"), text).unwrap();
+    for source in [serde_json::Value::Null, serde_json::json!("pi"), serde_json::json!("gentle-shell")] {
+        let call = Call { tool: "session_read".into(), args: serde_json::json!({"source":source,"sessionId":"busy","tail":true,"pageChars":4000}) };
+        let page: serde_json::Value = serde_json::from_str(&r.aether.session_tool(&call).unwrap()).unwrap();
+        assert!(page["content"].as_str().unwrap().contains("CURRENT WORK"), "{page}");
+        assert_eq!(page["eof"], true);
+        assert!(page["skippedChars"].as_u64().unwrap() > 0);
+    }
+    let first = r.aether.session_tool(&Call { tool: "session_read".into(), args: serde_json::json!({"sessionId":"busy","pageChars":4000}) }).unwrap();
+    assert!(!first.contains("CURRENT WORK") && !first.contains("skippedChars"), "without tail the cursor paging is unchanged");
+    let next: serde_json::Value = serde_json::from_str(&first).unwrap();
+    for args in [serde_json::json!({"sessionId":"busy","tail":"yes"}), serde_json::json!({"sessionId":"busy","tail":true,"cursor":next["next"]})] {
+        assert!(r.aether.session_tool(&Call { tool: "session_read".into(), args }).is_err());
+    }
+    assert!(r.aether.session_tool(&Call { tool: "session_read".into(), args: serde_json::json!({"sessionId":"busy","tail":false}) }).unwrap().contains("BOOTSTRAP"));
+}
+
+#[test]
+fn rules_send_current_activity_questions_to_the_tail() {
+    assert!(RULES.contains("\"tail\":true"), "RULES must document the tail read");
+    assert!(RULES.contains("offset 0 with eof=false is the start of the session, not the absence of current activity"));
+}

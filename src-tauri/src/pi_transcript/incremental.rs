@@ -189,5 +189,5 @@ pub(super) fn read(store: &TranscriptStore, id: &str, cursor: Option<Cursor>, pa
         store.feed_cache.lock().map_err(|_| "feed checkpoint unavailable")?.put(id, state);
     }
     warnings.dedup();
-    Ok(Page { content, next, eof, warnings })
+    Ok(Page { content, next, eof, warnings, skipped_chars: None })
 }

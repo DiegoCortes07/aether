@@ -33,7 +33,12 @@ mod decimal_u64 {
     }
 }
 #[derive(Debug, Serialize, Deserialize)]
-pub struct Page { pub content: String, pub next: Option<Cursor>, pub eof: bool, pub warnings: Vec<String> }
+pub struct Page {
+    pub content: String, pub next: Option<Cursor>, pub eof: bool, pub warnings: Vec<String>,
+    /// Only on a tail page: how many sanitized characters precede it. Forward pages omit it.
+    #[serde(rename = "skippedChars", default, skip_serializing_if = "Option::is_none")]
+    pub skipped_chars: Option<usize>,
+}
 
 mod incremental;
 
@@ -141,6 +146,26 @@ impl TranscriptStore {
     }
     pub fn read(&self, id: &str, cursor: Option<Cursor>, page_chars: usize) -> Result<Page, String> {
         if !safe_id(id) || page_chars == 0 || page_chars > MAX_PAGE { return Err("invalid session id or page size".into()); }
+        let (text, warnings) = self.sanitized(id)?;
+        let offset = cursor.as_ref().map_or(0, |c| c.offset);
+        if offset > text.len() || !text.is_char_boundary(offset) || cursor.as_ref().is_some_and(|c| hash(&text[..offset]) != c.prefix_hash) { return Err("invalid or stale cursor".into()); }
+        let end = text[offset..].char_indices().nth(page_chars).map_or(text.len(), |(i, _)| offset + i);
+        let eof = end == text.len();
+        Ok(Page { content: text[offset..end].to_owned(), next: (!eof).then(|| Cursor { offset: end, prefix_hash: hash(&text[..end]) }), eof, warnings, skipped_chars: None })
+    }
+    /// The last `page_chars` of the sanitized stream: the most recent activity of a long session.
+    /// It starts at a record boundary unless the final record alone is longer than the page.
+    pub fn read_tail(&self, id: &str, page_chars: usize) -> Result<Page, String> {
+        if !safe_id(id) || page_chars == 0 || page_chars > MAX_PAGE { return Err("invalid session id or page size".into()); }
+        let (text, warnings) = self.sanitized(id)?;
+        let mut start = text.char_indices().rev().nth(page_chars.saturating_sub(1)).map_or(0, |(i, _)| i);
+        if start > 0 && text.as_bytes()[start - 1] != b'\n' {
+            if let Some(i) = text[start..text.len().saturating_sub(1)].find('\n') { start += i + 1; }
+        }
+        Ok(Page { content: text[start..].to_owned(), next: None, eof: true, warnings, skipped_chars: Some(text[..start].chars().count()) })
+    }
+    /// The whole session as sanitized JSONL, one filtered record per line.
+    fn sanitized(&self, id: &str) -> Result<(String, Vec<String>), String> {
         let mut found = None;
         for path in self.files()? {
             if header(&path).ok().and_then(|v| v["id"].as_str().map(str::to_owned)).as_deref() == Some(id) {
@@ -190,11 +215,7 @@ impl TranscriptStore {
             text.push_str(&Value::Object(item).to_string());
             text.push('\n');
         }
-        let offset = cursor.as_ref().map_or(0, |c| c.offset);
-        if offset > text.len() || !text.is_char_boundary(offset) || cursor.as_ref().is_some_and(|c| hash(&text[..offset]) != c.prefix_hash) { return Err("invalid or stale cursor".into()); }
-        let end = text[offset..].char_indices().nth(page_chars).map_or(text.len(), |(i, _)| offset + i);
-        let eof = end == text.len();
-        Ok(Page { content: text[offset..end].to_owned(), next: (!eof).then(|| Cursor { offset: end, prefix_hash: hash(&text[..end]) }), eof, warnings })
+        Ok((text, warnings))
     }
 }
 /// Best-effort sensitive tool-argument heuristic, not an access-control check.

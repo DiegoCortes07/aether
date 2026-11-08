@@ -327,3 +327,50 @@ mod p31b_verifier {
         fs::remove_dir(&root).unwrap();fs::remove_dir_all(moved).unwrap();
     }
 }
+
+/// A long session whose first page is only bootstrap instructions and whose last records are the turn in progress.
+fn multipage_session() -> (PathBuf, TranscriptStore) {
+    let (root, path) = fixture();
+    let mut file = std::fs::File::create(&path).unwrap();
+    line(&mut file, serde_json::json!({"type":"session","id":"long-session"}));
+    line(&mut file, serde_json::json!({"type":"message","id":"boot","message":{"role":"user","content":format!("BOOTSTRAP {}", "b".repeat(6000))}}));
+    for i in 0..40 {
+        line(&mut file, serde_json::json!({"type":"message","id":format!("old-{i}"),"message":{"role":"assistant","content":"o".repeat(300)}}));
+    }
+    line(&mut file, serde_json::json!({"type":"message","id":"now-1","message":{"role":"user","content":"CURRENT PROMPT"}}));
+    line(&mut file, serde_json::json!({"type":"message","id":"now-2","message":{"role":"assistant","content":"CURRENT ANSWER"}}));
+    (root.clone(), TranscriptStore::new(vec![root]))
+}
+
+#[test]
+fn tail_returns_the_final_records_of_the_turn_in_progress() {
+    let (root, store) = multipage_session();
+    let head = store.read("long-session", None, 4000).unwrap();
+    assert!(head.content.contains("BOOTSTRAP") && !head.content.contains("CURRENT") && !head.eof, "the first page is only bootstrap");
+    let tail = store.read_tail("long-session", 4000).unwrap();
+    assert!(tail.content.contains("CURRENT PROMPT") && tail.content.ends_with("\"type\":\"message\"}\n"), "{}", tail.content);
+    assert!(tail.content.contains("CURRENT ANSWER") && !tail.content.contains("BOOTSTRAP"));
+    assert!(tail.content.chars().count() <= 4000);
+    assert!(tail.content.starts_with('{'), "the tail starts at a record boundary: {}", &tail.content[..40]);
+    assert!(tail.eof && tail.next.is_none(), "the tail reaches the end of the stream");
+    // skippedChars says how much earlier sanitized text exists, so a tail is never read as the whole session.
+    let mut whole = String::new();
+    let mut cursor = None;
+    loop { let p = store.read("long-session", cursor, 16_384).unwrap(); whole.push_str(&p.content); cursor = p.next; if cursor.is_none() { break; } }
+    assert!(whole.ends_with(&tail.content));
+    assert_eq!(tail.skipped_chars, Some(whole.chars().count() - tail.content.chars().count()));
+    assert_eq!(head.skipped_chars, None, "forward pages keep their shape");
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn tail_of_a_short_session_is_the_whole_stream_and_an_oversized_last_record_is_cut() {
+    let (root, store) = multipage_session();
+    let short = store.read_tail("long-session", 16_384).unwrap();
+    assert!(short.content.contains("CURRENT ANSWER"));
+    let tiny = store.read_tail("long-session", 10).unwrap();
+    assert_eq!(tiny.content.chars().count(), 10, "a record longer than the page is cut, not dropped");
+    assert!(tiny.content.ends_with('\n'));
+    assert!(store.read_tail("long-session", 0).is_err() && store.read_tail("../x", 10).is_err());
+    let _ = std::fs::remove_dir_all(root);
+}
