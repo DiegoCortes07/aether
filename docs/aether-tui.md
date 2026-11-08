@@ -1,6 +1,6 @@
 # AETHER terminal: staged shared groundwork
 
-This is T5a/T5b engine groundwork and T6a preparatory observation extraction for a
+This is T5a/T5b engine groundwork, T6a observation extraction and T6b1 listener ownership for a
 future standalone terminal client. No TUI binary, provider modal, login command
 or shared observer service is delivered here.
 
@@ -21,8 +21,37 @@ away log, then Tauri emission. Tauri-specific adapters stay in desktop setup.
 
 This supports S1/S13 extraction only: observation still belongs solely to desktop,
 and classification remains `assistant::session_rows`. It does not implement D2's
-persistent process, IPC, stop/join ownership or observation after UI exit. Those
-require later lifecycle and client migration work; no second observer is started.
+persistent process, IPC, complete observer stop/join ownership or observation after
+UI exit. Those require later lifecycle and client migration work; no second observer
+is started.
+
+## Collector listener ownership (T6b1; S1/S4)
+
+`collector::start_owned_with_origin` binds before spawning its listener and returns
+`Collector`. Desktop retains that owner in `AppState`. `local_addr()` exposes the
+bound address; `stop()` is an idempotent, nonblocking signal. An idle listener checks
+the signal at its existing one-second receive tick. `join(self)` signals stop,
+consumes ownership and waits for listener completion, returning any worker panic.
+Cooperative callers must perform this blocking join off their GUI thread.
+
+Requests still run synchronously: a partial HTTP body or blocked user sink can delay
+completion indefinitely. Stop does not interrupt the active handler; it can finish
+its existing response and callbacks. Callbacks run without ownership locks. No new
+shutdown flush, event reordering, model call, route or guard change is introduced.
+
+Drop signals stop and detaches the join handle without waiting or spawning a reaper.
+Desktop signals stop before the existing helper-thread shutdown, but deliberately
+does **not** join the listener there: a stuck HTTP handler must not prevent desktop
+exit. Neither stop nor Drop proves completed observation or a successful agent task;
+process exit can leave an active request unfinished. This is cooperative listener
+ownership, not bounded complete shutdown or persistent observation after UI exit.
+
+The address-only `start`, `start_with_status`, `start_with_live` and
+`start_with_origin` wrappers remain detached compatibility APIs with their original
+process-lifetime behavior; discarding their returned address does not stop them.
+Tailer, Pi and usage polling ownership is separate and remains later T6b2 work.
+No external agent is stopped, no process tree is killed, and no service/TUI/IPC is
+added by this slice.
 
 ## Saved selection versus availability
 

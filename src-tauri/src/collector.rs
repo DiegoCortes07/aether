@@ -21,6 +21,8 @@ use std::io::Read;
 use std::path::Path;
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread::JoinHandle;
 use std::time::{SystemTime, UNIX_EPOCH};
 use tiny_http::{Method, Response, Server, StatusCode};
 
@@ -39,12 +41,55 @@ pub fn now_ms() -> u64 {
         .unwrap_or(0)
 }
 
-/// Starts the collector on a background thread and returns the bound address.
+/// Listener ownership only; tailer and usage workers have separate lifetimes.
+///
+/// `stop` and Drop only signal. An in-flight body read or synchronous sink can delay
+/// exit indefinitely. Cooperative callers may explicitly `join` off their UI thread.
+/// No shutdown flush is performed and no external agent is stopped.
+#[must_use = "retain the collector to control its lifetime"]
+pub struct Collector {
+    bound: SocketAddr,
+    stopped: Arc<AtomicBool>,
+    worker: Option<JoinHandle<()>>,
+}
+
+impl Collector {
+    pub fn local_addr(&self) -> SocketAddr { self.bound }
+
+    /// Idempotent, nonblocking signal. Idle receive wakes within `TICK`; active
+    /// handlers finish normally before the listener next checks this flag.
+    pub fn stop(&self) { self.stopped.store(true, Ordering::Release); }
+
+    /// Signals stop and consumes ownership, waiting for the listener to finish.
+    /// May block indefinitely on an incomplete HTTP body or a non-cooperative sink.
+    /// Returns the listener's panic, if any. Never call on a GUI thread.
+    pub fn join(mut self) -> std::thread::Result<()> {
+        self.stop();
+        self.worker.take().expect("collector owns its listener").join()
+    }
+
+    // Compatibility callers explicitly discard ownership without signalling stop.
+    fn detach(mut self) -> SocketAddr {
+        self.worker.take();
+        self.bound
+    }
+}
+
+impl Drop for Collector {
+    fn drop(&mut self) {
+        if self.worker.is_some() { self.stop(); }
+        // Dropping JoinHandle detaches; no blocking join or per-stop reaper thread.
+    }
+}
+
+/// Starts a detached compatibility listener and returns the bound address.
+/// Retains the legacy process-lifetime behavior; use `start_owned_with_origin`
+/// when stop/join ownership is required.
 pub fn start(addr: &str, sink: Sink, tailer: Arc<Tailer>, usage: UsageSink) -> Result<SocketAddr, String> {
     start_with_status(addr, sink, tailer, usage, Arc::new(|_| {}))
 }
 
-/// Like `start`, with a separate connection observation even when no quota is present.
+/// Like detached `start`, with a separate connection observation even when no quota is present.
 pub fn start_with_status(
     addr: &str,
     sink: Sink,
@@ -55,16 +100,24 @@ pub fn start_with_status(
     start_inner(addr, sink, tailer, usage, status, None, ClaudeOrigin::disabled())
 }
 
+/// Detached compatibility listener with a live-frame sink.
 pub fn start_with_live(addr: &str, sink: Sink, tailer: Arc<Tailer>, usage: UsageSink, status: ClaudeStatusSink, live: LiveSink) -> Result<SocketAddr, String> {
     start_inner(addr, sink, tailer, usage, status, Some(live), ClaudeOrigin::disabled())
 }
 
-/// The app entry point: like `start_with_live`, plus the Gentle Shell ownership rule for SDK-spawned Claude sessions.
+/// Detached compatibility listener with the Gentle Shell ownership rule for SDK-spawned Claude sessions.
 pub fn start_with_origin(addr: &str, sink: Sink, tailer: Arc<Tailer>, usage: UsageSink, status: ClaudeStatusSink, live: Option<LiveSink>, origin: ClaudeOrigin) -> Result<SocketAddr, String> {
     start_inner(addr, sink, tailer, usage, status, live, origin)
 }
 
-fn start_inner(addr: &str, sink: Sink, tailer: Arc<Tailer>, usage: UsageSink, status: ClaudeStatusSink, live: Option<LiveSink>, mut origin: ClaudeOrigin) -> Result<SocketAddr, String> {
+fn start_inner(addr: &str, sink: Sink, tailer: Arc<Tailer>, usage: UsageSink, status: ClaudeStatusSink, live: Option<LiveSink>, origin: ClaudeOrigin) -> Result<SocketAddr, String> {
+    start_owned_with_origin(addr, sink, tailer, usage, status, live, origin).map(Collector::detach)
+}
+
+/// Binds before starting the listener; a bind error retains no listener worker.
+/// Routes, guards, synchronous sink delivery and origin release order match the
+/// detached wrappers. The caller owns the returned stop/join handle.
+pub fn start_owned_with_origin(addr: &str, sink: Sink, tailer: Arc<Tailer>, usage: UsageSink, status: ClaudeStatusSink, live: Option<LiveSink>, mut origin: ClaudeOrigin) -> Result<Collector, String> {
     let server = Server::http(addr).map_err(|e| format!("cannot bind {addr}: {e}"))?;
     let bound = server
         .server_addr()
@@ -72,13 +125,17 @@ fn start_inner(addr: &str, sink: Sink, tailer: Arc<Tailer>, usage: UsageSink, st
         .ok_or_else(|| "collector bound to a non-IP address".to_string())?;
     let claude = Arc::new(ClaudeAdapter::new());
 
-    std::thread::spawn(move || {
-        loop {
+    let stopped = Arc::new(AtomicBool::new(false));
+    let stop = stopped.clone();
+    let worker = std::thread::spawn(move || {
+        while !stop.load(Ordering::Acquire) {
             // The clock, not only requests, ages the held Claude events: a session still unclassified
             // after the wait goes native even when no other request ever arrives.
             let mut req = match server.recv_timeout(TICK) {
-                Ok(Some(req)) => req,
+                Ok(Some(req)) if !stop.load(Ordering::Acquire) => req,
+                Ok(Some(_)) => break,
                 Ok(None) => {
+                    if stop.load(Ordering::Acquire) { break; }
                     apply(origin.tick(now_ms()), &sink, &tailer);
                     continue;
                 }
@@ -93,7 +150,7 @@ fn start_inner(addr: &str, sink: Sink, tailer: Arc<Tailer>, usage: UsageSink, st
             let _ = req.respond(response);
         }
     });
-    Ok(bound)
+    Ok(Collector { bound, stopped, worker: Some(worker) })
 }
 
 type Reply = Response<std::io::Cursor<Vec<u8>>>;
@@ -206,12 +263,107 @@ mod tests {
     fn raw(addr: SocketAddr, method: &str, path: &str, headers: &str, body: &str) -> (u16, String) {
         let mut s = TcpStream::connect(addr).unwrap();
         s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        s.set_write_timeout(Some(Duration::from_secs(5))).unwrap();
         write!(s, "{method} {path} HTTP/1.1\r\n{headers}Content-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
         let mut out = String::new();
         s.read_to_string(&mut out).unwrap();
         let code = out.split_whitespace().nth(1).unwrap().parse().unwrap();
         let body = out.split("\r\n\r\n").nth(1).unwrap_or("").to_string();
         (code, body)
+    }
+
+    struct WorkerEnded(std::sync::mpsc::Sender<()>);
+
+    impl Drop for WorkerEnded {
+        fn drop(&mut self) { let _ = self.0.send(()); }
+    }
+
+    // Only the listener retains this usage sink. Its destruction signals worker exit.
+    fn owned_at(addr: &str, sink: Sink) -> (Result<Collector, String>, std::sync::mpsc::Receiver<()>) {
+        let (tx, ended) = std::sync::mpsc::channel();
+        let marker = WorkerEnded(tx);
+        let usage: UsageSink = Arc::new(move |_| { let _ = &marker; });
+        let tailer = Tailer::new(sink.clone(), Arc::new(std::sync::atomic::AtomicBool::new(false)), std::path::PathBuf::from("unused"));
+        (start_owned_with_origin(addr, sink, tailer, usage, Arc::new(|_| {}), None, ClaudeOrigin::disabled()), ended)
+    }
+
+    fn owned() -> (Collector, std::sync::mpsc::Receiver<()>) {
+        let (owner, ended) = owned_at("127.0.0.1:0", Arc::new(|_| {}));
+        (owner.unwrap(), ended)
+    }
+
+    fn await_end(ended: std::sync::mpsc::Receiver<()>) {
+        ended.recv_timeout(Duration::from_secs(5)).expect("listener must release its sinks");
+    }
+
+    #[test]
+    fn owned_health_stop_join_releases_port() {
+        let (owner, ended) = owned();
+        let addr = owner.local_addr();
+        assert_eq!(request(addr, "GET", "/health", ""), (200, "ok".into()));
+        owner.stop();
+        await_end(ended);
+        owner.join().unwrap();
+        assert_eq!(std::net::TcpListener::bind(addr).unwrap().local_addr().unwrap(), addr);
+    }
+
+    #[test]
+    fn owned_idle_stop_is_repeatable() {
+        let (owner, ended) = owned();
+        owner.stop();
+        owner.stop();
+        await_end(ended);
+        owner.join().unwrap();
+    }
+
+    #[test]
+    fn owned_join_requests_stop_itself() {
+        let (owner, ended) = owned();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let helper = std::thread::spawn(move || { let _ = tx.send(owner.join()); });
+        await_end(ended);
+        rx.recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
+        helper.join().unwrap();
+    }
+
+    #[test]
+    fn owned_drop_signals_idle_listener() {
+        let (owner, ended) = owned();
+        drop(owner);
+        await_end(ended);
+    }
+
+    #[test]
+    fn owned_stop_and_drop_do_not_wait_for_inflight_callback() {
+        let (entered_tx, entered) = std::sync::mpsc::channel();
+        let (release, released) = std::sync::mpsc::channel();
+        let released = Mutex::new(released);
+        let sink: Sink = Arc::new(move |_| {
+            entered_tx.send(()).unwrap();
+            // Release on timeout/disconnect too, so a failing assertion cannot trap the worker.
+            let _ = released.lock().unwrap().recv_timeout(Duration::from_secs(5));
+        });
+        let (owner, ended) = owned_at("127.0.0.1:0", sink);
+        let owner = owner.unwrap();
+        let addr = owner.local_addr();
+        let client = std::thread::spawn(move || request(addr, "POST", "/hooks/claude",
+            r#"{"session_id":"owned","hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{"command":"ls"}}"#));
+        entered.recv_timeout(Duration::from_secs(5)).unwrap();
+        owner.stop();
+        owner.stop();
+        drop(owner); // Must return while the callback is waiting for this thread.
+        release.send(()).unwrap();
+        assert_eq!(client.join().unwrap(), (200, "".into()));
+        await_end(ended);
+    }
+
+    #[test]
+    fn owned_bind_failure_releases_sinks_without_starting_listener() {
+        let occupied = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = occupied.local_addr().unwrap();
+        let (result, ended) = owned_at(&addr.to_string(), Arc::new(|_| panic!("no worker on failed bind")));
+        assert!(result.err().unwrap().starts_with(&format!("cannot bind {addr}: ")));
+        ended.try_recv().unwrap(); // Error returns synchronously, retaining no worker sink.
     }
 
     /// Every way a POST can fail the shared guard, with the status it must get.

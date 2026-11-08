@@ -108,6 +108,8 @@ struct AppState {
     /// What AETHER's own model turns spent with DeepSeek (kept apart from the Gentle Shell sessions' spend).
     aether_spend: Arc<assistant_deepseek::SpendLog>,
     collector_addr: String,
+    /// Retained listener owner; exit signals stop but never waits for active HTTP handlers.
+    collector: collector::Collector,
     native: Mutex<Option<NativeWorkers>>,
     assistant: Arc<assistant::Assistant>,
     /// Session records and project memory across restarts; `None` when the database could not be opened.
@@ -782,8 +784,9 @@ pub fn run() {
             let live_sink: collector::LiveSink = Arc::new(move |frame| { let _ = live_handle.emit("pi-live-event", frame); });
             let gentle_live = gentle_sessions.clone();
             let origin = claude_origin::ClaudeOrigin::new(Arc::new(move |cwd: &str| gentle_live.is_live(cwd, collector::now_ms())), claude_origin::DEFAULT_HOLD_MS);
-            let addr = collector::start_with_origin(collector::DEFAULT_ADDR, sink.clone(), tailer.clone(), usage_sink.clone(), status_sink, Some(live_sink), origin)
+            let collector = collector::start_owned_with_origin(collector::DEFAULT_ADDR, sink.clone(), tailer.clone(), usage_sink.clone(), status_sink, Some(live_sink), origin)
                 .map_err(|e| Box::<dyn std::error::Error>::from(e))?;
+            let addr = collector.local_addr();
             let agy = agy_watcher::AgyWatcher::new(sink.clone(), capture_text.clone(), agy_watcher::default_roots());
             let agy_for_state = agy.clone();
             let opencode = opencode_watcher::OpenCodeWatcher::new(sink.clone(), capture_text.clone());
@@ -924,6 +927,7 @@ pub fn run() {
                 deepseek_balance,
                 aether_spend,
                 collector_addr: addr.to_string(),
+                collector,
                 native: Mutex::new(Some(native)),
                 sink,
                 tailer,
@@ -1011,6 +1015,10 @@ pub fn run() {
                     tray::ShutdownStep::Exit => return,
                     tray::ShutdownStep::Begin => {}
                 }
+                // Signal before the existing helper-thread shutdown. Do not join here or
+                // in that helper: a partial HTTP body or blocked sink must not hold exit.
+                // AppState Drop also signals without blocking; this is not full observer shutdown.
+                app.state::<AppState>().collector.stop();
                 app.state::<AppState>().assistant.cancel();
                 // Only disconnect: hosted terminals must outlive Radar.
                 app.state::<AppState>().terminal.close();
