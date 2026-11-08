@@ -25,6 +25,32 @@ persistent process, IPC, complete observer stop/join ownership or observation af
 UI exit. Those require later lifecycle and client migration work; no second observer
 is started.
 
+## Concrete capture assembly (T6c2b2; S1/S4/S12/S18 groundwork)
+
+Desktop now calls crate-private, Tauri-free `observer::capture::start`. Inputs are
+explicit source roots/address, offline/capture flags, the existing event/usage
+sinks, origin classifier, optional Memory and already-running monitor ticker.
+Typed callbacks carry collector status/live frames, OpenCode usage and OAuth status;
+desktop retains notification, emission and OAuth status merging. No store is created.
+Default roots and app-data resolution remain desktop adapter responsibilities.
+
+The helper constructs the tailer, then binds the collector, preserving its exact
+`cannot bind <address>: <cause>` error. Only after success does it start AGY,
+optional online OpenCode, Codex, enabled OpenCode usage, online AGY usage, optional
+feed, tailer, Pi, online Codex usage and online OAuth, in that order. The existing
+monitor ticker precedes this boundary; bind failure starts none of these capture
+producers. Offline still captures native transcripts, without online quota workers.
+
+The returned bundle holds the same concrete collector, tailer, Pi watcher,
+`NativeWorkers` and two reader handles. Desktop destructures it into its existing
+owners; backend feed coverage and exit signaling/join behavior remain unchanged.
+Provider/quota/backend and terminal construction stay after capture startup.
+Tests use empty synthetic roots, offline mode and local ephemeral HTTP ports,
+checking bind rejection, unchanged native capture/store delivery, collector usage,
+status/live callbacks and cooperative owned stop/join. This is reusable assembly,
+not a persistent service, transport, new data-root identity or alternate AETHER path.
+Shared process composition, authentication and client migration remain pending.
+
 ## Retained event cursors (T6c1; S1/S4/S13)
 
 `EventStore::read_page(cursor, limit)` is an additive in-process API on the same

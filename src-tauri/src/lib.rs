@@ -720,11 +720,6 @@ pub fn run() {
             }));
             // Prompt and reply text is always shown. The watchers still take the flag, which now never changes.
             let capture_text = Arc::new(AtomicBool::new(true));
-            let tailer = tailer::Tailer::new(
-                sink.clone(),
-                capture_text.clone(),
-                tailer::claude_projects_dir(),
-            );
 
             // Plan usage: Claude arrives through the collector, Codex is polled from its app-server.
             let usage = Arc::new(UsageStore::new());
@@ -751,50 +746,38 @@ pub fn run() {
             let live_sink: collector::LiveSink = Arc::new(move |frame| { let _ = live_handle.emit("pi-live-event", frame); });
             let gentle_live = gentle_sessions.clone();
             let origin = claude_origin::ClaudeOrigin::new(Arc::new(move |cwd: &str| gentle_live.is_live(cwd, collector::now_ms())), claude_origin::DEFAULT_HOLD_MS);
-            let collector = collector::start_owned_with_origin(collector::DEFAULT_ADDR, sink.clone(), tailer.clone(), usage_sink.clone(), status_sink, Some(live_sink), origin)
-                .map_err(|e| Box::<dyn std::error::Error>::from(e))?;
+            let oauth_store = claude_usage_status.clone();
+            let oauth_handle = app.handle().clone();
+            let observer::capture::Capture { collector, tailer, pi, native, readers } = observer::capture::start(
+                observer::capture::Inputs {
+                    addr: collector::DEFAULT_ADDR.into(), offline,
+                    roots: observer::capture::Roots {
+                        claude: tailer::claude_projects_dir(), agy: agy_watcher::default_roots(),
+                        codex: codex_watcher::default_roots(), pi: pi_watcher::default_roots(),
+                    },
+                    sink: sink.clone(), usage: usage_sink, capture_text, origin,
+                    memory: memory.clone(), ticker: Some(ticker),
+                    #[cfg(test)] on_start: Arc::new(|| {}),
+                },
+                observer::capture::Callbacks {
+                    status: status_sink, live: Some(live_sink),
+                    opencode_usage: Arc::new(move |report| {
+                        *oc_store.lock().unwrap() = report.clone();
+                        let _ = oc_handle.emit("opencode-usage", report);
+                    }),
+                    // OAuth remains a second source, merged by the desktop adapter.
+                    oauth: Arc::new(move |oauth| {
+                        let merged = {
+                            let mut slot = oauth_store.lock().unwrap();
+                            *slot = slot.with_oauth(oauth, collector::now_ms());
+                            slot.clone()
+                        };
+                        let _ = oauth_handle.emit("claude-usage-status", merged);
+                    }),
+                },
+            ).map_err(|e| Box::<dyn std::error::Error>::from(e))?;
             let addr = collector.local_addr();
-            let agy = agy_watcher::AgyWatcher::new(sink.clone(), capture_text.clone(), agy_watcher::default_roots());
-            let agy_for_state = agy.clone();
-            let opencode = opencode_watcher::OpenCodeWatcher::new(sink.clone(), capture_text.clone());
-            let codex = codex_watcher::CodexWatcher::new(sink.clone(), capture_text.clone(), codex_watcher::default_roots());
-            let mut native = NativeWorkers { agy, opencode, codex, feed: None, handles: Vec::new(), oauth: None, codex_usage: None, ticker: Some(ticker) };
-            native.handles.push(native.agy.spawn());
-            if !offline {
-                native.handles.push(native.opencode.spawn());
-            }
-            native.handles.push(native.codex.spawn());
-            if opencode_usage::ENABLED {
-                native.handles.push(opencode_usage::spawn(Arc::new(move |report| {
-                    *oc_store.lock().unwrap() = report.clone();
-                    let _ = oc_handle.emit("opencode-usage", report);
-                })));
-            }
-            if !offline {
-                native.handles.push(agy_usage::spawn(usage_sink.clone()));
-            }
-            // Derived agent evidence (masked, bounded, cleared with local memory) is fed by a
-            // low-priority thread over the same Memory; it never delays the window opening.
-            if let Some(m) = &memory { native.feed = Some(agent_feed::worker::spawn(m.clone())); }
-            let tailer_worker = tailer.spawn_owned();
-            let pi = pi_watcher::PiWatcher::new(sink.clone(), capture_text.clone(), pi_watcher::default_roots());
-            let pi_worker = pi.spawn_owned();
-            if !offline {
-                native.codex_usage = Some(codex_usage::spawn_owned(usage_sink.clone()));
-            }
-            if !offline {
-                // Claude quota from the user's own OAuth token (read-only); the status line stays a second source.
-                let oauth_store = claude_usage_status.clone();
-                let oauth_handle = app.handle().clone();
-                native.oauth = Some(claude_oauth_usage::spawn_owned(usage_sink.clone(), Arc::new(move |oauth| {
-                    let merged = {
-                        let mut slot = oauth_store.lock().unwrap();
-                        *slot = slot.with_oauth(oauth, collector::now_ms());
-                        slot.clone()
-                    };
-                    let _ = oauth_handle.emit("claude-usage-status", merged);
-                })));
-            }
+            let agy_for_state = native.agy.clone();
             let primary = Arc::new(assistant_agy::AgyProvider::detect());
             // Off unless the user set AGENT_RADAR_ASSISTANT_FALLBACK=opencode and a model.
             let fallback = assistant_opencode::OpenCodeProvider::from_env().map(|p| Arc::new(p) as Arc<dyn assistant::Provider>);
@@ -892,7 +875,7 @@ pub fn run() {
                 native: Mutex::new(Some(native)),
                 sink,
                 tailer,
-                readers: [tailer_worker, pi_worker],
+                readers,
             });
             Ok(())
         })

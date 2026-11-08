@@ -1,4 +1,4 @@
-//! Tauri-free native worker ownership; construction remains in desktop setup.
+//! Tauri-free native worker ownership; capture assembly constructs the workers.
 //! Stop/join ordering and the nonblocking Drop reaper match the desktop lifecycle.
 
 use crate::{

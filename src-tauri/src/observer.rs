@@ -5,6 +5,7 @@
 
 pub(crate) mod runtime;
 pub(crate) mod backend;
+pub(crate) mod capture;
 
 use crate::collector::Sink;
 use crate::store::EventStore;
