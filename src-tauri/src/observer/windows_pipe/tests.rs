@@ -66,7 +66,7 @@ const LONG: Duration = Duration::from_secs(10);
 
 fn pair(timeout: Duration) -> (PipeStream, PipeStream, String) {
     let name = label();
-    let endpoint = LocalPipeEndpoint::create(&name).unwrap();
+    let mut endpoint = LocalPipeEndpoint::create(&name).unwrap();
     let server = std::thread::spawn(move || endpoint.accept(timeout));
     let client = PipeStream::connect(&name, timeout).unwrap();
     (server.join().unwrap().unwrap(), client, name)
@@ -111,11 +111,118 @@ fn read_timeout_drains_and_leaves_the_stream_usable() {
 }
 
 #[test]
-fn accept_timeout_releases_the_endpoint() {
+fn dropping_the_endpoint_releases_the_name_after_an_accept_timeout() {
     let name = label();
-    let endpoint = LocalPipeEndpoint::create(&name).unwrap();
+    let mut endpoint = LocalPipeEndpoint::create(&name).unwrap();
     assert_eq!(endpoint.accept(SHORT).err().unwrap().kind(), io::ErrorKind::TimedOut);
+    drop(endpoint);
     assert_eq!(PipeStream::connect(&name, SHORT).err().unwrap().kind(), io::ErrorKind::NotFound);
+    LocalPipeEndpoint::create(&name).unwrap();
+}
+
+/// Observed: a timed-out accept leaves the instance listening, so no `reset` is needed.
+#[test]
+fn accept_timeout_keeps_the_endpoint_listening_without_reset() {
+    let name = label();
+    let mut endpoint = LocalPipeEndpoint::create(&name).unwrap();
+    for _ in 0..2 {
+        assert_eq!(endpoint.accept(SHORT).err().unwrap().kind(), io::ErrorKind::TimedOut);
+    }
+    let client = PipeStream::connect(&name, LONG).unwrap();
+    let server = endpoint.accept(LONG).unwrap();
+    server.verify_peer_user().unwrap();
+    drop((client, server));
+}
+
+/// After `reset` the instance only listens again once `accept` runs, so clients must wait for it.
+fn connect_and_accept(endpoint: &mut LocalPipeEndpoint, name: &str) -> (PipeStream, PipeStream) {
+    std::thread::scope(|s| {
+        let server = s.spawn(|| endpoint.accept(LONG));
+        let client = PipeStream::connect(name, LONG).unwrap();
+        (client, server.join().unwrap().unwrap())
+    })
+}
+
+#[test]
+fn endpoint_is_reused_after_the_stream_is_dropped_and_reset() {
+    let name = label();
+    let mut endpoint = LocalPipeEndpoint::create(&name).unwrap();
+    for round in 0..3u8 {
+        let (client, mut server) = connect_and_accept(&mut endpoint, &name);
+        server.verify_peer_user().unwrap();
+        let mut client = client;
+        client.write_all(&[round]).unwrap();
+        let mut byte = [0u8; 1];
+        server.read_exact(&mut byte).unwrap();
+        assert_eq!(byte[0], round);
+        // While the stream lives, the endpoint refuses to accept or disconnect it.
+        assert_eq!(endpoint.reset().unwrap_err().to_string(), "observer pipe connection still open");
+        assert_eq!(endpoint.accept(SHORT).err().unwrap().to_string(), "observer pipe connection still open");
+        drop(server);
+        // Dropping the duplicate alone keeps the connection and the name.
+        client.write_all(&[round]).unwrap();
+        assert!(LocalPipeEndpoint::create(&name).is_err());
+        endpoint.reset().unwrap();
+        // The client now sees the disconnect.
+        assert_eq!(client.read(&mut byte).unwrap(), 0);
+    }
+}
+
+#[test]
+fn reset_delivers_bytes_the_client_has_not_read_yet() {
+    let name = label();
+    let mut endpoint = LocalPipeEndpoint::create(&name).unwrap();
+    let mut client = PipeStream::connect(&name, LONG).unwrap();
+    let mut server = endpoint.accept(LONG).unwrap();
+    server.write_all(b"bye").unwrap();
+    drop(server);
+    let reader = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(200));
+        let mut got = [0u8; 3];
+        client.read_exact(&mut got).unwrap();
+        got
+    });
+    endpoint.reset().unwrap();
+    assert_eq!(&reader.join().unwrap(), b"bye");
+}
+
+#[test]
+fn reset_is_bounded_when_the_client_never_reads() {
+    let name = label();
+    let mut endpoint = LocalPipeEndpoint::create(&name).unwrap();
+    let _client = PipeStream::connect(&name, LONG).unwrap();
+    let mut server = endpoint.accept(SHORT).unwrap();
+    server.write_all(b"unread").unwrap();
+    drop(server);
+    let started = Instant::now();
+    endpoint.reset().unwrap();
+    assert!(started.elapsed() < Duration::from_secs(5), "reset waited on an idle client");
+}
+
+#[test]
+fn early_connect_then_disconnect_needs_reset_before_the_next_client() {
+    let name = label();
+    let mut endpoint = LocalPipeEndpoint::create(&name).unwrap();
+    drop(PipeStream::connect(&name, LONG).unwrap());
+    let error = endpoint.accept(SHORT).err().unwrap();
+    assert_ne!(error.kind(), io::ErrorKind::TimedOut);
+    endpoint.reset().unwrap();
+    let (client, server) = connect_and_accept(&mut endpoint, &name);
+    server.verify_peer_user().unwrap();
+    drop((client, server));
+}
+
+#[test]
+fn name_stays_owned_by_the_endpoint_between_connections() {
+    let name = label();
+    let mut endpoint = LocalPipeEndpoint::create(&name).unwrap();
+    for _ in 0..3 {
+        assert!(LocalPipeEndpoint::create(&name).is_err());
+        let (client, server) = connect_and_accept(&mut endpoint, &name);
+        drop((client, server));
+        assert!(LocalPipeEndpoint::create(&name).is_err());
+        endpoint.reset().unwrap();
+    }
 }
 
 #[test]
@@ -164,7 +271,7 @@ mod verifier_probes {
     const T: Duration = Duration::from_secs(5);
     fn n(t: &str) -> String { format!("probe-{}-{}", std::process::id(), t) }
     fn pair(t: &str, d: Duration) -> (PipeStream, PipeStream) {
-        let e = LocalPipeEndpoint::create(&n(t)).unwrap();
+        let mut e = LocalPipeEndpoint::create(&n(t)).unwrap();
         let c = PipeStream::connect(&n(t), d).unwrap(); // client first: ERROR_PIPE_CONNECTED path
         (e.accept(d).unwrap(), c)
     }
@@ -229,7 +336,7 @@ mod verifier_probes {
     #[link(name = "kernel32")]
     unsafe extern "system" { fn GetCurrentThread() -> *mut c_void; fn CloseHandle(h: *mut c_void) -> i32; }
     #[test] fn server_impersonation_is_identification_level_only() {
-        let e = LocalPipeEndpoint::create(&n("i")).unwrap();
+        let mut e = LocalPipeEndpoint::create(&n("i")).unwrap();
         let raw = e.borrowed_handle().as_raw_handle();
         let mut c = PipeStream::connect(&n("i"), T).unwrap();
         let mut s = e.accept(T).unwrap();
@@ -264,7 +371,7 @@ mod peer {
     #[test]
     fn session_handshake_and_frames_over_real_pipe() {
         let name = label();
-        let endpoint = LocalPipeEndpoint::create(&name).unwrap();
+        let mut endpoint = LocalPipeEndpoint::create(&name).unwrap();
         let server = std::thread::spawn(move || {
             let stream = endpoint.accept(LONG)?;
             let mut session = Session::accept(stream, |s| s.verify_peer_user())?;
@@ -325,7 +432,7 @@ mod peer {
             return;
         }
         let name = label();
-        let endpoint = LocalPipeEndpoint::create(&name).unwrap();
+        let mut endpoint = LocalPipeEndpoint::create(&name).unwrap();
         let mut child = std::process::Command::new(std::env::current_exe().unwrap())
             .args(["--exact", CHILD_TEST, "--test-threads=1"])
             .env("AETHER_TEST_PIPE", &name)
@@ -341,4 +448,69 @@ mod peer {
         if let Err(panic) = result { std::panic::resume_unwind(panic); }
         assert!(status.success());
     }
+}
+
+#[test]
+fn reset_with_a_zero_deadline_does_not_hang() {
+    let name = label();
+    let mut endpoint = LocalPipeEndpoint::create(&name).unwrap();
+    let _client = PipeStream::connect(&name, LONG).unwrap();
+    let mut server = endpoint.accept(Duration::ZERO).unwrap();
+    server.write_all(b"unread").unwrap();
+    drop(server);
+    let (done, finished) = std::sync::mpsc::channel();
+    // Detached on purpose: a hanging reset must fail this test, not block the suite.
+    std::thread::spawn(move || { let _client = _client; let _ = endpoint.reset(); let _ = done.send(()); });
+    assert!(finished.recv_timeout(Duration::from_secs(5)).is_ok(), "reset hung with a zero deadline");
+}
+
+#[test]
+fn reset_twice_in_a_row_succeeds() {
+    let name = label();
+    let mut endpoint = LocalPipeEndpoint::create(&name).unwrap();
+    let (client, server) = connect_and_accept(&mut endpoint, &name);
+    drop((client, server));
+    endpoint.reset().unwrap();
+    endpoint.reset().unwrap(); // already disconnected (os error 233) is success
+}
+
+// The tests below were designed by the independent verifier of U11b.
+
+#[test]
+fn reset_returns_within_the_accept_deadline_when_client_never_reads() {
+    let name = label();
+    let mut endpoint = LocalPipeEndpoint::create(&name).unwrap();
+    let _client = PipeStream::connect(&name, LONG).unwrap();
+    let mut server = endpoint.accept(Duration::from_millis(300)).unwrap();
+    server.write_all(b"unread").unwrap();
+    drop(server);
+    let started = Instant::now();
+    endpoint.reset().unwrap();
+    let took = started.elapsed();
+    assert!(took >= Duration::from_millis(150) && took < Duration::from_secs(3), "{took:?}");
+}
+
+#[test]
+fn accepted_stream_handle_is_a_non_inheritable_duplicate() {
+    #[link(name = "kernel32")]
+    unsafe extern "system" { fn GetHandleInformation(handle: *mut c_void, flags: *mut u32) -> i32; }
+    let name = label();
+    let mut endpoint = LocalPipeEndpoint::create(&name).unwrap();
+    let (_client, server) = connect_and_accept(&mut endpoint, &name);
+    let (mut flags, original) = (u32::MAX, endpoint.borrowed_handle().as_raw_handle());
+    assert_ne!(server.handle.as_raw_handle(), original, "stream must own a duplicate");
+    assert_ne!(unsafe { GetHandleInformation(server.handle.as_raw_handle(), &mut flags) }, 0);
+    assert_eq!(flags & 1, 0, "duplicate must not be inheritable");
+    drop(server);
+    endpoint.reset().unwrap();
+}
+
+#[test]
+fn forgotten_stream_keeps_the_lease() {
+    let name = label();
+    let mut endpoint = LocalPipeEndpoint::create(&name).unwrap();
+    let (_client, server) = connect_and_accept(&mut endpoint, &name);
+    std::mem::forget(server); // leaks the handle; the lease must keep reset/accept refused
+    assert_eq!(endpoint.reset().unwrap_err().to_string(), "observer pipe connection still open");
+    assert_eq!(endpoint.accept(SHORT).err().unwrap().to_string(), "observer pipe connection still open");
 }

@@ -119,7 +119,7 @@ Flags: `PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE | FILE_FLAG_OVERLAPPE
 `PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS`; 255
 instances reserved for a future accept loop; 4096-byte buffers. A second first-instance
 create of the same name fails; dropping the owning handle lets the name be bound again
-once all handles are closed. The endpoint owns an `OwnedHandle`, is not constructible from
+once all handles are closed. Since U11b the server keeps this one instance for its whole lifetime. The endpoint owns an `OwnedHandle`, is not constructible from
 an arbitrary handle and exposes only a borrowed handle for future unsafe IO.
 
 `validate_pipe_metadata` queries the actual handle with `GetKernelObjectSecurity`
@@ -158,9 +158,10 @@ failure; `ERROR_BROKEN_PIPE`/`ERROR_PIPE_NOT_CONNECTED` on read is EOF (`Ok(0)`)
 errors carry only the OS code. The deadline is a constructor parameter
 (`DEFAULT_TIMEOUT` = 5 s); `flush` is a no-op.
 
-`LocalPipeEndpoint::accept(self, timeout)` runs overlapped `ConnectNamedPipe` under the same
-deadline (`ERROR_PIPE_CONNECTED` is success) and returns the server stream. It consumes the
-endpoint, so a timeout closes it and releases the name. `PipeStream::connect(label, timeout)`
+`LocalPipeEndpoint::accept(&mut self, timeout)` runs overlapped `ConnectNamedPipe` under the same
+deadline (`ERROR_PIPE_CONNECTED` is success) and returns the server stream on a same-access,
+non-inheritable `DuplicateHandle` of the one instance, so the endpoint keeps the name for its
+whole lifetime (U11b below). `PipeStream::connect(label, timeout)`
 validates the label before any OS call, then `CreateFileW` with access
 `FILE_READ_DATA|FILE_WRITE_DATA|FILE_READ_ATTRIBUTES|READ_CONTROL|SYNCHRONIZE` (`0x00120083`;
 never `GENERIC_WRITE`, which implies rights the `0x00120087` DACL does not grant), share 0,
@@ -547,7 +548,7 @@ binary, capture composition or ownership guard is wired to it yet (U12/U13).
 
 - Serial: one connection at a time. Accept, handshake, every request read and every
   response write share `timeout`, so an idle client holds the server for at most about
-  one deadline before it is dropped. Fairness is this bound only.
+  one deadline before it is dropped; a client that sends a request and never reads the reply holds it about two (the reply write, then the best-effort flush in `reset`). Fairness is this bound only.
 - `host_status` is called per request, so `capture_enabled` is the host's live value.
 - The peer user is verified before the handshake (`Session::accept`); a client that
   fails either is dropped. Nothing is logged and errors carry no request data.
@@ -558,10 +559,39 @@ binary, capture composition or ownership guard is wired to it yet (U12/U13).
 | Event | Action |
 |---|---|
 | endpoint creation fails (incl. name already owned) | return the error; never two servers per label |
-| accept timeout or failure (incl. early connect-then-disconnect) | recreate endpoint, re-check stop |
+| accept timeout | keep listening (no reset), re-check stop |
+| accept failure (incl. early connect-then-disconnect) | `reset`, 10 ms pause, continue |
+| session over (any reason) | drop stream, `reset`, continue |
+| `reset` fails 3 times | return the error |
 | peer check or handshake failure | drop connection, continue |
 | request timeout, EOF, invalid frame, write failure | end that connection only |
 | authenticated `stop` | acknowledge, set stop, return `Ok` |
 
-Known gap (follow-up U11b): between connections the name is briefly unowned while the endpoint is recreated,
-so a waiting client may see NotFound and must retry; there is no pre-created queue, and waiting clients are not guaranteed to be served next.
+## One reused instance (T6c4b2 / U11b; S1/S4)
+
+The name is owned for the whole server lifetime: `serve` creates the single instance once
+(unchanged `FIRST_PIPE_INSTANCE`, owner/DACL `0x00120087`; no second instance, no wider mask)
+and reuses it for every connection, so no other process can bind the name in a gap between
+connections (the same-user squatting that made `serve` fail with `PermissionDenied` in U11).
+Cross-user squatting is not tested; same-user processes remain trusted.
+
+- `accept(&mut self, timeout)` returns a stream owning a duplicate of the instance. Peer
+  checks work on the duplicate. Dropping the stream only closes the duplicate: the connection
+  and the name stay until `reset`.
+- `reset(&mut self)` calls `DisconnectNamedPipe` so the instance can listen again; the client
+  then reads EOF/broken pipe. `reset` is idempotent (an already-disconnected pipe, os error 233, is success) and its cancel is re-issued every 5 ms until the flush returns, so even a zero deadline cannot hang it. Because disconnect discards bytes the client has not read, it
+  first waits (best effort, at most the last accept deadline, on a helper thread cancelled with
+  `CancelIoEx`) in `FlushFileBuffers` for the client to read the server's last write (e.g. the
+  `stopping` ack). Both `accept` and `reset` fail with `observer pipe connection still open`
+  while the previous stream is alive (an `Arc` lease the stream holds), so a disconnect cannot
+  race a live stream; every stream operation drains its IO before returning, so nothing is
+  pending on a dropped duplicate.
+- Observed: an accept `TimedOut` leaves the instance listening (a client can connect and a
+  later `accept` returns it) so no reset is needed; after `reset` the instance only listens
+  once `accept` runs.
+- A client arriving while a connection is active (or between `reset` and the next `accept`)
+  gets `ERROR_PIPE_BUSY` and is served via `WaitNamedPipe` after the current client leaves,
+  within its own connect deadline. Order among several waiting clients is not guaranteed.
+- Failure handling: accept error other than timeout (e.g. `ERROR_NO_DATA` from a client that
+  connected and left) triggers `reset` plus a 10 ms pause; `reset` failing is retried 3 times
+  (10 ms apart), then `serve` returns that error instead of spinning.

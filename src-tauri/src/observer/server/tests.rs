@@ -1,4 +1,6 @@
 use super::*;
+use super::super::windows_pipe::CreateNamedPipeW;
+use std::os::windows::io::FromRawHandle;
 use std::time::Instant;
 use crate::model::{Agent, AgentEvent, Kind};
 use crate::observer::api::Response;
@@ -28,8 +30,11 @@ impl Fixture {
     }
     /// Runs the server in a scoped thread; always stops and joins it before returning.
     fn run<R>(&self, body: impl FnOnce(&Self, &ScopedJoinHandle<'_, io::Result<()>>) -> R) -> R {
+        struct StopOnDrop<'a>(&'a AtomicBool); // a panicking body must not leave the server running
+        impl Drop for StopOnDrop<'_> { fn drop(&mut self) { self.0.store(true, Ordering::SeqCst); } }
         scope(|s| {
             let server = s.spawn(|| self.serve());
+            let _stop = StopOnDrop(&self.stop);
             let result = body(self, &server);
             self.stop.store(true, Ordering::SeqCst);
             assert!(server.join().unwrap().is_ok());
@@ -39,7 +44,7 @@ impl Fixture {
     fn session(&self) -> Session<PipeStream> {
         let started = Instant::now();
         loop {
-            // The name is briefly absent while the loop recreates the endpoint.
+            // The server may not be listening yet right after it starts.
             if let Ok(stream) = PipeStream::connect(&self.label, CLIENT) {
                 return Session::connect(stream, |s| s.verify_peer_user()).unwrap();
             }
@@ -266,5 +271,99 @@ fn caller_stop_is_not_deferred_by_an_active_connection() {
         }
         assert!(server.join().unwrap().is_ok());
         client.join().unwrap();
+    });
+}
+
+// U11b: the single instance (and the name) lives as long as `serve`.
+
+#[test]
+fn waiting_client_is_served_after_the_current_client_leaves() {
+    let f = Fixture::new();
+    f.run(|f, _| {
+        let current = f.session(); // handshaken and silent: the instance is busy
+        scope(|s| {
+            let waiting = s.spawn(|| {
+                // One attempt only: a busy pipe must be waited on, never reported missing.
+                let stream = PipeStream::connect(&f.label, Duration::from_secs(3)).unwrap();
+                let mut session = Session::connect(stream, |s| s.verify_peer_user()).unwrap();
+                session.write(&Request::Status {}).unwrap();
+                session.read::<Response>().unwrap()
+            });
+            sleep(Duration::from_millis(50));
+            drop(current);
+            assert!(matches!(waiting.join().unwrap(), Response::Status { .. }));
+        });
+    });
+}
+
+#[test]
+fn name_stays_owned_between_connections() {
+    let f = Fixture::new();
+    let wide: Vec<u16> = format!("\\\\.\\pipe\\aether-observer-{}\0", f.label).encode_utf16().collect();
+    f.run(|f, server| {
+        assert!(matches!(f.ask(Request::Status {}), Response::Status { .. })); // the server owns the name now
+        let finished = AtomicBool::new(false);
+        let squatted = scope(|s| {
+            // Same-user default-descriptor squatter; cross-user is not covered.
+            let squatter = s.spawn(|| {
+                let started = Instant::now();
+                let mut won = false;
+                while !finished.load(Ordering::SeqCst) && started.elapsed() < Duration::from_secs(10) {
+                    // DUPLEX | FIRST_PIPE_INSTANCE | OVERLAPPED; BYTE | READMODE_BYTE | WAIT | REJECT_REMOTE.
+                    let raw = unsafe { CreateNamedPipeW(wide.as_ptr(), 3 | 0x0008_0000 | 0x4000_0000, 8,
+                        255, 4096, 4096, 0, std::ptr::null_mut()) };
+                    if raw as isize != -1 { drop(unsafe { std::os::windows::io::OwnedHandle::from_raw_handle(raw) }); won = true; break; }
+                    sleep(Duration::from_millis(1));
+                }
+                won
+            });
+            for _ in 0..6 {
+                assert!(matches!(f.ask(Request::Status {}), Response::Status { .. }));
+                drop(f.session()); // connect and leave without a request
+                sleep(Duration::from_millis(30));
+            }
+            sleep(DEADLINE * 2); // include accept-timeout turnovers
+            finished.store(true, Ordering::SeqCst);
+            squatter.join().unwrap()
+        });
+        assert!(!squatted, "a squatter created the name between connections");
+        assert!(!server.is_finished());
+    });
+}
+
+// The tests below were designed by the independent verifier of U11b.
+
+#[test]
+fn connect_disconnect_flood_does_not_stop_the_server() {
+    let f = Fixture::new();
+    f.run(|f, server| {
+        let started = Instant::now();
+        let mut cycles = 0;
+        while started.elapsed() < Duration::from_secs(2) && cycles < 200 {
+            if PipeStream::connect(&f.label, Duration::from_millis(500)).map(drop).is_ok() { cycles += 1; }
+            assert!(!server.is_finished(), "the flood stopped the server");
+        }
+        assert!(cycles > 0, "no flood connection ever succeeded");
+        assert!(matches!(f.ask(Request::Status {}), Response::Status { .. }));
+        assert!(!f.stop.load(Ordering::SeqCst));
+    });
+}
+
+#[test]
+fn several_waiting_clients_are_all_served() {
+    let f = Fixture::new();
+    f.run(|f, _| {
+        let current = f.session();
+        scope(|s| {
+            let waiting: Vec<_> = (0..3).map(|_| s.spawn(|| {
+                let stream = PipeStream::connect(&f.label, Duration::from_secs(8)).unwrap();
+                let mut session = Session::connect(stream, |s| s.verify_peer_user()).unwrap();
+                session.write(&Request::Status {}).unwrap();
+                session.read::<Response>().unwrap()
+            })).collect();
+            sleep(Duration::from_millis(100));
+            drop(current);
+            for client in waiting { assert!(matches!(client.join().unwrap(), Response::Status { .. })); }
+        });
     });
 }

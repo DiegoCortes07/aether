@@ -8,14 +8,15 @@
 //! or `-` characters (so the full name stays far below the 256-character pipe limit).
 use super::windows_security::{PrivatePipeDescriptor, ProcessIdentity, validate_pipe_metadata};
 use std::os::windows::io::{AsHandle, AsRawHandle, BorrowedHandle, FromRawHandle, OwnedHandle};
+use std::sync::{mpsc::RecvTimeoutError, Arc};
 use std::time::{Duration, Instant};
 use std::{ffi::c_void, io, io::{Read, Write}, ptr::null_mut};
 
 #[repr(C)]
-struct SecurityAttributes { length: u32, descriptor: *mut c_void, inherit: i32 }
+pub(super) struct SecurityAttributes { length: u32, descriptor: *mut c_void, inherit: i32 }
 #[link(name = "kernel32")]
 unsafe extern "system" {
-    fn CreateNamedPipeW(name: *const u16, open_mode: u32, pipe_mode: u32,
+    pub(super) fn CreateNamedPipeW(name: *const u16, open_mode: u32, pipe_mode: u32,
         instances: u32, out_size: u32, in_size: u32, timeout: u32,
         attributes: *mut SecurityAttributes) -> *mut c_void;
     fn CreateEventW(attributes: *mut SecurityAttributes, manual: i32, initial: i32,
@@ -32,6 +33,11 @@ unsafe extern "system" {
     fn GetOverlappedResult(file: *mut c_void, overlapped: *mut Overlapped, done: *mut u32,
         wait: i32) -> i32;
     fn CancelIoEx(file: *mut c_void, overlapped: *mut Overlapped) -> i32;
+    fn DisconnectNamedPipe(pipe: *mut c_void) -> i32;
+    fn FlushFileBuffers(file: *mut c_void) -> i32;
+    fn GetCurrentProcess() -> *mut c_void;
+    fn DuplicateHandle(source_process: *mut c_void, source: *mut c_void, target_process: *mut c_void,
+        target: *mut *mut c_void, access: u32, inherit: i32, options: u32) -> i32;
     fn WaitNamedPipeW(name: *const u16, millis: u32) -> i32;
     // Valid only for a named-pipe instance handle of the matching end.
     fn GetNamedPipeClientProcessId(pipe: *mut c_void, pid: *mut u32) -> i32;
@@ -113,7 +119,11 @@ unsafe fn run_overlapped(handle: *mut c_void, timeout: Duration,
 
 /// An owned, connected pipe end with one deadline applied to every read/write. All kernel
 /// IO targets the stream-owned buffer, never the caller's; data is copied after completion.
-pub(crate) struct PipeStream { handle: OwnedHandle, role: Role, timeout: Duration, buffer: Box<[u8]> }
+/// A server stream also holds a lease on its endpoint, so the endpoint can tell the connection
+/// is still alive.
+pub(crate) struct PipeStream {
+    handle: OwnedHandle, role: Role, timeout: Duration, buffer: Box<[u8]>, _lease: Option<Arc<()>>,
+}
 
 /// Which end of the pipe this stream is; selects the peer-PID query.
 #[derive(Clone, Copy)]
@@ -121,7 +131,7 @@ enum Role { Server, Client }
 
 impl PipeStream {
     fn new(handle: OwnedHandle, role: Role, timeout: Duration) -> Self {
-        Self { handle, role, timeout, buffer: vec![0; BUFFER].into_boxed_slice() }
+        Self { handle, role, timeout, buffer: vec![0; BUFFER].into_boxed_slice(), _lease: None }
     }
 
     fn peer_pid(&self) -> io::Result<u32> {
@@ -221,10 +231,14 @@ impl Write for PipeStream {
     fn flush(&mut self) -> io::Result<()> { Ok(()) }
 }
 
-/// The first server instance of a private local pipe. Dropping it closes the name
-/// once every handle is closed. Not constructible from an arbitrary handle; `accept`
-/// turns it into the server `PipeStream`.
-pub(crate) struct LocalPipeEndpoint(OwnedHandle);
+/// The single server instance of a private local pipe, owned for the endpoint's whole
+/// lifetime so the name is never released between connections. Dropping the endpoint closes
+/// the instance; the name disappears once every handle (including a live stream's duplicate)
+/// is closed. Not constructible from an arbitrary handle. `accept` hands out one connection at
+/// a time as a `PipeStream` on a duplicated handle; `reset` makes the instance listen again.
+pub(crate) struct LocalPipeEndpoint { handle: OwnedHandle, lease: Arc<()>, timeout: Duration }
+
+fn still_open() -> io::Error { io::Error::other("observer pipe connection still open") }
 
 impl LocalPipeEndpoint {
     /// Validates the label before any OS call, then refuses to return an endpoint
@@ -242,32 +256,78 @@ impl LocalPipeEndpoint {
             4096, 4096, 0, &mut attributes) };
         if raw == INVALID_HANDLE { return Err(io::Error::last_os_error()); }
         if raw.is_null() { return Err(io::Error::other("invalid pipe handle")); }
-        let endpoint = Self(unsafe { OwnedHandle::from_raw_handle(raw) });
+        let handle = unsafe { OwnedHandle::from_raw_handle(raw) };
+        let endpoint = Self { handle, lease: Arc::new(()), timeout: DEFAULT_TIMEOUT };
         endpoint.validate_metadata()?; // Drop closes the handle on rejection.
         Ok(endpoint)
     }
 
     /// Re-query the actual handle's owner/DACL. Metadata only, not peer authentication.
     pub(crate) fn validate_metadata(&self) -> io::Result<()> {
-        validate_pipe_metadata(self.0.as_handle())
+        validate_pipe_metadata(self.handle.as_handle())
     }
 
     /// Waits for one client (overlapped `ConnectNamedPipe`, same deadline/cancel-drain as
-    /// stream IO; `ERROR_PIPE_CONNECTED` is success) and turns the endpoint into the server
-    /// stream. Consumes the endpoint: on timeout or error it is closed and the name released.
-    /// The owner/DACL invariant was checked at creation and is not weakened here.
-    pub(crate) fn accept(self, timeout: Duration) -> io::Result<PipeStream> {
-        let handle = self.0.as_raw_handle();
+    /// stream IO; `ERROR_PIPE_CONNECTED` is success) and returns the server stream, which owns
+    /// a same-access, non-inheritable duplicate of the instance. The endpoint keeps the name.
+    /// Errors: `TimedOut` leaves the instance listening (`reset` not needed; see the tests);
+    /// any other error (e.g. a client that connected and left: `ERROR_NO_DATA`) needs `reset`.
+    /// While a previous stream is alive the call fails and touches nothing. The owner/DACL
+    /// invariant was checked at creation and is not weakened here.
+    pub(crate) fn accept(&mut self, timeout: Duration) -> io::Result<PipeStream> {
+        if Arc::strong_count(&self.lease) > 1 { return Err(still_open()); }
+        let handle = self.handle.as_raw_handle();
         match unsafe { run_overlapped(handle, timeout, |o| ConnectNamedPipe(handle, o)) } {
             Ok(_) => {}
             Err(error) if error.raw_os_error() == Some(CONNECTED) => {}
             Err(error) => return Err(error),
         }
-        Ok(PipeStream::new(self.0, Role::Server, timeout))
+        self.timeout = timeout;
+        let (process, mut duplicate) = (unsafe { GetCurrentProcess() }, null_mut());
+        // Same access (option 2), not inheritable.
+        if unsafe { DuplicateHandle(process, handle, process, &mut duplicate, 0, 0, 2) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if duplicate.is_null() { return Err(io::Error::other("invalid pipe handle")); }
+        let mut stream = PipeStream::new(unsafe { OwnedHandle::from_raw_handle(duplicate) },
+            Role::Server, timeout);
+        stream._lease = Some(Arc::clone(&self.lease));
+        Ok(stream)
+    }
+
+    /// Ends the current connection (`DisconnectNamedPipe`) so `accept` can listen again; the
+    /// client sees a broken pipe. Fails, touching nothing, while the stream from `accept` is
+    /// alive, so a disconnect can never race a live stream. Every stream operation drains its IO
+    /// (`run_overlapped`) before returning, so a dropped stream leaves nothing pending. Disconnect
+    /// discards bytes the client has not read yet, so first wait (best effort, at most the last
+    /// accept deadline) for the client to read what the server wrote, then cancel that wait. The cancel
+    /// is re-issued every 5 ms until the helper reports back: a single `CancelIoEx` can run before
+    /// the helper has entered `FlushFileBuffers` (e.g. a zero deadline) and cancel nothing. Already
+    /// disconnected (`ERROR_PIPE_NOT_CONNECTED`) counts as success, so `reset` is idempotent.
+    pub(crate) fn reset(&mut self) -> io::Result<()> {
+        if Arc::strong_count(&self.lease) > 1 { return Err(still_open()); }
+        let raw = self.handle.as_raw_handle() as usize;
+        let (done, finished) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            scope.spawn(move || {
+                unsafe { FlushFileBuffers(raw as *mut c_void) };
+                let _ = done.send(());
+            });
+            if finished.recv_timeout(self.timeout).is_err() {
+                while finished.recv_timeout(Duration::from_millis(5)) == Err(RecvTimeoutError::Timeout) {
+                    unsafe { CancelIoEx(raw as *mut c_void, null_mut()) };
+                }
+            }
+        });
+        if unsafe { DisconnectNamedPipe(self.handle.as_raw_handle()) } == 0 {
+            let error = io::Error::last_os_error();
+            if error.raw_os_error() != Some(NOT_CONNECTED) { return Err(error); }
+        }
+        Ok(())
     }
 
     /// Borrowed for future unsafe IO only; ownership stays with the endpoint.
-    pub(crate) fn borrowed_handle(&self) -> BorrowedHandle<'_> { self.0.as_handle() }
+    pub(crate) fn borrowed_handle(&self) -> BorrowedHandle<'_> { self.handle.as_handle() }
 }
 
 #[cfg(test)]
