@@ -25,6 +25,26 @@ persistent process, IPC, complete observer stop/join ownership or observation af
 UI exit. Those require later lifecycle and client migration work; no second observer
 is started.
 
+## Explicit persistence root (T6c2b4; S1/S12/S18 groundwork)
+
+Desktop passes the exact `app.path().app_data_dir()` result through crate-private
+`observer::data_root::DataRoot` before the existing best-effort `Memory::open`.
+Tauri's resolver is unchanged: Tauri 2.12.5 honors the configured app-data override,
+otherwise uses `dirs::data_dir()` plus the application identifier (Windows Roaming,
+not a guessed Local directory). Resolution, validation or open failure leaves Memory
+absent; startup order and the existing `persistence::DB_FILE` name are unchanged.
+
+`DataRoot::new(PathBuf)` accepts only platform-absolute paths (on Windows neither
+`C:data` nor `\data` qualifies). It preserves spelling, `..` and non-Unicode data;
+`memory_path()` only joins `DB_FILE`. Neither operation reads files/environment,
+creates directories, canonicalizes or resolves symlinks. Directory creation remains
+in `Memory::open`. This is not a permission guard: unsafe absolute paths can still
+be supplied, and different spellings may name the same directory. Synthetic tests
+cover legacy join equivalence and absence of constructor filesystem mutation.
+
+A future observer caller must inject the same resolved root; no headless default,
+root migration, endpoint/token path, singleton identity or service is delivered.
+
 ## Shared observation state (T6c2b3; S1/S4/S12/S18 groundwork)
 
 Desktop uses Tauri-free `observer::state::State::new` with the existing EventStore,

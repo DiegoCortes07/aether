@@ -630,7 +630,8 @@ pub fn run() {
             let handle = app.handle().clone();
             // Local memory is best effort: without a usable database Radar runs exactly as before.
             let memory = app.path().app_data_dir().ok()
-                .and_then(|dir| persistence::Memory::open(&dir.join(persistence::DB_FILE)).ok())
+                .and_then(|dir| observer::data_root::DataRoot::new(dir).ok())
+                .and_then(|root| persistence::Memory::open(&root.memory_path()).ok())
                 .map(Arc::new);
             // Native toasts for the alerts that need the user, only while the window is out of view.
             let notifier = Arc::new(notify::Notifier::new(
