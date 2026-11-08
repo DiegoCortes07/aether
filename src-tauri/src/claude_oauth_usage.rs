@@ -105,14 +105,66 @@ pub fn load_credentials(path: &Path) -> Result<Credentials, OauthState> {
     if raw.len() as u64 > MAX_CREDENTIALS_BYTES {
         return Err(OauthState::CredentialsInvalid);
     }
-    let v: Value = serde_json::from_slice(&raw).map_err(|_| OauthState::CredentialsInvalid)?;
-    let oauth = v.get("claudeAiOauth").filter(|o| o.is_object()).ok_or(OauthState::NoOauthToken)?;
-    let token = oauth.get("accessToken").and_then(Value::as_str).filter(|t| !t.is_empty()).ok_or(OauthState::NoOauthToken)?;
+    let file: CredentialsFile = serde_json::from_slice(&raw).map_err(|_| OauthState::CredentialsInvalid)?;
+    let oauth = file.oauth.ok_or(OauthState::NoOauthToken)?;
+    let token = oauth.access_token.as_ref().and_then(Value::as_str).filter(|t| !t.is_empty()).ok_or(OauthState::NoOauthToken)?;
+    // Present but not a non-negative integer: the expiry cannot be trusted, so the token is not sent.
+    let expires_at_ms = match &oauth.expires_at {
+        None => None,
+        Some(v) => Some(v.as_u64().ok_or(OauthState::CredentialsInvalid)?),
+    };
     Ok(Credentials {
         token: Token(token.to_owned()),
-        expires_at_ms: oauth.get("expiresAt").and_then(Value::as_u64),
-        subscription: oauth.get("subscriptionType").and_then(Value::as_str).filter(|s| !s.is_empty()).map(|s| s.chars().take(40).collect()),
+        expires_at_ms,
+        subscription: oauth.subscription_type.as_ref().and_then(Value::as_str).filter(|s| !s.is_empty()).map(|s| s.chars().take(40).collect()),
     })
+}
+
+/// The credentials file as far as this module cares: serde skips every other field, so the refresh
+/// token is never materialized.
+#[derive(serde::Deserialize)]
+struct CredentialsFile {
+    #[serde(default, rename = "claudeAiOauth", deserialize_with = "object_only")]
+    oauth: Option<OauthFields>,
+}
+
+#[derive(serde::Deserialize)]
+struct OauthFields {
+    #[serde(default, rename = "accessToken")]
+    access_token: Option<Value>,
+    /// Kept as a value (null included) so a present-but-wrong expiry is told apart from an absent one.
+    #[serde(default, rename = "expiresAt", deserialize_with = "keep")]
+    expires_at: Option<Value>,
+    #[serde(default, rename = "subscriptionType")]
+    subscription_type: Option<Value>,
+}
+
+fn keep<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Value>, D::Error> {
+    <Value as serde::Deserialize>::deserialize(d).map(Some)
+}
+
+/// `claudeAiOauth` as the typed fields when it is an object; any other shape is skipped unread.
+fn object_only<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<OauthFields>, D::Error> {
+    struct V;
+    impl<'de> serde::de::Visitor<'de> for V {
+        type Value = Option<OauthFields>;
+        fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result { f.write_str("any value") }
+        fn visit_map<A: serde::de::MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
+            <OauthFields as serde::Deserialize>::deserialize(serde::de::value::MapAccessDeserializer::new(map)).map(Some)
+        }
+        fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+            while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+            Ok(None)
+        }
+        fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> { Ok(None) }
+        fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> { Ok(None) }
+        fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> { Ok(None) }
+        fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> { Ok(None) }
+        fn visit_str<E>(self, _: &str) -> Result<Self::Value, E> { Ok(None) }
+        fn visit_unit<E>(self) -> Result<Self::Value, E> { Ok(None) }
+        fn visit_none<E>(self) -> Result<Self::Value, E> { Ok(None) }
+    }
+    d.deserialize_any(V)
 }
 
 pub fn build_request(token: &Token) -> Request {
@@ -140,7 +192,11 @@ fn reset_ms(s: &str) -> Option<u64> {
         _ => return None,
     };
     let (h, m) = offset[1..].split_once(':')?;
-    let shift = sign * (h.parse::<i64>().ok()? * 3_600 + m.parse::<i64>().ok()? * 60) * 1_000;
+    let (h, m) = (h.parse::<i64>().ok()?, m.parse::<i64>().ok()?);
+    if !(0..=23).contains(&h) || !(0..=59).contains(&m) {
+        return None;
+    }
+    let shift = sign * (h * 3_600 + m * 60) * 1_000;
     let utc = parse_iso_ms(&format!("{base}Z"))? as i64 - shift;
     u64::try_from(utc).ok()
 }
@@ -334,6 +390,44 @@ mod tests {
         assert_eq!(load_credentials(&dir.file("{not json")).unwrap_err(), OauthState::CredentialsInvalid);
         let big = format!(r#"{{"claudeAiOauth":{{"accessToken":"{SECRET}","pad":"{}"}}}}"#, "x".repeat(70 * 1024));
         assert_eq!(load_credentials(&dir.file(&big)).unwrap_err(), OauthState::CredentialsInvalid);
+    }
+
+    #[test]
+    fn an_expiry_that_is_not_a_non_negative_integer_is_invalid_credentials_and_makes_no_request() {
+        let dir = Dir::new();
+        for bad in ["1800000000000.0", "1.8e12", "\"1800000000000\"", "-5", "null", "true", "[]", "{}"] {
+            let text = format!(r#"{{"claudeAiOauth":{{"accessToken":"{SECRET}","expiresAt":{bad}}}}}"#);
+            let (out, seen) = poll(&dir.file(&text), reply(200, BODY));
+            assert!(seen.is_empty(), "{bad}: no request with unreadable expiry");
+            assert_eq!(out.status.state, OauthState::CredentialsInvalid, "{bad}");
+            assert!(out.usage.is_none());
+        }
+        // An absent expiry still works (the endpoint decides).
+        let absent = format!(r#"{{"claudeAiOauth":{{"accessToken":"{SECRET}"}}}}"#);
+        assert_eq!(poll(&dir.file(&absent), reply(200, BODY)).0.status.state, OauthState::Ok);
+    }
+
+    #[test]
+    fn the_refresh_token_is_ignored_whatever_its_shape_and_other_shapes_are_still_named() {
+        let dir = Dir::new();
+        let odd = format!(r#"{{"claudeAiOauth":{{"refreshToken":{{"deep":[1,2,{{"x":null}}]}},"accessToken":"{SECRET}","expiresAt":{}}}}}"#, NOW + 1000);
+        assert_eq!(load_credentials(&dir.file(&odd)).unwrap().expires_at_ms, Some(NOW + 1000));
+        for not_an_object in ["\"x\"", "[1]", "5", "null", "true"] {
+            let text = format!(r#"{{"claudeAiOauth":{not_an_object}}}"#);
+            assert_eq!(load_credentials(&dir.file(&text)).unwrap_err(), OauthState::NoOauthToken, "{not_an_object}");
+        }
+        let wrong_token = r#"{"claudeAiOauth":{"accessToken":5}}"#;
+        assert_eq!(load_credentials(&dir.file(wrong_token)).unwrap_err(), OauthState::NoOauthToken);
+    }
+
+    #[test]
+    fn odd_reset_timestamps_never_panic_or_become_zero() {
+        for s in ["", "Z", "é", "+é:00", "+99:99", "2026-13-11T07:00:00+00:00", "+00:00", "2026-04-11T07:00:00+99:99", "garbage-garbage"] {
+            assert_eq!(reset_ms(s), None, "{s:?}");
+            let body = format!(r#"{{"five_hour":{{"utilization":1,"resets_at":{}}}}}"#, serde_json::to_string(s).unwrap());
+            let u = parse_usage(&body, None, NOW).unwrap();
+            assert_eq!(u.windows[0].resets_at, None, "{s:?}");
+        }
     }
 
     #[test]

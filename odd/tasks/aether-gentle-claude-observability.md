@@ -11,7 +11,7 @@ S3 (Claude quota, verbatim): "la cuota de claude code no aparece nunca, quiero s
 
 - [x] T1 — S1 — worker — commit: ea84f87
 - [x] T2 — S2 — worker — commit: 4ce0573
-- [x] T3 — S3 — worker (Risk item 2: reads Claude OAuth credentials; own commit, independent verify) — commit: see git log (feat(usage): ...)
+- [x] T3 — S3 — worker (Risk item 2: reads Claude OAuth credentials; own commit, independent verify) — commit: 514f673
 
 ## Log
 
@@ -26,3 +26,4 @@ L8: T1 GREEN (worker): new src-tauri/src/claude_origin.rs (classify_transcript r
 L9: T2 GREEN (worker): aether/world.rs session_tree replaces global_overview in World (tree, prompt, now, launched subagents, recent 5, budget 5000 with 4 shrink levels and "+N more"); RULES no longer claim session_read is investigate-gated. aether+assistant 460 passed.
 L10: Parent check: full `cargo test --no-fail-fast` with T1+T2 -> lib 1555 passed, 1 failed (verify::exec_tests::a_grandchild_left_behind_by_a_check_that_ends_is_killed_with_the_run); that module passes 44/44 twice in isolation both on base HEAD (temporary worktree) and with the change -> pre-existing load flake, like project_card. scripts/build-desktop.ps1 was modified at 22:44 before the workers started; not part of this feature, left uncommitted.
 L11: T3 GREEN (worker): new src-tauri/src/claude_oauth_usage.rs (ureq 2 already in Cargo.toml:27, redirects(0), exact URL guard, 64 KiB credential cap, redacted Token/Request Debug, enum-only statuses, 5/10/20/30 min 429 backoff), poller spawned under !offline in lib.rs; usage.rs ClaudeUsageStatus.oauth optional; aether/quota.rs and ui/app.js claudeOauthHint name the OAuth status. cargo test --lib 1574 passed; npm test 670 pass 0 fail. Not checked against the real endpoint (tests inject HTTP); first real launch is the pending live check.
+L12: Independent verify of ea84f87/4ce0573/514f673: PASS S1-S3 (92 focused cargo, npm 670 pass). Warnings closed by follow-up worker: W1 untail a native-routed session later found sdk-* in a live Gentle Shell cwd (Tailer::unwatch), W2 collector recv_timeout(1s)+tick releases held events by the clock, S3 malformed expiresAt -> credentialsInvalid with no request, typed credentials (refreshToken never materialized), reset offset range bug (+99:99) fixed. cargo test --lib 1583 passed. Open: persisted session_records of old SDK duplicates and native_transcript listing SDK transcripts (L8 known limits).
