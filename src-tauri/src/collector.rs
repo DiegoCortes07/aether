@@ -6,6 +6,11 @@
 //!                          (an empty 2xx is treated by Claude Code as "no decision").
 //!   POST /usage/claude  -> the JSON Claude Code passes to a status line command; its
 //!                          `rate_limits` become the Claude plan usage. Replies 200, empty body.
+//!   POST /hooks/pi-live -> Gentle Shell live frames (only when a live sink is wired).
+//!
+//! Every POST passes `guarded_body`: loopback peer, no `Origin` (403), `Host: 127.0.0.1:<port>`
+//! exactly (403), `Content-Type: application/json` (415) and a body of at most 1 MiB (413).
+//! `GET /health` stays open to any loopback caller.
 
 use crate::adapters::claude::ClaudeAdapter;
 use crate::model::AgentEvent;
@@ -64,7 +69,7 @@ fn start_inner(addr: &str, sink: Sink, tailer: Arc<Tailer>, usage: UsageSink, st
             let response = if req.method() == &Method::Post && req.url().split('?').next() == Some("/hooks/pi-live") && live.is_some() {
                 handle_live(&mut req, bound, live.as_ref().unwrap())
             } else {
-                handle(&mut req, &claude, &sink, &tailer, &usage, &status)
+                handle(&mut req, bound, &claude, &sink, &tailer, &usage, &status)
             };
             let _ = req.respond(response);
         }
@@ -72,25 +77,36 @@ fn start_inner(addr: &str, sink: Sink, tailer: Arc<Tailer>, usage: UsageSink, st
     Ok(bound)
 }
 
-fn handle_live(req: &mut tiny_http::Request, bound: SocketAddr, sink: &LiveSink) -> Response<std::io::Cursor<Vec<u8>>> {
-    let reject = |code| Response::from_string("").with_status_code(StatusCode(code));
+type Reply = Response<std::io::Cursor<Vec<u8>>>;
+
+fn reject(code: u16) -> Reply { Response::from_string("").with_status_code(StatusCode(code)) }
+
+/// The guard every POST route shares: a loopback peer, no browser `Origin` (a `no-cors` page cannot
+/// forge one away), exactly `Host: 127.0.0.1:<port>`, a JSON content type and a body of at most
+/// `MAX_BODY` bytes, which is refused with 413 rather than truncated. Returns the body as text.
+fn guarded_body(req: &mut tiny_http::Request, bound: SocketAddr) -> Result<String, Reply> {
     if !req.remote_addr().is_some_and(|a| a.ip().is_loopback()) {
-        return reject(403);
+        return Err(reject(403));
     }
     let headers = req.headers();
     let hosts: Vec<_> = headers.iter().filter(|h| h.field.equiv("Host")).collect();
     let types: Vec<_> = headers.iter().filter(|h| h.field.equiv("Content-Type")).collect();
     let expected = format!("127.0.0.1:{}", bound.port());
     if headers.iter().any(|h| h.field.equiv("Origin")) || hosts.len() != 1 || hosts[0].value.as_str() != expected {
-        return reject(403);
+        return Err(reject(403));
     }
     if types.len() != 1 || !types[0].value.as_str().split(';').next().unwrap_or("").trim().eq_ignore_ascii_case("application/json") {
-        return reject(415);
+        return Err(reject(415));
     }
     let mut body = Vec::new();
-    if req.as_reader().take(MAX_BODY + 1).read_to_end(&mut body).is_err() { return reject(400); }
-    if body.len() > MAX_BODY as usize { return reject(413); }
-    let Ok(text) = std::str::from_utf8(&body) else { return reject(400) };
+    if req.as_reader().take(MAX_BODY + 1).read_to_end(&mut body).is_err() { return Err(reject(400)); }
+    if body.len() > MAX_BODY as usize { return Err(reject(413)); }
+    String::from_utf8(body).map_err(|_| reject(400))
+}
+
+fn handle_live(req: &mut tiny_http::Request, bound: SocketAddr, sink: &LiveSink) -> Reply {
+    let text = match guarded_body(req, bound) { Ok(text) => text, Err(reply) => return reply };
+    let text = text.as_str();
     let Ok(frame) = crate::pi_live::parse(text) else { return reject(400) };
     sink(frame);
     Response::from_string("")
@@ -98,25 +114,18 @@ fn handle_live(req: &mut tiny_http::Request, bound: SocketAddr, sink: &LiveSink)
 
 fn handle(
     req: &mut tiny_http::Request,
+    bound: SocketAddr,
     claude: &ClaudeAdapter,
     sink: &Sink,
     tailer: &Tailer,
     usage: &UsageSink,
     status: &ClaudeStatusSink,
-) -> Response<std::io::Cursor<Vec<u8>>> {
+) -> Reply {
     let path = req.url().split('?').next().unwrap_or("").to_string();
     match (req.method(), path.as_str()) {
         (Method::Get, "/health") => Response::from_string("ok"),
         (Method::Post, "/hooks/claude") => {
-            let mut body = String::new();
-            if req
-                .as_reader()
-                .take(MAX_BODY)
-                .read_to_string(&mut body)
-                .is_err()
-            {
-                return Response::from_string("").with_status_code(StatusCode(400));
-            }
+            let body = match guarded_body(req, bound) { Ok(body) => body, Err(reply) => return reply };
             match serde_json::from_str::<serde_json::Value>(&body) {
                 Ok(payload) => {
                     // Follow the session transcript so assistant text shows up live.
@@ -132,10 +141,7 @@ fn handle(
             }
         }
         (Method::Post, "/usage/claude") => {
-            let mut body = String::new();
-            if req.as_reader().take(MAX_BODY).read_to_string(&mut body).is_err() {
-                return Response::from_string("").with_status_code(StatusCode(400));
-            }
+            let body = match guarded_body(req, bound) { Ok(body) => body, Err(reply) => return reply };
             match serde_json::from_str::<serde_json::Value>(&body) {
                 Ok(v) if v.is_object() => {
                     let now = now_ms();
@@ -162,20 +168,72 @@ mod tests {
     use std::sync::Mutex;
     use std::time::Duration;
 
+    /// A request as a well-behaved local hook sends it: exact Host, JSON content type, no Origin.
     fn request(addr: SocketAddr, method: &str, path: &str, body: &str) -> (u16, String) {
+        raw(addr, method, path, &format!("Host: {addr}\r\nContent-Type: application/json\r\n"), body)
+    }
+
+    fn raw(addr: SocketAddr, method: &str, path: &str, headers: &str, body: &str) -> (u16, String) {
         let mut s = TcpStream::connect(addr).unwrap();
         s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-        write!(
-            s,
-            "{method} {path} HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-            body.len()
-        )
-        .unwrap();
+        write!(s, "{method} {path} HTTP/1.1\r\n{headers}Content-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
         let mut out = String::new();
         s.read_to_string(&mut out).unwrap();
         let code = out.split_whitespace().nth(1).unwrap().parse().unwrap();
         let body = out.split("\r\n\r\n").nth(1).unwrap_or("").to_string();
         (code, body)
+    }
+
+    /// Every way a POST can fail the shared guard, with the status it must get.
+    fn guard_rejections(addr: SocketAddr, valid: &str) -> Vec<(String, String, u16)> {
+        let host = format!("Host: {addr}\r\n");
+        let json = "Content-Type: application/json\r\n";
+        vec![
+            (format!("{host}{json}Origin: http://localhost\r\n"), valid.to_string(), 403),
+            (format!("{host}{json}Origin: null\r\n"), valid.to_string(), 403),
+            (format!("Host: evil.example\r\n{json}"), valid.to_string(), 403),
+            (format!("Host: localhost:{}\r\n{json}", addr.port()), valid.to_string(), 403),
+            (format!("{host}Content-Type: text/plain\r\n"), valid.to_string(), 415),
+            (host.clone(), valid.to_string(), 415),
+            (format!("{host}{json}"), "x".repeat(MAX_BODY as usize + 1), 413),
+        ]
+    }
+
+    #[test]
+    fn claude_hook_post_is_guarded_like_the_live_route() {
+        let (addr, seen) = collect();
+        let valid = r#"{"session_id":"s","cwd":"/p","hook_event_name":"PreToolUse","tool_name":"Bash","tool_use_id":"1","tool_input":{"command":"ls"}}"#;
+        for (headers, body, code) in guard_rejections(addr, valid) {
+            assert_eq!(raw(addr, "POST", "/hooks/claude", &headers, &body).0, code, "{headers}");
+        }
+        assert!(seen.lock().unwrap().is_empty(), "a rejected hook emits nothing");
+        assert_eq!(request(addr, "POST", "/hooks/claude", valid).0, 200);
+        assert_eq!(seen.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn claude_usage_post_is_guarded_like_the_live_route() {
+        let used = Arc::new(Mutex::new(Vec::new()));
+        let statuses = Arc::new(Mutex::new(Vec::new()));
+        let (u2, s2) = (used.clone(), statuses.clone());
+        let sink: Sink = Arc::new(|_| {});
+        let tailer = Tailer::new(sink.clone(), Arc::new(std::sync::atomic::AtomicBool::new(false)), std::path::PathBuf::from("unused"));
+        let addr = start_with_status("127.0.0.1:0", sink, tailer,
+            Arc::new(move |u| u2.lock().unwrap().push(u)),
+            Arc::new(move |s| s2.lock().unwrap().push(s))).unwrap();
+        let valid = r#"{"rate_limits":{"five_hour":{"used_percentage":42}}}"#;
+        for (headers, body, code) in guard_rejections(addr, valid) {
+            assert_eq!(raw(addr, "POST", "/usage/claude", &headers, &body).0, code, "{headers}");
+        }
+        assert!(used.lock().unwrap().is_empty() && statuses.lock().unwrap().is_empty(), "a rejected status line changes nothing");
+        assert_eq!(request(addr, "POST", "/usage/claude", valid).0, 200);
+        assert_eq!(used.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn health_stays_open_on_loopback_without_origin() {
+        let (addr, _) = collect();
+        assert_eq!(raw(addr, "GET", "/health", "Host: anything\r\n", ""), (200, "ok".into()));
     }
 
     type Harness = (SocketAddr, Arc<Mutex<Vec<AgentEvent>>>, Arc<Tailer>, std::path::PathBuf);
