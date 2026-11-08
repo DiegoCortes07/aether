@@ -1,7 +1,9 @@
-//! UI-independent store/callback composition and cooperative reader ownership.
+//! UI-independent store/callback composition and cooperative worker ownership.
 //!
 //! Sink constructors start no work. `ReaderWorker` owns only its reader thread;
-//! desktop remains the observation owner.
+//! `runtime` aggregates native worker ownership. Desktop remains the observation owner.
+
+pub(crate) mod runtime;
 
 use crate::collector::Sink;
 use crate::store::EventStore;

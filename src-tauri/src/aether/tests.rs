@@ -401,7 +401,7 @@ fn project_card_tool_scan_caps_results_and_directory_entries() {
         assert_eq!(scan["state"],"partial");assert_eq!(scan["truncated"],true);
         assert_eq!(scan["projects"].as_array().unwrap().len(),if count==65 {64} else {0});
     }
-    let native=include_str!("../lib.rs");
+    let native=include_str!("../observer/runtime.rs");
     let owner=native.split("struct NativeWorkers {").nth(1).unwrap().split('}').next().unwrap();
     assert!(!owner.contains("project"),"no persistent project scanner in NativeWorkers");
 }

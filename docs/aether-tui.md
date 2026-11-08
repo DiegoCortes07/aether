@@ -154,6 +154,26 @@ credentials, observed agent processes or conversational provider are accessed.
 Stopping quota observation does not prove an agent task completed. This is not a
 shared observer service, TUI or complete runtime shutdown.
 
+## Native ownership extraction (T6c2a; S1/S4)
+
+`observer::runtime::NativeWorkers` is the Tauri-free concrete ownership aggregate
+used by desktop setup and shutdown. It retains the same native watcher, feed,
+legacy polling handles, OAuth, Codex quota and monitor owners; it constructs no
+workers. Its crate-only fields and operations allow the existing desktop assembly
+to use that same type, without duplicating ownership.
+
+Stop order remains AGY, OpenCode, Codex, legacy OpenCode usage, legacy AGY usage,
+feed, OAuth, Codex quota, then monitor. Explicit join retains feed, OAuth, Codex
+quota, monitor, then retained thread handles. Drop signals stop and moves joins to
+the existing background reaper rather than blocking the GUI. The desktop exit
+sequence is unchanged. Collector, transcript readers and terminal ownership remain
+in `AppState`; stopping observation still does not prove an agent task completed.
+
+This is a headless ownership seam, not headless runtime construction. Shared
+backend construction inputs/callbacks and data-root identity remain T6c2b work.
+Desktop is still the sole observation owner: no second runtime, persistent process,
+service, IPC or standalone TUI is implemented by this relocation.
+
 ## Saved selection versus availability
 
 The shared `Assistant::set_engine(engine, fallback, now)` accepts exactly
