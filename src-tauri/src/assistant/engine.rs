@@ -81,9 +81,46 @@ impl Assistant {
         self.deepseek.lock().unwrap().as_ref().is_some_and(|p| p.readiness().is_ok())
     }
 
+    /// Freeze selection/readiness, not secrets. Provider runs still use the live KeyStore.
+    /// Production providers have immutable models: retaining their Arc also retains the model.
+    pub(crate) fn engine_snapshot(&self) -> EngineSnapshot {
+        let settings = self.engine_settings();
+        let deepseek = self.deepseek.lock().unwrap().clone();
+        let deepseek_ready = deepseek.as_ref().is_some_and(|p| p.readiness().is_ok());
+        EngineSnapshot { settings, deepseek, deepseek_ready, primary: self.primary.clone(), limits: self.limits.clone() }
+    }
+
+    /// The engines to try for the next call, in order: the first choice (or the one the turn already settled on)
+    /// and, when the fallback is on and the other one is usable, that one. Never more than two.
+    pub fn engine_order(&self, sticky: Option<&'static str>) -> Vec<&'static str> {
+        self.engine_snapshot().order(sticky)
+    }
+
+    /// How much prompt the first engine of the order takes.
+    pub fn engine_input_limit(&self, sticky: Option<&'static str>) -> usize {
+        self.engine_snapshot().input_limit(sticky)
+    }
+
+    /// Legacy callers get the same dispatcher, with a fresh snapshot for this call.
+    pub fn complete_engine(&self, prompt: &str, stop: &AtomicBool, sticky: Option<&'static str>) -> (Result<ProviderReply, AssistantError>, EngineUse) {
+        self.engine_snapshot().complete(prompt, stop, sticky)
+    }
+}
+
+/// Owned by one turn; sticky success changes the first attempt, never the frozen fallback policy.
+/// No AGY readiness probe is needed to construct or use this routing plan.
+pub(crate) struct EngineSnapshot {
+    settings: crate::persistence::EngineSettings,
+    primary: Arc<dyn Provider>,
+    deepseek: Option<Arc<dyn Provider>>,
+    deepseek_ready: bool,
+    limits: Limits,
+}
+
+impl EngineSnapshot {
     fn provider_for(&self, engine: &str) -> Option<Arc<dyn Provider>> {
         match engine {
-            "deepseek" => self.deepseek.lock().unwrap().clone(),
+            "deepseek" => self.deepseek.clone(),
             "agy" => Some(self.primary.clone()),
             _ => None,
         }
@@ -95,11 +132,9 @@ impl Assistant {
         limits
     }
 
-    /// The engines to try for the next call, in order: the first choice (or the one the turn already settled on)
-    /// and, when the fallback is on and the other one is usable, that one. Never more than two.
-    pub fn engine_order(&self, sticky: Option<&'static str>) -> Vec<&'static str> {
-        let settings = self.engine_settings();
-        let deepseek = self.deepseek_ready();
+    fn order(&self, sticky: Option<&'static str>) -> Vec<&'static str> {
+        let settings = &self.settings;
+        let deepseek = self.deepseek_ready;
         let first: &'static str = match sticky {
             Some(engine) => engine,
             None => match settings.engine.as_str() {
@@ -128,14 +163,14 @@ impl Assistant {
     }
 
     /// How much prompt the first engine of the order takes.
-    pub fn engine_input_limit(&self, sticky: Option<&'static str>) -> usize {
-        let first = self.engine_order(sticky).first().copied().unwrap_or("agy");
+    pub(crate) fn input_limit(&self, sticky: Option<&'static str>) -> usize {
+        let first = self.order(sticky).first().copied().unwrap_or("agy");
         self.limits_for(first).input_bytes
     }
 
     /// One model call with the chosen engine and, if it fails, the single hop to the other.
-    pub fn complete_engine(&self, prompt: &str, stop: &AtomicBool, sticky: Option<&'static str>) -> (Result<ProviderReply, AssistantError>, EngineUse) {
-        let order = self.engine_order(sticky);
+    pub(crate) fn complete(&self, prompt: &str, stop: &AtomicBool, sticky: Option<&'static str>) -> (Result<ProviderReply, AssistantError>, EngineUse) {
+        let order = self.order(sticky);
         let mut failed: Option<(&'static str, AssistantError)> = None;
         let mut last: Option<(Result<ProviderReply, AssistantError>, EngineUse)> = None;
         for (i, engine) in order.iter().copied().enumerate() {
@@ -191,7 +226,7 @@ mod tests {
     }
     impl Provider for Fake {
         fn name(&self) -> &'static str { self.name }
-        fn model(&self) -> String { "fake".into() }
+        fn model(&self) -> String { self.name.into() }
         fn readiness(&self) -> Result<(), String> { self.readiness_checks.fetch_add(1, Ordering::SeqCst); if self.ready { Ok(()) } else { Err("sin clave".into()) } }
         fn run(&self, _: &str, _: &AtomicBool, limits: &Limits) -> Result<ProviderReply, AssistantError> {
             self.runs.fetch_add(1, Ordering::SeqCst);
@@ -202,6 +237,61 @@ mod tests {
                 Err((code, message)) => Err(AssistantError::new(code, message)),
             }
         }
+    }
+
+    #[test]
+    fn snapshot_pins_policy_instances_limits_and_live_cancellation() {
+        let agy = Fake::new("agy", vec![]);
+        let old = Fake::new("old-model", vec![Err(("network", "sin red")), Ok(OK)]);
+        let new = Fake::new("new-model", vec![]);
+        let a = rig(&agy, Some(&old), "deepseek", true);
+        let turn = a.engine_snapshot();
+        a.set_engine("agy", false, 9).unwrap();
+        a.set_deepseek(new.clone());
+        assert_eq!(turn.input_limit(None), DEEPSEEK_INPUT_BYTES);
+        let (reply, used) = turn.complete("prompt", &AtomicBool::new(false), None);
+        assert_eq!(reply.unwrap().response, OK);
+        assert_eq!(used, EngineUse { engine: "agy", fell_back_from: Some("deepseek"), reason: Some("sin red".into()) });
+        assert_eq!(turn.input_limit(Some("agy")), Limits::default().input_bytes);
+        let (reply, used) = turn.complete("prompt", &AtomicBool::new(false), Some("deepseek"));
+        assert_eq!(reply.unwrap().model, "old-model");
+        assert_eq!(used.engine, "deepseek");
+        assert_eq!((old.runs(), new.runs()), (2, 0));
+        assert_eq!(*old.limits.lock().unwrap(), vec![DEEPSEEK_INPUT_BYTES; 2]);
+        assert_eq!(a.engine_order(None), ["agy"]);
+        a.set_engine("deepseek", false, 10).unwrap();
+        assert_eq!(go(&a, None).0.unwrap().model, "new-model");
+
+        let disabled = rig(&agy, Some(&old), "claude", true).engine_snapshot();
+        let before = (agy.runs(), old.runs());
+        for (prompt, stop, code) in [("x".to_owned(), true, "cancelled"), ("x".repeat(Limits::default().input_bytes + 1), false, "oversize")] {
+            let (reply, used) = disabled.complete(&prompt, &AtomicBool::new(stop), None);
+            assert_eq!(reply.unwrap_err().code, code);
+            assert_eq!(used, EngineUse { engine: "claude", fell_back_from: None, reason: None });
+        }
+        assert_eq!((agy.runs(), old.runs()), before);
+    }
+
+    #[test]
+    fn snapshot_does_not_gain_fallback_or_readiness_from_saved_changes() {
+        let agy = Fake::new("agy", vec![]);
+        let a = rig(&agy, None, "claude", false);
+        let off = a.engine_snapshot();
+        a.set_engine("claude", true, 9).unwrap();
+        let unavailable = a.engine_snapshot();
+        let ds = Fake::new("deepseek", vec![]);
+        a.set_deepseek(ds.clone());
+        let stop = AtomicBool::new(false);
+        let (result, used) = off.complete("prompt", &stop, None);
+        assert_eq!(result.unwrap_err(), AssistantError::new("unsupported", ISOLATION_UNVERIFIED));
+        assert_eq!(used, EngineUse { engine: "claude", fell_back_from: None, reason: None });
+        let (result, used) = unavailable.complete("prompt", &stop, None);
+        assert_eq!(result.unwrap().model, "agy");
+        assert_eq!(used.engine, "agy");
+        assert_eq!(used.fell_back_from, Some("claude"));
+        assert_eq!(used.reason.as_deref(), Some(ISOLATION_UNVERIFIED));
+        assert_eq!(ds.runs(), 0);
+        assert_eq!(go(&a, None).0.unwrap().model, "deepseek");
     }
 
     const OK: &str = "{\"say\":\"ok\"}";

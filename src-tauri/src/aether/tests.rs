@@ -1609,6 +1609,101 @@ fn the_engine_event_has_a_small_stable_shape() {
     assert_eq!(hop, serde_json::json!({"type": "engine", "engine": "agy", "fellBackFrom": "deepseek", "reason": "DeepSeek no está disponible ahora"}));
 }
 
+/// Pauses the native-tool rejection so settings can change before AETHER's retry.
+struct PausedNative {
+    entered: std::sync::mpsc::Sender<()>,
+    release: Mutex<std::sync::mpsc::Receiver<()>>,
+    prompts: Mutex<Vec<(String, usize)>>,
+}
+impl Provider for PausedNative {
+    fn name(&self) -> &'static str { "deepseek" }
+    fn model(&self) -> String { "old-model".into() }
+    fn readiness(&self) -> Result<(), String> { Ok(()) }
+    fn run(&self, prompt: &str, _: &AtomicBool, limits: &Limits) -> Result<ProviderReply, AssistantError> {
+        let first = {
+            let mut prompts = self.prompts.lock().unwrap();
+            prompts.push((prompt.to_owned(), limits.input_bytes));
+            prompts.len() == 1
+        };
+        if first {
+            self.entered.send(()).unwrap();
+            self.release.lock().unwrap().recv().unwrap();
+            return Err(AssistantError::new("tool_use", "sin herramientas nativas"));
+        }
+        Ok(ProviderReply { response: r#"{"say":"old retry"}"#.into(), model: self.model() })
+    }
+}
+
+#[test]
+fn native_tool_retry_uses_the_turn_provider_and_budget_after_a_saved_change() {
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let old = Arc::new(PausedNative { entered: entered_tx, release: Mutex::new(release_rx), prompts: Mutex::new(vec![]) });
+    let r = rig(&[r#"{"say":"next AGY"}"#], none());
+    r.aether.assistant.set_deepseek(old.clone());
+    r.aether.assistant.set_engine("deepseek", false, 1).unwrap();
+    let running = r.aether.clone();
+    let turn = std::thread::spawn(move || running.say("hola").unwrap().reply);
+    entered_rx.recv().unwrap();
+    r.aether.assistant.set_engine("agy", true, 9).unwrap();
+    let new = Flaky::new(0, "network");
+    r.aether.assistant.set_deepseek(new.clone());
+    release_tx.send(()).unwrap();
+    assert_eq!(turn.join().unwrap(), "old retry");
+    let prompts = old.prompts.lock().unwrap();
+    assert_eq!(prompts.len(), 2);
+    assert_eq!(prompts[1].0, format!("{}{}", prompts[0].0, NO_NATIVE_TOOLS));
+    assert!(prompts.iter().all(|(_, limit)| *limit == crate::assistant::engine::DEEPSEEK_INPUT_BYTES));
+    assert_eq!(new.runs(), 0);
+    assert!(r.prompts().is_empty());
+    assert_eq!(engine_events(&r), vec![AetherEvent::Engine { engine: "deepseek", fell_back_from: None, reason: None }]);
+    assert_eq!(r.aether.say("otra").unwrap().reply, "next AGY");
+}
+
+#[test]
+fn saved_selection_and_replaced_provider_apply_only_to_the_next_turn() {
+    use std::sync::{atomic::AtomicUsize, mpsc};
+    for pause_at in [0, 1] {
+        let r = rig(&[r#"{"say":"saved AGY"}"#], none());
+        let old = Arc::new(Seq {
+            replies: Mutex::new([call("list_workspaces", "{}"), r#"{"say":"old model"}"#.into()].into()),
+            prompts: Mutex::new(vec![]),
+        });
+        let new = Arc::new(Seq {
+            replies: Mutex::new([r#"{"say":"new model"}"#.into()].into()),
+            prompts: Mutex::new(vec![]),
+        });
+        r.aether.assistant.set_deepseek(old.clone());
+        r.aether.assistant.set_engine("auto", true, 1).unwrap();
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let release_rx = Mutex::new(release_rx);
+        let worlds = AtomicUsize::new(0);
+        r.aether.set_quota_source(Arc::new(move || {
+            if worlds.fetch_add(1, Ordering::SeqCst) == pause_at {
+                entered_tx.send(()).unwrap();
+                release_rx.lock().unwrap().recv().unwrap();
+            }
+            "## Quota\nsin datos".into()
+        }));
+        let running = r.aether.clone();
+        let turn = std::thread::spawn(move || running.say("mira los espacios").unwrap().reply);
+        entered_rx.recv().unwrap();
+        let info = r.aether.assistant.set_engine("agy", false, 9).unwrap();
+        r.aether.assistant.set_deepseek(new.clone());
+        assert_eq!((info.engine.as_str(), info.fallback, info.effective), ("agy", false, "agy"));
+        assert_eq!(r.memory.audit_list(20).iter().filter(|e| e.action_kind == "engine_settings").count(), 2);
+        release_tx.send(()).unwrap();
+        assert_eq!(turn.join().unwrap(), "old model");
+        assert_eq!(old.prompts.lock().unwrap().len(), 2);
+        assert!(new.prompts.lock().unwrap().is_empty());
+        assert!(r.prompts().is_empty());
+        assert_eq!(r.aether.say("otra").unwrap().reply, "saved AGY");
+        r.aether.assistant.set_engine("deepseek", false, 10).unwrap();
+        assert_eq!(r.aether.say("otra más").unwrap().reply, "new model");
+    }
+}
+
 #[test]
 fn a_turn_thinks_with_deepseek_when_it_is_the_engine_and_says_so_once() {
     let ds = Flaky::new(0, "network");

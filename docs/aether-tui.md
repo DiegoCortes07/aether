@@ -1,6 +1,6 @@
 # AETHER terminal: staged engine groundwork
 
-This is T5a groundwork for a future standalone terminal client. No TUI binary,
+This is T5a/T5b groundwork for a future standalone terminal client. No TUI binary,
 provider modal, login command or shared observer service is delivered here.
 
 ## Saved selection versus availability
@@ -40,6 +40,27 @@ DeepSeek is ready; otherwise AGY availability remains unchecked.
   remains first for the current turn. `EngineInfo.effective` is routing selection,
   not proof that the provider is available or currently running.
 
-T5b still owns the broader immutable turn selection/model snapshot. HUD updates,
-interactive commands, CLI authentication diagnostics and Windows terminal
-operational validation are not claimed by this stage.
+## Turn-scoped routing
+
+AETHER captures one routing snapshot at accepted turn entry, before history,
+world/quota collection or the first model call. It retains the initial resolved
+engine, fallback toggle and eligibility, provider instances and input limits.
+Prompt budgeting, subsequent tool steps and the single native-tool reminder
+retry all use that snapshot. Successful fallback remains sticky for the turn;
+each completion still permits at most one hop with the same prompt.
+
+Saving settings is immediate and audited even while a turn runs. Replacing the
+DeepSeek provider also takes effect on the next turn, not halfway through the
+current one. AGY's model is immutable per instance; DeepSeek uses a fixed model
+constant, so retaining the provider retains its model. Secret values are not
+copied: provider execution still consults the live KeyStore, preserving credential
+revocation. No additional AGY readiness probe is performed.
+
+`EngineInfo` describes the saved next-turn selection, not the active turn.
+Consumers must distinguish that selection from the active provider reported by
+AETHER's existing Engine events, including explicit fallback metadata. Serialized
+public fields are unchanged. Legacy `complete_engine` calls use the same dispatcher
+with a fresh snapshot per call; multi-step AETHER turns share one snapshot.
+
+HUD implementation, interactive commands, CLI authentication diagnostics and
+Windows terminal operational validation are not claimed by this stage.
