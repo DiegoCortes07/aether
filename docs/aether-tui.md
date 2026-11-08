@@ -1,0 +1,45 @@
+# AETHER terminal: staged engine groundwork
+
+This is T5a groundwork for a future standalone terminal client. No TUI binary,
+provider modal, login command or shared observer service is delivered here.
+
+## Saved selection versus availability
+
+The shared `Assistant::set_engine(engine, fallback, now)` accepts exactly
+`auto | claude | openai | deepseek | agy`. It uses the existing transactional
+`Memory::set_engine_settings` store and audit log. Unknown names return
+`Motor desconocido` without changing settings, selection or audit entries.
+Persistence failures do not report an applied selection.
+
+Claude and OpenAI can be saved, but neither can execute. They report
+`unsupported`: `Proveedor deshabilitado: aislamiento no verificado.` No CLI
+is probed, no login is launched, and no binary/authentication status is guessed.
+Functional Claude and Codex CLI providers remain deferred until pre-execution
+isolation is proven; there is no substitute API integration.
+
+`Assistant::engine_capabilities()` is an additive passive interface, separate
+from the unchanged serialized `EngineInfo` fields. `supported` describes the
+implemented adapter; `ready: null` means unknown, not ready. AGY is not probed
+because its existing readiness check can prepare files. It reports
+`Disponibilidad no comprobada.` DeepSeek uses its existing readiness check and
+reports `Sin clave.` when unavailable. Auto reports known readiness only when
+DeepSeek is ready; otherwise AGY availability remains unchecked.
+
+## Routing compatibility
+
+- Auto still selects ready DeepSeek, otherwise AGY. It never selects Claude/OpenAI.
+- Explicit DeepSeek/AGY preserve their existing one-step fallback to each other,
+  provider input budgets and cancellation/oversize no-hop behavior.
+- A disabled explicit choice with fallback off returns its fixed error without
+  dispatching AGY. With fallback on, it permits only one attempt at the legacy
+  auto target: ready DeepSeek, otherwise AGY. That attempt cannot recursively
+  fall back. `EngineUse.fell_back_from` identifies the disabled choice and
+  `reason` carries the fixed isolation message, including when the target fails.
+- Cancellation or an oversized prompt does not cause a disabled choice to hop.
+- Saving a choice updates the next-turn selection; an existing sticky provider
+  remains first for the current turn. `EngineInfo.effective` is routing selection,
+  not proof that the provider is available or currently running.
+
+T5b still owns the broader immutable turn selection/model snapshot. HUD updates,
+interactive commands, CLI authentication diagnostics and Windows terminal
+operational validation are not claimed by this stage.

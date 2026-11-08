@@ -184,8 +184,8 @@ pub struct SessionRecord {
 }
 
 /// What Jarvis may do on its own. Everything is off until the user turns it on, and `enabled` is the
-/// Which model AETHER thinks with: "auto" (DeepSeek when its key is saved, else AGY), "deepseek" or "agy"; and whether it
-/// may fall back to the other one when the chosen one fails. Not part of the autonomy switches: it does not let AETHER
+/// Which engine AETHER uses: "auto" (ready DeepSeek, else AGY), "claude", "openai", "deepseek" or "agy";
+/// and whether it may make one fallback attempt. Claude/OpenAI are saved choices, not enabled providers. Not part of the autonomy switches: it does not let AETHER
 /// do anything new, it only chooses who answers.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
@@ -199,7 +199,7 @@ impl Default for EngineSettings {
 }
 
 impl EngineSettings {
-    pub fn is_valid(&self) -> bool { matches!(self.engine.as_str(), "auto" | "deepseek" | "agy") }
+    pub fn is_valid(&self) -> bool { matches!(self.engine.as_str(), "auto" | "claude" | "openai" | "deepseek" | "agy") }
 }
 
 /// Whether AETHER stays resident in the background: closing the window hides it to the tray instead of quitting
@@ -736,6 +736,8 @@ fn refresh_project(tx: &rusqlite::Transaction, project: &str, rec: &SessionRecor
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod engine_tests;
 
 /// Scoped forget: only the derived project summary row may go. Kept beside the code it guards because the
 /// rest of the memory tests live in `tests.rs`.
