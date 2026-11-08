@@ -632,7 +632,6 @@ pub fn run() {
             let memory = app.path().app_data_dir().ok()
                 .and_then(|dir| persistence::Memory::open(&dir.join(persistence::DB_FILE)).ok())
                 .map(Arc::new);
-            let observed = memory.clone();
             // Native toasts for the alerts that need the user, only while the window is out of view.
             let notifier = Arc::new(notify::Notifier::new(
                 memory.as_ref().map(|m| m.notify_settings()).unwrap_or_default(),
@@ -643,90 +642,31 @@ pub fn run() {
                 std::thread::sleep(std::time::Duration::from_secs(1));
                 tick_notifier.tick_safely(collector::now_ms());
             });
-            let alert_notifier = notifier.clone();
-            let event_notifier = notifier.clone();
-            let usage_notifier = notifier.clone();
             let away = Arc::new(away::AwayLog::new(collector::now_ms()));
-            let alert_away = away.clone();
-            let event_away = away.clone();
-            let usage_away = away.clone();
-            // Only projects the user confirmed (with their check) are ever verified; with no database nothing can be.
-            let started = {
-                let events_of = store.clone();
-                let events: Arc<dyn Fn(&str) -> Vec<AgentEvent> + Send + Sync> = Arc::new(move |session: &str| {
-                    events_of.snapshot().into_iter().filter(|e| e.session_id == session || e.parent_session_id.as_deref() == Some(session)).collect()
-                });
-                let receipts_memory = memory.clone();
-                let receipts_handle = app.handle().clone();
-                let verdict_notifier = notifier.clone();
-                let on_receipt: verify::scheduler::OnReceipt = Arc::new(move |_id, receipt| {
-                    // The toast of a finished turn waits for this verdict: only the verdict and a count travel, never text.
-                    let verdict = notify::Verdict::from_receipt(&receipt.verdict, receipt.exit_code, receipt.test_count, &receipt.integrity);
-                    verdict_notifier.on_verification(&receipt.session_id, &receipt.agent, Some(&receipt.project), verdict, collector::now_ms());
-                    // The UI gets the stored (masked) row, never the raw one.
-                    let filter = persistence::verify_receipts::ReceiptFilter { session_id: Some(&receipt.session_id), project: None };
-                    if let Some(row) = receipts_memory.as_ref().and_then(|m| m.verify_receipts(filter, 1).ok()).and_then(|rows| rows.into_iter().next()) {
-                        let _ = receipts_handle.emit("verify://receipt", row);
-                    }
-                });
-                verify::runtime::assemble(memory.clone(), events, verify::runtime::default_base(), on_receipt, std::time::Duration::from_secs(1))
-            };
-            if let Some(scheduler) = &started.scheduler {
-                // "verificando…" in the UI: told when a check starts and how it ended.
-                let state_handle = app.handle().clone();
-                let state_notifier = notifier.clone();
-                scheduler.set_on_state(Arc::new(move |event| {
-                    let _ = state_handle.emit("verify://state", verify::runtime::state_json(event));
-                    // A job that ended without a receipt (nothing changed, or it failed before saving) is "sin verificar".
-                    if let verify::scheduler::Phase::Finished(verify::scheduler::Finish::Skipped | verify::scheduler::Finish::Failed) = &event.phase {
-                        state_notifier.on_verification(&event.session_id, "", Some(&event.project), notify::Verdict::Unverified, collector::now_ms());
-                    }
-                }));
-                // Only a project that can really be verified holds its "terminó" toast for the verdict.
-                let enabled_config = started.config.clone();
-                notifier.set_verifier(Arc::new(move |project: &str| enabled_config.enabled(project)));
-            }
+            let receipts_handle = app.handle().clone();
+            let state_handle = app.handle().clone();
+            let alert_handle = app.handle().clone();
+            let observer::state::State { verification: started, monitor, gentle_sessions, jarvis_slot, sink } = observer::state::State::new(
+                observer::state::Inputs { store: store.clone(), memory: memory.clone(), notifier: notifier.clone(), away: away.clone() },
+                observer::state::Callbacks {
+                    event: Arc::new(move |event| { let _ = handle.emit("agent-event", event); }),
+                    alert: Arc::new(move |alert| { let _ = alert_handle.emit("radar://alert", alert); }),
+                    receipt: Arc::new(move |row| { let _ = receipts_handle.emit("verify://receipt", row); }),
+                    verification: Arc::new(move |event| { let _ = state_handle.emit("verify://state", verify::runtime::state_json(event)); }),
+                },
+                |events, on_receipt| verify::runtime::assemble(memory.clone(), events, verify::runtime::default_base(), on_receipt, std::time::Duration::from_secs(1)),
+            );
             let verify = started.verify.clone();
             let verify_config = started.config.clone();
             let verify_scheduler = started.scheduler.clone();
-            let event_verify = verify.clone();
-            let event_scheduler = verify_scheduler.clone();
-            // Anomaly rules run in plain Rust on every live event (no model, no tokens).
-            let alert_handle = app.handle().clone();
-            // Filled once the assistant exists: the monitor starts first so no event is missed.
-            let jarvis_slot: Arc<std::sync::OnceLock<Arc<jarvis::Jarvis>>> = Arc::new(std::sync::OnceLock::new());
-            let alert_jarvis = jarvis_slot.clone();
-            let monitor = Arc::new(monitor::Monitor::new(Arc::new(move |alert: &monitor::Alert| {
-                let _ = alert_handle.emit("radar://alert", alert);
-                alert_notifier.on_alert(alert, collector::now_ms());
-                alert_away.on_alert(alert);
-                // Proactive Jarvis (off unless the user turned it on) studies the alert on its own thread.
-                if let Some(j) = alert_jarvis.get() { j.on_alert(alert); }
-            })));
             let ticker = monitor::Monitor::spawn_ticker_owned(&monitor, std::time::Duration::from_secs(15));
-            let watched = monitor.clone();
-            let gentle_sessions = Arc::new(claude_origin::GentleSessions::new());
-            let gentle_noted = gentle_sessions.clone();
-            let sink = event_sink(store.clone(), Arc::new(move |event| {
-                gentle_noted.note(&event);
-                watched.observe(&event);
-                event_notifier.on_event(&event, collector::now_ms());
-                event_away.on_event(&event, collector::now_ms());
-                event_verify.on_event(&event, collector::now_ms());
-                // After `Verify` has seen it: a resumed session aborts the check that is running for it.
-                if let Some(scheduler) = &event_scheduler { scheduler.on_event(&event); }
-                if let Some(m) = &observed { m.observe(&event); }
-                let _ = handle.emit("agent-event", event);
-            }));
             // Prompt and reply text is always shown. The watchers still take the flag, which now never changes.
             let capture_text = Arc::new(AtomicBool::new(true));
 
             // Plan usage: Claude arrives through the collector, Codex is polled from its app-server.
             let usage = Arc::new(UsageStore::new());
             let usage_handle = app.handle().clone();
-            let usage_sink: UsageSink = observer::usage_sink(usage.clone(), Arc::new(move |u: PlanUsage| {
-                usage_notifier.on_usage(&u, collector::now_ms());
-                usage_away.on_usage(&u, collector::now_ms());
+            let usage_sink: UsageSink = observer::state::State::usage_sink(usage.clone(), notifier.clone(), away.clone(), Arc::new(move |u: PlanUsage| {
                 let _ = usage_handle.emit("usage-update", u);
             }));
 

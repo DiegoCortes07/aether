@@ -25,6 +25,29 @@ persistent process, IPC, complete observer stop/join ownership or observation af
 UI exit. Those require later lifecycle and client migration work; no second observer
 is started.
 
+## Shared observation state (T6c2b3; S1/S4/S12/S18 groundwork)
+
+Desktop uses Tauri-free `observer::state::State::new` with the existing EventStore,
+optional Memory, notifier and away log. It composes verification, monitor, Gentle
+origin tracking and the event sink without duplicating stores or subscribers.
+Typed host callbacks emit events, alerts, masked receipt rows and verification
+states; the existing notifier Surface still owns native toast/UI access.
+
+Verification startup is injected at the existing boundary: config load and opt-in
+policy remain in `verify::runtime::assemble`, with root selection in desktop.
+Receipt delivery settles the notifier first, then reads the masked persisted row;
+no raw receipt text reaches the host. State delivery precedes skipped/failed job
+fallback to “sin verificar”. Alerts retain emit → notifier → away → published
+Jarvis order; Jarvis's shared OnceLock is filled later by the existing backend.
+The event and usage order described above is unchanged.
+
+Desktop still starts the notifier ticker first and the owned monitor ticker before
+capture bind/start, transfers the latter into Capture, and keeps terminal linking.
+State assembly starts no additional ticker, feed or model work. Fake host/scheduler
+and in-memory tests cover event persistence/provenance, optional-memory delivery,
+receipt masking, usage fanout/toasts and verification-state fallback. No daemon,
+IPC, data-root unification or standalone TUI is delivered by this extraction.
+
 ## Concrete capture assembly (T6c2b2; S1/S4/S12/S18 groundwork)
 
 Desktop now calls crate-private, Tauri-free `observer::capture::start`. Inputs are
