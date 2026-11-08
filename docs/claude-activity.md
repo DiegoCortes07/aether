@@ -22,3 +22,12 @@ Los cuerpos string, objeto y array se limitan a 4000 caracteres Unicode; objetos
 - **Sin probar:** entrega de un turno real nuevo y cobertura histórica completa. El Hilo es un resumen acotado, no la fuente retenida completa; el acceso histórico común para agentes no Pi queda pendiente en T6. Si falta información, es «sin datos», no cero.
 
 Los logs de herramientas tampoco equivalen al buffer de una terminal externa ni otorgan control de ella. Véase `docs/adapters.md` para la matriz y sus límites.
+
+## Sesiones de Claude lanzadas por Gentle Shell
+
+Gentle Shell ejecuta Claude Code mediante el Agent SDK (un proceso por turno del orquestador y por subagente) y cada proceso dispara los mismos hooks globales. Gentle Shell ya aparece en Aether por su propia vía (`source = gentle-shell`), así que esos procesos serían un agente Claude duplicado.
+
+- **Clasificación:** el colector lee un tramo acotado del inicio de la transcripción (solo si está dentro de la raíz permitida: primeros 64 KiB / 50 líneas) y toma el primer `entrypoint`. `sdk-…` es una sesión SDK; `cli` (o cualquier valor que no empiece por `sdk-`) es interactiva. Sin archivo o sin `entrypoint` todavía (los primeros registros son `queue-operation`) la sesión es desconocida. El resultado se guarda por `session_id` en un mapa acotado.
+- **Regla de Gentle Shell:** una sesión SDK pertenece a Gentle Shell cuando hay una sesión de Gentle Shell viva (evento con `source = gentle-shell`, visto en las últimas 2 h) en el mismo proyecto (cwd, sin distinguir mayúsculas ni separadores en Windows). Entonces no se emite ninguno de sus eventos de hook y no se sigue su transcripción. Las sesiones SDK sin esa coincidencia y todas las interactivas conservan el comportamiento de siempre.
+- **Espera acotada:** mientras la sesión es desconocida (y hay una sesión de Gentle Shell en su cwd), sus eventos se retienen en orden: hasta 64 por sesión y 32 sesiones. Se vuelve a comprobar en cada hook; al clasificarse se liberan (interactiva o SDK sin coincidencia, con seguimiento de la transcripción) o se descartan (Gentle Shell). Si siguen sin clasificar tras 10 s (se comprueba en cada petición al colector), o si un búfer se llena, se liberan como nativos para no perder eventos de una sesión interactiva.
+- **Límite:** las filas ya guardadas antes de este cambio no se migran.

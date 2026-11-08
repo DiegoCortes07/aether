@@ -23,6 +23,7 @@ pub mod codex_watcher;
 pub mod agy_usage;
 pub mod backfill;
 pub mod opencode_usage;
+pub mod claude_origin;
 pub mod collector;
 pub mod console_link;
 pub mod jarvis;
@@ -738,7 +739,10 @@ pub fn run() {
             })));
             monitor::Monitor::spawn_ticker(&monitor, std::time::Duration::from_secs(15));
             let watched = monitor.clone();
+            let gentle_sessions = Arc::new(claude_origin::GentleSessions::new());
+            let gentle_noted = gentle_sessions.clone();
             let sink = event_sink(store.clone(), Arc::new(move |event| {
+                gentle_noted.note(&event);
                 watched.observe(&event);
                 event_notifier.on_event(&event, collector::now_ms());
                 event_away.on_event(&event, collector::now_ms());
@@ -781,7 +785,9 @@ pub fn run() {
             // Bind first: a setup failure must not leave polling/process workers behind.
             let live_handle = app.handle().clone();
             let live_sink: collector::LiveSink = Arc::new(move |frame| { let _ = live_handle.emit("pi-live-event", frame); });
-            let addr = collector::start_with_live(collector::DEFAULT_ADDR, sink.clone(), tailer.clone(), usage_sink.clone(), status_sink, live_sink)
+            let gentle_live = gentle_sessions.clone();
+            let origin = claude_origin::ClaudeOrigin::new(Arc::new(move |cwd: &str| gentle_live.is_live(cwd, collector::now_ms())), claude_origin::DEFAULT_HOLD_MS);
+            let addr = collector::start_with_origin(collector::DEFAULT_ADDR, sink.clone(), tailer.clone(), usage_sink.clone(), status_sink, Some(live_sink), origin)
                 .map_err(|e| Box::<dyn std::error::Error>::from(e))?;
             let agy = agy_watcher::AgyWatcher::new(sink.clone(), capture_text.clone(), agy_watcher::default_roots());
             let agy_for_state = agy.clone();

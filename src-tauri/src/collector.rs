@@ -13,6 +13,7 @@
 //! `GET /health` stays open to any loopback caller.
 
 use crate::adapters::claude::ClaudeAdapter;
+use crate::claude_origin::{ClaudeOrigin, Release};
 use crate::model::AgentEvent;
 use crate::tailer::Tailer;
 use crate::usage::{parse_claude_statusline, ClaudeStatusSink, ClaudeUsageStatus, UsageSink};
@@ -49,14 +50,19 @@ pub fn start_with_status(
     usage: UsageSink,
     status: ClaudeStatusSink,
 ) -> Result<SocketAddr, String> {
-    start_inner(addr, sink, tailer, usage, status, None)
+    start_inner(addr, sink, tailer, usage, status, None, ClaudeOrigin::disabled())
 }
 
 pub fn start_with_live(addr: &str, sink: Sink, tailer: Arc<Tailer>, usage: UsageSink, status: ClaudeStatusSink, live: LiveSink) -> Result<SocketAddr, String> {
-    start_inner(addr, sink, tailer, usage, status, Some(live))
+    start_inner(addr, sink, tailer, usage, status, Some(live), ClaudeOrigin::disabled())
 }
 
-fn start_inner(addr: &str, sink: Sink, tailer: Arc<Tailer>, usage: UsageSink, status: ClaudeStatusSink, live: Option<LiveSink>) -> Result<SocketAddr, String> {
+/// The app entry point: like `start_with_live`, plus the Gentle Shell ownership rule for SDK-spawned Claude sessions.
+pub fn start_with_origin(addr: &str, sink: Sink, tailer: Arc<Tailer>, usage: UsageSink, status: ClaudeStatusSink, live: Option<LiveSink>, origin: ClaudeOrigin) -> Result<SocketAddr, String> {
+    start_inner(addr, sink, tailer, usage, status, live, origin)
+}
+
+fn start_inner(addr: &str, sink: Sink, tailer: Arc<Tailer>, usage: UsageSink, status: ClaudeStatusSink, live: Option<LiveSink>, mut origin: ClaudeOrigin) -> Result<SocketAddr, String> {
     let server = Server::http(addr).map_err(|e| format!("cannot bind {addr}: {e}"))?;
     let bound = server
         .server_addr()
@@ -66,10 +72,12 @@ fn start_inner(addr: &str, sink: Sink, tailer: Arc<Tailer>, usage: UsageSink, st
 
     std::thread::spawn(move || {
         for mut req in server.incoming_requests() {
+            // Every request ages the held Claude events: a session still unclassified after the wait goes native.
+            apply(origin.tick(now_ms()), &sink, &tailer);
             let response = if req.method() == &Method::Post && req.url().split('?').next() == Some("/hooks/pi-live") && live.is_some() {
                 handle_live(&mut req, bound, live.as_ref().unwrap())
             } else {
-                handle(&mut req, bound, &claude, &sink, &tailer, &usage, &status)
+                handle(&mut req, bound, &claude, &mut origin, &sink, &tailer, &usage, &status)
             };
             let _ = req.respond(response);
         }
@@ -78,6 +86,14 @@ fn start_inner(addr: &str, sink: Sink, tailer: Arc<Tailer>, usage: UsageSink, st
 }
 
 type Reply = Response<std::io::Cursor<Vec<u8>>>;
+
+fn apply(releases: Vec<Release>, sink: &Sink, tailer: &Tailer) {
+    for release in releases {
+        // Follow the session transcript so assistant text shows up live.
+        if let Some(p) = release.watch { tailer.watch(&p); }
+        for event in release.events { sink(event); }
+    }
+}
 
 fn reject(code: u16) -> Reply { Response::from_string("").with_status_code(StatusCode(code)) }
 
@@ -116,6 +132,7 @@ fn handle(
     req: &mut tiny_http::Request,
     bound: SocketAddr,
     claude: &ClaudeAdapter,
+    origin: &mut ClaudeOrigin,
     sink: &Sink,
     tailer: &Tailer,
     usage: &UsageSink,
@@ -128,13 +145,14 @@ fn handle(
             let body = match guarded_body(req, bound) { Ok(body) => body, Err(reply) => return reply };
             match serde_json::from_str::<serde_json::Value>(&body) {
                 Ok(payload) => {
-                    // Follow the session transcript so assistant text shows up live.
-                    if let Some(p) = payload.get("transcript_path").and_then(|v| v.as_str()) {
-                        tailer.watch(Path::new(p));
-                    }
-                    if let Some(event) = claude.normalize_with(&payload, now_ms(), tailer.capture_text()) {
-                        sink(event);
-                    }
+                    let now = now_ms();
+                    let event = claude.normalize_with(&payload, now, tailer.capture_text());
+                    // Only a transcript inside the allowed root is ever read or followed.
+                    let transcript = payload.get("transcript_path").and_then(|v| v.as_str())
+                        .map(Path::new).filter(|p| tailer.is_allowed(p)).map(Path::to_path_buf);
+                    let session = payload.get("session_id").and_then(|v| v.as_str()).unwrap_or("");
+                    let cwd = payload.get("cwd").and_then(|v| v.as_str());
+                    apply(origin.route(session, cwd, transcript, event, now), sink, tailer);
                     Response::from_string("")
                 }
                 Err(_) => Response::from_string("").with_status_code(StatusCode(400)),
@@ -348,6 +366,131 @@ mod tests {
         let body = transcript_hook_body(&outside);
         assert_eq!(request(addr, "POST", "/hooks/claude", &body).0, 200);
         assert!(!tailer.is_watching(&outside));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    // --- SDK sessions spawned by Gentle Shell ---------------------------------------------------
+
+    fn collect_gentle(gentle_cwd: &'static str, hold_ms: u64) -> Harness {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let s2 = seen.clone();
+        let sink: Sink = Arc::new(move |e| s2.lock().unwrap().push(e));
+        let root = std::env::temp_dir().join(format!("agent-radar-coll-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let tailer = Tailer::new(sink.clone(), Arc::new(std::sync::atomic::AtomicBool::new(true)), root.clone());
+        let origin = ClaudeOrigin::new(Arc::new(move |cwd| cwd == gentle_cwd), hold_ms);
+        let addr = start_with_origin("127.0.0.1:0", sink, tailer.clone(), Arc::new(|_| {}), Arc::new(|_| {}), None, origin).unwrap();
+        (addr, seen, tailer, root)
+    }
+
+    fn hook(addr: SocketAddr, session: &str, cwd: &str, name: &str, file: &std::path::Path) {
+        let body = format!(
+            r#"{{"session_id":"{session}","cwd":"{cwd}","hook_event_name":"{name}","tool_name":"Bash","tool_use_id":"t","tool_input":{{"command":"ls"}},"transcript_path":{}}}"#,
+            serde_json::to_string(&file.to_string_lossy()).unwrap()
+        );
+        assert_eq!(request(addr, "POST", "/hooks/claude", &body).0, 200);
+    }
+
+    fn write_transcript(file: &std::path::Path, entrypoint: Option<&str>) {
+        let mut text = String::from("{\"type\":\"queue-operation\",\"operation\":\"enqueue\"}\n");
+        if let Some(e) = entrypoint {
+            text.push_str(&format!("{{\"type\":\"user\",\"entrypoint\":\"{e}\",\"message\":{{\"content\":\"x\"}}}}\n"));
+        }
+        std::fs::write(file, text).unwrap();
+    }
+
+    fn kinds(seen: &Arc<Mutex<Vec<AgentEvent>>>) -> Vec<crate::model::Kind> {
+        seen.lock().unwrap().iter().map(|e| e.kind).collect()
+    }
+
+    #[test]
+    fn gentle_shell_sdk_session_is_dropped_including_events_held_before_the_entrypoint_existed() {
+        use crate::model::Kind;
+        let (addr, seen, tailer, root) = collect_gentle("/gs", 60_000);
+        let file = root.join("sdk.jsonl");
+        write_transcript(&file, None);
+        hook(addr, "sdk", "/gs", "SessionStart", &file);
+        assert!(seen.lock().unwrap().is_empty(), "unclassified events are held, not emitted");
+        assert!(!tailer.is_watching(&file));
+        write_transcript(&file, Some("sdk-ts"));
+        hook(addr, "sdk", "/gs", "PreToolUse", &file);
+        hook(addr, "sdk", "/gs", "Stop", &file);
+        assert!(seen.lock().unwrap().is_empty(), "{:?}", kinds(&seen));
+        assert!(!tailer.is_watching(&file));
+        let _ = std::fs::remove_dir_all(root);
+        let _ = Kind::Prompt;
+    }
+
+    #[test]
+    fn cli_session_releases_held_events_in_order_and_is_followed() {
+        use crate::model::Kind;
+        let (addr, seen, tailer, root) = collect_gentle("/gs", 60_000);
+        let file = root.join("cli.jsonl");
+        write_transcript(&file, None);
+        hook(addr, "cli", "/gs", "SessionStart", &file);
+        assert!(seen.lock().unwrap().is_empty());
+        write_transcript(&file, Some("cli"));
+        hook(addr, "cli", "/gs", "PreToolUse", &file);
+        assert_eq!(kinds(&seen), vec![Kind::SessionStart, Kind::ToolStart]);
+        assert!(tailer.is_watching(&file));
+        hook(addr, "cli", "/gs", "Stop", &file);
+        assert_eq!(kinds(&seen), vec![Kind::SessionStart, Kind::ToolStart, Kind::TurnEnd]);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn sdk_session_without_a_gentle_shell_session_in_its_cwd_behaves_as_before() {
+        use crate::model::Kind;
+        let (addr, seen, tailer, root) = collect_gentle("/gs", 60_000);
+        let file = root.join("other.jsonl");
+        write_transcript(&file, Some("sdk-ts"));
+        hook(addr, "other", "/elsewhere", "SessionStart", &file);
+        hook(addr, "other", "/elsewhere", "PreToolUse", &file);
+        assert_eq!(kinds(&seen), vec![Kind::SessionStart, Kind::ToolStart]);
+        assert!(tailer.is_watching(&file));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn unresolved_session_is_released_in_order_after_the_bounded_wait() {
+        use crate::model::Kind;
+        let (addr, seen, tailer, root) = collect_gentle("/gs", 200);
+        let file = root.join("late.jsonl");
+        write_transcript(&file, None);
+        hook(addr, "late", "/gs", "SessionStart", &file);
+        hook(addr, "late", "/gs", "PreToolUse", &file);
+        assert!(seen.lock().unwrap().is_empty());
+        std::thread::sleep(Duration::from_millis(400));
+        // Any request ages the buffer; the release does not need a hook from that session.
+        assert_eq!(request(addr, "GET", "/health", "").0, 200);
+        assert_eq!(kinds(&seen), vec![Kind::SessionStart, Kind::ToolStart]);
+        assert!(tailer.is_watching(&file));
+        // Once released as native the session stays native.
+        hook(addr, "late", "/gs", "Stop", &file);
+        assert_eq!(kinds(&seen).len(), 3);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn held_buffers_are_bounded_per_session_and_in_session_count() {
+        use crate::claude_origin::{MAX_HELD_EVENTS, MAX_HELD_SESSIONS};
+        let (addr, seen, _, root) = collect_gentle("/gs", 60_000);
+        let file = root.join("flood.jsonl");
+        write_transcript(&file, None);
+        for _ in 0..MAX_HELD_EVENTS {
+            hook(addr, "flood", "/gs", "PreToolUse", &file);
+        }
+        assert!(seen.lock().unwrap().is_empty());
+        hook(addr, "flood", "/gs", "PreToolUse", &file);
+        assert_eq!(seen.lock().unwrap().len(), MAX_HELD_EVENTS + 1, "overflow fails open, in order, nothing lost");
+        seen.lock().unwrap().clear();
+        for i in 0..=MAX_HELD_SESSIONS {
+            hook(addr, &format!("s{i}"), "/gs", "SessionStart", &file);
+        }
+        // The oldest held session was released to make room; the rest are still held.
+        let got = seen.lock().unwrap();
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].session_id, "s0");
         let _ = std::fs::remove_dir_all(root);
     }
 
