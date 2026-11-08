@@ -110,6 +110,8 @@ struct AppState {
     collector_addr: String,
     /// Retained listener owner; exit signals stop but never waits for active HTTP handlers.
     collector: collector::Collector,
+    /// Owned readers signal on exit/drop, never join on the GUI or exit helper.
+    readers: [observer::ReaderWorker; 2],
     native: Mutex<Option<NativeWorkers>>,
     assistant: Arc<assistant::Assistant>,
     /// Session records and project memory across restarts; `None` when the database could not be opened.
@@ -809,9 +811,9 @@ pub fn run() {
             // Derived agent evidence (masked, bounded, cleared with local memory) is fed by a
             // low-priority thread over the same Memory; it never delays the window opening.
             if let Some(m) = &memory { native.feed = Some(agent_feed::worker::spawn(m.clone())); }
-            tailer.spawn();
+            let tailer_worker = tailer.spawn_owned();
             let pi = pi_watcher::PiWatcher::new(sink.clone(), capture_text.clone(), pi_watcher::default_roots());
-            pi.spawn();
+            let pi_worker = pi.spawn_owned();
             if !offline {
                 codex_usage::spawn(usage_sink.clone());
             }
@@ -931,6 +933,7 @@ pub fn run() {
                 native: Mutex::new(Some(native)),
                 sink,
                 tailer,
+                readers: [tailer_worker, pi_worker],
             });
             Ok(())
         })
@@ -1019,6 +1022,7 @@ pub fn run() {
                 // in that helper: a partial HTTP body or blocked sink must not hold exit.
                 // AppState Drop also signals without blocking; this is not full observer shutdown.
                 app.state::<AppState>().collector.stop();
+                for reader in &app.state::<AppState>().readers { reader.stop(); }
                 app.state::<AppState>().assistant.cancel();
                 // Only disconnect: hosted terminals must outlive Radar.
                 app.state::<AppState>().terminal.close();

@@ -1,4 +1,43 @@
-use super::{event_sink, usage_sink};
+use super::{event_sink, usage_sink, ReaderWorker};
+
+#[test]
+fn tailer_pi_idle_stop_wakes_and_join_stops_without_explicit_stop() {
+    use std::sync::mpsc;
+    use std::time::Duration;
+    for wait_first in [false, true] {
+        let (polled_tx, polled) = mpsc::channel();
+        let worker = ReaderWorker::spawn(Duration::from_secs(3600), wait_first, move || {
+            polled_tx.send(()).unwrap();
+        });
+        if !wait_first {
+            polled.recv_timeout(Duration::from_secs(10)).unwrap();
+        }
+        // Covers stop at the check/wait boundary as well as an idle initial wait.
+        let (done_tx, done) = mpsc::channel();
+        let joiner = std::thread::spawn(move || done_tx.send(worker.join()).unwrap());
+        done.recv_timeout(Duration::from_secs(10)).unwrap().unwrap();
+        joiner.join().unwrap();
+        assert!(matches!(polled.try_recv(), Err(mpsc::TryRecvError::Disconnected)));
+    }
+}
+
+#[test]
+fn tailer_pi_drop_signals_without_waiting_for_callback() {
+    use std::sync::mpsc;
+    use std::time::Duration;
+    let (entered_tx, entered) = mpsc::channel();
+    let (release, release_rx) = mpsc::channel();
+    let worker = ReaderWorker::spawn(Duration::from_secs(3600), false, move || {
+        entered_tx.send(()).unwrap();
+        release_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+    });
+    entered.recv_timeout(Duration::from_secs(10)).unwrap();
+    // Drop must return before we release the callback. Channel disconnect below
+    // acknowledges closure destruction, so this test leaves no live reader.
+    drop(worker);
+    release.send(()).unwrap();
+    assert!(matches!(entered.recv_timeout(Duration::from_secs(10)), Err(mpsc::RecvTimeoutError::Disconnected)));
+}
 use crate::model::{Agent, AgentEvent, Kind, Status, Tokens};
 use crate::store::EventStore;
 use crate::usage::{PlanUsage, UsageStore, UsageWindow};

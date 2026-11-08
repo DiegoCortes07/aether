@@ -465,19 +465,22 @@ impl PiWatcher {
         }
     }
 
+    /// Legacy detached reader: remains alive until process exit.
     pub fn spawn(self: &Arc<Self>) {
+        self.spawn_owned().detach();
+    }
+
+    /// Own stop/join; the initial scan and subsequent scan cadence are unchanged.
+    pub fn spawn_owned(self: &Arc<Self>) -> crate::observer::ReaderWorker {
         let me = Arc::clone(self);
-        std::thread::spawn(move || {
-            let mut tick = 0u32;
-            loop {
-                if tick % SCAN_EVERY_POLLS == 0 {
-                    me.scan();
-                }
-                tick = tick.wrapping_add(1);
-                me.follow_once();
-                std::thread::sleep(POLL_INTERVAL);
+        let mut tick = 0u32;
+        crate::observer::ReaderWorker::spawn(POLL_INTERVAL, false, move || {
+            if tick % SCAN_EVERY_POLLS == 0 {
+                me.scan();
             }
-        });
+            tick = tick.wrapping_add(1);
+            me.follow_once();
+        })
     }
 }
 
@@ -527,6 +530,40 @@ mod tests {
     const SESSION: &str = r#"{"type":"session","id":"s-1","timestamp":"2026-11-02T03:00:00.000Z","cwd":"C:/p"}"#;
     const MODEL: &str = r#"{"type":"model_change","timestamp":"2026-11-02T03:00:00.000Z","provider":"openai-codex","modelId":"gpt-6.1-sol"}"#;
     const USER: &str = r#"{"type":"message","timestamp":"2026-11-02T03:00:05.000Z","message":{"role":"user","content":[{"type":"text","text":"hi"}]}}"#;
+
+    #[test]
+    fn owned_pi_finishes_current_callback_then_joins() {
+        use std::sync::mpsc;
+        let fx = Fx::new();
+        fx.append("owned.jsonl", &format!("{SESSION}\n{MODEL}\n{USER}\n"));
+        let (entered_tx, entered) = mpsc::channel();
+        let (release, release_rx) = mpsc::channel();
+        let release_rx = Mutex::new(release_rx);
+        let seen = fx.seen.clone();
+        let sink: Sink = Arc::new(move |event| {
+            seen.lock().unwrap().push(event);
+            entered_tx.send(()).unwrap();
+            release_rx.lock().unwrap().recv_timeout(Duration::from_secs(10)).unwrap();
+        });
+        let w = PiWatcher::with_start(sink, fx.capture.clone(), vec![fx.root.join("sessions")], 0);
+        let worker = w.spawn_owned();
+        entered.recv_timeout(Duration::from_secs(10)).unwrap();
+        worker.stop();
+        worker.stop();
+        let (done_tx, done) = mpsc::channel();
+        let joiner = std::thread::spawn(move || done_tx.send(worker.join()).unwrap());
+        assert!(matches!(done.try_recv(), Err(mpsc::TryRecvError::Empty)));
+        release.send(()).unwrap();
+        // A current follow operation delivers its entire ordered batch, even after stop.
+        entered.recv_timeout(Duration::from_secs(10)).unwrap();
+        release.send(()).unwrap();
+        done.recv_timeout(Duration::from_secs(10)).unwrap().unwrap();
+        joiner.join().unwrap();
+        assert_eq!(fx.kinds(), vec![Kind::Prompt, Kind::ModelCall]);
+        fx.append("owned.jsonl", &format!("{USER}\n"));
+        assert_eq!(fx.kinds(), vec![Kind::Prompt, Kind::ModelCall], "no callback after join");
+        let _: fn(&Arc<PiWatcher>) = PiWatcher::spawn;
+    }
 
     #[test]
     fn a_hosted_session_replays_its_history_once_without_repeating_live_lines() {

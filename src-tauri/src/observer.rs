@@ -1,7 +1,7 @@
-//! UI-independent store/callback composition; no worker or lifecycle ownership.
+//! UI-independent store/callback composition and cooperative reader ownership.
 //!
-//! Constructors only wrap the supplied stores and callbacks. They do not start
-//! collectors, threads or model work. Desktop remains the observation owner.
+//! Sink constructors start no work. `ReaderWorker` owns only its reader thread;
+//! desktop remains the observation owner.
 
 use crate::collector::Sink;
 use crate::store::EventStore;
@@ -24,6 +24,62 @@ pub fn usage_sink(store: Arc<UsageStore>, emit: UsageSink) -> UsageSink {
         store.set(usage.clone());
         emit(usage);
     })
+}
+
+/// An owned cooperative transcript reader, not ownership of the observed agent.
+/// Drop signals without waiting. Use consuming `join` to finish current work;
+/// a scan or synchronous callback can delay it indefinitely.
+pub struct ReaderWorker {
+    stopped: Arc<std::sync::atomic::AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl ReaderWorker {
+    pub(crate) fn spawn(
+        interval: std::time::Duration,
+        wait_first: bool,
+        mut poll: impl FnMut() + Send + 'static,
+    ) -> Self {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let stopped = Arc::new(AtomicBool::new(false));
+        let signal = stopped.clone();
+        let thread = std::thread::spawn(move || {
+            let mut wait = wait_first;
+            while !signal.load(Ordering::Acquire) {
+                if wait {
+                    std::thread::park_timeout(interval);
+                    if signal.load(Ordering::Acquire) { break; }
+                }
+                poll();
+                wait = true;
+            }
+        });
+        Self { stopped, thread: Some(thread) }
+    }
+
+    /// Idempotent; no waiting for a scan or callback. Unpark's retained token
+    /// closes the race between checking the flag and entering the idle wait.
+    pub fn stop(&self) {
+        self.stopped.store(true, std::sync::atomic::Ordering::Release);
+        if let Some(thread) = &self.thread { thread.thread().unpark(); }
+    }
+
+    /// Signal stop, then wait for the current operation. Propagate worker panic.
+    pub fn join(mut self) -> std::thread::Result<()> {
+        self.stop();
+        self.thread.take().unwrap().join()
+    }
+
+    /// Only legacy fire-and-forget entry points deliberately relinquish ownership.
+    pub(crate) fn detach(mut self) {
+        self.thread.take();
+    }
+}
+
+impl Drop for ReaderWorker {
+    fn drop(&mut self) {
+        if self.thread.is_some() { self.stop(); }
+    }
 }
 
 #[cfg(test)]

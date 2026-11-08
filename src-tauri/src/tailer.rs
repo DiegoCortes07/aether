@@ -181,12 +181,15 @@ impl Tailer {
         }
     }
 
+    /// Legacy detached reader: remains alive until process exit.
     pub fn spawn(self: &Arc<Self>) {
+        self.spawn_owned().detach();
+    }
+
+    /// Own stop/join without changing transcript capture or the polling interval.
+    pub fn spawn_owned(self: &Arc<Self>) -> crate::observer::ReaderWorker {
         let me = Arc::clone(self);
-        std::thread::spawn(move || loop {
-            std::thread::sleep(POLL_INTERVAL);
-            me.poll_once();
-        });
+        crate::observer::ReaderWorker::spawn(POLL_INTERVAL, true, move || me.poll_once())
     }
 }
 
@@ -241,6 +244,37 @@ mod tests {
 
     const TEXT: &str = r#"{"type":"assistant","sessionId":"s","message":{"content":[{"type":"text","text":"hi"}]}}"#;
     const REQ: &str = r#"{"type":"api-request","sessionId":"s","params":{"model":"m"}}"#;
+
+    #[test]
+    fn owned_tailer_finishes_current_callback_then_joins() {
+        use std::sync::mpsc;
+        let f = Fixture::new();
+        let (entered_tx, entered) = mpsc::channel();
+        let (release, release_rx) = mpsc::channel();
+        let release_rx = Mutex::new(release_rx);
+        let seen = f.seen.clone();
+        let t = Tailer::new(Arc::new(move |event| {
+            seen.lock().unwrap().push(event);
+            entered_tx.send(()).unwrap();
+            release_rx.lock().unwrap().recv_timeout(Duration::from_secs(10)).unwrap();
+        }), f.capture.clone(), f.root.clone());
+        t.watch(&f.path("owned.jsonl"));
+        f.append("owned.jsonl", &format!("{TEXT}\n"));
+        let worker = t.spawn_owned();
+        entered.recv_timeout(Duration::from_secs(10)).unwrap();
+        worker.stop();
+        worker.stop();
+        let (done_tx, done) = mpsc::channel();
+        let joiner = std::thread::spawn(move || done_tx.send(worker.join()).unwrap());
+        assert!(matches!(done.try_recv(), Err(mpsc::TryRecvError::Empty)));
+        release.send(()).unwrap();
+        done.recv_timeout(Duration::from_secs(10)).unwrap().unwrap();
+        joiner.join().unwrap();
+        assert_eq!(f.kinds(), vec![Kind::Message]);
+        f.append("owned.jsonl", &format!("{REQ}\n"));
+        assert_eq!(f.kinds(), vec![Kind::Message], "no callback after join");
+        let _: fn(&Arc<Tailer>) = Tailer::spawn; // Signature only: no detached test worker.
+    }
 
     #[test]
     fn unwatch_stops_emitting_and_only_touches_watched_files() {

@@ -1,6 +1,6 @@
 # AETHER terminal: staged shared groundwork
 
-This is T5a/T5b engine groundwork, T6a observation extraction and T6b1 listener ownership for a
+This is T5a/T5b engine groundwork, T6a observation extraction and partial T6b ownership for a
 future standalone terminal client. No TUI binary, provider modal, login command
 or shared observer service is delivered here.
 
@@ -49,9 +49,33 @@ ownership, not bounded complete shutdown or persistent observation after UI exit
 The address-only `start`, `start_with_status`, `start_with_live` and
 `start_with_origin` wrappers remain detached compatibility APIs with their original
 process-lifetime behavior; discarding their returned address does not stop them.
-Tailer, Pi and usage polling ownership is separate and remains later T6b2 work.
+Tailer/Pi ownership is described below; remaining pollers still need T6b2 work.
 No external agent is stopped, no process tree is killed, and no service/TUI/IPC is
 added by this slice.
+
+## Transcript reader ownership (T6b2 first slice; S1/S4)
+
+`Tailer::spawn_owned` and `PiWatcher::spawn_owned` return a shared small
+`observer::ReaderWorker` handle. Each creates exactly the existing one reader
+thread. Construction of stores and sinks starts none. Legacy `spawn(&Arc<Self>)`
+keeps its unit return and deliberately detaches without signaling stop.
+
+`stop()` is idempotent and signals without blocking. Idle polling uses park/unpark
+with a retained wake token to avoid a lost stop between the check and wait.
+Claude retains its initial wait and 250 ms interval; Pi retains its immediate
+scan, 500 ms interval and scan every four polls. Parsing, capture flags, retention,
+classification, stores and ordered synchronous callback delivery are unchanged.
+
+Consuming `join(self)` signals stop and waits for current work, returning worker
+panic. A scan or callback can delay join; a current batch may still emit after
+stop, but no reader callbacks remain after a successful join. Drop only signals
+and detaches, without waiting or creating a reaper thread.
+
+Desktop retains both handles in `AppState`, uses only owned starts, and signals
+on exit; neither the GUI thread nor its shutdown helper joins these readers.
+Setup unwinding also signals through Drop. Stopping observation never stops an
+observed agent or proves its task completed. Usage pollers/tickers and full runtime
+shutdown remain pending; this is not D2's persistent shared observer service.
 
 ## Saved selection versus availability
 
