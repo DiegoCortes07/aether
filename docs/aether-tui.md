@@ -25,6 +25,39 @@ persistent process, IPC, complete observer stop/join ownership or observation af
 UI exit. Those require later lifecycle and client migration work; no second observer
 is started.
 
+## Retained event cursors (T6c1; S1/S4/S13)
+
+`EventStore::read_page(cursor, limit)` is an additive in-process API on the same
+store used by legacy `push`, `snapshot`, `clear` and `earliest_ts`. One mutex owns
+retained events, epoch and sequence. Pages contain at most 256 records; limits
+outside `1..=MAX_EVENT_PAGE_SIZE` return `PageLimitError` without changing state.
+This bounds record count, not event bytes. Existing event serialization is unchanged;
+only the new cursor/page envelopes add serializable metadata.
+
+A cursor contains an opaque UUID epoch and a sequence (zero before the first push).
+Epochs are generated per store lifetime and every clear, not from event timestamps.
+Each push advances sequence, including duplicate events. Pages preserve insertion
+order, source timestamps and provenance, not chronological UI order. `next` points
+to the last returned record; continue from it, **not** `highwater`, which describes
+the atomic read boundary and can include retained records not yet returned.
+
+Passing `None` starts at the oldest retained record, not proof of complete history.
+An expired cursor reports `retention_loss`; a clear, new store/restart or sequence
+rollover reports `epoch_mismatch`; an ahead-of-store cursor reports `future_cursor`.
+All three restart pagination at the oldest retained record, explicitly reporting the
+gap even if empty. With no records, `next` is the current epoch's zero cursor.
+A cursor immediately before the oldest retained record has no retention gap.
+
+On u64 sequence exhaustion, push creates a new epoch and rebases retained records
+before appending, without losing legacy events. Clear still leaves an empty snapshot.
+Capacity zero intentionally retains its legacy behavior: after the first push the
+buffer grows without eviction; the new page read is still count-bounded. Positive
+capacities retain their existing eviction behavior. Cursors are scoped to one store,
+not durable replay tokens or authentication credentials. Observed timestamps do not
+prove capture freshness; a future authenticated service must supply receive-clock
+freshness, transport authorization and lifecycle/reconnect handling. No service,
+IPC, TUI, model calls or alternate session classification is added here.
+
 ## Collector listener ownership (T6b1; S1/S4)
 
 `collector::start_owned_with_origin` binds before spawning its listener and returns

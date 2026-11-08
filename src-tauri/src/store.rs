@@ -1,34 +1,93 @@
 //! In-memory ring buffer holding the most recent events for the live view.
 
 use crate::model::AgentEvent;
+use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 use std::sync::Mutex;
 
+/// Maximum number of event records returned in one page (not a byte limit).
+pub const MAX_EVENT_PAGE_SIZE: usize = 256;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EventCursor {
+    pub epoch: String,
+    pub sequence: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CursorGap {
+    RetentionLoss,
+    EpochMismatch,
+    FutureCursor,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SequencedEvent {
+    pub sequence: u64,
+    pub event: AgentEvent,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct EventPage {
+    pub events: Vec<SequencedEvent>,
+    pub next: EventCursor,
+    pub highwater: EventCursor,
+    pub gap: Option<CursorGap>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PageLimitError;
+
+struct State {
+    events: VecDeque<AgentEvent>,
+    epoch: String,
+    sequence: u64,
+}
+
+impl State {
+    fn cursor(&self, sequence: u64) -> EventCursor {
+        EventCursor { epoch: self.epoch.clone(), sequence }
+    }
+}
+
 pub struct EventStore {
     cap: usize,
-    events: Mutex<VecDeque<AgentEvent>>,
+    state: Mutex<State>,
 }
 
 impl EventStore {
     pub fn new(cap: usize) -> Self {
         Self {
             cap,
-            events: Mutex::new(VecDeque::with_capacity(cap)),
+            state: Mutex::new(State {
+                events: VecDeque::with_capacity(cap),
+                epoch: uuid::Uuid::new_v4().to_string(),
+                sequence: 0,
+            }),
         }
     }
 
     pub fn push(&self, event: AgentEvent) {
-        let mut q = self.events.lock().unwrap();
-        if q.len() == self.cap {
-            q.pop_front();
+        let mut state = self.state.lock().unwrap();
+        if state.events.len() == self.cap {
+            state.events.pop_front();
         }
-        q.push_back(event);
+        if state.sequence == u64::MAX {
+            // Rebase retained records in a new epoch without discarding events.
+            // VecDeque length is <= isize::MAX on supported 32/64-bit targets,
+            // leaving room for this push. Old cursors report epoch mismatch.
+            state.epoch = uuid::Uuid::new_v4().to_string();
+            state.sequence = state.events.len() as u64;
+        }
+        state.sequence += 1;
+        state.events.push_back(event);
     }
 
     /// Timestamp of the oldest event kept for a Claude session, or None when it has none.
     pub fn earliest_ts(&self, session_id: &str) -> Option<u64> {
-        let q = self.events.lock().unwrap();
-        q.iter()
+        let state = self.state.lock().unwrap();
+        state.events.iter()
             .filter(|e| e.agent == crate::model::Agent::Claude && e.session_id == session_id)
             .map(|e| e.ts)
             .min()
@@ -36,13 +95,64 @@ impl EventStore {
 
     /// Oldest-first snapshot.
     pub fn snapshot(&self) -> Vec<AgentEvent> {
-        self.events.lock().unwrap().iter().cloned().collect()
+        self.state.lock().unwrap().events.iter().cloned().collect()
     }
 
     pub fn clear(&self) {
-        self.events.lock().unwrap().clear();
+        let mut state = self.state.lock().unwrap();
+        state.events.clear();
+        state.epoch = uuid::Uuid::new_v4().to_string();
+        state.sequence = 0;
+    }
+
+    /// Read retained insertion order atomically with cursor metadata.
+    /// None starts at the oldest retained record, not the beginning of history.
+    /// A gap restarts at the oldest retained record, with the reason preserved
+    /// even in an empty page. Continue using `next`, never `highwater`.
+    pub fn read_page(
+        &self,
+        cursor: Option<&EventCursor>,
+        limit: usize,
+    ) -> Result<EventPage, PageLimitError> {
+        if !(1..=MAX_EVENT_PAGE_SIZE).contains(&limit) {
+            return Err(PageLimitError);
+        }
+        let state = self.state.lock().unwrap();
+        // Sequence just before the oldest retained event; avoids highwater + 1
+        // overflow and makes a cursor at this exact boundary valid.
+        let before_oldest = state.sequence - state.events.len() as u64;
+        let gap = cursor.and_then(|c| {
+            if c.epoch != state.epoch {
+                Some(CursorGap::EpochMismatch)
+            } else if c.sequence > state.sequence {
+                Some(CursorGap::FutureCursor)
+            } else if c.sequence < before_oldest {
+                Some(CursorGap::RetentionLoss)
+            } else {
+                None
+            }
+        });
+        let after = cursor.filter(|_| gap.is_none())
+            .map_or(before_oldest, |c| c.sequence);
+        let events: Vec<_> = state.events.iter().enumerate()
+            .skip((after - before_oldest) as usize).take(limit)
+            .map(|(i, event)| SequencedEvent {
+                sequence: before_oldest + i as u64 + 1,
+                event: event.clone(),
+            }).collect();
+        let next = state.cursor(events.last().map_or(after, |e| e.sequence));
+        Ok(EventPage {
+            events,
+            next,
+            highwater: state.cursor(state.sequence),
+            gap,
+        })
     }
 }
+
+#[cfg(test)]
+#[path = "store/tests.rs"]
+mod cursor_tests;
 
 #[cfg(test)]
 mod tests {
