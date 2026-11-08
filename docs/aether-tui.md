@@ -96,12 +96,30 @@ with retry status reporting that delay. Other outcomes reset to 5 minutes. The
 credential reader, transport, sanitized failures and last-good usage stay unchanged.
 No additional model startup, classification, toast or terminal-worker change is made.
 
-Codex usage ownership is explicitly **not complete** in this seam: the current
-`codex_usage::spawn` returns unit and retries indefinitely. Its existing `stop()`
-only kills the current app-server, not the retry loop. Returning and retaining a
-join handle alone would hang native shutdown; cooperative retry-loop cancellation
-must precede that wiring in a follow-up. No second Codex owner/reset is introduced.
-This does not deliver a shared observer service, TUI or complete runtime shutdown.
+## Codex quota ownership (T6b3b; S1/S4/S13)
+
+`codex_usage::spawn_owned` returns `Worker`: idempotent `stop()` wakes retry waits
+and signals a dedicated canceller to kill/reap only that owner's app-server tree.
+Launch and process registration share the stop lock, so a stopped owner cannot
+launch again. Each owner has private cancellation; stopping an old owner cannot
+revive it or stop a future owner. No lock is held during sinks, process waits or
+retry waits. The stdout reader is joined after process cleanup.
+
+Consuming `join(self)` signals and waits for the loop and canceller; an active sink
+may finish and delay join. Drop only signals and detaches, without waiting for
+callbacks or process cleanup. Process kill/reap remains asynchronous and uses the
+existing Windows tree-kill mechanism; it is not a bounded shutdown guarantee.
+The unit-returning `spawn` deliberately detaches. Public `stop()` now signals all
+currently live quota owners, including detached starts, rather than merely killing
+the active child and allowing another retry. Owners started later are unaffected.
+
+Desktop starts exactly one owned quota loop when online, retains it in
+`NativeWorkers`, signals at exit/unwind and joins on existing background helpers.
+Offline gating, app-server protocol, parsing, quota updates, one-minute reads,
+25-second reply timeout and 30-second/10-minute retries remain unchanged. No
+credentials, observed agent processes or conversational provider are accessed.
+Stopping quota observation does not prove an agent task completed. This is not a
+shared observer service, TUI or complete runtime shutdown.
 
 ## Saved selection versus availability
 

@@ -67,6 +67,7 @@ struct NativeWorkers {
     feed: Option<agent_feed::worker::FeedWorker>,
     handles: Vec<std::thread::JoinHandle<()>>,
     oauth: Option<claude_oauth_usage::Worker>,
+    codex_usage: Option<codex_usage::Worker>,
     ticker: Option<monitor::Ticker>,
 }
 impl NativeWorkers {
@@ -78,11 +79,13 @@ impl NativeWorkers {
         agy_usage::stop();
         if let Some(feed) = &self.feed { feed.stop(); }
         if let Some(oauth) = &self.oauth { oauth.stop(); }
+        if let Some(codex) = &self.codex_usage { codex.stop(); }
         if let Some(ticker) = &self.ticker { ticker.stop(); }
     }
     fn join(&mut self) {
         if let Some(mut feed) = self.feed.take() { feed.stop_and_join(); }
         if let Some(oauth) = self.oauth.take() { let _ = oauth.join(); }
+        if let Some(codex) = self.codex_usage.take() { let _ = codex.join(); }
         if let Some(ticker) = self.ticker.take() { let _ = ticker.join(); }
         for handle in self.handles.drain(..) { let _ = handle.join(); }
     }
@@ -94,11 +97,13 @@ impl Drop for NativeWorkers {
         let mut feed = self.feed.take();
         let oauth = self.oauth.take();
         let ticker = self.ticker.take();
-        if !handles.is_empty() || feed.is_some() || oauth.is_some() || ticker.is_some() {
+        let codex_usage = self.codex_usage.take();
+        if !handles.is_empty() || feed.is_some() || oauth.is_some() || ticker.is_some() || codex_usage.is_some() {
             // Also covers setup/build unwinding without blocking the UI thread.
             std::thread::spawn(move || {
                 if let Some(feed) = feed.as_mut() { feed.stop_and_join(); }
                 if let Some(oauth) = oauth { let _ = oauth.join(); }
+                if let Some(codex) = codex_usage { let _ = codex.join(); }
                 if let Some(ticker) = ticker { let _ = ticker.join(); }
                 for h in handles { let _ = h.join(); }
             });
@@ -803,7 +808,7 @@ pub fn run() {
             let agy_for_state = agy.clone();
             let opencode = opencode_watcher::OpenCodeWatcher::new(sink.clone(), capture_text.clone());
             let codex = codex_watcher::CodexWatcher::new(sink.clone(), capture_text.clone(), codex_watcher::default_roots());
-            let mut native = NativeWorkers { agy, opencode, codex, feed: None, handles: Vec::new(), oauth: None, ticker: Some(ticker) };
+            let mut native = NativeWorkers { agy, opencode, codex, feed: None, handles: Vec::new(), oauth: None, codex_usage: None, ticker: Some(ticker) };
             native.handles.push(native.agy.spawn());
             if !offline {
                 native.handles.push(native.opencode.spawn());
@@ -825,7 +830,7 @@ pub fn run() {
             let pi = pi_watcher::PiWatcher::new(sink.clone(), capture_text.clone(), pi_watcher::default_roots());
             let pi_worker = pi.spawn_owned();
             if !offline {
-                codex_usage::spawn(usage_sink.clone());
+                native.codex_usage = Some(codex_usage::spawn_owned(usage_sink.clone()));
             }
             if !offline {
                 // Claude quota from the user's own OAuth token (read-only); the status line stays a second source.
@@ -1045,7 +1050,6 @@ pub fn run() {
                     let app = app.clone();
                     std::thread::spawn(move || {
                         workers.join();
-                        codex_usage::stop();
                         tray::SHUTDOWN.finished();
                         app.exit(code.unwrap_or(0));
                     });
@@ -1069,7 +1073,7 @@ mod tests {
         let codex = codex_watcher::CodexWatcher::new(sink, capture, vec![]);
         opencode.stop(); // No real CLI invocation in this lifecycle check.
         let handles = vec![agy.spawn(), opencode.spawn(), codex.spawn()];
-        let mut owner = NativeWorkers { agy, opencode, codex, feed: None, handles, oauth: None, ticker: None };
+        let mut owner = NativeWorkers { agy, opencode, codex, feed: None, handles, oauth: None, codex_usage: None, ticker: None };
         owner.stop();
         std::thread::spawn(move || { owner.join(); assert!(owner.handles.is_empty()); }).join().unwrap();
     }
