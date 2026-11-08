@@ -142,23 +142,14 @@ test('the strip wraps instead of scrolling or cutting, and has a row of its own 
   assert.doesNotMatch(rule('.aeu-agent'), /text-overflow|overflow:\s*hidden/);
   assert.doesNotMatch(css, /\.aeu-[a-z-]+\s*\{[^}]*text-overflow:\s*ellipsis/);
   // the panels below the bar make room for the second row
-  const panels = /^\.ae-party,\s*\.ae-log,\s*\.ae-drawer\s*\{[^}]*top:\s*var\(--ae-head-bottom,\s*(\d+)px\)/m.exec(css);
+  const panels = /^\.ae-party,\s*\.ae-chat,\s*\.ae-console,\s*\.ae-drawer\s*\{[^}]*top:\s*var\(--ae-head-bottom,\s*(\d+)px\)/m.exec(css);
   assert.ok(panels && Number(panels[1]) >= 100, `panels follow the measured header and fall back to below one row of pills (${panels && panels[1]}px)`);
-  assert.match(css, /@media \(max-width: 720px\)[^\n]*\.ae-party, \.ae-log, \.ae-drawer \{ top: 66px; \}/, 'with the strip hidden the panels go back up');
+  assert.match(css, /@media \(max-width: 720px\)[^\n]*\.ae-party, \.ae-chat, \.ae-console, \.ae-drawer \{ top: 66px; \}/, 'with the strip hidden the panels go back up');
 });
 
 // ---- 3. AETHER's message over the scene -----------------------------------------------------------------------
-test('AETHER\'s message sits in a translucent glass panel so it reads over the artwork', () => {
-  const sub = rule('.ae-sub');
-  for (const d of [
-    /background:\s*rgba\(10,\s*8,\s*20,\s*0\.75\)/,
-    /backdrop-filter:\s*blur\(12px\)/,
-    /-webkit-backdrop-filter:\s*blur\(12px\)/,
-    /border:\s*1px solid rgba\(139,\s*92,\s*246,\s*0\.3\)/,
-    /border-radius:\s*12px/,
-    /padding:\s*10px 20px/,
-    /box-shadow:\s*0 4px 24px rgba\(0,\s*0,\s*0,\s*0\.5\)/,
-    /box-sizing:\s*border-box/,
-  ]) assert.match(sub, d);
-  assert.match(css, /\.ae-sub:empty\s*\{[^}]*display:\s*none/, 'an empty message leaves no empty glass');
+test('the bubble over the scene is gone: its glass panel styles no longer exist (the answer is a card in the chat)', () => {
+  assert.equal(rule('.ae-sub'), '');
+  assert.doesNotMatch(css, /\.ae-sub\b(?!-)/, 'no leftover .ae-sub selector');
+  assert.match(css, /^\.ae-ans \{/m, 'the answer card replaces it');
 });

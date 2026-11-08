@@ -2344,6 +2344,34 @@
   if (verifyReceipts) verifyReceipts.subscribe(() => schedule());
 
   // ===== view: AETHER (the assistant's own screen; see ui/aether.js) =============================
+  // The console of a selected agent (ui/aether.js): the recent work of one session as short lines, read from the
+  // turns the Thread card already shows (feedGroups -> sessionBuckets -> sessionCard), with no new backend call. The
+  // text is what the card shows (the collector already redacted it), cut to a line.
+  const AETHER_LINES = 40;
+  const lineOf = (v, max) => { const t = String(v == null ? '' : v).replace(/\s+/g, ' ').trim(); return t.length > max ? t.slice(0, max - 1) + '…' : t; };
+  function aetherActivity(c) {
+    const rows = [];
+    for (const g of c.own) {
+      for (const m of g.msgs) {
+        if (m.req) continue; // a requested tool is read below, with the other tools
+        const text = lineOf(m.text, 600);
+        if (!text) continue;
+        rows.push({ id: m.id, ts: m.ts, kind: m.type === 'observation' ? 'find' : 'say', text });
+      }
+      for (const t of g.touched) {
+        const kind = t.status === 'error' ? 'err' : toolKind(t.tool);
+        const detail = lineOf(String(t.detail || '').split('\n')[0], 200);
+        const named = kind === 'err' || kind === 'mem' || kind === 'other';
+        rows.push({ id: t.id, ts: t.ts, kind, text: named ? `${toolLabel(t.tool)} ${detail}`.trim() : detail || toolLabel(t.tool) });
+      }
+    }
+    return rows.sort((x, y) => x.ts - y.ts).slice(-AETHER_LINES);
+  }
+  /** What a waiting card waits for, as one line, or ''. */
+  const aetherQuestion = (c) => {
+    const open = c.own.flatMap((g) => g.asks).filter((k) => !k.resolved).pop();
+    return open ? lineOf(`${open.tool || ''} ${open.detail || ''}`, 200) : '';
+  };
   function aetherSessions() {
     const out = [];
     const add = (c, parent) => {
@@ -2355,6 +2383,7 @@
         label: window.AetherIdentity ? window.AetherIdentity.label({agent:c.a.meta.label,project,sessionId:c.sessionId,id,source:c.source}) : (project || c.a.meta.label), project,
         hue: identityHue(c.source, c.a.meta.hue), model: model ? shortModel(model) : '',
         role: parent ? subName(c.s?.actor || c.own?.[0]?.actor) : '',
+        activity: aetherActivity(c), ask: aetherQuestion(c),
       });
       c.subs.forEach((sub) => add(sub, id));
     };

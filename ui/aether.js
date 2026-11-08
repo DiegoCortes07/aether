@@ -1,5 +1,5 @@
 // AETHER: the screen of the assistant. A purple entity at the center, the user's agents around it as pixel
-// characters, alerts as disturbances, a party roster of the agents and the chat panel (thread, answer cards, composer). The scene is
+// characters, alerts as disturbances, a party roster of the agents (or, once one is selected, its live console) and the chat panel (thread, answer cards, composer). The scene is
 // built by a pure function and drawn by another, so both are testable without a window. Everything AETHER or the
 // machine says goes in with textContent only.
 (function (root, factory) {
@@ -138,6 +138,12 @@
     return out.slice(0, 5);
   }
 
+  // ---- the console of the selected agent: how a line of its activity reads ----------------------------------------
+  const GLYPH = { run: '$', read: '←', write: '→', agent: '⑂', mem: '◆', ok: '0', err: '1', other: '·', say: '', find: '' };
+  const KIND_WORD = { run: 'comando', read: 'lectura', write: 'escritura', agent: 'subagente', mem: 'memoria', ok: 'correcto', err: 'falló', other: 'otro', say: 'dice', find: 'hallazgo' };
+  const MAX_LINES = 40;
+  const newConsoleState = () => ({ id: null, lines: new Map(), unseen: 0, follow: true, primed: false, headSig: '', treeSig: '' });
+
   /**
    * Builds the view. deps: { el, tauri, getSessions, getAlerts, getUsage, reducedMotion, colors, now, raf, visible, mascot,
    * activeElement } (`activeElement` says where the keyboard focus is; it defaults to the document's).
@@ -159,6 +165,7 @@
       listening: false, rec: null, voiceTurn: false, muted: false, held: 0, mounted: false, scene: buildScene([], []),
       entity: { state: 'reposo', target: null, boost: 0, since: 0 }, busy: false, thread: [], seq: 0, loop: 0, started: now(), loaded: false, ripples: [],
       outsideReads: new Map(), openSteps: new Map(), selected: null, partyHidden: false, partySig: '', questionSession: null,
+      raw: new Map(), con: newConsoleState(),
     };
     const sprites = makeSprites(deps.makeCanvas || (typeof document !== 'undefined' ? (w, h) => { const c = document.createElement('canvas'); c.width = w; c.height = h; return c; } : null));
     const ripple = () => { s.ripples.push((now() - s.started) / 1000); while (s.ripples.length > 4) s.ripples.shift(); };
@@ -289,7 +296,7 @@
       s.busy = on;
       if (!ui.input) return;
       ui.input.disabled = on;
-      ui.input.placeholder = on ? 'AETHER está en ello…' : 'Dime qué necesitas…';
+      syncPlaceholder();
       if (ui.send) ui.send.disabled = on;
       renderChips();
       if (was && !on) restoreFocus();
@@ -418,12 +425,144 @@
       addMessage('aether', 'Me detuve y apagué mi autonomía. Actívala de nuevo en Autonomía de AETHER cuando quieras.', 'note', { reply: true });
     }
 
-    // ---- the party: every agent as a member, one opens at a time, in step with the target lock on the canvas ------
-    function select(id) {
-      s.selected = s.selected === id ? null : id;
+    // ---- selecting an agent: its console opens at the left and the chat is scoped to its session -------------------
+    /** The scene body the chat is scoped to, or null in the general chat. */
+    function scopedBody() { return s.selected && s.questionSession ? s.scene.bodies.find((b) => b.id === s.selected) || null : null; }
+
+    function syncPlaceholder() {
+      if (!ui.input) return;
+      const b = scopedBody();
+      ui.input.placeholder = s.busy ? 'AETHER está en ello…' : b ? `Pregúntale a AETHER sobre ${b.label}…` : 'Dime qué necesitas…';
+    }
+
+    /** Everything the scope shows: the chip, the note for a session outside the scene, the placeholder, the chips. */
+    function syncScope() {
+      renderScopeChip();
+      renderScope();
+      syncPlaceholder();
+    }
+
+    const sessionOf = (id) => { const raw = s.raw.get(id); return raw && raw.sessionId ? { sessionId: String(raw.sessionId) } : null; };
+
+    function openAgent(id, byParty) {
+      s.selected = id;
+      s.questionSession = sessionOf(id);
+      s.con = newConsoleState();
+      if (ui.conBody) ui.conBody.replaceChildren(ui.conCaret);
+      syncScope();
       renderParty(true);
+      renderConsole();
+      // the member that was clicked has just been replaced by the console: the keyboard goes with it
+      if (byParty && ui.conClose && ui.conClose.focus) ui.conClose.focus({ preventScroll: true });
       if (still()) frame();
     }
+
+    /** Back to the general chat: console closed, party back, no session in the questions. */
+    function goGeneral(focusInput) {
+      s.selected = null;
+      s.questionSession = null;
+      s.con = newConsoleState();
+      syncScope();
+      renderParty(true);
+      renderConsole();
+      if (focusInput && ui.input && ui.input.focus) ui.input.focus({ preventScroll: true });
+      if (still()) frame();
+    }
+
+    function select(id, byParty) {
+      if (s.selected === id) goGeneral(false); else openAgent(id, byParty);
+    }
+
+    function onRootKey(e) {
+      if (!e || e.key !== 'Escape' || !s.selected || e.defaultPrevented) return;
+      if (e.preventDefault) e.preventDefault();
+      goGeneral(true);
+    }
+
+    // ---- the console: simple, live, read-only; it updates in place so the scroll and the keyboard stay where they are
+    function lineNode(it) {
+      const kind = GLYPH[it.kind] !== undefined ? it.kind : 'other';
+      const li = el('li', `ae-ln ae-ln-${kind}`);
+      li.dataset.kind = kind;
+      li.setAttribute('title', KIND_WORD[kind]);
+      const g = el('span', 'ae-ln-g', GLYPH[kind]);
+      g.setAttribute('aria-hidden', 'true');
+      li.append(el('time', 'ae-ln-t', clock(it.ts)), g, el('span', 'ae-ln-tx', String(it.text == null ? '' : it.text)));
+      return li;
+    }
+
+    const lineKey = (it) => (it.id != null ? String(it.id) : `${it.ts}|${it.kind}|${it.text}`);
+    const consoleAtEnd = () => { const b = ui.conBody; return b.scrollHeight === undefined || b.scrollHeight - b.scrollTop - (b.clientHeight || 0) < 8; };
+    const consoleToEnd = () => { if (ui.conBody.scrollHeight !== undefined) ui.conBody.scrollTop = ui.conBody.scrollHeight; };
+    function clearUnseen() { s.con.unseen = 0; if (ui.conNew) ui.conNew.hidden = true; }
+    function showUnseen() {
+      const n = s.con.unseen;
+      if (!n) { clearUnseen(); return; }
+      ui.conNewBtn.textContent = `↓ ${n} ${n === 1 ? 'línea nueva' : 'líneas nuevas'}`;
+      ui.conNew.hidden = false;
+    }
+
+    function renderConsole() {
+      if (!ui.console) return;
+      const b = s.selected && s.scene.bodies.find((x) => x.id === s.selected);
+      if (!b) { ui.console.hidden = true; return; }
+      const raw = s.raw.get(b.id) || {};
+      const c = s.con;
+      if (c.id !== b.id) { c.id = b.id; ui.conFollow.checked = true; clearUnseen(); }
+      ui.console.hidden = false;
+      ui.console.setAttribute('aria-label', `Consola de ${b.label}`);
+      ui.console.style.setProperty('--hue', colors(b.hue));
+      ui.console.dataset.state = b.state;
+      const role = raw.role || b.agent;
+      const headSig = JSON.stringify([b.label, role, b.project, b.model, b.state, b.agent, b.source]);
+      if (headSig !== c.headSig) {
+        c.headSig = headSig;
+        ui.conSprite.replaceChildren(spriteNode(b.agent, b.source, 'md'));
+        ui.conName.textContent = `${b.label} · ${role}`;
+        ui.conSub.textContent = `HEAD → ${b.project || '—'}${b.model ? ` · ${b.model}` : ''}`;
+        ui.conState.replaceChildren(exitNode(b.state));
+      }
+      const question = b.state === 'waiting' && raw.ask ? String(raw.ask) : '';
+      ui.conAsk.hidden = !question;
+      ui.conAsk.textContent = question ? `? Te necesita: ${question}` : '';
+      ui.conCaret.hidden = b.state !== 'active';
+
+      // the lines: keep the ones that are still there, add the new ones at the end, drop what fell out of the window
+      const items = (Array.isArray(raw.activity) ? raw.activity : []).slice(-MAX_LINES);
+      const keys = new Set(items.map(lineKey));
+      for (const [k, l] of c.lines) if (!keys.has(k)) { l.node.remove(); c.lines.delete(k); }
+      const wasAtEnd = consoleAtEnd();
+      let added = 0;
+      for (const it of items) {
+        const k = lineKey(it);
+        const sig = `${it.kind}|${it.text}`;
+        const have = c.lines.get(k);
+        if (have && have.sig === sig) continue;
+        const node = lineNode(it);
+        if (have) { ui.conBody.insertBefore(node, have.node); have.node.remove(); } else {
+          ui.conBody.insertBefore(node, ui.conCaret);
+          if (c.primed) { added++; node.classList.add('ae-ln-fresh'); }
+        }
+        c.lines.set(k, { node, sig });
+      }
+      if (!c.primed) { c.primed = true; consoleToEnd(); } else if (added) {
+        if (c.follow && wasAtEnd) { consoleToEnd(); clearUnseen(); } else { c.unseen += added; showUnseen(); }
+      }
+
+      const subSig = JSON.stringify(b.subs.map((x) => [x.id, x.role, x.state]));
+      if (subSig !== c.treeSig) {
+        c.treeSig = subSig;
+        ui.conTree.hidden = !b.subs.length;
+        ui.conTree.replaceChildren(...b.subs.map((x, i) => {
+          const row = el('li', 'ae-con-tree-row');
+          row.dataset.state = x.state;
+          row.append(el('span', 'ae-con-tree-br', i === b.subs.length - 1 ? '└─' : '├─'), ' ', el('span', 'ae-con-tree-g', '⑂'), ' ', el('span', 'ae-con-tree-role', x.role), ' ', exitNode(x.state));
+          return row;
+        }));
+      }
+    }
+
+    // ---- the party: every agent as a member, one opens at a time, in step with the target lock on the canvas ------
 
     function partySignature() {
       return JSON.stringify([s.selected, s.partyHidden, s.scene.bodies.map((b) => [b.id, b.label, b.state, b.project, b.model, b.source, b.subs.map((x) => [x.id, x.role, x.state])])]);
@@ -445,6 +584,7 @@
 
     function renderParty(force) {
       if (!ui.party) return;
+      ui.party.hidden = !!s.selected; // the console takes the left side while an agent is open
       const sig = partySignature();
       if (!force && sig === s.partySig) return;
       s.partySig = sig;
@@ -460,7 +600,7 @@
         item.dataset.id = b.id; item.dataset.state = b.state; item.dataset.open = String(open);
         if (b.source) item.dataset.source = b.source;
         item.style.setProperty('--hue', colors(b.hue));
-        const head = button('ae-member-sum', null, () => select(b.id));
+        const head = button('ae-member-sum', null, () => select(b.id, true));
         head.setAttribute('aria-expanded', String(open));
         const names = el('span', 'ae-member-names');
         names.append(el('b', 'ae-member-name', b.label), el('span', 'ae-member-sub', b.project && b.project !== b.label ? b.project : (b.agent || '')));
@@ -500,7 +640,7 @@
       const r = ui.canvas.getBoundingClientRect();
       const x = (e.clientX || 0) - (r.left || 0), y = (e.clientY || 0) - (r.top || 0);
       const id = hitTest(s.scene, Math.max(200, Math.floor(r.width || 800)), Math.max(160, Math.floor(r.height || 500)), (now() - s.started) / 1000, still(), x, y, s.focus);
-      if (!id) { if (s.selected) select(s.selected); return; } // a click on empty space lets go
+      if (!id) { if (s.selected) goGeneral(false); return; } // a click on empty space goes back to the general chat
       s.partyHidden = false;
       select(id);
     }
@@ -586,7 +726,14 @@
 
     function refreshScene() {
       // an agent that changes state glides to its new ring: the scene remembers where it came from
-      s.scene = carryTransitions(s.scene, buildScene(deps.getSessions ? deps.getSessions() : [], deps.getAlerts ? deps.getAlerts() : []), (now() - s.started) / 1000);
+      const list = deps.getSessions ? deps.getSessions() : [];
+      s.raw = new Map(list.map((x) => [x.id, x])); // the console reads the activity from the sessions as given
+      s.scene = carryTransitions(s.scene, buildScene(list, deps.getAlerts ? deps.getAlerts() : []), (now() - s.started) / 1000);
+      if (s.selected && !s.scene.bodies.some((b) => b.id === s.selected)) { s.selected = null; s.questionSession = null; s.con = newConsoleState(); } // it left the scene
+      else if (s.selected) {
+        const sid = sessionOf(s.selected), was = s.questionSession;
+        if ((sid && sid.sessionId) !== (was && was.sessionId)) s.questionSession = sid; // it got (or lost) a session
+      }
       if (ui.root) {
         ui.root.dataset.agents = String(s.scene.summary.total);
         ui.root.dataset.alerts = String(s.scene.summary.alerts);
@@ -599,16 +746,19 @@
       }
       renderUsage();
       renderScopeChip();
+      syncPlaceholder();
+      renderScope();
       renderParty(false);
+      renderConsole();
     }
 
     /** The width the open side panels leave free, in canvas pixels, so the universe is never under them. */
     function focusOf(rect, w) {
       const box = (n) => { const r = n && !n.hidden && n.getBoundingClientRect ? n.getBoundingClientRect() : null; return r && r.width > 0 && Number.isFinite(r.left) && Number.isFinite(r.right) ? r : null; };
       const left = Number.isFinite(rect.left) ? rect.left : 0;
-      const party = !s.partyHidden && box(ui.party);
+      const lead = box(ui.console) || (!s.partyHidden && box(ui.party)); // the console replaces the party
       const side = box(ui.chat) || (ui.settings && box(ui.settings.node)); // the settings take the chat's place, never both
-      const x0 = party ? party.right - left + 8 : 0, x1 = side ? side.left - left - 8 : w;
+      const x0 = lead ? lead.right - left + 8 : 0, x1 = side ? side.left - left - 8 : w;
       return x0 || x1 !== w ? { x0, x1 } : null;
     }
 
@@ -650,28 +800,50 @@
       } catch (e) { /* no history yet */ }
     }
 
-    /** The scope chip in the chat header: for now always the general chat, over the agents in the scene. */
+    /**
+     * The scope chip in the chat header: `→ todos · N agentes` in the general chat, `→ name · role ×` once an agent is
+     * selected. It is rebuilt only when what it says changes, so the keyboard stays on its ×.
+     */
     function renderScopeChip() {
       if (!ui.scopeChip) return;
-      ui.scopeChip.textContent = `→ todos · ${plural(s.scene.summary.total, 'agente', 'agentes')}`;
+      const b = scopedBody();
+      const role = b ? ((s.raw.get(b.id) || {}).role || b.agent) : '';
+      const sig = b ? `s|${b.label}|${role}` : `a|${s.scene.summary.total}`;
+      if (sig === s.scopeSig) return;
+      s.scopeSig = sig;
+      if (!b) { ui.scopeChip.dataset.scope = 'all'; ui.scopeChip.textContent = `→ todos · ${plural(s.scene.summary.total, 'agente', 'agentes')}`; return; }
+      ui.scopeChip.dataset.scope = 'session';
+      const x = button('ae-scope-x', '×', () => goGeneral(true));
+      x.setAttribute('aria-label', 'Volver a AETHER general');
+      x.setAttribute('title', 'Volver a AETHER general (Esc)');
+      ui.scopeChip.replaceChildren(el('span', 'ae-scope-name', `→ ${b.label} · ${role}`), x);
     }
 
+    /** The note under the thread for a session that is asked about but is not in the scene (so it has no console). */
     function renderScope() {
       renderChips();
       if (!ui.scope) return;
-      ui.scope.hidden = !s.questionSession;
+      const outside = s.questionSession && !s.selected;
+      ui.scope.hidden = !outside;
       ui.scope.replaceChildren();
-      if (s.questionSession) ui.scope.append(el('span', '', `Sesión: ${s.questionSession.sessionId}`), button('ae-mini ae-scope-clear', 'Consulta general', () => { s.questionSession = null; renderScope(); }));
+      if (outside) ui.scope.append(el('span', '', `Sesión: ${s.questionSession.sessionId}`), button('ae-mini ae-scope-clear', 'Consulta general', () => { s.questionSession = null; syncScope(); }));
     }
 
     return {
+      /** The Thread card's "ask": opens the console of that session when it is in the scene, else just scopes the questions. */
       focusSession(card) {
-        s.questionSession = card?.sessionId ? { sessionId: String(card.sessionId) } : null;
-        renderScope();
+        const body = card && s.scene.bodies.find((b) => b.id === card.key || (card.sessionId && (s.raw.get(b.id) || {}).sessionId === card.sessionId));
+        if (body) openAgent(body.id, false);
+        else {
+          if (s.selected) { s.selected = null; s.con = newConsoleState(); renderParty(true); renderConsole(); }
+          s.questionSession = card?.sessionId ? { sessionId: String(card.sessionId) } : null;
+          syncScope();
+        }
         ui.input?.focus?.();
       },
       mount(rootNode) {
         ui.root = el('div', 'ae-root');
+        ui.root.addEventListener('keydown', onRootKey);
         ui.canvas = el('canvas', 'ae-canvas');
         ui.canvas.setAttribute('aria-hidden', 'true');
         ui.canvas.addEventListener('click', onCanvasClick);
@@ -685,7 +857,7 @@
         ui.stop.setAttribute('title', 'Corta lo que AETHER esté haciendo y apaga su autonomía');
         // The chat: a right-hand panel that is always there. Header (title + scope chip), thread, then the composer.
         ui.thread = el('div', 'ae-thread'); ui.thread.setAttribute('role', 'log'); ui.thread.setAttribute('aria-label', 'Conversación con AETHER');
-        ui.chat = el('aside', 'ae-chat ae-log'); // ae-log is the frame class the side panels share
+        ui.chat = el('aside', 'ae-chat');
         ui.chat.setAttribute('aria-label', 'Chat con AETHER');
         // The scope chip is the hook for the agent scope: data-scope is 'all' for the general chat.
         ui.scopeChip = el('span', 'ae-scope-chip'); ui.scopeChip.dataset.scope = 'all';
@@ -696,6 +868,33 @@
         ui.partyToggle = button('ae-party-toggle', 'Agentes · 0', () => { s.partyHidden = !s.partyHidden; renderParty(true); });
         ui.partyList = el('div', 'ae-party-list');
         ui.party.append(ui.partyToggle, ui.partyList);
+        // The console of the selected agent (artboard #console): head, its question if it waits, the lines, the foot.
+        ui.console = el('aside', 'ae-console'); ui.console.hidden = true;
+        ui.conSprite = el('span', 'ae-con-sprite');
+        ui.conName = el('div', 'ae-con-name'); ui.conSub = el('div', 'ae-con-sub');
+        ui.conState = el('span', 'ae-con-state');
+        ui.conClose = button('ae-con-close', '×', () => goGeneral(true));
+        ui.conClose.setAttribute('aria-label', 'Cerrar consola y volver a AETHER general');
+        ui.conClose.setAttribute('title', 'Cerrar consola (Esc) · no detiene el proceso');
+        const names = el('div', 'ae-con-names'); names.append(ui.conName, ui.conSub);
+        const conHead = el('header', 'ae-con-head'); conHead.append(ui.conSprite, names, ui.conState, ui.conClose);
+        ui.conAsk = el('div', 'ae-con-ask'); ui.conAsk.setAttribute('role', 'status'); ui.conAsk.hidden = true;
+        ui.conBody = el('ol', 'ae-con-body'); ui.conBody.setAttribute('aria-label', 'Actividad reciente'); ui.conBody.setAttribute('tabindex', '0');
+        ui.conBody.addEventListener('scroll', () => { if (s.con.unseen && consoleAtEnd()) clearUnseen(); });
+        ui.conCaret = el('li', 'ae-con-caret'); ui.conCaret.setAttribute('aria-hidden', 'true'); ui.conCaret.hidden = true;
+        ui.conCaret.append(el('span', 'ae-caret'));
+        ui.conBody.append(ui.conCaret);
+        ui.conNew = el('div', 'ae-con-new'); ui.conNew.hidden = true;
+        ui.conNewBtn = button('ae-con-new-btn', '', () => { consoleToEnd(); clearUnseen(); });
+        ui.conNew.append(ui.conNewBtn);
+        ui.conTree = el('ul', 'ae-con-tree'); ui.conTree.setAttribute('aria-label', 'Subagentes'); ui.conTree.hidden = true;
+        ui.conFollow = el('input', 'ae-con-follow'); ui.conFollow.type = 'checkbox'; ui.conFollow.checked = true;
+        ui.conFollow.addEventListener('change', () => { s.con.follow = !!ui.conFollow.checked; if (s.con.follow) { consoleToEnd(); clearUnseen(); } });
+        const followLabel = el('label', 'ae-con-follow-label'); followLabel.append(ui.conFollow, ' seguir en vivo');
+        const conRow = el('div', 'ae-con-row'); conRow.append(followLabel, el('span', 'ae-con-note', 'solo lectura · cerrar no detiene el proceso'));
+        const conFoot = el('footer', 'ae-con-foot'); conFoot.append(ui.conTree, conRow);
+        ui.console.append(conHead, ui.conAsk, ui.conBody, ui.conNew, conFoot);
+        s.con = newConsoleState(); s.scopeSig = '';
         ui.quick = el('div', 'ae-quick'); ui.quick.hidden = true;
         ui.input = el('input', 'ae-input'); ui.input.type = 'text'; ui.input.autocomplete = 'off';
         ui.input.setAttribute('aria-label', 'Habla con AETHER'); ui.input.placeholder = 'Dime qué necesitas…';
@@ -737,7 +936,7 @@
         renderScope();
         dock.append(ui.scope, ui.quick, bar, ui.chips); // the composer, under the thread
         ui.chat.append(chatHead, ui.thread, dock);
-        ui.root.append(ui.canvas, head, ui.party, ui.chat);
+        ui.root.append(ui.canvas, head, ui.party, ui.console, ui.chat);
         if (ui.settings) ui.root.append(ui.settings.node);
         rootNode.replaceChildren(ui.root);
         s.mounted = true;
@@ -746,6 +945,7 @@
         micState();
         renderThread();
         refreshScene();
+        syncScope();
         renderChips(); // the scene is only known now: the chips must match it from the first paint
         loadHistory();
         start();

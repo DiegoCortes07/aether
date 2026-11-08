@@ -155,7 +155,7 @@ test('asking about one session offers to summarise that session, and leaving the
   assert.equal(t.chips()[0].textContent, 'Resumir esta sesión');
   fire(t.chips()[0], 'click'); await settle();
   assert.equal(t.named('aether_say')[0].args.sessionId, 'sa', 'the chip is scoped like a typed question');
-  fire(t.q('ae-scope-clear'), 'click');
+  fire(t.q('ae-scope-x'), 'click'); // the session is in the scene, so its scope lives in the chip (T2); the old note is for sessions outside it
   assert.notEqual(t.chips()[0].textContent, 'Resumir esta sesión');
 });
 

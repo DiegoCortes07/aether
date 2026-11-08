@@ -78,7 +78,7 @@ test('the chat is a visible right panel from the first paint, with its header, t
   for (const cls of ['ae-chat-head', 'ae-thread', 'ae-scope', 'ae-quick', 'ae-bar', 'ae-chips', 'ae-input', 'ae-send']) inChat(cls);
   const kids = chat.children.map((n) => n.className.split(' ')[0]);
   assert.ok(kids.indexOf('ae-chat-head') < kids.indexOf('ae-thread') && kids.indexOf('ae-thread') < kids.indexOf('ae-dock'), `header, thread, composer: ${kids}`);
-  assert.ok(chat.className.split(' ').includes('ae-log'), 'the chat is the panel that used to be the hidden log, now open');
+  assert.ok(!chat.className.split(' ').includes('ae-log'), 'the legacy ae-log alias is gone: the chat is its own panel');
   assert.ok(!t.all('ae-headbtn').some((b) => b.textContent === 'Historial'), 'no Historial button: the conversation is already there');
 });
 
