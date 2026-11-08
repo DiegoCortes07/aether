@@ -127,3 +127,7 @@ node --test ui/assistant.test.cjs
 - AGY ignora un agente personalizado sin `description`; el fallo es explícito (salida 1, «unknown agent»),
   nunca un cambio silencioso al agente por defecto.
 - `opencode run` lee su mensaje de stdin cuando no se da ningún argumento y se cuelga si stdin se deja abierto.
+
+## Qué ve AETHER de las sesiones (World)
+
+World incluye un árbol de sesiones: cada sesión viva con su último prompt (enmascarado y acotado), la herramienta en curso, los subagentes que lanzó y su actividad reciente, con los subagentes anidados bajo quien los llamó. El detalle completo está en `aether-retained-sources.md` (“What World carries about sessions”). El interruptor «Investigar por su cuenta» solo controla la búsqueda local y las colas de terminal, no `session_read`/`session_list`.

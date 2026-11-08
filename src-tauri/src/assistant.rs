@@ -37,7 +37,7 @@ const OVERVIEW_CHARS: usize = 12_000;
 /// Global scope also bounds bytes, so multi-byte text cannot push a prompt past the input limit.
 const MAX_CONTEXT_BYTES: usize = 60_000;
 /// A session that has not ended counts as live while it was active within this window.
-const LIVE_WINDOW_MS: u64 = 2 * 60 * 60 * 1000;
+pub(crate) const LIVE_WINDOW_MS: u64 = 2 * 60 * 60 * 1000;
 
 // ---------------------------------------------------------------------------------------------
 // Errors, limits, requests
@@ -479,7 +479,7 @@ fn short_tail(s: &str, n: usize) -> String {
     s.chars().rev().take(n).collect::<Vec<_>>().into_iter().rev().collect()
 }
 
-fn base_name(p: &str) -> &str { p.rsplit(['/', '\\']).find(|s| !s.is_empty()).unwrap_or(p) }
+pub(crate) fn base_name(p: &str) -> &str { p.rsplit(['/', '\\']).find(|s| !s.is_empty()).unwrap_or(p) }
 
 pub(crate) fn classify_file_tool(tool: &str) -> Option<&'static str> {
     let n = tool.rsplit(':').next().unwrap_or(tool).to_ascii_lowercase();
@@ -611,25 +611,25 @@ pub(crate) fn short_session(session_id: &str) -> String {
 /// Markdown table cell: one line, no pipes.
 fn cell(s: &str, max: usize) -> String { clean(s, max).replace('|', "/") }
 
-struct SessionRow {
-    id: String,
-    parent: Option<String>,
-    agent: String,
-    source: Option<String>,
-    project: Option<String>,
-    model: Option<String>,
-    effort: Option<String>,
-    first_ts: u64,
-    last_ts: u64,
-    ended: bool,
-    state: &'static str,
-    open_tools: Vec<(Option<String>, String, Option<String>)>,
-    prompt: Option<String>,
+pub(crate) struct SessionRow {
+    pub(crate) id: String,
+    pub(crate) parent: Option<String>,
+    pub(crate) agent: String,
+    pub(crate) source: Option<String>,
+    pub(crate) project: Option<String>,
+    pub(crate) model: Option<String>,
+    pub(crate) effort: Option<String>,
+    pub(crate) first_ts: u64,
+    pub(crate) last_ts: u64,
+    pub(crate) ended: bool,
+    pub(crate) state: &'static str,
+    pub(crate) open_tools: Vec<(Option<String>, String, Option<String>)>,
+    pub(crate) prompt: Option<String>,
 }
 
 /// One row per session from its whole in-memory history. Time-independent except for the live window,
 /// so a preview and the request that follows it hash the same unless something happened in between.
-fn session_rows(events: &[AgentEvent]) -> Vec<SessionRow> {
+pub(crate) fn session_rows(events: &[AgentEvent]) -> Vec<SessionRow> {
     let projects = session_projects(events);
     let mut order: Vec<&str> = Vec::new();
     let mut by: HashMap<&str, SessionRow> = HashMap::new();

@@ -56,3 +56,11 @@ Hilo and World describe the captured observation window, not all retained histor
 Only AETHER-hosted target references are controllable under the existing Rust/I1 policy. External terminal buffers are not attached by these tools; retained command results are not a live terminal. OpenCode advertises provider-owned read-only shell/snapshot APIs, but they are not integrated or live-tested here. Other agents' ordinary consoles cannot be safely attached without ownership. No terminal write/kill, confirmation, autonomy or auditing rule changes.
 
 Git status/diff can expose project changes, but cannot attribute a concurrent edit to an agent merely by timestamp. This workspace itself contains independent user UI/research changes; the reader does not label them as agent-authored. No common git watcher is added, and it is not substituted for source evidence.
+
+## What World carries about sessions
+
+World's "Agents and sessions" section is a **session tree**, rebuilt every turn from the captured events (so, like the rest of World, only the observation window). Top-level sessions come first, live ones before ended/older ones; subagents are nested under their caller: Gentle Shell/Pi children through `parent_session_id`, Claude subagents through `actor`/`actorId` inside the parent session. A live session shows agent/source, project, model, state, started/last activity and, redacted and bounded: its last user prompt, the current tool with its detail, the subagents it launched (`Task`/`Agent` and `subagent_run` tool starts with their description) and its last few activity lines (tools and short assistant snippets). Ended or older sessions are one compact line each.
+
+The tree has its own character budget inside World's. When it does not fit, detail shrinks first (fewer activity lines, shorter prompts, then one line per session); only then are sessions dropped, and the cut is always announced as `(+N more sessions not shown …)`. Everything in it is untrusted data inside `<world>`. A session with nothing captured is "sin datos", not idle.
+
+AETHER answers from World first and uses `session_list`/`session_read` (`tail: true` for current activity) for more. Those two tools are **not** gated by the "Investigar por su cuenta" switch; the switch only gates local search and terminal tails.

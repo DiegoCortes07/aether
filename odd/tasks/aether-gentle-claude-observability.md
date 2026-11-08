@@ -9,8 +9,8 @@ S3 (Claude quota, verbatim): "la cuota de claude code no aparece nunca, quiero s
 
 ## Tasks
 
-- [x] T1 — S1 — worker — commit: see git log (fix(claude): ...)
-- [ ] T2 — S2 — worker — commit: pending
+- [x] T1 — S1 — worker — commit: ea84f87
+- [x] T2 — S2 — worker — commit: see git log (feat(aether): ...)
 - [ ] T3 — S3 — worker (Risk item 2: reads Claude OAuth credentials; own commit, independent verify) — commit: pending
 
 ## Log

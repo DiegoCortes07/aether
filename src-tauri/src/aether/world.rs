@@ -5,13 +5,17 @@
 //! its contents. Sizes are bounded so the prompt always fits the provider's input limit.
 use crate::assistant::{self, fmt_utc};
 use crate::assistant::actions::{targets, Terminals};
-use crate::model::AgentEvent;
+use crate::model::{AgentEvent, Kind, Status};
+use std::collections::{HashMap, HashSet};
 use crate::monitor::Alert;
 use crate::persistence::{AuditEntry, AutonomySettings, ProjectMemory};
 use crate::terminal::protocol::{ProgramInfo, SessionInfo};
 
-const OVERVIEW_CHARS: usize = 4_500;
 const WORLD_CHARS: usize = 9_000;
+
+#[cfg(test)]
+#[path = "world_tests.rs"]
+mod world_tests;
 
 pub struct WorldInput<'a> {
     pub events: &'a [AgentEvent],
@@ -36,6 +40,178 @@ fn line(s: &str, max: usize) -> String { assistant::clean(s, max) }
 
 fn on(b: bool) -> &'static str { if b { "on" } else { "off" } }
 
+const TREE_CHARS: usize = 5_000;
+
+/// Chars per field and lines kept at each detail level; the tree shrinks level by level before it drops a session.
+struct Level { prompt: usize, now: usize, launched: (usize, usize), recent: (usize, usize), body: bool }
+const LEVELS: [Level; 4] = [
+    Level { prompt: 200, now: 120, launched: (4, 100), recent: (5, 80), body: true },
+    Level { prompt: 120, now: 80, launched: (3, 60), recent: (3, 60), body: true },
+    Level { prompt: 80, now: 60, launched: (2, 40), recent: (1, 50), body: true },
+    Level { prompt: 0, now: 0, launched: (0, 0), recent: (0, 0), body: false },
+];
+
+/// What one actor (a session's own agent, or one Claude sub-agent inside it) did, already redacted.
+#[derive(Default)]
+struct Trace {
+    prompt: Option<String>,
+    open: Vec<(Option<String>, String)>,
+    launched: Vec<String>,
+    recent: Vec<String>,
+    last_ts: u64,
+    ended: bool,
+}
+
+fn launches_subagent(tool: &str) -> bool {
+    let t = tool.to_lowercase();
+    t == "task" || t == "agent" || t.contains("subagent")
+}
+
+fn trace(events: &[&AgentEvent]) -> Trace {
+    let mut t = Trace::default();
+    for e in events {
+        t.last_ts = t.last_ts.max(e.ts);
+        let tool = e.tool.as_deref().unwrap_or("tool");
+        match e.kind {
+            Kind::SessionEnd | Kind::SubagentEnd => t.ended = true,
+            Kind::Prompt => {
+                t.ended = false;
+                if let Some(p) = e.text.as_deref().or(e.detail.as_deref()) { t.prompt = Some(line(p, 200)); }
+            }
+            Kind::ToolStart => {
+                t.ended = false;
+                let what = format!("{} {}", line(tool, 40), line(e.detail.as_deref().unwrap_or(""), 120)).trim().to_owned();
+                t.open.push((e.call_id.clone(), what.clone()));
+                if launches_subagent(tool) { t.launched.push(what.clone()); }
+                t.recent.push(what);
+            }
+            Kind::ToolEnd => {
+                match e.call_id.as_ref().and_then(|c| t.open.iter().rposition(|(id, _)| id.as_ref() == Some(c))) {
+                    Some(i) => { t.open.remove(i); }
+                    None => { t.open.pop(); }
+                }
+                if e.status == Some(Status::Error) { t.recent.push(format!("{} failed", line(tool, 40))); }
+            }
+            Kind::TurnEnd => t.open.clear(),
+            Kind::Message => if let Some(m) = e.text.as_deref().filter(|m| !m.trim().is_empty()) { t.recent.push(format!("said: {}", line(m, 80))); },
+            Kind::Error => t.recent.push(format!("error: {}", line(e.text.as_deref().or(e.detail.as_deref()).unwrap_or(""), 80))),
+            Kind::PermissionRequest => t.recent.push(format!("waiting permission: {}", line(tool, 40))),
+            _ => {}
+        }
+    }
+    t
+}
+
+struct Node {
+    head: String,
+    compact_head: String,
+    live: bool,
+    trace: Trace,
+    children: Vec<Node>,
+}
+
+impl Node {
+    fn any_live(&self) -> bool { self.live || self.children.iter().any(Node::any_live) }
+    fn count(&self) -> usize { 1 + self.children.iter().map(Node::count).sum::<usize>() }
+
+    /// Only live nodes of a live tree get their body; everything else is one compact line.
+    fn render(&self, out: &mut String, depth: usize, level: &Level, detailed: bool) {
+        let pad = "  ".repeat(depth);
+        let full = detailed && level.body && self.live;
+        out.push_str(&format!("{pad}- {}\n", if detailed && level.body { &self.head } else { &self.compact_head }));
+        if full {
+            let t = &self.trace;
+            if let Some(p) = &t.prompt { out.push_str(&format!("{pad}  prompt: {}\n", cap(p, level.prompt))); }
+            if let Some((_, now)) = t.open.last() { out.push_str(&format!("{pad}  now: {}\n", cap(now, level.now))); }
+            if level.launched.0 > 0 && !t.launched.is_empty() {
+                let skip = t.launched.len().saturating_sub(level.launched.0);
+                let items: Vec<String> = t.launched[skip..].iter().map(|l| cap(l, level.launched.1)).collect();
+                out.push_str(&format!("{pad}  launched subagents: {}\n", items.join("; ")));
+            }
+            if level.recent.0 > 0 && !t.recent.is_empty() {
+                let skip = t.recent.len().saturating_sub(level.recent.0);
+                let items: Vec<String> = t.recent[skip..].iter().map(|l| cap(l, level.recent.1)).collect();
+                out.push_str(&format!("{pad}  recent: {}\n", items.join(" → ")));
+            }
+        }
+        for c in &self.children { c.render(out, depth + 1, level, detailed); }
+    }
+}
+
+/// The session tree: orchestrators with their subagents nested, live ones in detail, the rest compact.
+/// Detail shrinks before sessions are dropped; whatever is still cut is counted.
+fn session_tree(events: &[AgentEvent], now: u64) -> String {
+    let rows = assistant::session_rows(events);
+    let ids: HashSet<&str> = rows.iter().map(|r| r.id.as_str()).collect();
+    let parents: HashMap<&str, &str> = rows.iter().filter_map(|r| r.parent.as_deref().filter(|p| ids.contains(p) && *p != r.id).map(|p| (r.id.as_str(), p))).collect();
+    // Depth through known parents; a cycle never settles, so its members stay roots.
+    let depth = |id: &str| { let (mut d, mut cur) = (0, id); while let Some(p) = parents.get(cur) { d += 1; cur = p; if d > 8 { return None; } } Some(d) };
+    let live_at = |last: u64, ended: bool| !ended && now.saturating_sub(last) <= assistant::LIVE_WINDOW_MS;
+    let mut by_session: HashMap<&str, Vec<&AgentEvent>> = HashMap::new();
+    for e in events { by_session.entry(e.session_id.as_str()).or_default().push(e); }
+    let mut nodes: HashMap<String, Node> = HashMap::new();
+    for r in &rows {
+        let mut evs = by_session.remove(r.id.as_str()).unwrap_or_default();
+        evs.sort_by_key(|e| e.ts);
+        let own: Vec<&AgentEvent> = evs.iter().copied().filter(|e| e.actor_id.is_none()).collect();
+        let t = trace(&own);
+        let state = if t.open.is_empty() && r.state == "running-tool" { "working" } else { r.state };
+        let who = assistant::short_session(&r.id);
+        let agent = format!("{}/{}", line(&r.agent, 20), line(r.source.as_deref().unwrap_or("native"), 24));
+        let project = r.project.as_deref().map(|p| line(assistant::base_name(p), 40)).unwrap_or_else(|| "project unknown".into());
+        let model = r.model.as_deref().map(|m| line(m, 40)).unwrap_or_else(|| "model unknown".into());
+        let role = match parents.get(r.id.as_str()) { Some(p) => format!(" (subagent of {})", assistant::short_session(p)), None => String::new() };
+        let mut actors: Vec<(&str, Vec<&AgentEvent>)> = Vec::new();
+        for e in evs.iter().copied().filter(|e| e.actor_id.is_some()) {
+            let id = e.actor_id.as_deref().unwrap_or_default();
+            match actors.iter_mut().find(|(a, _)| *a == id) { Some((_, v)) => v.push(e), None => actors.push((id, vec![e])) }
+        }
+        let children = actors.into_iter().map(|(id, aev)| {
+            let at = trace(&aev);
+            let kind = line(aev.iter().find_map(|e| e.actor.as_deref()).unwrap_or("subagent"), 30);
+            let live = live_at(at.last_ts, at.ended);
+            let st = if live { "working" } else { "ended" };
+            Node {
+                head: format!("{kind} {} (Claude subagent of {who}) · {st} · last {}", line(id, 12), fmt_utc(at.last_ts)),
+                compact_head: format!("{kind} {} (Claude subagent of {who}) · {st}", line(id, 12)),
+                live, trace: at, children: vec![],
+            }
+        }).collect();
+        nodes.insert(r.id.clone(), Node {
+            head: format!("{who}{role} {agent} · {project} · {model} · {state} · started {} · last {}", fmt_utc(r.first_ts), fmt_utc(r.last_ts)),
+            compact_head: format!("{who}{role} {agent} · {project} · {state} · last {}", fmt_utc(r.last_ts)),
+            live: live_at(r.last_ts, r.ended), trace: t, children,
+        });
+    }
+    // Deepest first, so a child is already complete when it joins its parent.
+    let mut by_depth: Vec<(usize, &str)> = rows.iter().filter_map(|r| depth(&r.id).filter(|d| *d > 0).map(|d| (d, r.id.as_str()))).collect();
+    by_depth.sort_by_key(|(d, _)| std::cmp::Reverse(*d));
+    for (_, id) in by_depth {
+        if let (Some(n), Some(p)) = (nodes.remove(id), parents.get(id)) {
+            match nodes.get_mut(*p) { Some(parent) => parent.children.push(n), None => { nodes.insert(id.to_owned(), n); } }
+        }
+    }
+    let mut roots: Vec<Node> = rows.iter().filter_map(|r| nodes.remove(&r.id)).collect();
+    roots.sort_by_key(|n| !n.any_live()); // stable: newest first inside each group
+    let total: usize = roots.iter().map(Node::count).sum();
+    let live_count = rows.iter().filter(|r| live_at(r.last_ts, r.ended)).count();
+    let mut out = format!("Session tree ({live_count} live of {total} seen; subagents nested under their caller)\n");
+    let budget = TREE_CHARS.saturating_sub(out.chars().count() + 100);
+    let render = |n: &Node, level: &Level| { let mut s = String::new(); n.render(&mut s, 0, level, n.any_live()); s };
+    for level in &LEVELS {
+        let body: String = roots.iter().map(|n| render(n, level)).collect();
+        if body.chars().count() <= budget { out.push_str(&body); return out; }
+    }
+    let (mut used, mut hidden) = (0, 0);
+    for n in &roots {
+        let block = render(n, &LEVELS[LEVELS.len() - 1]);
+        let c = block.chars().count();
+        if hidden == 0 && used + c <= budget { used += c; out.push_str(&block); } else { hidden += n.count(); }
+    }
+    out.push_str(&format!("(+{hidden} more sessions not shown: World limit reached; ask session_list for the rest)\n"));
+    out
+}
+
 /// The text put in front of the model at every turn.
 pub fn world_text(w: &WorldInput) -> String {
     let mut out = format!("## Now\n{}\n\n", fmt_utc(w.now));
@@ -56,9 +232,13 @@ pub fn world_text(w: &WorldInput) -> String {
     out.push('\n');
     out.push_str("## Agents and sessions\n");
     let waiting = assistant::waiting_sessions(w.events);
-    let overview = assistant::global_overview(w.events, false, w.now);
     if w.events.is_empty() {out.push_str("sin datos: no captured agent events in this observation window.\n");}
-    else {out.push_str(&cap(&overview, OVERVIEW_CHARS));}
+    else {
+        out.push_str(&session_tree(w.events, w.now));
+        if w.events.iter().any(|e| e.source.as_deref() == Some(crate::pi_session::SOURCE)) {
+            out.push_str("Note: source=gentle-shell is the Gentle Shell/Pi harness, whatever its agent says: read those sessions with source \"pi\" (or \"gentle-shell\"), never the native codex or claude store.\n");
+        }
+    }
     if !waiting.is_empty() {
         let tags: Vec<String> = waiting.iter().map(|s| assistant::short_session(s)).collect();
         out.push_str(&format!("Waiting at their own permission prompt (never type into them): {}\n", tags.join(", ")));
