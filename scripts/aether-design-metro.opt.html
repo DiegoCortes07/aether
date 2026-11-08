@@ -1,0 +1,839 @@
+<!doctype html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>AETHER · Mapa de metro vivo</title>
+<style>
+  :root {
+    --bg: #0d1626; --ink: #e9eef7; --muted: #8b98b4; --panel: rgba(13, 22, 38, .86); --edge: rgba(170, 190, 230, .16);
+    --l1: #7a6cff; --l2: #1fb5a3; --lc: #c8cfdc; --hot: #ff3b5c; --amber: #ffc83d; --ok: #4dff9e;
+    --type: Bahnschrift, 'DIN Alternate', 'DIN Next', 'Roboto Condensed', 'Segoe UI', system-ui, sans-serif;
+  }
+  html, body { margin: 0; height: 100%; overflow: hidden; background: var(--bg); color: var(--ink); font: 13px/1.35 var(--type); }
+  canvas { position: fixed; inset: 0; width: 100vw; height: 100vh; display: block; }
+  #ui { transition: opacity .25s; }
+  body.clean #ui { opacity: 0; pointer-events: none; }
+  .panel { position: fixed; z-index: 2; background: var(--panel); border: 1px solid var(--edge); border-radius: 10px; backdrop-filter: blur(6px); }
+
+  /* title chip */
+  #chip { left: 14px; top: 14px; padding: 7px 12px 7px 9px; display: flex; gap: 9px; align-items: center; }
+  .rn { width: 18px; height: 18px; border-radius: 50%; border: 3.5px solid #e9eef7; box-sizing: border-box; position: relative; flex: none; }
+  .rn::after { content: ''; position: absolute; inset: 3px; border-radius: 50%; background: #9fe6ff; box-shadow: 0 0 6px #9fe6ff; }
+  #chip b { font-size: 14px; font-weight: 600; letter-spacing: .01em; display: block; }
+  #meta { color: var(--muted); font-size: 11px; font-stretch: 87.5%; display: flex; gap: 10px; }
+  #meta span:first-child { color: var(--ink); font-variant-numeric: tabular-nums; }
+
+  /* jump buttons */
+  #bar { position: fixed; left: 14px; top: 62px; display: flex; gap: 4px; flex-wrap: wrap; max-width: 360px; z-index: 2; }
+  button { background: rgba(13, 22, 38, .7); color: var(--muted); border: 1px solid var(--edge); padding: 2px 8px; font: 11px var(--type);
+           font-stretch: 87.5%; cursor: pointer; border-radius: 20px; }
+  button:hover, button:focus-visible { color: var(--ink); border-color: rgba(200, 215, 245, .5); outline: none; }
+  button.on { color: var(--ink); border-color: var(--l1); }
+
+  /* AETHER voice and alert banner */
+  #say { left: 50%; top: 14px; transform: translateX(-50%); padding: 6px 14px 6px 10px; display: flex; gap: 9px; align-items: center;
+         max-width: min(560px, 60vw); opacity: 0; transition: opacity .35s; font-size: 13px; }
+  #alert { left: 50%; top: 52px; transform: translateX(-50%); padding: 6px 14px; border-color: rgba(255, 59, 92, .7); background: rgba(70, 8, 20, .88);
+           color: #ffe4e9; opacity: 0; transition: opacity .3s; font-size: 12.5px; white-space: nowrap; }
+  #alert b { color: #fff; font-weight: 600; }
+
+  /* legend */
+  #legend { left: 14px; bottom: 14px; padding: 9px 12px 8px; width: 236px; font-size: 11.5px; font-stretch: 87.5%; }
+  #legend h4 { margin: 0 0 4px; font-size: 11px; font-weight: 600; color: var(--muted); }
+  #legend .row { display: flex; align-items: center; gap: 7px; height: 18px; }
+  #legend .ln { width: 22px; height: 5px; border-radius: 3px; flex: none; }
+  #legend .tr { width: 18px; height: 8px; border-radius: 4px; border: 1.5px solid #0b1222; flex: none; box-shadow: 0 0 0 1px rgba(255,255,255,.15); }
+  #legend .lbl { flex: 1; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  #legend .st { font-size: 9.5px; padding: 0 5px; border-radius: 8px; color: #0b1222; font-weight: 600; letter-spacing: .02em; }
+  #legend hr { border: 0; border-top: 1px solid var(--edge); margin: 6px 0; }
+  #legend .sym { color: var(--muted); display: flex; gap: 12px; align-items: center; }
+  #hint { color: var(--muted); opacity: .7; font-size: 10px; margin-top: 4px; }
+
+  /* transit card = quota */
+  #card { right: 14px; bottom: 14px; width: 238px; height: 150px; border-radius: 12px; padding: 0; overflow: hidden;
+          background: linear-gradient(160deg, #18264a, #101a33 60%, #0f1830); border-color: rgba(170, 190, 230, .22); }
+  #card .band { position: absolute; left: 0; right: 0; top: 0; height: 8px; display: flex; }
+  #card .band i { flex: 1; }
+  #card .chipc { position: absolute; left: 16px; top: 30px; width: 30px; height: 23px; border-radius: 5px;
+                 background: linear-gradient(135deg, #d9c27a, #9c8442); box-shadow: inset 0 0 0 1px rgba(0,0,0,.25); }
+  #card .chipc::before { content: ''; position: absolute; left: 9px; top: 0; bottom: 0; border-left: 1px solid rgba(0,0,0,.3); border-right: 1px solid rgba(0,0,0,.3); width: 10px; }
+  #card .who { position: absolute; left: 56px; top: 26px; font-size: 11px; color: var(--muted); line-height: 1.25; }
+  #card .who b { color: var(--ink); font-weight: 600; font-size: 12px; display: block; }
+  #card .bal { position: absolute; left: 16px; top: 66px; font-size: 34px; font-weight: 600; font-variant-numeric: tabular-nums; letter-spacing: -.01em; }
+  #card .bal small { font-size: 13px; font-weight: 400; color: var(--muted); margin-left: 4px; }
+  #card .segs { position: absolute; left: 16px; right: 16px; bottom: 26px; display: flex; gap: 2px; }
+  #card .segs i { flex: 1; height: 5px; border-radius: 2px; background: rgba(255,255,255,.1); }
+  #card .foot { position: absolute; left: 16px; right: 16px; bottom: 8px; font-size: 10.5px; color: var(--muted); display: flex; justify-content: space-between; }
+  #card.low { border-color: rgba(255, 200, 61, .6); }
+  #card.crit { border-color: rgba(255, 59, 92, .8); box-shadow: 0 0 22px rgba(255, 59, 92, .35); }
+
+  /* end of day */
+  #summary { left: 50%; top: 60px; transform: translateX(-50%) translateY(-6px); width: 330px; padding: 12px 16px 12px; opacity: 0;
+             transition: opacity .6s, transform .6s; pointer-events: none; }
+  #summary.show { opacity: 1; transform: translateX(-50%); }
+  #summary h3 { margin: 0 0 2px; font-size: 16px; font-weight: 600; }
+  #summary p { margin: 0 0 8px; color: var(--muted); font-size: 11.5px; }
+  #summary dl { margin: 0; display: grid; grid-template-columns: auto 1fr; gap: 3px 14px; font-size: 12px; }
+  #summary dt { color: var(--muted); }
+  #summary dd { margin: 0; font-variant-numeric: tabular-nums; }
+  @media (max-width: 720px) { #legend, #summary { display: none; } #card { transform: scale(.8); transform-origin: 100% 100%; } }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<div id="ui">
+  <div id="chip" class="panel"><span class="rn"></span><div><b>Mapa de metro vivo</b><div id="meta"><span id="clock">08:00</span><span id="cnt"></span><span id="km"></span></div></div></div>
+  <div id="bar"></div>
+  <div id="say" class="panel"><span class="rn"></span><span id="sayt"></span></div>
+  <div id="alert" class="panel"></div>
+  <div id="legend" class="panel"></div>
+  <div id="card" class="panel"></div>
+  <div id="summary" class="panel"></div>
+</div>
+<script>
+(() => {
+  const cv = document.getElementById('c'), ctx = cv.getContext('2d', { alpha: false });
+  let DPR = Math.min(window.devicePixelRatio || 1, 1.5);
+  const TAU = Math.PI * 2;
+  const clamp = (v, a, b) => Math.min(b, Math.max(a, v));
+  const mix = (a, b, t) => a + (b - a) * t;
+  const smooth = (x) => { x = clamp(x, 0, 1); return x * x * (3 - 2 * x); };
+  const ease = (x) => { x = clamp(x, 0, 1); return x < .5 ? 4 * x * x * x : 1 - Math.pow(-2 * x + 2, 3) / 2; };
+  const fade = (tc, a, b, e = .4) => (tc < a || tc > b ? 0 : Math.min(1, (tc - a) / e, (b - tc) / e));
+  const hex = (h, a) => { const n = parseInt(h.slice(1), 16); return `rgba(${n >> 16},${(n >> 8) & 255},${n & 255},${a})`; };
+  const FONT = 'Bahnschrift, "DIN Alternate", "Roboto Condensed", "Segoe UI", sans-serif';
+  const font = (px, w = 400) => { ctx.font = `${w} ${px}px ${FONT}`; if ('fontStretch' in ctx) ctx.fontStretch = 'semi-condensed'; };
+
+  // ───────── shared mock fleet (verbatim contract) ─────────
+  const AGENTS = [
+    { project: 'radar', label: 'claude · agent-radar', hue: '#7dd3fc', state: 'active'   },
+    { project: 'radar', label: 'codex · api',          hue: '#86efac', state: 'waiting'  },
+    { project: 'web',   label: 'opencode · docs',      hue: '#fcd34d', state: 'idle'     },
+    { project: 'radar', label: 'gentle shell',         hue: '#f9a8d4', state: 'finished' },
+    { project: 'web',   label: 'agy · tests',          hue: '#fca5a5', state: 'failed'   },
+  ];
+  const ST = { active: ['TRABAJANDO', '#4dff9e'], waiting: ['ESPERANDO', '#ffc83d'], idle: ['INACTIVO', '#8a93b8'], finished: ['LISTO', '#5ee6ff'], failed: ['FALLO', '#ff3b5c'] };
+  const SUBS = [{ p: 0, name: 'explorer', t0: 1.5, t1: 11 }, { p: 0, name: 'revisor', t0: 4, t1: 14 }, { p: 1, name: 'tests', t0: 8, t1: 17 }];
+  const LOOP_ST = ['EN BUCLE', '#ff3b5c'];
+
+  // ───────── scripted day (90 s = 08:00 → 20:00), deterministic ─────────
+  //   1.5–17 sub-agent branches · 20–34 red signal at «git push» (codex waits for permission)
+  //   36–52 agy · tests laps the circle line, burning card balance · 54–60 gentle shell ✓ at Terminal Radar
+  //   60–66 agy · tests ✗ at Terminal Web · 78–90 end of day: «el metro de lo que hiciste hoy»
+  const CYC = 90;
+  const QS = new URLSearchParams(location.search);
+  let qfix = QS.has('quota') ? clamp(+QS.get('quota') || 0, 0, 100) : null;
+  let off = +QS.get('at') || 0;
+  const REDUCED = window.matchMedia && matchMedia('(prefers-reduced-motion: reduce)').matches;
+  const SPEED = REDUCED ? .5 : 1;
+
+  // virtual map space, uniformly scaled so 45° stays 45°
+  const VW = 1600, VH = 900;
+  let W = 0, H = 0, S = 1, OX = 0, OY = 0;
+  const INITS = [], PASSES = [], UI = [];
+
+  // ───────── path geometry: 45° polylines with filleted corners, measured by arc length ─────────
+  const bez = (a, b, c, u) => (1 - u) * (1 - u) * a + 2 * (1 - u) * u * b + u * u * c;
+  function fromPoints(pts, closed) {
+    const x = [], y = [], d = []; let acc = 0;
+    pts.forEach(([px, py], i) => {
+      if (i) { const s = Math.hypot(px - x[x.length - 1], py - y[y.length - 1]); if (s < 1e-4) return; acc += s; }
+      x.push(px); y.push(py); d.push(acc);
+    });
+    return { x, y, d, L: acc, closed: !!closed };
+  }
+  function mkPath(pts, r, closed) {
+    const out = [pts[0]];
+    for (let i = 1; i < pts.length - 1; i++) {
+      const [ax, ay] = pts[i - 1], [bx, by] = pts[i], [cx, cy] = pts[i + 1];
+      let ux = bx - ax, uy = by - ay, vx = cx - bx, vy = cy - by;
+      const lu = Math.hypot(ux, uy), lv = Math.hypot(vx, vy); ux /= lu; uy /= lu; vx /= lv; vy /= lv;
+      const th = Math.acos(clamp(ux * vx + uy * vy, -1, 1)), k = Math.min(r * Math.tan(th / 2), lu * .45, lv * .45);
+      const p0 = [bx - ux * k, by - uy * k], p2 = [bx + vx * k, by + vy * k];
+      for (let s = 0; s <= 10; s++) { const u = s / 10; out.push([bez(p0[0], bx, p2[0], u), bez(p0[1], by, p2[1], u)]); }
+    }
+    out.push(pts[pts.length - 1]);
+    return fromPoints(out, closed);
+  }
+  // point + unit tangent at arc length s
+  function at(p, s) {
+    s = p.closed ? ((s % p.L) + p.L) % p.L : clamp(s, 0, p.L);
+    let lo = 0, hi = p.d.length - 1;
+    while (hi - lo > 1) { const m = (lo + hi) >> 1; if (p.d[m] <= s) lo = m; else hi = m; }
+    const seg = p.d[hi] - p.d[lo] || 1, u = (s - p.d[lo]) / seg;
+    return { x: p.x[lo] + (p.x[hi] - p.x[lo]) * u, y: p.y[lo] + (p.y[hi] - p.y[lo]) * u, tx: (p.x[hi] - p.x[lo]) / seg, ty: (p.y[hi] - p.y[lo]) / seg };
+  }
+  function nearest(p, px, py) {
+    let best = 1e12, bs = 0;
+    for (let s = 0; s <= p.L; s += 1) { const q = at(p, s), e = (q.x - px) ** 2 + (q.y - py) ** 2; if (e < best) { best = e; bs = s; } }
+    return { s: bs, err: Math.sqrt(best) };
+  }
+  // build the sub-path s0..s1 into the current canvas path
+  function trace(p, s0, s1) {
+    const a = at(p, s0); ctx.moveTo(a.x, a.y);
+    for (let i = 0; i < p.d.length; i++) if (p.d[i] > s0 && p.d[i] < s1) ctx.lineTo(p.x[i], p.y[i]);
+    const b = at(p, s1); ctx.lineTo(b.x, b.y);
+  }
+  // a branch that leaves path p at s0, runs parallel at `off` on `side`, and rejoins at s1 (45° ramps)
+  function mkBranch(p, s0, s1, side, offv) {
+    const pts = [], ramp = offv * 1.5;
+    for (let s = s0; s <= s1 + .01; s += 2) {
+      const q = at(p, Math.min(s, s1)), k = offv * side * smooth(Math.min(s - s0, s1 - s) / ramp);
+      pts.push([q.x - q.ty * k, q.y + q.tx * k]);
+    }
+    return fromPoints(pts, false);
+  }
+
+  // ───────── the network (layout table, separate from the fleet constants) ─────────
+  const NET = {
+    radar: { name: 'Radar', num: '1', col: '#7a6cff', proj: 'agent-radar', p: mkPath([[120, 240], [300, 240], [510, 450], [1100, 450], [1260, 610], [1480, 610]], 60) },
+    web:   { name: 'Web',   num: '2', col: '#1fb5a3', proj: 'web · docs',   p: mkPath([[1440, 130], [1120, 130], [560, 690], [560, 830]], 60) },
+    circ:  { name: 'Circular', num: 'C', col: '#c8cfdc', proj: 'bucles', p: mkPath([[660, 590], [620, 550], [620, 350], [700, 270], [900, 270], [980, 350], [980, 550], [900, 630], [700, 630], [660, 590]], 60, true) },
+  };
+  // k: st = file/tool stop, x = interchange, end = terminus, hub = AETHER. lb = label side.
+  const STATIONS = [
+    { n: 'Cochera Radar', at: [120, 240], k: 'end', lb: 'w' },
+    { n: 'Cargo.toml', at: [210, 240], k: 'st', lb: 's' },
+    { n: 'grep', at: [405, 345], k: 'st', lb: 'ne' },
+    { n: 'main.rs', at: [565, 450], k: 'st', lb: 'n' },
+    { n: 'bash', at: [620, 450], k: 'x', lb: 'sw' },
+    { n: 'aether.js', at: [705, 450], k: 'st', lb: 's' },
+    { n: 'AETHER', at: [800, 450], k: 'hub', lb: 'none' },
+    { n: 'cargo build', at: [980, 450], k: 'x', lb: 'ne' },
+    { n: 'git push', at: [1180, 530], k: 'st', lb: 'ne' },
+    { n: 'aether-render.js', at: [1370, 610], k: 'st', lb: 'n' },
+    { n: 'Terminal Radar', at: [1480, 610], k: 'end', lb: 's' },
+    { n: 'Cochera Web', at: [1440, 130], k: 'end', lb: 'n' },
+    { n: 'package.json', at: [1330, 130], k: 'st', lb: 's' },
+    { n: 'index.html', at: [1220, 130], k: 'st', lb: 's' },
+    { n: 'README.md', at: [1030, 220], k: 'st', lb: 'ne' },
+    { n: 'read', at: [940, 310], k: 'x', lb: 'ne' },
+    { n: 'glob', at: [715, 535], k: 'st', lb: 'se' },
+    { n: 'npm test', at: [660, 590], k: 'x', lb: 'w' },
+    { n: 'vite build', at: [560, 760], k: 'st', lb: 'w' },
+    { n: 'Terminal Web', at: [560, 830], k: 'end', lb: 'w' },
+    { n: 'retry', at: [660, 310], k: 'st', lb: 'nw' },
+    { n: 'jest', at: [800, 270], k: 'st', lb: 'n' },
+    { n: 'vitest', at: [940, 590], k: 'st', lb: 'se' },
+    { n: 'test --watch', at: [800, 630], k: 'st', lb: 's' },
+  ];
+  const SN = {};
+  STATIONS.forEach((st) => {
+    st.on = {}; SN[st.n] = st;
+    for (const key in NET) { const r = nearest(NET[key].p, st.at[0], st.at[1]); if (r.err < 2.5) st.on[key] = r.s; }
+    st.visit = Infinity; st.pips = [];
+  });
+
+  // ───────── timetable: [second, station or arc length] per agent; dwell = repeated station ─────────
+  const RUNS = [
+    { line: 'radar', kf: [[0, 'Cochera Radar'], [1, 'Cochera Radar'], [4, 'grep'], [11, 'grep'], [14, 'main.rs'], [16, 'main.rs'], [20, 'bash'], [23, 'bash'], [27, 'aether.js'], [29.5, 'aether.js'], [33, 'AETHER'], [40, 'AETHER'], [47, 'cargo build'], [52, 'cargo build'], [60, 'git push'], [64, 'git push'], [71, 'aether-render.js']] },
+    { line: 'radar', kf: [[0, 'Terminal Radar'], [1.2, 'Terminal Radar'], [5, 'aether-render.js'], [8.5, 'aether-render.js'], [17, 'git push'], [34, 'git push'], [40, 'cargo build'], [41.5, 'cargo build'], [47, 'AETHER'], [49, 'AETHER'], [54, 'aether.js'], [56, 'aether.js'], [61, 'bash']] },
+    { line: 'web', kf: [[0, 'Cochera Web'], [6, 'Cochera Web'], [10, 'package.json'], [11.5, 'package.json'], [16, 'index.html'], [40, 'index.html'], [46, 'README.md'], [48, 'README.md'], [54, 'read']] },
+    { line: 'radar', kf: [[0, 'Cargo.toml'], [.2, 'Cargo.toml'], [4.5, 'bash'], [6, 'bash'], [11, 'AETHER'], [18, 'AETHER'], [24, 'cargo build'], [36, 'cargo build'], [42, 'git push'], [43.5, 'git push'], [49, 'aether-render.js'], [50.5, 'aether-render.js'], [54, 'Terminal Radar']] },
+    { line: 'web', kf: [[0, 'package.json'], [1, 'package.json'], [5, 'index.html'], [6.5, 'index.html'], [12, 'README.md'], [14, 'README.md'], [19, 'read'], [21, 'read'], [26, 'AETHER'], [28, 'AETHER'], [31, 'glob'], [32.5, 'glob'], [35, 'npm test'], [36, 'npm test'], [36, 'npm test', 'circ', 'LOOP'], [52, 'npm test', 'circ'], [52, 'npm test'], [53, 'npm test'], [56.5, 'vite build'], [57.5, 'vite build'], [60, 'Terminal Web']] },
+  ];
+  // the red-alert loop: speed ramps up for 13.5 s, then AETHER brakes it into «npm test» after 5 laps
+  const LOOP = { t0: 36, t1: 52, laps: 5 };
+  const lapsAt = (tau) => {
+    const v0 = .12, vm = .5003, v1 = .15, ta = 13.5, tb = LOOP.t1 - LOOP.t0;
+    if (tau <= ta) return v0 * tau + (vm - v0) * tau * tau / (2 * ta);
+    const a = v0 * ta + (vm - v0) * ta / 2, u = Math.min(tau, tb) - ta;
+    return a + vm * u + (v1 - vm) * u * u / (2 * (tb - ta));
+  };
+  const LAPN = lapsAt(LOOP.t1 - LOOP.t0);
+  RUNS.forEach((run) => {
+    run.legs = [];
+    const kf = run.kf.map(([t, ref, path, mode]) => {
+      const pk = path || run.line, d = typeof ref === 'number' ? ref : SN[ref].on[pk];
+      return { t, pk, d, mode };
+    });
+    let face = 1;
+    for (let i = 0; i < kf.length - 1; i++) {
+      const a = kf[i], b = kf[i + 1];
+      if (b.t <= a.t && a.pk !== b.pk) continue; // instant switch between lines at an interchange
+      const leg = { ta: a.t, tb: b.t, pk: a.pk, da: a.d, db: b.pk === a.pk ? b.d : a.d, loop: a.mode === 'LOOP' };
+      if (leg.loop) leg.db = a.d + NET.circ.p.L * LAPN;
+      if (leg.db !== leg.da) face = Math.sign(leg.db - leg.da);
+      leg.face = face; run.legs.push(leg);
+    }
+    const last = kf[kf.length - 1];
+    run.legs.push({ ta: last.t, tb: CYC + 1, pk: last.pk, da: last.d, db: last.d, face });
+  });
+  // where is agent i at cycle second tc
+  function pos(i, tc) {
+    const legs = RUNS[i].legs;
+    let L = legs[0];
+    for (const g of legs) if (tc >= g.ta) L = g;
+    const u = clamp((tc - L.ta) / Math.max(1e-6, L.tb - L.ta), 0, 1);
+    const d = L.loop ? L.da + NET.circ.p.L * lapsAt(tc - L.ta) : mix(L.da, L.db, ease(u));
+    return { pk: L.pk, d, face: L.face, moving: L.db !== L.da && u > 0 && u < 1, leg: L };
+  }
+
+  // ───────── sub-agent branches: fork where the parent is at t0, rejoin where it is at t1 ─────────
+  const SUBLAY = { explorer: { side: -1, st: ['ls src/', 'read lib.rs'] }, revisor: { side: 1, st: ['git log', 'clippy'] }, tests: { side: 1, st: ['cargo test', 'cobertura'] } };
+  const BR = SUBS.map((s) => {
+    const run = RUNS[s.p], pk = run.line, a = pos(s.p, s.t0).d, b = pos(s.p, s.t1).d;
+    const lay = SUBLAY[s.name], rev = a > b, p = mkBranch(NET[pk].p, Math.min(a, b), Math.max(a, b), lay.side, 34);
+    const sts = lay.st.map((n, j) => {
+      const f = j ? .68 : .34, sd = p.L * (rev ? 1 - f : f), q = at(p, sd);
+      const nx = -q.ty * lay.side, ny = q.tx * lay.side;
+      return { n, sd, at: [q.x, q.y], nv: [nx, ny], visit: Infinity, f };
+    });
+    return { s, pk, p, rev, side: lay.side, sts, col: NET[pk].col, hue: AGENTS[s.p].hue };
+  });
+  const subU = (b, tc) => clamp((tc - b.s.t0) / (b.s.t1 - b.s.t0), 0, 1);
+  const subD = (b, tc) => { const u = (1 - Math.cos(Math.PI * subU(b, tc))) / 2; return b.p.L * (b.rev ? 1 - u : u); };
+
+  // ───────── history: which stretch of track has been ridden by cycle second tc ─────────
+  function ridden(tc) {
+    const iv = { radar: [], web: [], circ: [] };
+    RUNS.forEach((run, i) => {
+      const span = {};
+      for (const g of run.legs) {
+        if (g.ta > tc) break;
+        const dEnd = tc >= g.tb ? g.db : pos(i, tc).d, sp = span[g.pk] || (span[g.pk] = [Infinity, -Infinity]);
+        sp[0] = Math.min(sp[0], g.da, dEnd); sp[1] = Math.max(sp[1], g.da, dEnd);
+      }
+      for (const k in span) iv[k].push([span[k][0], k === 'circ' ? Math.min(span[k][1], NET.circ.p.L) : span[k][1]]);
+    });
+    return iv;
+  }
+  // precompute first-visit times and «who stopped here» pips (deterministic, once)
+  for (let tc = 0; tc <= CYC; tc += .05) {
+    const iv = ridden(tc);
+    STATIONS.forEach((st) => {
+      if (st.visit < Infinity) return;
+      for (const k in st.on) if (iv[k].some(([lo, hi]) => st.on[k] >= lo - 1.5 && st.on[k] <= hi + 1.5)) { st.visit = tc; break; }
+    });
+    BR.forEach((b) => b.sts.forEach((bs) => {
+      if (bs.visit === Infinity && tc >= b.s.t0 && Math.abs(subD(b, tc) - bs.sd) < 6) bs.visit = tc;
+    }));
+  }
+  RUNS.forEach((run, i) => run.legs.forEach((g) => {
+    if (g.da !== g.db || g.tb - g.ta < .8) return;
+    const st = STATIONS.find((s) => Math.abs((s.on[g.pk] ?? -99) - g.da) < 1.5);
+    if (st && !st.pips.some((p) => p.i === i)) st.pips.push({ i, t: g.ta });
+  }));
+  BR.forEach((b) => b.sts.forEach((bs) => { bs.pips = [{ i: b.s.p, t: bs.visit }]; }));
+  const TOTAL_ST = STATIONS.length + BR.reduce((n, b) => n + b.sts.length, 0);
+
+  const LBV = { n: [0, -1], s: [0, 1], e: [1, 0], w: [-1, 0], ne: [.72, -.72], nw: [-.72, -.72], se: [.72, .72], sw: [-.72, .72], none: [0, 0] };
+  const virt = () => ctx.setTransform(DPR * S, 0, 0, DPR * S, DPR * OX, DPR * OY);
+
+  // ───────── cached background: enamel panel, drafting grid, ghost of the planned network ─────────
+  let bgL = null, hubL = null;
+  INITS.push(() => {
+    bgL = document.createElement('canvas'); bgL.width = cv.width; bgL.height = cv.height;
+    const g = bgL.getContext('2d');
+    g.fillStyle = '#0d1626'; g.fillRect(0, 0, bgL.width, bgL.height);
+    const gr = g.createRadialGradient(bgL.width / 2, bgL.height * .46, 0, bgL.width / 2, bgL.height / 2, Math.max(bgL.width, bgL.height) * .7);
+    gr.addColorStop(0, 'rgba(40,62,110,.32)'); gr.addColorStop(1, 'rgba(0,0,0,.35)');
+    g.fillStyle = gr; g.fillRect(0, 0, bgL.width, bgL.height);
+    g.setTransform(DPR * S, 0, 0, DPR * S, DPR * OX, DPR * OY);
+    const x0 = -OX / S, y0 = -OY / S, x1 = (W - OX) / S, y1 = (H - OY) / S;
+    g.lineWidth = 1 / S; g.strokeStyle = 'rgba(150,175,220,.05)';
+    g.beginPath();
+    for (let x = Math.floor(x0 / 40) * 40; x < x1; x += 40) { g.moveTo(x, y0); g.lineTo(x, y1); }
+    for (let y = Math.floor(y0 / 40) * 40; y < y1; y += 40) { g.moveTo(x0, y); g.lineTo(x1, y); }
+    g.stroke();
+    g.strokeStyle = 'rgba(150,175,220,.022)'; g.beginPath();
+    for (let k = Math.floor((x0 - (y1 - y0)) / 160) * 160; k < x1 + (y1 - y0); k += 160) { g.moveTo(k, y0); g.lineTo(k + (y1 - y0), y1); g.moveTo(k, y1); g.lineTo(k + (y1 - y0), y0); }
+    g.stroke();
+    g.setLineDash([2, 7]); g.lineCap = 'round'; g.lineWidth = 2; g.strokeStyle = 'rgba(200,215,245,.13)';
+    for (const k in NET) { const p = NET[k].p; g.beginPath(); g.moveTo(p.x[0], p.y[0]); for (let i = 1; i < p.x.length; i++) g.lineTo(p.x[i], p.y[i]); g.stroke(); }
+    g.setLineDash([]); g.fillStyle = 'rgba(200,215,245,.16)';
+    STATIONS.forEach((st) => { g.beginPath(); g.arc(st.at[0], st.at[1], 2.4, 0, TAU); g.fill(); });
+    // pre-render static AETHER hub ring and labels
+    const ks = DPR * S, hw = 210, hh = 140;
+    hubL = document.createElement('canvas'); hubL.width = Math.max(1, Math.ceil(hw * ks)); hubL.height = Math.max(1, Math.ceil(hh * ks));
+    const hg = hubL.getContext('2d'); hg.scale(ks, ks);
+    const hcx = 50, hcy = 50;
+    hg.fillStyle = '#0d1626'; hg.strokeStyle = '#eef3f8'; hg.lineWidth = 6.5; hg.beginPath(); hg.arc(hcx, hcy, 40, 0, TAU); hg.fill(); hg.stroke();
+    hg.lineWidth = 1; hg.strokeStyle = 'rgba(238,243,248,.35)'; hg.beginPath(); hg.arc(hcx, hcy, 31, 0, TAU); hg.stroke();
+    hg.font = `600 17px ${FONT}`; if ('fontStretch' in hg) hg.fontStretch = 'semi-condensed';
+    hg.textAlign = 'left'; hg.textBaseline = 'alphabetic';
+    hg.lineWidth = 4; hg.strokeStyle = 'rgba(13,22,38,.9)'; hg.strokeText('AETHER', hcx + 34, hcy + 62); hg.fillStyle = '#ffffff'; hg.fillText('AETHER', hcx + 34, hcy + 62);
+    hg.font = `400 11.5px ${FONT}`; if ('fontStretch' in hg) hg.fontStretch = 'semi-condensed';
+    hg.fillStyle = '#8b98b4'; hg.fillText('intercambiador central', hcx + 34, hcy + 77);
+  });
+
+  // ───────── map pass: ridden track, branches, stations that appear with history ─────────
+  const hist = (tc) => 1 - smooth((tc - 88.3) / 1.5); // the day's map fades just before the next day redraws it
+  function stroke(p, iv, col, w) {
+    ctx.strokeStyle = col; ctx.lineWidth = w; ctx.beginPath();
+    iv.forEach(([lo, hi]) => { if (hi - lo > .5) trace(p, lo, hi); }); ctx.stroke();
+  }
+  function label(text, x, y, v, size, weight, col, a) {
+    const ax = v[0] > .35 ? 'left' : v[0] < -.35 ? 'right' : 'center', ay = v[1] > .35 ? 'top' : v[1] < -.35 ? 'bottom' : 'middle';
+    font(size, weight); ctx.textAlign = ax; ctx.textBaseline = ay; ctx.globalAlpha = a;
+    ctx.lineWidth = 4; ctx.strokeStyle = 'rgba(13,22,38,.85)'; ctx.strokeText(text, x, y);
+    ctx.fillStyle = col; ctx.fillText(text, x, y);
+    const w = ctx.measureText(text).width, ex = ax === 'left' ? x + w + 7 : ax === 'right' ? x - w - 7 : x + w / 2 + 7;
+    const my = ay === 'top' ? y + size * .55 : ay === 'bottom' ? y - size * .5 : y;
+    return { ex, my, dir: ax === 'right' ? -1 : 1 };
+  }
+  function pips(list, anchor, tc, a) {
+    let k = 0;
+    list.forEach((p) => {
+      if (p.t > tc) return;
+      const age = tc - p.t, r = 3 * (age < .4 ? 1 + .6 * Math.sin(age / .4 * Math.PI) : 1);
+      ctx.globalAlpha = a; ctx.fillStyle = AGENTS[p.i].hue; ctx.beginPath(); ctx.arc(anchor.ex + anchor.dir * k * 7.5, anchor.my, r, 0, TAU); ctx.fill(); k++;
+    });
+  }
+  function tick(q, n, col, len) {
+    ctx.strokeStyle = col; ctx.lineWidth = 4.2; ctx.lineCap = 'butt'; ctx.beginPath();
+    ctx.moveTo(q.x, q.y); ctx.lineTo(q.x + n[0] * len, q.y + n[1] * len); ctx.stroke(); ctx.lineCap = 'round';
+  }
+  function ripple(x, y, age, col, ha) {
+    if (age < 0 || age > 1) return;
+    ctx.globalAlpha = ha * .55 * (1 - age); ctx.strokeStyle = col; ctx.lineWidth = 2;
+    ctx.beginPath(); ctx.arc(x, y, 7 + age * 26, 0, TAU); ctx.stroke();
+  }
+  PASSES.push((tc) => {
+    ctx.setTransform(1, 0, 0, 1, 0, 0); ctx.globalAlpha = 1; ctx.drawImage(bgL, 0, 0);
+    virt(); const ha = hist(tc) * (quotaAt(tc) >= 100 ? .5 : 1), iv = ridden(tc);
+    ctx.lineCap = 'round'; ctx.lineJoin = 'round';
+    // sub-agent branches: drawn as a double line so a «ramal» reads differently from a line
+    BR.forEach((b) => {
+      if (tc < b.s.t0) return;
+      const sd = subD(b, tc), span = b.rev ? [[sd, b.p.L]] : [[0, sd]];
+      ctx.globalAlpha = ha; stroke(b.p, span, b.col, 6.5); stroke(b.p, span, '#0d1626', 1.8);
+    });
+    // circle line: grey, red-hot while the loop runs, and a thin red scar afterwards
+    const hot = fade(tc, LOOP.t0, LOOP.t1 + 1.5, 1.2), scar = tc > LOOP.t1 ? 1 : 0;
+    ctx.globalAlpha = ha; stroke(NET.circ.p, iv.circ, hot > 0 ? `rgb(${mix(200, 255, hot) | 0},${mix(207, 59, hot) | 0},${mix(220, 92, hot) | 0})` : NET.circ.col, 9);
+    if (hot > 0) {
+      const pulse = .35 + .35 * Math.sin(tc * 9);
+      ctx.globalAlpha = ha * hot * pulse * .35; stroke(NET.circ.p, iv.circ, '#ff3b5c', 22);
+      ctx.globalAlpha = ha * hot * pulse; stroke(NET.circ.p, iv.circ, '#ff6b84', 13);
+    }
+    if (scar) { ctx.globalAlpha = ha * .8; stroke(NET.circ.p, iv.circ, '#ff3b5c', 2); }
+    ctx.globalAlpha = ha; stroke(NET.radar.p, iv.radar, NET.radar.col, 9); stroke(NET.web.p, iv.web, NET.web.col, 9);
+
+    // stations: ticks, interchange rings, termini; each label appears the first time a train gets there
+    STATIONS.forEach((st) => {
+      if (st.visit > tc || st.k === 'hub') return;
+      const age = tc - st.visit, pop = age < .5 ? 1 + .45 * Math.sin(age / .5 * Math.PI) : 1, v = LBV[st.lb];
+      const keys = Object.keys(st.on), pk = keys.find((k) => k !== 'circ') || keys[0], q = at(NET[pk].p, st.on[pk]), col = NET[pk].col;
+      ripple(st.at[0], st.at[1], age, col, ha); ctx.globalAlpha = ha;
+      let dist = 15;
+      if (st.k === 'st') {
+        let n = [-q.ty, q.tx]; if (n[0] * v[0] + n[1] * v[1] < 0) n = [-n[0], -n[1]];
+        tick(q, n, keys[0] === 'circ' && hot > 0 ? '#ff6b84' : col, (4.5 + 6.5) * pop);
+        dist = 17;
+      } else if (st.k === 'x') {
+        ctx.fillStyle = '#0d1626'; ctx.strokeStyle = '#eef3f8'; ctx.lineWidth = 3.6;
+        ctx.beginPath(); ctx.arc(q.x, q.y, 8.2 * pop, 0, TAU); ctx.fill(); ctx.stroke(); dist = 18;
+      } else {
+        const n = [-q.ty, q.tx];
+        ctx.strokeStyle = col; ctx.lineWidth = 7; ctx.beginPath();
+        ctx.moveTo(q.x - n[0] * 13 * pop, q.y - n[1] * 13 * pop); ctx.lineTo(q.x + n[0] * 13 * pop, q.y + n[1] * 13 * pop); ctx.stroke(); dist = 22;
+      }
+      const end = st.k === 'end', an = label(st.n, st.at[0] + v[0] * dist, st.at[1] + v[1] * dist, v, end ? 13.5 : 12.5, end ? 600 : 400, end ? '#ffffff' : '#e3e9f4', ha * smooth(age / .6));
+      pips(st.pips, an, tc, ha);
+    });
+    BR.forEach((b) => b.sts.forEach((bs) => {
+      if (bs.visit > tc) return;
+      const age = tc - bs.visit, q = at(b.p, bs.sd), pop = age < .5 ? 1 + .45 * Math.sin(age / .5 * Math.PI) : 1;
+      ripple(q.x, q.y, age, b.col, ha); ctx.globalAlpha = ha; tick(q, bs.nv, b.col, 9 * pop);
+      const an = label(bs.n, q.x + bs.nv[0] * 15, q.y + bs.nv[1] * 15, bs.nv, 11.5, 400, '#c3cde2', ha * smooth(age / .6));
+      pips(bs.pips, an, tc, ha);
+    }));
+    ctx.globalAlpha = 1;
+  });
+
+  // ───────── live states (they end the day on the contract's states) ─────────
+  function stateAt(i, tc) {
+    if (i === 1) return (tc >= 20 && tc < 33.6) || tc >= 61 ? 'waiting' : 'active';
+    if (i === 2) return tc < 6 || (tc >= 16 && tc < 40) || tc >= 54 ? 'idle' : 'active';
+    if (i === 3) return tc >= 57 ? 'finished' : 'active';
+    if (i === 4) return tc >= LOOP.t0 && tc < LOOP.t1 ? 'loop' : tc >= 63 ? 'failed' : 'active';
+    return 'active';
+  }
+  const stInfo = (s) => (s === 'loop' ? LOOP_ST : ST[s]);
+  const rr = (x, y, w, h, r) => { ctx.beginPath(); ctx.moveTo(x + r, y); ctx.arcTo(x + w, y, x + w, y + h, r); ctx.arcTo(x + w, y + h, x, y + h, r); ctx.arcTo(x, y + h, x, y, r); ctx.arcTo(x, y, x + w, y, r); ctx.closePath(); };
+
+  // a train: rounded car, windows, headlight cone when moving
+  function car(x, y, ang, hue, len, ht, o) {
+    ctx.save(); ctx.translate(x, y); ctx.rotate(ang); ctx.globalAlpha = o.a;
+    if (o.moving && !o.dark) {
+      const g = ctx.createLinearGradient(len / 2, 0, len / 2 + 34, 0); g.addColorStop(0, 'rgba(255,248,220,.32)'); g.addColorStop(1, 'rgba(255,248,220,0)');
+      ctx.fillStyle = g; ctx.beginPath(); ctx.moveTo(len / 2, -2); ctx.lineTo(len / 2 + 34, -9); ctx.lineTo(len / 2 + 34, 9); ctx.lineTo(len / 2, 2); ctx.fill();
+    }
+    if (o.glow) {
+      ctx.fillStyle = hex(o.glow, .22); rr(-len / 2 - 5, -ht / 2 - 5, len + 10, ht + 10, (ht + 10) / 2); ctx.fill();
+      ctx.fillStyle = hex(o.glow, .38); rr(-len / 2 - 2.5, -ht / 2 - 2.5, len + 5, ht + 5, (ht + 5) / 2); ctx.fill();
+    }
+    rr(-len / 2, -ht / 2, len, ht, ht / 2); ctx.fillStyle = o.dark ? '#6b7385' : hue; ctx.fill();
+    ctx.lineWidth = o.sub ? 1.4 : 1.8; ctx.strokeStyle = o.sub ? '#f4f7fc' : '#0b1222'; ctx.stroke();
+    if (o.dark) { ctx.fillStyle = hue; ctx.fillRect(-len / 2 + 4, ht / 2 - 3, len - 8, 1.6); }
+    ctx.fillStyle = 'rgba(11,18,34,.62)';
+    const nw = o.sub ? 2 : 4, ww = o.sub ? 3 : 3.6;
+    for (let k = 0; k < nw; k++) ctx.fillRect(-len / 2 + 6 + k * (ww + 1.6), -ht * .2, ww, ht * .4);
+    ctx.fillStyle = o.dark ? '#555' : o.dim ? 'rgba(255,250,230,.45)' : '#fffbe6'; ctx.beginPath(); ctx.arc(len / 2 - 3.2, 0, o.sub ? 1.2 : 1.7, 0, TAU); ctx.fill();
+    ctx.fillStyle = '#ff5a6e'; ctx.fillRect(-len / 2 + 1.4, -1, 1.4, 2);
+    ctx.restore(); ctx.globalAlpha = 1;
+  }
+  function trainPose(i, tc) {
+    const p = pos(i, tc), path = NET[p.pk].p, q = at(path, p.d), dx = q.tx * p.face, dy = q.ty * p.face;
+    return { p, x: q.x - dy * 4, y: q.y + dx * 4, ang: Math.atan2(dy, dx), path };
+  }
+
+  // ───────── AETHER: the grand interchange, breathing, with the fleet orbiting its core ─────────
+  function hubTint(tc) {
+    if (fade(tc, LOOP.t0, LOOP.t1 + 1, 1) > 0) return ['#ff3b5c', fade(tc, LOOP.t0, LOOP.t1 + 1, 1)];
+    if (fade(tc, 20, 33.8, .8) > 0) return ['#ffc83d', fade(tc, 20, 33.8, .8)];
+    if (fade(tc, 57, 61, .6) > 0) return ['#4dff9e', fade(tc, 57, 61, .6)];
+    if (fade(tc, 63, 67, .6) > 0) return ['#ff3b5c', fade(tc, 63, 67, .6) * .8];
+    return ['#9fe6ff', 0];
+  }
+  function drawHub(tc, t) {
+    const [cx, cy] = SN.AETHER.at, [tint, ta] = hubTint(tc), core = ta > 0 ? tint : '#9fe6ff';
+    const halo = ctx.createRadialGradient(cx, cy, 10, cx, cy, 96); halo.addColorStop(0, hex(core, .22)); halo.addColorStop(1, hex(core, 0));
+    ctx.globalAlpha = 1; ctx.fillStyle = halo; ctx.beginPath(); ctx.arc(cx, cy, 96, 0, TAU); ctx.fill();
+    ctx.drawImage(hubL, cx - 50, cy - 50, 210, 140);
+    for (let k = 0; k < 2; k++) {
+      const ph = ((t * .33 + k * .5) % 1); ctx.globalAlpha = (1 - ph) * .5; ctx.strokeStyle = core; ctx.lineWidth = 1.4;
+      ctx.beginPath(); ctx.arc(cx, cy, 14 + ph * 20, 0, TAU); ctx.stroke();
+    }
+    const br = 11 + Math.sin(t * 1.6) * 1.4, g = ctx.createRadialGradient(cx, cy, 0, cx, cy, br + 6);
+    g.addColorStop(0, '#ffffff'); g.addColorStop(.45, hex(core, .95)); g.addColorStop(1, hex(core, 0));
+    ctx.globalAlpha = 1; ctx.fillStyle = g; ctx.beginPath(); ctx.arc(cx, cy, br + 6, 0, TAU); ctx.fill();
+    AGENTS.forEach((a, i) => {
+      const s = stateAt(i, tc), alarm = s === 'loop' || s === 'waiting', an = t * .35 + i * TAU / 5, r = alarm ? 2.8 + Math.sin(t * 8) * .8 : 2.3;
+      ctx.fillStyle = a.hue; ctx.globalAlpha = alarm ? 1 : .8; ctx.beginPath(); ctx.arc(cx + Math.cos(an) * 25, cy + Math.sin(an) * 25, r, 0, TAU); ctx.fill();
+    });
+    ctx.globalAlpha = 1;
+  }
+
+  // ───────── trains pass: hub, sub-agent trains, the five agent trains and their tags ─────────
+  PASSES.push((tc, t) => {
+    virt(); const ha = hist(tc), broke = quotaAt(tc) >= 100;
+    drawHub(tc, t);
+    BR.forEach((b) => {
+      if (tc < b.s.t0 || tc > b.s.t1) return;
+      const sd = subD(b, tc), q = at(b.p, sd), dir = b.rev ? -1 : 1, born = smooth((tc - b.s.t0) / .6), back = 1 - smooth((tc - b.s.t1 + .45) / .45);
+      const sc = Math.min(born, back);
+      ripple(q.x, q.y, (tc - b.s.t0) / .9, '#ffffff', ha);
+      ripple(q.x, q.y, (tc - b.s.t1 + .9) / .9, b.hue, ha * (tc > b.s.t1 - .9 ? 1 : 0));
+      car(q.x, q.y, Math.atan2(q.ty * dir, q.tx * dir), b.hue, 18 * sc, 9 * sc, { a: ha * sc, sub: true, moving: false, dark: broke });
+      const nx = -q.ty * b.side, ny = q.tx * b.side;
+      label(b.s.name, q.x + nx * 14, q.y + ny * 14, [nx, ny], 11, 600, b.hue, ha * sc);
+    });
+    const tags = [];
+    AGENTS.forEach((a, i) => {
+      const tp = trainPose(i, tc), s = stateAt(i, tc), info = stInfo(s);
+      if (s === 'loop') {
+        for (let k = 6; k >= 1; k--) { // speed streaks while it laps
+          const q = at(tp.path, tp.p.d - k * 15); ctx.globalAlpha = ha * (.32 - k * .045); ctx.fillStyle = '#ff6b84';
+          ctx.beginPath(); ctx.arc(q.x, q.y, 5.5 - k * .5, 0, TAU); ctx.fill();
+        }
+      }
+      if (s === 'waiting' && tc < 34) { ctx.globalAlpha = ha * (.5 + .5 * Math.sin(t * 6)); ctx.strokeStyle = '#ffc83d'; ctx.lineWidth = 2; ctx.beginPath(); ctx.arc(tp.x, tp.y, 21, 0, TAU); ctx.stroke(); }
+      const glow = s === 'loop' ? '#ff3b5c' : s === 'waiting' && tc < 34 ? '#ffc83d' : s === 'finished' && tc < 62 ? '#5ee6ff' : s === 'failed' && tc < 68 ? '#ff3b5c' : null;
+      car(tp.x, tp.y, tp.ang, a.hue, 30, 12.5, { a: ha * (s === 'idle' ? .85 : 1), moving: tp.p.moving, glow, dim: s === 'idle', dark: broke });
+      if (s === 'idle') { // a sleepy «z» drifting off parked trains
+        const ph = (t * .5 + i * .3) % 1; font(10 + ph * 4, 600); ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+        ctx.globalAlpha = ha * (1 - ph) * .7; ctx.fillStyle = '#8a93b8'; ctx.fillText('z', tp.x + 16 + ph * 8, tp.y - 12 - ph * 14);
+      }
+      font(11.5, 500); const w = ctx.measureText(a.label).width + 26;
+      tags.push({ i, a, info, x: tp.x - w / 2, y: tp.y - 37, w, h: 18, tx: tp.x, ty: tp.y });
+    });
+    // keep tags readable: lift any tag that would overlap one already placed
+    tags.forEach((g, k) => {
+      for (let n = 0; n < 4; n++) {
+        if (!tags.slice(0, k).some((o) => g.x < o.x + o.w + 4 && g.x + g.w + 4 > o.x && g.y < o.y + o.h + 3 && g.y + g.h + 3 > o.y)) break;
+        g.y -= 21;
+      }
+    });
+    tags.forEach((g) => {
+      ctx.globalAlpha = ha; ctx.strokeStyle = hex(g.a.hue, .55); ctx.lineWidth = 1;
+      ctx.beginPath(); ctx.moveTo(g.tx, g.ty - 8); ctx.lineTo(g.tx, g.y + g.h); ctx.stroke();
+      rr(g.x, g.y, g.w, g.h, 5); ctx.fillStyle = 'rgba(12,20,36,.92)'; ctx.fill(); ctx.stroke();
+      ctx.fillStyle = g.a.hue; rr(g.x + 4, g.y + 4, 3.2, g.h - 8, 1.5); ctx.fill();
+      font(11.5, 500); ctx.textAlign = 'left'; ctx.textBaseline = 'middle'; ctx.fillStyle = '#e9eef7'; ctx.fillText(g.a.label, g.x + 11, g.y + g.h / 2 + .5);
+      ctx.fillStyle = g.info[1]; ctx.beginPath(); ctx.arc(g.x + g.w - 8, g.y + g.h / 2, 3.2, 0, TAU); ctx.fill();
+    });
+    ctx.globalAlpha = 1;
+  });
+
+  // ───────── alerts pass: red signal, the circle-line loop, terminal verdict displays ─────────
+  const clock = (tc) => { const m = 480 + Math.floor(tc / CYC * 720); return String(Math.floor(m / 60)).padStart(2, '0') + ':' + String(m % 60).padStart(2, '0'); };
+  const LAPT = []; // second at which each lap completes
+  for (let k = 1, tau = 0; k <= LOOP.laps && tau <= 16.05; tau += .01) if (lapsAt(Math.min(tau, 16)) >= k - 1e-3) { LAPT.push(LOOP.t0 + Math.min(tau, 16)); k++; }
+  const txt = (s, x, y, size, weight, col, align = 'left', fam) => {
+    ctx.font = `${weight} ${size}px ${fam || FONT}`; if ('fontStretch' in ctx) ctx.fontStretch = fam ? 'normal' : 'semi-condensed';
+    ctx.textAlign = align; ctx.textBaseline = 'middle'; ctx.fillStyle = col; ctx.fillText(s, x, y);
+  };
+  function signal(tc, t, ha) {
+    if (SN['git push'].visit > tc) return;
+    const bx = 1140, by = 566, red = tc >= 20 && tc < 33.6, green = tc >= 33.6 && tc < 37.5;
+    ctx.globalAlpha = ha; ctx.strokeStyle = '#4a5878'; ctx.lineWidth = 2.4; ctx.beginPath(); ctx.moveTo(bx, by); ctx.lineTo(bx, by - 26); ctx.stroke();
+    ctx.fillStyle = '#4a5878'; ctx.fillRect(bx - 6, by - 1, 12, 3);
+    rr(bx - 7, by - 54, 14, 28, 6); ctx.fillStyle = '#060a14'; ctx.fill(); ctx.strokeStyle = '#56648a'; ctx.lineWidth = 1.2; ctx.stroke();
+    const lamp = (y, on, c, off) => {
+      if (on) {
+        const g = ctx.createRadialGradient(bx, y, 1, bx, y, 14);
+        g.addColorStop(0, c); g.addColorStop(1, 'rgba(0,0,0,0)');
+        ctx.fillStyle = g; ctx.beginPath(); ctx.arc(bx, y, 14, 0, TAU); ctx.fill();
+      }
+      ctx.fillStyle = on ? c : off; ctx.beginPath(); ctx.arc(bx, y, 3.8, 0, TAU); ctx.fill();
+    };
+    lamp(by - 46, red, `rgba(255,59,92,${.75 + .25 * Math.sin(t * 7)})`, '#3a1820');
+    lamp(by - 34, green || !red, green ? '#4dff9e' : 'rgba(77,255,158,.35)', '#123222');
+  }
+  function permissionCard(tc, t, ha) {
+    const a = fade(tc, 20, 34.6, .45) * ha; if (a <= 0) return;
+    const x = 1070, y = 318, w = 280, h = 112, granted = tc >= 33.6, pressed = tc >= 32.8;
+    ctx.globalAlpha = a; ctx.strokeStyle = granted ? 'rgba(77,255,158,.7)' : `rgba(255,200,61,${.55 + .35 * Math.sin(t * 5)})`; ctx.lineWidth = 1.3;
+    ctx.beginPath(); ctx.moveTo(1186, y + h); ctx.lineTo(1186, 493); ctx.stroke();
+    rr(x, y, w, h, 10); ctx.fillStyle = 'rgba(14,22,40,.95)'; ctx.fill(); ctx.stroke();
+    ctx.fillStyle = granted ? '#4dff9e' : '#ff3b5c'; ctx.beginPath(); ctx.arc(x + 18, y + 20, 5, 0, TAU); ctx.fill();
+    txt(granted ? 'Vía libre: permiso concedido' : 'Señal en rojo en git push', x + 30, y + 20, 14, 600, '#ffffff');
+    txt(granted ? 'codex · api sigue su ruta hacia AETHER.' : 'codex · api está parado en el andén y pide permiso:', x + 14, y + 42, 12, 400, '#aab6cf');
+    rr(x + 12, y + 52, w - 24, 22, 5); ctx.fillStyle = 'rgba(255,200,61,.08)'; ctx.fill();
+    txt('$ git push --force-with-lease origin main', x + 20, y + 63.5, 11.5, 400, '#ffd57a', 'left', 'ui-monospace, Consolas, monospace');
+    const btn = (bx, label, col, on) => {
+      font(12, 600); const bw = ctx.measureText(label).width + 22;
+      rr(bx, y + 82, bw, 20, 10); ctx.fillStyle = on ? col : 'rgba(0,0,0,0)'; ctx.fill(); ctx.strokeStyle = col; ctx.lineWidth = 1.2; ctx.stroke();
+      txt(label, bx + bw / 2, y + 92.5, 12, 600, on ? '#0b1222' : col, 'center'); return bw;
+    };
+    const bw = btn(x + 12, granted ? 'Permitido' : 'Permitir', '#4dff9e', pressed);
+    if (!granted) btn(x + 20 + bw, 'Denegar', '#ff8a9c', false);
+    txt(granted ? '' : `esperando ${Math.max(0, Math.floor(tc - 20))} s`, x + w - 14, y + 92.5, 11.5, 400, '#8b98b4', 'right');
+  }
+  function loopAlert(tc, t, ha) {
+    const a = fade(tc, LOOP.t0, LOOP.t1 + .8, .6) * ha; if (a <= 0) return;
+    const lap = Math.min(LOOP.laps, Math.floor(lapsAt(clamp(tc - LOOP.t0, 0, 16))) + 1);
+    ctx.globalAlpha = a; txt('vuelta', 712, 336, 11.5, 400, '#ff9aaa', 'center');
+    ctx.save(); font(38, 700); ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+    ctx.strokeStyle = 'rgba(255,59,92,.32)'; ctx.lineWidth = 8; ctx.lineJoin = 'round'; ctx.strokeText(String(lap), 712, 366);
+    ctx.fillStyle = '#ff3b5c'; ctx.fillText(String(lap), 712, 366); ctx.restore();
+    txt('−9 % de saldo', 712, 396, 11, 400, '#ff9aaa', 'center'); txt('por vuelta', 712, 409, 11, 400, '#ff9aaa', 'center');
+    LAPT.forEach((tk) => { // a «−9 %» lifts off the train each time a lap closes
+      const age = tc - tk; if (age < 0 || age > 1.3) return;
+      const tp = trainPose(4, tk); ctx.globalAlpha = ha * (1 - age / 1.3);
+      txt('−9 %', tp.x - 22, tp.y - 26 - age * 26, 13, 700, '#ff6b84', 'center');
+    });
+    const cut = fade(tc, 48.5, LOOP.t1 + .6, .4);
+    if (cut > 0) { // AETHER reaches out and brakes the train
+      const tp = trainPose(4, tc), [hx, hy] = SN.AETHER.at;
+      ctx.globalAlpha = ha * cut; ctx.setLineDash([6, 6]); ctx.lineDashOffset = -t * 40; ctx.strokeStyle = '#ffffff'; ctx.lineWidth = 1.6;
+      ctx.beginPath(); ctx.moveTo(hx, hy); ctx.lineTo(tp.x, tp.y); ctx.stroke(); ctx.setLineDash([]);
+      ctx.strokeStyle = '#ffffff'; ctx.lineWidth = 2; ctx.beginPath(); ctx.arc(tp.x, tp.y, 16 + Math.sin(t * 10) * 2, 0, TAU); ctx.stroke();
+    }
+  }
+  const BOARDS = [
+    { x: 1352, y: 470, w: 236, h: 92, line: 'radar', st: 'Terminal Radar', i: 3, from: 44, arr: 54, ver: 57, ok: true, detail: '12 de 12 comprobaciones' },
+    { x: 588, y: 778, w: 252, h: 92, line: 'web', st: 'Terminal Web', i: 4, from: 52.5, arr: 60, ver: 63, ok: false, detail: '3 tests fallan en e2e' },
+  ];
+  function board(b, tc, t, ha) {
+    const a = smooth((tc - b.from) / .6) * ha; if (a <= 0) return;
+    const L = NET[b.line], ag = AGENTS[b.i], flash = tc >= b.ver ? Math.max(0, 1 - (tc - b.ver) / 1.6) : 0, vc = b.ok ? '#4dff9e' : '#ff3b5c';
+    ctx.globalAlpha = a; rr(b.x, b.y, b.w, b.h, 8); ctx.fillStyle = '#05080f'; ctx.fill();
+    ctx.lineWidth = 1.2 + flash * 2; ctx.strokeStyle = flash > 0 ? hex(vc, .4 + flash * .6) : 'rgba(170,190,230,.22)'; ctx.stroke();
+    ctx.fillStyle = L.col; ctx.beginPath(); ctx.arc(b.x + 16, b.y + 15, 8, 0, TAU); ctx.fill();
+    txt(L.num, b.x + 16, b.y + 15.5, 10.5, 700, '#ffffff', 'center');
+    txt(b.st, b.x + 30, b.y + 15.5, 12.5, 600, '#ffffff'); txt(clock(tc), b.x + b.w - 12, b.y + 15.5, 12, 400, '#ffc83d', 'right');
+    ctx.fillStyle = 'rgba(170,190,230,.14)'; ctx.fillRect(b.x + 10, b.y + 29, b.w - 20, 1);
+    if (tc < b.arr) {
+      txt('Próximo tren', b.x + 12, b.y + 46, 11.5, 400, '#8b98b4');
+      txt(ag.label, b.x + 12, b.y + 64, 15, 600, ag.hue);
+      txt(`llega en ${Math.ceil(b.arr - tc)} s`, b.x + b.w - 12, b.y + 64, 13, 400, '#ffc83d', 'right');
+    } else if (tc < b.ver) {
+      txt(`${ag.label} en el andén`, b.x + 12, b.y + 46, 12.5, 600, ag.hue);
+      txt('El verificador ciego revisa el trabajo' + '.'.repeat(1 + Math.floor(t * 3) % 3), b.x + 12, b.y + 66, 12, 400, '#c3cde2');
+    } else {
+      const cx = b.x + 30, cy = b.y + 61, pop = 1 + .25 * Math.max(0, 1 - (tc - b.ver) / .4);
+      ctx.save();
+      ctx.strokeStyle = hex(vc, .26 + flash * .24); ctx.lineWidth = 7 + flash * 4;
+      ctx.beginPath(); ctx.arc(cx, cy, 15 * pop, 0, TAU); ctx.stroke();
+      ctx.strokeStyle = vc; ctx.lineWidth = 3;
+      ctx.beginPath(); ctx.arc(cx, cy, 15 * pop, 0, TAU); ctx.stroke();
+      ctx.lineCap = 'round'; ctx.lineWidth = 3.4; ctx.beginPath();
+      if (b.ok) { ctx.moveTo(cx - 7 * pop, cy); ctx.lineTo(cx - 2 * pop, cy + 5 * pop); ctx.lineTo(cx + 7.5 * pop, cy - 5.5 * pop); }
+      else { ctx.moveTo(cx - 6 * pop, cy - 6 * pop); ctx.lineTo(cx + 6 * pop, cy + 6 * pop); ctx.moveTo(cx + 6 * pop, cy - 6 * pop); ctx.lineTo(cx - 6 * pop, cy + 6 * pop); }
+      ctx.stroke(); ctx.restore(); ctx.globalAlpha = a;
+      txt(ag.label, b.x + 54, b.y + 44, 11.5, 500, ag.hue);
+      txt(b.ok ? 'Verificado' : 'No supera la verificación', b.x + 54, b.y + 61, 14, 600, vc);
+      txt(b.detail, b.x + 54, b.y + 78, 11, 400, '#c3cde2');
+    }
+  }
+  PASSES.push((tc, t) => {
+    virt(); const ha = hist(tc);
+    signal(tc, t, ha); loopAlert(tc, t, ha); permissionCard(tc, t, ha);
+    BOARDS.forEach((b) => board(b, tc, t, ha));
+    const red = fade(tc, LOOP.t0, LOOP.t1, .8);
+    if (red > 0) { // screen-edge red pulse: the alert is unmistakable even at a glance
+      ctx.setTransform(DPR, 0, 0, DPR, 0, 0); ctx.globalAlpha = red * (.55 + .45 * Math.sin(t * 6));
+      const g = ctx.createRadialGradient(W / 2, H / 2, Math.min(W, H) * .42, W / 2, H / 2, Math.max(W, H) * .75);
+      g.addColorStop(0, 'rgba(255,59,92,0)'); g.addColorStop(1, 'rgba(255,59,92,.26)'); ctx.fillStyle = g; ctx.fillRect(0, 0, W, H);
+    }
+    ctx.globalAlpha = 1;
+  });
+
+  // ───────── quota = card balance. ?quota= is percent USED (as in the other prototypes); balance = 100 − used ─────────
+  const quotaAt = (tc) => {
+    if (qfix !== null) return qfix;
+    if (tc < LOOP.t0) return 8 + tc / LOOP.t0 * 23;
+    if (tc < LOOP.t1) return 31 + 9 * lapsAt(tc - LOOP.t0); // every lap of the circle costs 9 %
+    return Math.min(100, 31 + 9 * LAPN + (tc - LOOP.t1) / (CYC - LOOP.t1) * 8);
+  };
+
+  // ───────── timed lines: [-1 = AETHER | agent, from, to, text] ─────────
+  const LINES = [
+    [-1, .4, 5.6, 'Abro el servicio: cinco trenes en dos líneas. El plano se dibuja a medida que viajan.'],
+    [-1, 6, 11.2, 'claude · agent-radar abrió dos ramales: explorer y revisor.'],
+    [-1, 11.6, 17.6, 'codex · api manda sus tests por un ramal; vuelven a unirse en git push.'],
+    [-1, 20.3, 26.6, 'Señal en rojo en git push: codex · api espera tu permiso.'],
+    [-1, 27, 33.3, 'Ese tren no sale del andén hasta que decidas. Los demás siguen circulando.'],
+    [-1, 33.7, 36.1, 'Permiso concedido. Vía libre.'],
+    [-1, 36.4, 42.6, 'Alerta roja: agy · tests entró en la línea circular y no sale.'],
+    [-1, 43, 48.4, 'Cada vuelta cuesta un 9 % del saldo de la tarjeta.'],
+    [-1, 48.6, 53.6, 'Corto la circular. agy · tests vuelve a su línea.'],
+    [-1, 54, 59.6, 'gentle shell llegó a Terminal Radar. El verificador ciego da el visto bueno.'],
+    [-1, 60, 62.9, 'agy · tests entra en Terminal Web…'],
+    [-1, 63.2, 70.2, 'Veredicto ✗: tres tests fallan. El detalle queda en el panel del andén.'],
+    [-1, 71, 77.8, 'Tarde tranquila. El saldo llega hasta el cierre.'],
+    [-1, 78.5, 88.4, 'Cierre de servicio. Este es el metro de lo que hiciste hoy.'],
+    [1, 22, 27.6, '¿me das paso?'], [2, 21, 26.4, 'sigo aparcado'], [4, 44, 48.3, 'una vuelta más y pasa…'], [0, 30, 33.5, 'aether.js, otra vez'],
+  ];
+  UI.push((tc) => { // agent speech bubbles, on the map
+    virt(); const ha = hist(tc);
+    LINES.forEach(([i, a0, a1, s]) => {
+      if (i < 0) return; const al = fade(tc, a0, a1, .35) * ha; if (al <= 0) return;
+      const tp = trainPose(i, tc); font(12, 500); const w = ctx.measureText(s).width + 16, x = tp.x + 18, y = tp.y - 66;
+      ctx.globalAlpha = al; rr(x, y, w, 20, 10); ctx.fillStyle = '#eef3f8'; ctx.fill();
+      ctx.beginPath(); ctx.moveTo(x + 8, y + 19); ctx.lineTo(x + 2, y + 27); ctx.lineTo(x + 16, y + 19); ctx.fill();
+      txt(s, x + 8, y + 10.5, 12, 500, '#0d1626');
+    });
+    ctx.globalAlpha = 1;
+  });
+
+  // ───────── DOM chrome: chip counters, legend, transit card, AETHER caption, alert banner, end-of-day sheet ─────────
+  const $ = (id) => document.getElementById(id);
+  const setT = (el, s) => { if (el._t !== s) { el._t = s; el.textContent = s; } };
+  const setH = (el, s) => { if (el._h !== s) { el._h = s; el.innerHTML = s; } };
+  const svg = (inner) => `<svg width="22" height="14" viewBox="0 0 22 14" aria-hidden="true">${inner}</svg>`;
+  $('legend').innerHTML =
+    '<h4>Líneas = proyectos</h4>' +
+    ['radar', 'web', 'circ'].map((k) => `<div class="row"><span class="ln" style="background:${NET[k].col}"></span><span class="lbl">${k === 'circ' ? 'Circular' : 'Línea ' + NET[k].num + ' · ' + NET[k].name}</span><span style="color:var(--muted)">${NET[k].proj}</span></div>`).join('') +
+    '<hr><h4>Trenes = agentes</h4>' +
+    AGENTS.map((a, i) => `<div class="row"><span class="tr" style="background:${a.hue}"></span><span class="lbl">${a.label}</span><span class="st" id="st${i}"></span></div>`).join('') +
+    '<hr><div class="sym">' +
+    `<span>${svg('<rect x="1" y="5" width="20" height="4" rx="2" fill="#7a6cff"/><rect x="9" y="0" width="4" height="7" fill="#7a6cff"/>')} archivo</span>` +
+    `<span>${svg('<rect x="1" y="5" width="20" height="4" rx="2" fill="#7a6cff"/><circle cx="11" cy="7" r="4.6" fill="#0d1626" stroke="#eef3f8" stroke-width="2"/>')} transbordo</span>` +
+    `<span>${svg('<rect x="1" y="4.5" width="20" height="5" rx="2.5" fill="#7a6cff"/><rect x="2" y="6.4" width="18" height="1.2" fill="#0d1626"/>')} ramal</span></div>` +
+    '<div id="hint">H oculta la interfaz · Q cambia la cuota</div>';
+  $('card').innerHTML =
+    `<div class="band"><i style="background:${NET.radar.col}"></i><i style="background:${NET.web.col}"></i><i style="background:${NET.circ.col}"></i></div>` +
+    '<div class="chipc"></div><div class="who"><b>Tarjeta AETHER</b>abono de cuota mensual</div>' +
+    '<div class="bal"><span id="balv">92</span><small>% de saldo</small></div>' +
+    '<div class="segs">' + '<i></i>'.repeat(20) + '</div><div class="foot"><span id="used"></span><span id="rate"></span></div>';
+  const segs = [...$('card').querySelectorAll('.segs i')];
+  const busiest = STATIONS.reduce((m, s) => (s.pips.length > m.pips.length ? s : m), STATIONS[0]);
+  UI.push((tc) => {
+    const q = quotaAt(tc), bal = Math.round(100 - q), iv = ridden(tc), loop = tc >= LOOP.t0 && tc < LOOP.t1;
+    let len = 0; for (const k in iv) iv[k].forEach(([lo, hi]) => { len += Math.max(0, hi - lo); });
+    BR.forEach((b) => { if (tc >= b.s.t0) len += b.rev ? b.p.L - subD(b, tc) : subD(b, tc); });
+    const seen = STATIONS.filter((s) => s.visit <= tc).length + BR.reduce((n, b) => n + b.sts.filter((s) => s.visit <= tc).length, 0);
+    setT($('clock'), clock(tc)); setT($('cnt'), `${seen} de ${TOTAL_ST} estaciones`); setT($('km'), `${(len * .005).toFixed(1).replace('.', ',')} km de vía`);
+    AGENTS.forEach((a, i) => { const [n, c] = stInfo(stateAt(i, tc)), el = $('st' + i); setT(el, n); if (el._c !== c) { el._c = c; el.style.background = c; } });
+    setT($('balv'), String(bal)); setT($('used'), `usado ${Math.round(q)} %`);
+    setT($('rate'), q >= 100 ? 'sin saldo' : loop ? '−9 % por vuelta' : bal < 25 ? 'saldo bajo' : 'consumo normal');
+    $('rate').style.color = q >= 100 || loop ? '#ff6b84' : bal < 25 ? '#ffc83d' : '';
+    const col = bal <= 12 ? '#ff3b5c' : bal <= 30 ? '#ffc83d' : '#9fe6ff', lit = Math.round(bal / 5);
+    segs.forEach((s, k) => { const c = k < lit ? col : ''; if (s._c !== c) { s._c = c; s.style.background = c; } });
+    $('card').className = 'panel' + (q >= 100 || loop ? ' crit' : bal <= 30 ? ' low' : '');
+    // AETHER's voice
+    const line = LINES.find(([i, a0, a1]) => i < 0 && tc >= a0 && tc <= a1);
+    if (line) setT($('sayt'), line[3]); $('say').style.opacity = line ? fade(tc, line[1], line[2], .35) * .96 : 0;
+    // alert banner
+    const lap = Math.min(LOOP.laps, Math.floor(lapsAt(clamp(tc - LOOP.t0, 0, 16))) + 1);
+    let msg = '', tone = 'red';
+    if (q >= 100) msg = '<b>Saldo agotado.</b> AETHER detiene los trenes hasta que recargues la tarjeta.';
+    else if (loop) msg = `<b>Alerta roja</b>&nbsp; agy · tests da vueltas en la línea circular: vuelta ${lap}, −9 % de saldo cada una.`;
+    else if (tc >= 20 && tc < 33.6) { msg = '<b>Señal en rojo</b>&nbsp; codex · api espera tu permiso en el andén de git push.'; tone = 'amber'; }
+    else if (tc >= 57 && tc < 61) { msg = '<b>✓ Verificado</b>&nbsp; gentle shell llegó a Terminal Radar y pasa la verificación.'; tone = 'green'; }
+    else if (tc >= 63 && tc < 68) msg = '<b>✗ No supera la verificación</b>&nbsp; agy · tests llegó a Terminal Web con 3 tests en rojo.';
+    const al = $('alert'); if (msg) setH(al, msg); al.style.opacity = msg ? 1 : 0;
+    if (al._tone !== tone) {
+      al._tone = tone; const c = { red: ['rgba(255,59,92,.75)', 'rgba(70,8,20,.9)'], amber: ['rgba(255,200,61,.75)', 'rgba(60,40,6,.9)'], green: ['rgba(77,255,158,.7)', 'rgba(6,48,30,.9)'] }[tone];
+      al.style.borderColor = c[0]; al.style.background = c[1];
+    }
+    // end of day: «el metro de lo que hiciste hoy»
+    const sm = $('summary'), show = tc >= 79 && tc < 88.6;
+    if (show && !sm._done) {
+      sm._done = true;
+      const day = new Date().toLocaleDateString('es', { weekday: 'long', day: 'numeric', month: 'long' });
+      sm.innerHTML = `<h3>El metro de lo que hiciste hoy</h3><p>${day}, de 08:00 a 20:00</p><dl>` +
+        `<dt>Estaciones</dt><dd>${seen} archivos y herramientas</dd>` +
+        `<dt>Vía tendida</dt><dd>${(len * .005).toFixed(1).replace('.', ',')} km en dos líneas y la circular</dd>` +
+        `<dt>Ramales</dt><dd>${SUBS.length} subagentes: ${SUBS.map((s) => s.name).join(', ')}</dd>` +
+        `<dt>Más concurrida</dt><dd>${busiest.n}, ${busiest.pips.length} trenes</dd>` +
+        `<dt>Vueltas de más</dt><dd>${LOOP.laps} en la circular, −${LOOP.laps * 9} % de saldo</dd>` +
+        `<dt>Esperas</dt><dd>codex · api, 14 s en señal roja</dd>` +
+        `<dt>Veredictos</dt><dd><span style="color:#4dff9e">✓</span> gentle shell &nbsp; <span style="color:#ff3b5c">✗</span> agy · tests</dd></dl>`;
+    }
+    if (!show) sm._done = false;
+    sm.classList.toggle('show', show);
+  });
+
+  // ───────── boot ─────────
+  const bar = document.getElementById('bar');
+  let t0 = performance.now();
+  const JUMPS = [['Desde el inicio', 0], ['Ramales', 1.2], ['Señal roja', 19.5], ['Circular', 35.5], ['Veredicto ✓', 53.5], ['Veredicto ✗', 59.5], ['Fin del día', 78]];
+  JUMPS.forEach(([label, at]) => {
+    const b = document.createElement('button'); b.textContent = label;
+    b.onclick = () => { off = at - (performance.now() - t0) / 1000 * SPEED; };
+    bar.appendChild(b);
+  });
+  addEventListener('keydown', (e) => {
+    if (e.key === 'h' || e.key === 'H') document.body.classList.toggle('clean');
+    if (e.key === 'q' || e.key === 'Q') { const o = [null, 50, 80, 100], i = o.indexOf(qfix); qfix = o[(i + 1) % o.length]; }
+  });
+  function resize() {
+    DPR = Math.min(window.devicePixelRatio || 1, 1.5);
+    W = innerWidth; H = innerHeight; cv.width = Math.floor(W * DPR); cv.height = Math.floor(H * DPR);
+    S = Math.min(W / VW, H / VH); OX = (W - VW * S) / 2; OY = (H - VH * S) / 2;
+    INITS.forEach((f) => f());
+  }
+  addEventListener('resize', resize);
+  resize();
+  let lastMs = t0, lastDrawMs = 0, lastInteractMs = 0, rafId = 0, focused = document.hasFocus(), hiddenAt = 0;
+  const markInteract = () => { lastInteractMs = performance.now(); };
+  ['mousemove', 'pointerdown', 'keydown', 'click'].forEach((ev) => addEventListener(ev, markInteract, { passive: true }));
+  addEventListener('focus', () => { focused = true; markInteract(); });
+  addEventListener('blur', () => { focused = false; });
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden) {
+      if (!hiddenAt) hiddenAt = performance.now();
+      if (rafId) { cancelAnimationFrame(rafId); rafId = 0; }
+    } else {
+      const now = performance.now();
+      if (hiddenAt) { t0 += now - hiddenAt; hiddenAt = 0; }
+      lastMs = now;
+      lastDrawMs = 0;
+      if (!rafId) rafId = requestAnimationFrame(frame);
+    }
+  });
+  function frame(now) {
+    if (document.hidden) { if (!hiddenAt) hiddenAt = now; rafId = 0; return; }
+    rafId = requestAnimationFrame(frame);
+    const active60 = !REDUCED && (now - lastInteractMs < 2000);
+    const minInterval = !focused ? 66 : active60 ? 15 : 32;
+    if (now - lastDrawMs < minInterval) return;
+    lastDrawMs = now;
+    if (now - lastMs > 140) t0 += (now - lastMs) - 33;
+    lastMs = now;
+    const t = (now - t0) / 1000 * SPEED + off, tc = ((t % CYC) + CYC) % CYC;
+    ctx.globalAlpha = 1; ctx.globalCompositeOperation = 'source-over';
+    PASSES.forEach((f) => f(tc, t));
+    UI.forEach((f) => f(tc, t));
+  }
+  rafId = requestAnimationFrame(frame);
+})();
+</script>
+</body>
+</html>

@@ -85,6 +85,20 @@
   <script>
     // Every design prototype under scripts/. `id` is the URL hash and the key for the stored verdict.
     const DESIGNS = [
+      { group: 'Copias optimizadas (CPU/RAM · .opt.html)', id: 'aeropuerto-opt', n: 1, emo: '⚡✈️', name: 'Torre de control · Aeropuerto (OPT)', tone: 'optimizado · DPR≤1.5 · 0 shadowBlur · FPS adaptativo', file: 'aether-design-aeropuerto.opt.html' },
+      { group: 'Copias optimizadas (CPU/RAM · .opt.html)', id: 'metro-opt', n: 2, emo: '⚡🚇', name: 'Mapa de metro vivo (OPT)', tone: 'optimizado · DPR≤1.5 · 0 shadowBlur · FPS adaptativo', file: 'aether-design-metro.opt.html' },
+      { group: 'Copias optimizadas (CPU/RAM · .opt.html)', id: 'koi-opt', n: 3, emo: '⚡🎏', name: 'Jardín zen con koi (OPT)', tone: 'optimizado · grava precalculada · 0 shadowBlur · FPS adaptativo', file: 'aether-design-koi.opt.html' },
+      { group: 'Copias optimizadas (CPU/RAM · .opt.html)', id: 'relojeria-opt', n: 4, emo: '⚡⚙️', name: 'Relojería steampunk (OPT)', tone: 'optimizado · ejes y brillos cacheados · 0 shadowBlur · FPS adaptativo', file: 'aether-design-relojeria.opt.html' },
+      { group: 'Copias optimizadas (CPU/RAM · .opt.html)', id: 'mission-control-opt', n: 5, emo: '⚡🛰️', name: 'Mission Control de los 60 (OPT)', tone: 'optimizado · DPR≤1.5 · 0 shadowBlur · FPS adaptativo', file: 'aether-design-mission-control.opt.html' },
+      { group: 'Copias optimizadas (CPU/RAM · .opt.html)', id: 'popup-opt', n: 6, emo: '⚡📖', name: 'Libro pop-up de papel (OPT)', tone: 'optimizado · DPR≤1.5 · 0 shadowBlur · FPS adaptativo', file: 'aether-design-popup.opt.html' },
+      { group: 'Copias optimizadas (CPU/RAM · .opt.html)', id: 'sintetizador-opt', n: 7, emo: '⚡🎛️', name: 'Sintetizador modular (OPT)', tone: 'optimizado · viñeta cacheada · 0 shadowBlur · FPS adaptativo', file: 'aether-design-sintetizador.opt.html' },
+      { group: 'Copias optimizadas (CPU/RAM · .opt.html)', id: 'cocina-opt', n: 8, emo: '⚡🍳', name: 'La Cocina de AETHER (OPT)', tone: 'optimizado · DPR≤1.5 · FPS adaptativo + pausa oculta', file: 'aether-design-cocina.opt.html' },
+      { group: 'Copias optimizadas (CPU/RAM · .opt.html)', id: 'solarpunk-opt', n: 9, emo: '⚡🌞', name: 'Ciudad solarpunk de día (OPT)', tone: 'optimizado · halos cacheados · 0 shadowBlur · FPS adaptativo', file: 'aether-design-solarpunk.opt.html' },
+      { group: 'Copias optimizadas (CPU/RAM · .opt.html)', id: 'noir-opt', n: 10, emo: '⚡🕵️', name: 'Tablero de detective noir (OPT)', tone: 'optimizado · reloj/lámpara en offscreen · FPS adaptativo', file: 'aether-design-noir.opt.html' },
+      { group: 'Copias optimizadas (CPU/RAM · .opt.html)', id: 'arcana-opt', n: 11, emo: '⚡📜', name: 'Biblioteca arcana (OPT)', tone: 'optimizado · textos y haces cacheados · FPS adaptativo', file: 'aether-design-arcana.opt.html' },
+      { group: 'Copias optimizadas (CPU/RAM · .opt.html)', id: 'pronostico-opt', n: 12, emo: '⚡📺', name: 'El pronóstico de AETHER (OPT)', tone: 'optimizado · isobaras Path2D + nubes cacheadas · FPS adaptativo', file: 'aether-design-pronostico.opt.html' },
+      { group: 'Copias optimizadas (CPU/RAM · .opt.html)', id: 'cybercode-opt', emo: '⚡💻', name: 'Cyber Terminal & Escudo Sentinel (OPT)', tone: 'optimizado · escudo pre-renderizado · FPS adaptativo', file: 'aether-design-cybercode.opt.html' },
+      { group: 'Copias optimizadas (CPU/RAM · .opt.html)', id: 'christmas-opt', emo: '⚡🎅', name: 'Aether Pascuero & Familia (OPT)', tone: 'optimizado · fondo y sprites cacheados · FPS adaptativo', file: 'aether-design-christmas.opt.html' },
       { group: 'Ideas nuevas', id: 'aeropuerto', n: 1, emo: '✈️', name: 'Torre de control · Aeropuerto', tone: 'v2 · más 3D y claridad · elegante · humor de megafonía', file: 'aether-design-aeropuerto.html' },
       { group: 'Ideas nuevas', id: 'metro', n: 2, emo: '🚇', name: 'Mapa de metro vivo', tone: 'minimalista · la más legible', file: 'aether-design-metro.html' },
       { group: 'Ideas nuevas', id: 'koi', n: 3, emo: '🎏', name: 'Jardín zen con koi', tone: 'v2 · jardín alrededor · calma · noche · cerezos', file: 'aether-design-koi.html' },

@@ -1,0 +1,1463 @@
+<!doctype html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>AETHER · Libro desplegable</title>
+<style>
+  :root { --serif: "Palatino Linotype", "Book Antiqua", Palatino, Georgia, serif; }
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #1b130d; }
+  canvas { position: fixed; inset: 0; width: 100vw; height: 100vh; display: block; touch-action: none; }
+  #ui { transition: opacity .25s; }
+  body.clean #ui { opacity: 0; pointer-events: none; }
+  /* A paper label with a perforated (die-cut) left edge */
+  #chip { position: fixed; left: 14px; top: 11px; z-index: 2; display: flex; align-items: baseline; gap: 9px; padding: 5px 13px 6px 14px;
+    background: #efe6d1; color: #3b2a1c; font: italic 13px/1.2 var(--serif); transform: rotate(-.8deg);
+    -webkit-mask: radial-gradient(circle 3px at 0 50%, #0000 96%, #000) 0 0 / 100% 9px;
+            mask: radial-gradient(circle 3px at 0 50%, #0000 96%, #000) 0 0 / 100% 9px;
+    filter: drop-shadow(0 3px 5px rgba(0,0,0,.55)); }
+  #chip b { font-style: normal; font-weight: 600; font-size: 14px; }
+  #chip span { opacity: .7; }
+  /* A strip of washi tape holding the title label (outside the chip, whose mask would clip it) */
+  #tape { position: fixed; left: 2px; top: 3px; z-index: 3; width: 46px; height: 15px; transform: rotate(-31deg); pointer-events: none; opacity: .86;
+    background: repeating-linear-gradient(-45deg, rgba(255,255,255,.42) 0 3px, rgba(255,255,255,0) 3px 7px), linear-gradient(#e7a4a0, #df9792);
+    -webkit-mask: linear-gradient(90deg, #0000 0 2px, #000 2px calc(100% - 2px), #0000 calc(100% - 2px)), repeating-linear-gradient(0deg, #000 0 2px, #0000 2px 4px);
+            mask: linear-gradient(90deg, #0000 0 2px, #000 2px calc(100% - 2px), #0000 calc(100% - 2px)), repeating-linear-gradient(0deg, #000 0 2px, #0000 2px 4px);
+    box-shadow: 0 1px 2px rgba(0,0,0,.25); }
+  /* Jump buttons as small paper index tabs */
+  #bar { position: fixed; right: 12px; top: 9px; z-index: 2; display: flex; gap: 3px; flex-wrap: wrap; justify-content: flex-end; max-width: calc(100vw - 300px); }
+  #bar button { font: 12px/1 var(--serif); color: #33251a; background: #e8ddc6; border: 0; border-radius: 7px 7px 2px 2px; padding: 5px 9px 6px; cursor: pointer;
+    box-shadow: 0 2px 4px rgba(0,0,0,.45), inset 0 -2px 0 rgba(0,0,0,.08); transition: transform .15s; }
+  #bar button:nth-child(5n+2) { background: #d8e5d2; }
+  #bar button:nth-child(5n+3) { background: #f0d9a8; }
+  #bar button:nth-child(5n+4) { background: #d5e1ef; }
+  #bar button:nth-child(5n+5) { background: #efd3cf; }
+  #bar button:hover { transform: translateY(-2px); }
+  #bar button:focus-visible { outline: 2px solid #f2c14e; outline-offset: 2px; }
+  #hint { position: fixed; left: 14px; bottom: 9px; z-index: 2; font: italic 11px var(--serif); color: #d7c3a3; opacity: .62; }
+  @media (max-width: 860px) { #hint { display: none; } #chip span { display: none; } #bar { max-width: calc(100vw - 170px); } }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<div id="ui">
+  <div id="chip"><b>Libro desplegable</b><span>AETHER en papel recortado</span></div>
+  <i id="tape"></i>
+  <div id="bar"></div>
+  <div id="hint">Arrastra las lengüetas del libro · clic en el sobre para firmar · clic en una grulla para saludarla · H oculta la interfaz · Q fija la cuota</div>
+</div>
+<script>
+(() => {
+  'use strict';
+  const cv = document.getElementById('c'), ctx = cv.getContext('2d', { alpha: false });
+  const DPR = Math.min(window.devicePixelRatio || 1, 1.5);
+  const TAU = Math.PI * 2, HP = Math.PI / 2;
+
+  // ───────── small math kit ─────────
+  let seed = 11;
+  const rnd = () => (seed = (seed * 16807) % 2147483647) / 2147483647;
+  const RR = (a, b) => a + rnd() * (b - a);
+  const clamp = (v, a, b) => Math.min(b, Math.max(a, v));
+  const mix = (a, b, t) => a + (b - a) * t;
+  const smooth = (x) => { x = clamp(x, 0, 1); return x * x * (3 - 2 * x); };
+  const ease = (x) => { x = clamp(x, 0, 1); return x < .5 ? 4 * x * x * x : 1 - Math.pow(-2 * x + 2, 3) / 2; };
+  const easeOut = (x) => { x = clamp(x, 0, 1); return 1 - Math.pow(1 - x, 3); };
+  const easeIn = (x) => { x = clamp(x, 0, 1); return x * x * x; };
+  const backOut = (x) => { x = clamp(x, 0, 1); return 1 + 2.7 * Math.pow(x - 1, 3) + 1.7 * Math.pow(x - 1, 2); };
+  const fade = (tc, a, b, e = .4) => (tc < a || tc > b ? 0 : Math.min(1, (tc - a) / e, (b - tc) / e));
+  const hash = (n) => { const x = Math.sin(n * 127.1 + 311.7) * 43758.5453; return x - Math.floor(x); };
+  const wrapPi = (a) => Math.atan2(Math.sin(a), Math.cos(a));
+  const lerpA = (a, b, t) => a + wrapPi(b - a) * t;
+  const add = (a, b) => [a[0] + b[0], a[1] + b[1], a[2] + b[2]];
+  const sub = (a, b) => [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+  const mul = (a, k) => [a[0] * k, a[1] * k, a[2] * k];
+  const dot = (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+  const cross = (a, b) => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+  const norm = (a) => { const l = Math.hypot(a[0], a[1], a[2]); return l > 1e-9 ? [a[0] / l, a[1] / l, a[2] / l] : [0, 0, 1]; };
+  const lerp3 = (a, b, t) => [mix(a[0], b[0], t), mix(a[1], b[1], t), mix(a[2], b[2], t)];
+  const hex = (h) => { const n = parseInt(h.slice(1), 16); return [n >> 16 & 255, n >> 8 & 255, n & 255]; };
+  const rgb = (c, a) => (a === undefined ? `rgb(${c[0] | 0},${c[1] | 0},${c[2] | 0})` : `rgba(${c[0] | 0},${c[1] | 0},${c[2] | 0},${a})`);
+  // Lamp-lit paper: k scales the colour; lit faces warm up a little, faces in shade cool down.
+  const lit = (c, k, w = 0) => [clamp(c[0] * k + 16 * w, 0, 255), clamp(c[1] * k + 8 * w, 0, 255), clamp(c[2] * k - 5 * w + 6 * (1 - w), 0, 255)];
+  const mixc = (a, b, t) => [mix(a[0], b[0], t), mix(a[1], b[1], t), mix(a[2], b[2], t)];
+  const cap = (s) => s.charAt(0) + s.slice(1).toLowerCase();
+
+  const SERIF = '"Palatino Linotype", "Book Antiqua", Palatino, Georgia, serif';
+  const HAND = '"Segoe Print", "Ink Free", "Bradley Hand", "Comic Sans MS", cursive';
+  const COND = 'Bahnschrift, "Arial Narrow", "Segoe UI", sans-serif';
+  const MONO = 'Consolas, "Cascadia Mono", "Courier New", monospace';
+
+  // ───────── the mock fleet (shared by every AETHER prototype) ─────────
+  const AGENTS = [
+    { project: 'radar', label: 'claude · agent-radar', hue: '#7dd3fc', state: 'active'   },
+    { project: 'radar', label: 'codex · api',          hue: '#86efac', state: 'waiting'  },
+    { project: 'web',   label: 'opencode · docs',      hue: '#fcd34d', state: 'idle'     },
+    { project: 'radar', label: 'gentle shell',         hue: '#f9a8d4', state: 'finished' },
+    { project: 'web',   label: 'agy · tests',          hue: '#fca5a5', state: 'failed'   },
+  ];
+  const ST = { active: ['TRABAJANDO', '#4dff9e'], waiting: ['ESPERANDO', '#ffc83d'], idle: ['INACTIVO', '#8a93b8'], finished: ['LISTO', '#5ee6ff'], failed: ['FALLO', '#ff3b5c'] };
+  const SUBS = [{ p: 0, name: 'explorer', t0: 1.5, t1: 11 }, { p: 0, name: 'revisor', t0: 4, t1: 14 }, { p: 1, name: 'tests', t0: 8, t1: 17 }];
+  const AG_RGB = AGENTS.map((a) => hex(a.hue));
+  const SIDE = AGENTS.map((a) => (a.project === 'web' ? 1 : -1)); // radar lives on the left page, web on the right
+
+  // ───────── scripted cycle (80 s): everything happens in the same order, every time ─────────
+  //  0.0–2.2  (on load only) the book opens and every pop-up rises from the page
+  //  1.5–17   sub-cranes fold out of their mother's wings, fly, return and fold back in (SUBS)
+  // 18–30     (a) codex · api hangs still holding a sealed envelope: it needs your signature
+  // 33–48.5   (b) red alert: agy · tests turns into a pinwheel, loops and tears pages out of the book
+  // 52–66     (c) gentle shell ✓ and agy · tests ✗ finish; the blind verifier inks its stamp
+  // 67–80     only a few pages left; the quota renews and fresh pages drop back into the book
+  const CYC = 80, PAGES = 120;
+  const QS = new URLSearchParams(location.search);
+  let qfix = QS.has('quota') ? clamp(+QS.get('quota') || 0, 0, 100) : null;
+  let off = QS.has('at') ? (+QS.get('at') || 0) : 0;
+  const skipIntro = QS.has('at') || QS.get('intro') === '0';
+  const RM = !!(window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches);
+  const SPEED = RM ? .55 : 1; // reduced motion slows the whole book down instead of switching it off
+
+  // Quota used (%). The book has 120 pages: what is left of the quota is what is left of the book.
+  const quotaAuto = (tc) => {
+    if (tc < 33) return 15 + tc / 33 * 23;
+    if (tc < 45) return 38 + Math.pow((tc - 33) / 12, 1.6) * 46;
+    if (tc < 74) return 84 + (tc - 45) / 29 * 12;
+    if (tc < 79) return 96 - smooth((tc - 74) / 5) * 81;
+    return 15;
+  };
+  const quotaAt = (tc) => (qfix !== null ? qfix : quotaAuto(tc));
+
+  // Loose sheets: torn out during the loop, dropped back in when the quota renews.
+  const FLIPS = [];
+  for (let t = 34; t < 45;) { FLIPS.push({ t, d: .95, dir: 1 }); t += mix(1.05, .26, (t - 34) / 11); }
+  for (let t = 74.4; t < 78.6; t += .2) FLIPS.push({ t, d: .75, dir: -1 });
+
+  // Speech: [agent, from, to, text] in cut-paper bubbles; AETHER narrates on the slip at the bottom.
+  const LINES = [
+    [2, 1, 7, 'zzz…'], [0, 2.4, 7, 'pliego dos grullitas y sigo'], [1, 20, 25.6, '¿me firmas? es solo un push…'],
+    [4, 37, 42, '¡una vuelta más y lo arreglo!'], [4, 48.8, 52.4, 'fue el viento, lo juro'],
+    [3, 56.6, 60, 'con sello y todo'], [4, 63.8, 67.4, 'mañana lo intento otra vez'],
+    [2, 64.5, 69, '¿ya es mañana?'], [0, 70, 74.5, '¿y si escribimos con letra pequeña?'],
+  ];
+  const NARR = [
+    [0, 5.5, 'Abro el libro de esta noche: cinco grullas y dos casitas.'],
+    [5.5, 11.5, 'Claude pliega dos grullitas desde sus alas: una explora y la otra revisa.'],
+    [11.5, 17.6, 'Codex manda a su grullita a correr los tests. Al terminar, vuelven a su ala.'],
+    [17.6, 27.2, 'Codex se quedó quieto con un sobre lacrado. Necesita tu firma.'],
+    [27.2, 32.6, 'Firmado. Le entrego el sobre y Codex vuelve a volar.'],
+    [32.6, 39.6, 'Alerta roja: agy · tests se convirtió en molinillo y arranca páginas.'],
+    [39.6, 44.8, 'Más de cincuenta páginas en doce segundos. Esto es un bucle.'],
+    [44.8, 51.4, 'Lo detuve. Vuelve a ser grulla, un poco mareada.'],
+    [51.4, 58.6, 'Gentle shell terminó. El verificador a ciegas pone su sello: verificado.'],
+    [58.6, 66.4, 'Agy · tests también terminó. El sello dice que no pasa.'],
+    [66.4, 74, 'Nos quedan pocas páginas. Mañana estrenamos libro.'],
+    [74, 80, 'Cuota renovada: el libro vuelve a empezar.'],
+  ];
+
+  // ───────── scene layout, in the flat-book frame ─────────
+  // x ∈ [-1, 1] across the spread (gutter at 0), y ∈ [-.68, .68] from the front edge to the head, z up from the page.
+  const PW = 1, PD = .68, BD = .045, KA = 500; // KA: art units per scene unit for everything printed on paper
+  const PROJ = {
+    radar: { side: -1, name: 'radar', wall: hex('#d6e6ee'), roof: hex('#3f6f9f'), thread: '#97ccf2',
+      houses: [{ x: -.58, y: .14, a: .24, b: .17, h: .17, r: .1, main: true }, { x: -.84, y: -.1, a: .15, b: .12, h: .11, r: .07 }, { x: -.3, y: -.12, a: .12, b: .1, h: .09, r: .06 }] },
+    web: { side: 1, name: 'web', wall: hex('#f1ddb3'), roof: hex('#b4573b'), thread: '#f2b46c',
+      houses: [{ x: .58, y: .14, a: .24, b: .17, h: .17, r: .1, main: true }, { x: .84, y: -.1, a: .15, b: .12, h: .11, r: .07 }] },
+  };
+  const TREES = [[-.93, .36, 0, .17], [-.74, .5, 1, .13], [-.15, -.3, 0, .1], [.93, .36, 1, .16], [.72, .5, 0, .15], [.17, -.33, 1, .1]];
+  const CLOUDS = [[-.66, .44, .74, 1], [.64, .42, .7, -1]];
+  const cloudSlide = (n, tc) => .055 * Math.sin(TAU * 2 * tc / CYC + n * 2.4); // clouds ride their wire along a cut slot (2 trips per cycle)
+  const FLY = [
+    { c: [-.56, -.2], r: [.21, .1], z: .46, n: 6, dir: 1, ph: 0 },
+    { c: [-.32, .05], r: [.15, .1], z: .56, n: 5, dir: -1, ph: 1.7 },
+    null, // opencode · docs sleeps on a roof
+    { c: [-.76, .3], r: [.14, .08], z: .62, n: 4, dir: 1, ph: 3.1 },
+    { c: [.44, -.15], r: [.22, .1], z: .48, n: 6, dir: 1, ph: 4.4 },
+  ];
+  const SUBX = { explorer: [-.25, -.15, -.16], revisor: [.19, .12, .06], tests: [.21, -.2, -.15] };
+  const HUB = [.4, -.3, .37];                       // pinwheel hub during the loop
+  const AY = .3, ZC = .51, AR = { sun: .36, lace: .27, vol: .185, iris: .07, plate: .165 }; // AETHER rosette
+  const WORDS = ['en calma', 'te necesita', 'alerta roja', 'veredicto', 'pocas páginas', 'sin páginas'];
+  const MOODC = ['#86d8cf', '#f4b23e', '#ff4a3d', '#5fd0a6', '#f0c36a', '#b9b2a8'].map(hex);
+  const SLIPS = [
+    { i: 3, ok: true, x: -.62, y: -.45, rot: -.12, tDrop: 53.4, tS: 54.4, name: 'gentle shell' },
+    { i: 4, ok: false, x: .42, y: -.45, rot: .1, tDrop: 60.6, tS: 61.6, name: 'agy · tests' },
+  ];
+
+  // ───────── camera ─────────
+  const EL = .74, DIST = 3.7, TGT = [0, .06, .26], TOPR = 44, BOTR = 64;
+  let C = [0, -3, 2], FW = [0, 1, 0], RT = [1, 0, 0], UP = [0, 0, 1], F = 500, CX = 0, CY = 0;
+  const LW = norm([-.42, -.55, .72]); // the desk lamp: up, to the left, a little toward you
+  function setCam(yaw, el) {
+    const ce = Math.cos(el);
+    C = [TGT[0] + DIST * Math.sin(yaw) * ce, TGT[1] - DIST * Math.cos(yaw) * ce, TGT[2] + DIST * Math.sin(el)];
+    FW = norm(sub(TGT, C)); RT = norm(cross(FW, [0, 0, 1])); UP = cross(RT, FW);
+  }
+  function P(p) { // world → [screen x, screen y, depth]
+    const d0 = p[0] - C[0], d1 = p[1] - C[1], d2 = p[2] - C[2];
+    const z = Math.max(.05, d0 * FW[0] + d1 * FW[1] + d2 * FW[2]);
+    return [CX + F * (d0 * RT[0] + d1 * RT[1] + d2 * RT[2]) / z, CY - F * (d0 * UP[0] + d1 * UP[1] + d2 * UP[2]) / z, z];
+  }
+  // Pages hinge on the gutter: phi tilts both pages up into a V (0 = fully open).
+  let phi = 0, tL = .02, tR = .04, tM = .03;
+  function Wf(p, s) {
+    if (!s || !phi) return [p[0], p[1], p[2]];
+    const c = Math.cos(phi), n = Math.sin(phi);
+    return [p[0] * c - s * p[2] * n, p[1], s * p[0] * n + p[2] * c];
+  }
+  const W3 = (p, s) => Wf([p[0], p[1], p[2] + (s > 0 ? tR : s < 0 ? tL : tM)], s); // on top of that page's stack
+  const PJ = (p, s) => P(W3(p, s));
+  const shp = (p) => { const k = p[2] / LW[2]; return [p[0] - LW[0] * k, p[1] - LW[1] * k, 0]; }; // shadow on the page
+  const shv = (v) => { const k = v[2] / LW[2]; return [v[0] - LW[0] * k, v[1] - LW[1] * k, 0]; };
+
+  // ───────── canvases and textures ─────────
+  let W = 0, H = 0, deskC = null, grainC = null, grainPat = null, shCan = null, shAir = null, stampOK = null, stampKO = null, envSig = [];
+  const SHS = .5;
+  const DMX = typeof DOMMatrix === 'function' ? new DOMMatrix() : null;
+  const mkCanvas = (w, h) => { const c = document.createElement('canvas'); c.width = Math.max(1, Math.ceil(w)); c.height = Math.max(1, Math.ceil(h)); return c; };
+  function rrect(g, x, y, w, h, r) { g.moveTo(x + r, y); g.arcTo(x + w, y, x + w, y + h, r); g.arcTo(x + w, y + h, x, y + h, r); g.arcTo(x, y + h, x, y, r); g.arcTo(x, y, x + w, y, r); g.closePath(); }
+  function poly(g, pts) { g.beginPath(); g.moveTo(pts[0][0], pts[0][1]); for (let i = 1; i < pts.length; i++) g.lineTo(pts[i][0], pts[i][1]); g.closePath(); }
+
+  // Cardstock thickness: the cut wall of a die-cut piece shows as a darker rim, about 1.5 screen px down and to the right.
+  // EDGE is that offset expressed in the local art units of whatever card is being drawn (set by setEdge).
+  const EDGE_PX = [1.05, 1.45], EDGE = [0, 0];
+  function setEdge(X) {
+    const det = X.a * X.d - X.b * X.c;
+    let u = (X.d * EDGE_PX[0] - X.c * EDGE_PX[1]) / det, v = (-X.b * EDGE_PX[0] + X.a * EDGE_PX[1]) / det;
+    const l = Math.hypot(u, v);
+    if (!isFinite(l)) u = v = 0; else if (l > 8) { u *= 8 / l; v *= 8 / l; } // nearly edge-on cards: keep the rim thin
+    EDGE[0] = u; EDGE[1] = v;
+  }
+  function cutEdge(build, col, rule) {
+    ctx.save(); ctx.shadowColor = 'transparent'; ctx.translate(EDGE[0], EDGE[1]); ctx.beginPath(); build(); ctx.fillStyle = col; ctx.fill(rule || 'nonzero'); ctx.restore();
+  }
+  // Screen direction in which flat pieces lying on the page cast their shadow (follows the desk lamp; updated per frame).
+  const SHD = [.6, -.8];
+  const flatShadow = (blur, dist, a = .45) => { ctx.shadowColor = `rgba(0,0,0,${a})`; ctx.shadowBlur = 0; ctx.shadowOffsetX = SHD[0] * dist * DPR; ctx.shadowOffsetY = SHD[1] * dist * DPR; };
+
+  // Washi tape: translucent printed paper tape. Two small seamless tiles, printed once.
+  let washiPats = [];
+  function buildWashi(base, kind) {
+    const c = mkCanvas(24, 24), g = c.getContext('2d');
+    g.fillStyle = base; g.fillRect(0, 0, 24, 24); g.fillStyle = 'rgba(255,255,255,.42)';
+    if (kind === 0) for (let i = -24; i < 48; i += 8) { g.beginPath(); g.moveTo(i, 0); g.lineTo(i + 3.5, 0); g.lineTo(i + 3.5 - 24, 24); g.lineTo(i - 24, 24); g.closePath(); g.fill(); }
+    else { for (const [x, y, r] of [[6, 6, 2.2], [18, 18, 2.2], [18, 6, 1.1], [6, 18, 1.1]]) { g.beginPath(); g.arc(x, y, r, 0, TAU); g.fill(); } g.fillStyle = 'rgba(120,60,40,.12)'; g.fillRect(0, 11, 24, 2); }
+    return c;
+  }
+  // A strip of tape centred at (x, y), in the current transform; ragged hand-torn ends from hash(sd).
+  function washi(x, y, len, wid, rot, idx, sd) {
+    const pat = washiPats[idx]; if (!pat) return;
+    ctx.save(); ctx.translate(x, y); ctx.rotate(rot); ctx.shadowColor = 'transparent';
+    ctx.beginPath(); ctx.moveTo(-len / 2, -wid / 2); ctx.lineTo(len / 2, -wid / 2);
+    for (let i = 1; i <= 5; i++) ctx.lineTo(len / 2 + (i % 2 ? 1.6 + hash(sd + i) * 1.4 : -.6), -wid / 2 + wid * i / 5);
+    ctx.lineTo(-len / 2, wid / 2);
+    for (let i = 4; i >= 0; i--) ctx.lineTo(-len / 2 + (i % 2 ? -1.6 - hash(sd + 9 + i) * 1.4 : .6), -wid / 2 + wid * i / 5);
+    ctx.closePath();
+    ctx.globalAlpha *= .8; ctx.fillStyle = pat; ctx.fill();
+    ctx.globalAlpha *= .7; ctx.strokeStyle = 'rgba(255,255,255,.3)'; ctx.lineWidth = .7; ctx.stroke();
+    ctx.restore();
+  }
+
+  // Paper: value-noise formation, fine tooth and fibres, tileable, centred on 50 % grey for a soft-light overlay.
+  function buildGrain() {
+    const N = 256, Lg = 16, c = mkCanvas(N, N), g = c.getContext('2d'), im = g.createImageData(N, N), d = im.data;
+    seed = 5;
+    const lo = []; for (let i = 0; i < Lg * Lg; i++) lo.push(rnd());
+    const at = (x, y) => lo[((y % Lg) + Lg) % Lg * Lg + ((x % Lg) + Lg) % Lg];
+    const vn = (x, y) => { const xi = Math.floor(x), yi = Math.floor(y), fx = x - xi, fy = y - yi, sx = fx * fx * (3 - 2 * fx), sy = fy * fy * (3 - 2 * fy);
+      return mix(mix(at(xi, yi), at(xi + 1, yi), sx), mix(at(xi, yi + 1), at(xi + 1, yi + 1), sx), sy); };
+    for (let y = 0; y < N; y++) for (let x = 0; x < N; x++) {
+      const v = 128 + (vn(x / 16, y / 16) - .5) * 30 + (vn(x / 4, y / 4) - .5) * 14 + (rnd() - .5) * 30, i = (y * N + x) * 4;
+      d[i] = d[i + 1] = d[i + 2] = clamp(v, 0, 255); d[i + 3] = 255;
+    }
+    g.putImageData(im, 0, 0);
+    for (let i = 0; i < 240; i++) {
+      const x = rnd() * N, y = rnd() * N, a = rnd() * TAU, l = RR(5, 20), bend = RR(-.8, .8), light = rnd() < .55;
+      g.strokeStyle = light ? `rgba(255,255,255,${RR(.12, .3)})` : `rgba(0,0,0,${RR(.08, .2)})`; g.lineWidth = RR(.4, 1.1);
+      for (const ox of [-N, 0, N]) for (const oy of [-N, 0, N]) {
+        g.beginPath(); g.moveTo(x + ox, y + oy);
+        g.quadraticCurveTo(x + ox + Math.cos(a + bend) * l * .5, y + oy + Math.sin(a + bend) * l * .5, x + ox + Math.cos(a) * l, y + oy + Math.sin(a) * l); g.stroke();
+      }
+    }
+    return c;
+  }
+
+  // The blind verifier's rubber stamp impression, pre-inked once with a worn, uneven edge.
+  function buildStampImg(ok) {
+    const w = 280, h = 170, c = mkCanvas(w, h), g = c.getContext('2d'), ink = ok ? '#1d7a68' : '#c23a2c';
+    seed = ok ? 21 : 37;
+    g.translate(w / 2, h / 2); g.rotate(ok ? -.07 : .06);
+    g.strokeStyle = ink; g.fillStyle = ink; g.lineJoin = 'round'; g.lineCap = 'round';
+    g.lineWidth = 7; g.beginPath(); rrect(g, -130, -74, 260, 148, 20); g.stroke();
+    g.lineWidth = 2.5; g.beginPath(); rrect(g, -118, -62, 236, 124, 13); g.stroke();
+    g.lineWidth = 15; g.beginPath();
+    if (ok) { g.moveTo(-100, -2); g.lineTo(-76, 24); g.lineTo(-38, -30); } else { g.moveTo(-98, -26); g.lineTo(-48, 22); g.moveTo(-48, -26); g.lineTo(-98, 22); }
+    g.stroke();
+    const word = ok ? 'VERIFICADO' : 'NO PASA';
+    g.textAlign = 'left'; g.textBaseline = 'middle'; let fs = 40; g.font = `700 ${fs}px ${COND}`;
+    const tw = g.measureText(word).width; if (tw > 146) { fs = Math.floor(fs * 146 / tw); g.font = `700 ${fs}px ${COND}`; }
+    g.fillText(word, -26, -10);
+    g.font = `italic 16px ${SERIF}`; g.fillText('verificación a ciegas', -26, 26);
+    g.setTransform(1, 0, 0, 1, 0, 0);
+    // a real rubber stamp never inks evenly: darker pools where the pad was wet, patchy thin areas elsewhere
+    g.globalCompositeOperation = 'source-atop';
+    for (let i = 0; i < 16; i++) { g.fillStyle = ok ? `rgba(6,58,48,${RR(.15, .42).toFixed(2)})` : `rgba(112,16,10,${RR(.15, .42).toFixed(2)})`; g.beginPath(); g.ellipse(rnd() * w, rnd() * h, RR(10, 40), RR(5, 18), rnd() * TAU, 0, TAU); g.fill(); }
+    g.globalCompositeOperation = 'destination-out';
+    for (let i = 0; i < 22; i++) { g.fillStyle = `rgba(0,0,0,${RR(.08, .32).toFixed(2)})`; g.beginPath(); g.ellipse(rnd() * w, rnd() * h, RR(12, 38), RR(5, 16), rnd() * TAU, 0, TAU); g.fill(); }
+    for (let i = 0; i < 900; i++) { g.fillStyle = `rgba(0,0,0,${RR(.2, .9)})`; g.beginPath(); g.arc(rnd() * w, rnd() * h, RR(.4, 2.2), 0, TAU); g.fill(); }
+    for (let i = 0; i < 14; i++) { g.strokeStyle = `rgba(0,0,0,${RR(.3, .7)})`; g.lineWidth = RR(.6, 1.6); g.beginPath(); const x = rnd() * w, y = rnd() * h; g.moveTo(x, y); g.lineTo(x + RR(-40, 40), y + RR(-6, 6)); g.stroke(); }
+    return c;
+  }
+
+  // Wood desk with a warm lamp pool, plus the leftovers of a paper workshop.
+  function buildDesk() {
+    const c = mkCanvas(W * DPR, H * DPR), g = c.getContext('2d'); g.scale(DPR, DPR); seed = 3;
+    const bg = g.createLinearGradient(0, 0, 0, H); bg.addColorStop(0, '#2c1f15'); bg.addColorStop(1, '#160e09'); g.fillStyle = bg; g.fillRect(0, 0, W, H);
+    for (let i = 0; i < 170; i++) {
+      const y = rnd() * H * 1.1 - H * .05, amp = RR(2, 10), fr = RR(.0015, .006), ph = rnd() * TAU, dark = rnd() < .55;
+      g.strokeStyle = dark ? `rgba(8,4,2,${RR(.08, .2)})` : `rgba(130,88,55,${RR(.04, .1)})`; g.lineWidth = RR(.5, 2.6);
+      g.beginPath(); for (let x = -12; x <= W + 14; x += 14) { const yy = y + Math.sin(x * fr + ph) * amp + Math.sin(x * fr * 3.3 + ph * 2) * amp * .3; if (x < 0) g.moveTo(x, yy); else g.lineTo(x, yy); } g.stroke();
+    }
+    const lamp = g.createRadialGradient(W * .2, -H * .15, 0, W * .2, -H * .15, Math.max(W, H) * 1.05);
+    lamp.addColorStop(0, 'rgba(255,196,128,.26)'); lamp.addColorStop(.45, 'rgba(255,170,100,.08)'); lamp.addColorStop(1, 'rgba(0,0,0,0)'); g.fillStyle = lamp; g.fillRect(0, 0, W, H);
+    // offcuts in the cranes' papers, bottom-left
+    const scraps = AGENTS.map((a) => a.hue).concat(['#e9dfc9', '#a9c6ea', '#e3b54c']);
+    for (let i = 0; i < 9; i++) {
+      const x = RR(20, Math.min(220, W * .16)), y = H - RR(70, 150), r = RR(8, 20), a0 = rnd() * TAU, n = 3 + (rnd() * 2 | 0);
+      g.save(); g.translate(x, y); g.rotate(a0); g.shadowColor = 'rgba(0,0,0,.5)'; g.shadowBlur = 5; g.shadowOffsetY = 2;
+      g.beginPath(); for (let k = 0; k < n; k++) { const aa = k / n * TAU + RR(-.4, .4), rr = r * RR(.6, 1.3); k ? g.lineTo(Math.cos(aa) * rr, Math.sin(aa) * rr) : g.moveTo(Math.cos(aa) * rr, Math.sin(aa) * rr); }
+      g.closePath(); g.fillStyle = scraps[i % scraps.length]; g.globalAlpha = .82; g.fill(); g.restore();
+    }
+    // a pencil, bottom-right
+    g.save(); g.translate(W - Math.min(170, W * .13), H - 96); g.rotate(-.42); g.shadowColor = 'rgba(0,0,0,.55)'; g.shadowBlur = 7; g.shadowOffsetY = 4;
+    g.fillStyle = '#d9a43a'; g.fillRect(-110, -6, 190, 12); g.shadowColor = 'transparent';
+    g.fillStyle = '#b8862c'; g.fillRect(-110, 2, 190, 4); g.fillStyle = '#efc15a'; g.fillRect(-110, -6, 190, 3);
+    g.fillStyle = '#c9b9a0'; g.fillRect(-126, -6, 16, 12); g.fillStyle = '#d97f86'; g.fillRect(-142, -6, 16, 12);
+    g.fillStyle = '#e8cfa4'; g.beginPath(); g.moveTo(80, -6); g.lineTo(108, 0); g.lineTo(80, 6); g.fill();
+    g.fillStyle = '#2b2b2b'; g.beginPath(); g.moveTo(100, -1.8); g.lineTo(108, 0); g.lineTo(100, 1.8); g.fill(); g.restore();
+    // two spools of thread: the project links come off these
+    [['#97ccf2', W - Math.min(110, W * .08), H - 190], ['#f2b46c', W - Math.min(66, W * .05), H - 214]].forEach(([col, x, y]) => {
+      g.save(); g.translate(x, y); g.shadowColor = 'rgba(0,0,0,.55)'; g.shadowBlur = 8; g.shadowOffsetY = 4;
+      g.fillStyle = '#8a6440'; g.beginPath(); g.ellipse(0, 0, 21, 21, 0, 0, TAU); g.fill(); g.shadowColor = 'transparent';
+      g.fillStyle = col; g.beginPath(); g.ellipse(0, 0, 16, 16, 0, 0, TAU); g.fill();
+      g.strokeStyle = 'rgba(0,0,0,.18)'; g.lineWidth = .7; for (let r = 7; r < 16; r += 2.2) { g.beginPath(); g.arc(0, 0, r, 0, TAU); g.stroke(); }
+      g.fillStyle = '#5c4029'; g.beginPath(); g.arc(0, 0, 5, 0, TAU); g.fill(); g.restore();
+    });
+    const vg = g.createRadialGradient(W / 2, H * .55, Math.min(W, H) * .35, W / 2, H * .55, Math.max(W, H) * .8);
+    vg.addColorStop(0, 'rgba(0,0,0,0)'); vg.addColorStop(1, 'rgba(0,0,0,.55)'); g.fillStyle = vg; g.fillRect(0, 0, W, H);
+    return c;
+  }
+
+  // ───────── draw list: every pop-up piece is sorted back to front ─────────
+  let items = [], shC = [], shA = [];
+  function grainFill(g, anchor, a) {
+    if (!grainPat || a <= 0) return;
+    g.save(); g.globalCompositeOperation = 'soft-light'; g.globalAlpha = a;
+    if (DMX && grainPat.setTransform) { DMX.a = DMX.d = 1.25 / DPR; DMX.e = anchor[0]; DMX.f = anchor[1]; grainPat.setTransform(DMX); }
+    g.fillStyle = grainPat; g.fill(); g.restore();
+  }
+  function drawFace(it) {
+    ctx.globalAlpha = it.a; poly(ctx, it.sp); ctx.fillStyle = rgb(lit(it.col, it.k, it.li)); ctx.fill();
+    grainFill(ctx, it.sp[0], it.a * it.g);
+    if (it.rows) printedRows(it.sp, it.rows, it.a);
+    if (it.e) { ctx.globalAlpha = it.a; poly(ctx, it.sp); ctx.lineJoin = 'round'; ctx.lineWidth = .8; ctx.strokeStyle = it.li > .3 ? 'rgba(255,247,228,.36)' : 'rgba(18,12,8,.34)'; ctx.stroke(); }
+    ctx.globalAlpha = 1;
+    if (it.after) drawCard(it.after); // art printed on this face (windows, labels) is drawn with it
+  }
+  // Rows printed on a quad face: roof tiles (with staggered joints) or wall siding.
+  // rows = [n, joints, [a0, a1, b0, b1]]: row r runs from mix(sp[a0], sp[a1], r/n) to mix(sp[b0], sp[b1], r/n).
+  function printedRows(sp, rows, a) {
+    const [n, joints, ix] = rows, A0 = sp[ix[0]], A1 = sp[ix[1]], B0 = sp[ix[2]], B1 = sp[ix[3]];
+    const at = (u, v) => { const p = [mix(A0[0], A1[0], u), mix(A0[1], A1[1], u)], q = [mix(B0[0], B1[0], u), mix(B0[1], B1[1], u)]; return [mix(p[0], q[0], v), mix(p[1], q[1], v)]; };
+    ctx.save(); ctx.globalAlpha = a; poly(ctx, sp); ctx.clip(); ctx.lineWidth = .75;
+    const dark = new Path2D(), light = new Path2D();
+    for (let r = 1; r < n; r++) {
+      const u = r / n, p = at(u, 0), q = at(u, 1);
+      dark.moveTo(p[0], p[1]); dark.lineTo(q[0], q[1]); light.moveTo(p[0], p[1] + 1); light.lineTo(q[0], q[1] + 1);
+    }
+    if (joints) for (let r = 0; r < n; r++) for (let j = 1; j < 8; j++) {
+      const v = (j - (r % 2) * .5) / 7.5, p = at(r / n, v), q = at((r + 1) / n, v); dark.moveTo(p[0], p[1]); dark.lineTo(q[0], q[1]);
+    }
+    ctx.strokeStyle = joints ? 'rgba(20,10,6,.3)' : 'rgba(40,30,20,.13)'; ctx.stroke(dark);
+    ctx.strokeStyle = joints ? 'rgba(255,236,214,.13)' : 'rgba(255,250,236,.12)'; ctx.stroke(light);
+    ctx.restore();
+  }
+  // A planar polygon of paper, shaded by how its visible side faces the lamp.
+  function face(fp, s, col, o) {
+    o = o || {};
+    const n0 = fp.length, w = new Array(n0), sp = new Array(n0); let d = 0;
+    for (let i = 0; i < n0; i++) { w[i] = W3(fp[i], s); sp[i] = P(w[i]); d += sp[i][2]; }
+    let n = norm(cross(sub(w[1], w[0]), sub(w[n0 - 1], w[0])));
+    const toCam = sub(C, w[0]);
+    if (o.out) { const ow = sub(W3(add(fp[0], o.out), s), w[0]); if (dot(ow, toCam) < 0) return; }
+    if (dot(n, toCam) < 0) n = mul(n, -1);
+    const li = Math.max(0, dot(n, LW));
+    items.push({ d: d / n0 + (o.bias || 0), fn: drawFace, sp, col, k: (o.amb === undefined ? .5 : o.amb) + .6 * li, li, a: o.a === undefined ? 1 : o.a, g: o.grain === undefined ? .5 : o.grain, e: o.edge === undefined ? 1 : o.edge, after: o.after, rows: o.rows });
+    if (o.sh) { const out = new Array(n0); for (let i = 0; i < n0; i++) out[i] = P(W3(shp(fp[i]), s)); (o.sh === 2 ? shA : shC).push(out); }
+  }
+  // Affine map from local art units (KA per scene unit, y down) to the screen, linearised at the card's centre.
+  function xf(o, A, B, s) {
+    const h = .02, pa = PJ(add(o, mul(A, h)), s), pm = PJ(add(o, mul(A, -h)), s), pb = PJ(add(o, mul(B, h)), s), pn = PJ(add(o, mul(B, -h)), s), c = PJ(o, s), q = 1 / (2 * h * KA);
+    const a = (pa[0] - pm[0]) * q, b = (pa[1] - pm[1]) * q, cc = (pb[0] - pn[0]) * q, d = (pb[1] - pn[1]) * q, det = a * d - b * cc;
+    if (!isFinite(det) || Math.abs(det) < 1e-5 || !isFinite(c[0] + c[1])) return null;
+    return { a, b, c: cc, d, e: c[0], f: c[1], z: c[2], det };
+  }
+  function drawCard(it) {
+    const X = it.X; ctx.save(); ctx.globalAlpha = it.a; setEdge(X);
+    ctx.setTransform(DPR * X.a, DPR * X.b, DPR * X.c, DPR * X.d, DPR * X.e, DPR * X.f); it.art(it.k, it.p, X); ctx.restore();
+  }
+  // A card: flat art printed on paper, placed at o with local axes A (right) and B (down).
+  function card(o, A, B, s, art, opt) {
+    opt = opt || {};
+    const X = xf(o, A, B, s); if (!X) return null;
+    const w0 = W3(o, s); let n = norm(cross(sub(W3(add(o, A), s), w0), sub(W3(add(o, B), s), w0)));
+    if (dot(n, sub(C, w0)) < 0) n = mul(n, -1);
+    const li = Math.max(0, dot(n, LW));
+    const itm = { d: X.z + (opt.bias || 0), fn: drawCard, X, art, k: (opt.amb === undefined ? .62 : opt.amb) + .48 * li, a: opt.a === undefined ? 1 : opt.a, p: opt.p };
+    if (!opt.defer) items.push(itm);
+    if (opt.sil && o[2] > .004) { const SX = xf(shp(o), shv(A), shv(B), s); if (SX) (opt.air ? shA : shC).push({ X: SX, sil: opt.sil, p: opt.p }); }
+    return itm;
+  }
+  function drawShadowLayer(list, can, alpha, blur) {
+    const g = can.getContext('2d'), SR = DPR * SHS;
+    g.setTransform(1, 0, 0, 1, 0, 0); g.clearRect(0, 0, can.width, can.height); g.fillStyle = '#000';
+    for (const s of list) {
+      if (s.X) { const X = s.X; g.setTransform(SR * X.a, SR * X.b, SR * X.c, SR * X.d, SR * X.e, SR * X.f); g.beginPath(); s.sil(g, s.p); g.fill(); }
+      else { g.setTransform(SR, 0, 0, SR, 0, 0); poly(g, s); g.fill(); }
+    }
+    ctx.save(); ctx.setTransform(1, 0, 0, 1, 0, 0); ctx.globalAlpha = alpha; ctx.filter = `blur(${(blur * DPR).toFixed(1)}px)`;
+    ctx.drawImage(can, 0, 0, cv.width, cv.height); ctx.restore();
+  }
+  // Box of folded paper. S applies the pop-up's parallelogram fold.
+  function boxF(x0, x1, y0, y1, z0, z1, S, s, col, o) {
+    o = o || {};
+    face([S(x0, y0, z0), S(x1, y0, z0), S(x1, y0, z1), S(x0, y0, z1)], s, col, { ...o, out: [0, -1, 0] });
+    face([S(x0, y0, z0), S(x0, y1, z0), S(x0, y1, z1), S(x0, y0, z1)], s, col, { ...o, out: [-1, 0, 0] });
+    face([S(x1, y0, z0), S(x1, y1, z0), S(x1, y1, z1), S(x1, y0, z1)], s, col, { ...o, out: [1, 0, 0] });
+    face([S(x0, y0, z1), S(x1, y0, z1), S(x1, y1, z1), S(x0, y1, z1)], s, col, { ...o, out: [0, 0, 1] });
+  }
+
+  // ───────── the book itself: boards, page block, printed spread ─────────
+  const STARS = { '-1': [], '1': [] }, HILLS = { '-1': [], '1': [] };
+  function buildPrint() {
+    seed = 17;
+    for (const s of [-1, 1]) {
+      for (let i = 0; i < 34; i++) STARS[s].push({ x: s * RR(.05, .96), y: RR(.25, .64), r: RR(.004, .011), ph: rnd() * TAU });
+      [[.2, '#2f4b79'], [-.02, '#2e5d66'], [-.3, '#3c6a4f']].forEach(([b, col], li) => HILLS[s].push({ b, col: hex(col), amp: RR(.025, .045), f1: RR(4, 7), f2: RR(9, 15), ph: rnd() * TAU, li }));
+    }
+  }
+  function fillPoly(sp, style) { poly(ctx, sp); ctx.fillStyle = style; ctx.fill(); }
+  // A flat face of the book drawn immediately (not sorted), with back-face culling.
+  function solid(wp, col, kAdd, out) {
+    const sp = wp.map(P);
+    if (out && dot(out, sub(C, wp[0])) < 0) return null;
+    const n = norm(cross(sub(wp[1], wp[0]), sub(wp[wp.length - 1], wp[0]))), li = Math.abs(dot(n, LW));
+    fillPoly(sp, rgb(lit(col, .45 + .55 * li + (kAdd || 0), li))); return sp;
+  }
+  function edgeLines(sp, n) { // page edges on the side of the block: uneven spacing and tone, like real stacked sheets
+    ctx.lineWidth = .6;
+    for (let i = 1; i < n; i++) {
+      const u = (i + (hash(i * 1.7) - .5) * .55) / n, wob = (hash(i * 4.3) - .5) * .6;
+      ctx.strokeStyle = hash(i * 2.9) < .2 ? 'rgba(255,250,236,.4)' : `rgba(120,100,70,${(.18 + .3 * hash(i * 3.1)).toFixed(2)})`;
+      ctx.beginPath(); ctx.moveTo(mix(sp[0][0], sp[3][0], u), mix(sp[0][1], sp[3][1], u) + wob); ctx.lineTo(mix(sp[1][0], sp[2][0], u), mix(sp[1][1], sp[2][1], u) - wob); ctx.stroke();
+    }
+  }
+  // The top sheet's front corner lifts and breathes, showing the cream back of the paper; it flutters while pages are torn out.
+  let bookOpen = 1;
+  function pageCorner(tc, t, R) {
+    const flut = fade(tc, 34, 46.5, 1.2), br = Math.sin(TAU * 8 * tc / CYC);
+    const c = (.068 + .01 * br + flut * (.018 + .008 * Math.sin(tc * 13))) * (.35 + .65 * bookOpen);
+    const lift = c * (.5 + .22 * Math.sin(TAU * 8 * tc / CYC + 1.1) + flut * .45) * bookOpen;
+    const F1 = [PW - c, -PD], F2 = [PW, -PD + c], K = [PW - c * .93, -PD + c * .93];
+    // flap edges rise like a curl: flat at the fold, lifting more toward the tip
+    const edge = (A, n) => { const out = []; for (let k = 0; k <= n; k++) { const u = k / n; out.push([mix(A[0], K[0], u), mix(A[1], K[1], u), t + lift * u * u]); } return out; };
+    const e1 = edge(F1, 6), e2 = edge(F2, 6).reverse(), flap = e1.concat(e2);
+    // the sheet underneath, in the flap's shade
+    fillPoly([[F1[0], F1[1], t], [PW, -PD, t], [F2[0], F2[1], t]].map((p) => P(R(p[0], p[1], p[2] - .0005))), 'rgba(5,7,22,.42)');
+    // the flap's soft shadow, thrown away from the lamp
+    ctx.save(); ctx.filter = `blur(${(1.6 * DPR).toFixed(1)}px)`;
+    fillPoly(flap.map((p) => { const q = shp([p[0], p[1], p[2] - t]); return P(R(q[0], q[1], t)); }), 'rgba(4,5,16,.4)'); ctx.restore();
+    // the flap itself: the back of the page is plain cream paper, darker near the fold
+    const sp = flap.map((p) => P(R(p[0], p[1], p[2]))), fm = P(R((F1[0] + F2[0]) / 2, (F1[1] + F2[1]) / 2, t)), tip = sp[6];
+    const gr = ctx.createLinearGradient(fm[0], fm[1], tip[0], tip[1]);
+    gr.addColorStop(0, rgb(lit(hex('#d9ccb0'), .78))); gr.addColorStop(.55, rgb(lit(hex('#efe5cf'), .98))); gr.addColorStop(1, rgb(lit(hex('#f8f0dd'), 1.06, 1)));
+    fillPoly(sp, gr); grainFill(ctx, sp[0], .5);
+    ctx.strokeStyle = 'rgba(110,90,60,.45)'; ctx.lineWidth = .7; ctx.stroke();
+  }
+  // Text and marks printed flat on a page (or the top of the block).
+  function printAt(x, y, s, fn, rot = 0) {
+    const A = [Math.cos(rot), Math.sin(rot), 0], B = [Math.sin(rot), -Math.cos(rot), 0];
+    const X = xf([x, y, .001], A, B, s); if (!X) return;
+    setEdge(X); ctx.save(); ctx.setTransform(DPR * X.a, DPR * X.b, DPR * X.c, DPR * X.d, DPR * X.e, DPR * X.f); fn(); ctx.restore();
+  }
+  let HIT = {};
+  function drawBook(tc, q, left, mood, glowP) {
+    const cloth = hex('#22504a'), edge = hex('#e6dcc7'), gold = hex('#c9a24f');
+    for (const s of [-1, 1]) {
+      const t = s > 0 ? tR : tL, ox = s * (PW + BD), fy = -PD - BD, by = PD + BD;
+      const R = (x, y, z) => Wf([x, y, z], s);
+      solid([R(ox, fy, 0), R(ox, by, 0), R(ox, by, -.03), R(ox, fy, -.03)], cloth, -.1, sub(R(ox + s, fy, 0), R(ox, fy, 0)));
+      solid([R(0, fy, 0), R(ox, fy, 0), R(ox, fy, -.03), R(0, fy, -.03)], cloth, -.05, sub(R(0, fy - 1, 0), R(0, fy, 0)));
+      const bt = [R(0, fy, 0), R(ox, fy, 0), R(ox, by, 0), R(0, by, 0)].map(P);
+      fillPoly(bt, rgb(lit(cloth, 1.02))); grainFill(ctx, bt[0], .7);
+      // gilt corner caps
+      for (const cy of [fy, by]) { const dy = cy < 0 ? .1 : -.1; fillPoly([R(ox, cy, .0005), R(ox - s * .1, cy, .0005), R(ox, cy + dy, .0005)].map(P), rgb(lit(gold, cy < 0 ? 1.05 : .8))); }
+      // page block: front edge and outer edge, with the lines of the paper
+      const sf = solid([R(0, -PD, 0), R(s * PW, -PD, 0), R(s * PW, -PD, t), R(0, -PD, t)], edge, .05, sub(R(0, -PD - 1, 0), R(0, -PD, 0)));
+      if (sf) edgeLines(sf, clamp(Math.round(t / .0032), 2, 18));
+      const so = solid([R(s * PW, -PD, 0), R(s * PW, PD, 0), R(s * PW, PD, t), R(s * PW, -PD, t)], edge, -.05, sub(R(s * PW + s, 0, 0), R(s * PW, 0, 0)));
+      if (so) edgeLines(so, clamp(Math.round(t / .0032), 2, 18));
+      // the printed page: a night sky over cut-paper hills
+      const pt = [R(0, -PD, t), R(s * PW, -PD, t), R(s * PW, PD, t), R(0, PD, t)].map(P);
+      const back = P(R(s * .5, PD, t)), front = P(R(s * .5, -PD, t));
+      const sky = ctx.createLinearGradient(back[0], back[1], front[0], front[1]);
+      sky.addColorStop(0, '#151c44'); sky.addColorStop(.42, '#24326a'); sky.addColorStop(1, '#2c3b74');
+      fillPoly(pt, sky);
+      ctx.save(); poly(ctx, pt); ctx.clip();
+      const lp = P(R(-1.1, -.3, t)), lg = ctx.createRadialGradient(lp[0], lp[1], 0, lp[0], lp[1], F * .62);
+      lg.addColorStop(0, 'rgba(255,205,150,.16)'); lg.addColorStop(1, 'rgba(255,205,150,0)'); ctx.fillStyle = lg; ctx.fillRect(0, 0, W, H);
+      // foil stars glint as you move around the book
+      for (const st of STARS[s]) {
+        const p = P(R(st.x, st.y, t)), r = st.r * F / p[2], gl = .45 + .55 * Math.pow(.5 + .5 * Math.sin(st.x * 37 + st.y * 23 + RT[1] * 90 + C[2] * 30 + st.ph), 3);
+        ctx.fillStyle = `rgba(242,214,150,${gl})`; ctx.beginPath();
+        for (let k = 0; k < 8; k++) { const a = k / 8 * TAU, rr = k % 2 ? r * .32 : r; ctx.lineTo(p[0] + Math.cos(a) * rr, p[1] + Math.sin(a) * rr * .7); }
+        ctx.fill();
+      }
+      ctx.setLineDash([2, 4]); ctx.strokeStyle = 'rgba(242,214,150,.28)'; ctx.lineWidth = .8; ctx.beginPath();
+      for (let k = 0; k < 9; k++) { const a = STARS[s][k * 3], b = STARS[s][k * 3 + 1]; const pa = P(R(a.x, a.y, t)), pb = P(R(b.x, b.y, t)); ctx.moveTo(pa[0], pa[1]); ctx.lineTo(pb[0], pb[1]); }
+      ctx.stroke(); ctx.setLineDash([]);
+      printAt(s * .5, .585, s, () => { ctx.fillStyle = 'rgba(242,214,150,.85)'; ctx.font = `italic 19px ${SERIF}`; ctx.textAlign = 'center'; ctx.textBaseline = 'middle'; ctx.fillText(s < 0 ? 'Proyecto radar' : 'Proyecto web', 0, 0); });
+      // three die-cut hills glued on the page, each with its own small drop shadow
+      for (const hl of HILLS[s]) {
+        const top = [], N = 30;
+        for (let k = 0; k <= N; k++) { const x = s * k / N * PW, sc = hl.li === 2 ? .007 * Math.abs(Math.sin(x * 46)) : 0; top.push([x, hl.b + hl.amp * Math.sin(hl.f1 * x + hl.ph) + hl.amp * .5 * Math.sin(hl.f2 * x + hl.ph * 1.7) + sc, t + .001 * (hl.li + 1)]); }
+        const pts = top.concat([[s * PW, -PD, t], [0, -PD, t]]).map((p) => P(R(p[0], p[1], p[2])));
+        ctx.save(); ctx.translate(2.5, 3.2); fillPoly(pts, 'rgba(6,8,20,.42)'); ctx.restore();
+        fillPoly(pts, rgb(lit(hl.col, 1)));
+        ctx.strokeStyle = 'rgba(255,250,235,.16)'; ctx.lineWidth = 1; ctx.beginPath(); for (let k = 0; k <= N; k++) { const p = pts[k]; k ? ctx.lineTo(p[0], p[1]) : ctx.moveTo(p[0], p[1]); } ctx.stroke();
+      }
+      // project links: a stitched path joins the houses of the same project and runs to AETHER
+      const pr = s < 0 ? PROJ.radar : PROJ.web, hs = pr.houses, path = [[hs[1].x, hs[1].y - .07], [hs[0].x, hs[0].y - .1], hs[2] ? [hs[2].x, hs[2].y - .06] : [s * .3, -.08], [s * .1, .16]];
+      ctx.setLineDash([5, 4]); ctx.lineWidth = 1.6; ctx.strokeStyle = pr.thread; ctx.globalAlpha = .75; ctx.beginPath();
+      path.forEach((p, k) => { const sp = P(R(p[0], p[1], t + .004)); k ? ctx.lineTo(sp[0], sp[1]) : ctx.moveTo(sp[0], sp[1]); }); ctx.stroke(); ctx.setLineDash([]); ctx.globalAlpha = 1;
+      // the cut slots the side tabs ride in, with their printed scales
+      const sx = s * (PW - .035);
+      const s0 = P(R(sx, -.46, t)), s1 = P(R(sx, .46, t));
+      ctx.strokeStyle = 'rgba(4,6,16,.85)'; ctx.lineWidth = 3; ctx.lineCap = 'round'; ctx.beginPath(); ctx.moveTo(s0[0], s0[1]); ctx.lineTo(s1[0], s1[1]); ctx.stroke();
+      ctx.strokeStyle = 'rgba(255,240,210,.25)'; ctx.lineWidth = .8; ctx.beginPath(); ctx.moveTo(s0[0] + 1, s0[1] + 1.6); ctx.lineTo(s1[0] + 1, s1[1] + 1.6); ctx.stroke(); ctx.lineCap = 'butt';
+      const marks = s < 0 ? [0, 20, 40, 60, 80] : [0, 30, 60, 90, 120];
+      marks.forEach((m, k) => printAt(sx - s * .045, mix(-.46, .46, k / 4), s, () => {
+        ctx.fillStyle = 'rgba(242,214,150,.7)'; ctx.font = `10px ${SERIF}`; ctx.textAlign = 'center'; ctx.textBaseline = 'middle'; ctx.fillText(String(m), 0, 0);
+      }));
+      printAt(sx - s * .05, .53, s, () => { ctx.fillStyle = 'rgba(242,214,150,.8)'; ctx.font = `italic 11px ${SERIF}`; ctx.textAlign = 'center'; ctx.fillText(s < 0 ? 'ciclo, s' : 'páginas', 0, 0); });
+      // the cut slots the clouds' wires slide along
+      CLOUDS.forEach(([x, y, , dir]) => {
+        if (Math.sign(x) !== s) return;
+        const fx = x + dir * .04, c0 = P(R(fx - .075, y, t)), c1 = P(R(fx + .075, y, t));
+        ctx.lineCap = 'round'; ctx.strokeStyle = 'rgba(4,6,16,.8)'; ctx.lineWidth = 2.4; ctx.beginPath(); ctx.moveTo(c0[0], c0[1]); ctx.lineTo(c1[0], c1[1]); ctx.stroke();
+        ctx.strokeStyle = 'rgba(255,240,210,.22)'; ctx.lineWidth = .8; ctx.beginPath(); ctx.moveTo(c0[0], c0[1] + 1.4); ctx.lineTo(c1[0], c1[1] + 1.4); ctx.stroke(); ctx.lineCap = 'butt';
+      });
+      // page numbers follow the quota: the book is open where the quota is
+      const read = PAGES - left, no = read - (read % 2) + (s > 0 ? 1 : 0);
+      // centred folio (the outer corner belongs to the lifting page corner)
+      printAt(s * .5, -.645, s, () => { ctx.fillStyle = 'rgba(240,226,196,.75)'; ctx.font = `italic 11px ${SERIF}`; ctx.textAlign = 'center'; ctx.fillText('pág. ' + Math.max(1, no), 0, 0); });
+      ctx.restore();
+      ctx.save(); poly(ctx, pt); grainFill(ctx, pt[0], .55); ctx.restore();
+      if (s > 0) pageCorner(tc, t, R);
+    }
+    // the gutter: pages curve down into the binding
+    const g0 = PJ([-.16, 0, 0], -1), g1 = PJ([.16, 0, 0], 1), gs = ctx.createLinearGradient(g0[0], g0[1], g1[0], g1[1]);
+    gs.addColorStop(0, 'rgba(0,0,0,0)'); gs.addColorStop(.4, 'rgba(0,0,8,.28)'); gs.addColorStop(.5, 'rgba(0,0,8,.55)'); gs.addColorStop(.6, 'rgba(0,0,8,.28)'); gs.addColorStop(1, 'rgba(0,0,0,0)');
+    const both = [PJ([-PW, -PD, 0], -1), PJ([0, -PD, 0], -1), PJ([0, -PD, 0], 1), PJ([PW, -PD, 0], 1), PJ([PW, PD, 0], 1), PJ([0, PD, 0], 1), PJ([0, PD, 0], -1), PJ([-PW, PD, 0], -1)];
+    fillPoly(both, gs);
+    // AETHER lights the paper around it
+    const gr = ctx.createRadialGradient(glowP[0], glowP[1], 0, glowP[0], glowP[1], F * .5);
+    const mc = MOODC[mood], pulse = mood === 2 ? .7 + .3 * Math.sin(tc * 9) : 1;
+    gr.addColorStop(0, rgb(mc, .26 * pulse)); gr.addColorStop(1, rgb(mc, 0));
+    ctx.save(); ctx.globalCompositeOperation = 'lighter'; ctx.fillStyle = gr; ctx.fillRect(0, 0, W, H); ctx.restore();
+    // a paper label taped onto the right page: the quota in pages (sized to its text so nothing spills off the paper)
+    printAt(.745, -.575, 1, () => {
+      const l1 = `Quedan ${left} páginas`, l2 = `de ${PAGES} · cuota usada ${Math.round(q)} %${qfix !== null ? ', fija' : ''}`;
+      ctx.font = `600 14px ${SERIF}`; const w1 = ctx.measureText(l1).width; ctx.font = `italic 10.5px ${SERIF}`; const w2 = ctx.measureText(l2).width;
+      const hw = Math.max(w1, w2) / 2 + 14, path = () => { ctx.moveTo(-hw, -19); ctx.lineTo(hw - 6, -19); ctx.lineTo(hw, -13); ctx.lineTo(hw, 19); ctx.lineTo(-hw + 6, 19); ctx.lineTo(-hw, 13); ctx.closePath(); };
+      cutEdge(path, '#a3967c');
+      flatShadow(4, 3); ctx.fillStyle = '#f3ecdc'; ctx.beginPath(); path(); ctx.fill();
+      ctx.shadowColor = 'transparent'; grainFill(ctx, [0, 0], .5);
+      ctx.fillStyle = left < 12 ? '#b3261e' : '#2e241a'; ctx.font = `600 14px ${SERIF}`; ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+      ctx.fillText(l1, 0, -5);
+      ctx.fillStyle = '#6b5a45'; ctx.font = `italic 10.5px ${SERIF}`; ctx.fillText(l2, 0, 10);
+      washi(-hw + 8, -18, 38, 12, -.62, 1, 3);
+    });
+    drawTabs(tc, left);
+  }
+
+  // ───────── pull tabs (lengüetas) ─────────
+  let pc = 0, pv = 0; // how far the bottom tab is pulled (0..1) and its spring velocity
+  function tabArt(w, h, col, lines, hole) {
+    return () => {
+      const path = () => { rrect(ctx, -w / 2, -h / 2, w, h, 9); if (hole) { ctx.moveTo(hole[0] + 6.5, hole[1]); ctx.arc(hole[0], hole[1], 6.5, 0, TAU, true); } };
+      cutEdge(path, rgb(lit(hex(col), .58)), 'evenodd');
+      flatShadow(5, 3.5, .5);
+      ctx.beginPath(); path();
+      ctx.fillStyle = col; ctx.fill('evenodd'); ctx.shadowColor = 'transparent'; grainFill(ctx, [0, 0], .6);
+      ctx.strokeStyle = 'rgba(255,255,255,.45)'; ctx.lineWidth = 1; ctx.beginPath(); rrect(ctx, -w / 2 + 2, -h / 2 + 2, w - 4, h - 4, 7); ctx.stroke();
+      ctx.fillStyle = '#2d2116'; ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+      lines.forEach(([txt, y, font]) => { ctx.font = font; ctx.fillText(txt, 0, y); });
+    };
+  }
+  function tabPoly(x0, x1, y0, y1, s) { const z = .003; return [PJ([x0, y0, z], s), PJ([x1, y0, z], s), PJ([x1, y1, z], s), PJ([x0, y1, z], s)]; }
+  function drawTabs(tc, left) {
+    // bottom tab: pull it toward you and the book starts to close, every pop-up folding down
+    const L = .1 + clamp(pc, 0, 1) * .15, cy = -PD - L / 2 + .002;
+    printAt(.16, cy, 1, tabArt(90, L * KA, '#e3b54c', [['Tira', -L * KA / 2 + 13, `italic 14px ${SERIF}`], ['para cerrar', -L * KA / 2 + 27, `10.5px ${SERIF}`]], [0, L * KA / 2 - 10]));
+    HIT.C = tabPoly(.07, .25, -PD + .002, -PD - L, 1);
+    // left tab: the cycle clock; drag it along its slot to travel in time
+    const u = tc / CYC, yT = mix(-.46, .46, u);
+    printAt(-PW - .034, yT, -1, tabArt(78, 46, '#a7c8a0', [[`${Math.floor(tc)} s`, -4, `600 15px ${SERIF}`], ['ciclo', 12, `italic 10px ${SERIF}`]], [-30, 0]));
+    HIT.T = tabPoly(-PW + .04, -PW - .112, yT - .05, yT + .05, -1);
+    // right tab: the pages that are left; drag to fix the quota, double click to give it back
+    const yQ = mix(-.46, .46, left / PAGES);
+    printAt(PW + .034, yQ, 1, tabArt(78, 46, qfix !== null ? '#7fb0e6' : '#a9c6ea', [[`${left} pág.`, -4, `600 14px ${SERIF}`], [qfix !== null ? 'fija' : 'cuota', 12, `italic 10px ${SERIF}`]], [30, 0]));
+    HIT.Q = tabPoly(PW - .04, PW + .112, yQ - .05, yQ + .05, 1);
+    // brass rivets show where each side tab grips its slot
+    [[-PW + .035, yT, -1], [PW - .035, yQ, 1]].forEach(([x, y, s]) => { const p = PJ([x, y, .004], s); ctx.fillStyle = '#c9a24f'; ctx.beginPath(); ctx.arc(p[0], p[1], 3.2, 0, TAU); ctx.fill(); ctx.fillStyle = 'rgba(255,240,200,.8)'; ctx.beginPath(); ctx.arc(p[0] - .8, p[1] - .8, 1.1, 0, TAU); ctx.fill(); });
+  }
+
+  // ───────── paper houses (box pop-ups that rise with a parallelogram fold) ─────────
+  function facadeArt(k, p) {
+    const w = p.a * KA, h = p.h * KA, wall = lit(p.wall, k), dark = lit(p.roof, k * .75);
+    // printed siding boards (under the door and windows)
+    ctx.lineWidth = .8;
+    for (let i = 1; i < 7; i++) { const yy = -h / 2 + h * i / 7; ctx.strokeStyle = 'rgba(60,40,25,.12)'; ctx.beginPath(); ctx.moveTo(-w / 2 + 1, yy); ctx.lineTo(w / 2 - 1, yy); ctx.stroke(); ctx.strokeStyle = 'rgba(255,250,236,.14)'; ctx.beginPath(); ctx.moveTo(-w / 2 + 1, yy + 1); ctx.lineTo(w / 2 - 1, yy + 1); ctx.stroke(); }
+    // door with a die-cut arch
+    const dw = w * .2, dh = h * .55; ctx.fillStyle = rgb(dark); ctx.beginPath(); ctx.moveTo(-dw / 2, h / 2); ctx.lineTo(-dw / 2, h / 2 - dh + dw / 2); ctx.arc(0, h / 2 - dh + dw / 2, dw / 2, Math.PI, 0); ctx.lineTo(dw / 2, h / 2); ctx.closePath(); ctx.fill();
+    ctx.fillStyle = 'rgba(255,214,120,.9)'; ctx.beginPath(); ctx.arc(dw * .28, h / 2 - dh * .45, 1.6, 0, TAU); ctx.fill();
+    // windows: cut through the facade, warm light inside (red while the project is on alert)
+    const glow = p.alarm ? `rgba(255,${(70 + 60 * p.blink) | 0},60,1)` : '#ffcf73';
+    for (const sx of [-1, 1]) {
+      const ww = w * .2, wh = h * .3, wx = sx * w * .3 - ww / 2, wy = -h * .16 - wh / 2;
+      ctx.shadowColor = p.alarm ? 'rgba(255,60,40,.9)' : 'rgba(255,190,90,.85)'; ctx.shadowBlur = 0; ctx.fillStyle = glow; ctx.fillRect(wx, wy, ww, wh); ctx.shadowColor = 'transparent';
+      ctx.fillStyle = rgb(wall); ctx.fillRect(wx + ww / 2 - 1, wy, 2, wh); ctx.fillRect(wx, wy + wh / 2 - 1, ww, 2);
+      ctx.strokeStyle = 'rgba(0,0,0,.35)'; ctx.lineWidth = 1.2; ctx.strokeRect(wx, wy, ww, wh);
+      ctx.fillStyle = rgb(lit(p.roof, k * .9)); ctx.fillRect(wx - 2, wy + wh, ww + 4, 3);
+    }
+    // round attic window in the gable
+    ctx.fillStyle = glow; ctx.beginPath(); ctx.arc(0, -h / 2 - p.r * KA * .4, Math.min(w * .07, 7), 0, TAU); ctx.fill();
+    if (p.main) { // the project's sign over the door
+      const sw = Math.max(58, w * .62), sy = h / 2 - dh - 16;
+      cutEdge(() => rrect(ctx, -sw / 2, sy - 9, sw, 18, 3), '#8c7e66');
+      ctx.shadowColor = 'rgba(0,0,0,.45)'; ctx.shadowBlur = 0; ctx.shadowOffsetY = 2 * DPR;
+      ctx.fillStyle = '#f4ecdc'; ctx.beginPath(); rrect(ctx, -sw / 2, sy - 9, sw, 18, 3); ctx.fill(); ctx.shadowColor = 'transparent';
+      ctx.fillStyle = rgb(p.roof); ctx.fillRect(-sw / 2, sy - 9, 4, 18); ctx.fillRect(sw / 2 - 4, sy - 9, 4, 18);
+      ctx.fillStyle = '#2e241a'; ctx.font = `600 12px ${SERIF}`; ctx.textAlign = 'center'; ctx.textBaseline = 'middle'; ctx.fillText(p.name, 0, sy + .5);
+    }
+  }
+  function buildHouse(Hs, pr, beta, alarm, blink, tone) {
+    const s = pr.side, { x, y, a, b, h, r } = Hs, x0 = x - a / 2, x1 = x + a / 2, y0 = y - b / 2, y1 = y + b / 2;
+    const cb = Math.cos(beta), sb = Math.sin(beta), lx = -s;
+    const S = (X, Y, Z) => [X + lx * Z * cb, Y, Z * sb];
+    const o = .016, ze = h - o * r / (a / 2);
+    // every house is cut from its own sheet: the same project colours, each a shade warmer or cooler
+    const wall = mixc(pr.wall, tone > .5 ? [255, 244, 222] : [206, 204, 200], .1 + .14 * Math.abs(tone - .5) * 2), roof = mixc(pr.roof, tone > .5 ? [120, 60, 40] : [255, 255, 255], .05 + .08 * tone);
+    const facade = card(S(x, y0 - .002, h / 2), [1, 0, 0], [-lx * cb, 0, -sb], s, facadeArt, { defer: true, amb: .8, p: { a, h, r, main: Hs.main, wall, roof, name: pr.name, alarm, blink } });
+    const WALL = [6, false, [0, 3, 1, 2]], TILES = [5, true, [0, 1, 3, 2]];
+    face([S(x0, y0, 0), S(x1, y0, 0), S(x1, y0, h), S(x, y0, h + r), S(x0, y0, h)], s, wall, { sh: 1, out: [0, -1, 0], after: facade });
+    face([S(x0, y0, 0), S(x0, y1, 0), S(x0, y1, h), S(x0, y0, h)], s, wall, { sh: 1, out: [-1, 0, 0], rows: WALL });
+    face([S(x1, y0, 0), S(x1, y1, 0), S(x1, y1, h), S(x1, y0, h)], s, wall, { sh: 1, out: [1, 0, 0], rows: WALL });
+    face([S(x0 - o, y0 - o, ze), S(x, y0 - o, h + r), S(x, y1 + o, h + r), S(x0 - o, y1 + o, ze)], s, roof, { sh: 1, out: [-r, 0, a / 2], rows: TILES });
+    face([S(x1 + o, y0 - o, ze), S(x, y0 - o, h + r), S(x, y1 + o, h + r), S(x1 + o, y1 + o, ze)], s, roof, { sh: 1, out: [r, 0, a / 2], rows: TILES });
+    const cx0 = x - s * a * .2, cw = Hs.main ? .03 : .022, cy0 = y + b * .08, zr = h + r * (1 - (Math.abs(cx0 - x) + cw / 2) / (a / 2)), zt = h + r + .03;
+    boxF(cx0 - cw / 2, cx0 + cw / 2, cy0 - cw / 2, cy0 + cw / 2, zr, zt, S, s, mixc(wall, roof, .45), { sh: 1 });
+    return S(cx0, cy0, zt);
+  }
+
+  // ───────── die-cut trees and clouds on wires ─────────
+  function treeArt(k, p) {
+    const h = p.h * KA, g1 = lit(hex('#2f5f4e'), k), g2 = lit(hex('#467d62'), k);
+    ctx.shadowColor = 'rgba(0,0,0,.35)'; ctx.shadowBlur = 0; ctx.shadowOffsetX = 2 * DPR; ctx.shadowOffsetY = 3 * DPR;
+    ctx.fillStyle = rgb(lit(hex('#6b4a33'), k)); ctx.fillRect(-h * .04, h * .3, h * .08, h * .2);
+    if (p.type === 0) {
+      const tier = (i) => {
+        const yb = h * (.32 - i * .22), w = h * (.36 - i * .08), yt = yb - h * .34;
+        ctx.moveTo(-w, yb); ctx.lineTo(0, yt); ctx.lineTo(w, yb);
+        for (let n = 3; n >= -3; n--) ctx.lineTo(n * w / 3.5, yb - (n % 2 ? h * .03 : 0)); ctx.closePath();
+      };
+      for (let i = 0; i < 3; i++) {
+        const yb = h * (.32 - i * .22), w = h * (.36 - i * .08), yt = yb - h * .34;
+        cutEdge(() => tier(i), rgb(lit(g1, .5)));
+        ctx.fillStyle = rgb(i % 2 ? g2 : g1); ctx.beginPath(); tier(i); ctx.fill(); ctx.shadowColor = 'transparent';
+        ctx.fillStyle = 'rgba(0,0,0,.18)'; ctx.beginPath(); ctx.moveTo(0, yt); ctx.lineTo(w, yb); ctx.lineTo(0, yb); ctx.fill(); // the fold: one half in shade
+        ctx.strokeStyle = 'rgba(255,255,230,.16)'; ctx.lineWidth = .8; ctx.beginPath(); ctx.moveTo(0, yt + 2); ctx.lineTo(0, yb - 1); ctx.stroke(); // the crease catches the lamp
+      }
+    } else {
+      const crown = () => { ctx.arc(0, -h * .05, h * .34, 0, TAU); for (let i = 0; i < 7; i++) { const a = i / 7 * TAU + .3, rr = h * .18; ctx.moveTo(Math.cos(a) * rr + 3, -h * .05 + Math.sin(a) * rr); ctx.arc(Math.cos(a) * rr, -h * .05 + Math.sin(a) * rr, 3, 0, TAU); } };
+      cutEdge(crown, rgb(lit(g1, .5)), 'evenodd');
+      ctx.fillStyle = rgb(g2); ctx.beginPath(); crown();
+      ctx.fill('evenodd'); ctx.shadowColor = 'transparent';
+      ctx.fillStyle = 'rgba(0,0,0,.2)'; ctx.beginPath(); ctx.arc(0, -h * .05, h * .34, -HP, HP); ctx.closePath(); ctx.fill();
+      ctx.strokeStyle = rgb(g1); ctx.lineWidth = 1.4; ctx.beginPath(); ctx.moveTo(0, h * .3); ctx.lineTo(0, -h * .22); ctx.stroke();
+    }
+  }
+  function treeSil(g, p) { const h = p.h * KA; if (p.type === 0) { g.moveTo(-h * .36, h * .32); g.lineTo(0, -h * .46); g.lineTo(h * .36, h * .32); g.closePath(); } else { g.arc(0, -h * .05, h * .34, 0, TAU); } g.rect(-h * .04, h * .3, h * .08, h * .2); }
+  function cloudArt(k, p) {
+    const w = 120, back = lit(hex('#9fb0d6'), k), front = lit(hex('#e4e9f5'), k);
+    ctx.strokeStyle = 'rgba(210,200,170,.55)'; ctx.lineWidth = 1; ctx.beginPath(); ctx.moveTo(p.dir * 20, 10); ctx.lineTo(p.dir * 20, p.z * KA); ctx.stroke(); // its wire to the page
+    // two die-cut layers; the paths are built without beginPath so cutEdge can reuse them
+    const blob = (dx, dy, sc) => { [[-.36, .05, .26], [-.12, -.12, .32], [.16, -.06, .28], [.36, .08, .2], [0, .1, .3]].forEach(([x, y, r]) => { ctx.moveTo(dx + (x + r) * w * sc, dy + y * w * sc); ctx.arc(dx + x * w * sc, dy + y * w * sc, r * w * sc, 0, TAU); }); };
+    cutEdge(() => blob(-10, -6, .9), rgb(lit(back, .55)));
+    ctx.shadowColor = 'rgba(0,0,0,.35)'; ctx.shadowBlur = 0; ctx.shadowOffsetX = 3 * DPR; ctx.shadowOffsetY = 4 * DPR;
+    ctx.beginPath(); blob(-10, -6, .9); ctx.fillStyle = rgb(back); ctx.fill(); shadowOff();
+    cutEdge(() => blob(6, 4, 1), rgb(lit(front, .6)));
+    ctx.shadowColor = 'rgba(20,24,60,.4)'; ctx.shadowBlur = 0; ctx.shadowOffsetX = 2 * DPR; ctx.shadowOffsetY = 3 * DPR;
+    ctx.beginPath(); blob(6, 4, 1); ctx.fillStyle = rgb(front); ctx.fill(); shadowOff();
+    // the front layer is bowed a little: lit on top, in its own shade underneath, with a scored fold across it
+    ctx.save(); ctx.beginPath(); blob(6, 4, 1); ctx.clip();
+    const gr = ctx.createLinearGradient(0, -44, 0, 52);
+    gr.addColorStop(0, 'rgba(255,255,255,.2)'); gr.addColorStop(.5, 'rgba(255,255,255,0)'); gr.addColorStop(1, 'rgba(60,70,120,.22)');
+    ctx.fillStyle = gr; ctx.fillRect(-80, -60, 170, 120); grainFill(ctx, [0, 0], .45);
+    ctx.strokeStyle = 'rgba(80,92,140,.28)'; ctx.lineWidth = 1; ctx.setLineDash([3, 3]); ctx.beginPath(); ctx.moveTo(-46, 14); ctx.quadraticCurveTo(6, 27, 54, 12); ctx.stroke(); ctx.setLineDash([]);
+    ctx.restore();
+  }
+  // A sleepy paper moon: a crescent (outer disc minus an offset disc), outline computed once in art units.
+  const MOON_R = 30, MOON = (() => {
+    const R = MOON_R, cx = R * .42, cy = -R * .2, r1 = R * .8, d = Math.hypot(cx, cy), ux = cx / d, uy = cy / d;
+    const a = (R * R - r1 * r1 + d * d) / (2 * d), hh = Math.sqrt(R * R - a * a), bx = ux * a, by = uy * a;
+    const p1 = [bx - uy * hh, by + ux * hh], p2 = [bx + uy * hh, by - ux * hh], pts = [];
+    const sweep = (ox, oy, r, A0, A1, mid) => { // from A0 to A1 through the angle mid
+      let s = wrapPi(A1 - A0); const m = wrapPi(mid - A0);
+      if (!(s > 0 ? m > 0 && m < s : m < 0 && m > s)) s += s > 0 ? -TAU : TAU;
+      for (let i = 0; i <= 28; i++) { const t = A0 + s * i / 28; pts.push([ox + Math.cos(t) * r, oy + Math.sin(t) * r]); }
+    };
+    const away = Math.atan2(-uy, -ux);
+    sweep(0, 0, R, Math.atan2(p1[1], p1[0]), Math.atan2(p2[1], p2[0]), away);               // the outer rim, far from the bite
+    sweep(cx, cy, r1, Math.atan2(p2[1] - cy, p2[0] - cx), Math.atan2(p1[1] - cy, p1[0] - cx), away); // back along the bite
+    return pts;
+  })();
+  const moonPath = (g) => { g.moveTo(MOON[0][0], MOON[0][1]); for (let i = 1; i < MOON.length; i++) g.lineTo(MOON[i][0], MOON[i][1]); g.closePath(); };
+  function moonArt(k, p) {
+    const gold = hex('#f1d68c'), R = MOON_R;
+    ctx.strokeStyle = 'rgba(235,225,200,.75)'; ctx.lineWidth = 1; ctx.beginPath(); ctx.moveTo(-R * .2, -R * .9); ctx.lineTo(-R * .2, -p.L); ctx.stroke(); // its thread
+    cutEdge(() => moonPath(ctx), rgb(lit(gold, k * .55)));
+    shadowOn(6, 3, 4, .4); ctx.beginPath(); moonPath(ctx); ctx.fillStyle = rgb(lit(gold, k)); ctx.fill(); shadowOff();
+    ctx.save(); ctx.beginPath(); moonPath(ctx); ctx.clip();
+    const gr = ctx.createLinearGradient(-R, -R, R * .2, R); gr.addColorStop(0, 'rgba(255,250,225,.3)'); gr.addColorStop(1, 'rgba(120,80,20,.22)');
+    ctx.fillStyle = gr; ctx.fillRect(-R - 2, -R - 2, R * 2 + 4, R * 2 + 4); grainFill(ctx, [0, 0], .5); ctx.restore();
+    // a closed, sleepy eye and a blush
+    ctx.strokeStyle = 'rgba(90,60,20,.75)'; ctx.lineWidth = 1.4; ctx.lineCap = 'round'; ctx.beginPath(); ctx.arc(-R * .6, -R * .12, R * .14, .2, Math.PI - .2); ctx.stroke(); ctx.lineCap = 'butt';
+    ctx.fillStyle = 'rgba(230,120,110,.35)'; ctx.beginPath(); ctx.arc(-R * .5, R * .2, R * .1, 0, TAU); ctx.fill();
+    ctx.fillStyle = 'rgba(255,248,220,.9)'; ctx.beginPath(); ctx.arc(-R * .2, -R * .9, 1.6, 0, TAU); ctx.fill(); // the knot where the thread is tied
+  }
+  function moonSil(g) { moonPath(g); }
+  function cloudSil(g) { [[-.36, .05, .26], [-.12, -.12, .32], [.16, -.06, .28], [.36, .08, .2], [0, .1, .3]].forEach(([x, y, r]) => { g.moveTo((x + r) * 120, y * 120); g.arc(x * 120, y * 120, r * 120, 0, TAU); }); }
+
+  // ───────── AETHER: a die-cut rosette with an eye, rising from the gutter ─────────
+  const AE = { rs: 0, rl: 0, rv: null, gaze: [0, 0], blink: 0, mood: 0, col: MOODC[0] };
+  const shadowOn = (bl, ox, oy, a = .45) => { ctx.shadowColor = `rgba(8,6,22,${a})`; ctx.shadowBlur = 0; ctx.shadowOffsetX = ox * DPR; ctx.shadowOffsetY = oy * DPR; };
+  const shadowOff = () => { ctx.shadowColor = 'transparent'; ctx.shadowBlur = 0; ctx.shadowOffsetX = 0; ctx.shadowOffsetY = 0; };
+  function sunPath(g, R0, rot) { const n = 24; for (let i = 0; i <= n * 2; i++) { const a = rot + i / (n * 2) * TAU, r = i % 2 ? R0 * .6 : (i % 4 ? R0 * .86 : R0); i ? g.lineTo(Math.cos(a) * r, Math.sin(a) * r) : g.moveTo(Math.cos(a) * r, Math.sin(a) * r); } g.closePath(); }
+  function sunArt(k) {
+    const R0 = AR.sun * KA, n = 24, gold = hex('#d9ae56'), rot = AE.rs;
+    const cut = () => { sunPath(ctx, R0, rot); for (let i = 0; i < n; i++) { const a = rot + (i + .5) / n * TAU, rr = R0 * .5; ctx.moveTo(Math.cos(a) * rr + 3.2, Math.sin(a) * rr); ctx.arc(Math.cos(a) * rr, Math.sin(a) * rr, 3.2, 0, TAU); } };
+    cutEdge(cut, rgb(lit(gold, k * .5)), 'evenodd');
+    shadowOn(10, 5, 6); ctx.beginPath(); cut();
+    ctx.fillStyle = rgb(lit(gold, k)); ctx.fill('evenodd'); shadowOff();
+    // every ray is folded along its spine: one half catches the lamp, the other stays in shade
+    for (let i = 0; i < n * 2; i += 2) {
+      const a = rot + i / (n * 2) * TAU, a2 = rot + (i + 1) / (n * 2) * TAU, r = i % 4 ? R0 * .86 : R0;
+      ctx.fillStyle = Math.cos(a - 2.3) > 0 ? 'rgba(255,240,200,.22)' : 'rgba(40,20,0,.22)';
+      ctx.beginPath(); ctx.moveTo(Math.cos(a) * R0 * .62, Math.sin(a) * R0 * .62); ctx.lineTo(Math.cos(a) * r, Math.sin(a) * r); ctx.lineTo(Math.cos(a2) * R0 * .6, Math.sin(a2) * R0 * .6); ctx.closePath(); ctx.fill();
+    }
+    grainFill(ctx, [0, 0], .45);
+    ctx.strokeStyle = 'rgba(255,236,190,.45)'; ctx.lineWidth = 1; ctx.beginPath(); sunPath(ctx, R0, rot); ctx.stroke();
+  }
+  function sunSil(g) { sunPath(g, AR.sun * KA, AE.rs); }
+  function lacePath(g, R0, ri) { const n = 36; for (let i = 0; i <= n; i++) { const a = AE.rl + i / n * TAU, a2 = AE.rl + (i + .5) / n * TAU; if (!i) g.moveTo(Math.cos(a) * R0 * .94, Math.sin(a) * R0 * .94); g.quadraticCurveTo(Math.cos(a2) * R0 * 1.06, Math.sin(a2) * R0 * 1.06, Math.cos(a + TAU / n) * R0 * .94, Math.sin(a + TAU / n) * R0 * .94); } g.closePath(); g.moveTo(ri, 0); g.arc(0, 0, ri, 0, TAU, true); }
+  function laceArt(k) {
+    const R0 = AR.lace * KA, ri = R0 * .7, ivory = hex('#efe5cc');
+    const cut = () => {
+      lacePath(ctx, R0, ri);
+      for (let i = 0; i < 24; i++) { const a = AE.rl + i / 24 * TAU, r = R0 * .84; ctx.moveTo(Math.cos(a) * r + 4.2, Math.sin(a) * r); ctx.arc(Math.cos(a) * r, Math.sin(a) * r, 4.2, 0, TAU); }
+      for (let i = 0; i < 24; i++) { const a = AE.rl + (i + .5) / 24 * TAU, r1 = R0 * .74, r2 = R0 * .79; ctx.moveTo(Math.cos(a - .05) * r1, Math.sin(a - .05) * r1); ctx.lineTo(Math.cos(a) * r2, Math.sin(a) * r2); ctx.lineTo(Math.cos(a + .05) * r1, Math.sin(a + .05) * r1); ctx.closePath(); }
+    };
+    cutEdge(cut, rgb(lit(ivory, k * .55)), 'evenodd');
+    shadowOn(8, 4, 5); ctx.beginPath(); cut();
+    ctx.fillStyle = rgb(lit(ivory, k)); ctx.fill('evenodd'); shadowOff(); grainFill(ctx, [0, 0], .5);
+    ctx.strokeStyle = rgb(AE.col, .5); ctx.lineWidth = 1.2; ctx.beginPath(); ctx.arc(0, 0, ri + 3, 0, TAU); ctx.stroke();
+  }
+  function laceSil(g) { lacePath(g, AR.lace * KA, AR.lace * KA * .7); }
+  function volArt(k) {
+    const R0 = AR.vol * KA, ink = hex('#27305f');
+    shadowOn(6, 3, 4); ctx.beginPath(); ctx.arc(0, 0, R0, 0, TAU); ctx.fillStyle = rgb(lit(ink, k * 1.1)); ctx.fill(); shadowOff();
+    ctx.fillStyle = rgb(lit(hex('#f6f0e2'), k)); ctx.beginPath(); ctx.arc(0, 0, R0 * .56, 0, TAU); ctx.fill(); // the white of the eye
+    ctx.strokeStyle = 'rgba(200,170,110,.35)'; ctx.lineWidth = .6; for (let i = 0; i < 20; i++) { const a = i / 20 * TAU; ctx.beginPath(); ctx.moveTo(Math.cos(a) * R0 * .3, Math.sin(a) * R0 * .3); ctx.lineTo(Math.cos(a) * R0 * .54, Math.sin(a) * R0 * .54); ctx.stroke(); }
+    ctx.strokeStyle = 'rgba(217,174,86,.8)'; ctx.lineWidth = 1.5; ctx.beginPath(); ctx.arc(0, 0, R0 - 2, 0, TAU); ctx.stroke();
+    // the volvelle: AETHER's mood, printed around the wheel, turns into the window
+    ctx.fillStyle = '#e8c878'; ctx.font = `italic 12px ${SERIF}`; ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+    WORDS.forEach((wd, i) => { const a = AE.rv + i / WORDS.length * TAU; ctx.save(); ctx.translate(Math.cos(a) * R0 * .665, Math.sin(a) * R0 * .665); ctx.rotate(a - HP); ctx.fillText(wd, 0, 0); ctx.restore(); });
+  }
+  function irisArt(k) {
+    const R0 = AR.iris * KA, c = AE.col; ctx.translate(AE.gaze[0], AE.gaze[1] - AR.plate * KA * .12); // centred on the plate's eye hole
+    shadowOn(4, 2, 2, .35); ctx.fillStyle = rgb(lit(c, k * .7)); ctx.beginPath(); ctx.arc(0, 0, R0, 0, TAU); ctx.fill(); shadowOff();
+    ctx.fillStyle = rgb(lit(c, k * 1.05)); ctx.beginPath(); ctx.arc(0, 0, R0 * .78, 0, TAU); ctx.fill();
+    ctx.strokeStyle = 'rgba(0,0,0,.18)'; ctx.lineWidth = 1; for (let i = 0; i < 16; i++) { const a = i / 16 * TAU; ctx.beginPath(); ctx.moveTo(Math.cos(a) * R0 * .42, Math.sin(a) * R0 * .42); ctx.lineTo(Math.cos(a) * R0 * .76, Math.sin(a) * R0 * .76); ctx.stroke(); }
+    ctx.fillStyle = '#141a30'; ctx.beginPath(); ctx.arc(0, 0, R0 * (AE.mood === 2 ? .26 : .38), 0, TAU); ctx.fill();
+    ctx.fillStyle = 'rgba(255,255,255,.85)'; ctx.beginPath(); ctx.arc(-R0 * .28, -R0 * .3, R0 * .12, 0, TAU); ctx.fill();
+  }
+  function eyeHole(g, w, h, oy) { g.moveTo(-w, oy); g.quadraticCurveTo(0, oy - h * 2, w, oy); g.quadraticCurveTo(0, oy + h * 2, -w, oy); g.closePath(); }
+  function windowHole(g, r1, r2) { const a0 = HP - .56, a1 = HP + .56; g.moveTo(Math.cos(a0) * r2, Math.sin(a0) * r2); g.arc(0, 0, r2, a0, a1); g.lineTo(Math.cos(a1) * r1, Math.sin(a1) * r1); g.arc(0, 0, r1, a1, a0, true); g.closePath(); }
+  function plateArt(k) {
+    const R0 = AR.plate * KA, ivory = hex('#f1e7cf'), ew = R0 * .58, eh = R0 * .2, oy = -R0 * .12, rv = AR.vol * KA;
+    const cut = () => {
+      ctx.moveTo(R0, 0); ctx.arc(0, 0, R0, 0, TAU); eyeHole(ctx, ew, eh, oy); windowHole(ctx, rv * .55, rv * .84);
+      for (let i = 0; i < 18; i++) { const a = -HP + (i - 8.5) * .19; if (Math.abs(i - 8.5) > 7) continue; const r = R0 * .88; ctx.moveTo(Math.cos(a) * r + 2.2, Math.sin(a) * r); ctx.arc(Math.cos(a) * r, Math.sin(a) * r, 2.2, 0, TAU); }
+    };
+    cutEdge(cut, rgb(lit(ivory, k * .55)), 'evenodd');
+    shadowOn(7, 3, 4); ctx.beginPath(); cut();
+    ctx.fillStyle = rgb(lit(ivory, k)); ctx.fill('evenodd'); shadowOff(); grainFill(ctx, [0, 0], .5);
+    // the eyelid blinks inside the die-cut eye
+    if (AE.blink > .01) { ctx.save(); ctx.beginPath(); eyeHole(ctx, ew, eh, oy); ctx.clip(); ctx.fillStyle = rgb(lit(ivory, k * .92)); ctx.fillRect(-ew, oy - eh * 2, ew * 2, eh * 4 * AE.blink); ctx.restore(); }
+    ctx.strokeStyle = 'rgba(90,60,30,.45)'; ctx.lineWidth = 1.2; ctx.beginPath(); eyeHole(ctx, ew, eh, oy); ctx.stroke();
+    ctx.strokeStyle = rgb(AE.col, .85); ctx.lineWidth = 2; ctx.beginPath(); ctx.arc(0, 0, R0 - 2, 0, TAU); ctx.stroke();
+    ctx.fillStyle = 'rgba(120,86,40,.85)'; ctx.font = `600 10px ${SERIF}`; ctx.textAlign = 'center'; ctx.textBaseline = 'middle'; ctx.fillText('AETHER', 0, -R0 * .6);
+    ctx.strokeStyle = 'rgba(90,60,30,.4)'; ctx.lineWidth = 1; ctx.beginPath(); windowHole(ctx, rv * .55, rv * .84); ctx.stroke();
+  }
+  function plateSil(g) { g.arc(0, 0, AR.plate * KA, 0, TAU); }
+  function discSil(r) { return (g) => g.arc(0, 0, r * KA, 0, TAU); }
+  function buildAether(beta) {
+    const cb = Math.cos(beta), sb = Math.sin(beta), S = (X, Y, Z) => [X, Y + Z * cb, Z * sb];
+    [[.34, .19, 0, .05, '#e6d8b8'], [.25, .14, .05, .1, '#dcc796'], [.16, .09, .1, .15, '#cfb071']].forEach(([w, d, z0, z1, c]) => boxF(-w / 2, w / 2, AY - d / 2, AY + d / 2, z0, z1, S, 0, hex(c), { sh: 1 }));
+    const A = [1, 0, 0], B = [0, -cb, -sb];
+    card(S(0, .35, ZC), A, B, 0, sunArt, { sil: sunSil, amb: .66 });
+    card(S(0, .325, ZC), A, B, 0, laceArt, { sil: laceSil, amb: .66 });
+    card(S(0, .292, ZC), A, B, 0, volArt, { amb: .66 });
+    card(S(0, .285, ZC), A, B, 0, irisArt, { amb: .7 });
+    card(S(0, .278, ZC), A, B, 0, plateArt, { sil: plateSil, amb: .66 });
+    return P(W3(S(0, .278, ZC), 0));
+  }
+
+  // ───────── origami cranes ─────────
+  // Local frame: +x toward the beak, +y the left wing, +z up. CR = folded crane, CF = the square sheet it comes from:
+  // the sheet's four corners become the beak, the tail and the two wing tips.
+  const CR = { T: [0, 0, .16], Bk: [-.36, 0, .03], Fr: [.36, 0, .03], Bt: [0, 0, -.2], L: [0, .13, 0], R: [0, -.13, 0],
+    N0l: [.2, .03, -.04], N0r: [.2, -.03, -.04], Nk: [.7, 0, .52], Hl: [.75, .025, .47], Hr: [.75, -.025, .47], Hd: [.88, 0, .41],
+    T0l: [-.2, .03, -.04], T0r: [-.2, -.03, -.04], Tl: [-.8, 0, .56], Wa: [-.17, 0, .16], Wb: [.15, 0, .16], Wm1: [-.2, .5, .16], Wm2: [.07, .5, .16], Wt: [-.24, 1, .16] };
+  const CF = { T: [0, 0, 0], Bk: [-.3, 0, 0], Fr: [.3, 0, 0], Bt: [0, 0, 0], L: [0, .12, 0], R: [0, -.12, 0],
+    N0l: [.34, .1, 0], N0r: [.34, -.1, 0], Nk: [.6, 0, 0], Hl: [.68, .05, 0], Hr: [.68, -.05, 0], Hd: [.76, 0, 0],
+    T0l: [-.34, .1, 0], T0r: [-.34, -.1, 0], Tl: [-.76, 0, 0], Wa: [-.22, 0, 0], Wb: [.22, 0, 0], Wm1: [-.36, .4, 0], Wm2: [.36, .4, 0], Wt: [0, .76, 0] };
+  const BODY = ['T', 'Bk', 'Fr', 'Bt', 'L', 'R', 'N0l', 'N0r', 'Nk', 'Hl', 'Hr', 'Hd', 'T0l', 'T0r', 'Tl', 'Wa', 'Wb'];
+  const FACETS = [['Bk', 'T', 'L'], ['T', 'Fr', 'L'], ['Fr', 'Bt', 'L'], ['Bt', 'Bk', 'L'], ['Bk', 'T', 'R'], ['T', 'Fr', 'R'], ['Fr', 'Bt', 'R'], ['Bt', 'Bk', 'R'],
+    ['Fr', 'N0l', 'Nk'], ['Fr', 'N0r', 'Nk'], ['Nk', 'Hl', 'Hd'], ['Nk', 'Hr', 'Hd'], ['Bk', 'T0l', 'Tl'], ['Bk', 'T0r', 'Tl'],
+    ['Wa', 'Wb', 'Wm2'], ['Wa', 'Wm2', 'Wm1'], ['Wm1', 'Wm2', 'Wt'], ['Wa', 'Wb', 'Wm2r'], ['Wa', 'Wm2r', 'Wm1r'], ['Wm1r', 'Wm2r', 'Wtr']];
+  const mir = (p) => [p[0], -p[1], p[2]];
+  function craneGeo(st) {
+    const e = ease(st.k), lift = Math.sin(e * Math.PI) * .14, S = st.S * (st.scale === undefined ? 1 : st.scale);
+    const cy = Math.cos(st.yaw), sy = Math.sin(st.yaw), cp = Math.cos(st.pitch), sp = Math.sin(st.pitch), cb = Math.cos(st.bank), sb = Math.sin(st.bank);
+    const s1 = Math.sin(st.psi), c1 = Math.cos(st.psi), s2 = Math.sin(st.psi + st.psi2), c2 = Math.cos(st.psi + st.psi2), g = {};
+    const put = (name, rest, flat, wing) => {
+      let x = rest[0], y = rest[1], z = rest[2];
+      if (wing === 1) { z = .16 + Math.abs(y) * s1; y *= c1; } else if (wing === 2) { z = .16 + Math.abs(y) * s2; y *= c2; }
+      x = mix(flat[0], x, e); y = mix(flat[1], y, e); z = mix(flat[2], z, e) + lift * (wing ? .6 : .2);
+      const y1 = y * cb - z * sb, z1 = y * sb + z * cb, x2 = x * cp - z1 * sp, z2 = x * sp + z1 * cp;
+      g[name] = [st.pos[0] + S * (x2 * cy - y1 * sy), st.pos[1] + S * (x2 * sy + y1 * cy), st.pos[2] + S * z2];
+    };
+    for (const n of BODY) put(n, CR[n], CF[n], 0);
+    put('Wm1', CR.Wm1, CF.Wm1, 1); put('Wm2', CR.Wm2, CF.Wm2, 1); put('Wt', CR.Wt, CF.Wt, 2);
+    put('Wm1r', mir(CR.Wm1), mir(CF.Wm1), 1); put('Wm2r', mir(CR.Wm2), mir(CF.Wm2), 1); put('Wtr', mir(CR.Wt), mir(CF.Wt), 2);
+    put('q0', [.76, 0, 0], [.76, 0, 0], 0); put('q1', [0, .76, 0], [0, .76, 0], 0); put('q2', [-.76, 0, 0], [-.76, 0, 0], 0); put('q3', [0, -.76, 0], [0, -.76, 0], 0);
+    return g;
+  }
+  function drawCrane(st, air) {
+    const g = craneGeo(st), o = { sh: air ? 2 : 1, a: st.alpha === undefined ? 1 : st.alpha, grain: .4 };
+    if (st.k < .15) face([g.q0, g.q1, g.q2, g.q3], st.side, st.col, o); // still a flat square of paper
+    else for (const f of FACETS) face([g[f[0]], g[f[1]], g[f[2]]], st.side, st.col, o);
+    return g;
+  }
+  // The loop: the crane unfolds into its square and the square is cut and curled into a pinwheel.
+  function drawPinwheel(c, R0, spin, p, col, s) {
+    const at = (a, b, cz) => [c[0] + a, c[1] - cz, c[2] + b], light = mixc(col, [255, 255, 255], .25), o = { sh: 2, grain: .4 };
+    for (let i = 0; i < 4; i++) {
+      const th = spin + i * HP + Math.PI / 4, th2 = th + HP, Ci = [R0 * Math.cos(th), R0 * Math.sin(th)], Cn = [R0 * Math.cos(th2), R0 * Math.sin(th2)], M = [(Ci[0] + Cn[0]) / 2, (Ci[1] + Cn[1]) / 2];
+      const Df = [R0 * .16 * Math.cos(th2 - .9), R0 * .16 * Math.sin(th2 - .9)], D = [mix(Cn[0], Df[0], p), mix(Cn[1], Df[1], p)], cz = Math.sin(p * HP) * R0 * .36;
+      const Q = [mix(M[0], D[0], .5), mix(M[1], D[1], .5)], qz = cz * 1.25;
+      face([at(0, 0, 0), at(Ci[0], Ci[1], 0), at(M[0], M[1], 0)], s, col, o);
+      face([at(0, 0, .002), at(M[0], M[1], 0), at(Q[0], Q[1], qz)], s, light, o);
+      face([at(0, 0, .002), at(Q[0], Q[1], qz), at(D[0], D[1], cz)], s, light, { ...o, amb: .62 });
+    }
+    card(at(0, 0, .03), [1, 0, 0], [0, 0, -1], s, (k) => { ctx.fillStyle = rgb(lit(hex('#c8372d'), k)); ctx.beginPath(); ctx.arc(0, 0, 5, 0, TAU); ctx.fill(); ctx.fillStyle = 'rgba(255,255,255,.7)'; ctx.beginPath(); ctx.arc(-1.5, -1.5, 1.6, 0, TAU); ctx.fill(); }, { bias: -.02 });
+  }
+
+  // ───────── the script: where every crane is at second tc ─────────
+  function flap(tc, ph, amp = 1) {
+    const w = TAU * 1.5 * tc + ph, gl = .35 + .65 * (.5 + .5 * Math.sin(TAU * 7 * tc / CYC + ph));
+    return [.22 + .62 * amp * gl * Math.sin(w), .28 * amp * gl * Math.sin(w - .9)];
+  }
+  function orbitSt(Fy, tc) {
+    const a = Fy.ph + TAU * Fy.n * tc / CYC * Fy.dir;
+    return { pos: [Fy.c[0] + Fy.r[0] * Math.cos(a), Fy.c[1] + Fy.r[1] * Math.sin(a), Fy.z + .03 * Math.sin(2 * a + Fy.ph)],
+      yaw: Math.atan2(Fy.r[1] * Math.cos(a) * Fy.dir, -Fy.r[0] * Math.sin(a) * Fy.dir), bank: -.32 * Fy.dir };
+  }
+  const blendSt = (a, b, w) => ({ ...a, pos: lerp3(a.pos, b.pos, w), yaw: lerpA(a.yaw, b.yaw, w), bank: mix(a.bank, b.bank, w), pitch: mix(a.pitch, b.pitch, w), psi: mix(a.psi, b.psi, w), psi2: mix(a.psi2, b.psi2, w) });
+  function spinAt(tc) { // the pinwheel spins up, then AETHER stops it and it settles square again
+    const T1 = 35.5, T2 = 44.5, T3 = 46.4, w0 = 1.5, w1 = 30, D = T2 - T1;
+    if (tc < T1) return 0;
+    if (tc < T2) { const u = tc - T1; return w0 * u + (w1 - w0) * u * u * u / (3 * D * D); }
+    const base = w0 * D + (w1 - w0) * D / 3, D2 = T3 - T2, v = Math.min(tc, T3) - T2, tot = base + w1 * (D2 - D2 / 2), snap = Math.ceil(tot / HP) * HP;
+    return base + w1 * (v - v * v / (2 * D2)) + (snap - tot) * smooth((tc - T3) / .5);
+  }
+  let perch = [.84, -.1, .21], houseBeta = HP;
+  function stateOf(i, tc, it) {
+    const base = { k: 1, S: .158, psi: 0, psi2: 0, pitch: .06, bank: 0, side: SIDE[i], col: AG_RGB[i], mode: 'crane', pin: 0 };
+    let st;
+    if (i === 2) { // opencode · docs: asleep on the roof of the little web house, stretches near the end
+      const wake = fade(tc, 70.4, 73.8, .7);
+      st = { ...base, pos: [perch[0], perch[1], perch[2] + .004 * Math.sin(tc * 1.6)], yaw: Math.PI + .55, pitch: -.04 + .03 * Math.sin(tc * 1.6) + wake * .1,
+        psi: mix(-1.1, .5 + .3 * Math.sin(tc * 9), wake), psi2: mix(-.2, .1, wake) };
+    } else {
+      const o = orbitSt(FLY[i], tc), fl = flap(tc, FLY[i].ph);
+      st = { ...base, pos: o.pos, yaw: o.yaw, bank: o.bank, psi: fl[0], psi2: fl[1] };
+      if (i === 1) { // (a) frozen mid-air, holding the envelope out to you
+        const w = smooth((tc - 18) / 1.4) * (1 - smooth((tc - 28.4) / 1.5));
+        if (w > 0) st = blendSt(st, { pos: [-.27, -.37, .34 + .005 * Math.sin(tc * 2.2)], yaw: -HP + .6, bank: 0, pitch: .02, psi: .5, psi2: .16 }, w);
+      }
+      if (i === 3) { // (c) lands with its report
+        const w = smooth((tc - 52) / 1.5) * (1 - smooth((tc - 56.6) / 1.5));
+        if (w > 0) st = blendSt(st, { pos: [-.6, -.37, .17], yaw: -HP + .5, bank: 0, pitch: .04, psi: .35 + .3 * Math.sin(tc * TAU * 1.2), psi2: .1 }, w);
+      }
+      if (i === 4) {
+        const wl = smooth((tc - 33) / 1.4) * (1 - smooth((tc - 48.5) / 1.6));
+        if (wl > 0) { // (b) the loop
+          const fk = smooth((tc - 34.4) / 1.1) * (1 - smooth((tc - 47.3) / 1.1));
+          st = blendSt(st, { pos: HUB, yaw: 0, bank: HP * fk, pitch: 0, psi: mix(.3, 0, fk), psi2: 0 }, wl);
+          st.k = 1 - fk; st.pin = smooth((tc - 35.5) / .8) * (1 - smooth((tc - 46.5) / .8));
+          if (st.pin > 0) st.mode = 'pin';
+        }
+        const w = smooth((tc - 59) / 1.5) * (1 - smooth((tc - 63.6) / 1.5));
+        if (w > 0) st = blendSt(st, { pos: [.46, -.37, .17], yaw: -HP - .5, bank: 0, pitch: .04, psi: .35 + .3 * Math.sin(tc * TAU * 1.2), psi2: .1 }, w);
+      }
+    }
+    st.k = Math.min(st.k, ease((it - 1.05) / .8)); // the opening: each crane unfolds from a square of its own paper
+    return st;
+  }
+  // What each tag says, following the script.
+  function tagState(i, tc) {
+    if (i === 1 && tc >= 18 && tc < 28.6) return ['waiting', 'Espera tu firma'];
+    if (i === 4 && tc >= 33 && tc < 48.5) return ['failed', 'En bucle, quema cuota'];
+    if (i === 3 && tc >= 55.2 && tc < 76) return ['finished', 'Listo, verificado', 1];
+    if (i === 4 && tc >= 62.4 && tc < 76) return ['failed', 'Fallo, no pasa', -1];
+    if (i === 2) return ['idle', null];
+    return ['active', null];
+  }
+
+  // ───────── 2D paper overlays: threads, tags, bubbles, banner, narration ─────────
+  // Each agent's tag is cut from its own scrap of card: a shade warmer or cooler than the others.
+  const TAGC = AGENTS.map((_, i) => rgb(mixc(hex('#f5efe1'), hash(i + 3) > .5 ? [236, 222, 194] : [250, 247, 238], .3 + .45 * hash(i + 9))));
+  // ?debug=1 collects the screen rectangles of every 2D label so overlaps can be checked (window.__rects).
+  const DBG = QS.get('debug') === '1'; let RECTS = [];
+  const rect2 = (id, x, y, w, h) => { if (DBG) RECTS.push({ id, x, y, w, h }); };
+  function drawMark(x, y, ok, s, col) {
+    ctx.save(); ctx.strokeStyle = col; ctx.lineWidth = Math.max(1.6, s * .22); ctx.lineCap = 'round'; ctx.lineJoin = 'round'; ctx.beginPath();
+    if (ok) { ctx.moveTo(x - s * .45, y); ctx.lineTo(x - s * .12, y + s * .35); ctx.lineTo(x + s * .5, y - s * .4); } else { ctx.moveTo(x - s * .38, y - s * .38); ctx.lineTo(x + s * .38, y + s * .38); ctx.moveTo(x + s * .38, y - s * .38); ctx.lineTo(x - s * .38, y + s * .38); }
+    ctx.stroke(); ctx.restore();
+  }
+  function thread(a, b, col, alpha, sag, dash) {
+    ctx.save(); ctx.globalAlpha = alpha; ctx.strokeStyle = col; ctx.lineWidth = 1.1; if (dash) ctx.setLineDash(dash);
+    ctx.beginPath(); ctx.moveTo(a[0], a[1]); ctx.quadraticCurveTo((a[0] + b[0]) / 2, Math.max(a[1], b[1]) + sag, b[0], b[1]); ctx.stroke(); ctx.restore();
+  }
+  // Where a tag lands on screen (shared by the label layout pass and the drawing).
+  function tagBox(x, y, i, key, extra, mark) {
+    const A = AGENTS[i], st = ST[key] || ST[A.state], txt = extra || cap(st[0]);
+    ctx.save(); ctx.font = `13px ${SERIF}`; const w1 = ctx.measureText(A.label).width; ctx.font = `italic 11.5px ${SERIF}`; const w2 = ctx.measureText(txt).width + 16 + (mark ? 16 : 0); ctx.restore();
+    const w = Math.max(w1, w2) + 34, h = 38;
+    return { x: clamp(x, w / 2 + 6, W - w / 2 - 6) - w / 2, y: clamp(y, TOPR, H - BOTR - h), w, h };
+  }
+  function bubbleBox(x, y, text) {
+    ctx.save(); ctx.font = `13px ${HAND}`; const w = ctx.measureText(text).width + 22; ctx.restore();
+    const h = 30; return { x: clamp(x - w / 2, 6, W - w - 6), y: clamp(y - h - 16, 6, H - h - 6), w, h: h + 11 };
+  }
+  function paperTag(x, y, i, key, extra, a, tc, mark) {
+    if (a <= .002) return;
+    const A = AGENTS[i], st = ST[key] || ST[A.state], txt = extra || cap(st[0]), warn = key === 'failed' || key === 'waiting';
+    const bb = tagBox(x, y, i, key, extra, mark), w = bb.w, h = bb.h, bx = bb.x + w / 2, by = bb.y;
+    ctx.save(); ctx.globalAlpha = a;
+    ctx.strokeStyle = 'rgba(240,226,196,.6)'; ctx.lineWidth = .8; ctx.beginPath(); ctx.moveTo(x, y - 22); ctx.lineTo(bx - w / 2 + 13, by + h / 2 - 1); ctx.stroke();
+    if (a > .35) rect2('tag' + i, bx - w / 2, by, w, h);
+    ctx.translate(bx, by + h / 2); ctx.rotate(Math.sin(tc * 1.3 + i * 1.7) * .035);
+    const shape = () => { ctx.moveTo(-w / 2 + 9, -h / 2); ctx.lineTo(w / 2, -h / 2); ctx.lineTo(w / 2, h / 2); ctx.lineTo(-w / 2 + 9, h / 2); ctx.lineTo(-w / 2, h / 2 - 9); ctx.lineTo(-w / 2, -h / 2 + 9); ctx.closePath();
+      ctx.moveTo(-w / 2 + 16.5, 0); ctx.arc(-w / 2 + 13, 0, 3.5, 0, TAU, true); };
+    ctx.save(); ctx.translate(1, 1.4); ctx.beginPath(); shape(); ctx.fillStyle = '#9a8d76'; ctx.fill('evenodd'); ctx.restore(); // the card's cut edge
+    ctx.shadowColor = 'rgba(0,0,0,.5)'; ctx.shadowBlur = 0; ctx.shadowOffsetY = 3 * DPR;
+    ctx.beginPath(); shape();
+    ctx.fillStyle = TAGC[i]; ctx.fill('evenodd'); ctx.shadowColor = 'transparent'; grainFill(ctx, [0, 0], .55);
+    ctx.fillStyle = A.hue; ctx.fillRect(w / 2 - 6, -h / 2, 6, h);
+    ctx.fillStyle = '#2b2017'; ctx.font = `13px ${SERIF}`; ctx.textAlign = 'left'; ctx.textBaseline = 'middle'; ctx.fillText(A.label, -w / 2 + 22, -7);
+    ctx.fillStyle = st[1]; ctx.strokeStyle = 'rgba(0,0,0,.45)'; ctx.lineWidth = 1; ctx.beginPath(); ctx.arc(-w / 2 + 26, 9, 3.8, 0, TAU); ctx.fill(); ctx.stroke();
+    ctx.fillStyle = warn ? '#8e2418' : '#4a3d30'; ctx.font = `italic 11.5px ${SERIF}`; ctx.fillText(txt, -w / 2 + 34, 9.5);
+    if (mark) drawMark(-w / 2 + 34 + ctx.measureText(txt).width + 10, 9, mark > 0, 10, mark > 0 ? '#1d7a68' : '#c23a2c');
+    ctx.restore();
+  }
+  function bubble(x, y, text, col, a) {
+    if (a <= .002) return;
+    const bb = bubbleBox(x, y, text), w = bb.w, h = 30, bx = bb.x, by = bb.y;
+    ctx.save(); ctx.globalAlpha = a; ctx.font = `13px ${HAND}`;
+    if (a > .35) rect2('bubble', bx, by, w, h + 11);
+    ctx.shadowColor = 'rgba(0,0,0,.45)'; ctx.shadowBlur = 0; ctx.shadowOffsetY = 3 * DPR;
+    ctx.beginPath(); rrect(ctx, bx, by, w, h, 13); ctx.moveTo(clamp(x, bx + 14, bx + w - 24) + 2, by + h - 1); ctx.lineTo(clamp(x, bx + 14, bx + w - 24) + 6, by + h + 11); ctx.lineTo(clamp(x, bx + 14, bx + w - 24) + 14, by + h - 1);
+    ctx.fillStyle = '#fbf6ea'; ctx.fill(); ctx.shadowColor = 'transparent'; grainFill(ctx, [bx, by], .5);
+    ctx.strokeStyle = col; ctx.lineWidth = 1.5; ctx.beginPath(); rrect(ctx, bx + 3, by + 3, w - 6, h - 6, 10); ctx.stroke();
+    ctx.fillStyle = '#2b2017'; ctx.textAlign = 'center'; ctx.textBaseline = 'middle'; ctx.fillText(text, bx + w / 2, by + h / 2 + 1); ctx.restore();
+  }
+  // A hand-written note in white pencil, with a wobbly arrow up to the envelope's signature line (e = envelope corners on screen).
+  function pencilNote(e, a, tc) {
+    if (a <= 0) return;
+    const at = (u, v) => [mix(mix(e[0][0], e[1][0], u), mix(e[3][0], e[2][0], u), v), mix(mix(e[0][1], e[1][1], u), mix(e[3][1], e[2][1], u), v)];
+    const txt = 'haz clic y firma', tip = at(.6, 1.07), base = at(0, 1);
+    ctx.save(); ctx.globalAlpha = a; ctx.font = `15px ${HAND}`; const tw = ctx.measureText(txt).width;
+    const tx = clamp(base[0] - 34, 8, W - tw - 8), ty = clamp(base[1] + 42, 24, H - BOTR - 4);
+    rect2('note', tx - 4, ty - 16, tw + 8, 24);
+    ctx.lineCap = 'round'; ctx.lineJoin = 'round';
+    const sx = tx + tw * .74, sy = ty - 16, cx = (sx + tip[0]) / 2 + 20, cy = (sy + tip[1]) / 2 + 5 + Math.sin(tc * 3) * 1.5;
+    for (const [ox, oy, al, lw] of [[0, 0, .95, 1.8], [.8, .6, .35, 1]]) { // two passes: soft graphite on paper
+      ctx.strokeStyle = `rgba(250,244,228,${al})`; ctx.lineWidth = lw; ctx.beginPath(); ctx.moveTo(sx + ox, sy + oy); ctx.quadraticCurveTo(cx + ox, cy + oy, tip[0] + ox, tip[1] + oy); ctx.stroke();
+    }
+    const ang = Math.atan2(tip[1] - cy, tip[0] - cx);
+    ctx.strokeStyle = 'rgba(250,244,228,.95)'; ctx.lineWidth = 1.8; ctx.beginPath();
+    ctx.moveTo(tip[0] - Math.cos(ang - .45) * 10, tip[1] - Math.sin(ang - .45) * 10); ctx.lineTo(tip[0], tip[1]); ctx.lineTo(tip[0] - Math.cos(ang + .45) * 10, tip[1] - Math.sin(ang + .45) * 10); ctx.stroke();
+    ctx.shadowColor = 'rgba(0,0,0,.65)'; ctx.shadowBlur = 0; ctx.fillStyle = 'rgba(250,244,228,.97)'; ctx.textBaseline = 'alphabetic'; ctx.textAlign = 'left'; ctx.fillText(txt, tx, ty);
+    ctx.shadowColor = 'transparent'; ctx.strokeStyle = 'rgba(250,244,228,.6)'; ctx.lineWidth = 1; ctx.beginPath(); ctx.moveTo(tx, ty + 5);
+    for (let k = 1; k <= 8; k++) ctx.lineTo(tx + tw * k / 8, ty + 5 + (k % 2 ? 1.5 : -.5)); ctx.stroke();
+    ctx.restore();
+  }
+  // What a crane says when you click it, by state.
+  const SAY = { active: 'sigo plegando, ya casi', waiting: '¿me firmas el sobre?', idle: 'cinco minutitos más…', finished: 'listo, con sello y todo', failed: 'no pasó… lo reviso' };
+  let ui = { bx0: 0, bx1: 0, by: 12 };
+  function measureUI() {
+    const chip = document.getElementById('chip').getBoundingClientRect(), bar = document.getElementById('bar').getBoundingClientRect();
+    const room = bar.left - chip.right - 28;
+    ui = room >= 300 ? { bx0: chip.right + 14, bx1: bar.left - 14, by: 10 } : { bx0: 12, bx1: W - 12, by: Math.max(chip.bottom, bar.bottom) + 8 };
+  }
+  function banner(b, al, tc) {
+    if (al <= 0) return;
+    const w = Math.min(470, ui.bx1 - ui.bx0), x = (ui.bx0 + ui.bx1) / 2, drop = backOut(al), h = 46;
+    rect2('banner', x - w / 2 - 16, ui.by, w + 32, (h + 6) * drop);
+    ctx.save(); ctx.globalAlpha = Math.min(1, al * 1.5); ctx.translate(x, ui.by - 8 + 8 * drop); ctx.rotate(Math.sin(tc * 2.1) * .006); ctx.scale(1, drop);
+    ctx.strokeStyle = 'rgba(230,215,185,.7)'; ctx.lineWidth = 1; ctx.beginPath(); ctx.moveTo(-w / 2 + 24, -30); ctx.lineTo(-w / 2 + 24, 2); ctx.moveTo(w / 2 - 24, -30); ctx.lineTo(w / 2 - 24, 2); ctx.stroke();
+    // a ribbon with folded swallow-tail ends
+    const pulse = b.red ? .82 + .18 * Math.sin(tc * 10) : 1, col = lit(hex(b.col), pulse);
+    ctx.fillStyle = rgb(lit(hex(b.col), .62)); ctx.beginPath(); ctx.moveTo(-w / 2 - 16, 6); ctx.lineTo(-w / 2 + 10, 6); ctx.lineTo(-w / 2 + 10, h + 6); ctx.lineTo(-w / 2 - 16, h + 6); ctx.lineTo(-w / 2 - 6, h / 2 + 6); ctx.closePath(); ctx.fill();
+    ctx.beginPath(); ctx.moveTo(w / 2 + 16, 6); ctx.lineTo(w / 2 - 10, 6); ctx.lineTo(w / 2 - 10, h + 6); ctx.lineTo(w / 2 + 16, h + 6); ctx.lineTo(w / 2 + 6, h / 2 + 6); ctx.closePath(); ctx.fill();
+    ctx.shadowColor = 'rgba(0,0,0,.55)'; ctx.shadowBlur = 0; ctx.shadowOffsetY = 4 * DPR;
+    ctx.fillStyle = rgb(col); ctx.fillRect(-w / 2, 0, w, h); ctx.shadowColor = 'transparent'; ctx.beginPath(); ctx.rect(-w / 2, 0, w, h); grainFill(ctx, [0, 0], .6);
+    ctx.strokeStyle = 'rgba(255,255,255,.35)'; ctx.setLineDash([3, 3]); ctx.strokeRect(-w / 2 + 4, 4, w - 8, h - 8); ctx.setLineDash([]);
+    ctx.fillStyle = b.ink; ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+    const mw = b.mark ? 22 : 0; let fs = 16; ctx.font = `600 ${fs}px ${SERIF}`; let tw = ctx.measureText(b.title).width; if (tw + mw > w - 30) { fs = Math.max(11, fs * (w - 30 - mw) / tw); ctx.font = `600 ${fs}px ${SERIF}`; tw = ctx.measureText(b.title).width; }
+    ctx.fillText(b.title, -mw / 2, 16); if (b.mark) { ctx.save(); ctx.globalAlpha = 1; ctx.beginPath(); ctx.arc(tw / 2 + 8, 15, 10, 0, TAU); ctx.fillStyle = '#fbf6ea'; ctx.fill(); ctx.restore(); drawMark(tw / 2 + 8, 15, b.mark > 0, 11, b.mark > 0 ? '#1d7a68' : '#c23a2c'); } ctx.font = `italic 12px ${SERIF}`; ctx.globalAlpha *= .9; ctx.fillText(b.sub, 0, 33, w - 24); ctx.restore();
+  }
+  function narration(tc, now) {
+    let line = null, a = 0;
+    for (const [a0, a1, txt] of NARR) { const f = fade(tc, a0, a1, .45); if (f > 0) { line = txt; a = f; } }
+    if (userSigned && tc >= signedAt && tc < 28.6) { line = 'Firmado por ti. Le entrego el sobre a Codex.'; a = Math.min(1, (tc - signedAt) / .3); }
+    // the slip stays put (taped to the desk) and only its words cross-fade, so it never turns into an empty ghost
+    const w = Math.min(660, W * .86), x = W / 2, y = H - 38;
+    rect2('narr', x - w / 2, y - 17, w, 34);
+    ctx.save(); ctx.translate(x, y); ctx.rotate(-.004);
+    const slip = () => { ctx.moveTo(-w / 2, -17); for (let k = 0; k <= 40; k++) ctx.lineTo(-w / 2 + k * w / 40, -17 + (k % 2 ? 1.6 : 0)); ctx.lineTo(w / 2, 17); ctx.lineTo(-w / 2, 17); ctx.closePath(); };
+    ctx.save(); ctx.translate(1, 1.5); ctx.beginPath(); slip(); ctx.fillStyle = '#9d907a'; ctx.fill(); ctx.restore(); // the paper's cut edge
+    ctx.shadowColor = 'rgba(0,0,0,.55)'; ctx.shadowBlur = 0; ctx.shadowOffsetY = 3 * DPR;
+    ctx.beginPath(); slip();
+    ctx.fillStyle = '#efe6d1'; ctx.fill(); ctx.shadowColor = 'transparent'; grainFill(ctx, [0, 0], .55);
+    washi(-w / 2 + 4, -15, 44, 14, -.58, 0, 21); washi(w / 2 - 4, -15, 44, 14, .52, 1, 33);
+    // AETHER's tiny eye stamp
+    ctx.fillStyle = rgb(AE.col); ctx.beginPath(); ctx.arc(-w / 2 + 20, 0, 8, 0, TAU); ctx.fill(); ctx.fillStyle = '#efe6d1'; ctx.save(); ctx.translate(-w / 2 + 20, 0); ctx.beginPath(); eyeHole(ctx, 6, 2, 0); ctx.fill(); ctx.restore(); ctx.fillStyle = '#1b2240'; ctx.beginPath(); ctx.arc(-w / 2 + 20, 0, 1.8, 0, TAU); ctx.fill();
+    if (!line) { ctx.restore(); return; }
+    ctx.fillStyle = '#2e241a'; ctx.textAlign = 'left'; ctx.textBaseline = 'middle'; let fs = 14; ctx.font = `italic ${fs}px ${SERIF}`;
+    const tw = ctx.measureText(line).width; if (tw > w - 52) { fs = Math.max(10.5, fs * (w - 52) / tw); ctx.font = `italic ${fs}px ${SERIF}`; }
+    ctx.globalAlpha = a; ctx.fillText(line, -w / 2 + 36, 1); ctx.restore();
+  }
+
+  // ───────── envelope, stop sign, report slips and the blind verifier's stamp ─────────
+  let signedAt = null, userSigned = false;
+  function envArt(k, p) {
+    const w = 140, h = 90, paper = lit(hex('#f4ecdb'), Math.max(k, .9));
+    cutEdge(() => ctx.rect(-w / 2, -h / 2, w, h), rgb(lit(paper, .62)));
+    shadowOn(7, 3, 4, .5); ctx.fillStyle = rgb(paper); ctx.fillRect(-w / 2, -h / 2, w, h); shadowOff(); ctx.beginPath(); ctx.rect(-w / 2, -h / 2, w, h); grainFill(ctx, [0, 0], .55);
+    ctx.strokeStyle = 'rgba(120,90,60,.4)'; ctx.lineWidth = 1; ctx.beginPath(); ctx.moveTo(-w / 2, -h / 2); ctx.lineTo(0, -h / 2 + 34); ctx.lineTo(w / 2, -h / 2); ctx.stroke();
+    ctx.fillStyle = '#3a2c20'; ctx.textAlign = 'left'; ctx.textBaseline = 'alphabetic';
+    ctx.font = `italic 9px ${SERIF}`; ctx.fillText('Para: ti', -w / 2 + 7, -h / 2 + 12);
+    ctx.font = `600 10px ${SERIF}`; ctx.textAlign = 'center'; ctx.fillText('codex · api pide permiso', 0, 8);
+    ctx.font = `10px ${MONO}`; ctx.fillStyle = '#7a2a1a'; ctx.fillText('git push origin main', 0, 21);
+    ctx.fillStyle = '#3a2c20'; ctx.font = `italic 9px ${SERIF}`; ctx.textAlign = 'left'; ctx.fillText('Firma aquí:', -w / 2 + 8, h / 2 - 9);
+    ctx.strokeStyle = 'rgba(60,40,20,.6)'; ctx.beginPath(); ctx.moveTo(-w / 2 + 56, h / 2 - 10); ctx.lineTo(w / 2 - 8, h / 2 - 10); ctx.stroke();
+    if (p.sign > 0) { // your signature writes itself across the line
+      ctx.save(); ctx.strokeStyle = '#1d3f8a'; ctx.lineWidth = 1.6; ctx.lineCap = 'round'; ctx.setLineDash([140 * p.sign, 400]); ctx.beginPath();
+      envSig.forEach(([x, y], n) => (n ? ctx.lineTo(x, y) : ctx.moveTo(x, y))); ctx.stroke(); ctx.restore();
+    } else { ctx.fillStyle = '#b3261e'; ctx.font = `bold 12px ${SERIF}`; ctx.fillText('×', -w / 2 + 58, h / 2 - 12); }
+    // the wax seal: breaks in two once it is signed
+    const cr = p.crack, sx = 0, sy = -h / 2 + 34;
+    for (const half of [-1, 1]) {
+      ctx.save(); ctx.translate(sx + half * cr * 7, sy + cr * 5 * (half > 0 ? 1 : .4)); ctx.rotate(half * cr * .35);
+      ctx.fillStyle = '#9e2a2b'; ctx.beginPath(); for (let i = 0; i <= 12; i++) { const a = half > 0 ? -HP + i / 12 * Math.PI : HP + i / 12 * Math.PI, r = 13 + (i % 2) * 1.4; ctx.lineTo(Math.cos(a) * r, Math.sin(a) * r); } ctx.closePath(); ctx.fill();
+      ctx.fillStyle = 'rgba(255,190,170,.35)'; ctx.beginPath(); ctx.arc(-3, -4, 4, 0, TAU); ctx.fill(); ctx.restore();
+    }
+    if (cr < .2) { ctx.fillStyle = 'rgba(60,8,8,.75)'; ctx.font = `600 13px ${SERIF}`; ctx.textAlign = 'center'; ctx.textBaseline = 'middle'; ctx.fillText('A', sx, sy + 1); }
+  }
+  function stopArt(k) {
+    const r = 34; ctx.fillStyle = rgb(lit(hex('#8a6440'), k)); ctx.fillRect(-2.5, 0, 5, 64);
+    const oct = () => { for (let i = 0; i < 8; i++) { const a = Math.PI / 8 + i / 8 * TAU; ctx.lineTo(Math.cos(a) * r, -26 + Math.sin(a) * r); } ctx.closePath(); };
+    cutEdge(oct, rgb(lit(hex('#c8372d'), .5)));
+    shadowOn(5, 3, 3); ctx.fillStyle = rgb(lit(hex('#c8372d'), Math.max(k, .95))); ctx.beginPath(); oct(); ctx.fill(); shadowOff();
+    ctx.strokeStyle = 'rgba(255,245,235,.9)'; ctx.lineWidth = 2; ctx.beginPath(); for (let i = 0; i < 8; i++) { const a = Math.PI / 8 + i / 8 * TAU; ctx.lineTo(Math.cos(a) * (r - 4), -26 + Math.sin(a) * (r - 4)); } ctx.closePath(); ctx.stroke();
+    ctx.fillStyle = '#fff6ec'; ctx.font = `700 19px ${COND}`; ctx.textAlign = 'center'; ctx.textBaseline = 'middle'; ctx.fillText('ALTO', 0, -25);
+  }
+  // Ink specks thrown off when the stamp hits: fixed per verdict (hash), in slip art units.
+  const SPLAT = [0, 1].map((j) => Array.from({ length: 15 }, (_, i) => {
+    const a = hash(j * 31 + i * 1.3) * TAU, d = 46 + hash(j * 17 + i * 2.1) * 20; return [Math.cos(a) * d * 1.15, 10 + Math.sin(a) * d * .66, .6 + hash(j * 7 + i * 3.7) * 1.8];
+  }));
+  function slipArt(k, p) { // the verdict slip, 20 % larger than before so the stamp reads at a glance
+    const w = 120, h = 77, paper = lit([247, 242, 230], Math.max(k, .85));
+    cutEdge(() => ctx.rect(-w / 2, -h / 2, w, h), rgb(lit(paper, .6)));
+    shadowOn(4, 2, 2, .4); ctx.fillStyle = rgb(paper); ctx.fillRect(-w / 2, -h / 2, w, h); shadowOff(); ctx.beginPath(); ctx.rect(-w / 2, -h / 2, w, h); grainFill(ctx, [0, 0], .5);
+    ctx.strokeStyle = 'rgba(80,120,190,.35)'; ctx.lineWidth = .6; for (let yy = -h / 2 + 27; yy < h / 2 - 2; yy += 9.5) { ctx.beginPath(); ctx.moveTo(-w / 2 + 5, yy); ctx.lineTo(w / 2 - 5, yy); ctx.stroke(); }
+    ctx.strokeStyle = 'rgba(200,60,60,.55)'; ctx.beginPath(); ctx.moveTo(-w / 2 + 5, -h / 2 + 18); ctx.lineTo(w / 2 - 5, -h / 2 + 18); ctx.stroke();
+    ctx.fillStyle = '#3a2c20'; ctx.textAlign = 'left'; ctx.textBaseline = 'alphabetic'; ctx.font = `italic 9px ${SERIF}`; ctx.fillText('Revisión a ciegas', -w / 2 + 6, -h / 2 + 13);
+    ctx.font = `600 10px ${SERIF}`; ctx.fillText(p.name, -w / 2 + 6, -h / 2 + 29);
+    if (p.ink > 0) {
+      const img = p.ok ? stampOK : stampKO, base = ctx.globalAlpha, inkc = p.ok ? '29,122,104' : '194,58,44';
+      if (p.wet > 0) { ctx.globalAlpha = base * p.ink * .22 * p.wet; ctx.drawImage(img, -58.5, -25.5, 117, 71); } // wet ink bleeds a little
+      ctx.globalAlpha = base * p.ink * .93; ctx.drawImage(img, -55, -23.5, 110, 67);
+      ctx.globalAlpha = base * p.ink * .85; ctx.fillStyle = `rgb(${inkc})`;
+      for (const [sx, sy, r] of SPLAT[p.ok ? 0 : 1]) { ctx.beginPath(); ctx.arc(sx, sy, r, 0, TAU); ctx.fill(); }
+      if (p.wet > .01) { // a glossy streak on the wet ink that moves with your point of view, then dries off
+        ctx.save(); ctx.beginPath(); ctx.rect(-52, -20, 104, 60); ctx.clip();
+        const gx = -20 + 34 * Math.sin(RT[1] * 7 + (p.ok ? 0 : 2)), gl = ctx.createLinearGradient(gx - 16, -20, gx + 16, 40);
+        gl.addColorStop(0, 'rgba(255,255,255,0)'); gl.addColorStop(.5, 'rgba(255,255,255,.75)'); gl.addColorStop(1, 'rgba(255,255,255,0)');
+        ctx.globalAlpha = base * p.wet * .32; ctx.fillStyle = gl; ctx.fillRect(-52, -20, 104, 60); ctx.restore();
+      }
+      ctx.globalAlpha = base;
+    }
+  }
+  function slipSil(g) { g.rect(-60, -38.5, 120, 77); }
+  function buildSlip(sl, tc) {
+    if (tc < sl.tDrop || tc > 76.6) return;
+    const s = SIDE[sl.i], u = clamp((tc - sl.tDrop) / .8, 0, 1), e = easeIn(u), a = 1 - smooth((tc - 75) / 1.5);
+    const tau = .75 * Math.sin(u * TAU * 1.3) * (1 - u), rot = sl.rot + (1 - u) * .8;
+    const A = [Math.cos(rot), Math.sin(rot), 0], B0 = [Math.sin(rot), -Math.cos(rot), 0], B = norm(add(mul(B0, Math.cos(tau)), [0, 0, Math.sin(tau)]));
+    const o = [sl.x + (1 - u) * .04, sl.y + (1 - u) * .05, mix(.13, .002, e)];
+    card(o, A, B, s, slipArt, { sil: slipSil, a, amb: .7, bias: u < 1 ? 0 : .08, p: { ok: sl.ok, name: sl.name, ink: smooth((tc - (sl.tS + .82)) / .18), wet: 1 - smooth((tc - (sl.tS + 1.2)) / 3.2) } });
+  }
+  function buildStamp(sl, tc) {
+    const u = tc - sl.tS; if (u < 0 || u > 1.85) return;
+    const s = SIDE[sl.i], a = 1, pop = easeOut(u / .25) * (1 - easeIn((u - 1.45) / .35));
+    const ZS = .3; let z = ZS; if (u > .15 && u < .8) z = ZS * (1 - easeIn((u - .15) / .65)); else if (u >= .8 && u < 1.05) z = 0; else if (u >= 1.05) z = ZS * easeOut((u - 1.05) / .55);
+    if (pop <= .02) return;
+    const sq = u >= .8 && u < 1.05 ? 1 - .25 * Math.sin((u - .8) / .25 * Math.PI) : 1, x = sl.x, y = sl.y - .02, zc = z + .07, I = (X, Y, Z) => [x + (X - x) * pop, y + (Y - y) * pop, zc + (Z - zc) * pop], ink = hex(sl.ok ? '#1d7a68' : '#c23a2c');
+    const o = { sh: 1, a }, zb = z + .012, zt = zb + .036 * sq;
+    // rubber and block sized to the (larger) impression it leaves on the slip
+    boxF(x - .1, x + .1, y - .062, y + .062, z + .003, zb, I, s, hex('#3b2f2a'), o);
+    boxF(x - .107, x + .107, y - .069, y + .069, zb, zt, I, s, hex('#9a6b45'), o);
+    boxF(x - .025, x + .025, y - .025, y + .025, zt, zt + .09, I, s, hex('#b07f52'), o);
+    boxF(x - .04, x + .04, y - .04, y + .04, zt + .09, zt + .122, I, s, ink, o);
+    card(I(x, y - .07, (zb + zt) / 2), [pop, 0, 0], [0, 0, -pop], s, () => { ctx.fillStyle = 'rgba(255,240,210,.9)'; ctx.font = `italic 8.5px ${SERIF}`; ctx.textAlign = 'center'; ctx.textBaseline = 'middle'; ctx.fillText('verificación a ciegas', 0, .5); }, { a, bias: -.01 });
+  }
+  // Torn-out pages: small curled sheets that leave the book (or drop back in when the quota renews).
+  function buildSheets(tc) {
+    for (let i = 0; i < FLIPS.length; i++) {
+      const f = FLIPS[i]; let u = (tc - f.t) / f.d; if (u < 0 || u > 1) continue;
+      if (f.dir < 0) u = 1 - u;
+      const h1 = hash(i * 3.7), h2 = hash(i * 9.1), e = clamp(u * 3.5, 0, 1);
+      const pos = [mix(.55, .82, h2) + u * (.45 + h2 * .3), mix(-.45, .35, h1) + u * mix(-.15, .3, h1), .01 + Math.sin(u * HP) * .8];
+      const yaw = (h1 * TAU + u * 2.6) * e, pitch = Math.sin(u * 5 + h2 * 6) * .6 * e, roll = u * 3 * (h2 - .5), curl = (.1 + .35 * Math.sin(u * Math.PI)) * e;
+      const a = u < .7 ? 1 : 1 - (u - .7) / .3, cy = Math.cos(yaw), sy = Math.sin(yaw), cp = Math.cos(pitch), sp = Math.sin(pitch), cr = Math.cos(roll), sr = Math.sin(roll);
+      const T = (x, y) => { const z = curl * x * x / .12; let y1 = y * cr - z * sr, z1 = y * sr + z * cr, x2 = x * cp - z1 * sp, z2 = x * sp + z1 * cp; return [pos[0] + x2 * cy - y1 * sy, pos[1] + x2 * sy + y1 * cy, pos[2] + z2]; };
+      const xs = [-.12, -.04, .04, .12];
+      for (let k = 0; k < 3; k++) face([T(xs[k], -.085), T(xs[k + 1], -.085), T(xs[k + 1], .085), T(xs[k], .085)], 1, hex('#2b3a70'), { sh: 2, a, grain: .45, amb: .62 });
+    }
+  }
+
+  // ───────── frame ─────────
+  let mouse = [0, 0], drag = null, yawS = 0, elS = EL, lastNow = 0, t0 = 0, introAt = 0, tcNow = 0;
+  let scrNow = []; const pokeT = AGENTS.map(() => -1e9); // crane screen positions (for clicks) and when each was last poked (clock seconds)
+  const clock = (now) => (now - t0) / 1000 * SPEED;
+  let rafId = 0, lastDraw = 0, boostUntil = 0, hiddenAt = 0;
+  const boost = () => { boostUntil = performance.now() + 2000; };
+  ['pointermove', 'pointerdown', 'keydown', 'click'].forEach((ev) => addEventListener(ev, boost, { passive: true }));
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden) { hiddenAt = performance.now(); if (rafId) { cancelAnimationFrame(rafId); rafId = 0; } }
+    else { const d = performance.now() - hiddenAt; t0 += d; lastNow = performance.now(); boost(); if (!rafId) rafId = requestAnimationFrame(frame); }
+  });
+  function frame(now) {
+    if (document.hidden) { rafId = 0; return; }
+    rafId = requestAnimationFrame(frame);
+    const minDt = !document.hasFocus() ? 66 : (now < boostUntil || drag ? 15 : 32);
+    if (now - lastDraw < minDt) return;
+    lastDraw = now;
+    const dt = clamp((now - lastNow) / 1000, 0, .08); lastNow = now;
+    const t = clock(now) + off, tc = ((t % CYC) + CYC) % CYC, it = skipIntro && introAt === t0 ? 99 : (now - introAt) / 1000;
+    tcNow = tc;
+    if (tc < 18 || tc > 30) { signedAt = null; userSigned = false; }
+    // the bottom tab springs back when you let go (and the book bounces open)
+    if (!(drag && drag.id === 'C')) { const k = RM ? 40 : 70, c = RM ? 15 : 8.5; pv += (-k * pc - c * pv) * dt; pc += pv * dt; pc = clamp(pc, -.12, 1); if (Math.abs(pc) < 1e-4 && Math.abs(pv) < 1e-3) { pc = 0; pv = 0; } }
+    const open = ease(it / 1.0), pull = clamp(pc, -.12, 1);
+    phi = Math.max(-.03, (1 - open) * 1.3 + pull * .95);
+    bookOpen = open * (1 - clamp(pull, 0, 1)); RECTS = [];
+    const rise = (dl) => ease((it - dl) / .65) * (1 - .9 * pull);
+    const q = quotaAt(tc), left = Math.round(PAGES * (1 - q / 100));
+    tR = .006 + .05 * (1 - q / 100); tL = .006 + .05 * q / 100; tM = (tL + tR) / 2;
+    yawS += ((RM ? 0 : mouse[0] * .085) - yawS) * Math.min(1, dt * 4); elS += (EL - (RM ? 0 : mouse[1] * .05) - elS) * Math.min(1, dt * 4);
+    setCam(yawS, elS);
+    { // which way a piece lying on the page throws its shadow on screen, from the desk lamp
+      const b = PJ([.5, -.3, 0], 1), r = PJ(shp([.5, -.3, .05]), 1), dx = r[0] - b[0], dy = r[1] - b[1], l = Math.hypot(dx, dy);
+      if (l > 1e-6 && isFinite(l)) { SHD[0] = dx / l; SHD[1] = dy / l; }
+    }
+
+    // AETHER's mood: alerts first, then how many pages are left
+    let mood = q >= 99 ? 5 : q >= 90 ? 4 : 0;
+    if (tc >= 18 && tc < 29.5) mood = 1; else if (tc >= 33 && tc < 47) mood = 2; else if (tc >= 54.5 && tc < 66) mood = 3;
+    AE.mood = mood; AE.col = MOODC[mood]; AE.rs = TAU * tc / CYC; AE.rl = -TAU * 2 * tc / CYC;
+    const target = HP - mood / WORDS.length * TAU;
+    AE.rv = AE.rv === null ? target : AE.rv + wrapPi(target - AE.rv) * Math.min(1, dt * 4);
+    const bp = tc % 5.7; AE.blink = mood === 2 ? 0 : (bp < .22 ? Math.sin(bp / .22 * Math.PI) : 0);
+
+    ctx.setTransform(1, 0, 0, 1, 0, 0); ctx.globalAlpha = 1; ctx.globalCompositeOperation = 'source-over'; ctx.filter = 'none';
+    if (deskC) ctx.drawImage(deskC, 0, 0);
+    ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+
+    // agents first: AETHER looks at whoever needs you
+    items = []; shC = []; shA = [];
+    houseBeta = HP * rise(.87); // the little web house, where opencode sleeps
+    { const hs = PROJ.web.houses[1], cb = Math.cos(houseBeta), sb = Math.sin(houseBeta), z = hs.h + hs.r; perch = [hs.x - z * cb, hs.y, z * sb + .034]; }
+    const sts = AGENTS.map((_, i) => stateOf(i, tc, it));
+    const ck = clock(now);
+    sts.forEach((st, i) => { // a crane you clicked shakes its wings and gives a little hop
+      const u = (ck - pokeT[i]) / 1.3; if (!(u > 0 && u < 1) || st.mode === 'pin') return;
+      const e = Math.sin(u * Math.PI), d = 1 - u;
+      st.pos = [st.pos[0], st.pos[1], st.pos[2] + .045 * Math.abs(Math.sin(u * TAU)) * d];
+      st.psi += .85 * Math.sin(u * TAU * 4) * d; st.psi2 += .3 * Math.sin(u * TAU * 4 - .8) * d; st.pitch += .14 * e;
+    });
+    const glowP = PJ([0, AY + ZC * Math.cos(HP * rise(.3)), ZC * Math.sin(HP * rise(.3))], 0);
+    drawBook(tc, q, left, mood, glowP);
+
+    const red = fade(tc, 33.5, 46.8, .6), webAlarm = red > 0;
+    const chim = {};
+    for (const key of ['radar', 'web']) PROJ[key].houses.forEach((hs, n) => { const top = buildHouse(hs, PROJ[key], HP * rise(.75 + n * .12), key === 'web' && webAlarm, .5 + .5 * Math.sin(tc * 12), hash(n * 3.3 + (key === 'web' ? 5 : 0))); if (hs.main) chim[key] = top; });
+    TREES.forEach(([x, y, type, h], n) => { const b = HP * rise(.95 + n * .05), cb = Math.cos(b), sb = Math.sin(b); card([x, y + h / 2 * cb, h / 2 * sb], [1, 0, 0], [0, -cb, -sb], x < 0 ? -1 : 1, treeArt, { sil: treeSil, p: { type, h } }); });
+    CLOUDS.forEach(([x, y, z, dir], n) => { const r = rise(1.05 + n * .1), sw = cloudSlide(n, tc); card([x + sw, y, z * r + .02], [1, 0, 0], [0, 0, -1], x < 0 ? -1 : 1, cloudArt, { sil: cloudSil, air: true, p: { z: z * r, dir } }); });
+    { // the paper moon hangs from the right-hand cloud on a thread: it swings and slowly turns, showing it is a flat sheet
+      const [x, y, z] = CLOUDS[1], r = rise(1.2), L = .14 * r, th = .12 * Math.sin(TAU * 5 * tc / CYC) + .035 * Math.sin(TAU * 13 * tc / CYC + 1), tw = .5 * Math.sin(TAU * 3 * tc / CYC + 1);
+      const hang = [x + cloudSlide(1, tc) + .05, y, (z * r + .02) - .08 * r], cen = add(hang, [L * Math.sin(th), 0, -L * Math.cos(th)]);
+      if (r > .02) card(cen, [Math.cos(tw) * Math.cos(th), Math.sin(tw), Math.cos(tw) * Math.sin(th)], [Math.sin(th), 0, -Math.cos(th)], 1, moonArt, { sil: moonSil, air: true, amb: .72, p: { L: L * KA } });
+    }
+    const aeScreen = buildAether(HP * rise(.3));
+
+    // cranes, sub-cranes and the loop
+    const geo = [];
+    sts.forEach((st, i) => {
+      if (st.mode === 'pin') { drawPinwheel(HUB, .76 * st.S * (1 + .35 * st.pin), -Math.PI / 4 + spinAt(tc), st.pin, st.col, st.side); geo[i] = null; }
+      else geo[i] = drawCrane(st, i !== 2);
+    });
+    if (tc > 34.4 && tc < 48.6) { // the pinwheel's stick rises out of the page
+      const b = HP * smooth((tc - 34.6) / .7) * (1 - smooth((tc - 47.6) / .7)), cb = Math.cos(b), sb = Math.sin(b), S = (X, Y, Z) => [X - Z * cb, Y, Z * sb];
+      boxF(HUB[0] - .007, HUB[0] + .007, HUB[1] + .004, HUB[1] + .018, 0, HUB[2] - .01, S, 1, hex('#8a6440'), { sh: 1 });
+    }
+    if (tc > 44.3 && tc < 48.9) { // AETHER answers the loop with a stop sign that pops up beside it
+      const b = HP * backOut((tc - 44.4) / .5) * (1 - smooth((tc - 48.2) / .6)), cb = Math.cos(b), sb = Math.sin(b), h = .2;
+      card([.25, -.42 + h / 2 * cb, h / 2 * sb], [1, 0, 0], [0, -cb, -sb], 1, stopArt, { sil: (g) => g.rect(-34, -60, 68, 124), amb: .75 });
+    }
+    const subPts = [];
+    SUBS.forEach((sb, n) => {
+      if (tc < sb.t0 || tc > sb.t1 || !geo[sb.p]) return;
+      const m = geo[sb.p], tip = sb.name === 'revisor' ? m.Wtr : m.Wt, D = sb.t1 - sb.t0, u = tc - sb.t0;
+      const k = smooth(u / 1.2) * (1 - smooth((u - (D - 1.2)) / 1.2)), v = clamp((u - .9) / (D - 2.2), 0, 1), out = Math.sin(v * Math.PI), EX = SUBX[sb.name], la = v * TAU * 2;
+      const offAt = (vv) => { const oo = Math.sin(vv * Math.PI), aa = vv * TAU * 2; return [EX[0] * oo + Math.cos(aa) * .04 * oo, EX[1] * oo + Math.sin(aa) * .04 * oo, EX[2] * oo + .012]; };
+      const o1 = offAt(v), o2 = offAt(Math.min(1, v + .02)), vx = o2[0] - o1[0], vy = o2[1] - o1[1], ms = sts[sb.p];
+      const yaw = Math.hypot(vx, vy) > 1e-5 && out > .05 ? Math.atan2(vy, vx) : ms.yaw;
+      const fl = flap(tc * 1.6, n * 2.1), pos = add(tip, o1);
+      const st = { k: Math.min(k, ms.k), S: .074, scale: 1 - smooth((u - (D - .18)) / .18), pos, yaw, bank: -.25 * Math.cos(la), pitch: .05, psi: fl[0], psi2: fl[1], side: ms.side, col: mixc(ms.col, [255, 255, 255], .18) };
+      drawCrane(st, true);
+      subPts.push({ tip, pos, n, sb, a: smooth(u / .6) * (1 - smooth((u - (D - .5)) / .4)) });
+    });
+    // the envelope codex holds out; its seal breaks once it is signed
+    HIT.env = null;
+    const wA = smooth((tc - 18.6) / .9) * (1 - smooth((tc - 28.2) / .4));
+    if (wA > 0 && geo[1]) {
+      const beak = geo[1].Hd, sT = signedAt !== null ? signedAt : 26.6, sign = clamp((tc - sT) / .9, 0, 1), crack = smooth((tc - sT - .9) / .4);
+      const fly = smooth((tc - 28) / 1.2), dst = [0, AY + .02, ZC], cen = lerp3(add(beak, [0, -.025, -.1]), dst, fly), sc = wA * (1 - fly * .8), sw = Math.sin(tc * 2.4) * .05;
+      const A = [Math.cos(sw) * sc, Math.sin(sw) * sc * .3, 0], B = mul(norm([0, -Math.sin(EL), -Math.cos(EL)]), sc);
+      const X = (card(cen, A, B, -1, envArt, { sil: (g) => g.rect(-70, -45, 140, 90), bias: -.05, amb: .9, p: { sign, crack } }) || {}).X;
+      if (X && wA > .8 && fly < .05) HIT.env = [[-70, -45], [70, -45], [70, 45], [-70, 45]].map(([x, y]) => [X.a * x + X.c * y + X.e, X.b * x + X.d * y + X.f]);
+    }
+    SLIPS.forEach((sl) => { buildSlip(sl, tc); buildStamp(sl, tc); });
+    buildSheets(tc);
+
+    // soft shadows on the page, then every piece back to front
+    drawShadowLayer(shC, shCan, .34, 3);
+    drawShadowLayer(shA, shAir, .2, 7);
+    items.sort((a, b) => b.d - a.d);
+    for (const itm of items) itm.fn(itm);
+    ctx.globalAlpha = 1;
+
+    // project threads: each crane is tied to its project's house (the spools on the desk hold the rest)
+    const scr = sts.map((st, i) => (st.mode === 'pin' ? PJ(HUB, 1) : PJ(st.pos, st.side)));
+    scrNow = scr;
+    const tagA = smooth((it - 1.6) / .6);
+    sts.forEach((st, i) => { const pr = PROJ[AGENTS[i].project], ch = PJ(chim[AGENTS[i].project], pr.side); thread(scr[i], ch, pr.thread, .55 * tagA, 26, null); });
+    subPts.forEach((sp) => {
+      const a = PJ(sp.tip, SIDE[sp.sb.p]), b = PJ(sp.pos, SIDE[sp.sb.p]); thread(a, b, AGENTS[sp.sb.p].hue, .7 * sp.a, 4, [2, 3]);
+      ctx.save(); ctx.globalAlpha = sp.a; ctx.font = `italic 11px ${SERIF}`; ctx.textAlign = 'center'; const w = ctx.measureText(sp.sb.name).width + 12;
+      ctx.fillStyle = 'rgba(245,239,225,.92)'; ctx.fillRect(b[0] - w / 2, b[1] + 12, w, 15); ctx.fillStyle = AGENTS[sp.sb.p].hue; ctx.fillRect(b[0] - w / 2, b[1] + 25, w, 2);
+      ctx.fillStyle = '#2b2017'; ctx.textBaseline = 'middle'; ctx.fillText(sp.sb.name, b[0], b[1] + 20); ctx.restore();
+    });
+    // (a) a ring of amber paper rays around the crane that needs you
+    if (wA > .5 && !(signedAt !== null && tc > signedAt + 1.3)) {
+      const c = scr[1], n = 12, rr = 58 + 4 * Math.sin(tc * 5);
+      ctx.save(); ctx.globalAlpha = (wA - .5) * 2; ctx.fillStyle = '#f4b23e'; ctx.shadowColor = 'rgba(0,0,0,.4)'; ctx.shadowBlur = 0;
+      for (let i = 0; i < n; i++) { const a = i / n * TAU + tc * .6; ctx.beginPath(); ctx.moveTo(c[0] + Math.cos(a - .07) * rr, c[1] + Math.sin(a - .07) * rr * .8); ctx.lineTo(c[0] + Math.cos(a) * (rr + 14), c[1] + Math.sin(a) * (rr + 14) * .8); ctx.lineTo(c[0] + Math.cos(a + .07) * rr, c[1] + Math.sin(a + .07) * rr * .8); ctx.fill(); }
+      ctx.restore();
+    }
+    // (b) speed arcs and the lap counter around the pinwheel
+    if (sts[4].mode === 'pin') {
+      const c = scr[4], sp = spinAt(tc), om = clamp((sp - spinAt(tc - .1)) / .1 / 30, 0, 1), laps = Math.floor(sp / TAU);
+      ctx.save(); ctx.strokeStyle = `rgba(255,236,230,${.25 + .5 * om})`; ctx.lineWidth = 3; ctx.lineCap = 'round';
+      for (let i = 0; i < 3; i++) { const a = -sp * .35 + i * TAU / 3; ctx.beginPath(); ctx.arc(c[0], c[1], 44 + i * 5, a, a + .5 + om * 1.4); ctx.stroke(); }
+      ctx.restore();
+      ctx.save(); ctx.translate(c[0] - 92, c[1] + 4); ctx.rotate(-.05); ctx.shadowColor = 'rgba(0,0,0,.5)'; ctx.shadowBlur = 0; ctx.fillStyle = '#c8372d'; ctx.fillRect(-36, -12, 72, 24); ctx.shadowColor = 'transparent';
+      ctx.fillStyle = '#fff4ea'; ctx.font = `600 13px ${SERIF}`; ctx.textAlign = 'center'; ctx.textBaseline = 'middle'; ctx.fillText(`vuelta ${laps}`, 0, 1); ctx.restore();
+    }
+    // zzz: cut-paper letters rising from the sleeper
+    if (!(tc > 70.2 && tc < 74)) for (let i = 0; i < 3; i++) {
+      const u = ((tc * .45 + i / 3) % 1), c = scr[2]; ctx.save(); ctx.globalAlpha = Math.sin(u * Math.PI) * .9 * tagA; ctx.fillStyle = '#fcd34d'; ctx.font = `600 ${11 + u * 7}px ${SERIF}`; ctx.textAlign = 'center';
+      ctx.fillText('z', c[0] - 10 - u * 20 + Math.sin(u * 7) * 3, c[1] - 18 - u * 40); ctx.restore(); // drifts up and to the left, clear of the quota tab
+    }
+    const landed = [0, 0, 0, fade(tc, 52.3, 57.4, .8), fade(tc, 59.3, 64.4, .8)];
+    // Labels are laid out first: a tag or bubble that would cover a more important one fades out of its way
+    // (alert tags > speech bubbles > ordinary tags; between equals the later one yields). Fading keeps it continuous.
+    const labels = [];
+    sts.forEach((st, i) => {
+      const [key, extra, mark] = tagState(i, tc), side = i === 1 ? smooth((wA - .2) / .6) : 0, up = landed[i];
+      const x = scr[i][0] + 185 * side - (i === 2 ? 30 * (1 - landed[4]) : 0), y = scr[i][1] + 46 + 52 * side - 150 * up;
+      labels.push({ tag: true, i, x, y, key, extra, mark, a: tagA, pr: extra || up > 0 ? 3 : 1, r: tagBox(x, y, i, key, extra, mark) });
+    });
+    const say = (i, text, a) => labels.push({ tag: false, i, x: scr[i][0], y: scr[i][1] - 18, text, a, pr: 2, r: bubbleBox(scr[i][0], scr[i][1] - 18, text) });
+    LINES.forEach(([i, a0, a1, text]) => { const al = fade(tc, a0, a1, .35); if (al > 0) say(i, text, al); });
+    if (userSigned && tc > signedAt && tc < signedAt + 2.4) say(1, '¡gracias!', fade(tc, signedAt, signedAt + 2.4, .3));
+    sts.forEach((st, i) => { // a crane you clicked answers (unless it is already saying its own line)
+      const u = (ck - pokeT[i]) / 2.4; if (!(u > 0 && u < 1)) return;
+      if (LINES.some(([j, a0, a1]) => j === i && tc > a0 - .4 && tc < a1 + .4) || (i === 1 && userSigned && tc > signedAt && tc < signedAt + 2.4)) return;
+      say(i, i === 4 && tc >= 33 && tc < 48.5 ? '¡no puedo parar de girar!' : SAY[tagState(i, tc)[0]], fade(u, 0, 1, .1));
+    });
+    const order = labels.map((L, n) => n).sort((p, q) => labels[q].pr - labels[p].pr || p - q);
+    order.forEach((n, rank) => {
+      const L = labels[n]; let k = 1;
+      for (let m = 0; m < rank; m++) {
+        const M = labels[order[m]], R1 = L.r, R2 = M.r;
+        const ix = Math.min(R1.x + R1.w, R2.x + R2.w) - Math.max(R1.x, R2.x), iy = Math.min(R1.y + R1.h, R2.y + R2.h) - Math.max(R1.y, R2.y);
+        if (ix <= 0 || iy <= 0) continue;
+        const ov = ix * iy / Math.min(R1.w * R1.h, R2.w * R2.h);
+        k = Math.min(k, 1 - M.a * M.k * smooth(ov / .04));
+      }
+      L.k = Math.max(0, k);
+    });
+    labels.forEach((L) => { if (L.tag) paperTag(L.x, L.y, L.i, L.key, L.extra, L.a * L.k, tc, L.mark); });
+    labels.forEach((L) => { if (!L.tag) bubble(L.x, L.y, L.text, AGENTS[L.i].hue, L.a * L.k); });
+    // (a) a note in white pencil points at the envelope while it waits for your signature
+    if (HIT.env && !userSigned && tc < 26.6) pencilNote(HIT.env, fade(tc, 19.6, 26.6, .5) * tagA, tc);
+
+    // AETHER's eye follows whoever needs you
+    let tgt = scr[Math.floor(tc / 8) % 5];
+    if (mood === 1) tgt = scr[1]; else if (mood === 2) tgt = scr[4]; else if (mood === 3) tgt = PJ([tc < 60 ? SLIPS[0].x : SLIPS[1].x, SLIPS[0].y, 0], tc < 60 ? -1 : 1);
+    const gx = tgt[0] - aeScreen[0], gy = tgt[1] - aeScreen[1], gl = Math.hypot(gx, gy) || 1;
+    AE.gaze[0] += (gx / gl * 15 * Math.min(1, gl / 200) - AE.gaze[0]) * Math.min(1, dt * 6); AE.gaze[1] += (gy / gl * 6 * Math.min(1, gl / 200) - AE.gaze[1]) * Math.min(1, dt * 6);
+
+    if (red > 0) { // red alert: the edges of the desk flush red
+      const pz = .6 + .4 * Math.sin(tc * 9), vg = ctx.createRadialGradient(W / 2, H / 2, Math.min(W, H) * .32, W / 2, H / 2, Math.max(W, H) * .72);
+      vg.addColorStop(0, 'rgba(200,20,10,0)'); vg.addColorStop(1, `rgba(200,20,10,${.38 * red * pz})`); ctx.fillStyle = vg; ctx.fillRect(0, 0, W, H);
+    }
+    // banner for whatever needs your attention right now
+    const burned = Math.max(0, Math.round((quotaAt(tc) - quotaAt(33)) / 100 * PAGES));
+    const banners = [
+      [18.6, 29.5, { col: '#f2b33d', ink: '#3b2608', title: 'Codex · api espera tu firma', sub: 'Permiso pendiente: git push origin main. Haz clic en el sobre.' }],
+      [33.6, 47.6, { col: '#c9342b', ink: '#fff3e6', red: true, title: 'Alerta roja: agy · tests está en bucle', sub: `Quema cuota: ${burned} páginas arrancadas desde que empezó` }],
+      [54.8, 60.4, { col: '#3e9c86', ink: '#f2fff9', title: 'Gentle shell terminó: verificación a ciegas', mark: 1, sub: 'El sello dice verificado.' }],
+      [61.9, 66.6, { col: '#b8402f', ink: '#fff3ea', title: 'Agy · tests terminó: verificación a ciegas', mark: -1, sub: 'El sello dice que no pasa. Revisa los tests.' }],
+      [67.4, 74.2, { col: '#e8dcc2', ink: '#3a2a1e', title: 'Quedan pocas páginas', sub: `${left} de ${PAGES}: la cuota está casi gastada` }],
+      [74.6, 79.6, { col: '#d8e5d2', ink: '#24341f', title: 'Cuota renovada: libro nuevo', sub: 'Las páginas vuelven a su sitio.' }],
+    ];
+    for (const [a0, a1, b] of banners) banner(b, fade(tc, a0, a1, .5), tc);
+    narration(tc, now);
+    if (DBG) window.__rects = RECTS;
+  }
+
+  // ───────── input ─────────
+  const inPoly = (x, y, pts) => { let c = false; for (let i = 0, j = pts.length - 1; i < pts.length; j = i++) { const [xi, yi] = pts[i], [xj, yj] = pts[j]; if ((yi > y) !== (yj > y) && x < (xj - xi) * (y - yi) / ((yj - yi) || 1e-9) + xi) c = !c; } return c; };
+  const hitTest = (x, y) => {
+    if (HIT.env && inPoly(x, y, HIT.env)) return 'env';
+    for (const k of ['C', 'T', 'Q']) if (HIT[k] && inPoly(x, y, HIT[k])) return k;
+    let best = null, bd = 34; // then the cranes: the nearest one within reach
+    scrNow.forEach((p, i) => { const d = p ? Math.hypot(x - p[0], y - p[1]) : 1e9; if (d < bd) { bd = d; best = 'k' + i; } });
+    return best;
+  };
+  function slotU(x, y, s) {
+    const a = PJ([s * (PW - .035), -.46, 0], s), b = PJ([s * (PW - .035), .46, 0], s), dx = b[0] - a[0], dy = b[1] - a[1], l2 = dx * dx + dy * dy || 1;
+    return clamp(((x - a[0]) * dx + (y - a[1]) * dy) / l2, 0, 1);
+  }
+  function dragTo(x, y, now) {
+    if (!drag) return;
+    if (drag.id === 'C') {
+      const a = PJ([.16, -PD, 0], 1), b = PJ([.16, -PD - .15, 0], 1), dx = b[0] - a[0], dy = b[1] - a[1], l2 = dx * dx + dy * dy || 1;
+      pc = clamp(drag.pc0 + ((x - drag.x) * dx + (y - drag.y) * dy) / l2, 0, 1); pv = 0;
+    } else if (drag.id === 'T') { off = slotU(x, y, -1) * CYC * .9999 - clock(now); }
+    else if (drag.id === 'Q') { qfix = Math.round((1 - slotU(x, y, 1)) * 100); }
+  }
+  cv.addEventListener('pointermove', (e) => {
+    mouse = [clamp(e.clientX / W * 2 - 1, -1, 1), clamp(e.clientY / H * 2 - 1, -1, 1)];
+    if (drag) { dragTo(e.clientX, e.clientY, performance.now()); return; }
+    const h = hitTest(e.clientX, e.clientY); cv.style.cursor = h ? (h === 'env' || h[0] === 'k' ? 'pointer' : 'grab') : 'default';
+  });
+  cv.addEventListener('pointerdown', (e) => {
+    const h = hitTest(e.clientX, e.clientY);
+    if (h === 'env') { if (signedAt === null && tcNow >= 18.6 && tcNow < 26.6) { signedAt = tcNow; userSigned = true; } return; }
+    if (!h) return;
+    if (h[0] === 'k') { const i = +h.slice(1), ck = clock(performance.now()); if (ck - pokeT[i] > .6) pokeT[i] = ck; return; } // a crane: say hello, never a drag
+    drag = { id: h, x: e.clientX, y: e.clientY, pc0: pc }; cv.style.cursor = 'grabbing';
+    if (cv.setPointerCapture) cv.setPointerCapture(e.pointerId);
+    dragTo(e.clientX, e.clientY, performance.now());
+  });
+  const endDrag = () => { if (drag) { drag = null; cv.style.cursor = 'default'; } };
+  cv.addEventListener('pointerup', endDrag); cv.addEventListener('pointercancel', endDrag);
+  cv.addEventListener('pointerleave', () => { if (!drag) mouse = [0, 0]; });
+  cv.addEventListener('dblclick', (e) => { if (hitTest(e.clientX, e.clientY) === 'Q') qfix = null; });
+  addEventListener('keydown', (e) => {
+    if (e.key === 'h' || e.key === 'H') document.body.classList.toggle('clean');
+    if (e.key === 'q' || e.key === 'Q') { const o = [null, 50, 80, 100], i = o.indexOf(qfix); qfix = o[(i + 1) % o.length]; }
+  });
+  const bar = document.getElementById('bar');
+  [['Inicio', 0], ['Grullitas', 1.5], ['Firma', 18], ['Bucle', 33], ['Sellos', 52], ['Libro nuevo', 67], ['Abrir de nuevo', 'intro']].forEach(([label, at]) => {
+    const b = document.createElement('button'); b.type = 'button'; b.textContent = label;
+    b.addEventListener('click', () => { const now = performance.now(); if (at === 'intro') introAt = now; else off = at - clock(now); });
+    bar.appendChild(b);
+  });
+
+  function fit() {
+    setCam(0, EL); F = 1; CX = 0; CY = 0; phi = 0;
+    const pts = [[-1.14, -.8, 0], [1.14, -.8, 0], [-1.1, .73, 0], [1.1, .73, 0], [0, .35, .9], [-.7, .44, .86], [.7, .44, .86], [-.9, -.45, .55], [.9, -.45, .55]];
+    let x0 = 1e9, x1 = -1e9, y0 = 1e9, y1 = -1e9;
+    for (const p of pts) { const s = P(p); x0 = Math.min(x0, s[0]); x1 = Math.max(x1, s[0]); y0 = Math.min(y0, s[1]); y1 = Math.max(y1, s[1]); }
+    const avW = W * .94, avH = Math.max(120, H - TOPR - BOTR);
+    F = Math.max(50, Math.min(avW / (x1 - x0), avH / (y1 - y0)));
+    CX = W / 2 - F * (x0 + x1) / 2; CY = TOPR + avH / 2 - F * (y0 + y1) / 2;
+  }
+  function resize() {
+    W = Math.max(1, innerWidth); H = Math.max(1, innerHeight);
+    cv.width = Math.floor(W * DPR); cv.height = Math.floor(H * DPR);
+    fit(); deskC = buildDesk();
+    shCan = mkCanvas(W * DPR * SHS, H * DPR * SHS); shAir = mkCanvas(W * DPR * SHS, H * DPR * SHS);
+    measureUI();
+  }
+  // init
+  grainC = buildGrain(); grainPat = ctx.createPattern(grainC, 'repeat');
+  stampOK = buildStampImg(true); stampKO = buildStampImg(false); buildPrint();
+  washiPats = [buildWashi('#e6a39d', 0), buildWashi('#93c3bb', 1)].map((c) => ctx.createPattern(c, 'repeat'));
+  seed = 41; envSig = []; for (let i = 0; i <= 26; i++) { const u = i / 26; envSig.push([-12 + u * 70, 34 - Math.sin(u * 19) * 6 * (1 - u * .4) - u * 3]); }
+  addEventListener('resize', resize);
+  t0 = performance.now(); lastNow = t0; introAt = t0; resize();
+  rafId = requestAnimationFrame(frame);
+})();
+</script>
+</body>
+</html>

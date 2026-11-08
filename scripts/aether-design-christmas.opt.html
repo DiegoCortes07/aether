@@ -1,0 +1,865 @@
+<!doctype html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>AETHER · La Navidad de los Agentes (Edición Vívida)</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Outfit:wght@400;600;700;800;900&family=Playfair+Display:ital,wght@1,700&display=swap" rel="stylesheet">
+<style>
+  :root {
+    --velvet-red: #991b1b;
+    --bright-red: #dc2626;
+    --gold: #fbbf24;
+    --gold-glow: #fef08a;
+    --pine: #064e3b;
+    --pine-light: #059669;
+    --wood: #451a03;
+    --snow: #f8fafc;
+    --hearth-glow: rgba(249, 115, 22, 0.35);
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body {
+    width: 100%; height: 100%;
+    background: #080a14;
+    color: var(--snow);
+    font-family: 'Outfit', sans-serif;
+    overflow-x: hidden;
+    overflow-y: auto;
+  }
+
+  /* BACKGROUND CANVAS (SNOW & EMBER PARTICLES) */
+  #fx-canvas {
+    position: fixed; inset: 0; width: 100vw; height: 100vh;
+    pointer-events: none; z-index: 1;
+  }
+
+  /* WARM ROOM LIGHTING */
+  .room-glow {
+    position: fixed; inset: 0;
+    background: radial-gradient(circle at 50% 80%, rgba(234, 88, 12, 0.22) 0%, transparent 60%),
+                radial-gradient(circle at 15% 30%, rgba(14, 165, 233, 0.12) 0%, transparent 50%),
+                radial-gradient(circle at 85% 60%, rgba(234, 179, 8, 0.15) 0%, transparent 50%);
+    z-index: 0; pointer-events: none;
+  }
+
+  /* MAIN STAGE CONTAINER */
+  #main-stage {
+    position: relative; z-index: 2;
+    max-width: 1500px; margin: 0 auto;
+    min-height: 100vh; display: flex; flex-direction: column;
+    padding: 20px 24px; justify-content: space-between;
+  }
+
+  /* FESTIVE HEADER */
+  header {
+    display: flex; justify-content: space-between; align-items: center;
+    background: rgba(15, 23, 42, 0.65);
+    border: 1px solid rgba(251, 191, 36, 0.3);
+    border-radius: 20px; padding: 14px 28px;
+    backdrop-filter: blur(14px);
+    box-shadow: 0 8px 32px rgba(0,0,0,0.5), inset 0 1px 0 rgba(255,255,255,0.1);
+  }
+  .title-area {
+    display: flex; align-items: center; gap: 16px;
+  }
+  .title-icon {
+    font-size: 32px; animation: gentleBell 2.5s infinite ease-in-out;
+  }
+  @keyframes gentleBell {
+    0%, 100% { transform: rotate(0deg); }
+    15% { transform: rotate(-12deg); }
+    30% { transform: rotate(12deg); }
+    45% { transform: rotate(0deg); }
+  }
+  h1 {
+    font-size: 22px; font-weight: 900; letter-spacing: 0.5px;
+    background: linear-gradient(135deg, #fef08a, #fbbf24, #f87171);
+    -webkit-background-clip: text; -webkit-text-fill-color: transparent;
+  }
+  .header-sub {
+    font-size: 11px; color: #cbd5e1; margin-top: 2px;
+  }
+  .header-actions {
+    display: flex; gap: 12px; align-items: center;
+  }
+  .btn-holiday {
+    background: linear-gradient(135deg, #b91c1c, #991b1b);
+    color: #fff; border: 1px solid #fca5a5;
+    padding: 8px 18px; border-radius: 24px; font-size: 12px; font-weight: 700;
+    cursor: pointer; transition: all 0.25s; display: flex; align-items: center; gap: 8px;
+    box-shadow: 0 4px 15px rgba(185, 28, 28, 0.4);
+  }
+  .btn-holiday:hover {
+    transform: translateY(-2px); box-shadow: 0 6px 20px rgba(239, 68, 68, 0.6);
+    background: linear-gradient(135deg, #dc2626, #b91c1c);
+  }
+
+  /* COZY LIVING ROOM SCENE */
+  .scenery {
+    position: relative; flex: 1; min-height: 540px;
+    display: flex; align-items: flex-end; justify-content: center;
+    padding-bottom: 20px;
+  }
+
+  /* FROSTED WINDOW WITH MOON (TOP LEFT) */
+  .window-pane {
+    position: absolute; top: 10px; left: 20px; width: 140px; height: 180px;
+    background: linear-gradient(to bottom, #0f172a, #1e293b);
+    border: 6px solid #451a03; border-radius: 8px;
+    box-shadow: inset 0 0 30px rgba(56, 189, 248, 0.3), 0 4px 20px rgba(0,0,0,0.5);
+    overflow: hidden; display: flex; align-items: center; justify-content: center;
+  }
+  .moon {
+    position: absolute; top: 20px; right: 25px; width: 35px; height: 35px;
+    background: #fef08a; border-radius: 50%;
+    box-shadow: 0 0 25px #fef08a;
+  }
+  .window-cross-v { position: absolute; width: 6px; height: 100%; background: #451a03; }
+  .window-cross-h { position: absolute; height: 6px; width: 100%; background: #451a03; }
+
+  /* BRICK FIREPLACE WITH REAL FLICKERING FIRE (CENTER BACK) */
+  .fireplace-arch {
+    position: absolute; bottom: 40px; width: 340px; height: 260px;
+    background: #272138; border: 8px solid #3d2f5a; border-radius: 16px 16px 0 0;
+    box-shadow: 0 0 60px var(--hearth-glow), inset 0 0 30px rgba(0,0,0,0.9);
+    display: flex; flex-direction: column; align-items: center; justify-content: flex-end;
+  }
+  .brick-texture {
+    position: absolute; inset: 0; opacity: 0.15;
+    background-image:
+      linear-gradient(to right, #fff 1px, transparent 1px),
+      linear-gradient(to bottom, #fff 1px, transparent 1px);
+    background-size: 30px 14px;
+  }
+  .mantelpiece {
+    position: absolute; top: -16px; width: 380px; height: 22px;
+    background: #581c87; border: 2px solid #7e22ce; border-radius: 6px;
+    display: flex; justify-content: space-around; align-items: center; padding: 0 20px;
+    box-shadow: 0 4px 15px rgba(0,0,0,0.6);
+  }
+  .sock {
+    font-size: 22px; transform-origin: top center;
+    filter: drop-shadow(0 4px 6px rgba(0,0,0,0.5));
+    animation: sockSway 3.5s ease-in-out infinite alternate;
+  }
+  .sock:nth-child(2) { animation-delay: 0.7s; }
+  .sock:nth-child(3) { animation-delay: 1.4s; }
+  .sock:nth-child(4) { animation-delay: 2.1s; }
+  .sock:nth-child(5) { animation-delay: 2.8s; }
+  @keyframes sockSway { from { transform: rotate(-6deg); } to { transform: rotate(6deg); } }
+
+  .fire-pit-box {
+    width: 180px; height: 110px; background: #0c0818;
+    border-radius: 80px 80px 0 0; position: relative; overflow: hidden;
+    display: flex; justify-content: center; align-items: flex-end;
+  }
+  .wood-logs {
+    position: absolute; bottom: 8px; width: 100px; height: 22px;
+    background: #78350f; border-radius: 12px; border: 2px solid #451a03;
+    z-index: 1;
+  }
+  .fire-core {
+    width: 80px; height: 80px;
+    background: radial-gradient(circle, #fef08a 15%, #f97316 55%, #ef4444 85%);
+    border-radius: 50% 0 50% 50%; transform: rotate(-45deg);
+    animation: liveFlame 0.7s infinite alternate ease-in-out;
+    filter: drop-shadow(0 0 25px #f97316) blur(2px);
+    margin-bottom: 12px; z-index: 2;
+  }
+  @keyframes liveFlame {
+    0% { transform: rotate(-45deg) scale(0.9) translate(3px, 3px); }
+    100% { transform: rotate(-45deg) scale(1.15) translate(-3px, -3px); }
+  }
+
+  /* MAJESTIC CHRISTMAS TREE (LEFT SIDE) */
+  .grand-tree {
+    position: absolute; left: 190px; bottom: 40px;
+    display: flex; flex-direction: column; align-items: center;
+    cursor: pointer; transition: transform 0.3s;
+  }
+  .grand-tree:hover { transform: scale(1.02); }
+  .tree-top-star {
+    font-size: 42px; color: #fbbf24; text-shadow: 0 0 30px #fef08a;
+    animation: starTwinkle 2s infinite alternate; z-index: 5; margin-bottom: -15px;
+  }
+  @keyframes starTwinkle {
+    0% { transform: scale(0.95) rotate(0deg); filter: drop-shadow(0 0 15px #fbbf24); }
+    100% { transform: scale(1.15) rotate(5deg); filter: drop-shadow(0 0 30px #fef08a); }
+  }
+  .tree-tier {
+    width: 0; height: 0; border-left: solid transparent; border-right: solid transparent;
+    border-bottom: solid; filter: drop-shadow(0 6px 12px rgba(0,0,0,0.6));
+    position: relative;
+  }
+  .tier-1 { border-left-width: 65px; border-right-width: 65px; border-bottom-width: 80px; border-bottom-color: #059669; z-index: 3; margin-bottom: -35px; }
+  .tier-2 { border-left-width: 100px; border-right-width: 100px; border-bottom-width: 100px; border-bottom-color: #047857; z-index: 2; margin-bottom: -45px; }
+  .tier-3 { border-left-width: 135px; border-right-width: 135px; border-bottom-width: 125px; border-bottom-color: #065f46; z-index: 1; margin-bottom: -50px; }
+  .tier-4 { border-left-width: 165px; border-right-width: 165px; border-bottom-width: 140px; border-bottom-color: #064e3b; z-index: 0; }
+  .tree-log { width: 44px; height: 35px; background: #78350f; border-radius: 0 0 6px 6px; border: 2px solid #451a03; }
+
+  /* TREE LIGHTS & ORNAMENTS */
+  .light-bulb {
+    position: absolute; width: 14px; height: 14px; border-radius: 50%;
+    animation: bulbPulse 1.4s infinite alternate;
+  }
+  @keyframes bulbPulse {
+    0% { opacity: 0.4; transform: scale(0.85); box-shadow: none; }
+    100% { opacity: 1; transform: scale(1.2); box-shadow: 0 0 15px currentColor; }
+  }
+
+  /* FESTIVE RUG & CHARACTERS CIRCLE */
+  .hearth-circle {
+    position: relative; z-index: 10;
+    display: flex; align-items: flex-end; justify-content: center;
+    gap: 32px; width: 100%;
+  }
+
+  /* SANTA AETHER (THE GRAND THRONE CHARACTER) */
+  .santa-aether-card {
+    display: flex; flex-direction: column; align-items: center; position: relative;
+    cursor: pointer; transition: all 0.3s cubic-bezier(0.34, 1.56, 0.64, 1);
+  }
+  .santa-aether-card:hover {
+    transform: translateY(-8px) scale(1.03);
+  }
+
+  /* MAJESTIC SANTA AETHER AVATAR */
+  .aether-throne {
+    position: relative; width: 165px; height: 180px;
+    display: flex; flex-direction: column; align-items: center; justify-content: flex-end;
+  }
+  .velvet-chair-back {
+    position: absolute; top: 0; width: 150px; height: 140px;
+    background: linear-gradient(135deg, #991b1b, #7f1d1d);
+    border: 5px solid #fbbf24; border-radius: 80px 80px 20px 20px;
+    box-shadow: 0 0 35px rgba(251, 191, 36, 0.4); z-index: 1;
+  }
+  .santa-body {
+    position: relative; z-index: 2; width: 130px; height: 130px;
+    display: flex; flex-direction: column; align-items: center;
+  }
+  .santa-head {
+    width: 82px; height: 82px; border-radius: 50%;
+    background: radial-gradient(circle, #0284c7 30%, #1e1b4b 100%);
+    border: 3px solid #fef08a; box-shadow: 0 0 25px rgba(56, 189, 248, 0.7);
+    display: flex; align-items: center; justify-content: center; position: relative;
+  }
+  .santa-cap {
+    position: absolute; top: -38px; right: -8px; width: 85px; height: 60px;
+    filter: drop-shadow(0 4px 8px rgba(0,0,0,0.5));
+  }
+  .glowing-eyes {
+    display: flex; gap: 14px; z-index: 3; margin-top: -8px;
+  }
+  .eye {
+    width: 8px; height: 8px; background: #38bdf8; border-radius: 50%;
+    box-shadow: 0 0 12px #38bdf8; animation: eyeBlink 4s infinite;
+  }
+  @keyframes eyeBlink {
+    0%, 96%, 100% { transform: scaleY(1); }
+    98% { transform: scaleY(0.1); }
+  }
+  .grand-beard {
+    position: absolute; bottom: -20px; width: 95px; height: 50px;
+    background: #f8fafc; border-radius: 0 0 50px 50px;
+    box-shadow: 0 6px 15px rgba(0,0,0,0.3); border-top: 3px solid #cbd5e1;
+    z-index: 3;
+  }
+  .shield-buckle {
+    position: absolute; bottom: 8px; width: 28px; height: 32px;
+    background: #fbbf24; clip-path: polygon(50% 0%, 100% 25%, 100% 75%, 50% 100%, 0% 75%, 0% 25%);
+    box-shadow: 0 0 12px #fef08a; z-index: 4; display: flex; align-items: center; justify-content: center;
+    font-size: 13px; font-weight: 900; color: #020617;
+  }
+
+  /* THE SACK OF RECIBOS */
+  .recibos-sack {
+    position: absolute; left: -55px; bottom: 5px; width: 85px; height: 95px;
+    background: radial-gradient(circle at 40% 30%, #dc2626, #7f1d1d);
+    border: 3px solid #fbbf24; border-radius: 40px 40px 25px 25px;
+    box-shadow: 0 6px 20px rgba(0,0,0,0.6); display: flex; flex-direction: column;
+    align-items: center; justify-content: center; transform: rotate(-14deg);
+    z-index: 3; cursor: pointer; transition: transform 0.2s;
+  }
+  .recibos-sack:hover { transform: rotate(-14deg) scale(1.08); }
+  .sack-title { font-size: 10px; font-weight: 900; color: #fef08a; text-align: center; line-height: 1.2; text-shadow: 0 1px 4px #000; }
+
+  /* SANTA SCROLL OF PASS TESTS */
+  .golden-scroll {
+    position: absolute; right: -65px; bottom: 15px; width: 95px;
+    background: #fef3c7; color: #451a03; border: 2px solid #b45309;
+    border-radius: 6px; padding: 6px; font-size: 8px; font-weight: 800;
+    box-shadow: 0 4px 15px rgba(0,0,0,0.5); transform: rotate(12deg); z-index: 3;
+    line-height: 1.3;
+  }
+  .scroll-header { color: #b91c1c; font-size: 9px; font-weight: 900; border-bottom: 1px dashed #b45309; padding-bottom: 2px; margin-bottom: 3px; }
+
+  /* THE AGENTS (LIVELY 3D-FEELING COMPANIONS) */
+  .agent-member {
+    display: flex; flex-direction: column; align-items: center;
+    cursor: pointer; transition: all 0.3s cubic-bezier(0.34, 1.56, 0.64, 1);
+    position: relative;
+  }
+  .agent-member:hover {
+    transform: translateY(-14px) scale(1.1);
+  }
+
+  .character-sprite {
+    width: 78px; height: 86px; border-radius: 24px;
+    display: flex; flex-direction: column; align-items: center; justify-content: center;
+    position: relative; box-shadow: 0 10px 25px rgba(0,0,0,0.5);
+    border: 3px solid rgba(255,255,255,0.4);
+    transition: box-shadow 0.2s;
+  }
+  .sprite-gentle {
+    background: linear-gradient(135deg, #f43f5e, #be123c);
+    border-color: #fda4af; box-shadow: 0 10px 30px rgba(244, 63, 94, 0.5);
+  }
+  .sprite-claude {
+    background: linear-gradient(135deg, #f97316, #c2410c);
+    border-color: #fed7aa; box-shadow: 0 10px 30px rgba(249, 115, 22, 0.5);
+  }
+  .sprite-codex {
+    background: linear-gradient(135deg, #10b981, #047857);
+    border-color: #a7f3d0; box-shadow: 0 10px 30px rgba(16, 185, 129, 0.5);
+  }
+  .sprite-opencode {
+    background: linear-gradient(135deg, #f59e0b, #b45309);
+    border-color: #fef08a; box-shadow: 0 10px 30px rgba(245, 158, 11, 0.5);
+  }
+  .sprite-agy {
+    background: linear-gradient(135deg, #0284c7, #0369a1);
+    border-color: #bae6fd; box-shadow: 0 10px 30px rgba(2, 132, 199, 0.5);
+  }
+
+  /* CHARACTER ACCESSORIES */
+  .bot-accessory {
+    position: absolute; font-size: 20px;
+  }
+  .acc-gentle-bowtie { bottom: 6px; font-size: 16px; }
+  .acc-claude-muffs { top: -14px; font-size: 22px; }
+  .acc-codex-mug { bottom: -6px; right: -8px; font-size: 22px; }
+  .acc-opencode-cane { bottom: -4px; right: -8px; font-size: 20px; }
+  .acc-agy-antlers { top: -20px; font-size: 26px; filter: drop-shadow(0 0 8px #fbbf24); }
+
+  .character-face {
+    font-size: 28px; filter: drop-shadow(0 2px 4px rgba(0,0,0,0.5));
+  }
+
+  /* AGENT GIFT BOXES */
+  .gift-box {
+    margin-top: 10px;
+    background: rgba(15, 23, 42, 0.9);
+    border: 2px solid #fbbf24;
+    border-radius: 12px; padding: 6px 12px;
+    font-size: 11px; font-weight: 800; color: #fef08a;
+    box-shadow: 0 4px 15px rgba(0,0,0,0.4); text-align: center;
+    white-space: nowrap; display: flex; align-items: center; gap: 6px;
+  }
+  .agent-name-tag {
+    font-size: 12px; font-weight: 800; margin-top: 5px; color: #f1f5f9;
+    text-shadow: 0 2px 4px #000;
+  }
+
+  /* SPEECH BUBBLES ON HOVER */
+  .speech-balloon {
+    position: absolute; top: -65px;
+    background: #ffffff; color: #0f172a;
+    font-size: 11px; font-weight: 800; padding: 8px 14px; border-radius: 14px;
+    box-shadow: 0 6px 20px rgba(0,0,0,0.4); opacity: 0; pointer-events: none;
+    transform: translateY(8px); transition: all 0.25s cubic-bezier(0.34, 1.56, 0.64, 1);
+    white-space: nowrap; z-index: 20;
+  }
+  .speech-balloon::after {
+    content: ''; position: absolute; bottom: -7px; left: 50%; transform: translateX(-50%);
+    border-left: 7px solid transparent; border-right: 7px solid transparent; border-top: 7px solid #fff;
+  }
+  .agent-member:hover .speech-balloon, .santa-aether-card:hover .speech-balloon {
+    opacity: 1; transform: translateY(0);
+  }
+
+  /* CONFETTI BURST ON GIFT CLICK */
+  .sparkle {
+    position: absolute; pointer-events: none; font-size: 18px;
+    animation: popSparkle 0.8s ease-out forwards;
+  }
+  @keyframes popSparkle {
+    0% { transform: scale(0) translate(0, 0); opacity: 1; }
+    100% { transform: scale(1.4) translate(var(--tx), var(--ty)); opacity: 0; }
+  }
+
+  /* FOOTER GREETING */
+  footer {
+    display: flex; justify-content: space-between; align-items: center;
+    background: rgba(15, 23, 42, 0.7); border: 1px solid rgba(251, 191, 36, 0.25);
+    border-radius: 16px; padding: 14px 28px; backdrop-filter: blur(10px);
+  }
+  .footer-msg {
+    font-size: 13px; font-weight: 600; color: #f1f5f9; display: flex; align-items: center; gap: 10px;
+  }
+  .footer-tag {
+    background: #065f46; color: #6ee7b7; border: 1px solid #10b981;
+    font-size: 11px; font-weight: 800; padding: 4px 14px; border-radius: 14px;
+    letter-spacing: 0.5px;
+  }
+</style>
+</head>
+<body>
+
+<div class="room-glow"></div>
+<canvas id="fx-canvas"></canvas>
+
+<div id="main-stage">
+  <!-- HEADER -->
+  <header>
+    <div class="title-area">
+      <div class="title-icon">🎄</div>
+      <div>
+        <h1>AETHER: LA NAVIDAD DE LA FLOTA</h1>
+        <div class="header-sub">El Viejo Pascuero vigilante entregando Recibos Verdes a su familia de agentes</div>
+      </div>
+    </div>
+    <div class="header-actions">
+      <button class="btn-holiday" id="btn-carol" onclick="toggleCarol()">
+        <span id="carol-icon">🔔</span> Villancico Navideño
+      </button>
+      <button class="btn-holiday" style="background:#065f46; border-color:#34d399;" onclick="triggerGlobalCheer()">
+        ✨ ¡Brindis de la Flota!
+      </button>
+    </div>
+  </header>
+
+  <!-- LIVING ROOM SCENERY -->
+  <div class="scenery">
+    <!-- FROSTED WINDOW -->
+    <div class="window-pane">
+      <div class="moon"></div>
+      <div class="window-cross-v"></div>
+      <div class="window-cross-h"></div>
+    </div>
+
+    <!-- COZY BRICK FIREPLACE -->
+    <div class="fireplace-arch">
+      <div class="brick-texture"></div>
+      <div class="mantelpiece">
+        <span class="sock">🧦</span>
+        <span class="sock">🧦</span>
+        <span class="sock">🧦</span>
+        <span class="sock">🧦</span>
+        <span class="sock">🧦</span>
+      </div>
+      <div class="fire-pit-box">
+        <div class="wood-logs"></div>
+        <div class="fire-core"></div>
+      </div>
+    </div>
+
+    <!-- MAJESTIC CHRISTMAS TREE -->
+    <div class="grand-tree" onclick="cycleTreeLights()">
+      <div class="tree-top-star">★</div>
+      <div class="tree-tier tier-1">
+        <div class="light-bulb" style="top:25px; left:-25px; color:#ef4444; background:#ef4444;"></div>
+        <div class="light-bulb" style="top:45px; left:20px; color:#fef08a; background:#fef08a;"></div>
+      </div>
+      <div class="tree-tier tier-2">
+        <div class="light-bulb" style="top:35px; left:-55px; color:#38bdf8; background:#38bdf8;"></div>
+        <div class="light-bulb" style="top:50px; left:35px; color:#f43f5e; background:#f43f5e;"></div>
+        <div class="light-bulb" style="top:65px; left:-15px; color:#fbbf24; background:#fbbf24;"></div>
+      </div>
+      <div class="tree-tier tier-3">
+        <div class="light-bulb" style="top:45px; left:-85px; color:#a855f7; background:#a855f7;"></div>
+        <div class="light-bulb" style="top:70px; left:75px; color:#34d399; background:#34d399;"></div>
+        <div class="light-bulb" style="top:85px; left:-35px; color:#ef4444; background:#ef4444;"></div>
+        <div class="light-bulb" style="top:95px; left:25px; color:#fef08a; background:#fef08a;"></div>
+      </div>
+      <div class="tree-tier tier-4">
+        <div class="light-bulb" style="top:55px; left:-120px; color:#fbbf24; background:#fbbf24;"></div>
+        <div class="light-bulb" style="top:80px; left:110px; color:#38bdf8; background:#38bdf8;"></div>
+        <div class="light-bulb" style="top:100px; left:-70px; color:#f43f5e; background:#f43f5e;"></div>
+        <div class="light-bulb" style="top:115px; left:60px; color:#34d399; background:#34d399;"></div>
+      </div>
+      <div class="tree-log"></div>
+    </div>
+
+    <!-- FAMILY GATHERING CIRCLE -->
+    <div class="hearth-circle">
+      <!-- 1. GENTLE SHELL -->
+      <div class="agent-member" onclick="agentCheer(this, '¡994 tests verdes! 🌹')">
+        <div class="speech-balloon">¡Mi Slice r21 pasó sin ningún fallo! 🌹</div>
+        <div class="character-sprite sprite-gentle">
+          <div class="character-face">✿</div>
+          <div class="bot-accessory acc-gentle-bowtie">🎀</div>
+        </div>
+        <div class="agent-name-tag">Gentle Shell</div>
+        <div class="gift-box">🎁 Slice r21 · 994 ✔</div>
+      </div>
+
+      <!-- 2. CLAUDE CODE -->
+      <div class="agent-member" onclick="agentCheer(this, '¡Caché al 95%! 🍊')">
+        <div class="speech-balloon">¡Gracias por la cuota de 5h y el café! ☕</div>
+        <div class="character-sprite sprite-claude">
+          <div class="bot-accessory acc-claude-muffs">🎧</div>
+          <div class="character-face">★</div>
+        </div>
+        <div class="agent-name-tag">Claude Code</div>
+        <div class="gift-box">🎁 Prompt Cache 705k</div>
+      </div>
+
+      <!-- 3. SANTA AETHER (VIEJO PASCUERO EN EL TRONO) -->
+      <div class="santa-aether-card" onclick="santaCheer(this)">
+        <div class="speech-balloon">¡Ho Ho Ho! Cero colisiones y paz en el repositorio 🎄</div>
+
+        <!-- SACK OF RECIBOS -->
+        <div class="recibos-sack" title="Haz clic para abrir el saco">
+          <div class="sack-title">SACO DE<br>RECIBOS<br>PASS ✔</div>
+        </div>
+
+        <!-- SCROLL OF TESTS -->
+        <div class="golden-scroll">
+          <div class="scroll-header">PUERTA 1 OK</div>
+          <div>994 Rust ✔<br>547 Node ✔<br>Smoke PASS<br>CPU 0.1%</div>
+        </div>
+
+        <!-- AETHER THRONE & FIGURE -->
+        <div class="aether-throne">
+          <div class="velvet-chair-back"></div>
+          <div class="santa-body">
+            <div class="santa-head">
+              <!-- DETAILED SANTA HAT -->
+              <svg class="santa-cap" viewBox="0 0 100 80">
+                <path d="M12 70 Q 50 8 92 55 Q 65 72 12 70 Z" fill="#b91c1c"/>
+                <circle cx="94" cy="56" r="10" fill="#f8fafc" filter="drop-shadow(0 2px 4px rgba(0,0,0,0.3))"/>
+                <rect x="6" y="64" width="88" height="16" rx="8" fill="#f8fafc"/>
+              </svg>
+              <div class="glowing-eyes">
+                <div class="eye"></div>
+                <div class="eye"></div>
+              </div>
+              <div class="grand-beard"></div>
+              <div class="shield-buckle">🛡️</div>
+            </div>
+          </div>
+        </div>
+
+        <div class="agent-name-tag" style="color:#fef08a; font-size:14px; margin-top:8px;">
+          AETHER PASCUERO
+        </div>
+      </div>
+
+      <!-- 4. CODEX -->
+      <div class="agent-member" onclick="agentCheer(this, '¡Cero bloqueos! 🟢')">
+        <div class="speech-balloon">¡Un chocolate caliente en el puerto 47821! ☕</div>
+        <div class="character-sprite sprite-codex">
+          <div class="character-face">▲</div>
+          <div class="bot-accessory acc-codex-mug">☕</div>
+        </div>
+        <div class="agent-name-tag">Codex Server</div>
+        <div class="gift-box">🎁 Zero Stalls · Loop</div>
+      </div>
+
+      <!-- 5. OPENCODE -->
+      <div class="agent-member" onclick="agentCheer(this, '¡Sin colisiones! 🍬')">
+        <div class="speech-balloon">¡Qué noche tan tranquila en el radar! 🍬</div>
+        <div class="character-sprite sprite-opencode">
+          <div class="character-face">⚡</div>
+          <div class="bot-accessory acc-opencode-cane">🍭</div>
+        </div>
+        <div class="agent-name-tag">OpenCode</div>
+        <div class="gift-box">🎁 Cero Colisiones</div>
+      </div>
+
+      <!-- 6. ANTIGRAVITY -->
+      <div class="agent-member" onclick="agentCheer(this, '¡Golden list asegurada! 👑')">
+        <div class="speech-balloon">¡Puse la estrella en la cima del árbol! ⭐</div>
+        <div class="character-sprite sprite-agy">
+          <div class="bot-accessory acc-agy-antlers">🦌</div>
+          <div class="character-face">⌘</div>
+        </div>
+        <div class="agent-name-tag">Antigravity</div>
+        <div class="gift-box">🎁 Golden Denylist ✔</div>
+      </div>
+    </div>
+  </div>
+
+  <!-- FOOTER -->
+  <footer>
+    <div class="footer-msg">
+      <span style="font-size: 20px;">🛡️✨</span>
+      <span><b>AETHER Centinela:</b> Cero fugas de CPU, el repo protegido y la familia celebrando la Puerta 1 superada.</span>
+    </div>
+    <div class="footer-tag">LISTOS PARA EL PASO 2: VERIFICADOR UNIVERSAL</div>
+  </footer>
+</div>
+
+<script>
+  // SNOW & FIRE EMBERS PARTICLE SYSTEM (Adaptive FPS + Offscreen Background & Sprites)
+  const canvas = document.getElementById('fx-canvas');
+  const ctx = canvas.getContext('2d', { alpha: false });
+  let DPR = Math.min(window.devicePixelRatio || 1, 1.5);
+  let W = window.innerWidth;
+  let H = window.innerHeight;
+
+  const bgCanvas = document.createElement('canvas');
+  const bgCtx = bgCanvas.getContext('2d', { alpha: false });
+
+  function makeCircleSprite(r, g, b) {
+    const c = document.createElement('canvas');
+    c.width = 16; c.height = 16;
+    const cx = c.getContext('2d');
+    cx.fillStyle = `rgb(${r},${g},${b})`;
+    cx.beginPath();
+    cx.arc(8, 8, 7, 0, Math.PI * 2);
+    cx.fill();
+    return c;
+  }
+  const snowSprite = makeCircleSprite(255, 255, 255);
+  const emberSprite = makeCircleSprite(251, 146, 60);
+
+  function rebuildRoomBg() {
+    DPR = Math.min(window.devicePixelRatio || 1, 1.5);
+    W = window.innerWidth;
+    H = window.innerHeight;
+    canvas.width = Math.floor(W * DPR);
+    canvas.height = Math.floor(H * DPR);
+    ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+
+    bgCanvas.width = Math.floor(W * DPR);
+    bgCanvas.height = Math.floor(H * DPR);
+    bgCtx.setTransform(DPR, 0, 0, DPR, 0, 0);
+    bgCtx.fillStyle = '#080a14';
+    bgCtx.fillRect(0, 0, W, H);
+
+    const g1 = bgCtx.createRadialGradient(W * 0.5, H * 0.65, 0, W * 0.5, H * 0.65, Math.max(W, H) * 0.55);
+    g1.addColorStop(0, 'rgba(251, 146, 60, 0.18)');
+    g1.addColorStop(1, 'rgba(251, 146, 60, 0)');
+    bgCtx.fillStyle = g1;
+    bgCtx.fillRect(0, 0, W, H);
+
+    const g2 = bgCtx.createRadialGradient(W * 0.2, H * 0.3, 0, W * 0.2, H * 0.3, Math.max(W, H) * 0.5);
+    g2.addColorStop(0, 'rgba(16, 185, 129, 0.12)');
+    g2.addColorStop(1, 'rgba(16, 185, 129, 0)');
+    bgCtx.fillStyle = g2;
+    bgCtx.fillRect(0, 0, W, H);
+
+    const g3 = bgCtx.createRadialGradient(W * 0.8, H * 0.3, 0, W * 0.8, H * 0.3, Math.max(W, H) * 0.5);
+    g3.addColorStop(0, 'rgba(225, 29, 72, 0.12)');
+    g3.addColorStop(1, 'rgba(225, 29, 72, 0)');
+    bgCtx.fillStyle = g3;
+    bgCtx.fillRect(0, 0, W, H);
+  }
+
+  window.addEventListener('resize', rebuildRoomBg);
+  rebuildRoomBg();
+
+  // Snowflakes (outside & ambient drift)
+  const snowflakes = Array.from({ length: 80 }, () => ({
+    x: Math.random() * W,
+    y: Math.random() * H,
+    radius: Math.random() * 3.5 + 1.2,
+    speed: Math.random() * 1.6 + 0.6,
+    opacity: Math.random() * 0.7 + 0.3,
+    wind: Math.random() * 1.5 - 0.5
+  }));
+
+  // Fireplace embers floating up
+  const embers = Array.from({ length: 30 }, () => ({
+    x: W / 2 + (Math.random() * 100 - 50),
+    y: H - 120 + Math.random() * 40,
+    r: Math.random() * 2 + 0.8,
+    vx: (Math.random() - 0.5) * 1.2,
+    vy: -(Math.random() * 1.8 + 1.2),
+    alpha: Math.random() * 0.8 + 0.2
+  }));
+
+  let rafId = 0, lastFrameTs = 0, boostUntil = 0, hasFocus = document.hasFocus();
+  const boostFPS = () => { boostUntil = performance.now() + 2000; };
+  ['pointermove', 'pointerdown', 'keydown', 'click'].forEach((ev) => window.addEventListener(ev, boostFPS, { passive: true }));
+  window.addEventListener('focus', () => { hasFocus = true; boostFPS(); });
+  window.addEventListener('blur', () => { hasFocus = false; });
+
+  function renderFX(now) {
+    if (document.hidden) { rafId = 0; return; }
+    rafId = requestAnimationFrame(renderFX);
+    const interval = !hasFocus ? 66 : (now < boostUntil ? 16 : 33);
+    const dtMs = lastFrameTs ? (now - lastFrameTs) : 16.67;
+    if (lastFrameTs && dtMs < interval) return;
+    lastFrameTs = now;
+    const dtScale = Math.min(4, Math.max(0.5, dtMs / 16.67));
+
+    ctx.globalAlpha = 1;
+    ctx.drawImage(bgCanvas, 0, 0, W, H);
+
+    // Draw Falling Snowflakes
+    for (let s of snowflakes) {
+      const d = s.radius * 2;
+      ctx.globalAlpha = s.opacity;
+      ctx.drawImage(snowSprite, s.x - s.radius, s.y - s.radius, d, d);
+
+      s.y += s.speed * dtScale;
+      s.x += (Math.sin(s.y * 0.015) * 0.8 + s.wind * 0.3) * dtScale;
+
+      if (s.y > H) {
+        s.y = -10;
+        s.x = Math.random() * W;
+      }
+    }
+
+    // Draw Fireplace Embers
+    for (let e of embers) {
+      const d = e.r * 2;
+      ctx.globalAlpha = Math.max(0, e.alpha);
+      ctx.drawImage(emberSprite, e.x - e.r, e.y - e.r, d, d);
+
+      e.x += e.vx * dtScale;
+      e.y += e.vy * dtScale;
+      e.alpha -= 0.008 * dtScale;
+
+      if (e.alpha <= 0 || e.y < H - 280) {
+        e.x = W / 2 + (Math.random() * 80 - 40);
+        e.y = H - 120 + Math.random() * 20;
+        e.alpha = Math.random() * 0.8 + 0.4;
+      }
+    }
+    ctx.globalAlpha = 1;
+  }
+
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden) {
+      if (rafId) { cancelAnimationFrame(rafId); rafId = 0; }
+    } else if (!rafId) {
+      lastFrameTs = 0;
+      rafId = requestAnimationFrame(renderFX);
+    }
+  });
+  rafId = requestAnimationFrame(renderFX);
+
+  // INTERACTIVE CONFETTI / SPARKLE BURST
+  function spawnSparkles(x, y, emojis = ['✨', '⭐', '🎁', '❄️']) {
+    for (let i = 0; i < 8; i++) {
+      const el = document.createElement('div');
+      el.className = 'sparkle';
+      el.textContent = emojis[Math.floor(Math.random() * emojis.length)];
+      el.style.left = x + 'px';
+      el.style.top = y + 'px';
+      const angle = (Math.PI * 2 / 8) * i;
+      const dist = Math.random() * 50 + 40;
+      el.style.setProperty('--tx', Math.cos(angle) * dist + 'px');
+      el.style.setProperty('--ty', Math.sin(angle) * dist + 'px');
+      document.body.appendChild(el);
+      setTimeout(() => el.remove(), 800);
+    }
+  }
+
+  function santaCheer(el) {
+    const rect = el.getBoundingClientRect();
+    spawnSparkles(rect.left + rect.width / 2, rect.top + 60, ['⭐', '🎅', '🎁', '✨']);
+    playHolidayChime(587, 880);
+  }
+
+  function agentCheer(el, cheerText) {
+    const rect = el.getBoundingClientRect();
+    spawnSparkles(rect.left + rect.width / 2, rect.top + 30, ['🎉', '🎁', '💖', '⭐']);
+    playHolidayChime(659, 1046);
+  }
+
+  function triggerGlobalCheer() {
+    document.querySelectorAll('.agent-member').forEach((ag, idx) => {
+      setTimeout(() => {
+        const rect = ag.getBoundingClientRect();
+        spawnSparkles(rect.left + rect.width / 2, rect.top + 30, ['✨', '🎄', '🎁']);
+      }, idx * 150);
+    });
+    playHolidayChime(523, 784);
+  }
+
+  function cycleTreeLights() {
+    const lights = document.querySelectorAll('.light-bulb');
+    const colors = ['#f43f5e', '#fbbf24', '#38bdf8', '#34d399', '#a855f7', '#fef08a'];
+    lights.forEach(l => {
+      const c = colors[Math.floor(Math.random() * colors.length)];
+      l.style.background = c;
+      l.style.color = c;
+    });
+    playHolidayChime(784, 1174);
+  }
+
+  // WARM WEB AUDIO CHIME & CAROL SYNTHESIZER
+  let audioCtx = null;
+  function getAudio() {
+    if (!audioCtx) audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+    return audioCtx;
+  }
+
+  function playHolidayChime(f1, f2) {
+    const a = getAudio();
+    [f1, f2].forEach((freq, i) => {
+      setTimeout(() => {
+        const osc = a.createOscillator();
+        const g = a.createGain();
+        osc.type = 'sine';
+        osc.frequency.setValueAtTime(freq, a.currentTime);
+        g.gain.setValueAtTime(0.1, a.currentTime);
+        g.gain.exponentialRampToValueAtTime(0.0001, a.currentTime + 0.6);
+        osc.connect(g);
+        g.connect(a.destination);
+        osc.start();
+        osc.stop(a.currentTime + 0.6);
+      }, i * 120);
+    });
+  }
+
+  let carolPlaying = false;
+  let carolTimer = null;
+  const notes = {
+    'C4': 261.6, 'D4': 293.6, 'E4': 329.6, 'F4': 349.2, 'G4': 392.0, 'A4': 440.0, 'B4': 493.8, 'C5': 523.2
+  };
+  const jingleScore = [
+    ['E4', 0.25], ['E4', 0.25], ['E4', 0.5],
+    ['E4', 0.25], ['E4', 0.25], ['E4', 0.5],
+    ['E4', 0.25], ['G4', 0.25], ['C4', 0.35], ['D4', 0.15], ['E4', 0.8],
+    ['F4', 0.25], ['F4', 0.25], ['F4', 0.35], ['F4', 0.15],
+    ['F4', 0.25], ['E4', 0.25], ['E4', 0.25], ['E4', 0.15], ['E4', 0.15],
+    ['G4', 0.25], ['G4', 0.25], ['F4', 0.25], ['D4', 0.25], ['C4', 0.8]
+  ];
+
+  function toggleCarol() {
+    const a = getAudio();
+    const btn = document.getElementById('btn-carol');
+    const icon = document.getElementById('carol-icon');
+
+    if (carolPlaying) {
+      carolPlaying = false;
+      clearTimeout(carolTimer);
+      icon.textContent = '🔔';
+      btn.style.background = 'linear-gradient(135deg, #b91c1c, #991b1b)';
+    } else {
+      carolPlaying = true;
+      icon.textContent = '⏹';
+      btn.style.background = 'linear-gradient(135deg, #059669, #047857)';
+      let nIdx = 0;
+      function step() {
+        if (!carolPlaying) return;
+        const [n, dur] = jingleScore[nIdx];
+        if (notes[n]) {
+          const osc = a.createOscillator();
+          const g = a.createGain();
+          osc.type = 'triangle'; // warm 8-bit sound
+          osc.frequency.setValueAtTime(notes[n], a.currentTime);
+          g.gain.setValueAtTime(0.12, a.currentTime);
+          g.gain.exponentialRampToValueAtTime(0.0001, a.currentTime + dur);
+          osc.connect(g);
+          g.connect(a.destination);
+          osc.start();
+          osc.stop(a.currentTime + dur);
+        }
+        nIdx = (nIdx + 1) % jingleScore.length;
+        carolTimer = setTimeout(step, dur * 1000 + 40);
+      }
+      step();
+    }
+  }
+</script>
+</body>
+</html>
