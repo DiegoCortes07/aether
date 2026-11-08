@@ -75,6 +75,35 @@ it signals readiness while holding the lock, waits for stdin EOF and calls
 then reacquires after exit. Readiness/exit have deadlines; cleanup targets only the
 owned child. UUID fixture data remains under the ignored build tree.
 
+## Windows security primitives (T6c3c / U9c; S1/S12 groundwork)
+
+Windows-only `observer::windows_security` queries OS TokenUser metadata, not
+credentials, provider state or account names. `ProcessIdentity::current/query`
+retains a non-inheritable real process handle with QUERY_LIMITED_INFORMATION;
+a temporary TOKEN_QUERY handle closes after the bounded, aligned two-call query.
+Only private canonical SID text is retained; `same_user` returns a boolean.
+Invalid PID 0 fails closed. No identity type implements Debug or exports tokens.
+These are snapshots: arbitrary PID equality is **not** connection authentication
+or liveness proof. Future transport must bind and verify the actual OS pipe peer.
+
+`PrivatePipeDescriptor::current_user` owns a LocalFree-managed self-relative
+security descriptor with a protected explicit DACL containing exactly one allow
+ACE for that user. Mask `0x00120087` grants FILE_READ_DATA, FILE_WRITE_DATA,
+FILE_READ_ATTRIBUTES, READ_CONTROL, SYNCHRONIZE, and deliberately
+FILE_CREATE_PIPE_INSTANCE for future multiple instances. It grants neither
+generic write/all nor WRITE_DAC, WRITE_OWNER, EA or write-attribute rights.
+No Everyone/anonymous/default/null DACL is used. Same-user processes are trusted,
+not isolated from each other. The borrowed descriptor pointer is valid only while
+its owner lives and must remain alive through a future unsafe CreateNamedPipe call.
+
+Native tests inspect descriptor control, DACL, ACE count/type/flags/mask and SID
+against freshly queried OS TokenUser data; Everyone is explicitly unequal.
+Repeated local creation/drop exercises ownership without process-wide handle counts;
+RAII/FFI lifetime review remains necessary, not replaced by a leak-proof claim.
+No pipe is created, no protocol checker is wired, and no other-user connection
+rejection is claimed. Non-Windows builds omit this module, with no success fallback.
+Desktop, terminal and AETHER dispatch remain unchanged; S1/S12 integration is pending.
+
 ## Inert wire protocol (T6c3b / U9b; S1/S4/S12 groundwork)
 
 Crate-private `observer::protocol::Session<S: Read + Write>` owns one connection.

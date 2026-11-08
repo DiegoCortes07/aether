@@ -10,6 +10,8 @@ pub(crate) mod state;
 pub(crate) mod data_root;
 pub(crate) mod ownership;
 pub(crate) mod protocol;
+#[cfg(windows)]
+pub(crate) mod windows_security;
 
 use crate::collector::Sink;
 use crate::store::EventStore;
