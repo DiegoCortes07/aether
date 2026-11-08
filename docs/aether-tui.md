@@ -135,9 +135,43 @@ remote-client rejection are not exercised here.
 
 Native tests use unique PID+counter labels and inspect the real endpoint; they also create
 default and Everyone-allowed raw pipes (test only) and check rejection. No connection,
-WaitNamedPipe/ConnectNamedPipe/ReadFile/WriteFile, daemon, client migration or service is
+WaitNamedPipe/ConnectNamedPipe/ReadFile/WriteFile (added by U9e below), daemon, client migration or service is
 delivered. Overlapped IO and Session integration with an OS-backed peer checker remain
 future work. Non-Windows builds omit the module.
+
+## Overlapped pipe stream, accept and verified connect (T6c3e / U9e; S1/S4/S12 groundwork)
+
+`PipeStream` (crate-private, Windows only) owns an `OwnedHandle` and implements
+`Read`/`Write`. Every operation gets a heap-pinned `OVERLAPPED`, its own manual-reset event
+(owned, closed on return) and uses a stream-owned 4096-byte buffer; bytes are copied to or
+from the caller only outside the kernel operation, so no caller buffer is ever referenced
+by pending IO. Each operation waits with `GetOverlappedResultEx(timeout)`. On any wait
+failure the sequence is `CancelIoEx(handle, overlapped)` then
+`GetOverlappedResult(wait = TRUE)` to drain, and only then are the OVERLAPPED, event and
+buffer released. A deadline yields `TimedOut: observer pipe operation timed out`; any
+other wait failure returns its OS error. Cancel may
+race with a normal completion: when the drain reports success, that result is returned
+(the byte count) instead of `TimedOut`, because the bytes were already moved; reporting a
+timeout would silently drop read data or misreport a delivered write. A stress test pins
+this: 300 one-byte writes against a 1 ms read deadline must all arrive. `ERROR_IO_PENDING` is not a
+failure; `ERROR_BROKEN_PIPE`/`ERROR_PIPE_NOT_CONNECTED` on read is EOF (`Ok(0)`); other
+errors carry only the OS code. The deadline is a constructor parameter
+(`DEFAULT_TIMEOUT` = 5 s); `flush` is a no-op.
+
+`LocalPipeEndpoint::accept(self, timeout)` runs overlapped `ConnectNamedPipe` under the same
+deadline (`ERROR_PIPE_CONNECTED` is success) and returns the server stream. It consumes the
+endpoint, so a timeout closes it and releases the name. `PipeStream::connect(label, timeout)`
+validates the label before any OS call, then `CreateFileW` with access
+`FILE_READ_DATA|FILE_WRITE_DATA|FILE_READ_ATTRIBUTES|READ_CONTROL|SYNCHRONIZE` (`0x00120083`;
+never `GENERIC_WRITE`, which implies rights the `0x00120087` DACL does not grant), share 0,
+`OPEN_EXISTING`, `FILE_FLAG_OVERLAPPED|SECURITY_SQOS_PRESENT|SECURITY_IDENTIFICATION`
+(identification-only; `SQOS_PRESENT` alone defaults to impersonation). `ERROR_PIPE_BUSY`
+waits with `WaitNamedPipeW` for the remaining time, then `TimedOut`; a missing pipe is
+`NotFound`. The opened handle must pass `validate_pipe_metadata` or it is dropped with
+`PermissionDenied: observer pipe security rejected` (squatting defense). Owner/DACL metadata
+is not peer authentication: process-user checks and Session over the real pipe remain U9f.
+Tests use real local pipes inside one process; cross-account and remote clients are not
+exercised.
 
 ## Inert wire protocol (T6c3b / U9b; S1/S4/S12 groundwork)
 

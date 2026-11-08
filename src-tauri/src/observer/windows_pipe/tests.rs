@@ -60,3 +60,190 @@ fn native_permissive_and_default_descriptors_are_rejected() {
         assert_eq!(error.to_string(), "observer pipe security rejected");
     }
 }
+
+const SHORT: Duration = Duration::from_millis(150);
+const LONG: Duration = Duration::from_secs(10);
+
+fn pair(timeout: Duration) -> (PipeStream, PipeStream, String) {
+    let name = label();
+    let endpoint = LocalPipeEndpoint::create(&name).unwrap();
+    let server = std::thread::spawn(move || endpoint.accept(timeout));
+    let client = PipeStream::connect(&name, timeout).unwrap();
+    (server.join().unwrap().unwrap(), client, name)
+}
+
+#[test]
+fn roundtrip_both_directions_beyond_the_internal_buffer() {
+    let (mut server, mut client, _) = pair(LONG);
+    client.write_all(b"ping").unwrap();
+    let mut small = [0u8; 4];
+    server.read_exact(&mut small).unwrap();
+    assert_eq!(&small, b"ping");
+    let payload: Vec<u8> = (0..20_000u32).map(|n| (n % 251) as u8).collect();
+    let sent = payload.clone();
+    let writer = std::thread::spawn(move || { server.write_all(&sent).unwrap(); server });
+    let mut received = vec![0u8; payload.len()];
+    client.read_exact(&mut received).unwrap();
+    assert_eq!(received, payload);
+    let mut server = writer.join().unwrap();
+    let sent = payload.clone();
+    let writer = std::thread::spawn(move || { client.write_all(&sent).unwrap(); client });
+    let mut received = vec![0u8; payload.len()];
+    server.read_exact(&mut received).unwrap();
+    assert_eq!(received, payload);
+    writer.join().unwrap();
+}
+
+#[test]
+fn read_timeout_drains_and_leaves_the_stream_usable() {
+    let (mut server, mut client, _) = pair(SHORT);
+    let started = Instant::now();
+    let error = server.read(&mut [0u8; 8]).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+    assert!(started.elapsed() < Duration::from_secs(5));
+    // A drained cancel leaves no stale read to swallow later bytes.
+    client.write_all(b"late").unwrap();
+    let mut late = [0u8; 4];
+    server.read_exact(&mut late).unwrap();
+    assert_eq!(&late, b"late");
+    drop(server);
+    drop(client);
+}
+
+#[test]
+fn accept_timeout_releases_the_endpoint() {
+    let name = label();
+    let endpoint = LocalPipeEndpoint::create(&name).unwrap();
+    assert_eq!(endpoint.accept(SHORT).err().unwrap().kind(), io::ErrorKind::TimedOut);
+    assert_eq!(PipeStream::connect(&name, SHORT).err().unwrap().kind(), io::ErrorKind::NotFound);
+}
+
+#[test]
+fn client_close_is_eof_for_the_server() {
+    let (mut server, client, _) = pair(LONG);
+    drop(client);
+    assert_eq!(server.read(&mut [0u8; 8]).unwrap(), 0);
+}
+
+#[test]
+fn connect_rejects_missing_pipes_and_invalid_labels() {
+    assert_eq!(PipeStream::connect(&label(), SHORT).err().unwrap().kind(), io::ErrorKind::NotFound);
+    let error = PipeStream::connect("a/b", SHORT).err().unwrap();
+    assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+    assert_eq!(error.to_string(), "invalid observer pipe label");
+}
+
+#[test]
+fn connect_rejects_a_same_user_pipe_with_a_default_descriptor() {
+    let name = label();
+    let wide: Vec<u16> = format!("{PREFIX}{name}\0").encode_utf16().collect();
+    let raw = unsafe { CreateNamedPipeW(wide.as_ptr(), OPEN_MODE, PIPE_MODE, 255,
+        4096, 4096, 0, std::ptr::null_mut()) };
+    assert_ne!(raw, INVALID_HANDLE);
+    let _squatter = unsafe { OwnedHandle::from_raw_handle(raw) };
+    let error = PipeStream::connect(&name, LONG).err().unwrap();
+    assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+    assert_eq!(error.to_string(), "observer pipe security rejected");
+}
+
+#[test]
+fn second_connect_to_a_busy_pipe_times_out() {
+    let (_server, _client, name) = pair(LONG);
+    let started = Instant::now();
+    assert_eq!(PipeStream::connect(&name, SHORT).err().unwrap().kind(), io::ErrorKind::TimedOut);
+    assert!(started.elapsed() < Duration::from_secs(5));
+}
+
+/// Probes written by the independent U9e verifier; run here because its scratch was lost.
+mod verifier_probes {
+    use super::super::{LocalPipeEndpoint, PipeStream};
+    use std::ffi::c_void;
+    use std::io::{ErrorKind, Read, Write};
+    use std::os::windows::io::AsRawHandle;
+    use std::time::{Duration, Instant};
+    const T: Duration = Duration::from_secs(5);
+    fn n(t: &str) -> String { format!("probe-{}-{}", std::process::id(), t) }
+    fn pair(t: &str, d: Duration) -> (PipeStream, PipeStream) {
+        let e = LocalPipeEndpoint::create(&n(t)).unwrap();
+        let c = PipeStream::connect(&n(t), d).unwrap(); // client first: ERROR_PIPE_CONNECTED path
+        (e.accept(d).unwrap(), c)
+    }
+    #[test] fn connect_first_zero_length_short_read() {
+        let (mut s, mut c) = pair("a", T);
+        assert_eq!(s.write(&[]).unwrap(), 0);
+        assert_eq!(c.read(&mut []).unwrap(), 0);
+        c.write_all(b"xy").unwrap();
+        let mut b = [0u8; 8];
+        assert_eq!(s.read(&mut b).unwrap(), 2);
+        assert_eq!(&b[..2], b"xy");
+    }
+    #[test] fn zero_deadline_reads_available_data_and_times_out_when_empty() {
+        let (mut s, mut c) = pair("z", Duration::ZERO);
+        let mut b = [0u8; 4];
+        assert_eq!(s.read(&mut b).unwrap_err().kind(), ErrorKind::TimedOut);
+        c.write_all(b"q").unwrap();
+        assert_eq!(s.read(&mut b).unwrap(), 1);
+    }
+    #[test] fn write_timeout_drains_then_peer_reads_everything_reported() {
+        let (mut s, mut c) = pair("w", Duration::from_millis(200));
+        let (chunk, started, mut sent) = ([7u8; 4096], Instant::now(), 0usize);
+        let err = loop { match s.write(&chunk) { Ok(k) => sent += k, Err(e) => break e } };
+        assert_eq!(err.kind(), ErrorKind::TimedOut);
+        assert!(started.elapsed() < Duration::from_secs(5) && sent >= 4096);
+        let (mut got, mut b) = (0usize, [0u8; 4096]);
+        while got < sent { let k = c.read(&mut b).unwrap(); assert!(k > 0); got += k; }
+        println!("write timeout: sent={sent} got={got}");
+    }
+    #[test] fn cancel_completion_race_never_hangs_or_invents_bytes() {
+        let (mut s, c) = pair("r", Duration::from_millis(1));
+        let w = std::thread::spawn(move || { let mut c = c;
+            for _ in 0..300 { c.write_all(b"z").unwrap(); std::thread::sleep(Duration::from_micros(700)); } c });
+        let (mut ok, mut timeouts, started) = (0u32, 0u32, Instant::now());
+        while started.elapsed() < Duration::from_secs(2) {
+            match s.read(&mut [0u8; 1]) { Ok(1) => ok += 1, Ok(k) => panic!("read {k}"),
+                Err(e) => { assert_eq!(e.kind(), ErrorKind::TimedOut); timeouts += 1 } } }
+        let _c = w.join().unwrap();
+        let mut drained = 0u32;
+        while let Ok(1) = s.read(&mut [0u8; 1]) { drained += 1; }
+        println!("race: ok={ok} drained_after={drained} timeouts={timeouts} lost={}", 300 - i64::from(ok + drained));
+        // A cancel that loses the race to a completed read must keep its byte, not drop it.
+        assert_eq!(ok + drained, 300, "bytes lost to cancel/completion race");
+    }
+    #[test] fn peer_drop_ends_a_blocked_write_without_hanging() {
+        let (mut s, c) = pair("d", T);
+        let h = std::thread::spawn(move || { std::thread::sleep(Duration::from_millis(300)); drop(c); });
+        let (chunk, started) = ([1u8; 4096], Instant::now());
+        let e = loop { if let Err(e) = s.write(&chunk) { break e } };
+        h.join().unwrap();
+        assert_ne!(e.kind(), ErrorKind::TimedOut);
+        assert!(started.elapsed() < Duration::from_secs(4));
+        println!("peer drop write error: {e}");
+    }
+    #[link(name = "advapi32")]
+    unsafe extern "system" {
+        fn ImpersonateNamedPipeClient(pipe: *mut c_void) -> i32;
+        fn OpenThreadToken(thread: *mut c_void, access: u32, as_self: i32, token: *mut *mut c_void) -> i32;
+        fn GetTokenInformation(token: *mut c_void, class: u32, info: *mut u32, len: u32, ret: *mut u32) -> i32;
+        fn RevertToSelf() -> i32;
+    }
+    #[link(name = "kernel32")]
+    unsafe extern "system" { fn GetCurrentThread() -> *mut c_void; fn CloseHandle(h: *mut c_void) -> i32; }
+    #[test] fn server_impersonation_is_identification_level_only() {
+        let e = LocalPipeEndpoint::create(&n("i")).unwrap();
+        let raw = e.borrowed_handle().as_raw_handle();
+        let mut c = PipeStream::connect(&n("i"), T).unwrap();
+        let mut s = e.accept(T).unwrap();
+        c.write_all(b"x").unwrap();
+        s.read_exact(&mut [0u8; 1]).unwrap();
+        let (mut level, mut ret, mut tok) = (99u32, 0u32, std::ptr::null_mut());
+        unsafe {
+            assert_ne!(ImpersonateNamedPipeClient(raw), 0);
+            let opened = OpenThreadToken(GetCurrentThread(), 8, 1, &mut tok);
+            let got = opened != 0 && GetTokenInformation(tok, 9, &mut level, 4, &mut ret) != 0;
+            RevertToSelf();
+            if opened != 0 { CloseHandle(tok); }
+            assert!(got);
+        }
+        assert_eq!(level, 1, "TokenImpersonationLevel must be SecurityIdentification");
+    }
+}
