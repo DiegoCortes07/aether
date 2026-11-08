@@ -1807,6 +1807,7 @@ body[data-view="aether"] #view { padding: 0; }
 .ae-prompt { font: 600 13px var(--ae-code); color: var(--ae-ok); flex: none; }
 .ae-input { flex: 1; min-width: 0; font: 14.5px var(--ae-code); color: #f7f3ff; background: transparent; border: 0; padding: 8px 4px; outline: none; caret-color: var(--ae-ok); }
 .ae-input::placeholder { color: rgba(233, 228, 255, 0.45); }
+.ae-root .ae-input:focus-visible { outline: none; } /* the bar carries the focus ring, not a square box inside its rounded edge */
 .ae-bar:focus-within { border-color: var(--aether-soft); box-shadow: inset 0 0 30px rgba(139, 92, 246, 0.28); }
 .ae-input:disabled { opacity: 0.6; }
 .ae-mic { background: rgba(139, 92, 246, 0.3); color: #f3efff; border-color: rgba(196, 181, 253, 0.4); }
