@@ -1,9 +1,12 @@
 //! Subscription usage ("how much of my 5-hour and weekly limit is used").
 //!
-//! Sources (neither reads credentials):
-//! - Codex: the user's own `codex app-server`, method `account/rateLimits/read` (see `codex_usage`).
-//! - Claude Code: the `rate_limits` object that Claude Code passes to a status line command
-//!   (documented; Pro/Max/Ultra only, present after the first API response of a session).
+//! Sources:
+//! - Codex: the user's own `codex app-server`, method `account/rateLimits/read` (see `codex_usage`);
+//!   no credentials are read.
+//! - Claude Code, status line: the `rate_limits` object that Claude Code passes to a status line
+//!   command (documented; Pro/Max/Ultra only, present after the first API response of a session).
+//! - Claude Code, OAuth: the undocumented usage endpoint polled with the user's own read-only
+//!   token (see `claude_oauth_usage`). The most recent snapshot of either source wins.
 
 use crate::model::Agent;
 use serde::Serialize;
@@ -41,6 +44,33 @@ pub type ClaudeStatusSink = std::sync::Arc<dyn Fn(ClaudeUsageStatus) + Send + Sy
 pub struct ClaudeUsageStatus {
     pub state: ClaudeUsageState,
     pub last_received_ms: Option<u64>,
+    /// Outcome of the latest OAuth poll; absent until one ran (or after a status line report).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub oauth: Option<OauthStatus>,
+}
+
+/// Named result of one OAuth usage poll. Never carries the token or any server text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum OauthState {
+    Ok,
+    NoCredentials,
+    CredentialsInvalid,
+    NoOauthToken,
+    TokenExpired,
+    Unauthorized,
+    RateLimited,
+    Network,
+    ParseError,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OauthStatus {
+    pub state: OauthState,
+    /// Minutes until the next poll, set while rate limited.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub retry_in_mins: Option<u64>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize)]
@@ -57,7 +87,17 @@ impl ClaudeUsageStatus {
         Self {
             state: if has_limits { ClaudeUsageState::Available } else { ClaudeUsageState::ConnectedWithoutLimits },
             last_received_ms: Some(now_ms),
+            oauth: None,
         }
+    }
+
+    /// Folds an OAuth poll outcome in. Success counts as a quota report; a failure keeps the
+    /// connection state and last report time (it never erases what was already known).
+    pub fn with_oauth(&self, oauth: OauthStatus, now_ms: u64) -> Self {
+        if oauth.state == OauthState::Ok {
+            return Self { state: ClaudeUsageState::Available, last_received_ms: Some(now_ms), oauth: Some(oauth) };
+        }
+        Self { oauth: Some(oauth), ..self.clone() }
     }
 }
 
@@ -176,6 +216,26 @@ mod tests {
         let status = serde_json::to_value(ClaudeUsageStatus::default()).unwrap();
         assert_eq!(status, json!({"state": "waitingForStatusline", "lastReceivedMs": null}));
         assert!(UsageStore::new().all().is_empty());
+    }
+
+    #[test]
+    fn an_oauth_success_is_a_quota_report_and_a_failure_keeps_what_was_known() {
+        let ok = OauthStatus { state: OauthState::Ok, retry_in_mins: None };
+        let got = ClaudeUsageStatus::default().with_oauth(ok, 7);
+        assert_eq!(got.state, ClaudeUsageState::Available);
+        assert_eq!(got.last_received_ms, Some(7));
+
+        let failed = OauthStatus { state: OauthState::RateLimited, retry_in_mins: Some(10) };
+        let kept = got.with_oauth(failed, 99);
+        assert_eq!(kept.state, ClaudeUsageState::Available);
+        assert_eq!(kept.last_received_ms, Some(7));
+        assert_eq!(serde_json::to_value(&kept).unwrap()["oauth"], json!({"state": "rateLimited", "retryInMins": 10}));
+
+        let waiting = ClaudeUsageStatus::default().with_oauth(OauthStatus { state: OauthState::TokenExpired, retry_in_mins: None }, 5);
+        assert_eq!(waiting.state, ClaudeUsageState::WaitingForStatusline);
+        assert_eq!(waiting.last_received_ms, None);
+        // A status line report replaces the poll outcome.
+        assert_eq!(ClaudeUsageStatus::received(true, 8).oauth, None);
     }
 
     #[test]

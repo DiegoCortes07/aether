@@ -1381,6 +1381,23 @@
     return sec;
   }
 
+  /** Named reason the OAuth usage poll has no reading ('' when it is fine or never ran). */
+  function claudeOauthHint() {
+    const o = claudeUsageStatus.oauth;
+    if (!o || o.state === 'ok') return '';
+    switch (o.state) {
+      case 'tokenExpired': return 'Token caducado: abre Claude Code para renovarlo';
+      case 'noCredentials': return 'Sin acceso OAuth: no hay credenciales de Claude Code';
+      case 'noOauthToken': return 'Sin acceso OAuth: la cuenta no usa token OAuth';
+      case 'credentialsInvalid': return 'Sin acceso OAuth: credenciales de Claude Code ilegibles';
+      case 'unauthorized': return 'Sin acceso OAuth: Anthropic rechazó el token; abre Claude Code';
+      case 'rateLimited': return o.retryInMins ? `Límite de consultas, reintento en ${o.retryInMins} min` : 'Límite de consultas, se reintentará';
+      case 'network': return 'Sin conexión con el endpoint de uso; se reintenta';
+      case 'parseError': return 'Respuesta de uso ilegible; se reintenta';
+      default: return '';
+    }
+  }
+
   /** The compact meters in the right column; Claude and Codex stay visible even while waiting. */
   function usageCards() {
     const box = el('div', 'usage usage-top');
@@ -1410,7 +1427,7 @@
         const state = claudeUsageStatus.state;
         const text = meta.id === 'claude'
           ? (state === 'waitingForStatusline'
-            ? 'Esperando la línea de estado'
+            ? (claudeOauthHint() || 'Esperando la línea de estado')
             : state === 'connectedWithoutLimits'
               ? 'No se informaron límites de cuota'
               : 'Esperando a Claude…')
@@ -1501,7 +1518,7 @@
       if (meta.id === 'claude') {
         const state = claudeUsageStatus.state;
         const text = state === 'waitingForStatusline'
-          ? 'Esperando la línea de estado de Claude Code. Consulta el README para configurarla; Radar debe estar abierto cuando la envíe.'
+          ? (claudeOauthHint() || 'Esperando la línea de estado de Claude Code. Consulta el README para configurarla; Radar debe estar abierto cuando la envíe.')
           : state === 'connectedWithoutLimits'
             ? 'Línea de estado recibida; no se informaron límites de cuota. Se desconoce la cuota restante.'
             : '';

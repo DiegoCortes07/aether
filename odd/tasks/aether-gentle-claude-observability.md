@@ -10,8 +10,8 @@ S3 (Claude quota, verbatim): "la cuota de claude code no aparece nunca, quiero s
 ## Tasks
 
 - [x] T1 — S1 — worker — commit: ea84f87
-- [x] T2 — S2 — worker — commit: see git log (feat(aether): ...)
-- [ ] T3 — S3 — worker (Risk item 2: reads Claude OAuth credentials; own commit, independent verify) — commit: pending
+- [x] T2 — S2 — worker — commit: 4ce0573
+- [x] T3 — S3 — worker (Risk item 2: reads Claude OAuth credentials; own commit, independent verify) — commit: see git log (feat(usage): ...)
 
 ## Log
 
@@ -25,3 +25,4 @@ L7: Decisions T3: (D5) read-only `claudeAiOauth.accessToken` (+ `expiresAt`, `su
 L8: T1 GREEN (worker): new src-tauri/src/claude_origin.rs (classify_transcript reads <=64 KiB/50 lines for the first `entrypoint`; GentleSessions fed from the lib.rs sink; ClaudeOrigin route/tick with hold 10 s, 64 events x 32 sessions, overflow/timeout release as native). Only sessions whose cwd matches a live Gentle Shell session (2 h window) are held/classified; everything else keeps today's path. Collector tests 86 passed. Known limits: persisted `session_records` rows of earlier SDK duplicates still reappear after restart (persistence.rs:344/413, not migrated); native_transcript.rs:76-93 still lists SDK transcripts for session_list/agent_feed.
 L9: T2 GREEN (worker): aether/world.rs session_tree replaces global_overview in World (tree, prompt, now, launched subagents, recent 5, budget 5000 with 4 shrink levels and "+N more"); RULES no longer claim session_read is investigate-gated. aether+assistant 460 passed.
 L10: Parent check: full `cargo test --no-fail-fast` with T1+T2 -> lib 1555 passed, 1 failed (verify::exec_tests::a_grandchild_left_behind_by_a_check_that_ends_is_killed_with_the_run); that module passes 44/44 twice in isolation both on base HEAD (temporary worktree) and with the change -> pre-existing load flake, like project_card. scripts/build-desktop.ps1 was modified at 22:44 before the workers started; not part of this feature, left uncommitted.
+L11: T3 GREEN (worker): new src-tauri/src/claude_oauth_usage.rs (ureq 2 already in Cargo.toml:27, redirects(0), exact URL guard, 64 KiB credential cap, redacted Token/Request Debug, enum-only statuses, 5/10/20/30 min 429 backoff), poller spawned under !offline in lib.rs; usage.rs ClaudeUsageStatus.oauth optional; aether/quota.rs and ui/app.js claudeOauthHint name the OAuth status. cargo test --lib 1574 passed; npm test 670 pass 0 fail. Not checked against the real endpoint (tests inject HTTP); first real launch is the pending live check.

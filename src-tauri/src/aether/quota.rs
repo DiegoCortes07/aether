@@ -6,7 +6,7 @@
 use crate::assistant::clean;
 use crate::model::Agent;
 use crate::opencode_usage::Report;
-use crate::usage::{ClaudeUsageState, ClaudeUsageStatus, PlanUsage, UsageWindow};
+use crate::usage::{ClaudeUsageState, ClaudeUsageStatus, OauthState, PlanUsage, UsageWindow};
 
 const MAX_CHARS: usize = 1_200;
 const MAX_WINDOWS: usize = 8;
@@ -36,12 +36,32 @@ pub fn brief(usage: &[PlanUsage], claude: &ClaudeUsageStatus, opencode: &Report,
     out
 }
 
-fn missing_reason(agent: Agent, claude: &ClaudeUsageStatus) -> &'static str {
-    match (agent, &claude.state) {
-        (Agent::Claude, ClaudeUsageState::WaitingForStatusline) => "esperando la línea de estado",
-        (Agent::Claude, ClaudeUsageState::ConnectedWithoutLimits) => "conectado, no informó límites",
-        _ => "sin informe del proveedor todavía",
+fn missing_reason(agent: Agent, claude: &ClaudeUsageStatus) -> String {
+    if agent != Agent::Claude {
+        return "sin informe del proveedor todavía".to_owned();
     }
+    let waiting = "esperando OAuth o la línea de estado";
+    let Some(oauth) = claude.oauth.filter(|o| o.state != OauthState::Ok) else {
+        return match claude.state {
+            ClaudeUsageState::ConnectedWithoutLimits => "conectado, no informó límites".to_owned(),
+            _ => waiting.to_owned(),
+        };
+    };
+    let why = match oauth.state {
+        OauthState::NoCredentials => "sin credenciales de Claude Code".to_owned(),
+        OauthState::CredentialsInvalid => "credenciales de Claude Code ilegibles".to_owned(),
+        OauthState::NoOauthToken => "cuenta sin token OAuth".to_owned(),
+        OauthState::TokenExpired => "token OAuth caducado".to_owned(),
+        OauthState::Unauthorized => "OAuth rechazado por Anthropic".to_owned(),
+        OauthState::RateLimited => match oauth.retry_in_mins {
+            Some(m) => format!("límite de consultas OAuth, reintento en {m} min"),
+            None => "límite de consultas OAuth".to_owned(),
+        },
+        OauthState::Network => "sin red hacia el endpoint OAuth".to_owned(),
+        OauthState::ParseError => "respuesta OAuth ilegible".to_owned(),
+        OauthState::Ok => unreachable!(),
+    };
+    format!("{why}; {waiting}")
 }
 
 fn push_reading(out: &mut String, label: &str, u: &PlanUsage, expected: &[(&str, u64)], now: u64) {
@@ -102,7 +122,7 @@ mod tests {
         assert!(text.starts_with("## Quota"));
         assert!(text.contains("sin datos"));
         assert!(!text.contains("0 %"), "missing must not become zero");
-        assert!(text.contains("Claude Code") && text.contains("esperando la línea de estado"));
+        assert!(text.contains("Claude Code") && text.contains("esperando OAuth o la línea de estado"));
         assert!(text.contains("Codex") && text.contains("Antigravity"));
         assert!(text.contains("OpenCode") && text.contains("gasto local"));
     }
@@ -121,8 +141,19 @@ mod tests {
 
     #[test]
     fn claude_explains_why_it_has_no_limits() {
-        let status = ClaudeUsageStatus { state: ClaudeUsageState::ConnectedWithoutLimits, last_received_ms: Some(5_000) };
+        let status = ClaudeUsageStatus { state: ClaudeUsageState::ConnectedWithoutLimits, last_received_ms: Some(5_000), oauth: None };
         assert!(brief(&[], &status, &Report::default(), 10_000).contains("no informó límites"));
+    }
+
+    #[test]
+    fn claude_names_the_oauth_failure_instead_of_waiting() {
+        use crate::usage::{OauthState, OauthStatus};
+        let mk = |state, retry| ClaudeUsageStatus::default().with_oauth(OauthStatus { state, retry_in_mins: retry }, 1);
+        let expired = brief(&[], &mk(OauthState::TokenExpired, None), &Report::default(), 10_000);
+        assert!(expired.contains("sin datos") && expired.contains("token OAuth caducado"), "{expired}");
+        let limited = brief(&[], &mk(OauthState::RateLimited, Some(10)), &Report::default(), 10_000);
+        assert!(limited.contains("límite de consultas") && limited.contains("10 min"), "{limited}");
+        assert!(!expired.contains("0 %") && !limited.contains("0 %"));
     }
 
     #[test]

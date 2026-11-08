@@ -24,6 +24,7 @@ pub mod agy_usage;
 pub mod backfill;
 pub mod opencode_usage;
 pub mod claude_origin;
+pub mod claude_oauth_usage;
 pub mod collector;
 pub mod console_link;
 pub mod jarvis;
@@ -815,7 +816,20 @@ pub fn run() {
             let pi = pi_watcher::PiWatcher::new(sink.clone(), capture_text.clone(), pi_watcher::default_roots());
             pi.spawn();
             if !offline {
-                codex_usage::spawn(usage_sink);
+                codex_usage::spawn(usage_sink.clone());
+            }
+            if !offline {
+                // Claude quota from the user's own OAuth token (read-only); the status line stays a second source.
+                let oauth_store = claude_usage_status.clone();
+                let oauth_handle = app.handle().clone();
+                claude_oauth_usage::spawn(usage_sink.clone(), Arc::new(move |oauth| {
+                    let merged = {
+                        let mut slot = oauth_store.lock().unwrap();
+                        *slot = slot.with_oauth(oauth, collector::now_ms());
+                        slot.clone()
+                    };
+                    let _ = oauth_handle.emit("claude-usage-status", merged);
+                }));
             }
             let assistant = Arc::new(assistant::Assistant::new(
                 store.clone(),
