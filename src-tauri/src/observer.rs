@@ -4,6 +4,7 @@
 //! `runtime` aggregates native worker ownership. Desktop remains the observation owner.
 
 pub(crate) mod runtime;
+pub(crate) mod backend;
 
 use crate::collector::Sink;
 use crate::store::EventStore;

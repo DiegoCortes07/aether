@@ -795,40 +795,33 @@ pub fn run() {
                     let _ = oauth_handle.emit("claude-usage-status", merged);
                 })));
             }
-            let assistant = Arc::new(assistant::Assistant::new(
-                store.clone(),
-                Arc::new(assistant_agy::AgyProvider::detect()),
-                // Off unless the user set AGENT_RADAR_ASSISTANT_FALLBACK=opencode and a model.
-                assistant_opencode::OpenCodeProvider::from_env().map(|p| Arc::new(p) as Arc<dyn assistant::Provider>),
-                assistant::Limits::from_env(),
-            ));
-            if let Some(m) = &memory { assistant.set_memory(m.clone()); }
-            // DeepSeek as a second engine: the key is the one the balance client keeps, read for each request.
+            let primary = Arc::new(assistant_agy::AgyProvider::detect());
+            // Off unless the user set AGENT_RADAR_ASSISTANT_FALLBACK=opencode and a model.
+            let fallback = assistant_opencode::OpenCodeProvider::from_env().map(|p| Arc::new(p) as Arc<dyn assistant::Provider>);
+            let limits = assistant::Limits::from_env();
+            // DeepSeek's key remains owned by the balance client, read for each request.
             let deepseek_balance = Arc::new(deepseek_balance::Service::system());
             let aether_spend = Arc::new(assistant_deepseek::SpendLog::new());
             let key_reader = deepseek_balance.clone();
-            assistant.set_deepseek(Arc::new(assistant_deepseek::DeepseekProvider::new(Arc::new(move || key_reader.stored_key()), aether_spend.clone())));
             let note_handle = app.handle().clone();
-            let jarvis = jarvis::Jarvis::new(assistant.clone(), Arc::new(move |note: &jarvis::Note| {
-                let _ = note_handle.emit("radar://jarvis", note);
-            }));
-            let _ = jarvis_slot.set(jarvis.clone());
             let aether_handle = app.handle().clone();
-            let aether = aether::Aether::new(assistant.clone(), monitor.clone(), Arc::new(move |event: &aether::AetherEvent| {
-                let _ = aether_handle.emit("aether://event", event);
-            }));
-            if let Some(feed) = &native.feed { aether.set_feed_coverage(feed.coverage_snapshot()); }
-            {
-                let quota_usage = usage.clone();
-                let quota_status = claude_usage_status.clone();
-                let quota_opencode = opencode_usage.clone();
-                aether.set_quota_source(Arc::new(move || aether::quota::brief(
+            let quota_usage = usage.clone();
+            let quota_status = claude_usage_status.clone();
+            let quota_opencode = opencode_usage.clone();
+            let backend = observer::backend::Backend::new(observer::backend::Inputs {
+                store: store.clone(), primary, fallback, limits, memory: memory.clone(), monitor: monitor.clone(),
+                key_reader: Arc::new(move || key_reader.stored_key()), spend: aether_spend.clone(),
+                jarvis_slot, feed: native.feed.as_ref().map(|feed| feed.coverage_snapshot()),
+            }, observer::backend::Callbacks {
+                note: Arc::new(move |note| { let _ = note_handle.emit("radar://jarvis", note); }),
+                event: Arc::new(move |event| { let _ = aether_handle.emit("aether://event", event); }),
+                quota: Arc::new(move || aether::quota::brief(
                     &quota_usage.all(),
                     &quota_status.lock().unwrap().clone(),
                     &quota_opencode.lock().unwrap(),
                     collector::now_ms(),
-                )));
-            }
+                )),
+            });
             // Every session list from the host (spawn, exit, forget, reconnect) also replays the
             // history of hosted sessions, like the `term_list` command does.
             let to_ui = terminal::commands::tauri_sink(app.handle().clone());
@@ -846,7 +839,7 @@ pub fn run() {
             // Ask with "include its terminal": the last 200 lines of the hosted terminal linked to
             // the session, only from a host that already runs (never started for this).
             let tail_client = Arc::downgrade(&terminal);
-            assistant.set_terminal_tail(Arc::new(move |sid: &str| {
+            backend.wire_terminal(Some(Arc::new(move |sid: &str| {
                 let client = tail_client.upgrade()?;
                 if !host_running(&client, &terminal::base_dir()) {
                     return None;
@@ -854,7 +847,7 @@ pub fn run() {
                 let id = hosted_id_for(&client.list().ok()?, sid)?;
                 let lines = client.tail(&id, 200).ok()?;
                 if lines.is_empty() { None } else { Some(lines.join("\n")) }
-            }));
+            })), None);
             // Ties each agent started inside a console to its Radar session when exactly one session fits.
             // It only looks at a host that already runs and never starts one.
             let link_client = Arc::downgrade(&terminal);
@@ -870,7 +863,8 @@ pub fn run() {
                     let _ = client.link(&console, &session);
                 }
             });
-            assistant.set_terminals(Arc::new(HostedTerminals(Arc::downgrade(&terminal))));
+            backend.wire_terminal(None, Some(Arc::new(HostedTerminals(Arc::downgrade(&terminal)))));
+            let observer::backend::Backend { assistant, jarvis, aether } = backend;
             app.manage(terminal::commands::TerminalState(terminal.clone()));
             app.manage(AppState {
                 pi,

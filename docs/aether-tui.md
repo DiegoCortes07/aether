@@ -170,9 +170,27 @@ sequence is unchanged. Collector, transcript readers and terminal ownership rema
 in `AppState`; stopping observation still does not prove an agent task completed.
 
 This is a headless ownership seam, not headless runtime construction. Shared
-backend construction inputs/callbacks and data-root identity remain T6c2b work.
+data-root identity remains T6c2b work; the backend constructor slice is below.
 Desktop is still the sole observation owner: no second runtime, persistent process,
 service, IPC or standalone TUI is implemented by this relocation.
+
+## Shared backend constructor (T6c2b1; S1/S11/S12)
+
+`observer::backend::Backend` assembles the existing Assistant, attaches optional
+Memory and DeepSeek, publishes Jarvis to the existing monitor slot, then constructs
+AETHER with that same Assistant and Monitor. Optional feed coverage precedes the
+quota callback; terminal tail and action dependencies are independently attached
+later, at their original desktop startup points. The returned Arcs enter `AppState`.
+
+Desktop supplies detected providers, limits, the shared stores/Memory/spend log,
+key-reader closure and typed note/event/quota callbacks. Detection, environment,
+credential access and Tauri captures remain in `lib.rs`; Memory still opens only
+under `app.path().app_data_dir()`. No new data-root identity is inferred. Assembly
+starts no workers or model calls. Existing AETHER world/quota prompts, engine
+routing, audited settings and confirmations are reused, not replaced. Fake-provider
+tests exercise shared settings/history, live quota/feed handles, callback delivery
+and independent optional terminal wiring without credentials or tool execution.
+This does not deliver persistent observation, authenticated IPC, a daemon or a TUI.
 
 ## Saved selection versus availability
 
