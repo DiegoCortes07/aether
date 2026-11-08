@@ -15,6 +15,8 @@ pub(crate) mod api;
 pub(crate) mod windows_security;
 #[cfg(windows)]
 pub(crate) mod windows_pipe;
+#[cfg(windows)]
+pub(crate) mod server;
 
 use crate::collector::Sink;
 use crate::store::EventStore;

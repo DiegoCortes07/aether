@@ -513,7 +513,7 @@ No daemon, server loop or app startup wiring exists yet (U9g).
 transport-independent function over `&EventStore`, `&UsageStore` and a host status
 struct. It starts no pipe, thread or server and never mutates a store. Requests
 (`type`-tagged, unknown fields rejected): `status`, `events_after {cursor, limit}`,
-`usage`. There are no write or control requests (stop belongs to U11).
+`usage`, plus `stop` (U11), which `dispatch` only acknowledges with `stopping`; it stops nothing.
 
 - `status` returns `epoch` and `highwater` (the event store's `highwater` cursor from
   `read_page`) and `capture_enabled` (supplied by the host; the stores do not hold it).
@@ -538,3 +538,30 @@ with `gap` and `highwater` from the store and `omitted: 1`, so the client contin
 from `next` without stalling, duplicating or silently losing the event; event content
 is never truncated. `response_too_large` remains only for cases that cannot be advanced,
 such as an over-budget `usage` list.
+
+## Serial authenticated server loop (T6c4b / U11; S1/S4/S12)
+
+`observer::server::serve(label, timeout, events, usage, host_status, stop)` (Windows
+only) serves the U10 dispatcher over the private pipe. It is a library function: no
+binary, capture composition or ownership guard is wired to it yet (U12/U13).
+
+- Serial: one connection at a time. Accept, handshake, every request read and every
+  response write share `timeout`, so an idle client holds the server for at most about
+  one deadline before it is dropped. Fairness is this bound only.
+- `host_status` is called per request, so `capture_enabled` is the host's live value.
+- The peer user is verified before the handshake (`Session::accept`); a client that
+  fails either is dropped. Nothing is logged and errors carry no request data.
+- `stop` is checked between connections and before each request read, so a caller-set stop takes effect within about one `timeout` even with an active client. An
+  authenticated `stop` request is acknowledged (`stopping`), sets the flag and ends
+  the loop even if the acknowledgement could not be written. A disconnect never stops it.
+
+| Event | Action |
+|---|---|
+| endpoint creation fails (incl. name already owned) | return the error; never two servers per label |
+| accept timeout or failure (incl. early connect-then-disconnect) | recreate endpoint, re-check stop |
+| peer check or handshake failure | drop connection, continue |
+| request timeout, EOF, invalid frame, write failure | end that connection only |
+| authenticated `stop` | acknowledge, set stop, return `Ok` |
+
+Known gap (follow-up U11b): between connections the name is briefly unowned while the endpoint is recreated,
+so a waiting client may see NotFound and must retry; there is no pre-created queue, and waiting clients are not guaranteed to be served next.

@@ -114,15 +114,15 @@ fn events_stored_without_text_are_returned_without_text() {
 #[test]
 fn wire_json_round_trips_and_rejects_unknown_fields() {
     let cursor = EventCursor { epoch: "e".into(), sequence: 3 };
-    for request in [Request::Status {}, Request::Usage {}, after(Some(cursor), 5), after(None, 1)] {
+    for request in [Request::Status {}, Request::Usage {}, Request::Stop {}, after(Some(cursor), 5), after(None, 1)] {
         assert_eq!(serde_json::from_str::<Request>(&serde_json::to_string(&request).unwrap()).unwrap(), request);
     }
     let responses = [Response::Status { epoch: "e".into(), highwater: 0, capture_enabled: false },
-        Response::Usage { usage: vec![usage(1)] }, Response::Error { code: ErrorCode::InvalidLimit }];
+        Response::Usage { usage: vec![usage(1)] }, Response::Stopping {}, Response::Error { code: ErrorCode::InvalidLimit }];
     for response in responses {
         assert_eq!(serde_json::from_str::<Response>(&serde_json::to_string(&response).unwrap()).unwrap(), response);
     }
-    for bad in [r#"{"type":"status","extra":1}"#, r#"{"type":"events_after","limit":1,"cursor":null,"x":1}"#, r#"{"type":"stop"}"#] {
+    for bad in [r#"{"type":"status","extra":1}"#, r#"{"type":"events_after","limit":1,"cursor":null,"x":1}"#, r#"{"type":"halt"}"#, r#"{"type":"stop","x":1}"#] {
         assert!(serde_json::from_str::<Request>(bad).is_err(), "{bad}");
     }
 }
@@ -227,4 +227,13 @@ fn empty_store_responses() {
     assert_eq!((omitted, page.events.len(), page.next.sequence, page.gap), (0, 0, 0, None));
     assert!(matches!(run(&Request::Status {}, &events, &usages, true), Response::Status { highwater: 0, .. }));
     assert_eq!(run(&Request::Usage {}, &events, &usages, true), Response::Usage { usage: vec![] });
+}
+
+#[test]
+fn stop_is_acknowledged_without_touching_the_stores() {
+    let (events, usages) = (EventStore::new(2), UsageStore::new());
+    events.push(event(1, 1));
+    let before = events.read_page(None, 10).unwrap();
+    assert_eq!(run(&Request::Stop {}, &events, &usages, true), Response::Stopping {});
+    assert_eq!(events.read_page(None, 10).unwrap(), before);
 }

@@ -16,6 +16,8 @@ pub(crate) enum Request {
     Status {},
     EventsAfter { cursor: Option<EventCursor>, limit: u32 },
     Usage {},
+    /// Ask the server loop to end; acknowledged with `Response::Stopping`. Dispatch itself stops nothing.
+    Stop {},
 }
 
 /// Fixed codes; never carry or echo request input.
@@ -36,6 +38,8 @@ pub(crate) enum Response {
     /// `omitted` counts events skipped because one event alone exceeded the budget (else 0).
     Events { page: EventPage, omitted: u32 },
     Usage { usage: Vec<PlanUsage> },
+    /// Acknowledges `Request::Stop`; the transport owns the actual stop.
+    Stopping {},
     Error { code: ErrorCode },
 }
 
@@ -67,6 +71,7 @@ pub(crate) fn dispatch(request: &Request, inputs: &Inputs) -> Response {
             },
             Err(_) => error(ErrorCode::Internal),
         },
+        Request::Stop {} => Response::Stopping {},
         Request::Usage {} => {
             let response = Response::Usage { usage: inputs.usage.all() };
             match fits(&response) {
