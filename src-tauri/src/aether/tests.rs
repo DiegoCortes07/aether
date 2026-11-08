@@ -428,10 +428,10 @@ fn coverage_digest_preserves_last_failure_contract() {
     let r=rig(&[r#"{"say":"ok"}"#],none());
     let value=evidence(&r,"last_failure",serde_json::json!({"source":"claude"}));
     assert!(value.get("digestCoverage").is_none());
-    for source in ["pi","opencode","agy"] {
+    for source in ["opencode","agy"] {
         let value=evidence(&r,"last_failure",serde_json::json!({"source":source}));
         assert_eq!(value["state"],"refused");
-        assert_eq!(value["reason"],"source must be claude or codex");
+        assert_eq!(value["reason"],"source must be claude, codex or pi");
     }
 }
 #[test]
@@ -2287,4 +2287,42 @@ fn source_text_names_pi_and_keeps_the_other_harnesses() {
         [Source::Claude, Source::Codex, Source::Terminal, Source::Unknown].map(source_text),
         ["claude", "codex", "terminal", "unknown"],
     );
+}
+
+// ---- Pre-phase 4: `gentle-shell` is the Gentle Shell/Pi harness, an alias of `pi` ---------------------------
+
+#[test]
+fn gentle_shell_source_is_a_transparent_alias_of_pi_for_session_tools() {
+    let r = rig(&[r#"{"say":"ok"}"#], none());
+    std::fs::write(r.folder.join("gs.jsonl"), "{\"type\":\"session\",\"id\":\"gs-session\"}\n{\"type\":\"message\",\"id\":\"e1\",\"message\":{\"role\":\"user\",\"content\":\"current work\"}}\n").unwrap();
+    for tool in ["session_list", "session_read"] {
+        let pi = r.aether.session_tool(&Call { tool: tool.into(), args: serde_json::json!({"source":"pi","sessionId":"gs-session"}) }).unwrap();
+        let alias = r.aether.session_tool(&Call { tool: tool.into(), args: serde_json::json!({"source":"gentle-shell","sessionId":"gs-session"}) }).unwrap();
+        assert_eq!(alias, pi, "{tool} must read the same Pi store");
+        let wanted = if tool == "session_list" { "gs-session" } else { "current work" };
+        assert!(alias.contains(wanted), "{tool} must read the Pi session: {alias}");
+    }
+}
+
+#[test]
+fn gentle_shell_source_filters_pi_evidence_in_agent_status_and_last_failure() {
+    let r = rig(&[r#"{"say":"ok"}"#], none());
+    seed(&r.memory, evidence_row(Source::Pi, "pi-a", None, 0, 60, "cargo build", Some(101), &[]));
+    seed(&r.memory, evidence_row(Source::Codex, "codex-a", None, 0, 50, "npm test", Some(1), &[]));
+    for tool in ["agent_status", "last_failure"] {
+        let pi = evidence(&r, tool, serde_json::json!({"source":"pi"}));
+        let alias = evidence(&r, tool, serde_json::json!({"source":"gentle-shell"}));
+        assert_eq!(alias["state"], "derived_evidence", "{tool}: {alias}");
+        assert_eq!(alias, pi, "{tool} must read the same Pi rows");
+        let rows = alias["rows"].as_array().unwrap();
+        assert_eq!(rows.len(), 1, "{tool}: {alias}");
+        assert_eq!(rows[0]["source"], "pi");
+        assert_eq!(rows[0]["sessionId"], "pi-a");
+    }
+}
+
+#[test]
+fn rules_route_gentle_shell_sessions_to_the_pi_store() {
+    assert!(RULES.contains("source=gentle-shell belongs to the Gentle Shell/Pi harness"), "RULES must route gentle-shell to pi");
+    assert!(RULES.contains("never the native codex or claude store"));
 }

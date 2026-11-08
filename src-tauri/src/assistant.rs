@@ -729,6 +729,10 @@ pub(crate) fn global_overview(events: &[AgentEvent], include_text: bool, now: u6
     section(&mut out, &known, true);
     out.push_str("\n## Project Unknown / Global Sessions\n");
     section(&mut out, &unknown, false);
+    // The agent column names the model family; the transcript lives in the harness that ran it.
+    if live.iter().any(|r| r.source.as_deref() == Some(crate::pi_session::SOURCE)) {
+        out.push_str("Note: source=gentle-shell is the Gentle Shell/Pi harness, whatever its agent column says: read those sessions with source \"pi\" (or \"gentle-shell\"), never the native codex or claude store.\n");
+    }
     out.push('\n');
     out
 }

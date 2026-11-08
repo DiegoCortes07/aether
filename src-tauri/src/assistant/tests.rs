@@ -1110,3 +1110,14 @@ fn a_private_key_after_another_pem_block_is_still_redacted() {
     let only_public = format!("{cert}{cert}");
     assert_eq!(redact(&only_public), only_public);
 }
+
+#[test]
+fn global_overview_routes_gentle_shell_sessions_to_the_pi_source() {
+    let mut gs = agent_ev(Agent::Codex, "gs:eeee5555", Some("C:/w/gamma"), Kind::Prompt, NOW - 1_000);
+    gs.source = Some("gentle-shell".into());
+    let overview = global_overview(&[gs], false, NOW);
+    assert!(overview.contains("source=gentle-shell is the Gentle Shell/Pi harness"), "{overview}");
+    assert!(overview.contains(r#"source "pi" (or "gentle-shell")"#), "{overview}");
+    let native = agent_ev(Agent::Codex, "codex:ffff6666", Some("C:/w/gamma"), Kind::Prompt, NOW - 1_000);
+    assert!(!global_overview(&[native], false, NOW).contains("Gentle Shell/Pi harness"), "the note appears only with a gentle-shell row");
+}
