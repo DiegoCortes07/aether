@@ -102,6 +102,8 @@ impl GentleSessions {
 pub struct Release {
     pub events: Vec<AgentEvent>,
     pub watch: Option<PathBuf>,
+    /// A transcript this session may already be tailed from: stop following it.
+    pub unwatch: Option<PathBuf>,
 }
 
 #[derive(Clone, Copy)]
@@ -119,7 +121,7 @@ struct Held {
 
 impl Held {
     fn release(self) -> Release {
-        Release { events: self.events, watch: Some(self.transcript) }
+        Release { events: self.events, watch: Some(self.transcript), unwatch: None }
     }
 }
 
@@ -157,7 +159,7 @@ impl ClaudeOrigin {
     pub fn route(&mut self, session: &str, cwd: Option<&str>, transcript: Option<PathBuf>, event: Option<AgentEvent>, now: u64) -> Vec<Release> {
         match self.decided.get(session) {
             Some(Route::Gentle) => return Vec::new(),
-            Some(Route::Native) => return vec![Release { events: event.into_iter().collect(), watch: transcript }],
+            Some(Route::Native) => return vec![Release { events: event.into_iter().collect(), watch: transcript, unwatch: None }],
             None => {}
         }
         // Only a session in a project with a live Gentle Shell session can belong to it.
@@ -171,7 +173,7 @@ impl ClaudeOrigin {
                 held.events.extend(event);
                 out.push(held.release());
             } else {
-                out.push(Release { events: event.into_iter().collect(), watch: transcript });
+                out.push(Release { events: event.into_iter().collect(), watch: transcript, unwatch: None });
             }
             return out;
         };
@@ -180,12 +182,13 @@ impl ClaudeOrigin {
                 self.decide(session, Route::Native);
                 let mut events = self.take_held(session).map(|h| h.events).unwrap_or_default();
                 events.extend(event);
-                vec![Release { events, watch: Some(path) }]
+                vec![Release { events, watch: Some(path), unwatch: None }]
             }
             Class::Sdk => {
                 self.decide(session, Route::Gentle);
                 self.take_held(session);
-                Vec::new()
+                // It may have been followed as native before Gentle Shell was live in this cwd.
+                vec![Release { events: Vec::new(), watch: None, unwatch: Some(path) }]
             }
             Class::Unknown => self.hold(session, path, event, now),
         }
@@ -269,6 +272,34 @@ mod tests {
         assert_eq!(classify_transcript(&temp("f.jsonl", &late)), Class::Unknown);
         let many = format!("{}{{\"entrypoint\":\"sdk-ts\"}}\n", "{\"type\":\"x\"}\n".repeat(HEAD_LINES));
         assert_eq!(classify_transcript(&temp("g.jsonl", &many)), Class::Unknown);
+    }
+
+    #[test]
+    fn an_sdk_session_stays_dropped_and_is_never_watched_across_hooks() {
+        let mut o = ClaudeOrigin::new(Arc::new(|_| true), DEFAULT_HOLD_MS);
+        let file = temp("h.jsonl", QUEUE);
+        let ev = || Some(AgentEvent::new(crate::model::Agent::Claude, "s", 1, crate::model::Kind::SessionStart));
+        assert!(o.route("s", Some("/gs"), Some(file.clone()), ev(), 1).is_empty(), "unknown: held");
+        std::fs::write(&file, format!("{QUEUE}{{\"entrypoint\":\"sdk-cli\"}}\n")).unwrap();
+        let dropped = o.route("s", Some("/gs"), Some(file.clone()), ev(), 2);
+        assert!(dropped.iter().all(|r| r.events.is_empty() && r.watch.is_none()));
+        for now in 3..6 {
+            assert!(o.route("s", Some("/gs"), Some(file.clone()), ev(), now).is_empty());
+        }
+        assert!(o.tick(u64::MAX).is_empty(), "nothing is left to release");
+    }
+
+    #[test]
+    fn malformed_transcripts_never_panic_and_stay_unknown() {
+        let long = format!("{}\n", "a".repeat(200_000));
+        let binary: Vec<u8> = (0..4096u32).map(|i| (i * 31 % 256) as u8).collect();
+        let bin = temp("bin.jsonl", "");
+        std::fs::write(&bin, binary).unwrap();
+        assert_eq!(classify_transcript(&bin), Class::Unknown);
+        assert_eq!(classify_transcript(&temp("long.jsonl", &long)), Class::Unknown);
+        for line in ["{\"entrypoint\":5}", "[1,2]", "null"] {
+            assert_eq!(classify_transcript(&temp("odd.jsonl", &format!("{line}\n"))), Class::Unknown, "{line}");
+        }
     }
 
     #[test]

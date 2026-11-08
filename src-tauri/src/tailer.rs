@@ -113,6 +113,17 @@ impl Tailer {
         true
     }
 
+    /// Stops following `path` and the sub-agent files tailed with it. Only touches the watched set.
+    pub fn unwatch(&self, path: &Path) -> bool {
+        let mut watched = self.watched.lock().unwrap();
+        if watched.remove(path).is_none() {
+            return false;
+        }
+        let subagents = path.with_extension("").join("subagents");
+        watched.retain(|p, w| !(w.actor.is_some() && p.parent() == Some(subagents.as_path())));
+        true
+    }
+
     pub fn is_watching(&self, path: &Path) -> bool {
         self.watched.lock().unwrap().contains_key(path)
     }
@@ -230,6 +241,20 @@ mod tests {
 
     const TEXT: &str = r#"{"type":"assistant","sessionId":"s","message":{"content":[{"type":"text","text":"hi"}]}}"#;
     const REQ: &str = r#"{"type":"api-request","sessionId":"s","params":{"model":"m"}}"#;
+
+    #[test]
+    fn unwatch_stops_emitting_and_only_touches_watched_files() {
+        let f = Fixture::new();
+        f.append("a.jsonl", "");
+        assert!(f.tailer.watch(&f.path("a.jsonl")));
+        assert!(f.tailer.unwatch(&f.path("a.jsonl")));
+        assert!(!f.tailer.is_watching(&f.path("a.jsonl")));
+        f.append("a.jsonl", &format!("{TEXT}\n"));
+        f.tailer.poll_once();
+        assert!(f.kinds().is_empty());
+        assert!(!f.tailer.unwatch(&f.path("a.jsonl")), "not watched: nothing to do");
+        assert!(!f.tailer.unwatch(&std::env::temp_dir().join("outside.jsonl")));
+    }
 
     #[test]
     fn emits_lines_appended_after_watching_started() {

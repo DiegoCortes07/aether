@@ -26,6 +26,8 @@ use tiny_http::{Method, Response, Server, StatusCode};
 
 pub const DEFAULT_ADDR: &str = "127.0.0.1:47821";
 const MAX_BODY: u64 = 1024 * 1024;
+/// How often the collector wakes up with no request to release held Claude events.
+const TICK: std::time::Duration = std::time::Duration::from_secs(1);
 
 pub type Sink = Arc<dyn Fn(AgentEvent) + Send + Sync>;
 pub type LiveSink = Arc<dyn Fn(crate::pi_live::Frame) + Send + Sync>;
@@ -71,8 +73,17 @@ fn start_inner(addr: &str, sink: Sink, tailer: Arc<Tailer>, usage: UsageSink, st
     let claude = Arc::new(ClaudeAdapter::new());
 
     std::thread::spawn(move || {
-        for mut req in server.incoming_requests() {
-            // Every request ages the held Claude events: a session still unclassified after the wait goes native.
+        loop {
+            // The clock, not only requests, ages the held Claude events: a session still unclassified
+            // after the wait goes native even when no other request ever arrives.
+            let mut req = match server.recv_timeout(TICK) {
+                Ok(Some(req)) => req,
+                Ok(None) => {
+                    apply(origin.tick(now_ms()), &sink, &tailer);
+                    continue;
+                }
+                Err(_) => break,
+            };
             apply(origin.tick(now_ms()), &sink, &tailer);
             let response = if req.method() == &Method::Post && req.url().split('?').next() == Some("/hooks/pi-live") && live.is_some() {
                 handle_live(&mut req, bound, live.as_ref().unwrap())
@@ -90,6 +101,7 @@ type Reply = Response<std::io::Cursor<Vec<u8>>>;
 fn apply(releases: Vec<Release>, sink: &Sink, tailer: &Tailer) {
     for release in releases {
         // Follow the session transcript so assistant text shows up live.
+        if let Some(p) = release.unwatch { tailer.unwatch(&p); }
         if let Some(p) = release.watch { tailer.watch(&p); }
         for event in release.events { sink(event); }
     }
@@ -468,6 +480,68 @@ mod tests {
         // Once released as native the session stays native.
         hook(addr, "late", "/gs", "Stop", &file);
         assert_eq!(kinds(&seen).len(), 3);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    fn collect_gentle_toggle(live: Arc<std::sync::atomic::AtomicBool>, hold_ms: u64) -> Harness {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let s2 = seen.clone();
+        let sink: Sink = Arc::new(move |e| s2.lock().unwrap().push(e));
+        let root = std::env::temp_dir().join(format!("agent-radar-coll-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let tailer = Tailer::new(sink.clone(), Arc::new(std::sync::atomic::AtomicBool::new(true)), root.clone());
+        let origin = ClaudeOrigin::new(Arc::new(move |cwd| cwd == "/gs" && live.load(std::sync::atomic::Ordering::SeqCst)), hold_ms);
+        let addr = start_with_origin("127.0.0.1:0", sink, tailer.clone(), Arc::new(|_| {}), Arc::new(|_| {}), None, origin).unwrap();
+        (addr, seen, tailer, root)
+    }
+
+    #[test]
+    fn an_sdk_session_first_seen_before_gentle_shell_is_live_is_untailed_once_it_is() {
+        use crate::model::Kind;
+        let live = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (addr, seen, tailer, root) = collect_gentle_toggle(live.clone(), 60_000);
+        let file = root.join("early.jsonl");
+        write_transcript(&file, Some("sdk-ts"));
+        hook(addr, "early", "/gs", "SessionStart", &file);
+        assert_eq!(kinds(&seen), vec![Kind::SessionStart], "Gentle Shell is not live yet: native");
+        assert!(tailer.is_watching(&file));
+        live.store(true, std::sync::atomic::Ordering::SeqCst);
+        hook(addr, "early", "/gs", "PreToolUse", &file);
+        hook(addr, "early", "/gs", "Stop", &file);
+        assert_eq!(kinds(&seen), vec![Kind::SessionStart], "no further events once it is Gentle Shell's");
+        assert!(!tailer.is_watching(&file), "the transcript is no longer tailed");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn an_interactive_session_first_seen_before_gentle_shell_is_live_is_never_untailed() {
+        use crate::model::Kind;
+        let live = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (addr, seen, tailer, root) = collect_gentle_toggle(live.clone(), 60_000);
+        let file = root.join("early-cli.jsonl");
+        write_transcript(&file, Some("cli"));
+        hook(addr, "c", "/gs", "SessionStart", &file);
+        live.store(true, std::sync::atomic::Ordering::SeqCst);
+        hook(addr, "c", "/gs", "PreToolUse", &file);
+        assert_eq!(kinds(&seen), vec![Kind::SessionStart, Kind::ToolStart]);
+        assert!(tailer.is_watching(&file));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_held_event_is_released_by_the_clock_without_any_further_request() {
+        use crate::model::Kind;
+        let (addr, seen, tailer, root) = collect_gentle("/gs", 200);
+        let file = root.join("alone.jsonl");
+        write_transcript(&file, None);
+        hook(addr, "alone", "/gs", "SessionStart", &file);
+        assert!(seen.lock().unwrap().is_empty());
+        let deadline = std::time::Instant::now() + Duration::from_millis(3_000);
+        while seen.lock().unwrap().is_empty() && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert_eq!(kinds(&seen), vec![Kind::SessionStart]);
+        assert!(tailer.is_watching(&file));
         let _ = std::fs::remove_dir_all(root);
     }
 
