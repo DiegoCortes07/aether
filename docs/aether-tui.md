@@ -74,8 +74,34 @@ and detaches, without waiting or creating a reaper thread.
 Desktop retains both handles in `AppState`, uses only owned starts, and signals
 on exit; neither the GUI thread nor its shutdown helper joins these readers.
 Setup unwinding also signals through Drop. Stopping observation never stops an
-observed agent or proves its task completed. Usage pollers/tickers and full runtime
-shutdown remain pending; this is not D2's persistent shared observer service.
+observed agent or proves its task completed. Full runtime shutdown remains pending;
+this is not D2's persistent shared observer service.
+
+## OAuth and monitor ownership (T6b3 compiling seam; S1/S4/S13)
+
+`claude_oauth_usage::spawn_owned` returns `Worker`; `Monitor::spawn_ticker_owned`
+returns `Ticker`. Both expose idempotent `stop()` and consuming `join(self)`.
+Stop wakes an idle condvar wait without a lost wake; callbacks run without the
+stop lock. A current HTTP request, usage/status sink or monitor tick may finish
+after stop and delay join. Drop signals and detaches, never waits. The legacy
+unit-returning starts deliberately detach without stopping; a detached monitor
+ticker still terminates when its weak Monitor reference cannot be upgraded.
+
+Desktop retains both in `NativeWorkers`, signals them on exit and joins only on
+its existing background shutdown/reaper paths. Local owners also signal during
+setup unwind. Offline mode still suppresses OAuth polling; the monitor still
+runs every 15 seconds, with its first tick after that delay. OAuth polls immediately,
+then waits 5 minutes; consecutive rate limits wait 10, 20, then at most 30 minutes,
+with retry status reporting that delay. Other outcomes reset to 5 minutes. The
+credential reader, transport, sanitized failures and last-good usage stay unchanged.
+No additional model startup, classification, toast or terminal-worker change is made.
+
+Codex usage ownership is explicitly **not complete** in this seam: the current
+`codex_usage::spawn` returns unit and retries indefinitely. Its existing `stop()`
+only kills the current app-server, not the retry loop. Returning and retaining a
+join handle alone would hang native shutdown; cooperative retry-loop cancellation
+must precede that wiring in a follow-up. No second Codex owner/reset is introduced.
+This does not deliver a shared observer service, TUI or complete runtime shutdown.
 
 ## Saved selection versus availability
 

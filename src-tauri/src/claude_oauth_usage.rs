@@ -282,10 +282,50 @@ fn http_get(req: &Request) -> Result<HttpReply, HttpFailure> {
 
 /// Polls at start and every 5 minutes. A failed poll emits no snapshot, so the last good one stays.
 pub fn spawn(usage: UsageSink, status: Arc<dyn Fn(OauthStatus) + Send + Sync>) {
-    std::thread::spawn(move || {
+    spawn_owned(usage, status).detach();
+}
+
+/// Stop wakes idle waits; an active request/sink finishes before join.
+/// Drop signals stop without waiting for requests or callbacks.
+pub struct Worker {
+    stop: Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
+    thread: Option<std::thread::JoinHandle<()>>,
+    detached: bool,
+}
+
+impl Worker {
+    pub fn stop(&self) {
+        let (lock, wake) = &*self.stop;
+        *lock.lock().unwrap() = true;
+        wake.notify_all();
+    }
+
+    pub fn join(mut self) -> std::thread::Result<()> {
+        self.stop();
+        self.thread.take().unwrap().join()
+    }
+
+    fn detach(mut self) { self.detached = true; }
+}
+
+impl Drop for Worker {
+    fn drop(&mut self) {
+        if !self.detached { self.stop(); }
+    }
+}
+
+pub fn spawn_owned(usage: UsageSink, status: Arc<dyn Fn(OauthStatus) + Send + Sync>) -> Worker {
+    spawn_with(usage, status, || poll_once(&default_credentials_path(), crate::collector::now_ms(), &http_get))
+}
+
+fn spawn_with(usage: UsageSink, status: Arc<dyn Fn(OauthStatus) + Send + Sync>, poll: impl Fn() -> Outcome + Send + 'static) -> Worker {
+    let stop = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+    let signal = stop.clone();
+    let thread = std::thread::spawn(move || {
+        let (lock, wake) = &*signal;
         let mut delay = BASE_INTERVAL;
-        loop {
-            let out = poll_once(&default_credentials_path(), crate::collector::now_ms(), &http_get);
+        while !*lock.lock().unwrap() {
+            let out = poll();
             delay = next_delay(delay, out.status.state);
             let mut reported = out.status;
             if reported.state == OauthState::RateLimited {
@@ -295,15 +335,107 @@ pub fn spawn(usage: UsageSink, status: Arc<dyn Fn(OauthStatus) + Send + Sync>) {
                 usage(u);
             }
             status(reported);
-            std::thread::sleep(delay);
+            let stopped = wake.wait_timeout_while(lock.lock().unwrap(), delay, |stop| !*stop).unwrap().0;
+            if *stopped { break; }
         }
     });
+    Worker { stop, thread: Some(thread), detached: false }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::cell::RefCell;
+
+    #[test]
+    fn owned_poller_finishes_current_callback_then_stops_without_another_poll() {
+        let (entered, seen) = std::sync::mpsc::channel();
+        let (release, resume) = std::sync::mpsc::channel();
+        let (reported, status) = std::sync::mpsc::channel();
+        let worker = spawn_with(Arc::new(|_| panic!("no usage for failed poll")), Arc::new(move |s| {
+            reported.send(s).unwrap();
+        }), move || {
+            entered.send(()).unwrap();
+            resume.recv().unwrap();
+            failed(OauthState::RateLimited)
+        });
+        seen.recv_timeout(Duration::from_secs(5)).unwrap();
+        worker.stop();
+        worker.stop();
+        release.send(()).unwrap();
+        worker.join().unwrap();
+        let s = status.recv().unwrap();
+        assert_eq!(s.state, OauthState::RateLimited);
+        assert_eq!(s.retry_in_mins, Some(10));
+        assert!(status.try_recv().is_err());
+        assert!(seen.try_recv().is_err());
+    }
+
+    #[test]
+    fn idle_stop_wakes_and_drop_does_not_join_a_callback() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let worker = spawn_with(Arc::new(|_| {}), Arc::new(move |_| { tx.send(()).unwrap(); }), || failed(OauthState::Network));
+        rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        worker.stop();
+        worker.stop();
+        worker.join().unwrap();
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (release, resume) = std::sync::mpsc::channel();
+        let mut worker = spawn_with(Arc::new(|_| {}), Arc::new(|_| {}), move || {
+            tx.send(()).unwrap();
+            resume.recv().unwrap();
+            failed(OauthState::Network)
+        });
+        rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        // Preserve a test-only cleanup handle while exercising nonblocking Drop.
+        let thread = worker.thread.take().unwrap();
+        drop(worker);
+        release.send(()).unwrap();
+        thread.join().unwrap();
+    }
+
+    #[test]
+    fn legacy_detach_keeps_polling_and_success_still_emits_usage_before_status() {
+        let (release, resume) = std::sync::mpsc::channel();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let usage_tx = tx.clone();
+        let mut worker = spawn_with(Arc::new(move |u| {
+            assert_eq!(u.source, "Claude OAuth");
+            usage_tx.send("usage").unwrap();
+        }), Arc::new(move |s| {
+            assert_eq!(s.state, OauthState::Ok);
+            assert_eq!(s.retry_in_mins, None);
+            tx.send("status").unwrap();
+        }), move || {
+            resume.recv().unwrap();
+            Outcome { status: OauthStatus { state: OauthState::Ok, retry_in_mins: None }, usage: parse_usage(BODY, None, NOW) }
+        });
+        let stop = worker.stop.clone();
+        let thread = worker.thread.take().unwrap();
+        worker.detach();
+        assert!(!*stop.0.lock().unwrap());
+        release.send(()).unwrap();
+        assert_eq!(rx.recv_timeout(Duration::from_secs(5)).unwrap(), "usage");
+        assert_eq!(rx.recv_timeout(Duration::from_secs(5)).unwrap(), "status");
+        *stop.0.lock().unwrap() = true;
+        stop.1.notify_all();
+        thread.join().unwrap();
+    }
+
+    #[test]
+    fn legacy_spawn_signature_and_poll_schedule_are_preserved() {
+        let _: fn(UsageSink, Arc<dyn Fn(OauthStatus) + Send + Sync>) = spawn;
+        let _: fn(UsageSink, Arc<dyn Fn(OauthStatus) + Send + Sync>) -> Worker = spawn_owned;
+        assert_eq!(BASE_INTERVAL, Duration::from_secs(300));
+        assert_eq!(MAX_INTERVAL, Duration::from_secs(1800));
+        let mut delay = BASE_INTERVAL;
+        for secs in [600, 1200, 1800, 1800] {
+            delay = next_delay(delay, OauthState::RateLimited);
+            assert_eq!(delay, Duration::from_secs(secs));
+        }
+        assert_eq!(next_delay(delay, OauthState::Ok), BASE_INTERVAL);
+    }
 
     const SECRET: &str = "sk-ant-oat01-SECRET-TOKEN-VALUE";
     const NOW: u64 = 1_800_000_000_000;

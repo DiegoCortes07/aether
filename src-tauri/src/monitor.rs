@@ -150,12 +150,13 @@ impl Monitor {
 
     /// Checks the timer rules every `period` for as long as the monitor lives.
     pub fn spawn_ticker(monitor: &Arc<Monitor>, period: std::time::Duration) {
-        let weak: Weak<Monitor> = Arc::downgrade(monitor);
-        std::thread::spawn(move || loop {
-            std::thread::sleep(period);
-            let Some(m) = weak.upgrade() else { break };
-            m.tick_at(crate::collector::now_ms());
-        });
+        let mut ticker = Self::spawn_ticker_owned(monitor, period);
+        ticker.detached = true;
+    }
+
+    /// Owned ticker: stop interrupts the wait, not a tick already executing.
+    pub fn spawn_ticker_owned(monitor: &Arc<Monitor>, period: std::time::Duration) -> Ticker {
+        Ticker::start(Arc::downgrade(monitor), period, |m| m.tick_at(crate::collector::now_ms()))
     }
 
     pub fn open_alerts(&self) -> Vec<Alert> {
@@ -312,5 +313,107 @@ impl Monitor {
     }
 }
 
+/// No strong Monitor reference is held during waits, including in legacy detached mode.
+pub struct Ticker {
+    stop: Arc<(Mutex<bool>, std::sync::Condvar)>,
+    thread: Option<std::thread::JoinHandle<()>>,
+    detached: bool,
+}
+
+impl Ticker {
+    fn start(weak: Weak<Monitor>, period: std::time::Duration, tick: impl FnMut(&Monitor) + Send + 'static) -> Self {
+        let stop = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+        let signal = stop.clone();
+        let thread = std::thread::spawn(move || {
+            let (lock, wake) = &*signal;
+            run_ticker(weak, period, |delay| {
+                let stopped = wake.wait_timeout_while(lock.lock().unwrap(), delay, |stop| !*stop).unwrap().0;
+                !*stopped
+            }, tick);
+        });
+        Self { stop, thread: Some(thread), detached: false }
+    }
+
+    pub fn stop(&self) {
+        let (lock, wake) = &*self.stop;
+        *lock.lock().unwrap() = true;
+        wake.notify_all();
+    }
+
+    pub fn join(mut self) -> std::thread::Result<()> {
+        self.stop();
+        self.thread.take().unwrap().join()
+    }
+}
+
+impl Drop for Ticker {
+    fn drop(&mut self) {
+        if !self.detached { self.stop(); }
+    }
+}
+
+fn run_ticker(weak: Weak<Monitor>, period: std::time::Duration, mut wait: impl FnMut(std::time::Duration) -> bool, mut tick: impl FnMut(&Monitor)) {
+    while wait(period) {
+        let Some(monitor) = weak.upgrade() else { break };
+        tick(&monitor);
+    }
+}
+
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod lifecycle_tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn ticker_waits_before_each_tick_and_releases_weak_owner() {
+        let _: fn(&Arc<Monitor>, Duration) = Monitor::spawn_ticker;
+        let _: fn(&Arc<Monitor>, Duration) -> Ticker = Monitor::spawn_ticker_owned;
+        let monitor = Arc::new(Monitor::new(Arc::new(|_| {})));
+        let weak = Arc::downgrade(&monitor);
+        let mut owner = Some(monitor);
+        let ticks = std::cell::Cell::new(0);
+        let mut waits = 0;
+        run_ticker(weak.clone(), Duration::from_secs(15), |delay| {
+            assert_eq!(delay, Duration::from_secs(15));
+            assert_eq!(ticks.get(), waits);
+            waits += 1;
+            if waits == 2 { owner.take(); }
+            true
+        }, |_| ticks.set(ticks.get() + 1));
+        assert_eq!(ticks.get(), 1);
+        assert_eq!(waits, 2);
+        assert!(weak.upgrade().is_none());
+    }
+
+    #[test]
+    fn ticker_stop_wakes_idle_wait_and_drop_does_not_wait_for_tick() {
+        let monitor = Arc::new(Monitor::new(Arc::new(|_| {})));
+        let worker = Monitor::spawn_ticker_owned(&monitor, Duration::from_secs(3600));
+        worker.stop();
+        worker.stop();
+        worker.join().unwrap();
+
+        let (entered, seen) = std::sync::mpsc::channel();
+        let (release, resume) = std::sync::mpsc::channel();
+        let mut worker = Ticker::start(Arc::downgrade(&monitor), Duration::ZERO, move |_| {
+            entered.send(()).unwrap();
+            resume.recv().unwrap();
+        });
+        seen.recv_timeout(Duration::from_secs(5)).unwrap();
+        let thread = worker.thread.take().unwrap();
+        drop(worker);
+        release.send(()).unwrap();
+        thread.join().unwrap();
+        assert!(seen.try_recv().is_err());
+
+        let mut detached = Monitor::spawn_ticker_owned(&monitor, Duration::ZERO);
+        let thread = detached.thread.take().unwrap();
+        detached.detached = true;
+        drop(detached);
+        drop(monitor);
+        thread.join().unwrap();
+    }
+}

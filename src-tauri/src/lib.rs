@@ -66,6 +66,8 @@ struct NativeWorkers {
     /// Derived agent evidence fed in the background; `None` when local memory could not be opened.
     feed: Option<agent_feed::worker::FeedWorker>,
     handles: Vec<std::thread::JoinHandle<()>>,
+    oauth: Option<claude_oauth_usage::Worker>,
+    ticker: Option<monitor::Ticker>,
 }
 impl NativeWorkers {
     fn stop(&self) {
@@ -75,9 +77,13 @@ impl NativeWorkers {
         opencode_usage::stop();
         agy_usage::stop();
         if let Some(feed) = &self.feed { feed.stop(); }
+        if let Some(oauth) = &self.oauth { oauth.stop(); }
+        if let Some(ticker) = &self.ticker { ticker.stop(); }
     }
     fn join(&mut self) {
         if let Some(mut feed) = self.feed.take() { feed.stop_and_join(); }
+        if let Some(oauth) = self.oauth.take() { let _ = oauth.join(); }
+        if let Some(ticker) = self.ticker.take() { let _ = ticker.join(); }
         for handle in self.handles.drain(..) { let _ = handle.join(); }
     }
 }
@@ -86,10 +92,14 @@ impl Drop for NativeWorkers {
         self.stop();
         let handles = std::mem::take(&mut self.handles);
         let mut feed = self.feed.take();
-        if !handles.is_empty() || feed.is_some() {
+        let oauth = self.oauth.take();
+        let ticker = self.ticker.take();
+        if !handles.is_empty() || feed.is_some() || oauth.is_some() || ticker.is_some() {
             // Also covers setup/build unwinding without blocking the UI thread.
             std::thread::spawn(move || {
                 if let Some(feed) = feed.as_mut() { feed.stop_and_join(); }
+                if let Some(oauth) = oauth { let _ = oauth.join(); }
+                if let Some(ticker) = ticker { let _ = ticker.join(); }
                 for h in handles { let _ = h.join(); }
             });
         }
@@ -738,7 +748,7 @@ pub fn run() {
                 // Proactive Jarvis (off unless the user turned it on) studies the alert on its own thread.
                 if let Some(j) = alert_jarvis.get() { j.on_alert(alert); }
             })));
-            monitor::Monitor::spawn_ticker(&monitor, std::time::Duration::from_secs(15));
+            let ticker = monitor::Monitor::spawn_ticker_owned(&monitor, std::time::Duration::from_secs(15));
             let watched = monitor.clone();
             let gentle_sessions = Arc::new(claude_origin::GentleSessions::new());
             let gentle_noted = gentle_sessions.clone();
@@ -793,7 +803,7 @@ pub fn run() {
             let agy_for_state = agy.clone();
             let opencode = opencode_watcher::OpenCodeWatcher::new(sink.clone(), capture_text.clone());
             let codex = codex_watcher::CodexWatcher::new(sink.clone(), capture_text.clone(), codex_watcher::default_roots());
-            let mut native = NativeWorkers { agy, opencode, codex, feed: None, handles: Vec::new() };
+            let mut native = NativeWorkers { agy, opencode, codex, feed: None, handles: Vec::new(), oauth: None, ticker: Some(ticker) };
             native.handles.push(native.agy.spawn());
             if !offline {
                 native.handles.push(native.opencode.spawn());
@@ -821,14 +831,14 @@ pub fn run() {
                 // Claude quota from the user's own OAuth token (read-only); the status line stays a second source.
                 let oauth_store = claude_usage_status.clone();
                 let oauth_handle = app.handle().clone();
-                claude_oauth_usage::spawn(usage_sink.clone(), Arc::new(move |oauth| {
+                native.oauth = Some(claude_oauth_usage::spawn_owned(usage_sink.clone(), Arc::new(move |oauth| {
                     let merged = {
                         let mut slot = oauth_store.lock().unwrap();
                         *slot = slot.with_oauth(oauth, collector::now_ms());
                         slot.clone()
                     };
                     let _ = oauth_handle.emit("claude-usage-status", merged);
-                }));
+                })));
             }
             let assistant = Arc::new(assistant::Assistant::new(
                 store.clone(),
@@ -1059,7 +1069,7 @@ mod tests {
         let codex = codex_watcher::CodexWatcher::new(sink, capture, vec![]);
         opencode.stop(); // No real CLI invocation in this lifecycle check.
         let handles = vec![agy.spawn(), opencode.spawn(), codex.spawn()];
-        let mut owner = NativeWorkers { agy, opencode, codex, feed: None, handles };
+        let mut owner = NativeWorkers { agy, opencode, codex, feed: None, handles, oauth: None, ticker: None };
         owner.stop();
         std::thread::spawn(move || { owner.join(); assert!(owner.handles.is_empty()); }).join().unwrap();
     }
