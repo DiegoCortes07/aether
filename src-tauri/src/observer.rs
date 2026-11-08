@@ -12,6 +12,8 @@ pub(crate) mod ownership;
 pub(crate) mod protocol;
 #[cfg(windows)]
 pub(crate) mod windows_security;
+#[cfg(windows)]
+pub(crate) mod windows_pipe;
 
 use crate::collector::Sink;
 use crate::store::EventStore;

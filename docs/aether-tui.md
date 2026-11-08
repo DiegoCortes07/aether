@@ -104,6 +104,41 @@ No pipe is created, no protocol checker is wired, and no other-user connection
 rejection is claimed. Non-Windows builds omit this module, with no success fallback.
 Desktop, terminal and AETHER dispatch remain unchanged; S1/S12 integration is pending.
 
+## Inert private pipe endpoint (T6c3d / U9d; S1/S12 groundwork)
+
+Windows-only crate-private `observer::windows_pipe::LocalPipeEndpoint::create(label)`
+creates the first instance of `\\.\pipe\aether-observer-<label>`. The caller injects the
+label (no DataRoot hash or default discovery yet): 1..=96 ASCII alphanumeric or `-`
+characters. Empty, longer, NUL, slash, dot, underscore, space, non-ASCII, remote or full-path
+input fails with `InvalidInput: invalid observer pipe label` before any OS call.
+
+Creation uses `CreateNamedPipeW` with explicit non-inheritable `SECURITY_ATTRIBUTES`
+holding the U9c descriptor, which now also names the current user as explicit owner
+(`O:<sid>D:P(A;;0x00120087;;;<sid>)`; the default owner may be the Administrators group).
+Flags: `PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE | FILE_FLAG_OVERLAPPED`; mode
+`PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS`; 255
+instances reserved for a future accept loop; 4096-byte buffers. A second first-instance
+create of the same name fails; dropping the owning handle lets the name be bound again
+once all handles are closed. The endpoint owns an `OwnedHandle`, is not constructible from
+an arbitrary handle and exposes only a borrowed handle for future unsafe IO.
+
+`validate_pipe_metadata` queries the actual handle with `GetKernelObjectSecurity`
+(OWNER | DACL, needs READ_CONTROL) into an aligned buffer bounded to 65,536 bytes (two
+calls), then inspects it with `GetSecurityDescriptorOwner/Dacl/Control` and `GetAce`.
+It requires the exact current-user owner, a protected non-null DACL and one non-inherited
+allow ACE for the current user with mask `0x00120087`. A policy mismatch is the static
+`PermissionDenied: observer pipe security rejected` (no SID/ACL/user name); native query
+errors propagate, failing closed. `create` runs it immediately and never returns an
+unvalidated endpoint. This is owner/DACL metadata only: not peer authentication, not
+liveness, and same-user processes remain trusted rather than isolated. Cross-account and
+remote-client rejection are not exercised here.
+
+Native tests use unique PID+counter labels and inspect the real endpoint; they also create
+default and Everyone-allowed raw pipes (test only) and check rejection. No connection,
+WaitNamedPipe/ConnectNamedPipe/ReadFile/WriteFile, daemon, client migration or service is
+delivered. Overlapped IO and Session integration with an OS-backed peer checker remain
+future work. Non-Windows builds omit the module.
+
 ## Inert wire protocol (T6c3b / U9b; S1/S4/S12 groundwork)
 
 Crate-private `observer::protocol::Session<S: Read + Write>` owns one connection.

@@ -1,7 +1,7 @@
 //! Inert Windows identity/descriptor primitives. No pipe or peer authentication.
 use std::ffi::c_void;
 use std::io;
-use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+use std::os::windows::io::{AsRawHandle, BorrowedHandle, FromRawHandle, OwnedHandle};
 use std::ptr::{null_mut, read};
 
 // Native TOKEN_USER contains SID_AND_ATTRIBUTES; repr(C) supplies pointer alignment
@@ -19,6 +19,15 @@ unsafe extern "system" {
     fn OpenProcessToken(process: *mut c_void, access: u32, token: *mut *mut c_void) -> i32;
     fn GetTokenInformation(token: *mut c_void, class: u32, buffer: *mut c_void,
         size: u32, returned: *mut u32) -> i32;
+    fn GetKernelObjectSecurity(handle: *mut c_void, information: u32,
+        descriptor: *mut c_void, size: u32, needed: *mut u32) -> i32;
+    fn GetSecurityDescriptorOwner(sd: *const c_void, owner: *mut *mut c_void,
+        defaulted: *mut i32) -> i32;
+    fn GetSecurityDescriptorDacl(sd: *const c_void, present: *mut i32,
+        acl: *mut *mut c_void, defaulted: *mut i32) -> i32;
+    fn GetSecurityDescriptorControl(sd: *const c_void, control: *mut u16,
+        revision: *mut u32) -> i32;
+    fn GetAce(acl: *const c_void, index: u32, ace: *mut *mut c_void) -> i32;
     fn ConvertSidToStringSidW(sid: *const c_void, text: *mut *mut u16) -> i32;
     fn ConvertStringSecurityDescriptorToSecurityDescriptorW(text: *const u16,
         revision: u32, descriptor: *mut *mut c_void, size: *mut u32) -> i32;
@@ -71,6 +80,11 @@ fn user_sid(token: &OwnedHandle) -> io::Result<String> {
     if count > 15 || address.checked_add(8 + 4 * count).filter(|n| *n <= end).is_none() {
         return Err(invalid());
     }
+    sid_string(sid)
+}
+
+// Caller guarantees `sid` is a valid, readable SID for the duration of the call.
+fn sid_string(sid: *const c_void) -> io::Result<String> {
     let mut raw = null_mut();
     let result = unsafe { ConvertSidToStringSidW(sid, &mut raw) };
     let error = io::Error::last_os_error();
@@ -118,7 +132,7 @@ pub(crate) struct PrivatePipeDescriptor(LocalAllocation);
 impl PrivatePipeDescriptor {
     pub(crate) fn current_user() -> io::Result<Self> {
         let identity = ProcessIdentity::current()?;
-        let text: Vec<u16> = format!("D:P(A;;0x{PIPE_ACCESS_MASK:08x};;;{})\0", identity.sid)
+        let text: Vec<u16> = format!("O:{}D:P(A;;0x{PIPE_ACCESS_MASK:08x};;;{})\0", identity.sid, identity.sid)
             .encode_utf16().collect();
         let mut allocation = LocalAllocation(null_mut());
         let mut size = 0;
@@ -132,6 +146,69 @@ impl PrivatePipeDescriptor {
     /// Borrowed only while `self` lives. Future unsafe CreateNamedPipe callers must
     /// keep this owner alive throughout the call; must not free/mutate the pointer.
     pub(crate) fn as_ptr(&self) -> *const c_void { self.0.0.cast_const() }
+}
+
+fn denied() -> io::Error {
+    io::Error::new(io::ErrorKind::PermissionDenied, "observer pipe security rejected")
+}
+
+/// Query the live kernel object's owner/DACL and require exactly the private policy:
+/// current-user owner, protected non-null DACL, one non-inherited allow ACE for the
+/// current user with `PIPE_ACCESS_MASK`. Metadata only: not peer or liveness proof.
+/// Native query failures propagate (fail closed); policy mismatches are static.
+pub(crate) fn validate_pipe_metadata(pipe: BorrowedHandle<'_>) -> io::Result<()> {
+    const OWNER_DACL: u32 = 1 | 4; // OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION
+    let me = ProcessIdentity::current()?;
+    let mut needed = 0;
+    let result = unsafe { GetKernelObjectSecurity(pipe.as_raw_handle(), OWNER_DACL,
+        null_mut(), 0, &mut needed) };
+    let error = io::Error::last_os_error();
+    if result != 0 || error.raw_os_error() != Some(122) { return Err(error); }
+    let size = needed as usize;
+    if !(20..=65536).contains(&size) { return Err(denied()); }
+    // usize storage keeps the descriptor/ACL pointer-aligned.
+    let mut buffer = vec![0usize; size.div_ceil(std::mem::size_of::<usize>())];
+    if unsafe { GetKernelObjectSecurity(pipe.as_raw_handle(), OWNER_DACL,
+        buffer.as_mut_ptr().cast(), needed, &mut needed) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let sd = buffer.as_ptr().cast::<c_void>();
+    let (start, end) = (buffer.as_ptr() as usize, buffer.as_ptr() as usize + size);
+    let inside = |address: usize, len: usize|
+        address >= start && address.checked_add(len).is_some_and(|n| n <= end);
+    let (mut control, mut revision) = (0u16, 0u32);
+    if unsafe { GetSecurityDescriptorControl(sd, &mut control, &mut revision) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if control & 0x1000 == 0 { return Err(denied()); } // SE_DACL_PROTECTED
+    let (mut owner, mut owner_defaulted) = (null_mut(), 0);
+    if unsafe { GetSecurityDescriptorOwner(sd, &mut owner, &mut owner_defaulted) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if owner.is_null() || !inside(owner as usize, 8) { return Err(denied()); }
+    let owner_count = unsafe { *owner.cast::<u8>().add(1) } as usize;
+    if owner_count > 15 || !inside(owner as usize, 8 + 4 * owner_count) { return Err(denied()); }
+    if sid_string(owner)? != me.sid { return Err(denied()); }
+    let (mut present, mut acl, mut acl_defaulted) = (0, null_mut(), 0);
+    if unsafe { GetSecurityDescriptorDacl(sd, &mut present, &mut acl, &mut acl_defaulted) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // ACL header: revision/u8, reserved/u8, size/u16, ace count/u16, reserved/u16.
+    if present == 0 || acl.is_null() || !inside(acl as usize, 8) { return Err(denied()); }
+    if unsafe { std::ptr::read_unaligned(acl.cast::<u8>().add(4).cast::<u16>()) } != 1 { return Err(denied()); }
+    let mut ace = null_mut();
+    if unsafe { GetAce(acl, 0, &mut ace) } == 0 { return Err(io::Error::last_os_error()); }
+    // ACCESS_ALLOWED_ACE: type/u8, flags/u8, size/u16, mask/u32, SID at byte 8.
+    if ace.is_null() || !inside(ace as usize, 16) { return Err(denied()); }
+    let bytes = ace.cast::<u8>();
+    let ace_size = unsafe { std::ptr::read_unaligned(bytes.add(2).cast::<u16>()) } as usize;
+    if ace_size < 16 || !inside(ace as usize, ace_size) { return Err(denied()); }
+    let sid_count = unsafe { *bytes.add(9) } as usize;
+    if sid_count > 15 || 8 + 8 + 4 * sid_count > ace_size { return Err(denied()); }
+    if unsafe { *bytes } != 0 || unsafe { *bytes.add(1) } != 0
+        || unsafe { std::ptr::read_unaligned(bytes.add(4).cast::<u32>()) } != PIPE_ACCESS_MASK { return Err(denied()); }
+    if sid_string(unsafe { bytes.add(8) }.cast())? != me.sid { return Err(denied()); }
+    Ok(())
 }
 
 #[cfg(test)]

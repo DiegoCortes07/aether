@@ -2,6 +2,8 @@ use super::*;
 
 #[link(name = "advapi32")]
 unsafe extern "system" {
+    fn GetSecurityDescriptorOwner(sd: *const c_void, owner: *mut *mut c_void,
+        defaulted: *mut i32) -> i32;
     fn GetSecurityDescriptorDacl(sd: *const c_void, present: *mut i32,
         acl: *mut *mut c_void, defaulted: *mut i32) -> i32;
     fn GetSecurityDescriptorControl(sd: *const c_void, control: *mut u16,
@@ -55,6 +57,11 @@ fn descriptor_has_only_protected_explicit_current_user_rights() {
         assert_ne!(GetTokenInformation(token.as_raw_handle(), 1, words.as_mut_ptr().cast(),
             std::mem::size_of_val(&words) as u32, &mut length), 0);
         let sid = (*words.as_ptr().cast::<TokenUser>()).sid;
+        let (mut owner, mut owner_defaulted) = (std::ptr::null_mut(), 0);
+        assert_ne!(GetSecurityDescriptorOwner(descriptor.as_ptr(), &mut owner, &mut owner_defaulted), 0);
+        assert_eq!(owner_defaulted, 0);
+        assert!(!owner.is_null());
+        assert_ne!(EqualSid(owner, sid), 0);
         assert_ne!(EqualSid(bytes.add(8).cast(), sid), 0);
         let text: Vec<u16> = "S-1-1-0\0".encode_utf16().collect();
         let mut everyone = LocalAllocation(std::ptr::null_mut());
