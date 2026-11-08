@@ -10,6 +10,7 @@ pub(crate) mod state;
 pub(crate) mod data_root;
 pub(crate) mod ownership;
 pub(crate) mod protocol;
+pub(crate) mod api;
 #[cfg(windows)]
 pub(crate) mod windows_security;
 #[cfg(windows)]

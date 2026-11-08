@@ -1,0 +1,104 @@
+//! Read-only observer request dispatcher. Pure and synchronous: no transport, thread or
+//! store mutation. Events are returned exactly as retained (text already stripped when
+//! capture was off); nothing is added, reconstructed or truncated.
+use super::protocol::MAX_FRAME_BYTES;
+use crate::store::{EventCursor, EventPage, EventStore, MAX_EVENT_PAGE_SIZE};
+use crate::usage::{PlanUsage, UsageStore};
+use serde::{Deserialize, Serialize};
+
+/// Largest serialized `Response`: 64 KiB of headroom below the protocol frame limit.
+pub(crate) const RESPONSE_BUDGET_BYTES: usize = MAX_FRAME_BYTES - 64 * 1024;
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+pub(crate) enum Request {
+    // Empty struct variants so `deny_unknown_fields` applies (it is ignored on internally tagged unit variants).
+    Status {},
+    EventsAfter { cursor: Option<EventCursor>, limit: u32 },
+    Usage {},
+}
+
+/// Fixed codes; never carry or echo request input.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum ErrorCode {
+    InvalidLimit,
+    /// The usage list alone exceeds `RESPONSE_BUDGET_BYTES` (events are skipped instead).
+    ResponseTooLarge,
+    Internal,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub(crate) enum Response {
+    /// `epoch`/`highwater` come from the event store; `capture_enabled` from the host.
+    Status { epoch: String, highwater: u64, capture_enabled: bool },
+    /// `omitted` counts events skipped because one event alone exceeded the budget (else 0).
+    Events { page: EventPage, omitted: u32 },
+    Usage { usage: Vec<PlanUsage> },
+    Error { code: ErrorCode },
+}
+
+/// Host-owned facts the stores do not hold.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct HostStatus {
+    pub capture_enabled: bool,
+}
+
+pub(crate) struct Inputs<'a> {
+    pub events: &'a EventStore,
+    pub usage: &'a UsageStore,
+    pub status: HostStatus,
+}
+
+fn error(code: ErrorCode) -> Response { Response::Error { code } }
+
+fn fits(response: &Response) -> Result<bool, ()> {
+    serde_json::to_vec(response).map(|b| b.len() <= RESPONSE_BUDGET_BYTES).map_err(|_| ())
+}
+
+pub(crate) fn dispatch(request: &Request, inputs: &Inputs) -> Response {
+    match request {
+        Request::Status {} => match inputs.events.read_page(None, 1) {
+            Ok(page) => Response::Status {
+                epoch: page.highwater.epoch,
+                highwater: page.highwater.sequence,
+                capture_enabled: inputs.status.capture_enabled,
+            },
+            Err(_) => error(ErrorCode::Internal),
+        },
+        Request::Usage {} => {
+            let response = Response::Usage { usage: inputs.usage.all() };
+            match fits(&response) {
+                Ok(true) => response,
+                Ok(false) => error(ErrorCode::ResponseTooLarge),
+                Err(()) => error(ErrorCode::Internal),
+            }
+        }
+        Request::EventsAfter { cursor, limit } => {
+            let mut limit = *limit as usize;
+            if !(1..=MAX_EVENT_PAGE_SIZE).contains(&limit) { return error(ErrorCode::InvalidLimit); }
+            // Halve and re-read from the same cursor; `next` always follows the returned events.
+            loop {
+                let Ok(page) = inputs.events.read_page(cursor.as_ref(), limit) else {
+                    return error(ErrorCode::Internal);
+                };
+                let response = Response::Events { page, omitted: 0 };
+                match fits(&response) {
+                    Ok(true) => return response,
+                    Ok(false) if limit > 1 => limit /= 2,
+                    Ok(false) => {
+                        // One event alone is too large: advance past it, uncut, and count it.
+                        let Response::Events { mut page, .. } = response else { return error(ErrorCode::Internal) };
+                        page.events.clear();
+                        return Response::Events { page, omitted: 1 };
+                    }
+                    Err(()) => return error(ErrorCode::Internal),
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;

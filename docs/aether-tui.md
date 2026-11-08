@@ -506,3 +506,35 @@ not exercised. Fail-closed after peer disconnect is not asserted: a server end s
 the client PID after the client closes, and a same-process peer is still alive and same-user,
 so `Ok` is the observed result there; it would not be a deterministic rejection.
 No daemon, server loop or app startup wiring exists yet (U9g).
+
+## Read-only observer dispatcher (T6c4a / U10; S1/S4/S13)
+
+`observer::api::dispatch(&Request, &Inputs) -> Response` is a pure, synchronous,
+transport-independent function over `&EventStore`, `&UsageStore` and a host status
+struct. It starts no pipe, thread or server and never mutates a store. Requests
+(`type`-tagged, unknown fields rejected): `status`, `events_after {cursor, limit}`,
+`usage`. There are no write or control requests (stop belongs to U11).
+
+- `status` returns `epoch` and `highwater` (the event store's `highwater` cursor from
+  `read_page`) and `capture_enabled` (supplied by the host; the stores do not hold it).
+  No last-event time is reported because the store does not track one.
+- `events_after` returns the store's `EventPage` unchanged. Events are exactly as
+  retained, so text is absent when capture was off; the dispatcher never adds or
+  reconstructs it. Continue from `next`, never `highwater`; gaps are reported as the
+  store reports them. `limit` 0 or above 256 gives `error: invalid_limit`.
+- `usage` returns `UsageStore::all()`; no OAuth, credential or error text.
+- Byte budget: a serialized response must be at most `RESPONSE_BUDGET_BYTES`
+  (`MAX_FRAME_BYTES` − 64 KiB = 983 040), so it can never poison a session. If a page is
+  too large the limit is halved and the page re-read from the same cursor, down to 1
+  event. One event over budget is skipped and counted (see below); an over-budget usage list returns `error: response_too_large`;
+  events are never truncated.
+- Errors carry only a fixed code (`invalid_limit`, `response_too_large`, `internal`)
+  and never echo input.
+
+Oversize events (liveness correction): `events` responses carry an always-serialized
+`omitted` count. Normal pages report `0`. If a single event alone exceeds the budget,
+the response is an empty page whose `next` is the store's cursor just past that event,
+with `gap` and `highwater` from the store and `omitted: 1`, so the client continues
+from `next` without stalling, duplicating or silently losing the event; event content
+is never truncated. `response_too_large` remains only for cases that cannot be advanced,
+such as an over-budget `usage` list.
