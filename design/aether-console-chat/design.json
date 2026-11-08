@@ -1,0 +1,9 @@
+{
+  "title": "AETHER · consola del agente + chat",
+  "brief": "Rediseñar la pantalla AETHER: mantener el universo de fondo, al seleccionar un agente mostrar a la izquierda una consola simple en vivo de lo que hace y a la derecha el chat con AETHER con un desglose bonito; también hablar con AETHER en general. Sin texto intermedio de DeepSeek que cambie: la respuesta aparece completa y el razonamiento queda plegado en «pasos». Dejar sitio para futuros flujos entre agentes.",
+  "artboards": [
+    { "file": "01-cabina-lateral.html", "title": "01 · Cabina lateral", "tradeoff": "El universo sigue visible en el centro y el cambio general↔agente es instantáneo; los dos paneles quedan angostos (≈400/460 px) y un solo agente a la vez", "width": 1440, "height": 900 },
+    { "file": "02-dock-inferior.html", "title": "02 · Dock inferior tipo IDE", "tradeoff": "Universo panorámico arriba y, en modo general, un «tail -f» de todos los agentes junto al chat; el chat tiene menos altura y hay que bajar la vista para leer", "width": 1440, "height": 900 },
+    { "file": "03-pestanas-flujo.html", "title": "03 · Pestañas por agente + flujo", "tradeoff": "Varias conversaciones abiertas a la vez (General + una por agente) y una vista previa de flujos entre agentes; más interfaz que aprender y más ocupada", "width": 1440, "height": 900 }
+  ]
+}
