@@ -199,10 +199,11 @@ test('there is a send button, which sends what is typed and is off while busy', 
 });
 
 // ---- the look ---------------------------------------------------------------------------------------------------
-test('the conversation panel is called what it is, not a git command', async () => {
+test('the chat panel is called AETHER and its thread is the conversation, not a git command', async () => {
   const t = view();
   await t.mount();
-  assert.equal(t.q('ae-log-title').textContent, 'Conversación');
+  assert.equal(t.q('ae-chat-title').textContent, 'AETHER');
+  assert.equal(t.q('ae-thread').attrs['aria-label'], 'Conversación con AETHER');
 });
 
 test('the stylesheet gives each side its own bubble and avatar, roomy text, and joins the pending bar to the input', () => {

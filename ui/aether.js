@@ -1,5 +1,5 @@
 // AETHER: the screen of the assistant. A purple entity at the center, the user's agents around it as pixel
-// characters, alerts as disturbances, a party roster of the agents, a log of exchanges and a chat bar. The scene is
+// characters, alerts as disturbances, a party roster of the agents and the chat panel (thread, answer cards, composer). The scene is
 // built by a pure function and drawn by another, so both are testable without a window. Everything AETHER or the
 // machine says goes in with textContent only.
 (function (root, factory) {
@@ -15,7 +15,6 @@
 
   // Steps are what AETHER did on the way (notes, tool calls); everything else is an answer and stays in view.
   const STEP_KINDS = new Set(['note', 'tool', 'tool-bad']);
-  const preview = (text, n) => { const s = String(text || '').replace(/\s+/g, ' ').trim(); return s.length > n ? s.slice(0, n - 1) + '…' : s; };
   const hash7 = (key) => Math.floor(unit(String(key)) * 0xfffffff).toString(16).padStart(7, '0');
   const plural = (n, one, many) => `${n} ${n === 1 ? one : many}`;
 
@@ -40,6 +39,82 @@
         cur.status = m.kind === 'confirm-danger' ? '⚠' : m.kind === 'confirm' ? '?' : m.kind === 'tool-bad' ? '✕' : '✓';
       }
     }
+    return out;
+  }
+
+  // ---- an answer read as blocks: lead, paragraphs, lists, labelled sections; `code` and **bold** as spans -----------
+  const SECTIONS = { '●': { key: 'observed', title: 'Observado' }, '◐': { key: 'interp', title: 'Interpretación' }, '○': { key: 'unknown', title: 'No se sabe' } };
+  const SECTION_GLYPH = { Observado: '●', 'Interpretación': '◐', 'No se sabe': '○' };
+  const LABEL = '(Observado|Interpretación|No se sabe)';
+  const LABEL_AFTER_GLYPH = new RegExp(`^(?:\\*\\*)?${LABEL}(?:\\s*:(?:\\*\\*)?|(?:\\*\\*)?$)\\s*`);
+  const LABEL_FIRST = new RegExp(`^(?:\\*\\*)?${LABEL}\\s*:(?:\\*\\*)?\\s*(.*)$`);
+
+  function inlineSpans(text) {
+    const spans = [];
+    const re = /`([^`\n]+)`|\*\*([^*\n]+?)\*\*/g;
+    let at = 0, m;
+    while ((m = re.exec(text))) {
+      if (m.index > at) spans.push({ kind: 'text', text: text.slice(at, m.index) });
+      spans.push(m[1] != null ? { kind: 'code', text: m[1] } : { kind: 'bold', text: m[2] });
+      at = m.index + m[0].length;
+    }
+    if (at < text.length) spans.push({ kind: 'text', text: text.slice(at) });
+    return spans;
+  }
+
+  /** A line that opens a section: -> { glyph, rest } (rest = what follows the marker on the same line), or null. */
+  function sectionMarker(line) {
+    const g = /^([●◐○])(?:\s+(.*))?$/.exec(line);
+    if (g) return { glyph: g[1], rest: (g[2] || '').replace(LABEL_AFTER_GLYPH, '') };
+    const w = LABEL_FIRST.exec(line);
+    return w ? { glyph: SECTION_GLYPH[w[1]], rest: w[2] } : null;
+  }
+
+  /**
+   * Reads the text of an answer into blocks, without touching the DOM (so it is tested alone and the view only creates
+   * nodes from it): blank lines split paragraphs, the first paragraph is the lead, `- `/`* `/`• ` lines are a list, a
+   * marker line (`● `, `◐ `, `○ `, or `Observado:`, `Interpretación:`, `No se sabe:`) opens a labelled section that
+   * owns everything up to the next marker. Anything else, markup included, stays literal text.
+   * -> [{ type: 'lead' | 'p', inline } | { type: 'list', items: [inline] } | { type: 'section', key, glyph, title, blocks }]
+   * where inline = [{ kind: 'text' | 'code' | 'bold', text }].
+   */
+  function answerBlocks(text) {
+    const out = [];
+    const marked = new Set(); // lists made of marker lines: a lone one reads as a paragraph
+    let dest = out, sec = null, para = null, list = null;
+    const endPara = () => { if (para) { dest.push({ type: 'p', inline: inlineSpans(para.join(' ')) }); para = null; } };
+    for (const raw of (typeof text === 'string' ? text : '').replace(/\r\n?/g, '\n').split('\n')) {
+      const line = raw.trim();
+      if (!line) { endPara(); list = null; continue; }
+      const mk = sectionMarker(line);
+      if (mk) {
+        endPara(); list = null;
+        const def = SECTIONS[mk.glyph];
+        if (!sec || sec.key !== def.key) { sec = { type: 'section', key: def.key, glyph: mk.glyph, title: def.title, blocks: [] }; out.push(sec); dest = sec.blocks; }
+        if (mk.rest) {
+          const prev = dest[dest.length - 1];
+          list = prev && marked.has(prev) ? prev : { type: 'list', items: [] };
+          if (list !== prev) { dest.push(list); marked.add(list); }
+          list.items.push(inlineSpans(mk.rest));
+        }
+        continue;
+      }
+      const bullet = /^[-*•]\s+(.*)$/.exec(line);
+      if (bullet) {
+        endPara();
+        if (!list) { list = { type: 'list', items: [] }; dest.push(list); }
+        list.items.push(inlineSpans(bullet[1]));
+        continue;
+      }
+      list = null;
+      (para || (para = [])).push(line);
+    }
+    endPara();
+    for (const b of out) {
+      if (b.type !== 'section') continue;
+      b.blocks = b.blocks.map((x) => (marked.has(x) && x.items.length === 1 ? { type: 'p', inline: x.items[0] } : x));
+    }
+    if (out[0] && out[0].type === 'p') out[0].type = 'lead';
     return out;
   }
 
@@ -83,7 +158,7 @@
     const s = {
       listening: false, rec: null, voiceTurn: false, muted: false, held: 0, mounted: false, scene: buildScene([], []),
       entity: { state: 'reposo', target: null, boost: 0, since: 0 }, busy: false, thread: [], seq: 0, loop: 0, started: now(), loaded: false, ripples: [],
-      outsideReads: new Map(), openTurns: new Map(), openSteps: new Map(), selected: null, partyHidden: false, partySig: '', questionSession: null,
+      outsideReads: new Map(), openSteps: new Map(), selected: null, partyHidden: false, partySig: '', questionSession: null,
     };
     const sprites = makeSprites(deps.makeCanvas || (typeof document !== 'undefined' ? (w, h) => { const c = document.createElement('canvas'); c.width = w; c.height = h; return c; } : null));
     const ripple = () => { s.ripples.push((now() - s.started) / 1000); while (s.ripples.length > 4) s.ripples.shift(); };
@@ -91,74 +166,104 @@
 
     /** opts.reply: a notice that answers the user (an error, a stop) and must not fold away with the steps. */
     function addMessage(role, text, kind, opts) {
-      s.thread.push({ id: ++s.seq, role, text, kind: kind || '', reply: !!(opts && opts.reply) });
+      s.thread.push({ id: ++s.seq, role, text, kind: kind || '', reply: !!(opts && opts.reply), at: now() });
       while (s.thread.length > 80) s.thread.shift();
-      renderThread();
+      renderThread(role === 'user');
     }
 
-    // ---- the log: one disclosure per exchange, steps folded inside ------------------------------------------------
+    // ---- the chat: one block per exchange; the user's words, the steps folded, then the answer as a card ----------
     function msgNode(m) {
       const row = el('div', `ae-msg ${m.kind ? 'ae-' + m.kind : ''}`.trim(), m.text);
       row.dataset.role = m.role;
       return row;
     }
 
-    function renderThread() {
-      if (!ui.thread) return;
-      const list = exchanges(s.thread);
-      const keys = new Set(list.map(x => x.key));
-      for (const key of s.outsideReads.keys()) if (!keys.has(key)) s.outsideReads.delete(key);
-      const lastKey = list.length ? list[list.length - 1].key : null;
-      const nodes = list.map((x, i) => {
-        const latest = x.key === lastKey;
-        const d = el('details', 'ae-turn');
-        d.dataset.key = String(x.key);
-        d.dataset.status = x.status;
-        d.open = s.openTurns.has(x.key) ? s.openTurns.get(x.key) : latest;
-        d.addEventListener('toggle', () => { s.openTurns.set(x.key, d.open); });
-        const sum = el('summary', 'ae-turn-sum');
-        const top = el('span', 'ae-turn-top');
-        top.append(el('span', 'ae-hash', hash7(`${x.key}:${x.user ? x.user.text : ''}`)), el('span', 'ae-turn-n', `#${i + 1}`),
-          el('span', 'ae-turn-q', x.user ? preview(x.user.text, 80) : 'AETHER'));
-        const meta = el('span', 'ae-turn-meta');
-        meta.append(el('span', 'ae-turn-st', x.status));
-        const outside = s.outsideReads.get(x.key) || 0;
+    const clock = (ms) => { if (!ms) return ''; const d = new Date(ms); return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`; };
 
-        if (x.steps) meta.append(el('span', 'ae-turn-steps', `${plural(x.steps, 'paso', 'pasos')}${x.failed ? ` · ${x.failed} ${x.failed === 1 ? 'falló' : 'fallaron'}` : ''}`));
-        top.append(meta);
-        sum.append(top);
-        if (outside) sum.append(el('span', 'ae-outside-read', `leyó ${plural(outside, 'archivo', 'archivos')} fuera de tus proyectos`));
-        if (x.reply) sum.append(el('span', 'ae-turn-a', preview(x.reply, 110)));
-        d.append(sum);
-        const body = el('div', 'ae-turn-body');
-        if (x.user) body.append(msgNode(x.user));
+    function inlineNodes(spans) {
+      return spans.map((sp) => (sp.kind === 'code' ? el('code', 'ae-ans-code', sp.text) : sp.kind === 'bold' ? el('strong', '', sp.text) : sp.text));
+    }
+
+    function blockNode(b) {
+      if (b.type === 'list') {
+        const ul = el('ul', 'ae-ans-list');
+        for (const item of b.items) { const li = el('li'); li.append(...inlineNodes(item)); ul.append(li); }
+        return ul;
+      }
+      const p = el('p', b.type === 'lead' ? 'ae-ans-lead' : 'ae-ans-p');
+      p.append(...inlineNodes(b.inline));
+      return p;
+    }
+
+    /** AETHER's answer as a card: meta line, the lead, the paragraphs and lists, the labelled sections. */
+    function answerNode(m, turn) {
+      const card = el('article', 'ae-ans');
+      card.setAttribute('aria-label', 'Respuesta de AETHER');
+      const meta = el('div', 'ae-ans-meta');
+      meta.append(el('span', 'ae-ans-who', '◈ AETHER'));
+      if (m.at) meta.append(el('time', 'ae-ans-time', clock(m.at)));
+      meta.append(el('span', 'ae-ans-hash', hash7(`${turn}:${m.id}`)));
+      card.append(meta);
+      for (const b of answerBlocks(m.text)) {
+        if (b.type !== 'section') { card.append(blockNode(b)); continue; }
+        const sec = el('section', 'ae-ans-sec');
+        sec.dataset.key = b.key;
+        const glyph = el('span', 'ae-ans-gl', b.glyph);
+        glyph.setAttribute('aria-hidden', 'true');
+        const title = el('h4', 'ae-ans-sec-title');
+        title.append(glyph, b.title);
+        sec.append(title, ...b.blocks.map(blockNode));
+        card.append(sec);
+      }
+      return card;
+    }
+
+    /** The one card a busy turn shows instead of its intermediate text: how far it got and the latest tool line. */
+    function pendingNode(x) {
+      const card = el('div', 'ae-pending-turn');
+      card.setAttribute('aria-busy', 'true');
+      card.append(el('div', 'ae-pend-title', `AETHER está investigando · ${plural(x.steps, 'paso', 'pasos')}`));
+      const lines = x.parts.filter((p) => p.type === 'steps').flatMap((p) => p.items).filter((m) => m.kind === 'tool' || m.kind === 'tool-bad');
+      if (lines.length) card.append(el('div', 'ae-pend-step', lines[lines.length - 1].text));
+      const skel = el('div', 'ae-skel');
+      skel.setAttribute('aria-hidden', 'true');
+      skel.append(el('i'), el('i'), el('i'));
+      card.append(skel, el('p', 'ae-pend-note', 'La respuesta aparece completa cuando termine.'));
+      return card;
+    }
+
+    function renderThread(toBottom) {
+      if (!ui.thread) return;
+      const t = ui.thread;
+      // keep reading where the user is, unless they are at the end (or have just spoken)
+      const atEnd = toBottom || t.scrollHeight === undefined || t.scrollHeight - t.scrollTop - (t.clientHeight || 0) < 48;
+      const list = exchanges(s.thread);
+      const ids = new Set(list.map(x => x.key));
+      for (const id of s.outsideReads.keys()) if (!ids.has(id)) s.outsideReads.delete(id);
+      const lastId = list.length ? list[list.length - 1].key : null;
+      const nodes = list.map((x) => {
+        const d = el('div', 'ae-turn');
+        d.dataset.id = String(x.key);
+        d.dataset.status = x.status;
+        if (x.user) d.append(msgNode(x.user));
+        const outside = s.outsideReads.get(x.key) || 0;
+        if (outside) d.append(el('span', 'ae-outside-read', `leyó ${plural(outside, 'archivo', 'archivos')} fuera de tus proyectos`));
         x.parts.forEach((p, k) => {
-          if (p.type === 'msg') { body.append(msgNode(p.m)); return; }
-          const key = `${x.key}:${k}`;
+          if (p.type === 'msg') { d.append(p.m.role === 'aether' && !p.m.kind ? answerNode(p.m, x.key) : msgNode(p.m)); return; }
+          const stepsId = `${x.key}:${k}`;
           const st = el('details', 'ae-steps');
-          st.open = s.openSteps.has(key) ? s.openSteps.get(key) : (latest && s.busy);
-          st.addEventListener('toggle', () => { s.openSteps.set(key, st.open); });
+          st.open = s.openSteps.get(stepsId) === true; // folded unless the user opened it: nothing moves while AETHER works
+          st.addEventListener('toggle', () => { s.openSteps.set(stepsId, st.open); });
           const bad = p.items.filter((m) => m.kind === 'tool-bad').length;
           st.append(el('summary', 'ae-steps-sum', `${plural(p.items.length, 'paso', 'pasos')}${bad ? ` · ${bad} ${bad === 1 ? 'falló' : 'fallaron'}` : ''}`));
           for (const m of p.items) st.append(msgNode(m));
-          body.append(st);
+          d.append(st);
         });
-        d.append(body);
+        if (s.busy && x.key === lastId && !x.reply) d.append(pendingNode(x));
         return d;
       });
-      ui.thread.replaceChildren(...nodes);
-      if (ui.logCount) ui.logCount.textContent = list.length ? plural(list.length, 'intercambio', 'intercambios') : 'vacío';
-      if (ui.thread.scrollHeight !== undefined) ui.thread.scrollTop = ui.thread.scrollHeight;
-    }
-
-    function setAllTurns(open) {
-      for (const x of exchanges(s.thread)) s.openTurns.set(x.key, open);
-      renderThread();
-    }
-
-    function setSub(text) {
-      if (ui.sub) ui.sub.textContent = text || '';
-      if (ui.subClose) ui.subClose.hidden = !text;
+      t.replaceChildren(...nodes);
+      if (atEnd && t.scrollHeight !== undefined) t.scrollTop = t.scrollHeight;
     }
 
     function setEntity(state) {
@@ -199,8 +304,8 @@
       else if (e.type === 'say') {
         const text = String(e.text || '');
         if (!text) return;
+        // Only the final text is the answer; anything said on the way is a step, folded, never drawn as the reply.
         addMessage('aether', text, e.final ? '' : 'note');
-        setSub(text);
         if (e.final) speak(text);
       } else if (e.type === 'tool') {
         addMessage('aether', `${e.ok ? '✓' : '✕'} ${String(e.summary || e.tool || '')}`, e.ok ? 'tool' : 'tool-bad');
@@ -222,7 +327,7 @@
         onEngine(e);
       } else if (e.type === 'cleared') {
         endConfirm();
-        s.thread = []; s.openTurns.clear(); s.openSteps.clear(); renderThread(); setSub('');
+        s.thread = []; s.openSteps.clear(); renderThread();
       }
     }
 
@@ -289,29 +394,20 @@
       } catch (err) {
         const msg = err && typeof err === 'object' && err.message ? String(err.message) : 'No se pudo completar.';
         addMessage('aether', msg, 'tool-bad', { reply: true });
-        setSub(msg);
       }
       setBusy(false);
-      renderThread(); // the live steps fold once the turn is over
+      renderThread(); // the pending card goes once the turn is over
       if (s.entity.state !== 'parado' && s.entity.state !== 'esperando' && s.entity.state !== 'peligro') setEntity('reposo');
     }
 
-    // Only one side panel at a time: the log or the settings.
-    function toggleHistory(on) {
-      const open = typeof on === 'boolean' ? on : ui.root.dataset.history !== 'open';
-      if (open) toggleSettings(false);
-      ui.root.dataset.history = open ? 'open' : 'closed';
-      ui.history.setAttribute('aria-expanded', String(open));
-      ui.log.hidden = !open;
-      if (open && ui.thread.scrollHeight !== undefined) ui.thread.scrollTop = ui.thread.scrollHeight;
-      if (still()) frame(); // the universe moves out of the panel's way
-    }
-
+    // The chat is always on the right; the settings drawer takes its place while open (the chat yields), so they never overlap.
     function toggleSettings(on) {
       if (!ui.settings) return;
       const open = ui.settings.toggle(typeof on === 'boolean' ? on : undefined);
       ui.gear.setAttribute('aria-expanded', String(open));
-      if (open && ui.root.dataset.history === 'open') toggleHistory(false);
+      ui.chat.hidden = open;
+      if (!open && ui.thread.scrollHeight !== undefined) ui.thread.scrollTop = ui.thread.scrollHeight;
+      if (still()) frame(); // the universe moves to the width that is left
     }
 
     async function stopAll() {
@@ -441,7 +537,7 @@
       };
       rec.onerror = (ev) => {
         const code = ev && ev.error;
-        if (code && code !== 'aborted') { const m = MIC_ERRORS[code] || 'El reconocimiento de voz falló.'; addMessage('aether', m, 'tool-bad', { reply: true }); setSub(m); }
+        if (code && code !== 'aborted') { const m = MIC_ERRORS[code] || 'El reconocimiento de voz falló.'; addMessage('aether', m, 'tool-bad', { reply: true }); }
       };
       rec.onend = () => {
         s.listening = false; s.rec = null; micState();
@@ -502,6 +598,7 @@
         ui.summary.textContent = sm.total ? `${sm.total} ${sm.total === 1 ? 'agente' : 'agentes'} · ${sm.active} trabajando · ${sm.waiting} esperándote${sm.alerts ? ` · ${sm.alerts} ${sm.alerts === 1 ? 'alerta' : 'alertas'}` : ''}` : 'Aún no veo ningún agente.';
       }
       renderUsage();
+      renderScopeChip();
       renderParty(false);
     }
 
@@ -510,7 +607,7 @@
       const box = (n) => { const r = n && !n.hidden && n.getBoundingClientRect ? n.getBoundingClientRect() : null; return r && r.width > 0 && Number.isFinite(r.left) && Number.isFinite(r.right) ? r : null; };
       const left = Number.isFinite(rect.left) ? rect.left : 0;
       const party = !s.partyHidden && box(ui.party);
-      const side = box(ui.log) || (ui.settings && box(ui.settings.node));
+      const side = box(ui.chat) || (ui.settings && box(ui.settings.node)); // the settings take the chat's place, never both
       const x0 = party ? party.right - left + 8 : 0, x1 = side ? side.left - left - 8 : w;
       return x0 || x1 !== w ? { x0, x1 } : null;
     }
@@ -548,11 +645,15 @@
         const turns = await call('aether_history');
         if (Array.isArray(turns) && !s.thread.length) {
           s.thread = turns.map((t) => ({ id: ++s.seq, role: t.role === 'user' ? 'user' : 'aether', text: String(t.text || ''), kind: '', reply: false }));
-          renderThread();
-          const last = [...turns].reverse().find((t) => t.role !== 'user');
-          if (last) setSub(String(last.text || ''));
+          renderThread(true);
         }
       } catch (e) { /* no history yet */ }
+    }
+
+    /** The scope chip in the chat header: for now always the general chat, over the agents in the scene. */
+    function renderScopeChip() {
+      if (!ui.scopeChip) return;
+      ui.scopeChip.textContent = `→ todos · ${plural(s.scene.summary.total, 'agente', 'agentes')}`;
     }
 
     function renderScope() {
@@ -582,21 +683,14 @@
         ui.usage = el('div', 'ae-usage-slot');
         ui.stop = button('btn ae-stop', 'Parar todo', stopAll);
         ui.stop.setAttribute('title', 'Corta lo que AETHER esté haciendo y apaga su autonomía');
-        ui.sub = el('div', 'ae-sub'); ui.sub.setAttribute('aria-live', 'polite');
-        ui.subClose = button('ae-sub-close', '✕', () => setSub(''));
-        ui.subClose.setAttribute('title', 'Cerrar mensaje (Esc)');
-        ui.subClose.setAttribute('aria-label', 'Cerrar mensaje');
-        ui.subClose.hidden = true;
-        const subBox = el('div', 'ae-sub-box');
-        subBox.append(ui.sub, ui.subClose);
-        // The log: a side panel with one disclosure per exchange.
+        // The chat: a right-hand panel that is always there. Header (title + scope chip), thread, then the composer.
         ui.thread = el('div', 'ae-thread'); ui.thread.setAttribute('role', 'log'); ui.thread.setAttribute('aria-label', 'Conversación con AETHER');
-        ui.log = el('aside', 'ae-log'); ui.log.hidden = true; ui.log.setAttribute('aria-label', 'Historial de AETHER');
-        const logHead = el('div', 'ae-log-head');
-        ui.logCount = el('span', 'ae-log-count', 'vacío');
-        const logTitle = el('h3', 'ae-log-title', 'Conversación');
-        logHead.append(logTitle, ui.logCount, button('ae-mini', 'Abrir todo', () => setAllTurns(true)), button('ae-mini', 'Cerrar todo', () => setAllTurns(false)));
-        ui.log.append(logHead, ui.thread);
+        ui.chat = el('aside', 'ae-chat ae-log'); // ae-log is the frame class the side panels share
+        ui.chat.setAttribute('aria-label', 'Chat con AETHER');
+        // The scope chip is the hook for the agent scope: data-scope is 'all' for the general chat.
+        ui.scopeChip = el('span', 'ae-scope-chip'); ui.scopeChip.dataset.scope = 'all';
+        const chatHead = el('header', 'ae-chat-head');
+        chatHead.append(el('h3', 'ae-chat-title', 'AETHER'), ui.scopeChip);
         // The party.
         ui.party = el('aside', 'ae-party'); ui.party.setAttribute('aria-label', 'Tus agentes');
         ui.partyToggle = button('ae-party-toggle', 'Agentes · 0', () => { s.partyHidden = !s.partyHidden; renderParty(true); });
@@ -618,11 +712,10 @@
           s.muted = !s.muted; ui.mute.setAttribute('aria-pressed', String(s.muted)); ui.mute.textContent = s.muted ? 'Activar voz' : 'Silenciar voz';
           if (s.muted) cancelSpeech();
         });
-        ui.history = button('btn ae-headbtn', 'Historial', () => toggleHistory()); ui.history.setAttribute('aria-expanded', 'false');
         ui.gear = button('btn ae-headbtn', 'Ajustes', () => toggleSettings()); ui.gear.setAttribute('aria-expanded', 'false');
         ui.settings = Settings ? Settings.create({
           el, call, getNotes: deps.getNotes,
-          onMemoryCleared: () => { s.thread = []; s.openTurns.clear(); s.openSteps.clear(); renderThread(); setSub(''); },
+          onMemoryCleared: () => { s.thread = []; s.openSteps.clear(); renderThread(); },
         }) : null;
         const prompt = el('span', 'ae-prompt', 'aether>'); prompt.setAttribute('aria-hidden', 'true');
         ui.send = button('btn ae-send', '↑', () => send()); ui.send.setAttribute('aria-label', 'Enviar mensaje'); ui.send.setAttribute('title', 'Enviar (Enter)');
@@ -632,7 +725,7 @@
         ui.chips.addEventListener('focusout', () => { s.chipFocus = null; });
         const bar = el('div', 'ae-bar'); bar.append(prompt, ui.input, ui.mic, ui.mute, ui.send);
         const brand = el('div', 'ae-brand'); brand.append(el('span', 'ae-logo', 'AETHER'), ui.status, ui.engine);
-        const head = el('div', 'ae-head'); head.append(brand, ui.usage, ui.summary, ui.history, ui.gear, ui.stop);
+        const head = el('div', 'ae-head'); head.append(brand, ui.usage, ui.summary, ui.gear, ui.stop);
         ui.head = head;
         // a window resize can wrap the usage strip onto a second line: re-measure whenever the header changes size
         if (ui.headObserver) ui.headObserver.disconnect();
@@ -642,9 +735,9 @@
         ui.scope = el('div', 'ae-scope');
         ui.scope.setAttribute('role', 'status');
         renderScope();
-        dock.append(ui.scope, subBox, ui.quick, bar, ui.chips);
-        ui.root.append(ui.canvas, head, ui.party, ui.log, dock);
-        ui.root.addEventListener('keydown', (e) => { if (e.key === 'Escape' && ui.sub && ui.sub.textContent) setSub(''); });
+        dock.append(ui.scope, ui.quick, bar, ui.chips); // the composer, under the thread
+        ui.chat.append(chatHead, ui.thread, dock);
+        ui.root.append(ui.canvas, head, ui.party, ui.chat);
         if (ui.settings) ui.root.append(ui.settings.node);
         rootNode.replaceChildren(ui.root);
         s.mounted = true;
@@ -671,5 +764,5 @@
     };
   }
 
-  return { buildScene, layout, drawFrame, effectiveState, create, exchanges, chipSpecs, unit, STATE_LABEL, LOOK, RING };
+  return { buildScene, layout, drawFrame, effectiveState, create, exchanges, answerBlocks, chipSpecs, unit, STATE_LABEL, LOOK, RING };
 });

@@ -3,8 +3,8 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const AetherUI = require('./aether.js');
 
-// AETHER's spoken line over the scene: a glass panel the reader can scroll and close (button or Esc), and the
-// denser DeepSeek grid in the usage card. The wording of the message itself is pinned elsewhere.
+// AETHER's final answer lives in the chat panel (no bubble over the scene any more), and the denser DeepSeek grid
+// in the usage card. The wording of the message itself is pinned elsewhere.
 class Node {
   constructor(tag = 'div') {
     this.tag = tag; this.children = []; this.dataset = {}; this.attrs = {}; this.handlers = {}; this._cls = '';
@@ -56,63 +56,24 @@ async function mounted() {
 }
 const say = (t, text) => t.v.onEvent({ type: 'say', text, final: true });
 
-test('the message and its close button share one box in the dock', async () => {
+// ---- the bubble over the scene is gone: the chat panel shows every answer ------------------------------------------
+test('a final answer is not repeated in a bubble over the scene: it lives in the chat as a card', async () => {
   const t = await mounted();
-  const box = t.q('ae-sub-box');
-  assert.ok(box.children.includes(t.q('ae-sub')) && box.children.includes(t.q('ae-sub-close')));
-  assert.ok(t.q('ae-dock').children.includes(box), 'the box, not the bare message, is in the dock');
-  assert.equal(t.q('ae-sub').attrs['aria-live'], 'polite', 'screen readers still hear the message');
-});
-
-test('the close button exists only while there is a message', async () => {
-  const t = await mounted();
-  const close = t.q('ae-sub-close');
-  assert.equal(close.hidden, true, 'nothing to close at the start');
   say(t, 'Hola, soy AETHER.');
-  assert.equal(close.hidden, false);
-  assert.equal(close.attrs['aria-label'], 'Cerrar mensaje');
-  assert.match(close.attrs.title, /Esc/);
-  assert.equal(close.tag, 'button');
+  assert.equal(t.all('ae-sub').length, 0);
+  assert.equal(t.all('ae-sub-box').length, 0);
+  assert.equal(t.all('ae-sub-close').length, 0);
+  assert.equal(t.q('ae-ans-lead').textContent, 'Hola, soy AETHER.');
+  assert.ok(t.q('ae-chat').children.includes(t.q('ae-thread')), 'in the thread, inside the chat panel');
 });
 
-test('the close button clears the message', async () => {
-  const t = await mounted();
-  say(t, 'Algo que decir.');
-  assert.equal(t.q('ae-sub').textContent, 'Algo que decir.');
-  fire(t.q('ae-sub-close'), 'click');
-  assert.equal(t.q('ae-sub').textContent, '');
-  assert.equal(t.q('ae-sub-close').hidden, true);
-});
-
-test('Esc clears the message, wherever in the view the keyboard is, and only when there is one', async () => {
+test('Esc leaves the view alone: there is no message to close', async () => {
   const t = await mounted();
   say(t, 'Un mensaje largo.');
-  fire(t.root.children[0], 'keydown', { key: 'a' });
-  assert.equal(t.q('ae-sub').textContent, 'Un mensaje largo.', 'other keys do nothing');
-  fire(t.root.children[0], 'keydown', { key: 'Escape' });
-  assert.equal(t.q('ae-sub').textContent, '');
-  assert.equal(t.q('ae-sub-close').hidden, true);
   let prevented = 0;
   fire(t.root.children[0], 'keydown', { key: 'Escape', preventDefault() { prevented += 1; } });
-  assert.equal(prevented, 0, 'with no message Esc is left to everything else');
-});
-
-test('a new message after closing one shows again', async () => {
-  const t = await mounted();
-  say(t, 'Primero.');
-  fire(t.q('ae-sub-close'), 'click');
-  say(t, 'Segundo.');
-  assert.equal(t.q('ae-sub').textContent, 'Segundo.');
-  assert.equal(t.q('ae-sub-close').hidden, false);
-});
-
-test('an empty message from the backend leaves no empty close button', async () => {
-  const t = await mounted();
-  say(t, 'Algo.');
-  t.v.onEvent({ type: 'say', text: '', final: true }); // ignored by the view: the message stays
-  assert.equal(t.q('ae-sub').textContent, 'Algo.');
-  fire(t.q('ae-sub-close'), 'click');
-  assert.equal(t.q('ae-sub-close').hidden, true);
+  assert.equal(prevented, 0, 'Esc is left to everything else');
+  assert.equal(t.q('ae-ans-lead').textContent, 'Un mensaje largo.', 'and the answer stays');
 });
 
 // ---- the stylesheet ---------------------------------------------------------------------------------------------
@@ -121,25 +82,6 @@ const rule = (selector) => {
   const escaped = selector.replace(/[.*+?^${}()|[\]\\"=:()]/g, (c) => `\\${c}`);
   return new RegExp(`^${escaped}\\s*\\{([^}]*)\\}`, 'm').exec(css)?.[1] || '';
 };
-
-test('the stylesheet lets a long message scroll instead of covering the scene, and keeps the glass', () => {
-  const sub = rule('.ae-sub');
-  assert.match(sub, /max-height:/);
-  assert.match(sub, /overflow-y:\s*auto/);
-  assert.match(sub, /white-space:\s*pre-wrap/, 'paragraphs of the answer keep their breaks');
-  assert.match(sub, /backdrop-filter:\s*blur\(12px\)/);
-  assert.match(sub, /background:\s*rgba\(10,\s*8,\s*20,\s*0\.75\)/);
-  assert.doesNotMatch(sub, /-webkit-line-clamp/, 'no more cutting the message at three lines');
-});
-
-test('the close button sits on the corner of the message and an empty message hides the whole box', () => {
-  assert.match(rule('.ae-sub-box'), /position:\s*relative/);
-  assert.match(rule('.ae-sub-close'), /position:\s*absolute/);
-  assert.match(rule('.ae-sub-close'), /border-radius:\s*50%/);
-  assert.match(css, /\.ae-sub-close\[hidden\]\s*\{\s*display:\s*none/);
-  assert.match(css, /\.ae-sub-box:has\(\.ae-sub:empty\)\s*\{\s*display:\s*none/);
-  assert.match(css, /\.ae-sub:empty\s*\{\s*display:\s*none/);
-});
 
 test('the DeepSeek grid is dense, mono and never wider than its card', () => {
   const grid = rule('.u-ds-grid');

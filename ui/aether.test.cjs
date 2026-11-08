@@ -211,20 +211,20 @@ test('what AETHER says, does and asks arrives as events and is written as litera
   t.v.onEvent({ type: 'tool', tool: 'read_file', ok: true, summary: 'proyecto › README.md' });
   t.v.onEvent({ type: 'tool', tool: 'term_write', ok: false, summary: 'La terminal ya no existe' });
   t.v.onEvent({ type: 'say', text: '<img src=x onerror=alert(1)> Todo en orden.', final: true });
+  // what came on the way are steps; only the final text is the answer, drawn as a card
   const msgs = t.all('ae-msg').map(m => [m.dataset.role, m.className.replace('ae-msg ', ''), m.textContent]);
   assert.deepEqual(msgs, [
     ['aether', 'ae-note', 'Déjame mirar.'],
     ['aether', 'ae-tool', '✓ proyecto › README.md'],
     ['aether', 'ae-tool-bad', '✕ La terminal ya no existe'],
-    ['aether', 'ae-msg', '<img src=x onerror=alert(1)> Todo en orden.'],
   ]);
-  assert.equal(t.q('ae-sub').textContent, '<img src=x onerror=alert(1)> Todo en orden.');
+  assert.equal(t.q('ae-ans-lead').textContent, '<img src=x onerror=alert(1)> Todo en orden.');
+  assert.equal(t.all('ae-sub').length, 0, 'the answer lives in the chat, not in a bubble over the scene');
   t.v.onEvent({ type: 'say', text: '' });
   t.v.onEvent(null); t.v.onEvent({ type: 'what' }); t.v.onEvent('x');
-  assert.equal(t.all('ae-msg').length, 4);
+  assert.equal(t.all('ae-msg').length + t.all('ae-ans').length, 4);
   t.v.onEvent({ type: 'cleared' });
-  assert.equal(t.all('ae-msg').length, 0);
-  assert.equal(t.q('ae-sub').textContent, '');
+  assert.equal(t.all('ae-msg').length + t.all('ae-ans').length, 0);
 });
 
 test('a question gets quick Sí/No shortcuts that just type the answer; a dangerous one gets none', async () => {
@@ -260,8 +260,8 @@ test('the conversation is restored when the screen opens, once', async () => {
   const turns = [{ role: 'user', text: 'hola' }, { role: 'aether', text: 'Hola, soy AETHER.' }];
   const t = view({ handlers: { aether_history: () => turns } });
   await t.mount();
-  assert.deepEqual(t.all('ae-msg').map(m => [m.dataset.role, m.textContent]), [['user', 'hola'], ['aether', 'Hola, soy AETHER.']]);
-  assert.equal(t.q('ae-sub').textContent, 'Hola, soy AETHER.');
+  assert.deepEqual(t.all('ae-msg').map(m => [m.dataset.role, m.textContent]), [['user', 'hola']]);
+  assert.equal(t.q('ae-ans-lead').textContent, 'Hola, soy AETHER.', 'the restored answer is a card in the chat');
   await t.mount();
   assert.equal(t.named('aether_history').length, 1);
 });
@@ -528,17 +528,13 @@ test('the entity looks different for what it is doing: speaking pulses harder, d
   assert.ok(L.atento.tone[0] >= 250 && L.atento.tone[0] <= 310, 'attentive stays purple: the alert is shown on the bodies');
 });
 
-test('the screen has a history and a settings drawer instead of a separate assistant button', async () => {
+test('the screen has the chat always open and a settings drawer instead of a separate assistant button', async () => {
   const t = view();
   await t.mount();
-  assert.equal(t.q('ae-root').dataset.history, undefined);
-  const [hist, gear] = ['Historial', 'Ajustes'].map(label => t.all('ae-headbtn').find(b => b.textContent === label));
-  assert.ok(hist && gear, 'both controls are in the header');
-  fire(hist, 'click');
-  assert.equal(t.q('ae-root').dataset.history, 'open');
-  assert.equal(hist.attrs['aria-expanded'], 'true');
-  fire(hist, 'click');
-  assert.equal(t.q('ae-root').dataset.history, 'closed');
+  assert.equal(t.q('ae-chat').hidden, false, 'the chat is always there: no Historial toggle');
+  const gear = t.all('ae-headbtn').find(b => b.textContent === 'Ajustes');
+  assert.ok(gear, 'the settings control is in the header');
+  assert.ok(!t.all('ae-headbtn').some(b => b.textContent === 'Historial'));
   const drawer = t.q('ae-drawer');
   assert.equal(drawer.hidden, true);
   fire(gear, 'click'); await settle();
@@ -557,12 +553,12 @@ test('wiping the memory from the drawer empties the conversation shown', async (
   try {
     const t = view({ handlers: { aether_history: () => [{ role: 'user', text: 'hola' }, { role: 'aether', text: 'Hola Diego' }], memory_clear: () => null } });
     await t.mount();
-    assert.equal(t.all('ae-msg').length, 2);
+    assert.equal(t.all('ae-msg').length + t.all('ae-ans').length, 2);
     fire(t.all('ae-headbtn').find(b => b.textContent === 'Ajustes'), 'click'); await settle();
     const wipe = t.q('ae-danger');
     fire(wipe, 'click'); fire(wipe, 'click'); await settle();
     assert.equal(t.named('memory_clear').length, 1);
-    assert.equal(t.all('ae-msg').length, 0);
+    assert.equal(t.all('ae-msg').length + t.all('ae-ans').length, 0);
   } finally { global.setTimeout = real; }
 });
 
@@ -619,33 +615,21 @@ test('the conversation splits into exchanges: what the user said, the steps on t
   assert.deepEqual(list[1].parts.map(p => p.type === 'steps' ? p.items.map(i => i.id) : p.m.id), [[3, 4, 5], 6], 'consecutive steps fold into one run, the answer stays in view');
 });
 
-test('the log shows one disclosure per exchange: the latest is open, older ones open and close on their own', async () => {
+test('the chat shows one block per exchange: the user\'s words and the answer as a card, new messages added in place', async () => {
   const turns = [{ role: 'user', text: 'hola' }, { role: 'aether', text: 'Hola.' }, { role: 'user', text: 'mira los tests' }, { role: 'aether', text: 'Pasan.' }];
   const t = view({ handlers: { aether_history: () => turns } });
   await t.mount();
-  const hist = t.all('ae-headbtn').find(b => b.textContent === 'Historial');
-  assert.equal(t.q('ae-log').hidden, true, 'the log starts closed');
-  fire(hist, 'click');
-  assert.equal(t.q('ae-log').hidden, false);
-  assert.deepEqual(turnsShown(t).map(d => [d.tag, d.open]), [['details', false], ['details', true]], 'only the latest exchange starts open');
-  const first = turnsShown(t)[0].children[0];
-  assert.equal(first.querySelector('.ae-turn-q').textContent, 'hola');
-  assert.equal(first.querySelector('.ae-turn-a').textContent, 'Hola.', 'a closed exchange still says how it ended');
-  assert.match(first.querySelector('.ae-hash').textContent, /^[0-9a-f]{7}$/);
-  const d = turnsShown(t)[0]; d.open = true; fire(d, 'toggle');
-  t.v.onEvent({ type: 'say', text: 'Algo más.', final: true });
-  assert.deepEqual(turnsShown(t).map(x => x.open), [true, true], 'what the user opened stays open across new messages');
-  const latest = turnsShown(t)[1]; latest.open = false; fire(latest, 'toggle');
-  t.v.onEvent({ type: 'say', text: 'Y otra.', final: true });
-  assert.deepEqual(turnsShown(t).map(x => x.open), [true, false], 'and what they closed stays closed');
-  fire(t.all('ae-mini').find(b => b.textContent === 'Cerrar todo'), 'click');
-  assert.deepEqual(turnsShown(t).map(x => x.open), [false, false]);
-  fire(t.all('ae-mini').find(b => b.textContent === 'Abrir todo'), 'click');
-  assert.deepEqual(turnsShown(t).map(x => x.open), [true, true]);
-  assert.equal(t.q('ae-log-count').textContent, '2 intercambios');
+  assert.equal(t.q('ae-chat').hidden, false, 'nothing to open: the conversation is already there');
+  const shape = () => turnsShown(t).map(d => d.children.map(c => c.className.split(' ')[0]));
+  assert.deepEqual(shape(), [['ae-msg', 'ae-ans'], ['ae-msg', 'ae-ans']]);
+  assert.deepEqual(turnsShown(t).map(d => d.tag), ['div', 'div'], 'no disclosure to open or close around an exchange');
+  assert.equal(turnsShown(t)[1].children[0].textContent, 'mira los tests');
+  assert.match(turnsShown(t)[0].children[1].querySelector('.ae-ans-hash').textContent, /^[0-9a-f]{7}$/);
+  t.v.onEvent({ type: 'say', text: 'Algo m\u00e1s.', final: true });
+  assert.deepEqual(shape(), [['ae-msg', 'ae-ans'], ['ae-msg', 'ae-ans', 'ae-ans']]);
 });
 
-test('steps of a turn show while AETHER works and fold into one line once it answers', async () => {
+test('steps of a turn stay folded while AETHER works and after it answers, unless the user opens them', async () => {
   let release;
   const t = view({ handlers: { aether_say: () => new Promise(r => { release = r; }) } });
   await t.mount();
@@ -653,13 +637,15 @@ test('steps of a turn show while AETHER works and fold into one line once it ans
   t.v.onEvent({ type: 'tool', tool: 'read_file', ok: true, summary: 'README.md' });
   t.v.onEvent({ type: 'tool', tool: 'term_write', ok: false, summary: 'no existe' });
   let steps = t.q('ae-steps');
-  assert.equal(steps.open, true, 'live steps are visible');
-  assert.equal(steps.children[0].textContent, '2 pasos · 1 falló');
+  assert.equal(steps.open, false, 'live steps do not unfold by themselves: nothing moves while AETHER works');
+  assert.equal(steps.children[0].textContent, '2 pasos \u00b7 1 fall\u00f3');
+  assert.equal(t.all('ae-pending-turn').length, 1, 'the pending card says it is still going');
   t.v.onEvent({ type: 'say', text: 'Listo.', final: true });
   release(); await settle();
   steps = t.q('ae-steps');
-  assert.equal(steps.open, false, 'once answered, the steps fold');
-  assert.equal(t.q('ae-turn').children[0].querySelector('.ae-turn-steps').textContent, '2 pasos · 1 falló');
+  assert.equal(steps.open, false);
+  assert.equal(t.all('ae-pending-turn').length, 0);
+  assert.equal(steps.children[0].textContent, '2 pasos \u00b7 1 fall\u00f3');
   steps.open = true; fire(steps, 'toggle');
   t.v.onEvent({ type: 'say', text: 'Otra cosa.', final: true });
   assert.equal(t.q('ae-steps').open, true, 'opened by the user, they stay open');
@@ -697,15 +683,17 @@ test('the party lists every agent; one opens at a time with its sub-agents, and 
   assert.equal(t.q('ae-party-toggle').attrs['aria-expanded'], 'false');
 });
 
-test('the log and the settings never cover each other: opening one closes the other', async () => {
+test('the chat and the settings never overlap: the settings take the chat\'s place and give it back', async () => {
   const t = view();
   await t.mount();
-  const [hist, gear] = ['Historial', 'Ajustes'].map(label => t.all('ae-headbtn').find(b => b.textContent === label));
-  fire(hist, 'click'); fire(gear, 'click'); await settle();
-  assert.equal(t.q('ae-log').hidden, true);
+  const gear = t.all('ae-headbtn').find(b => b.textContent === 'Ajustes');
+  assert.equal(t.q('ae-chat').hidden, false);
+  fire(gear, 'click'); await settle();
+  assert.equal(t.q('ae-chat').hidden, true);
   assert.equal(t.q('ae-drawer').hidden, false);
-  fire(hist, 'click');
-  assert.equal(t.q('ae-log').hidden, false);
+  assert.equal(gear.attrs['aria-expanded'], 'true');
+  fire(gear, 'click');
+  assert.equal(t.q('ae-chat').hidden, false);
   assert.equal(t.q('ae-drawer').hidden, true);
   assert.equal(gear.attrs['aria-expanded'], 'false');
 });
