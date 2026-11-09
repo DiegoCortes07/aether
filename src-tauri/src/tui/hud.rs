@@ -45,6 +45,17 @@ impl HudModel {
         self
     }
 
+    /// The same model with what is left in DeepSeek in its quota panel (T20f, S27; `Quota::with_balance`). It is part of
+    /// the model, so a new amount redraws on the next tick like any other change.
+    pub(super) fn with_balance(mut self, report: Option<&crate::deepseek_balance::Report>) -> Self {
+        self.quota = self.quota.with_balance(report);
+        #[cfg(test)]
+        {
+            self.segments = self.quota.segments();
+        }
+        self
+    }
+
     /// True when the row carries the stale-build warning, which the bar draws in amber.
     #[cfg(test)]
     pub(super) fn warns(&self) -> bool { self.stale_build }

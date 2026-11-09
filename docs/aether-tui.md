@@ -1312,7 +1312,8 @@ is the HUD row (`Sin confirmar`, `Conexión perdida`…); no extra age rule is i
 
 **Never shown, and why.** No invented numbers or bars (S13). Codex and Antigravity read «sin lectura» because the terminal runs
 **no local usage producers** (L128) and the observer's `Usage` carries only what it has; OpenCode is not a quota agent.
-**DeepSeek balance is not shown at all** (as on the desktop without data): it needs a secret key and a network call.
+**DeepSeek's balance** is the one reading the terminal fetches itself (T20f, S27; see «After the redesign»): the observer's
+`Usage` reply holds plan windows, not money. With no key stored it is not shown at all, as on the desktop.
 
 ## Quota panel (T17a; S23, S13)
 
@@ -1585,6 +1586,34 @@ cursor), the S13 classification, the key rules (S14) and the mouse geometry are 
   each adapter reports decides what can be shown: Claude and Gentle Shell give the path of every edit, Codex the first
   file of an `apply_patch`, Antigravity the file it asked to write, OpenCode none; with text capture off no adapter
   gives a path, and the row is then absent rather than guessed.
+- **What is left in DeepSeek (T20f).** The quota panel lists DeepSeek after the quota providers with one row,
+  `Saldo $12.34`, in the desktop's words (`ui/app.js` `money`, `balanceText`, `WHY`): dollars with two decimals (four
+  under a cent), another currency after its amount, «sin saldo» when the account has nothing available, and one of the
+  fixed reasons when the reading failed («clave rechazada», «sin conexión», «demasiadas consultas», «credenciales no
+  disponibles», «respuesta inesperada»). It is money, not a share of a window: a number and never a bar. With no key
+  stored, or before the first reading, DeepSeek is not listed. An answer that is not a finite amount with a currency
+  code of capital letters is «respuesta inesperada» and nothing of it is printed.
+  - *Where it comes from.* `tui/balance.rs`: the real session (`observer::start_real`, never the `start` the tests use)
+    owns a reader thread that calls `deepseek_balance::Service::report`, the service the desktop uses, behind
+    `offline::guarded_balance`: at start and every 60 s, the service reusing a good answer for two minutes. The key
+    stays in the Windows credential store, travels only in the `Authorization` header of one `GET /user/balance` to
+    `api.deepseek.com` (no redirects), and never reaches the terminal's code, its screen or a log. `AETHER_OFFLINE=1`
+    reads no key and makes no request.
+  - *Why the terminal and not the observer.* The observer's `Usage` reply would need a new field and both the desktop
+    and the terminal a new sink; the terminal process already holds this service for AETHER's own DeepSeek turns. This
+    is the one exception to «no local usage producers» (L128).
+  - *Stop.* The reader is dropped when the session stops and is never joined: it ends at once, or when a request in
+    flight returns (10 s at most), and writes to neither the terminal nor a file.
+  - *Short bands.* With DeepSeek listed, when a band cannot hold one row per provider the «sin lectura» rows give way first, from the
+    last, so a provider with a reading (DeepSeek included) is not the one cut.
+- **AETHER reads what the agents do (T20g).** Checked through the terminal's own assembly
+  (`tui/assistant/tests.rs`): the sessions the terminal mirrors are in the world of every prompt; `agent_status` and
+  `last_failure` read the digest rows the headless observer's feed writes into the shared database (the command, how it
+  ended, its errors, the files modified); `session_list` and `session_read` read the agents' transcripts from disk.
+  Known limits of the terminal, by design: `terminal_tail` and the actions on agents (message, stop, start) are refused
+  because no Radar terminal is wired; `verification_status` only has the receipts the desktop wrote; the digest's
+  coverage is reported as unknown because the feed's coverage snapshot lives in the observer process; and the digest
+  is empty for the first 30 s after the observer starts.
 
 **Mascot in the radar cards (T12b → T15b; S20, S21).** The mascot no longer lives in the Detalle panel: each expanded project in the
 radar is a rounded card (`tui/card.rs`) with the 12×8 sprite of its orchestrator as 12 columns × 4 text rows beside its header and

@@ -46,6 +46,7 @@ pub(crate) enum Screen {
 /// compact row per provider) from 20 body rows, else a fifth of the body (at least one row); the rest is split in three
 /// and the remainder rows go to the detail (the panel with text to read). Every returned rect lies inside `area`, none
 /// overlap and none is empty, for every size at least `MIN_WIDTH`×`MIN_HEIGHT`.
+#[cfg(test)] // the loop and the mouse go through `layout_for`; the tests of the everyday layout use this form
 pub(crate) fn layout(area: Rect) -> Screen {
     layout_for(area, false)
 }

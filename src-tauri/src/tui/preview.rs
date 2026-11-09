@@ -73,8 +73,17 @@ fn fleet() -> Vec<AgentEvent> {
     sub.parent_session_id = Some("g".into());
     let mut sub2 = session(Agent::Codex, Some("gentle-shell"), "s2", Kind::TurnEnd, 90_000, "C:/work/agent-radar");
     sub2.parent_session_id = Some("g".into());
+    let edit = |age: u64, path: &str| {
+        let mut e = session(Agent::Claude, Some("gentle-shell"), "g", Kind::ToolStart, age, "C:/work/agent-radar");
+        e.tool = Some("Edit".into());
+        e.detail = Some(path.into());
+        e
+    };
     vec![
         rose,
+        edit(18_000, "C:/work/agent-radar/src-tauri/src/tui/theme.rs (+40/-12)"),
+        edit(16_000, "C:/work/agent-radar/src-tauri/src/tui/chat.rs (+9/-2)"),
+        edit(14_000, "C:/work/agent-radar/src-tauri/src/tui/quota.rs (+120/-80)"),
         said,
         sub,
         sub2,
@@ -152,7 +161,8 @@ fn html(buf: &Buffer) -> String {
 
 fn scene(w: u16, h: u16, state: &State, with_data: bool) -> String {
     let mut board = Board::default();
-    let hud = with_data.then(|| hud_model("Observador conectado", &usage(), None, NOW));
+    let balance = crate::deepseek_balance::Report::Ok { available: true, currency: "USD".into(), total: 8.42, granted: 0.0, topped_up: 8.42, updated_ms: NOW };
+    let hud = with_data.then(|| hud_model("Observador conectado", &usage(), None, NOW).with_balance(Some(&balance)));
     if with_data {
         board.sync(Some(Mirror { key: [1, 0, 0], coverage: Coverage::Live, offset_min: -180, events: Some(fleet()) }), NOW);
     }

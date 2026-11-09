@@ -451,3 +451,43 @@ fn the_panels_clone_the_event_store_only_when_the_change_token_moved() {
     assert!(session.mirror(Some(&[u64::MAX; 3])).events.is_some(), "a different token refetches");
     assert!(session.stop());
 }
+
+// ---------- T20f (S27): what is left in DeepSeek ----------
+
+#[test]
+fn a_session_built_by_start_reads_no_balance_and_shows_none() {
+    // Only `start_real` gives the session a balance reader: every other session, the tests' included, never touches the
+    // credential store or the network, and its quota panel has no DeepSeek entry.
+    let (_temp, root) = temp_root();
+    let mut session = start(&root, |_| LaunchResult::Failed(LaunchFailure::NotReady));
+    assert!(session.balance.is_none());
+    assert!(session.hud().quota.entries.iter().all(|e| e.id != "deepseek"));
+    assert!(session.stop());
+}
+
+#[test]
+fn the_hud_of_a_session_carries_the_last_balance_reading_and_stop_ends_its_reader() {
+    use crate::deepseek_balance::Report;
+    let (_temp, root) = temp_root();
+    let mut session = start(&root, |_| LaunchResult::Failed(LaunchFailure::NotReady));
+    let reads = std::sync::Arc::new(AtomicUsize::new(0));
+    let count = reads.clone();
+    session.balance = Some(Balance::start(Duration::from_millis(5), move |_| {
+        count.fetch_add(1, Ordering::SeqCst);
+        Report::Ok { available: true, currency: "USD".into(), total: 7.25, granted: 0.0, topped_up: 7.25, updated_ms: 1 }
+    }));
+    let start_at = Instant::now();
+    while session.hud().quota.entries.iter().all(|e| e.id != "deepseek") {
+        assert!(start_at.elapsed() < Duration::from_secs(5), "the reading never reached the HUD");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert_eq!(session.hud().segments.last().map(String::as_str), Some("DeepSeek Saldo $7.25"));
+    // Stopping the session drops the reader: no reading after it, and the HUD no longer lists DeepSeek.
+    assert!(session.stop());
+    assert!(session.balance.is_none());
+    std::thread::sleep(Duration::from_millis(40));
+    let after = reads.load(Ordering::SeqCst);
+    std::thread::sleep(Duration::from_millis(60));
+    assert_eq!(reads.load(Ordering::SeqCst), after);
+    assert!(session.hud().quota.entries.iter().all(|e| e.id != "deepseek"));
+}

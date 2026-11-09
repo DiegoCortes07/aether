@@ -178,3 +178,22 @@ fn a_stale_build_adds_its_restart_hint_in_bold_amber_after_the_word() {
     let same = hud_model(WORD, &[], None, NOW).with_build(Some(&facts(Some("own"))), "own");
     assert!(!text(&bar(Some(&same), Stats::default(), 200)).contains('⚠'));
 }
+
+// ---------- T20f (S27): what is left in DeepSeek is part of the model the tick compares ----------
+
+#[test]
+fn a_balance_reading_changes_the_model_only_when_what_it_shows_changes() {
+    use crate::deepseek_balance::Report;
+    let left = |total: f64, updated_ms: u64| Report::Ok { available: true, currency: "USD".into(), total, granted: 0.0, topped_up: total, updated_ms };
+    let plain = hud_model(WORD, &[], None, NOW);
+    let with = |report: Option<&Report>| hud_model(WORD, &[], None, NOW).with_balance(report);
+    assert_eq!(with(None), plain, "no reading: the model is the one without DeepSeek");
+    assert_eq!(with(Some(&Report::NoKey)), plain, "no key: nothing to show");
+    assert_ne!(with(Some(&left(5.0, 1))), plain);
+    // The same amount read again later draws the same thing: no redraw. A cent less is a change.
+    assert_eq!(with(Some(&left(5.0, 1))), with(Some(&left(5.0, 99))));
+    assert_eq!(with(Some(&left(5.001, 1))), with(Some(&left(5.0, 1))), "both read $5.00");
+    assert_ne!(with(Some(&left(4.99, 1))), with(Some(&left(5.0, 1))));
+    assert_eq!(with(Some(&left(5.0, 1))).segments.last().map(String::as_str), Some("DeepSeek Saldo $5.00"));
+    assert_eq!(with(Some(&left(5.0, 1))).line(), HEAD, "the status row says nothing of money");
+}

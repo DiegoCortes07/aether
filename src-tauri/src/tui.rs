@@ -11,6 +11,8 @@
 //! `detail` (never prompt text, model.rs) is what every other line carries; a prompt's text is never shown.
 
 mod assistant;
+#[cfg(windows)]
+mod balance;
 mod card;
 mod chat;
 mod guard;

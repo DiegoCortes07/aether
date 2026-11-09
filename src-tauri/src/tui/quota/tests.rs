@@ -510,11 +510,142 @@ fn a_provider_without_windows_never_gets_a_bar_and_every_number_comes_from_the_i
 }
 
 #[test]
-fn nothing_is_shown_for_deepseek_balance_or_any_money() {
+fn without_a_balance_reading_nothing_is_shown_for_deepseek_or_any_money() {
+    // The plan usage never becomes money: DeepSeek and an amount appear only through `with_balance` (T20f).
     let mut rng = Rng(42);
     for _ in 0..300 {
         let (usage, claude) = random_usage(&mut rng);
         let all = text(&model(&usage, Some(&claude)), 80, 30).join("\n");
         assert!(!all.contains("DeepSeek") && !all.contains("Saldo") && !all.contains('$'), "{all}");
+    }
+}
+
+// ---------- T20f (S27): what is left in DeepSeek ----------
+
+use crate::deepseek_balance::Report;
+
+fn left(total: f64, currency: &str) -> Report {
+    Report::Ok { available: true, currency: currency.into(), total, granted: 1.0, topped_up: 2.0, updated_ms: NOW }
+}
+
+fn failed(reason: &str) -> Report {
+    Report::Error { reason: reason.into() }
+}
+
+/// The DeepSeek entry of a panel that has `report`, as its plain summary (`None`: DeepSeek is not listed).
+fn deepseek(report: Option<&Report>) -> Option<String> {
+    let q = model(&[], None).with_balance(report);
+    let at = q.entries.iter().position(|e| e.id == "deepseek")?;
+    assert_eq!(at, q.entries.len() - 1, "DeepSeek comes after the quota providers");
+    Some(q.segments()[at].clone())
+}
+
+#[test]
+fn deepseek_shows_what_is_left_in_the_desktops_words() {
+    // ui/app.js `money`: dollars with two decimals, four under a cent, zero as $0.00; any other currency after its amount.
+    assert_eq!(deepseek(Some(&left(12.345, "USD"))).as_deref(), Some("DeepSeek Saldo $12.35"));
+    assert_eq!(deepseek(Some(&left(0.0042, "USD"))).as_deref(), Some("DeepSeek Saldo $0.0042"));
+    assert_eq!(deepseek(Some(&left(0.0, "USD"))).as_deref(), Some("DeepSeek Saldo $0.00"));
+    assert_eq!(deepseek(Some(&left(85.2, "CNY"))).as_deref(), Some("DeepSeek Saldo 85.20 CNY"));
+    // `balanceText`: an account with nothing available says so.
+    let empty = Report::Ok { available: false, currency: "USD".into(), total: 0.0, granted: 0.0, topped_up: 0.0, updated_ms: NOW };
+    assert_eq!(deepseek(Some(&empty)).as_deref(), Some("DeepSeek Saldo sin saldo"));
+}
+
+#[test]
+fn a_failed_reading_gives_one_of_the_desktops_fixed_reasons_and_never_the_raw_word() {
+    // ui/app.js `WHY`.
+    for (reason, words) in [
+        ("unauthorized", "clave rechazada"),
+        ("network", "sin conexión"),
+        ("rate_limited", "demasiadas consultas"),
+        ("store", "credenciales no disponibles"),
+        ("unexpected", "respuesta inesperada"),
+        ("sk-whatever-a-server-sent", "respuesta inesperada"),
+        ("", "respuesta inesperada"),
+    ] {
+        assert_eq!(deepseek(Some(&failed(reason))), Some(format!("DeepSeek Saldo {words}")), "{reason:?}");
+    }
+}
+
+#[test]
+fn an_answer_that_is_not_an_amount_and_a_currency_code_is_never_printed() {
+    // The desktop's `validBalance`: a finite total and a currency of capital letters. Anything else is unexpected.
+    for report in [left(f64::NAN, "USD"), left(f64::INFINITY, "USD"), left(1.0, ""), left(1.0, "usd"), left(1.0, "US D"), left(1.0, "\u{1b}[31mUSD"), left(1.0, "TOOLONGCODE")] {
+        assert_eq!(deepseek(Some(&report)).as_deref(), Some("DeepSeek Saldo respuesta inesperada"), "{report:?}");
+    }
+}
+
+#[test]
+fn without_a_key_or_before_the_first_reading_deepseek_is_not_listed() {
+    // S13: nothing to say is not «$0.00». As on the desktop, the card exists only with a balance to show.
+    assert_eq!(deepseek(None), None);
+    assert_eq!(deepseek(Some(&Report::NoKey)), None);
+    assert_eq!(model(&[], None).with_balance(None), model(&[], None), "the panel is exactly the one without DeepSeek");
+}
+
+#[test]
+fn a_new_reading_replaces_the_one_before_it() {
+    let q = model(&[], None).with_balance(Some(&left(5.0, "USD"))).with_balance(Some(&left(4.5, "USD")));
+    assert_eq!(q.entries.iter().filter(|e| e.id == "deepseek").count(), 1);
+    assert_eq!(q.segments().last().map(String::as_str), Some("DeepSeek Saldo $4.50"));
+    // The key was removed: the entry goes with it.
+    assert_eq!(q.with_balance(Some(&Report::NoKey)), model(&[], None));
+}
+
+#[test]
+fn the_balance_is_a_row_under_its_provider_with_a_number_and_never_a_bar() {
+    let usage = [plan(Agent::Claude, vec![window("5 hours", Some(300), 50.0, None), window("Weekly", Some(10_080), 10.0, None)])];
+    let lines = model(&usage, None).with_balance(Some(&left(12.34, "USD"))).lines(60, 30);
+    let rows: Vec<String> = lines.iter().map(Line::to_string).collect();
+    let head = rows.iter().position(|r| r == "🐋 DeepSeek").unwrap_or_else(|| panic!("{rows:#?}"));
+    // «Saldo» sits in the label column of the batteries («5h», «Sem»), one cell in.
+    assert_eq!(rows[head + 1], " Saldo $12.34");
+    assert_eq!(head + 2, rows.len(), "the last provider of the panel");
+    let row = &lines[head + 1];
+    assert!(row.spans.iter().all(|s| s.style.bg != Some(theme::TRACK)), "no bar: money is not a share of a window");
+    let amount = row.spans.iter().find(|s| s.content == "$12.34").unwrap().style;
+    assert_eq!(amount, Style::new().fg(theme::EMERALD).add_modifier(Modifier::BOLD));
+    assert_eq!(lines[head].spans[0].style.fg, Some(theme::identity("deepseek").color), "its name wears its brand");
+    // Nothing left is ruby; a failed reading is amber.
+    let hue = |report: &Report, words: &str| {
+        let lines = model(&[], None).with_balance(Some(report)).lines(60, 30);
+        lines.iter().flat_map(|l| &l.spans).find(|s| s.content == words).unwrap_or_else(|| panic!("{words}")).style.fg
+    };
+    let empty = Report::Ok { available: false, currency: "USD".into(), total: 0.0, granted: 0.0, topped_up: 0.0, updated_ms: NOW };
+    assert_eq!(hue(&empty, "sin saldo"), Some(theme::RUBY));
+    assert_eq!(hue(&failed("network"), "sin conexión"), Some(theme::AMBER));
+}
+
+#[test]
+fn a_short_band_keeps_the_providers_with_a_reading_and_drops_sin_lectura_rows_first() {
+    // Claude and DeepSeek have readings; Codex and Antigravity do not. Three rows: one «sin lectura» row gives way,
+    // the last one, and DeepSeek stays.
+    let usage = [plan(Agent::Claude, vec![window("5 hours", Some(300), 42.0, None)])];
+    let q = model(&usage, None).with_balance(Some(&left(3.5, "USD")));
+    let rows = text(&q, 70, 3);
+    assert_eq!(rows.len(), 3);
+    assert!(rows[0].starts_with("✻ Claude 5h "), "{rows:#?}");
+    assert_eq!(rows[1], "⬡ Codex sin lectura");
+    assert_eq!(rows[2], "🐋 DeepSeek Saldo $3.50");
+    // Two rows: both «sin lectura» rows go.
+    let rows = text(&q, 70, 2);
+    assert_eq!(rows.len(), 2);
+    assert!(rows[0].starts_with("✻ Claude") && rows[1] == "🐋 DeepSeek Saldo $3.50", "{rows:#?}");
+    // Without DeepSeek nothing changes: the three providers are the three rows whatever the height, Claude first,
+    // «sin lectura» rows included (the panel shows the ones that fit).
+    for height in [1, 2, 3] {
+        let rows = text(&model(&usage, None), 70, height);
+        assert_eq!(rows.len(), 3, "height {height}");
+        assert_eq!(rows[1..], ["⬡ Codex sin lectura", "✦ Antigravity sin lectura"]);
+    }
+    let unread = text(&model(&[], None), 70, 1);
+    assert!(unread.len() == 3 && unread[0].starts_with("✻ Claude sin lectura"), "{unread:#?}");
+    for width in 1..80 {
+        for height in [1, 2, 3, 5, 12] {
+            for line in q.lines(width, height) {
+                assert!(line.width() <= width, "{width}x{height}: {line}");
+            }
+        }
     }
 }

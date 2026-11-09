@@ -1,4 +1,5 @@
-//! Quota panel (T17a, T19b; S23, S26, S13): the remaining quota of each provider in its own bordered box, one battery per window.
+//! Quota panel (T17a, T19b, T20f; S23, S26, S27, S13): the remaining quota of each provider in its own bordered box, one battery
+//! per window, and what is left in DeepSeek as an amount (`Quota::with_balance`; read by `tui/balance.rs`).
 //!
 //! The semantics are the desktop's `usageRow` (`ui/app.js:1278-1305`) over the quota agents Claude, Codex and Antigravity
 //! (`QUOTA_AGENTS`, `ui/app.js:13`; OpenCode and DeepSeek are not quota agents):
@@ -21,6 +22,7 @@
 //! too and, as a last resort, the text is cut with «…». A panel too short for the full layout (header, one row per
 //! window) falls back to one row per provider with all its windows side by side.
 use super::theme;
+use crate::deepseek_balance::Report;
 use crate::model::Agent;
 use crate::usage::{ClaudeUsageState, ClaudeUsageStatus, OauthState, PlanUsage, UsageWindow};
 use ratatui::style::{Color, Modifier, Style};
@@ -32,6 +34,8 @@ mod tests;
 pub(super) const TITLE: &str = "⚡ Cuotas";
 
 const SIN_LECTURA: &str = "sin lectura";
+/// The agent key of the one provider that reports money instead of windows.
+const DEEPSEEK: &str = "deepseek";
 /// Cells of a battery bar: as many as fit up to `BAR_MAX`; from `BAR_GOOD` the full words are kept beside it, and under
 /// `BAR_MIN` no bar is drawn.
 const BAR_MAX: usize = 16;
@@ -66,6 +70,84 @@ pub(super) enum Body {
     Windows(Vec<Battery>),
     /// No windows: «sin lectura», with the reason when the desktop gives one (Claude only).
     Missing { reason: Option<String> },
+    /// Money left, not a share of a window (DeepSeek): a number and never a bar.
+    Balance(Balance),
+}
+
+/// What is left in a prepaid account, in the desktop's words (`ui/app.js` `balanceText`, `money`, `WHY`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum Balance {
+    /// The amount as the desktop writes it: `$12.34`, `$0.0042`, `85.20 CNY`.
+    Left(String),
+    /// The account says it has nothing available: «sin saldo».
+    Empty,
+    /// It could not be read: one of the desktop's fixed reasons, never the raw reason word.
+    Unreadable(&'static str),
+}
+
+const BALANCE_LABEL: &str = "Saldo";
+const NO_BALANCE: &str = "sin saldo";
+
+impl Balance {
+    /// `None` when there is nothing to show: no key is stored, which is not a state of the account.
+    fn of(report: &Report) -> Option<Self> {
+        match report {
+            Report::NoKey => None,
+            Report::Error { reason } => Some(Balance::Unreadable(why(reason))),
+            Report::Ok { available, currency, total, .. } => {
+                // The desktop's `validBalance`: a finite amount and a currency code of capital letters.
+                let valid = total.is_finite() && (1..=8).contains(&currency.len()) && currency.bytes().all(|b| b.is_ascii_uppercase());
+                Some(match (valid, available) {
+                    (false, _) => Balance::Unreadable(why("unexpected")),
+                    (true, false) => Balance::Empty,
+                    (true, true) => Balance::Left(money(*total, currency)),
+                })
+            }
+        }
+    }
+
+    fn text(&self) -> &str {
+        match self {
+            Balance::Left(amount) => amount,
+            Balance::Empty => NO_BALANCE,
+            Balance::Unreadable(why) => why,
+        }
+    }
+
+    /// Emerald for money left, ruby for none, amber for a reading that failed.
+    fn style(&self) -> Style {
+        let accent = match self {
+            Balance::Left(_) => theme::EMERALD,
+            Balance::Empty => theme::RUBY,
+            Balance::Unreadable(_) => theme::AMBER,
+        };
+        Style::new().fg(accent).add_modifier(Modifier::BOLD)
+    }
+
+    /// `Saldo $12.34`, the label held to `label` cells.
+    fn spans(&self, label: usize) -> Vec<Span<'static>> {
+        vec![Span::styled(pad(BALANCE_LABEL, label), Style::new().fg(theme::NEUTRAL)), Span::raw(" "), Span::styled(self.text().to_owned(), self.style())]
+    }
+}
+
+/// Why a balance could not be read, in the desktop's words (`WHY`); any other reason is «respuesta inesperada».
+fn why(reason: &str) -> &'static str {
+    match reason {
+        "unauthorized" => "clave rechazada",
+        "network" => "sin conexión",
+        "rate_limited" => "demasiadas consultas",
+        "store" => "credenciales no disponibles",
+        _ => "respuesta inesperada",
+    }
+}
+
+/// The desktop's `money`: dollars with two decimals (four under a cent), any other currency after its amount.
+fn money(total: f64, currency: &str) -> String {
+    match currency {
+        "USD" if total == 0.0 || total >= 0.01 => format!("${total:.2}"),
+        "USD" => format!("${total:.4}"),
+        _ => format!("{total:.2} {currency}"),
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -105,14 +187,26 @@ impl Quota {
                 Body::Windows(b) => format!("{} {}", e.name, b.iter().map(|b| format!("{} {}", b.label, b.text(true))).collect::<Vec<_>>().join(" · ")),
                 Body::Missing { reason: Some(r) } => format!("{} {SIN_LECTURA} ({r})", e.name),
                 Body::Missing { reason: None } => format!("{} {SIN_LECTURA}", e.name),
+                Body::Balance(b) => format!("{} {BALANCE_LABEL} {}", e.name, b.text()),
             })
             .collect()
+    }
+
+    /// The same panel with what is left in DeepSeek as its last provider (T20f, S27), replacing an earlier reading.
+    /// DeepSeek is listed only while there is something to say, as on the desktop: an amount, «sin saldo» or why the
+    /// reading failed. With no key stored, or before the first reading, it is absent, never an invented number (S13).
+    pub(super) fn with_balance(mut self, report: Option<&Report>) -> Self {
+        self.entries.retain(|e| e.id != DEEPSEEK);
+        if let Some(balance) = report.and_then(Balance::of) {
+            self.entries.push(Entry { id: DEEPSEEK, name: "DeepSeek", plan: None, body: Body::Balance(balance) });
+        }
+        self
     }
 
     fn batteries(&self) -> impl Iterator<Item = &Battery> {
         self.entries.iter().flat_map(|e| match &e.body {
             Body::Windows(batteries) => batteries.as_slice(),
-            Body::Missing { .. } => &[],
+            Body::Missing { .. } | Body::Balance(_) => &[],
         })
     }
 
@@ -153,7 +247,18 @@ impl Quota {
             }
             return out;
         }
-        self.entries.iter().map(|e| e.compact(width)).collect()
+        // One row per provider. With DeepSeek listed there is one provider more than the band was sized for: a band too
+        // short for all of them then keeps the ones with a reading, and the «sin lectura» rows give way first, from the
+        // last one. Without DeepSeek the rows are exactly the three providers, as they always were.
+        let mut rows: Vec<&Entry> = self.entries.iter().collect();
+        let listed_balance = rows.iter().any(|e| matches!(e.body, Body::Balance(_)));
+        while listed_balance && rows.len() > height.max(1) {
+            match rows.iter().rposition(|e| matches!(e.body, Body::Missing { .. })) {
+                Some(at) => drop(rows.remove(at)),
+                None => break,
+            }
+        }
+        rows.into_iter().map(|e| e.compact(width)).collect()
     }
 }
 
@@ -389,6 +494,12 @@ impl Entry {
                     lines.push(Line::styled(format!(" {}", clip(&text, width.saturating_sub(1))), Style::new().fg(theme::MUTED)));
                 }
             }
+            Body::Balance(balance) => {
+                // In the batteries' label column, so «Saldo» lines up with «5h» and «Sem».
+                let mut spans = vec![Span::raw(" ")];
+                spans.extend(balance.spans(columns.label.max(cells(BALANCE_LABEL))));
+                lines.push(clip_line(spans, width));
+            }
         }
         lines
     }
@@ -403,6 +514,12 @@ impl Entry {
                 let mut spans = head;
                 let tail = reason.as_ref().map(|r| format!(" ({r})")).unwrap_or_default();
                 spans.push(Span::styled(format!(" {SIN_LECTURA}{tail}"), Style::new().fg(theme::MUTED)));
+                return clip_line(spans, width);
+            }
+            Body::Balance(balance) => {
+                let mut spans = head;
+                spans.push(Span::raw(" "));
+                spans.extend(balance.spans(cells(BALANCE_LABEL)));
                 return clip_line(spans, width);
             }
         };

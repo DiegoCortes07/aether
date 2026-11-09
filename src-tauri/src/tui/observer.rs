@@ -1,7 +1,9 @@
 //! The terminal as an observer CLIENT (T8a, S1/S4): it launches or joins the shared observer exactly
 //! like the desktop does, then mirrors it into local stores. It never captures, never holds the
 //! ownership guard, opens no Memory, runs no notifier/verification/away log and has no local usage
-//! producers (decision L128): everything on screen comes through the observer's protocol.
+//! producers (decision L128): everything on screen comes through the observer's protocol. The one exception is
+//! what is left in DeepSeek (T20f, S27), which the observer does not carry: the real session reads it itself
+//! (`balance`), as the desktop does.
 //!
 //! `start` calls the launcher ONLY and maps its answer to the launch field (`Running` → launched,
 //! `AlreadyRunning` → joined, `Failed(reason)` → fallback with that very reason). It never calls
@@ -25,6 +27,7 @@
 //! `Drop` does the same, so no worker writes after the session is gone.
 use crate::collector::{self, Sink};
 use crate::model::AgentEvent;
+use super::balance::Balance;
 use super::hud::{hud_model, HudModel};
 use super::radar::Coverage;
 use super::{FeedKey, Mirror};
@@ -82,13 +85,17 @@ pub(super) struct Session {
     launch: Option<Launch>,
     mirror: Option<Client>,
     usage_mirror: Option<UsageMirror>,
+    /// The reader of what is left in DeepSeek (T20f). Only the real session has one: `start` never reads a credential.
+    balance: Option<Balance>,
     /// Result of the last `stop`, so a second call answers the same.
     clean: bool,
 }
 
 /// The real session for `root`: the real launcher.
 pub(super) fn start_real(root: &DataRoot) -> Session {
-    start(root, startup::launch_real)
+    let mut session = start(root, startup::launch_real);
+    session.balance = Some(Balance::system());
+    session
 }
 
 /// What the launcher's answer means for this client. The terminal NEVER asks `startup::decide` and
@@ -126,7 +133,7 @@ pub(super) fn start(root: &DataRoot, launcher: impl FnOnce(&DataRoot) -> LaunchR
     let on_facts = Arc::new(move |observed| *facts_slot.lock().unwrap_or_else(PoisonError::into_inner) = Some(observed));
     let usage_mirror = startup::start_usage_mirror(root, usage_sink, usage.clone(), on_status, on_facts);
 
-    Session { events, usage, claude, facts, report, launch, mirror: Some(mirror), usage_mirror: Some(usage_mirror), clean: true }
+    Session { events, usage, claude, facts, report, launch, mirror: Some(mirror), usage_mirror: Some(usage_mirror), balance: None, clean: true }
 }
 
 fn read<T: Clone>(slot: &Mutex<T>) -> T {
@@ -183,12 +190,15 @@ impl Session {
             Err(_) => UNKNOWN.to_string(),
         };
         let facts = read(&self.facts);
-        hud_model(&word, &self.usage.all(), Some(&read(&self.claude)), now).with_build(facts.as_ref(), BUILD_ID)
+        let balance = self.balance.as_ref().and_then(Balance::report);
+        hud_model(&word, &self.usage.all(), Some(&read(&self.claude)), now).with_build(facts.as_ref(), BUILD_ID).with_balance(balance.as_ref())
     }
 
     /// Signals both workers, then joins both (bounded, see the module docs). True when neither had died of
     /// a panic. Idempotent: a second call joins nothing and answers the same.
     pub(super) fn stop(&mut self) -> bool {
+        // The balance reader is not joined (see `balance`): dropping it ends it, and it never writes to the terminal.
+        self.balance = None;
         if let Some(mirror) = &self.mirror { mirror.stop(); }
         if let Some(usage) = &self.usage_mirror { usage.stop(); }
         let mirror_ok = self.mirror.take().is_none_or(|m| m.join().is_ok());
