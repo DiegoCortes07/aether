@@ -159,3 +159,50 @@ test('the Pi live panel says there is no live source in client mode and keeps it
   late.listeners['observer://status']({ payload: OWNER });
   assert.match(late.live.textContent, /cobertura desconocida/);
 });
+
+// ---- how this window came to own (or not own) the capture: the `launch` field ----
+const launch = (outcome, reason = null) => ({ outcome, reason });
+const owner = (l) => ({ ...OWNER, launch: l });
+const FALLBACK_LINE = 'No se pudo iniciar el observador compartido; esta ventana captura por su cuenta y la observación se detiene al cerrarla.';
+
+test('owner that fell back to in-process capture shows a warning with the reason', async () => {
+  const reasons = { spawnFailed: 'Motivo: no se pudo lanzar el proceso', exitedEarly: 'Motivo: el observador terminó al iniciar', notReady: 'Motivo: el observador no respondió a tiempo' };
+  for (const [reason, line] of Object.entries(reasons)) {
+    const app = await boot(owner(launch('fallback', reason))); await settle();
+    assert.equal(badge(app).hidden, false, reason);
+    assert.equal(text(badge(app)), 'Captura local (sin observador)');
+    assert.ok(badge(app).classList.contains('hud-warn'), 'warns');
+    assert.deepEqual(title(app).split('\n'), [FALLBACK_LINE, line]);
+  }
+  const raw = 'C:\secret\<b>weird</b>';
+  const odd = await boot(owner(launch('fallback', raw))); await settle();
+  assert.deepEqual(title(odd).split('\n'), [FALLBACK_LINE, 'Motivo: desconocido']);
+  assert.ok(!(text(badge(odd)) + title(odd)).includes('secret'));
+});
+
+test('owner with the shared observer disabled shows a neutral chip', async () => {
+  const app = await boot(owner(launch('disabled'))); await settle();
+  assert.equal(badge(app).hidden, false);
+  assert.equal(text(badge(app)), 'Captura local');
+  assert.equal(title(app), 'La observación compartida está desactivada (AGENT_RADAR_OBSERVER=inprocess).');
+  assert.ok(!badge(app).classList.contains('hud-warn'));
+});
+
+test('owner with no launch, launched, joined or an unknown outcome stays hidden', async () => {
+  for (const l of [null, undefined, launch('launched'), launch('joined'), launch('weird')]) {
+    const app = await boot(owner(l)); await settle();
+    assert.equal(badge(app).hidden, true, JSON.stringify(l));
+    assert.ok(!badge(app).classList.contains('hud-warn'));
+  }
+});
+
+test('a client adds a title line for how the observer came to run', async () => {
+  const lineFor = async (l) => { const app = await boot(client({}, { launch: l })); await settle(); assert.equal(text(badge(app)), 'Observador conectado'); return { t: title(app), app }; };
+  assert.ok((await lineFor(launch('launched'))).t.includes('Observador iniciado por esta ventana'));
+  assert.ok((await lineFor(launch('joined'))).t.includes('Observador ya en ejecución'));
+  assert.ok((await lineFor(launch('fallback', 'notReady'))).t.includes('El observador no respondió al iniciar.'));
+  for (const l of [null, launch('fallback', 'spawnFailed'), launch('disabled'), launch('weird', 'weird')]) {
+    const { t } = await lineFor(l);
+    assert.ok(!/iniciado|ya en ejecución|no respondió al iniciar|weird/.test(t), t);
+  }
+});

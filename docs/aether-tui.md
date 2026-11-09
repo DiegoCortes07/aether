@@ -1006,6 +1006,19 @@ observador", "Fallos de escritura del observador" (also paints the chip with the
 actualizar", and (A2) "Datos del observador posiblemente desactualizados" when observer facts exist but the link is not
 live and recent.
 
+**Launch outcome (T6c5c2).** `launch` says how this window came to its role. In `owner` mode the chip stays hidden unless
+the shared observer could not start or is switched off:
+
+| mode + `launch` | Chip | Title |
+|---|---|---|
+| owner + `fallback` | Captura local (sin observador), warning colour | the shared observer could not start, this window captures alone and observation stops when it closes; plus "Motivo: no se pudo lanzar el proceso" (`spawnFailed`) / "el observador terminó al iniciar" (`exitedEarly`) / "el observador no respondió a tiempo" (`notReady`) / "desconocido" |
+| owner + `disabled` | Captura local, neutral | La observación compartida está desactivada (AGENT_RADAR_OBSERVER=inprocess). |
+| owner + `null` / `launched` / `joined` / unknown | hidden | — |
+| client + `launched` / `joined` | unchanged | adds "Observador iniciado por esta ventana" / "Observador ya en ejecución" |
+| client + `fallback` with `notReady` | unchanged | adds "El observador no respondió al iniciar." |
+
+Unknown outcome or reason words never reach the DOM. "Estado desconocido" remains only for an unknown `mode`.
+
 **Data flow.** `observer_status` is invoked once at start and on `observer://status`; in client mode it is invoked again
 every 10 s (an answer that raced a pushed event is dropped). The age and the 15 s threshold are re-evaluated by the
 500 ms interval (`drawObserver`), without asking the backend. `radar://events-reset` calls the UI's local reset only,

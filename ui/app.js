@@ -2613,16 +2613,30 @@
   };
   const OBSERVER_ENDED = { stopped: 'Observación detenida', panicked: 'Observación caída' };
   const OBSERVER_GAP_CAUSE = { retentionLoss: 'pérdida de retención', epochMismatch: 'el observador se reinició', futureCursor: 'cursor adelantado' };
+  const OBSERVER_LAUNCH_REASON = { spawnFailed: 'no se pudo lanzar el proceso', exitedEarly: 'el observador terminó al iniciar', notReady: 'el observador no respondió a tiempo' };
   const OBSERVER_UNKNOWN = 'Estado desconocido';
   let observerView = null, observerEvents = 0;
   const observerCount = (v) => (typeof v === 'number' && Number.isFinite(v) && v > 0 ? Math.floor(v) : 0);
   /** What the badge says for a view: { text, lines, warn }, or null when there is nothing to show (owner, or no answer). */
   function observerBadge(view, nowMs) {
-    if (!view || typeof view !== 'object' || view.mode === 'owner') return null;
+    if (!view || typeof view !== 'object') return null;
+    const launch = view.launch && typeof view.launch === 'object' ? view.launch : {};
+    if (view.mode === 'owner') {
+      // Plain owner is quiet. An owner that is only here because the shared observer could not start (or was switched off) says so.
+      if (launch.outcome === 'fallback') {
+        const why = Object.hasOwn(OBSERVER_LAUNCH_REASON, launch.reason) ? OBSERVER_LAUNCH_REASON[launch.reason] : 'desconocido';
+        return { text: 'Captura local (sin observador)', warn: true, lines: ['No se pudo iniciar el observador compartido; esta ventana captura por su cuenta y la observación se detiene al cerrarla.', `Motivo: ${why}`] };
+      }
+      if (launch.outcome === 'disabled') return { text: 'Captura local', warn: false, lines: ['La observación compartida está desactivada (AGENT_RADAR_OBSERVER=inprocess).'] };
+      return null;
+    }
     if (view.mode === 'unguarded') return { text: 'Captura sin propietario', lines: ['Sin guardia de captura: no se pudo reclamar la propiedad.'], warn: false };
     if (view.mode !== 'client') return { text: OBSERVER_UNKNOWN, lines: [], warn: false };
     const m = view.mirror && typeof view.mirror === 'object' ? view.mirror : { status: 'notConnected' };
     const lines = ['Este proceso refleja al observador de otra instancia.'];
+    if (launch.outcome === 'launched') lines.push('Observador iniciado por esta ventana');
+    else if (launch.outcome === 'joined') lines.push('Observador ya en ejecución');
+    else if (launch.outcome === 'fallback' && launch.reason === 'notReady') lines.push('El observador no respondió al iniciar.');
     const lastOk = typeof m.lastOkAtMs === 'number' && Number.isFinite(m.lastOkAtMs) ? m.lastOkAtMs : null;
     const ageMs = lastOk == null ? null : Math.max(0, nowMs - lastOk);
     const stale = !m.endedReason && (m.status === 'live' || m.status === 'gap') && ageMs != null && ageMs > OBSERVER_STALE_MS;
