@@ -46,6 +46,8 @@ mod tests;
 
 pub(super) use panel::{Panel, Submit, QUIT_WAIT};
 #[cfg(test)]
+pub(super) use panel::Engine;
+#[cfg(test)]
 use super::assistant;
 
 /// Most entries kept in memory.

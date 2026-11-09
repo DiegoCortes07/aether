@@ -33,6 +33,8 @@ mod root;
 #[cfg(all(test, windows))]
 mod e2e;
 #[cfg(test)]
+mod preview;
+#[cfg(test)]
 mod tests;
 
 use crate::model::AgentEvent;
