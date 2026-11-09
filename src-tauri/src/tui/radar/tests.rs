@@ -408,11 +408,11 @@ fn the_styled_row_is_the_line_with_icon_and_state_glyph_added() {
     let r = radar(&events, NOW, Coverage::Live);
     let top = &r.rows[0];
     assert_eq!(top.line(), "claude · agent-radar · ejecutando herramienta · 2 min · 1 herramienta abierta");
-    assert_eq!(plain(&top.spans(false)), "  ✳ claude · agent-radar · ⚙ ejecutando herramienta · 2 min · 1 herramienta abierta");
-    assert_eq!(plain(&top.spans(true)), "> ✳ claude · agent-radar · ⚙ ejecutando herramienta · 2 min · 1 herramienta abierta");
+    assert_eq!(plain(&top.spans(false)), "  ✻ claude · agent-radar · ⚙ ejecutando herramienta · 2 min · 1 herramienta abierta");
+    assert_eq!(plain(&top.spans(true)), "> ✻ claude · agent-radar · ⚙ ejecutando herramienta · 2 min · 1 herramienta abierta");
     let sub = &r.rows[1];
     assert_eq!(sub.line(), "  claude · agent-radar · trabajando · <1 min");
-    assert_eq!(plain(&sub.spans(false)), "    ✳ claude · agent-radar · ● trabajando · <1 min");
+    assert_eq!(plain(&sub.spans(false)), "    ✻ claude · agent-radar · ● trabajando · <1 min");
 }
 
 #[test]

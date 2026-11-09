@@ -292,7 +292,7 @@ fn the_hud_shows_the_observer_word_and_the_quota_panel_the_providers_without_rea
     assert!(rows[1].contains("Radar") && rows[1].contains("Cuotas"), "the HUD takes exactly one row\n{text}");
     // The quota panel: its own box on the right of the radar, one block per provider, Claude with its reason (S13, S23).
     let panel = text.lines().skip(2).map(|l| l.chars().skip(82).collect::<String>()).collect::<Vec<_>>().join("\n");
-    for line in ["✳ Claude", "(Esperando la línea de estado)", "⬡ Codex", "✦ Antigravity"] {
+    for line in ["✻ Claude", "(Esperando la línea de estado)", "⬡ Codex", "✦ Antigravity"] {
         assert!(panel.contains(line), "{line}\n{text}");
     }
     assert_eq!(panel.matches(SIN_LECTURA).count(), 3, "one per provider\n{text}");
@@ -314,7 +314,7 @@ fn the_quota_panel_draws_batteries_that_never_wrap_in_a_narrow_box() {
     let buf = terminal.backend().buffer();
     let row = |y: u16| (68..100).map(|x| buf[(x, y)].symbol()).collect::<String>();
     assert!(row(1).starts_with("╭ ⚡") && row(1).contains("Cuotas") && row(1).ends_with("╮"), "{}", row(1));
-    assert_eq!(row(2), "│✳ Claude                      │");
+    assert_eq!(row(2), "│✻ Claude                      │");
     assert_eq!(row(3), "│ 5h  ████▋       58%  ↻ 2h 05m│");
     assert_eq!(row(4), "│ Sem ██████████▌  5%  ↻ 3d 11h│");
     assert!(!text.contains("reinicia en"), "no room for the words of the reset time in 30 cells\n{text}");
@@ -455,8 +455,8 @@ mod board_tests {
         assert!(board.sync(Some(feed(two_sessions(), 3, Coverage::Live)), NOW));
         let text = drawn_board(&board, 260, 30);
         assert!(text.contains("▼ one (1 activo)") && text.contains("▼ two (1 activo)"), "{text}");
-        assert!(text.contains("❯   ✳ claude · ⚙ ejecutando herramienta"), "{text}");
-        assert!(text.contains("✳ claude · ● trabajando · 1 min"), "{text}");
+        assert!(text.contains("❯   ✻ claude · ⚙ ejecutando herramienta"), "{text}");
+        assert!(text.contains("✻ claude · ● trabajando · 1 min"), "{text}");
         assert!(text.contains("proyecto: one"), "{text}");
         assert!(!text.contains("datos posiblemente incompletos"), "{text}");
     }
@@ -498,7 +498,7 @@ mod board_tests {
         // 10 s later the ages are rebuilt from the cached events; only a changed text counts as a change.
         assert!(!board.sync(Some(quiet(3, Coverage::Live)), NOW + 10_000), "<1 min stays <1 min");
         assert!(board.sync(Some(quiet(3, Coverage::Live)), NOW + 60_000), "the radar row now reads 1 min");
-        assert!(drawn_board(&board, 260, 30).contains("✳ claude · ⚙ ejecutando herramienta · 1 min"));
+        assert!(drawn_board(&board, 260, 30).contains("✻ claude · ⚙ ejecutando herramienta · 1 min"));
     }
 
     #[test]
@@ -599,7 +599,7 @@ mod board_tests {
             board.act(&Action::Move(keys::Dir::Down), NOW);
         }
         let text = drawn_board(&board, 260, 14);
-        let selected: Vec<&str> = text.lines().filter(|l| l.contains("❯   ✳ claude")).collect();
+        let selected: Vec<&str> = text.lines().filter(|l| l.contains("❯   ✻ claude")).collect();
         assert_eq!(selected.len(), 1, "{text}");
     }
 
@@ -625,7 +625,7 @@ mod board_tests {
         let board = two_projects();
         assert_eq!(
             lines_of(&board),
-            vec!["▼ one (1 activo)", "  ✳ claude · ⚙ ejecutando herramienta · <1 min · 1 herramienta abierta", "▼ two (1 activo)", "  ✳ claude · ● trabajando · 1 min"]
+            vec!["▼ one (1 activo)", "  ✻ claude · ⚙ ejecutando herramienta · <1 min · 1 herramienta abierta", "▼ two (1 activo)", "  ✻ claude · ● trabajando · 1 min"]
         );
         assert_eq!(board.content().unwrap().selected, Some(1));
         assert!(board.content().unwrap().detail.iter().any(|l| l == "agente: claude"), "the detail follows the selected session");
@@ -637,7 +637,7 @@ mod board_tests {
         board.act(&Action::Move(keys::Dir::Up), NOW);
         assert_eq!(selected_text(&board), "▼ one (1 activo)");
         assert!(board.act(&Action::ToggleGroup, NOW));
-        assert_eq!(lines_of(&board), vec!["▶ one (1 activo)", "▼ two (1 activo)", "  ✳ claude · ● trabajando · 1 min"]);
+        assert_eq!(lines_of(&board), vec!["▶ one (1 activo)", "▼ two (1 activo)", "  ✻ claude · ● trabajando · 1 min"]);
         assert_eq!(selected_text(&board), "▶ one (1 activo)");
         assert!(board.act(&Action::ToggleGroup, NOW));
         assert_eq!(lines_of(&board).len(), 4);
@@ -662,7 +662,7 @@ mod board_tests {
         assert_eq!(lines_of(&board).len(), 4, "Enter on a session does not fold anything");
         board.act(&Action::Move(keys::Dir::Up), NOW); // header two
         assert!(board.act(&Action::Select, NOW));
-        assert_eq!(lines_of(&board), vec!["▼ one (1 activo)", "  ✳ claude · ⚙ ejecutando herramienta · <1 min · 1 herramienta abierta", "▶ two (1 activo)"]);
+        assert_eq!(lines_of(&board), vec!["▼ one (1 activo)", "  ✻ claude · ⚙ ejecutando herramienta · <1 min · 1 herramienta abierta", "▶ two (1 activo)"]);
         assert!(board.content().unwrap().detail.iter().any(|l| l == "proyecto: two"), "the header's summary");
     }
 
@@ -681,7 +681,7 @@ mod board_tests {
         let mut board = two_projects();
         board.act(&Action::Move(keys::Dir::Down), NOW);
         board.act(&Action::Move(keys::Dir::Down), NOW); // beta
-        assert_eq!(selected_text(&board), "  ✳ claude · ● trabajando · 1 min");
+        assert_eq!(selected_text(&board), "  ✻ claude · ● trabajando · 1 min");
         // A newer project appears above everything: beta keeps the selection although its index moved.
         let mut more = two_sessions();
         let mut g = ev("gamma", Kind::Prompt, NOW - 1_000);
@@ -690,7 +690,7 @@ mod board_tests {
         board.sync(Some(feed(more, 4, Coverage::Live)), NOW);
         assert_eq!(lines_of(&board)[0], "▼ three (1 activo)");
         assert_eq!(board.content().unwrap().selected, Some(5));
-        assert_eq!(selected_text(&board), "  ✳ claude · ● trabajando · 1 min");
+        assert_eq!(selected_text(&board), "  ✻ claude · ● trabajando · 1 min");
         // Collapsing another group does not move it off its session either.
         board.act(&Action::Move(keys::Dir::Up), NOW);
         board.act(&Action::Move(keys::Dir::Up), NOW);
@@ -762,7 +762,7 @@ mod board_tests {
         let script = vec![Some(press(KeyCode::Char('j'))), Some(press(KeyCode::Char('j'))), Some(press(KeyCode::Enter)), Some(ctrl_c())];
         let (draws, text) = run_with(script, mirrors, &mut seen);
         assert_eq!(draws, 4);
-        assert!(text.contains("❯   ✳ claude · ● trabajando"), "j j moved past the header of two to its session\n{text}");
+        assert!(text.contains("❯   ✻ claude · ● trabajando"), "j j moved past the header of two to its session\n{text}");
         assert!(text.contains("proyecto: two"), "{text}");
         assert_eq!(seen[0], None, "the first ask carries no token");
     }
@@ -789,7 +789,7 @@ mod board_tests {
         script.push(Some(press(KeyCode::Down)));
         script.push(Some(ctrl_c()));
         let (_, text) = run_with(script, mirrors, &mut seen);
-        assert!(text.contains("❯   ✳ claude · ⚙ ejecutando herramienta"), "the first session is still selected\n{text}");
+        assert!(text.contains("❯   ✻ claude · ⚙ ejecutando herramienta"), "the first session is still selected\n{text}");
         assert!(text.contains("❯ jjkk"), "the keys were typed\n{text}");
     }
 
@@ -836,8 +836,8 @@ mod board_tests {
     #[test]
     fn a_click_on_a_session_row_selects_it_and_never_folds() {
         let mut seen = Vec::new();
-        // The second `✳ claude` row is project two's session.
-        let (_, text) = run_with(vec![left_click(spot("✳ claude", 1)), Some(ctrl_c())], one_board(), &mut seen);
+        // The second `✻ claude` row is project two's session.
+        let (_, text) = run_with(vec![left_click(spot("✻ claude", 1)), Some(ctrl_c())], one_board(), &mut seen);
         assert!(text.contains("proyecto: two"), "the detail follows the clicked session\n{text}");
         assert!(text.contains("▼ one (1 activo)") && text.contains("▼ two (1 activo)"), "nothing folded\n{text}");
     }
@@ -848,7 +848,7 @@ mod board_tests {
         let script = vec![left_click((200, 20)), Some(press(KeyCode::Char('q'))), Some(press(KeyCode::Char('j'))), Some(ctrl_c())];
         let (_, text) = run_with(script, one_board(), &mut seen);
         assert!(text.contains("❯ qj"), "the click focused the input; nothing was injected by it\n{text}");
-        assert!(text.contains("❯   ✳ claude · ⚙ ejecutando herramienta"), "j was typed, the selection stayed\n{text}");
+        assert!(text.contains("❯   ✻ claude · ⚙ ejecutando herramienta"), "j was typed, the selection stayed\n{text}");
     }
 
     #[test]
@@ -1100,7 +1100,7 @@ mod visual {
         // The icon sits right before the name, in the same colour.
         let rose = cells(&buf, p.radar, "🌹");
         assert_eq!(rose[0].fg, ROSE);
-        let star = cells(&buf, p.radar, "✳");
+        let star = cells(&buf, p.radar, "✻");
         assert_eq!(star[0].fg, TERRACOTTA);
     }
 
@@ -1205,7 +1205,11 @@ mod visual {
         let cyan = (theme::CYAN, theme::CYAN);
         let lavender = (theme::FOCUS, theme::FOCUS);
         for (state, radar, aether) in [(State::default(), cyan, rest), (typing, rest, lavender)] {
-            let p = panels(120, 40);
+            // While typing, the chat layout is on screen (T20c): AETHER is the tall column.
+            let p = match layout::layout_for(Rect::new(0, 0, 120, 40), chatting(&state)) {
+                Screen::Panels(p) => p,
+                other => panic!("{other:?}"),
+            };
             let buf = buffer(120, 40, &state, &board_of(vec![]), &Picker::default());
             for (title, area, (border, name)) in [("Radar", p.radar, radar), ("Cuotas", p.quota, rest), ("Detalle", p.detail, rest), ("✦ AETHER", p.aether, aether)] {
                 let (r, b) = (area.x + area.width - 1, area.y + area.height - 1);

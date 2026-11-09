@@ -4,7 +4,7 @@ use super::*;
 fn every_agent_key_has_its_exact_icon_and_brand_colour() {
     let table: [(&str, &str, Color); 11] = [
         ("gentle-shell", "🌹", Color::Rgb(255, 46, 136)),
-        ("claude", "✳", Color::Rgb(244, 140, 95)),
+        ("claude", "✻", Color::Rgb(244, 140, 95)),
         ("agy", "✦", Color::Rgb(188, 150, 255)),
         ("gemini", "✦", Color::Rgb(188, 150, 255)),
         ("codex", "⬡", Color::Rgb(66, 214, 166)),
@@ -24,7 +24,7 @@ fn every_agent_key_has_its_exact_icon_and_brand_colour() {
 fn the_identity_of_a_session_is_its_source_when_gentle_shell_else_its_agent() {
     // ui/app.js identityHue (:295): source gentle-shell wins over the agent hue; any other source keeps the agent.
     assert_eq!(identity_of("claude", Some("gentle-shell")).icon, "🌹");
-    assert_eq!(identity_of("claude", None).icon, "✳");
+    assert_eq!(identity_of("claude", None).icon, "✻");
     assert_eq!(identity_of("agy", Some("Antigravity CLI")).icon, "✦");
     assert_eq!(identity_of("deepseek", Some("other")).icon, "🐋");
     assert_eq!(identity_of("", None).icon, "🤖");
@@ -141,7 +141,7 @@ fn the_provider_tag_is_the_real_model_in_the_providers_brand() {
     // SessionRow.agent of a Gentle Shell session is already the provider family (pi_session::agent_for_provider)
     // and SessionRow.model the model it reported; the tag only names them.
     let table = [
-        ("claude", Some("claude-opus-5-5"), "✳", Color::Rgb(244, 140, 95), "claude-opus-5-5"),
+        ("claude", Some("claude-opus-5-5"), "✻", Color::Rgb(244, 140, 95), "claude-opus-5-5"),
         ("codex", Some("gpt-5.5"), "⬡", Color::Rgb(66, 214, 166), "gpt-5.5"),
         ("agy", Some("gemini-3-pro"), "✦", Color::Rgb(188, 150, 255), "gemini-3-pro"),
         ("deepseek", Some("deepseek-v4"), "🐋", Color::Rgb(77, 107, 254), "deepseek-v4"),
@@ -164,4 +164,17 @@ fn an_unknown_provider_wears_the_unknown_identity() {
     assert_eq!(provider_tag("", Some("mystery-1")), (robot, "mystery-1".to_string()));
     assert_eq!(provider_tag("something-new", None), (robot, "something-new".to_string()));
     assert_eq!(provider_tag("", None), (robot, "desconocido".to_string()));
+}
+
+#[test]
+fn the_claude_icon_is_a_text_glyph_that_no_console_swaps_for_an_emoji() {
+    // S27: U+2733, U+2734 and U+2747 have an emoji form, which Windows Terminal draws as a green tile whatever the colour
+    // asked. U+273B (the teardrop-spoked asterisk) has none, so it wears the terracotta of the brand.
+    let icon = identity("claude").icon;
+    assert_eq!(icon, "\u{273B}");
+    for emoji in ['\u{2733}', '\u{2734}', '\u{2747}', '\u{FE0F}'] {
+        assert!(!icon.contains(emoji), "{emoji:?}");
+    }
+    assert_eq!(identity_of("claude", None).icon, icon);
+    assert_eq!(provider_tag("claude", Some("claude-opus-5-5")).0.icon, icon, "the provider tag of a Gentle Shell session too");
 }

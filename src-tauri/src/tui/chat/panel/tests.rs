@@ -25,7 +25,6 @@ struct Fake {
     release: Sender<Result<(), String>>,
     /// `cancel` ends the held turn with this error, like the real engine whose provider notices the stop flag.
     cancel_ends_turn: bool,
-    history: Vec<AetherTurn>,
 }
 
 impl Engine for Fake {
@@ -39,9 +38,6 @@ impl Engine for Fake {
             let _ = self.release.send(Err("turno cancelado".into()));
         }
     }
-    fn history(&self) -> Vec<AetherTurn> {
-        self.history.clone()
-    }
 }
 
 fn turn(role: &str, text: &str) -> AetherTurn {
@@ -50,9 +46,10 @@ fn turn(role: &str, text: &str) -> AetherTurn {
 
 fn fixture(history: Vec<AetherTurn>, cancel_ends_turn: bool) -> (Arc<Fake>, Sender<AetherEvent>, Panel) {
     let (release, gate) = channel();
-    let fake = Arc::new(Fake { said: Mutex::default(), cancels: AtomicUsize::new(0), gate: Mutex::new(gate), release, cancel_ends_turn, history });
+    let fake = Arc::new(Fake { said: Mutex::default(), cancels: AtomicUsize::new(0), gate: Mutex::new(gate), release, cancel_ends_turn });
     let (tx, rx) = channel();
-    let panel = Panel::new(fake.clone(), rx);
+    // The chat opens empty; `history` is what a test wants on screen from the start.
+    let panel = Panel::new(fake.clone(), rx).seeded(&history);
     (fake, tx, panel)
 }
 
@@ -70,13 +67,20 @@ fn texts(panel: &Panel) -> Vec<String> {
 }
 
 #[test]
-fn the_persisted_history_is_loaded_once_at_the_start() {
-    let (_, _, panel) = fixture(vec![turn("user", "hola"), turn("aether", "buenas")], false);
-    assert_eq!(
-        panel.log().entries().cloned().collect::<Vec<_>>(),
-        [Entry::User("hola".into()), Entry::Aether { text: "buenas".into(), is_final: true }]
-    );
+fn a_new_chat_is_empty_and_says_so_with_one_quiet_line() {
+    // S27: «cada vez que abra la sesión de aether, el chat se encuentre vacio».
+    let (release, gate) = channel();
+    let fake = Arc::new(Fake { said: Mutex::default(), cancels: AtomicUsize::new(0), gate: Mutex::new(gate), release, cancel_ends_turn: false });
+    let (_tx, rx) = channel();
+    let panel = Panel::new(fake, rx);
+    assert_eq!(panel.log().entries().count(), 0);
     assert!(!panel.busy());
+    let all = all_text(120, 40, &panel);
+    assert!(all.contains("✧ sesión nueva · pulsa i y pregunta por tus agentes"), "{all}");
+    assert_eq!(all.matches("sesión nueva").count(), 1);
+    // The line goes as soon as something is said.
+    let (_, _, talking) = fixture(vec![turn("user", "hola")], false);
+    assert!(!all_text(120, 40, &talking).contains("sesión nueva"));
 }
 
 #[test]
@@ -359,7 +363,7 @@ fn open_chat(db: &std::path::Path) -> assistant::Chat {
 }
 
 #[test]
-fn a_real_turn_is_recorded_and_the_next_start_loads_it() {
+fn a_real_turn_is_recorded_and_the_next_start_opens_empty_with_the_conversation_still_stored() {
     let dir = Dir(std::env::temp_dir().join(format!("agent-radar-tui-chat-{}", uuid::Uuid::new_v4())));
     std::fs::create_dir_all(&dir.0).unwrap();
     let db = dir.0.join(crate::persistence::DB_FILE);
@@ -378,12 +382,13 @@ fn a_real_turn_is_recorded_and_the_next_start_loads_it() {
     assert!(panel.shutdown(Duration::from_secs(2)));
     drop(panel);
 
+    // S27: the next session draws nothing of it...
     let again = Panel::open(open_chat(&db));
-    assert_eq!(
-        again.log().entries().cloned().collect::<Vec<_>>(),
-        [Entry::User("hola".into()), Entry::Aether { text: "Hola desde la TUI.".into(), is_final: true }],
-        "the persisted conversation 'tui' is what the panel starts from"
-    );
+    assert_eq!(again.log().entries().count(), 0, "the chat opens empty");
+    drop(again);
+    // ...and nothing was deleted: the conversation `tui` still holds both turns, which the engine reads as context.
+    let stored = Memory::open(&db).unwrap().conversation_turns("tui", 10);
+    assert_eq!(stored.iter().map(|t| (t.role.as_str(), t.text.as_str())).collect::<Vec<_>>(), [("user", "hola"), ("aether", "Hola desde la TUI.")]);
 }
 
 // S14/S10 (verifier probe): a ':x' typed while the input already has focus is chat text, not a command.

@@ -37,7 +37,11 @@ impl super::chat::Engine for Sample {
         Ok(())
     }
     fn cancel(&self) {}
-    fn history(&self) -> Vec<AetherTurn> {
+}
+
+/// The conversation the sample chat shows (a real chat opens empty).
+fn turns() -> Vec<AetherTurn> {
+    {
         let turn = |role: &str, text: &str| AetherTurn { id: 0, ts: 0, role: role.into(), text: text.into() };
         vec![
             turn("user", "¿qué está haciendo el subagente de agent-radar?"),
@@ -92,7 +96,7 @@ fn usage() -> Vec<PlanUsage> {
 
 fn chat() -> Panel {
     let (tx, rx) = channel();
-    let mut panel = Panel::new(Arc::new(Sample), rx);
+    let mut panel = Panel::new(Arc::new(Sample), rx).seeded(&turns());
     for event in [
         AetherEvent::Tool { tool: "git branch --merged".into(), ok: true, summary: String::new() },
         AetherEvent::Tool { tool: "read_file".into(), ok: false, summary: String::new() },

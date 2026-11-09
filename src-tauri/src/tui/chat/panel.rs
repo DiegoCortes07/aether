@@ -19,6 +19,7 @@ use crate::tui::keys::Scroll;
 use std::cell::Cell;
 use crate::aether::{self, AetherEvent};
 use crate::observer::backend::Backend;
+#[cfg(test)]
 use crate::persistence::AetherTurn;
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, TryRecvError};
 use std::sync::Arc;
@@ -45,7 +46,6 @@ pub(in crate::tui) trait Engine: Send + Sync + 'static {
     /// One whole turn; the error is the text to show.
     fn say(&self, text: &str) -> Result<(), String>;
     fn cancel(&self);
-    fn history(&self) -> Vec<AetherTurn>;
 }
 
 impl Engine for aether::Aether {
@@ -54,9 +54,6 @@ impl Engine for aether::Aether {
     }
     fn cancel(&self) {
         let _ = self.cancel_turn();
-    }
-    fn history(&self) -> Vec<AetherTurn> {
-        aether::Aether::history(self)
     }
 }
 
@@ -104,10 +101,18 @@ pub(in crate::tui) struct Panel {
 }
 
 impl Panel {
-    /// A chat over `engine`: its persisted history is loaded now, once.
+    /// A chat over `engine`. It opens empty (S27): the turns of earlier sessions stay stored, and the engine still gives
+    /// them to the model as context, but they are not drawn again; only what is said from now on is.
     pub(in crate::tui) fn new(engine: Arc<dyn Engine>, events: Receiver<AetherEvent>) -> Self {
-        let log = Log::from_history(&engine.history());
+        let log = Log::default();
         Self { log, engine: Some(engine), events: Some(events), turn: None, state: STATE_IDLE, note: None, asking: false, scroll: Cell::new(0), view: Cell::new(DEFAULT_VIEW), mark: 0, _backend: None }
+    }
+
+    /// A conversation already on screen, for the tests and the preview that need one.
+    #[cfg(test)]
+    pub(in crate::tui) fn seeded(mut self, turns: &[AetherTurn]) -> Self {
+        self.log = Log::from_history(turns);
+        self
     }
 
     /// The assembled chat of `assistant::open`.

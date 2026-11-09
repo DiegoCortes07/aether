@@ -26,7 +26,7 @@
 //! (every colour sits next to the word it decorates) but hues, pills and bar tracks may degrade. No detection is added.
 //!
 //! Width. Several glyphs are two cells wide (🌹 🐋 🤖 ⚡ ⏳); ratatui measures with `unicode-width`, leaves the cell after
-//! a wide glyph empty and never splits one at a panel edge, so panels stay aligned. ✳ ✦ ⬡ ⚙ ● ○ ✕ ❯ ✧ are one cell.
+//! a wide glyph empty and never splits one at a panel edge, so panels stay aligned. ✻ ✦ ⬡ ⚙ ● ○ ✕ ❯ ✧ are one cell.
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::Span;
 use ratatui::widgets::{Block, BorderType};
@@ -80,7 +80,7 @@ const GENTLE_SHELL: &str = "gentle-shell";
 pub(super) fn identity(key: &str) -> Identity {
     let (icon, color) = match key {
         GENTLE_SHELL => ("🌹", Color::Rgb(255, 46, 136)),
-        "claude" => ("✳", Color::Rgb(244, 140, 95)),
+        "claude" => ("✻", Color::Rgb(244, 140, 95)),
         "agy" | "gemini" => ("✦", Color::Rgb(188, 150, 255)),
         "codex" | "openai" => ("⬡", Color::Rgb(66, 214, 166)),
         "deepseek" => ("🐋", Color::Rgb(77, 107, 254)),

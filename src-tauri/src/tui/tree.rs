@@ -4,8 +4,8 @@
 //!
 //! ```text
 //! ▼ agent-radar (2 activos · 1 en reposo)        header, expanded
-//!   🌹 gentle-shell · [✳ claude] · ● trabajando · 5 min
-//!   ├─ ✳ subagente · ● trabajando · 18 min      sub-agent under its parent
+//!   🌹 gentle-shell · [✻ claude] · ● trabajando · 5 min
+//!   ├─ ✻ subagente · ● trabajando · 18 min      sub-agent under its parent
 //!   └─ ⬡ subagente · ○ en reposo · 20 min       the last one of its parent closes the branch
 //! ▶ hackamine2026 (1 activo)                     header, collapsed: its sessions are hidden
 //! ```
@@ -20,9 +20,9 @@
 //! - Order: groups by their most recent activity (the smallest age among their rows), ties by first appearance; inside
 //!   a group the radar's own order (newest root first, each sub-agent right under its parent).
 //! - Lines. A session line is the radar text without the project (the header says it) and with the state glyph:
-//!   `🌹 gentle-shell · [✳ claude-opus-5-5] · ● trabajando · 5 min` for a Gentle Shell session (rose, then the real
-//!   provider and model, S20 item 1; `theme::provider_tag`), `✳ claude · ● trabajando · 5 min` for any other, and
-//!   `├─ ✳ subagente · ● trabajando · 18 min` for a sub-agent (its own provider's icon, no model), drawn under its
+//!   `🌹 gentle-shell · [✻ claude-opus-5-5] · ● trabajando · 5 min` for a Gentle Shell session (rose, then the real
+//!   provider and model, S20 item 1; `theme::provider_tag`), `✻ claude · ● trabajando · 5 min` for any other, and
+//!   `├─ ✻ subagente · ● trabajando · 18 min` for a sub-agent (its own provider's icon, no model), drawn under its
 //!   parent's icon with `├─` and, for the last sub-agent of that parent, `└─` (S26). Ages keep the radar's «N min»
 //!   words. Text-only `line()`; `spans(selected)` adds the `❯ `/`  ` gutter and the style, and removing the gutter
 //!   gives back `line()` (a header's `line()` has no indent, its spans start after the gutter).
@@ -80,10 +80,10 @@ fn counters(active: usize, resting: usize) -> String {
 
 /// The identity part of a session line.
 struct Who {
-    /// `🌹 gentle-shell`, `✳ claude` or `✳ subagente`, in `color`.
+    /// `🌹 gentle-shell`, `✻ claude` or `✻ subagente`, in `color`.
     text: String,
     color: Color,
-    /// The `[✳ claude-opus-5-5]` of a Gentle Shell session, in the provider's colour.
+    /// The `[✻ claude-opus-5-5]` of a Gentle Shell session, in the provider's colour.
     tag: Option<(String, Color)>,
 }
 

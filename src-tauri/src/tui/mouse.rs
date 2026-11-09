@@ -13,7 +13,7 @@
 //! 5. Detail, Cuotas, the HUD and the empty cells do nothing.
 
 use super::keys::{Action, Dir};
-use super::layout::{layout, Screen};
+use super::layout::{layout_for, Screen};
 use super::provider::{self, Picker};
 use super::{modal_body, radar_view, theme, Content};
 use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
@@ -31,6 +31,8 @@ pub(super) struct View<'a> {
     pub(super) area: Rect,
     pub(super) content: Option<&'a Content>,
     pub(super) modal: bool,
+    /// The chat layout is on screen (`layout_for`): the input writes to AETHER.
+    pub(super) chat: bool,
     pub(super) picker: &'a Picker,
 }
 
@@ -41,7 +43,7 @@ pub(super) fn act(view: &View, event: MouseEvent) -> Action {
         MouseEventKind::ScrollDown => Some(Dir::Down),
         _ => return Action::None,
     };
-    let Screen::Panels(p) = layout(view.area) else { return Action::None };
+    let Screen::Panels(p) = layout_for(view.area, view.chat) else { return Action::None };
     let at = Position::new(event.column, event.row);
     if view.modal {
         let modal = provider::modal_area(modal_body(&p), view.picker);

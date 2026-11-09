@@ -58,10 +58,10 @@ fn sessions_are_grouped_under_their_project_with_the_counters_of_the_spec() {
         texts(&lines),
         vec![
             "▼ agent-radar (3 activos · 1 en reposo)",
-            "  ✳ claude · ○ en reposo · 1 min",
-            "  ✳ claude · ● trabajando · 3 min",
-            "  🌹 gentle-shell · [✳ claude-opus-5-5] · ● trabajando · 5 min",
-            "  └─ ✳ subagente · ● trabajando · 18 min",
+            "  ✻ claude · ○ en reposo · 1 min",
+            "  ✻ claude · ● trabajando · 3 min",
+            "  🌹 gentle-shell · [✻ claude-opus-5-5] · ● trabajando · 5 min",
+            "  └─ ✻ subagente · ● trabajando · 18 min",
         ]
     );
 }
@@ -110,7 +110,7 @@ fn a_collapsed_group_shows_only_its_header_with_the_closed_arrow_and_still_count
     let lines = tree(&rows, &HashSet::from([id]));
     assert_eq!(
         texts(&lines),
-        vec!["▼ hackamine2026 (1 activo)", "  ✳ claude · ● trabajando · <1 min", "▶ agent-radar (2 activos)"],
+        vec!["▼ hackamine2026 (1 activo)", "  ✻ claude · ● trabajando · <1 min", "▶ agent-radar (2 activos)"],
         "children and sub-agents are hidden, the header keeps counting them"
     );
 }
@@ -142,7 +142,7 @@ fn a_sub_agent_stays_under_its_parent_even_when_its_own_project_differs() {
         claude("top", Some("one"), Kind::Prompt, 10_000),
         child_of(claude("kid", Some("two"), Kind::Prompt, 1_000), "top"),
     ]);
-    assert_eq!(texts(&lines), vec!["▼ one (2 activos)", "  ✳ claude · ● trabajando · <1 min", "  └─ ✳ subagente · ● trabajando · <1 min"]);
+    assert_eq!(texts(&lines), vec!["▼ one (2 activos)", "  ✻ claude · ● trabajando · <1 min", "  └─ ✻ subagente · ● trabajando · <1 min"]);
 }
 
 #[test]
@@ -162,7 +162,7 @@ fn open_tools_are_still_listed_on_the_session_line() {
     let mut start = claude("s", Some("p"), Kind::ToolStart, 1_000);
     start.tool = Some("Bash".into());
     start.call_id = Some("c".into());
-    assert_eq!(texts(&tree_of(vec![start]))[1], "  ✳ claude · ⚙ ejecutando herramienta · <1 min · 1 herramienta abierta");
+    assert_eq!(texts(&tree_of(vec![start]))[1], "  ✻ claude · ⚙ ejecutando herramienta · <1 min · 1 herramienta abierta");
 }
 
 // ---------- dual identity (S20 item 1) ----------
@@ -170,7 +170,7 @@ fn open_tools_are_still_listed_on_the_session_line() {
 #[test]
 fn a_gentle_shell_session_shows_the_rose_and_the_real_provider_and_model() {
     let table = [
-        (Agent::Claude, "claude-opus-5-5", "🌹 gentle-shell · [✳ claude-opus-5-5]"),
+        (Agent::Claude, "claude-opus-5-5", "🌹 gentle-shell · [✻ claude-opus-5-5]"),
         (Agent::Codex, "gpt-5.5", "🌹 gentle-shell · [⬡ gpt-5.5]"),
         (Agent::Agy, "gemini-3-pro", "🌹 gentle-shell · [✦ gemini-3-pro]"),
         (Agent::Deepseek, "deepseek-v4", "🌹 gentle-shell · [🐋 deepseek-v4]"),
@@ -184,7 +184,7 @@ fn a_gentle_shell_session_shows_the_rose_and_the_real_provider_and_model() {
 #[test]
 fn an_unknown_model_shows_only_the_provider_and_an_unknown_provider_the_robot() {
     let one = |e: AgentEvent| tree_of(vec![e])[1].line();
-    assert_eq!(one(gentle(claude("g", Some("p"), Kind::Prompt, 1_000), None)), "  🌹 gentle-shell · [✳ claude] · ● trabajando · <1 min");
+    assert_eq!(one(gentle(claude("g", Some("p"), Kind::Prompt, 1_000), None)), "  🌹 gentle-shell · [✻ claude] · ● trabajando · <1 min");
     let mut unknown = gentle(claude("g", Some("p"), Kind::Prompt, 1_000), Some("mystery-1"));
     let mut rows = rows_of(vec![unknown.clone()]);
     rows[0].agent = String::new();
@@ -200,7 +200,7 @@ fn a_session_that_is_not_gentle_shell_keeps_its_single_identity() {
     let mut e = claude("c", Some("p"), Kind::Prompt, 1_000);
     e.model = Some("claude-opus-5-5".into());
     let lines = tree_of(vec![e, at(Agent::Codex, "x", Some("q"), Kind::Prompt, 2_000)]);
-    assert_eq!(lines[1].line(), "  ✳ claude · ● trabajando · <1 min");
+    assert_eq!(lines[1].line(), "  ✻ claude · ● trabajando · <1 min");
     assert_eq!(lines[3].line(), "  ⬡ codex · ● trabajando · <1 min");
 }
 
@@ -212,7 +212,7 @@ fn the_dual_identity_is_styled_rose_bold_then_the_provider_colour() {
     let line = lines[1].spans(false);
     assert_eq!(plain(&line), format!("  {}", lines[1].line()));
     assert_eq!(style_of(&line, "🌹 gentle-shell"), Style::new().fg(ROSE).add_modifier(Modifier::BOLD));
-    assert_eq!(style_of(&line, "[✳ claude-opus-5-5]"), Style::new().fg(TERRACOTTA).add_modifier(Modifier::BOLD));
+    assert_eq!(style_of(&line, "[✻ claude-opus-5-5]"), Style::new().fg(TERRACOTTA).add_modifier(Modifier::BOLD));
     assert_eq!(style_of(&line, "● trabajando").fg, Some(theme::EMERALD));
 }
 
@@ -233,10 +233,10 @@ fn the_provider_colours_of_the_other_families() {
 fn a_single_identity_session_and_a_sub_agent_are_bold_in_their_own_brand_colour() {
     let lines = tree_of(vec![claude("c", Some("p"), Kind::Prompt, 9_000), child_of(claude("kid", Some("p"), Kind::TurnEnd, 1_000), "c")]);
     let top = lines[1].spans(false);
-    assert_eq!(style_of(&top, "✳ claude"), Style::new().fg(TERRACOTTA).add_modifier(Modifier::BOLD));
+    assert_eq!(style_of(&top, "✻ claude"), Style::new().fg(TERRACOTTA).add_modifier(Modifier::BOLD));
     let sub = lines[2].spans(false);
-    assert_eq!(plain(&sub), "    └─ ✳ subagente · ○ en reposo · <1 min");
-    assert_eq!(style_of(&sub, "✳ subagente"), Style::new().fg(TERRACOTTA).add_modifier(Modifier::BOLD));
+    assert_eq!(plain(&sub), "    └─ ✻ subagente · ○ en reposo · <1 min");
+    assert_eq!(style_of(&sub, "✻ subagente"), Style::new().fg(TERRACOTTA).add_modifier(Modifier::BOLD));
     assert_eq!(style_of(&sub, "○ en reposo").fg, Some(theme::MUTED));
     assert_eq!(style_of(&sub, "  └─ ").fg, Some(theme::MUTED), "the connector is quiet");
 }
@@ -293,7 +293,7 @@ fn sub_agents_hang_from_their_parent_with_a_tee_and_the_last_one_closes_the_bran
         child_of(claude("deep", Some("p"), Kind::Prompt, 20_000), "b"),
         claude("other", Some("p"), Kind::Prompt, 90_000),
     ]);
-    let connectors: Vec<String> = texts(&lines).into_iter().map(|l| l.split('✳').next().unwrap().to_owned()).collect();
+    let connectors: Vec<String> = texts(&lines).into_iter().map(|l| l.split('✻').next().unwrap().to_owned()).collect();
     let by_id: Vec<(&str, &str)> = lines.iter().map(TreeLine::id).zip(connectors.iter().map(String::as_str)).skip(1).collect();
     let of = |id: &str| by_id.iter().find(|(i, _)| *i == id).unwrap_or_else(|| panic!("{id} in {by_id:?}")).1;
     assert_eq!(of("top"), "  ", "a root session has no connector");

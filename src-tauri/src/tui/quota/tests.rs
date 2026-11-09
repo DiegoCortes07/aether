@@ -63,7 +63,7 @@ fn no_usage_reads_sin_lectura_for_every_provider_and_claude_gives_its_reason() {
     let rows = text(&model(&[], None), 60, 20);
     assert_eq!(
         rows,
-        ["✳ Claude", " sin lectura", " (Esperando la línea de estado)", "", "⬡ Codex", " sin lectura", "", "✦ Antigravity", " sin lectura"]
+        ["✻ Claude", " sin lectura", " (Esperando la línea de estado)", "", "⬡ Codex", " sin lectura", "", "✦ Antigravity", " sin lectura"]
     );
     // The default status is the desktop's initial one (app.js:344): waiting for the status line.
     let waiting = ClaudeUsageStatus::default();
@@ -151,7 +151,7 @@ fn claude_windows_are_batteries_with_remaining_percent_and_the_desktop_reset_for
 fn the_panel_draws_the_icon_name_and_one_row_per_window() {
     let usage = [plan(Agent::Claude, vec![window("5 hours", Some(300), 50.0, None)]), plan(Agent::Codex, vec![window("5 hours", Some(300), 10.0, None)])];
     let rows = text(&model(&usage, None), 60, 20);
-    assert_eq!(rows[0], "✳ Claude");
+    assert_eq!(rows[0], "✻ Claude");
     // A 16-cell bar over its track (the track is background only), then the text.
     assert_eq!(rows[1], format!(" 5h ████████{} 50% restante", " ".repeat(8)));
     assert_eq!(rows[2], "");
@@ -164,7 +164,7 @@ fn the_plan_name_follows_the_provider_name() {
     let mut u = plan(Agent::Claude, vec![window("5 hours", Some(300), 50.0, None)]);
     u.plan = Some("Max".into());
     let lines = model(&[u], None).lines(40, 20);
-    assert_eq!(lines[0].to_string(), "✳ Claude  Max ");
+    assert_eq!(lines[0].to_string(), "✻ Claude  Max ");
     // The plan is a neutral pill beside the name.
     let pill = lines[0].spans.last().unwrap();
     assert_eq!((pill.content.as_ref(), pill.style.bg), (" Max ", Some(theme::PILL_BG)));
@@ -396,7 +396,7 @@ fn a_short_band_gets_one_row_per_provider_with_every_window() {
     assert_eq!(
         rows,
         [
-            "✳ Claude 5h ████▎      58%  Sem █▎         88%",
+            "✻ Claude 5h ████▎      58%  Sem █▎         88%",
             "⬡ Codex 5h ████████   20%",
             "✦ Antigravity sin lectura",
         ]
@@ -408,10 +408,10 @@ fn a_compact_row_shrinks_its_bars_then_drops_whole_windows_with_an_ellipsis() {
     let usage = [plan(Agent::Claude, vec![window("5 hours", Some(300), 42.0, None), window("Weekly", Some(10_080), 12.0, None)])];
     let q = model(&usage, None);
     let row = |w: usize| text(&q, w, 3)[0].clone();
-    assert_eq!(row(46), "✳ Claude 5h ████▎      58%  Sem █▎         88%");
-    assert_eq!(row(37), "✳ Claude 5h ██▏   58%  Sem ▋     88%");
-    assert_eq!(row(32), "✳ Claude 5h █▎  58%  Sem ▍   88%");
-    assert_eq!(row(31), "✳ Claude 5h ████▎      58% …");
+    assert_eq!(row(46), "✻ Claude 5h ████▎      58%  Sem █▎         88%");
+    assert_eq!(row(37), "✻ Claude 5h ██▏   58%  Sem ▋     88%");
+    assert_eq!(row(32), "✻ Claude 5h █▎  58%  Sem ▍   88%");
+    assert_eq!(row(31), "✻ Claude 5h ████▎      58% …");
 }
 
 // ---------- properties (S13) ----------

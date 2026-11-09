@@ -1,5 +1,6 @@
-//! The conversation AETHER panel shows (T16c; S22): an ordered log of what the user said and what AETHER did, loaded once
-//! from the persisted history of the `tui` conversation and then fed by the `AetherEvent`s of the running engine.
+//! The conversation AETHER panel shows (T16c; S22): an ordered log of what the user said and what AETHER did, fed by the
+//! `AetherEvent`s of the running engine. It opens empty on every start (T20b, S27): the turns of earlier sessions stay in
+//! the `tui` conversation, where the engine reads them as context, and are not drawn again.
 //! `Log` and `rows` are pure; `panel` owns the engine, the events and the background turn.
 //!
 //! What an entry is, and how it looks (T18a, T19d; S25, S26; margin of one cell, a blank row between turns, full width).
@@ -32,6 +33,7 @@ use super::universe::{self, NIGHT};
 use ratatui::buffer::Buffer;
 use crate::aether::AetherEvent;
 use crate::assistant::policy::MAX_PHRASE;
+#[cfg(test)]
 use crate::persistence::AetherTurn;
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
@@ -73,6 +75,8 @@ const INDENT: usize = 2;
 const READ_MAX: usize = 100;
 const AETHER_MARK: &str = "✧ ";
 const USER_LABEL: &str = "tú";
+/// What the empty chat says: every session starts without the earlier conversation on screen.
+const EMPTY_HINT: &str = "sesión nueva · pulsa i y pregunta por tus agentes";
 /// The rule above and below a dangerous confirmation.
 const HAZARD: &str = "▞";
 
@@ -94,7 +98,8 @@ pub(super) struct Log {
 }
 
 impl Log {
-    /// The persisted turns, oldest first.
+    /// Stored turns as a log, oldest first (the chat itself opens empty; the tests and the preview seed one with this).
+    #[cfg(test)]
     pub(super) fn from_history(turns: &[AetherTurn]) -> Self {
         let mut log = Log::default();
         for t in turns {
@@ -575,6 +580,15 @@ pub(super) fn render(frame: &mut Frame, inner: Rect, panel: &Panel) {
     let (width, height) = (usize::from(body.width), usize::from(body.height));
     panel.set_view(width, height);
     let lines = window(panel.log(), width, height, panel.scroll_offset());
+    // Nothing said yet in this session: one quiet line where the conversation will start, so the panel is not a void.
+    let lines = if lines.is_empty() && width > 2 * MARGIN {
+        let room = width - 2 * MARGIN;
+        let mut spans = vec![margin(), Span::styled(AETHER_MARK, base().fg(LAVENDER).add_modifier(Modifier::BOLD))];
+        spans.extend(last::wrap(EMPTY_HINT, room.saturating_sub(INDENT).max(1)).into_iter().take(1).map(|l| Span::styled(l, Style::new().fg(MUTED).bg(NIGHT))));
+        vec![Line::from(spans)]
+    } else {
+        lines
+    };
     let top = body.height.saturating_sub(lines.len() as u16);
     let text_area = Rect::new(body.x, body.y + top, body.width, body.height - top);
     clear(frame.buffer_mut(), text_area);

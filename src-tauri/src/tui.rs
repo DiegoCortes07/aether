@@ -55,7 +55,9 @@ use keys::{Action, Focus, Modal, State};
 use provider::Picker;
 use hud::HudModel;
 use quota::Quota;
-use layout::{layout, Screen};
+#[cfg(test)]
+use layout::layout;
+use layout::{layout_for, Screen};
 use radar::{Coverage, Selection};
 
 const NOT_INTERACTIVE: &str = "aether-tui needs an interactive terminal";
@@ -464,7 +466,7 @@ where
             }
             Some(Event::Mouse(event)) => {
                 let size = terminal.size().map_err(io::Error::other)?;
-                let view = mouse::View { area: Rect::new(0, 0, size.width, size.height), content: board.content(), modal: state.modal.is_some(), picker: &picker };
+                let view = mouse::View { area: Rect::new(0, 0, size.width, size.height), content: board.content(), modal: state.modal.is_some(), chat: chatting(&state), picker: &picker };
                 let now = crate::collector::now_ms();
                 match mouse::act(&view, event) {
                     // The same effect as `i`: only the focus moves, nothing is typed (S14).
@@ -565,7 +567,7 @@ fn render_board_chat(frame: &mut Frame, state: &State, hud: Option<&HudModel>, c
     // The obsidian canvas (S26) under everything: a cell nobody styles keeps this text colour and this background.
     let area = frame.area();
     frame.render_widget(Block::new().style(Style::new().fg(theme::TEXT).bg(theme::CANVAS)), area);
-    match layout(area) {
+    match layout_for(area, chatting(state)) {
         Screen::TooSmall(area) => {
             frame.render_widget(Paragraph::new("terminal demasiado pequeño").style(Style::new().fg(theme::AMBER)).wrap(Wrap { trim: true }), area);
         }
@@ -611,6 +613,13 @@ fn render_board_chat(frame: &mut Frame, state: &State, hud: Option<&HudModel>, c
             }
         }
     }
+}
+
+/// Whether the chat layout is on screen (T20c, S27): the input has the focus and what is typed goes to AETHER. Command
+/// mode keeps the everyday layout, so typing `/provider` does not move the panels. Drawn and hit-tested through this one
+/// function (`layout_for`), so a click lands on what the frame showed.
+fn chatting(state: &State) -> bool {
+    state.focus == Focus::Input && !state.command_mode
 }
 
 /// The halo of a panel (S26): the radar wears the cyan one while the keys move in it (navigation), AETHER the lavender one

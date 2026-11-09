@@ -69,7 +69,7 @@ fn click(column: u16, row: u16) -> MouseEvent {
 
 fn act_on(board: &Board, w: u16, h: u16, modal: bool, ev: MouseEvent) -> Action {
     let picker = Picker::default();
-    act(&View { area: area(w, h), content: board.content(), modal, picker: &picker }, ev)
+    act(&View { area: area(w, h), content: board.content(), modal, chat: false, picker: &picker }, ev)
 }
 
 fn line_of(board: &Board, text: &str) -> usize {
@@ -81,8 +81,8 @@ fn a_click_on_a_session_row_picks_that_line_without_folding() {
     let b = board(0);
     let rows = frame(&b, 120, 30, false);
     // The session of project `two`: the second `claude` row drawn.
-    let y = rows.iter().enumerate().filter(|(_, r)| r.contains("✳ claude")).map(|(y, _)| y).nth(1).unwrap();
-    let (x, _) = find(&rows[y..=y], "✳ claude");
+    let y = rows.iter().enumerate().filter(|(_, r)| r.contains("✻ claude")).map(|(y, _)| y).nth(1).unwrap();
+    let (x, _) = find(&rows[y..=y], "✻ claude");
     let expected = line_of(&b, "two") + 1;
     assert_eq!(act_on(&b, 120, 30, false, click(x, y as u16)), Action::Pick { line: expected, fold: false });
 }
@@ -268,4 +268,23 @@ fn with_the_modal_open_the_wheel_moves_the_provider_selection_anywhere() {
         assert_eq!(act_on(&b, 120, 30, true, mouse(MouseEventKind::ScrollUp, x, y)), Action::ModalMove(Dir::Up));
         assert_eq!(act_on(&b, 120, 30, true, mouse(MouseEventKind::ScrollDown, x, y)), Action::ModalMove(Dir::Down));
     }
+}
+
+// ---------- the chat layout (T20c, S27) ----------
+
+#[test]
+fn clicks_follow_the_chat_layout_while_it_is_on_screen() {
+    // 120×40. Everyday: (100, 5) is the quota panel, which ignores clicks. In the chat layout AETHER is the right
+    // column of the whole body, so the same cell focuses the input, and the wheel there scrolls the chat.
+    let board = board(0);
+    let picker = Picker::default();
+    let view = |chat: bool| View { area: area(120, 40), content: board.content(), modal: false, chat, picker: &picker };
+    assert_eq!(act(&view(false), click(100, 5)), Action::None);
+    assert_eq!(act(&view(true), click(100, 5)), Action::FocusInput);
+    assert_eq!(act(&view(true), mouse(MouseEventKind::ScrollUp, 100, 5)), Action::ChatWheel(3));
+    // The radar is now the top of the left column: the wheel over it still moves the selection.
+    assert_eq!(act(&view(true), mouse(MouseEventKind::ScrollDown, 10, 5)), Action::Move(Dir::Down));
+    // What was the radar's right half in the everyday layout belongs to AETHER now.
+    assert_eq!(act(&view(false), mouse(MouseEventKind::ScrollDown, 70, 5)), Action::Move(Dir::Down));
+    assert_eq!(act(&view(true), mouse(MouseEventKind::ScrollDown, 70, 5)), Action::ChatWheel(-3));
 }

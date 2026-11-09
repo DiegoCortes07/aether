@@ -1347,7 +1347,7 @@ left, up to 16 cells. The wording gives way to keep a bar of at least 8 cells, i
 `58% restante  reinicia en 2h 05m`; (2) the reset time shortens, `↻ 2h 05m`; (3) «restante» goes; (4) the reset time goes
 (and «restante» comes back while it fits). Under 8 cells the bar shrinks down to 4, then it is dropped (label and percent) and
 at last the text is cut with `…`. Labels are held to 8 cells. When the panel is too short for the full layout (a header and a row per
-window, with a blank row between providers when there is room), each provider becomes one compact row, `✳ Claude 5h ████▎ 58%  Sem █▎ 88%`
+window, with a blank row between providers when there is room), each provider becomes one compact row, `✻ Claude 5h ████▎ 58%  Sem █▎ 88%`
 (bars of 10 to 3 cells over their track): the bars shrink first, then whole trailing windows are dropped behind ` …`. An expired
 window reads `—` there (the strip's own symbol, `ui/app.js:1495`).
 
@@ -1473,7 +1473,7 @@ in `RadarRow::spans`, `panel_rows`, `render_input`, `provider::render` and `tui/
 | Agent key | Icon | Colour |
 |---|---|---|
 | `gentle-shell` | 🌹 | Rgb(255,46,136) |
-| `claude` | ✳ | Rgb(244,140,95) |
+| `claude` | ✻ | Rgb(244,140,95) |
 | `agy`, `gemini` | ✦ | Rgb(188,150,255) |
 | `codex`, `openai` | ⬡ | Rgb(66,214,166) |
 | `deepseek` | 🐋 | Rgb(77,107,254) |
@@ -1494,9 +1494,9 @@ in `RadarRow::spans`, `panel_rows`, `render_input`, `provider::render` and `tui/
 - **Blocks.** Every block is `BorderType::Rounded` with the resting border **Rgb(48,54,74)** and a bold title; the panel
   in use wears a halo (T19a). The provider modal colours each engine's label with its brand (`auto` is neutral, it has
   none). The input row starts with a mode badge and shows its shortcuts as key caps.
-- **Wide glyphs.** 🌹 🐋 🤖 ⚡ ⏳ are two cells; ✳ ✦ ⬡ ⚙ ● ○ ✕ one. ratatui measures with `unicode-width`, leaves the cell
+- **Wide glyphs.** 🌹 🐋 🤖 ⚡ ⏳ are two cells; ✻ ✦ ⬡ ⚙ ● ○ ✕ one. ratatui measures with `unicode-width`, leaves the cell
   after a wide glyph empty and never splits one at a panel edge, so panels stay aligned; tests check every panel edge at
-  120×40, 80×40 and 40×12. A terminal that draws a text-presentation glyph (✳, ⚙) two cells wide would shift that row by
+  120×40, 80×40 and 40×12. A terminal that draws a text-presentation glyph (✻, ⚙) two cells wide would shift that row by
   one cell: a terminal font matter the program cannot detect.
 - **No truecolor.** Colours are `Color::Rgb`; crossterm sends 24-bit SGR sequences and does not down-sample. A 16-colour
   console approximates or ignores them (text stays readable because every colour sits on the word it decorates, only the
@@ -1556,6 +1556,21 @@ cursor), the S13 classification, the key rules (S14) and the mouse geometry are 
   whole terminal as an HTML page (`tui/preview.rs`; sample data, not readings), to judge the look in a browser.
 - **Without truecolor.** Pills, key caps and bar tracks are background colours: a console that ignores 24-bit colour
   loses them (the words stay). A real console run is still the user's.
+
+### After the redesign (T20a–T20g; S27)
+
+- **Claude's icon (T20a).** `✻` (U+273B) replaced `✳` (U+2733): the latter has an emoji form that Windows Terminal draws
+  as a green tile whatever colour is asked. U+273B has none and wears the brand's terracotta.
+- **The chat opens empty (T20b).** `Panel::new` starts with an empty log: the turns of earlier sessions are not drawn
+  again. Nothing is deleted: they stay in the `tui` conversation and the engine still hands the recent ones to the model
+  as context (`aether.rs`, `recent_turns`). An empty chat shows one quiet line, `✧ sesión nueva · pulsa i y pregunta por
+  tus agentes`, which goes with the first message.
+- **Chat layout (T20c).** While the input writes to AETHER (input focus, not command mode) `layout::layout_for(area,
+  true)` is on screen. Wide (≥ 100 columns): AETHER is a column of the whole body height on the right, 58 % of the width
+  (about twice the cells of its everyday panel at 120×40), and the radar, the quota panel and the detail stack in the
+  left column, a third of the rows each; the radar keeps `card::MIN_WIDTH` inner cells from 100 columns, so its cards
+  are still drawn. Stacked: AETHER takes half of what the quota band leaves. Esc (navigation) brings the everyday layout
+  back. The mouse is hit-tested through the same function, so a click lands on what the frame showed.
 
 **Mascot in the radar cards (T12b → T15b; S20, S21).** The mascot no longer lives in the Detalle panel: each expanded project in the
 radar is a rounded card (`tui/card.rs`) with the 12×8 sprite of its orchestrator as 12 columns × 4 text rows beside its header and
@@ -1688,20 +1703,20 @@ The audit log is shared and ordered by each process's clock.
 
 ```text
 ▼ agent-radar (2 activos · 1 en reposo)
-> 🌹 gentle-shell · [✳ claude-opus-5-5] · ● trabajando · 5 min
-    └ ✳ subagente · ● trabajando · 18 min
+> 🌹 gentle-shell · [✻ claude-opus-5-5] · ● trabajando · 5 min
+    └ ✻ subagente · ● trabajando · 18 min
 ▶ hackamine2026 (1 activo)
 ```
 
 **Dual identity (S20 item 1).** A session whose source is `gentle-shell` is drawn `🌹 gentle-shell` (rose, bold) followed by
-`[<provider icon> <model>]` in the provider's S19 brand colour (bold), e.g. `[✳ claude-opus-5-5]`, `[⬡ gpt-5.5]`,
+`[<provider icon> <model>]` in the provider's S19 brand colour (bold), e.g. `[✻ claude-opus-5-5]`, `[⬡ gpt-5.5]`,
 `[✦ gemini-3-pro]`, `[🐋 deepseek-v4]`. Where the data comes from: a Gentle Shell (Pi) session's `SessionRow.agent` is already
 the provider family (`pi_session::agent_for_provider` / `agent_for_model`, pi_session.rs:24-60, resolved at :184-200: openai/openai-codex → codex,
 anthropic/claude-bridge → claude, google/gemini → agy, deepseek → deepseek) and `SessionRow.model` is the model the events
 reported (assistant.rs:649). The desktop names the model of a Gentle Shell card from its last group that has one (`aetherSessions`,
 ui/app.js:2384) but shortens it with `shortModel` (:286, drops `claude-`); S20 shows the full name, so it is not shortened.
-Unknown model → provider only (`[✳ claude]`); unknown provider → the S19 robot (`[🤖 <model>]`, or `[🤖 <agent>]`, or `[🤖 desconocido]`
-with neither). Any other session keeps its single S19 identity (`✳ claude`). A sub-agent line is `└ <its provider's icon> subagente`.
+Unknown model → provider only (`[✻ claude]`); unknown provider → the S19 robot (`[🤖 <model>]`, or `[🤖 <agent>]`, or `[🤖 desconocido]`
+with neither). Any other session keeps its single S19 identity (`✻ claude`). A sub-agent line is `└ <its provider's icon> subagente`.
 `theme::provider_tag(agent, model)` builds the tag.
 
 **Project tree (S20 item 2).**

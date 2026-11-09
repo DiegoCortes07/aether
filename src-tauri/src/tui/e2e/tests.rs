@@ -116,7 +116,7 @@ fn the_terminal_shows_a_live_observer_then_says_so_when_it_goes_away() {
             assert!(rows[0].starts_with(" ✦ AETHER │  ● LIVE  Observador conectado"), "{text}");
             // The quota panel (S23): Claude's two windows are batteries with what is left (42 % and 17 % used); Codex and
             // Antigravity have no reading and say so. With the empty AETHER panel that is three «sin lectura» on screen.
-            assert!(text.contains("Cuotas") && text.contains("✳ Claude") && text.contains("✦ AETHER") && !text.contains("Hilo"), "{text}");
+            assert!(text.contains("Cuotas") && text.contains("✻ Claude") && text.contains("✦ AETHER") && !text.contains("Hilo"), "{text}");
             assert!(text.contains("5h") && text.contains("58%") && text.contains("Sem") && text.contains("83%"), "{text}");
             if w >= 100 {
                 assert!(text.contains("58% restante") && text.contains("83% restante"), "the wide panel has a row per window\n{text}");
@@ -124,7 +124,7 @@ fn the_terminal_shows_a_live_observer_then_says_so_when_it_goes_away() {
             assert!(text.contains('█'), "{text}");
             assert_eq!(text.matches(SIN_LECTURA).count(), 3, "{text}");
             // Radar: projects newest-activity first, each with its sessions, the sub-agent under its parent, states from session_rows.
-            for line in ["▼ alpha (1 activo · 1 en reposo)", "❯   ✳ claude · ○ en reposo", "  └─ ✳ subagente · ● trabaj", "▼ beta (1 activo)", "    ✳ claude · ✕ con error"] {
+            for line in ["▼ alpha (1 activo · 1 en reposo)", "❯   ✻ claude · ○ en reposo", "  └─ ✻ subagente · ● trabaj", "▼ beta (1 activo)", "    ✻ claude · ✕ con error"] {
                 assert!(text.contains(line), "{line}\n{text}");
             }
             assert!(!text.contains("datos posiblemente incompletos"), "{text}");
@@ -145,7 +145,7 @@ fn the_terminal_shows_a_live_observer_then_says_so_when_it_goes_away() {
         board.act(&Action::Move(keys::Dir::Up), crate::collector::now_ms());
         board.act(&Action::Move(keys::Dir::Down), crate::collector::now_ms());
         let text = draw(&session, &mut board, 120, 40);
-        assert!(text.contains("❯   └─ ✳ subagente · ● trabaj"), "{text}");
+        assert!(text.contains("❯   └─ ✻ subagente · ● trabaj"), "{text}");
         assert!(text.contains("estado: trabajando") && !text.contains("Las pruebas pasan"), "{text}");
         assert!(text.contains("sin mensajes del agente todavía") && !text.contains("Hilo"), "{text}");
         board.act(&Action::Move(keys::Dir::Up), crate::collector::now_ms());
@@ -165,7 +165,7 @@ fn the_terminal_shows_a_live_observer_then_says_so_when_it_goes_away() {
             assert!(rows[0].starts_with(" ✦ AETHER │  ✕ OFFLINE  Conexión perdida"), "{text}");
             assert!(rows[2].contains("datos posiblemente incompletos"), "{text}");
             // The stacked 80-column radar (9 inner rows beside the quota band) shows the first project only; beta is a scroll away.
-            let kept: &[&str] = if w >= 100 { &["✳ claude · ○ en reposo", "✳ claude · ✕ con error", "▼ beta (1 activo)"] } else { &["✳ claude · ○ en reposo", "▼ alpha (1 activo · 1 en reposo)"] };
+            let kept: &[&str] = if w >= 100 { &["✻ claude · ○ en reposo", "✻ claude · ✕ con error", "▼ beta (1 activo)"] } else { &["✻ claude · ○ en reposo", "▼ alpha (1 activo · 1 en reposo)"] };
             assert!(kept.iter().all(|line| text.contains(line)), "the last known rows stay\n{text}");
             assert!(text.contains("Cuotas") && text.contains("58%"), "the last quota stays\n{text}");
         }
