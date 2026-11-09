@@ -7,6 +7,7 @@
 use std::ffi::{c_void, OsStr};
 use std::io;
 use std::os::windows::ffi::OsStrExt;
+use std::os::windows::io::{FromRawHandle, OwnedHandle};
 use std::path::Path;
 
 type HANDLE = *mut c_void;
@@ -240,6 +241,12 @@ fn quote_arg(arg: &OsStr, out: &mut Vec<u16>) {
 /// Starts `exe args` with no inherited handles and no console, outside Radar's job
 /// when Windows allows it. `env` replaces the environment block; returns the pid.
 pub fn spawn_detached(exe: &Path, args: &[&OsStr], env: &[(String, String)], cwd: &Path) -> io::Result<u32> {
+    spawn_detached_with_handle(exe, args, env, cwd).map(|(pid, _handle)| pid)
+}
+
+/// Like `spawn_detached`, but keeps the process handle (all access, so it can be waited on and its
+/// exit code read) instead of closing it; dropping the handle closes it and never affects the process.
+pub(crate) fn spawn_detached_with_handle(exe: &Path, args: &[&OsStr], env: &[(String, String)], cwd: &Path) -> io::Result<(u32, OwnedHandle)> {
     let app = wide(exe.as_os_str());
     let mut cmdline = Vec::new();
     quote_arg(exe.as_os_str(), &mut cmdline);
@@ -261,7 +268,7 @@ pub fn spawn_detached(exe: &Path, args: &[&OsStr], env: &[(String, String)], cwd
     }
     let dir = wide(cwd.as_os_str());
     let base = DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_UNICODE_ENVIRONMENT;
-    let mut attempt = |flags: u32| -> Result<u32, u32> {
+    let mut attempt = |flags: u32| -> Result<(u32, OwnedHandle), u32> {
         let mut si: STARTUPINFOW = unsafe { std::mem::zeroed() };
         si.cb = std::mem::size_of::<STARTUPINFOW>() as u32;
         let mut pi: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
@@ -283,14 +290,11 @@ pub fn spawn_detached(exe: &Path, args: &[&OsStr], env: &[(String, String)], cwd
         if ok == 0 {
             return Err(unsafe { GetLastError() });
         }
-        unsafe {
-            CloseHandle(pi.hThread);
-            CloseHandle(pi.hProcess);
-        }
-        Ok(pi.dwProcessId)
+        unsafe { CloseHandle(pi.hThread) };
+        Ok((pi.dwProcessId, unsafe { OwnedHandle::from_raw_handle(pi.hProcess) }))
     };
     match attempt(base | CREATE_BREAKAWAY_FROM_JOB) {
-        Ok(pid) => Ok(pid),
+        Ok(started) => Ok(started),
         // The job Radar runs in may forbid breakaway; the host then shares its fate.
         Err(ERROR_ACCESS_DENIED) => attempt(base).map_err(|e| io::Error::from_raw_os_error(e as i32)),
         Err(e) => Err(io::Error::from_raw_os_error(e as i32)),

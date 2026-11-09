@@ -25,6 +25,8 @@ pub(crate) mod server;
 pub(crate) mod cli;
 #[cfg(windows)]
 pub(crate) mod headless;
+#[cfg(windows)]
+mod launch;
 
 use crate::collector::Sink;
 use crate::store::EventStore;

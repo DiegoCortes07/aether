@@ -1026,4 +1026,26 @@ Release builds use the Windows GUI subsystem, so the messages are only visible f
 path, so updates are not blocked by a running observer. `<hash>` is 12 hex digits of FNV-1a over exe size and modified
 time, the same identity as the terminal host's `host_copy_name` minus its protocol version; both must keep agreeing on
 "one copy per build". Cleanup: other `agent-radar-observer-*.exe` files are removed after the copy; a copy still running
-stays locked and is skipped silently. `agent-radar-host-*` copies are never touched. Nothing launches the copy yet (T6c5b).
+stays locked and is skipped silently. `agent-radar-host-*` copies are never touched. `observer::launch` (below) is what starts it.
+
+## Observer launch module (T6c5b / D5, D8; S1/S4/S18)
+
+`observer::launch::launch(root, spawner, probe, clock, timing) -> Outcome` starts the observer when none runs. It is
+Windows-only and not wired into any host yet (T6c5c). Sequence: `Ownership::try_acquire` as a probe, guard dropped at once
+(holding `observer.lock` would make the child exit 3); a held lock means no spawn, only polling; otherwise
+`ProcessSpawner` runs `exe_copy::ensure_copy` and `terminal::win::spawn_detached` with `--observer --data-root <root>`
+(root OsString as spelled, cwd = root, full environment), then the probe is polled every 100 ms up to 10 s. The real probe
+(`pipe_probe`) is one read-only `Query::Status` (500 ms bound) on `cli::label(root)`; a launch can overrun the deadline by
+one probe. A running child is never waited on or killed.
+
+| Outcome | When |
+|---|---|
+| `Running` | we spawned it and the pipe answered |
+| `AlreadyRunning` | lock held before spawning, or our child exited 3 (lost the race), and the pipe answers |
+| `Failed(SpawnFailed)` | copy or process creation failed; the probe is not polled |
+| `Failed(ExitedEarly(code))` | child exited with any code but 3 (0 included) before the pipe answered |
+| `Failed(NotReady)` | deadline passed (also: lock held or exit 3 but no pipe) |
+
+Timing: the readiness deadline starts after the spawner returns, so the total bound is copy time + `DEADLINE` + one `PROBE_TIMEOUT`. The child's handle comes from `spawn_detached_with_handle` (the same `CreateProcessW` call as `spawn_detached`, which now wraps it); exit is detected by a zero-timeout `WaitForSingleObject` and only then `GetExitCodeProcess`, so a child that dies before the first check keeps its code and a real exit code of 259 is reported.
+
+Caller contract (T6c5c): `Running` and `AlreadyRunning` both mean "an observer for this root answers" and must be treated the same. `NotReady` may mean the lock is held by something without a pipe (e.g. an in-process owner): the caller decides through its own `Ownership` attempt.
