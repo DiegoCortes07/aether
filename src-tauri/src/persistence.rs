@@ -4,13 +4,14 @@
 //! typed agent store saves bounded, masked tool facts, not conversation bodies or complete logs.
 //! AETHER's own conversation is stored separately in `aether_turns` until cleared.
 //! Live observation is best effort: a database failure must never stop the event path, so `observe`
-//! swallows its own failures; explicit store operations return fixed errors.
+//! swallows its own failures (counted by `write_failures`, kept pending and retried); explicit store operations return fixed errors.
 use crate::assistant::{classify_file_tool, clean, fmt_utc, norm, short_session, split_detail_path, INFERENCE_MARKER};
 use crate::model::{AgentEvent, Kind, Status};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 
 pub mod agent_digest;
@@ -300,6 +301,9 @@ struct Acc {
 pub struct Memory {
     conn: Mutex<Connection>,
     acc: Mutex<HashMap<String, Acc>>,
+    /// Session writes that failed (status, closed_at, ts), retried at the next flush point; at most one per tracked session.
+    pending: Mutex<HashMap<String, (&'static str, Option<u64>, u64)>>,
+    failures: AtomicU64,
 }
 
 fn agent_name(e: &AgentEvent) -> String {
@@ -329,6 +333,9 @@ impl Memory {
         Self::with(Connection::open(path).map_err(|e| e.to_string())?)
     }
 
+    /// How many session writes failed since opening (busy beyond the timeout or any database error). Monotonic.
+    pub fn write_failures(&self) -> u64 { self.failures.load(Ordering::Relaxed) }
+
     pub fn open_in_memory() -> Result<Self, String> {
         Self::with(Connection::open_in_memory().map_err(|e| e.to_string())?)
     }
@@ -337,12 +344,12 @@ impl Memory {
         // Deleted rows are overwritten, so "clear" really removes what was stored.
         conn.execute_batch("PRAGMA secure_delete = ON; PRAGMA busy_timeout = 2000;").map_err(|e| e.to_string())?;
         conn.execute_batch(SCHEMA).map_err(|e| e.to_string())?;
-        Ok(Self { conn: Mutex::new(conn), acc: Mutex::new(HashMap::new()) })
+        Ok(Self { conn: Mutex::new(conn), acc: Mutex::new(HashMap::new()), pending: Mutex::new(HashMap::new()), failures: AtomicU64::new(0) })
     }
 
     /// Feeds one live event. Cheap until a turn or a session ends, which writes that session's record.
     pub fn observe(&self, e: &AgentEvent) {
-        let flush = {
+        let jobs: Vec<(String, Acc, &'static str, Option<u64>, u64)> = {
             let mut map = self.acc.lock().unwrap();
             if !map.contains_key(&e.session_id) && map.len() >= MAX_TRACKED {
                 if let Some(oldest) = map.iter().min_by_key(|(_, a)| a.last).map(|(k, _)| k.clone()) { map.remove(&oldest); }
@@ -377,18 +384,34 @@ impl Memory {
                 Kind::SessionEnd => Some(("closed", Some(e.ts))),
                 _ => None,
             };
-            closing
-                .filter(|_| !acc.inference)
-                .map(|(status, closed)| (e.session_id.clone(), acc.clone(), status, closed, e.ts))
+            let due = closing.filter(|_| !acc.inference).map(|(status, closed)| (e.session_id.clone(), status, closed, e.ts));
+            // Evicted sessions can no longer be rebuilt, so their pending write goes with them (the documented limit).
+            let mut pending = self.pending.lock().unwrap();
+            pending.retain(|id, _| map.contains_key(id));
+            match due {
+                Some((id, status, closed, ts)) => {
+                    pending.insert(id.clone(), (status, closed, ts));
+                    // Every flush point also retries what earlier flushes could not write, this session first.
+                    let mut jobs: Vec<_> = pending.iter().filter(|(p, _)| **p != id).filter_map(|(id, &(status, closed, ts))| map.get(id).map(|a| (id.clone(), a.clone(), status, closed, ts))).collect();
+                    jobs.insert(0, (id.clone(), map[&id].clone(), status, closed, ts));
+                    jobs
+                }
+                None => Vec::new(),
+            }
         };
-        if let Some((id, acc, status, closed, ts)) = flush {
-            let _ = self.flush(&id, &acc, status, closed, ts);
+        for (id, acc, status, closed, ts) in jobs {
+            match self.flush(&id, &acc, status, closed, ts) {
+                Ok(()) => { self.pending.lock().unwrap().remove(&id); }
+                // The lock is held by someone else: the rest would wait out the timeout too, so stop here.
+                Err(_) => { self.failures.fetch_add(1, Ordering::Relaxed); break; }
+            }
         }
     }
 
     fn flush(&self, id: &str, acc: &Acc, status: &str, closed_at: Option<u64>, now: u64) -> rusqlite::Result<()> {
         let mut conn = self.conn.lock().unwrap();
-        let tx = conn.transaction()?;
+        // IMMEDIATE: the busy handler only runs when the write lock is taken up front, not on a read-to-write upgrade.
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let old: Option<SessionRecord> = tx.query_row(
             "SELECT parent_session_id, agent, source, project, model, turn_count, touched_files, status, started_at, closed_at FROM session_records WHERE session_id = ?1",
             [id],

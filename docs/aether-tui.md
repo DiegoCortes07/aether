@@ -686,6 +686,33 @@ scheduler, Jarvis/AETHER/Backend and no provider credential read (the DeepSeek k
 - DB sharing: Memory keeps its rollback journal and `busy_timeout` 2000; with the observer owning the
   root, the desktop (observed elsewhere) only opens it for the UI. Multi-process write contention is
   unmeasured and persistence still swallows write errors.
-- Open: persistence transactions under multi-process writes (F2) are the next unit.
 - Tests inject `headless::Config` (ephemeral address, temp roots). The process test that starts a
   capturing binary is `#[ignore]`d because it would bind the real port and read real roots.
+
+## Session writes under a shared database (T6c4d3 / U13c; S4/S13, finding F2)
+
+The observer and the desktop write the same `radar_memory.db`. A deferred transaction that reads and then
+writes cannot wait: SQLite does not run the busy handler on a read-to-write upgrade, so `observe(SessionEnd)`
+failed at once while the other process held the write lock, and the error was discarded.
+
+- `Memory::flush` and the agent-digest insert now begin `IMMEDIATE`, so they wait up to `busy_timeout` (2000 ms)
+  for the write lock before reading anything. Without contention nothing changes: same rows, no extra wait.
+- A flush that still fails (lock held longer than the timeout, or any error) is counted in the monotonic
+  `Memory::write_failures()` and stays pending in memory (status, close time, timestamp). Every later flush
+  point (a `TurnEnd` or `SessionEnd` of any session) retries all pending sessions with their latest accumulated
+  state, and a successful write clears the entry. Non-closing events never block on retries.
+- Limits: at most one pending entry per tracked session, so growth is bounded by `MAX_TRACKED` (400). When a
+  session is evicted from the tracked map its pending write is dropped with it; a session that ended during a
+  long outage and gets no later flush point stays unwritten until one arrives (or the process exits).
+  Errors are counted, never printed, so no SQL text with user data leaks.
+- Audit of transactions (file:line before this change): read-then-write: `persistence.rs` flush (SELECT then
+  INSERT), `agent_digest.rs:120` (EXISTS then INSERT), `ledger.rs:38` (COUNT/SELECT then INSERT),
+  `verify_config.rs:82` (SELECT then INSERT). Write-first: `persistence.rs` set_settings/engine/residency/notify/
+  aether_add_root (audit INSERT first), `agent_feed.rs:94`, `verify_receipts.rs:103`.
+  Left as is: `ledger.rs` and `verify_config.rs` are user-driven desktop actions that return an error to the
+  caller instead of swallowing it, and they are not observation data.
+- Retry bound: a closing event flushes its own session first, then the other pending ones, and the pass stops
+  at the first failure (a held lock would make the rest wait out the timeout too). One event therefore waits
+  for the lock at most once (about `busy_timeout`, 2 s), not once per pending session. The failure is counted
+  once per failed attempt; entries not reached stay pending and are retried by the next closing event.
+- `write_failures()` is counted but not yet shown anywhere; it is to be surfaced in the observer Status with the client work (U14).
