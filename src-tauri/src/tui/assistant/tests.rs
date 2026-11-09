@@ -151,3 +151,87 @@ fn an_unusable_database_path_is_reported_without_building_providers_or_touching_
     assert!(!built);
     assert_eq!(std::fs::read(g.db()).unwrap(), before);
 }
+
+// ---------- T20g (S27): AETHER reads what the agents do, through the terminal's own assembly ----------
+
+/// One digest row, as the headless observer's agent feed writes it into the database the terminal opens.
+fn seed_digest(db: &std::path::Path, session: &str, command: &str, exit_code: i64, errors: &[&str], file: &str) {
+    use crate::agent_digest::extract::{Confidence, Record, Source};
+    use crate::persistence::agent_digest::{AgentDigestInput, AgentDigestPolicy, SourcePointer};
+    let now = crate::collector::now_ms();
+    let call_id = Some(format!("call-{session}"));
+    let row = AgentDigestInput {
+        pointer: SourcePointer { source: Source::Claude, session_id: session.into(), actor_id: None, call_id: call_id.clone(), sequence: 0 },
+        timestamp_ms: now - 1_000,
+        record: Record {
+            source: Source::Claude, session_id: session.into(), call_id, command: Some(command.into()), exit_code: Some(exit_code),
+            errors: errors.iter().map(|s| s.to_string()).collect(), traces: vec![], files_modified: vec![file.into()], confidence: Confidence::Structured,
+        },
+    };
+    Memory::open(db).unwrap().agent_store_insert(&row, now, AgentDigestPolicy::default()).unwrap();
+}
+
+fn tools(chat: &Chat) -> Vec<(String, bool)> {
+    chat.events.try_iter().filter_map(|e| if let AetherEvent::Tool { tool, ok, .. } = e { Some((tool, ok)) } else { None }).collect()
+}
+
+#[test]
+fn the_sessions_the_terminal_mirrors_reach_the_model_on_every_turn() {
+    // The world AETHER describes to the model is built from the mirrored event store: the session, its agent and its
+    // project are in the very first prompt, with no tool call.
+    let f = fixture("world");
+    f.create_db();
+    let chat = assemble(&f.db(), parts(), || f.providers(&[r#"{"say":"veo una sesión."}"#])).ok().expect("builds");
+    assert_eq!(chat.backend.aether.say("¿qué agentes hay?").unwrap().reply, "veo una sesión.");
+    let prompts = f.prompts.lock().unwrap();
+    assert_eq!(prompts.len(), 1);
+    // The rules mention the tag too: the section itself is the last one.
+    let world = prompts[0].rsplit("<world>").next().and_then(|w| w.split("</world>").next()).expect("a world section");
+    let session = world.lines().find(|l| l.starts_with("- s1 ")).unwrap_or_else(|| panic!("the mirrored session is in the world:\n{world}"));
+    assert!(session.contains("claude") && session.contains("alpha") && session.contains("working"), "its agent, its project and its state: {session}");
+    assert!(world.contains("1 live of 1 seen"), "{world}");
+}
+
+#[test]
+fn aether_reads_what_an_agent_did_and_the_files_it_modified_from_the_digest() {
+    // `agent_status` reads the digest rows of the database the terminal opened: the command, how it ended and the
+    // files it modified come back to the model as the result of the tool.
+    let f = fixture("status");
+    f.create_db();
+    seed_digest(&f.db(), "s1", "cargo test --lib tui", 0, &[], "src/tui/quota.rs");
+    let chat = assemble(&f.db(), parts(), || f.providers(&[r#"{"say":"miro lo que hizo","calls":[{"tool":"agent_status","args":{}}]}"#, r#"{"say":"corrió los tests y tocó quota.rs"}"#])).ok().expect("builds");
+    assert_eq!(chat.backend.aether.say("¿qué hizo claude?").unwrap().reply, "corrió los tests y tocó quota.rs");
+    assert_eq!(tools(&chat), [("agent_status".to_owned(), true)]);
+    let prompts = f.prompts.lock().unwrap();
+    assert_eq!(prompts.len(), 2, "the question, then the tool's answer");
+    let answer = &prompts[1];
+    assert!(answer.contains("cargo test --lib tui"), "the command the agent ran:\n{answer}");
+    assert!(answer.contains("src/tui/quota.rs"), "the file it modified:\n{answer}");
+    assert!(!prompts[0].contains("cargo test --lib tui"), "it was read by the tool, not known beforehand");
+}
+
+#[test]
+fn aether_reads_the_last_failure_of_an_agent() {
+    let f = fixture("failure");
+    f.create_db();
+    seed_digest(&f.db(), "s1", "cargo build", 101, &["error[E0308]: mismatched types"], "src/lib.rs");
+    let chat = assemble(&f.db(), parts(), || f.providers(&[r#"{"say":"busco el fallo","calls":[{"tool":"last_failure","args":{}}]}"#, r#"{"say":"falló la compilación"}"#])).ok().expect("builds");
+    chat.backend.aether.say("¿qué falló?").unwrap();
+    assert_eq!(tools(&chat), [("last_failure".to_owned(), true)]);
+    let prompts = f.prompts.lock().unwrap();
+    assert!(prompts[1].contains("cargo build") && prompts[1].contains("mismatched types"), "{}", prompts[1]);
+}
+
+#[test]
+fn with_no_digest_yet_the_tool_says_so_instead_of_inventing_activity() {
+    // The feed's first pass comes 30 s after the observer starts: until then there are no rows, and the answer is an
+    // honest empty one.
+    let f = fixture("empty-digest");
+    f.create_db();
+    let chat = assemble(&f.db(), parts(), || f.providers(&[r#"{"say":"miro","calls":[{"tool":"agent_status","args":{}}]}"#, r#"{"say":"todavía no hay registro"}"#])).ok().expect("builds");
+    chat.backend.aether.say("¿qué hizo claude?").unwrap();
+    assert_eq!(tools(&chat), [("agent_status".to_owned(), true)]);
+    let prompts = f.prompts.lock().unwrap();
+    assert!(!prompts[1].contains("cargo"), "{}", prompts[1]);
+    assert!(prompts[1].contains("\"rows\":[]") || prompts[1].contains("rows"), "an empty page, stated:\n{}", prompts[1]);
+}
