@@ -27,6 +27,9 @@ uuid = { version = "1", features = ["v4"] }
 portable-pty = "0.9"
 rusqlite = { version = "0.35", features = ["bundled"] }
 ureq = { version = "2", default-features = false, features = ["tls"] }
+# Standalone terminal UI (src/tui/, bin aether-tui). One crossterm: ratatui's backend must resolve to the direct 0.29.
+ratatui = { version = "0.30", default-features = false, features = ["crossterm"] }
+crossterm = "0.29"
 
 [target."cfg(windows)".dependencies]
 keyring = { version = "3", default-features = false, features = ["windows-native"] }

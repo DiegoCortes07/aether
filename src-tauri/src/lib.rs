@@ -44,6 +44,7 @@ pub mod terminal;
 pub mod timeutil;
 pub mod transcript;
 pub mod tray;
+mod tui;
 pub mod usage;
 pub mod verify;
 
@@ -686,6 +687,11 @@ pub const OBSERVER_FLAG: &str = "--observer";
 #[cfg(windows)]
 pub fn run_observer(args: &[std::ffi::OsString]) -> i32 {
     observer::cli::main(args)
+}
+
+/// Entry of the standalone terminal client (`aether-tui` binary); returns its process exit code.
+pub fn run_tui() -> i32 {
+    tui::run()
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]

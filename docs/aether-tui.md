@@ -1132,3 +1132,50 @@ explicit, audited action.
 - **Structural guard.** The source scan tokenizes each file (comments dropped) and catches
   `Request::Stop` with any spacing, `Request as X` aliases, braced imports and `Request::*` /
   `api::*` globs followed by a bare `Stop {`; the allowlist is keyed on full paths under `src/`.
+
+## Standalone TUI (T7a; S14/S18, D9)
+
+`aether-tui` is a separate console binary (`src/bin/aether-tui.rs` → `agent_radar_lib::run_tui()`,
+module `src/tui/`). It is not bundled in the installer and has no `windows_subsystem` attribute.
+Dependencies (D9): `ratatui 0.30` (crossterm backend only, default features off) and `crossterm 0.29`;
+`cargo tree -i crossterm` shows a single crossterm shared by both.
+
+**Run:** `cargo run --bin aether-tui` (needs an interactive terminal).
+
+**Today it does only this:** draws one frame, the title `AETHER` and the status line `sin lectura`
+(S13: no data is never an invented bar), redraws on terminal resize, and exits on `q` or `Ctrl+C`.
+There is no observer connection, no AETHER and no data panel yet (T8+). Nothing is printed on stdout
+outside the TUI.
+
+**Keys (S14).** Only key *presses* count (Windows also reports releases). `Ctrl+C` always quits.
+A bare `q` quits only when no input has focus; T7a has no input, so it always quits, and the
+decision is the pure helper `tui::is_quit(key, input_focus)`. The real keyboard state machine is T7b.
+
+**Not a terminal.** If stdin or stdout is not a terminal (pipes, CI) the binary prints
+`aether-tui needs an interactive terminal` on stderr and exits `2` before touching raw mode or the
+alternate screen, so it can never hang a test run. Exit codes: `0` quit, `1` terminal/IO error, `2` no terminal.
+
+**Terminal guard guarantees** (`src/tui/guard.rs`, behind a small `Term` trait tested with a recording fake):
+
+- `Guard::enter` enables raw mode → alternate screen → hidden cursor (nothing else). A failing step
+  rolls back only what was already enabled, in reverse, and uninstalls the panic hook.
+- Drop restores in reverse (show cursor → leave alternate screen → raw mode off); every step is
+  attempted even if one fails, and restoring twice is a no-op.
+- A panic hook is installed before entering: it restores the terminal first and then calls the previous
+  hook, so the panic message prints on the normal screen. On normal exit the previous hook is put back.
+  If the guard is dropped while unwinding, `set_hook` is not allowed, so the (inert, idempotent) hook
+  stays installed; the process is ending anyway.
+- Not covered: a hard kill (`TerminateProcess`, power loss) cannot run any restore code.
+
+### T7a correction round (independent verification)
+
+- **Exit codes:** `0` quit, `1` terminal/IO error **or failed terminal restore**, `2` no interactive terminal.
+  The normal path calls `Guard::restore()` explicitly (`tui::finish`); if it fails, the binary prints
+  `aether-tui could not restore the terminal` on stderr, after the restore attempt, and exits `1`
+  (a failed restore wins over a body error). `Drop` remains the safety net for panics and early returns.
+- **A2, outside the guarantee:** Ctrl+Break, closing the console window, or killing the process end it
+  without running the guard. S14 promises restoration only for `q`, Ctrl+C and panics. A console-control
+  handler is a possible follow-up.
+- **A3:** `run_tui` is exported from the shared lib, so the `staticlib` artifact grows. The desktop
+  executable does not link ratatui.
+- **A5:** the mio `log` feature is now enabled in the desktop build (through crossterm); no behaviour effect.
