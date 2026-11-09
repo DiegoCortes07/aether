@@ -1,6 +1,7 @@
 use super::*;
 use crate::model::{Agent, AgentEvent, Kind};
 use crate::store::CursorGap;
+use crate::usage::{OauthState, OauthStatus};
 
 fn event(ts: u64, detail_len: usize) -> AgentEvent {
     let mut e = AgentEvent::new(Agent::Claude, "s", ts, Kind::ToolStart);
@@ -37,7 +38,7 @@ fn status_reports_epoch_highwater_and_capture_flag() {
 fn usage_returns_the_store_snapshot() {
     let (events, usages) = (EventStore::new(1), UsageStore::new());
     usages.set(usage(7));
-    assert_eq!(run(&Request::Usage {}, &events, &usages, true), Response::Usage { usage: vec![usage(7)] });
+    assert_eq!(run(&Request::Usage {}, &events, &usages, true), Response::Usage { usage: vec![usage(7)], claude_status: None });
 }
 
 #[test]
@@ -118,7 +119,7 @@ fn wire_json_round_trips_and_rejects_unknown_fields() {
         assert_eq!(serde_json::from_str::<Request>(&serde_json::to_string(&request).unwrap()).unwrap(), request);
     }
     let responses = [Response::Status { epoch: "e".into(), highwater: 0, capture_enabled: false },
-        Response::Usage { usage: vec![usage(1)] }, Response::Stopping {}, Response::Error { code: ErrorCode::InvalidLimit }];
+        Response::Usage { usage: vec![usage(1)], claude_status: None }, Response::Stopping {}, Response::Error { code: ErrorCode::InvalidLimit }];
     for response in responses {
         assert_eq!(serde_json::from_str::<Response>(&serde_json::to_string(&response).unwrap()).unwrap(), response);
     }
@@ -226,7 +227,7 @@ fn empty_store_responses() {
     let (page, omitted) = events_of(run(&after(None, 256), &events, &usages, true));
     assert_eq!((omitted, page.events.len(), page.next.sequence, page.gap), (0, 0, 0, None));
     assert!(matches!(run(&Request::Status {}, &events, &usages, true), Response::Status { highwater: 0, .. }));
-    assert_eq!(run(&Request::Usage {}, &events, &usages, true), Response::Usage { usage: vec![] });
+    assert_eq!(run(&Request::Usage {}, &events, &usages, true), Response::Usage { usage: vec![], claude_status: None });
 }
 
 #[test]
@@ -236,4 +237,94 @@ fn stop_is_acknowledged_without_touching_the_stores() {
     let before = events.read_page(None, 10).unwrap();
     assert_eq!(run(&Request::Stop {}, &events, &usages, true), Response::Stopping {});
     assert_eq!(events.read_page(None, 10).unwrap(), before);
+}
+
+fn claude_status() -> ClaudeUsageStatus {
+    ClaudeUsageStatus::default().with_oauth(OauthStatus { state: OauthState::RateLimited, retry_in_mins: Some(3) }, 5)
+}
+
+fn run_with(request: &Request, events: &EventStore, usage: &UsageStore, claude: Option<ClaudeUsageStatus>) -> Response {
+    dispatch_with(request, &Inputs { events, usage, status: HostStatus { capture_enabled: true } }, claude)
+}
+
+#[test]
+fn usage_carries_the_claude_status_when_the_host_has_one() {
+    let (events, usages) = (EventStore::new(1), UsageStore::new());
+    usages.set(usage(7));
+    assert_eq!(run_with(&Request::Usage {}, &events, &usages, Some(claude_status())),
+        Response::Usage { usage: vec![usage(7)], claude_status: Some(claude_status()) });
+    assert_eq!(run_with(&Request::Usage {}, &events, &usages, None), Response::Usage { usage: vec![usage(7)], claude_status: None });
+}
+
+#[test]
+fn the_status_does_not_change_other_responses() {
+    let (events, usages) = (EventStore::new(2), UsageStore::new());
+    events.push(event(1, 1));
+    for request in [Request::Status {}, after(None, 10), Request::Stop {}] {
+        assert_eq!(run_with(&request, &events, &usages, Some(claude_status())), run(&request, &events, &usages, true));
+    }
+}
+
+#[test]
+fn a_usage_frame_without_the_field_still_decodes_and_none_is_not_serialized() {
+    let old = r#"{"type":"usage","usage":[]}"#;
+    assert_eq!(serde_json::from_str::<Response>(old).unwrap(), Response::Usage { usage: vec![], claude_status: None });
+    assert_eq!(serde_json::to_string(&Response::Usage { usage: vec![], claude_status: None }).unwrap(), old);
+}
+
+#[test]
+fn a_usage_frame_with_the_status_round_trips() {
+    let response = Response::Usage { usage: vec![usage(1)], claude_status: Some(claude_status()) };
+    let json = serde_json::to_string(&response).unwrap();
+    assert!(json.contains(r#""claude_status":{"state":"waitingForStatusline","lastReceivedMs":null,"oauth":{"state":"rateLimited","retryInMins":3}}"#), "{json}");
+    assert_eq!(serde_json::from_str::<Response>(&json).unwrap(), response);
+}
+
+/// The Tauri `claude-usage-status` event payload: literals captured from the Serialize output
+/// that existed before `Deserialize` was added.
+#[test]
+fn the_desktop_event_json_for_the_status_is_pinned() {
+    let full = ClaudeUsageStatus::received(true, 5).with_oauth(OauthStatus { state: OauthState::RateLimited, retry_in_mins: Some(3) }, 9);
+    assert_eq!(serde_json::to_string(&full).unwrap(), r#"{"state":"available","lastReceivedMs":5,"oauth":{"state":"rateLimited","retryInMins":3}}"#);
+    assert_eq!(serde_json::to_string(&ClaudeUsageStatus::default()).unwrap(), r#"{"state":"waitingForStatusline","lastReceivedMs":null}"#);
+    assert_eq!(serde_json::to_string(&ClaudeUsageStatus::received(false, 8)).unwrap(), r#"{"state":"connectedWithoutLimits","lastReceivedMs":8}"#);
+    for status in [full, ClaudeUsageStatus::default(), ClaudeUsageStatus::received(false, 8)] {
+        assert_eq!(serde_json::from_str::<ClaudeUsageStatus>(&serde_json::to_string(&status).unwrap()).unwrap(), status);
+    }
+}
+
+#[test]
+fn the_budget_is_unchanged_and_counts_the_status() {
+    assert_eq!(RESPONSE_BUDGET_BYTES, MAX_FRAME_BYTES - 64 * 1024);
+    let small = serde_json::to_vec(&Response::Usage { usage: vec![], claude_status: Some(claude_status()) }).unwrap();
+    assert!(small.len() < 256);
+    let (events, usages) = (EventStore::new(1), UsageStore::new());
+    let mut big = usage(1);
+    big.plan = Some("x".repeat(RESPONSE_BUDGET_BYTES));
+    usages.set(big);
+    assert_eq!(run_with(&Request::Usage {}, &events, &usages, Some(claude_status())), Response::Error { code: ErrorCode::ResponseTooLarge });
+}
+
+// Designed by the independent verifier.
+#[test]
+fn a_baseline_frame_decodes_and_a_status_frame_is_tolerated_by_an_old_reader() {
+    let baseline = r#"{"type":"usage","usage":[{"agent":"claude","plan":"ppp","windows":[],"updatedMs":77,"source":"probe"}]}"#;
+    let r: Response = serde_json::from_str(baseline).unwrap();
+    assert_eq!(serde_json::to_string(&r).unwrap(), baseline, "None re-encodes byte-identically");
+    #[derive(Deserialize)] #[serde(tag = "type", rename_all = "snake_case")]
+    enum Old { Usage { usage: Vec<PlanUsage> }, #[allow(dead_code)] Status {} }
+    let with = serde_json::to_string(&Response::Usage { usage: vec![usage(1)], claude_status: Some(claude_status()) }).unwrap();
+    assert!(matches!(serde_json::from_str::<Old>(&with).unwrap(), Old::Usage { usage } if usage.len() == 1));
+}
+
+// Designed by the independent verifier.
+#[test]
+fn the_status_is_counted_in_the_budget_boundary() {
+    let (events, usages) = (EventStore::new(1), UsageStore::new());
+    let len0 = |c: Option<ClaudeUsageStatus>| serde_json::to_vec(&Response::Usage { usage: vec![{ let mut u = usage(1); u.plan = Some(String::new()); u }], claude_status: c }).unwrap().len();
+    let max = RESPONSE_BUDGET_BYTES - len0(Some(claude_status()));
+    for (n, fits) in [(max, true), (max + 1, false)] {
+        let mut u = usage(1); u.plan = Some("p".repeat(n)); usages.set(u);
+        assert_eq!(matches!(run_with(&Request::Usage {}, &events, &usages, Some(claude_status())), Response::Usage { .. }), fits, "n={n}");
+    }
 }

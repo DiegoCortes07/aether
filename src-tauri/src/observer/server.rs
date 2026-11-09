@@ -21,7 +21,7 @@
 //! | request read times out, EOF, invalid frame, or write fails | end that connection only |
 //! | authenticated `Stop {}` | acknowledge (best effort), set stop, return `Ok` |
 //! | client disconnect | never sets stop |
-use super::api::{dispatch, HostStatus, Inputs, Request};
+use super::api::{dispatch_with, HostFacts, Inputs, Request};
 use super::protocol::Session;
 use super::windows_pipe::{LocalPipeEndpoint, PipeStream};
 use crate::store::EventStore;
@@ -39,13 +39,14 @@ const RESET_ATTEMPTS: u32 = 3;
 /// Serve until `stop` is set (by the caller, or by an authenticated `Stop {}`). `stop` is
 /// checked between connections and before each request read, so a caller-set stop takes effect
 /// within about one `timeout` (the pending operation's deadline), even with an active client.
-/// `host_status` is called per request so host facts (e.g. capture enabled) stay current.
-pub(crate) fn serve(
+/// `host_status` is called per request so host facts (e.g. capture enabled, the latest Claude status)
+/// stay current; it returns a `HostFacts` or just a `HostStatus`.
+pub(crate) fn serve<H: Into<HostFacts>>(
     label: &str,
     timeout: Duration,
     events: &EventStore,
     usage: &UsageStore,
-    host_status: impl Fn() -> HostStatus,
+    host_status: impl Fn() -> H,
     stop: &AtomicBool,
 ) -> io::Result<()> {
     let mut endpoint = LocalPipeEndpoint::create(label)?;
@@ -79,17 +80,18 @@ fn reset(endpoint: &mut LocalPipeEndpoint) -> io::Result<()> {
 }
 
 /// Returns true only when the client sent `Stop {}`.
-fn converse(
+fn converse<H: Into<HostFacts>>(
     mut session: Session<PipeStream>,
     events: &EventStore,
     usage: &UsageStore,
-    host_status: &impl Fn() -> HostStatus,
+    host_status: &impl Fn() -> H,
     stop: &AtomicBool,
 ) -> bool {
     // `stop` is checked before every read, so a caller-set stop ends even an active connection.
     while !stop.load(Ordering::SeqCst) {
         let Ok(request) = session.read::<Request>() else { break };
-        let response = dispatch(&request, &Inputs { events, usage, status: host_status() });
+        let HostFacts { status, claude } = host_status().into();
+        let response = dispatch_with(&request, &Inputs { events, usage, status }, claude);
         let wrote = session.write(&response).is_ok();
         // An authenticated stop is honoured even if the acknowledgement could not be delivered.
         if request == (Request::Stop {}) { return true; }

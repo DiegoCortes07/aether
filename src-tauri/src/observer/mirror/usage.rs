@@ -4,6 +4,10 @@
 //! never fed twice (no repeated alerts), and a fresher local entry (the desktop's own Codex,
 //! AGY or OAuth producers) is never overwritten by an older observer one; the newest wins.
 //!
+//! The observer's Claude status rides on the same `Usage` response. It is handed to `on_status` the
+//! first time one arrives and again only when it differs (by value) from the last one delivered; a
+//! response without one calls nothing and keeps the last delivered value for the comparison.
+//!
 //! Pacing: the first query runs immediately, then one every `USAGE_INTERVAL`. A failed query
 //! (observer absent, busy, refused) is skipped silently until the next round: the event
 //! mirror's `Report` already surfaces the connection state, and usage keeps its last value.
@@ -19,7 +23,7 @@
 use super::client::{POLL_TIMEOUT, SLICE};
 use super::transport::{query, Query};
 use crate::observer::api::Response;
-use crate::usage::{PlanUsage, UsageSink, UsageStore};
+use crate::usage::{ClaudeStatusSink, ClaudeUsageStatus, PlanUsage, UsageSink, UsageStore};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
@@ -35,14 +39,15 @@ pub(crate) struct UsageMirror {
 
 impl UsageMirror {
     /// Starts merging the observer at `label` into `sink`; `store` is the store `sink` writes to.
-    pub(crate) fn start(label: String, sink: UsageSink, store: Arc<UsageStore>) -> Self {
-        Self::start_every(label, sink, store, USAGE_INTERVAL)
+    /// `on_status` receives the observer's Claude status when it changes.
+    pub(crate) fn start(label: String, sink: UsageSink, store: Arc<UsageStore>, on_status: ClaudeStatusSink) -> Self {
+        Self::start_every(label, sink, store, on_status, USAGE_INTERVAL)
     }
 
-    fn start_every(label: String, sink: UsageSink, store: Arc<UsageStore>, interval: Duration) -> Self {
+    fn start_every(label: String, sink: UsageSink, store: Arc<UsageStore>, on_status: ClaudeStatusSink, interval: Duration) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
         let flag = stop.clone();
-        let thread = thread::spawn(move || run(&label, &flag, &sink, &store, interval));
+        let thread = thread::spawn(move || run(&label, &flag, &sink, &store, &on_status, interval));
         Self { stop, thread: Some(thread) }
     }
 
@@ -64,9 +69,14 @@ impl Drop for UsageMirror {
     fn drop(&mut self) { self.stop(); }
 }
 
-fn run(label: &str, stop: &AtomicBool, sink: &UsageSink, store: &UsageStore, interval: Duration) {
+fn run(label: &str, stop: &AtomicBool, sink: &UsageSink, store: &UsageStore, on_status: &ClaudeStatusSink, interval: Duration) {
+    let mut delivered: Option<ClaudeUsageStatus> = None;
     while !stop.load(Ordering::SeqCst) {
-        if let Ok(Response::Usage { usage }) = query(label, Query::Usage, POLL_TIMEOUT) {
+        if let Ok(Response::Usage { usage, claude_status }) = query(label, Query::Usage, POLL_TIMEOUT) {
+            if let Some(status) = claude_status.filter(|s| delivered.as_ref() != Some(s)) {
+                delivered = Some(status.clone());
+                on_status(status);
+            }
             for entry in usage {
                 if stop.load(Ordering::SeqCst) { break; }
                 if is_newer(&entry, store) { sink(entry); } // a panic here ends the thread; `join` reports it

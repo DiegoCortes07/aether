@@ -535,7 +535,13 @@ struct. It starts no pipe, thread or server and never mutates a store. Requests
   retained, so text is absent when capture was off; the dispatcher never adds or
   reconstructs it. Continue from `next`, never `highwater`; gaps are reported as the
   store reports them. `limit` 0 or above 256 gives `error: invalid_limit`.
-- `usage` returns `UsageStore::all()`; no OAuth, credential or error text.
+- `usage` returns `UsageStore::all()` plus, when the host has one, `claude_status` (T6c4e6): the observer's latest
+  `ClaudeUsageStatus` from a Claude status line report (state, last report time; no token, credential or server
+  text). The field is optional both ways: `#[serde(default, skip_serializing_if = "Option::is_none")]`, so a frame
+  without it (older observer) decodes as `None`, a `None` is never written, and an older client ignores it. It counts
+  toward the byte budget. Hosts report it through `HostFacts { status, claude }` (a bare `HostStatus` converts, so
+  `serve` callers that only report the capture flag are unchanged); `dispatch_with` carries it, `dispatch` passes
+  `None`. No OAuth, credential or error text.
 - Byte budget: a serialized response must be at most `RESPONSE_BUDGET_BYTES`
   (`MAX_FRAME_BYTES` − 64 KiB = 983 040), so it can never poison a session. If a page is
   too large the limit is halved and the page re-read from the same cursor, down to 1
@@ -856,8 +862,8 @@ Shutdown (`ExitRequested`): the client is taken and `stop()`ped with the other e
 joins native workers (if any), then the client (bounded, see above; a callback panic is logged without its text), then
 drops the ownership guard, `SHUTDOWN.finished()` and `app.exit`. The UI thread never joins.
 
-Still without a source in client mode (T6c4e5): live Pi frames, `claude-usage-status` from the observer and `opencode-usage`
-(the usage pollers now run, see below). A desktop that is `ObservedElsewhere` because another *desktop* holds the lock has no pipe server, so the status
+Still without a source in client mode (T6c4e5, D7): live Pi frames only. `claude-usage-status` now comes from the observer
+(see "Claude status in client mode"); `opencode-usage` is disabled by its own constant. A desktop that is `ObservedElsewhere` because another *desktop* holds the lock has no pipe server, so the status
 honestly stays `ObserverUnavailable`.
 
 ### Usage in client mode (T6c4e4c2 / U14a-4c2; S1/S4/S18)
@@ -869,7 +875,7 @@ In client mode the desktop also runs two usage pieces, both only while it is ope
   `claude_usage_status`, emits `claude-usage-status`) that owner mode hands to `capture::start`. Codex, AGY and Claude
   OAuth therefore poll as they do for an owner; `offline` starts none of them. Owner mode is unchanged (`NativeWorkers`
   keeps the handles).
-- **Observer merge.** `observer::startup::start_usage_mirror(root, sink, store)` starts `mirror::UsageMirror`
+- **Observer merge.** `observer::startup::start_usage_mirror(root, sink, store, on_status)` starts `mirror::UsageMirror`
   (Windows only): one thread, first query immediately, then every `USAGE_INTERVAL` (10 s; usage moves in minutes) it asks
   `transport::query(cli::label(root), Query::Usage, POLL_TIMEOUT)` and feeds the *normal* usage sink only the entries whose
   `updated_ms` is strictly newer than the local `UsageStore` entry for the same agent (no local entry: fed). An unchanged
@@ -885,7 +891,32 @@ ownership guard, `SHUTDOWN.finished()` and `app.exit`. The producers end before 
 panic ends the thread and `join` returns `Err` (logged without the payload). Dropping signals without joining. The UI
 thread never joins.
 
-Still without a source (T6c4e5): live Pi frames, `claude-usage-status` from the observer and `opencode-usage`.
+Still without a source (T6c4e5, D7): live Pi frames only (`opencode-usage` is disabled by its own constant).
+
+### Claude status in client mode (T6c4e6 / D7; S1/S4/S18)
+
+The observer keeps the latest `ClaudeUsageStatus` its collector produced (`Headless` slot, replaced on every status line
+report, never merged) and sends it as `claude_status` with `usage`. `UsageMirror` hands it to an injected
+`ClaudeStatusSink` the first time one arrives and again only when it differs by value from the last one delivered; a
+response without one calls nothing. In `lib.rs` client mode that sink merges into `claude_usage_status` and emits
+`claude-usage-status` like the owner path.
+
+Merge rule (`observer::startup::merge_observer_claude_status`): the observer reports only the status line half (it runs
+offline, so its `oauth` is always `None`). The observer's `state` and `last_received_ms` replace the local ones only when
+`observed.last_received_ms >= local.last_received_ms` (`None` is oldest; both `None` applies); an older observer report
+keeps the local pair unchanged (A2: a fresher local OAuth success is never rolled back). The local
+`oauth` (the desktop's own OAuth poller, `with_oauth`) is kept and the observer's `oauth` is ignored. A later local OAuth
+poll folds into the merged value as usual, so neither side erases the other. Owner mode is unchanged (its `status_sink`
+still replaces the whole value). `ClaudeUsageStatus`, `OauthState`, `OauthStatus` and `ClaudeUsageState` gained
+`Deserialize`; the JSON the desktop emits is pinned by a test.
+
+Verifier notes (T6c4e6):
+
+- **A2.** The timestamp guard above is the parent's decision.
+- **A3.** After a status line report, client mode keeps the local `oauth`, whereas the owner's `status_sink` clears it
+  (`received` sets `oauth: None`). Intended: in client mode the OAuth poller is the desktop's own.
+- **A4.** An oversize usage list returns `error: response_too_large` for the whole response, so the status is dropped
+  with it until the list fits again.
 
 Known limits of the usage merge (verifier advisories, no code change; the status surface is T6c4e5):
 

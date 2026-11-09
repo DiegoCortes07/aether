@@ -1,4 +1,4 @@
-use super::{decide, idle, Startup, OBSERVED_ELSEWHERE};
+use super::{decide, idle, merge_observer_claude_status, Startup, OBSERVED_ELSEWHERE};
 use crate::observer::data_root::DataRoot;
 use crate::observer::ownership::Ownership;
 use std::fs;
@@ -290,7 +290,7 @@ mod mirror {
             let slot: Arc<Mutex<Option<Report>>> = Arc::default();
             let gate = start_mirror(&root, crate::observer::event_sink(Arc::new(EventStore::new(8)), Arc::new(|_| {})), Arc::new(EventStore::new(8)), slot.clone());
             wait_until("the server to answer", || slot.lock().unwrap().is_some_and(|r| matches!(r.status, Status::Live { .. })));
-            let mirror = super::super::start_usage_mirror(&root, sink, local.clone());
+            let mirror = super::super::start_usage_mirror(&root, sink, local.clone(), Arc::new(|_| {}));
             wait_until("the first usage feed", || *fed.lock().unwrap() == [7]);
             stop.store(true, Ordering::SeqCst);
             assert!(server.join().unwrap().is_ok());
@@ -369,5 +369,60 @@ mod mirror {
             assert!(server.join().unwrap().is_ok());
             assert!(client.join().is_ok());
         });
+    }
+}
+
+mod claude_status_merge {
+    use super::merge_observer_claude_status as merge;
+    use crate::usage::{ClaudeUsageState, ClaudeUsageStatus, OauthState, OauthStatus};
+
+    fn oauth(state: OauthState) -> OauthStatus { OauthStatus { state, retry_in_mins: Some(4) } }
+
+    #[test]
+    fn the_observers_statusline_half_replaces_state_and_time_and_keeps_the_local_oauth() {
+        let local = ClaudeUsageStatus::default().with_oauth(oauth(OauthState::RateLimited), 10);
+        let observed = ClaudeUsageStatus::received(true, 50);
+        let merged = merge(&local, observed);
+        assert_eq!((merged.state, merged.last_received_ms, merged.oauth), (ClaudeUsageState::Available, Some(50), Some(oauth(OauthState::RateLimited))));
+    }
+
+    #[test]
+    fn the_observers_own_oauth_is_ignored() {
+        let local = ClaudeUsageStatus::received(false, 5);
+        let observed = ClaudeUsageStatus::received(true, 9).with_oauth(oauth(OauthState::Unauthorized), 9);
+        assert_eq!(merge(&local, observed).oauth, None, "local had none; the observer's is not adopted");
+    }
+
+    #[test]
+    fn a_later_local_oauth_poll_keeps_the_merged_statusline_half() {
+        let merged = merge(&ClaudeUsageStatus::default(), ClaudeUsageStatus::received(false, 7));
+        let after_poll = merged.with_oauth(oauth(OauthState::Network), 99);
+        assert_eq!((after_poll.state, after_poll.last_received_ms, after_poll.oauth), (ClaudeUsageState::ConnectedWithoutLimits, Some(7), Some(oauth(OauthState::Network))));
+    }
+}
+
+mod claude_status_merge_guard {
+    use super::merge_observer_claude_status as merge;
+    use crate::usage::{ClaudeUsageState, ClaudeUsageStatus, OauthState, OauthStatus};
+
+    fn ok() -> OauthStatus { OauthStatus { state: OauthState::Ok, retry_in_mins: None } }
+
+    // Designed by the independent verifier.
+    #[test]
+    fn an_older_observer_report_never_overwrites_a_newer_local_oauth_success() {
+        let local = ClaudeUsageStatus::default().with_oauth(ok(), 105);
+        let merged = merge(&local, ClaudeUsageStatus::received(false, 100));
+        assert_eq!((merged.state, merged.last_received_ms, merged.oauth), (ClaudeUsageState::Available, Some(105), Some(ok())));
+    }
+
+    #[test]
+    fn equal_newer_and_missing_times_apply_the_observers_half() {
+        let local = ClaudeUsageStatus::received(true, 100);
+        assert_eq!(merge(&local, ClaudeUsageStatus::received(false, 100)).state, ClaudeUsageState::ConnectedWithoutLimits);
+        assert_eq!(merge(&local, ClaudeUsageStatus::received(false, 101)).last_received_ms, Some(101));
+        let never = ClaudeUsageStatus::default();
+        assert_eq!(merge(&never, ClaudeUsageStatus::default()).state, ClaudeUsageState::WaitingForStatusline, "both None applies");
+        assert_eq!(merge(&never, ClaudeUsageStatus::received(true, 1)).last_received_ms, Some(1), "None is oldest");
+        assert_eq!(merge(&local, ClaudeUsageStatus::default()).last_received_ms, Some(100), "observer None is older than a local time");
     }
 }

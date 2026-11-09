@@ -3,7 +3,7 @@ use super::super::windows_pipe::CreateNamedPipeW;
 use std::os::windows::io::FromRawHandle;
 use std::time::Instant;
 use crate::model::{Agent, AgentEvent, Kind};
-use crate::observer::api::Response;
+use crate::observer::api::{HostStatus, Response};
 use crate::observer::windows_pipe::PipeStream;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::thread::{scope, sleep, ScopedJoinHandle};

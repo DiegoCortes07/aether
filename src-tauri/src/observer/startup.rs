@@ -78,8 +78,24 @@ pub(crate) fn start_usage_mirror(
     root: &DataRoot,
     sink: crate::usage::UsageSink,
     store: Arc<crate::usage::UsageStore>,
+    on_status: crate::usage::ClaudeStatusSink,
 ) -> super::mirror::UsageMirror {
-    super::mirror::UsageMirror::start(super::cli::label(root), sink, store)
+    super::mirror::UsageMirror::start(super::cli::label(root), sink, store, on_status)
+}
+
+/// Client mode Claude status rule. The observer reports only the status line half (its OAuth poller
+/// is off, so its `oauth` is always `None`); the desktop's own OAuth poller owns the `oauth` half.
+/// The observer's `state` and `last_received_ms` replace the local ones only when its report is not
+/// older than the local one (`observed.last_received_ms >= local.last_received_ms`, `None` oldest,
+/// both `None` applies); otherwise the local pair stays, so a fresher local OAuth success is never
+/// rolled back. The local `oauth` is always kept and the observer's `oauth` is ignored. A later local OAuth poll (`with_oauth`) then folds into
+/// this result as usual, so neither side erases the other.
+pub(crate) fn merge_observer_claude_status(
+    local: &crate::usage::ClaudeUsageStatus,
+    observed: crate::usage::ClaudeUsageStatus,
+) -> crate::usage::ClaudeUsageStatus {
+    if observed.last_received_ms < local.last_received_ms { return local.clone(); }
+    crate::usage::ClaudeUsageStatus { state: observed.state, last_received_ms: observed.last_received_ms, oauth: local.oauth }
 }
 
 #[cfg(test)]

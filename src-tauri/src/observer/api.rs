@@ -3,7 +3,7 @@
 //! capture was off); nothing is added, reconstructed or truncated.
 use super::protocol::MAX_FRAME_BYTES;
 use crate::store::{EventCursor, EventPage, EventStore, MAX_EVENT_PAGE_SIZE};
-use crate::usage::{PlanUsage, UsageStore};
+use crate::usage::{ClaudeUsageStatus, PlanUsage, UsageStore};
 use serde::{Deserialize, Serialize};
 
 /// Largest serialized `Response`: 64 KiB of headroom below the protocol frame limit.
@@ -37,7 +37,13 @@ pub(crate) enum Response {
     Status { epoch: String, highwater: u64, capture_enabled: bool },
     /// `omitted` counts events skipped because one event alone exceeded the budget (else 0).
     Events { page: EventPage, omitted: u32 },
-    Usage { usage: Vec<PlanUsage> },
+    /// `claude_status` is the observer's latest Claude connection status. Optional both ways: an
+    /// older observer omits it and an older client ignores it; `None` is never serialized.
+    Usage {
+        usage: Vec<PlanUsage>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        claude_status: Option<ClaudeUsageStatus>,
+    },
     /// Acknowledges `Request::Stop`; the transport owns the actual stop.
     Stopping {},
     Error { code: ErrorCode },
@@ -47,6 +53,18 @@ pub(crate) enum Response {
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct HostStatus {
     pub capture_enabled: bool,
+}
+
+/// What a host reports per request: the capture flag plus its latest Claude status, if any.
+/// `HostStatus` converts, so a host with nothing else to report keeps returning it.
+#[derive(Debug, Clone)]
+pub(crate) struct HostFacts {
+    pub status: HostStatus,
+    pub claude: Option<ClaudeUsageStatus>,
+}
+
+impl From<HostStatus> for HostFacts {
+    fn from(status: HostStatus) -> Self { Self { status, claude: None } }
 }
 
 pub(crate) struct Inputs<'a> {
@@ -61,7 +79,11 @@ fn fits(response: &Response) -> Result<bool, ()> {
     serde_json::to_vec(response).map(|b| b.len() <= RESPONSE_BUDGET_BYTES).map_err(|_| ())
 }
 
-pub(crate) fn dispatch(request: &Request, inputs: &Inputs) -> Response {
+#[cfg(test)]
+pub(crate) fn dispatch(request: &Request, inputs: &Inputs) -> Response { dispatch_with(request, inputs, None) }
+
+/// `dispatch` plus the host's Claude status, which only `Usage` carries.
+pub(crate) fn dispatch_with(request: &Request, inputs: &Inputs, claude: Option<ClaudeUsageStatus>) -> Response {
     match request {
         Request::Status {} => match inputs.events.read_page(None, 1) {
             Ok(page) => Response::Status {
@@ -73,7 +95,7 @@ pub(crate) fn dispatch(request: &Request, inputs: &Inputs) -> Response {
         },
         Request::Stop {} => Response::Stopping {},
         Request::Usage {} => {
-            let response = Response::Usage { usage: inputs.usage.all() };
+            let response = Response::Usage { usage: inputs.usage.all(), claude_status: claude };
             match fits(&response) {
                 Ok(true) => response,
                 Ok(false) => error(ErrorCode::ResponseTooLarge),

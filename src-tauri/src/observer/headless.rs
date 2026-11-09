@@ -12,7 +12,7 @@
 //! (CLI poller) and the AGY, Codex and Claude OAuth usage pollers (credentials/network);
 //! `opencode_usage` is disabled by its own constant and the DeepSeek reader lives in `Backend`.
 //! No monitor ticker is started.
-use super::api::HostStatus;
+use super::api::{HostFacts, HostStatus};
 use super::capture::{self, Callbacks, Capture, Inputs, Roots};
 use crate::agent_feed::{pi::PiSource, worker::NativeSources};
 use crate::native_transcript::{NativeSource, NativeTranscriptStore};
@@ -21,11 +21,11 @@ use super::data_root::DataRoot;
 use crate::claude_origin::{ClaudeOrigin, GentleSessions, DEFAULT_HOLD_MS};
 use crate::persistence::Memory;
 use crate::store::EventStore;
-use crate::usage::UsageStore;
+use crate::usage::{ClaudeUsageStatus, UsageStore};
 use crate::{agy_watcher, codex_watcher, collector, pi_watcher, tailer};
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 
 /// The desktop's event retention (`lib.rs` `RING_CAPACITY`), so clients see the same window.
 const EVENT_CAPACITY: usize = 5000;
@@ -54,6 +54,8 @@ pub(crate) struct Headless {
     events: Arc<EventStore>,
     usage: Arc<UsageStore>,
     capture_text: Arc<AtomicBool>,
+    /// Latest status the collector produced from a Claude status line report (replaced, never merged).
+    claude_status: Arc<Mutex<Option<ClaudeUsageStatus>>>,
     memory: Option<Arc<Memory>>,
     capture: Capture,
 }
@@ -78,6 +80,8 @@ impl Headless {
         let events = Arc::new(EventStore::new(EVENT_CAPACITY));
         let usage = Arc::new(UsageStore::new());
         let capture_text = Arc::new(AtomicBool::new(config.capture_text));
+        let claude_status: Arc<Mutex<Option<ClaudeUsageStatus>>> = Arc::default();
+        let status_slot = claude_status.clone();
         let gentle = Arc::new(GentleSessions::new());
         let (noted, persisted) = (gentle.clone(), memory.clone());
         let sink = super::event_sink(events.clone(), Arc::new(move |event| {
@@ -94,12 +98,12 @@ impl Headless {
                 #[cfg(test)] on_start: Arc::new(|| {}),
             },
             Callbacks {
-                status: Arc::new(|_| {}), live: None,
+                status: Arc::new(move |status| *status_slot.lock().unwrap_or_else(PoisonError::into_inner) = Some(status)), live: None,
                 opencode_usage: Arc::new(|_| {}), oauth: Arc::new(|_| {}),
             },
             Some(feed),
         )?;
-        Ok(Self { events, usage, capture_text, memory, capture })
+        Ok(Self { events, usage, capture_text, claude_status, memory, capture })
     }
 
     pub fn events(&self) -> &EventStore { &self.events }
@@ -107,15 +111,19 @@ impl Headless {
     pub fn persists(&self) -> bool { self.memory.is_some() }
     pub fn collector_addr(&self) -> SocketAddr { self.capture.collector.local_addr() }
 
-    /// Read per request, so the reported flag is the one the watchers use.
-    pub fn status(&self) -> HostStatus {
-        HostStatus { capture_enabled: self.capture_text.load(Ordering::SeqCst) }
+    /// Read per request, so the reported flag is the one the watchers use; the Claude status is the
+    /// collector's latest (`None` until a status line report arrives).
+    pub fn status(&self) -> HostFacts {
+        HostFacts {
+            status: HostStatus { capture_enabled: self.capture_text.load(Ordering::SeqCst) },
+            claude: self.claude_status.lock().unwrap_or_else(PoisonError::into_inner).clone(),
+        }
     }
 
     /// Desktop exit order: signal collector, readers, native workers; then join them; then the
     /// stores and Memory are dropped. The caller drops the ownership guard afterwards.
     pub fn stop(self) {
-        let Self { events, usage, capture_text, memory, capture } = self;
+        let Self { events, usage, capture_text, claude_status, memory, capture } = self;
         let Capture { collector, tailer, pi, mut native, readers } = capture;
         collector.stop();
         for reader in &readers { reader.stop(); }
@@ -123,7 +131,7 @@ impl Headless {
         let _ = collector.join();
         for reader in readers { let _ = reader.join(); }
         native.join();
-        drop((tailer, pi, native, events, usage, capture_text, memory));
+        drop((tailer, pi, native, events, usage, capture_text, claude_status, memory));
     }
 }
 

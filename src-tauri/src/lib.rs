@@ -844,8 +844,21 @@ pub fn run() {
             let client_root = data_root.as_ref().filter(|_| observed_elsewhere);
             #[cfg(windows)]
             let usage_workers = client_root.map(|_| observer::capture::start_usage(offline, usage_sink.clone(), oauth_callback.clone()));
+            // Client mode status: the observer owns the status line half, the desktop's OAuth poller the `oauth` half (see `merge_observer_claude_status`).
             #[cfg(windows)]
-            let usage_mirror = client_root.map(|root| observer::startup::start_usage_mirror(root, usage_sink, usage.clone()));
+            let observer_status_sink: ClaudeStatusSink = {
+                let (store, handle) = (claude_usage_status.clone(), app.handle().clone());
+                Arc::new(move |observed| {
+                    let merged = {
+                        let mut slot = store.lock().unwrap();
+                        *slot = observer::startup::merge_observer_claude_status(&slot, observed);
+                        slot.clone()
+                    };
+                    let _ = handle.emit("claude-usage-status", merged);
+                })
+            };
+            #[cfg(windows)]
+            let usage_mirror = client_root.map(|root| observer::startup::start_usage_mirror(root, usage_sink, usage.clone(), observer_status_sink));
             app.manage(terminal::commands::TerminalState(terminal.clone()));
             app.manage(AppState {
                 pi,

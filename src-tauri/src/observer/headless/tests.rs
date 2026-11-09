@@ -1,5 +1,5 @@
 use super::*;
-use crate::observer::api::{dispatch, Inputs, Request, Response};
+use crate::observer::api::{dispatch, dispatch_with, Inputs, Request, Response};
 use crate::observer::capture::Roots;
 use std::path::PathBuf;
 
@@ -53,7 +53,7 @@ fn stop_bounded(headless: Headless) {
 }
 
 fn events_after(headless: &Headless) -> Vec<crate::model::AgentEvent> {
-    let inputs = Inputs { events: headless.events(), usage: headless.usage(), status: headless.status() };
+    let inputs = Inputs { events: headless.events(), usage: headless.usage(), status: headless.status().status };
     match dispatch(&Request::EventsAfter { cursor: None, limit: 10 }, &inputs) {
         Response::Events { page, .. } => page.events.into_iter().map(|e| e.event).collect(),
         other => panic!("unexpected {other:?}"),
@@ -85,9 +85,9 @@ fn capture_enabled_reports_the_live_flag_for_each_request() {
     let root = DataRoot::new(base.to_path_buf()).unwrap();
     for flag in [true, false] {
         let headless = Headless::start(&root, config(&base, flag)).unwrap();
-        assert_eq!(headless.status().capture_enabled, flag);
+        assert_eq!(headless.status().status.capture_enabled, flag);
         headless.capture_text.store(!flag, std::sync::atomic::Ordering::SeqCst);
-        assert_eq!(headless.status().capture_enabled, !flag);
+        assert_eq!(headless.status().status.capture_enabled, !flag);
         stop_bounded(headless);
     }
 }
@@ -98,7 +98,7 @@ fn composition_has_no_verification_notifier_backend_or_credentialed_pollers() {
     let root = DataRoot::new(base.to_path_buf()).unwrap();
     let headless = Headless::start(&root, config(&base, true)).unwrap();
     // Exhaustive: a new field (scheduler, notifier, backend, ...) must be added here on purpose.
-    let Headless { events: _, usage: _, capture_text: _, memory, capture } = &headless;
+    let Headless { events: _, usage: _, capture_text: _, claude_status: _, memory, capture } = &headless;
     let native = &capture.native;
     assert!(native.feed.is_some() && memory.is_some(), "digest feed persists local observations");
     assert!(native.oauth.is_none() && native.codex_usage.is_none() && native.ticker.is_none());
@@ -154,4 +154,26 @@ fn feed_sources_read_only_the_configured_roots() {
     // A Codex root that is empty yields nothing, so no default user root contributes.
     let codex = feed_sources(&cfg.roots).list(Source::Codex, None, 10).unwrap().to_string();
     assert!(!codex.contains(session), "{codex}");
+}
+
+#[test]
+fn the_collectors_claude_status_reaches_the_slot_and_the_usage_response() {
+    use crate::usage::ClaudeUsageState;
+    let base = temp();
+    let root = DataRoot::new(base.to_path_buf()).unwrap();
+    let headless = Headless::start(&root, config(&base, true)).unwrap();
+    assert_eq!(headless.status().claude, None, "nothing reported yet");
+    let body = r#"{"rate_limits":{"five_hour":{"used_percentage":10.0,"resets_at":4102444800}}}"#;
+    assert_eq!(post(headless.collector_addr(), "/usage/claude", body), 200);
+    let status = headless.status().claude.expect("the status line report is kept");
+    assert_eq!((status.state.clone(), status.oauth), (ClaudeUsageState::Available, None));
+    let host = headless.status();
+    let inputs = Inputs { events: headless.events(), usage: headless.usage(), status: host.status };
+    match dispatch_with(&Request::Usage {}, &inputs, host.claude) {
+        Response::Usage { usage, claude_status } => assert_eq!((usage.len(), claude_status), (1, Some(status))),
+        other => panic!("unexpected {other:?}"),
+    }
+    assert_eq!(post(headless.collector_addr(), "/usage/claude", r#"{"x":1}"#), 200);
+    assert_eq!(headless.status().claude.unwrap().state, ClaudeUsageState::ConnectedWithoutLimits, "the latest report replaces the slot");
+    stop_bounded(headless);
 }

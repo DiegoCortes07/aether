@@ -1,6 +1,7 @@
 use super::*;
 use crate::model::Agent;
-use crate::observer::api::HostStatus;
+use crate::observer::api::{HostFacts, HostStatus};
+use crate::usage::{ClaudeUsageStatus, ClaudeStatusSink};
 use crate::observer::mirror::transport::{query, Query};
 use crate::observer::server::serve;
 use crate::store::EventStore;
@@ -31,17 +32,17 @@ fn plan(agent: Agent, percent: f64, updated_ms: u64) -> PlanUsage {
 }
 
 /// Real `serve` over in-memory stores on a unique local pipe.
-struct Fixture { events: EventStore, usage: UsageStore, stop: AtomicBool, label: String }
+struct Fixture { events: EventStore, usage: UsageStore, claude: Mutex<Option<ClaudeUsageStatus>>, stop: AtomicBool, label: String }
 impl Fixture {
     fn new() -> Self {
-        Self { events: EventStore::new(16), usage: UsageStore::new(), stop: AtomicBool::new(false), label: label() }
+        Self { events: EventStore::new(16), usage: UsageStore::new(), claude: Mutex::new(None), stop: AtomicBool::new(false), label: label() }
     }
     fn run<R>(&self, body: impl FnOnce(&Self, &ScopedJoinHandle<'_, io::Result<()>>) -> R) -> R {
         struct StopOnDrop<'a>(&'a AtomicBool); // a panicking body must not leave the server running
         impl Drop for StopOnDrop<'_> { fn drop(&mut self) { self.0.store(true, Ordering::SeqCst); } }
         scope(|s| {
             let server = s.spawn(|| serve(&self.label, Duration::from_secs(3), &self.events, &self.usage,
-                || HostStatus { capture_enabled: true }, &self.stop));
+                || HostFacts { status: HostStatus { capture_enabled: true }, claude: self.claude.lock().unwrap().clone() }, &self.stop));
             let _stop = StopOnDrop(&self.stop);
             let started = Instant::now();
             while query(&self.label, Query::Status, Duration::from_secs(2)).is_err() {
@@ -58,14 +59,16 @@ impl Fixture {
 
 /// The host side: a local store and a sink that records what was fed and, like the real usage
 /// sink, writes it into that store.
-struct Host { local: Arc<UsageStore>, fed: Arc<Mutex<Vec<PlanUsage>>> }
+struct Host { local: Arc<UsageStore>, fed: Arc<Mutex<Vec<PlanUsage>>>, statuses: Arc<Mutex<Vec<ClaudeUsageStatus>>> }
 impl Host {
-    fn new() -> Self { Self { local: Arc::new(UsageStore::new()), fed: Arc::default() } }
+    fn new() -> Self { Self { local: Arc::new(UsageStore::new()), fed: Arc::default(), statuses: Arc::default() } }
     fn sink(&self) -> UsageSink {
         let (local, fed) = (self.local.clone(), self.fed.clone());
         Arc::new(move |usage| { fed.lock().unwrap().push(usage.clone()); local.set(usage); })
     }
-    fn start(&self, label: &str) -> UsageMirror { UsageMirror::start_every(label.to_owned(), self.sink(), self.local.clone(), FAST) }
+    fn start(&self, label: &str) -> UsageMirror { UsageMirror::start_every(label.to_owned(), self.sink(), self.local.clone(), self.status_sink(), FAST) }
+    fn status_sink(&self) -> ClaudeStatusSink { let seen = self.statuses.clone(); Arc::new(move |status| seen.lock().unwrap().push(status)) }
+    fn statuses(&self) -> Vec<ClaudeUsageStatus> { self.statuses.lock().unwrap().clone() }
     fn fed(&self) -> Vec<(Agent, u64)> { self.fed.lock().unwrap().iter().map(|u| (u.agent, u.updated_ms)).collect() }
 }
 
@@ -164,7 +167,7 @@ fn the_mirror_recovers_when_the_observer_appears_later() {
 #[test]
 fn stop_is_nonblocking_and_join_is_bounded_even_with_a_slow_interval() {
     let h = Host::new();
-    let mirror = UsageMirror::start_every(label(), h.sink(), h.local.clone(), Duration::from_secs(60));
+    let mirror = UsageMirror::start_every(label(), h.sink(), h.local.clone(), Arc::new(|_| {}), Duration::from_secs(60));
     sleep(Duration::from_millis(100));
     let started = Instant::now();
     mirror.stop();
@@ -178,7 +181,7 @@ fn the_first_query_does_not_wait_for_the_interval() {
     let (f, h) = (Fixture::new(), Host::new());
     f.usage.set(plan(Agent::Claude, 1.0, 1));
     f.run(|f, _| {
-        let mirror = UsageMirror::start_every(f.label.clone(), h.sink(), h.local.clone(), Duration::from_secs(60));
+        let mirror = UsageMirror::start_every(f.label.clone(), h.sink(), h.local.clone(), Arc::new(|_| {}), Duration::from_secs(60));
         wait_until("the immediate first query", || h.fed().len() == 1);
         mirror.join().unwrap();
     });
@@ -203,7 +206,7 @@ fn a_panicking_sink_ends_the_loop_and_join_reports_it() {
     let counted = calls.clone();
     let sink: UsageSink = Arc::new(move |_| { counted.fetch_add(1, Ordering::SeqCst); panic!("synthetic sink panic") });
     f.run(|f, _| {
-        let mirror = UsageMirror::start_every(f.label.clone(), sink, h.local.clone(), FAST);
+        let mirror = UsageMirror::start_every(f.label.clone(), sink, h.local.clone(), Arc::new(|_| {}), FAST);
         wait_until("the thread to end", || mirror.is_finished());
         sleep(SETTLE);
         assert_eq!(calls.load(Ordering::SeqCst), 1, "no polling resumes after a panic");
@@ -229,7 +232,7 @@ fn stop_requested_inside_the_sink_prevents_the_remaining_entries_of_the_response
         stop.store(true, Ordering::SeqCst);
     });
     f.run(|f, _| {
-        let mirror = UsageMirror::start_every(f.label.clone(), sink, local.clone(), Duration::from_secs(60));
+        let mirror = UsageMirror::start_every(f.label.clone(), sink, local.clone(), Arc::new(|_| {}), Duration::from_secs(60));
         flag.set(mirror.stop.clone()).unwrap();
         wait_until("the first entry", || calls.load(Ordering::SeqCst) >= 1);
         sleep(SETTLE);
@@ -246,7 +249,7 @@ fn stop_and_join_stay_bounded_while_an_idle_peer_holds_the_serial_server() {
     f.run(|f, _| {
         let holder = PipeStream::connect(&f.label, Duration::from_secs(1)).unwrap(); // idle: no handshake
         let client = Client::start(f.label.clone(), Arc::new(|_| {}), Arc::new(|| {}), Arc::new(|_| {}));
-        let merge = UsageMirror::start(f.label.clone(), h.sink(), h.local.clone());
+        let merge = UsageMirror::start(f.label.clone(), h.sink(), h.local.clone(), h.status_sink());
         sleep(Duration::from_millis(100));
         let started = Instant::now();
         client.stop();
@@ -256,5 +259,67 @@ fn stop_and_join_stay_bounded_while_an_idle_peer_holds_the_serial_server() {
         let took = started.elapsed();
         drop(holder);
         assert!(took < Duration::from_millis(1500), "stop+join took {took:?}");
+    });
+}
+
+fn status(at: u64) -> ClaudeUsageStatus { ClaudeUsageStatus::received(true, at) }
+
+#[test]
+fn the_observers_claude_status_is_delivered_once_and_again_only_when_it_changes() {
+    let (f, h) = (Fixture::new(), Host::new());
+    *f.claude.lock().unwrap() = Some(status(1));
+    f.run(|f, _| {
+        let mirror = h.start(&f.label);
+        wait_until("the first status", || h.statuses().len() == 1);
+        sleep(SETTLE); // many rounds with the same value
+        assert_eq!(h.statuses(), [status(1)]);
+        *f.claude.lock().unwrap() = Some(status(2));
+        wait_until("the changed status", || h.statuses().len() == 2);
+        sleep(SETTLE);
+        mirror.join().unwrap();
+    });
+    assert_eq!(h.statuses(), [status(1), status(2)]);
+    assert!(h.fed().is_empty(), "a status alone feeds no usage entry");
+}
+
+#[test]
+fn no_status_means_no_callback_and_usage_still_flows() {
+    let (f, h) = (Fixture::new(), Host::new());
+    f.usage.set(plan(Agent::Claude, 10.0, 100));
+    f.run(|f, _| {
+        let mirror = h.start(&f.label);
+        wait_until("the usage feed", || h.fed().len() == 1);
+        sleep(SETTLE);
+        mirror.join().unwrap();
+    });
+    assert!(h.statuses().is_empty());
+}
+
+// Designed by the independent verifier.
+#[test]
+fn a_status_a_b_a_sequence_is_three_deliveries_and_a_gap_without_status_keeps_the_last() {
+    let (f, h) = (Fixture::new(), Host::new());
+    *f.claude.lock().unwrap() = Some(status(1));
+    f.run(|f, _| {
+        let mirror = h.start(&f.label);
+        wait_until("A", || h.statuses().len() == 1);
+        *f.claude.lock().unwrap() = None; sleep(SETTLE);
+        *f.claude.lock().unwrap() = Some(status(1)); sleep(SETTLE);
+        assert_eq!(h.statuses(), [status(1)]);
+        *f.claude.lock().unwrap() = Some(status(2)); wait_until("B", || h.statuses().len() == 2);
+        *f.claude.lock().unwrap() = Some(status(1)); wait_until("A again", || h.statuses().len() == 3);
+        mirror.join().unwrap();
+    });
+}
+
+// Designed by the independent verifier.
+#[test]
+fn a_panicking_status_sink_ends_the_thread_and_join_reports_it() {
+    let (f, h) = (Fixture::new(), Host::new());
+    *f.claude.lock().unwrap() = Some(status(1));
+    f.run(|f, _| {
+        let mirror = UsageMirror::start_every(f.label.clone(), h.sink(), h.local.clone(), Arc::new(|_| panic!("synthetic")), FAST);
+        wait_until("the thread to end", || mirror.is_finished());
+        assert!(mirror.join().is_err());
     });
 }
