@@ -186,6 +186,8 @@ impl Mirror {
 
 #[cfg(windows)]
 mod transport;
+#[cfg(windows)]
+mod client;
 
 #[cfg(test)]
 mod tests;

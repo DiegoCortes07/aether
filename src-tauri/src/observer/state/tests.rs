@@ -185,11 +185,12 @@ fn turn_end(session: &str, ts: u64) -> AgentEvent {
 #[test]
 fn mirrored_events_reach_every_stage_but_are_never_written_to_memory() {
     let (state, memory, store, seen) = mirror_rig();
-    let event = turn_end("mirrored", 100);
+    let ts = collector::now_ms(); // fresh: a stale mirrored event skips the stages
+    let event = turn_end("mirrored", ts);
     (state.mirrored)(event.clone());
     assert_eq!(*seen.lock().unwrap(), vec![event.clone()]);
     assert_eq!(store.snapshot(), vec![event]);
-    assert!(state.gentle_sessions.is_live("/synthetic/project", 100));
+    assert!(state.gentle_sessions.is_live("/synthetic/project", ts));
     assert!(memory.session("mirrored").is_none(), "the observer already persisted it");
     state.verification.verify.stop();
 }
@@ -206,5 +207,74 @@ fn owner_and_mirrored_deliveries_interleave_in_order_and_only_owner_events_are_w
     assert_eq!(store.snapshot(), events);
     assert!(memory.session("owned-a").is_some() && memory.session("owned-b").is_some());
     assert!(memory.session("mirrored").is_none());
+    state.verification.verify.stop();
+}
+
+const HOUR_MS: u64 = 3_600_000;
+
+#[test]
+fn a_stale_mirrored_event_is_stored_and_emitted_but_skips_every_stage() {
+    let (state, memory, store, seen) = mirror_rig();
+    let ts = collector::now_ms() - HOUR_MS;
+    let event = turn_end("backlog", ts);
+    (state.mirrored)(event.clone());
+    assert_eq!(store.snapshot(), vec![event.clone()]);
+    assert_eq!(*seen.lock().unwrap(), vec![event]);
+    assert!(!state.gentle_sessions.is_live("/synthetic/project", ts), "stages must not see backlog");
+    assert!(memory.session("backlog").is_none());
+    state.verification.verify.stop();
+}
+
+#[test]
+fn a_fresh_mirrored_event_reaches_the_stages() {
+    let (state, _, _, seen) = mirror_rig();
+    let ts = collector::now_ms();
+    (state.mirrored)(turn_end("live", ts));
+    assert_eq!(seen.lock().unwrap().len(), 1);
+    assert!(state.gentle_sessions.is_live("/synthetic/project", ts));
+    state.verification.verify.stop();
+}
+
+#[test]
+fn an_old_owner_event_still_reaches_the_stages() {
+    let (state, memory, _, seen) = mirror_rig();
+    let ts = collector::now_ms() - HOUR_MS;
+    (state.sink)(turn_end("owned", ts));
+    assert_eq!(seen.lock().unwrap().len(), 1);
+    assert!(state.gentle_sessions.is_live("/synthetic/project", ts));
+    assert!(memory.session("owned").is_some());
+    state.verification.verify.stop();
+}
+
+// Probes designed by the independent verifier of U14a-4a.
+#[test]
+fn probe_s1_stale_guard_boundary_and_future_events() {
+    for (name, offset, runs) in [
+        ("just inside the window", -(notify::FRESH_MS as i64) + 200, true),
+        ("just outside the window", -(notify::FRESH_MS as i64) - 200, false),
+        ("an hour in the future", 3_600_000, true),
+        ("a day in the future", 86_400_000, true),
+        ("ts 0", i64::MIN, false),
+    ] {
+        let (state, memory, store, seen) = mirror_rig();
+        let now = collector::now_ms();
+        let ts = if offset == i64::MIN { 0 } else { (now as i64 + offset) as u64 };
+        let event = turn_end(name, ts);
+        (state.mirrored)(event.clone());
+        assert_eq!(store.snapshot(), vec![event.clone()], "{name}: stored");
+        assert_eq!(*seen.lock().unwrap(), vec![event], "{name}: emitted exactly once");
+        assert_eq!(state.gentle_sessions.is_live("/synthetic/project", ts), runs, "{name}: stages");
+        assert!(memory.session(name).is_none(), "{name}: mirrored is never persisted");
+        state.verification.verify.stop();
+    }
+}
+
+#[test]
+fn probe_s1_owner_path_ignores_age_even_for_ts_zero() {
+    let (state, memory, _, seen) = mirror_rig();
+    (state.sink)(turn_end("owned-zero", 0));
+    assert_eq!(seen.lock().unwrap().len(), 1);
+    assert!(state.gentle_sessions.is_live("/synthetic/project", 0));
+    assert!(memory.session("owned-zero").is_some());
     state.verification.verify.stop();
 }

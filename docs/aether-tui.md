@@ -803,3 +803,31 @@ No stage depends on rows `Memory::observe` wrote for the same event:
 - `on_receipt` reads only receipts that verification itself inserted.
 
 Not wired yet: client mode keeps the inert handles from U13a until T6c4e4.
+
+### Stale mirrored events and the client loop (T6c4e4a / U14a-4a; S1/S4)
+
+The first poll from no cursor (and the poll after an epoch reset) delivers the observer's whole retained backlog.
+`mirrored` therefore pushes an event older than `notify::FRESH_MS` (60 s at delivery) to the store and emits it to
+the UI, and skips every other stage: the stages drop old events by age anyway, and the monitor's inference marker
+would otherwise silence a session before its age check. `sink` (owner) is unchanged.
+
+`observer::mirror::client::Client` (Windows only, still unwired) is one thread looping `transport::poll_once` and
+calling injected callbacks: `clear()` first when the outcome says `clear_store`, then `deliver(event)` per event in
+order, then `report(&Report)` after every poll (status, counters, last ok time, consecutive failures).
+
+| Constant | Value | Meaning |
+|---|---|---|
+| `POLL_TIMEOUT` | 500 ms | transport `T`; one poll takes at most `3T` = 1.5 s |
+| `INTERVAL` | 1000 ms | wait after a healthy, non-full poll |
+| `SLICE` | 50 ms | longest sleep before the stop flag is checked |
+
+A full page (`PAGE_LIMIT`) or the first store reset in a row is followed by an immediate poll (catch-up); a second consecutive reset waits `INTERVAL`; after a failure the wait is
+`Mirror::retry_delay_ms`. `stop()` only sets a flag; `join()` returns within `3 * POLL_TIMEOUT` plus one `SLICE` plus one callback (the flag is also checked between the events of a page)
+(plus the callbacks' time for a page already received). `Drop` signals but does not join. The client never sends a
+stop request to the observer.
+
+A panic in `deliver`, `clear` or `report` ends the loop for good: the cursor already advanced, so polling on would
+skip events. `is_finished()` becomes true and `join()` returns `Err`. A best-effort final `Report` carries
+`ended: Some(End::Panicked)` (skipped if `report` itself panicked); a normal stop publishes `End::Stopped`. The
+`status` of a final report describes the last poll, never a live link. Hosts must treat `ended.is_some()` as "no
+longer mirroring".

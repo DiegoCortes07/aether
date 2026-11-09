@@ -85,6 +85,12 @@ impl State {
         let event_scheduler = verification.scheduler.clone();
         let memory = input.memory.clone();
         let deliver = Arc::new(move |event: AgentEvent, persist: bool| {
+            // Mirrored backlog: the stages ignore old events anyway (and the monitor's inference marker
+            // would silence a session first), so only the UI sees it. The store push already happened.
+            if !persist && collector::now_ms().saturating_sub(event.ts) > notify::FRESH_MS {
+                (callbacks.event)(event);
+                return;
+            }
             gentle_noted.note(&event);
             watched.observe(&event);
             input.notifier.on_event(&event, collector::now_ms());
