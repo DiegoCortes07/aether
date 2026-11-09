@@ -61,8 +61,9 @@ impl<T: Term> Inner<T> {
         self.alt = true;
         self.term.hide_cursor()?;
         self.hidden = true;
-        self.term.mouse_on()?;
+        // Marked before the call: a failure after the escape bytes were written must still turn capture off.
         self.mouse = true;
+        self.term.mouse_on()?;
         Ok(())
     }
 

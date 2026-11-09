@@ -129,10 +129,12 @@ fn failure_at_step_three_rolls_back_the_first_two_in_reverse() {
 }
 
 #[test]
-fn failure_enabling_the_mouse_rolls_back_everything_before_it_and_never_disables_the_mouse() {
+/// A failed `mouse_on` may already have written the escape bytes (e.g. a flush error after the write), so the rollback
+/// also turns capture off; disabling capture that never started is harmless (verifier advisory A1).
+fn failure_enabling_the_mouse_rolls_back_everything_including_the_mouse() {
     let log = Log::new();
     assert!(Guard::enter_unhooked(Fake::failing(&log, "mouse_on")).is_err());
-    assert_eq!(log.take(), ["raw_on", "alt_on", "hide", "show", "alt_off", "raw_off"]);
+    assert_eq!(log.take(), ["raw_on", "alt_on", "hide", "mouse_off", "show", "alt_off", "raw_off"]);
 }
 
 #[test]
