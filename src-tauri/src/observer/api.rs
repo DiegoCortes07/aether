@@ -1,6 +1,7 @@
 //! Read-only observer request dispatcher. Pure and synchronous: no transport, thread or
 //! store mutation. Events are returned exactly as retained (text already stripped when
 //! capture was off); nothing is added, reconstructed or truncated.
+use super::build_id::BUILD_ID;
 use super::protocol::MAX_FRAME_BYTES;
 use crate::store::{EventCursor, EventPage, EventStore, MAX_EVENT_PAGE_SIZE};
 use crate::usage::{ClaudeUsageStatus, PlanUsage, UsageStore};
@@ -42,6 +43,9 @@ pub(crate) enum Response {
         capture_enabled: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         write_failures: Option<u64>,
+        /// The serving binary's `BUILD_ID`; absent from an observer that predates build identity.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        build: Option<String>,
     },
     /// `omitted` counts events skipped because one event alone exceeded the budget (else 0).
     Events { page: EventPage, omitted: u32 },
@@ -101,6 +105,7 @@ pub(crate) fn dispatch_with(request: &Request, inputs: &Inputs, claude: Option<C
                 highwater: page.highwater.sequence,
                 capture_enabled: inputs.status.capture_enabled,
                 write_failures,
+                build: Some(BUILD_ID.to_owned()),
             },
             Err(_) => error(ErrorCode::Internal),
         },

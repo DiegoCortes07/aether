@@ -334,7 +334,7 @@ fn the_observers_write_failures_are_fetched_every_round_and_follow_the_observer(
     f.run(|f, _| {
         let mirror = h.start(&f.label);
         wait_until("the first facts", || !h.facts().is_empty());
-        assert_eq!(h.facts()[0], ObserverFacts { capture_enabled: true, write_failures: Some(2) });
+        assert_eq!(h.facts()[0], ObserverFacts { capture_enabled: true, write_failures: Some(2), build: Some(crate::observer::build_id::BUILD_ID.to_owned()) });
         *f.write_failures.lock().unwrap() = Some(5);
         wait_until("the changed count", || h.facts().last().is_some_and(|facts| facts.write_failures == Some(5)));
         *f.write_failures.lock().unwrap() = None; // an observer that predates the field

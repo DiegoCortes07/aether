@@ -89,11 +89,15 @@ impl Launch {
 
 /// What the observer reported about itself through `Status`; `write_failures` is `None` when the
 /// observer does not send it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct ObserverFacts {
     pub capture_enabled: bool,
     pub write_failures: Option<u64>,
+    /// The observer's `BUILD_ID`; `None` for an observer that predates build identity. Not part of the
+    /// view the desktop reads: the terminal compares it with its own.
+    #[serde(skip)]
+    pub build: Option<String>,
 }
 
 /// Callback receiving the facts of each successful `Status` fetch.

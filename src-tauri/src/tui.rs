@@ -48,6 +48,13 @@ const RESTORE_FAILED: &str = "aether-tui could not restore the terminal";
 /// How long the loop waits for a key before it checks whether the HUD text changed (status moves without input).
 const TICK: Duration = Duration::from_millis(250);
 
+/// `--observer-stop [--data-root <root>]` (dispatched by `dispatch_helper`): without `--data-root` it stops the observer of
+/// the desktop's data root, the one the TUI joins.
+#[cfg(windows)]
+pub(crate) fn observer_stop(args: &[std::ffi::OsString]) -> i32 {
+    crate::observer::cli::stop_main(args, || root::data_root().ok())
+}
+
 /// Exit codes: 0 quit by the user, 1 terminal/IO failure, unresolved data root or failed terminal restore, 2 not attached to an interactive terminal.
 pub(crate) fn run() -> i32 {
     if !(io::stdin().is_terminal() && io::stdout().is_terminal()) {
@@ -438,7 +445,12 @@ fn render_board_with(frame: &mut Frame, state: &State, hud: Option<&HudModel>, c
             let rows: Vec<Line> = lines
                 .into_iter()
                 .enumerate()
-                .map(|(i, text)| if i == 0 { Line::styled(text, Style::new().add_modifier(Modifier::BOLD)) } else { Line::raw(text) })
+                .map(|(i, text)| match i {
+                    // A stale observer (another build) turns the status row Yellow, so the restart hint is noticed.
+                    0 if hud.is_some_and(HudModel::warns) => Line::styled(text, Style::new().fg(ratatui::style::Color::Yellow).add_modifier(Modifier::BOLD)),
+                    0 => Line::styled(text, Style::new().add_modifier(Modifier::BOLD)),
+                    _ => Line::raw(text),
+                })
                 .collect();
             frame.render_widget(Paragraph::new(rows), p.hud);
             let empty = Content::default();

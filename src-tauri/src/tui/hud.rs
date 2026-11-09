@@ -10,6 +10,7 @@
 //! redraw); `lines` fits it to a width by dropping whole trailing segments and appending « …», so a
 //! number is never cut in half.
 use crate::model::Agent;
+use crate::observer::status_view::ObserverFacts;
 use crate::usage::{ClaudeUsageState, ClaudeUsageStatus, OauthState, PlanUsage, UsageWindow};
 use ratatui::text::Line;
 
@@ -20,6 +21,10 @@ const SIN_LECTURA: &str = "sin lectura";
 const SEPARATOR: &str = " · ";
 const ELLIPSIS: &str = "…";
 
+/// Row 1 suffix when the joined observer runs another build than this terminal (or reports none, as an
+/// older one does): its quotas and data may not be what this build expects.
+pub(super) const STALE_BUILD: &str = "observador de otra versión · reinícialo con: aether-tui --observer-stop";
+
 /// What the HUD shows, before fitting to a width.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct HudModel {
@@ -27,12 +32,25 @@ pub(super) struct HudModel {
     pub(super) word: String,
     /// Usage units of row 2, in order; each is a whole window or a whole agent without data.
     pub(super) segments: Vec<String>,
+    /// The joined observer is from another build than this terminal (S22).
+    stale_build: bool,
 }
 
 impl HudModel {
+    /// Compares the observer's reported build with `own`. Without facts there is no observer to compare with.
+    pub(super) fn with_build(mut self, observer: Option<&ObserverFacts>, own: &str) -> Self {
+        self.stale_build = observer.is_some_and(|facts| facts.build.as_deref() != Some(own));
+        self
+    }
+
+    /// True when row 1 carries the stale-build warning, which the renderer draws in Yellow.
+    pub(super) fn warns(&self) -> bool { self.stale_build }
+
     /// Row 1 unfitted (the terminal clips it); row 2 fitted to `width` cells.
     pub(super) fn lines(&self, width: u16) -> Vec<String> {
-        vec![format!("AETHER — {}", self.word), fit(&self.segments, width)]
+        let head = format!("AETHER — {}", self.word);
+        let head = if self.stale_build { format!("{head}{SEPARATOR}{STALE_BUILD}") } else { head };
+        vec![head, fit(&self.segments, width)]
     }
 }
 
@@ -61,7 +79,7 @@ pub(super) fn hud_model(word: &str, usage: &[PlanUsage], claude: Option<&ClaudeU
             None => segments.push(format!("{name} {SIN_LECTURA}")),
         }
     }
-    HudModel { word: word.to_string(), segments }
+    HudModel { word: word.to_string(), segments, stale_build: false }
 }
 
 /// JavaScript `Math.round`: halves go up, also for negatives.

@@ -174,3 +174,104 @@ fn collector_bind_failure_is_a_runtime_error_that_releases_the_guard_and_creates
     assert!(PipeStream::connect(&label(&root), Duration::from_millis(100)).is_err());
     assert!(Ownership::try_acquire(&root).unwrap().is_some());
 }
+
+// ---------- --observer-stop ----------
+
+use crate::observer::control::StopError;
+use crate::persistence::Memory;
+
+const STOPPED: &str = "observador detenido";
+const NOT_RUNNING: &str = "no hay un observador en ejecución para esta carpeta de datos";
+const NO_AUDIT: &str = "no se pudo auditar la detención; no se detuvo nada";
+const NO_ROOT: &str = "no se pudo resolver la carpeta de datos del observador";
+const STOP_USAGE_LINE: &str = "usage: aether-tui --observer-stop [--data-root <absolute path>]";
+
+/// A root whose database exists, as a real observer's does.
+fn audited_root() -> (crate::observer::headless::tests::Temp, DataRoot) {
+    let base = temp_root();
+    let root = DataRoot::new(base.0.clone()).unwrap();
+    drop(Memory::open(&root.memory_path()).unwrap());
+    (base, root)
+}
+
+fn audit_statuses(root: &DataRoot) -> Vec<String> {
+    Memory::open(&root.memory_path()).unwrap().audit_list(10).into_iter().map(|e| e.execution_status).collect()
+}
+
+fn never(_: &str, _: Duration) -> Result<(), StopError> { panic!("must not connect") }
+
+#[test]
+fn stop_parse_accepts_nothing_or_exactly_one_absolute_root() {
+    let failed = |items: &[&str]| parse_stop(&args(items)).map(|_| ()).unwrap_err();
+    assert!(parse_stop(&args(&[])).unwrap().is_none());
+    let base = temp_root();
+    let given = base.0.to_str().unwrap().to_owned();
+    assert_eq!(parse_stop(&args(&["--data-root", &given])).unwrap().unwrap().as_path(), base.0.as_path());
+    assert_eq!(failed(&["--data-root", "relative"]), Failure(2, "data root must be absolute"));
+    for items in [vec!["--data-root"], vec!["--bogus"], vec!["--data-root", &given, "x"], vec![&given]] {
+        assert_eq!(failed(&items), Failure(2, STOP_USAGE_LINE), "{items:?}");
+    }
+}
+
+#[test]
+fn a_usage_error_exits_2_and_touches_nothing() {
+    let (base, root) = audited_root();
+    let before = fs::read_dir(&base.0).unwrap().count();
+    let (code, message) = stop_with(&args(&["--bogus"]), || panic!("no root lookup"), never);
+    assert_eq!((code, message.as_str()), (2, STOP_USAGE_LINE));
+    assert_eq!(fs::read_dir(&base.0).unwrap().count(), before);
+    assert!(audit_statuses(&root).is_empty());
+}
+
+#[test]
+fn a_stopped_observer_exits_0_with_the_fixed_line_and_one_ok_audit_row() {
+    let (base, root) = audited_root();
+    let given = base.0.to_str().unwrap().to_owned();
+    let mut seen = None;
+    let (code, message) = stop_with(&args(&["--data-root", &given]), || panic!("root was given"), |label, _| { seen = Some(label.to_owned()); Ok(()) });
+    assert_eq!((code, message.as_str()), (0, STOPPED));
+    assert_eq!(seen, Some(label(&root)));
+    assert_eq!(audit_statuses(&root), ["ok"]);
+}
+
+#[test]
+fn without_a_data_root_the_default_one_is_used() {
+    let (_base, root) = audited_root();
+    let mut seen = None;
+    let (code, _) = stop_with(&args(&[]), || Some(DataRoot::new(root.as_path().to_path_buf()).unwrap()), |label, _| { seen = Some(label.to_owned()); Ok(()) });
+    assert_eq!(code, 0);
+    assert_eq!(seen, Some(label(&root)));
+}
+
+#[test]
+fn an_unresolvable_default_root_exits_1_with_a_fixed_message() {
+    assert_eq!(stop_with(&args(&[]), || None, never), (1, NO_ROOT.to_owned()));
+}
+
+#[test]
+fn no_observer_running_exits_1_through_the_real_stop_and_audits_the_failure() {
+    let (base, root) = audited_root();
+    let given = base.0.to_str().unwrap().to_owned();
+    let (code, message) = stop_with(&args(&["--data-root", &given]), || None, crate::observer::control::stop);
+    assert_eq!((code, message.as_str()), (1, NOT_RUNNING));
+    assert_eq!(audit_statuses(&root), ["failed:unavailable"]);
+}
+
+#[test]
+fn a_root_without_a_database_stops_nothing_and_creates_nothing() {
+    let base = temp_root();
+    let given = base.0.to_str().unwrap().to_owned();
+    let (code, message) = stop_with(&args(&["--data-root", &given]), || None, never);
+    assert_eq!((code, message.as_str()), (1, NO_AUDIT));
+    assert!(!DataRoot::new(base.0.clone()).unwrap().memory_path().exists());
+}
+
+#[test]
+fn other_stop_failures_name_the_fixed_word() {
+    let (base, _root) = audited_root();
+    let given = base.0.to_str().unwrap().to_owned();
+    for (error, word) in [(StopError::Busy, "busy"), (StopError::Rejected, "rejected"), (StopError::Broken, "broken"), (StopError::Unexpected, "unexpected")] {
+        let (code, message) = stop_with(&args(&["--data-root", &given]), || None, |_, _| Err(error));
+        assert_eq!((code, message), (1, format!("no se pudo detener el observador ({word})")));
+    }
+}

@@ -1527,10 +1527,13 @@ columns, typing `q`, `ñ`, `:` and `/` in the input, the look of the panels (col
 
 The TUI launches the observer (and, from T9, the terminal host) by copying its own executable, which inside the TUI is
 `aether-tui.exe`. Both `aether-tui` and `agent-radar` therefore call the one shared `agent_radar_lib::dispatch_helper(argv)`
-first, before any UI or terminal work: argv[1] `--terminal-host` runs the terminal host, argv[1] `--observer` runs
+first, before any UI or terminal work: argv[1] `--terminal-host` runs the terminal host, argv[1] `--observer-stop` runs the stop
+helper (see "Build identity and the stop helper"), argv[1] `--observer` runs
 `run_observer(argv[2..])` (arguments unconverted), anything else returns `None` and the normal entry runs (TUI or desktop).
-The observer copy of `aether-tui.exe` gets its own build hash in its name; that is fine because both copies speak the same
-protocol and stale-copy cleanup skips running copies. `aether-tui` with no flag and no terminal still exits 2.
+The observer copy of `aether-tui.exe` gets its own hash in its name and keeps running after the TUI is rebuilt, so a joined
+observer can be an older build: both copies speak the same wire protocol, which is why the join succeeds, but they may not
+capture the same things (an observer started before the usage pollers existed shows no quotas). The build identity below
+makes that visible. Stale-copy cleanup skips running copies. `aether-tui` with no flag and no terminal still exits 2.
 
 ## AETHER inside the TUI: assembly (T9b; D10; S6, S7, S11, S12)
 
@@ -1632,3 +1635,38 @@ with neither). Any other session keeps its single S19 identity (`✳ claude`). A
   summary (`proyecto:`, `sesiones:`, `activos:`/`en reposo:` when non-zero, «selecciona una sesión para ver su detalle») and the thread
   keeps the pinned session, or else the last session the selection stood on.
 - *Ages* keep the radar's «N min» words (`5 min`, `1 h 05 min`).
+
+## Build identity and the stop helper (T16a; S22)
+
+**Problem.** The TUI joins whatever observer answers. An observer started by an older build keeps running its old code
+(for example offline, with no usage pollers), so the HUD said «Observador conectado» with no quotas.
+
+**Build id.** `observer::build_id::BUILD_ID` is 16 lowercase hex digits: `build.rs` hashes (FNV-1a) the relative path and
+bytes of every file under `src/`, sorted by path, and exports it as `AETHER_BUILD_ID` (`rerun-if-changed=src`). Cargo runs
+the build script once per package, so `agent-radar` and `aether-tui` from one cargo build embed the same id, and any
+source change gives a new one. The algorithm lives in `observer/build_id/digest.rs`, included by `build.rs` by path and
+recomputed by a test, so the two cannot drift.
+
+**Wire.** `Response::Status` gains an optional `build` (the serving binary's `BUILD_ID`), skipped when `None` and
+defaulting to `None` when absent, so older peers keep parsing and an older observer simply lacks it. The usage mirror
+carries it into `ObserverFacts.build`; it is not part of the view the desktop reads.
+
+**HUD.** When facts exist and the observer's build is missing or differs from the TUI's own, row 1 is the usual
+`AETHER — <word>` followed by ` · observador de otra versión · reinícialo con: aether-tui --observer-stop`. Without
+facts (no observer reached yet) or with equal builds, the rows are byte-identical to before.
+
+**Stop helper.** `aether-tui --observer-stop [--data-root <absolute path>]` (also `agent-radar --observer-stop`) goes through
+`observer::control::run` and `control::stop`, the same audited path as the desktop's «Detener observador» (client mode,
+one `observer_stop` audit row: `pending`, then `ok` or `failed:<word>`). The audit log is the root's own database, opened
+only if it exists; a root without one stops nothing. Output and exit code:
+
+| Result | Exit | Line |
+|---|---|---|
+| stopped | 0 | `observador detenido` (stdout) |
+| no observer for that root | 1 | `aether-tui: no hay un observador en ejecución para esta carpeta de datos` |
+| no database to audit into | 1 | `aether-tui: no se pudo auditar la detención; no se detuvo nada` |
+| busy, rejected, broken, unexpected | 1 | `aether-tui: no se pudo detener el observador (<word>)` |
+| bad arguments | 2 | `aether-tui: usage: aether-tui --observer-stop [--data-root <absolute path>]` |
+
+Omitting `--data-root` asks for the TUI's data root (`tui/root.rs`, the desktop's folder); that wiring needs `tui.rs` and is
+pending (see the T16a report), so for now `--data-root` is required in practice.

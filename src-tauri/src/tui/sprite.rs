@@ -33,6 +33,7 @@ mod tests;
 pub(super) const COLS: usize = 12;
 pub(super) const PIXEL_ROWS: usize = 8;
 /// Text rows a sprite takes (two pixel rows each).
+#[cfg(test)]
 pub(super) const ROWS: u16 = (PIXEL_ROWS / 2) as u16;
 
 pub(super) type Sprite = [&'static str; PIXEL_ROWS];

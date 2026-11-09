@@ -346,7 +346,7 @@ fn observer_view(state: &AppState) -> observer::status_view::ObserverView {
         let dead = state.mirror.lock().unwrap_or_else(PoisonError::into_inner).as_ref().is_some_and(|client| client.is_finished());
         if let Some(report) = report.as_mut().filter(|r| dead && r.ended.is_none()) { report.ended = Some(observer::mirror::End::Panicked); }
         let merging = state.usage_mirror.lock().unwrap_or_else(PoisonError::into_inner).as_ref().is_some_and(|merge| !merge.is_finished());
-        let facts = *state.observer_facts.lock().unwrap_or_else(PoisonError::into_inner);
+        let facts = state.observer_facts.lock().unwrap_or_else(PoisonError::into_inner).clone();
         return observer::status_view::ObserverView::client(report.as_ref(), merging, facts).with_launch(state.observer_launch);
     }
     observer::status_view::ObserverView::local(state.observer_mode).with_launch(state.observer_launch)
@@ -683,6 +683,9 @@ fn collector_address(state: tauri::State<AppState>) -> String {
 /// First argument that makes the packaged executable run the headless observer instead of the desktop.
 pub const OBSERVER_FLAG: &str = "--observer";
 
+/// Helper mode that stops the observer of a data root: `--observer-stop [--data-root <absolute path>]`.
+pub const OBSERVER_STOP_FLAG: &str = "--observer-stop";
+
 /// Entry of the headless observer (`aether-observer` binary and `agent-radar --observer`); returns its process exit code.
 #[cfg(windows)]
 pub fn run_observer(args: &[std::ffi::OsString]) -> i32 {
@@ -691,13 +694,23 @@ pub fn run_observer(args: &[std::ffi::OsString]) -> i32 {
 
 /// Helper-mode dispatch shared by `agent-radar` and `aether-tui`, which are both copied and respawned as helpers.
 /// `args` is the full argv (program name first). Returns the exit code when argv[1] selects a helper
-/// (`--terminal-host`, then `--observer`; arguments after the flag are passed on unconverted), or `None`
+/// (`--terminal-host`, `--observer-stop`, then `--observer`; arguments after the flag are passed on unconverted), or `None`
 /// to run the normal entry. Must run before any UI, terminal or Tauri work.
 pub fn dispatch_helper(args: &[std::ffi::OsString]) -> Option<i32> {
     let first = args.get(1)?;
     // The terminal host is the same executable; it must never reach Tauri, windows or watchers.
     if first == terminal::HOST_FLAG {
         return Some(terminal::host::main());
+    }
+    // So is the stop helper. Checked before `--observer`: it is a different flag, not a prefix match.
+    if first == OBSERVER_STOP_FLAG {
+        #[cfg(windows)]
+        return Some(tui::observer_stop(&args[2..]));
+        #[cfg(not(windows))]
+        {
+            eprintln!("aether-tui: unsupported platform (Windows only)");
+            return Some(1);
+        }
     }
     // So is the headless observer: `--observer --data-root <root>`.
     if first == OBSERVER_FLAG {

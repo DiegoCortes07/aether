@@ -125,6 +125,7 @@ pub(crate) fn start_usage(
 
 impl UsageWorkers {
     /// Nothing was started (offline).
+    #[cfg(test)]
     pub(crate) fn is_empty(&self) -> bool { self.agy.is_none() && self.codex.is_none() && self.oauth.is_none() }
 
     /// Nonblocking. AGY's STOPPED flag is process-global, so it is raised only when AGY was started here.

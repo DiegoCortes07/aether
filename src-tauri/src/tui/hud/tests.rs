@@ -357,3 +357,45 @@ fn nothing_is_shown_for_deepseek_balance_or_any_money() {
         assert!(!text.contains("DeepSeek") && !text.contains("Saldo") && !text.contains('$'), "{text}");
     }
 }
+
+fn facts(build: Option<&str>) -> crate::observer::status_view::ObserverFacts {
+    crate::observer::status_view::ObserverFacts { capture_enabled: true, write_failures: None, build: build.map(str::to_owned) }
+}
+
+fn checked(observer: Option<crate::observer::status_view::ObserverFacts>, own: &str) -> HudModel {
+    hud_model(WORD, &[], None, NOW).with_build(observer.as_ref(), own)
+}
+
+#[test]
+fn a_matching_build_leaves_the_hud_byte_identical() {
+    let plain = hud_model(WORD, &[], None, NOW);
+    let same = checked(Some(facts(Some("b1"))), "b1");
+    assert_eq!(same, plain);
+    assert_eq!(same.lines(300), plain.lines(300));
+    assert_eq!(same.lines(300)[0], HEAD);
+    assert!(!same.warns());
+}
+
+#[test]
+fn a_different_build_warns_on_the_first_row_only() {
+    let plain = hud_model(WORD, &[], None, NOW).lines(300);
+    let stale = checked(Some(facts(Some("old"))), "new");
+    let lines = stale.lines(300);
+    assert_eq!(lines[0], format!("{HEAD} · observador de otra versión · reinícialo con: aether-tui --observer-stop"));
+    assert_eq!(lines[1], plain[1]);
+    assert!(stale.warns());
+}
+
+#[test]
+fn a_missing_build_is_an_older_observer_and_warns_the_same() {
+    let stale = checked(Some(facts(None)), "new");
+    assert_eq!(stale.lines(300)[0], format!("{HEAD} · {STALE_BUILD}"));
+    assert!(stale.warns());
+}
+
+#[test]
+fn without_observer_facts_there_is_nothing_to_compare_and_no_warning() {
+    let model = checked(None, "new");
+    assert_eq!(model.lines(300)[0], HEAD);
+    assert!(!model.warns());
+}

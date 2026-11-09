@@ -19,6 +19,9 @@
 //! It is identity derivation, not security (peers are authenticated by user, not by name).
 //! Different spellings of one directory (case, trailing `\`, `..`) yield different labels; the
 //! ownership lock, not the label, is what keeps a single observer per directory.
+use super::control::{self, StopError};
+use super::status_view::Mode;
+use crate::persistence::Memory;
 use super::data_root::DataRoot;
 use super::headless::{Config, Headless};
 use super::ownership::Ownership;
@@ -28,6 +31,7 @@ use std::ffi::OsString;
 use std::os::windows::ffi::OsStrExt;
 use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
+use std::time::Duration;
 
 const USAGE: &str = "usage: aether-observer --data-root <absolute path>";
 
@@ -91,6 +95,52 @@ pub(crate) fn execute_with(args: &[OsString], config: Config) -> (u8, String) {
         Ok(()) => (0, String::new()),
         Err(_) => fail(Failure(1, "observer server failed")),
     }
+}
+
+const STOP_USAGE: &str = "usage: aether-tui --observer-stop [--data-root <absolute path>]";
+
+/// `--observer-stop [--data-root <absolute path>]`: `None` means the caller's default root.
+pub(crate) fn parse_stop(args: &[OsString]) -> Result<Option<DataRoot>, Failure> {
+    match args {
+        [] => Ok(None),
+        [flag, value] if flag == "--data-root" => DataRoot::new(PathBuf::from(value))
+            .map(Some).map_err(|_| Failure(2, "data root must be absolute")),
+        _ => Err(Failure(2, STOP_USAGE)),
+    }
+}
+
+/// Stops the observer of one data root through `control::run` (the desktop's audited path, client mode),
+/// and returns the exit code with the fixed line to print: 0 stopped, 1 not stopped, 2 usage. `default_root`
+/// is asked only when no root was given. The audit log is the root's own database, opened only if it
+/// already exists (this never creates one), so a root without it stops nothing.
+pub(crate) fn stop_with(
+    args: &[OsString],
+    default_root: impl FnOnce() -> Option<DataRoot>,
+    stopper: impl FnOnce(&str, Duration) -> Result<(), StopError>,
+) -> (u8, String) {
+    let root = match parse_stop(args) {
+        Ok(Some(root)) => root,
+        Ok(None) => match default_root() {
+            Some(root) => root,
+            None => return (1, "no se pudo resolver la carpeta de datos del observador".to_owned()),
+        },
+        Err(failure) => return (failure.code(), failure.message().to_owned()),
+    };
+    let memory = root.memory_path().is_file().then(|| Memory::open(&root.memory_path()).ok()).flatten();
+    let now = crate::collector::now_ms();
+    match control::run(Mode::Client, Some(&label(&root)), memory.as_ref(), now, control::COMMAND_TIMEOUT, stopper) {
+        Ok(()) => (0, "observador detenido".to_owned()),
+        Err("unavailable") => (1, "no hay un observador en ejecución para esta carpeta de datos".to_owned()),
+        Err("audit_unavailable") => (1, "no se pudo auditar la detención; no se detuvo nada".to_owned()),
+        Err(word) => (1, format!("no se pudo detener el observador ({word})")),
+    }
+}
+
+/// Entry of `--observer-stop`: prints the line (stdout when stopped, stderr otherwise) and returns the exit code.
+pub(crate) fn stop_main(args: &[OsString], default_root: impl FnOnce() -> Option<DataRoot>) -> i32 {
+    let (code, message) = stop_with(args, default_root, control::stop);
+    if code == 0 { println!("{message}"); } else { eprintln!("aether-tui: {message}"); }
+    i32::from(code)
 }
 
 /// Process entry: prints any message to stderr and returns the exit code.

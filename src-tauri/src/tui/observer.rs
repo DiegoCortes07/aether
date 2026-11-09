@@ -28,6 +28,7 @@ use crate::model::AgentEvent;
 use super::hud::{hud_model, HudModel};
 use super::radar::Coverage;
 use super::{FeedKey, Mirror};
+use crate::observer::build_id::BUILD_ID;
 use crate::observer::data_root::DataRoot;
 use crate::observer::mirror::{Client, Report, UsageMirror};
 use crate::observer::startup::{self, LaunchFailure, LaunchResult};
@@ -171,7 +172,8 @@ impl Session {
             Ok(view) => hud_text(&view, now),
             Err(_) => UNKNOWN.to_string(),
         };
-        hud_model(&word, &self.usage.all(), Some(&read(&self.claude)), now)
+        let facts = read(&self.facts);
+        hud_model(&word, &self.usage.all(), Some(&read(&self.claude)), now).with_build(facts.as_ref(), BUILD_ID)
     }
 
     /// Signals both workers, then joins both (bounded, see the module docs). True when neither had died of

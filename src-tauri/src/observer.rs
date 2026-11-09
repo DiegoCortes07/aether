@@ -13,6 +13,7 @@ pub(crate) mod exe_copy;
 pub(crate) mod startup;
 pub(crate) mod protocol;
 pub(crate) mod api;
+pub mod build_id;
 pub(crate) mod mirror;
 pub(crate) mod status_view;
 #[cfg(windows)]

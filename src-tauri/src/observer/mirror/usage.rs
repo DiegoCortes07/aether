@@ -93,8 +93,8 @@ fn run(label: &str, stop: &AtomicBool, sink: &UsageSink, store: &UsageStore, on_
         // Same cadence, one more short exchange, and only when the observer just answered: an absent or
         // busy observer is already reported by the event mirror, and the last facts stay as they were.
         if reachable && !stop.load(Ordering::SeqCst) {
-            if let Ok(Response::Status { capture_enabled, write_failures, .. }) = query(label, Query::Status, POLL_TIMEOUT) {
-                on_facts(ObserverFacts { capture_enabled, write_failures });
+            if let Ok(Response::Status { capture_enabled, write_failures, build, .. }) = query(label, Query::Status, POLL_TIMEOUT) {
+                on_facts(ObserverFacts { capture_enabled, write_failures, build });
             }
         }
         pause(stop, interval);

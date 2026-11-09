@@ -1089,6 +1089,20 @@ mod visual {
         assert!(rows.iter().any(|r| r.contains("> ")), "the selected row is on screen: {rows:#?}");
     }
 
+    /// T16a (S22): a stale observer turns the status row Yellow; the matching build keeps the plain bold row.
+    #[test]
+    fn a_stale_observer_turns_the_status_row_yellow() {
+        let facts = |build: &str| crate::observer::status_view::ObserverFacts { capture_enabled: true, write_failures: None, build: Some(build.to_owned()) };
+        let row_fg = |build: &str| {
+            let hud = hud::hud_model("conectado", &[], None, NOW).with_build(Some(&facts(build)), "own");
+            let mut terminal = Terminal::new(TestBackend::new(120, 40)).unwrap();
+            terminal.draw(|f| render_board_with(f, &State::default(), Some(&hud), None, &Picker::default())).unwrap();
+            terminal.backend().buffer()[(0, 0)].fg
+        };
+        assert_eq!(row_fg("old"), Color::Yellow);
+        assert_eq!(row_fg("own"), Color::Reset);
+    }
+
     #[test]
     fn a_header_selected_shows_the_project_summary_in_the_detail() {
         let mut board = board_of(vec![session(Agent::Claude, None, "c", Kind::Prompt, 1_000, "proj")]);
@@ -1132,4 +1146,32 @@ fn a_line_that_merely_contains_slash_provider_is_not_a_command() {
     events.extend([press(KeyCode::Enter), ctrl_c()]);
     let text = last_screen(80, 24, events);
     assert!(!text.contains("Selección actual"), "{text}");
+}
+
+// ---------- helper dispatch: --observer-stop (S22) ----------
+
+fn argv(items: &[&str]) -> Vec<std::ffi::OsString> {
+    std::iter::once("aether-tui").chain(items.iter().copied()).map(Into::into).collect()
+}
+
+#[test]
+fn the_stop_helper_is_dispatched_before_any_terminal_work() {
+    // A usage error proves the flag reached the helper (2) without touching any real observer.
+    assert_eq!(crate::dispatch_helper(&argv(&["--observer-stop", "--bogus"])), Some(2));
+    assert_eq!(crate::dispatch_helper(&argv(&["--observer-stop", "--data-root", "relative"])), Some(2));
+}
+
+#[test]
+fn the_stop_helper_reports_nothing_to_stop_for_a_root_without_an_observer() {
+    let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target").join(format!("tui-stop-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&root).unwrap();
+    let code = crate::dispatch_helper(&argv(&["--observer-stop", "--data-root", root.to_str().unwrap()]));
+    let _ = std::fs::remove_dir_all(&root);
+    assert_eq!(code, Some(1));
+}
+
+#[test]
+fn other_arguments_are_not_a_helper() {
+    assert_eq!(crate::dispatch_helper(&argv(&[])), None);
+    assert_eq!(crate::dispatch_helper(&argv(&["--observer-stopx"])), None);
 }

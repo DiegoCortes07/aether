@@ -1,6 +1,7 @@
 use super::*;
 use crate::model::{Agent, AgentEvent, Kind};
 use crate::store::CursorGap;
+use crate::observer::build_id::BUILD_ID;
 use crate::usage::{OauthState, OauthStatus};
 
 fn event(ts: u64, detail_len: usize) -> AgentEvent {
@@ -30,7 +31,7 @@ fn status_reports_epoch_highwater_and_capture_flag() {
     let expected = events.read_page(None, 1).unwrap().highwater;
     for flag in [true, false] {
         assert_eq!(run(&Request::Status {}, &events, &usages, flag),
-            Response::Status { epoch: expected.epoch.clone(), highwater: 1, capture_enabled: flag, write_failures: None });
+            Response::Status { epoch: expected.epoch.clone(), highwater: 1, capture_enabled: flag, write_failures: None, build: Some(BUILD_ID.to_owned()) });
     }
 }
 
@@ -118,7 +119,7 @@ fn wire_json_round_trips_and_rejects_unknown_fields() {
     for request in [Request::Status {}, Request::Usage {}, Request::Stop {}, after(Some(cursor), 5), after(None, 1)] {
         assert_eq!(serde_json::from_str::<Request>(&serde_json::to_string(&request).unwrap()).unwrap(), request);
     }
-    let responses = [Response::Status { epoch: "e".into(), highwater: 0, capture_enabled: false, write_failures: None },
+    let responses = [Response::Status { epoch: "e".into(), highwater: 0, capture_enabled: false, write_failures: None, build: None },
         Response::Usage { usage: vec![usage(1)], claude_status: None }, Response::Stopping {}, Response::Error { code: ErrorCode::InvalidLimit }];
     for response in responses {
         assert_eq!(serde_json::from_str::<Response>(&serde_json::to_string(&response).unwrap()).unwrap(), response);
@@ -345,11 +346,11 @@ fn status_carries_the_hosts_write_failures_only_when_it_has_them() {
 
 #[test]
 fn the_write_failures_field_is_additive_on_the_wire() {
-    let with = Response::Status { epoch: "e".into(), highwater: 4, capture_enabled: true, write_failures: Some(2) };
+    let with = Response::Status { epoch: "e".into(), highwater: 4, capture_enabled: true, write_failures: Some(2), build: None };
     let json = serde_json::to_string(&with).unwrap();
     assert_eq!(json, r#"{"type":"status","epoch":"e","highwater":4,"capture_enabled":true,"write_failures":2}"#);
     assert_eq!(serde_json::from_str::<Response>(&json).unwrap(), with);
-    let none = Response::Status { epoch: "e".into(), highwater: 4, capture_enabled: true, write_failures: None };
+    let none = Response::Status { epoch: "e".into(), highwater: 4, capture_enabled: true, write_failures: None, build: None };
     let old = r#"{"type":"status","epoch":"e","highwater":4,"capture_enabled":true}"#;
     assert_eq!(serde_json::to_string(&none).unwrap(), old, "None is never serialized");
     assert_eq!(serde_json::from_str::<Response>(old).unwrap(), none, "a frame from an older observer still decodes");
@@ -368,8 +369,8 @@ fn an_older_reader_tolerates_the_new_field() {
 // Designed by the independent verifier.
 #[test]
 fn status_frame_is_additive_in_bytes() {
-    let none = Response::Status { epoch: "e".into(), highwater: 5, capture_enabled: true, write_failures: None };
-    let some = Response::Status { epoch: "e".into(), highwater: 5, capture_enabled: true, write_failures: Some(7) };
+    let none = Response::Status { epoch: "e".into(), highwater: 5, capture_enabled: true, write_failures: None, build: None };
+    let some = Response::Status { epoch: "e".into(), highwater: 5, capture_enabled: true, write_failures: Some(7), build: None };
     const OLD: &str = r#"{"type":"status","epoch":"e","highwater":5,"capture_enabled":true}"#;
     assert_eq!(serde_json::to_string(&none).unwrap(), OLD);
     assert_eq!(serde_json::to_string(&some).unwrap(), r#"{"type":"status","epoch":"e","highwater":5,"capture_enabled":true,"write_failures":7}"#);
@@ -381,4 +382,21 @@ fn status_frame_is_additive_in_bytes() {
     }
     assert_eq!(serde_json::to_string(&Request::Status {}).unwrap(), r#"{"type":"status"}"#);
     assert!(serde_json::from_str::<Request>(r#"{"type":"status","write_failures":1}"#).is_err());
+}
+
+#[test]
+fn status_carries_the_build_of_the_serving_binary() {
+    assert!(matches!(status_with(None), Response::Status { build: Some(ref b), .. } if b == BUILD_ID));
+}
+
+#[test]
+fn the_build_field_is_additive_on_the_wire() {
+    let with = Response::Status { epoch: "e".into(), highwater: 1, capture_enabled: true, write_failures: None, build: Some("abc123".into()) };
+    let json = serde_json::to_string(&with).unwrap();
+    assert_eq!(json, r#"{"type":"status","epoch":"e","highwater":1,"capture_enabled":true,"build":"abc123"}"#);
+    assert_eq!(serde_json::from_str::<Response>(&json).unwrap(), with);
+    let none = Response::Status { epoch: "e".into(), highwater: 1, capture_enabled: true, write_failures: None, build: None };
+    let old = r#"{"type":"status","epoch":"e","highwater":1,"capture_enabled":true}"#;
+    assert_eq!(serde_json::to_string(&none).unwrap(), old, "None is never serialized");
+    assert_eq!(serde_json::from_str::<Response>(old).unwrap(), none, "an older observer's frame has no build");
 }

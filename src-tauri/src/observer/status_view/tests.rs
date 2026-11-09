@@ -63,7 +63,7 @@ fn owner_and_unguarded_have_no_mirror_merge_or_observer_facts() {
 #[test]
 fn a_client_view_combines_mirror_merge_and_observer_facts() {
     let view = ObserverView::client(
-        Some(&report(Status::Live { at_ms: 5000 }, None)), true, Some(ObserverFacts { capture_enabled: true, write_failures: Some(2) }));
+        Some(&report(Status::Live { at_ms: 5000 }, None)), true, Some(ObserverFacts { capture_enabled: true, write_failures: Some(2), build: None }));
     assert_eq!(serde_json::to_string(&view).unwrap(), format!(
         r#"{{"mode":"client","mirror":{{"status":"live","atMs":5000,"gapCause":null,"endedReason":null,{TAIL},"usageMergeRunning":true,"observer":{{"captureEnabled":true,"writeFailures":2}},"launch":null}}"#));
 }
@@ -72,7 +72,7 @@ fn a_client_view_combines_mirror_merge_and_observer_facts() {
 fn a_client_before_any_report_or_fetch_has_nulls_and_an_old_observer_has_no_write_failures() {
     assert_eq!(serde_json::to_string(&ObserverView::client(None, false, None)).unwrap(),
         r#"{"mode":"client","mirror":null,"usageMergeRunning":false,"observer":null,"launch":null}"#);
-    let old = ObserverView::client(None, true, Some(ObserverFacts { capture_enabled: false, write_failures: None }));
+    let old = ObserverView::client(None, true, Some(ObserverFacts { capture_enabled: false, write_failures: None, build: None }));
     assert_eq!(serde_json::to_string(&old).unwrap(),
         r#"{"mode":"client","mirror":null,"usageMergeRunning":true,"observer":{"captureEnabled":false,"writeFailures":null},"launch":null}"#);
 }
@@ -134,7 +134,7 @@ fn a_heartbeat_that_only_moves_the_clock_does_not_emit_but_a_state_change_does()
 fn each_part_of_the_view_counts_as_a_change() {
     let dedupe = Dedupe::default();
     let base = report(Status::Live { at_ms: 1 }, None);
-    let facts = |w| Some(ObserverFacts { capture_enabled: true, write_failures: Some(w) });
+    let facts = |w| Some(ObserverFacts { capture_enabled: true, write_failures: Some(w), build: None });
     assert!(dedupe.changed(&ObserverView::client(Some(&base), true, facts(0))));
     assert!(!dedupe.changed(&ObserverView::client(Some(&base), true, facts(0))));
     assert!(dedupe.changed(&ObserverView::client(Some(&base), true, facts(1))), "write failures");
@@ -166,7 +166,7 @@ fn client(r: &Report, merging: bool, facts: Option<ObserverFacts>) -> ObserverVi
 #[test]
 fn every_state_field_is_a_dedupe_transition() {
     let base = report(Status::Live { at_ms: 1 }, None);
-    let facts = Some(ObserverFacts { capture_enabled: true, write_failures: Some(0) });
+    let facts = Some(ObserverFacts { capture_enabled: true, write_failures: Some(0), build: None });
     type Edit = fn(&mut Report);
     let edits: [(&str, Edit); 10] = [
         ("events_applied", |r| r.counters.events_applied += 1), ("omitted", |r| r.counters.omitted += 1),
@@ -177,14 +177,14 @@ fn every_state_field_is_a_dedupe_transition() {
     ];
     for (name, edit) in edits {
         let d = Dedupe::default();
-        assert!(d.changed(&client(&base, true, facts)));
+        assert!(d.changed(&client(&base, true, facts.clone())));
         let mut r = base; edit(&mut r);
-        assert_eq!(d.changed(&client(&r, true, facts)), name != "last_ok None", "{name}");
+        assert_eq!(d.changed(&client(&r, true, facts.clone())), name != "last_ok None", "{name}");
     }
     let d = Dedupe::default();
-    assert!(d.changed(&client(&base, true, facts)));
-    assert!(d.changed(&client(&base, true, Some(ObserverFacts { capture_enabled: false, write_failures: Some(0) }))));
-    assert!(d.changed(&client(&base, true, Some(ObserverFacts { capture_enabled: false, write_failures: None }))));
+    assert!(d.changed(&client(&base, true, facts.clone())));
+    assert!(d.changed(&client(&base, true, Some(ObserverFacts { capture_enabled: false, write_failures: Some(0), build: None }))));
+    assert!(d.changed(&client(&base, true, Some(ObserverFacts { capture_enabled: false, write_failures: None, build: None }))));
     assert!(d.changed(&client(&base, true, None)));
     assert!(d.changed(&client(&base, false, None)));
     assert!(d.changed(&ObserverView::client(None, false, None)));
@@ -306,4 +306,11 @@ fn a_launch_change_is_a_dedupe_transition() {
     assert!(d.changed(&base.clone().with_launch(Some(Launch::fallback(LaunchReason::SpawnFailed)))));
     assert!(d.changed(&base.clone().with_launch(Some(Launch::fallback(LaunchReason::NotReady)))));
     assert!(d.changed(&base));
+}
+
+#[test]
+fn the_observers_build_stays_out_of_the_view_the_desktop_reads() {
+    let facts = ObserverFacts { capture_enabled: true, write_failures: Some(2), build: Some("abc123".into()) };
+    let view = ObserverView::client(Some(&report(Status::Live { at_ms: 5000 }, None)), true, Some(facts));
+    assert!(!serde_json::to_string(&view).unwrap().contains("abc123"));
 }
