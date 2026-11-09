@@ -7,6 +7,7 @@ mod guard;
 mod hud;
 mod keys;
 mod layout;
+mod provider;
 mod radar;
 mod thread;
 #[cfg(windows)]
@@ -28,7 +29,8 @@ use std::io::{self, IsTerminal};
 use std::time::Duration;
 
 use guard::{Console, Guard};
-use keys::{Action, Focus, State};
+use keys::{Action, Focus, Modal, State};
+use provider::Picker;
 use hud::HudModel;
 use layout::{layout, Screen};
 use radar::{Coverage, Selection};
@@ -278,12 +280,13 @@ where
 {
     let mut state = State::default();
     let mut board = Board::default();
-    let draw = |terminal: &mut Terminal<B>, state: &State, hud: Option<&HudModel>, board: &Board| {
-        terminal.draw(|frame| render_board(frame, state, hud, board.content())).map(drop).map_err(io::Error::other)
+    let mut picker = Picker::default();
+    let draw = |terminal: &mut Terminal<B>, state: &State, hud: Option<&HudModel>, board: &Board, picker: &Picker| {
+        terminal.draw(|frame| render_board_with(frame, state, hud, board.content(), picker)).map(drop).map_err(io::Error::other)
     };
     let mut shown = hud();
     board.sync(mirror(board.key()), crate::collector::now_ms());
-    draw(terminal, &state, shown.as_ref(), &board)?;
+    draw(terminal, &state, shown.as_ref(), &board, &picker)?;
     after_draw();
     loop {
         let action = match next_event()? {
@@ -292,7 +295,7 @@ where
                 let panels = board.sync(mirror(board.key()), crate::collector::now_ms());
                 if now != shown || panels {
                     shown = now;
-                    draw(terminal, &state, shown.as_ref(), &board)?;
+                    draw(terminal, &state, shown.as_ref(), &board, &picker)?;
                     after_draw();
                 }
                 continue;
@@ -309,13 +312,25 @@ where
             Some(Event::Resize(..)) => Action::Redraw,
             Some(_) => Action::None,
         };
+        // The provider modal is read-only: moving and Enter touch only the picker, never a setting (choosing is T10).
+        match &action {
+            Action::OpenProviderModal => picker.reset(),
+            Action::ModalMove(dir) => picker.step(*dir),
+            Action::ModalChoose => picker.choose(),
+            // `:provider` without arguments opens the same modal; any other command waits for T10.
+            Action::Command(text) if text.trim() == "provider" => {
+                state.modal = Some(Modal::Provider);
+                picker.reset();
+            }
+            _ => {}
+        }
         match action {
             Action::Quit => return Ok(()),
             Action::None => {}
             _ => {
                 shown = hud();
                 board.sync(mirror(board.key()), crate::collector::now_ms());
-                draw(terminal, &state, shown.as_ref(), &board)?;
+                draw(terminal, &state, shown.as_ref(), &board, &picker)?;
                 after_draw();
             }
         }
@@ -329,9 +344,14 @@ fn render(frame: &mut Frame, state: &State, hud: Option<&HudModel>) {
     render_board(frame, state, hud, None);
 }
 
+#[cfg(test)] // the loop draws through `render_board_with`; the panel tests have no picker of their own
+fn render_board(frame: &mut Frame, state: &State, hud: Option<&HudModel>, content: Option<&Content>) {
+    render_board_with(frame, state, hud, content, &Picker::default());
+}
+
 /// `hud` is the observer word and usage strip; `None` (no observer connection) reads «sin lectura» on one row, never an invented state.
 /// `content` is the radar, thread and detail text; a panel with nothing to show reads «sin lectura» too.
-fn render_board(frame: &mut Frame, state: &State, hud: Option<&HudModel>, content: Option<&Content>) {
+fn render_board_with(frame: &mut Frame, state: &State, hud: Option<&HudModel>, content: Option<&Content>, picker: &Picker) {
     match layout(frame.area()) {
         Screen::TooSmall(area) => {
             frame.render_widget(Paragraph::new("terminal demasiado pequeño").wrap(Wrap { trim: true }), area);
@@ -361,6 +381,10 @@ fn render_board(frame: &mut Frame, state: &State, hud: Option<&HudModel>, conten
                 frame.render_widget(paragraph.block(block), area);
             }
             render_input(frame, state, p.input);
+            if state.modal.is_some() {
+                let top = p.hud.y + p.hud.height;
+                provider::render(frame, Rect::new(p.hud.x, top, p.hud.width, p.input.y - top), picker);
+            }
         }
     }
 }

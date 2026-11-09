@@ -1,0 +1,153 @@
+use super::*;
+use ratatui::backend::TestBackend;
+use ratatui::Terminal;
+
+fn labels(p: &Picker) -> Vec<&'static str> {
+    p.rows().iter().map(|r| r.label).collect()
+}
+
+fn text(p: &Picker, i: usize) -> String {
+    p.row_text(i)
+}
+
+fn cap(engine: &'static str, supported: bool, ready: Option<bool>, reason: Option<&'static str>) -> EngineCapability {
+    EngineCapability { engine, supported, ready, reason }
+}
+
+#[test]
+fn the_list_and_its_order_come_from_the_assistant_table() {
+    let p = Picker::default();
+    assert_eq!(labels(&p), ["auto", "claude", "openai", "deepseek", "agy"]);
+}
+
+#[test]
+fn claude_and_openai_show_the_exact_isolation_reason() {
+    let p = Picker::default();
+    for i in [1, 2] {
+        assert!(text(&p, i).ends_with("Proveedor deshabilitado: aislamiento no verificado."), "{}", text(&p, i));
+    }
+}
+
+#[test]
+fn deepseek_readiness_is_unchecked_and_never_claims_a_missing_key() {
+    let p = Picker::default();
+    for i in 0..p.rows().len() {
+        assert!(!text(&p, i).contains("Sin clave"), "{}", text(&p, i));
+    }
+    assert!(text(&p, 3).ends_with("deepseek: Disponibilidad no comprobada."), "{}", text(&p, 3));
+    assert!(text(&p, 4).ends_with("agy: Disponibilidad no comprobada."), "{}", text(&p, 4));
+}
+
+#[test]
+fn engines_the_source_adds_later_get_a_neutral_word() {
+    let p = Picker::new(
+        &[cap("nuevo", true, None, None), cap("viejo", false, None, None), cap("listo", true, Some(true), None)],
+        None,
+    );
+    assert_eq!(p.rows().iter().map(|r| r.word.as_str()).collect::<Vec<_>>(), ["Disponibilidad no comprobada.", "No disponible", "Disponible"]);
+}
+
+#[test]
+fn an_unknown_selection_has_no_actual_marker_and_says_so() {
+    let p = Picker::default();
+    assert_eq!(p.selection(), "Selección actual: no disponible en la terminal");
+    assert!((0..5).all(|i| !text(&p, i).contains("(actual)")));
+}
+
+#[test]
+fn a_known_selection_marks_only_its_row() {
+    let p = Picker::new(&capabilities(None), Some("deepseek"));
+    let marked: Vec<usize> = (0..5).filter(|&i| text(&p, i).contains("(actual)")).collect();
+    assert_eq!(marked, [3]);
+}
+
+#[test]
+fn the_cursor_moves_and_clamps_at_both_ends() {
+    let mut p = Picker::default();
+    p.step(Dir::Up);
+    assert_eq!(p.cursor, 0);
+    for _ in 0..10 {
+        p.step(Dir::Down);
+    }
+    assert_eq!(p.cursor, 4);
+    p.step(Dir::Up);
+    assert_eq!(p.cursor, 3);
+    assert!(text(&p, 3).starts_with("> ") && text(&p, 0).starts_with("  "));
+}
+
+#[test]
+fn choosing_only_shows_the_footer_and_changes_nothing_else() {
+    let mut p = Picker::default();
+    p.step(Dir::Down);
+    let (rows, current, cursor) = (p.rows().to_vec(), p.current.clone(), p.cursor);
+    p.choose();
+    assert!(p.chose);
+    assert_eq!((p.rows().to_vec(), p.current.clone(), p.cursor), (rows, current, cursor));
+    p.reset();
+    assert_eq!((p.cursor, p.chose), (0, false));
+}
+
+/// Draws the modal alone in the body (HUD of 2 rows above, input row below) and returns the screen rows plus the modal area.
+fn drawn(w: u16, h: u16, p: &Picker) -> (Vec<String>, Rect, Rect) {
+    let body = Rect::new(0, 2, w, h - 3);
+    let mut t = Terminal::new(TestBackend::new(w, h)).unwrap();
+    t.draw(|f| render(f, body, p)).unwrap();
+    let buf = t.backend().buffer();
+    let rows = (0..h).map(|y| (0..w).map(|x| buf[(x, y)].symbol()).collect::<String>()).collect();
+    (rows, body, modal_area(body, p))
+}
+
+fn assert_only_inside(rows: &[String], area: Rect) {
+    for (y, row) in rows.iter().enumerate() {
+        for (x, c) in row.chars().enumerate() {
+            let (x, y) = (x as u16, y as u16);
+            let inside = x >= area.x && x < area.x + area.width && y >= area.y && y < area.y + area.height;
+            assert!(inside || c == ' ', "text {c:?} outside the modal at ({x},{y})\n{}", rows.join("\n"));
+        }
+    }
+}
+
+#[test]
+fn it_fits_inside_the_body_at_80x24_and_40x12() {
+    for (w, h) in [(80, 24), (40, 12), (20, 6)] {
+        for chose in [false, true] {
+            let mut p = Picker::default();
+            if chose {
+                p.choose();
+            }
+            let (rows, body, area) = drawn(w, h, &p);
+            assert!(area.x >= body.x && area.y >= body.y && area.right() <= body.right() && area.bottom() <= body.bottom(), "{area:?} in {body:?}");
+            assert_only_inside(&rows, area);
+        }
+    }
+}
+
+#[test]
+fn at_80x24_every_engine_and_the_selection_copy_are_visible() {
+    let (rows, _, _) = drawn(80, 24, &Picker::default());
+    let screen = rows.join("\n");
+    for label in ["auto", "claude", "openai", "deepseek", "agy"] {
+        assert!(screen.contains(label), "{screen}");
+    }
+    assert!(screen.contains("Selección actual: no disponible en la terminal"), "{screen}");
+    assert!(screen.contains("> auto"), "{screen}");
+}
+
+#[test]
+fn at_40x12_the_rows_and_the_whole_selection_copy_are_visible() {
+    let (rows, _, area) = drawn(40, 12, &Picker::default());
+    let screen = rows.join("\n");
+    for label in ["auto", "claude", "openai", "deepseek", "agy"] {
+        assert!(screen.contains(label), "{screen}");
+    }
+    assert!(screen.contains("Selección actual: no disponible en la") && screen.contains("terminal"), "{screen}");
+    assert_eq!(area.height, 9, "five rows, two copy lines, two borders");
+}
+
+#[test]
+fn the_footer_appears_only_after_choosing() {
+    let mut p = Picker::default();
+    assert!(!drawn(80, 24, &p).0.join("\n").contains(CHOOSE_LATER));
+    p.choose();
+    assert!(drawn(80, 24, &p).0.join("\n").contains(CHOOSE_LATER));
+}

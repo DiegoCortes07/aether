@@ -41,18 +41,28 @@ pub struct EngineCapability {
     pub reason: Option<&'static str>,
 }
 
+/// The fixed capability table. `deepseek` is DeepSeek's readiness when a caller knows it; `None` means unchecked
+/// (a client without providers), never a missing key.
+pub(crate) fn capabilities(deepseek: Option<bool>) -> Vec<EngineCapability> {
+    let (auto, ds) = match deepseek {
+        Some(true) => ((Some(true), None), (Some(true), None)),
+        Some(false) => ((None, Some(READINESS_UNCHECKED)), (Some(false), Some("Sin clave."))),
+        None => ((None, Some(READINESS_UNCHECKED)), (None, Some(READINESS_UNCHECKED))),
+    };
+    vec![
+        EngineCapability { engine: "auto", supported: true, ready: auto.0, reason: auto.1 },
+        EngineCapability { engine: "claude", supported: false, ready: Some(false), reason: Some(ISOLATION_UNVERIFIED) },
+        EngineCapability { engine: "openai", supported: false, ready: Some(false), reason: Some(ISOLATION_UNVERIFIED) },
+        EngineCapability { engine: "deepseek", supported: true, ready: ds.0, reason: ds.1 },
+        EngineCapability { engine: "agy", supported: true, ready: None, reason: Some(READINESS_UNCHECKED) },
+    ]
+}
+
 impl Assistant {
     /// Does not probe AGY (its readiness prepares files), spawn CLIs, or attempt login.
     /// DeepSeek uses its existing readiness contract; all displayed reasons are fixed.
     pub fn engine_capabilities(&self) -> Vec<EngineCapability> {
-        let deepseek = self.deepseek_ready();
-        vec![
-            EngineCapability { engine: "auto", supported: true, ready: if deepseek { Some(true) } else { None }, reason: if deepseek { None } else { Some(READINESS_UNCHECKED) } },
-            EngineCapability { engine: "claude", supported: false, ready: Some(false), reason: Some(ISOLATION_UNVERIFIED) },
-            EngineCapability { engine: "openai", supported: false, ready: Some(false), reason: Some(ISOLATION_UNVERIFIED) },
-            EngineCapability { engine: "deepseek", supported: true, ready: Some(deepseek), reason: if deepseek { None } else { Some("Sin clave.") } },
-            EngineCapability { engine: "agy", supported: true, ready: None, reason: Some(READINESS_UNCHECKED) },
-        ]
+        capabilities(Some(self.deepseek_ready()))
     }
 
     /// The current choice and what it resolves to (not a readiness guarantee).
@@ -393,6 +403,24 @@ mod tests {
             assert_eq!((agy.runs(), ds.runs()), (0, 0));
             assert_eq!(a.engine_settings(), before);
             assert_eq!(a.memory.lock().unwrap().as_ref().unwrap().audit_list(100).len(), audit_before);
+        }
+    }
+
+    #[test]
+    fn capabilities_table_matches_the_method_and_the_serialized_desktop_output() {
+        // Literals captured from the code before `capabilities` was extracted.
+        const NOT_READY: &str = r#"[{"engine":"auto","supported":true,"ready":null,"reason":"Disponibilidad no comprobada."},{"engine":"claude","supported":false,"ready":false,"reason":"Proveedor deshabilitado: aislamiento no verificado."},{"engine":"openai","supported":false,"ready":false,"reason":"Proveedor deshabilitado: aislamiento no verificado."},{"engine":"deepseek","supported":true,"ready":false,"reason":"Sin clave."},{"engine":"agy","supported":true,"ready":null,"reason":"Disponibilidad no comprobada."}]"#;
+        const READY: &str = r#"[{"engine":"auto","supported":true,"ready":true,"reason":null},{"engine":"claude","supported":false,"ready":false,"reason":"Proveedor deshabilitado: aislamiento no verificado."},{"engine":"openai","supported":false,"ready":false,"reason":"Proveedor deshabilitado: aislamiento no verificado."},{"engine":"deepseek","supported":true,"ready":true,"reason":null},{"engine":"agy","supported":true,"ready":null,"reason":"Disponibilidad no comprobada."}]"#;
+        for (ready, literal) in [(false, NOT_READY), (true, READY)] {
+            let agy = Fake::new("agy", vec![]);
+            let ds = if ready { Fake::new("deepseek", vec![]) } else { Fake::not_ready("deepseek") };
+            let a = rig(&agy, Some(&ds), "auto", true);
+            assert_eq!(a.engine_capabilities(), capabilities(Some(ready)));
+            assert_eq!(serde_json::to_string(&a.engine_capabilities()).unwrap(), literal);
+        }
+        let unchecked = capabilities(None);
+        for i in [0, 3] {
+            assert_eq!((unchecked[i].ready, unchecked[i].reason), (None, Some("Disponibilidad no comprobada.")));
         }
     }
 

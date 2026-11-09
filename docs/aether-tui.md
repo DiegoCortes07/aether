@@ -1403,3 +1403,23 @@ terminada sí/no, herramientas abiertas (count and up to 3 names), observación,
 when the token differs from the one the board holds; the token is read before the events, so a race repeats a snapshot and
 never skips one. The board rebuilds when the token or coverage moved, a selection key was applied, or the 10 s age bucket
 turned (ages are shown by the minute, so at most 10 s stale), and the loop redraws only if the resulting text changed.
+
+## Read-only provider modal (T8d; S10)
+
+`m` (navigation focus) or `:provider` + Enter (exactly that word; `:provider openai`, `:model …` and the rest wait for
+T10) opens a centred, bordered list inside the body area. One line per engine, in the order of
+`assistant::engine::capabilities` (the fixed table `Assistant::engine_capabilities` also serves, now a `pub(crate)` function
+that the method calls with `Some(deepseek_ready)`; desktop JSON is unchanged and pinned by a test):
+`auto`, `claude`, `openai`, `deepseek`, `agy`.
+
+- Claude and OpenAI show the fixed «Proveedor deshabilitado: aislamiento no verificado.».
+- The terminal builds no providers, so DeepSeek's readiness is unchecked: `auto`, `deepseek` and `agy` read
+  «Disponibilidad no comprobada.». It never says «Sin clave.» because it never looked for a key.
+- The terminal opens no Memory (that could create or migrate the database or race the observer), so the saved selection is
+  unknown: the modal says «Selección actual: no disponible en la terminal» and never prints «(actual)».
+- `j`/`k`/arrows move the cursor (clamped); Enter only shows «Cambiar llega con :provider (T10)» on the bottom border;
+  Esc or `q` closes it; Ctrl+C still quits. Reopening starts at the first row without the footer.
+
+It never changes a setting, calls a provider, reads a key or touches Memory: choosing a provider, `:model`, `:login` and
+`:key` are T10. It is drawn inside the area between the HUD and the input row, so it fits 80×24 and 40×12 (rows are
+clipped with «…», the selection copy wraps).

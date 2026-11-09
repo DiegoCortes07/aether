@@ -514,3 +514,92 @@ mod board_tests {
         assert!(text.contains("> jjkk"), "the keys were typed\n{text}");
     }
 }
+
+/// Runs the loop over `events` and returns the last frame drawn (the events must end with Ctrl+C, which draws nothing).
+fn last_screen(w: u16, h: u16, events: Vec<Event>) -> String {
+    let mut terminal = Terminal::new(TestBackend::new(w, h)).unwrap();
+    let mut queue: std::collections::VecDeque<_> = events.into();
+    run_loop(&mut terminal, || Ok(Some(queue.pop_front().expect("loop read past the scripted events"))), || None, || {}).unwrap();
+    screen(&terminal)
+}
+
+fn cursor_row(screen: &str) -> Vec<&str> {
+    screen.lines().filter(|l| l.contains("> ") && ["auto", "claude", "openai", "deepseek", "agy"].iter().any(|e| l.contains(e))).collect()
+}
+
+#[test]
+fn m_opens_the_provider_modal_with_every_engine() {
+    let text = last_screen(80, 24, vec![press(KeyCode::Char('m')), ctrl_c()]);
+    for engine in ["auto", "claude", "openai", "deepseek", "agy"] {
+        assert!(text.contains(engine), "{text}");
+    }
+    assert!(text.contains("Proveedor deshabilitado: aislamiento no verificado."), "{text}");
+    assert!(text.contains("Selección actual: no disponible en la terminal"), "{text}");
+    assert!(!text.contains("Sin clave"), "{text}");
+}
+
+#[test]
+fn colon_provider_enter_opens_the_same_modal() {
+    let mut events = vec![press(KeyCode::Char(':'))];
+    events.extend(chars("provider"));
+    events.extend([press(KeyCode::Enter), ctrl_c()]);
+    let text = last_screen(80, 24, events);
+    assert!(text.contains("Proveedor") && text.contains("deepseek"), "{text}");
+    assert!(text.lines().last().unwrap().contains("Esc o q cerrar"), "{text}");
+}
+
+#[test]
+fn other_commands_and_provider_with_arguments_do_not_open_the_modal() {
+    for command in ["model x", "provider openai", "login openai"] {
+        let mut events = vec![press(KeyCode::Char(':'))];
+        events.extend(chars(command));
+        events.extend([press(KeyCode::Enter), ctrl_c()]);
+        let text = last_screen(80, 24, events);
+        assert!(!text.contains("Selección actual"), "{command}\n{text}");
+    }
+}
+
+#[test]
+fn j_and_k_move_the_cursor_and_clamp() {
+    let mut events = vec![press(KeyCode::Char('m'))];
+    events.extend(std::iter::repeat_with(|| press(KeyCode::Char('j'))).take(9));
+    events.push(ctrl_c());
+    assert_eq!(cursor_row(&last_screen(80, 24, events)).len(), 1);
+    let down = last_screen(80, 24, vec![press(KeyCode::Char('m')), press(KeyCode::Down), press(KeyCode::Char('j')), ctrl_c()]);
+    assert!(cursor_row(&down)[0].contains("openai"), "{down}");
+    let up = last_screen(80, 24, vec![press(KeyCode::Char('m')), press(KeyCode::Up), press(KeyCode::Char('k')), ctrl_c()]);
+    assert!(cursor_row(&up)[0].contains("auto"), "{up}");
+}
+
+#[test]
+fn enter_shows_the_fixed_footer_and_keeps_the_modal_open() {
+    let before = last_screen(80, 24, vec![press(KeyCode::Char('m')), press(KeyCode::Char('j')), ctrl_c()]);
+    assert!(!before.contains(provider::CHOOSE_LATER));
+    let after = last_screen(80, 24, vec![press(KeyCode::Char('m')), press(KeyCode::Char('j')), press(KeyCode::Enter), ctrl_c()]);
+    assert!(after.contains(provider::CHOOSE_LATER), "{after}");
+    assert!(cursor_row(&after)[0].contains("claude"), "nothing is chosen, the cursor stays\n{after}");
+    // The footer is gone when the modal is reopened.
+    let again = last_screen(80, 24, vec![press(KeyCode::Char('m')), press(KeyCode::Enter), press(KeyCode::Esc), press(KeyCode::Char('m')), ctrl_c()]);
+    assert!(!again.contains(provider::CHOOSE_LATER), "{again}");
+}
+
+#[test]
+fn esc_and_q_close_the_modal_and_ctrl_c_quits_from_it() {
+    for close in [KeyCode::Esc, KeyCode::Char('q')] {
+        let text = last_screen(80, 24, vec![press(KeyCode::Char('m')), press(close), ctrl_c()]);
+        assert!(!text.contains("Selección actual") && text.contains("Radar"), "{text}");
+    }
+    let (reads, _) = run(vec![press(KeyCode::Char('m')), ctrl_c()]);
+    assert_eq!(reads, 2);
+}
+
+#[test]
+fn the_modal_fits_the_narrow_terminals() {
+    for (w, h) in [(80, 24), (40, 12)] {
+        let text = last_screen(w, h, vec![press(KeyCode::Char('m')), press(KeyCode::Enter), ctrl_c()]);
+        assert_eq!(text.lines().count(), usize::from(h));
+        assert!(text.lines().all(|l| l.chars().count() == usize::from(w)));
+        assert!(text.contains("claude") && text.contains("agy"), "{text}");
+        assert!(text.lines().last().unwrap().contains("proveedor:"), "the input row keeps its modal hint\n{text}");
+    }
+}
