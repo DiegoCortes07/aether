@@ -6,8 +6,10 @@
 //!    while typing. A repeated `q`, `Enter`, `Esc`... never fires an action twice.
 //! 2. Ctrl+C is `Quit` in every focus and mode.
 //! 3. A modal swallows keys: j/k/Up/Down move, Enter chooses, Esc or `q` closes (it does not quit).
-//! 4. Navigation focus owns the shortcuts (`q`, `j`/`k`, `m`, `i`, `:` ...).
-//! 5. Input focus never interprets a printable character as a shortcut (S14); every one is typed.
+//! 4. Navigation focus owns the shortcuts (`q`, `j`/`k`, `m`, `i`, `/` and its alias `:` ...).
+//! 5. Input focus never interprets a printable character as a shortcut (S14); every one is typed. The one routing
+//!    rule on Enter (S10): a submitted line whose FIRST character is `/` is a command, never a chat message.
+//!    `/` is the primary command prefix, `:` the secondary alias.
 //!
 //! Alt/Ctrl combinations other than Ctrl+C do nothing and never insert text. The one exception is
 //! Ctrl+Alt on a character: Windows reports AltGr (needed for `@` on Spanish layouts) that way, so
@@ -33,7 +35,7 @@ pub(crate) enum Focus {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Modal {
-    /// Provider picker (`m` or `:provider`); its content and choice handling are T10.
+    /// Provider picker (`m` or `/provider`); its content and choice handling are T10.
     Provider,
 }
 
@@ -48,7 +50,7 @@ pub(crate) enum Action {
     LeaveInput,
     /// Enter in plain input: the typed text (the input is cleared, focus stays in the input).
     Submit(String),
-    /// Enter in command mode: the text after `:` (without it).
+    /// Enter in command mode, or on a plain line starting with `/`: the command text without its prefix.
     Command(String),
     OpenProviderModal,
     ModalMove(Dir),
@@ -66,6 +68,8 @@ pub(crate) struct State {
     /// Byte offset into `input`, always on a char boundary.
     pub(crate) cursor: usize,
     pub(crate) command_mode: bool,
+    /// The key that opened command mode (`/` or `:`), shown in front of the input.
+    pub(crate) command_prefix: char,
     pub(crate) modal: Option<Modal>,
     /// The plain-input draft parked while a `:` command is typed; restored when command mode ends.
     stash: String,
@@ -167,10 +171,11 @@ impl State {
                 self.modal = Some(Modal::Provider);
                 Action::OpenProviderModal
             }
-            KeyCode::Char(':') => {
+            KeyCode::Char(prefix @ ('/' | ':')) => {
                 self.stash = std::mem::take(&mut self.input);
                 self.cursor = 0;
                 self.command_mode = true;
+                self.command_prefix = prefix;
                 self.focus = Focus::Input;
                 Action::FocusInput
             }
@@ -222,15 +227,22 @@ impl State {
 
     /// Enter: blank text sends nothing. Otherwise the input is cleared and focus stays in the input;
     /// a command ends command mode (the next Enter is a plain submit) and brings the draft back.
+    /// A plain line that starts with `/` is a command too (`/provider`), without the slash; a bare `/` sends nothing.
     fn submit(&mut self) -> Action {
         let text = std::mem::take(&mut self.input);
         self.cursor = 0;
-        let blank = text.trim().is_empty();
         if self.command_mode {
             self.end_command_mode();
-            return if blank { Action::None } else { Action::Command(text) };
+            // `/` then `/provider` is still `provider`.
+            let command = text.strip_prefix('/').unwrap_or(&text);
+            return if command.trim().is_empty() { Action::None } else { Action::Command(command.to_owned()) };
         }
-        if blank { Action::None } else { Action::Submit(text) }
+        match text.strip_prefix('/') {
+            Some(command) if command.trim().is_empty() => Action::None,
+            Some(command) => Action::Command(command.to_owned()),
+            None if text.trim().is_empty() => Action::None,
+            None => Action::Submit(text),
+        }
     }
 
     fn end_command_mode(&mut self) {

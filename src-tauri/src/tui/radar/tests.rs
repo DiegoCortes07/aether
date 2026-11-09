@@ -392,3 +392,37 @@ fn local_clock_applies_the_utc_offset() {
     assert_eq!(local(86_400_000, -180), "1970-01-01 21:00:00");
     assert_eq!(local(0, 120), "1970-01-01 02:00:00");
 }
+
+// ---------- styled row (S19; the text of `line()` is untouched) ----------
+
+fn plain(line: &ratatui::text::Line) -> String {
+    line.spans.iter().map(|s| s.content.as_ref()).collect()
+}
+
+#[test]
+fn the_styled_row_is_the_line_with_icon_and_state_glyph_added() {
+    let mut child_ev = child(ev("kid", Kind::Prompt, NOW - 10_000), "s1");
+    child_ev.project = Some("C:\\work\\agent-radar".into());
+    let events = vec![
+        with_project(ev("s1", Kind::Prompt, NOW - 200_000), "C:\\work\\agent-radar"),
+        tool("s1", Kind::ToolStart, NOW - 125_000, "c1"),
+        child_ev,
+    ];
+    let r = radar(&events, NOW, Coverage::Live);
+    let top = &r.rows[0];
+    assert_eq!(top.line(), "claude · agent-radar · ejecutando herramienta · 2 min · 1 herramienta abierta");
+    assert_eq!(plain(&top.spans(false)), "  ✳ claude · agent-radar · ⚙ ejecutando herramienta · 2 min · 1 herramienta abierta");
+    assert_eq!(plain(&top.spans(true)), "> ✳ claude · agent-radar · ⚙ ejecutando herramienta · 2 min · 1 herramienta abierta");
+    let sub = &r.rows[1];
+    assert_eq!(sub.line(), "  claude · agent-radar · trabajando · <1 min");
+    assert_eq!(plain(&sub.spans(false)), "    ✳ claude · agent-radar · ● trabajando · <1 min");
+}
+
+#[test]
+fn a_gentle_shell_session_wears_the_rose_and_its_source_name() {
+    let mut e = ev("g", Kind::Prompt, NOW - 1_000);
+    e.source = Some("gentle-shell".into());
+    let r = radar(&[e], NOW, Coverage::Live);
+    assert_eq!(r.rows[0].line(), "claude · sin proyecto · trabajando · <1 min");
+    assert_eq!(plain(&r.rows[0].spans(false)), "  🌹 gentle-shell · sin proyecto · ● trabajando · <1 min");
+}

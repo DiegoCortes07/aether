@@ -249,3 +249,29 @@ fn fit_keeps_the_newest_lines_at_the_bottom() {
     assert_eq!(tail(&all, 99), &all[..]);
     assert!(tail(&all, 0).is_empty());
 }
+
+// ---------- styled lines (S19; `lines()` text is untouched) ----------
+
+fn plain(line: &ratatui::text::Line) -> String {
+    line.spans.iter().map(|s| s.content.as_ref()).collect()
+}
+
+#[test]
+fn styled_lines_carry_exactly_the_text_of_lines() {
+    let mut failed = tool(Kind::ToolEnd, 6_000, "Bash", "c");
+    failed.status = Some(Status::Error);
+    failed.detail = Some("exit 1".into());
+    let mut with_detail = tool(Kind::ToolStart, 3_000, "Bash", "c");
+    with_detail.detail = Some("cargo test".into());
+    let events = vec![
+        ev(Kind::Prompt, 1_000),
+        actor(tool(Kind::ToolStart, 2_000, "Read", "x"), "Explore", "agent-1"),
+        with_detail,
+        failed,
+        ev(Kind::Error, 7_000),
+        ev(Kind::TurnEnd, 8_000),
+    ];
+    let turns = thread(&events, "s", 0);
+    let styled = styled_lines(&turns, crate::tui::theme::identity("claude"));
+    assert_eq!(styled.iter().map(plain).collect::<Vec<_>>(), lines(&turns));
+}

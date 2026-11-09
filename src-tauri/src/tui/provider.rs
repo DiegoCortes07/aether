@@ -5,18 +5,19 @@
 //! (read as «Disponibilidad no comprobada.», never «Sin clave.») and the current selection (fixed copy, no «(actual)»).
 
 use super::keys::Dir;
+use super::theme;
 use crate::assistant::engine::{capabilities, EngineCapability};
 use ratatui::layout::Rect;
-use ratatui::style::{Modifier, Style};
-use ratatui::text::Line;
-use ratatui::widgets::{Block, Clear, Paragraph};
+use ratatui::style::{Color, Modifier, Style};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{Clear, Paragraph};
 use ratatui::Frame;
 
 #[cfg(test)]
 mod tests;
 
 pub(super) const SELECTION_UNKNOWN: &str = "Selección actual: no disponible en la terminal";
-pub(super) const CHOOSE_LATER: &str = "Cambiar llega con :provider (T10)";
+pub(super) const CHOOSE_LATER: &str = "Cambiar llega con /provider (T10)";
 const AVAILABLE: &str = "Disponible";
 const UNAVAILABLE: &str = "No disponible";
 const UNCHECKED: &str = "Disponibilidad no comprobada.";
@@ -152,20 +153,37 @@ pub(super) fn modal_area(body: Rect, picker: &Picker) -> Rect {
     Rect::new(body.x + (body.width - width) / 2, body.y + (body.height - height) / 2, width, height)
 }
 
+/// One engine row as drawn (S19): the text of `row_text` clipped to `width`, with the label (and its «(actual)» mark)
+/// in the provider's brand colour; the cursor row is bold on the subtle selection background (never REVERSED).
+fn row_line(picker: &Picker, i: usize, width: usize) -> Line<'static> {
+    let text = clip(&picker.row_text(i), width);
+    let row = &picker.rows[i];
+    let color = if row.label == "auto" { theme::NEUTRAL } else { theme::identity(row.label).color };
+    let selected = i == picker.cursor;
+    let mark = if picker.current.as_deref() == Some(row.label) { " (actual)".chars().count() } else { 0 };
+    let label_end = 2 + row.label.chars().count() + mark;
+    let chars: Vec<char> = text.chars().collect();
+    let (gutter, rest) = chars.split_at(2.min(chars.len()));
+    let (label, rest) = rest.split_at((label_end - 2).min(rest.len()));
+    let weight = if selected { Modifier::BOLD } else { Modifier::empty() };
+    let gutter_style = if selected { Style::new().fg(Color::Cyan).add_modifier(Modifier::BOLD) } else { Style::new() };
+    let line = Line::from(vec![
+        Span::styled(gutter.iter().collect::<String>(), gutter_style),
+        Span::styled(label.iter().collect::<String>(), Style::new().fg(color).add_modifier(weight)),
+        Span::raw(rest.iter().collect::<String>()),
+    ]);
+    if selected { line.style(Style::new().bg(theme::SELECTED_BG)) } else { line }
+}
+
 /// Draws the modal inside `body` (the area between the HUD and the input row); nothing is drawn outside the returned area.
 pub(super) fn render(frame: &mut Frame, body: Rect, picker: &Picker) {
     let area = modal_area(body, picker);
     let inner = usize::from(area.width.saturating_sub(2));
-    let mut lines: Vec<Line> = (0..picker.rows.len())
-        .map(|i| {
-            let text = clip(&picker.row_text(i), inner);
-            if i == picker.cursor { Line::styled(text, Style::new().add_modifier(Modifier::REVERSED)) } else { Line::raw(text) }
-        })
-        .collect();
+    let mut lines: Vec<Line> = (0..picker.rows.len()).map(|i| row_line(picker, i, inner)).collect();
     lines.extend(wrap(&picker.selection(), inner).into_iter().map(|l| Line::styled(l, Style::new().add_modifier(Modifier::DIM))));
-    let mut block = Block::bordered().title("Proveedor");
+    let mut block = theme::block("Proveedor");
     if picker.chose {
-        block = block.title_bottom(CHOOSE_LATER);
+        block = block.title_bottom(Span::styled(CHOOSE_LATER, Style::new().add_modifier(Modifier::DIM)));
     }
     frame.render_widget(Clear, area);
     frame.render_widget(Paragraph::new(lines).block(block), area);

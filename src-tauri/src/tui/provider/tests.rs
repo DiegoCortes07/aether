@@ -151,3 +151,40 @@ fn the_footer_appears_only_after_choosing() {
     p.choose();
     assert!(drawn(80, 24, &p).0.join("\n").contains(CHOOSE_LATER));
 }
+
+#[test]
+fn the_cursor_row_has_no_reversed_block() {
+    let p = Picker::default();
+    let (_, buf) = drawn_buf(80, 24, &p);
+    assert!(buf.content().iter().all(|c| !c.modifier.contains(ratatui::style::Modifier::REVERSED)));
+}
+
+fn drawn_buf(w: u16, h: u16, p: &Picker) -> (Rect, ratatui::buffer::Buffer) {
+    let mut t = Terminal::new(TestBackend::new(w, h)).unwrap();
+    let body = Rect::new(0, 0, w, h);
+    t.draw(|f| render(f, body, p)).unwrap();
+    (modal_area(body, p), t.backend().buffer().clone())
+}
+
+#[test]
+fn each_provider_label_is_drawn_in_its_brand_colour() {
+    use ratatui::style::Color;
+    let p = Picker::default();
+    let (area, buf) = drawn_buf(80, 24, &p);
+    let brand = [
+        ("auto", Color::Gray),
+        ("claude", Color::Rgb(244, 140, 95)),
+        ("openai", Color::Rgb(66, 214, 166)),
+        ("deepseek", Color::Rgb(77, 107, 254)),
+        ("agy", Color::Rgb(188, 150, 255)),
+    ];
+    for (i, (label, color)) in brand.into_iter().enumerate() {
+        let y = area.y + 1 + i as u16;
+        let row: String = (area.x..area.x + area.width).map(|x| buf[(x, y)].symbol()).collect();
+        let at = row.find(label).unwrap_or_else(|| panic!("{label} in {row:?}"));
+        let x = area.x + row[..at].chars().count() as u16;
+        for k in 0..label.chars().count() as u16 {
+            assert_eq!(buf[(x + k, y)].fg, color, "{label} cell {k}");
+        }
+    }
+}

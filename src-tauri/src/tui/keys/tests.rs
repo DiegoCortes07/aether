@@ -362,3 +362,73 @@ fn paste_inserts_at_the_cursor() {
     s.paste("b");
     assert_eq!((s.input.as_str(), s.cursor), ("abc", 2));
 }
+
+// ---------- '/' as the primary command prefix (S10 updated) ----------
+
+#[test]
+fn slash_in_navigation_enters_command_mode_with_input_focus() {
+    let mut s = State::default();
+    assert_eq!(s.handle(ch('/')), Action::FocusInput);
+    assert!(s.command_mode);
+    assert_eq!(s.focus, Focus::Input);
+    assert_eq!(s.command_prefix, '/');
+    assert!(s.input.is_empty());
+    // ':' stays as the secondary alias and remembers its own prefix.
+    let mut s = State::default();
+    assert_eq!(s.handle(ch(':')), Action::FocusInput);
+    assert!(s.command_mode && s.focus == Focus::Input);
+    assert_eq!(s.command_prefix, ':');
+}
+
+#[test]
+fn slash_command_then_enter_is_a_command_without_the_prefix() {
+    let mut s = State::default();
+    s.handle(ch('/'));
+    type_str(&mut s, "provider");
+    assert_eq!(s.handle(key(K::Enter)), Action::Command("provider".into()));
+    assert!(!s.command_mode);
+    // A second slash typed inside command mode is not doubled up.
+    let mut s = State::default();
+    s.handle(ch('/'));
+    type_str(&mut s, "/provider");
+    assert_eq!(s.handle(key(K::Enter)), Action::Command("provider".into()));
+}
+
+#[test]
+fn in_input_focus_slash_is_literal_text_mid_line() {
+    let mut s = typing();
+    type_str(&mut s, "a/b");
+    assert_eq!(s.input, "a/b");
+    assert!(!s.command_mode);
+    assert_eq!(s.handle(key(K::Enter)), Action::Submit("a/b".into()));
+}
+
+#[test]
+fn a_submitted_line_starting_with_slash_is_a_command_not_a_chat_message() {
+    let mut s = typing();
+    type_str(&mut s, "/provider");
+    assert_eq!(s.input, "/provider", "typed literally");
+    assert_eq!(s.handle(key(K::Enter)), Action::Command("provider".into()));
+    assert!(s.input.is_empty());
+    assert_eq!(s.focus, Focus::Input, "focus is kept");
+    type_str(&mut s, "/model x");
+    assert_eq!(s.handle(key(K::Enter)), Action::Command("model x".into()));
+}
+
+#[test]
+fn a_slash_that_is_not_the_first_character_stays_a_message() {
+    let mut s = typing();
+    type_str(&mut s, "hola /provider");
+    assert_eq!(s.handle(key(K::Enter)), Action::Submit("hola /provider".into()));
+    let mut s = typing();
+    type_str(&mut s, " /provider");
+    assert_eq!(s.handle(key(K::Enter)), Action::Submit(" /provider".into()));
+}
+
+#[test]
+fn a_bare_slash_line_sends_nothing() {
+    let mut s = typing();
+    type_str(&mut s, "/");
+    assert_eq!(s.handle(key(K::Enter)), Action::None);
+    assert!(s.input.is_empty());
+}

@@ -372,8 +372,8 @@ mod board_tests {
         let mut board = Board::default();
         assert!(board.sync(Some(feed(two_sessions(), 3, Coverage::Live)), NOW));
         let text = drawn_board(&board, 260, 30);
-        assert!(text.contains("> claude · one · ejecutando herramienta"), "{text}");
-        assert!(text.contains("claude · two · trabajando · 1 min"), "{text}");
+        assert!(text.contains("> ✳ claude · one · ⚙ ejecutando herramienta"), "{text}");
+        assert!(text.contains("✳ claude · two · ● trabajando · 1 min"), "{text}");
         assert!(text.contains("── turno 17:46:10"), "{text}");
         assert!(text.contains("herramienta Bash cargo test"), "{text}");
         assert!(text.contains("proyecto: one"), "{text}");
@@ -416,7 +416,7 @@ mod board_tests {
         // 10 s later the ages are rebuilt from the cached events; only a changed text counts as a change.
         assert!(!board.sync(Some(quiet(3, Coverage::Live)), NOW + 10_000), "<1 min stays <1 min");
         assert!(board.sync(Some(quiet(3, Coverage::Live)), NOW + 60_000), "the radar row now reads 1 min");
-        assert!(drawn_board(&board, 260, 30).contains("claude · one · ejecutando herramienta · 1 min"));
+        assert!(drawn_board(&board, 260, 30).contains("✳ claude · one · ⚙ ejecutando herramienta · 1 min"));
     }
 
     #[test]
@@ -455,7 +455,7 @@ mod board_tests {
             board.act(&Action::Move(keys::Dir::Down), NOW);
         }
         let text = drawn_board(&board, 260, 14);
-        let selected: Vec<&str> = text.lines().filter(|l| l.contains("> claude")).collect();
+        let selected: Vec<&str> = text.lines().filter(|l| l.contains("> ✳ claude")).collect();
         assert_eq!(selected.len(), 1, "{text}");
     }
 
@@ -485,7 +485,7 @@ mod board_tests {
         let script = vec![Some(press(KeyCode::Char('j'))), Some(press(KeyCode::Enter)), Some(ctrl_c())];
         let (draws, text) = run_with(script, mirrors, &mut seen);
         assert_eq!(draws, 3);
-        assert!(text.contains("> claude · two · trabajando"), "j moved to the second row\n{text}");
+        assert!(text.contains("> ✳ claude · two · ● trabajando"), "j moved to the second row\n{text}");
         assert!(text.contains("proyecto: two"), "{text}");
         assert_eq!(seen[0], None, "the first ask carries no token");
     }
@@ -512,7 +512,7 @@ mod board_tests {
         script.push(Some(press(KeyCode::Down)));
         script.push(Some(ctrl_c()));
         let (_, text) = run_with(script, mirrors, &mut seen);
-        assert!(text.contains("> claude · one · ejecutando herramienta"), "the first row is still selected\n{text}");
+        assert!(text.contains("> ✳ claude · one · ⚙ ejecutando herramienta"), "the first row is still selected\n{text}");
         assert!(text.contains("> jjkk"), "the keys were typed\n{text}");
     }
 }
@@ -604,4 +604,286 @@ fn the_modal_fits_the_narrow_terminals() {
         assert!(text.contains("claude") && text.contains("agy"), "{text}");
         assert!(text.lines().last().unwrap().contains("proveedor:"), "the input row keeps its modal hint\n{text}");
     }
+}
+
+/// S19: the look. Styles are read from the cells of a `TestBackend` buffer.
+mod visual {
+    use super::*;
+    use crate::model::{Agent, AgentEvent, Kind};
+    use ratatui::buffer::{Buffer, Cell};
+    use ratatui::style::Color;
+
+    const NOW: u64 = 10_000_000_000;
+    const ROSE: Color = Color::Rgb(255, 46, 136);
+    const TERRACOTTA: Color = Color::Rgb(244, 140, 95);
+    const SELECTED: Color = Color::Rgb(30, 38, 52);
+
+    fn session(agent: Agent, source: Option<&str>, id: &str, kind: Kind, age_ms: u64, project: &str) -> AgentEvent {
+        let mut e = AgentEvent::new(agent, id, NOW - age_ms, kind);
+        e.source = source.map(str::to_owned);
+        e.project = Some(project.to_owned());
+        e
+    }
+
+    /// One session per agent identity and per state, newest first (so the rose one is selected).
+    fn fleet() -> Vec<AgentEvent> {
+        let mut tool = session(Agent::Claude, None, "c", Kind::ToolStart, 2_000, "p-claude");
+        tool.tool = Some("Bash".into());
+        tool.call_id = Some("t".into());
+        vec![
+            session(Agent::Claude, Some("gentle-shell"), "g", Kind::Prompt, 1_000, "p-rose"),
+            tool,
+            session(Agent::Codex, None, "x", Kind::PermissionRequest, 3_000, "p-codex"),
+            session(Agent::Agy, None, "a", Kind::Error, 4_000, "p-agy"),
+            session(Agent::Deepseek, None, "d", Kind::TurnEnd, 5_000, "p-deep"),
+            session(Agent::Opencode, None, "o", Kind::Prompt, 6_000, "p-open"),
+        ]
+    }
+
+    fn board_of(events: Vec<AgentEvent>) -> Board {
+        let mut board = Board::default();
+        board.sync(Some(Mirror { key: [1, 0, 0], coverage: Coverage::Live, offset_min: 0, events: Some(events) }), NOW);
+        board
+    }
+
+    fn buffer(w: u16, h: u16, state: &State, board: &Board, picker: &Picker) -> Buffer {
+        let mut terminal = Terminal::new(TestBackend::new(w, h)).unwrap();
+        terminal.draw(|f| render_board_with(f, state, None, board.content(), picker)).unwrap();
+        terminal.backend().buffer().clone()
+    }
+
+    fn panels(w: u16, h: u16) -> layout::Panels {
+        match layout(Rect::new(0, 0, w, h)) {
+            Screen::Panels(p) => p,
+            Screen::TooSmall(_) => panic!("too small"),
+        }
+    }
+
+    /// The cells of the first `needle` inside `area` (the needle must be made of one-cell characters).
+    fn cells<'a>(buf: &'a Buffer, area: Rect, needle: &str) -> Vec<&'a Cell> {
+        let n = needle.chars().count() as u16;
+        for y in area.y..area.y + area.height {
+            let row: Vec<&Cell> = (area.x..area.x + area.width).map(|x| &buf[(x, y)]).collect();
+            let joined: String = row.iter().map(|c| c.symbol()).collect();
+            if let Some(at) = joined.find(needle) {
+                let start = joined[..at].chars().count();
+                if row[start..start + usize::from(n)].iter().map(|c| c.symbol()).collect::<String>() == needle {
+                    return row[start..start + usize::from(n)].to_vec();
+                }
+            }
+        }
+        panic!("{needle:?} not found in {area:?}");
+    }
+
+    fn assert_fg(cells: &[&Cell], color: Color, what: &str) {
+        for c in cells {
+            assert_eq!(c.fg, color, "{what}: {:?}", c.symbol());
+        }
+    }
+
+    fn assert_bold(cells: &[&Cell], what: &str) {
+        assert!(cells.iter().all(|c| c.modifier.contains(Modifier::BOLD)), "{what} is bold");
+    }
+
+    #[test]
+    fn radar_names_are_bold_in_the_brand_colour_with_their_icon() {
+        let p = panels(260, 30);
+        let buf = buffer(260, 30, &State::default(), &board_of(fleet()), &Picker::default());
+        let brand = [
+            ("gentle-shell", ROSE),
+            ("claude", TERRACOTTA),
+            ("codex", Color::Rgb(66, 214, 166)),
+            ("agy", Color::Rgb(188, 150, 255)),
+            ("deepseek", Color::Rgb(77, 107, 254)),
+            ("opencode", Color::Rgb(122, 166, 255)),
+        ];
+        for (name, color) in brand {
+            let name_cells = cells(&buf, p.radar, name);
+            assert_fg(&name_cells, color, name);
+            assert_bold(&name_cells, name);
+        }
+        // The icon sits right before the name, in the same colour.
+        let rose = cells(&buf, p.radar, "🌹");
+        assert_eq!(rose[0].fg, ROSE);
+        let star = cells(&buf, p.radar, "✳");
+        assert_eq!(star[0].fg, TERRACOTTA);
+    }
+
+    #[test]
+    fn every_state_word_and_glyph_has_its_semantic_colour() {
+        let p = panels(260, 30);
+        let buf = buffer(260, 30, &State::default(), &board_of(fleet()), &Picker::default());
+        let states = [
+            ("● trabajando", Color::Green),
+            ("⚙ ejecutando herramienta", Color::Cyan),
+            ("✕ con error", Color::Red),
+            ("○ en reposo", Color::DarkGray),
+        ];
+        for (text, color) in states {
+            assert_fg(&cells(&buf, p.radar, text), color, text);
+        }
+        // «⏳» takes two cells: the glyph and the word are checked apart.
+        assert_fg(&cells(&buf, p.radar, "⏳"), Color::Yellow, "⏳");
+        assert_fg(&cells(&buf, p.radar, "esperando permiso"), Color::Yellow, "esperando permiso");
+    }
+
+    #[test]
+    fn the_selected_row_has_a_cyan_marker_and_a_subtle_background_and_nothing_is_reversed() {
+        let p = panels(260, 30);
+        let buf = buffer(260, 30, &State::default(), &board_of(fleet()), &Picker::default());
+        let marker = cells(&buf, p.radar, "> ");
+        assert_eq!(marker[0].fg, Color::Cyan);
+        assert_eq!(marker[0].bg, SELECTED);
+        let y = (p.radar.y..p.radar.y + p.radar.height).find(|&y| buf[(p.radar.x + 1, y)].symbol() == ">").unwrap();
+        for x in p.radar.x + 1..p.radar.x + p.radar.width - 1 {
+            // The cell after a two-cell glyph is its other half: the terminal paints it with the glyph's background.
+            if Line::from(buf[(x - 1, y)].symbol()).width() == 2 {
+                continue;
+            }
+            assert_eq!(buf[(x, y)].bg, SELECTED, "the whole row at x={x}");
+        }
+        // Other rows keep the terminal background.
+        assert_ne!(buf[(p.radar.x + 1, y + 1)].bg, SELECTED);
+        assert!(buf.content().iter().all(|c| !c.modifier.contains(Modifier::REVERSED)), "no REVERSED anywhere");
+    }
+
+    #[test]
+    fn the_thread_header_actor_is_in_the_mascot_colour_and_times_and_tools_are_styled() {
+        let mut start = session(Agent::Codex, None, "x", Kind::ToolStart, 20_000, "p");
+        start.tool = Some("Bash".into());
+        start.call_id = Some("c".into());
+        start.actor = Some("Explore".into());
+        start.actor_id = Some("agent-1".into());
+        let board = board_of(vec![session(Agent::Codex, None, "x", Kind::Prompt, 30_000, "p"), start]);
+        let content = board.content().unwrap();
+        let p = panels(260, 30);
+        let buf = buffer(260, 30, &State::default(), &board, &Picker::default());
+        let header = content.thread.iter().find(|l| l.ends_with("· Explore")).expect("an actor turn");
+        let actor = cells(&buf, p.thread, "Explore");
+        assert_fg(&actor, Color::Rgb(66, 214, 166), "actor");
+        let clock = &content.thread.iter().find(|l| l.contains("herramienta Bash")).unwrap()[2..10];
+        assert_fg(&cells(&buf, p.thread, clock), Color::DarkGray, "timestamp");
+        assert_fg(&cells(&buf, p.thread, "Bash"), Color::Magenta, "tool");
+        assert!(header.starts_with("── turno "));
+    }
+
+    #[test]
+    fn every_block_is_rounded_with_the_subtle_border_and_a_bold_cyan_title() {
+        let p = panels(120, 40);
+        let buf = buffer(120, 40, &State::default(), &board_of(fleet()), &Picker::default());
+        for (title, area) in [("Radar", p.radar), ("Hilo", p.thread), ("Detalle", p.detail)] {
+            let (r, b) = (area.x + area.width - 1, area.y + area.height - 1);
+            for ((x, y), symbol) in [((area.x, area.y), "╭"), ((r, area.y), "╮"), ((area.x, b), "╰"), ((r, b), "╯")] {
+                assert_eq!(buf[(x, y)].symbol(), symbol, "{title} corner");
+                assert_eq!(buf[(x, y)].fg, Color::Rgb(70, 75, 90), "{title} border colour");
+            }
+            let t = cells(&buf, area, title);
+            assert_fg(&t, Color::Cyan, title);
+            assert_bold(&t, title);
+        }
+        let corners = ["┌", "┐", "└", "┘"];
+        assert!(buf.content().iter().all(|c| !corners.contains(&c.symbol())), "no square corners");
+    }
+
+    #[test]
+    fn the_provider_modal_is_rounded_with_a_bold_cyan_title() {
+        let mut state = State::default();
+        state.handle(KeyEvent::from(KeyCode::Char('m')));
+        let p = panels(120, 40);
+        let top = p.hud.y + p.hud.height;
+        let body = Rect::new(p.hud.x, top, p.hud.width, p.input.y - top);
+        let area = provider::modal_area(body, &Picker::default());
+        let buf = buffer(120, 40, &state, &board_of(vec![]), &Picker::default());
+        assert_eq!(buf[(area.x, area.y)].symbol(), "╭");
+        assert_eq!(buf[(area.x + area.width - 1, area.y)].symbol(), "╮");
+        assert_eq!(buf[(area.x, area.y + area.height - 1)].symbol(), "╰");
+        assert_eq!(buf[(area.x + area.width - 1, area.y + area.height - 1)].symbol(), "╯");
+        assert_eq!(buf[(area.x, area.y)].fg, Color::Rgb(70, 75, 90));
+        let t = cells(&buf, area, "Proveedor");
+        assert_fg(&t, Color::Cyan, "title");
+        assert_bold(&t, "title");
+    }
+
+    #[test]
+    fn the_shortcut_bar_highlights_the_keys_and_shows_slash_comando() {
+        let p = panels(120, 30);
+        let buf = buffer(120, 30, &State::default(), &board_of(vec![]), &Picker::default());
+        let row: String = (0..120).map(|x| buf[(x, p.input.y)].symbol()).collect();
+        assert!(row.starts_with("/ comando"), "{row:?}");
+        for hint in ["/ comando", "i escribir", "m proveedor", "q salir"] {
+            let at = row[..row.find(hint).unwrap_or_else(|| panic!("{hint} in {row:?}"))].chars().count();
+            let key = &buf[(at as u16, p.input.y)];
+            assert_eq!(key.fg, Color::Cyan, "{hint}");
+            // The words after the key are not highlighted.
+            assert_ne!(buf[(at as u16 + 2, p.input.y)].fg, Color::Cyan, "{hint}");
+        }
+    }
+
+    #[test]
+    fn a_slash_command_is_drawn_with_a_slash_prefix() {
+        let mut state = State::default();
+        state.handle(KeyEvent::from(KeyCode::Char('/')));
+        state.paste("provider");
+        let p = panels(120, 30);
+        let buf = buffer(120, 30, &state, &board_of(vec![]), &Picker::default());
+        let row: String = (0..120).map(|x| buf[(x, p.input.y)].symbol()).collect();
+        assert!(row.starts_with("/provider"), "{row:?}");
+        assert_eq!(buf[(0, p.input.y)].fg, Color::Cyan);
+    }
+
+    #[test]
+    fn wide_glyphs_never_push_a_panel_edge_out_of_place() {
+        for (w, h) in [(120, 40), (80, 40), (40, 12)] {
+            let p = panels(w, h);
+            let buf = buffer(w, h, &State::default(), &board_of(fleet()), &Picker::default());
+            for area in [p.radar, p.thread, p.detail] {
+                for y in area.y..area.y + area.height {
+                    let (first, last) = (y == area.y, y == area.y + area.height - 1);
+                    let (l, r) = if first { ("╭", "╮") } else if last { ("╰", "╯") } else { ("│", "│") };
+                    assert_eq!(buf[(area.x, y)].symbol(), l, "{w}x{h} left edge at y={y}");
+                    assert_eq!(buf[(area.x + area.width - 1, y)].symbol(), r, "{w}x{h} right edge at y={y}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_wide_icons_are_drawn_whole_or_not_at_all() {
+        // At 40 columns the radar panel is cut inside the row: a two-cell icon is never split in half.
+        let buf = buffer(40, 12, &State::default(), &board_of(fleet()), &Picker::default());
+        let p = panels(40, 12);
+        for y in p.radar.y..p.radar.y + p.radar.height {
+            for x in p.radar.x..p.radar.x + p.radar.width {
+                if buf[(x, y)].symbol() == "🌹" {
+                    assert!(x + 2 < p.radar.x + p.radar.width, "the rose and its second cell stay inside the border");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn slash_provider_enter_opens_the_same_modal_from_navigation_and_from_the_chat_input() {
+    // Navigation: `/` enters command mode, `provider`, Enter.
+    let mut events = vec![press(KeyCode::Char('/'))];
+    events.extend(chars("provider"));
+    events.extend([press(KeyCode::Enter), ctrl_c()]);
+    let from_navigation = last_screen(80, 24, events);
+    assert!(from_navigation.contains("Proveedor") && from_navigation.contains("deepseek"), "{from_navigation}");
+    assert!(from_navigation.lines().last().unwrap().contains("Esc o q cerrar"), "{from_navigation}");
+    // Input focus: the typed line `/provider` is a command, not a chat message.
+    let mut events = vec![press(KeyCode::Char('i'))];
+    events.extend(chars("/provider"));
+    events.extend([press(KeyCode::Enter), ctrl_c()]);
+    let from_input = last_screen(80, 24, events);
+    assert!(from_input.contains("Proveedor") && from_input.contains("deepseek"), "{from_input}");
+}
+
+#[test]
+fn a_line_that_merely_contains_slash_provider_is_not_a_command() {
+    let mut events = vec![press(KeyCode::Char('i'))];
+    events.extend(chars("hola /provider"));
+    events.extend([press(KeyCode::Enter), ctrl_c()]);
+    let text = last_screen(80, 24, events);
+    assert!(!text.contains("Selección actual"), "{text}");
 }

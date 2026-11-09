@@ -30,7 +30,10 @@
 //! the selection. Only `Action::Move`/`Action::Select` act, and the key state machine never emits them while the
 //! input has focus (S14), which `Selection::apply` relies on and the tests assert.
 use super::keys::{Action, Dir};
+use super::theme;
 use crate::assistant::{base_name, fmt_utc, SessionRow, LIVE_WINDOW_MS};
+use ratatui::style::{Modifier, Style};
+use ratatui::text::{Line, Span};
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 
@@ -95,6 +98,8 @@ pub(super) struct RadarRow {
     pub(super) id: String,
     pub(super) depth: usize,
     pub(super) agent: String,
+    /// The event source of the session (`gentle-shell` wears the rose, theme::identity_of).
+    pub(super) source: Option<String>,
     pub(super) project: Option<String>,
     /// The raw `session_rows` state, kept so tests can compare it with the word.
     pub(super) state: &'static str,
@@ -113,6 +118,33 @@ impl RadarRow {
             n => line.push_str(&format!(" · {n} herramientas abiertas")),
         }
         line
+    }
+
+    /// The row as drawn (S19): `line()` with the mascot before the agent name (bold, brand colour) and the state
+    /// glyph before the state word (semantic colour), behind a `> `/`  ` gutter. The selected row has a Cyan bold
+    /// marker and a subtle background across the whole row (never REVERSED). With the icon, the glyph and the
+    /// gutter removed the text is `line()` (a Gentle Shell session shows its source name instead of the agent's).
+    pub(super) fn spans(&self, selected: bool) -> Line<'static> {
+        let who = theme::identity_of(&self.agent, self.source.as_deref());
+        let name = clean(theme::display_name(&self.agent, self.source.as_deref()), MAX_FIELD);
+        let (glyph, state_color) = theme::state_glyph(self.state);
+        let project = self.project.as_deref().map_or_else(|| "sin proyecto".to_string(), |p| clean(base_name(p), MAX_FIELD));
+        let gutter = if selected { Span::styled("> ", Style::new().fg(ratatui::style::Color::Cyan).add_modifier(Modifier::BOLD)) } else { Span::raw("  ") };
+        let mut spans = vec![
+            gutter,
+            Span::raw("  ".repeat(self.depth)),
+            Span::styled(format!("{} {name}", who.icon), Style::new().fg(who.color).add_modifier(Modifier::BOLD)),
+            Span::raw(format!(" · {project} · ")),
+            Span::styled(format!("{glyph} {}", self.word), Style::new().fg(state_color)),
+            Span::raw(format!(" · {}", age_text(self.age_ms))),
+        ];
+        match self.open_tools {
+            0 => {}
+            1 => spans.push(Span::raw(" · 1 herramienta abierta")),
+            n => spans.push(Span::raw(format!(" · {n} herramientas abiertas"))),
+        }
+        let line = Line::from(spans);
+        if selected { line.style(Style::new().bg(theme::SELECTED_BG)) } else { line }
     }
 }
 
@@ -172,6 +204,7 @@ pub(super) fn radar_rows(rows: &[SessionRow], now: u64, coverage: Coverage) -> R
                 id: r.id.clone(),
                 depth: depth.min(MAX_DEPTH),
                 agent: r.agent.clone(),
+                source: r.source.clone(),
                 project: r.project.clone(),
                 state: r.state,
                 word: state_word(r.state),

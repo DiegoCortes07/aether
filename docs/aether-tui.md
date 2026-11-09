@@ -1407,7 +1407,7 @@ turned (ages are shown by the minute, so at most 10 s stale), and the loop redra
 
 ## Read-only provider modal (T8d; S10)
 
-`m` (navigation focus) or `:provider` + Enter (exactly that word; `:provider openai`, `:model …` and the rest wait for
+`m` (navigation focus), `/provider` + Enter or the alias `:provider` + Enter (exactly that word; `/provider openai`, `/model …` and the rest wait for
 T10) opens a centred, bordered list inside the body area. One line per engine, in the order of
 `assistant::engine::capabilities` (the fixed table `Assistant::engine_capabilities` also serves, now a `pub(crate)` function
 that the method calls with `Some(deepseek_ready)`; desktop JSON is unchanged and pinned by a test):
@@ -1418,12 +1418,56 @@ that the method calls with `Some(deepseek_ready)`; desktop JSON is unchanged and
   «Disponibilidad no comprobada.». It never says «Sin clave.» because it never looked for a key.
 - The terminal opens no Memory (that could create or migrate the database or race the observer), so the saved selection is
   unknown: the modal says «Selección actual: no disponible en la terminal» and never prints «(actual)».
-- `j`/`k`/arrows move the cursor (clamped); Enter only shows «Cambiar llega con :provider (T10)» on the bottom border;
+- `j`/`k`/arrows move the cursor (clamped); Enter only shows «Cambiar llega con /provider (T10)» on the bottom border;
   Esc or `q` closes it; Ctrl+C still quits. Reopening starts at the first row without the footer.
 
-It never changes a setting, calls a provider, reads a key or touches Memory: choosing a provider, `:model`, `:login` and
-`:key` are T10. It is drawn inside the area between the HUD and the input row, so it fits 80×24 and 40×12 (rows are
+It never changes a setting, calls a provider, reads a key or touches Memory: choosing a provider, `/model`, `/login` and
+`/key` are T10. It is drawn inside the area between the HUD and the input row, so it fits 80×24 and 40×12 (rows are
 clipped with «…», the selection copy wraps).
+
+## Commands and visual identity (T11; S19, S10 updated)
+
+**Command prefix.** `/` is the primary command prefix and `:` a secondary alias. In navigation focus `/` (or `:`) enters
+command mode with input focus and the prefix shown in front of the input. In input focus every character is typed
+literally (S14, so `a/b` is text); the one routing rule is on Enter: a submitted line whose FIRST character is `/`
+(`/provider`) is a command (`Action::Command` without the slash), never a chat message. `hola /provider` and ` /provider`
+stay messages; a bare `/` sends nothing. `/provider` opens the read-only modal exactly like `:provider` and `m`.
+
+**Look (render layer only).** `RadarRow::line()`, `thread::lines()` and `radar::detail()` are unchanged; styles are added
+in `RadarRow::spans`, `thread::styled_lines`, `panel_rows`, `render_input`, `provider::render` and `tui/theme.rs`.
+
+| Agent key | Icon | Colour |
+|---|---|---|
+| `gentle-shell` | 🌹 | Rgb(255,46,136) |
+| `claude` | ✳ | Rgb(244,140,95) |
+| `agy`, `gemini` | ✦ | Rgb(188,150,255) |
+| `codex`, `openai` | ⬡ | Rgb(66,214,166) |
+| `deepseek` | 🐋 | Rgb(77,107,254) |
+| `opencode` | ⚡ | Rgb(122,166,255) |
+| anything else | 🤖 | Cyan |
+
+- **Agent key.** No second classification: the key is the session's agent (`SessionRow.agent`, the ids of `AGENTS` in
+  ui/app.js:5-11) unless its source is `gentle-shell`, which wins, as in the desktop's `identityHue` (:295) and its
+  «GENTLE AI» label (:1134, :2593). A Gentle Shell session is drawn `🌹 gentle-shell` (the radar *text* still says the
+  agent). The thread's actors wear the colour of the session the thread belongs to.
+- **States.** `● trabajando` Green, `⚙ ejecutando herramienta` Cyan, `⏳ esperando permiso` Yellow, `✕ con error` Red,
+  `○ en reposo` DarkGray. The selected row has a bold Cyan `>` and the background Rgb(30,38,52) across the panel; nothing
+  uses REVERSED any more (the provider modal's cursor row uses the same background).
+- **Thread/detail.** `── turno HH:MM:SS` and every item's `HH:MM:SS` are DarkGray (the text has no brackets, and it must
+  not change), the actor of a header is bold in the mascot colour, tool names are **Magenta** (Cyan already means
+  «ejecutando herramienta» and titles), a failure marker `!` is bold Red; detail labels are DarkGray and `agente:` takes
+  the brand colour.
+- **Blocks.** Every block is `BorderType::Rounded` with the border colour **Rgb(70,75,90)** (chosen over DarkGray to match
+  the Rgb selection background; subtler on dark themes) and a bold Cyan title. The provider modal colours each engine's
+  label with its brand (`auto` is Gray, it has none). The shortcut bar shows `/ comando · i escribir · m proveedor · q
+  salir` with `/`, `i`, `m`, `q` in Cyan.
+- **Wide glyphs.** 🌹 🐋 🤖 ⚡ ⏳ are two cells; ✳ ✦ ⬡ ⚙ ● ○ ✕ one. ratatui measures with `unicode-width`, leaves the cell
+  after a wide glyph empty and never splits one at a panel edge, so panels stay aligned; tests check every panel edge at
+  120×40, 80×40 and 40×12. A terminal that draws a text-presentation glyph (✳, ⚙) two cells wide would shift that row by
+  one cell: a terminal font matter the program cannot detect.
+- **No truecolor.** Colours are `Color::Rgb`; crossterm sends 24-bit SGR sequences and does not down-sample. A 16-colour
+  console approximates or ignores them (text stays readable because every colour sits on the word it decorates, only the
+  hues degrade). No detection is added.
 
 ## What the TUI shows today (T8e)
 
@@ -1437,20 +1481,20 @@ local usage producers); what is absent reads «sin lectura».
 | Radar | live sessions with their state word, sub-agents indented, «datos posiblemente incompletos…» when the mirror is not live | `assistant::session_rows` over mirrored events |
 | Hilo | the selected session's turns and items (never message text) | mirrored events |
 | Detalle | agent, project, model, times, state, open tools, observation and reason | mirrored events |
-| Modal (`m`, `:provider`) | engines and fixed availability words, read-only | `assistant::engine::capabilities` |
+| Modal (`m`, `/provider`) | engines and fixed availability words, read-only | `assistant::engine::capabilities` |
 
-The input row hints at keys only; the modal's Enter shows how to change provider later and changes nothing.
+The input row hints at keys only (`/ comando · i escribir · m proveedor · q salir`, the four keys in Cyan); the modal's Enter shows how to change provider later and changes nothing.
 
 **Covered by tests.** `tui::e2e` runs a real `observer::server::serve` on a temporary root with a seeded event store
 (two sessions, a sub-agent, one error) and Claude usage, joins it through a real `Session` (launcher answering
 `AlreadyRunning`), and checks the whole screen at 120×40 and 80×40, then the honest «Conexión perdida» state after the
 server stops, then that the session stops before the terminal is restored.
 
-**Still to come.** T9: chat with the assistant in the input row. T10: `:provider <x>`, `:model`, `:login`, `:key` and
+**Still to come.** T9: chat with the assistant in the input row. T10: `/provider <x>`, `/model`, `/login`, `/key` and
 the actual choice in the modal.
 
 **Manual checks still pending (not automated).** A real console (Windows Terminal and PowerShell): resize across 100
-columns, typing `q`, `ñ` and `:` in the input, the look of the panels. A real launch of the observer from a built
+columns, typing `q`, `ñ`, `:` and `/` in the input, the look of the panels (colours, rounded borders, wide icons). A real launch of the observer from a built
 `aether-tui` against the user's actual data root, including the slow-launch notice.
 
 ## Helper dispatch (T8f; S1/S18)

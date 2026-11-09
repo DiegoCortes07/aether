@@ -124,7 +124,7 @@ fn the_terminal_shows_a_live_observer_then_says_so_when_it_goes_away() {
                 assert_eq!(text.matches(SIN_LECTURA).count(), 0, "{text}");
             }
             // Radar: the newest-first live sessions, the sub-agent indented under its parent, states from session_rows.
-            for line in ["> claude · alpha · en reposo", "    claude · alpha · trabajando", "  claude · beta · con error"] {
+            for line in ["> ✳ claude · alpha · ○ en reposo", "    ✳ claude · alpha · ● trabaj", "  ✳ claude · beta · ✕ con error"] {
                 assert!(text.contains(line), "{line}\n{text}");
             }
             assert!(!text.contains("datos posiblemente incompletos"), "{text}");
@@ -143,7 +143,7 @@ fn the_terminal_shows_a_live_observer_then_says_so_when_it_goes_away() {
         board.act(&Action::Move(keys::Dir::Up), crate::collector::now_ms());
         board.act(&Action::Move(keys::Dir::Down), crate::collector::now_ms());
         let text = draw(&session, &mut board, 120, 40);
-        assert!(text.contains("  claude · alpha · trabajando"), "{text}");
+        assert!(text.contains("  ✳ claude · alpha · ● trabaj"), "{text}");
         assert!(text.contains("estado: trabajando") && !text.contains("herramienta Bash"), "{text}");
         board.act(&Action::Move(keys::Dir::Up), crate::collector::now_ms());
 
@@ -161,7 +161,7 @@ fn the_terminal_shows_a_live_observer_then_says_so_when_it_goes_away() {
             let rows: Vec<&str> = text.lines().collect();
             assert_eq!(rows[0].trim_end(), "AETHER — Conexión perdida", "{text}");
             assert!(rows[3].contains("datos posiblemente incompletos"), "{text}");
-            assert!(text.contains("claude · alpha · en reposo") && text.contains("claude · beta · con error"), "the last known rows stay\n{text}");
+            assert!(text.contains("✳ claude · alpha · ○ en reposo") && text.contains("✳ claude · beta · ✕ con error"), "the last known rows stay\n{text}");
             assert!(rows[1].starts_with("Claude 5h 42%"), "{text}");
         }
         eprintln!("e2e timings: live after {live:?}, honest after the observer left {down:?}, total {:?}", timings.elapsed());

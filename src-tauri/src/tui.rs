@@ -10,6 +10,7 @@ mod keys;
 mod layout;
 mod provider;
 mod radar;
+mod theme;
 mod thread;
 #[cfg(windows)]
 mod observer;
@@ -25,8 +26,8 @@ use crossterm::event::{self, Event};
 use ratatui::backend::{Backend, CrosstermBackend};
 use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
-use ratatui::text::Line;
-use ratatui::widgets::{Block, Paragraph, Wrap};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{Paragraph, Wrap};
 use ratatui::{Frame, Terminal};
 use std::io::{self, IsTerminal};
 use std::time::Duration;
@@ -183,6 +184,27 @@ struct Content {
     selected: Option<usize>,
     thread: Vec<String>,
     detail: Vec<String>,
+    /// What the render layer styles (S19): the radar rows (same order as `radar`), the thread lines with the same text
+    /// as `thread`, and the identity of the selected session for the detail.
+    radar_rows: Vec<radar::RadarRow>,
+    thread_styled: Vec<Line<'static>>,
+    detail_who: Option<theme::Identity>,
+}
+
+impl Content {
+    /// Whether `other` draws the same screen. `radar_rows` also carries the raw ages, which move without the text
+    /// moving («<1 min» stays «<1 min»), so they are compared through the text and the identity instead.
+    fn same_screen(&self, other: &Content) -> bool {
+        let identity = |c: &Content| c.radar_rows.iter().map(|r| (r.source.clone(), r.depth)).collect::<Vec<_>>();
+        self.header == other.header
+            && self.radar == other.radar
+            && self.selected == other.selected
+            && self.thread == other.thread
+            && self.detail == other.detail
+            && self.thread_styled == other.thread_styled
+            && self.detail_who == other.detail_who
+            && identity(self) == identity(other)
+    }
 }
 
 /// Ages move without events, so the panels are rebuilt from the cached events at least this often (ms).
@@ -238,11 +260,23 @@ impl Board {
         let radar = radar::radar_rows(&rows, now, coverage);
         self.ids = radar.rows.iter().map(|r| r.id.clone()).collect();
         self.selection.reconcile(&self.ids);
-        let thread = self.selection.focused().map(|id| thread::lines(&thread::thread(&self.events, id, self.offset_min))).unwrap_or_default();
+        let who = |id: Option<&str>| id.and_then(|id| rows.iter().find(|r| r.id == id)).map(|r| theme::identity_of(&r.agent, r.source.as_deref()));
+        let turns = self.selection.focused().map(|id| thread::thread(&self.events, id, self.offset_min)).unwrap_or_default();
+        let thread_styled = thread::styled_lines(&turns, who(self.selection.focused()).unwrap_or_else(|| theme::identity("")));
+        let thread = thread::lines(&turns);
         let detail = self.selection.selected().and_then(|id| radar::detail(&rows, id, now, coverage, self.offset_min)).unwrap_or_default();
-        let content = Content { header: radar.header(), radar: radar.rows.iter().map(radar::RadarRow::line).collect(), selected: self.selection.index(), thread, detail };
+        let content = Content {
+            header: radar.header(),
+            radar: radar.rows.iter().map(radar::RadarRow::line).collect(),
+            selected: self.selection.index(),
+            thread,
+            detail,
+            detail_who: who(self.selection.selected()),
+            radar_rows: radar.rows,
+            thread_styled,
+        };
         self.bucket = now / AGE_BUCKET_MS;
-        let changed = self.content.as_ref() != Some(&content);
+        let changed = !self.content.as_ref().is_some_and(|old| old.same_screen(&content));
         self.content = Some(content);
         changed
     }
@@ -320,7 +354,7 @@ where
             Action::OpenProviderModal => picker.reset(),
             Action::ModalMove(dir) => picker.step(*dir),
             Action::ModalChoose => picker.choose(),
-            // `:provider` without arguments opens the same modal; any other command waits for T10.
+            // `/provider` (or `:provider`) without arguments opens the same modal; any other command waits for T10.
             Action::Command(text) if text.trim() == "provider" => {
                 state.modal = Some(Modal::Provider);
                 picker.reset();
@@ -373,9 +407,9 @@ fn render_board_with(frame: &mut Frame, state: &State, hud: Option<&HudModel>, c
             let empty = Content::default();
             let content = content.unwrap_or(&empty);
             for (title, area) in [("Radar", p.radar), ("Hilo", p.thread), ("Detalle", p.detail)] {
-                let block = Block::bordered().title(title);
+                let block = theme::block(title);
                 let inner = block.inner(area);
-                let rows = panel_rows(title, content, usize::from(inner.height));
+                let rows = panel_rows(title, content, usize::from(inner.width), usize::from(inner.height));
                 let paragraph = if rows.is_empty() {
                     Paragraph::new(SIN_LECTURA).style(Style::new().add_modifier(Modifier::DIM))
                 } else {
@@ -394,8 +428,9 @@ fn render_board_with(frame: &mut Frame, state: &State, hud: Option<&HudModel>, c
 
 /// The visible rows of one panel for `height` rows: radar rows scroll to keep the selection in view (with the
 /// incomplete-data header on top and a `> ` gutter on the selected row), the thread keeps its newest lines at the
-/// bottom, the detail shows its first lines. Empty means «sin lectura».
-fn panel_rows(title: &str, content: &Content, height: usize) -> Vec<Line<'static>> {
+/// bottom, the detail shows its first lines. Empty means «sin lectura». The text is the models' (`RadarRow::line`,
+/// `thread::lines`, `radar::detail`); only the spans carry the style (S19).
+fn panel_rows(title: &str, content: &Content, width: usize, height: usize) -> Vec<Line<'static>> {
     match title {
         "Radar" => {
             let mut rows = Vec::new();
@@ -403,24 +438,39 @@ fn panel_rows(title: &str, content: &Content, height: usize) -> Vec<Line<'static
                 rows.push(Line::styled(header.clone(), Style::new().add_modifier(Modifier::BOLD)));
             }
             let room = height.saturating_sub(rows.len());
-            let span = radar::window(content.radar.len(), content.selected, room);
+            let span = radar::window(content.radar_rows.len(), content.selected, room);
             for i in span {
                 let selected = content.selected == Some(i);
-                let line = format!("{}{}", if selected { "> " } else { "  " }, content.radar[i]);
-                rows.push(if selected { Line::styled(line, Style::new().add_modifier(Modifier::REVERSED)) } else { Line::raw(line) });
+                let mut line = content.radar_rows[i].spans(selected);
+                if selected {
+                    // A line's background only covers its own cells: pad it so the selection spans the panel.
+                    line.spans.push(Span::raw(" ".repeat(width.saturating_sub(line.width()))));
+                }
+                rows.push(line);
             }
             if content.radar.is_empty() && content.header.is_some() {
                 rows.push(Line::styled(SIN_LECTURA, Style::new().add_modifier(Modifier::DIM)));
             }
             rows
         }
-        "Hilo" => thread::tail(&content.thread, height).iter().cloned().map(Line::raw).collect(),
-        _ => content.detail.iter().take(height).cloned().map(Line::raw).collect(),
+        "Hilo" => thread::tail(&content.thread_styled, height).to_vec(),
+        _ => content.detail.iter().take(height).map(|text| detail_line(text, content.detail_who)).collect(),
     }
 }
 
-/// Input line: `:` prefix in command mode, `> ` while typing; a dim hint otherwise. The terminal
-/// cursor is shown only while the input has focus, and the line scrolls so it stays visible.
+/// A detail row `label: value`: the label in DarkGray, the agent's name in its brand colour (bold).
+fn detail_line(text: &str, who: Option<theme::Identity>) -> Line<'static> {
+    let Some((label, value)) = text.split_once(": ") else { return Line::raw(text.to_owned()) };
+    let value = match who {
+        Some(who) if label == "agente" => Span::styled(value.to_owned(), Style::new().fg(who.color).add_modifier(Modifier::BOLD)),
+        _ => Span::raw(value.to_owned()),
+    };
+    Line::from(vec![Span::styled(format!("{label}: "), Style::new().fg(theme::TIME)), value])
+}
+
+/// Input line: the command prefix (`/`, or the `:` alias) in command mode, `> ` while typing; otherwise the shortcut
+/// bar with its keys in Cyan. The terminal cursor is shown only while the input has focus, and the line scrolls so
+/// it stays visible.
 fn render_input(frame: &mut Frame, state: &State, area: Rect) {
     let dim = Style::new().add_modifier(Modifier::DIM);
     if state.modal.is_some() {
@@ -428,15 +478,26 @@ fn render_input(frame: &mut Frame, state: &State, area: Rect) {
         return;
     }
     if state.focus == Focus::Navigation && state.input.is_empty() {
-        frame.render_widget(Paragraph::new("i escribir · : comando · m proveedor · q salir").style(dim), area);
+        let hint = Line::from(vec![
+            theme::key("/"),
+            Span::styled(" comando · ", dim),
+            theme::key("i"),
+            Span::styled(" escribir · ", dim),
+            theme::key("m"),
+            Span::styled(" proveedor · ", dim),
+            theme::key("q"),
+            Span::styled(" salir", dim),
+        ]);
+        frame.render_widget(Paragraph::new(hint), area);
         return;
     }
-    let prefix = if state.focus == Focus::Input && state.command_mode { ":" } else { "> " };
+    let prefix = if state.focus == Focus::Input && state.command_mode { state.command_prefix.to_string() } else { "> ".to_owned() };
     let width = |s: &str| u16::try_from(Line::from(s).width()).unwrap_or(u16::MAX);
-    let before = width(prefix).saturating_add(width(&state.input[..state.cursor]));
+    let before = width(&prefix).saturating_add(width(&state.input[..state.cursor]));
     let scroll = (before + 1).saturating_sub(area.width);
     let style = if state.focus == Focus::Input { Style::new() } else { dim };
-    frame.render_widget(Paragraph::new(format!("{prefix}{}", state.input)).style(style).scroll((0, scroll)), area);
+    let line = Line::from(vec![Span::styled(prefix, Style::new().fg(ratatui::style::Color::Cyan)), Span::raw(state.input.clone())]);
+    frame.render_widget(Paragraph::new(line).style(style).scroll((0, scroll)), area);
     if state.focus == Focus::Input {
         frame.set_cursor_position((area.x + before - scroll, area.y));
     }
