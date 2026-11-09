@@ -406,6 +406,18 @@ data-root identity remains T6c2b work; the backend constructor slice is below.
 Desktop is still the sole observation owner: no second runtime, persistent process,
 service, IPC or standalone TUI is implemented by this relocation.
 
+## Usage producer seam (T6c4e4c1; S1/S18)
+
+`observer::capture::start_usage(offline, usage, oauth)` is the single place that spawns the
+AGY usage poller, the Codex app-server poller and Claude OAuth (OpenCode usage stays disabled
+in `start`). It returns `UsageWorkers` with a nonblocking `stop()` and a consuming `join()`
+(OAuth, Codex, then AGY, as `NativeWorkers` joins). `offline` starts nothing, and `stop()` then
+leaves AGY's process-global STOPPED flag alone. `capture::start` calls it and moves the handles
+into the unchanged `NativeWorkers` fields (`handles`, `codex_usage`, `oauth`), so owner stop,
+join and the reaper Drop are untouched. One ordering change: AGY usage now spawns after the
+feed, tailer and Pi readers (together with Codex and OAuth) instead of before the feed; its
+position in `handles` is unchanged. Client-mode use is T6c4e4c2.
+
 ## Shared backend constructor (T6c2b1; S1/S11/S12)
 
 `observer::backend::Backend` assembles the existing Assistant, attaches optional

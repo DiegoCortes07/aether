@@ -80,9 +80,6 @@ pub(crate) fn start_with_feed(
     if opencode_usage::ENABLED {
         native.handles.push(opencode_usage::spawn(callbacks.opencode_usage));
     }
-    if !offline {
-        native.handles.push(agy_usage::spawn(usage.clone()));
-    }
     // Same low-priority feed and Memory; never a second evidence store.
     if let Some(m) = memory {
         native.feed = Some(match feed_sources {
@@ -94,13 +91,57 @@ pub(crate) fn start_with_feed(
     let tailer_worker = tailer.spawn_owned();
     let pi = pi_watcher::PiWatcher::new(sink, capture_text, roots.pi);
     let pi_worker = pi.spawn_owned();
-    if !offline {
-        native.codex_usage = Some(codex_usage::spawn_owned(usage.clone()));
-    }
-    if !offline {
-        native.oauth = Some(claude_oauth_usage::spawn_owned(usage, callbacks.oauth));
-    }
+    // The only spawn seam of the usage producers; NativeWorkers keeps owning them field by field.
+    let mut usage = start_usage(offline, usage, callbacks.oauth);
+    native.handles.extend(usage.agy.take());
+    native.codex_usage = usage.codex.take();
+    native.oauth = usage.oauth.take();
     Ok(Capture { collector, tailer, pi, native, readers: [tailer_worker, pi_worker] })
+}
+
+/// The usage producers `start` launches when online: AGY, the Codex app-server poller and Claude OAuth.
+/// A client-mode host can own them without the collector or any watcher. Stop, then join, as
+/// `NativeWorkers` does; dropping without joining still stops them (the threads finish detached).
+pub(crate) struct UsageWorkers {
+    agy: Option<std::thread::JoinHandle<()>>,
+    codex: Option<codex_usage::Worker>,
+    oauth: Option<claude_oauth_usage::Worker>,
+}
+
+/// Offline starts nothing. Online spawns AGY, then Codex, then OAuth.
+pub(crate) fn start_usage(
+    offline: bool, usage: UsageSink, oauth: Arc<dyn Fn(OauthStatus) + Send + Sync>,
+) -> UsageWorkers {
+    let mut workers = UsageWorkers { agy: None, codex: None, oauth: None };
+    if offline {
+        return workers;
+    }
+    // Built incrementally: if a later spawn panics, dropping `workers` stops what already started.
+    workers.agy = Some(agy_usage::spawn(usage.clone()));
+    workers.codex = Some(codex_usage::spawn_owned(usage.clone()));
+    workers.oauth = Some(claude_oauth_usage::spawn_owned(usage, oauth));
+    workers
+}
+
+impl UsageWorkers {
+    /// Nonblocking. AGY's STOPPED flag is process-global, so it is raised only when AGY was started here.
+    pub(crate) fn stop(&self) {
+        if self.agy.is_some() { agy_usage::stop(); }
+        if let Some(oauth) = &self.oauth { oauth.stop(); }
+        if let Some(codex) = &self.codex { codex.stop(); }
+    }
+
+    /// Joins OAuth, Codex, then AGY (the `NativeWorkers::join` order); call `stop` first.
+    pub(crate) fn join(mut self) {
+        if let Some(oauth) = self.oauth.take() { let _ = oauth.join(); }
+        if let Some(codex) = self.codex.take() { let _ = codex.join(); }
+        if let Some(agy) = self.agy.take() { let _ = agy.join(); }
+    }
+}
+
+impl Drop for UsageWorkers {
+    /// Signals only; after `join` or after `start` moved the handles out, there is nothing left to stop.
+    fn drop(&mut self) { self.stop(); }
 }
 
 #[cfg(test)]

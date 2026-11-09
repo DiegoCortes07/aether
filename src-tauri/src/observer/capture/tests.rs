@@ -117,3 +117,58 @@ fn offline_bundle_retains_native_capture_callbacks_and_owned_shutdown() {
     });
     wait.recv_timeout(std::time::Duration::from_secs(5)).expect("capture workers must stop and join");
 }
+
+fn usage_sink() -> UsageSink {
+    crate::observer::usage_sink(Arc::new(UsageStore::new()), Arc::new(|_| panic!("no quota poll in offline mode")))
+}
+
+#[test]
+fn offline_usage_starts_nothing_and_stop_join_return_immediately() {
+    let workers = start_usage(true, usage_sink(), Arc::new(|_| panic!("no OAuth poll in offline mode")));
+    assert!(workers.agy.is_none() && workers.codex.is_none() && workers.oauth.is_none());
+    // Nothing started, so stopping must not touch AGY's process-global STOPPED flag either.
+    workers.stop();
+    let (done, wait) = std::sync::mpsc::channel();
+    std::thread::spawn(move || { workers.join(); done.send(()).unwrap(); });
+    wait.recv_timeout(std::time::Duration::from_secs(2)).expect("empty usage workers join at once");
+}
+
+/// Structural pin: `start` reaches the three producers only through `start_usage`, once, after the
+/// tailer/Pi readers, gated by `offline` (the owner-mode gating the behavioral tests above pin offline).
+#[test]
+fn start_launches_usage_producers_only_through_start_usage() {
+    let source = include_str!("../capture.rs");
+    for spawn in ["agy_usage::spawn(", "codex_usage::spawn_owned(", "claude_oauth_usage::spawn_owned("] {
+        assert_eq!(source.matches(spawn).count(), 1, "{spawn} has one spawn seam");
+    }
+    let (start_body, usage_body) = source.split_once("pub(crate) fn start_usage").unwrap();
+    for spawn in ["agy_usage::spawn(", "codex_usage::spawn_owned(", "claude_oauth_usage::spawn_owned("] {
+        assert!(!start_body.contains(spawn) && usage_body.contains(spawn), "{spawn} lives in start_usage only");
+    }
+    assert!(start_body.find("pi.spawn_owned()").unwrap() < start_body.find("start_usage(offline").unwrap());
+    assert!(usage_body.contains("if offline"), "start_usage is gated by offline");
+    assert_eq!(start_body.matches("start_usage(").count(), 1);
+}
+
+/// Designed by the independent verifier (adapted to the `take` form): every handle `start_usage`
+/// returns lands in the field `NativeWorkers::stop`/`join` already use, AGY stays last in `handles`,
+/// and a partial start is owned by a `UsageWorkers` whose `Drop` stops it.
+#[test]
+fn start_moves_each_usage_handle_into_its_native_worker_field() {
+    let source = include_str!("../capture.rs");
+    let (start_body, usage_body) = source.split_once("pub(crate) fn start_usage").unwrap();
+    for line in [
+        "let mut usage = start_usage(offline, usage, callbacks.oauth);",
+        "native.handles.extend(usage.agy.take());",
+        "native.codex_usage = usage.codex.take();",
+        "native.oauth = usage.oauth.take();",
+    ] {
+        assert_eq!(start_body.matches(line).count(), 1, "{line} appears once in start_with_feed");
+    }
+    let extend_agy = start_body.find("native.handles.extend(usage.agy.take());").unwrap();
+    for earlier in ["native.agy.spawn()", "native.codex.spawn()", "opencode_usage::spawn("] {
+        assert!(start_body.find(earlier).unwrap() < extend_agy, "{earlier} is pushed before AGY usage");
+    }
+    assert!(usage_body.contains("impl Drop for UsageWorkers"), "dropping without join still stops");
+    assert!(usage_body.contains("workers.codex = Some(codex_usage::spawn_owned("), "built incrementally");
+}
