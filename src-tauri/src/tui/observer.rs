@@ -134,6 +134,16 @@ fn read<T: Clone>(slot: &Mutex<T>) -> T {
 }
 
 impl Session {
+    /// The mirrored stores the AETHER chat reads its world from (T16c); the same ones the radar and HUD show.
+    pub(super) fn chat_parts(&self) -> super::assistant::Parts {
+        let (usage, claude) = (self.usage.clone(), self.claude.clone());
+        super::assistant::Parts {
+            store: self.events.clone(),
+            usage: Arc::new(move || usage.all()),
+            claude: Arc::new(move || read(&claude)),
+        }
+    }
+
     /// The observer view alone: reads only the report, facts and launch, never the event or usage
     /// stores (those are cloned by `snapshot`). This is what the 250 ms HUD tick uses.
     pub(super) fn status(&self) -> ObserverView {

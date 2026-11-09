@@ -1,7 +1,9 @@
 //! Standalone AETHER terminal client (T7a/T7b/T8a): terminal guard, key state machine, panel layout and
 //! the observer connection (`observer`: launch-or-join, mirror into local stores, never capture).
-//! The HUD line shows the observer status word; the panels (T8c) show the radar, the detail and the AETHER panel (an empty
-//! shell until T16c) of the events the session mirrored, and say «sin lectura» while there is nothing to read.
+//! The HUD line shows the observer status word; the panels (T8c) show the radar, the detail and the AETHER panel of the
+//! events the session mirrored, and say «sin lectura» while there is nothing to read. The AETHER panel (T16c, S22) is its own
+//! chat view: `universe` (night sky and figure), `chat` (the conversation, the turn thread, cancel and quit rules).
+//! Without a chat (`run_loop_with`, the tests of the other panels) it stays the empty «sin lectura» shell.
 //!
 //! Text of the agents (S22): the detail shows the last message the selected session said (`last`), the only place `text` is
 //! drawn. It comes from the events already mirrored (no read, no request), is found for the selected row alone inside
@@ -10,6 +12,7 @@
 
 mod assistant;
 mod card;
+mod chat;
 mod guard;
 mod hud;
 mod keys;
@@ -20,6 +23,7 @@ mod radar;
 mod sprite;
 mod theme;
 mod tree;
+mod universe;
 #[cfg(windows)]
 mod observer;
 #[cfg(windows)]
@@ -30,13 +34,14 @@ mod e2e;
 mod tests;
 
 use crate::model::AgentEvent;
-use crossterm::event::{self, Event};
+use crossterm::event::{self, Event, KeyCode, KeyEventKind};
 use ratatui::backend::{Backend, CrosstermBackend};
 use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Paragraph, Wrap};
 use ratatui::{Frame, Terminal};
+use chat::{Panel, Submit};
 use std::collections::HashSet;
 use std::io::{self, IsTerminal};
 use std::time::Duration;
@@ -86,8 +91,11 @@ pub(crate) fn run() -> i32 {
         }
     };
     let body = |session: &mut Session| {
+        // Built before the first frame, inside the guard: opening the database and the providers is quick and prints nothing.
+        let panel = chat_panel(&*session);
         let mut terminal = Terminal::new(CrosstermBackend::new(io::stdout()))?;
-        run_loop_with(&mut terminal, next_event, || Stop::hud(&*session), |last| Stop::mirror(&*session, last), || {})
+        // The panel is dropped (a running turn cancelled and joined, bounded) before `shutdown` restores the terminal.
+        run_loop_chat(&mut terminal, next_event, || Stop::hud(&*session), |last| Stop::mirror(&*session, last), Some(panel), || {})
     };
     // The terminal is restored before anything is printed, so messages land on the normal screen.
     match shutdown(session, guard, body) {
@@ -111,6 +119,19 @@ trait Stop {
     fn hud(&self) -> Option<HudModel>;
     /// What the panels read; the events come only when `last` is not the current change key (no clone otherwise).
     fn mirror(&self, _last: Option<&FeedKey>) -> Option<Mirror> { None }
+    /// What the AETHER chat is built from (the mirrored stores); `None` until the session offers them.
+    fn chat_parts(&self) -> Option<assistant::Parts> { None }
+}
+
+/// The chat of the AETHER panel: the real assembly over the desktop's data root, or the fixed reason it is not there
+/// (no database, unreadable database, no session data). The rest of the terminal works either way.
+fn chat_panel(session: &impl Stop) -> Panel {
+    #[cfg(windows)]
+    if let (Ok(root), Some(parts)) = (root::data_root(), session.chat_parts()) {
+        return assistant::open(&root, parts).map_or_else(Panel::unavailable, Panel::open);
+    }
+    let _ = session;
+    Panel::no_session()
 }
 
 #[cfg(windows)]
@@ -119,6 +140,7 @@ impl Stop for observer::Session {
     // Only the observer view is read here, never the stores: this runs every 250 ms.
     fn hud(&self) -> Option<HudModel> { Some(observer::Session::hud(self)) }
     fn mirror(&self, last: Option<&FeedKey>) -> Option<Mirror> { Some(observer::Session::mirror(self, last)) }
+    fn chat_parts(&self) -> Option<assistant::Parts> { Some(observer::Session::chat_parts(self)) }
 }
 
 /// Session for builds without a Windows observer (nothing to stop, no status).
@@ -347,14 +369,36 @@ where
     run_loop_with(terminal, next_event, hud, |_| None, after_draw)
 }
 
+/// `run_loop_chat` without a chat: the AETHER panel is the empty shell.
+#[cfg(test)]
+fn run_loop_with<B>(
+    terminal: &mut Terminal<B>,
+    next_event: impl FnMut() -> io::Result<Option<Event>>,
+    hud: impl FnMut() -> Option<HudModel>,
+    mirror: impl FnMut(Option<&FeedKey>) -> Option<Mirror>,
+    after_draw: impl FnMut(),
+) -> io::Result<()>
+where
+    B: Backend,
+    B::Error: std::error::Error + Send + Sync + 'static,
+{
+    run_loop_chat(terminal, next_event, hud, mirror, None, after_draw)
+}
+
 /// `run_loop` plus the panels' data: `mirror` is asked on every tick and after every action, with the change key the
 /// board holds, and answers with the events only when that key moved (so a quiet mirror clones nothing). A tick
 /// redraws when the HUD or the panels' text changed; a Move/Select key changes the selection only in navigation focus.
-fn run_loop_with<B>(
+///
+/// `panel` is AETHER's chat (`None`: the empty shell). Its events are drained and a finished turn noticed on every tick and
+/// after every key; Esc (outside the provider modal) cancels the running turn, a plain line (`Action::Submit`) is sent to
+/// AETHER on a background thread, and a refused one (turn running, no chat) keeps its text in the input. Leaving the loop,
+/// by `Quit`, an error or a panic, cancels a running turn and waits for it a bounded time (`Panel::shutdown` and `Drop`).
+fn run_loop_chat<B>(
     terminal: &mut Terminal<B>,
     mut next_event: impl FnMut() -> io::Result<Option<Event>>,
     mut hud: impl FnMut() -> Option<HudModel>,
     mut mirror: impl FnMut(Option<&FeedKey>) -> Option<Mirror>,
+    mut panel: Option<Panel>,
     mut after_draw: impl FnMut(),
 ) -> io::Result<()>
 where
@@ -364,26 +408,33 @@ where
     let mut state = State::default();
     let mut board = Board::default();
     let mut picker = Picker::default();
-    let draw = |terminal: &mut Terminal<B>, state: &State, hud: Option<&HudModel>, board: &Board, picker: &Picker| {
-        terminal.draw(|frame| render_board_with(frame, state, hud, board.content(), picker)).map(drop).map_err(io::Error::other)
+    let draw = |terminal: &mut Terminal<B>, state: &State, hud: Option<&HudModel>, board: &Board, picker: &Picker, panel: Option<&Panel>| {
+        terminal.draw(|frame| render_board_chat(frame, state, hud, board.content(), picker, panel)).map(drop).map_err(io::Error::other)
     };
     let mut shown = hud();
     board.sync(mirror(board.key()), crate::collector::now_ms());
-    draw(terminal, &state, shown.as_ref(), &board, &picker)?;
+    draw(terminal, &state, shown.as_ref(), &board, &picker, panel.as_ref())?;
     after_draw();
     loop {
         let action = match next_event()? {
             None => {
                 let now = hud();
                 let panels = board.sync(mirror(board.key()), crate::collector::now_ms());
-                if now != shown || panels {
+                let chat = panel.as_mut().is_some_and(Panel::poll);
+                if now != shown || panels || chat {
                     shown = now;
-                    draw(terminal, &state, shown.as_ref(), &board, &picker)?;
+                    draw(terminal, &state, shown.as_ref(), &board, &picker, panel.as_ref())?;
                     after_draw();
                 }
                 continue;
             }
             Some(Event::Key(key)) => {
+                // Esc reaches the chat before the key machine: it cancels whatever AETHER is doing, then does its usual job.
+                if key.code == KeyCode::Esc && key.kind == KeyEventKind::Press && state.modal.is_none() {
+                    if let Some(panel) = panel.as_mut() {
+                        panel.escape();
+                    }
+                }
                 let action = state.handle(key);
                 // The machine emits Move/Select in navigation focus only (S14); the focus check is a second guard.
                 if state.focus == Focus::Navigation && state.modal.is_none() {
@@ -407,13 +458,28 @@ where
             }
             _ => {}
         }
+        // Plain text goes to AETHER; a refused line (turn running, no chat) stays in the input as a draft.
+        if let (Action::Submit(text), Some(panel)) = (&action, panel.as_mut()) {
+            if matches!(panel.submit(text), Submit::Busy | Submit::Unavailable) {
+                state.input = text.clone();
+                state.cursor = state.input.len();
+            }
+        }
         match action {
-            Action::Quit => return Ok(()),
+            Action::Quit => {
+                if let Some(panel) = panel.as_mut() {
+                    panel.shutdown(chat::QUIT_WAIT);
+                }
+                return Ok(());
+            }
             Action::None => {}
             _ => {
                 shown = hud();
                 board.sync(mirror(board.key()), crate::collector::now_ms());
-                draw(terminal, &state, shown.as_ref(), &board, &picker)?;
+                if let Some(panel) = panel.as_mut() {
+                    panel.poll();
+                }
+                draw(terminal, &state, shown.as_ref(), &board, &picker, panel.as_ref())?;
                 after_draw();
             }
         }
@@ -435,7 +501,14 @@ fn render_board(frame: &mut Frame, state: &State, hud: Option<&HudModel>, conten
 
 /// `hud` is the observer word and usage strip; `None` (no observer connection) reads «sin lectura» on one row, never an invented state.
 /// `content` is the radar and detail text (AETHER has none yet); a panel with nothing to show reads «sin lectura» too.
+#[cfg(test)] // the loop draws through `render_board_chat`
 fn render_board_with(frame: &mut Frame, state: &State, hud: Option<&HudModel>, content: Option<&Content>, picker: &Picker) {
+    render_board_chat(frame, state, hud, content, picker, None);
+}
+
+/// `render_board_with` plus AETHER's chat: with a `panel` the AETHER block is the universe, the figure and the conversation;
+/// without one it is the empty «sin lectura» shell.
+fn render_board_chat(frame: &mut Frame, state: &State, hud: Option<&HudModel>, content: Option<&Content>, picker: &Picker, panel: Option<&Panel>) {
     match layout(frame.area()) {
         Screen::TooSmall(area) => {
             frame.render_widget(Paragraph::new("terminal demasiado pequeño").wrap(Wrap { trim: true }), area);
@@ -461,6 +534,11 @@ fn render_board_with(frame: &mut Frame, state: &State, hud: Option<&HudModel>, c
             for (title, area) in [("Radar", p.radar), ("Detalle", p.detail), (AETHER_TITLE, p.aether)] {
                 let block = theme::block(title);
                 let inner = block.inner(area);
+                if let (AETHER_TITLE, Some(panel)) = (title, panel) {
+                    frame.render_widget(block, area);
+                    chat::render(frame, inner, panel);
+                    continue;
+                }
                 let rows = panel_rows(title, content, usize::from(inner.width), usize::from(inner.height));
                 let paragraph = if rows.is_empty() {
                     Paragraph::new(SIN_LECTURA).style(Style::new().add_modifier(Modifier::DIM))

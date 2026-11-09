@@ -2,8 +2,8 @@
 
 The first sections are the shared groundwork (T5a/T5b engine, T6 observation extraction and ownership, the observer
 service and its protocol). The later ones describe the standalone `aether-tui` client built on it (T7–T8): a
-**read-only observer client** with a HUD, radar, detail (with the agent's last message), an AETHER panel (empty until T16c) and a read-only provider modal. It has no chat
-(T9) and changes no setting, login or key (T10). See "What the TUI shows today" at the end.
+**read-only observer client** with a HUD, radar, detail (with the agent's last message), an AETHER chat panel (T16c) and a read-only provider modal. Its chat is wired through `tui/chat`
+(T9b, T16c) and changes no setting, login or key (T10). See "What the TUI shows today" at the end.
 
 ## Preparatory observation seam
 
@@ -1686,3 +1686,62 @@ only if it exists; a root without one stops nothing. Output and exit code:
 
 Omitting `--data-root` stops the observer of the TUI's data root (`tui::observer_stop` → `tui/root.rs`, the desktop's
 folder), the one the TUI joins.
+
+## AETHER panel: universe and chat (T16c; S22 "Ver y escribir", S12, S14)
+
+The right-hand panel (`✦ AETHER`) is AETHER's own view: a night sky, a pixel figure and the whole conversation. Code:
+`tui/universe.rs` (sky, figure, placement), `tui/chat.rs` (conversation log and rendering), `tui/chat/panel.rs` (engine,
+events, the turn thread). Every message still enters through `Aether::say` (S12); the panel adds no prompt.
+
+**Universe.** `Rgb(12,14,32)` on every cell of the panel's inside; stars are a pure function of the cell offset (about
+3.5 % of cells, `·` mostly, some `⋆`, few `✦`, in dim lavender, cyan or pink): static, no timer, no extra redraw. The figure
+is a 12×8-pixel planet with a ring (`#bc96ff` body) drawn as 12 columns × 4 rows of half blocks. It is a TUI design: the
+`SPRITES` of `ui/aether-render.js` hold only the agents and the rose, so there is nothing to pin. It sits top right (one
+column from the border) when the panel inside is at least 30×8; the name, the state and a note are on its left, the
+conversation starts below it. Smaller panels have no figure and one header row.
+
+**Conversation.** Loaded once from `Aether::history()` (conversation `tui`, last 50 turns), then appended from the
+`AetherEvent`s drained on each loop tick and after each key (`try_recv`, at most 64 per poll). The log keeps the last 500
+entries. Rendering, newest at the bottom (the end shows when it does not fit), wrapped under its label:
+
+| Entry | Look |
+|---|---|
+| `tú ›` user turn | label Cyan |
+| `✧ AETHER ›` answer (`Say` final) | label lavender, bold |
+| intermediate step (`Say` not final) | same label, dim |
+| tool | one line `⚙ <tool> · ok` or `· error` (summary not shown) |
+| confirmation | yellow on dark amber: title, what, dangers in red, and how to answer |
+| notice / error | dim / red `✕` |
+
+All text goes through `last::sanitize` (no escape sequences or control characters). `State` is not an entry: while a turn
+runs, the header shows it (`pensando…`); otherwise `reposo`.
+
+**Keys.** `i` focuses the input and Enter sends the line to AETHER; a line starting with `/` (and `/` or `:` pressed in
+navigation) stays a command, as before. Typed text is never intercepted (S14): `q`, `j`, `m` are just letters in the input.
+`Esc` cancels the running turn (`Aether::cancel_turn`) in navigation or input focus, and also discards an unanswered
+confirmation; it then does its usual job (leave the input, close the modal first: with the modal open Esc only closes it).
+`q` and Ctrl+C quit as before.
+
+**Confirmations.** AETHER asks and the turn ends; the answer is the user's next message, read by Rust before anything else
+(`parse_answer`): «sí» (dale, ok, vale, hazlo, confirmo, adelante...) or «no» (cancela, olvídalo...); for something dangerous
+the exact phrase `AUTORIZO PELIGRO`; anything else cancels the question and is a new message. The question lasts 60 s in
+AETHER's memory. There is no extra key: `i`, the words, Enter.
+
+**Concurrency (risk items 2 and 4).**
+- One turn at a time. Enter starts one `std::thread` (`aether-turn`) that runs `Aether::say`; the UI thread never waits.
+  While it runs, another Enter is refused with a visible note («AETHER sigue con el turno anterior… Esc para cancelarlo»),
+  never queued; the refused text stays in the input as a draft. (`Aether::say` has its own per-process turn lock as well.)
+- The turn reports through a channel; the result is looked at only when the event queue is empty, so an answer never shows
+  after its own error. An error (including a cancelled turn's) is shown as `✕ …`.
+- Quit (`q`, Ctrl+C) and any other exit of the loop (error, panic: `Drop`) cancel a running turn and wait at most 2 s for its
+  thread. If it does not end, the thread is left to the process exit: it owns only the engine and a channel and never writes
+  to the terminal. The terminal guard restores the terminal after the loop returns, as before.
+- `Esc` while idle with nothing pending does nothing.
+
+**Unavailable chat.** No database, an unreadable one, or a session without the data to build the chat: the panel shows the
+fixed reason (`assistant::UNAVAILABLE`, `UNREADABLE`, or «Chat no disponible: esta sesión no tiene datos de Radar con los
+que armarlo.») and Enter sends nothing; the radar, detail and HUD keep working.
+
+**Wiring status.** `tui::chat_panel` builds the real chat with `assistant::open` over the desktop's data root and the
+session's `Stop::chat_parts()`. The Windows observer `Session` does not offer `chat_parts` yet (its stores are private to
+`tui/observer.rs`), so until it does the panel shows the «sin datos» reason above.
