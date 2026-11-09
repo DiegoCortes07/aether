@@ -1288,3 +1288,47 @@ mirrors' own: one poll or query in flight (≤ 3 × 500 ms) plus one 50 ms slice
 
 Unverified: a real launch from the terminal (a valid root binds 127.0.0.1:47821 and captures real sessions) and the
 interactive console; both need the user's manual run.
+
+## HUD from real data (T8b; S4, S13)
+
+The HUD has **two rows** (`layout::HUD_ROWS`; the body keeps three rows at the 20×6 minimum, so the 1×1..300×100 sweep
+still tiles exactly). `tui/hud.rs` is pure text:
+
+1. `AETHER — <observer word>` (the T8a mapping, unfitted; the terminal clips it).
+2. The usage strip, a port of the desktop header strip (`usageStrip`, `ui/app.js:1454-1500`) over `QUOTA_AGENTS`
+   (`ui/app.js:13`): Claude, Codex, Antigravity.
+
+Each window is one segment: `<label> <percent>%` plus ` (reinicia en <time>)` while the reset is in the future; the agent
+name leads its first window. Examples (width ≥ 95):
+
+```
+AETHER — Observador conectado
+Claude 5h 42% (reinicia en 2h 05m) · Sem 13% (reinicia en 3d 4h) · Codex sin lectura · Antigravity sin lectura
+Claude sin lectura (Esperando la línea de estado) · Codex sin lectura · Antigravity sin lectura
+```
+
+Rules copied from the desktop: percent = `Math.round(usedPercent)` (halves up, no clamping; the strip prints the raw
+rounded value); window label `winLabel`/`stripLabel` (`ui/app.js:1262-1275`, `1449-1452`: `5h`, `Sem` for 10080 min, `Nd`,
+`Nm`, else the label; the regex group clean-up is done word by word); countdown `fmtIn` (`ui/app.js:1176-1182`: `Nm`,
+`Hh MMm` under 48 h, `Dd Hh`); an agent with no windows is absent (`has`, `ui/app.js:1461`). Claude without windows says
+why in the desktop's copy (`usageCards`, `ui/app.js:1427-1433`): waiting → the OAuth hint (`claudeOauthHint`,
+`ui/app.js:1385-1401`, only while waiting) or «Esperando la línea de estado»; connected without limits → «No se informaron
+límites de cuota»; otherwise «Esperando a Claude…». The observer's own `oauth` is always empty (its poller is off), so in
+practice only the status-line states appear.
+
+**Staleness.** The desktop has **no age rule for `PlanUsage`**: `STALE_MS` (`ui/app.js:24`) is for sessions. Its only marker
+is an expired window (`resetsAt <= now`): the percent becomes `—` (`ui/app.js:1431-1432`), and so it does here. Whether the
+observer still vouches for the data is row 1 (`Sin confirmar`, `Conexión perdida`…); no extra age rule is invented.
+
+**Width.** Segments that do not fit are dropped whole from the end and ` …` closes the line (the marker itself must fit;
+with no room only `…`, with width 0 nothing). A number is never cut. The HUD never wraps.
+
+**Never shown, and why.** No bars, gauges or invented numbers (S13): every digit comes from a `PlanUsage` field or the Claude
+status (tested by a property over random inputs, plus a bar-character blacklist). Codex and Antigravity read «sin lectura»
+because the terminal runs **no local usage producers** (L128) and the observer's `Usage` carries only what it has;
+OpenCode is not a quota agent. **DeepSeek balance is not shown at all** (as on the desktop without data): it needs a secret
+key and a network call, out of T8.
+
+**Wiring.** `Session::hud()` reads only `status()`, the (few-entry) usage store and the Claude slot, never the event store.
+The 250 ms tick compares the width-independent `HudModel` (word + segments) with the one on screen and redraws only on change,
+so the countdown refreshes once per minute; fitting happens at draw time with the real width.

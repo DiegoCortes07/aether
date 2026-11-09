@@ -14,19 +14,19 @@ fn panels(w: u16, h: u16) -> Panels {
 #[test]
 fn wide_120x40_is_three_columns() {
     let p = panels(120, 40);
-    assert_eq!(p.hud, Rect::new(0, 0, 120, 1));
-    assert_eq!(p.radar, Rect::new(0, 1, 36, 38));
-    assert_eq!(p.thread, Rect::new(36, 1, 48, 38));
-    assert_eq!(p.detail, Rect::new(84, 1, 36, 38));
+    assert_eq!(p.hud, Rect::new(0, 0, 120, 2));
+    assert_eq!(p.radar, Rect::new(0, 2, 36, 37));
+    assert_eq!(p.thread, Rect::new(36, 2, 48, 37));
+    assert_eq!(p.detail, Rect::new(84, 2, 36, 37));
     assert_eq!(p.input, Rect::new(0, 39, 120, 1));
 }
 
 #[test]
 fn stacked_80x40_is_three_rows_with_the_remainder_in_the_thread() {
     let p = panels(80, 40);
-    assert_eq!(p.hud, Rect::new(0, 0, 80, 1));
-    assert_eq!(p.radar, Rect::new(0, 1, 80, 12));
-    assert_eq!(p.thread, Rect::new(0, 13, 80, 14));
+    assert_eq!(p.hud, Rect::new(0, 0, 80, 2));
+    assert_eq!(p.radar, Rect::new(0, 2, 80, 12));
+    assert_eq!(p.thread, Rect::new(0, 14, 80, 13));
     assert_eq!(p.detail, Rect::new(0, 27, 80, 12));
     assert_eq!(p.input, Rect::new(0, 39, 80, 1));
 }
@@ -36,7 +36,7 @@ fn breakpoint_is_99_stacked_100_side_by_side() {
     let (a, b) = (panels(99, 30), panels(100, 30));
     assert_eq!((a.radar.x, a.thread.x, a.detail.x), (0, 0, 0), "stacked share the left edge");
     assert!(a.radar.y < a.thread.y && a.thread.y < a.detail.y);
-    assert_eq!((b.radar.y, b.thread.y, b.detail.y), (1, 1, 1), "side by side share the top row");
+    assert_eq!((b.radar.y, b.thread.y, b.detail.y), (2, 2, 2), "side by side share the top row");
     assert!(b.radar.x < b.thread.x && b.thread.x < b.detail.x);
     assert_eq!((b.radar.width, b.thread.width, b.detail.width), (30, 40, 30));
 }
@@ -53,7 +53,7 @@ fn tiny_sizes_use_a_single_notice_area() {
 fn a_shifted_origin_is_respected() {
     let origin = Rect::new(7, 3, 120, 40);
     let Screen::Panels(p) = layout(origin) else { panic!() };
-    assert_eq!(p.hud, Rect::new(7, 3, 120, 1));
+    assert_eq!(p.hud, Rect::new(7, 3, 120, 2));
     assert_eq!(p.input, Rect::new(7, 42, 120, 1));
     assert_eq!(p.radar.x, 7);
     assert_eq!(p.detail.x + p.detail.width, 127);

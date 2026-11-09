@@ -1,4 +1,5 @@
 use super::*;
+use crate::tui::hud::hud_model;
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::backend::TestBackend;
 use ratatui::layout::Position;
@@ -53,7 +54,7 @@ fn run(events: Vec<Event>) -> (usize, usize) {
 fn wide_frame_shows_hud_three_titled_panels_and_sin_lectura_in_each() {
     let text = screen(&drawn(120, 30, &State::default()));
     assert!(text.lines().next().unwrap().starts_with("AETHER — sin lectura"), "{text}");
-    let title_row = text.lines().nth(1).unwrap();
+    let title_row = text.lines().nth(2).unwrap();
     for title in ["Radar", "Hilo", "Detalle"] {
         assert!(title_row.contains(title), "{title_row}");
     }
@@ -65,8 +66,8 @@ fn wide_frame_shows_hud_three_titled_panels_and_sin_lectura_in_each() {
 fn stacked_frame_below_100_columns_puts_titles_on_separate_rows() {
     let text = screen(&drawn(80, 40, &State::default()));
     let rows_with = |t: &str| text.lines().enumerate().filter(|(_, l)| l.contains(t)).map(|(i, _)| i).collect::<Vec<_>>();
-    assert_eq!(rows_with("Radar"), [1]);
-    assert_eq!(rows_with("Hilo"), [13]);
+    assert_eq!(rows_with("Radar"), [2]);
+    assert_eq!(rows_with("Hilo"), [14]);
     assert_eq!(rows_with("Detalle"), [27]);
 }
 
@@ -225,10 +226,25 @@ mod finish_tests {
 #[test]
 fn the_hud_shows_the_observer_word_and_the_panels_stay_sin_lectura() {
     let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
-    terminal.draw(|f| render(f, &State::default(), Some("Observador conectado"))).unwrap();
+    let model = hud_model("Observador conectado", &[], None, 0);
+    terminal.draw(|f| render(f, &State::default(), Some(&model))).unwrap();
     let text = screen(&terminal);
     assert!(text.lines().next().unwrap().starts_with("AETHER — Observador conectado"), "{text}");
-    assert_eq!(text.matches(SIN_LECTURA).count(), 3, "one per panel, none in the HUD\n{text}");
+    let usage_row = text.lines().nth(1).unwrap();
+    assert!(usage_row.starts_with("Claude sin lectura (Esperando la línea de estado) · Codex sin lectura · Antigravity sin lectura"), "{usage_row}");
+    let below_hud: String = text.lines().skip(2).collect::<Vec<_>>().join("\n");
+    assert_eq!(below_hud.matches(SIN_LECTURA).count(), 3, "one per panel\n{text}");
+}
+
+#[test]
+fn a_narrow_screen_drops_whole_usage_segments_and_never_wraps_the_hud() {
+    let model = hud_model("Observador conectado", &[], None, 0);
+    let mut terminal = Terminal::new(TestBackend::new(60, 20)).unwrap();
+    terminal.draw(|f| render(f, &State::default(), Some(&model))).unwrap();
+    let text = screen(&terminal);
+    let row = text.lines().nth(1).unwrap().trim_end();
+    assert_eq!(row, "Claude sin lectura (Esperando la línea de estado) …");
+    assert!(text.lines().nth(2).unwrap().contains("Radar"), "the HUD takes exactly two rows\n{text}");
 }
 
 #[test]
@@ -241,7 +257,7 @@ fn an_idle_tick_redraws_only_when_the_hud_text_changed() {
     run_loop(
         &mut terminal,
         || Ok(script.pop_front().expect("read past the script")),
-        || hud.next().map(str::to_string),
+        || hud.next().map(|word| hud_model(word, &[], None, 0)),
         || draws += 1,
     )
     .unwrap();
@@ -270,7 +286,7 @@ mod shutdown_tests {
     struct Fake(Log);
     impl Stop for Fake {
         fn stop(&mut self) -> bool { self.0.lock().unwrap().push("stop"); true }
-        fn hud(&self) -> Option<String> { None }
+        fn hud(&self) -> Option<super::super::hud::HudModel> { None }
     }
     impl Drop for Fake {
         fn drop(&mut self) { self.0.lock().unwrap().push("drop"); }

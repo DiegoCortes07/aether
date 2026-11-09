@@ -1,4 +1,4 @@
-//! Pure screen layout (T7b; S15). One HUD row on top, one input row at the bottom, and between
+//! Pure screen layout (T7b/T8b; S15). Two HUD rows on top (observer word, usage strip), one input row at the bottom, and between
 //! them three panels: side by side from 100 columns, stacked vertically below that.
 
 use ratatui::layout::Rect;
@@ -11,6 +11,8 @@ pub(crate) const WIDE_FROM: u16 = 100;
 /// Smaller than this (either dimension) nothing useful fits: one notice area is used.
 pub(crate) const MIN_WIDTH: u16 = 20;
 pub(crate) const MIN_HEIGHT: u16 = 6;
+/// Rows of the HUD: the observer word and the usage strip.
+pub(crate) const HUD_ROWS: u16 = 2;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Panels {
@@ -28,6 +30,7 @@ pub(crate) enum Screen {
     Panels(Panels),
 }
 
+/// The body is what remains between the HUD and the input row. At `MIN_HEIGHT` it is 3 rows, enough for three stacked one-row panels.
 /// Wide (width ≥ 100): radar 30 % | thread (rest, centre) | detail 30 %, all full body height.
 /// Stacked (width < 100): radar, thread, detail top to bottom, full width; the body height is split
 /// in three and the remainder rows go to the thread. Every returned rect lies inside `area`, none
@@ -37,9 +40,9 @@ pub(crate) fn layout(area: Rect) -> Screen {
         return Screen::TooSmall(area);
     }
     let Rect { x, y, width, height } = area;
-    let hud = Rect::new(x, y, width, 1);
+    let hud = Rect::new(x, y, width, HUD_ROWS);
     let input = Rect::new(x, y + height - 1, width, 1);
-    let (by, bh) = (y + 1, height - 2);
+    let (by, bh) = (y + HUD_ROWS, height - HUD_ROWS - 1);
     let (radar, thread, detail) = if width >= WIDE_FROM {
         let side = width * 3 / 10;
         let mid = width - 2 * side;

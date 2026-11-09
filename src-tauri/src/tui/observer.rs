@@ -25,6 +25,7 @@
 //! `Drop` does the same, so no worker writes after the session is gone.
 use crate::collector::{self, Sink};
 use crate::model::AgentEvent;
+use super::hud::{hud_model, HudModel};
 use crate::observer::data_root::DataRoot;
 use crate::observer::mirror::{Client, Report, UsageMirror};
 use crate::observer::startup::{self, LaunchFailure, LaunchResult};
@@ -146,12 +147,16 @@ impl Session {
         Snapshot { events: self.events.snapshot(), usage: self.usage.all(), claude: read(&self.claude), report, view }
     }
 
-    /// The HUD words for now (see `hud_text`).
-    pub(super) fn hud(&self) -> String {
-        match serde_json::to_value(self.status()) {
-            Ok(view) => hud_text(&view, collector::now_ms()),
+    /// What the HUD shows now: the observer word plus the usage strip. Reads only the status, the
+    /// usage store (at most a few entries) and the Claude slot, never the event store, so the 250 ms
+    /// tick stays cheap.
+    pub(super) fn hud(&self) -> HudModel {
+        let now = collector::now_ms();
+        let word = match serde_json::to_value(self.status()) {
+            Ok(view) => hud_text(&view, now),
             Err(_) => UNKNOWN.to_string(),
-        }
+        };
+        hud_model(&word, &self.usage.all(), Some(&read(&self.claude)), now)
     }
 
     /// Signals both workers, then joins both (bounded, see the module docs). True when neither had died of

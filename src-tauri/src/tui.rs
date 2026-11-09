@@ -3,6 +3,7 @@
 //! The HUD line shows the observer status word; the panels have no data rendering yet and say «sin lectura».
 
 mod guard;
+mod hud;
 mod keys;
 mod layout;
 #[cfg(windows)]
@@ -24,6 +25,7 @@ use std::time::Duration;
 
 use guard::{Console, Guard};
 use keys::{Action, Focus, State};
+use hud::HudModel;
 use layout::{layout, Screen};
 
 const NOT_INTERACTIVE: &str = "aether-tui needs an interactive terminal";
@@ -79,14 +81,14 @@ trait Stop {
     /// Ends the session's workers (bounded); true when they ended cleanly.
     fn stop(&mut self) -> bool;
     /// Status word for the HUD tick; `None` reads «sin lectura».
-    fn hud(&self) -> Option<String>;
+    fn hud(&self) -> Option<HudModel>;
 }
 
 #[cfg(windows)]
 impl Stop for observer::Session {
     fn stop(&mut self) -> bool { observer::Session::stop(self) }
     // Only the observer view is read here, never the stores: this runs every 250 ms.
-    fn hud(&self) -> Option<String> { Some(observer::Session::hud(self)) }
+    fn hud(&self) -> Option<HudModel> { Some(observer::Session::hud(self)) }
 }
 
 /// Session for builds without a Windows observer (nothing to stop, no status).
@@ -95,7 +97,7 @@ struct Detached;
 #[cfg(not(windows))]
 impl Stop for Detached {
     fn stop(&mut self) -> bool { true }
-    fn hud(&self) -> Option<String> { None }
+    fn hud(&self) -> Option<HudModel> { None }
 }
 
 #[cfg(windows)]
@@ -155,7 +157,7 @@ fn next_event() -> io::Result<Option<Event>> {
 fn run_loop<B>(
     terminal: &mut Terminal<B>,
     mut next_event: impl FnMut() -> io::Result<Option<Event>>,
-    mut hud: impl FnMut() -> Option<String>,
+    mut hud: impl FnMut() -> Option<HudModel>,
     mut after_draw: impl FnMut(),
 ) -> io::Result<()>
 where
@@ -163,11 +165,11 @@ where
     B::Error: std::error::Error + Send + Sync + 'static,
 {
     let mut state = State::default();
-    let draw = |terminal: &mut Terminal<B>, state: &State, hud: Option<&str>| {
+    let draw = |terminal: &mut Terminal<B>, state: &State, hud: Option<&HudModel>| {
         terminal.draw(|frame| render(frame, state, hud)).map(drop).map_err(io::Error::other)
     };
     let mut shown = hud();
-    draw(terminal, &state, shown.as_deref())?;
+    draw(terminal, &state, shown.as_ref())?;
     after_draw();
     loop {
         let action = match next_event()? {
@@ -175,7 +177,7 @@ where
                 let now = hud();
                 if now != shown {
                     shown = now;
-                    draw(terminal, &state, shown.as_deref())?;
+                    draw(terminal, &state, shown.as_ref())?;
                     after_draw();
                 }
                 continue;
@@ -190,7 +192,7 @@ where
             Action::None => {}
             _ => {
                 shown = hud();
-                draw(terminal, &state, shown.as_deref())?;
+                draw(terminal, &state, shown.as_ref())?;
                 after_draw();
             }
         }
@@ -199,17 +201,23 @@ where
 
 const SIN_LECTURA: &str = "sin lectura";
 
-/// `hud` is the observer status word; `None` (no observer connection) reads «sin lectura», never an invented state.
-fn render(frame: &mut Frame, state: &State, hud: Option<&str>) {
+/// `hud` is the observer word and usage strip; `None` (no observer connection) reads «sin lectura» on one row, never an invented state.
+fn render(frame: &mut Frame, state: &State, hud: Option<&HudModel>) {
     match layout(frame.area()) {
         Screen::TooSmall(area) => {
             frame.render_widget(Paragraph::new("terminal demasiado pequeño").wrap(Wrap { trim: true }), area);
         }
         Screen::Panels(p) => {
-            frame.render_widget(
-                Paragraph::new(format!("AETHER — {}", hud.unwrap_or(SIN_LECTURA))).style(Style::new().add_modifier(Modifier::BOLD)),
-                p.hud,
-            );
+            let lines = match hud {
+                Some(model) => model.lines(p.hud.width),
+                None => vec![format!("AETHER — {SIN_LECTURA}")],
+            };
+            let rows: Vec<Line> = lines
+                .into_iter()
+                .enumerate()
+                .map(|(i, text)| if i == 0 { Line::styled(text, Style::new().add_modifier(Modifier::BOLD)) } else { Line::raw(text) })
+                .collect();
+            frame.render_widget(Paragraph::new(rows), p.hud);
             for (title, area) in [("Radar", p.radar), ("Hilo", p.thread), ("Detalle", p.detail)] {
                 let block = Block::bordered().title(title);
                 frame.render_widget(

@@ -256,7 +256,8 @@ fn a_launched_observer_is_mirrored_into_local_stores_only() {
         assert_eq!(view["usageMergeRunning"], true);
         assert_eq!(view["observer"], json!({ "captureEnabled": true, "writeFailures": 2 }));
         assert!(matches!(session.snapshot().report.unwrap().status, Status::Live { .. }));
-        assert_eq!(session.hud(), "Observador conectado");
+        assert_eq!(session.hud().word, "Observador conectado");
+        assert_eq!(session.hud().segments[0], "Claude sin lectura (Esperando a Claude…)", "the observer sent Claude status Available without windows");
         // The observer cleared its list: the local store follows (clear → store.clear()).
         remote.clear();
         remote.push(event(10));
@@ -313,7 +314,7 @@ fn the_actual_failure_reason_passes_through_and_nothing_is_captured() {
         let view = view_json(&session);
         assert_eq!(view["mode"], "client", "{reason}");
         assert_eq!(view["launch"], json!({ "outcome": "fallback", "reason": reason }));
-        assert_eq!(session.hud(), format!("Sin observador · Motivo: {why}"));
+        assert_eq!(session.hud().word, format!("Sin observador · Motivo: {why}"));
         assert!(timestamps(&session).is_empty());
         assert!(session.snapshot().usage.is_empty());
         assert!(!root.memory_path().exists());
