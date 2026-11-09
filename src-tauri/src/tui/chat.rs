@@ -173,11 +173,9 @@ pub(super) fn rows(log: &Log, width: usize, height: usize) -> Vec<Line<'static>>
 /// Draws the panel into `inner` (the block's inside): the universe, the figure, the header (name, state, note) and the
 /// conversation.
 pub(super) fn render(frame: &mut Frame, inner: Rect, panel: &Panel) {
+    // The sky and, when it fits, the figure (drawn by `paint` itself, sized to the panel).
     universe::paint(frame.buffer_mut(), inner);
     let parts = universe::layout(inner);
-    if let Some(figure) = parts.figure {
-        frame.render_widget(Paragraph::new(universe::figure_lines()), figure);
-    }
     let night = Style::new().bg(NIGHT);
     let name = Span::styled("✧ AETHER", Style::new().fg(LAVENDER).add_modifier(Modifier::BOLD));
     let dim = Style::new().fg(Color::Gray).add_modifier(Modifier::DIM);

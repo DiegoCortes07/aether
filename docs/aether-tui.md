@@ -1705,11 +1705,20 @@ The right-hand panel (`✦ AETHER`) is AETHER's own view: a night sky, a pixel f
 events, the turn thread). Every message still enters through `Aether::say` (S12); the panel adds no prompt.
 
 **Universe.** `Rgb(12,14,32)` on every cell of the panel's inside; stars are a pure function of the cell offset (about
-3.5 % of cells, `·` mostly, some `⋆`, few `✦`, in dim lavender, cyan or pink): static, no timer, no extra redraw. The figure
-is a 12×8-pixel planet with a ring (`#bc96ff` body) drawn as 12 columns × 4 rows of half blocks. It is a TUI design: the
-`SPRITES` of `ui/aether-render.js` hold only the agents and the rose, so there is nothing to pin. It sits top right (one
-column from the border) when the panel inside is at least 30×8; the name, the state and a note are on its left, the
-conversation starts below it. Smaller panels have no figure and one header row.
+3.5 % of cells, `·` mostly, some `⋆`, few `✦`, in dim lavender, cyan or pink, plus about 0.3 % bright `✦` hearts with four
+dim `·` arms): static, no timer, no extra redraw; every cell keeps the night background so text stays readable (T17b, S23).
+The figure (`tui/universe/figure.rs`) is a TUI design: the `SPRITES` of `ui/aether-render.js` hold only the agents and the
+rose, so there is nothing to pin. Large: 24×16 pixels as 24 columns × 8 rows of half blocks, a planet lit from the upper
+left in five lavender tones (`#bc96ff` body, light, mid shadow, shadow, bright core), a two-tone glow halo, a ring tilted up
+to the right (back arc behind the body, front arc over it) and three satellite sparkles (plus two dim specks). Small (fallback): the 12×8-pixel
+ringed planet as 12 × 4. Transparent pixels show the night colour. It sits top right (one column from the border), drawn by
+`universe::paint` after the sky; the name, the state and a note are on its left and the conversation starts below it:
+
+| panel inside (width × height) | figure | header rows | conversation |
+|---|---|---|---|
+| ≥ 53 × ≥ 14 | large 24×8 | 8 (≥ 28 columns wide) | ≥ 6 rows |
+| ≥ 30 × ≥ 8 | small 12×4 | 4 (≥ 17 columns wide) | ≥ 4 rows |
+| smaller | none | 1 | the rest |
 
 **Conversation.** Loaded once from `Aether::history()` (conversation `tui`, last 50 turns), then appended from the
 `AetherEvent`s drained on each loop tick and after each key (`try_recv`, at most 64 per poll). The log keeps the last 500
