@@ -26,6 +26,8 @@
 use crate::collector::{self, Sink};
 use crate::model::AgentEvent;
 use super::hud::{hud_model, HudModel};
+use super::radar::Coverage;
+use super::{FeedKey, Mirror};
 use crate::observer::data_root::DataRoot;
 use crate::observer::mirror::{Client, Report, UsageMirror};
 use crate::observer::startup::{self, LaunchFailure, LaunchResult};
@@ -145,6 +147,19 @@ impl Session {
         let merging = self.usage_mirror.as_ref().is_some_and(|m| !m.is_finished());
         let view = ObserverView::client(report.as_ref(), merging, read(&self.facts)).with_launch(self.launch);
         Snapshot { events: self.events.snapshot(), usage: self.usage.all(), claude: read(&self.claude), report, view }
+    }
+
+    /// What the panels read, cheaply: the change key and the coverage come from the mirror report alone, and the
+    /// event store is cloned (up to 5000 events) only when `last` is not that key. The key moves when events were
+    /// applied or the store was reset or lost history; it is read BEFORE the events, so at worst a later tick
+    /// repeats a snapshot, never skips one.
+    pub(super) fn mirror(&self, last: Option<&FeedKey>) -> Mirror {
+        let counters = read(&self.report).map(|r| r.counters);
+        let key = counters.map_or([0; 3], |c| [c.events_applied, c.epoch_resets, c.retention_losses]);
+        let now = collector::now_ms();
+        let coverage = serde_json::to_value(self.status()).map_or(Coverage::Incomplete, |view| coverage(&view, now));
+        let events = (last != Some(&key)).then(|| self.events.snapshot());
+        Mirror { key, coverage, offset_min: local_offset_min(), events }
     }
 
     /// What the HUD shows now: the observer word plus the usage strip. Reads only the status, the
@@ -338,6 +353,47 @@ pub(super) fn hud_text(view: &Value, now_ms: u64) -> String {
         return format!("{} · Motivo: {}", badge.text, launch_reason_word(reason));
     }
     badge.text
+}
+
+
+// ---------- what the panels read ----------
+
+/// Whether the mirror vouches for the events on screen (T8c, S4): only a live, recently confirmed link does. This
+/// is the badge's own reading (`badge`): live status, no ended reason, not stale; every other state is incomplete.
+pub(super) fn coverage(view: &Value, now_ms: u64) -> Coverage {
+    let Some(m) = view.get("mirror").and_then(Value::as_object) else { return Coverage::Incomplete };
+    let age_ms = m.get("lastOkAtMs").and_then(Value::as_f64).filter(|n| n.is_finite()).map(|ok| (now_ms as f64 - ok).max(0.0));
+    let stale = age_ms.is_some_and(|age| age > STALE_MS);
+    let live = m.get("status").and_then(Value::as_str) == Some("live") && !truthy(m.get("endedReason")) && !stale;
+    if live { Coverage::Live } else { Coverage::Incomplete }
+}
+
+#[repr(C)]
+struct TimeZoneInformation {
+    bias: i32,
+    standard_name: [u16; 32],
+    standard_date: [u16; 8],
+    standard_bias: i32,
+    daylight_name: [u16; 32],
+    daylight_date: [u16; 8],
+    daylight_bias: i32,
+}
+
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn GetTimeZoneInformation(info: *mut TimeZoneInformation) -> u32;
+}
+
+/// Minutes to add to UTC for the local clock now (standard or daylight as the system says); 0 when unknown.
+pub(super) fn local_offset_min() -> i32 {
+    // SAFETY: `info` is a properly sized, writable TIME_ZONE_INFORMATION that the call only fills in.
+    let mut info: TimeZoneInformation = unsafe { std::mem::zeroed() };
+    let id = unsafe { GetTimeZoneInformation(&mut info) };
+    match id {
+        0 | 1 => -(info.bias + info.standard_bias),
+        2 => -(info.bias + info.daylight_bias),
+        _ => 0,
+    }
 }
 
 #[cfg(test)]

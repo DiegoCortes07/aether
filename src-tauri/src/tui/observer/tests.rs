@@ -407,3 +407,47 @@ fn a_slow_child_is_never_orphaned_by_the_tui() {
     println!("orphans: {orphans}");
     assert_eq!(orphans, 0);
 }
+
+// ---------- what the panels read (T8c) ----------
+
+#[test]
+fn coverage_is_live_exactly_when_the_badge_says_the_observer_is_connected() {
+    use crate::tui::radar::Coverage;
+    let now = 1_000_000u64;
+    let mut checked = 0;
+    for status in ["live", "gap", "busy", "unavailable", "rejected", "disconnected", "observerError", "notConnected", "weird"] {
+        for ended in [json!(null), json!("stopped"), json!("panicked"), json!("")] {
+            for last_ok in [json!(null), json!(now), json!(now - 14_999), json!(now - 15_001), json!(now + 5_000)] {
+                let view = client(json!({ "status": status, "lastOkAtMs": last_ok, "endedReason": ended }));
+                let live = coverage(&view, now) == Coverage::Live;
+                assert_eq!(live, badge(&view, now).unwrap().text == "Observador conectado", "{view}");
+                checked += 1;
+            }
+        }
+    }
+    assert_eq!(checked, 9 * 4 * 5);
+    assert_eq!(coverage(&json!({ "mode": "client", "mirror": null }), now), Coverage::Incomplete);
+    assert_eq!(coverage(&json!({}), now), Coverage::Incomplete);
+}
+
+#[test]
+fn the_local_offset_is_a_real_timezone_offset() {
+    let offset = local_offset_min();
+    assert!((-14 * 60..=14 * 60).contains(&offset), "{offset}");
+}
+
+#[test]
+fn the_panels_clone_the_event_store_only_when_the_change_token_moved() {
+    use crate::tui::radar::Coverage;
+    let (_temp, root) = temp_root();
+    let mut session = start(&root, |_| LaunchResult::Failed(LaunchFailure::NotReady));
+    wait_until("unavailable", || matches!(session.snapshot().report.map(|r| r.status), Some(Status::ObserverUnavailable)));
+    let first = session.mirror(None);
+    assert!(first.events.is_some(), "a caller with no token gets the events");
+    assert_eq!(first.coverage, Coverage::Incomplete, "an unavailable observer is not live");
+    let again = session.mirror(Some(&first.key));
+    assert!(again.events.is_none(), "same token: nothing cloned");
+    assert_eq!(again.key, first.key);
+    assert!(session.mirror(Some(&[u64::MAX; 3])).events.is_some(), "a different token refetches");
+    assert!(session.stop());
+}

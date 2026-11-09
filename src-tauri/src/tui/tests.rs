@@ -322,3 +322,195 @@ mod shutdown_tests {
         assert_eq!(order.iter().filter(|e| **e == "drop").count(), 1);
     }
 }
+
+mod board_tests {
+    use super::*;
+    use crate::model::{Agent, AgentEvent, Kind};
+    use std::collections::VecDeque;
+
+    const NOW: u64 = 10_000_000_000;
+
+    fn ev(session: &str, kind: Kind, ts: u64) -> AgentEvent {
+        AgentEvent::new(Agent::Claude, session, ts, kind)
+    }
+
+    fn feed(events: Vec<AgentEvent>, counter: u64, coverage: Coverage) -> Mirror {
+        Mirror { key: [counter, 0, 0], coverage, offset_min: 0, events: Some(events) }
+    }
+
+    /// The same counter with no events: what the session answers when nothing changed.
+    fn quiet(counter: u64, coverage: Coverage) -> Mirror {
+        Mirror { key: [counter, 0, 0], coverage, offset_min: 0, events: None }
+    }
+
+    fn two_sessions() -> Vec<AgentEvent> {
+        sessions_at(NOW)
+    }
+
+    fn sessions_at(now: u64) -> Vec<AgentEvent> {
+        let mut a = ev("alpha", Kind::Prompt, now - 30_000);
+        a.project = Some("C:\\work\\one".into());
+        let mut t = ev("alpha", Kind::ToolStart, now - 20_000);
+        t.tool = Some("Bash".into());
+        t.detail = Some("cargo test".into());
+        t.call_id = Some("c".into());
+        let mut b = ev("beta", Kind::Prompt, now - 70_000);
+        b.project = Some("C:\\work\\two".into());
+        vec![b, a, t]
+    }
+
+    fn drawn_board(board: &Board, w: u16, h: u16) -> String {
+        let mut terminal = Terminal::new(TestBackend::new(w, h)).unwrap();
+        terminal.draw(|f| render_board(f, &State::default(), None, board.content())).unwrap();
+        screen(&terminal)
+    }
+
+    #[test]
+    fn radar_thread_and_detail_are_drawn_from_the_mirrored_events() {
+        let mut board = Board::default();
+        assert!(board.sync(Some(feed(two_sessions(), 3, Coverage::Live)), NOW));
+        let text = drawn_board(&board, 260, 30);
+        assert!(text.contains("> claude · one · ejecutando herramienta"), "{text}");
+        assert!(text.contains("claude · two · trabajando · 1 min"), "{text}");
+        assert!(text.contains("── turno 17:46:10"), "{text}");
+        assert!(text.contains("herramienta Bash cargo test"), "{text}");
+        assert!(text.contains("proyecto: one"), "{text}");
+        assert!(!text.contains("datos posiblemente incompletos"), "{text}");
+    }
+
+    #[test]
+    fn without_data_every_panel_reads_sin_lectura() {
+        let board = Board::default();
+        let text = drawn_board(&board, 120, 30);
+        let below_hud: String = text.lines().skip(2).collect::<Vec<_>>().join("\n");
+        assert_eq!(below_hud.matches(SIN_LECTURA).count(), 3, "{text}");
+        let mut empty = Board::default();
+        empty.sync(Some(feed(vec![], 0, Coverage::Live)), NOW);
+        let below_hud: String = drawn_board(&empty, 120, 30).lines().skip(2).collect::<Vec<_>>().join("\n");
+        assert_eq!(below_hud.matches(SIN_LECTURA).count(), 3);
+    }
+
+    #[test]
+    fn a_non_live_mirror_announces_incomplete_data_in_the_radar_and_the_detail() {
+        let mut board = Board::default();
+        board.sync(Some(feed(two_sessions(), 3, Coverage::Incomplete)), NOW);
+        let text = drawn_board(&board, 260, 30);
+        assert!(text.contains("datos posiblemente incompletos: el observador no está en vivo"), "{text}");
+        assert!(text.contains("motivo: observación perdida"), "{text}");
+        // Even with nothing to list the warning is not lost, and no row is invented.
+        let mut empty = Board::default();
+        empty.sync(Some(feed(vec![], 0, Coverage::Incomplete)), NOW);
+        let text = drawn_board(&empty, 260, 30);
+        assert!(text.contains("datos posiblemente incompletos"), "{text}");
+        assert!(text.contains(SIN_LECTURA));
+    }
+
+    #[test]
+    fn an_unchanged_mirror_changes_nothing_until_the_age_bucket_turns() {
+        let mut board = Board::default();
+        board.sync(Some(feed(two_sessions(), 3, Coverage::Live)), NOW);
+        assert!(!board.sync(Some(quiet(3, Coverage::Live)), NOW + 1_000), "same token, same bucket");
+        assert!(!board.sync(None, NOW + 2_000));
+        // 10 s later the ages are rebuilt from the cached events; only a changed text counts as a change.
+        assert!(!board.sync(Some(quiet(3, Coverage::Live)), NOW + 10_000), "<1 min stays <1 min");
+        assert!(board.sync(Some(quiet(3, Coverage::Live)), NOW + 60_000), "the radar row now reads 1 min");
+        assert!(drawn_board(&board, 260, 30).contains("claude · one · ejecutando herramienta · 1 min"));
+    }
+
+    #[test]
+    fn new_events_and_a_coverage_change_are_changes() {
+        let mut board = Board::default();
+        board.sync(Some(feed(two_sessions(), 3, Coverage::Live)), NOW);
+        let mut more = two_sessions();
+        more.push(ev("gamma", Kind::Prompt, NOW - 1_000));
+        assert!(board.sync(Some(feed(more, 4, Coverage::Live)), NOW));
+        assert!(board.sync(Some(quiet(4, Coverage::Incomplete)), NOW), "losing the mirror alone changes the header");
+    }
+
+    #[test]
+    fn the_thread_keeps_the_newest_lines_when_it_does_not_fit() {
+        let mut events = vec![ev("s", Kind::Prompt, NOW - 500_000)];
+        for i in 0..60u64 {
+            let mut t = ev("s", Kind::ToolStart, NOW - 400_000 + i * 1_000);
+            t.tool = Some(format!("Tool{i}"));
+            t.call_id = Some(format!("c{i}"));
+            events.push(t);
+        }
+        let mut board = Board::default();
+        board.sync(Some(feed(events, 61, Coverage::Live)), NOW);
+        let text = drawn_board(&board, 260, 20);
+        assert!(text.contains("Tool59"), "{text}");
+        assert!(!text.contains("Tool0 "), "{text}");
+        assert!(!text.contains("Tool1 "), "the oldest lines were cut\n{text}");
+    }
+
+    #[test]
+    fn a_long_radar_scrolls_to_keep_the_selection_in_view() {
+        let events: Vec<AgentEvent> = (0..30).map(|i| ev(&format!("s{i:02}"), Kind::Prompt, NOW - 1_000 - i as u64 * 100)).collect();
+        let mut board = Board::default();
+        board.sync(Some(feed(events, 30, Coverage::Live)), NOW);
+        for _ in 0..25 {
+            board.act(&Action::Move(keys::Dir::Down), NOW);
+        }
+        let text = drawn_board(&board, 260, 14);
+        let selected: Vec<&str> = text.lines().filter(|l| l.contains("> claude")).collect();
+        assert_eq!(selected.len(), 1, "{text}");
+    }
+
+    fn run_with(script: Vec<Option<Event>>, mut mirrors: VecDeque<Option<Mirror>>, seen: &mut Vec<Option<FeedKey>>) -> (usize, String) {
+        let mut terminal = Terminal::new(TestBackend::new(260, 30)).unwrap();
+        let mut script: VecDeque<Option<Event>> = script.into();
+        let mut draws = 0;
+        run_loop_with(
+            &mut terminal,
+            || Ok(script.pop_front().expect("read past the script")),
+            || None,
+            |last| {
+                seen.push(last.copied());
+                mirrors.pop_front().flatten()
+            },
+            || draws += 1,
+        )
+        .unwrap();
+        (draws, screen(&terminal))
+    }
+
+    #[test]
+    fn the_loop_moves_the_selection_with_j_and_enter_pins_the_thread() {
+        let mut seen = Vec::new();
+        let mut mirrors: VecDeque<Option<Mirror>> = VecDeque::new();
+        mirrors.push_back(Some(feed(sessions_at(crate::collector::now_ms()), 3, Coverage::Live)));
+        let script = vec![Some(press(KeyCode::Char('j'))), Some(press(KeyCode::Enter)), Some(ctrl_c())];
+        let (draws, text) = run_with(script, mirrors, &mut seen);
+        assert_eq!(draws, 3);
+        assert!(text.contains("> claude · two · trabajando"), "j moved to the second row\n{text}");
+        assert!(text.contains("proyecto: two"), "{text}");
+        assert_eq!(seen[0], None, "the first ask carries no token");
+    }
+
+    #[test]
+    fn the_loop_asks_with_the_held_token_so_a_quiet_mirror_clones_nothing() {
+        let mut seen = Vec::new();
+        let mut mirrors: VecDeque<Option<Mirror>> = VecDeque::new();
+        mirrors.push_back(Some(feed(sessions_at(crate::collector::now_ms()), 3, Coverage::Live)));
+        mirrors.push_back(Some(quiet(3, Coverage::Live)));
+        let script = vec![None, None, Some(ctrl_c())];
+        let (draws, _) = run_with(script, mirrors, &mut seen);
+        assert_eq!(draws, 1, "idle ticks over an unchanged mirror never repaint");
+        assert_eq!(seen[1], Some([3, 0, 0]), "the held token is what the session is asked with");
+    }
+
+    #[test]
+    fn typing_j_and_k_in_the_input_never_moves_the_selection() {
+        let mut seen = Vec::new();
+        let mut mirrors: VecDeque<Option<Mirror>> = VecDeque::new();
+        mirrors.push_back(Some(feed(sessions_at(crate::collector::now_ms()), 3, Coverage::Live)));
+        let mut script = vec![Some(press(KeyCode::Char('i')))];
+        script.extend(chars("jjkk").into_iter().map(Some));
+        script.push(Some(press(KeyCode::Down)));
+        script.push(Some(ctrl_c()));
+        let (_, text) = run_with(script, mirrors, &mut seen);
+        assert!(text.contains("> claude · one · ejecutando herramienta"), "the first row is still selected\n{text}");
+        assert!(text.contains("> jjkk"), "the keys were typed\n{text}");
+    }
+}

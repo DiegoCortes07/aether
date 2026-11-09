@@ -1,11 +1,14 @@
 //! Standalone AETHER terminal client (T7a/T7b/T8a): terminal guard, key state machine, panel layout and
 //! the observer connection (`observer`: launch-or-join, mirror into local stores, never capture).
-//! The HUD line shows the observer status word; the panels have no data rendering yet and say «sin lectura».
+//! The HUD line shows the observer status word; the panels (T8c) show the radar, the thread and the detail of the
+//! events the session mirrored, and say «sin lectura» while there is nothing to read.
 
 mod guard;
 mod hud;
 mod keys;
 mod layout;
+mod radar;
+mod thread;
 #[cfg(windows)]
 mod observer;
 #[cfg(windows)]
@@ -13,6 +16,7 @@ mod root;
 #[cfg(test)]
 mod tests;
 
+use crate::model::AgentEvent;
 use crossterm::event::{self, Event};
 use ratatui::backend::{Backend, CrosstermBackend};
 use ratatui::layout::Rect;
@@ -27,6 +31,7 @@ use guard::{Console, Guard};
 use keys::{Action, Focus, State};
 use hud::HudModel;
 use layout::{layout, Screen};
+use radar::{Coverage, Selection};
 
 const NOT_INTERACTIVE: &str = "aether-tui needs an interactive terminal";
 const RESTORE_FAILED: &str = "aether-tui could not restore the terminal";
@@ -60,7 +65,7 @@ pub(crate) fn run() -> i32 {
     };
     let body = |session: &mut Session| {
         let mut terminal = Terminal::new(CrosstermBackend::new(io::stdout()))?;
-        run_loop(&mut terminal, next_event, || Stop::hud(&*session), || {})
+        run_loop_with(&mut terminal, next_event, || Stop::hud(&*session), |last| Stop::mirror(&*session, last), || {})
     };
     // The terminal is restored before anything is printed, so messages land on the normal screen.
     match shutdown(session, guard, body) {
@@ -82,6 +87,8 @@ trait Stop {
     fn stop(&mut self) -> bool;
     /// Status word for the HUD tick; `None` reads «sin lectura».
     fn hud(&self) -> Option<HudModel>;
+    /// What the panels read; the events come only when `last` is not the current change key (no clone otherwise).
+    fn mirror(&self, _last: Option<&FeedKey>) -> Option<Mirror> { None }
 }
 
 #[cfg(windows)]
@@ -89,6 +96,7 @@ impl Stop for observer::Session {
     fn stop(&mut self) -> bool { observer::Session::stop(self) }
     // Only the observer view is read here, never the stores: this runs every 250 ms.
     fn hud(&self) -> Option<HudModel> { Some(observer::Session::hud(self)) }
+    fn mirror(&self, last: Option<&FeedKey>) -> Option<Mirror> { Some(observer::Session::mirror(self, last)) }
 }
 
 /// Session for builds without a Windows observer (nothing to stop, no status).
@@ -149,15 +157,119 @@ fn next_event() -> io::Result<Option<Event>> {
     if event::poll(TICK)? { event::read().map(Some) } else { Ok(None) }
 }
 
+/// Change key of the mirrored events: events applied, store resets and retention losses of the mirror report.
+type FeedKey = [u64; 3];
+
+/// What the panels need from the session on one tick.
+struct Mirror {
+    key: FeedKey,
+    coverage: Coverage,
+    /// Minutes to add to UTC for the local clock.
+    offset_min: i32,
+    /// `Some` only when `key` differs from the one the caller already holds.
+    events: Option<Vec<AgentEvent>>,
+}
+
+/// The text of the three panels, ready to draw.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Content {
+    header: Option<String>,
+    radar: Vec<String>,
+    selected: Option<usize>,
+    thread: Vec<String>,
+    detail: Vec<String>,
+}
+
+/// Ages move without events, so the panels are rebuilt from the cached events at least this often (ms).
+const AGE_BUCKET_MS: u64 = 10_000;
+
+/// The panels' state: the cached events, the selection and the text built from them. Rebuilt only when the mirror's
+/// change key or coverage moved, a key changed the selection, or the age bucket turned; never clones the store.
+#[derive(Default)]
+struct Board {
+    events: Vec<AgentEvent>,
+    key: Option<FeedKey>,
+    coverage: Option<Coverage>,
+    offset_min: i32,
+    bucket: u64,
+    selection: Selection,
+    ids: Vec<String>,
+    content: Option<Content>,
+}
+
+impl Board {
+    fn key(&self) -> Option<&FeedKey> {
+        self.key.as_ref()
+    }
+
+    fn content(&self) -> Option<&Content> {
+        self.content.as_ref()
+    }
+
+    /// Takes what the mirror offered; true when what is on screen changed.
+    fn sync(&mut self, mirror: Option<Mirror>, now: u64) -> bool {
+        let mut dirty = now / AGE_BUCKET_MS != self.bucket && self.content.is_some();
+        if let Some(m) = mirror {
+            if let Some(events) = m.events {
+                self.events = events;
+                dirty = true;
+            }
+            dirty |= self.coverage != Some(m.coverage) || self.offset_min != m.offset_min || self.content.is_none();
+            self.key = Some(m.key);
+            self.coverage = Some(m.coverage);
+            self.offset_min = m.offset_min;
+        }
+        dirty && self.rebuild(now)
+    }
+
+    /// A selection key: only Move/Select act (the key machine emits them in navigation focus alone).
+    fn act(&mut self, action: &Action, now: u64) -> bool {
+        self.selection.apply(action, &self.ids) && self.rebuild(now)
+    }
+
+    fn rebuild(&mut self, now: u64) -> bool {
+        let Some(coverage) = self.coverage else { return false };
+        let rows = crate::assistant::session_rows(&self.events);
+        let radar = radar::radar_rows(&rows, now, coverage);
+        self.ids = radar.rows.iter().map(|r| r.id.clone()).collect();
+        self.selection.reconcile(&self.ids);
+        let thread = self.selection.focused().map(|id| thread::lines(&thread::thread(&self.events, id, self.offset_min))).unwrap_or_default();
+        let detail = self.selection.selected().and_then(|id| radar::detail(&rows, id, now, coverage, self.offset_min)).unwrap_or_default();
+        let content = Content { header: radar.header(), radar: radar.rows.iter().map(radar::RadarRow::line).collect(), selected: self.selection.index(), thread, detail };
+        self.bucket = now / AGE_BUCKET_MS;
+        let changed = self.content.as_ref() != Some(&content);
+        self.content = Some(content);
+        changed
+    }
+}
+
 /// Draws once, then routes every event through the key state machine until `Quit`; any action
 /// other than `None` redraws (so ignored keys never do). Resize just redraws. An idle tick
 /// (`next_event` returning `None`) redraws only when `hud` now reads differently from what is on
 /// screen, so the status moves without input and a quiet terminal never repaints. `after_draw` lets
 /// tests count redraws.
+#[cfg(test)] // production goes through `run_loop_with`; the tests that only care about the HUD use this form
 fn run_loop<B>(
+    terminal: &mut Terminal<B>,
+    next_event: impl FnMut() -> io::Result<Option<Event>>,
+    hud: impl FnMut() -> Option<HudModel>,
+    after_draw: impl FnMut(),
+) -> io::Result<()>
+where
+    B: Backend,
+    B::Error: std::error::Error + Send + Sync + 'static,
+{
+    run_loop_with(terminal, next_event, hud, |_| None, after_draw)
+}
+
+/// `run_loop` plus the panels' data: `mirror` is asked on every tick and after every action, with the change key the
+/// board holds, and answers with the events only when that key moved (so a quiet mirror clones nothing). A tick
+/// redraws when the HUD or the panels' text changed; a Move/Select key changes the selection only in navigation focus.
+fn run_loop_with<B>(
     terminal: &mut Terminal<B>,
     mut next_event: impl FnMut() -> io::Result<Option<Event>>,
     mut hud: impl FnMut() -> Option<HudModel>,
+    mut mirror: impl FnMut(Option<&FeedKey>) -> Option<Mirror>,
     mut after_draw: impl FnMut(),
 ) -> io::Result<()>
 where
@@ -165,24 +277,34 @@ where
     B::Error: std::error::Error + Send + Sync + 'static,
 {
     let mut state = State::default();
-    let draw = |terminal: &mut Terminal<B>, state: &State, hud: Option<&HudModel>| {
-        terminal.draw(|frame| render(frame, state, hud)).map(drop).map_err(io::Error::other)
+    let mut board = Board::default();
+    let draw = |terminal: &mut Terminal<B>, state: &State, hud: Option<&HudModel>, board: &Board| {
+        terminal.draw(|frame| render_board(frame, state, hud, board.content())).map(drop).map_err(io::Error::other)
     };
     let mut shown = hud();
-    draw(terminal, &state, shown.as_ref())?;
+    board.sync(mirror(board.key()), crate::collector::now_ms());
+    draw(terminal, &state, shown.as_ref(), &board)?;
     after_draw();
     loop {
         let action = match next_event()? {
             None => {
                 let now = hud();
-                if now != shown {
+                let panels = board.sync(mirror(board.key()), crate::collector::now_ms());
+                if now != shown || panels {
                     shown = now;
-                    draw(terminal, &state, shown.as_ref())?;
+                    draw(terminal, &state, shown.as_ref(), &board)?;
                     after_draw();
                 }
                 continue;
             }
-            Some(Event::Key(key)) => state.handle(key),
+            Some(Event::Key(key)) => {
+                let action = state.handle(key);
+                // The machine emits Move/Select in navigation focus only (S14); the focus check is a second guard.
+                if state.focus == Focus::Navigation && state.modal.is_none() {
+                    board.act(&action, crate::collector::now_ms());
+                }
+                action
+            }
             Some(Event::Paste(text)) => state.paste(&text),
             Some(Event::Resize(..)) => Action::Redraw,
             Some(_) => Action::None,
@@ -192,7 +314,8 @@ where
             Action::None => {}
             _ => {
                 shown = hud();
-                draw(terminal, &state, shown.as_ref())?;
+                board.sync(mirror(board.key()), crate::collector::now_ms());
+                draw(terminal, &state, shown.as_ref(), &board)?;
                 after_draw();
             }
         }
@@ -201,8 +324,14 @@ where
 
 const SIN_LECTURA: &str = "sin lectura";
 
-/// `hud` is the observer word and usage strip; `None` (no observer connection) reads «sin lectura» on one row, never an invented state.
+#[cfg(test)]
 fn render(frame: &mut Frame, state: &State, hud: Option<&HudModel>) {
+    render_board(frame, state, hud, None);
+}
+
+/// `hud` is the observer word and usage strip; `None` (no observer connection) reads «sin lectura» on one row, never an invented state.
+/// `content` is the radar, thread and detail text; a panel with nothing to show reads «sin lectura» too.
+fn render_board(frame: &mut Frame, state: &State, hud: Option<&HudModel>, content: Option<&Content>) {
     match layout(frame.area()) {
         Screen::TooSmall(area) => {
             frame.render_widget(Paragraph::new("terminal demasiado pequeño").wrap(Wrap { trim: true }), area);
@@ -218,15 +347,48 @@ fn render(frame: &mut Frame, state: &State, hud: Option<&HudModel>) {
                 .map(|(i, text)| if i == 0 { Line::styled(text, Style::new().add_modifier(Modifier::BOLD)) } else { Line::raw(text) })
                 .collect();
             frame.render_widget(Paragraph::new(rows), p.hud);
+            let empty = Content::default();
+            let content = content.unwrap_or(&empty);
             for (title, area) in [("Radar", p.radar), ("Hilo", p.thread), ("Detalle", p.detail)] {
                 let block = Block::bordered().title(title);
-                frame.render_widget(
-                    Paragraph::new(SIN_LECTURA).style(Style::new().add_modifier(Modifier::DIM)).block(block),
-                    area,
-                );
+                let inner = block.inner(area);
+                let rows = panel_rows(title, content, usize::from(inner.height));
+                let paragraph = if rows.is_empty() {
+                    Paragraph::new(SIN_LECTURA).style(Style::new().add_modifier(Modifier::DIM))
+                } else {
+                    Paragraph::new(rows)
+                };
+                frame.render_widget(paragraph.block(block), area);
             }
             render_input(frame, state, p.input);
         }
+    }
+}
+
+/// The visible rows of one panel for `height` rows: radar rows scroll to keep the selection in view (with the
+/// incomplete-data header on top and a `> ` gutter on the selected row), the thread keeps its newest lines at the
+/// bottom, the detail shows its first lines. Empty means «sin lectura».
+fn panel_rows(title: &str, content: &Content, height: usize) -> Vec<Line<'static>> {
+    match title {
+        "Radar" => {
+            let mut rows = Vec::new();
+            if let Some(header) = &content.header {
+                rows.push(Line::styled(header.clone(), Style::new().add_modifier(Modifier::BOLD)));
+            }
+            let room = height.saturating_sub(rows.len());
+            let span = radar::window(content.radar.len(), content.selected, room);
+            for i in span {
+                let selected = content.selected == Some(i);
+                let line = format!("{}{}", if selected { "> " } else { "  " }, content.radar[i]);
+                rows.push(if selected { Line::styled(line, Style::new().add_modifier(Modifier::REVERSED)) } else { Line::raw(line) });
+            }
+            if content.radar.is_empty() && content.header.is_some() {
+                rows.push(Line::styled(SIN_LECTURA, Style::new().add_modifier(Modifier::DIM)));
+            }
+            rows
+        }
+        "Hilo" => thread::tail(&content.thread, height).iter().cloned().map(Line::raw).collect(),
+        _ => content.detail.iter().take(height).cloned().map(Line::raw).collect(),
     }
 }
 

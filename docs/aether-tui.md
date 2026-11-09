@@ -1332,3 +1332,74 @@ key and a network call, out of T8.
 **Wiring.** `Session::hud()` reads only `status()`, the (few-entry) usage store and the Claude slot, never the event store.
 The 250 ms tick compares the width-independent `HudModel` (word + segments) with the one on screen and redraws only on change,
 so the countdown refreshes once per minute; fitting happens at draw time with the real width.
+
+## Radar, selection, thread and detail (T8c; S4, S13, S14)
+
+`tui/radar.rs` and `tui/thread.rs` are pure models over the events the session mirrored (`Session::mirror`); `tui.rs`
+holds the `Board` that caches them and draws. Without data every panel still says «sin lectura».
+
+**Classification (S13).** One line per `assistant::session_rows` row; nothing is re-derived from the events. A row is
+listed by the callers' own rule (`global_overview`, `assistant.rs:687`): `!ended && now - last_ts <= LIVE_WINDOW_MS` (2 h,
+saturating, boundary inclusive). Ended sessions therefore leave the radar, as they leave the assistant's overview.
+Format: `<agent> · <project> · <state word> · <age>[ · N herramienta(s) abierta(s)]`, the project being the base name
+(`sin proyecto` when unknown), the age `<1 min` / `N min` / `H h MM min`. Sub-agents (`parent`) sit indented under a listed
+parent (2 spaces per level, at most 4); a sub-agent whose parent is not listed is top level, and a parent cycle cannot hide
+a session. Rows are in `session_rows` order (newest first). A panel narrower than the line clips it (no wrap, so one row
+stays one row); the detail panel carries the rest.
+
+| `session_rows` state | Word | Source |
+|---|---|---|
+| `working` | trabajando | `aether.rs:213` (private closure, sentence form), shortened for a column |
+| `running-tool` | ejecutando herramienta | same |
+| `waiting-permission` | esperando permiso | same |
+| `idle` | en reposo | same |
+| `error` | con error | same |
+| `ended` | terminada | new (that closure sends it to «activo»); only reachable in the detail |
+| anything else | estado desconocido | neutral, never echoed |
+
+A property test over 300 random event sequences checks that every listed row's word is the table entry of `session_rows`'
+own state.
+
+**Loss of observation (S4).** `observer::coverage` reads the serialized view like the HUD badge: `Live` only for status
+`live`, no `endedReason`, last success ≤ 15 s (a test proves `Live` ⇔ the badge says «Observador conectado» over 180 views).
+Anything else is `Incomplete`; the radar then shows the fixed header «datos posiblemente incompletos: el observador no está
+en vivo» (also with no rows). The detail panel's `motivo` keeps three things apart: «terminó: fin de sesión observado»
+(a `session.end` was seen), «falló: error observado» (an `error` was seen), and «observación perdida: no se puede confirmar
+si sigue activa» (the mirror is not live and the session merely looked active). A session that was observed ending or failing
+keeps that fact even when the mirror is later lost; its `observación:` line says «no en vivo, datos posiblemente incompletos».
+An idle session reads «turno completado (observado)», a silent one past the window «sin actividad reciente: no se sabe si
+terminó». A closed terminal is never reported as a finished task.
+
+**Selection (S14).** By session id: it survives re-ordering; when the selected id leaves the list the row now at its old
+position (clamped to the last row) is selected; moves are clamped (no wrap); the first row is selected when there was none.
+`Move(Up/Down)` moves, `Select` (Enter) pins the thread to the selected session; before any Enter the thread follows the
+selection, and the detail always follows the selection. Only `Move`/`Select` act, and the key machine emits them in navigation
+focus alone (`j`/`k`/Enter typed in the input are text); the loop also checks `focus == Navigation` and no modal before
+applying them. Tests drive the real key machine through the loop and the selection.
+
+**Thread.** The selected session's events in `ts` order, grouped into turns by the desktop's rule (`feedGroups`,
+`ui/app.js:648-689`): a stream is agent + `skey` (`:284-285`); an item joins the stream's open turn unless there is none,
+it is closed, or it is a prompt (`:657-662`); `turn.end` closes the turn (`:670`). Items follow `updateFeed` (`:454-532`):
+`session.start`, `session.end`, `model.call` and a message with no text, detail and tool are not items (not listed, open no
+turn); a `tool.end`/`subagent.end` with a known start joins the start's turn and never opens one (`:488-499`); an unmatched
+one is its own item (`:508-512`); a finished sub-agent closes its own turn (`:504-507`). Lines: `── turno HH:MM:SS[ · actor]`
+then `  HH:MM:SS <kind> [tool] [detail]`, errors and failed tool ends marked with `! ` (and « falló»). Kind words: prompt,
+mensaje, observación, herramienta, herramienta fin, subagente, subagente fin, permiso, fin de turno, error. Time is local
+like `fmtTime` (`ui/app.js:35-38`) with the UTC offset of now (`GetTimeZoneInformation`; no per-date DST). Not ported: the
+extra Antigravity observation after a generic error (`:529`), which opens no turn.
+
+*Sub-agents:* a Claude sub-agent shares its parent's session id, so it is in this thread in turns of its own; a Gentle Shell
+or Antigravity child has its own id and radar row and is **not** merged into the parent's thread.
+*Text:* the desktop shows `text` of prompts and messages when text capture is on; the terminal **never** shows `text` (it
+cannot know that consent for this surface), only `detail` (already filtered, never prompt text: `model.rs`). A prompt reads
+just «prompt». Mirrored strings are stripped of control characters before they reach the terminal.
+*Long threads:* the last lines that fit are shown, newest at the bottom; there is no scrolling in this unit.
+
+**Detail.** agente, proyecto, modelo (+ esfuerzo; «sin lectura» when not reported), inicio, última actividad (+ age), estado,
+terminada sí/no, herramientas abiertas (count and up to 3 names), observación, motivo.
+
+**Refresh.** `Session::mirror(last)` reads the mirror report's counters (`events_applied`, `epoch_resets`,
+`retention_losses`) as a change token and the coverage from the status view, and clones the event store (≤ 5000 events) only
+when the token differs from the one the board holds; the token is read before the events, so a race repeats a snapshot and
+never skips one. The board rebuilds when the token or coverage moved, a selection key was applied, or the 10 s age bucket
+turned (ages are shown by the minute, so at most 10 s stale), and the loop redraws only if the resulting text changed.

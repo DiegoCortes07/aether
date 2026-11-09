@@ -1,0 +1,302 @@
+//! Radar, selection and detail of the terminal (T8c; S4, S13, S14): pure models over the events the session mirrored.
+//!
+//! S13: the classification is `assistant::session_rows` as it is, never a second reading of the events. A row
+//! is listed by the callers' own rule (`global_overview`, assistant.rs:687): not ended and last seen within
+//! `LIVE_WINDOW_MS` (`now - last_ts <= window`, saturating). Ended sessions therefore leave the radar, like they
+//! leave the assistant's overview; `state_word` still covers `ended` for the detail panel.
+//!
+//! State words (a fixed table, no echo of unknown input). The only existing Spanish wording is a private closure
+//! for a sentence (aether.rs:213: «trabajando», «ejecutando una herramienta», «esperando tu permiso», «en reposo»,
+//! «con un error»); the table shortens it for a column and adds `ended`:
+//!
+//! | session_rows state | word                     |
+//! |--------------------|--------------------------|
+//! | working            | trabajando               |
+//! | running-tool       | ejecutando herramienta   |
+//! | waiting-permission | esperando permiso        |
+//! | idle               | en reposo                |
+//! | error              | con error                |
+//! | ended              | terminada                |
+//! | anything else      | estado desconocido       |
+//!
+//! S4: a closed terminal is not a finished task. The detail panel says which of «terminó: fin de sesión observado»
+//! (a `session.end` was seen), «falló: error observado» (an `error` was seen) or «observación perdida» (the mirror
+//! is not live, so nothing can be said about a session that looked active) holds, and a non-live mirror is also
+//! announced in the radar header.
+//!
+//! Selection: rows are selected by session id, so the selection survives re-ordering; when the selected id leaves
+//! the list, the row now at its old position (clamped to the last row) is selected, i.e. the nearest neighbour.
+//! Moves are clamped (no wrap). Enter pins the thread to the selected session; before any Enter the thread follows
+//! the selection. Only `Action::Move`/`Action::Select` act, and the key state machine never emits them while the
+//! input has focus (S14), which `Selection::apply` relies on and the tests assert.
+use super::keys::{Action, Dir};
+use crate::assistant::{base_name, fmt_utc, SessionRow, LIVE_WINDOW_MS};
+use std::collections::{HashMap, HashSet};
+use std::ops::Range;
+
+#[cfg(test)]
+mod tests;
+
+const MAX_DEPTH: usize = 4;
+const MAX_FIELD: usize = 40;
+const HEADER_INCOMPLETE: &str = "datos posiblemente incompletos: el observador no está en vivo";
+
+/// Whether the mirror vouches for what is on screen.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Coverage {
+    Live,
+    /// Gap, unavailable, disconnected, ended or unconfirmed: events may be missing.
+    Incomplete,
+}
+
+/// The fixed Spanish word of a `session_rows` state; anything outside the table is neutral.
+pub(super) fn state_word(state: &str) -> &'static str {
+    match state {
+        "working" => "trabajando",
+        "running-tool" => "ejecutando herramienta",
+        "waiting-permission" => "esperando permiso",
+        "idle" => "en reposo",
+        "error" => "con error",
+        "ended" => "terminada",
+        _ => "estado desconocido",
+    }
+}
+
+/// One-line text from mirrored data: control characters become spaces (no escape sequence reaches the terminal).
+pub(super) fn clean(text: &str, max: usize) -> String {
+    let flat: String = text.chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
+    let flat = flat.split_whitespace().collect::<Vec<_>>().join(" ");
+    if flat.chars().count() <= max {
+        return flat;
+    }
+    let mut cut: String = flat.chars().take(max.saturating_sub(1)).collect();
+    cut.push('…');
+    cut
+}
+
+/// `YYYY-MM-DD HH:MM:SS` at a fixed UTC offset in minutes (the offset of now; no per-date DST), never before the epoch.
+pub(super) fn local(ts_ms: u64, offset_min: i32) -> String {
+    let shifted = (i64::try_from(ts_ms).unwrap_or(i64::MAX) + i64::from(offset_min) * 60_000).max(0);
+    fmt_utc(shifted as u64).trim_end_matches('Z').to_string()
+}
+
+/// «<1 min», «N min», «H h MM min».
+fn age_text(ms: u64) -> String {
+    let minutes = ms / 60_000;
+    match minutes {
+        0 => "<1 min".to_string(),
+        1..=59 => format!("{minutes} min"),
+        _ => format!("{} h {:02} min", minutes / 60, minutes % 60),
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct RadarRow {
+    pub(super) id: String,
+    pub(super) depth: usize,
+    pub(super) agent: String,
+    pub(super) project: Option<String>,
+    /// The raw `session_rows` state, kept so tests can compare it with the word.
+    pub(super) state: &'static str,
+    pub(super) word: &'static str,
+    pub(super) age_ms: u64,
+    pub(super) open_tools: usize,
+}
+
+impl RadarRow {
+    pub(super) fn line(&self) -> String {
+        let project = self.project.as_deref().map_or_else(|| "sin proyecto".to_string(), |p| clean(base_name(p), MAX_FIELD));
+        let mut line = format!("{}{} · {project} · {} · {}", "  ".repeat(self.depth), clean(&self.agent, MAX_FIELD), self.word, age_text(self.age_ms));
+        match self.open_tools {
+            0 => {}
+            1 => line.push_str(" · 1 herramienta abierta"),
+            n => line.push_str(&format!(" · {n} herramientas abiertas")),
+        }
+        line
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct Radar {
+    pub(super) rows: Vec<RadarRow>,
+    pub(super) incomplete: bool,
+}
+
+impl Radar {
+    /// The fixed warning shown above the rows while the mirror is not live (S4).
+    pub(super) fn header(&self) -> Option<String> {
+        self.incomplete.then(|| HEADER_INCOMPLETE.to_string())
+    }
+}
+
+#[cfg(test)] // production builds the rows from `session_rows` it already holds (`radar_rows`)
+pub(super) fn radar(events: &[crate::model::AgentEvent], now: u64, coverage: Coverage) -> Radar {
+    radar_rows(&crate::assistant::session_rows(events), now, coverage)
+}
+
+/// Rows of `session_rows` inside the live window, each sub-agent right under its listed parent.
+pub(super) fn radar_rows(rows: &[SessionRow], now: u64, coverage: Coverage) -> Radar {
+    let shown: Vec<&SessionRow> = rows.iter().filter(|r| !r.ended && now.saturating_sub(r.last_ts) <= LIVE_WINDOW_MS).collect();
+    let listed: HashSet<&str> = shown.iter().map(|r| r.id.as_str()).collect();
+    let mut kids: HashMap<&str, Vec<usize>> = HashMap::new();
+    let mut roots = Vec::new();
+    for (i, r) in shown.iter().enumerate() {
+        match r.parent.as_deref() {
+            Some(p) if p != r.id && listed.contains(p) => kids.entry(p).or_default().push(i),
+            _ => roots.push(i),
+        }
+    }
+    let mut seen = vec![false; shown.len()];
+    let mut order: Vec<(usize, usize)> = Vec::with_capacity(shown.len());
+    // Roots first; whatever a parent cycle left unreached is walked as a root of its own, so no session disappears.
+    for start in roots.into_iter().chain(0..shown.len()) {
+        if seen[start] {
+            continue;
+        }
+        let mut stack = vec![(start, 0)];
+        while let Some((i, depth)) = stack.pop() {
+            if std::mem::replace(&mut seen[i], true) {
+                continue;
+            }
+            order.push((i, depth));
+            if let Some(children) = kids.get(shown[i].id.as_str()) {
+                stack.extend(children.iter().rev().map(|c| (*c, depth + 1)));
+            }
+        }
+    }
+    let rows = order
+        .into_iter()
+        .map(|(i, depth)| {
+            let r = shown[i];
+            RadarRow {
+                id: r.id.clone(),
+                depth: depth.min(MAX_DEPTH),
+                agent: r.agent.clone(),
+                project: r.project.clone(),
+                state: r.state,
+                word: state_word(r.state),
+                age_ms: now.saturating_sub(r.last_ts),
+                open_tools: r.open_tools.len(),
+            }
+        })
+        .collect();
+    Radar { rows, incomplete: coverage == Coverage::Incomplete }
+}
+
+/// The rows that fit in `height`, scrolled just enough to keep the selected one visible.
+pub(super) fn window(total: usize, selected: Option<usize>, height: usize) -> Range<usize> {
+    let height = height.min(total);
+    if height == 0 {
+        return 0..0;
+    }
+    let start = selected.map_or(0, |s| (s + 1).saturating_sub(height).min(total - height));
+    start..start + height
+}
+
+#[derive(Debug, Default)]
+pub(super) struct Selection {
+    id: Option<String>,
+    /// Position of `id` at the last reconcile; where to fall back to when the id vanishes.
+    index: usize,
+    pinned: Option<String>,
+}
+
+impl Selection {
+    pub(super) fn selected(&self) -> Option<&str> {
+        self.id.as_deref()
+    }
+
+    /// The session the thread shows: the one pinned with Enter, else the selected one.
+    pub(super) fn focused(&self) -> Option<&str> {
+        self.pinned.as_deref().or(self.id.as_deref())
+    }
+
+    pub(super) fn index(&self) -> Option<usize> {
+        self.id.as_ref().map(|_| self.index)
+    }
+
+    /// Re-anchors on `ids` (the displayed order): the same id keeps its selection wherever it moved to; a vanished one
+    /// falls to the row now at its old position (clamped).
+    pub(super) fn reconcile(&mut self, ids: &[String]) {
+        if ids.is_empty() {
+            self.id = None;
+            self.index = 0;
+            return;
+        }
+        if let Some(at) = self.id.as_deref().and_then(|id| ids.iter().position(|x| x == id)) {
+            self.index = at;
+            return;
+        }
+        self.index = self.index.min(ids.len() - 1);
+        self.id = Some(ids[self.index].clone());
+    }
+
+    pub(super) fn step(&mut self, dir: Dir, ids: &[String]) {
+        self.reconcile(ids);
+        if ids.is_empty() {
+            return;
+        }
+        self.index = match dir {
+            Dir::Up => self.index.saturating_sub(1),
+            Dir::Down => (self.index + 1).min(ids.len() - 1),
+        };
+        self.id = Some(ids[self.index].clone());
+    }
+
+    /// Enter: pins the thread to the selected session.
+    pub(super) fn select(&mut self) {
+        self.pinned = self.id.clone();
+    }
+
+    /// Applies a key-machine action; true when it was a selection action (the caller redraws).
+    pub(super) fn apply(&mut self, action: &Action, ids: &[String]) -> bool {
+        match action {
+            Action::Move(dir) => self.step(*dir, ids),
+            Action::Select => self.select(),
+            _ => return false,
+        }
+        true
+    }
+}
+
+/// The detail panel of one session: facts from `session_rows`, then the honest end reason (S4).
+/// `None` when the session is not in the rows.
+pub(super) fn detail(rows: &[SessionRow], id: &str, now: u64, coverage: Coverage, offset_min: i32) -> Option<Vec<String>> {
+    let r = rows.iter().find(|r| r.id == id)?;
+    let live = coverage == Coverage::Live;
+    let age = now.saturating_sub(r.last_ts);
+    let project = r.project.as_deref().map_or_else(|| "sin proyecto".to_string(), |p| clean(base_name(p), MAX_FIELD));
+    let model = match (&r.model, &r.effort) {
+        (Some(m), Some(e)) => format!("{} · esfuerzo {}", clean(m, MAX_FIELD), clean(e, MAX_FIELD)),
+        (Some(m), None) => clean(m, MAX_FIELD),
+        (None, _) => "sin lectura".to_string(),
+    };
+    let tools = if r.open_tools.is_empty() {
+        "0".to_string()
+    } else {
+        let names: Vec<String> = r.open_tools.iter().take(3).map(|(_, name, _)| clean(name, MAX_FIELD)).collect();
+        let more = r.open_tools.len().saturating_sub(3);
+        format!("{} — {}{}", r.open_tools.len(), names.join(", "), if more > 0 { format!(" (+{more})") } else { String::new() })
+    };
+    // What was seen before a loss stays what it was; only a session that merely looks active becomes «perdida».
+    let reason = match r.state {
+        "ended" => "terminó: fin de sesión observado",
+        "error" => "falló: error observado",
+        _ if !live => "observación perdida: no se puede confirmar si sigue activa",
+        "idle" => "turno completado (observado)",
+        _ if age > LIVE_WINDOW_MS => "sin actividad reciente: no se sabe si terminó",
+        _ => "en curso",
+    };
+    Some(vec![
+        format!("agente: {}", clean(&r.agent, MAX_FIELD)),
+        format!("proyecto: {project}"),
+        format!("modelo: {model}"),
+        format!("inicio: {}", local(r.first_ts, offset_min)),
+        format!("última actividad: {} (hace {})", local(r.last_ts, offset_min), age_text(age)),
+        format!("estado: {}", state_word(r.state)),
+        format!("terminada: {}", if r.ended { "sí" } else { "no" }),
+        format!("herramientas abiertas: {tools}"),
+        format!("observación: {}", if live { "en vivo" } else { "no en vivo, datos posiblemente incompletos" }),
+        format!("motivo: {reason}"),
+    ])
+}

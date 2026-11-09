@@ -1,0 +1,394 @@
+use super::*;
+use crate::assistant::{session_rows, LIVE_WINDOW_MS};
+use crate::model::{Agent, AgentEvent, Kind};
+use crate::tui::keys::{Action, Dir, State};
+use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+
+const NOW: u64 = 10_000_000_000;
+
+fn ev(session: &str, kind: Kind, ts: u64) -> AgentEvent {
+    AgentEvent::new(Agent::Claude, session, ts, kind)
+}
+fn with_project(mut e: AgentEvent, project: &str) -> AgentEvent {
+    e.project = Some(project.to_string());
+    e
+}
+fn child(mut e: AgentEvent, parent: &str) -> AgentEvent {
+    e.parent_session_id = Some(parent.to_string());
+    e
+}
+fn tool(session: &str, kind: Kind, ts: u64, call: &str) -> AgentEvent {
+    let mut e = ev(session, kind, ts);
+    e.tool = Some("Bash".into());
+    e.call_id = Some(call.into());
+    e
+}
+fn lines(r: &Radar) -> Vec<String> {
+    r.rows.iter().map(RadarRow::line).collect()
+}
+
+// ---------- radar ----------
+
+#[test]
+fn a_session_is_one_exact_line_with_agent_project_word_age_and_open_tools() {
+    let events = vec![
+        with_project(ev("s1", Kind::Prompt, NOW - 200_000), "C:\\work\\agent-radar"),
+        tool("s1", Kind::ToolStart, NOW - 125_000, "c1"),
+        tool("s1", Kind::ToolStart, NOW - 120_000, "c2"),
+    ];
+    let r = radar(&events, NOW, Coverage::Live);
+    assert!(!r.incomplete);
+    assert_eq!(lines(&r), vec!["claude · agent-radar · ejecutando herramienta · 2 min · 2 herramientas abiertas".to_string()]);
+}
+
+#[test]
+fn one_open_tool_is_singular_and_none_prints_no_count() {
+    let one = vec![with_project(ev("s1", Kind::Prompt, NOW - 5_000), "p"), tool("s1", Kind::ToolStart, NOW - 4_000, "c")];
+    assert_eq!(lines(&radar(&one, NOW, Coverage::Live)), vec!["claude · p · ejecutando herramienta · <1 min · 1 herramienta abierta".to_string()]);
+    let none = vec![with_project(ev("s1", Kind::Prompt, NOW - 5_000), "p")];
+    assert_eq!(lines(&radar(&none, NOW, Coverage::Live)), vec!["claude · p · trabajando · <1 min".to_string()]);
+}
+
+#[test]
+fn a_session_without_a_project_says_so_and_ages_read_hours() {
+    let events = vec![ev("s1", Kind::Prompt, NOW - (65 * 60_000))];
+    assert_eq!(lines(&radar(&events, NOW, Coverage::Live)), vec!["claude · sin proyecto · trabajando · 1 h 05 min".to_string()]);
+}
+
+#[test]
+fn every_session_rows_state_has_its_fixed_spanish_word() {
+    // Source of the wording: aether.rs:213 (private closure for a sentence), shortened for a column.
+    for (state, word) in [
+        ("working", "trabajando"),
+        ("running-tool", "ejecutando herramienta"),
+        ("waiting-permission", "esperando permiso"),
+        ("idle", "en reposo"),
+        ("error", "con error"),
+        ("ended", "terminada"),
+    ] {
+        assert_eq!(state_word(state), word, "{state}");
+    }
+    for unknown in ["", "paused", "WORKING", "__proto__"] {
+        assert_eq!(state_word(unknown), "estado desconocido", "{unknown}");
+    }
+}
+
+#[test]
+fn each_event_sequence_reaches_the_state_word_of_its_session_rows_state() {
+    let cases: Vec<(&str, Vec<AgentEvent>)> = vec![
+        ("working", vec![ev("s", Kind::Prompt, NOW - 1000)]),
+        ("running-tool", vec![tool("s", Kind::ToolStart, NOW - 1000, "c")]),
+        ("waiting-permission", vec![ev("s", Kind::PermissionRequest, NOW - 1000)]),
+        ("idle", vec![ev("s", Kind::Prompt, NOW - 2000), ev("s", Kind::TurnEnd, NOW - 1000)]),
+        ("error", vec![ev("s", Kind::Error, NOW - 1000)]),
+    ];
+    for (state, events) in cases {
+        let rows = session_rows(&events);
+        assert_eq!(rows[0].state, state);
+        assert_eq!(radar(&events, NOW, Coverage::Live).rows[0].word, state_word(state), "{state}");
+    }
+}
+
+#[test]
+fn a_session_outside_the_live_window_or_ended_is_not_listed_exactly_like_the_callers() {
+    // Callers (assistant.rs global_overview/live_digest): `!ended && now - last_ts <= LIVE_WINDOW_MS`.
+    let edge = vec![ev("in", Kind::Prompt, NOW - LIVE_WINDOW_MS)];
+    assert_eq!(radar(&edge, NOW, Coverage::Live).rows.len(), 1, "exactly at the window is live");
+    let past = vec![ev("out", Kind::Prompt, NOW - LIVE_WINDOW_MS - 1)];
+    assert!(radar(&past, NOW, Coverage::Live).rows.is_empty(), "one ms past the window is not");
+    let ended = vec![ev("e", Kind::Prompt, NOW - 2000), ev("e", Kind::SessionEnd, NOW - 1000)];
+    assert!(radar(&ended, NOW, Coverage::Live).rows.is_empty());
+    let future = vec![ev("f", Kind::Prompt, NOW + 5_000)];
+    assert_eq!(radar(&future, NOW, Coverage::Live).rows.len(), 1, "clock skew saturates to age 0");
+}
+
+#[test]
+fn rows_come_newest_first_as_session_rows_orders_them() {
+    let events = vec![ev("old", Kind::Prompt, NOW - 9000), ev("new", Kind::Prompt, NOW - 1000), ev("mid", Kind::Prompt, NOW - 5000)];
+    let ids: Vec<_> = radar(&events, NOW, Coverage::Live).rows.into_iter().map(|r| r.id).collect();
+    assert_eq!(ids, ["new", "mid", "old"]);
+}
+
+#[test]
+fn subagents_sit_indented_under_their_parent_even_when_newer() {
+    let events = vec![
+        ev("main", Kind::Prompt, NOW - 9000),
+        ev("other", Kind::Prompt, NOW - 5000),
+        child(ev("sub", Kind::Prompt, NOW - 1000), "main"),
+        child(ev("subsub", Kind::Prompt, NOW - 500), "sub"),
+    ];
+    let r = radar(&events, NOW, Coverage::Live);
+    let order: Vec<_> = r.rows.iter().map(|x| (x.id.as_str(), x.depth)).collect();
+    assert_eq!(order, [("other", 0), ("main", 0), ("sub", 1), ("subsub", 2)]);
+    assert!(r.rows[2].line().starts_with("  claude"));
+    assert!(r.rows[3].line().starts_with("    claude"));
+}
+
+#[test]
+fn a_subagent_whose_parent_is_not_listed_is_top_level_and_cycles_do_not_hide_rows() {
+    let orphan = vec![child(ev("sub", Kind::Prompt, NOW - 1000), "gone")];
+    assert_eq!(radar(&orphan, NOW, Coverage::Live).rows[0].depth, 0);
+    let cycle = vec![child(ev("a", Kind::Prompt, NOW - 2000), "b"), child(ev("b", Kind::Prompt, NOW - 1000), "a"), child(ev("c", Kind::Prompt, NOW - 3000), "c")];
+    let r = radar(&cycle, NOW, Coverage::Live);
+    let mut ids: Vec<_> = r.rows.iter().map(|x| x.id.as_str()).collect();
+    ids.sort_unstable();
+    assert_eq!(ids, ["a", "b", "c"], "every session stays visible");
+}
+
+#[test]
+fn empty_reads_sin_lectura_and_a_non_live_mirror_says_data_may_be_incomplete() {
+    let r = radar(&[], NOW, Coverage::Live);
+    assert!(r.rows.is_empty() && !r.incomplete);
+    assert_eq!(r.header(), None);
+    let r = radar(&[], NOW, Coverage::Incomplete);
+    assert!(r.rows.is_empty() && r.incomplete);
+    assert_eq!(r.header().as_deref(), Some("datos posiblemente incompletos: el observador no está en vivo"));
+    let r = radar(&[ev("s", Kind::Prompt, NOW)], NOW, Coverage::Incomplete);
+    assert_eq!(r.header().as_deref(), Some("datos posiblemente incompletos: el observador no está en vivo"));
+    assert_eq!(r.rows.len(), 1);
+}
+
+#[test]
+fn text_from_the_mirror_cannot_inject_control_characters_into_a_line() {
+    let events = vec![with_project(ev("s", Kind::Prompt, NOW), "C:\\x\\evil\u{1b}[2J\nname")];
+    let line = radar(&events, NOW, Coverage::Live).rows[0].line();
+    assert!(!line.chars().any(char::is_control), "{line:?}");
+}
+
+#[test]
+fn random_sequences_never_disagree_with_session_rows() {
+    // No second interpretation: for every listed session the word is the table entry of session_rows' own state.
+    let kinds = [
+        Kind::SessionStart, Kind::Prompt, Kind::ModelCall, Kind::Message, Kind::Observation, Kind::ToolStart, Kind::ToolEnd,
+        Kind::SubagentStart, Kind::SubagentEnd, Kind::PermissionRequest, Kind::TurnEnd, Kind::Error, Kind::SessionEnd,
+    ];
+    let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
+    let mut next = move |n: usize| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        (seed % n as u64) as usize
+    };
+    for _ in 0..300 {
+        let count = next(40);
+        let events: Vec<AgentEvent> = (0..count)
+            .map(|i| {
+                let mut e = ev(&format!("s{}", next(4)), kinds[next(kinds.len())], NOW - 100_000 + i as u64 * 10);
+                e.call_id = Some(format!("c{}", next(3)));
+                e
+            })
+            .collect();
+        let rows = session_rows(&events);
+        let listed = radar(&events, NOW, Coverage::Live);
+        for r in &listed.rows {
+            let source = rows.iter().find(|x| x.id == r.id).unwrap();
+            assert_eq!(r.state, source.state);
+            assert_eq!(r.word, state_word(source.state));
+            assert_eq!(r.open_tools, source.open_tools.len());
+        }
+        let expected = rows.iter().filter(|x| !x.ended && NOW.saturating_sub(x.last_ts) <= LIVE_WINDOW_MS).count();
+        assert_eq!(listed.rows.len(), expected);
+    }
+}
+
+// ---------- selection ----------
+
+fn ids(list: &[&str]) -> Vec<String> {
+    list.iter().map(|s| s.to_string()).collect()
+}
+
+#[test]
+fn the_first_row_is_selected_once_there_are_rows() {
+    let mut s = Selection::default();
+    s.reconcile(&ids(&[]));
+    assert_eq!(s.selected(), None);
+    s.reconcile(&ids(&["a", "b"]));
+    assert_eq!(s.selected(), Some("a"));
+}
+
+#[test]
+fn moves_are_clamped_at_both_ends() {
+    let rows = ids(&["a", "b", "c"]);
+    let mut s = Selection::default();
+    s.reconcile(&rows);
+    s.step(Dir::Up, &rows);
+    assert_eq!(s.selected(), Some("a"));
+    for _ in 0..5 {
+        s.step(Dir::Down, &rows);
+    }
+    assert_eq!(s.selected(), Some("c"));
+    s.step(Dir::Up, &rows);
+    assert_eq!(s.selected(), Some("b"));
+}
+
+#[test]
+fn the_selection_follows_its_session_id_when_rows_reorder() {
+    let mut s = Selection::default();
+    s.reconcile(&ids(&["a", "b", "c"]));
+    s.step(Dir::Down, &ids(&["a", "b", "c"]));
+    s.reconcile(&ids(&["c", "x", "b", "a"]));
+    assert_eq!(s.selected(), Some("b"));
+    s.step(Dir::Down, &ids(&["c", "x", "b", "a"]));
+    assert_eq!(s.selected(), Some("a"));
+}
+
+#[test]
+fn a_vanished_selection_falls_to_the_row_at_its_old_position_clamped() {
+    let mut s = Selection::default();
+    let all = ids(&["a", "b", "c", "d"]);
+    s.reconcile(&all);
+    s.step(Dir::Down, &all);
+    s.step(Dir::Down, &all); // c, index 2
+    s.reconcile(&ids(&["a", "b", "d"]));
+    assert_eq!(s.selected(), Some("d"), "the neighbour that took its place");
+    s.reconcile(&ids(&["a"]));
+    assert_eq!(s.selected(), Some("a"), "clamped to the last row");
+    s.reconcile(&ids(&[]));
+    assert_eq!(s.selected(), None);
+    s.reconcile(&ids(&["z"]));
+    assert_eq!(s.selected(), Some("z"));
+}
+
+#[test]
+fn select_focuses_the_thread_and_it_keeps_following_that_session_while_moving() {
+    let rows = ids(&["a", "b"]);
+    let mut s = Selection::default();
+    assert_eq!(s.focused(), None);
+    s.reconcile(&rows);
+    assert_eq!(s.focused(), Some("a"), "before Enter the thread follows the selection");
+    s.step(Dir::Down, &rows);
+    assert_eq!(s.focused(), Some("b"));
+    s.select();
+    s.step(Dir::Up, &rows);
+    assert_eq!(s.selected(), Some("a"));
+    assert_eq!(s.focused(), Some("b"), "Enter pinned the thread to b");
+}
+
+fn press(code: KeyCode) -> KeyEvent {
+    KeyEvent::new_with_kind(code, KeyModifiers::NONE, KeyEventKind::Press)
+}
+
+#[test]
+fn navigation_keys_move_but_typing_j_and_k_in_the_input_never_does() {
+    let rows = ids(&["a", "b", "c"]);
+    let mut keys = State::default();
+    let mut s = Selection::default();
+    s.reconcile(&rows);
+    let apply = |s: &mut Selection, action: &Action| s.apply(action, &rows);
+    assert!(apply(&mut s, &keys.handle(press(KeyCode::Char('j')))));
+    assert_eq!(s.selected(), Some("b"));
+    assert!(apply(&mut s, &keys.handle(press(KeyCode::Down))));
+    assert_eq!(s.selected(), Some("c"));
+    assert!(apply(&mut s, &keys.handle(press(KeyCode::Char('k')))));
+    assert_eq!(s.selected(), Some("b"));
+    assert!(apply(&mut s, &keys.handle(press(KeyCode::Enter))));
+    assert_eq!(s.focused(), Some("b"));
+    // Focus the input: every key is text, never a selection change.
+    keys.handle(press(KeyCode::Char('i')));
+    for code in [KeyCode::Char('j'), KeyCode::Char('k'), KeyCode::Down, KeyCode::Up, KeyCode::Enter, KeyCode::Char('j')] {
+        let action = keys.handle(press(code));
+        assert!(!apply(&mut s, &action), "{code:?} -> {action:?}");
+    }
+    assert_eq!((s.selected(), s.focused()), (Some("b"), Some("b")));
+}
+
+// ---------- visible window ----------
+
+#[test]
+fn the_visible_window_keeps_the_selected_row_in_view() {
+    assert_eq!(window(3, Some(2), 10), 0..3);
+    assert_eq!(window(10, Some(0), 4), 0..4);
+    assert_eq!(window(10, Some(9), 4), 6..10);
+    assert_eq!(window(10, Some(5), 4), 2..6);
+    assert_eq!(window(10, None, 4), 0..4);
+    assert_eq!(window(10, Some(3), 0), 0..0);
+}
+
+// ---------- detail ----------
+
+fn detail_of(events: &[AgentEvent], id: &str, coverage: Coverage) -> Vec<String> {
+    let rows = session_rows(events);
+    detail(&rows, id, NOW, coverage, 0).expect("row exists")
+}
+
+#[test]
+fn detail_lists_the_facts_of_the_selected_session() {
+    let mut start = with_project(ev("s", Kind::Prompt, NOW - 3_600_000), "C:\\work\\agent-radar");
+    start.model = Some("claude-opus".into());
+    start.effort = Some("high".into());
+    let events = vec![start, tool("s", Kind::ToolStart, NOW - 60_000, "c")];
+    let d = detail_of(&events, "s", Coverage::Live);
+    let text = d.join("\n");
+    for expected in [
+        "agente: claude",
+        "proyecto: agent-radar",
+        "modelo: claude-opus · esfuerzo high",
+        "inicio: 1970-04-26 16:46:40",
+        "última actividad: 1970-04-26 17:45:40 (hace 1 min)",
+        "estado: ejecutando herramienta",
+        "terminada: no",
+        "herramientas abiertas: 1 — Bash",
+        "observación: en vivo",
+        "motivo: en curso",
+    ] {
+        assert!(d.iter().any(|l| l == expected), "missing {expected:?} in\n{text}");
+    }
+}
+
+#[test]
+fn detail_without_data_says_sin_lectura_never_an_invented_value() {
+    let d = detail_of(&[ev("s", Kind::Prompt, NOW)], "s", Coverage::Live);
+    assert!(d.contains(&"modelo: sin lectura".to_string()), "{d:?}");
+    assert!(d.contains(&"proyecto: sin proyecto".to_string()));
+    assert!(d.contains(&"herramientas abiertas: 0".to_string()));
+    assert!(detail(&session_rows(&[]), "nope", NOW, Coverage::Live, 0).is_none());
+}
+
+#[test]
+fn an_ended_session_is_reported_as_observed_ended_not_as_success_or_loss() {
+    let events = vec![ev("s", Kind::Prompt, NOW - 2000), ev("s", Kind::SessionEnd, NOW - 1000)];
+    let d = detail_of(&events, "s", Coverage::Live);
+    assert!(d.contains(&"estado: terminada".to_string()));
+    assert!(d.contains(&"terminada: sí".to_string()));
+    assert!(d.contains(&"motivo: terminó: fin de sesión observado".to_string()), "{d:?}");
+}
+
+#[test]
+fn an_error_is_reported_as_a_failure() {
+    let d = detail_of(&[ev("s", Kind::Error, NOW - 1000)], "s", Coverage::Live);
+    assert!(d.contains(&"motivo: falló: error observado".to_string()), "{d:?}");
+}
+
+#[test]
+fn a_finished_turn_is_reported_as_completed_and_observed() {
+    let events = vec![ev("s", Kind::Prompt, NOW - 2000), ev("s", Kind::TurnEnd, NOW - 1000)];
+    let d = detail_of(&events, "s", Coverage::Live);
+    assert!(d.contains(&"motivo: turno completado (observado)".to_string()), "{d:?}");
+}
+
+#[test]
+fn a_lost_observation_is_its_own_reason_and_never_an_ending() {
+    let d = detail_of(&[ev("s", Kind::Prompt, NOW - 1000)], "s", Coverage::Incomplete);
+    assert!(d.contains(&"observación: no en vivo, datos posiblemente incompletos".to_string()), "{d:?}");
+    assert!(d.contains(&"motivo: observación perdida: no se puede confirmar si sigue activa".to_string()), "{d:?}");
+    assert!(!d.iter().any(|l| l.contains("terminó")));
+    // What was observed before the loss stays what it was.
+    let ended = detail_of(&[ev("s", Kind::SessionEnd, NOW - 1000)], "s", Coverage::Incomplete);
+    assert!(ended.contains(&"motivo: terminó: fin de sesión observado".to_string()));
+    assert!(ended.contains(&"observación: no en vivo, datos posiblemente incompletos".to_string()));
+}
+
+#[test]
+fn a_working_session_silent_past_the_window_is_not_called_running() {
+    let events = vec![ev("s", Kind::Prompt, NOW - LIVE_WINDOW_MS - 1)];
+    let d = detail_of(&events, "s", Coverage::Live);
+    assert!(d.contains(&"motivo: sin actividad reciente: no se sabe si terminó".to_string()), "{d:?}");
+}
+
+#[test]
+fn local_clock_applies_the_utc_offset() {
+    assert_eq!(local(0, 0), "1970-01-01 00:00:00");
+    assert_eq!(local(0, -180), "1970-01-01 00:00:00", "never below the epoch");
+    assert_eq!(local(86_400_000, -180), "1970-01-01 21:00:00");
+    assert_eq!(local(0, 120), "1970-01-01 02:00:00");
+}
