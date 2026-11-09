@@ -95,3 +95,48 @@ fn second_instance_exits_3_and_guard_is_released_by_the_os() {
     };
     assert!(second.0.try_wait().unwrap().is_none());
 }
+
+const APP: &str = env!("CARGO_BIN_EXE_agent-radar");
+
+/// Like `run`, but for the packaged app's `--observer` entry (same exe, no desktop start).
+fn run_app(args: &[&str]) -> (i32, String, String) {
+    let mut child = Command::new(APP).arg("--observer").args(args).stdin(Stdio::null())
+        .stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+    let started = Instant::now();
+    while child.try_wait().unwrap().is_none() {
+        if started.elapsed() >= Duration::from_secs(10) {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("app --observer did not exit");
+        }
+        sleep(Duration::from_millis(20));
+    }
+    let output = child.wait_with_output().unwrap();
+    (output.status.code().unwrap(), String::from_utf8(output.stdout).unwrap(), String::from_utf8(output.stderr).unwrap())
+}
+
+// Usage and runtime errors all exit before any guard, port or real root is touched.
+#[test]
+fn app_observer_flag_shares_exit_codes_and_messages() {
+    let root = Root::new(true);
+    let value = root.0.to_str().unwrap();
+    for args in [vec![], vec!["--bogus"], vec!["--data-root"], vec!["--data-root", value, "--data-root", value]] {
+        assert_eq!(run_app(&args), (2, String::new(), USAGE.to_owned()), "{args:?}");
+    }
+    assert_eq!(run_app(&["--data-root", "relative"]),
+        (2, String::new(), "aether-observer: data root must be absolute\n".to_owned()));
+    let missing = Root::new(false);
+    assert_eq!(run_app(&["--data-root", missing.0.to_str().unwrap()]),
+        (1, String::new(), "aether-observer: cannot open the observer data root\n".to_owned()));
+    assert!(!missing.0.exists());
+}
+
+// Structural: the two same-exe branches come before any desktop initialization.
+#[test]
+fn main_rs_runs_headless_branches_before_the_desktop() {
+    let main = include_str!("../src/main.rs");
+    let host = main.find("terminal::HOST_FLAG").expect("terminal host branch");
+    let observer = main.find("OBSERVER_FLAG").expect("observer branch");
+    let desktop = main.find("agent_radar_lib::run()").expect("desktop start");
+    assert!(host < observer && observer < desktop);
+}

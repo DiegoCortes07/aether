@@ -9,6 +9,7 @@ pub(crate) mod capture;
 pub(crate) mod state;
 pub(crate) mod data_root;
 pub(crate) mod ownership;
+pub(crate) mod exe_copy;
 pub(crate) mod startup;
 pub(crate) mod protocol;
 pub(crate) mod api;

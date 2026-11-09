@@ -1011,3 +1011,19 @@ every 10 s (an answer that raced a pushed event is dropped). The age and the 15 
 500 ms interval (`drawObserver`), without asking the backend. `radar://events-reset` calls the UI's local reset only,
 never `clear_events`. The Pi live panel (`ui/pi-sessions.js`) reads the same command and event and, in client mode,
 says "En modo cliente no hay eventos Pi en vivo; solo se muestran los completados." (D7).
+
+## Same-exe observer entry (T6c5a / D8; S1/S18)
+
+`agent-radar --observer --data-root <absolute root>` runs the headless observer from the packaged executable, with no
+second binary and no installer change. `main.rs` checks the first argument in this order, each branch before any Tauri,
+window, tray or collector start: `--terminal-host` → `--observer` (`agent_radar_lib::OBSERVER_FLAG`) → desktop `run()`.
+The remaining arguments go unconverted (`OsString`) to `observer::cli::main`, the same code as `aether-observer`: same
+parsing, messages (still prefixed `aether-observer:`) and exit codes (0 stopped, 1 runtime, 2 usage, 3 already running).
+Release builds use the Windows GUI subsystem, so the messages are only visible from a debug build or a redirected launch.
+
+`observer::exe_copy::ensure_copy(exe, data_root)` copies the running exe to
+`<data_root>\bin\agent-radar-observer-<hash>.exe` once per build (an existing copy of the right length is never rewritten; a truncated one is replaced through a unique temp file and rename, and a wrong file that cannot be replaced is an error) and returns that
+path, so updates are not blocked by a running observer. `<hash>` is 12 hex digits of FNV-1a over exe size and modified
+time, the same identity as the terminal host's `host_copy_name` minus its protocol version; both must keep agreeing on
+"one copy per build". Cleanup: other `agent-radar-observer-*.exe` files are removed after the copy; a copy still running
+stays locked and is skipped silently. `agent-radar-host-*` copies are never touched. Nothing launches the copy yet (T6c5b).

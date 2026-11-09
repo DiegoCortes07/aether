@@ -652,7 +652,10 @@ fn collector_address(state: tauri::State<AppState>) -> String {
     state.collector_addr.clone()
 }
 
-/// Entry of the standalone `aether-observer` binary; returns its process exit code.
+/// First argument that makes the packaged executable run the headless observer instead of the desktop.
+pub const OBSERVER_FLAG: &str = "--observer";
+
+/// Entry of the headless observer (`aether-observer` binary and `agent-radar --observer`); returns its process exit code.
 #[cfg(windows)]
 pub fn run_observer(args: &[std::ffi::OsString]) -> i32 {
     observer::cli::main(args)
