@@ -174,8 +174,8 @@ pub(crate) fn start_usage_mirror(
     super::mirror::UsageMirror::start(super::cli::label(root), sink, store, on_status, on_facts)
 }
 
-/// Client mode Claude status rule. The observer reports only the status line half (its OAuth poller
-/// is off, so its `oauth` is always `None`); the desktop's own OAuth poller owns the `oauth` half.
+/// Client mode Claude status rule. The desktop uses only the observer's status line half (the observer
+/// also polls OAuth since S21, but its `oauth` is ignored here); the desktop's own OAuth poller owns the `oauth` half.
 /// The observer's `state` and `last_received_ms` replace the local ones only when its report is not
 /// older than the local one (`observed.last_received_ms >= local.last_received_ms`, `None` oldest,
 /// both `None` applies); otherwise the local pair stays, so a fresher local OAuth success is never

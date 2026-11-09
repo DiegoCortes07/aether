@@ -3,15 +3,17 @@
 //! Composes only `capture::start`, one shared `EventStore`/`UsageStore` and `Memory`. The
 //! observation sink stores each event, notes it for Gentle origin routing and calls
 //! `Memory::observe`. There is no Tauri emit, notifier, away log, monitor, verification
-//! scheduler, Jarvis/AETHER/Backend or provider credential read (decision D6).
+//! scheduler or Jarvis/AETHER/Backend (decision D6).
 //!
 //! Workers: collector, Claude transcript tailer, Pi watcher, AGY and Codex watchers, and the
 //! digest feed (when Memory opened). The feed gets `feed_sources` built from the configured roots,
 //! with OpenCode stubbed, so it reads only those local roots and never starts a provider CLI.
-//! `capture::Inputs::offline = true` is the existing switch that leaves out the OpenCode watcher
-//! (CLI poller) and the AGY, Codex and Claude OAuth usage pollers (credentials/network);
-//! `opencode_usage` is disabled by its own constant and the DeepSeek reader lives in `Backend`.
-//! No monitor ticker is started.
+//! `capture::Inputs::offline = true` leaves out the OpenCode watcher (CLI poller). The AGY, Codex
+//! and Claude OAuth usage pollers (credentials/network) are started apart, through
+//! `capture::start_usage`, when `Config::usage_pollers` holds: the observer is what the TUI mirrors,
+//! so it reads the quotas (S21; `Config::desktop` turns them on, tests leave them off). An OAuth
+//! outcome folds into the Claude status the `Usage` reply carries. `opencode_usage` is disabled by its
+//! own constant and the DeepSeek reader lives in `Backend`. No monitor ticker is started.
 use super::api::{HostFacts, HostStatus};
 use super::capture::{self, Callbacks, Capture, Inputs, Roots};
 use crate::agent_feed::{pi::PiSource, worker::NativeSources};
@@ -21,7 +23,7 @@ use super::data_root::DataRoot;
 use crate::claude_origin::{ClaudeOrigin, GentleSessions, DEFAULT_HOLD_MS};
 use crate::persistence::Memory;
 use crate::store::EventStore;
-use crate::usage::{ClaudeUsageStatus, UsageStore};
+use crate::usage::{ClaudeUsageStatus, OauthStatus, UsageStore};
 use crate::{agy_watcher, codex_watcher, collector, pi_watcher, tailer};
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -34,6 +36,8 @@ pub(crate) struct Config {
     pub addr: String,
     pub roots: Roots,
     pub capture_text: bool,
+    /// Start the AGY, Codex and Claude OAuth usage pollers (they read provider credentials and call the network).
+    pub usage_pollers: bool,
 }
 
 impl Config {
@@ -46,6 +50,7 @@ impl Config {
                 codex: codex_watcher::default_roots(), pi: pi_watcher::default_roots(),
             },
             capture_text: true,
+            usage_pollers: true,
         }
     }
 }
@@ -58,6 +63,15 @@ pub(crate) struct Headless {
     claude_status: Arc<Mutex<Option<ClaudeUsageStatus>>>,
     memory: Option<Arc<Memory>>,
     capture: Capture,
+    usage_workers: capture::UsageWorkers,
+}
+
+/// An OAuth poll outcome folded into the Claude status slot, as the desktop adapter does (`with_oauth`).
+pub(crate) fn oauth_sink(slot: Arc<Mutex<Option<ClaudeUsageStatus>>>) -> Arc<dyn Fn(OauthStatus) + Send + Sync> {
+    Arc::new(move |oauth| {
+        let mut slot = slot.lock().unwrap_or_else(PoisonError::into_inner);
+        *slot = Some(slot.clone().unwrap_or_default().with_oauth(oauth, collector::now_ms()));
+    })
 }
 
 /// Feed sources over the configured roots only. `NativeSources::with_stores` stubs OpenCode with a
@@ -90,10 +104,12 @@ impl Headless {
         }));
         let origin = ClaudeOrigin::new(Arc::new(move |cwd: &str| gentle.is_live(cwd, collector::now_ms())), DEFAULT_HOLD_MS);
         let feed = feed_sources(&config.roots);
+        let usage_sink = super::usage_sink(usage.clone(), Arc::new(|_| {}));
+        let oauth = oauth_sink(claude_status.clone());
         let capture = capture::start_with_feed(
             Inputs {
                 addr: config.addr, roots: config.roots, offline: true, sink,
-                usage: super::usage_sink(usage.clone(), Arc::new(|_| {})),
+                usage: usage_sink.clone(),
                 capture_text: capture_text.clone(), origin, memory: memory.clone(), ticker: None,
                 #[cfg(test)] on_start: Arc::new(|| {}),
             },
@@ -103,7 +119,9 @@ impl Headless {
             },
             Some(feed),
         )?;
-        Ok(Self { events, usage, capture_text, claude_status, memory, capture })
+        // After the bind: a bind error starts no poller either.
+        let usage_workers = capture::start_usage(!config.usage_pollers, usage_sink, oauth);
+        Ok(Self { events, usage, capture_text, claude_status, memory, capture, usage_workers })
     }
 
     pub fn events(&self) -> &EventStore { &self.events }
@@ -124,14 +142,16 @@ impl Headless {
     /// Desktop exit order: signal collector, readers, native workers; then join them; then the
     /// stores and Memory are dropped. The caller drops the ownership guard afterwards.
     pub fn stop(self) {
-        let Self { events, usage, capture_text, claude_status, memory, capture } = self;
+        let Self { events, usage, capture_text, claude_status, memory, capture, usage_workers } = self;
         let Capture { collector, tailer, pi, mut native, readers } = capture;
         collector.stop();
         for reader in &readers { reader.stop(); }
         native.stop();
+        usage_workers.stop();
         let _ = collector.join();
         for reader in readers { let _ = reader.join(); }
         native.join();
+        usage_workers.join();
         drop((tailer, pi, native, events, usage, capture_text, claude_status, memory));
     }
 }

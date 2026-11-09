@@ -30,6 +30,8 @@ pub(crate) fn config(base: &std::path::Path, capture_text: bool) -> Config {
         addr: "127.0.0.1:0".into(),
         roots: Roots { claude: dir("claude"), agy: vec![dir("agy")], codex: vec![dir("codex")], pi: vec![dir("pi")] },
         capture_text,
+        // Never the real credentialed/network pollers in tests.
+        usage_pollers: false,
     }
 }
 
@@ -98,12 +100,45 @@ fn composition_has_no_verification_notifier_backend_or_credentialed_pollers() {
     let root = DataRoot::new(base.to_path_buf()).unwrap();
     let headless = Headless::start(&root, config(&base, true)).unwrap();
     // Exhaustive: a new field (scheduler, notifier, backend, ...) must be added here on purpose.
-    let Headless { events: _, usage: _, capture_text: _, claude_status: _, memory, capture } = &headless;
+    let Headless { events: _, usage: _, capture_text: _, claude_status: _, memory, capture, usage_workers } = &headless;
     let native = &capture.native;
     assert!(native.feed.is_some() && memory.is_some(), "digest feed persists local observations");
     assert!(native.oauth.is_none() && native.codex_usage.is_none() && native.ticker.is_none());
     assert_eq!(native.handles.len(), 2, "offline starts AGY and Codex watchers only");
+    assert!(usage_workers.is_empty(), "usage_pollers off starts no quota poller");
     stop_bounded(headless);
+}
+
+/// S21: the observer the TUI mirrors is the one that reads the quotas, so the real launch turns them on.
+#[test]
+fn the_desktop_config_runs_the_usage_pollers() {
+    assert!(Config::desktop().usage_pollers);
+}
+
+/// The pollers are started apart from the capture (which stays `offline`, so no OpenCode CLI) and gated
+/// only by `usage_pollers`.
+#[test]
+fn start_gates_the_usage_pollers_by_the_config_flag_only() {
+    let source = include_str!("../headless.rs");
+    assert_eq!(source.matches("capture::start_usage(").count(), 1);
+    assert!(source.contains("capture::start_usage(!config.usage_pollers,"));
+    assert!(source.contains("offline: true"), "capture keeps leaving out the OpenCode CLI watcher");
+}
+
+/// An OAuth poll outcome folds into the status the `Usage` reply carries, like the desktop adapter.
+#[test]
+fn an_oauth_outcome_folds_into_the_claude_status_slot() {
+    use crate::usage::{ClaudeUsageState, OauthState, OauthStatus};
+    let slot: Arc<Mutex<Option<ClaudeUsageStatus>>> = Arc::default();
+    let sink = oauth_sink(slot.clone());
+    sink(OauthStatus { state: OauthState::TokenExpired, retry_in_mins: None });
+    let waiting = slot.lock().unwrap().clone().unwrap();
+    assert_eq!(waiting.state, ClaudeUsageState::WaitingForStatusline);
+    assert_eq!(waiting.oauth.map(|o| o.state), Some(OauthState::TokenExpired));
+    sink(OauthStatus { state: OauthState::Ok, retry_in_mins: None });
+    let ok = slot.lock().unwrap().clone().unwrap();
+    assert_eq!(ok.state, ClaudeUsageState::Available);
+    assert!(ok.last_received_ms.is_some());
 }
 
 #[test]
