@@ -12,34 +12,61 @@ fn panels(w: u16, h: u16) -> Panels {
 }
 
 #[test]
-fn wide_120x40_is_a_radar_band_over_detail_45_and_aether_55() {
+fn wide_120x40_is_a_radar_and_quota_band_over_detail_45_and_aether_55() {
     let p = panels(120, 40);
-    assert_eq!(p.hud, Rect::new(0, 0, 120, 2));
-    assert_eq!(p.radar, Rect::new(0, 2, 120, 16));
+    assert_eq!(p.hud, Rect::new(0, 0, 120, 1));
+    assert_eq!(p.radar, Rect::new(0, 1, 82, 17));
+    assert_eq!(p.quota, Rect::new(82, 1, 38, 17));
     assert_eq!(p.detail, Rect::new(0, 18, 54, 21));
     assert_eq!(p.aether, Rect::new(54, 18, 66, 21));
     assert_eq!(p.input, Rect::new(0, 39, 120, 1));
 }
 
 #[test]
-fn stacked_80x40_is_three_rows_with_the_remainder_in_the_detail() {
+fn stacked_80x40_is_radar_quota_detail_aether_with_the_remainder_in_the_detail() {
     let p = panels(80, 40);
-    assert_eq!(p.hud, Rect::new(0, 0, 80, 2));
-    assert_eq!(p.radar, Rect::new(0, 2, 80, 12));
-    assert_eq!(p.detail, Rect::new(0, 14, 80, 13));
-    assert_eq!(p.aether, Rect::new(0, 27, 80, 12));
+    assert_eq!(p.hud, Rect::new(0, 0, 80, 1));
+    assert_eq!(p.radar, Rect::new(0, 1, 80, 11));
+    assert_eq!(p.quota, Rect::new(0, 12, 80, 5));
+    assert_eq!(p.detail, Rect::new(0, 17, 80, 11));
+    assert_eq!(p.aether, Rect::new(0, 28, 80, 11));
     assert_eq!(p.input, Rect::new(0, 39, 80, 1));
+    // The remainder rows go to the detail: 80x41 leaves one more.
+    let q = panels(80, 41);
+    assert_eq!((q.radar.height, q.quota.height, q.detail.height, q.aether.height), (11, 5, 12, 11));
+}
+
+#[test]
+fn a_short_stacked_screen_gives_the_quota_a_smaller_band() {
+    // Below 20 body rows the band is a fifth of the body (at least one row): three one-row providers do not fit
+    // there, the panel then shows what fits (the compact rows of quota.rs).
+    assert_eq!(panels(80, 21).quota.height, 3);
+    assert_eq!(panels(80, 12).quota.height, 2);
+    assert_eq!(panels(80, 6).quota.height, 1);
+    assert_eq!(panels(80, 22).quota.height, 5);
 }
 
 #[test]
 fn breakpoint_is_99_stacked_100_side_by_side() {
     let (a, b) = (panels(99, 30), panels(100, 30));
-    assert_eq!((a.radar.x, a.detail.x, a.aether.x), (0, 0, 0), "stacked share the left edge");
-    assert!(a.radar.y < a.detail.y && a.detail.y < a.aether.y);
-    assert_eq!(b.radar.y, 2, "the radar band is on top");
-    assert_eq!((b.detail.y, b.aether.y), (14, 14), "detail and aether share the row under the band");
+    assert_eq!((a.radar.x, a.quota.x, a.detail.x, a.aether.x), (0, 0, 0, 0), "stacked share the left edge");
+    assert!(a.radar.y < a.quota.y && a.quota.y < a.detail.y && a.detail.y < a.aether.y);
+    assert_eq!(b.radar.y, 1, "the radar and quota band is on top");
+    assert_eq!(b.quota.y, b.radar.y, "quota sits beside the radar");
+    assert!(b.radar.x == 0 && b.radar.x < b.quota.x && b.quota.x == b.radar.width);
+    assert_eq!((b.detail.y, b.aether.y), (b.radar.y + b.radar.height, b.radar.y + b.radar.height), "detail and aether share the row under the band");
     assert!(b.detail.x == 0 && b.detail.x < b.aether.x && b.aether.x == 45);
-    assert_eq!((b.radar.width, b.detail.width, b.aether.width), (100, 45, 55));
+    assert_eq!((b.radar.width, b.quota.width, b.detail.width, b.aether.width), (68, 32, 45, 55));
+}
+
+#[test]
+fn the_wide_radar_keeps_room_for_its_cards_at_every_wide_width() {
+    // The card needs MIN_WIDTH cells inside the border (card.rs); the quota takes 32 %, so 100 columns leave 66.
+    for w in 100..=300u16 {
+        let p = panels(w, 40);
+        assert!(usize::from(p.radar.width - 2) >= crate::tui::card::MIN_WIDTH, "{w}: radar {:?}", p.radar);
+        assert_eq!(p.quota.width, w * 32 / 100, "{w}");
+    }
 }
 
 #[test]
@@ -54,9 +81,10 @@ fn tiny_sizes_use_a_single_notice_area() {
 fn a_shifted_origin_is_respected() {
     let origin = Rect::new(7, 3, 120, 40);
     let Screen::Panels(p) = layout(origin) else { panic!() };
-    assert_eq!(p.hud, Rect::new(7, 3, 120, 2));
+    assert_eq!(p.hud, Rect::new(7, 3, 120, 1));
     assert_eq!(p.input, Rect::new(7, 42, 120, 1));
     assert_eq!(p.radar.x, 7);
+    assert_eq!(p.quota.x + p.quota.width, 127);
     assert_eq!(p.aether.x + p.aether.width, 127);
 }
 
@@ -76,7 +104,7 @@ fn every_size_up_to_300x100_stays_inside_without_overlap_or_empty_rects() {
                 }
                 Screen::Panels(p) => {
                     assert!(w >= MIN_WIDTH && h >= MIN_HEIGHT, "{w}x{h}");
-                    let all = [p.hud, p.radar, p.detail, p.aether, p.input];
+                    let all = [p.hud, p.radar, p.quota, p.detail, p.aether, p.input];
                     for (i, r) in all.iter().enumerate() {
                         assert!(r.width > 0 && r.height > 0, "{w}x{h} empty {r:?}");
                         assert!(r.x + r.width <= w && r.y + r.height <= h, "{w}x{h} outside {r:?}");

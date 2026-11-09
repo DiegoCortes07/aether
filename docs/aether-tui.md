@@ -1215,10 +1215,10 @@ Enter on blank text sends nothing. After a send the input is cleared and focus s
 A command ends command mode (the next Enter is a plain submit). Esc keeps a plain draft for later;
 `:` parks the draft, starts an empty command and Esc/Enter bring the draft back, dropping the command.
 
-**Layout (S15).** HUD is one row at the top and the input one row at the bottom in every layout.
-Width ≥ 100 (T15b, S21, S22): the radar is a full-width top band (9/20 of the body rows) with the detail (left, `width * 45 / 100`) and the AETHER panel (right, the rest: 55 %) side by side below it.
-Width < 100: radar, detail, AETHER stacked, full width; the body height is split in three and the
-remainder rows go to the detail (the middle panel). The Hilo panel is gone (S22). Below 20 columns or 6 rows one «terminal demasiado pequeño» area
+**Layout (S15, S23).** HUD is one row at the top and the input one row at the bottom in every layout.
+Width ≥ 100 (T15b, T17a, S21–S23): a top band (9/20 of the body rows) holds the radar (left) and the `⚡ Cuotas` panel (right, `width * 32 / 100`), with the detail (left, `width * 45 / 100`) and the AETHER panel (right, the rest: 55 %) side by side below it.
+Width < 100: radar, quota band, detail, AETHER stacked, full width; the quota band is 5 rows from 20 body rows (else a fifth of the body, at least 1), the rest is split in three and the
+remainder rows go to the detail (the third panel). The Hilo panel is gone (S22). Below 20 columns or 6 rows one «terminal demasiado pequeño» area
 replaces everything. Rects never overlap or leave the area, for every size (swept 1×1 to 300×100).
 
 **Paste decision.** Bracketed paste is **not** enabled in the guard: crossterm's Windows console
@@ -1291,49 +1291,60 @@ mirrors' own: one poll or query in flight (≤ 3 × 500 ms) plus one 50 ms slice
 Unverified: a real launch from the terminal (a valid root binds 127.0.0.1:47821 and captures real sessions) and the
 interactive console; both need the user's manual run.
 
-## HUD from real data (T8b; S4, S13)
+## HUD from real data (T8b, T17a; S4, S13, S23)
 
-The HUD has **two rows** (`layout::HUD_ROWS`; the body keeps three rows at the 20×6 minimum, so the 1×1..300×100 sweep
-still tiles exactly). `tui/hud.rs` is pure text:
+The HUD has **one row** (`layout::HUD_ROWS = 1`, was two until T17a). `tui/hud.rs` is pure text: `AETHER — <observer word>`
+(the T8a mapping, unfitted; the terminal clips it), followed by the stale-build warning when the joined observer runs another
+build (S22; the row turns Yellow). Row text and warning are byte-identical to before; the usage strip that was row 2 moved to
+the quota panel (next section). One row also frees a line of the body: at the 20×6 minimum the body is 4 rows, one for each of
+four stacked panels, so the 1×1..300×100 sweep still tiles exactly.
 
-1. `AETHER — <observer word>` (the T8a mapping, unfitted; the terminal clips it).
-2. The usage strip, a port of the desktop header strip (`usageStrip`, `ui/app.js:1454-1500`) over `QUOTA_AGENTS`
-   (`ui/app.js:13`): Claude, Codex, Antigravity.
+`HudModel` still carries the quota panel's data (`HudModel::quota`): the 250 ms tick compares whole models with the one on screen
+and redraws only on change (so the reset countdown refreshes once per minute). `Session::hud()` reads only `status()`, the
+(few-entry) usage store and the Claude slot, never the event store. Tests read a `#[cfg(test)]` `segments` field (one plain
+summary per provider) so the session tests keep a text view of the model.
 
-Each window is one segment: `<label> <percent>%` plus ` (reinicia en <time>)` while the reset is in the future; the agent
-name leads its first window. Examples (width ≥ 95):
+**Staleness.** The desktop has **no age rule for `PlanUsage`**: `STALE_MS` (`ui/app.js:24`) is for sessions. Its only marker is
+an expired window (`resetsAt <= now`), shown by the quota panel as «reiniciado». Whether the observer still vouches for the data
+is the HUD row (`Sin confirmar`, `Conexión perdida`…); no extra age rule is invented.
 
-```
-AETHER — Observador conectado
-Claude 5h 42% (reinicia en 2h 05m) · Sem 13% (reinicia en 3d 4h) · Codex sin lectura · Antigravity sin lectura
-Claude sin lectura (Esperando la línea de estado) · Codex sin lectura · Antigravity sin lectura
-```
+**Never shown, and why.** No invented numbers or bars (S13). Codex and Antigravity read «sin lectura» because the terminal runs
+**no local usage producers** (L128) and the observer's `Usage` carries only what it has; OpenCode is not a quota agent.
+**DeepSeek balance is not shown at all** (as on the desktop without data): it needs a secret key and a network call.
 
-Rules copied from the desktop: percent = `Math.round(usedPercent)` (halves up, no clamping; the strip prints the raw
-rounded value); window label `winLabel`/`stripLabel` (`ui/app.js:1262-1275`, `1449-1452`: `5h`, `Sem` for 10080 min, `Nd`,
-`Nm`, else the label; the regex group clean-up is done word by word); countdown `fmtIn` (`ui/app.js:1176-1182`: `Nm`,
-`Hh MMm` under 48 h, `Dd Hh`); an agent with no windows is absent (`has`, `ui/app.js:1461`). Claude without windows says
-why in the desktop's copy (`usageCards`, `ui/app.js:1427-1433`): waiting → the OAuth hint (`claudeOauthHint`,
-`ui/app.js:1385-1401`, only while waiting) or «Esperando la línea de estado»; connected without limits → «No se informaron
-límites de cuota»; otherwise «Esperando a Claude…». The observer's own `oauth` is always empty (its poller is off), so in
-practice only the status-line states appear.
+## Quota panel (T17a; S23, S13)
 
-**Staleness.** The desktop has **no age rule for `PlanUsage`**: `STALE_MS` (`ui/app.js:24`) is for sessions. Its only marker
-is an expired window (`resetsAt <= now`): the percent becomes `—` (`ui/app.js:1431-1432`), and so it does here. Whether the
-observer still vouches for the data is row 1 (`Sin confirmar`, `Conexión perdida`…); no extra age rule is invented.
+`⚡ Cuotas` is its own rounded box (`tui/quota.rs`), one block per provider (Claude, Codex, Antigravity, the HUD's order and the
+desktop's `QUOTA_AGENTS`, `ui/app.js:13`) with one battery per window. It mirrors the desktop's `usageRow`
+(`ui/app.js:1278-1305`) and `usageCards` (`:1403-1445`):
 
-**Width.** Segments that do not fit are dropped whole from the end and ` …` closes the line (the marker itself must fit;
-with no room only `…`, with width 0 nothing). A number is never cut. The HUD never wraps.
+| Rule | Desktop | Terminal |
+|---|---|---|
+| Fill | the bar is the **used** percent, clamped 0–100 (`:1280-1286`) | `▕████░░░░░░▏`, 10 cells, `(used% × cells + 50) / 100` of the rounded percent; clamped |
+| Number | `Math.round(used)` and `100 − round` «restante» (`:1287`, `:1295`) | «58% restante» (halves up like `Math.round`) |
+| Colour | `pct >= 90` red, `>= 70` amber, else the brand hue (`:1282`, `ui/app.css:304-305`) | fill and text brand → amber (`theme::AMBER`) → red (`theme::RED`, bold) |
+| Expired window | `resetsAt <= now`: 0 %, «reiniciado» (`:1279-1280`, `:1295`) | empty bar and «reiniciado», no reset text |
+| Reset | `reinicia en <fmtIn>` while in the future (`:1292`, `fmtIn` `:1176-1182`) | same text after the percentage, `· reinicia en 2h 05m` |
+| Label | `winLabel` / `stripLabel` (`:1262-1275`, `:1449-1452`) | `5h`, `Sem` (10 080 min), `Nd`, `Nm`, else the label; words cleaned like the regexes |
+| No windows | `usageCards` copy (`:1427-1433`) | «sin lectura» (S13) and, for Claude, the reason on the next row: OAuth hint (`claudeOauthHint`, `:1385-1401`, only while waiting) or «Esperando la línea de estado» / «No se informaron límites de cuota» / «Esperando a Claude…» |
 
-**Never shown, and why.** No bars, gauges or invented numbers (S13): every digit comes from a `PlanUsage` field or the Claude
-status (tested by a property over random inputs, plus a bar-character blacklist). Codex and Antigravity read «sin lectura»
-because the terminal runs **no local usage producers** (L128) and the observer's `Usage` carries only what it has;
-OpenCode is not a quota agent. **DeepSeek balance is not shown at all** (as on the desktop without data): it needs a secret
-key and a network call, out of T8.
+A window without a finite percent reads «sin lectura» with no bar; an agent with an empty window list counts as absent. The
+plan name (`PlanUsage::plan`) follows the provider name when the usage carries one. Every digit comes from a `PlanUsage` field or the
+Claude status (property tests over random inputs); a provider without a reading never gets a bar.
 
-**Wiring.** `Session::hud()` reads only `status()`, the (few-entry) usage store and the Claude slot, never the event store.
-The 250 ms tick compares the width-independent `HudModel` (word + segments) with the one on screen and redraws only on change,
-so the countdown refreshes once per minute; fitting happens at draw time with the real width.
+**Layout.** Wide (≥ 100 columns): the top band is split, radar on the left and `⚡ Cuotas` on the right (`width × 32 / 100`: 32 cells at
+100 columns, 38 at 120), so the radar keeps 66 inner cells at 100 columns, above `card::MIN_WIDTH` (40); the detail and AETHER stay
+under it. Stacked (< 100): radar, quota, detail, AETHER top to bottom; the quota band is 5 rows (borders + one compact row per
+provider) from 20 body rows, below that a fifth of the body (at least one row, in which case it shows what fits, Claude first).
+Because the radar shares the stacked height with a fourth panel, at 80×40 it has 9 inner rows (the first project card; further
+projects are a selection away).
+
+**Narrow panels.** Each battery is exactly one row, never wrapped. When it does not fit: (1) the bar shrinks from 10 to 3 cells
+with the reset text kept; (2) the reset text is dropped and the bar grows back; (3) the bar is dropped (label and «N% restante»);
+(4) the text is cut with `…`. Labels are held to 8 cells. When the panel is too short for the full layout (a header and a row per
+window, with a blank row between providers when there is room), each provider becomes one compact row, `✳ Claude 5h ▕████░░░░░░▏ 58%  Sem ▕█░░░░░░░░░▏ 88%`: the
+bars shrink first, then whole trailing windows are dropped behind ` …`. An expired window reads `—` there (the strip's own
+symbol, `ui/app.js:1495`).
 
 ## Radar, selection and detail (T8c, T16b; S4, S13, S14, S22)
 
@@ -1518,8 +1529,8 @@ local usage producers); what is absent reads «sin lectura».
 
 | Area | Shows | Source |
 |---|---|---|
-| HUD row 1 | `AETHER — <observer word>` (Observador conectado, Conexión perdida, …) | mirror status, same words as the desktop badge |
-| HUD row 2 | Claude 5h / Sem percentages with reset countdown; Codex and Antigravity «sin lectura» | observer usage store (Claude only; no local producers) |
+| HUD (one row) | `AETHER — <observer word>` (Observador conectado, Conexión perdida, …) | mirror status, same words as the desktop badge |
+| ⚡ Cuotas | one box, one battery per window («58% restante», reset countdown) for Claude, Codex, Antigravity; «sin lectura» when absent (T17a) | observer usage store (no local producers) |
 | Radar | live sessions grouped under their project (collapsible tree, S20), each with its state word, sub-agents under their parent, «datos posiblemente incompletos…» when the mirror is not live | `assistant::session_rows` over mirrored events |
 | Detalle | agent, project, model, times, state, open tools, observation and reason, then the last message of the selected agent or sub-agent (S22) | mirrored events |
 | ✦ AETHER | an empty bordered panel, «sin lectura» (T16c fills it) | nothing |

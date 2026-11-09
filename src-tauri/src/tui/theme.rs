@@ -37,6 +37,9 @@ pub(super) const SELECTED_BG: Color = Color::Rgb(30, 38, 52);
 pub(super) const TIME: Color = Color::DarkGray;
 /// The provider `auto` has no brand.
 pub(super) const NEUTRAL: Color = Color::Gray;
+/// Quota levels (the desktop's dark `--amber` and `--red`, ui/app.css): 70 % and 90 % used.
+pub(super) const AMBER: Color = Color::Rgb(240, 180, 76);
+pub(super) const RED: Color = Color::Rgb(255, 138, 128);
 
 const GENTLE_SHELL: &str = "gentle-shell";
 

@@ -19,6 +19,7 @@ mod keys;
 mod last;
 mod layout;
 mod provider;
+mod quota;
 mod radar;
 mod sprite;
 mod theme;
@@ -50,6 +51,7 @@ use guard::{Console, Guard};
 use keys::{Action, Focus, Modal, State};
 use provider::Picker;
 use hud::HudModel;
+use quota::Quota;
 use layout::{layout, Screen};
 use radar::{Coverage, Selection};
 
@@ -499,7 +501,7 @@ fn render_board(frame: &mut Frame, state: &State, hud: Option<&HudModel>, conten
     render_board_with(frame, state, hud, content, &Picker::default());
 }
 
-/// `hud` is the observer word and usage strip; `None` (no observer connection) reads «sin lectura» on one row, never an invented state.
+/// `hud` is the observer word and the quota panel data; `None` (no observer connection) reads «sin lectura» on one row, never an invented state.
 /// `content` is the radar and detail text (AETHER has none yet); a panel with nothing to show reads «sin lectura» too.
 #[cfg(test)] // the loop draws through `render_board_chat`
 fn render_board_with(frame: &mut Frame, state: &State, hud: Option<&HudModel>, content: Option<&Content>, picker: &Picker) {
@@ -514,26 +516,36 @@ fn render_board_chat(frame: &mut Frame, state: &State, hud: Option<&HudModel>, c
             frame.render_widget(Paragraph::new("terminal demasiado pequeño").wrap(Wrap { trim: true }), area);
         }
         Screen::Panels(p) => {
-            let lines = match hud {
-                Some(model) => model.lines(p.hud.width),
-                None => vec![format!("AETHER — {SIN_LECTURA}")],
+            let text = match hud {
+                Some(model) => model.line(),
+                None => format!("AETHER — {SIN_LECTURA}"),
             };
-            let rows: Vec<Line> = lines
-                .into_iter()
-                .enumerate()
-                .map(|(i, text)| match i {
-                    // A stale observer (another build) turns the status row Yellow, so the restart hint is noticed.
-                    0 if hud.is_some_and(HudModel::warns) => Line::styled(text, Style::new().fg(ratatui::style::Color::Yellow).add_modifier(Modifier::BOLD)),
-                    0 => Line::styled(text, Style::new().add_modifier(Modifier::BOLD)),
-                    _ => Line::raw(text),
-                })
-                .collect();
-            frame.render_widget(Paragraph::new(rows), p.hud);
+            // A stale observer (another build) turns the status row Yellow, so the restart hint is noticed.
+            let row = if hud.is_some_and(HudModel::warns) {
+                Line::styled(text, Style::new().fg(ratatui::style::Color::Yellow).add_modifier(Modifier::BOLD))
+            } else {
+                Line::styled(text, Style::new().add_modifier(Modifier::BOLD))
+            };
+            frame.render_widget(Paragraph::new(row), p.hud);
             let empty = Content::default();
             let content = content.unwrap_or(&empty);
-            for (title, area) in [("Radar", p.radar), ("Detalle", p.detail), (AETHER_TITLE, p.aether)] {
+            // Without an observer connection every provider reads «sin lectura» (S13), never an invented bar.
+            let no_quota;
+            let quota = match hud {
+                Some(model) => &model.quota,
+                None => {
+                    no_quota = Quota::empty();
+                    &no_quota
+                }
+            };
+            for (title, area) in [("Radar", p.radar), (quota::TITLE, p.quota), ("Detalle", p.detail), (AETHER_TITLE, p.aether)] {
                 let block = theme::block(title);
                 let inner = block.inner(area);
+                if title == quota::TITLE {
+                    let lines = quota.lines(usize::from(inner.width), usize::from(inner.height));
+                    frame.render_widget(Paragraph::new(lines).block(block), area);
+                    continue;
+                }
                 if let (AETHER_TITLE, Some(panel)) = (title, panel) {
                     frame.render_widget(block, area);
                     chat::render(frame, inner, panel);

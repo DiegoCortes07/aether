@@ -106,7 +106,7 @@ fn the_terminal_shows_a_live_observer_then_says_so_when_it_goes_away() {
         let mut board = Board::default();
         wait_until("events and usage", || {
             board.sync(Some(session.mirror(board.key())), crate::collector::now_ms());
-            board.content().is_some_and(|c| c.radar.len() == 5) && session.hud().segments.len() > 1 && session.hud().segments[0].contains("42%")
+            board.content().is_some_and(|c| c.radar.len() == 5) && session.hud().segments.len() > 1 && session.hud().segments[0].contains("58%")
         });
         let live = timings.elapsed();
 
@@ -114,18 +114,15 @@ fn the_terminal_shows_a_live_observer_then_says_so_when_it_goes_away() {
             let text = draw(&session, &mut board, w, h);
             let rows: Vec<&str> = text.lines().collect();
             assert_eq!(rows[0].trim_end(), "AETHER — Observador conectado", "{text}");
-            assert!(rows[1].starts_with("Claude 5h 42% (reinicia en "), "{text}");
-            assert!(rows[1].contains(" · Sem 17% (reinicia en "), "{text}");
-            // Below the HUD only the empty AETHER panel reads «sin lectura» (S22); the Codex/Antigravity HUD segments add theirs when they fit.
-            let below_hud = rows[2..].join("\n");
-            assert!(text.contains("✦ AETHER") && !text.contains("Hilo"), "{text}");
-            assert_eq!(below_hud.matches(SIN_LECTURA).count(), 1, "{text}");
+            // The quota panel (S23): Claude's two windows are batteries with what is left (42 % and 17 % used); Codex and
+            // Antigravity have no reading and say so. With the empty AETHER panel that is three «sin lectura» on screen.
+            assert!(text.contains("Cuotas") && text.contains("✳ Claude") && text.contains("✦ AETHER") && !text.contains("Hilo"), "{text}");
+            assert!(text.contains("5h") && text.contains("58%") && text.contains("Sem") && text.contains("83%"), "{text}");
             if w >= 100 {
-                assert!(rows[1].contains("Codex sin lectura · Antigravity sin lectura"), "{text}");
-                assert_eq!(text.matches(SIN_LECTURA).count(), 3, "{text}");
-            } else {
-                assert_eq!(text.matches(SIN_LECTURA).count(), 1, "{text}");
+                assert!(text.contains("58% restante") && text.contains("83% restante"), "the wide panel has a row per window\n{text}");
             }
+            assert!(text.contains("▕") && text.contains("█"), "{text}");
+            assert_eq!(text.matches(SIN_LECTURA).count(), 3, "{text}");
             // Radar: projects newest-activity first, each with its sessions, the sub-agent under its parent, states from session_rows.
             for line in ["▼ alpha (1 activo · 1 en reposo)", ">   ✳ claude · ○ en reposo", "    └ ✳ subagente · ● trabaj", "▼ beta (1 activo)", "    ✳ claude · ✕ con error"] {
                 assert!(text.contains(line), "{line}\n{text}");
@@ -166,9 +163,11 @@ fn the_terminal_shows_a_live_observer_then_says_so_when_it_goes_away() {
             let text = draw(&session, &mut board, w, h);
             let rows: Vec<&str> = text.lines().collect();
             assert_eq!(rows[0].trim_end(), "AETHER — Conexión perdida", "{text}");
-            assert!(rows[3].contains("datos posiblemente incompletos"), "{text}");
-            assert!(text.contains("✳ claude · ○ en reposo") && text.contains("✳ claude · ✕ con error") && text.contains("▼ beta (1 activo)"), "the last known rows stay\n{text}");
-            assert!(rows[1].starts_with("Claude 5h 42%"), "{text}");
+            assert!(rows[2].contains("datos posiblemente incompletos"), "{text}");
+            // The stacked 80-column radar (9 inner rows beside the quota band) shows the first project only; beta is a scroll away.
+            let kept: &[&str] = if w >= 100 { &["✳ claude · ○ en reposo", "✳ claude · ✕ con error", "▼ beta (1 activo)"] } else { &["✳ claude · ○ en reposo", "▼ alpha (1 activo · 1 en reposo)"] };
+            assert!(kept.iter().all(|line| text.contains(line)), "the last known rows stay\n{text}");
+            assert!(text.contains("Cuotas") && text.contains("58%"), "the last quota stays\n{text}");
         }
         eprintln!("e2e timings: live after {live:?}, honest after the observer left {down:?}, total {:?}", timings.elapsed());
 

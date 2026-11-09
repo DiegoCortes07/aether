@@ -51,16 +51,18 @@ fn run(events: Vec<Event>) -> (usize, usize) {
 }
 
 #[test]
-fn wide_frame_shows_hud_three_titled_panels_and_sin_lectura_in_each() {
+fn wide_frame_shows_hud_four_titled_panels_and_sin_lectura_in_each() {
     let text = screen(&drawn(120, 30, &State::default()));
     assert!(text.lines().next().unwrap().starts_with("AETHER — sin lectura"), "{text}");
-    // The radar is a band on top; the detail and the AETHER panel share the row under it (T15b, S21, S22).
+    // The radar and the quota panel are a band on top; the detail and the AETHER panel share the row under it (T15b, T17a, S21-S23).
     let title_row = |at: usize| text.lines().nth(at).unwrap();
-    assert!(title_row(2).contains("Radar"), "{}", title_row(2));
-    for title in ["Detalle", "✦ AETHER"] {
-        assert!(title_row(14).contains(title), "{}", title_row(14));
+    for title in ["Radar", "Cuotas"] {
+        assert!(title_row(1).contains(title), "{}", title_row(1));
     }
-    assert_eq!(text.matches(SIN_LECTURA).count(), 4, "HUD plus one per panel\n{text}");
+    for title in ["Detalle", "✦ AETHER"] {
+        assert!(title_row(13).contains(title), "{}", title_row(13));
+    }
+    assert_eq!(text.matches(SIN_LECTURA).count(), 7, "HUD, one per panel and one per provider of the quota panel\n{text}");
     assert!(text.lines().last().unwrap().contains("q salir"), "{text}");
 }
 
@@ -68,10 +70,11 @@ fn wide_frame_shows_hud_three_titled_panels_and_sin_lectura_in_each() {
 fn stacked_frame_below_100_columns_puts_titles_on_separate_rows() {
     let text = screen(&drawn(80, 40, &State::default()));
     let rows_with = |t: &str| text.lines().enumerate().filter(|(_, l)| l.contains(t)).map(|(i, _)| i).collect::<Vec<_>>();
-    assert_eq!(rows_with("Radar"), [2]);
+    assert_eq!(rows_with("Radar"), [1]);
     assert!(!text.contains("Hilo"), "the thread panel is gone");
-    assert_eq!(rows_with("Detalle"), [14]);
-    assert_eq!(rows_with("✦ AETHER"), [27]);
+    assert_eq!(rows_with("Cuotas"), [12]);
+    assert_eq!(rows_with("Detalle"), [17]);
+    assert_eq!(rows_with("✦ AETHER"), [28]);
 }
 
 #[test]
@@ -229,27 +232,47 @@ mod finish_tests {
 }
 
 #[test]
-fn the_hud_shows_the_observer_word_and_the_panels_stay_sin_lectura() {
+fn the_hud_shows_the_observer_word_and_the_quota_panel_the_providers_without_reading() {
     let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
     let model = hud_model("Observador conectado", &[], None, 0);
     terminal.draw(|f| render(f, &State::default(), Some(&model))).unwrap();
     let text = screen(&terminal);
-    assert!(text.lines().next().unwrap().starts_with("AETHER — Observador conectado"), "{text}");
-    let usage_row = text.lines().nth(1).unwrap();
-    assert!(usage_row.starts_with("Claude sin lectura (Esperando la línea de estado) · Codex sin lectura · Antigravity sin lectura"), "{usage_row}");
-    let below_hud: String = text.lines().skip(2).collect::<Vec<_>>().join("\n");
-    assert_eq!(below_hud.matches(SIN_LECTURA).count(), 3, "one per panel\n{text}");
+    let rows: Vec<&str> = text.lines().collect();
+    assert!(rows[0].starts_with("AETHER — Observador conectado"), "{text}");
+    assert!(!rows[0].contains("Claude"), "the usage strip left the HUD\n{text}");
+    assert!(rows[1].contains("Radar") && rows[1].contains("Cuotas"), "the HUD takes exactly one row\n{text}");
+    // The quota panel: its own box on the right of the radar, one block per provider, Claude with its reason (S13, S23).
+    let panel = text.lines().skip(2).map(|l| l.chars().skip(82).collect::<String>()).collect::<Vec<_>>().join("\n");
+    for line in ["✳ Claude", "(Esperando la línea de estado)", "⬡ Codex", "✦ Antigravity"] {
+        assert!(panel.contains(line), "{line}\n{text}");
+    }
+    assert_eq!(panel.matches(SIN_LECTURA).count(), 3, "one per provider\n{text}");
 }
 
 #[test]
-fn a_narrow_screen_drops_whole_usage_segments_and_never_wraps_the_hud() {
-    let model = hud_model("Observador conectado", &[], None, 0);
-    let mut terminal = Terminal::new(TestBackend::new(60, 20)).unwrap();
+fn the_quota_panel_draws_batteries_that_never_wrap_in_a_narrow_box() {
+    use crate::model::Agent;
+    use crate::usage::{PlanUsage, UsageWindow};
+    let now = 10_000_000;
+    let w = |label: &str, mins: u64, used: f64, resets: u64| UsageWindow { label: label.into(), used_percent: used, window_mins: Some(mins), resets_at: Some(now + resets) };
+    let usage = [PlanUsage { agent: Agent::Claude, plan: None, windows: vec![w("5 hours", 300, 42.4, 125 * 60_000), w("Weekly", 10_080, 95.0, 5_000 * 60_000)], updated_ms: now, source: "t".into() }];
+    let model = hud_model("Observador conectado", &usage, None, now);
+    // 100 columns: the quota box is 32 wide, 30 inside; a battery row is cut down (the reset text goes first), never wrapped.
+    let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
     terminal.draw(|f| render(f, &State::default(), Some(&model))).unwrap();
     let text = screen(&terminal);
-    let row = text.lines().nth(1).unwrap().trim_end();
-    assert_eq!(row, "Claude sin lectura (Esperando la línea de estado) …");
-    assert!(text.lines().nth(2).unwrap().contains("Radar"), "the HUD takes exactly two rows\n{text}");
+    let buf = terminal.backend().buffer();
+    let row = |y: u16| (68..100).map(|x| buf[(x, y)].symbol()).collect::<String>();
+    assert!(row(1).starts_with("╭⚡") && row(1).contains("Cuotas") && row(1).ends_with("╮"), "{}", row(1));
+    assert_eq!(row(2), "│✳ Claude                      │");
+    assert_eq!(row(3), "│ 5h  ▕████░░░░░░▏ 58% restante│");
+    assert_eq!(row(4), "│ Sem ▕██████████▏ 5% restante │");
+    assert!(!text.contains("reinicia en"), "no room for the reset text in 30 cells
+{text}");
+    // The 5 % left of the weekly window is red, the healthy 5h fill wears Claude's brand colour.
+    let fg = |y: u16| (68..100).map(|x| &buf[(x, y)]).find(|c| c.symbol() == "█").unwrap().fg;
+    assert_eq!(fg(3), theme::identity("claude").color);
+    assert_eq!(fg(4), theme::RED);
 }
 
 #[test]
@@ -386,12 +409,13 @@ mod board_tests {
     fn without_data_every_panel_reads_sin_lectura() {
         let board = Board::default();
         let text = drawn_board(&board, 120, 30);
-        let below_hud: String = text.lines().skip(2).collect::<Vec<_>>().join("\n");
-        assert_eq!(below_hud.matches(SIN_LECTURA).count(), 3, "{text}");
+        // Radar, detail and AETHER, plus the three providers of the quota panel.
+        let below_hud: String = text.lines().skip(1).collect::<Vec<_>>().join("\n");
+        assert_eq!(below_hud.matches(SIN_LECTURA).count(), 6, "{text}");
         let mut empty = Board::default();
         empty.sync(Some(feed(vec![], 0, Coverage::Live)), NOW);
-        let below_hud: String = drawn_board(&empty, 120, 30).lines().skip(2).collect::<Vec<_>>().join("\n");
-        assert_eq!(below_hud.matches(SIN_LECTURA).count(), 3);
+        let below_hud: String = drawn_board(&empty, 120, 30).lines().skip(1).collect::<Vec<_>>().join("\n");
+        assert_eq!(below_hud.matches(SIN_LECTURA).count(), 6);
     }
 
     #[test]
