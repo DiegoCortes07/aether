@@ -10,6 +10,10 @@ default-run = "agent-radar"
 name = "agent_radar_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]
 
+[[bin]]
+name = "agent-radar-history"
+path = "src/bin/history.rs"
+
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
 
