@@ -1224,3 +1224,67 @@ backend does not support it (enabling it would fail on Windows), so there is not
 the guard's order is unchanged. `State::paste` is implemented and wired for `Event::Paste` (control
 characters, newlines included, stripped; ignored outside input focus and in the modal), and pasted
 text on Windows already arrives as ordinary key events, typed under the same rules.
+
+## Observer client (T8a; S1/S4, decisions D5 and L128)
+
+`aether-tui` is a **client** of the shared observer, like the desktop in client mode. It may launch the
+observer (D5), but it never captures in-process: no ownership guard is kept, no Memory is opened, there
+is no notifier, verification, away log or fan-out, and no local usage producers. Everything it will show
+arrives through the observer's protocol into local `EventStore` / `UsageStore` slots.
+
+**Data root without Tauri (`tui/root.rs`).** Windows: `SHGetKnownFolderPath(FOLDERID_RoamingAppData, 0, null)`
+(raw FFI like `observer/windows_security.rs`; the returned buffer is freed with `CoTaskMemFree`, also on
+failure) joined with the identifier `dev.diegocortes.agentradar`. Why this equals the desktop's
+`app_data_dir()` byte for byte: in Tauri 2.12.5 it is `dirs::data_dir().join(identifier)` unless
+`appDirectoriesOverride` is configured (`tauri-2.12.5/src/path/desktop.rs:251-256` in the cargo registry), and
+on Windows `dirs::data_dir()` is that same known folder. No canonicalization, case folding or trailing
+separator, because the pipe label hashes the exact spelling. The constant is not trusted: one test reads
+`src-tauri/tauri.conf.json` (`include_str!`) and asserts it equals `identifier`; another asserts no key
+containing `override` exists anywhere in the config and no platform config file (`tauri.windows.conf.json`,
+`tauri.conf.json5`, `Tauri.toml`) exists. Limit: a `TAURI_CONFIG` environment merge at desktop build time
+is not visible to these tests. Failure to resolve prints one fixed line and exits 1.
+
+**Launch or join (`tui/observer.rs`).** `start(root, launcher)` calls the launcher **only** and never
+`startup::decide`: the terminal takes no `observer.lock` and creates no folder. Why: after a failed launch a
+slow observer may still be starting; if the terminal held the lock even briefly, that observer would exit with
+code 3 and nobody would capture (measured by the verifier: 98 orphaned observers in 2460 rounds with `decide`).
+Launch field mapping: `Running` → `launched`; `AlreadyRunning` → `joined`; `Failed(SpawnFailed | ExitedEarly | NotReady)`
+→ `fallback` with that actual reason. In every case the terminal is a client: the mirror `Client` and the
+`UsageMirror` keep polling, so an observer that appears later is picked up, and the HUD shows the reason in fixed
+words meanwhile. The mirrors are the desktop's (`start_mirror`, `start_usage_mirror`) over the plain `event_sink` /
+`usage_sink` into local stores; the Claude status and the observer facts go to local slots; the latest mirror
+`Report` is kept. `Session::snapshot()` (events, usage, Claude status, report and an `ObserverView`) is for
+rendering the panels (T8b/T8c); `Session::status()` returns only the `ObserverView` (report, facts, launch) and is
+what the 250 ms HUD tick reads, so a quiet terminal never clones the event store. The ignored stress
+`a_slow_child_is_never_orphaned_by_the_tui` replays the race.
+
+**Launch wait (choice).** The launch blocks (typically ~250 ms; worst case exe copy + 10 s + one 0.5 s probe).
+It runs in the foreground **before** the alternate screen, after the interactive-terminal check (so piped runs
+and CI never launch anything). Only if it exceeds 500 ms, one fixed line goes to stderr:
+`aether-tui: esperando al observador…`. A background thread with a "Conectando…" first frame was rejected (the
+first frame would depend on a race and a second thread would outlive the setup). A fast launch prints nothing.
+
+**Stop.** `shutdown(session, guard, body)` takes the session by value, runs the body, stops the session (joins both
+workers) and only then restores the terminal; `Drop` does the same during a panic unwind. A test with a fake session
+and terminal pins the order stop → restore and that the session is gone when `shutdown` returns. The bound is the
+mirrors' own: one poll or query in flight (≤ 3 × 500 ms) plus one 50 ms slice plus one callback.
+
+**HUD line.** `AETHER — <word>`: the observer status word, with the fixed words of the desktop badge
+(`observerBadge`, `ui/app.js:2597-2655`), ported over the serialized `ObserverView`; after a failed launch
+` · Motivo: <reason>` is appended. Panels still say «sin lectura» (data rendering is T8b/T8c). The loop wakes every
+250 ms and redraws only if the HUD text changed.
+
+| Source | Word |
+|---|---|
+| mirror `live` / `gap` | Observador conectado / Historial incompleto |
+| `busy` / `unavailable` | Observador ocupado / Sin observador |
+| `rejected` / `disconnected` / `observerError` | Conexión rechazada / Conexión perdida / Error del observador |
+| `notConnected` (or no report yet) | Conectando… |
+| live/gap with last success > 15 s ago | Sin confirmar |
+| ended `stopped` / `panicked` | Observación detenida / Observación caída |
+| launch fallback reason `spawnFailed` / `exitedEarly` / `notReady` | no se pudo lanzar el proceso / el observador terminó al iniciar / el observador no respondió a tiempo |
+| owner fallback / disabled / unguarded (desktop-only modes, ported for parity) | Captura local (sin observador) / Captura local / Captura sin propietario |
+| anything else | Estado desconocido |
+
+Unverified: a real launch from the terminal (a valid root binds 127.0.0.1:47821 and captures real sessions) and the
+interactive console; both need the user's manual run.

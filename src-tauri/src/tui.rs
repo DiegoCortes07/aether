@@ -1,9 +1,14 @@
-//! Standalone AETHER terminal client (T7a/T7b): terminal guard, key state machine, panel layout.
-//! No observer connection and no data yet; without data every panel says «sin lectura».
+//! Standalone AETHER terminal client (T7a/T7b/T8a): terminal guard, key state machine, panel layout and
+//! the observer connection (`observer`: launch-or-join, mirror into local stores, never capture).
+//! The HUD line shows the observer status word; the panels have no data rendering yet and say «sin lectura».
 
 mod guard;
 mod keys;
 mod layout;
+#[cfg(windows)]
+mod observer;
+#[cfg(windows)]
+mod root;
 #[cfg(test)]
 mod tests;
 
@@ -15,6 +20,7 @@ use ratatui::text::Line;
 use ratatui::widgets::{Block, Paragraph, Wrap};
 use ratatui::{Frame, Terminal};
 use std::io::{self, IsTerminal};
+use std::time::Duration;
 
 use guard::{Console, Guard};
 use keys::{Action, Focus, State};
@@ -22,27 +28,40 @@ use layout::{layout, Screen};
 
 const NOT_INTERACTIVE: &str = "aether-tui needs an interactive terminal";
 const RESTORE_FAILED: &str = "aether-tui could not restore the terminal";
+/// How long the loop waits for a key before it checks whether the HUD text changed (status moves without input).
+const TICK: Duration = Duration::from_millis(250);
 
-/// Exit codes: 0 quit by the user, 1 terminal/IO failure or failed terminal restore, 2 not attached to an interactive terminal.
+/// Exit codes: 0 quit by the user, 1 terminal/IO failure, unresolved data root or failed terminal restore, 2 not attached to an interactive terminal.
 pub(crate) fn run() -> i32 {
     if !(io::stdin().is_terminal() && io::stdout().is_terminal()) {
-        // Decided before any terminal state is touched, so tests and CI never hang or get escape codes.
+        // Decided before any terminal state is touched (and before any observer is launched), so tests and CI never hang or get escape codes.
         eprintln!("{NOT_INTERACTIVE}");
         return 2;
     }
-    let guard = match Guard::enter(Console) {
-        Ok(g) => g,
+    // The observer is launched or joined BEFORE the alternate screen (see `observer`), so its notice and any failure land on the normal screen.
+    #[cfg(windows)]
+    let session = match root::data_root() {
+        Ok(root) => observer::with_wait_notice(observer::WAIT_NOTICE_AFTER, || eprintln!("{}", observer::WAIT_NOTICE), || observer::start_real(&root)),
         Err(e) => {
             eprintln!("aether-tui: {e}");
             return 1;
         }
     };
-    let body = || {
+    #[cfg(not(windows))]
+    let session = Detached;
+    let guard = match Guard::enter(Console) {
+        Ok(g) => g,
+        Err(e) => {
+            eprintln!("aether-tui: {e}");
+            return 1; // the session drops here and joins its workers
+        }
+    };
+    let body = |session: &mut Session| {
         let mut terminal = Terminal::new(CrosstermBackend::new(io::stdout()))?;
-        run_loop(&mut terminal, event::read, || {})
+        run_loop(&mut terminal, next_event, || Stop::hud(&*session), || {})
     };
     // The terminal is restored before anything is printed, so messages land on the normal screen.
-    match finish(guard, body) {
+    match shutdown(session, guard, body) {
         Exit::Quit => 0,
         Exit::Failed(e) => {
             eprintln!("aether-tui: {e}");
@@ -53,6 +72,52 @@ pub(crate) fn run() -> i32 {
             1
         }
     }
+}
+
+/// What `shutdown` needs from the observer session.
+trait Stop {
+    /// Ends the session's workers (bounded); true when they ended cleanly.
+    fn stop(&mut self) -> bool;
+    /// Status word for the HUD tick; `None` reads «sin lectura».
+    fn hud(&self) -> Option<String>;
+}
+
+#[cfg(windows)]
+impl Stop for observer::Session {
+    fn stop(&mut self) -> bool { observer::Session::stop(self) }
+    // Only the observer view is read here, never the stores: this runs every 250 ms.
+    fn hud(&self) -> Option<String> { Some(observer::Session::hud(self)) }
+}
+
+/// Session for builds without a Windows observer (nothing to stop, no status).
+#[cfg(not(windows))]
+struct Detached;
+#[cfg(not(windows))]
+impl Stop for Detached {
+    fn stop(&mut self) -> bool { true }
+    fn hud(&self) -> Option<String> { None }
+}
+
+#[cfg(windows)]
+type Session = observer::Session;
+#[cfg(not(windows))]
+type Session = Detached;
+
+/// Runs `body` with the session, stops the session (joins its workers) and only THEN restores the
+/// terminal through `finish`, so no worker thread can write after the terminal is back. The session is
+/// taken by value: it cannot outlive this call (no leak through the public path), and if `body`
+/// panics the session's `Drop` still stops it during the unwind.
+fn shutdown<S: Stop, T: guard::Term + Send + 'static>(
+    session: S,
+    guard: Guard<T>,
+    body: impl FnOnce(&mut S) -> io::Result<()>,
+) -> Exit {
+    let mut session = session;
+    finish(guard, || {
+        let result = body(&mut session);
+        session.stop();
+        result
+    })
 }
 
 /// How a guarded session ended.
@@ -77,12 +142,20 @@ fn finish<T: guard::Term + Send + 'static>(mut guard: Guard<T>, body: impl FnOnc
     }
 }
 
+/// Waits up to `TICK` for an event: `None` is an idle tick, not an event.
+fn next_event() -> io::Result<Option<Event>> {
+    if event::poll(TICK)? { event::read().map(Some) } else { Ok(None) }
+}
+
 /// Draws once, then routes every event through the key state machine until `Quit`; any action
-/// other than `None` redraws (so ignored keys never do). Resize just redraws. `after_draw` lets
+/// other than `None` redraws (so ignored keys never do). Resize just redraws. An idle tick
+/// (`next_event` returning `None`) redraws only when `hud` now reads differently from what is on
+/// screen, so the status moves without input and a quiet terminal never repaints. `after_draw` lets
 /// tests count redraws.
 fn run_loop<B>(
     terminal: &mut Terminal<B>,
-    mut next_event: impl FnMut() -> io::Result<Event>,
+    mut next_event: impl FnMut() -> io::Result<Option<Event>>,
+    mut hud: impl FnMut() -> Option<String>,
     mut after_draw: impl FnMut(),
 ) -> io::Result<()>
 where
@@ -90,23 +163,34 @@ where
     B::Error: std::error::Error + Send + Sync + 'static,
 {
     let mut state = State::default();
-    let draw = |terminal: &mut Terminal<B>, state: &State| {
-        terminal.draw(|frame| render(frame, state)).map(drop).map_err(io::Error::other)
+    let draw = |terminal: &mut Terminal<B>, state: &State, hud: Option<&str>| {
+        terminal.draw(|frame| render(frame, state, hud)).map(drop).map_err(io::Error::other)
     };
-    draw(terminal, &state)?;
+    let mut shown = hud();
+    draw(terminal, &state, shown.as_deref())?;
     after_draw();
     loop {
         let action = match next_event()? {
-            Event::Key(key) => state.handle(key),
-            Event::Paste(text) => state.paste(&text),
-            Event::Resize(..) => Action::Redraw,
-            _ => Action::None,
+            None => {
+                let now = hud();
+                if now != shown {
+                    shown = now;
+                    draw(terminal, &state, shown.as_deref())?;
+                    after_draw();
+                }
+                continue;
+            }
+            Some(Event::Key(key)) => state.handle(key),
+            Some(Event::Paste(text)) => state.paste(&text),
+            Some(Event::Resize(..)) => Action::Redraw,
+            Some(_) => Action::None,
         };
         match action {
             Action::Quit => return Ok(()),
             Action::None => {}
             _ => {
-                draw(terminal, &state)?;
+                shown = hud();
+                draw(terminal, &state, shown.as_deref())?;
                 after_draw();
             }
         }
@@ -115,14 +199,15 @@ where
 
 const SIN_LECTURA: &str = "sin lectura";
 
-fn render(frame: &mut Frame, state: &State) {
+/// `hud` is the observer status word; `None` (no observer connection) reads «sin lectura», never an invented state.
+fn render(frame: &mut Frame, state: &State, hud: Option<&str>) {
     match layout(frame.area()) {
         Screen::TooSmall(area) => {
             frame.render_widget(Paragraph::new("terminal demasiado pequeño").wrap(Wrap { trim: true }), area);
         }
         Screen::Panels(p) => {
             frame.render_widget(
-                Paragraph::new("AETHER — sin lectura").style(Style::new().add_modifier(Modifier::BOLD)),
+                Paragraph::new(format!("AETHER — {}", hud.unwrap_or(SIN_LECTURA))).style(Style::new().add_modifier(Modifier::BOLD)),
                 p.hud,
             );
             for (title, area) in [("Radar", p.radar), ("Hilo", p.thread), ("Detalle", p.detail)] {

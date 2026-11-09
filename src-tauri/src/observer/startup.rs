@@ -13,6 +13,13 @@ use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 
+/// The launcher's result types, re-exported (the `launch` module stays private) so a host that supplies its
+/// own launcher to `plan` (the terminal client, tests) can name them. Visibility only.
+#[cfg(windows)]
+pub(crate) use super::launch::Outcome as LaunchResult;
+#[cfg(windows)]
+pub(crate) use super::launch::Reason as LaunchFailure;
+
 /// Fixed status shown where the collector address normally is.
 pub(crate) const OBSERVED_ELSEWHERE: &str = "observador activo en otro proceso";
 

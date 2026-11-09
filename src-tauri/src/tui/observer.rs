@@ -1,0 +1,339 @@
+//! The terminal as an observer CLIENT (T8a, S1/S4): it launches or joins the shared observer exactly
+//! like the desktop does, then mirrors it into local stores. It never captures, never holds the
+//! ownership guard, opens no Memory, runs no notifier/verification/away log and has no local usage
+//! producers (decision L128): everything on screen comes through the observer's protocol.
+//!
+//! `start` calls the launcher ONLY and maps its answer to the launch field (`Running` → launched,
+//! `AlreadyRunning` → joined, `Failed(reason)` → fallback with that very reason). It never calls
+//! `startup::decide`, never takes `observer.lock` and never creates the root folder: a guard held even
+//! briefly after a failed launch makes a slow observer exit with nobody capturing. A failure is a client
+//! whose observer is unavailable; the mirror keeps polling, so a late observer is picked up and the HUD
+//! says honestly what happened meanwhile (the launch reason, in fixed words). The desktop's mirror pieces
+//! are reused as they are (`start_mirror`, `start_usage_mirror`) with the plain `event_sink`/`usage_sink`
+//! over local stores, never the desktop fan-out.
+//!
+//! Setup cost and the choice made: the launch blocks for about 250 ms (worst case the exe copy + 10 s +
+//! one 0.5 s probe). It runs BEFORE the alternate screen, in the foreground, so a launch failure never
+//! corrupts the screen and no render code needs a "connecting" frame for it; only when it exceeds
+//! `WAIT_NOTICE_AFTER` does one fixed line (`WAIT_NOTICE`) go to stderr, so the user sees why nothing
+//! appears. (The alternative, a background thread plus a "Conectando…" frame, was rejected: it would make
+//! the first frame depend on a race and keep a second thread alive during the terminal's whole life.)
+//!
+//! Stop: `Session::stop` signals both workers and then joins each; the bound is that of the mirrors
+//! (one poll in flight, at most `3 * POLL_TIMEOUT` = 1.5 s, plus one 50 ms slice and one callback; the
+//! usage mirror the same, one query round in flight). It runs before the terminal guard restores, and
+//! `Drop` does the same, so no worker writes after the session is gone.
+use crate::collector::{self, Sink};
+use crate::model::AgentEvent;
+use crate::observer::data_root::DataRoot;
+use crate::observer::mirror::{Client, Report, UsageMirror};
+use crate::observer::startup::{self, LaunchFailure, LaunchResult};
+use crate::observer::status_view::{Launch, LaunchReason, ObserverFacts, ObserverView};
+use crate::store::EventStore;
+use crate::usage::{ClaudeStatusSink, ClaudeUsageStatus, PlanUsage, UsageSink, UsageStore};
+use serde_json::Value;
+use std::sync::mpsc::{self, RecvTimeoutError};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
+
+/// Same capacity the desktop gives its event ring.
+const RING_CAPACITY: usize = 5000;
+
+/// How long the launch may run before the user is told we are waiting.
+pub(super) const WAIT_NOTICE_AFTER: Duration = Duration::from_millis(500);
+/// The one line printed on stderr (the normal screen) when the launch is slow.
+pub(super) const WAIT_NOTICE: &str = "aether-tui: esperando al observador…";
+
+/// Runs `work`; if it is still running after `after`, calls `notice` once. A quick `work` never calls it
+/// and never waits for the timer: the helper thread wakes as soon as `work` returns.
+pub(super) fn with_wait_notice<T>(after: Duration, notice: impl FnOnce() + Send, work: impl FnOnce() -> T) -> T {
+    let (done, waiting) = mpsc::channel::<()>();
+    std::thread::scope(|scope| {
+        scope.spawn(move || {
+            // Disconnected (the sender dropped because `work` ended, even by panic) means no notice.
+            if waiting.recv_timeout(after) == Err(RecvTimeoutError::Timeout) { notice(); }
+        });
+        let out = work();
+        drop(done);
+        out
+    })
+}
+
+/// A consistent copy of everything the session mirrors, for rendering. T8b/T8c read the stores.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(super) struct Snapshot {
+    pub events: Vec<AgentEvent>,
+    pub usage: Vec<PlanUsage>,
+    pub claude: ClaudeUsageStatus,
+    pub report: Option<Report>,
+    pub view: ObserverView,
+}
+
+pub(super) struct Session {
+    events: Arc<EventStore>,
+    usage: Arc<UsageStore>,
+    claude: Arc<Mutex<ClaudeUsageStatus>>,
+    facts: Arc<Mutex<Option<ObserverFacts>>>,
+    report: Arc<Mutex<Option<Report>>>,
+    launch: Option<Launch>,
+    mirror: Option<Client>,
+    usage_mirror: Option<UsageMirror>,
+    /// Result of the last `stop`, so a second call answers the same.
+    clean: bool,
+}
+
+/// The real session for `root`: the real launcher.
+pub(super) fn start_real(root: &DataRoot) -> Session {
+    start(root, startup::launch_real)
+}
+
+/// What the launcher's answer means for this client. The terminal NEVER asks `startup::decide` and
+/// never takes `observer.lock`: after a failed launch a slow observer may still be starting, and a
+/// guard held even briefly makes it exit (code 3) with nobody capturing (measured: 98 orphans in 2460
+/// rounds). A failure is therefore just "a client whose observer is unavailable", with the actual
+/// reason in fixed words; the mirror keeps polling, so a late observer is still picked up.
+fn launch_of(result: LaunchResult) -> Launch {
+    match result {
+        LaunchResult::Running => Launch::LAUNCHED,
+        LaunchResult::AlreadyRunning => Launch::JOINED,
+        LaunchResult::Failed(LaunchFailure::SpawnFailed) => Launch::fallback(LaunchReason::SpawnFailed),
+        LaunchResult::Failed(LaunchFailure::ExitedEarly(_)) => Launch::fallback(LaunchReason::ExitedEarly),
+        LaunchResult::Failed(LaunchFailure::NotReady) => Launch::fallback(LaunchReason::NotReady),
+    }
+}
+
+/// Launches or joins through `launcher`, then runs as a client whatever it answered. Creates no folder
+/// and no lock file; opens no database.
+pub(super) fn start(root: &DataRoot, launcher: impl FnOnce(&DataRoot) -> LaunchResult) -> Session {
+    let launch = Some(launch_of(launcher(root)));
+    let events = Arc::new(EventStore::new(RING_CAPACITY));
+    let usage = Arc::new(UsageStore::new());
+    let claude: Arc<Mutex<ClaudeUsageStatus>> = Arc::default();
+    let facts: Arc<Mutex<Option<ObserverFacts>>> = Arc::default();
+    let report: Arc<Mutex<Option<Report>>> = Arc::default();
+
+    let mirrored: Sink = crate::observer::event_sink(events.clone(), Arc::new(|_| {}));
+    let mirror = startup::start_mirror(root, mirrored, events.clone(), report.clone(), Arc::new(|| {}), Arc::new(|| {}));
+
+    let usage_sink: UsageSink = crate::observer::usage_sink(usage.clone(), Arc::new(|_| {}));
+    let claude_slot = claude.clone();
+    let on_status: ClaudeStatusSink = Arc::new(move |status| *claude_slot.lock().unwrap_or_else(PoisonError::into_inner) = status);
+    let facts_slot = facts.clone();
+    let on_facts = Arc::new(move |observed| *facts_slot.lock().unwrap_or_else(PoisonError::into_inner) = Some(observed));
+    let usage_mirror = startup::start_usage_mirror(root, usage_sink, usage.clone(), on_status, on_facts);
+
+    Session { events, usage, claude, facts, report, launch, mirror: Some(mirror), usage_mirror: Some(usage_mirror), clean: true }
+}
+
+fn read<T: Clone>(slot: &Mutex<T>) -> T {
+    slot.lock().unwrap_or_else(PoisonError::into_inner).clone()
+}
+
+impl Session {
+    /// The observer view alone: reads only the report, facts and launch, never the event or usage
+    /// stores (those are cloned by `snapshot`). This is what the 250 ms HUD tick uses.
+    pub(super) fn status(&self) -> ObserverView {
+        let report = read(&self.report);
+        let merging = self.usage_mirror.as_ref().is_some_and(|m| !m.is_finished());
+        ObserverView::client(report.as_ref(), merging, read(&self.facts)).with_launch(self.launch)
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))] // rendering of the panels (T8b/T8c) reads it
+    pub(super) fn snapshot(&self) -> Snapshot {
+        let report = read(&self.report);
+        let merging = self.usage_mirror.as_ref().is_some_and(|m| !m.is_finished());
+        let view = ObserverView::client(report.as_ref(), merging, read(&self.facts)).with_launch(self.launch);
+        Snapshot { events: self.events.snapshot(), usage: self.usage.all(), claude: read(&self.claude), report, view }
+    }
+
+    /// The HUD words for now (see `hud_text`).
+    pub(super) fn hud(&self) -> String {
+        match serde_json::to_value(self.status()) {
+            Ok(view) => hud_text(&view, collector::now_ms()),
+            Err(_) => UNKNOWN.to_string(),
+        }
+    }
+
+    /// Signals both workers, then joins both (bounded, see the module docs). True when neither had died of
+    /// a panic. Idempotent: a second call joins nothing and answers the same.
+    pub(super) fn stop(&mut self) -> bool {
+        if let Some(mirror) = &self.mirror { mirror.stop(); }
+        if let Some(usage) = &self.usage_mirror { usage.stop(); }
+        let mirror_ok = self.mirror.take().is_none_or(|m| m.join().is_ok());
+        let usage_ok = self.usage_mirror.take().is_none_or(|m| m.join().is_ok());
+        self.clean &= mirror_ok && usage_ok;
+        self.clean
+    }
+}
+
+impl Drop for Session {
+    fn drop(&mut self) { self.stop(); }
+}
+
+// ---------- HUD words ----------
+// A port of `observerBadge` (ui/app.js:2597-2655) so the terminal says what the desktop badge says. It reads the
+// serialized `ObserverView` (the same JSON the desktop UI receives), so the words cannot drift from that contract.
+// Fixed tables only: anything outside them reads as unknown and is never echoed.
+
+const STALE_MS: f64 = 15_000.0; // app.js OBSERVER_STALE_MS
+pub(super) const UNKNOWN: &str = "Estado desconocido"; // app.js OBSERVER_UNKNOWN
+
+/// app.js OBSERVER_MIRROR (2603-2606).
+fn mirror_word(status: &str) -> Option<&'static str> {
+    Some(match status {
+        "live" => "Observador conectado",
+        "gap" => "Historial incompleto",
+        "busy" => "Observador ocupado",
+        "unavailable" => "Sin observador",
+        "rejected" => "Conexión rechazada",
+        "disconnected" => "Conexión perdida",
+        "observerError" => "Error del observador",
+        "notConnected" => "Conectando…",
+        _ => return None,
+    })
+}
+
+/// app.js OBSERVER_ENDED (2607).
+fn ended_word(reason: &str) -> Option<&'static str> {
+    Some(match reason {
+        "stopped" => "Observación detenida",
+        "panicked" => "Observación caída",
+        _ => return None,
+    })
+}
+
+/// app.js OBSERVER_GAP_CAUSE (2608).
+fn gap_word(cause: &str) -> Option<&'static str> {
+    Some(match cause {
+        "retentionLoss" => "pérdida de retención",
+        "epochMismatch" => "el observador se reinició",
+        "futureCursor" => "cursor adelantado",
+        _ => return None,
+    })
+}
+
+/// app.js OBSERVER_LAUNCH_REASON (2609); anything else is `desconocido` (app.js:2620).
+fn launch_reason_word(reason: Option<&str>) -> &'static str {
+    match reason {
+        Some("spawnFailed") => "no se pudo lanzar el proceso",
+        Some("exitedEarly") => "el observador terminó al iniciar",
+        Some("notReady") => "el observador no respondió a tiempo",
+        _ => "desconocido",
+    }
+}
+
+/// What the desktop badge shows for a view: the word, the detail lines and whether it warns.
+#[derive(Debug, PartialEq)]
+pub(super) struct Badge {
+    pub text: String,
+    pub lines: Vec<String>,
+    pub warn: bool,
+}
+
+fn badge_of(text: &str, lines: Vec<String>, warn: bool) -> Badge {
+    Badge { text: text.to_string(), lines, warn }
+}
+
+/// app.js `observerCount`: a finite number above zero, floored; anything else is zero.
+fn count(value: Option<&Value>) -> u64 {
+    value.and_then(Value::as_f64).filter(|n| n.is_finite() && *n > 0.0).map_or(0, |n| n.floor() as u64)
+}
+
+/// JavaScript truthiness for the one field read that way (`endedReason`).
+fn truthy(value: Option<&Value>) -> bool {
+    match value {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(b)) => *b,
+        Some(Value::Number(n)) => n.as_f64().is_some_and(|n| n != 0.0),
+        Some(Value::String(s)) => !s.is_empty(),
+        Some(_) => true,
+    }
+}
+
+/// Port of `observerBadge(view, nowMs)`: `None` when there is nothing to show (a quiet owner, or no object).
+pub(super) fn badge(view: &Value, now_ms: u64) -> Option<Badge> {
+    let view = view.as_object()?;
+    let launch = view.get("launch").and_then(Value::as_object);
+    let outcome = launch.and_then(|l| l.get("outcome")).and_then(Value::as_str);
+    let reason = launch.and_then(|l| l.get("reason")).and_then(Value::as_str);
+    match view.get("mode").and_then(Value::as_str) {
+        Some("owner") => {
+            return match outcome {
+                Some("fallback") => Some(badge_of(
+                    "Captura local (sin observador)",
+                    vec![
+                        "No se pudo iniciar el observador compartido; esta ventana captura por su cuenta y la observación se detiene al cerrarla.".into(),
+                        format!("Motivo: {}", launch_reason_word(reason)),
+                    ],
+                    true,
+                )),
+                Some("disabled") => Some(badge_of(
+                    "Captura local",
+                    vec!["La observación compartida está desactivada (AGENT_RADAR_OBSERVER=inprocess).".into()],
+                    false,
+                )),
+                _ => None,
+            };
+        }
+        Some("unguarded") => {
+            return Some(badge_of("Captura sin propietario", vec!["Sin guardia de captura: no se pudo reclamar la propiedad.".into()], false));
+        }
+        Some("client") => {}
+        _ => return Some(badge_of(UNKNOWN, vec![], false)),
+    }
+    let not_connected = serde_json::json!({ "status": "notConnected" });
+    let m = view.get("mirror").filter(|m| m.is_object()).unwrap_or(&not_connected);
+    let mut lines = vec!["Este proceso refleja al observador de otra instancia.".to_string()];
+    match (outcome, reason) {
+        (Some("launched"), _) => lines.push("Observador iniciado por esta ventana".into()),
+        (Some("joined"), _) => lines.push("Observador ya en ejecución".into()),
+        (Some("fallback"), Some("notReady")) => lines.push("El observador no respondió al iniciar.".into()),
+        _ => {}
+    }
+    let status = m.get("status").and_then(Value::as_str);
+    let last_ok = m.get("lastOkAtMs").and_then(Value::as_f64).filter(|n| n.is_finite());
+    let age_ms = last_ok.map(|ok| (now_ms as f64 - ok).max(0.0));
+    let ended = truthy(m.get("endedReason"));
+    let stale = !ended && matches!(status, Some("live" | "gap")) && age_ms.is_some_and(|age| age > STALE_MS);
+    let text = if ended {
+        m.get("endedReason").and_then(Value::as_str).and_then(ended_word).unwrap_or(UNKNOWN)
+    } else if stale {
+        "Sin confirmar"
+    } else {
+        status.and_then(mirror_word).unwrap_or(UNKNOWN)
+    };
+    if status == Some("gap") {
+        if let Some(word) = m.get("gapCause").and_then(Value::as_str).and_then(gap_word) {
+            lines.push(format!("Causa del hueco: {word}"));
+        }
+    }
+    if let Some(age) = age_ms { lines.push(format!("Última observación hace {} s", (age / 1000.0).round() as u64)); }
+    for (key, label) in [("omitted", "Eventos omitidos"), ("retentionLosses", "Pérdidas de historial"), ("epochResets", "Reinicios del observador")] {
+        let n = count(m.get(key));
+        if n > 0 { lines.push(format!("{label}: {n}")); }
+    }
+    let observer = view.get("observer").filter(|o| o.is_object());
+    let write_failures = observer.map_or(0, |o| count(o.get("writeFailures")));
+    if write_failures > 0 { lines.push(format!("Fallos de escritura del observador: {write_failures}")); }
+    if view.get("usageMergeRunning") == Some(&Value::Bool(false)) { lines.push("Uso del observador sin actualizar".into()); }
+    // The observer's facts keep their last value while it is unreachable; only a live, recent link vouches for them.
+    if observer.is_some() && (ended || stale || status != Some("live")) {
+        lines.push("Datos del observador posiblemente desactualizados".into());
+    }
+    Some(Badge { text: text.to_string(), lines, warn: write_failures > 0 })
+}
+
+/// The HUD line for a view: the badge word, plus the fixed launch reason after a failed launch (the
+/// desktop shows that in the badge details; the terminal has no hover). No badge reads as unknown.
+pub(super) fn hud_text(view: &Value, now_ms: u64) -> String {
+    let Some(badge) = badge(view, now_ms) else { return UNKNOWN.to_string() };
+    let launch = view.get("launch").and_then(Value::as_object);
+    if launch.and_then(|l| l.get("outcome")).and_then(Value::as_str) == Some("fallback") {
+        let reason = launch.and_then(|l| l.get("reason")).and_then(Value::as_str);
+        return format!("{} · Motivo: {}", badge.text, launch_reason_word(reason));
+    }
+    badge.text
+}
+
+#[cfg(test)]
+mod tests;

@@ -26,7 +26,7 @@ fn screen(terminal: &Terminal<TestBackend>) -> String {
 
 fn drawn(w: u16, h: u16, state: &State) -> Terminal<TestBackend> {
     let mut terminal = Terminal::new(TestBackend::new(w, h)).unwrap();
-    terminal.draw(|f| render(f, state)).unwrap();
+    terminal.draw(|f| render(f, state, None)).unwrap();
     terminal
 }
 
@@ -40,8 +40,9 @@ fn run(events: Vec<Event>) -> (usize, usize) {
         &mut terminal,
         || {
             reads += 1;
-            Ok(queue.pop_front().expect("loop read past the scripted events without quitting"))
+            Ok(Some(queue.pop_front().expect("loop read past the scripted events without quitting")))
         },
+        || None,
         || draws += 1,
     )
     .unwrap();
@@ -168,7 +169,7 @@ fn paste_events_are_routed_into_the_input_only() {
 #[test]
 fn loop_propagates_read_errors() {
     let mut terminal = Terminal::new(TestBackend::new(40, 5)).unwrap();
-    let err = run_loop(&mut terminal, || Err(io::Error::other("read")), || {}).err().unwrap();
+    let err = run_loop(&mut terminal, || Err(io::Error::other("read")), || None, || {}).err().unwrap();
     assert_eq!(err.to_string(), "read");
 }
 
@@ -218,5 +219,90 @@ mod finish_tests {
             Exit::Failed(e) => assert_eq!(e.to_string(), "boom"),
             other => panic!("{other:?}"),
         }
+    }
+}
+
+#[test]
+fn the_hud_shows_the_observer_word_and_the_panels_stay_sin_lectura() {
+    let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
+    terminal.draw(|f| render(f, &State::default(), Some("Observador conectado"))).unwrap();
+    let text = screen(&terminal);
+    assert!(text.lines().next().unwrap().starts_with("AETHER — Observador conectado"), "{text}");
+    assert_eq!(text.matches(SIN_LECTURA).count(), 3, "one per panel, none in the HUD\n{text}");
+}
+
+#[test]
+fn an_idle_tick_redraws_only_when_the_hud_text_changed() {
+    let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
+    let mut script: std::collections::VecDeque<Option<Event>> = vec![None, None, None, Some(ctrl_c())].into();
+    // One reading per draw or tick: the first draw, then three ticks.
+    let mut hud = ["Conectando…", "Conectando…", "Observador conectado", "Observador conectado"].into_iter();
+    let mut draws = 0;
+    run_loop(
+        &mut terminal,
+        || Ok(script.pop_front().expect("read past the script")),
+        || hud.next().map(str::to_string),
+        || draws += 1,
+    )
+    .unwrap();
+    assert_eq!(draws, 1 + 1, "only the tick whose text differs from the one on screen redraws");
+    assert!(screen(&terminal).lines().next().unwrap().starts_with("AETHER — Observador conectado"));
+}
+
+mod shutdown_tests {
+    use super::super::guard::{Guard, Term};
+    use super::super::{shutdown, Exit, Stop};
+    use std::io;
+    use std::sync::{Arc, Mutex};
+
+    type Log = Arc<Mutex<Vec<&'static str>>>;
+
+    struct Console(Log);
+    impl Term for Console {
+        fn raw_on(&mut self) -> io::Result<()> { Ok(()) }
+        fn alt_on(&mut self) -> io::Result<()> { Ok(()) }
+        fn hide_cursor(&mut self) -> io::Result<()> { Ok(()) }
+        fn show_cursor(&mut self) -> io::Result<()> { Ok(()) }
+        fn alt_off(&mut self) -> io::Result<()> { Ok(()) }
+        fn raw_off(&mut self) -> io::Result<()> { self.0.lock().unwrap().push("restore"); Ok(()) }
+    }
+
+    struct Fake(Log);
+    impl Stop for Fake {
+        fn stop(&mut self) -> bool { self.0.lock().unwrap().push("stop"); true }
+        fn hud(&self) -> Option<String> { None }
+    }
+    impl Drop for Fake {
+        fn drop(&mut self) { self.0.lock().unwrap().push("drop"); }
+    }
+
+    fn run(body: impl FnOnce(&mut Fake) -> io::Result<()>) -> (Exit, Vec<&'static str>) {
+        let log: Log = Arc::default();
+        let guard = Guard::enter_unhooked(Console(log.clone())).unwrap();
+        let exit = shutdown(Fake(log.clone()), guard, body);
+        let seen = log.lock().unwrap().clone();
+        (exit, seen)
+    }
+
+    #[test]
+    fn the_session_is_stopped_before_the_terminal_is_restored() {
+        let (exit, order) = run(|_| Ok(()));
+        assert!(matches!(exit, Exit::Quit));
+        assert_eq!(&order[..2], ["stop", "restore"], "{order:?}");
+    }
+
+    #[test]
+    fn a_body_error_still_stops_first_and_is_reported() {
+        let (exit, order) = run(|_| Err(io::Error::other("boom")));
+        assert!(matches!(exit, Exit::Failed(e) if e.to_string() == "boom"));
+        assert_eq!(&order[..2], ["stop", "restore"], "{order:?}");
+    }
+
+    #[test]
+    fn the_session_is_consumed_so_it_is_gone_when_shutdown_returns() {
+        // Taken by value: its Drop has run by the time the call returns, never later.
+        let (_, order) = run(|_| Ok(()));
+        assert_eq!(order.last(), Some(&"drop"), "{order:?}");
+        assert_eq!(order.iter().filter(|e| **e == "drop").count(), 1);
     }
 }
