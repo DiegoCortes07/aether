@@ -856,6 +856,41 @@ Shutdown (`ExitRequested`): the client is taken and `stop()`ped with the other e
 joins native workers (if any), then the client (bounded, see above; a callback panic is logged without its text), then
 drops the ownership guard, `SHUTDOWN.finished()` and `app.exit`. The UI thread never joins.
 
-Still without a source in client mode (T6c4e4c / T6c4e5): live Pi frames, `claude-usage-status`, `opencode-usage` and the usage
-pollers. A desktop that is `ObservedElsewhere` because another *desktop* holds the lock has no pipe server, so the status
+Still without a source in client mode (T6c4e5): live Pi frames, `claude-usage-status` from the observer and `opencode-usage`
+(the usage pollers now run, see below). A desktop that is `ObservedElsewhere` because another *desktop* holds the lock has no pipe server, so the status
 honestly stays `ObserverUnavailable`.
+
+### Usage in client mode (T6c4e4c2 / U14a-4c2; S1/S4/S18)
+
+In client mode the desktop also runs two usage pieces, both only while it is open:
+
+- **Local producers.** `observer::capture::start_usage(offline, usage_sink, oauth_callback)` with the same `offline`
+  flag, the same `State::usage_sink` (notifier, away log, `usage-update`) and the same OAuth callback (merges into
+  `claude_usage_status`, emits `claude-usage-status`) that owner mode hands to `capture::start`. Codex, AGY and Claude
+  OAuth therefore poll as they do for an owner; `offline` starts none of them. Owner mode is unchanged (`NativeWorkers`
+  keeps the handles).
+- **Observer merge.** `observer::startup::start_usage_mirror(root, sink, store)` starts `mirror::UsageMirror`
+  (Windows only): one thread, first query immediately, then every `USAGE_INTERVAL` (10 s; usage moves in minutes) it asks
+  `transport::query(cli::label(root), Query::Usage, POLL_TIMEOUT)` and feeds the *normal* usage sink only the entries whose
+  `updated_ms` is strictly newer than the local `UsageStore` entry for the same agent (no local entry: fed). An unchanged
+  entry is never fed twice (no repeated alerts) and a fresher local entry (the desktop's own OAuth/Codex/AGY) is never
+  overwritten: the newest wins, like arrival order in owner mode. A failed query is skipped until the next round without
+  a signal; the event mirror's `Report` already shows the connection state. The observer's usage holds in practice only
+  the Claude status line, since the observer runs offline.
+
+Shutdown (`ExitRequested`): both handles are taken and `stop()`ped early (non-blocking). The helper thread then joins, in
+order: native workers (if any), the usage producers, the usage merge, the event mirror client; after that it drops the
+ownership guard, `SHUTDOWN.finished()` and `app.exit`. The producers end before the merge because they feed the same sink.
+`UsageMirror::join` is bounded by one query in flight (`3 * POLL_TIMEOUT`) plus one 50 ms slice plus one sink call; a sink
+panic ends the thread and `join` returns `Err` (logged without the payload). Dropping signals without joining. The UI
+thread never joins.
+
+Still without a source (T6c4e5): live Pi frames, `claude-usage-status` from the observer and `opencode-usage`.
+
+Known limits of the usage merge (verifier advisories, no code change; the status surface is T6c4e5):
+
+- **A1, read-then-feed window.** `is_newer` reads the store and the sink writes afterwards. A newer local entry written in
+  between can be replaced by the older observer entry until the next poll corrects it.
+- **A2, backwards clock step.** The comparison uses `updated_ms` wall-clock values, so a clock moved backwards makes new
+  entries look older and delays feeding until their time passes the held one.
+- **A3, sink panic.** A panic in the sink ends the merge thread; nothing is shown until exit, when `join` logs it.

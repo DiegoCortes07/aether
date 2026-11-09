@@ -71,5 +71,16 @@ pub(crate) fn start_mirror(
     )
 }
 
+/// Client mode: merges the usage snapshots of the observer owning `root` through `sink` (the
+/// normal usage sink), only entries newer than `store`'s. Same label derivation as `start_mirror`.
+#[cfg(windows)]
+pub(crate) fn start_usage_mirror(
+    root: &DataRoot,
+    sink: crate::usage::UsageSink,
+    store: Arc<crate::usage::UsageStore>,
+) -> super::mirror::UsageMirror {
+    super::mirror::UsageMirror::start(super::cli::label(root), sink, store)
+}
+
 #[cfg(test)]
 mod tests;

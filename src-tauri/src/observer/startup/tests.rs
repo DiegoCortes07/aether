@@ -274,6 +274,33 @@ mod mirror {
     }
 
     #[test]
+    fn the_usage_mirror_uses_the_roots_label_and_feeds_the_sink() {
+        let temp = Temp(std::env::temp_dir().join(format!("aether-startup-usage-{}", uuid::Uuid::new_v4())));
+        std::fs::create_dir_all(&temp.0).unwrap();
+        let root = DataRoot::new(temp.0.clone()).unwrap();
+        let (remote, usage, stop) = (EventStore::new(8), UsageStore::new(), AtomicBool::new(false));
+        usage.set(crate::usage::PlanUsage { agent: Agent::Claude, plan: None, windows: vec![], updated_ms: 7, source: "test".into() });
+        let local = Arc::new(UsageStore::new());
+        let fed: Arc<Mutex<Vec<u64>>> = Arc::default();
+        let sink: crate::usage::UsageSink = { let (local, fed) = (local.clone(), fed.clone()); Arc::new(move |u| { fed.lock().unwrap().push(u.updated_ms); local.set(u); }) };
+        std::thread::scope(|s| {
+            let server = s.spawn(|| serve(&label(&root), Duration::from_secs(3), &remote, &usage, || HostStatus { capture_enabled: true }, &stop));
+            let _guard = StopOnDrop(&stop);
+            // The first usage query is immediate and the next is 10 s away: start it only once the server listens.
+            let slot: Arc<Mutex<Option<Report>>> = Arc::default();
+            let gate = start_mirror(&root, crate::observer::event_sink(Arc::new(EventStore::new(8)), Arc::new(|_| {})), Arc::new(EventStore::new(8)), slot.clone());
+            wait_until("the server to answer", || slot.lock().unwrap().is_some_and(|r| matches!(r.status, Status::Live { .. })));
+            let mirror = super::super::start_usage_mirror(&root, sink, local.clone());
+            wait_until("the first usage feed", || *fed.lock().unwrap() == [7]);
+            stop.store(true, Ordering::SeqCst);
+            assert!(server.join().unwrap().is_ok());
+            gate.join().unwrap();
+            mirror.join().unwrap();
+        });
+        assert_eq!(local.all().len(), 1);
+    }
+
+    #[test]
     fn label_depends_on_the_exact_root_spelling() {
         let (_temp, root) = temp_root();
         let base = root.as_path().to_str().unwrap().to_owned();

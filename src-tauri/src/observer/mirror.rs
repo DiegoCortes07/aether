@@ -190,6 +190,10 @@ mod transport;
 mod client;
 #[cfg(windows)]
 pub(crate) use client::{Client, End, Report};
+#[cfg(windows)]
+mod usage;
+#[cfg(windows)]
+pub(crate) use usage::UsageMirror;
 
 #[cfg(test)]
 mod tests;

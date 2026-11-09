@@ -89,6 +89,12 @@ struct AppState {
     /// Latest mirror report (the status surface is T6c4e5).
     #[cfg(windows)]
     mirror_report: Arc<Mutex<Option<observer::mirror::Report>>>,
+    /// Client mode only: the desktop's own Codex/AGY/OAuth usage producers (owner mode keeps them in `native`).
+    #[cfg(windows)]
+    usage_workers: Mutex<Option<observer::capture::UsageWorkers>>,
+    /// Client mode only: merges the observer's newer usage snapshots; stopped early, joined off the UI thread on exit.
+    #[cfg(windows)]
+    usage_mirror: Mutex<Option<observer::mirror::UsageMirror>>,
     assistant: Arc<assistant::Assistant>,
     /// Session records and project memory across restarts; `None` when the database could not be opened.
     memory: Option<Arc<persistence::Memory>>,
@@ -716,6 +722,15 @@ pub fn run() {
             let origin = claude_origin::ClaudeOrigin::new(Arc::new(move |cwd: &str| gentle_live.is_live(cwd, collector::now_ms())), claude_origin::DEFAULT_HOLD_MS);
             let oauth_store = claude_usage_status.clone();
             let oauth_handle = app.handle().clone();
+            // OAuth remains a second source, merged by the desktop adapter; owner and client mode share this callback.
+            let oauth_callback: Arc<dyn Fn(usage::OauthStatus) + Send + Sync> = Arc::new(move |oauth| {
+                let merged = {
+                    let mut slot = oauth_store.lock().unwrap();
+                    *slot = slot.with_oauth(oauth, collector::now_ms());
+                    slot.clone()
+                };
+                let _ = oauth_handle.emit("claude-usage-status", merged);
+            });
             let capture = if observed_elsewhere { None } else { Some(observer::capture::start(
                 observer::capture::Inputs {
                     addr: collector::DEFAULT_ADDR.into(), offline,
@@ -723,7 +738,7 @@ pub fn run() {
                         claude: tailer::claude_projects_dir(), agy: agy_watcher::default_roots(),
                         codex: codex_watcher::default_roots(), pi: pi_watcher::default_roots(),
                     },
-                    sink: sink.clone(), usage: usage_sink, capture_text: capture_text.clone(), origin,
+                    sink: sink.clone(), usage: usage_sink.clone(), capture_text: capture_text.clone(), origin,
                     memory: memory.clone(), ticker: Some(ticker),
                     #[cfg(test)] on_start: Arc::new(|| {}),
                 },
@@ -733,15 +748,7 @@ pub fn run() {
                         *oc_store.lock().unwrap() = report.clone();
                         let _ = oc_handle.emit("opencode-usage", report);
                     }),
-                    // OAuth remains a second source, merged by the desktop adapter.
-                    oauth: Arc::new(move |oauth| {
-                        let merged = {
-                            let mut slot = oauth_store.lock().unwrap();
-                            *slot = slot.with_oauth(oauth, collector::now_ms());
-                            slot.clone()
-                        };
-                        let _ = oauth_handle.emit("claude-usage-status", merged);
-                    }),
+                    oauth: oauth_callback.clone(),
                 },
             ).map_err(|e| Box::<dyn std::error::Error>::from(e))?) };
             let (collector, tailer, pi, agy_for_state, feed, native, readers) = match capture {
@@ -832,6 +839,13 @@ pub fn run() {
             #[cfg(windows)]
             let mirror = data_root.as_ref().filter(|_| observed_elsewhere)
                 .map(|root| observer::startup::start_mirror(root, mirrored, store.clone(), mirror_report.clone()));
+            // Client mode also runs the desktop's own usage producers (same `offline` gate) and merges the observer's newer usage.
+            #[cfg(windows)]
+            let client_root = data_root.as_ref().filter(|_| observed_elsewhere);
+            #[cfg(windows)]
+            let usage_workers = client_root.map(|_| observer::capture::start_usage(offline, usage_sink.clone(), oauth_callback.clone()));
+            #[cfg(windows)]
+            let usage_mirror = client_root.map(|root| observer::startup::start_usage_mirror(root, usage_sink, usage.clone()));
             app.manage(terminal::commands::TerminalState(terminal.clone()));
             app.manage(AppState {
                 pi,
@@ -863,6 +877,10 @@ pub fn run() {
                 mirror: Mutex::new(mirror),
                 #[cfg(windows)]
                 mirror_report,
+                #[cfg(windows)]
+                usage_workers: Mutex::new(usage_workers),
+                #[cfg(windows)]
+                usage_mirror: Mutex::new(usage_mirror),
                 sink,
                 tailer,
                 readers,
@@ -961,6 +979,18 @@ pub fn run() {
                 if let Some(client) = &mirror { client.stop(); }
                 #[cfg(not(windows))]
                 let mirror: Option<()> = None;
+                #[cfg(windows)]
+                let usage_mirror = app.state::<AppState>().usage_mirror.lock().unwrap().take();
+                #[cfg(windows)]
+                if let Some(merge) = &usage_mirror { merge.stop(); }
+                #[cfg(not(windows))]
+                let usage_mirror: Option<()> = None;
+                #[cfg(windows)]
+                let usage_workers = app.state::<AppState>().usage_workers.lock().unwrap().take();
+                #[cfg(windows)]
+                if let Some(producers) = &usage_workers { producers.stop(); }
+                #[cfg(not(windows))]
+                let usage_workers: Option<()> = None;
                 app.state::<AppState>().assistant.cancel();
                 // Only disconnect: hosted terminals must outlive Radar.
                 app.state::<AppState>().terminal.close();
@@ -969,12 +999,19 @@ pub fn run() {
                 app.state::<AppState>().verify.stop();
                 let ownership = app.state::<AppState>().ownership.lock().unwrap().take();
                 let workers = app.state::<AppState>().native.lock().unwrap().take();
-                if workers.is_some() || mirror.is_some() {
+                if workers.is_some() || mirror.is_some() || usage_workers.is_some() || usage_mirror.is_some() {
                     api.prevent_exit();
                     let workers = workers.map(|w| { w.stop(); w });
                     let app = app.clone();
                     std::thread::spawn(move || {
                         if let Some(mut workers) = workers { workers.join(); }
+                        // Client mode: the producers feed the merge's sink, so they end first.
+                        #[cfg(windows)]
+                        if let Some(producers) = usage_workers { producers.join(); }
+                        #[cfg(windows)]
+                        if let Some(merge) = usage_mirror {
+                            if merge.join().is_err() { eprintln!("usage mirror ended by a panic"); }
+                        }
                         #[cfg(windows)]
                         if let Some(client) = mirror {
                             // A callback panic ended the loop earlier; report it without the payload text.
