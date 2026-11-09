@@ -2450,3 +2450,80 @@ fn rules_send_current_activity_questions_to_the_tail() {
     assert!(RULES.contains("\"tail\":true"), "RULES must document the tail read");
     assert!(RULES.contains("offset 0 with eof=false is the start of the session, not the absence of current activity"));
 }
+
+// ---- conversation binding (the TUI keeps its own conversation; the engine is the same) -----------
+
+fn conversation_rows(m: &Memory, key: &str) -> Vec<(String, String)> {
+    m.conversation_turns(key, 50).into_iter().map(|t| (t.role, t.text)).collect()
+}
+
+/// A second instance over the very same assistant (store, provider, memory), bound to `key`.
+fn bound_twin(r: &Rig, key: &str) -> Arc<Aether> {
+    let monitor = Arc::new(Monitor::new(Arc::new(|_| {})));
+    let twin = Aether::new(r.aether.assistant.clone(), monitor, Arc::new(|_| {}));
+    *twin.transcript_roots.lock().unwrap() = Some(vec![r.folder.clone()]);
+    twin.bind_conversation(key);
+    twin
+}
+
+#[test]
+fn the_default_instance_keeps_writing_to_the_desktop_table_exactly_as_before() {
+    let r = rig(&[r#"{"say":"Hola."}"#], none());
+    r.memory.aether_add_turn("user", "antes", 1).unwrap();
+    r.aether.say("hola").unwrap();
+    let rows: Vec<(String, String)> = r.memory.aether_turns(10).into_iter().map(|t| (t.role, t.text)).collect();
+    assert_eq!(rows, [("user", "antes"), ("user", "hola"), ("aether", "Hola.")].map(|(a, b)| (a.to_owned(), b.to_owned())));
+    assert!(conversation_rows(&r.memory, "tui").is_empty(), "nothing goes to a conversation it was not bound to");
+    assert!(r.prompts()[0].contains("<history>\nuser: antes\n</history>"), "{}", r.prompts()[0]);
+    assert_eq!(r.aether.history().len(), 3);
+    r.aether.forget();
+    assert!(r.memory.aether_turns(10).is_empty());
+}
+
+#[test]
+fn a_bound_instance_stores_and_forgets_only_its_own_conversation() {
+    let r = rig(&[r#"{"say":"Hola."}"#], none());
+    r.memory.aether_add_turn("user", "del escritorio", 1).unwrap();
+    let tui = bound_twin(&r, "tui");
+    assert_eq!(tui.say("hola desde la tui").unwrap().reply, "Hola.");
+    assert_eq!(conversation_rows(&r.memory, "tui"), [("user", "hola desde la tui"), ("aether", "Hola.")].map(|(a, b)| (a.to_owned(), b.to_owned())));
+    let desktop: Vec<String> = r.memory.aether_turns(10).into_iter().map(|t| t.text).collect();
+    assert_eq!(desktop, ["del escritorio"], "the desktop conversation is untouched by the other conversation's turn");
+    assert_eq!(tui.history().len(), 2, "history reads the bound conversation");
+    assert_eq!(r.aether.history().len(), 1, "and the desktop's still reads its own");
+
+    tui.forget();
+    assert!(conversation_rows(&r.memory, "tui").is_empty());
+    assert_eq!(r.memory.aether_turns(10).len(), 1, "forgetting in the TUI never clears the desktop conversation");
+    assert!(tui.history().is_empty());
+}
+
+#[test]
+fn the_prompt_is_byte_identical_for_the_same_world_and_history_whatever_the_conversation() {
+    let r = rig(&[r#"{"say":"Hola."}"#], none());
+    for (role, text) in [("user", "una"), ("aether", "dos")] {
+        r.memory.aether_add_turn(role, text, 1).unwrap();
+        r.memory.conversation_add_turn("tui", role, text, 1).unwrap();
+    }
+    let tui = bound_twin(&r, "tui");
+    r.aether.say("pregunta").unwrap();
+    tui.say("pregunta").unwrap();
+    let prompts = r.prompts();
+    assert_eq!(prompts.len(), 2);
+    assert!(prompts[0].contains("user: una\naether: dos\n"), "the seeded history reached the prompt");
+    assert_eq!(prompts[0], prompts[1], "S12: no alternative system prompt for the TUI");
+}
+
+// Designed by the independent verifier.
+#[test]
+fn a_bound_instance_keeps_the_sticky_engine_and_the_single_hop() {
+    let ds = Flaky::new(1, "network");
+    let two = call("list_workspaces", "{}");
+    let (r, agy) = with_deepseek(&ds, &[&two, r#"{"say":"Listo desde AGY."}"#], "deepseek");
+    let tui = bound_twin(&r, "tui");
+    assert_eq!(tui.say("mira").unwrap().reply, "Listo desde AGY.");
+    assert_eq!((ds.runs(), agy.prompts.lock().unwrap().len()), (1, 2));
+    assert_eq!(tui.say("otra").unwrap().reply, "Todo en orden.");
+    assert_eq!(ds.runs(), 2);
+    assert_eq!(r.memory.aether_turns(10).len(), 0, "nothing reached the desktop table");
+}

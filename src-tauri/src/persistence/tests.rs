@@ -685,3 +685,105 @@ fn a_non_closing_event_never_waits_on_a_foreign_lock() {
     drop(m);
     let _ = std::fs::remove_dir_all(dir);
 }
+
+// ---- conversation-scoped turns (non-desktop conversations) ---------------------------------------
+
+fn dump_desktop_turns(path: &std::path::Path) -> Vec<(i64, i64, String, String)> {
+    let c = rusqlite::Connection::open(path).unwrap();
+    let mut s = c.prepare("SELECT id, ts, role, text FROM aether_turns ORDER BY id").unwrap();
+    s.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))).unwrap().flatten().collect()
+}
+
+#[test]
+fn conversations_are_isolated_from_each_other_and_from_the_desktop_table() {
+    let m = Memory::open_in_memory().unwrap();
+    m.aether_add_turn("user", "desktop hello", 1).unwrap();
+    m.conversation_add_turn("tui", "user", "tui hello", 2).unwrap();
+    m.conversation_add_turn("other", "user", "other hello", 3).unwrap();
+    let texts = |v: Vec<AetherTurn>| v.into_iter().map(|t| t.text).collect::<Vec<_>>();
+    assert_eq!(texts(m.aether_turns(10)), ["desktop hello"], "the desktop list never sees a conversation");
+    assert_eq!(texts(m.conversation_turns("tui", 10)), ["tui hello"]);
+    assert_eq!(texts(m.conversation_turns("other", 10)), ["other hello"]);
+    assert!(m.conversation_turns("nobody", 10).is_empty());
+
+    m.conversation_clear_turns("tui").unwrap();
+    assert!(m.conversation_turns("tui", 10).is_empty());
+    assert_eq!(texts(m.conversation_turns("other", 10)), ["other hello"], "clearing one conversation leaves the others");
+    assert_eq!(texts(m.aether_turns(10)), ["desktop hello"], "and the desktop's");
+
+    m.aether_clear_turns().unwrap();
+    assert_eq!(texts(m.conversation_turns("other", 10)), ["other hello"], "the desktop's clear leaves conversations alone");
+}
+
+#[test]
+fn a_conversation_lists_the_last_n_oldest_first_and_keeps_only_the_latest_five_hundred() {
+    let m = Memory::open_in_memory().unwrap();
+    for i in 0..510u64 { m.conversation_add_turn("tui", "user", &format!("t{i}"), i).unwrap(); }
+    m.conversation_add_turn("other", "user", "keep me", 1).unwrap();
+    let all = m.conversation_turns("tui", 1_000);
+    assert_eq!((all.len(), all[0].text.as_str(), all[499].text.as_str()), (500, "t10", "t509"));
+    let last = m.conversation_turns("tui", 2);
+    assert_eq!(last.iter().map(|t| t.text.as_str()).collect::<Vec<_>>(), ["t508", "t509"]);
+    assert_eq!(m.conversation_turns("other", 10).len(), 1, "trimming one conversation never reaches another");
+}
+
+#[test]
+fn opening_an_existing_desktop_database_adds_the_conversation_table_and_leaves_its_rows_alone() {
+    let dir = scratch("conversation-additive");
+    let path = dir.join("memory.db");
+    {
+        let m = Memory::open(&path).unwrap();
+        m.aether_add_turn("user", "primera", 10).unwrap();
+        m.aether_add_turn("aether", "segunda", 20).unwrap();
+    }
+    // An older build's database: no conversation table at all.
+    rusqlite::Connection::open(&path).unwrap().execute_batch("DROP TABLE IF EXISTS aether_conversation_turns;").unwrap();
+    let before = dump_desktop_turns(&path);
+    assert_eq!(before.len(), 2);
+
+    let m = Memory::open(&path).unwrap();
+    assert_eq!(dump_desktop_turns(&path), before, "rows, ids and timestamps of aether_turns are identical");
+    m.conversation_add_turn("tui", "user", "hola", 30).unwrap();
+    assert_eq!(m.conversation_turns("tui", 10).len(), 1, "the new table is usable after the plain open");
+    assert_eq!(dump_desktop_turns(&path), before, "a conversation write never touches aether_turns");
+    assert_eq!(m.aether_turns(10).len(), 2);
+    drop(m);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn a_database_only_the_desktop_writes_to_has_the_same_desktop_rows_as_before() {
+    // Differential: the desktop's calls produce exactly the rows the SQL always produced.
+    let m = Memory::open_in_memory().unwrap();
+    for i in 0..3u64 { m.aether_add_turn(if i % 2 == 0 { "user" } else { "aether" }, &format!("x{i}"), 100 + i).unwrap(); }
+    let t = m.aether_turns(2);
+    assert_eq!(t.iter().map(|t| (t.id, t.ts, t.role.as_str(), t.text.as_str())).collect::<Vec<_>>(), [(2, 101, "aether", "x1"), (3, 102, "user", "x2")]);
+    let n: i64 = m.conn.lock().unwrap().query_row("SELECT COUNT(*) FROM aether_conversation_turns", [], |r| r.get(0)).unwrap();
+    assert_eq!(n, 0, "the desktop's calls write nothing to the conversation table");
+    m.aether_clear_turns().unwrap();
+    assert!(m.aether_turns(10).is_empty());
+}
+
+// Designed by the independent verifier.
+#[test]
+fn memory_clear_also_wipes_every_conversation() {
+    let m = Memory::open_in_memory().unwrap();
+    m.aether_add_turn("user", "desktop", 1).unwrap();
+    m.conversation_add_turn("tui", "user", "tui secret", 2).unwrap();
+    m.clear().unwrap();
+    assert!(m.aether_turns(10).is_empty());
+    assert!(m.conversation_turns("tui", 10).is_empty(), "the wipe leaves the TUI conversation behind");
+}
+
+// Designed by the independent verifier.
+#[test]
+fn trimming_one_conversation_never_touches_a_sparse_one_with_interleaved_ids() {
+    let m = Memory::open_in_memory().unwrap();
+    for i in 0..700u64 {
+        m.conversation_add_turn("tui", "user", &format!("a{i}"), i).unwrap();
+        if i % 3 == 0 { m.conversation_add_turn("rare", "user", &format!("r{i}"), i).unwrap(); }
+    }
+    let t = m.conversation_turns("tui", 10_000);
+    assert_eq!((t.len(), t[0].text.as_str(), t[499].text.as_str()), (500, "a200", "a699"));
+    assert_eq!(m.conversation_turns("rare", 10_000).len(), 234);
+}

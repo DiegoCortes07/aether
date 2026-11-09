@@ -3,6 +3,7 @@
 //! The HUD line shows the observer status word; the panels (T8c) show the radar, the thread and the detail of the
 //! events the session mirrored, and say «sin lectura» while there is nothing to read.
 
+mod assistant;
 mod guard;
 mod hud;
 mod keys;

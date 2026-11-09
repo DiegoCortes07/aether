@@ -80,6 +80,15 @@ CREATE TABLE IF NOT EXISTS aether_turns (
   role TEXT NOT NULL,
   text TEXT NOT NULL
 );
+-- Conversations other than the desktop's (the terminal client keeps tui). Additive: aether_turns is not altered.
+CREATE TABLE IF NOT EXISTS aether_conversation_turns (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  conversation TEXT NOT NULL,
+  ts INTEGER NOT NULL,
+  role TEXT NOT NULL,
+  text TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS aether_conversation_turns_by_conversation ON aether_conversation_turns(conversation, id);
 CREATE TABLE IF NOT EXISTS aether_roots (
   path TEXT PRIMARY KEY,
   added_at INTEGER NOT NULL
@@ -649,6 +658,30 @@ impl Memory {
         conn.execute_batch("DELETE FROM aether_turns; VACUUM;").map_err(|e| e.to_string())
     }
 
+    /// Same as `aether_add_turn` for a named conversation (never the desktop's). Two single statements, each its own
+    /// implicit transaction: no read-then-write inside a deferred transaction, so no upgrade to SQLITE_BUSY.
+    pub fn conversation_add_turn(&self, conversation: &str, role: &str, text: &str, ts: u64) -> Result<(), String> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute("INSERT INTO aether_conversation_turns (conversation, ts, role, text) VALUES (?1, ?2, ?3, ?4)", params![conversation, ts as i64, role, text]).map_err(|e| e.to_string())?;
+        // Only the latest lines of this conversation are kept (ids are shared by all conversations, so count per key).
+        conn.execute("DELETE FROM aether_conversation_turns WHERE conversation = ?1 AND id NOT IN (SELECT id FROM aether_conversation_turns WHERE conversation = ?1 ORDER BY id DESC LIMIT 500)", [conversation]).map(|_| ()).map_err(|e| e.to_string())
+    }
+
+    /// The last `n` lines of a named conversation, oldest first.
+    pub fn conversation_turns(&self, conversation: &str, n: usize) -> Vec<AetherTurn> {
+        let conn = self.conn.lock().unwrap();
+        let Ok(mut stmt) = conn.prepare("SELECT id, ts, role, text FROM (SELECT id, ts, role, text FROM aether_conversation_turns WHERE conversation = ?1 ORDER BY id DESC LIMIT ?2) ORDER BY id ASC") else { return vec![] };
+        stmt.query_map(params![conversation, n as i64], |r| Ok(AetherTurn { id: r.get(0)?, ts: r.get::<_, i64>(1)? as u64, role: r.get(2)?, text: r.get(3)? }))
+            .map(|rows| rows.flatten().collect()).unwrap_or_default()
+    }
+
+    /// Clears one conversation only. No VACUUM: it would rewrite a database other processes share, and
+    /// `secure_delete` already overwrites the deleted rows.
+    pub fn conversation_clear_turns(&self, conversation: &str) -> Result<(), String> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute("DELETE FROM aether_conversation_turns WHERE conversation = ?1", [conversation]).map(|_| ()).map_err(|e| e.to_string())
+    }
+
     /// Folders where AETHER may create things without asking again, oldest first.
     pub fn aether_roots(&self) -> Vec<String> {
         let conn = self.conn.lock().unwrap();
@@ -668,12 +701,12 @@ impl Memory {
         tx.commit().map_err(|e| e.to_string())
     }
 
-    /// Wipes derived tool evidence, project/session memory, AETHER turns and live counters.
+    /// Wipes derived tool evidence, project/session memory, AETHER turns (the desktop's and every named conversation) and live counters.
     /// The audit log of supervised actions is a record of what the user authorized: it is never wiped here.
     pub fn clear(&self) -> Result<(), String> {
         self.acc.lock().unwrap().clear();
         let conn = self.conn.lock().unwrap();
-        conn.execute_batch("DELETE FROM project_memory; DELETE FROM session_records; DELETE FROM aether_turns; DELETE FROM agent_digest; DELETE FROM agent_feed_cursor; DELETE FROM decision_ledger; DELETE FROM verify_receipts; VACUUM;").map_err(|e| e.to_string())
+        conn.execute_batch("DELETE FROM project_memory; DELETE FROM session_records; DELETE FROM aether_turns; DELETE FROM aether_conversation_turns; DELETE FROM agent_digest; DELETE FROM agent_feed_cursor; DELETE FROM decision_ledger; DELETE FROM verify_receipts; VACUUM;").map_err(|e| e.to_string())
     }
 }
 

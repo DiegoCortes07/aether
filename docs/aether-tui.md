@@ -1461,3 +1461,60 @@ first, before any UI or terminal work: argv[1] `--terminal-host` runs the termin
 `run_observer(argv[2..])` (arguments unconverted), anything else returns `None` and the normal entry runs (TUI or desktop).
 The observer copy of `aether-tui.exe` gets its own build hash in its name; that is fine because both copies speak the same
 protocol and stale-copy cleanup skips running copies. `aether-tui` with no flag and no terminal still exits 2.
+
+## AETHER inside the TUI: assembly (T9b; D10; S6, S7, S11, S12)
+
+The TUI runs its own instance of the desktop's engine, in its own process: `aether.rs` with `world.rs` and `quota.rs`,
+built without Tauri by `observer::backend::Backend::new` (`src/tui/assistant.rs`). It shares the database, the audit
+log and the settings (autonomy, engine choice) with the desktop. It does not share the conversation.
+There is no panel yet (T9c) and no terminal wiring yet (T9a).
+
+**One engine, one prompt (S12).** Nothing in RULES, the prompts, the world, the quota text or the tools changed. Every
+message enters through `Aether::say`, so provider selection, the one-step fallback and the sticky engine inside a
+turn (S6/S7) are the desktop's code, unchanged. A test builds the prompt for the same world and history through a
+desktop-bound and a `tui`-bound instance and asserts the two strings are byte-identical.
+
+**Separate conversation.** `Aether::bind_conversation(key)` chooses where turns are stored. Unset (the desktop) it is
+`aether_turns`, with its SQL untouched. The TUI binds `tui`, stored in a new table `aether_conversation_turns`
+(`conversation, id, ts, role, text` plus an index), created with `CREATE TABLE IF NOT EXISTS` when any build opens the
+database. `aether_turns` is not altered, so an older desktop build never sees TUI turns and a database opened by the
+TUI keeps every existing row (tested with a checksum of the rows before and after). `forget` in the TUI deletes only
+the `tui` rows (no `VACUUM`: `secure_delete` is on and a full rewrite of a shared file is not worth it). Writes are two
+single statements, as for the desktop; there is no read-then-write inside a deferred transaction. Each
+conversation keeps its latest 500 lines. The desktop's full wipe (`Memory::clear`, «Memoria local borrada.») now
+also deletes every conversation, so the TUI text does not survive it. An older desktop build's wipe cannot know the new
+table and leaves those rows in a database this build has touched; that is unavoidable. The per-conversation `forget`
+stays separate (D10): the desktop's forgets only the desktop conversation, the TUI's only the TUI one.
+Turn writes ignore their error exactly as the desktop always did: under extreme contention on the shared file ("database
+is locked" past the 2 s busy timeout) a turn can be lost. That is pre-existing behaviour, not introduced here.
+
+**The database must already exist.** `Memory::open` would create it, and the terminal never does: if `memory.db` is
+not a file under the data root, the chat is unavailable with the fixed text «Chat no disponible: la base de datos de
+Aether todavía no existe. Ábrela una vez con la aplicación de escritorio.» No file or folder is created and no provider
+is built. If the file exists but cannot be opened, the reason is «Chat no disponible: no se pudo abrir la base de datos
+de Aether.» Opening an existing database does add the conversation table (one additive statement).
+
+**What is assembled.** The TUI's local `EventStore` (mirrored from the observer), `AgyProvider::detect()` as the
+primary, `OpenCodeProvider::from_env()` as the fallback (off unless the environment asks), `Limits::from_env()`, and
+the DeepSeek key read through `deepseek_balance::Service::system().stored_key()` on each request: the same path as the
+desktop, never read at assembly, never copied or logged (tests inject a fake reader). The quota section is
+`aether::quota::brief` with the TUI's mirrored usage and Claude status and an empty OpenCode report, so what this client
+does not have reads «sin datos», never zero. `AetherEvent`s go to a channel (`Chat::events`) that 9c will render; Jarvis
+notes are ignored (Jarvis is not started here); the coverage feed is `None`.
+
+**What it can and cannot do today.** It can answer from what the TUI mirrors, run the read-only lookups, keep its own
+history and use the shared settings. It cannot act on terminals: `wire_terminal` is not called until 9a, so every action
+the model asks for is refused with the existing «no hay conexión con las terminales de Radar».
+
+**Per-process limits (shared with a desktop running at the same time).** These are not in the database and are not shared:
+- the stop flag and epoch ("parar todo" also sets `enabled = false` in the shared database, which blocks new autonomous
+  actions in both processes; a turn already running in the other process finishes its current step);
+- pending confirmations (in memory, 60 s, any other text cancels them), so a confirmation asked in one process cannot be
+  answered in the other;
+- DeepSeek spend: `SpendLog` is an in-memory list, so the figure restarts at zero with each process and the two
+  processes do not add up;
+- the monitor: built without a ticker and never fed, so this instance's world lists no alerts (the timer rules never
+  run and no event reaches it), and Jarvis state;
+- the quota is partial: only the reports this client mirrors.
+
+The audit log is shared and ordered by each process's clock.

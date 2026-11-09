@@ -144,6 +144,8 @@ pub struct Aether {
     last_engine: Mutex<Option<&'static str>>,
     /// Provider-reported quota text; `None` until the host wires its stores.
     quota: Mutex<Option<Arc<dyn Fn() -> String + Send + Sync>>>,
+    /// Which conversation this instance reads and writes. Unset = the desktop's own (`aether_turns`).
+    conversation: std::sync::OnceLock<String>,
     #[cfg(test)]
     transcript_roots: Mutex<Option<Vec<PathBuf>>>,
     #[cfg(test)]
@@ -237,6 +239,19 @@ Vuelve a preguntarme en un momento.");
     out
 }
 
+/// Turn storage for one conversation: the desktop's own table when `conversation` is unset, a named one otherwise.
+fn record_turn(m: &crate::persistence::Memory, conversation: Option<&String>, role: &str, text: &str, ts: u64) -> Result<(), String> {
+    match conversation { None => m.aether_add_turn(role, text, ts), Some(key) => m.conversation_add_turn(key, role, text, ts) }
+}
+
+fn recent_turns(m: &crate::persistence::Memory, conversation: Option<&String>, n: usize) -> Vec<crate::persistence::AetherTurn> {
+    match conversation { None => m.aether_turns(n), Some(key) => m.conversation_turns(key, n) }
+}
+
+fn clear_turns(m: &crate::persistence::Memory, conversation: Option<&String>) -> Result<(), String> {
+    match conversation { None => m.aether_clear_turns(), Some(key) => m.conversation_clear_turns(key) }
+}
+
 /// The default working root when the user has not named one.
 pub fn default_root() -> String {
     let home = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")).unwrap_or_default();
@@ -287,7 +302,7 @@ impl Aether {
     }
 
     pub fn with(assistant: Arc<Assistant>, monitor: Arc<Monitor>, sink: EventSink, runner: Arc<dyn Runner>, task_wait: Duration) -> Arc<Self> {
-        Arc::new(Self { projects: Arc::new(projects::State::default()), feed_coverage: Mutex::new(None), assistant, monitor, sink, runner, task_wait, stop: Arc::new(AtomicBool::new(false)), epoch: Arc::new(AtomicU64::new(0)), creates: Mutex::new(vec![]), turn: Mutex::new(()), pending: Mutex::new(None), last_engine: Mutex::new(None), quota: Mutex::new(None), #[cfg(test)] transcript_roots: Mutex::new(None), #[cfg(test)] retained_get: Mutex::new(None) })
+        Arc::new(Self { projects: Arc::new(projects::State::default()), feed_coverage: Mutex::new(None), assistant, monitor, sink, runner, task_wait, stop: Arc::new(AtomicBool::new(false)), epoch: Arc::new(AtomicU64::new(0)), creates: Mutex::new(vec![]), turn: Mutex::new(()), pending: Mutex::new(None), last_engine: Mutex::new(None), quota: Mutex::new(None), conversation: std::sync::OnceLock::new(), #[cfg(test)] transcript_roots: Mutex::new(None), #[cfg(test)] retained_get: Mutex::new(None) })
     }
 
     /// Provider for the quota section: bounded text with source, window and confidence.
@@ -301,24 +316,28 @@ impl Aether {
         provided.unwrap_or_else(|| "## Quota\nsin datos: este proceso no recibe informes de cuota; la ausencia no es cero.\n".to_owned())
     }
 
+    /// Binds this instance to a named conversation (the terminal client uses `tui`). Once, before the first turn;
+    /// later calls are ignored. Only where the turns are stored changes: prompts, world and tools are shared.
+    pub fn bind_conversation(&self, key: &str) { let _ = self.conversation.set(key.to_owned()); }
+
     fn emit(&self, e: AetherEvent) { (self.sink)(&e); }
     fn state(&self, state: &'static str) { self.emit(AetherEvent::State { state }); }
 
     fn speak(&self, text: &str, is_final: bool) {
         let text: String = text.trim().chars().take(2_000).collect();
         if text.is_empty() { return; }
-        if let Some(m) = self.assistant.memory() { let _ = m.aether_add_turn("aether", &text, crate::collector::now_ms()); }
+        if let Some(m) = self.assistant.memory() { let _ = record_turn(&m, self.conversation.get(), "aether", &text, crate::collector::now_ms()); }
         self.emit(AetherEvent::Say { text, is_final });
     }
 
     pub fn history(&self) -> Vec<crate::persistence::AetherTurn> {
-        self.assistant.memory().map(|m| m.aether_turns(50)).unwrap_or_default()
+        self.assistant.memory().map(|m| recent_turns(&m, self.conversation.get(), 50)).unwrap_or_default()
     }
 
     /// "Olvida lo que hablamos": drops the conversation and any pending question.
     pub fn forget(&self) {
         self.drop_pending();
-        if let Some(m) = self.assistant.memory() { let _ = m.aether_clear_turns(); }
+        if let Some(m) = self.assistant.memory() { let _ = clear_turns(&m, self.conversation.get()); }
         self.emit(AetherEvent::Cleared);
     }
 
@@ -378,9 +397,9 @@ impl Aether {
         self.stop.store(false, Ordering::SeqCst);
         let engine = self.assistant.engine_snapshot();
         let memory = self.assistant.memory();
-        let history: Vec<(String, String)> = memory.as_ref().map(|m| m.aether_turns(HISTORY_TURNS)).unwrap_or_default()
+        let history: Vec<(String, String)> = memory.as_ref().map(|m| recent_turns(m, self.conversation.get(), HISTORY_TURNS)).unwrap_or_default()
             .into_iter().map(|t| (t.role, t.text)).collect();
-        if let Some(m) = &memory { let _ = m.aether_add_turn("user", &user, crate::collector::now_ms()); }
+        if let Some(m) = &memory { let _ = record_turn(m, self.conversation.get(), "user", &user, crate::collector::now_ms()); }
         self.state("escuchando");
         let reply = match self.answer_pending(&user, voice) {
             Some(r) => r,
@@ -919,9 +938,10 @@ impl Aether {
         let wait = self.task_wait;
         let epoch = self.epoch.clone();
         let born = epoch.load(Ordering::SeqCst);
+        let conversation = self.conversation.get().cloned();
         std::thread::spawn(move || {
             let say = |text: &str| {
-                if let Some(m) = assistant.memory() { let _ = m.aether_add_turn("aether", text, crate::collector::now_ms()); }
+                if let Some(m) = assistant.memory() { let _ = record_turn(&m, conversation.as_ref(), "aether", text, crate::collector::now_ms()); }
                 sink(&AetherEvent::Say { text: text.to_owned(), is_final: true });
             };
             let cancelled = || epoch.load(Ordering::SeqCst) != born
