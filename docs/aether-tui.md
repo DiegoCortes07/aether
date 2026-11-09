@@ -831,3 +831,19 @@ skip events. `is_finished()` becomes true and `join()` returns `Err`. A best-eff
 `ended: Some(End::Panicked)` (skipped if `report` itself panicked); a normal stop publishes `End::Stopped`. The
 `status` of a final report describes the last poll, never a live link. Hosts must treat `ended.is_some()` as "no
 longer mirroring".
+
+### Desktop client mode is wired (T6c4e4b / U14a-4b; S1/S4)
+
+When the desktop finds the data root held by an observer (`Startup::ObservedElsewhere`), it still starts no capture, and now
+also starts `observer::startup::start_mirror`: a mirror `Client` on the pipe label `cli::label(data_root)` (the same
+root spelling the observer uses; another spelling is a different label). Mirrored events go through `State::mirrored`
+(the whole fan-out, no `Memory::observe`); an epoch reset calls `EventStore::clear()`; each `Report` replaces the latest
+one in `AppState.mirror_report` (no UI event yet: status surface is T6c4e5). Owner mode starts no client.
+
+Shutdown (`ExitRequested`): the client is taken and `stop()`ped with the other early stop signals; the helper thread
+joins native workers (if any), then the client (bounded, see above; a callback panic is logged without its text), then
+drops the ownership guard, `SHUTDOWN.finished()` and `app.exit`. The UI thread never joins.
+
+Still without a source in client mode (T6c4e4c / T6c4e5): live Pi frames, `claude-usage-status`, `opencode-usage` and the usage
+pollers. A desktop that is `ObservedElsewhere` because another *desktop* holds the lock has no pipe server, so the status
+honestly stays `ObserverUnavailable`.

@@ -53,5 +53,23 @@ pub(crate) fn require_owner(owned: bool) -> Result<(), crate::backfill::Backfill
     Err(crate::backfill::BackfillError { code: "observed_elsewhere".into(), message: OBSERVED_ELSEWHERE.into() })
 }
 
+/// Client mode: mirrors the observer owning `root` into the local store through `mirrored` (the
+/// non-persisting fan-out). `clear` empties `store`; each report replaces the latest in `slot`.
+/// The label is derived from `root` exactly as the observer derives it.
+#[cfg(windows)]
+pub(crate) fn start_mirror(
+    root: &DataRoot,
+    mirrored: Sink,
+    store: Arc<crate::store::EventStore>,
+    slot: Arc<std::sync::Mutex<Option<super::mirror::Report>>>,
+) -> super::mirror::Client {
+    super::mirror::Client::start(
+        super::cli::label(root),
+        mirrored,
+        Arc::new(move || store.clear()),
+        Arc::new(move |report| *slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(*report)),
+    )
+}
+
 #[cfg(test)]
 mod tests;

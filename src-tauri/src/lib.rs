@@ -83,6 +83,12 @@ struct AppState {
     ownership: Mutex<Option<observer::ownership::Guard>>,
     /// False when another process owns capture; backfill then refuses (it would write through the live sink).
     owns_capture: bool,
+    /// Client mode only: the mirror of another process's observer; stopped early, joined off the UI thread on exit.
+    #[cfg(windows)]
+    mirror: Mutex<Option<observer::mirror::Client>>,
+    /// Latest mirror report (the status surface is T6c4e5).
+    #[cfg(windows)]
+    mirror_report: Arc<Mutex<Option<observer::mirror::Report>>>,
     assistant: Arc<assistant::Assistant>,
     /// Session records and project memory across restarts; `None` when the database could not be opened.
     memory: Option<Arc<persistence::Memory>>,
@@ -668,7 +674,7 @@ pub fn run() {
             let receipts_handle = app.handle().clone();
             let state_handle = app.handle().clone();
             let alert_handle = app.handle().clone();
-            let observer::state::State { verification: started, monitor, gentle_sessions, jarvis_slot, sink, mirrored: _ } = observer::state::State::new(
+            let observer::state::State { verification: started, monitor, gentle_sessions, jarvis_slot, sink, mirrored } = observer::state::State::new(
                 observer::state::Inputs { store: store.clone(), memory: memory.clone(), notifier: notifier.clone(), away: away.clone() },
                 observer::state::Callbacks {
                     event: Arc::new(move |event| { let _ = handle.emit("agent-event", event); }),
@@ -820,6 +826,12 @@ pub fn run() {
             });
             backend.wire_terminal(None, Some(Arc::new(HostedTerminals(Arc::downgrade(&terminal)))));
             let observer::backend::Backend { assistant, jarvis, aether } = backend;
+            // Client mode: another process owns capture, so show its events through the non-persisting fan-out.
+            #[cfg(windows)]
+            let mirror_report: Arc<Mutex<Option<observer::mirror::Report>>> = Arc::default();
+            #[cfg(windows)]
+            let mirror = data_root.as_ref().filter(|_| observed_elsewhere)
+                .map(|root| observer::startup::start_mirror(root, mirrored, store.clone(), mirror_report.clone()));
             app.manage(terminal::commands::TerminalState(terminal.clone()));
             app.manage(AppState {
                 pi,
@@ -847,6 +859,10 @@ pub fn run() {
                 native: Mutex::new(native),
                 ownership: Mutex::new(ownership),
                 owns_capture: !observed_elsewhere,
+                #[cfg(windows)]
+                mirror: Mutex::new(mirror),
+                #[cfg(windows)]
+                mirror_report,
                 sink,
                 tailer,
                 readers,
@@ -939,6 +955,12 @@ pub fn run() {
                 // AppState Drop also signals without blocking; this is not full observer shutdown.
                 if let Some(collector) = &app.state::<AppState>().collector { collector.stop(); }
                 for reader in app.state::<AppState>().readers.iter().flatten() { reader.stop(); }
+                #[cfg(windows)]
+                let mirror = app.state::<AppState>().mirror.lock().unwrap().take();
+                #[cfg(windows)]
+                if let Some(client) = &mirror { client.stop(); }
+                #[cfg(not(windows))]
+                let mirror: Option<()> = None;
                 app.state::<AppState>().assistant.cancel();
                 // Only disconnect: hosted terminals must outlive Radar.
                 app.state::<AppState>().terminal.close();
@@ -946,12 +968,18 @@ pub fn run() {
                 if let Some(scheduler) = &app.state::<AppState>().verify_scheduler { scheduler.stop(); }
                 app.state::<AppState>().verify.stop();
                 let ownership = app.state::<AppState>().ownership.lock().unwrap().take();
-                if let Some(mut workers) = app.state::<AppState>().native.lock().unwrap().take() {
+                let workers = app.state::<AppState>().native.lock().unwrap().take();
+                if workers.is_some() || mirror.is_some() {
                     api.prevent_exit();
-                    workers.stop();
+                    let workers = workers.map(|w| { w.stop(); w });
                     let app = app.clone();
                     std::thread::spawn(move || {
-                        workers.join();
+                        if let Some(mut workers) = workers { workers.join(); }
+                        #[cfg(windows)]
+                        if let Some(client) = mirror {
+                            // A callback panic ended the loop earlier; report it without the payload text.
+                            if client.join().is_err() { eprintln!("mirror client ended by a panic"); }
+                        }
                         drop(ownership);
                         tray::SHUTDOWN.finished();
                         app.exit(code.unwrap_or(0));

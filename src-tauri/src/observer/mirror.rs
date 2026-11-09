@@ -188,6 +188,8 @@ impl Mirror {
 mod transport;
 #[cfg(windows)]
 mod client;
+#[cfg(windows)]
+pub(crate) use client::{Client, End, Report};
 
 #[cfg(test)]
 mod tests;
