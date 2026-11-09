@@ -1,19 +1,24 @@
-//! Standalone AETHER terminal client (T7a skeleton): terminal guard, one frame, quit keys.
-//! No observer connection and no data yet; without data the screen says «sin lectura».
+//! Standalone AETHER terminal client (T7a/T7b): terminal guard, key state machine, panel layout.
+//! No observer connection and no data yet; without data every panel says «sin lectura».
 
 mod guard;
+mod keys;
+mod layout;
 #[cfg(test)]
 mod tests;
 
-use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use crossterm::event::{self, Event};
 use ratatui::backend::{Backend, CrosstermBackend};
-use ratatui::layout::{Constraint, Layout};
+use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
-use ratatui::widgets::Paragraph;
+use ratatui::text::Line;
+use ratatui::widgets::{Block, Paragraph, Wrap};
 use ratatui::{Frame, Terminal};
 use std::io::{self, IsTerminal};
 
 use guard::{Console, Guard};
+use keys::{Action, Focus, State};
+use layout::{layout, Screen};
 
 const NOT_INTERACTIVE: &str = "aether-tui needs an interactive terminal";
 const RESTORE_FAILED: &str = "aether-tui could not restore the terminal";
@@ -72,21 +77,9 @@ fn finish<T: guard::Term + Send + 'static>(mut guard: Guard<T>, body: impl FnOnc
     }
 }
 
-/// Whether this key press asks to leave. Releases/repeats never do (Windows reports both press and
-/// release). Ctrl+C always quits; a bare `q` quits only when no input has focus, so shortcuts never
-/// swallow typed text (S14). T7a has no input yet, so the caller passes `false`; T7b owns focus.
-pub(crate) fn is_quit(key: &KeyEvent, input_focus: bool) -> bool {
-    if key.kind != KeyEventKind::Press {
-        return false;
-    }
-    match key.code {
-        KeyCode::Char(c) if key.modifiers.contains(KeyModifiers::CONTROL) => c.eq_ignore_ascii_case(&'c'),
-        KeyCode::Char('q') => !input_focus && !key.modifiers.intersects(KeyModifiers::ALT),
-        _ => false,
-    }
-}
-
-/// Draws once, then redraws on resize until a quit key. `after_draw` lets tests count redraws.
+/// Draws once, then routes every event through the key state machine until `Quit`; any action
+/// other than `None` redraws (so ignored keys never do). Resize just redraws. `after_draw` lets
+/// tests count redraws.
 fn run_loop<B>(
     terminal: &mut Terminal<B>,
     mut next_event: impl FnMut() -> io::Result<Event>,
@@ -96,26 +89,73 @@ where
     B: Backend,
     B::Error: std::error::Error + Send + Sync + 'static,
 {
-    let draw = |terminal: &mut Terminal<B>| terminal.draw(render).map(drop).map_err(io::Error::other);
-    draw(terminal)?;
+    let mut state = State::default();
+    let draw = |terminal: &mut Terminal<B>, state: &State| {
+        terminal.draw(|frame| render(frame, state)).map(drop).map_err(io::Error::other)
+    };
+    draw(terminal, &state)?;
     after_draw();
     loop {
-        match next_event()? {
-            Event::Key(key) if is_quit(&key, false) => return Ok(()),
-            Event::Resize(..) => {
-                draw(terminal)?;
+        let action = match next_event()? {
+            Event::Key(key) => state.handle(key),
+            Event::Paste(text) => state.paste(&text),
+            Event::Resize(..) => Action::Redraw,
+            _ => Action::None,
+        };
+        match action {
+            Action::Quit => return Ok(()),
+            Action::None => {}
+            _ => {
+                draw(terminal, &state)?;
                 after_draw();
             }
-            _ => {}
         }
     }
 }
 
-fn render(frame: &mut Frame) {
-    let [title, status] = Layout::vertical([Constraint::Length(1), Constraint::Length(1)]).areas(frame.area());
-    frame.render_widget(Paragraph::new("AETHER").style(Style::new().add_modifier(Modifier::BOLD)), title);
-    frame.render_widget(
-        Paragraph::new("sin lectura  ·  q o Ctrl+C para salir").style(Style::new().add_modifier(Modifier::DIM)),
-        status,
-    );
+const SIN_LECTURA: &str = "sin lectura";
+
+fn render(frame: &mut Frame, state: &State) {
+    match layout(frame.area()) {
+        Screen::TooSmall(area) => {
+            frame.render_widget(Paragraph::new("terminal demasiado pequeño").wrap(Wrap { trim: true }), area);
+        }
+        Screen::Panels(p) => {
+            frame.render_widget(
+                Paragraph::new("AETHER — sin lectura").style(Style::new().add_modifier(Modifier::BOLD)),
+                p.hud,
+            );
+            for (title, area) in [("Radar", p.radar), ("Hilo", p.thread), ("Detalle", p.detail)] {
+                let block = Block::bordered().title(title);
+                frame.render_widget(
+                    Paragraph::new(SIN_LECTURA).style(Style::new().add_modifier(Modifier::DIM)).block(block),
+                    area,
+                );
+            }
+            render_input(frame, state, p.input);
+        }
+    }
+}
+
+/// Input line: `:` prefix in command mode, `> ` while typing; a dim hint otherwise. The terminal
+/// cursor is shown only while the input has focus, and the line scrolls so it stays visible.
+fn render_input(frame: &mut Frame, state: &State, area: Rect) {
+    let dim = Style::new().add_modifier(Modifier::DIM);
+    if state.modal.is_some() {
+        frame.render_widget(Paragraph::new("proveedor: j/k mover · Enter elegir · Esc o q cerrar").style(dim), area);
+        return;
+    }
+    if state.focus == Focus::Navigation && state.input.is_empty() {
+        frame.render_widget(Paragraph::new("i escribir · : comando · m proveedor · q salir").style(dim), area);
+        return;
+    }
+    let prefix = if state.focus == Focus::Input && state.command_mode { ":" } else { "> " };
+    let width = |s: &str| u16::try_from(Line::from(s).width()).unwrap_or(u16::MAX);
+    let before = width(prefix).saturating_add(width(&state.input[..state.cursor]));
+    let scroll = (before + 1).saturating_sub(area.width);
+    let style = if state.focus == Focus::Input { Style::new() } else { dim };
+    frame.render_widget(Paragraph::new(format!("{prefix}{}", state.input)).style(style).scroll((0, scroll)), area);
+    if state.focus == Focus::Input {
+        frame.set_cursor_position((area.x + before - scroll, area.y));
+    }
 }

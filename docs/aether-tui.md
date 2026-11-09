@@ -1179,3 +1179,48 @@ alternate screen, so it can never hang a test run. Exit codes: `0` quit, `1` ter
 - **A3:** `run_tui` is exported from the shared lib, so the `staticlib` artifact grows. The desktop
   executable does not link ratatui.
 - **A5:** the mio `log` feature is now enabled in the desktop build (through crossterm); no behaviour effect.
+
+## Keys and layout (T7b; S10 routing, S13, S14, S15)
+
+Pure logic in `tui/keys.rs` (state machine) and `tui/layout.rs` (rects), wired into the loop in
+`tui.rs`. Still no observer connection, no AETHER and no data: every panel says «sin lectura».
+
+**Key events.** Only `Press` counts; `Release` is ignored. `Repeat` is honored only for Up/Down in
+navigation and in the modal, and for characters, Backspace, Delete, Left and Right while typing
+(holding a key types); a repeated `q`, Enter or Esc never fires twice. Ctrl+C is `Quit` everywhere.
+
+| Context | Key | Action |
+|---|---|---|
+| any | Ctrl+C | `Quit` |
+| navigation | `q` | `Quit` |
+| navigation | `j` / Down, `k` / Up | `Move(Down)` / `Move(Up)` |
+| navigation | Enter | `Select` |
+| navigation | `i` or Tab | `FocusInput` |
+| navigation | `:` | `FocusInput` in command mode, input empty |
+| navigation | `m` | `OpenProviderModal` (modal state set; the modal itself is T10) |
+| input | any printable char (`q j k m :`, `ñ`, `é`, Shift+letter → uppercase) | typed, `Redraw` |
+| input | Backspace, Delete, Left, Right, Home, End | edit / move cursor, `Redraw` |
+| input | Enter | `Submit(text)`, or `Command(text)` in command mode (text without `:`) |
+| input | Esc | `LeaveInput` |
+| modal | `j` / Down, `k` / Up | `ModalMove(Down)` / `ModalMove(Up)` |
+| modal | Enter | `ModalChoose` (modal stays open until its owner calls `close_modal`, T10) |
+| modal | Esc or `q` | `ModalClose` (`q` closes the modal, it does not quit) |
+
+**Focus rules (S14).** In input focus no printable character is ever a shortcut; Tab inserts nothing.
+Alt/Ctrl combinations other than Ctrl+C do nothing and never insert text — except Ctrl+Alt on a
+character in input, which Windows uses to report AltGr (`@` on Spanish layouts) and therefore types.
+Enter on blank text sends nothing. After a send the input is cleared and focus stays in the input.
+A command ends command mode (the next Enter is a plain submit). Esc keeps a plain draft for later;
+`:` parks the draft, starts an empty command and Esc/Enter bring the draft back, dropping the command.
+
+**Layout (S15).** HUD is one row at the top and the input one row at the bottom in every layout.
+Width ≥ 100: radar 30 % | thread (remaining ≈40 %, centre) | detail 30 %, full body height.
+Width < 100: radar, thread, detail stacked, full width; the body height is split in three and the
+remainder rows go to the thread. Below 20 columns or 6 rows one «terminal demasiado pequeño» area
+replaces everything. Rects never overlap or leave the area, for every size (swept 1×1 to 300×100).
+
+**Paste decision.** Bracketed paste is **not** enabled in the guard: crossterm's Windows console
+backend does not support it (enabling it would fail on Windows), so there is nothing to restore and
+the guard's order is unchanged. `State::paste` is implemented and wired for `Event::Paste` (control
+characters, newlines included, stripped; ignored outside input focus and in the modal), and pasted
+text on Windows already arrives as ordinary key events, typed under the same rules.

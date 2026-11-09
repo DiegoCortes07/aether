@@ -1,0 +1,364 @@
+use super::*;
+use crossterm::event::{KeyCode as K, KeyEventKind as Kind, KeyModifiers as M};
+
+fn ev(code: K, mods: M, kind: Kind) -> KeyEvent {
+    KeyEvent::new_with_kind(code, mods, kind)
+}
+fn key(code: K) -> KeyEvent {
+    ev(code, M::NONE, Kind::Press)
+}
+fn ch(c: char) -> KeyEvent {
+    key(K::Char(c))
+}
+fn ctrl_c() -> KeyEvent {
+    ev(K::Char('c'), M::CONTROL, Kind::Press)
+}
+
+fn typing() -> State {
+    let mut s = State::default();
+    assert_eq!(s.handle(ch('i')), Action::FocusInput);
+    s
+}
+fn type_str(s: &mut State, text: &str) {
+    for c in text.chars() {
+        s.handle(ch(c));
+    }
+}
+fn commanding() -> State {
+    let mut s = State::default();
+    assert_eq!(s.handle(ch(':')), Action::FocusInput);
+    s
+}
+fn with_modal() -> State {
+    let mut s = State::default();
+    assert_eq!(s.handle(ch('m')), Action::OpenProviderModal);
+    s
+}
+
+#[test]
+fn navigation_table() {
+    let rows: [(KeyEvent, Action); 10] = [
+        (ch('q'), Action::Quit),
+        (ch('j'), Action::Move(Dir::Down)),
+        (key(K::Down), Action::Move(Dir::Down)),
+        (ch('k'), Action::Move(Dir::Up)),
+        (key(K::Up), Action::Move(Dir::Up)),
+        (key(K::Enter), Action::Select),
+        (ch('i'), Action::FocusInput),
+        (key(K::Tab), Action::FocusInput),
+        (ch('x'), Action::None),
+        (key(K::Esc), Action::None),
+    ];
+    for (k, want) in rows {
+        assert_eq!(State::default().handle(k), want, "{k:?}");
+    }
+}
+
+#[test]
+fn m_opens_the_provider_modal() {
+    let s = with_modal();
+    assert_eq!(s.modal, Some(Modal::Provider));
+    assert_eq!(s.focus, Focus::Navigation);
+}
+
+#[test]
+fn colon_enters_command_mode_with_an_empty_input() {
+    let s = commanding();
+    assert_eq!((s.focus, s.command_mode, s.input.as_str(), s.cursor), (Focus::Input, true, "", 0));
+}
+
+#[test]
+fn colon_typed_with_shift_still_enters_command_mode() {
+    let mut s = State::default();
+    assert_eq!(s.handle(ev(K::Char(':'), M::SHIFT, Kind::Press)), Action::FocusInput);
+}
+
+#[test]
+fn shift_letters_are_not_navigation_shortcuts() {
+    let mut s = State::default();
+    assert_eq!(s.handle(ev(K::Char('Q'), M::SHIFT, Kind::Press)), Action::None);
+}
+
+#[test]
+fn input_focus_types_every_printable_char_and_never_a_shortcut() {
+    for c in ['q', 'j', 'k', 'm', ':', 'i', 'ñ', 'é', 'Q', '@', ' ', '😀'] {
+        let mut s = typing();
+        assert_eq!(s.handle(ch(c)), Action::Redraw, "{c}");
+        assert_eq!(s.input, c.to_string());
+        assert_eq!(s.cursor, c.len_utf8());
+        assert_eq!((s.focus, s.command_mode, s.modal), (Focus::Input, false, None), "{c}");
+    }
+}
+
+#[test]
+fn tab_in_input_focus_inserts_nothing() {
+    let mut s = typing();
+    assert_eq!(s.handle(key(K::Tab)), Action::None);
+    assert_eq!(s.input, "");
+}
+
+#[test]
+fn shift_letter_inserts_the_uppercase_char() {
+    let mut s = typing();
+    s.handle(ev(K::Char('Q'), M::SHIFT, Kind::Press));
+    assert_eq!(s.input, "Q");
+}
+
+#[test]
+fn ctrl_c_quits_from_every_focus_and_mode() {
+    let upper = ev(K::Char('C'), M::CONTROL | M::SHIFT, Kind::Press);
+    for k in [ctrl_c(), upper] {
+        assert_eq!(State::default().handle(k), Action::Quit);
+        assert_eq!(typing().handle(k), Action::Quit);
+        assert_eq!(commanding().handle(k), Action::Quit);
+        assert_eq!(with_modal().handle(k), Action::Quit);
+    }
+    let mut s = typing();
+    s.handle(ctrl_c());
+    assert_eq!(s.input, "", "Ctrl+C must not type a c");
+}
+
+#[test]
+fn release_does_nothing_anywhere() {
+    for code in [K::Char('q'), K::Char('c'), K::Enter, K::Esc, K::Char('j')] {
+        for mods in [M::NONE, M::CONTROL] {
+            let k = ev(code, mods, Kind::Release);
+            assert_eq!(State::default().handle(k), Action::None, "{k:?}");
+            let mut t = typing();
+            assert_eq!(t.handle(k), Action::None, "{k:?}");
+            assert_eq!(t.input, "");
+            assert_eq!(with_modal().handle(k), Action::None, "{k:?}");
+        }
+    }
+}
+
+#[test]
+fn repeat_only_for_arrows_in_navigation_and_modal() {
+    let rep = |c| ev(c, M::NONE, Kind::Repeat);
+    let mut s = State::default();
+    assert_eq!(s.handle(rep(K::Down)), Action::Move(Dir::Down));
+    assert_eq!(s.handle(rep(K::Up)), Action::Move(Dir::Up));
+    for c in [K::Char('q'), K::Char('j'), K::Enter, K::Tab, K::Char('m')] {
+        assert_eq!(State::default().handle(rep(c)), Action::None, "{c:?}");
+    }
+    assert_eq!(State::default().handle(ev(K::Char('c'), M::CONTROL, Kind::Repeat)), Action::None);
+    let mut m = with_modal();
+    assert_eq!(m.handle(rep(K::Down)), Action::ModalMove(Dir::Down));
+    assert_eq!(m.handle(rep(K::Esc)), Action::None);
+    assert!(m.modal.is_some());
+}
+
+#[test]
+fn repeat_types_and_edits_in_input_but_enter_and_esc_do_not_repeat() {
+    let rep = |c| ev(c, M::NONE, Kind::Repeat);
+    let mut s = typing();
+    s.handle(rep(K::Char('a')));
+    s.handle(rep(K::Char('a')));
+    assert_eq!(s.input, "aa");
+    assert_eq!(s.handle(rep(K::Backspace)), Action::Redraw);
+    assert_eq!(s.input, "a");
+    assert_eq!(s.handle(rep(K::Enter)), Action::None);
+    assert_eq!(s.handle(rep(K::Esc)), Action::None);
+    assert_eq!((s.focus, s.input.as_str()), (Focus::Input, "a"));
+}
+
+#[test]
+fn alt_and_ctrl_combos_do_nothing_in_navigation() {
+    for mods in [M::ALT, M::CONTROL, M::ALT | M::SHIFT] {
+        for c in ['q', 'j', 'm', 'i', ':'] {
+            assert_eq!(State::default().handle(ev(K::Char(c), mods, Kind::Press)), Action::None, "{c} {mods:?}");
+        }
+    }
+}
+
+#[test]
+fn alt_and_ctrl_combos_insert_nothing_in_input() {
+    for mods in [M::ALT, M::CONTROL, M::ALT | M::SHIFT] {
+        let mut s = typing();
+        assert_eq!(s.handle(ev(K::Char('q'), mods, Kind::Press)), Action::None, "{mods:?}");
+        assert_eq!(s.input, "");
+    }
+    let mut s = typing();
+    assert_eq!(s.handle(ev(K::Left, M::CONTROL, Kind::Press)), Action::None);
+    assert_eq!(s.handle(ev(K::Enter, M::ALT, Kind::Press)), Action::None);
+}
+
+#[test]
+fn altgr_reported_as_ctrl_alt_types_the_character() {
+    let mut s = typing();
+    assert_eq!(s.handle(ev(K::Char('@'), M::CONTROL | M::ALT, Kind::Press)), Action::Redraw);
+    assert_eq!(s.input, "@");
+    // ...but it is still no shortcut in navigation.
+    assert_eq!(State::default().handle(ev(K::Char('q'), M::CONTROL | M::ALT, Kind::Press)), Action::None);
+}
+
+#[test]
+fn editing_keys_work_on_char_boundaries() {
+    let mut s = typing();
+    type_str(&mut s, "añé");
+    assert_eq!(s.cursor, "añé".len());
+    assert_eq!(s.handle(key(K::Left)), Action::Redraw);
+    assert_eq!(s.cursor, "añ".len());
+    assert_eq!(s.handle(key(K::Backspace)), Action::Redraw);
+    assert_eq!((s.input.as_str(), s.cursor), ("aé", 1));
+    assert_eq!(s.handle(key(K::Delete)), Action::Redraw);
+    assert_eq!((s.input.as_str(), s.cursor), ("a", 1));
+    assert_eq!(s.handle(key(K::Delete)), Action::None);
+    assert_eq!(s.handle(key(K::Home)), Action::Redraw);
+    assert_eq!(s.cursor, 0);
+    assert_eq!(s.handle(key(K::Home)), Action::None);
+    assert_eq!(s.handle(key(K::Backspace)), Action::None);
+    s.handle(ch('ñ'));
+    assert_eq!((s.input.as_str(), s.cursor), ("ña", 2));
+    assert_eq!(s.handle(key(K::End)), Action::Redraw);
+    assert_eq!(s.cursor, "ña".len());
+    assert_eq!(s.handle(key(K::Right)), Action::None);
+    s.handle(key(K::Home));
+    assert_eq!(s.handle(key(K::Right)), Action::Redraw);
+    assert_eq!(s.cursor, 2);
+}
+
+#[test]
+fn enter_submits_clears_and_stays_in_input() {
+    let mut s = typing();
+    type_str(&mut s, "hola q");
+    assert_eq!(s.handle(key(K::Enter)), Action::Submit("hola q".into()));
+    assert_eq!((s.input.as_str(), s.cursor, s.focus), ("", 0, Focus::Input));
+}
+
+#[test]
+fn enter_on_blank_input_sends_nothing() {
+    let mut s = typing();
+    assert_eq!(s.handle(key(K::Enter)), Action::None);
+    type_str(&mut s, "  ");
+    assert_eq!(s.handle(key(K::Enter)), Action::None);
+    assert_eq!(s.input, "");
+}
+
+#[test]
+fn command_mode_returns_the_text_without_the_colon_and_then_leaves_command_mode() {
+    let mut s = commanding();
+    type_str(&mut s, "provider");
+    assert_eq!(s.handle(key(K::Enter)), Action::Command("provider".into()));
+    assert_eq!((s.input.as_str(), s.command_mode, s.focus), ("", false, Focus::Input));
+    type_str(&mut s, "x");
+    assert_eq!(s.handle(key(K::Enter)), Action::Submit("x".into()));
+}
+
+#[test]
+fn command_mode_types_shortcut_letters_too() {
+    let mut s = commanding();
+    type_str(&mut s, "q:jm");
+    assert_eq!(s.input, "q:jm");
+}
+
+#[test]
+fn esc_keeps_a_plain_draft_and_the_draft_survives_a_command() {
+    let mut s = typing();
+    type_str(&mut s, "borrador");
+    assert_eq!(s.handle(key(K::Esc)), Action::LeaveInput);
+    assert_eq!((s.focus, s.input.as_str()), (Focus::Navigation, "borrador"));
+    assert_eq!(s.handle(ch(':')), Action::FocusInput);
+    assert_eq!(s.input, "", "a command starts empty");
+    type_str(&mut s, "x");
+    assert_eq!(s.handle(key(K::Enter)), Action::Command("x".into()));
+    assert_eq!((s.input.as_str(), s.cursor), ("borrador", "borrador".len()));
+}
+
+#[test]
+fn esc_in_command_mode_drops_the_command_and_restores_the_draft() {
+    let mut s = typing();
+    type_str(&mut s, "abc");
+    s.handle(key(K::Esc));
+    s.handle(ch(':'));
+    type_str(&mut s, "cmd");
+    assert_eq!(s.handle(key(K::Esc)), Action::LeaveInput);
+    assert_eq!((s.focus, s.command_mode, s.input.as_str()), (Focus::Navigation, false, "abc"));
+}
+
+#[test]
+fn leaving_input_makes_shortcuts_live_again() {
+    let mut s = typing();
+    s.handle(ch('q'));
+    s.handle(key(K::Esc));
+    assert_eq!(s.handle(ch('q')), Action::Quit);
+}
+
+#[test]
+fn modal_table() {
+    let rows = [
+        (ch('j'), Action::ModalMove(Dir::Down)),
+        (key(K::Down), Action::ModalMove(Dir::Down)),
+        (ch('k'), Action::ModalMove(Dir::Up)),
+        (key(K::Up), Action::ModalMove(Dir::Up)),
+        (key(K::Enter), Action::ModalChoose),
+        (ch('x'), Action::None),
+        (key(K::Tab), Action::None),
+        (ch('m'), Action::None),
+        (ch(':'), Action::None),
+    ];
+    for (k, want) in rows {
+        let mut s = with_modal();
+        assert_eq!(s.handle(k), want, "{k:?}");
+        assert_eq!(s.modal, Some(Modal::Provider), "{k:?} keeps the modal open");
+    }
+}
+
+#[test]
+fn q_and_esc_close_the_modal_without_quitting() {
+    for k in [ch('q'), key(K::Esc)] {
+        let mut s = with_modal();
+        assert_eq!(s.handle(k), Action::ModalClose);
+        assert_eq!(s.modal, None);
+        assert_eq!(s.handle(ch('q')), Action::Quit, "closed: q quits again");
+    }
+}
+
+#[test]
+fn alt_keys_do_nothing_in_the_modal() {
+    let mut s = with_modal();
+    assert_eq!(s.handle(ev(K::Char('q'), M::ALT, Kind::Press)), Action::None);
+    assert!(s.modal.is_some());
+}
+
+#[test]
+fn paste_strips_control_characters_in_input_focus() {
+    let mut s = typing();
+    s.handle(ch('>'));
+    assert_eq!(s.paste("a\tb\r\nc\u{1b}[31m\u{7f}ñ"), Action::Redraw);
+    assert_eq!(s.input, ">abc[31mñ");
+    assert_eq!(s.cursor, s.input.len());
+}
+
+#[test]
+fn paste_of_only_controls_changes_nothing() {
+    let mut s = typing();
+    assert_eq!(s.paste("\r\n\t"), Action::None);
+    assert_eq!(s.input, "");
+}
+
+#[test]
+fn paste_is_ignored_outside_input_focus_and_in_the_modal() {
+    let mut s = State::default();
+    assert_eq!(s.paste("hola"), Action::None);
+    assert_eq!(s.input, "");
+    let mut m = with_modal();
+    assert_eq!(m.paste("hola"), Action::None);
+    assert_eq!(m.input, "");
+}
+
+#[test]
+fn paste_goes_into_a_command_too() {
+    let mut s = commanding();
+    s.paste("provider");
+    assert_eq!(s.handle(key(K::Enter)), Action::Command("provider".into()));
+}
+
+#[test]
+fn paste_inserts_at_the_cursor() {
+    let mut s = typing();
+    type_str(&mut s, "ac");
+    s.handle(key(K::Left));
+    s.paste("b");
+    assert_eq!((s.input.as_str(), s.cursor), ("abc", 2));
+}

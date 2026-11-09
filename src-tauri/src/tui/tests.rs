@@ -1,50 +1,19 @@
 use super::*;
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::backend::TestBackend;
+use ratatui::layout::Position;
 
 fn key(code: KeyCode, mods: KeyModifiers, kind: KeyEventKind) -> KeyEvent {
     KeyEvent::new_with_kind(code, mods, kind)
 }
-fn press(code: KeyCode, mods: KeyModifiers) -> KeyEvent {
-    key(code, mods, KeyEventKind::Press)
+fn press(code: KeyCode) -> Event {
+    Event::Key(key(code, KeyModifiers::NONE, KeyEventKind::Press))
 }
-
-#[test]
-fn q_press_quits() {
-    assert!(is_quit(&press(KeyCode::Char('q'), KeyModifiers::NONE), false));
+fn chars(text: &str) -> Vec<Event> {
+    text.chars().map(|c| press(KeyCode::Char(c))).collect()
 }
-
-#[test]
-fn ctrl_c_press_quits_in_either_case() {
-    assert!(is_quit(&press(KeyCode::Char('c'), KeyModifiers::CONTROL), false));
-    assert!(is_quit(&press(KeyCode::Char('C'), KeyModifiers::CONTROL | KeyModifiers::SHIFT), false));
-}
-
-#[test]
-fn release_and_repeat_do_not_quit() {
-    assert!(!is_quit(&key(KeyCode::Char('q'), KeyModifiers::NONE, KeyEventKind::Release), false));
-    assert!(!is_quit(&key(KeyCode::Char('c'), KeyModifiers::CONTROL, KeyEventKind::Release), false));
-    assert!(!is_quit(&key(KeyCode::Char('q'), KeyModifiers::NONE, KeyEventKind::Repeat), false));
-}
-
-#[test]
-fn other_keys_do_not_quit() {
-    for k in [
-        press(KeyCode::Char('c'), KeyModifiers::NONE),
-        press(KeyCode::Char('Q'), KeyModifiers::SHIFT),
-        press(KeyCode::Char('q'), KeyModifiers::CONTROL),
-        press(KeyCode::Char('q'), KeyModifiers::ALT),
-        press(KeyCode::Esc, KeyModifiers::NONE),
-        press(KeyCode::Enter, KeyModifiers::NONE),
-    ] {
-        assert!(!is_quit(&k, false), "{k:?}");
-    }
-}
-
-#[test]
-fn q_is_text_while_an_input_has_focus_but_ctrl_c_still_quits() {
-    assert!(!is_quit(&press(KeyCode::Char('q'), KeyModifiers::NONE), true));
-    assert!(is_quit(&press(KeyCode::Char('c'), KeyModifiers::CONTROL), true));
+fn ctrl_c() -> Event {
+    Event::Key(key(KeyCode::Char('c'), KeyModifiers::CONTROL, KeyEventKind::Press))
 }
 
 fn screen(terminal: &Terminal<TestBackend>) -> String {
@@ -55,47 +24,145 @@ fn screen(terminal: &Terminal<TestBackend>) -> String {
         .join("\n")
 }
 
-#[test]
-fn frame_shows_title_and_sin_lectura() {
-    let mut terminal = Terminal::new(TestBackend::new(40, 5)).unwrap();
-    terminal.draw(render).unwrap();
-    let text = screen(&terminal);
-    assert!(text.contains("AETHER"), "{text}");
-    assert!(text.contains("sin lectura"), "{text}");
+fn drawn(w: u16, h: u16, state: &State) -> Terminal<TestBackend> {
+    let mut terminal = Terminal::new(TestBackend::new(w, h)).unwrap();
+    terminal.draw(|f| render(f, state)).unwrap();
+    terminal
 }
 
-#[test]
-fn tiny_terminals_do_not_panic() {
-    for (w, h) in [(0, 0), (1, 1), (3, 1), (10, 2)] {
-        let mut terminal = Terminal::new(TestBackend::new(w, h)).unwrap();
-        terminal.draw(render).unwrap();
-    }
-}
-
-#[test]
-fn loop_redraws_on_resize_ignores_noise_and_quits_on_q() {
-    let mut terminal = Terminal::new(TestBackend::new(40, 5)).unwrap();
-    // Popped from the back: resize, other key, release, then the press that quits.
-    let mut events = vec![
-        Event::Key(press(KeyCode::Char('q'), KeyModifiers::NONE)),
-        Event::Key(key(KeyCode::Char('q'), KeyModifiers::NONE, KeyEventKind::Release)),
-        Event::Key(press(KeyCode::Char('x'), KeyModifiers::NONE)),
-        Event::Resize(30, 4),
-    ];
-    let mut reads = 0;
-    let mut draws = 0;
+/// Runs the loop over `events` (then a `q` press to stop), returning the draw count and final state
+/// reached through the same routing; `Err` from running out of events is a test bug.
+fn run(events: Vec<Event>) -> (usize, usize) {
+    let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
+    let mut queue: std::collections::VecDeque<_> = events.into();
+    let (mut reads, mut draws) = (0, 0);
     run_loop(
         &mut terminal,
         || {
             reads += 1;
-            Ok(events.pop().unwrap())
+            Ok(queue.pop_front().expect("loop read past the scripted events without quitting"))
         },
         || draws += 1,
     )
     .unwrap();
+    (reads, draws)
+}
+
+#[test]
+fn wide_frame_shows_hud_three_titled_panels_and_sin_lectura_in_each() {
+    let text = screen(&drawn(120, 30, &State::default()));
+    assert!(text.lines().next().unwrap().starts_with("AETHER — sin lectura"), "{text}");
+    let title_row = text.lines().nth(1).unwrap();
+    for title in ["Radar", "Hilo", "Detalle"] {
+        assert!(title_row.contains(title), "{title_row}");
+    }
+    assert_eq!(text.matches(SIN_LECTURA).count(), 4, "HUD plus one per panel\n{text}");
+    assert!(text.lines().last().unwrap().contains("q salir"), "{text}");
+}
+
+#[test]
+fn stacked_frame_below_100_columns_puts_titles_on_separate_rows() {
+    let text = screen(&drawn(80, 40, &State::default()));
+    let rows_with = |t: &str| text.lines().enumerate().filter(|(_, l)| l.contains(t)).map(|(i, _)| i).collect::<Vec<_>>();
+    assert_eq!(rows_with("Radar"), [1]);
+    assert_eq!(rows_with("Hilo"), [13]);
+    assert_eq!(rows_with("Detalle"), [27]);
+}
+
+#[test]
+fn no_data_is_never_a_bar_or_a_number() {
+    let text = screen(&drawn(120, 30, &State::default()));
+    for glyph in ['█', '▌', '▎', '░', '▒', '▓', '%'] {
+        assert!(!text.contains(glyph), "{glyph}");
+    }
+}
+
+#[test]
+fn tiny_terminal_shows_the_notice_and_never_panics() {
+    let text = screen(&drawn(20, 5, &State::default()));
+    assert!(text.contains("terminal"), "{text}");
+    for (w, h) in [(0, 0), (1, 1), (3, 1), (10, 2), (19, 6), (20, 6), (30, 8), (99, 7), (100, 6)] {
+        drawn(w, h, &State::default());
+    }
+}
+
+#[test]
+fn input_line_shows_prompt_cursor_only_in_input_focus() {
+    let mut state = State::default();
+    let mut nav = drawn(120, 30, &state);
+    assert_eq!(nav.get_cursor_position().unwrap(), Position::new(0, 0), "navigation draws no cursor");
+    state.handle(KeyEvent::from(KeyCode::Char('i')));
+    state.paste("añ");
+    let mut typing = drawn(120, 30, &state);
+    assert!(screen(&typing).lines().last().unwrap().starts_with("> añ"));
+    assert_eq!(typing.get_cursor_position().unwrap(), Position::new(4, 29));
+}
+
+#[test]
+fn command_mode_shows_a_colon_prefix() {
+    let mut state = State::default();
+    state.handle(KeyEvent::from(KeyCode::Char(':')));
+    state.paste("provider");
+    let mut t = drawn(120, 30, &state);
+    assert!(screen(&t).lines().last().unwrap().starts_with(":provider"));
+    assert_eq!(t.get_cursor_position().unwrap(), Position::new(9, 29));
+}
+
+#[test]
+fn long_input_scrolls_so_the_cursor_stays_on_screen() {
+    let mut state = State::default();
+    state.handle(KeyEvent::from(KeyCode::Char('i')));
+    state.paste(&"x".repeat(200));
+    let mut t = drawn(40, 10, &state);
+    assert_eq!(t.get_cursor_position().unwrap(), Position::new(39, 9));
+}
+
+#[test]
+fn open_modal_shows_its_keys_on_the_input_line() {
+    let mut state = State::default();
+    state.handle(KeyEvent::from(KeyCode::Char('m')));
+    assert!(screen(&drawn(120, 30, &state)).lines().last().unwrap().contains("Esc o q cerrar"));
+}
+
+#[test]
+fn loop_redraws_on_resize_ignores_noise_and_quits_on_q() {
+    let (reads, draws) = run(vec![
+        Event::Resize(30, 4),
+        press(KeyCode::Char('x')),
+        Event::Key(key(KeyCode::Char('q'), KeyModifiers::NONE, KeyEventKind::Release)),
+        press(KeyCode::Char('q')),
+    ]);
     assert_eq!(reads, 4);
     // Initial frame plus the resize redraw; ignored keys never redraw.
     assert_eq!(draws, 2);
+}
+
+#[test]
+fn typing_q_in_the_input_does_not_quit_but_ctrl_c_does() {
+    let mut events = vec![press(KeyCode::Char('i'))];
+    events.extend(chars("qqj:m"));
+    events.push(ctrl_c());
+    let (reads, draws) = run(events);
+    assert_eq!(reads, 7);
+    assert_eq!(draws, 1 + 6, "initial + focus + five typed characters");
+}
+
+#[test]
+fn esc_then_q_quits_after_typing() {
+    let (reads, _) = run(vec![press(KeyCode::Char('i')), press(KeyCode::Char('q')), press(KeyCode::Esc), press(KeyCode::Char('q'))]);
+    assert_eq!(reads, 4);
+}
+
+#[test]
+fn q_closes_the_modal_instead_of_quitting() {
+    let (reads, _) = run(vec![press(KeyCode::Char('m')), press(KeyCode::Char('q')), press(KeyCode::Char('q'))]);
+    assert_eq!(reads, 3);
+}
+
+#[test]
+fn paste_events_are_routed_into_the_input_only() {
+    let (_, draws) = run(vec![Event::Paste("hola".into()), press(KeyCode::Char('i')), Event::Paste("hola".into()), ctrl_c()]);
+    assert_eq!(draws, 1 + 2, "the first paste is ignored (navigation focus)");
 }
 
 #[test]
