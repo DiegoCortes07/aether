@@ -1452,3 +1452,12 @@ the actual choice in the modal.
 **Manual checks still pending (not automated).** A real console (Windows Terminal and PowerShell): resize across 100
 columns, typing `q`, `ñ` and `:` in the input, the look of the panels. A real launch of the observer from a built
 `aether-tui` against the user's actual data root, including the slow-launch notice.
+
+## Helper dispatch (T8f; S1/S18)
+
+The TUI launches the observer (and, from T9, the terminal host) by copying its own executable, which inside the TUI is
+`aether-tui.exe`. Both `aether-tui` and `agent-radar` therefore call the one shared `agent_radar_lib::dispatch_helper(argv)`
+first, before any UI or terminal work: argv[1] `--terminal-host` runs the terminal host, argv[1] `--observer` runs
+`run_observer(argv[2..])` (arguments unconverted), anything else returns `None` and the normal entry runs (TUI or desktop).
+The observer copy of `aether-tui.exe` gets its own build hash in its name; that is fine because both copies speak the same
+protocol and stale-copy cleanup skips running copies. `aether-tui` with no flag and no terminal still exits 2.

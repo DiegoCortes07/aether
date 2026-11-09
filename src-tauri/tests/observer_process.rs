@@ -131,12 +131,11 @@ fn app_observer_flag_shares_exit_codes_and_messages() {
     assert!(!missing.0.exists());
 }
 
-// Structural: the two same-exe branches come before any desktop initialization.
+// Structural: the shared helper dispatch (host, then observer; order pinned in tui_process) comes before any desktop initialization.
 #[test]
 fn main_rs_runs_headless_branches_before_the_desktop() {
     let main = include_str!("../src/main.rs");
-    let host = main.find("terminal::HOST_FLAG").expect("terminal host branch");
-    let observer = main.find("OBSERVER_FLAG").expect("observer branch");
+    let dispatch = main.find("dispatch_helper(").expect("helper dispatch");
     let desktop = main.find("agent_radar_lib::run()").expect("desktop start");
-    assert!(host < observer && observer < desktop);
+    assert!(dispatch < desktop);
 }

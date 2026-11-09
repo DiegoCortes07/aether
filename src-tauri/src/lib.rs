@@ -689,6 +689,29 @@ pub fn run_observer(args: &[std::ffi::OsString]) -> i32 {
     observer::cli::main(args)
 }
 
+/// Helper-mode dispatch shared by `agent-radar` and `aether-tui`, which are both copied and respawned as helpers.
+/// `args` is the full argv (program name first). Returns the exit code when argv[1] selects a helper
+/// (`--terminal-host`, then `--observer`; arguments after the flag are passed on unconverted), or `None`
+/// to run the normal entry. Must run before any UI, terminal or Tauri work.
+pub fn dispatch_helper(args: &[std::ffi::OsString]) -> Option<i32> {
+    let first = args.get(1)?;
+    // The terminal host is the same executable; it must never reach Tauri, windows or watchers.
+    if first == terminal::HOST_FLAG {
+        return Some(terminal::host::main());
+    }
+    // So is the headless observer: `--observer --data-root <root>`.
+    if first == OBSERVER_FLAG {
+        #[cfg(windows)]
+        return Some(run_observer(&args[2..]));
+        #[cfg(not(windows))]
+        {
+            eprintln!("aether-observer: unsupported platform (Windows only)");
+            return Some(1);
+        }
+    }
+    None
+}
+
 /// Entry of the standalone terminal client (`aether-tui` binary); returns its process exit code.
 pub fn run_tui() -> i32 {
     tui::run()
