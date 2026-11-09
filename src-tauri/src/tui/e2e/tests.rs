@@ -132,8 +132,10 @@ fn the_terminal_shows_a_live_observer_then_says_so_when_it_goes_away() {
             for line in ["── turno ", "prompt", "herramienta Bash cargo test", "herramienta fin Bash", "fin de turno"] {
                 assert!(text.contains(line), "{line}\n{text}");
             }
-            // Its detail facts.
-            for line in ["agente: claude", "proyecto: alpha", "modelo: claude-sonnet-4", "estado: en reposo", "terminada: no", "herramientas abiertas: 0", "observación: en vivo", "motivo: turno completado"] {
+            // Its detail facts. The mascot takes the first 4 rows of the panel (T12b), so the stacked 80-column layout
+            // (10 inner rows) shows 6 of them and the first 4 are checked there.
+            let facts = ["agente: claude", "proyecto: alpha", "modelo: claude-sonnet-4", "estado: en reposo", "terminada: no", "herramientas abiertas: 0", "observación: en vivo", "motivo: turno completado"];
+            for line in facts.iter().take(if w >= 100 { facts.len() } else { 4 }) {
                 assert!(text.contains(line), "{line}\n{text}");
             }
         }

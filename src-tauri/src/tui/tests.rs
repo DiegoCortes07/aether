@@ -996,6 +996,94 @@ mod visual {
             }
         }
     }
+
+    // ---- T12b (S20): the mascot at the top of the Detail panel ----
+
+    fn inner(area: Rect) -> Rect {
+        Rect::new(area.x + 1, area.y + 1, area.width - 2, area.height - 2)
+    }
+
+    /// `(symbol, fg, bg)` of the first 4 rows × 12 columns inside the Detail panel.
+    fn sprite_cells(buf: &Buffer, area: Rect) -> Vec<Vec<(String, Color, Color)>> {
+        let i = inner(area);
+        (0..4).map(|r| (0..12).map(|c| { let cell = &buf[(i.x + c, i.y + r)]; (cell.symbol().to_owned(), cell.fg, cell.bg) }).collect()).collect()
+    }
+
+    fn row_text(buf: &Buffer, area: Rect, row: u16) -> String {
+        let i = inner(area);
+        (i.x..i.x + i.width).map(|x| buf[(x, i.y + row)].symbol()).collect()
+    }
+
+    /// What the sprite module says the cells must be (the default colour reads back as `Reset`).
+    fn expected(agent: &str, source: Option<&str>) -> Vec<Vec<(String, Color, Color)>> {
+        sprite::mascot(agent, source).iter().map(|l| l.spans.iter().map(|s| (s.content.to_string(), s.style.fg.unwrap_or(Color::Reset), s.style.bg.unwrap_or(Color::Reset))).collect()).collect()
+    }
+
+    #[test]
+    fn a_claude_session_draws_its_sprite_above_the_detail_text() {
+        let board = board_of(vec![session(Agent::Claude, None, "c", Kind::Prompt, 1_000, "proj")]);
+        let buf = buffer(120, 40, &State::default(), &board, &Picker::default());
+        let area = panels(120, 40).detail;
+        assert_eq!(sprite_cells(&buf, area), expected("claude", None));
+        assert_eq!(sprite_cells(&buf, area)[1][2].1, TERRACOTTA, "the body wears the S19 claude colour");
+        assert!(row_text(&buf, area, 4).starts_with("agente: claude"), "the first detail line follows the sprite: {:?}", row_text(&buf, area, 4));
+        assert!((0..4).all(|r| !row_text(&buf, area, r).contains("agente")));
+    }
+
+    #[test]
+    fn a_gentle_shell_session_draws_the_rose() {
+        let board = board_of(vec![session(Agent::Claude, Some("gentle-shell"), "g", Kind::Prompt, 1_000, "proj")]);
+        let buf = buffer(120, 40, &State::default(), &board, &Picker::default());
+        let area = panels(120, 40).detail;
+        assert_eq!(sprite_cells(&buf, area), expected("claude", Some("gentle-shell")));
+        assert_ne!(sprite_cells(&buf, area), expected("claude", None), "the rose is not the claude sprite");
+        assert_eq!(sprite_cells(&buf, area)[0][3].1, Color::Rgb(0xc2, 0x18, 0x5b));
+        assert!(row_text(&buf, area, 4).starts_with("agente: claude"));
+    }
+
+    #[test]
+    fn every_agent_draws_its_own_sprite_when_selected() {
+        for (agent, name) in [(Agent::Codex, "codex"), (Agent::Agy, "agy"), (Agent::Deepseek, "deepseek"), (Agent::Opencode, "opencode")] {
+            let board = board_of(vec![session(agent, None, "s", Kind::Prompt, 1_000, "proj")]);
+            let buf = buffer(120, 40, &State::default(), &board, &Picker::default());
+            assert_eq!(sprite_cells(&buf, panels(120, 40).detail), expected(name, None), "{name}");
+        }
+    }
+
+    #[test]
+    fn the_sprite_is_skipped_when_the_panel_is_too_small_and_the_text_comes_first() {
+        let board = board_of(vec![session(Agent::Claude, None, "c", Kind::Prompt, 1_000, "proj")]);
+        let content = board.content().unwrap();
+        let rows = |w, h| panel_rows("Detalle", content, w, h).iter().map(|l| l.to_string()).collect::<Vec<_>>();
+        assert!(rows(11, 20)[0].starts_with("agente"), "narrower than 12 columns");
+        assert!(rows(30, 4)[0].starts_with("agente"), "shorter than 4 + 1 rows");
+        assert_eq!(rows(30, 4).len(), 4);
+        assert!(!rows(12, 5)[0].starts_with("agente"), "12 columns and 5 rows fit the sprite");
+        assert_eq!(rows(12, 5).len(), 5);
+        assert!(rows(12, 5)[4].starts_with("agente"));
+        // 40×12 stacked: the detail panel has one inner row
+        let buf = buffer(40, 12, &State::default(), &board, &Picker::default());
+        assert!(row_text(&buf, panels(40, 12).detail, 0).starts_with("agente"));
+    }
+
+    #[test]
+    fn a_header_selected_draws_no_sprite_only_the_project_summary() {
+        let mut board = board_of(vec![session(Agent::Claude, None, "c", Kind::Prompt, 1_000, "proj")]);
+        board.act(&Action::Move(keys::Dir::Up), NOW);
+        assert!(board.content().unwrap().detail_sprite.is_empty());
+        let buf = buffer(120, 40, &State::default(), &board, &Picker::default());
+        assert!(row_text(&buf, panels(120, 40).detail, 0).starts_with("proyecto: proj"));
+    }
+
+    #[test]
+    fn the_thread_and_the_detail_text_are_unchanged_by_the_sprite() {
+        let board = board_of(vec![session(Agent::Claude, None, "c", Kind::Prompt, 1_000, "proj")]);
+        let c = board.content().unwrap();
+        assert!(c.detail.iter().all(|l| !l.contains('▀') && !l.contains('▄')), "the model text carries no sprite");
+        assert_eq!(c.thread_styled.iter().map(|l| l.to_string()).collect::<Vec<_>>(), c.thread);
+        let plain = panel_rows("Detalle", &Content { detail: c.detail.clone(), ..Content::default() }, 30, 20);
+        assert_eq!(plain.iter().map(|l| l.to_string()).collect::<Vec<_>>(), c.detail, "without a sprite the detail rows are the model's text");
+    }
 }
 
 #[test]

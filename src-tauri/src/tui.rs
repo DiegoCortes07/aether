@@ -10,6 +10,7 @@ mod keys;
 mod layout;
 mod provider;
 mod radar;
+mod sprite;
 mod theme;
 mod thread;
 mod tree;
@@ -191,6 +192,8 @@ struct Content {
     tree: Vec<tree::TreeLine>,
     thread_styled: Vec<Line<'static>>,
     detail_who: Option<theme::Identity>,
+    /// The mascot drawn above the detail text (T12b, S20): 4 half-block lines, empty for a header or no selection.
+    detail_sprite: Vec<Line<'static>>,
 }
 
 impl Content {
@@ -205,6 +208,7 @@ impl Content {
             && self.detail == other.detail
             && self.thread_styled == other.thread_styled
             && self.detail_who == other.detail_who
+            && self.detail_sprite == other.detail_sprite
             && identity(self) == identity(other)
     }
 }
@@ -300,6 +304,7 @@ impl Board {
             Some(line) => radar::detail(&rows, line.id(), now, coverage, self.offset_min).unwrap_or_default(),
             None => Vec::new(),
         };
+        let mascot = |id: Option<&str>| id.and_then(|id| rows.iter().find(|r| r.id == id)).map(|r| sprite::mascot(&r.agent, r.source.as_deref()));
         let content = Content {
             header: radar.header(),
             radar: tree.iter().map(tree::TreeLine::line).collect(),
@@ -307,6 +312,7 @@ impl Board {
             thread,
             detail,
             detail_who: if self.selection.selected_is_header() { None } else { who(self.selection.selected()) },
+            detail_sprite: if self.selection.selected_is_header() { Vec::new() } else { mascot(self.selection.selected()).unwrap_or_default() },
             tree,
             thread_styled,
         };
@@ -463,7 +469,7 @@ fn render_board_with(frame: &mut Frame, state: &State, hud: Option<&HudModel>, c
 
 /// The visible rows of one panel for `height` rows: radar rows scroll to keep the selection in view (with the
 /// incomplete-data header on top and a `> ` gutter on the selected row), the thread keeps its newest lines at the
-/// bottom, the detail shows its first lines. Empty means «sin lectura». The text is the models' (`TreeLine::line`,
+/// bottom, the detail shows its mascot (when it fits, T12b) and then its first lines. Empty means «sin lectura». The text is the models' (`TreeLine::line`,
 /// `thread::lines`, `radar::detail`); only the spans carry the style (S19).
 fn panel_rows(title: &str, content: &Content, width: usize, height: usize) -> Vec<Line<'static>> {
     match title {
@@ -489,7 +495,12 @@ fn panel_rows(title: &str, content: &Content, width: usize, height: usize) -> Ve
             rows
         }
         "Hilo" => thread::tail(&content.thread_styled, height).to_vec(),
-        _ => content.detail.iter().take(height).map(|text| detail_line(text, content.detail_who)).collect(),
+        _ => {
+            // The mascot goes on top when it fits with at least one text row (S20); else the text comes first.
+            let sprite = if width >= sprite::COLS && height > usize::from(sprite::ROWS) { content.detail_sprite.as_slice() } else { &[] };
+            let text = content.detail.iter().take(height - sprite.len()).map(|text| detail_line(text, content.detail_who));
+            sprite.iter().cloned().chain(text).collect()
+        }
     }
 }
 

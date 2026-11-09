@@ -1470,6 +1470,30 @@ in `RadarRow::spans`, `thread::styled_lines`, `panel_rows`, `render_input`, `pro
   console approximates or ignores them (text stays readable because every colour sits on the word it decorates, only the
   hues degrade). No detection is added.
 
+**Mascot in the Detail panel (T12b; S20).** The top of the Detalle panel draws the 12×8 sprite of the selected session's
+orchestrator as 12 columns × 4 text rows, then the unchanged `radar::detail()` text below it (the model text never
+carries the sprite; it is added in `panel_rows`, `tui/sprite.rs`). Sub-agents in the thread keep only their emoji.
+
+- **Source and mapping.** The sprites are `SPRITES` of ui/aether-render.js:250-257 (claude, codex, agy, deepseek, opencode
+  and the Gentle Shell `rose`), ported cell for cell as constants. The choice is the desktop's `spriteOf(agent, source)`
+  (:259): source `gentle-shell` → rose; else the agent's sprite (`openai` is codex, `gemini` is agy); an unknown agent
+  wears the `claude` sprite. The desktop already has the rose, so there is no TUI-only sprite.
+- **Colours.** As `drawSprite` (:273): `#` = the identity colour, `a` = `shade(colour, 0.55)`, `m` = `shade(colour, -0.5)`,
+  `e` = `#14181e`. The identity colour is the S19 brand colour of the session (`theme::identity_of`); the unknown agent's
+  Cyan is used as Rgb(0,255,255) so it can be shaded. The rose keeps the desktop's fixed `ROSE` palette (:258:
+  `r #c2185b`, `p #ff1f7a`, `c #880e4f`, `g #3f9d5a`, `s #2e7d46`), not the S19 rose Rgb(255,46,136). Only the base pose is
+  drawn (the app's idle/failed/finished poses are animation states).
+- **Half blocks.** Two pixel rows per text row: `▀` with fg = top pixel and bg = bottom pixel. Transparent pixels: top
+  transparent + bottom opaque → `▄` (fg = bottom, default background); top opaque + bottom transparent → `▀` with the
+  foreground only; both transparent → a space with the default style.
+- **Fit.** The sprite is drawn only when the panel is at least 12 columns wide and has at least 5 rows (4 + one text row);
+  otherwise the text comes first and nothing else changes. With a project header selected there is no sprite: the panel
+  shows the project summary only (a project has no orchestrator). Stacked terminals under about 24 rows therefore show
+  text only (the Detalle panel is then too short).
+- **Anti-drift.** `tui/sprite/tests.rs` reads ui/aether-render.js with `include_str!`, parses the `SPRITES` literal and
+  fails when any entry differs from the Rust constants (or when the desktop adds one the TUI does not port); the `ROSE`
+  palette, the eye colour and the shading factors are pinned the same way.
+
 ## What the TUI shows today (T8e)
 
 Everything on screen comes from the observer's protocol (the terminal captures nothing, opens no Memory and runs no
