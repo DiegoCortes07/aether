@@ -12,6 +12,7 @@ pub(crate) mod ownership;
 pub(crate) mod startup;
 pub(crate) mod protocol;
 pub(crate) mod api;
+pub(crate) mod mirror;
 #[cfg(windows)]
 pub(crate) mod windows_security;
 #[cfg(windows)]

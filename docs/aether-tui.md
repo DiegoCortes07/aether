@@ -716,3 +716,30 @@ failed at once while the other process held the write lock, and the error was di
   for the lock at most once (about `busy_timeout`, 2 s), not once per pending session. The failure is counted
   once per failed attempt; entries not reached stay pending and are retried by the next closing event.
 - `write_failures()` is counted but not yet shown anywhere; it is to be surfaced in the observer Status with the client work (U14).
+
+## Mirror state machine (T6c4e1 / U14a-1; S1/S4)
+
+`observer::mirror::Mirror` is the pure, I/O-free logic a client drives to keep a local `EventStore` in step with
+the observer. It has no pipe, thread, timer or clock (the caller passes `now_ms`) and is not wired anywhere yet.
+
+- Loop: `next_request()` → `EventsAfter { cursor, limit: 128 }` → transport → `apply(response, now_ms)`, or
+  `on_transport_error(kind, now_ms)` when nothing arrived. The caller waits `retry_delay_ms()` after a failure.
+- `Outcome`: if `clear_store`, clear the local store first; then push `events` in order (store and fan-out);
+  `omitted` and `counters` are for reporting.
+- Gap rules: `RetentionLoss` is applied (the page resumes at the oldest retained record), counts one loss and
+  shows `Gap` until the next page without a gap. `EpochMismatch`, `FutureCursor`, a page whose epoch differs from
+  the held cursor, or a gapless page whose `next` is behind the cursor is a reset: the page's events and omitted
+  count are discarded (the refetch from `None` re-delivers them), the cursor becomes `None`, `clear_store` is
+  set, one epoch reset is counted and status is `Gap` until a page without a gap. `omitted` is added to a total,
+  never stalls the cursor.
+- Errors: `Response::Error` and unexpected variants (`Status`/`Usage`/`Stopping`) change only counters and status;
+  the cursor is untouched. Unexpected variants are `Rejected` (protocol violation).
+- Status: `NotConnected` (initial) → `Live{at_ms}` / `Gap{at_ms,cause}` after a successful page; `ObserverBusy`,
+  `ObserverUnavailable`, `Rejected`, `Disconnected` (Broken) from transport errors; `ObserverError` from an
+  error response. Any failure leaves a live state; `Live` is only produced by a successful page.
+- Backoff: `min(30 000, 500 · 2^(n-1))` ms for n consecutive failures (500, 1000, 2000, 4000, 8000, 16000,
+  30000…), 0 when healthy; deterministic, no jitter. The failure count resets on any successful Events response,
+  including a reset page, but not on error responses. `last_ok_at_ms()` keeps the caller time of that last success
+  across failures (freshness for the UI).
+- Trust: the mirror trusts the real store's page invariants (monotonic `next`, ordered events); it does not
+  validate them beyond the epoch/cursor checks above.
