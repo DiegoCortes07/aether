@@ -743,3 +743,41 @@ the observer. It has no pipe, thread, timer or clock (the caller passes `now_ms`
   across failures (freshness for the UI).
 - Trust: the mirror trusts the real store's page invariants (monotonic `next`, ordered events); it does not
   validate them beyond the epoch/cursor checks above.
+
+## Mirror transport (T6c4e2 / U14a-2; S1/S4)
+
+`observer::mirror::transport` (Windows only) is the one-shot pipe client for the mirror. Still unwired: no thread,
+loop or timer; the caller paces polls with `retry_delay_ms()`.
+
+- `poll_once(label, &mut mirror, timeout, now_ms) -> PollResult`: connect by label → `Session::connect` with
+  `verify_peer_user` → write `mirror.next_request()` → read one response → drop the connection. `Applied(Outcome)`
+  carries `mirror.apply(..)`'s effects (an observer error response is applied too); `Failed(kind)` means
+  `mirror.on_transport_error(kind, now_ms)` was already called.
+- `query(label, Query::{Status,Usage}, timeout)` is the same exchange for read-only requests. The generic exchange is private and `Query` has no stop variant, so this module cannot send `Stop`:
+  the mirror never stops the observer.
+- The connection never outlives the call, so the serial observer is held for about one round trip. `timeout`
+  bounds the connect and the exchange (see the time bound below).
+- Error mapping (kinds only; no PID, SID, payload or OS text is exposed):
+
+  | Where | Cause | Kind |
+  |---|---|---|
+  | connect | `NotFound` (no pipe); any other OS error | `Unavailable` |
+  | connect | `TimedOut` (pipe busy until the deadline) | `Busy` |
+  | connect | `PermissionDenied` (owner/DACL squatter); `InvalidInput` (bad label) | `Rejected` |
+  | peer check / hello | `PermissionDenied`; `InvalidData` | `Rejected` |
+  | request write / response read | any error, EOF, timeout or undecodable frame | `Broken` |
+
+  The hello exchange maps every failure to `InvalidData`, so a peer that vanishes or stalls during the handshake
+  also reads as `Rejected`; after the handshake the same causes read as `Broken`.
+- Observed (tests, real pipes): a missing pipe fails in well under 1 ms; a busy poll returns `Busy` after the
+  timeout (300 ms in the test) and the server serves normally once the holder leaves; a stopped server is
+  `Unavailable` on the next poll; a server that drops after reading the request is `Broken`.
+- Time bound (`T` = timeout): connect waits at most `T` for a busy pipe; then handshake, request and response share
+  one IO deadline of `T` (a wrapper stream refuses every read/write after it passes). `PipeStream` cannot shorten
+  its per-operation deadline, so an operation begun just before the deadline may run up to `T` more: total at
+  most `3T` plus scheduling noise, however slowly a peer drips bytes. Measured with `T` = 300 ms and a peer
+  dripping 1 byte per 150 ms: 301 ms in the response and 301 ms inside the hello (before the fix: 4.22 s, only
+  ended by the drip stopping). A deadline hit inside the hello reads `Rejected`.
+- A peer that vanishes, stalls or times out during the hello reads `Rejected` (the session collapses handshake
+  failures), so a crashing or restarting observer can show `Rejected` briefly; backoff is the same as for `Broken`.
+  After the hello the same causes read `Broken`.

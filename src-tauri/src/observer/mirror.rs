@@ -16,7 +16,7 @@ const _: () = assert!(PAGE_LIMIT as usize <= MAX_EVENT_PAGE_SIZE);
 pub(crate) enum TransportError {
     /// Pipe busy: another client holds the single serial instance.
     Busy,
-    /// Not found or connect timeout: no observer is running.
+    /// Not found (or another connect failure): no observer is running. A connect timeout is `Busy`.
     Unavailable,
     /// Peer check or handshake refused.
     Rejected,
@@ -183,6 +183,9 @@ impl Mirror {
         out
     }
 }
+
+#[cfg(windows)]
+mod transport;
 
 #[cfg(test)]
 mod tests;
