@@ -6,7 +6,8 @@
 //!    while typing. A repeated `q`, `Enter`, `Esc`... never fires an action twice.
 //! 2. Ctrl+C is `Quit` in every focus and mode.
 //! 3. A modal swallows keys: j/k/Up/Down move, Enter chooses, Esc or `q` closes (it does not quit).
-//! 4. Navigation focus owns the shortcuts (`q`, `j`/`k`, `m`, `i`, `/` and its alias `:` ...).
+//! 4. Navigation focus owns the shortcuts (`q`, `j`/`k`, `m`, `i`, Space and Tab to fold a project group (S20), `/` and
+//!    its alias `:` ...). Tab no longer focuses the input there: `i` does.
 //! 5. Input focus never interprets a printable character as a shortcut (S14); every one is typed. The one routing
 //!    rule on Enter (S10): a submitted line whose FIRST character is `/` is a command, never a chat message.
 //!    `/` is the primary command prefix, `:` the secondary alias.
@@ -47,6 +48,8 @@ pub(crate) enum Action {
     Move(Dir),
     Select,
     FocusInput,
+    /// Space or Tab in navigation (S20): fold or unfold the selected project group.
+    ToggleGroup,
     LeaveInput,
     /// Enter in plain input: the typed text (the input is cleared, focus stays in the input).
     Submit(String),
@@ -163,7 +166,8 @@ impl State {
             KeyCode::Char('j') | KeyCode::Down => Action::Move(Dir::Down),
             KeyCode::Char('k') | KeyCode::Up => Action::Move(Dir::Up),
             KeyCode::Enter => Action::Select,
-            KeyCode::Char('i') | KeyCode::Tab => {
+            KeyCode::Char(' ') | KeyCode::Tab => Action::ToggleGroup,
+            KeyCode::Char('i') => {
                 self.focus = Focus::Input;
                 Action::FocusInput
             }

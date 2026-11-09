@@ -12,6 +12,7 @@ mod provider;
 mod radar;
 mod theme;
 mod thread;
+mod tree;
 #[cfg(windows)]
 mod observer;
 #[cfg(windows)]
@@ -29,6 +30,7 @@ use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Paragraph, Wrap};
 use ratatui::{Frame, Terminal};
+use std::collections::HashSet;
 use std::io::{self, IsTerminal};
 use std::time::Duration;
 
@@ -184,18 +186,18 @@ struct Content {
     selected: Option<usize>,
     thread: Vec<String>,
     detail: Vec<String>,
-    /// What the render layer styles (S19): the radar rows (same order as `radar`), the thread lines with the same text
-    /// as `thread`, and the identity of the selected session for the detail.
-    radar_rows: Vec<radar::RadarRow>,
+    /// What the render layer styles (S19, S20): the radar tree lines (same order as `radar`), the thread lines with the
+    /// same text as `thread`, and the identity of the selected session for the detail.
+    tree: Vec<tree::TreeLine>,
     thread_styled: Vec<Line<'static>>,
     detail_who: Option<theme::Identity>,
 }
 
 impl Content {
-    /// Whether `other` draws the same screen. `radar_rows` also carries the raw ages, which move without the text
+    /// Whether `other` draws the same screen. `tree` also carries the raw ages, which move without the text
     /// moving («<1 min» stays «<1 min»), so they are compared through the text and the identity instead.
     fn same_screen(&self, other: &Content) -> bool {
-        let identity = |c: &Content| c.radar_rows.iter().map(|r| (r.source.clone(), r.depth)).collect::<Vec<_>>();
+        let identity = |c: &Content| c.tree.iter().map(|l| match l { tree::TreeLine::Session { row } => (row.source.clone(), row.depth), tree::TreeLine::Header { .. } => (None, 0) }).collect::<Vec<_>>();
         self.header == other.header
             && self.radar == other.radar
             && self.selected == other.selected
@@ -220,6 +222,9 @@ struct Board {
     offset_min: i32,
     bucket: u64,
     selection: Selection,
+    /// Header ids of the folded project groups (S20).
+    collapsed: HashSet<String>,
+    /// The id of every displayed tree line, in order.
     ids: Vec<String>,
     content: Option<Content>,
 }
@@ -249,30 +254,60 @@ impl Board {
         dirty && self.rebuild(now)
     }
 
-    /// A selection key: only Move/Select act (the key machine emits them in navigation focus alone).
+    /// A selection key: Move/Select/ToggleGroup act (the key machine emits them in navigation focus alone). Space or
+    /// Tab (ToggleGroup) folds the group of the selected line, and so does Enter on a project header; Enter on a
+    /// session pins the thread as before.
     fn act(&mut self, action: &Action, now: u64) -> bool {
+        let fold = match action {
+            Action::ToggleGroup => true,
+            Action::Select => self.selection.selected_is_header(),
+            _ => false,
+        };
+        if fold {
+            return self.toggle_group() && self.rebuild(now);
+        }
         self.selection.apply(action, &self.ids) && self.rebuild(now)
+    }
+
+    /// Folds or unfolds the group of the selected line and leaves the selection on its header (a session of a group
+    /// that just folded is no longer displayed). False when nothing is selected.
+    fn toggle_group(&mut self) -> bool {
+        let Some(at) = self.selection.index() else { return false };
+        let Some(header) = self.content.as_ref().and_then(|c| c.tree.get(..=at)?.iter().rev().find(|l| l.is_header())) else { return false };
+        let id = header.id().to_owned();
+        if !self.collapsed.remove(&id) {
+            self.collapsed.insert(id.clone());
+        }
+        self.selection.select_id(&id, &self.ids);
+        true
     }
 
     fn rebuild(&mut self, now: u64) -> bool {
         let Some(coverage) = self.coverage else { return false };
         let rows = crate::assistant::session_rows(&self.events);
         let radar = radar::radar_rows(&rows, now, coverage);
-        self.ids = radar.rows.iter().map(|r| r.id.clone()).collect();
+        let tree = tree::tree(&radar.rows, &self.collapsed);
+        self.ids = tree.iter().map(|l| l.id().to_owned()).collect();
         self.selection.reconcile(&self.ids);
         let who = |id: Option<&str>| id.and_then(|id| rows.iter().find(|r| r.id == id)).map(|r| theme::identity_of(&r.agent, r.source.as_deref()));
         let turns = self.selection.focused().map(|id| thread::thread(&self.events, id, self.offset_min)).unwrap_or_default();
         let thread_styled = thread::styled_lines(&turns, who(self.selection.focused()).unwrap_or_else(|| theme::identity("")));
         let thread = thread::lines(&turns);
-        let detail = self.selection.selected().and_then(|id| radar::detail(&rows, id, now, coverage, self.offset_min)).unwrap_or_default();
+        // A project header selected shows the project summary; a session its own facts.
+        let selected_line = self.selection.index().and_then(|i| tree.get(i));
+        let detail = match selected_line {
+            Some(line) if line.is_header() => line.summary().unwrap_or_default(),
+            Some(line) => radar::detail(&rows, line.id(), now, coverage, self.offset_min).unwrap_or_default(),
+            None => Vec::new(),
+        };
         let content = Content {
             header: radar.header(),
-            radar: radar.rows.iter().map(radar::RadarRow::line).collect(),
+            radar: tree.iter().map(tree::TreeLine::line).collect(),
             selected: self.selection.index(),
             thread,
             detail,
-            detail_who: who(self.selection.selected()),
-            radar_rows: radar.rows,
+            detail_who: if self.selection.selected_is_header() { None } else { who(self.selection.selected()) },
+            tree,
             thread_styled,
         };
         self.bucket = now / AGE_BUCKET_MS;
@@ -428,7 +463,7 @@ fn render_board_with(frame: &mut Frame, state: &State, hud: Option<&HudModel>, c
 
 /// The visible rows of one panel for `height` rows: radar rows scroll to keep the selection in view (with the
 /// incomplete-data header on top and a `> ` gutter on the selected row), the thread keeps its newest lines at the
-/// bottom, the detail shows its first lines. Empty means «sin lectura». The text is the models' (`RadarRow::line`,
+/// bottom, the detail shows its first lines. Empty means «sin lectura». The text is the models' (`TreeLine::line`,
 /// `thread::lines`, `radar::detail`); only the spans carry the style (S19).
 fn panel_rows(title: &str, content: &Content, width: usize, height: usize) -> Vec<Line<'static>> {
     match title {
@@ -438,10 +473,10 @@ fn panel_rows(title: &str, content: &Content, width: usize, height: usize) -> Ve
                 rows.push(Line::styled(header.clone(), Style::new().add_modifier(Modifier::BOLD)));
             }
             let room = height.saturating_sub(rows.len());
-            let span = radar::window(content.radar_rows.len(), content.selected, room);
+            let span = radar::window(content.tree.len(), content.selected, room);
             for i in span {
                 let selected = content.selected == Some(i);
-                let mut line = content.radar_rows[i].spans(selected);
+                let mut line = content.tree[i].spans(selected);
                 if selected {
                     // A line's background only covers its own cells: pad it so the selection spans the panel.
                     line.spans.push(Span::raw(" ".repeat(width.saturating_sub(line.width()))));

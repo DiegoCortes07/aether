@@ -1195,8 +1195,9 @@ navigation and in the modal, and for characters, Backspace, Delete, Left and Rig
 | any | Ctrl+C | `Quit` |
 | navigation | `q` | `Quit` |
 | navigation | `j` / Down, `k` / Up | `Move(Down)` / `Move(Up)` |
-| navigation | Enter | `Select` |
-| navigation | `i` or Tab | `FocusInput` |
+| navigation | Enter | `Select` (on a project header it folds the group, S20) |
+| navigation | Space or Tab | `ToggleGroup`: fold or unfold the project group of the selected line (S20; Tab no longer focuses the input) |
+| navigation | `i` | `FocusInput` |
 | navigation | `:` | `FocusInput` in command mode, input empty |
 | navigation | `m` | `OpenProviderModal` (modal state set; the modal itself is T10) |
 | input | any printable char (`q j k m :`, `ñ`, `é`, Shift+letter → uppercase) | typed, `Redraw` |
@@ -1207,7 +1208,7 @@ navigation and in the modal, and for characters, Backspace, Delete, Left and Rig
 | modal | Enter | `ModalChoose` (modal stays open until its owner calls `close_modal`, T10) |
 | modal | Esc or `q` | `ModalClose` (`q` closes the modal, it does not quit) |
 
-**Focus rules (S14).** In input focus no printable character is ever a shortcut; Tab inserts nothing.
+**Focus rules (S14).** In input focus no printable character is ever a shortcut: Space is typed, Tab inserts nothing and neither folds a group (S20).
 Alt/Ctrl combinations other than Ctrl+C do nothing and never insert text — except Ctrl+Alt on a
 character in input, which Windows uses to report AltGr (`@` on Spanish layouts) and therefore types.
 Enter on blank text sends nothing. After a send the input is cleared and focus stays in the input.
@@ -1478,7 +1479,7 @@ local usage producers); what is absent reads «sin lectura».
 |---|---|---|
 | HUD row 1 | `AETHER — <observer word>` (Observador conectado, Conexión perdida, …) | mirror status, same words as the desktop badge |
 | HUD row 2 | Claude 5h / Sem percentages with reset countdown; Codex and Antigravity «sin lectura» | observer usage store (Claude only; no local producers) |
-| Radar | live sessions with their state word, sub-agents indented, «datos posiblemente incompletos…» when the mirror is not live | `assistant::session_rows` over mirrored events |
+| Radar | live sessions grouped under their project (collapsible tree, S20), each with its state word, sub-agents under their parent, «datos posiblemente incompletos…» when the mirror is not live | `assistant::session_rows` over mirrored events |
 | Hilo | the selected session's turns and items (never message text) | mirrored events |
 | Detalle | agent, project, model, times, state, open tools, observation and reason | mirrored events |
 | Modal (`m`, `/provider`) | engines and fixed availability words, read-only | `assistant::engine::capabilities` |
@@ -1562,3 +1563,47 @@ the model asks for is refused with the existing «no hay conexión con las termi
 - the quota is partial: only the reports this client mirrors.
 
 The audit log is shared and ordered by each process's clock.
+
+## Dual identity and project tree (T12a; S20 items 1, 2 and 4)
+
+`tui/tree.rs` (new, pure) regroups the radar rows under their project; `tui.rs` draws its lines in the Radar panel.
+`RadarRow::line()` is untouched (the S19 `RadarRow::spans` stays as a test-only reference); the tree has its own text
+(`TreeLine::line()`) and styled form (`TreeLine::spans(selected)`). The classification is still `assistant::session_rows`
+(S13): the tree never reads an event, it counts the rows' own `state`.
+
+```text
+▼ agent-radar (2 activos · 1 en reposo)
+> 🌹 gentle-shell · [✳ claude-opus-5-5] · ● trabajando · 5 min
+    └ ✳ subagente · ● trabajando · 18 min
+▶ hackamine2026 (1 activo)
+```
+
+**Dual identity (S20 item 1).** A session whose source is `gentle-shell` is drawn `🌹 gentle-shell` (rose, bold) followed by
+`[<provider icon> <model>]` in the provider's S19 brand colour (bold), e.g. `[✳ claude-opus-5-5]`, `[⬡ gpt-5.5]`,
+`[✦ gemini-3-pro]`, `[🐋 deepseek-v4]`. Where the data comes from: a Gentle Shell (Pi) session's `SessionRow.agent` is already
+the provider family (`pi_session::agent_for_provider` / `agent_for_model`, pi_session.rs:24-60, resolved at :184-200: openai/openai-codex → codex,
+anthropic/claude-bridge → claude, google/gemini → agy, deepseek → deepseek) and `SessionRow.model` is the model the events
+reported (assistant.rs:649). The desktop names the model of a Gentle Shell card from its last group that has one (`aetherSessions`,
+ui/app.js:2384) but shortens it with `shortModel` (:286, drops `claude-`); S20 shows the full name, so it is not shortened.
+Unknown model → provider only (`[✳ claude]`); unknown provider → the S19 robot (`[🤖 <model>]`, or `[🤖 <agent>]`, or `[🤖 desconocido]`
+with neither). Any other session keeps its single S19 identity (`✳ claude`). A sub-agent line is `└ <its provider's icon> subagente`.
+`theme::provider_tag(agent, model)` builds the tag.
+
+**Project tree (S20 item 2).**
+
+- *Counters.* «activos» = every listed session whose `session_rows` state is not `idle` (`working`, `running-tool`,
+  `waiting-permission`, `error`); «en reposo» = `idle`; sub-agents count; `ended` never reaches the radar. A zero part is
+  omitted, Spanish singular/plural: `(1 activo)`, `(2 activos · 1 en reposo)`, `(3 en reposo)`. A folded group still counts what it hides.
+- *Groups.* By project path; a sub-agent stays under its parent. Sessions with no project: the fixed group «sin proyecto».
+  Order: most recent activity first (smallest age in the group); inside a group, the radar's order. `▼` expanded, `▶` folded.
+- *Keys.* Space or Tab in navigation → `Action::ToggleGroup`: folds/unfolds the group of the selected line (header or
+  session) and leaves the selection on the header (a hidden session cannot stay selected). Enter on a header does the same;
+  Enter on a session pins the thread as before. In input focus Space is typed and Tab ignored (S14, unchanged); `i` (or `/`, `:`) enters the input.
+  `j`/`k` walk the visible lines, headers included, clamped.
+- *Selection.* By id: a session's id or the header id `header_id(project)` (the project key behind a private control-character
+  prefix, so it cannot equal a session id). It survives refreshes and folds; the first selection is the first *session*;
+  a vanished id falls to the line now at its position.
+- *Detail and thread.* They follow the selected session. With a header selected the detail shows the fixed project
+  summary (`proyecto:`, `sesiones:`, `activos:`/`en reposo:` when non-zero, «selecciona una sesión para ver su detalle») and the thread
+  keeps the pinned session, or else the last session the selection stood on.
+- *Ages* keep the radar's «N min» words (`5 min`, `1 h 05 min`).

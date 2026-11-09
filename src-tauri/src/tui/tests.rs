@@ -372,8 +372,9 @@ mod board_tests {
         let mut board = Board::default();
         assert!(board.sync(Some(feed(two_sessions(), 3, Coverage::Live)), NOW));
         let text = drawn_board(&board, 260, 30);
-        assert!(text.contains("> ✳ claude · one · ⚙ ejecutando herramienta"), "{text}");
-        assert!(text.contains("✳ claude · two · ● trabajando · 1 min"), "{text}");
+        assert!(text.contains("▼ one (1 activo)") && text.contains("▼ two (1 activo)"), "{text}");
+        assert!(text.contains(">   ✳ claude · ⚙ ejecutando herramienta"), "{text}");
+        assert!(text.contains("✳ claude · ● trabajando · 1 min"), "{text}");
         assert!(text.contains("── turno 17:46:10"), "{text}");
         assert!(text.contains("herramienta Bash cargo test"), "{text}");
         assert!(text.contains("proyecto: one"), "{text}");
@@ -416,7 +417,7 @@ mod board_tests {
         // 10 s later the ages are rebuilt from the cached events; only a changed text counts as a change.
         assert!(!board.sync(Some(quiet(3, Coverage::Live)), NOW + 10_000), "<1 min stays <1 min");
         assert!(board.sync(Some(quiet(3, Coverage::Live)), NOW + 60_000), "the radar row now reads 1 min");
-        assert!(drawn_board(&board, 260, 30).contains("✳ claude · one · ⚙ ejecutando herramienta · 1 min"));
+        assert!(drawn_board(&board, 260, 30).contains("✳ claude · ⚙ ejecutando herramienta · 1 min"));
     }
 
     #[test]
@@ -455,8 +456,143 @@ mod board_tests {
             board.act(&Action::Move(keys::Dir::Down), NOW);
         }
         let text = drawn_board(&board, 260, 14);
-        let selected: Vec<&str> = text.lines().filter(|l| l.contains("> ✳ claude")).collect();
+        let selected: Vec<&str> = text.lines().filter(|l| l.contains(">   ✳ claude")).collect();
         assert_eq!(selected.len(), 1, "{text}");
+    }
+
+    // ---------- S20: the project tree on the board ----------
+
+    fn lines_of(board: &Board) -> Vec<String> {
+        board.content().unwrap().radar.clone()
+    }
+
+    fn selected_text(board: &Board) -> String {
+        let c = board.content().unwrap();
+        c.radar[c.selected.unwrap()].clone()
+    }
+
+    fn two_projects() -> Board {
+        let mut board = Board::default();
+        board.sync(Some(feed(two_sessions(), 3, Coverage::Live)), NOW);
+        board
+    }
+
+    #[test]
+    fn the_radar_lists_headers_and_sessions_and_selects_the_first_session() {
+        let board = two_projects();
+        assert_eq!(
+            lines_of(&board),
+            vec!["▼ one (1 activo)", "  ✳ claude · ⚙ ejecutando herramienta · <1 min · 1 herramienta abierta", "▼ two (1 activo)", "  ✳ claude · ● trabajando · 1 min"]
+        );
+        assert_eq!(board.content().unwrap().selected, Some(1));
+        assert!(board.content().unwrap().thread.iter().any(|l| l.contains("herramienta Bash cargo test")), "the thread follows the session");
+    }
+
+    #[test]
+    fn toggle_on_a_header_collapses_it_and_again_expands_it_keeping_the_selection_on_the_header() {
+        let mut board = two_projects();
+        board.act(&Action::Move(keys::Dir::Up), NOW);
+        assert_eq!(selected_text(&board), "▼ one (1 activo)");
+        assert!(board.act(&Action::ToggleGroup, NOW));
+        assert_eq!(lines_of(&board), vec!["▶ one (1 activo)", "▼ two (1 activo)", "  ✳ claude · ● trabajando · 1 min"]);
+        assert_eq!(selected_text(&board), "▶ one (1 activo)");
+        assert!(board.act(&Action::ToggleGroup, NOW));
+        assert_eq!(lines_of(&board).len(), 4);
+        assert_eq!(selected_text(&board), "▼ one (1 activo)");
+    }
+
+    #[test]
+    fn toggling_with_a_session_selected_collapses_its_group_and_selects_the_header() {
+        let mut board = two_projects();
+        assert!(board.act(&Action::ToggleGroup, NOW));
+        assert_eq!(lines_of(&board)[0], "▶ one (1 activo)");
+        assert_eq!(selected_text(&board), "▶ one (1 activo)", "the hidden session is replaced by its header");
+        assert_eq!(board.content().unwrap().selected, Some(0));
+    }
+
+    #[test]
+    fn enter_on_a_header_toggles_it_and_enter_on_a_session_still_pins_the_thread() {
+        let mut board = two_projects();
+        board.act(&Action::Move(keys::Dir::Down), NOW); // header two
+        board.act(&Action::Move(keys::Dir::Down), NOW); // beta
+        board.act(&Action::Select, NOW);
+        assert_eq!(lines_of(&board).len(), 4, "Enter on a session does not fold anything");
+        board.act(&Action::Move(keys::Dir::Up), NOW); // header two
+        assert!(board.act(&Action::Select, NOW));
+        assert_eq!(lines_of(&board), vec!["▼ one (1 activo)", "  ✳ claude · ⚙ ejecutando herramienta · <1 min · 1 herramienta abierta", "▶ two (1 activo)"]);
+        assert!(board.content().unwrap().detail.iter().any(|l| l == "proyecto: two"), "the header's summary");
+        assert!(board.content().unwrap().thread.iter().any(|l| l.contains("prompt")), "the pinned session's thread stays (beta)");
+        assert!(!board.content().unwrap().thread.iter().any(|l| l.contains("herramienta Bash")), "not alpha's");
+    }
+
+    #[test]
+    fn a_header_selected_shows_the_project_summary_and_keeps_the_last_thread() {
+        let mut board = two_projects();
+        board.act(&Action::Move(keys::Dir::Up), NOW);
+        let c = board.content().unwrap();
+        assert_eq!(c.detail, vec!["proyecto: one", "sesiones: 1", "activos: 1", "selecciona una sesión para ver su detalle"]);
+        assert!(c.thread.iter().any(|l| l.contains("herramienta Bash cargo test")), "the thread keeps alpha, the last session followed");
+        assert_eq!(c.detail_who, None);
+    }
+
+    #[test]
+    fn the_selection_survives_a_refresh_and_a_collapse_by_id() {
+        let mut board = two_projects();
+        board.act(&Action::Move(keys::Dir::Down), NOW);
+        board.act(&Action::Move(keys::Dir::Down), NOW); // beta
+        assert_eq!(selected_text(&board), "  ✳ claude · ● trabajando · 1 min");
+        // A newer project appears above everything: beta keeps the selection although its index moved.
+        let mut more = two_sessions();
+        let mut g = ev("gamma", Kind::Prompt, NOW - 1_000);
+        g.project = Some("C:\\work\\three".into());
+        more.push(g);
+        board.sync(Some(feed(more, 4, Coverage::Live)), NOW);
+        assert_eq!(lines_of(&board)[0], "▼ three (1 activo)");
+        assert_eq!(board.content().unwrap().selected, Some(5));
+        assert_eq!(selected_text(&board), "  ✳ claude · ● trabajando · 1 min");
+        // Collapsing another group does not move it off its session either.
+        board.act(&Action::Move(keys::Dir::Up), NOW);
+        board.act(&Action::Move(keys::Dir::Up), NOW);
+        board.act(&Action::Move(keys::Dir::Up), NOW);
+        board.act(&Action::Move(keys::Dir::Up), NOW);
+        board.act(&Action::Move(keys::Dir::Up), NOW); // header three
+        assert!(board.act(&Action::ToggleGroup, NOW));
+        assert_eq!(selected_text(&board), "▶ three (1 activo)");
+    }
+
+    #[test]
+    fn moves_clamp_over_the_visible_tree_lines() {
+        let mut board = two_projects();
+        for _ in 0..10 {
+            board.act(&Action::Move(keys::Dir::Down), NOW);
+        }
+        assert_eq!(board.content().unwrap().selected, Some(3));
+        for _ in 0..10 {
+            board.act(&Action::Move(keys::Dir::Up), NOW);
+        }
+        assert_eq!(board.content().unwrap().selected, Some(0));
+    }
+
+    #[test]
+    fn space_and_tab_fold_the_group_through_the_loop_in_navigation() {
+        for fold in [KeyCode::Char(' '), KeyCode::Tab] {
+            let mut seen = Vec::new();
+            let mut mirrors: VecDeque<Option<Mirror>> = VecDeque::new();
+            mirrors.push_back(Some(feed(sessions_at(crate::collector::now_ms()), 3, Coverage::Live)));
+            let (_, text) = run_with(vec![Some(press(fold)), Some(ctrl_c())], mirrors, &mut seen);
+            assert!(text.contains("▶ one (1 activo)") && !text.contains("⚙ ejecutando herramienta"), "{fold:?}\n{text}");
+        }
+    }
+
+    #[test]
+    fn space_and_tab_in_the_input_never_fold_anything() {
+        let mut seen = Vec::new();
+        let mut mirrors: VecDeque<Option<Mirror>> = VecDeque::new();
+        mirrors.push_back(Some(feed(sessions_at(crate::collector::now_ms()), 3, Coverage::Live)));
+        let script = vec![Some(press(KeyCode::Char('i'))), Some(press(KeyCode::Char(' '))), Some(press(KeyCode::Tab)), Some(press(KeyCode::Char('x'))), Some(ctrl_c())];
+        let (_, text) = run_with(script, mirrors, &mut seen);
+        assert!(text.contains("▼ one (1 activo)") && text.contains("⚙ ejecutando herramienta"), "nothing folded\n{text}");
+        assert!(text.contains(">  x"), "Space was typed, Tab ignored, and the input kept the focus\n{text}");
     }
 
     fn run_with(script: Vec<Option<Event>>, mut mirrors: VecDeque<Option<Mirror>>, seen: &mut Vec<Option<FeedKey>>) -> (usize, String) {
@@ -482,10 +618,10 @@ mod board_tests {
         let mut seen = Vec::new();
         let mut mirrors: VecDeque<Option<Mirror>> = VecDeque::new();
         mirrors.push_back(Some(feed(sessions_at(crate::collector::now_ms()), 3, Coverage::Live)));
-        let script = vec![Some(press(KeyCode::Char('j'))), Some(press(KeyCode::Enter)), Some(ctrl_c())];
+        let script = vec![Some(press(KeyCode::Char('j'))), Some(press(KeyCode::Char('j'))), Some(press(KeyCode::Enter)), Some(ctrl_c())];
         let (draws, text) = run_with(script, mirrors, &mut seen);
-        assert_eq!(draws, 3);
-        assert!(text.contains("> ✳ claude · two · ● trabajando"), "j moved to the second row\n{text}");
+        assert_eq!(draws, 4);
+        assert!(text.contains(">   ✳ claude · ● trabajando"), "j j moved past the header of two to its session\n{text}");
         assert!(text.contains("proyecto: two"), "{text}");
         assert_eq!(seen[0], None, "the first ask carries no token");
     }
@@ -512,7 +648,7 @@ mod board_tests {
         script.push(Some(press(KeyCode::Down)));
         script.push(Some(ctrl_c()));
         let (_, text) = run_with(script, mirrors, &mut seen);
-        assert!(text.contains("> ✳ claude · one · ⚙ ejecutando herramienta"), "the first row is still selected\n{text}");
+        assert!(text.contains(">   ✳ claude · ⚙ ejecutando herramienta"), "the first session is still selected\n{text}");
         assert!(text.contains("> jjkk"), "the keys were typed\n{text}");
     }
 }
@@ -627,14 +763,14 @@ mod visual {
 
     /// One session per agent identity and per state, newest first (so the rose one is selected).
     fn fleet() -> Vec<AgentEvent> {
-        let mut tool = session(Agent::Claude, None, "c", Kind::ToolStart, 2_000, "p-claude");
+        let mut tool = session(Agent::Claude, None, "c", Kind::ToolStart, 2_000, "p-c");
         tool.tool = Some("Bash".into());
         tool.call_id = Some("t".into());
         vec![
             session(Agent::Claude, Some("gentle-shell"), "g", Kind::Prompt, 1_000, "p-rose"),
             tool,
-            session(Agent::Codex, None, "x", Kind::PermissionRequest, 3_000, "p-codex"),
-            session(Agent::Agy, None, "a", Kind::Error, 4_000, "p-agy"),
+            session(Agent::Codex, None, "x", Kind::PermissionRequest, 3_000, "p-x"),
+            session(Agent::Agy, None, "a", Kind::Error, 4_000, "p-a"),
             session(Agent::Deepseek, None, "d", Kind::TurnEnd, 5_000, "p-deep"),
             session(Agent::Opencode, None, "o", Kind::Prompt, 6_000, "p-open"),
         ]

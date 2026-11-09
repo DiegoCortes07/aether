@@ -426,3 +426,76 @@ fn a_gentle_shell_session_wears_the_rose_and_its_source_name() {
     assert_eq!(r.rows[0].line(), "claude · sin proyecto · trabajando · <1 min");
     assert_eq!(plain(&r.rows[0].spans(false)), "  🌹 gentle-shell · sin proyecto · ● trabajando · <1 min");
 }
+
+// ---------- selection over the tree (S20): headers are lines too ----------
+
+mod tree_selection {
+    use super::*;
+    use crate::tui::tree::header_id;
+
+    fn ids() -> Vec<String> {
+        vec![header_id(Some("one")), "a".into(), "b".into(), header_id(Some("two")), "c".into()]
+    }
+
+    #[test]
+    fn the_first_selection_is_the_first_session_not_the_header_above_it() {
+        let mut s = Selection::default();
+        s.reconcile(&ids());
+        assert_eq!((s.selected(), s.index()), (Some("a"), Some(1)));
+        assert_eq!(s.focused(), Some("a"));
+    }
+
+    #[test]
+    fn j_and_k_visit_the_headers_and_the_sessions_in_display_order() {
+        let ids = ids();
+        let mut s = Selection::default();
+        s.reconcile(&ids);
+        let mut seen = vec![];
+        for _ in 0..4 {
+            s.step(Dir::Down, &ids);
+            seen.push(s.selected().unwrap().to_string());
+        }
+        assert_eq!(seen, vec!["b".to_string(), header_id(Some("two")), "c".into(), "c".into()], "clamped at the end");
+        s.step(Dir::Up, &ids);
+        assert_eq!(s.selected(), Some(header_id(Some("two")).as_str()));
+    }
+
+    #[test]
+    fn a_header_selected_keeps_the_thread_on_the_last_session_and_enter_there_pins_nothing() {
+        let ids = ids();
+        let mut s = Selection::default();
+        s.reconcile(&ids);
+        s.step(Dir::Down, &ids); // b
+        s.step(Dir::Down, &ids); // header two
+        assert_eq!(s.focused(), Some("b"), "unpinned: the thread keeps the last session it followed");
+        s.select();
+        assert_eq!(s.focused(), Some("b"), "Enter on a header pins nothing");
+        s.step(Dir::Down, &ids); // c
+        s.select();
+        s.step(Dir::Up, &ids); // header two again
+        assert_eq!(s.focused(), Some("c"), "the pinned session stays");
+    }
+
+    #[test]
+    fn the_selection_is_stable_by_id_when_headers_appear_and_a_vanished_id_falls_to_its_neighbour() {
+        let mut s = Selection::default();
+        s.reconcile(&ids());
+        s.step(Dir::Down, &ids()); // b at 2
+        let shifted: Vec<String> = [vec![header_id(Some("zero")), "z".into()], ids()].concat();
+        s.reconcile(&shifted);
+        assert_eq!((s.selected(), s.index()), (Some("b"), Some(4)));
+        s.reconcile(&["z".to_string(), "c".to_string()]);
+        assert_eq!((s.selected(), s.index()), (Some("c"), Some(1)), "b left: the row now at its old position, clamped");
+    }
+
+    #[test]
+    fn select_id_moves_the_selection_to_a_given_line() {
+        let ids = ids();
+        let mut s = Selection::default();
+        s.reconcile(&ids);
+        s.select_id(&header_id(Some("one")), &ids);
+        assert_eq!((s.selected(), s.index()), (Some(header_id(Some("one")).as_str()), Some(0)));
+        s.select_id("nope", &ids);
+        assert_eq!(s.selected(), Some(header_id(Some("one")).as_str()), "an id that is not displayed changes nothing");
+    }
+}

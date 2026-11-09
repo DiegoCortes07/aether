@@ -69,6 +69,23 @@ pub(super) fn display_name<'a>(agent: &'a str, source: Option<&str>) -> &'a str 
     if is_gentle_shell(source) { GENTLE_SHELL } else { agent }
 }
 
+/// The provider behind a Gentle Shell session (S20): its brand identity and the label drawn next to the icon, the
+/// real model when `session_rows` carries one, else the provider's own name. `agent` is `SessionRow.agent`, which for
+/// a Gentle Shell (Pi) session is already the provider family (pi_session::agent_for_provider/agent_for_model), and
+/// `model` is `SessionRow.model`. The desktop names the model of a card the same way (`aetherSessions`, ui/app.js:2384)
+/// but shortens it with `shortModel` (:286, drops `claude-`); S20 asks for the full name, so it is not shortened.
+/// An unknown provider wears the robot and still names the model; with neither, the label is «desconocido».
+pub(super) fn provider_tag(agent: &str, model: Option<&str>) -> (Identity, String) {
+    let who = identity(agent);
+    let model = model.map(|m| m.split_whitespace().collect::<Vec<_>>().join(" ")).filter(|m| !m.is_empty());
+    let label = match (model, agent.trim()) {
+        (Some(m), _) => m,
+        (None, "") => "desconocido".to_string(),
+        (None, a) => a.to_string(),
+    };
+    (who, label)
+}
+
 /// Glyph and colour of a `session_rows` state (the word is `radar::state_word`).
 pub(super) fn state_glyph(state: &str) -> (&'static str, Color) {
     match state {

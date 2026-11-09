@@ -50,3 +50,35 @@ fn the_chosen_constants_are_the_documented_ones() {
     assert_eq!(TOOL, Color::Magenta);
     assert_eq!(TIME, Color::DarkGray);
 }
+
+// ---------- dual identity (S20): the provider behind a Gentle Shell session ----------
+
+#[test]
+fn the_provider_tag_is_the_real_model_in_the_providers_brand() {
+    // SessionRow.agent of a Gentle Shell session is already the provider family (pi_session::agent_for_provider)
+    // and SessionRow.model the model it reported; the tag only names them.
+    let table = [
+        ("claude", Some("claude-opus-5-5"), "✳", Color::Rgb(244, 140, 95), "claude-opus-5-5"),
+        ("codex", Some("gpt-5.5"), "⬡", Color::Rgb(66, 214, 166), "gpt-5.5"),
+        ("agy", Some("gemini-3-pro"), "✦", Color::Rgb(188, 150, 255), "gemini-3-pro"),
+        ("deepseek", Some("deepseek-v4"), "🐋", Color::Rgb(77, 107, 254), "deepseek-v4"),
+    ];
+    for (agent, model, icon, color, label) in table {
+        assert_eq!(provider_tag(agent, model), (Identity { icon, color }, label.to_string()), "{agent}");
+    }
+}
+
+#[test]
+fn an_unknown_model_shows_the_provider_alone() {
+    assert_eq!(provider_tag("claude", None).1, "claude");
+    assert_eq!(provider_tag("codex", Some("")).1, "codex");
+    assert_eq!(provider_tag("deepseek", Some("  \n ")).1, "deepseek");
+}
+
+#[test]
+fn an_unknown_provider_wears_the_unknown_identity() {
+    let robot = Identity { icon: "🤖", color: Color::Cyan };
+    assert_eq!(provider_tag("", Some("mystery-1")), (robot, "mystery-1".to_string()));
+    assert_eq!(provider_tag("something-new", None), (robot, "something-new".to_string()));
+    assert_eq!(provider_tag("", None), (robot, "desconocido".to_string()));
+}

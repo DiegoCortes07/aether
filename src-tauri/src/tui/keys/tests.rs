@@ -37,7 +37,7 @@ fn with_modal() -> State {
 
 #[test]
 fn navigation_table() {
-    let rows: [(KeyEvent, Action); 10] = [
+    let rows: [(KeyEvent, Action); 11] = [
         (ch('q'), Action::Quit),
         (ch('j'), Action::Move(Dir::Down)),
         (key(K::Down), Action::Move(Dir::Down)),
@@ -45,7 +45,8 @@ fn navigation_table() {
         (key(K::Up), Action::Move(Dir::Up)),
         (key(K::Enter), Action::Select),
         (ch('i'), Action::FocusInput),
-        (key(K::Tab), Action::FocusInput),
+        (key(K::Tab), Action::ToggleGroup),
+        (ch(' '), Action::ToggleGroup),
         (ch('x'), Action::None),
         (key(K::Esc), Action::None),
     ];
@@ -138,7 +139,7 @@ fn repeat_only_for_arrows_in_navigation_and_modal() {
     let mut s = State::default();
     assert_eq!(s.handle(rep(K::Down)), Action::Move(Dir::Down));
     assert_eq!(s.handle(rep(K::Up)), Action::Move(Dir::Up));
-    for c in [K::Char('q'), K::Char('j'), K::Enter, K::Tab, K::Char('m')] {
+    for c in [K::Char('q'), K::Char('j'), K::Enter, K::Tab, K::Char(' '), K::Char('m')] {
         assert_eq!(State::default().handle(rep(c)), Action::None, "{c:?}");
     }
     assert_eq!(State::default().handle(ev(K::Char('c'), M::CONTROL, Kind::Repeat)), Action::None);
@@ -431,4 +432,41 @@ fn a_bare_slash_line_sends_nothing() {
     type_str(&mut s, "/");
     assert_eq!(s.handle(key(K::Enter)), Action::None);
     assert!(s.input.is_empty());
+}
+
+// ---------- S20: Space and Tab fold the project group; Tab no longer focuses the input ----------
+
+#[test]
+fn space_and_tab_toggle_the_group_in_navigation_and_change_nothing_else() {
+    for k in [ch(' '), key(K::Tab)] {
+        let mut s = State::default();
+        assert_eq!(s.handle(k), Action::ToggleGroup, "{k:?}");
+        assert_eq!((s.focus, s.modal, s.command_mode, s.input.as_str()), (Focus::Navigation, None, false, ""), "{k:?}");
+    }
+    // `i` is still the way into the input.
+    let mut s = State::default();
+    assert_eq!(s.handle(ch('i')), Action::FocusInput);
+    assert_eq!(s.focus, Focus::Input);
+}
+
+#[test]
+fn space_and_tab_never_toggle_while_the_input_has_focus_or_a_modal_is_open() {
+    let mut s = typing();
+    assert_eq!(s.handle(ch(' ')), Action::Redraw, "Space is typed text");
+    assert_eq!(s.input, " ");
+    assert_eq!(s.handle(key(K::Tab)), Action::None, "Tab is ignored in the input");
+    assert_eq!(s.input, " ");
+    let mut c = commanding();
+    assert_eq!(c.handle(ch(' ')), Action::Redraw);
+    assert_eq!(c.handle(key(K::Tab)), Action::None);
+    let mut m = with_modal();
+    assert_eq!(m.handle(ch(' ')), Action::None);
+    assert_eq!(m.handle(key(K::Tab)), Action::None);
+}
+
+#[test]
+fn space_with_a_modifier_other_than_shift_does_not_toggle() {
+    let mut s = State::default();
+    assert_eq!(s.handle(ev(K::Char(' '), M::CONTROL, Kind::Press)), Action::None);
+    assert_eq!(s.handle(ev(K::Char(' '), M::ALT, Kind::Press)), Action::None);
 }

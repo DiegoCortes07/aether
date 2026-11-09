@@ -29,10 +29,18 @@
 //! Moves are clamped (no wrap). Enter pins the thread to the selected session; before any Enter the thread follows
 //! the selection. Only `Action::Move`/`Action::Select` act, and the key state machine never emits them while the
 //! input has focus (S14), which `Selection::apply` relies on and the tests assert.
+//!
+//! S20: the radar panel draws the project tree of `tree.rs`, whose lines (project headers and sessions) are what is
+//! selected, so a selection id is a session id or a header id (`tree::header_id`). The first selection is the first
+//! session; while a header is selected the thread keeps the pinned session, else the last session the selection stood on.
 use super::keys::{Action, Dir};
+#[cfg(test)]
 use super::theme;
+use super::tree::is_header_id;
 use crate::assistant::{base_name, fmt_utc, SessionRow, LIVE_WINDOW_MS};
+#[cfg(test)]
 use ratatui::style::{Modifier, Style};
+#[cfg(test)]
 use ratatui::text::{Line, Span};
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
@@ -84,7 +92,7 @@ pub(super) fn local(ts_ms: u64, offset_min: i32) -> String {
 }
 
 /// «<1 min», «N min», «H h MM min».
-fn age_text(ms: u64) -> String {
+pub(super) fn age_text(ms: u64) -> String {
     let minutes = ms / 60_000;
     match minutes {
         0 => "<1 min".to_string(),
@@ -101,6 +109,8 @@ pub(super) struct RadarRow {
     /// The event source of the session (`gentle-shell` wears the rose, theme::identity_of).
     pub(super) source: Option<String>,
     pub(super) project: Option<String>,
+    /// The model the session reported (`SessionRow.model`), for the provider tag of a Gentle Shell row (S20).
+    pub(super) model: Option<String>,
     /// The raw `session_rows` state, kept so tests can compare it with the word.
     pub(super) state: &'static str,
     pub(super) word: &'static str,
@@ -109,6 +119,7 @@ pub(super) struct RadarRow {
 }
 
 impl RadarRow {
+    #[cfg(test)] // the radar panel draws `tree::TreeLine::line` since S20; the S13 text model stays pinned by tests
     pub(super) fn line(&self) -> String {
         let project = self.project.as_deref().map_or_else(|| "sin proyecto".to_string(), |p| clean(base_name(p), MAX_FIELD));
         let mut line = format!("{}{} · {project} · {} · {}", "  ".repeat(self.depth), clean(&self.agent, MAX_FIELD), self.word, age_text(self.age_ms));
@@ -120,6 +131,7 @@ impl RadarRow {
         line
     }
 
+    #[cfg(test)] // the radar panel draws `tree::TreeLine::spans` since S20; this stays as the S19 reference the tests pin
     /// The row as drawn (S19): `line()` with the mascot before the agent name (bold, brand colour) and the state
     /// glyph before the state word (semantic colour), behind a `> `/`  ` gutter. The selected row has a Cyan bold
     /// marker and a subtle background across the whole row (never REVERSED). With the icon, the glyph and the
@@ -206,6 +218,7 @@ pub(super) fn radar_rows(rows: &[SessionRow], now: u64, coverage: Coverage) -> R
                 agent: r.agent.clone(),
                 source: r.source.clone(),
                 project: r.project.clone(),
+                model: r.model.clone(),
                 state: r.state,
                 word: state_word(r.state),
                 age_ms: now.saturating_sub(r.last_ts),
@@ -232,6 +245,8 @@ pub(super) struct Selection {
     /// Position of `id` at the last reconcile; where to fall back to when the id vanishes.
     index: usize,
     pinned: Option<String>,
+    /// The last session the selection stood on: what the thread keeps showing while a project header is selected.
+    follow: Option<String>,
 }
 
 impl Selection {
@@ -239,9 +254,23 @@ impl Selection {
         self.id.as_deref()
     }
 
-    /// The session the thread shows: the one pinned with Enter, else the selected one.
+    /// The session the thread shows: the one pinned with Enter, else the selected session, else (a project header is
+    /// selected) the last session the selection stood on.
     pub(super) fn focused(&self) -> Option<&str> {
-        self.pinned.as_deref().or(self.id.as_deref())
+        self.pinned.as_deref().or_else(|| self.id.as_deref().filter(|id| !is_header_id(id))).or(self.follow.as_deref())
+    }
+
+    pub(super) fn selected_is_header(&self) -> bool {
+        self.id.as_deref().is_some_and(is_header_id)
+    }
+
+    /// Remembers the selected line when it is a session.
+    fn anchor(&mut self) {
+        if let Some(id) = self.id.as_deref().filter(|id| !is_header_id(id)) {
+            if self.follow.as_deref() != Some(id) {
+                self.follow = Some(id.to_owned());
+            }
+        }
     }
 
     pub(super) fn index(&self) -> Option<usize> {
@@ -249,7 +278,8 @@ impl Selection {
     }
 
     /// Re-anchors on `ids` (the displayed order): the same id keeps its selection wherever it moved to; a vanished one
-    /// falls to the row now at its old position (clamped).
+    /// falls to the row now at its old position (clamped). With nothing selected yet, the first session is (a project
+    /// header above it is not what the user came for: the thread and the detail have something to show).
     pub(super) fn reconcile(&mut self, ids: &[String]) {
         if ids.is_empty() {
             self.id = None;
@@ -258,10 +288,12 @@ impl Selection {
         }
         if let Some(at) = self.id.as_deref().and_then(|id| ids.iter().position(|x| x == id)) {
             self.index = at;
+            self.anchor();
             return;
         }
-        self.index = self.index.min(ids.len() - 1);
+        self.index = if self.id.is_none() { ids.iter().position(|id| !is_header_id(id)).unwrap_or(0) } else { self.index.min(ids.len() - 1) };
         self.id = Some(ids[self.index].clone());
+        self.anchor();
     }
 
     pub(super) fn step(&mut self, dir: Dir, ids: &[String]) {
@@ -274,11 +306,23 @@ impl Selection {
             Dir::Down => (self.index + 1).min(ids.len() - 1),
         };
         self.id = Some(ids[self.index].clone());
+        self.anchor();
     }
 
-    /// Enter: pins the thread to the selected session.
+    /// Moves the selection to the displayed line `id`; an id that is not displayed changes nothing.
+    pub(super) fn select_id(&mut self, id: &str, ids: &[String]) {
+        if let Some(at) = ids.iter().position(|x| x == id) {
+            self.index = at;
+            self.id = Some(id.to_owned());
+            self.anchor();
+        }
+    }
+
+    /// Enter on a session: pins the thread to it. On a project header it pins nothing (the caller folds the group).
     pub(super) fn select(&mut self) {
-        self.pinned = self.id.clone();
+        if !self.selected_is_header() {
+            self.pinned = self.id.clone();
+        }
     }
 
     /// Applies a key-machine action; true when it was a selection action (the caller redraws).
