@@ -274,22 +274,23 @@ fn conversation() -> Panel {
 }
 
 #[test]
-fn the_panel_draws_the_universe_the_figure_and_the_conversation_at_120x40_and_80x40() {
-    for (w, h) in [(120, 40), (80, 40)] {
+fn the_panel_draws_the_universe_the_figure_and_the_conversation_at_120x60_and_80x60() {
+    for (w, h) in [(120, 60), (80, 60)] {
         let (terminal, area) = drawn(w, h, &conversation());
         let buf = terminal.backend().buffer();
         let inner = crate::tui::theme::block(crate::tui::AETHER_TITLE).inner(area);
         let rows: Vec<String> = (inner.y..inner.y + inner.height).map(|y| (inner.x..inner.x + inner.width).map(|x| buf[(x, y)].symbol()).collect()).collect();
         let all = rows.join("\n");
-        assert!(all.contains("tú › hola AETHER") && all.contains("✧ AETHER › Hola, Diego.") && all.contains("tú › ¿qué hay?"), "{w}x{h}\n{all}");
-        assert!(rows.last().unwrap().contains("¿qué hay?"), "newest at the bottom\n{all}");
+        assert!(all.contains("hola AETHER") && all.contains("✧ Hola, Diego.") && all.contains("¿qué hay?") && all.contains("tú"), "{w}x{h}\n{all}");
+        assert!(rows[rows.len() - 2].contains("¿qué hay?"), "newest just above the footer line\n{all}");
         let figure = universe::layout(inner).figure.expect("fits");
         for y in inner.y..inner.y + inner.height {
             for x in inner.x..inner.x + inner.width {
                 if figure.contains((x, y).into()) {
                     continue; // the half blocks of the planet carry their own colours
                 }
-                assert_eq!(buf[(x, y)].bg, universe::NIGHT, "{w}x{h} ({x},{y})");
+                let bg = buf[(x, y)].bg;
+                assert!(bg == universe::NIGHT || bg == crate::tui::chat::USER_BG, "{w}x{h} ({x},{y}) {bg:?}");
             }
         }
         let figure_cells: String = (figure.y..figure.y + figure.height).flat_map(|y| (figure.x..figure.x + figure.width).map(move |x| (x, y))).map(|(x, y)| buf[(x, y)].symbol().to_owned()).collect();
@@ -394,4 +395,190 @@ fn a_colon_typed_inside_the_input_is_text_for_aether() {
     script.push(ctrl_c());
     run(script, panel);
     assert_eq!(*fake.said.lock().unwrap(), [":x"]);
+}
+
+// ---------- T18a (S25): one name, star-free text, margins, scroll ----------
+
+type Row = Vec<ratatui::buffer::Cell>;
+
+fn screen(w: u16, h: u16, panel: &Panel) -> (Vec<Row>, Rect) {
+    let (terminal, area) = drawn(w, h, panel);
+    let buf = terminal.backend().buffer();
+    let inner = crate::tui::theme::block(crate::tui::AETHER_TITLE).inner(area);
+    let rows = (inner.y..inner.y + inner.height).map(|y| (inner.x..inner.x + inner.width).map(|x| buf[(x, y)].clone()).collect()).collect();
+    (rows, inner)
+}
+fn text_of(row: &[ratatui::buffer::Cell]) -> String {
+    row.iter().map(|c| c.symbol()).collect()
+}
+fn all_text(w: u16, h: u16, panel: &Panel) -> String {
+    screen(w, h, panel).0.iter().map(|r| text_of(r)).collect::<Vec<_>>().join("\n")
+}
+fn long_chat() -> Panel {
+    let turns: Vec<AetherTurn> = (0..30).map(|i| turn(if i % 2 == 0 { "user" } else { "aether" }, &format!("mensaje número {i} con algo de texto para ocupar sitio"))).collect();
+    fixture(turns, false).2
+}
+
+#[test]
+fn the_aether_name_appears_once_in_the_panel() {
+    let (_, _, panel) = fixture(vec![turn("user", "hola"), turn("aether", "Hola, Diego.")], false);
+    for (w, h) in [(120, 40), (80, 40), (60, 20)] {
+        let (terminal, area) = drawn(w, h, &panel);
+        let buf = terminal.backend().buffer();
+        let all: String = (area.y..area.y + area.height).map(|y| (area.x..area.x + area.width).map(|x| buf[(x, y)].symbol()).collect::<String>() + "\n").collect();
+        assert_eq!(all.matches("AETHER").count(), 1, "{w}x{h}\n{all}");
+        assert!(all.contains("reposo"), "the state is still shown\n{all}");
+    }
+}
+
+#[test]
+fn key_hints_are_one_dim_line_at_the_bottom_right() {
+    let (rows, inner) = screen(120, 40, &conversation());
+    let hint_rows: Vec<usize> = rows.iter().enumerate().filter(|(_, r)| text_of(r).contains("Esc cancelar")).map(|(i, _)| i).collect();
+    assert_eq!(hint_rows, [rows.len() - 1], "one row, the last");
+    let last = text_of(rows.last().unwrap());
+    assert!(last.starts_with("  ") && last.ends_with("desplazar "), "right-aligned: {last:?}");
+    assert_eq!(last.chars().count(), usize::from(inner.width));
+}
+
+#[test]
+fn the_text_area_has_no_stars_and_every_letter_has_an_explicit_colour() {
+    for (w, h) in [(120, 40), (80, 30)] {
+        let (rows, inner) = screen(w, h, &long_chat());
+        let figure_rows = universe::layout(inner).figure.map_or(0, |f| usize::from(f.height));
+        let mut checked = 0;
+        for (y, row) in rows.iter().enumerate() {
+            if !row.iter().any(|c| c.symbol().chars().any(char::is_alphabetic)) {
+                continue;
+            }
+            for (x, c) in row.iter().enumerate() {
+                if y < figure_rows && !c.symbol().chars().any(char::is_alphabetic) {
+                    continue; // beside the figure only the letters of the status are text; the rest is sky
+                }
+                assert!(!matches!(c.symbol(), "✦" | "⋆"), "{w}x{h} star glyph in a text row at ({x},{y})");
+                assert!(c.fg != universe::BRIGHT_STAR && !universe::STAR_COLORS.contains(&c.fg), "{w}x{h} star colour at ({x},{y}) {:?}", c.fg);
+                assert!(c.fg != ratatui::style::Color::Reset, "{w}x{h} no explicit fg at ({x},{y}) {:?}", c.symbol());
+                assert!(c.bg != ratatui::style::Color::Reset, "{w}x{h} no bg at ({x},{y})");
+                checked += 1;
+            }
+        }
+        assert!(checked > 20, "enough text rows were checked: {checked} in {}x{}", inner.width, inner.height);
+    }
+}
+
+#[test]
+fn messages_sit_at_a_small_left_margin_and_use_the_width() {
+    let (rows, inner) = screen(120, 40, &long_chat());
+    let starts: Vec<usize> = rows[..rows.len() - 1].iter().filter(|r| r.iter().any(|c| c.symbol().chars().any(char::is_alphabetic))).map(|r| r.iter().position(|c| c.symbol() != " ").unwrap()).collect();
+    assert!(starts.len() > 4, "{starts:?}");
+    assert!(starts.iter().all(|s| *s <= 3), "margin 1 plus the mark's hanging indent: {starts:?}");
+    assert!(starts.iter().any(|s| *s <= 1), "{starts:?}");
+    let widest = rows.iter().map(|r| text_of(r).trim_end().chars().count()).max().unwrap();
+    assert!(widest > usize::from(inner.width) / 2, "full width, not a narrow column: {widest}");
+}
+
+#[test]
+fn the_message_text_never_goes_under_the_figure() {
+    let (rows, inner) = screen(120, 40, &long_chat());
+    let figure = universe::layout(inner).figure.expect("fits");
+    for y in figure.y..figure.y + figure.height {
+        let row = &rows[usize::from(y - inner.y)];
+        let cells: String = row[usize::from(figure.x - inner.x)..usize::from(figure.x + figure.width - inner.x)].iter().map(|c| c.symbol()).collect();
+        assert!(cells.chars().all(|c| "▀▄ ".contains(c)), "{cells:?}");
+    }
+}
+
+#[test]
+fn scroll_offset_clamps_and_pages_follow_the_view() {
+    let mut panel = long_chat();
+    let _ = screen(100, 30, &panel); // the first draw tells the panel its view
+    assert_eq!(panel.scroll_offset(), 0);
+    panel.scroll_by(-5);
+    assert_eq!(panel.scroll_offset(), 0, "already at the bottom");
+    panel.scroll_by(5);
+    assert_eq!(panel.scroll_offset(), 5);
+    panel.scroll_by(1_000_000);
+    let top = panel.scroll_offset();
+    assert!(top > 5 && top < 1_000_000, "clamped to the oldest row: {top}");
+    panel.scroll_by(1);
+    assert_eq!(panel.scroll_offset(), top);
+    panel.scroll_by(-3);
+    assert_eq!(panel.scroll_offset(), top - 3);
+    panel.scroll_by(isize::MIN / 2);
+    assert_eq!(panel.scroll_offset(), 0);
+}
+
+#[test]
+fn scrolling_up_shows_older_messages() {
+    let mut panel = long_chat();
+    let all = all_text(100, 30, &panel);
+    assert!(all.contains("número 29") && !all.contains("número 0 "), "{all}");
+    panel.scroll_by(1_000_000);
+    let all = all_text(100, 30, &panel);
+    assert!(all.contains("número 0 ") && !all.contains("número 29"), "{all}");
+}
+
+#[test]
+fn the_view_stays_pinned_to_the_bottom_and_scrolled_views_get_a_new_content_hint() {
+    let (_, tx, mut panel) = fixture((0..30).map(|i| turn("user", &format!("antiguo {i}"))).collect(), false);
+    let _ = screen(100, 30, &panel);
+    tx.send(AetherEvent::Say { text: "nuevo uno".into(), is_final: true }).unwrap();
+    panel.poll();
+    assert_eq!((panel.scroll_offset(), panel.unseen()), (0, 0), "pinned at the bottom");
+    let all = all_text(100, 30, &panel);
+    assert!(all.contains("nuevo uno") && !all.contains("nuevos"), "{all}");
+
+    panel.scroll_by(6);
+    let before = all_text(100, 30, &panel);
+    tx.send(AetherEvent::Say { text: "nuevo dos".into(), is_final: true }).unwrap();
+    tx.send(AetherEvent::Say { text: "nuevo tres".into(), is_final: true }).unwrap();
+    panel.poll();
+    assert_eq!(panel.unseen(), 2);
+    assert!(panel.scroll_offset() > 6, "the view does not slide under the reader");
+    let after = all_text(100, 30, &panel);
+    assert!(after.contains("↓ 2 nuevos"), "{after}");
+    assert!(!after.contains("nuevo tres"), "{after}");
+    assert_eq!(before.matches("antiguo").count(), after.matches("antiguo").count(), "the same old rows stay in view");
+
+    panel.scroll_by(-1_000_000);
+    assert_eq!((panel.scroll_offset(), panel.unseen()), (0, 0));
+    let end = all_text(100, 30, &panel);
+    assert!(end.contains("nuevo tres") && !end.contains("nuevos"), "{end}");
+}
+
+#[test]
+fn sending_a_message_returns_the_view_to_the_bottom() {
+    let (fake, _tx, mut panel) = fixture((0..30).map(|i| turn("user", &format!("antiguo {i}"))).collect(), false);
+    let _ = screen(100, 30, &panel);
+    panel.scroll_by(10);
+    assert_eq!(panel.submit("hola"), Submit::Sent);
+    assert_eq!((panel.scroll_offset(), panel.unseen()), (0, 0));
+    let _ = fake.release.send(Ok(()));
+}
+
+#[test]
+fn a_scroll_key_scrolls_a_page_and_the_ends_jump() {
+    use crate::tui::keys::Scroll;
+    let mut panel = long_chat();
+    let _ = screen(100, 30, &panel);
+    panel.scroll(Scroll::PageUp);
+    let page = panel.scroll_offset();
+    assert!(page >= 3, "a page is about a screen: {page}");
+    panel.scroll(Scroll::LineUp);
+    assert_eq!(panel.scroll_offset(), page + 3);
+    panel.scroll(Scroll::LineDown);
+    panel.scroll(Scroll::PageDown);
+    assert_eq!(panel.scroll_offset(), 0);
+    panel.scroll(Scroll::Top);
+    assert!(panel.scroll_offset() > page);
+    panel.scroll(Scroll::Bottom);
+    assert_eq!(panel.scroll_offset(), 0);
+}
+
+#[test]
+fn json_remnants_in_history_are_not_drawn() {
+    let (_, _, panel) = fixture(vec![turn("user", "¿qué falta?"), turn("aether", "{\"say\":\"Faltan tres.\n\nSigue la T18.\"}")], false);
+    let all = all_text(100, 30, &panel);
+    assert!(all.contains("Faltan tres.") && all.contains("Sigue la T18."), "{all}");
+    assert!(!all.contains('{') && !all.contains('}') && !all.contains("say"), "{all}");
 }

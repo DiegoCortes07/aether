@@ -14,7 +14,9 @@
 //! left to the process exit: it only owns the engine and a channel and never touches the terminal, so the terminal guard
 //! restores the screen right after, as before. `Drop` runs the same shutdown, so a panic or an early return cannot leave a turn behind.
 use crate::tui::assistant;
-use super::{Entry, Log};
+use super::{total_rows as chat_rows, Entry, Log};
+use crate::tui::keys::Scroll;
+use std::cell::Cell;
 use crate::aether::{self, AetherEvent};
 use crate::observer::backend::Backend;
 use crate::persistence::AetherTurn;
@@ -58,6 +60,11 @@ impl Engine for aether::Aether {
     }
 }
 
+/// The view before the first draw tells the real one.
+const DEFAULT_VIEW: (usize, usize) = (80, 20);
+/// Rows a `Ctrl+↑`/`Ctrl+↓` moves.
+const LINE_STEP: usize = 3;
+
 /// What `submit` did.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::tui) enum Submit {
@@ -86,6 +93,12 @@ pub(in crate::tui) struct Panel {
     note: Option<String>,
     /// A confirmation was shown and no message has answered it since.
     asking: bool,
+    /// Rows between the view and the newest row (0: pinned to the bottom). Clamped when drawn, so a `Cell`.
+    scroll: Cell<usize>,
+    /// The text area of the last draw (columns, rows): what the scroll limits and a page are measured in.
+    view: Cell<(usize, usize)>,
+    /// `Log::pushed` when the view left the bottom; what arrived since is `unseen`.
+    mark: usize,
     /// Keeps the assembly alive (its engine, assistant and database); `None` for fakes.
     _backend: Option<Backend>,
 }
@@ -94,7 +107,7 @@ impl Panel {
     /// A chat over `engine`: its persisted history is loaded now, once.
     pub(in crate::tui) fn new(engine: Arc<dyn Engine>, events: Receiver<AetherEvent>) -> Self {
         let log = Log::from_history(&engine.history());
-        Self { log, engine: Some(engine), events: Some(events), turn: None, state: STATE_IDLE, note: None, asking: false, _backend: None }
+        Self { log, engine: Some(engine), events: Some(events), turn: None, state: STATE_IDLE, note: None, asking: false, scroll: Cell::new(0), view: Cell::new(DEFAULT_VIEW), mark: 0, _backend: None }
     }
 
     /// The assembled chat of `assistant::open`.
@@ -109,7 +122,7 @@ impl Panel {
     pub(in crate::tui) fn unavailable(reason: &str) -> Self {
         let mut log = Log::default();
         log.push(Entry::Notice(reason.to_owned()));
-        Self { log, engine: None, events: None, turn: None, state: STATE_IDLE, note: None, asking: false, _backend: None }
+        Self { log, engine: None, events: None, turn: None, state: STATE_IDLE, note: None, asking: false, scroll: Cell::new(0), view: Cell::new(DEFAULT_VIEW), mark: 0, _backend: None }
     }
 
     /// For a session that has nothing to build the chat from.
@@ -132,6 +145,51 @@ impl Panel {
     /// What AETHER is doing: its last announced state while a turn runs or a question waits, else `reposo`.
     pub(in crate::tui) fn state_word(&self) -> String {
         if self.busy() || self.asking { format!("{}…", self.state) } else { STATE_IDLE.to_owned() }
+    }
+
+    /// Rows the view is above the newest one (0: pinned to the bottom).
+    pub(in crate::tui) fn scroll_offset(&self) -> usize {
+        self.scroll.get()
+    }
+
+    /// Entries that arrived while the view was scrolled up (shown as `↓ N nuevos`); 0 at the bottom.
+    pub(in crate::tui) fn unseen(&self) -> usize {
+        if self.scroll.get() == 0 { 0 } else { self.log.pushed().saturating_sub(self.mark) }
+    }
+
+    /// Called by the draw: the size of the text area.
+    pub(super) fn set_view(&self, width: usize, height: usize) {
+        self.view.set((width, height));
+        self.scroll.set(self.scroll.get().min(self.max_scroll()));
+    }
+
+    fn max_scroll(&self) -> usize {
+        let (width, height) = self.view.get();
+        chat_rows(&self.log, width).saturating_sub(height)
+    }
+
+    /// Moves the view `lines` rows: positive towards older messages, negative towards the newest (the mouse wheel of T18b
+    /// uses it too). Clamped to the log; reaching the bottom pins the view again.
+    pub(in crate::tui) fn scroll_by(&mut self, lines: isize) {
+        let now = self.scroll.get();
+        let next = if lines >= 0 { now.saturating_add(lines.unsigned_abs()).min(self.max_scroll()) } else { now.saturating_sub(lines.unsigned_abs()) };
+        if now == 0 && next > 0 {
+            self.mark = self.log.pushed();
+        }
+        self.scroll.set(next);
+    }
+
+    /// A chat scroll key (`keys` rule 6).
+    pub(in crate::tui) fn scroll(&mut self, key: Scroll) {
+        let page = self.view.get().1.saturating_sub(1).max(1) as isize;
+        match key {
+            Scroll::PageUp => self.scroll_by(page),
+            Scroll::PageDown => self.scroll_by(-page),
+            Scroll::LineUp => self.scroll_by(LINE_STEP as isize),
+            Scroll::LineDown => self.scroll_by(-(LINE_STEP as isize)),
+            Scroll::Top => self.scroll_by(isize::MAX),
+            Scroll::Bottom => self.scroll_by(isize::MIN),
+        }
     }
 
     /// Enter on a plain line (commands never get here). Starts the background turn unless one runs.
@@ -162,6 +220,7 @@ impl Panel {
         self.asking = false;
         self.state = "escuchando";
         self.log.push(Entry::User(text.to_owned()));
+        self.scroll.set(0);
         self.turn = Some(Turn { handle, done, result: None });
         Submit::Sent
     }
@@ -179,8 +238,19 @@ impl Panel {
         true
     }
 
-    /// Drains the engine's events (bounded) and notices a finished turn; true when anything on screen changed.
+    /// Drains the engine's events (bounded) and notices a finished turn; true when anything on screen changed. A view that
+    /// is scrolled up keeps its rows still while the new ones arrive below it.
     pub(in crate::tui) fn poll(&mut self) -> bool {
+        let (pushed, rows) = (self.log.pushed(), (self.scroll.get() > 0).then(|| chat_rows(&self.log, self.view.get().0)));
+        let changed = self.poll_events();
+        if let Some(rows) = rows.filter(|_| self.log.pushed() > pushed) {
+            let grown = chat_rows(&self.log, self.view.get().0).saturating_sub(rows);
+            self.scroll.set(self.scroll.get() + grown);
+        }
+        changed
+    }
+
+    fn poll_events(&mut self) -> bool {
         // The result first: every event of a turn is sent before its result, so the drain below then holds all of
         // them and an answer can never land after its own error.
         if let Some(turn) = self.turn.as_mut().filter(|t| t.result.is_none()) {

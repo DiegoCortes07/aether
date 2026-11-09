@@ -470,3 +470,69 @@ fn space_with_a_modifier_other_than_shift_does_not_toggle() {
     assert_eq!(s.handle(ev(K::Char(' '), M::CONTROL, Kind::Press)), Action::None);
     assert_eq!(s.handle(ev(K::Char(' '), M::ALT, Kind::Press)), Action::None);
 }
+
+// ---------- T18a (S25): chat scroll keys ----------
+
+fn kev(code: K, mods: M) -> KeyEvent {
+    ev(code, mods, Kind::Press)
+}
+
+#[test]
+fn page_keys_and_ctrl_arrows_scroll_the_chat_in_both_focuses_and_never_type() {
+    for focus_input in [false, true] {
+        let mut s = State::default();
+        if focus_input {
+            s.handle(ch('i'));
+            for c in "abc".chars() {
+                s.handle(ch(c));
+            }
+        }
+        let before = (s.input.clone(), s.cursor);
+        for (k, scroll) in [
+            (kev(K::PageUp, M::NONE), Scroll::PageUp),
+            (kev(K::PageDown, M::NONE), Scroll::PageDown),
+            (kev(K::Up, M::CONTROL), Scroll::LineUp),
+            (kev(K::Down, M::CONTROL), Scroll::LineDown),
+            (kev(K::Home, M::CONTROL), Scroll::Top),
+            (kev(K::End, M::CONTROL), Scroll::Bottom),
+        ] {
+            assert_eq!(s.handle(k), Action::ChatScroll(scroll), "input focus: {focus_input}, {k:?}");
+        }
+        assert_eq!((s.input.clone(), s.cursor), before, "scroll keys never touch the typed text (S14)");
+    }
+}
+
+#[test]
+fn home_and_end_jump_the_chat_only_in_navigation_and_still_move_the_cursor_while_typing() {
+    let mut s = State::default();
+    assert_eq!(s.handle(kev(K::Home, M::NONE)), Action::ChatScroll(Scroll::Top));
+    assert_eq!(s.handle(kev(K::End, M::NONE)), Action::ChatScroll(Scroll::Bottom));
+    s.handle(ch('i'));
+    for c in "hola".chars() {
+        s.handle(ch(c));
+    }
+    assert_eq!(s.handle(kev(K::Home, M::NONE)), Action::Redraw);
+    assert_eq!(s.cursor, 0);
+}
+
+#[test]
+fn radar_navigation_and_typed_text_are_unchanged_by_the_scroll_keys() {
+    let mut s = State::default();
+    assert_eq!(s.handle(ch('j')), Action::Move(Dir::Down));
+    assert_eq!(s.handle(kev(K::Up, M::NONE)), Action::Move(Dir::Up));
+    s.handle(ch('i'));
+    for c in "jk/qPgUp".chars() {
+        assert_eq!(s.handle(ch(c)), Action::Redraw);
+    }
+    assert_eq!(s.input, "jk/qPgUp");
+}
+
+#[test]
+fn a_modal_swallows_the_scroll_keys_and_a_held_page_key_repeats() {
+    let mut s = State::default();
+    s.handle(ch('m'));
+    assert_eq!(s.handle(kev(K::PageUp, M::NONE)), Action::None);
+    s.handle(kev(K::Esc, M::NONE));
+    assert_eq!(s.handle(ev(K::PageUp, M::NONE, Kind::Repeat)), Action::ChatScroll(Scroll::PageUp));
+    assert_eq!(s.handle(ev(K::PageUp, M::NONE, Kind::Release)), Action::None);
+}

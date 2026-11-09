@@ -1712,7 +1712,7 @@ rose, so there is nothing to pin. Large: 24×16 pixels as 24 columns × 8 rows o
 left in five lavender tones (`#bc96ff` body, light, mid shadow, shadow, bright core), a two-tone glow halo, a ring tilted up
 to the right (back arc behind the body, front arc over it) and three satellite sparkles (plus two dim specks). Small (fallback): the 12×8-pixel
 ringed planet as 12 × 4. Transparent pixels show the night colour. It sits top right (one column from the border), drawn by
-`universe::paint` after the sky; the name, the state and a note are on its left and the conversation starts below it:
+`universe::paint` after the sky; the state and a note are on its left and the conversation starts below it:
 
 | panel inside (width × height) | figure | header rows | conversation |
 |---|---|---|---|
@@ -1722,19 +1722,34 @@ ringed planet as 12 × 4. Transparent pixels show the night colour. It sits top 
 
 **Conversation.** Loaded once from `Aether::history()` (conversation `tui`, last 50 turns), then appended from the
 `AetherEvent`s drained on each loop tick and after each key (`try_recv`, at most 64 per poll). The log keeps the last 500
-entries. Rendering, newest at the bottom (the end shows when it does not fit), wrapped under its label:
+entries. Rendering (T18a, S25): the name AETHER appears once, in the block title; the panel inside shows the state
+(`reposo`, `pensando…`) top-left beside the figure (a note, e.g. a refusal, under it in yellow) and one dim hint line at
+the bottom right (`i escribir · Esc cancelar · PgUp/PgDn desplazar`). The messages use the full width below the figure with
+a one-cell left margin (never under the figure), newest at the bottom, a blank row between turns and long words broken:
 
 | Entry | Look |
 |---|---|
-| `tú ›` user turn | label Cyan |
-| `✧ AETHER ›` answer (`Say` final) | label lavender, bold |
-| intermediate step (`Say` not final) | same label, dim |
-| tool | one line `⚙ <tool> · ok` or `· error` (summary not shown) |
-| confirmation | yellow on dark amber: title, what, dangers in red, and how to answer |
+| user turn | block on a slightly lighter night colour: label `tú` (Cyan, bold) on its own row, then the text |
+| answer (`Say` final) | lavender `✧` mark, plain light text, continuation rows indented under the text |
+| intermediate step (`Say` not final) | same mark, dim text |
+| tool | one dim line `⚙ <tool> · ok` or `· error` (summary not shown), hugging the entry before it |
+| confirmation | amber `▌` marker on a dark amber block, yellow text: title, what, dangers in red, and how to answer |
 | notice / error | dim / red `✕` |
 
-All text goes through `last::sanitize` (no escape sequences or control characters). `State` is not an entry: while a turn
-runs, the header shows it (`pensando…`); otherwise `reposo`.
+The text area never shows stars: every row that carries conversation is cleared (a space on the night colour) before it is
+drawn, and every span has an explicit foreground and the night background, so no letter can inherit a star's colour. Sky
+shows only where there is no text. All text goes through `last::sanitize` (no escape sequences or control characters).
+`State` is not an entry. The provider's JSON envelope never shows: a stored or live answer that is `{"say":"…"}` (strict,
+with literal newlines, fenced, or only its tail ending in `"}`) is shown as its `say` text (`chat::say_text`).
+Root cause of the remnant (outside the TUI): `aether/protocol.rs::parse_reply` falls back to the whole raw response as
+`say` when serde rejects the JSON, and `Aether::speak` stores and emits that raw text.
+
+**Scroll (T18a).** The panel keeps an offset in rows above the newest one (`Panel::scroll_by(lines)`, positive = older,
+negative = newer; the mouse wheel of T18b reuses it). Keys, in navigation and input focus, never in a modal: `PageUp` /
+`PageDown` scroll a page, `Ctrl+↑` / `Ctrl+↓` three rows, `Ctrl+Home` / `Ctrl+End` jump to the oldest / newest, and in
+navigation focus plain `Home` / `End` do too (while typing they still move the cursor). `j`/`k`/`↑`/`↓` stay the radar's.
+Offset 0 is pinned to the bottom: new content follows. Scrolled up, the rows stay put as content arrives and the footer
+says `↓ N nuevos` (N entries); returning to the bottom, or sending a message, pins the view again.
 
 **Keys.** `i` focuses the input and Enter sends the line to AETHER; a line starting with `/` (and `/` or `:` pressed in
 navigation) stays a command, as before. Typed text is never intercepted (S14): `q`, `j`, `m` are just letters in the input.

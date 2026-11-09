@@ -12,6 +12,11 @@
 //!    rule on Enter (S10): a submitted line whose FIRST character is `/` is a command, never a chat message.
 //!    `/` is the primary command prefix, `:` the secondary alias.
 //!
+//! 6. Chat scroll (T18a, S25), in navigation and input focus alike, never in a modal: PageUp/PageDown scroll a page,
+//!    Ctrl+Up/Ctrl+Down a few lines, Ctrl+Home/Ctrl+End jump to the oldest/newest. In navigation focus plain Home/End
+//!    jump too. None of these is a character, so typed text (S14) and radar `j`/`k`/Up/Down are untouched; in input
+//!    focus plain Home/End keep moving the cursor.
+//!
 //! Alt/Ctrl combinations other than Ctrl+C do nothing and never insert text. The one exception is
 //! Ctrl+Alt on a character: Windows reports AltGr (needed for `@` on Spanish layouts) that way, so
 //! in input focus it types the character.
@@ -41,6 +46,19 @@ pub(crate) enum Modal {
 }
 
 /// What the caller must do after a key. Payloads are consumed from T8 on.
+/// How far a chat scroll key moves (the panel decides the rows).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Scroll {
+    PageUp,
+    PageDown,
+    LineUp,
+    LineDown,
+    /// The oldest message.
+    Top,
+    /// The newest message (pinned view).
+    Bottom,
+}
+
 #[allow(dead_code)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Action {
@@ -59,6 +77,8 @@ pub(crate) enum Action {
     ModalMove(Dir),
     ModalChoose,
     ModalClose,
+    /// A chat scroll key (rule 6).
+    ChatScroll(Scroll),
     /// State changed in a way that only needs a redraw (typing, cursor, resize).
     Redraw,
     None,
@@ -107,6 +127,9 @@ impl State {
         if self.modal.is_some() {
             return self.modal_key(key);
         }
+        if let Some(scroll) = self.scroll_key(key) {
+            return Action::ChatScroll(scroll);
+        }
         match self.focus {
             Focus::Navigation => self.navigation_key(key),
             Focus::Input => self.input_key(key),
@@ -133,7 +156,26 @@ impl State {
         self.modal = None;
     }
 
+    /// The chat scroll keys of rule 6.
+    fn scroll_key(&self, key: KeyEvent) -> Option<Scroll> {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL) && !key.modifiers.contains(KeyModifiers::ALT);
+        match key.code {
+            KeyCode::PageUp if plain(key.modifiers) => Some(Scroll::PageUp),
+            KeyCode::PageDown if plain(key.modifiers) => Some(Scroll::PageDown),
+            KeyCode::Up if ctrl => Some(Scroll::LineUp),
+            KeyCode::Down if ctrl => Some(Scroll::LineDown),
+            KeyCode::Home if ctrl => Some(Scroll::Top),
+            KeyCode::End if ctrl => Some(Scroll::Bottom),
+            KeyCode::Home if plain(key.modifiers) && self.focus == Focus::Navigation => Some(Scroll::Top),
+            KeyCode::End if plain(key.modifiers) && self.focus == Focus::Navigation => Some(Scroll::Bottom),
+            _ => None,
+        }
+    }
+
     fn repeatable(&self, code: KeyCode) -> bool {
+        if matches!(code, KeyCode::PageUp | KeyCode::PageDown | KeyCode::Up | KeyCode::Down) {
+            return true;
+        }
         if self.modal.is_some() || self.focus == Focus::Navigation {
             matches!(code, KeyCode::Up | KeyCode::Down)
         } else {

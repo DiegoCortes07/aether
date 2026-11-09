@@ -460,6 +460,10 @@ where
             }
             _ => {}
         }
+        // Chat scroll keys (keys rule 6) move the AETHER view; the redraw below shows it.
+        if let (Action::ChatScroll(scroll), Some(panel)) = (&action, panel.as_mut()) {
+            panel.scroll(*scroll);
+        }
         // Plain text goes to AETHER; a refused line (turn running, no chat) stays in the input as a draft.
         if let (Action::Submit(text), Some(panel)) = (&action, panel.as_mut()) {
             if matches!(panel.submit(text), Submit::Busy | Submit::Unavailable) {

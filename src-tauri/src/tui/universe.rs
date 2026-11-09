@@ -10,7 +10,7 @@
 //! halo, a tilted ring and satellite sparkles. `SMALL` is the 12×4 ringed planet of T16c. A transparent pixel takes the
 //! night colour as background, never the terminal's own, so the panel stays one sheet.
 //!
-//! Placement (`layout`). The figure goes top right, one column in from the border; the header (name and state) sits to its
+//! Placement (`layout`). The figure goes top right, one column in from the border; the header (the state; the name is the block title) sits to its
 //! left on the same rows and the messages start below it, so text never covers the figure:
 //!
 //! | area (width × height)                    | figure          | header rows | messages get                |
