@@ -1,6 +1,5 @@
 use super::*;
 use crate::persistence::AetherTurn;
-use ratatui::style::Color;
 
 fn turn(role: &str, text: &str) -> AetherTurn {
     AetherTurn { id: 0, ts: 0, role: role.into(), text: text.into() }
@@ -88,11 +87,17 @@ fn labels_are_coloured_and_text_wraps_inside_the_width() {
     let text = plain(&lines);
     assert!(text.iter().any(|l| l.contains("una pregunta")), "{text:?}");
     assert!(text.iter().all(|l| Line::from(l.as_str()).width() <= 24), "{text:?}");
+    // S26: «prefijo `❯ tú`» and a lavender marker on the answers.
+    let chevron = lines[0].spans.iter().find(|s| s.content.contains('❯')).unwrap();
+    assert_eq!((chevron.style.fg, chevron.style.bg), (Some(theme::CYAN), Some(USER_BG)));
     let user = lines[0].spans.iter().find(|s| s.content.contains("tú")).unwrap();
-    assert_eq!(user.style.fg, Some(Color::Cyan));
-    let aether = lines.last().unwrap().spans.iter().find(|s| s.content.contains('✧')).unwrap();
+    assert!(user.style.add_modifier.contains(Modifier::BOLD) && user.style.bg == Some(USER_BG));
+    let aether = lines.iter().flat_map(|l| &l.spans).find(|s| s.content.contains('✧')).unwrap();
+    assert_eq!(aether.content, "✧ ");
     assert_eq!(aether.style.fg, Some(LAVENDER));
     assert!(aether.style.add_modifier.contains(Modifier::BOLD));
+    // S25: the name is the panel title alone, so the answers carry the mark and never the word.
+    assert!(!text.iter().any(|l| l.contains("AETHER")), "{text:?}");
 }
 
 #[test]
@@ -102,9 +107,28 @@ fn intermediate_steps_are_dim_and_tools_are_one_compact_line() {
     log.apply(&AetherEvent::Tool { tool: "list_sessions".into(), ok: true, summary: "largo".into() });
     log.apply(&AetherEvent::Tool { tool: "read_file".into(), ok: false, summary: "largo".into() });
     let lines = rows(&log, 60, 10);
-    assert!(lines[0].spans.iter().filter(|s| !s.content.trim().is_empty()).all(|s| s.style.add_modifier.contains(Modifier::DIM)));
+    // A step on the way is quiet: a lavender mark without the speaker label, its words muted.
+    assert_eq!(plain(&lines)[0], " ✧ pensando en voz alta");
+    let words = lines[0].spans.iter().find(|s| s.content.contains("pensando")).unwrap();
+    assert_eq!(words.style.fg, Some(MUTED));
+    // S26: a tool is a compact pill, then how it went. No duration exists in the event, so none is shown.
     let text: Vec<String> = plain(&lines).iter().map(|l| l.trim().to_owned()).collect();
-    assert_eq!(text[1..], ["⚙ list_sessions · ok", "⚙ read_file · error"], "tools hug the entry before them");
+    assert_eq!(text[1..], ["⚙ list_sessions  · OK", "⚙ read_file  · ERROR"], "tools hug the entry before them");
+    let pill = lines[1].spans.iter().find(|s| s.content.contains('⚙')).unwrap();
+    assert_eq!((pill.content.as_ref(), pill.style.fg, pill.style.bg), (" ⚙ list_sessions ", Some(theme::CYAN), Some(CHIP_BG)));
+    let outcome = |row: usize, word: &str| lines[row].spans.iter().find(|s| s.content == word).unwrap().style;
+    assert_eq!(outcome(1, "OK").fg, Some(theme::EMERALD));
+    assert_eq!(outcome(2, "ERROR").fg, Some(theme::RUBY));
+    assert!(outcome(1, "OK").add_modifier.contains(Modifier::BOLD));
+}
+
+#[test]
+fn a_tool_name_too_long_for_the_row_is_cut_and_the_outcome_stays() {
+    let mut log = Log::default();
+    log.apply(&AetherEvent::Tool { tool: "una herramienta con un nombre larguísimo de verdad".into(), ok: true, summary: String::new() });
+    let text = plain(&rows(&log, 30, 5));
+    assert_eq!(text.len(), 1);
+    assert!(Line::from(text[0].as_str()).width() <= 30 && text[0].ends_with("· OK"), "{text:?}");
 }
 
 #[test]
@@ -139,7 +163,7 @@ fn errors_and_notices_read_plainly() {
     let lines = rows(&log, 200, 5);
     let text = plain(&lines);
     assert_eq!(text[0].trim(), "✕ sin red");
-    assert!(lines[0].spans.iter().any(|s| s.style.fg == Some(Color::Red) && s.content.contains("sin red")));
+    assert!(lines[0].spans.iter().any(|s| s.style.fg == Some(theme::RUBY) && s.content.contains("sin red")));
     assert_eq!(text[2].trim(), assistant::UNAVAILABLE);
 }
 
@@ -181,19 +205,127 @@ fn rows_have_a_small_margin_a_hanging_mark_and_a_blank_line_between_turns() {
     let text = plain(&lines);
     assert!(text.iter().all(|l| Line::from(l.as_str()).width() <= 30), "{text:?}");
     assert_eq!(text.iter().filter(|l| l.trim().is_empty()).count(), 1, "one blank line between the two turns: {text:?}");
-    assert!(text.iter().any(|l| l.trim() == "tú"), "the user label sits on its own row: {text:?}");
-    let first_aether = text.iter().position(|l| l.trim_start().starts_with('✧')).expect("mark");
-    assert!(text[first_aether].starts_with(" ✧ una respuesta"), "{text:?}");
-    assert!(text[first_aether + 1].starts_with("   "), "hanging indent of the mark only: {text:?}");
+    assert!(text.iter().any(|l| l.trim() == "❯ tú"), "the user label sits on its own row: {text:?}");
+    // The answer: the mark heads the first row and the body hangs under the words («sangría de lectura cuidada»).
+    let first = text.iter().position(|l| l.trim_start().starts_with('✧')).expect("mark");
+    assert!(text[first].starts_with(" ✧ una respuesta"), "{text:?}");
+    assert!(text[first + 1].starts_with("   ") && !text[first + 1].starts_with("    "), "every body row has the same indent: {text:?}");
     for l in &lines {
         for s in &l.spans {
             assert!(s.style.fg.is_some(), "every span has an explicit colour: {s:?}");
         }
     }
-    // The user's turn is a block on a slightly lighter background, label in Cyan.
-    let label = lines.iter().flat_map(|l| &l.spans).find(|s| s.content.trim() == "tú").unwrap();
-    assert_eq!(label.style.fg, Some(Color::Cyan));
-    assert_eq!(label.style.bg, Some(USER_BG));
+    // The user's turn is a block on a slightly lighter background that spans the row, its words under the name.
+    let block: Vec<&Line> = lines.iter().take_while(|l| l.spans.iter().any(|s| s.style.bg == Some(USER_BG))).collect();
+    assert_eq!(block.len(), 2);
+    assert_eq!(plain(&[block[1].clone()])[0].trim_end(), "    una pregunta");
+    for row in block {
+        assert_eq!(row.width(), 29, "margin plus the block, to the right margin");
+        assert!(row.spans.iter().skip(1).all(|s| s.style.bg == Some(USER_BG)), "no cut in the block: {row:?}");
+    }
+}
+
+// ---------- S26: the body of an answer ----------
+
+fn answer(text: &str, width: usize) -> Vec<Line<'static>> {
+    rows(&Log::from_history(&[turn("aether", text)]), width, 60)
+}
+
+#[test]
+fn a_fenced_code_block_is_a_darker_slot_that_keeps_its_lines() {
+    let lines = answer("antes\n```rust\nfn main() {\n    let x = 1;\n}\n```\ndespués", 40);
+    let text = plain(&lines);
+    assert_eq!(text[0], " ✧ antes");
+    assert!(!text.iter().any(|l| l.contains("```")), "the fences are never drawn: {text:?}");
+    let code: Vec<usize> = (0..lines.len()).filter(|i| lines[*i].spans.iter().any(|s| s.style.bg == Some(CODE_BG))).collect();
+    assert_eq!(code, [1, 2, 3, 4], "the language row and the three code lines");
+    assert_eq!(text[1].trim(), "▎ rust");
+    assert_eq!(text[2].trim_end(), "   ▎ fn main() {");
+    assert_eq!(text[3].trim_end(), "   ▎     let x = 1;", "indentation is kept, the line is not re-flowed");
+    assert_eq!(text[4].trim_end(), "   ▎ }");
+    // The slot spans the row to the right margin, whatever the length of the line.
+    assert!(code.iter().all(|i| lines[*i].width() == 39), "{text:?}");
+    assert_eq!(lines[2].spans.last().unwrap().style.fg, Some(CODE));
+    assert_eq!(text[5], "   después");
+    assert!(lines[5].spans.iter().all(|s| s.style.bg == Some(NIGHT)));
+}
+
+#[test]
+fn a_long_code_line_is_cut_into_rows_inside_the_slot() {
+    let lines = answer(&format!("```\n{}\n```", "x".repeat(50)), 30);
+    let text = plain(&lines);
+    assert!(text.len() > 1 && text[0].starts_with(" ✧ ▎ x"), "the mark heads the first row even when it is code: {text:?}");
+    assert!(text.iter().all(|l| Line::from(l.as_str()).width() <= 30), "{text:?}");
+    assert_eq!(text.iter().map(|l| l.matches('x').count()).sum::<usize>(), 50, "nothing is lost: {text:?}");
+}
+
+#[test]
+fn inline_bold_and_code_lose_their_marks_and_a_lone_mark_is_left_alone() {
+    let lines = answer("usa **negrita** y `codigo` aquí", 60);
+    assert_eq!(plain(&lines)[0], " ✧ usa negrita y codigo aquí");
+    let span = |needle: &str| lines[0].spans.iter().find(|s| s.content == needle).unwrap_or_else(|| panic!("{needle} in {:?}", lines[0])).style;
+    assert!(span("negrita").add_modifier.contains(Modifier::BOLD));
+    assert_eq!((span("codigo").fg, span("codigo").bg), (Some(CODE), Some(CHIP_BG)));
+    assert!(!span(" y ").add_modifier.contains(Modifier::BOLD));
+    // A lone mark is text: it never restyles the rest of the answer.
+    let lone = answer("2 ** 3 son 8 y un ` suelto", 60);
+    assert_eq!(plain(&lone)[0], " ✧ 2 ** 3 son 8 y un ` suelto");
+    assert!(lone[0].spans.iter().filter(|s| !s.content.contains('✧')).all(|s| !s.style.add_modifier.contains(Modifier::BOLD) && s.style.bg == Some(NIGHT)));
+}
+
+#[test]
+fn bold_that_wraps_stays_bold_on_the_next_row() {
+    let lines = answer("**una frase en negrita que no cabe en una sola fila**", 24);
+    let body = &lines[..];
+    assert!(body.len() > 1);
+    for row in body {
+        let words: Vec<_> = row.spans.iter().filter(|s| !s.content.trim().is_empty()).collect();
+        assert!(!words.is_empty() && words.iter().all(|s| s.style.add_modifier.contains(Modifier::BOLD)), "{row:?}");
+        assert!(!plain(&[row.clone()])[0].contains('*'));
+    }
+}
+
+#[test]
+fn list_items_get_a_bullet_with_a_hanging_indent_and_headings_are_bold_lavender() {
+    let lines = answer("## Resumen\n- uno bastante largo para que envuelva en dos filas\n  - anidado\n* dos", 34);
+    let text = plain(&lines);
+    assert_eq!(text[0], " ✧ Resumen");
+    let heading = lines[0].spans.last().unwrap().style;
+    assert!(heading.fg == Some(LAVENDER) && heading.add_modifier.contains(Modifier::BOLD));
+    assert!(text[1].starts_with("   • uno bastante"), "{text:?}");
+    assert!(text[2].starts_with("     ") && !text[2].contains('•'), "the wrapped row hangs under the words: {text:?}");
+    assert!(text.iter().any(|l| l.starts_with("     • anidado")), "a nested item is indented: {text:?}");
+    assert_eq!(text.last().unwrap(), "   • dos");
+    assert!(!text.iter().any(|l| l.contains('#') || l.contains("- ")), "{text:?}");
+}
+
+#[test]
+fn a_dangerous_confirmation_is_a_ruby_banner_between_hazard_rules_with_the_phrase_as_a_badge() {
+    let confirm = |danger: Vec<String>| {
+        let mut log = Log::default();
+        log.apply(&AetherEvent::Confirm { title: "Borrar".into(), what: "Borrar todo".into(), danger, expires_at: 1 });
+        rows(&log, 50, 20)
+    };
+    let lines = confirm(vec!["borra archivos".into()]);
+    let text = plain(&lines);
+    // S26: «banner de alta visibilidad con borde rayado o barra lateral ámbar/rojo (`▌`)».
+    for edge in [&text[0], text.last().unwrap()] {
+        assert_eq!(edge.trim(), HAZARD.repeat(48), "a hazard rule above and below: {text:?}");
+    }
+    for row in &lines[1..lines.len() - 1] {
+        let bar = &row.spans[1];
+        assert_eq!((bar.content.as_ref(), bar.style.fg), ("▌ ", Some(theme::RUBY)), "{row:?}");
+        assert_eq!(row.width(), 49, "the banner spans the row");
+    }
+    let phrase = lines.iter().flat_map(|l| &l.spans).find(|s| s.content == MAX_PHRASE).expect("the phrase is one span");
+    assert_eq!(phrase.style.bg, Some(theme::RUBY));
+    assert!(text.iter().any(|l| l.contains("peligro: borra archivos")));
+    // An ordinary question: amber bar, no hazard rules, no phrase.
+    let lines = confirm(vec![]);
+    let text = plain(&lines);
+    assert!(!text.iter().any(|l| l.contains(HAZARD)), "{text:?}");
+    assert!(lines.iter().all(|l| l.spans[1].style.fg == Some(theme::AMBER)));
+    assert!(lines[0].spans.iter().any(|s| s.content == "⚠ Borrar" && s.style.fg == Some(theme::AMBER)));
 }
 
 #[test]

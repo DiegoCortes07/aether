@@ -1,5 +1,18 @@
-//! Visual identity of the terminal (T11; S19): agent mascots and brand colours, state glyphs, and the few shared
-//! style constants. Render layer only: nothing here changes the text the models produce.
+//! Visual identity of the terminal (T11, T19a; S19, S26): the «Celestial Obsidian» palette, agent mascots and brand
+//! colours, state glyphs, and the shared pieces every panel is built from (panel blocks, pills, key caps). Render layer
+//! only: nothing here changes the text the models produce.
+//!
+//! Palette (S26). One obsidian canvas (`CANVAS`) under everything and a slightly lifted `SURFACE` for the two bars (HUD,
+//! input). Borders rest on `BORDER` and take a halo, `FOCUS` (lavender) or `CYAN`, on the panel that has the interaction.
+//! State accents are `EMERALD`, `AMBER` and `RUBY`; AETHER's own hue is `LAVENDER`. Text is `TEXT`, secondary text
+//! (labels, ages, hints) `MUTED`, and `FAINT` is for rules and dividers, never for words.
+//!
+//! Contrast (WCAG 2.x relative luminance; pinned by `theme/tests.rs`). `TEXT` and `NEUTRAL` are AAA (≥ 7:1) on every
+//! background a row can have. `EMERALD`, `AMBER`, `CYAN` and `LAVENDER` are AAA on the canvas, the bars, the night sky
+//! and the selected row; `RUBY` is AAA on the canvas and AA (≥ 4.5:1) elsewhere. `MUTED` is the grey S26 names, which is
+//! AA (about 4.8:1) on the canvas, not AAA, and falls under AA on a tinted row: it is used for secondary text on the
+//! plain backgrounds only, and the selected row uses `NEUTRAL` in its place. A pill is AA at least and a mode badge
+//! AAA. Brand colours are the desktop's (S19) and are not measured here.
 //!
 //! Agent key. No second classification is invented: the desktop picks the mascot and hue from the session's agent
 //! (`AGENTS` ids claude/codex/opencode/agy/deepseek, ui/app.js:5-11) and lets the source override it, `identityHue`
@@ -8,16 +21,12 @@
 //! already carries (`SessionRow.agent` is the serialized `Agent`, `SessionRow.source` the event source).
 //! The aliases `gemini` (agy) and `openai` (codex) are provider names (the provider modal lists `openai`, `agy`).
 //!
-//! Choices left open by S19: borders are `Rgb(70, 75, 90)` (consistent with the Rgb selection background and the
-//! brand colours, subtler than DarkGray on dark themes); tool names are Magenta (Cyan already means «ejecutando
-//! herramienta» and titles). `>` is Cyan plus BOLD (the usual «bright cyan» of a 16-colour terminal).
-//!
 //! Colours are `Color::Rgb`. crossterm writes them as 24-bit SGR sequences and never down-samples: a terminal
 //! without truecolor (legacy 16-colour console) approximates or ignores them by itself, so text stays readable
-//! (every colour sits next to the word it decorates) but brand hues may degrade. No detection is added.
+//! (every colour sits next to the word it decorates) but hues, pills and bar tracks may degrade. No detection is added.
 //!
 //! Width. Several glyphs are two cells wide (🌹 🐋 🤖 ⚡ ⏳); ratatui measures with `unicode-width`, leaves the cell after
-//! a wide glyph empty and never splits one at a panel edge, so panels stay aligned. ✳ ✦ ⬡ ⚙ ● ○ ✕ are one cell.
+//! a wide glyph empty and never splits one at a panel edge, so panels stay aligned. ✳ ✦ ⬡ ⚙ ● ○ ✕ ❯ ✧ are one cell.
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::Span;
 use ratatui::widgets::{Block, BorderType};
@@ -32,14 +41,38 @@ pub(super) struct Identity {
     pub(super) color: Color,
 }
 
-pub(super) const BORDER: Color = Color::Rgb(70, 75, 90);
-pub(super) const SELECTED_BG: Color = Color::Rgb(30, 38, 52);
-pub(super) const TIME: Color = Color::DarkGray;
-/// The provider `auto` has no brand.
-pub(super) const NEUTRAL: Color = Color::Gray;
-/// Quota levels (the desktop's dark `--amber` and `--red`, ui/app.css): 70 % and 90 % used.
-pub(super) const AMBER: Color = Color::Rgb(240, 180, 76);
-pub(super) const RED: Color = Color::Rgb(255, 138, 128);
+/// The obsidian canvas under every panel.
+pub(super) const CANVAS: Color = Color::Rgb(10, 12, 22);
+/// The HUD and input bars: one step above the canvas.
+pub(super) const SURFACE: Color = Color::Rgb(14, 16, 30);
+/// A panel border at rest.
+pub(super) const BORDER: Color = Color::Rgb(48, 54, 74);
+/// The lavender halo: AETHER while it has the input, the provider modal.
+pub(super) const FOCUS: Color = Color::Rgb(188, 150, 255);
+/// The bright cyan: the radar's halo in navigation, keys, the selection cursor, «ejecutando herramienta».
+pub(super) const CYAN: Color = Color::Rgb(100, 220, 255);
+pub(super) const EMERALD: Color = Color::Rgb(52, 211, 153);
+pub(super) const AMBER: Color = Color::Rgb(251, 191, 36);
+pub(super) const RUBY: Color = Color::Rgb(248, 113, 113);
+/// AETHER's own hue.
+pub(super) const LAVENDER: Color = Color::Rgb(196, 167, 255);
+pub(super) const TEXT: Color = Color::Rgb(235, 238, 250);
+/// Secondary text: labels, ages, hints.
+pub(super) const MUTED: Color = Color::Rgb(115, 125, 155);
+/// Rules and dividers; too dark for words.
+pub(super) const FAINT: Color = Color::Rgb(64, 72, 98);
+/// The selected row.
+pub(super) const SELECTED_BG: Color = Color::Rgb(26, 32, 54);
+/// The user's block in the chat.
+pub(super) const USER_BG: Color = Color::Rgb(22, 28, 52);
+/// Key caps and neutral pills.
+pub(super) const PILL_BG: Color = Color::Rgb(30, 36, 60);
+/// The empty part of a bar.
+pub(super) const TRACK: Color = Color::Rgb(28, 33, 54);
+/// The shadow a floating window casts.
+pub(super) const SHADOW: Color = Color::Rgb(3, 4, 9);
+/// Quiet but fully readable text: resting titles, labels, secondary text on a tinted row, the provider `auto` (no brand).
+pub(super) const NEUTRAL: Color = Color::Rgb(176, 184, 210);
 
 const GENTLE_SHELL: &str = "gentle-shell";
 
@@ -91,23 +124,82 @@ pub(super) fn provider_tag(agent: &str, model: Option<&str>) -> (Identity, Strin
 /// Glyph and colour of a `session_rows` state (the word is `radar::state_word`).
 pub(super) fn state_glyph(state: &str) -> (&'static str, Color) {
     match state {
-        "working" => ("●", Color::Green),
-        "running-tool" => ("⚙", Color::Cyan),
-        "waiting-permission" => ("⏳", Color::Yellow),
-        "error" => ("✕", Color::Red),
-        _ => ("○", Color::DarkGray),
+        "working" => ("●", EMERALD),
+        "running-tool" => ("⚙", CYAN),
+        "waiting-permission" => ("⏳", AMBER),
+        "error" => ("✕", RUBY),
+        _ => ("○", MUTED),
     }
 }
 
-/// A rounded, subtly bordered block with a bold cyan title.
-pub(super) fn block(title: &'static str) -> Block<'static> {
-    Block::bordered()
-        .border_type(BorderType::Rounded)
-        .border_style(Style::new().fg(BORDER))
-        .title(Span::styled(title, Style::new().fg(Color::Cyan).add_modifier(Modifier::BOLD)))
+/// `a` moved `t` of the way (0–1) towards `b`; named colours are returned as they are.
+pub(super) fn mix(a: Color, b: Color, t: f32) -> Color {
+    let (Color::Rgb(ar, ag, ab), Color::Rgb(br, bg, bb)) = (a, b) else { return a };
+    let lerp = |x: u8, y: u8| (f32::from(x) + (f32::from(y) - f32::from(x)) * t.clamp(0.0, 1.0)).round() as u8;
+    Color::Rgb(lerp(ar, br), lerp(ag, bg), lerp(ab, bb))
 }
 
-/// A key in the shortcut bar.
+/// The deep tint of `accent` a pill sits on: mostly canvas, a little of the hue.
+pub(super) fn tint(accent: Color) -> Color {
+    mix(CANVAS, accent, 0.2)
+}
+
+/// A status pill: ` text ` in `accent` on its own deep tint.
+pub(super) fn pill(text: impl Into<String>, accent: Color) -> Span<'static> {
+    Span::styled(format!(" {} ", text.into()), Style::new().fg(accent).bg(tint(accent)).add_modifier(Modifier::BOLD))
+}
+
+/// A mode badge: ` TEXT ` in the canvas colour on solid `accent`.
+pub(super) fn badge(text: &'static str, accent: Color) -> Span<'static> {
+    Span::styled(format!(" {text} "), Style::new().fg(CANVAS).bg(accent).add_modifier(Modifier::BOLD))
+}
+
+/// Which halo a panel wears.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Halo {
+    /// At rest: the subtle border.
+    Idle,
+    /// The panel the keys move in (the radar, in navigation).
+    Cyan,
+    /// The panel that takes the text (AETHER, while typing) and floating windows.
+    Lavender,
+}
+
+impl Halo {
+    pub(super) fn color(self) -> Color {
+        match self {
+            Halo::Idle => BORDER,
+            Halo::Cyan => CYAN,
+            Halo::Lavender => FOCUS,
+        }
+    }
+}
+
+/// A rounded panel at rest: subtle border, quiet bold title.
+pub(super) fn block(title: &'static str) -> Block<'static> {
+    panel(title, Halo::Idle)
+}
+
+/// A rounded panel: its border and its title wear the halo's colour (the title is always bold, padded by one cell).
+pub(super) fn panel(title: &'static str, halo: Halo) -> Block<'static> {
+    let title_color = if halo == Halo::Idle { NEUTRAL } else { halo.color() };
+    Block::bordered()
+        .border_type(BorderType::Rounded)
+        .border_style(Style::new().fg(halo.color()))
+        .title(Span::styled(format!(" {title} "), Style::new().fg(title_color).add_modifier(Modifier::BOLD)))
+}
+
+/// A key cap of a shortcut legend: ` key ` in bright cyan on the pill background.
 pub(super) fn key(text: &'static str) -> Span<'static> {
-    Span::styled(text, Style::new().fg(Color::Cyan))
+    Span::styled(format!(" {text} "), Style::new().fg(CYAN).bg(PILL_BG).add_modifier(Modifier::BOLD))
+}
+
+/// The words of a shortcut legend, between its key caps.
+pub(super) fn hint(text: &'static str) -> Span<'static> {
+    Span::styled(text, Style::new().fg(MUTED))
+}
+
+/// The divider between the segments of a bar.
+pub(super) fn divider() -> Span<'static> {
+    Span::styled(" │ ", Style::new().fg(FAINT))
 }

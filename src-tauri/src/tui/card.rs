@@ -3,9 +3,9 @@
 //!
 //! ```text
 //! ╭──────────────────────────────────────────────╮
-//! │ ▄▀▀▀▀▄▄▀▀▀▀▄  > ▼ agent-radar (2 activos)     │
+//! │ ▄▀▀▀▀▄▄▀▀▀▀▄  ❯ ▼ agent-radar (2 activos)     │
 //! │ █◕  ◕██◕  ◕█      🌹 gentle-shell · [✳ opus]  │
-//! │ █ ▀▀ ██ ▀▀ █        └ ✳ subagente · ● 18 min  │
+//! │ █ ▀▀ ██ ▀▀ █      └─ ✳ subagente · ● 18 min   │
 //! │ ▀▄▄▄▄▀▀▄▄▄▄▀                                  │
 //! ╰──────────────────────────────────────────────╯
 //!   ▶ hackamine2026 (1 en reposo)
@@ -84,7 +84,7 @@ fn plain(line: &TreeLine, selected: bool, width: usize) -> Line<'static> {
 /// The agent and source whose mascot a project wears: its newest root session (the first one, radar order).
 fn orchestrator(sessions: &[TreeLine]) -> Option<(String, Option<String>)> {
     sessions.iter().find_map(|l| match l {
-        TreeLine::Session { row } if row.depth == 0 => Some((row.agent.clone(), row.source.clone())),
+        TreeLine::Session { row, .. } if row.depth == 0 => Some((row.agent.clone(), row.source.clone())),
         _ => None,
     })
 }
@@ -100,9 +100,11 @@ fn card(out: &mut Rows, tree: &[TreeLine], span: std::ops::Range<usize>, selecte
     out.lines.push(Line::from(Span::styled(format!("╭{}╮", "─".repeat(width - 2)), border)));
     for k in 0..height {
         let at = span.start + k;
+        // The selected row is tinted from the mascot to the border, padding included, so the band has no cuts (S26).
+        let band = if at < span.end && selected == Some(at) { Style::new().bg(theme::SELECTED_BG) } else { Style::new() };
         let mut spans = vec![Span::styled("│ ", border)];
         spans.extend(sprite.get(k).map_or_else(|| vec![Span::raw(" ".repeat(sprite::COLS))], |l| l.spans.clone()));
-        spans.push(Span::raw(" ".repeat(GAP)));
+        spans.push(Span::styled(" ".repeat(GAP), band));
         // Only the text cells carry the line; the frame and the mascot belong to the card.
         out.owners.push(if at < span.end { own(at, TEXT_FROM..TEXT_FROM + text) } else { own(span.start, 0..0) });
         if at < span.end {
@@ -113,7 +115,8 @@ fn card(out: &mut Rows, tree: &[TreeLine], span: std::ops::Range<usize>, selecte
         } else {
             spans.push(Span::raw(" ".repeat(text)));
         }
-        spans.push(Span::styled(" │", border));
+        spans.push(Span::styled(" ", band));
+        spans.push(Span::styled("│", border));
         out.lines.push(Line::from(spans));
     }
     out.owners.push(own(span.start, 0..0));

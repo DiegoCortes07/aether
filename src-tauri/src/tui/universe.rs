@@ -34,6 +34,7 @@ pub(super) const NIGHT: Color = Color::Rgb(12, 14, 32);
 pub(super) const STAR_COLORS: [Color; 3] = [Color::Rgb(124, 106, 178), Color::Rgb(78, 138, 170), Color::Rgb(176, 104, 146)];
 /// The heart of a bright star.
 pub(super) const BRIGHT_STAR: Color = Color::Rgb(230, 220, 255);
+#[cfg(test)]
 pub(super) const BODY: Color = figure::BODY;
 #[cfg(test)]
 pub(super) const RING: Color = figure::RING;

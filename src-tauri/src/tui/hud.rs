@@ -1,17 +1,24 @@
-//! HUD text (T8b, T17a; S4, S13, S23): what the terminal shows on its single HUD row, from real data only.
+//! HUD (T8b, T17a, T19a; S4, S13, S23, S26): what the terminal shows on its single HUD row, from real data only.
 //!
-//! The row is `AETHER — <observer word>` (the T8a mapping), followed by the stale-build warning when the joined observer
-//! runs another build (S22). The usage strip that used to be a second row moved to the quota panel (`quota.rs`, S23); the
-//! model still carries that panel's data (`HudModel::quota`) because the 250 ms tick compares whole models to decide whether
-//! to redraw, and both are built from the same observer view.
+//! The row is a telemetry bar (`bar`): the brand, a status pill for the observer's state, the observer's own word (the
+//! T8a mapping), the stale-build warning when the joined observer runs another build (S22), the radar counters and this
+//! build's version. `HudModel::line` is the same information as plain text (`AETHER — <observer word>`), which the tests
+//! read. The usage strip that used to be a second row moved to the quota panel (`quota.rs`, S23); the model still
+//! carries that panel's data (`HudModel::quota`) because the 250 ms tick compares whole models to decide whether to
+//! redraw, and both are built from the same observer view.
 use super::quota::{quota_model, Quota};
 use crate::observer::status_view::ObserverFacts;
+use super::theme;
 use crate::usage::{ClaudeUsageStatus, PlanUsage};
+use ratatui::style::{Color, Modifier, Style};
+use ratatui::text::{Line, Span};
 
 #[cfg(test)]
 mod tests;
 
 const SEPARATOR: &str = " · ";
+/// What the bar says with no observer connection.
+pub(super) const NO_READING: &str = "sin lectura";
 
 /// Row suffix when the joined observer runs another build than this terminal (or reports none, as an
 /// older one does): its quotas and data may not be what this build expects.
@@ -38,10 +45,12 @@ impl HudModel {
         self
     }
 
-    /// True when the row carries the stale-build warning, which the renderer draws in Yellow.
+    /// True when the row carries the stale-build warning, which the bar draws in amber.
+    #[cfg(test)]
     pub(super) fn warns(&self) -> bool { self.stale_build }
 
-    /// The status row, unfitted (the terminal clips it).
+    /// The status row as plain text.
+    #[cfg(test)]
     pub(super) fn line(&self) -> String {
         let head = format!("AETHER — {}", self.word);
         if self.stale_build { format!("{head}{SEPARATOR}{STALE_BUILD}") } else { head }
@@ -59,4 +68,101 @@ pub(super) fn hud_model(word: &str, usage: &[PlanUsage], claude: Option<&ClaudeU
         quota,
         stale_build: false,
     }
+}
+
+/// What the status pill of the bar says. The words come from the fixed tables of `observer` (a port of the desktop's
+/// badge): only an exact known head maps to a signal, so nothing unknown is ever painted as live.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Signal {
+    Live,
+    /// Connected, but the history has a gap.
+    Partial,
+    Busy,
+    Connecting,
+    /// This window captures by itself (no shared observer).
+    Local,
+    Offline,
+    /// A word outside the tables.
+    Other,
+    /// No observer connection at all: «sin lectura».
+    None,
+}
+
+impl Signal {
+    /// The signal of a status word: its head, before any ` · detail`.
+    pub(super) fn of(word: &str) -> Self {
+        match word.split(SEPARATOR).next().unwrap_or(word) {
+            "Observador conectado" => Signal::Live,
+            "Historial incompleto" => Signal::Partial,
+            "Observador ocupado" => Signal::Busy,
+            "Conectando…" => Signal::Connecting,
+            "Captura local (sin observador)" => Signal::Local,
+            "Sin observador" | "Conexión rechazada" | "Conexión perdida" | "Error del observador" | "Observación detenida" | "Observación caída" => Signal::Offline,
+            _ => Signal::Other,
+        }
+    }
+
+    /// The pill's text and accent.
+    pub(super) fn pill(self) -> (&'static str, Color) {
+        match self {
+            Signal::Live => ("● LIVE", theme::EMERALD),
+            Signal::Partial => ("◐ PARCIAL", theme::AMBER),
+            Signal::Busy => ("◐ OCUPADO", theme::AMBER),
+            Signal::Connecting => ("◌ CONECTANDO", theme::CYAN),
+            Signal::Local => ("◆ LOCAL", theme::AMBER),
+            Signal::Offline => ("✕ OFFLINE", theme::RUBY),
+            Signal::Other => ("◇ ESTADO", theme::NEUTRAL),
+            Signal::None => ("○ SIN SEÑAL", theme::NEUTRAL),
+        }
+    }
+}
+
+/// The sessions on the radar, for the bar's counters.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct Stats {
+    pub(super) active: usize,
+    pub(super) resting: usize,
+}
+
+/// The telemetry bar (S26) for `width` cells: the brand, the status pill and the observer's own word, the stale-build
+/// warning in amber, the radar counters and, at the right edge, this build's version. `model` of `None` (no observer
+/// connection) reads «sin lectura» behind a neutral pill. Everything shown is real data: no latency is measured anywhere,
+/// so none is drawn. What does not fit goes in this order: the version, then the counters; the word is cut by the terminal.
+pub(super) fn bar(model: Option<&HudModel>, stats: Stats, width: usize) -> Line<'static> {
+    let (signal, word, stale) = match model {
+        Some(m) => (Signal::of(&m.word), m.word.as_str(), m.stale_build),
+        None => (Signal::None, NO_READING, false),
+    };
+    let (label, accent) = signal.pill();
+    let mut spans = vec![
+        Span::styled(" ✦ AETHER", Style::new().fg(theme::LAVENDER).add_modifier(Modifier::BOLD)),
+        theme::divider(),
+        theme::pill(label, accent),
+        Span::styled(format!(" {word}"), Style::new().fg(if model.is_some() { theme::TEXT } else { theme::MUTED })),
+    ];
+    if stale {
+        spans.push(theme::divider());
+        spans.push(Span::styled(format!("⚠ {STALE_BUILD}"), Style::new().fg(theme::AMBER).add_modifier(Modifier::BOLD)));
+    }
+    let used = |spans: &[Span]| spans.iter().map(Span::width).sum::<usize>();
+    let mut counters = Vec::new();
+    if stats.active + stats.resting > 0 {
+        counters.push(theme::divider());
+        counters.push(Span::styled(format!("● {}", plural(stats.active, "activo", "activos")), Style::new().fg(if stats.active > 0 { theme::EMERALD } else { theme::MUTED })));
+        counters.push(Span::styled(format!("  ○ {} en reposo", stats.resting), Style::new().fg(theme::MUTED)));
+    }
+    let version = Span::styled(concat!("v", env!("CARGO_PKG_VERSION"), " "), Style::new().fg(theme::MUTED));
+    if used(&spans) + used(&counters) <= width {
+        spans.append(&mut counters);
+    }
+    let left = used(&spans);
+    if left + 2 + version.width() <= width {
+        spans.push(Span::raw(" ".repeat(width - left - version.width())));
+        spans.push(version);
+    }
+    Line::from(spans)
+}
+
+fn plural(n: usize, one: &str, many: &str) -> String {
+    format!("{n} {}", if n == 1 { one } else { many })
 }

@@ -61,7 +61,7 @@ fn sessions_are_grouped_under_their_project_with_the_counters_of_the_spec() {
             "  ✳ claude · ○ en reposo · 1 min",
             "  ✳ claude · ● trabajando · 3 min",
             "  🌹 gentle-shell · [✳ claude-opus-5-5] · ● trabajando · 5 min",
-            "    └ ✳ subagente · ● trabajando · 18 min",
+            "  └─ ✳ subagente · ● trabajando · 18 min",
         ]
     );
 }
@@ -142,7 +142,7 @@ fn a_sub_agent_stays_under_its_parent_even_when_its_own_project_differs() {
         claude("top", Some("one"), Kind::Prompt, 10_000),
         child_of(claude("kid", Some("two"), Kind::Prompt, 1_000), "top"),
     ]);
-    assert_eq!(texts(&lines), vec!["▼ one (2 activos)", "  ✳ claude · ● trabajando · <1 min", "    └ ✳ subagente · ● trabajando · <1 min"]);
+    assert_eq!(texts(&lines), vec!["▼ one (2 activos)", "  ✳ claude · ● trabajando · <1 min", "  └─ ✳ subagente · ● trabajando · <1 min"]);
 }
 
 #[test]
@@ -213,7 +213,7 @@ fn the_dual_identity_is_styled_rose_bold_then_the_provider_colour() {
     assert_eq!(plain(&line), format!("  {}", lines[1].line()));
     assert_eq!(style_of(&line, "🌹 gentle-shell"), Style::new().fg(ROSE).add_modifier(Modifier::BOLD));
     assert_eq!(style_of(&line, "[✳ claude-opus-5-5]"), Style::new().fg(TERRACOTTA).add_modifier(Modifier::BOLD));
-    assert_eq!(style_of(&line, "● trabajando").fg, Some(Color::Green));
+    assert_eq!(style_of(&line, "● trabajando").fg, Some(theme::EMERALD));
 }
 
 #[test]
@@ -235,9 +235,10 @@ fn a_single_identity_session_and_a_sub_agent_are_bold_in_their_own_brand_colour(
     let top = lines[1].spans(false);
     assert_eq!(style_of(&top, "✳ claude"), Style::new().fg(TERRACOTTA).add_modifier(Modifier::BOLD));
     let sub = lines[2].spans(false);
-    assert_eq!(plain(&sub), "      └ ✳ subagente · ○ en reposo · <1 min");
+    assert_eq!(plain(&sub), "    └─ ✳ subagente · ○ en reposo · <1 min");
     assert_eq!(style_of(&sub, "✳ subagente"), Style::new().fg(TERRACOTTA).add_modifier(Modifier::BOLD));
-    assert_eq!(style_of(&sub, "○ en reposo").fg, Some(Color::DarkGray));
+    assert_eq!(style_of(&sub, "○ en reposo").fg, Some(theme::MUTED));
+    assert_eq!(style_of(&sub, "  └─ ").fg, Some(theme::MUTED), "the connector is quiet");
 }
 
 #[test]
@@ -246,12 +247,16 @@ fn headers_and_the_selected_line_are_styled_without_changing_their_text() {
     let header = lines[0].spans(false);
     assert_eq!(plain(&header), format!("  {}", lines[0].line()));
     assert!(style_of(&header, "p").add_modifier.contains(Modifier::BOLD));
-    assert_eq!(style_of(&header, "(1 activo)").fg, Some(Color::DarkGray));
+    assert_eq!(style_of(&header, "1 activo").fg, Some(theme::EMERALD), "what is active reads emerald");
+    assert_eq!(style_of(&header, " (").fg, Some(theme::MUTED));
     let selected = lines[1].spans(true);
-    assert_eq!(plain(&selected), format!("> {}", lines[1].line()));
-    assert_eq!(selected.spans[0].style, Style::new().fg(Color::Cyan).add_modifier(Modifier::BOLD));
+    assert_eq!(plain(&selected), format!("❯ {}", lines[1].line()));
+    assert_eq!(selected.spans[0].style, Style::new().fg(theme::CYAN).add_modifier(Modifier::BOLD));
     assert_eq!(selected.style, Style::new().bg(theme::SELECTED_BG));
-    assert_eq!(plain(&lines[0].spans(true)), format!("> {}", lines[0].line()));
+    assert_eq!(plain(&lines[0].spans(true)), format!("❯ {}", lines[0].line()));
+    // On the tinted row the secondary text is one step lighter, so it stays readable (theme: contrast).
+    assert_eq!(style_of(&selected, " · ").fg, Some(theme::NEUTRAL));
+    assert_eq!(style_of(&lines[1].spans(false), " · ").fg, Some(theme::MUTED));
 }
 
 // ---------- the project summary shown in the detail ----------
@@ -274,4 +279,29 @@ fn the_summary_of_a_group_is_fixed_copy_with_its_counts() {
         ]
     );
     assert!(lines[1].summary().is_none());
+}
+
+// ---------- sub-agent connectors (S26) ----------
+
+#[test]
+fn sub_agents_hang_from_their_parent_with_a_tee_and_the_last_one_closes_the_branch() {
+    // S26: «sangrías limpias para sub-agentes (`├─`, `└─`)». The radar lists each sub-agent right under its parent.
+    let lines = tree_of(vec![
+        claude("top", Some("p"), Kind::Prompt, 50_000),
+        child_of(claude("a", Some("p"), Kind::Prompt, 40_000), "top"),
+        child_of(claude("b", Some("p"), Kind::Prompt, 30_000), "top"),
+        child_of(claude("deep", Some("p"), Kind::Prompt, 20_000), "b"),
+        claude("other", Some("p"), Kind::Prompt, 90_000),
+    ]);
+    let connectors: Vec<String> = texts(&lines).into_iter().map(|l| l.split('✳').next().unwrap().to_owned()).collect();
+    let by_id: Vec<(&str, &str)> = lines.iter().map(TreeLine::id).zip(connectors.iter().map(String::as_str)).skip(1).collect();
+    let of = |id: &str| by_id.iter().find(|(i, _)| *i == id).unwrap_or_else(|| panic!("{id} in {by_id:?}")).1;
+    assert_eq!(of("top"), "  ", "a root session has no connector");
+    assert_eq!(of("other"), "  ");
+    // `top` has two sub-agents: the first one has a sibling after it, the second one closes the branch.
+    let (first, second) = if lines.iter().position(|l| l.id() == "a") < lines.iter().position(|l| l.id() == "b") { ("a", "b") } else { ("b", "a") };
+    assert_eq!(of(first), "  ├─ ");
+    assert_eq!(of(second), "  └─ ");
+    // A sub-agent of a sub-agent is one level deeper and, alone, closes its own branch.
+    assert_eq!(of("deep"), "    └─ ");
 }

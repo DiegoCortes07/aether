@@ -72,7 +72,7 @@ fn the_cursor_moves_and_clamps_at_both_ends() {
     assert_eq!(p.cursor, 4);
     p.step(Dir::Up);
     assert_eq!(p.cursor, 3);
-    assert!(text(&p, 3).starts_with("> ") && text(&p, 0).starts_with("  "));
+    assert!(text(&p, 3).starts_with("❯ ") && text(&p, 0).starts_with("  "));
 }
 
 #[test]
@@ -130,7 +130,7 @@ fn at_80x24_every_engine_and_the_selection_copy_are_visible() {
         assert!(screen.contains(label), "{screen}");
     }
     assert!(screen.contains("Selección actual: no disponible en la terminal"), "{screen}");
-    assert!(screen.contains("> auto"), "{screen}");
+    assert!(screen.contains("❯ auto"), "{screen}");
 }
 
 #[test]
@@ -172,7 +172,7 @@ fn each_provider_label_is_drawn_in_its_brand_colour() {
     let p = Picker::default();
     let (area, buf) = drawn_buf(80, 24, &p);
     let brand = [
-        ("auto", Color::Gray),
+        ("auto", theme::NEUTRAL),
         ("claude", Color::Rgb(244, 140, 95)),
         ("openai", Color::Rgb(66, 214, 166)),
         ("deepseek", Color::Rgb(77, 107, 254)),
@@ -186,5 +186,72 @@ fn each_provider_label_is_drawn_in_its_brand_colour() {
         for k in 0..label.chars().count() as u16 {
             assert_eq!(buf[(x + k, y)].fg, color, "{label} cell {k}");
         }
+    }
+}
+
+// ---------- the floating window (S26) ----------
+
+/// A body full of bright text, as the panels behind the modal are.
+fn drawn_over_text(w: u16, h: u16, p: &Picker) -> (Rect, Rect, ratatui::buffer::Buffer) {
+    use ratatui::widgets::Paragraph;
+    let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(w, h)).unwrap();
+    let body = Rect::new(0, 1, w, h - 2);
+    terminal
+        .draw(|f| {
+            let filler = vec![Line::styled("x".repeat(usize::from(w)), Style::new().fg(theme::TEXT).bg(theme::CANVAS).add_modifier(Modifier::BOLD)); usize::from(h)];
+            f.render_widget(Paragraph::new(filler), f.area());
+            render(f, body, p);
+        })
+        .unwrap();
+    (body, modal_area(body, p), terminal.backend().buffer().clone())
+}
+
+#[test]
+fn the_backdrop_is_dimmed_and_keeps_its_text_and_the_bars_stay_bright() {
+    let (body, area, buf) = drawn_over_text(80, 24, &Picker::default());
+    for y in 0..24 {
+        for x in 0..80 {
+            let (cell, at) = (&buf[(x, y)], ratatui::layout::Position::new(x, y));
+            if area.contains(at) {
+                continue;
+            }
+            assert_eq!(cell.symbol(), "x", "the backdrop keeps its symbols ({x},{y})");
+            if body.contains(at) {
+                assert_ne!(cell.fg, theme::TEXT, "({x},{y}) is dimmed");
+                assert!(!cell.modifier.contains(Modifier::BOLD), "({x},{y}) lost its weight");
+            } else {
+                assert_eq!((cell.fg, cell.bg), (theme::TEXT, theme::CANVAS), "the HUD and input rows are untouched ({x},{y})");
+            }
+        }
+    }
+}
+
+#[test]
+fn the_window_casts_a_shadow_wears_the_lavender_halo_and_sits_on_the_surface() {
+    let (_, area, buf) = drawn_over_text(80, 24, &Picker::default());
+    // The halo: border and title in the focus colour.
+    assert_eq!(buf[(area.x, area.y)].fg, theme::FOCUS);
+    assert_eq!(buf[(area.x + 2, area.y)].fg, theme::FOCUS, "the title");
+    // The window itself is on the lifted surface, brighter than the dimmed backdrop.
+    assert_eq!(buf[(area.x + 1, area.y + 1)].bg, theme::SELECTED_BG, "the cursor row has the active background");
+    assert_eq!(buf[(area.x + 1, area.y + 2)].bg, theme::SURFACE);
+    // The shadow falls to the right and under the window, shifted from the upper left.
+    let (right, under) = (area.x + area.width, area.y + area.height);
+    assert_eq!(buf[(right, area.y + 1)].bg, theme::SHADOW);
+    assert_eq!(buf[(right + 1, under - 1)].bg, theme::SHADOW);
+    assert_eq!(buf[(area.x + 2, under)].bg, theme::SHADOW);
+    assert_ne!(buf[(right, area.y)].bg, theme::SHADOW, "no shadow beside the top edge");
+    assert_ne!(buf[(area.x, under)].bg, theme::SHADOW, "no shadow under the left corner");
+}
+
+#[test]
+fn the_cursor_row_is_active_across_the_whole_row_with_a_bright_chevron() {
+    let (_, area, buf) = drawn_over_text(80, 24, &Picker::default());
+    let y = area.y + 1;
+    assert_eq!((buf[(area.x + 1, y)].symbol(), buf[(area.x + 1, y)].fg), ("❯", theme::CYAN));
+    assert!(buf[(area.x + 1, y)].modifier.contains(Modifier::BOLD));
+    for x in area.x + 1..area.x + area.width - 1 {
+        assert_eq!(buf[(x, y)].bg, theme::SELECTED_BG, "column {x} of the cursor row");
+        assert_eq!(buf[(x, y + 1)].bg, theme::SURFACE, "column {x} of the next row");
     }
 }

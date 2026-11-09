@@ -53,7 +53,10 @@ fn run(events: Vec<Event>) -> (usize, usize) {
 #[test]
 fn wide_frame_shows_hud_four_titled_panels_and_sin_lectura_in_each() {
     let text = screen(&drawn(120, 30, &State::default()));
-    assert!(text.lines().next().unwrap().starts_with("AETHER — sin lectura"), "{text}");
+    // The telemetry bar (S26): the brand, a neutral pill and «sin lectura», never a state nobody reported.
+    let hud = text.lines().next().unwrap();
+    assert!(hud.starts_with(" ✦ AETHER │  ○ SIN SEÑAL  sin lectura") && !hud.contains("LIVE"), "{text}");
+    assert!(hud.trim_end().ends_with(concat!("v", env!("CARGO_PKG_VERSION"))), "the version sits at the right edge: {hud:?}");
     // The radar and the quota panel are a band on top; the detail and the AETHER panel share the row under it (T15b, T17a, S21-S23).
     let title_row = |at: usize| text.lines().nth(at).unwrap();
     for title in ["Radar", "Cuotas"] {
@@ -63,7 +66,13 @@ fn wide_frame_shows_hud_four_titled_panels_and_sin_lectura_in_each() {
         assert!(title_row(13).contains(title), "{}", title_row(13));
     }
     assert_eq!(text.matches(SIN_LECTURA).count(), 7, "HUD, one per panel and one per provider of the quota panel\n{text}");
-    assert!(text.lines().last().unwrap().contains("q salir"), "{text}");
+    let last = text.lines().last().unwrap();
+    assert!(last.starts_with(" NORMAL ") && last.contains(" q  salir"), "{text}");
+}
+
+/// The words of a row, single-spaced: what it says, whatever the padding of its pills and key caps.
+fn words(row: &str) -> String {
+    row.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 #[test]
@@ -74,15 +83,18 @@ fn stacked_frame_below_100_columns_puts_titles_on_separate_rows() {
     assert!(!text.contains("Hilo"), "the thread panel is gone");
     assert_eq!(rows_with("Cuotas"), [12]);
     assert_eq!(rows_with("Detalle"), [17]);
-    assert_eq!(rows_with("✦ AETHER"), [28]);
+    assert_eq!(rows_with("✦ AETHER"), [0, 28], "the brand of the telemetry bar and the panel title");
 }
 
 #[test]
 fn no_data_is_never_a_bar_or_a_number() {
     let text = screen(&drawn(120, 30, &State::default()));
-    for glyph in ['█', '▌', '▎', '░', '▒', '▓', '%'] {
+    for glyph in ['█', '▉', '▊', '▋', '▌', '▍', '▎', '▏', '░', '▒', '▓', '%'] {
         assert!(!text.contains(glyph), "{glyph}");
     }
+    // A bar is also its track: no cell of the screen has the track's background.
+    let terminal = drawn(120, 30, &State::default());
+    assert!(terminal.backend().buffer().content().iter().all(|c| c.bg != theme::TRACK));
 }
 
 #[test]
@@ -102,8 +114,40 @@ fn input_line_shows_prompt_cursor_only_in_input_focus() {
     state.handle(KeyEvent::from(KeyCode::Char('i')));
     state.paste("añ");
     let mut typing = drawn(120, 30, &state);
-    assert!(screen(&typing).lines().last().unwrap().starts_with("> añ"));
-    assert_eq!(typing.get_cursor_position().unwrap(), Position::new(4, 29));
+    // S26: the mode badge, then the `❯ ` prompt; the cursor sits after the typed text.
+    assert!(screen(&typing).lines().last().unwrap().starts_with(" INPUT  ❯ añ"));
+    assert_eq!(typing.get_cursor_position().unwrap(), Position::new(12, 29));
+}
+
+#[test]
+fn the_mode_badge_says_what_the_keys_do() {
+    let badge = |state: &State| words(screen(&drawn(120, 30, state)).lines().last().unwrap()).split(' ').next().unwrap().to_owned();
+    let mut state = State::default();
+    assert_eq!(badge(&state), "NORMAL");
+    state.handle(KeyEvent::from(KeyCode::Char('i')));
+    assert_eq!(badge(&state), "INPUT");
+    // A plain line that starts with `/` is a command (keys rule 5), and so is command mode.
+    state.paste("/provider");
+    assert_eq!(badge(&state), "CMD");
+    let mut command = State::default();
+    command.handle(KeyEvent::from(KeyCode::Char('/')));
+    assert_eq!(badge(&command), "CMD");
+    let mut modal = State::default();
+    modal.handle(KeyEvent::from(KeyCode::Char('m')));
+    assert_eq!(badge(&modal), "PROVEEDOR");
+}
+
+#[test]
+fn an_empty_input_with_focus_says_what_to_do_and_typing_replaces_it() {
+    let mut state = State::default();
+    state.handle(KeyEvent::from(KeyCode::Char('i')));
+    let mut empty = drawn(120, 30, &state);
+    let row = screen(&empty).lines().last().unwrap().to_owned();
+    assert!(row.starts_with(" INPUT  ❯ escribe a AETHER"), "{row:?}");
+    assert_eq!(empty.get_cursor_position().unwrap(), Position::new(10, 29), "the cursor is where the text will start");
+    state.paste("x");
+    let row = screen(&drawn(120, 30, &state)).lines().last().unwrap().to_owned();
+    assert_eq!(row.trim_end(), " INPUT  ❯ x");
 }
 
 #[test]
@@ -112,8 +156,8 @@ fn command_mode_shows_a_colon_prefix() {
     state.handle(KeyEvent::from(KeyCode::Char(':')));
     state.paste("provider");
     let mut t = drawn(120, 30, &state);
-    assert!(screen(&t).lines().last().unwrap().starts_with(":provider"));
-    assert_eq!(t.get_cursor_position().unwrap(), Position::new(9, 29));
+    assert!(screen(&t).lines().last().unwrap().starts_with(" CMD  :provider"));
+    assert_eq!(t.get_cursor_position().unwrap(), Position::new(15, 29));
 }
 
 #[test]
@@ -130,7 +174,7 @@ fn open_modal_shows_its_keys_on_the_input_line() {
     let mut state = State::default();
     state.handle(KeyEvent::from(KeyCode::Char('m')));
     let hint = screen(&drawn(120, 30, &state)).lines().last().unwrap().trim_end().to_owned();
-    assert_eq!(hint, "proveedor: j/k mover · Enter: ver cómo cambiar · Esc o q cerrar");
+    assert_eq!(words(&hint), "PROVEEDOR j k mover Enter ver cómo cambiar Esc cerrar");
     assert!(!hint.contains("elegir"), "Enter chooses nothing yet");
 }
 
@@ -242,8 +286,9 @@ fn the_hud_shows_the_observer_word_and_the_quota_panel_the_providers_without_rea
     terminal.draw(|f| render(f, &State::default(), Some(&model))).unwrap();
     let text = screen(&terminal);
     let rows: Vec<&str> = text.lines().collect();
-    assert!(rows[0].starts_with("AETHER — Observador conectado"), "{text}");
+    assert!(rows[0].starts_with(" ✦ AETHER │  ● LIVE  Observador conectado"), "{text}");
     assert!(!rows[0].contains("Claude"), "the usage strip left the HUD\n{text}");
+    assert!(!rows[0].contains("activo") && !rows[0].contains("reposo"), "no counters without sessions\n{text}");
     assert!(rows[1].contains("Radar") && rows[1].contains("Cuotas"), "the HUD takes exactly one row\n{text}");
     // The quota panel: its own box on the right of the radar, one block per provider, Claude with its reason (S13, S23).
     let panel = text.lines().skip(2).map(|l| l.chars().skip(82).collect::<String>()).collect::<Vec<_>>().join("\n");
@@ -261,22 +306,27 @@ fn the_quota_panel_draws_batteries_that_never_wrap_in_a_narrow_box() {
     let w = |label: &str, mins: u64, used: f64, resets: u64| UsageWindow { label: label.into(), used_percent: used, window_mins: Some(mins), resets_at: Some(now + resets) };
     let usage = [PlanUsage { agent: Agent::Claude, plan: None, windows: vec![w("5 hours", 300, 42.4, 125 * 60_000), w("Weekly", 10_080, 95.0, 5_000 * 60_000)], updated_ms: now, source: "t".into() }];
     let model = hud_model("Observador conectado", &usage, None, now);
-    // 100 columns: the quota box is 32 wide, 30 inside; a battery row is cut down (the reset text goes first), never wrapped.
+    // 100 columns: the quota box is 32 wide, 30 inside. A battery is one row, never wrapped: the words give way
+    // («restante» goes, the reset time shortens to `↻`) so that the bar keeps 11 cells.
     let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
     terminal.draw(|f| render(f, &State::default(), Some(&model))).unwrap();
     let text = screen(&terminal);
     let buf = terminal.backend().buffer();
     let row = |y: u16| (68..100).map(|x| buf[(x, y)].symbol()).collect::<String>();
-    assert!(row(1).starts_with("╭⚡") && row(1).contains("Cuotas") && row(1).ends_with("╮"), "{}", row(1));
+    assert!(row(1).starts_with("╭ ⚡") && row(1).contains("Cuotas") && row(1).ends_with("╮"), "{}", row(1));
     assert_eq!(row(2), "│✳ Claude                      │");
-    assert_eq!(row(3), "│ 5h  ▕████░░░░░░▏ 58% restante│");
-    assert_eq!(row(4), "│ Sem ▕██████████▏ 5% restante │");
-    assert!(!text.contains("reinicia en"), "no room for the reset text in 30 cells
-{text}");
-    // The 5 % left of the weekly window is red, the healthy 5h fill wears Claude's brand colour.
-    let fg = |y: u16| (68..100).map(|x| &buf[(x, y)]).find(|c| c.symbol() == "█").unwrap().fg;
-    assert_eq!(fg(3), theme::identity("claude").color);
-    assert_eq!(fg(4), theme::RED);
+    assert_eq!(row(3), "│ 5h  ████▋       58%  ↻ 2h 05m│");
+    assert_eq!(row(4), "│ Sem ██████████▌  5%  ↻ 3d 11h│");
+    assert!(!text.contains("reinicia en"), "no room for the words of the reset time in 30 cells\n{text}");
+    // The tip of each fill wears the hue of what is left: emerald for the healthy 5h, ruby for the 5 % of the week.
+    let tip = |y: u16, glyph: &str| (68..100).map(|x| &buf[(x, y)]).find(|c| c.symbol() == glyph).unwrap();
+    assert_eq!((tip(3, "▋").fg, tip(3, "▋").bg), (theme::EMERALD, theme::TRACK));
+    assert_eq!(tip(4, "▌").fg, theme::RUBY);
+    // The bar is 11 cells of track in both rows, from the same column.
+    for y in [3, 4] {
+        let track: Vec<u16> = (68..100).filter(|x| buf[(*x, y)].bg == theme::TRACK).collect();
+        assert_eq!(track, (74..85).collect::<Vec<u16>>(), "row {y}");
+    }
 }
 
 #[test]
@@ -294,7 +344,7 @@ fn an_idle_tick_redraws_only_when_the_hud_text_changed() {
     )
     .unwrap();
     assert_eq!(draws, 1 + 1, "only the tick whose text differs from the one on screen redraws");
-    assert!(screen(&terminal).lines().next().unwrap().starts_with("AETHER — Observador conectado"));
+    assert!(screen(&terminal).lines().next().unwrap().starts_with(" ✦ AETHER │  ● LIVE  Observador conectado"));
 }
 
 mod shutdown_tests {
@@ -405,7 +455,7 @@ mod board_tests {
         assert!(board.sync(Some(feed(two_sessions(), 3, Coverage::Live)), NOW));
         let text = drawn_board(&board, 260, 30);
         assert!(text.contains("▼ one (1 activo)") && text.contains("▼ two (1 activo)"), "{text}");
-        assert!(text.contains(">   ✳ claude · ⚙ ejecutando herramienta"), "{text}");
+        assert!(text.contains("❯   ✳ claude · ⚙ ejecutando herramienta"), "{text}");
         assert!(text.contains("✳ claude · ● trabajando · 1 min"), "{text}");
         assert!(text.contains("proyecto: one"), "{text}");
         assert!(!text.contains("datos posiblemente incompletos"), "{text}");
@@ -549,7 +599,7 @@ mod board_tests {
             board.act(&Action::Move(keys::Dir::Down), NOW);
         }
         let text = drawn_board(&board, 260, 14);
-        let selected: Vec<&str> = text.lines().filter(|l| l.contains(">   ✳ claude")).collect();
+        let selected: Vec<&str> = text.lines().filter(|l| l.contains("❯   ✳ claude")).collect();
         assert_eq!(selected.len(), 1, "{text}");
     }
 
@@ -683,7 +733,7 @@ mod board_tests {
         let script = vec![Some(press(KeyCode::Char('i'))), Some(press(KeyCode::Char(' '))), Some(press(KeyCode::Tab)), Some(press(KeyCode::Char('x'))), Some(ctrl_c())];
         let (_, text) = run_with(script, mirrors, &mut seen);
         assert!(text.contains("▼ one (1 activo)") && text.contains("⚙ ejecutando herramienta"), "nothing folded\n{text}");
-        assert!(text.contains(">  x"), "Space was typed, Tab ignored, and the input kept the focus\n{text}");
+        assert!(text.contains("❯  x"), "Space was typed, Tab ignored, and the input kept the focus\n{text}");
     }
 
     fn run_with(script: Vec<Option<Event>>, mut mirrors: VecDeque<Option<Mirror>>, seen: &mut Vec<Option<FeedKey>>) -> (usize, String) {
@@ -712,7 +762,7 @@ mod board_tests {
         let script = vec![Some(press(KeyCode::Char('j'))), Some(press(KeyCode::Char('j'))), Some(press(KeyCode::Enter)), Some(ctrl_c())];
         let (draws, text) = run_with(script, mirrors, &mut seen);
         assert_eq!(draws, 4);
-        assert!(text.contains(">   ✳ claude · ● trabajando"), "j j moved past the header of two to its session\n{text}");
+        assert!(text.contains("❯   ✳ claude · ● trabajando"), "j j moved past the header of two to its session\n{text}");
         assert!(text.contains("proyecto: two"), "{text}");
         assert_eq!(seen[0], None, "the first ask carries no token");
     }
@@ -739,8 +789,8 @@ mod board_tests {
         script.push(Some(press(KeyCode::Down)));
         script.push(Some(ctrl_c()));
         let (_, text) = run_with(script, mirrors, &mut seen);
-        assert!(text.contains(">   ✳ claude · ⚙ ejecutando herramienta"), "the first session is still selected\n{text}");
-        assert!(text.contains("> jjkk"), "the keys were typed\n{text}");
+        assert!(text.contains("❯   ✳ claude · ⚙ ejecutando herramienta"), "the first session is still selected\n{text}");
+        assert!(text.contains("❯ jjkk"), "the keys were typed\n{text}");
     }
 
     fn mouse_event(kind: crossterm::event::MouseEventKind, (column, row): (u16, u16)) -> Option<Event> {
@@ -797,15 +847,15 @@ mod board_tests {
         let mut seen = Vec::new();
         let script = vec![left_click((200, 20)), Some(press(KeyCode::Char('q'))), Some(press(KeyCode::Char('j'))), Some(ctrl_c())];
         let (_, text) = run_with(script, one_board(), &mut seen);
-        assert!(text.contains("> qj"), "the click focused the input; nothing was injected by it\n{text}");
-        assert!(text.contains(">   ✳ claude · ⚙ ejecutando herramienta"), "j was typed, the selection stayed\n{text}");
+        assert!(text.contains("❯ qj"), "the click focused the input; nothing was injected by it\n{text}");
+        assert!(text.contains("❯   ✳ claude · ⚙ ejecutando herramienta"), "j was typed, the selection stayed\n{text}");
     }
 
     #[test]
     fn a_click_on_the_input_row_focuses_the_input() {
         let mut seen = Vec::new();
         let (_, text) = run_with(vec![left_click((5, 29)), Some(press(KeyCode::Char('x'))), Some(ctrl_c())], one_board(), &mut seen);
-        assert!(text.lines().last().unwrap().starts_with("> x"), "{text}");
+        assert!(text.lines().last().unwrap().starts_with(" INPUT  ❯ x"), "{text}");
     }
 
     #[test]
@@ -842,7 +892,7 @@ mod board_tests {
         use crossterm::event::MouseEventKind;
         let mut seen = Vec::new();
         let (_, text) = run_with(vec![Some(press(KeyCode::Char('m'))), mouse_event(MouseEventKind::ScrollDown, (3, 5)), mouse_event(MouseEventKind::ScrollDown, (3, 5)), Some(ctrl_c())], one_board(), &mut seen);
-        assert!(text.contains("> openai"), "the wheel moved the cursor two engines down\n{text}");
+        assert!(text.contains("❯ openai"), "the wheel moved the cursor two engines down\n{text}");
         // A click on a row selects it; a click outside closes the modal without touching the focus.
         let mut terminal = Terminal::new(TestBackend::new(260, 30)).unwrap();
         let mut open = State::default();
@@ -854,10 +904,10 @@ mod board_tests {
             (row[..row.find("deepseek:").unwrap()].chars().count() as u16, y as u16)
         };
         let (_, text) = run_with(vec![Some(press(KeyCode::Char('m'))), left_click((x, y)), Some(ctrl_c())], one_board(), &mut seen);
-        assert!(text.contains("> deepseek"), "{text}");
+        assert!(text.contains("❯ deepseek"), "{text}");
         let (_, text) = run_with(vec![Some(press(KeyCode::Char('m'))), left_click((200, 20)), Some(ctrl_c())], one_board(), &mut seen);
         assert!(!text.contains("Proveedor"), "a click outside closed the modal\n{text}");
-        assert!(!text.lines().last().unwrap().starts_with("> "), "and did not focus the input\n{text}");
+        assert!(text.lines().last().unwrap().starts_with(" NORMAL "), "and did not focus the input\n{text}");
     }
 }
 
@@ -870,7 +920,7 @@ fn last_screen(w: u16, h: u16, events: Vec<Event>) -> String {
 }
 
 fn cursor_row(screen: &str) -> Vec<&str> {
-    screen.lines().filter(|l| l.contains("> ") && ["auto", "claude", "openai", "deepseek", "agy"].iter().any(|e| l.contains(e))).collect()
+    screen.lines().filter(|l| l.contains("❯ ") && ["auto", "claude", "openai", "deepseek", "agy"].iter().any(|e| l.contains(e))).collect()
 }
 
 #[test]
@@ -891,7 +941,8 @@ fn colon_provider_enter_opens_the_same_modal() {
     events.extend([press(KeyCode::Enter), ctrl_c()]);
     let text = last_screen(80, 24, events);
     assert!(text.contains("Proveedor") && text.contains("deepseek"), "{text}");
-    assert!(text.lines().last().unwrap().contains("Esc o q cerrar"), "{text}");
+    let last = text.lines().last().unwrap();
+    assert!(last.starts_with(" PROVEEDOR ") && last.contains("cerrar"), "{text}");
 }
 
 #[test]
@@ -946,7 +997,7 @@ fn the_modal_fits_the_narrow_terminals() {
         assert_eq!(text.lines().count(), usize::from(h));
         assert!(text.lines().all(|l| l.chars().count() == usize::from(w)));
         assert!(text.contains("claude") && text.contains("agy"), "{text}");
-        assert!(text.lines().last().unwrap().contains("proveedor:"), "the input row keeps its modal hint\n{text}");
+        assert!(text.lines().last().unwrap().starts_with(" PROVEEDOR "), "the input row keeps its modal badge\n{text}");
     }
 }
 
@@ -960,7 +1011,7 @@ mod visual {
     const NOW: u64 = 10_000_000_000;
     const ROSE: Color = Color::Rgb(255, 46, 136);
     const TERRACOTTA: Color = Color::Rgb(244, 140, 95);
-    const SELECTED: Color = Color::Rgb(30, 38, 52);
+    const SELECTED: Color = Color::Rgb(26, 32, 54);
 
     fn session(agent: Agent, source: Option<&str>, id: &str, kind: Kind, age_ms: u64, project: &str) -> AgentEvent {
         let mut e = AgentEvent::new(agent, id, NOW - age_ms, kind);
@@ -1057,44 +1108,73 @@ mod visual {
     fn every_state_word_and_glyph_has_its_semantic_colour() {
         let p = panels(260, 100);
         let buf = buffer(260, 100, &State::default(), &board_of(fleet()), &Picker::default());
+        // S26: «`● trabajando` con glifo esmeralda, `⚙ herramienta` en cian brillante»; ruby fails, rest is muted.
         let states = [
-            ("● trabajando", Color::Green),
-            ("⚙ ejecutando herramienta", Color::Cyan),
-            ("✕ con error", Color::Red),
-            ("○ en reposo", Color::DarkGray),
+            ("● trabajando", theme::EMERALD),
+            ("⚙ ejecutando herramienta", theme::CYAN),
+            ("✕ con error", theme::RUBY),
+            ("○ en reposo", theme::MUTED),
         ];
         for (text, color) in states {
             assert_fg(&cells(&buf, p.radar, text), color, text);
         }
         // «⏳» takes two cells: the glyph and the word are checked apart.
-        assert_fg(&cells(&buf, p.radar, "⏳"), Color::Yellow, "⏳");
-        assert_fg(&cells(&buf, p.radar, "esperando permiso"), Color::Yellow, "esperando permiso");
+        assert_fg(&cells(&buf, p.radar, "⏳"), theme::AMBER, "⏳");
+        assert_fg(&cells(&buf, p.radar, "esperando permiso"), theme::AMBER, "esperando permiso");
     }
 
     #[test]
-    fn the_selected_row_has_a_cyan_marker_and_a_subtle_background_and_nothing_is_reversed() {
+    fn the_selected_row_has_a_cyan_marker_and_a_tint_from_the_mascot_to_the_card_edge_and_nothing_is_reversed() {
         let p = panels(260, 100);
         let buf = buffer(260, 100, &State::default(), &board_of(fleet()), &Picker::default());
-        let marker = cells(&buf, p.radar, "> ");
-        assert_eq!(marker[0].fg, Color::Cyan);
+        let marker = cells(&buf, p.radar, "❯ ");
+        assert_eq!(marker[0].fg, theme::CYAN);
         assert_eq!(marker[0].bg, SELECTED);
-        // The row sits inside its card (`│ `, the mascot, a gap): the selection spans the card's text area, up to the card's ` │` edge.
+        // The row sits inside its card (`│ `, the mascot, a gap). S26: «un fondo tintado suave … que cubra la fila completa
+        // sin cortes»: the tint runs from the gap after the mascot to the padding cell before the card's `│`.
         let at = |x: u16, y: u16| buf[(x, y)].symbol().to_owned();
         let right = p.radar.x + p.radar.width - 1;
         let (mx, y) = (p.radar.y..p.radar.y + p.radar.height)
-            .find_map(|y| (p.radar.x..right).find(|&x| at(x, y) == ">" && at(x + 1, y) == " " && buf[(x, y)].fg == Color::Cyan).map(|x| (x, y)))
+            .find_map(|y| (p.radar.x..right).find(|&x| at(x, y) == "❯" && at(x + 1, y) == " " && buf[(x, y)].fg == theme::CYAN).map(|x| (x, y)))
             .unwrap();
         assert_eq!(at(p.radar.x, y), "│", "the row is inside a card");
-        for x in mx..right - 2 {
+        assert_eq!(at(right - 1, y), "│", "the card's right edge");
+        for x in mx - 2..right - 1 {
             // The cell after a two-cell glyph is its other half: the terminal paints it with the glyph's background.
             if Line::from(buf[(x - 1, y)].symbol()).width() == 2 {
                 continue;
             }
             assert_eq!(buf[(x, y)].bg, SELECTED, "the whole row at x={x}");
         }
-        // Other rows keep the terminal background.
-        assert_ne!(buf[(mx, y + 1)].bg, SELECTED);
+        // The card's own edge and the other rows keep the canvas.
+        assert_eq!(buf[(right - 1, y)].bg, theme::CANVAS);
+        assert_eq!(buf[(mx, y + 1)].bg, theme::CANVAS);
         assert!(buf.content().iter().all(|c| !c.modifier.contains(Modifier::REVERSED)), "no REVERSED anywhere");
+    }
+
+    #[test]
+    fn the_whole_frame_sits_on_the_obsidian_canvas_and_the_two_bars_on_the_surface() {
+        // S26: «Fondo ultra-oscuro obsidian (`Rgb(10, 12, 22)` y `Rgb(14, 16, 30)`)»: no cell keeps the terminal's own colours.
+        for (w, h) in [(120, 40), (80, 40), (20, 5)] {
+            let buf = buffer(w, h, &State::default(), &board_of(fleet()), &Picker::default());
+            for y in 0..h {
+                for x in 0..w {
+                    // The cell after a two-cell glyph is its other half: it is never written, the glyph covers it.
+                    if x > 0 && Line::from(buf[(x - 1, y)].symbol()).width() == 2 {
+                        continue;
+                    }
+                    assert!(buf[(x, y)].bg != Color::Reset && buf[(x, y)].fg != Color::Reset, "{w}x{h} ({x},{y}) {:?}", buf[(x, y)].symbol());
+                }
+            }
+        }
+        let p = panels(120, 40);
+        let buf = buffer(120, 40, &State::default(), &board_of(vec![]), &Picker::default());
+        assert_eq!(buf[(p.radar.x + 1, p.radar.y + 2)].bg, theme::CANVAS);
+        assert_eq!(buf[(p.radar.x + 2, p.radar.y + 1)].fg, theme::MUTED, "«sin lectura» is quiet");
+        for bar in [p.hud, p.input] {
+            // Past the last pill of the bar there is only the surface.
+            assert_eq!(buf[(bar.x + bar.width - 20, bar.y)].bg, theme::SURFACE);
+        }
     }
 
     #[test]
@@ -1107,30 +1187,52 @@ mod visual {
         let separator = cells(&buf, p.detail, "── último mensaje · hace <1 min ──");
         assert_fg(&separator, Color::Rgb(66, 214, 166), "separator");
         let message = cells(&buf, p.detail, "todo listo");
-        assert_fg(&message, Color::Reset, "message");
+        assert_fg(&message, theme::TEXT, "message");
         assert!(message.iter().all(|c| c.modifier.is_empty()), "plain: no bold, no dim");
     }
 
     #[test]
-    fn every_block_is_rounded_with_the_subtle_border_and_a_bold_cyan_title() {
-        let p = panels(120, 40);
-        let buf = buffer(120, 40, &State::default(), &board_of(fleet()), &Picker::default());
-        for (title, area) in [("Radar", p.radar), ("Detalle", p.detail), ("✦ AETHER", p.aether)] {
-            let (r, b) = (area.x + area.width - 1, area.y + area.height - 1);
-            for ((x, y), symbol) in [((area.x, area.y), "╭"), ((r, area.y), "╮"), ((area.x, b), "╰"), ((r, b), "╯")] {
-                assert_eq!(buf[(x, y)].symbol(), symbol, "{title} corner");
-                assert_eq!(buf[(x, y)].fg, Color::Rgb(70, 75, 90), "{title} border colour");
+    fn every_block_is_rounded_and_the_panel_in_use_wears_the_halo() {
+        // S26: «Bordes sutiles en reposo (`Rgb(48, 54, 74)` …), pero con halo de foco activo (… lavanda etéreo … o cian
+        // brillante …)». Navigation moves in the radar (cyan); the input writes to AETHER (lavender); under the modal
+        // every panel rests.
+        let typing = {
+            let mut state = State::default();
+            state.focus = Focus::Input;
+            state
+        };
+        let rest = (theme::BORDER, theme::NEUTRAL);
+        let cyan = (theme::CYAN, theme::CYAN);
+        let lavender = (theme::FOCUS, theme::FOCUS);
+        for (state, radar, aether) in [(State::default(), cyan, rest), (typing, rest, lavender)] {
+            let p = panels(120, 40);
+            let buf = buffer(120, 40, &state, &board_of(vec![]), &Picker::default());
+            for (title, area, (border, name)) in [("Radar", p.radar, radar), ("Cuotas", p.quota, rest), ("Detalle", p.detail, rest), ("✦ AETHER", p.aether, aether)] {
+                let (r, b) = (area.x + area.width - 1, area.y + area.height - 1);
+                for ((x, y), symbol) in [((area.x, area.y), "╭"), ((r, area.y), "╮"), ((area.x, b), "╰"), ((r, b), "╯")] {
+                    assert_eq!(buf[(x, y)].symbol(), symbol, "{title} corner");
+                    assert_eq!(buf[(x, y)].fg, border, "{title} border colour in {:?}", state.focus);
+                }
+                let t = cells(&buf, Rect::new(area.x, area.y, area.width, 1), title);
+                assert_fg(&t, name, title);
+                assert_bold(&t, title);
             }
-            let t = cells(&buf, area, title);
-            assert_fg(&t, Color::Cyan, title);
-            assert_bold(&t, title);
+            let corners = ["┌", "┐", "└", "┘"];
+            assert!(buf.content().iter().all(|c| !corners.contains(&c.symbol())), "no square corners");
         }
-        let corners = ["┌", "┐", "└", "┘"];
-        assert!(buf.content().iter().all(|c| !corners.contains(&c.symbol())), "no square corners");
+        // Under the modal no panel has the halo: they all rest, dimmed, and the window alone is bright.
+        let mut modal = State::default();
+        modal.modal = Some(Modal::Provider);
+        let p = panels(120, 40);
+        let buf = buffer(120, 40, &modal, &board_of(vec![]), &Picker::default());
+        // A corner of each panel that the centred window does not cover: the top of the upper band, the bottom of the lower one.
+        for (x, y) in [(p.radar.x, p.radar.y), (p.quota.x + p.quota.width - 1, p.quota.y), (p.detail.x, p.detail.y + p.detail.height - 1), (p.aether.x, p.aether.y + p.aether.height - 1)] {
+            assert_eq!(buf[(x, y)].fg, theme::mix(theme::BORDER, theme::CANVAS, 0.62), "a resting border, dimmed, at ({x},{y})");
+        }
     }
 
     #[test]
-    fn the_provider_modal_is_rounded_with_a_bold_cyan_title() {
+    fn the_provider_modal_is_rounded_with_the_lavender_halo_and_a_bold_title() {
         let mut state = State::default();
         state.handle(KeyEvent::from(KeyCode::Char('m')));
         let p = panels(120, 40);
@@ -1142,37 +1244,64 @@ mod visual {
         assert_eq!(buf[(area.x + area.width - 1, area.y)].symbol(), "╮");
         assert_eq!(buf[(area.x, area.y + area.height - 1)].symbol(), "╰");
         assert_eq!(buf[(area.x + area.width - 1, area.y + area.height - 1)].symbol(), "╯");
-        assert_eq!(buf[(area.x, area.y)].fg, Color::Rgb(70, 75, 90));
+        assert_eq!(buf[(area.x, area.y)].fg, theme::FOCUS);
         let t = cells(&buf, area, "Proveedor");
-        assert_fg(&t, Color::Cyan, "title");
+        assert_fg(&t, theme::FOCUS, "title");
         assert_bold(&t, "title");
     }
 
     #[test]
-    fn the_shortcut_bar_highlights_the_keys_and_shows_slash_comando() {
+    fn the_shortcut_bar_has_a_mode_badge_and_its_keys_in_caps() {
+        // S26: «badge visual `[NORMAL]`» and «teclas resaltadas en mini-cajas».
         let p = panels(120, 30);
         let buf = buffer(120, 30, &State::default(), &board_of(vec![]), &Picker::default());
         let row: String = (0..120).map(|x| buf[(x, p.input.y)].symbol()).collect();
-        assert!(row.starts_with("/ comando"), "{row:?}");
-        for hint in ["/ comando", "i escribir", "m proveedor", "q salir"] {
-            let at = row[..row.find(hint).unwrap_or_else(|| panic!("{hint} in {row:?}"))].chars().count();
-            let key = &buf[(at as u16, p.input.y)];
-            assert_eq!(key.fg, Color::Cyan, "{hint}");
-            // The words after the key are not highlighted.
-            assert_ne!(buf[(at as u16 + 2, p.input.y)].fg, Color::Cyan, "{hint}");
+        assert_eq!(words(&row), "NORMAL / comando i escribir m proveedor j k mover Tab plegar q salir");
+        let badge = cells(&buf, p.input, "NORMAL");
+        assert!(badge.iter().all(|c| c.fg == theme::CANVAS && c.bg == theme::CYAN), "a solid badge");
+        assert_bold(&badge, "badge");
+        for (key, word) in [("/", "comando"), ("i", "escribir"), ("m", "proveedor"), ("q", "salir")] {
+            let cap = format!(" {key}  {word}");
+            let at = row[..row.find(&cap).unwrap_or_else(|| panic!("{cap:?} in {row:?}"))].chars().count() as u16;
+            // The cap is three cells on the pill background, its key bright and bold.
+            for x in at..at + 3 {
+                assert_eq!(buf[(x, p.input.y)].bg, theme::PILL_BG, "{key} cap at {x}");
+            }
+            assert_eq!(buf[(at + 1, p.input.y)].fg, theme::CYAN, "{key}");
+            assert!(buf[(at + 1, p.input.y)].modifier.contains(Modifier::BOLD), "{key}");
+            // The word after the key is quiet, on the bar itself.
+            let first = &buf[(at + 4, p.input.y)];
+            assert_eq!((first.fg, first.bg), (theme::MUTED, theme::SURFACE), "{word}");
         }
     }
 
     #[test]
-    fn a_slash_command_is_drawn_with_a_slash_prefix() {
+    fn a_slash_command_is_drawn_with_its_badge_and_a_slash_prefix() {
         let mut state = State::default();
         state.handle(KeyEvent::from(KeyCode::Char('/')));
         state.paste("provider");
         let p = panels(120, 30);
         let buf = buffer(120, 30, &state, &board_of(vec![]), &Picker::default());
         let row: String = (0..120).map(|x| buf[(x, p.input.y)].symbol()).collect();
-        assert!(row.starts_with("/provider"), "{row:?}");
-        assert_eq!(buf[(0, p.input.y)].fg, Color::Cyan);
+        assert!(row.starts_with(" CMD  /provider"), "{row:?}");
+        assert_eq!(buf[(1, p.input.y)].bg, theme::AMBER, "the badge");
+        assert_eq!(buf[(6, p.input.y)].fg, theme::AMBER, "the prefix");
+        assert_eq!(buf[(7, p.input.y)].fg, theme::TEXT, "the typed text");
+    }
+
+    #[test]
+    fn the_prompt_is_a_lavender_chevron_while_typing() {
+        // S26: «Prompt chevron elegante `❯ ` con color acentuado».
+        let mut state = State::default();
+        state.handle(KeyEvent::from(KeyCode::Char('i')));
+        state.paste("hola");
+        let p = panels(120, 30);
+        let buf = buffer(120, 30, &state, &board_of(vec![]), &Picker::default());
+        let row: String = (0..120).map(|x| buf[(x, p.input.y)].symbol()).collect();
+        assert!(row.starts_with(" INPUT  ❯ hola"), "{row:?}");
+        assert_eq!(buf[(1, p.input.y)].bg, theme::LAVENDER, "the badge");
+        assert_eq!(buf[(8, p.input.y)].fg, theme::LAVENDER, "the chevron");
+        assert!(buf[(8, p.input.y)].modifier.contains(Modifier::BOLD));
     }
 
     #[test]
@@ -1222,9 +1351,10 @@ mod visual {
         (i.x..i.x + i.width).map(|x| buf[(x, i.y + row)].symbol()).collect()
     }
 
-    /// What the sprite module says the cells must be (the default colour reads back as `Reset`).
+    /// What the sprite module says the cells must be (a colour the sprite leaves out reads back as the canvas's own:
+    /// a transparent pixel shows the obsidian background).
     fn expected(agent: &str, source: Option<&str>) -> Vec<Vec<(String, Color, Color)>> {
-        sprite::mascot(agent, source).iter().map(|l| l.spans.iter().map(|s| (s.content.to_string(), s.style.fg.unwrap_or(Color::Reset), s.style.bg.unwrap_or(Color::Reset))).collect()).collect()
+        sprite::mascot(agent, source).iter().map(|l| l.spans.iter().map(|s| (s.content.to_string(), s.style.fg.unwrap_or(theme::TEXT), s.style.bg.unwrap_or(theme::CANVAS))).collect()).collect()
     }
 
     #[test]
@@ -1275,7 +1405,7 @@ mod visual {
         assert_eq!(sprite_cells(&buf, panels(80, 40).radar), expected("claude", None));
         let content = board.content().unwrap();
         let rows = panel_rows("Radar", content, card::MIN_WIDTH - 1, 10).iter().map(|l| l.to_string()).collect::<Vec<_>>();
-        assert_eq!(rows.iter().map(|r| r.trim_end().to_owned()).collect::<Vec<_>>(), vec![format!("  {}", content.radar[0]), format!("> {}", content.radar[1])]);
+        assert_eq!(rows.iter().map(|r| r.trim_end().to_owned()).collect::<Vec<_>>(), vec![format!("  {}", content.radar[0]), format!("❯ {}", content.radar[1])]);
     }
 
     #[test]
@@ -1286,21 +1416,53 @@ mod visual {
         let content = board.content().unwrap();
         let rows = panel_rows("Radar", content, 60, 8).iter().map(|l| l.to_string()).collect::<Vec<_>>();
         assert_eq!(rows.len(), 8);
-        assert!(rows.iter().any(|r| r.contains("> ")), "the selected row is on screen: {rows:#?}");
+        assert!(rows.iter().any(|r| r.contains("❯ ")), "the selected row is on screen: {rows:#?}");
     }
 
-    /// T16a (S22): a stale observer turns the status row Yellow; the matching build keeps the plain bold row.
+    /// T16a (S22), T19a (S26): a stale observer adds its restart hint to the telemetry bar in bold amber; the matching
+    /// build shows no warning at all.
     #[test]
-    fn a_stale_observer_turns_the_status_row_yellow() {
+    fn a_stale_observer_adds_an_amber_warning_to_the_status_row() {
         let facts = |build: &str| crate::observer::status_view::ObserverFacts { capture_enabled: true, write_failures: None, build: Some(build.to_owned()) };
-        let row_fg = |build: &str| {
-            let hud = hud::hud_model("conectado", &[], None, NOW).with_build(Some(&facts(build)), "own");
-            let mut terminal = Terminal::new(TestBackend::new(120, 40)).unwrap();
+        let drawn = |build: &str| {
+            let hud = hud::hud_model("Observador conectado", &[], None, NOW).with_build(Some(&facts(build)), "own");
+            let mut terminal = Terminal::new(TestBackend::new(160, 40)).unwrap();
             terminal.draw(|f| render_board_with(f, &State::default(), Some(&hud), None, &Picker::default())).unwrap();
-            terminal.backend().buffer()[(0, 0)].fg
+            terminal.backend().buffer().clone()
         };
-        assert_eq!(row_fg("old"), Color::Yellow);
-        assert_eq!(row_fg("own"), Color::Reset);
+        let hud_row = Rect::new(0, 0, 160, 1);
+        let old = drawn("old");
+        let warning = cells(&old, hud_row, hud::STALE_BUILD);
+        assert_fg(&warning, theme::AMBER, "the restart hint");
+        assert_bold(&warning, "the restart hint");
+        // The observer is still connected: its pill stays, the warning is beside it.
+        assert_fg(&cells(&old, hud_row, "● LIVE"), theme::EMERALD, "pill");
+        let own = drawn("own");
+        let row: String = (0..160).map(|x| own[(x, 0)].symbol()).collect();
+        assert!(!row.contains("otra versión") && !row.contains('⚠'), "{row:?}");
+    }
+
+    #[test]
+    fn the_telemetry_bar_has_the_brand_a_status_pill_the_radar_counters_and_the_version() {
+        // S26: «barra de telemetría estilo cabina aeroespacial», «`[ ● LIVE ]` con glifo nítido, indicador de
+        // latencia/versión y un divisor sutil (`│` o `·`)». No latency is measured anywhere, so the version is shown.
+        let hud = hud::hud_model("Observador conectado", &[], None, NOW);
+        let board = board_of(fleet());
+        let mut terminal = Terminal::new(TestBackend::new(140, 40)).unwrap();
+        terminal.draw(|f| render_board_with(f, &State::default(), Some(&hud), board.content(), &Picker::default())).unwrap();
+        let buf = terminal.backend().buffer();
+        let bar = Rect::new(0, 0, 140, 1);
+        let row: String = (0..140).map(|x| buf[(x, 0)].symbol()).collect();
+        assert_eq!(words(&row), format!("✦ AETHER │ ● LIVE Observador conectado │ ● 5 activos ○ 1 en reposo v{}", env!("CARGO_PKG_VERSION")));
+        assert_fg(&cells(buf, bar, "✦ AETHER"), theme::LAVENDER, "brand");
+        let pill = cells(buf, bar, " ● LIVE ");
+        assert!(pill.iter().all(|c| c.fg == theme::EMERALD && c.bg == theme::tint(theme::EMERALD)), "the pill is emerald on its own tint");
+        assert_fg(&cells(buf, bar, "│"), theme::FAINT, "divider");
+        assert_fg(&cells(buf, bar, "● 5 activos"), theme::EMERALD, "active");
+        assert_fg(&cells(buf, bar, "○ 1 en reposo"), theme::MUTED, "resting");
+        // The version ends at the right edge, one cell in.
+        assert_eq!(row.trim_end().chars().count(), 139, "{row:?}");
+        assert!(buf.content()[..140].iter().all(|c| c.bg == theme::SURFACE || c.bg == theme::tint(theme::EMERALD)), "one bar");
     }
 
     #[test]
@@ -1329,7 +1491,7 @@ fn slash_provider_enter_opens_the_same_modal_from_navigation_and_from_the_chat_i
     events.extend([press(KeyCode::Enter), ctrl_c()]);
     let from_navigation = last_screen(80, 24, events);
     assert!(from_navigation.contains("Proveedor") && from_navigation.contains("deepseek"), "{from_navigation}");
-    assert!(from_navigation.lines().last().unwrap().contains("Esc o q cerrar"), "{from_navigation}");
+    assert!(from_navigation.lines().last().unwrap().starts_with(" PROVEEDOR "), "{from_navigation}");
     // Input focus: the typed line `/provider` is a command, not a chat message.
     let mut events = vec![press(KeyCode::Char('i'))];
     events.extend(chars("/provider"));

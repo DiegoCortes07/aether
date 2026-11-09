@@ -41,7 +41,7 @@ use ratatui::backend::{Backend, CrosstermBackend};
 use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Paragraph, Wrap};
+use ratatui::widgets::{Block, Paragraph, Wrap};
 use ratatui::{Frame, Terminal};
 use chat::{Panel, Submit};
 use std::collections::HashSet;
@@ -236,7 +236,7 @@ impl Content {
     /// Whether `other` draws the same screen. `tree` also carries the raw ages, which move without the text
     /// moving («<1 min» stays «<1 min»), so they are compared through the text and the identity instead.
     fn same_screen(&self, other: &Content) -> bool {
-        let identity = |c: &Content| c.tree.iter().map(|l| match l { tree::TreeLine::Session { row } => (row.source.clone(), row.depth), tree::TreeLine::Header { .. } => (None, 0) }).collect::<Vec<_>>();
+        let identity = |c: &Content| c.tree.iter().map(|l| match l { tree::TreeLine::Session { row, .. } => (row.source.clone(), row.depth), tree::TreeLine::Header { .. } => (None, 0) }).collect::<Vec<_>>();
         self.header == other.header
             && self.radar == other.radar
             && self.selected == other.selected
@@ -560,24 +560,19 @@ fn render_board_with(frame: &mut Frame, state: &State, hud: Option<&HudModel>, c
 /// `render_board_with` plus AETHER's chat: with a `panel` the AETHER block is the universe, the figure and the conversation;
 /// without one it is the empty «sin lectura» shell.
 fn render_board_chat(frame: &mut Frame, state: &State, hud: Option<&HudModel>, content: Option<&Content>, picker: &Picker, panel: Option<&Panel>) {
-    match layout(frame.area()) {
+    // The obsidian canvas (S26) under everything: a cell nobody styles keeps this text colour and this background.
+    let area = frame.area();
+    frame.render_widget(Block::new().style(Style::new().fg(theme::TEXT).bg(theme::CANVAS)), area);
+    match layout(area) {
         Screen::TooSmall(area) => {
-            frame.render_widget(Paragraph::new("terminal demasiado pequeño").wrap(Wrap { trim: true }), area);
+            frame.render_widget(Paragraph::new("terminal demasiado pequeño").style(Style::new().fg(theme::AMBER)).wrap(Wrap { trim: true }), area);
         }
         Screen::Panels(p) => {
-            let text = match hud {
-                Some(model) => model.line(),
-                None => format!("AETHER — {SIN_LECTURA}"),
-            };
-            // A stale observer (another build) turns the status row Yellow, so the restart hint is noticed.
-            let row = if hud.is_some_and(HudModel::warns) {
-                Line::styled(text, Style::new().fg(ratatui::style::Color::Yellow).add_modifier(Modifier::BOLD))
-            } else {
-                Line::styled(text, Style::new().add_modifier(Modifier::BOLD))
-            };
-            frame.render_widget(Paragraph::new(row), p.hud);
             let empty = Content::default();
             let content = content.unwrap_or(&empty);
+            // The telemetry bar: a stale observer (another build) adds its restart hint in amber, so it is noticed.
+            let bar = hud::bar(hud, stats(content), usize::from(p.hud.width));
+            frame.render_widget(Paragraph::new(bar).style(Style::new().fg(theme::TEXT).bg(theme::SURFACE)), p.hud);
             // Without an observer connection every provider reads «sin lectura» (S13), never an invented bar.
             let no_quota;
             let quota = match hud {
@@ -588,7 +583,7 @@ fn render_board_chat(frame: &mut Frame, state: &State, hud: Option<&HudModel>, c
                 }
             };
             for (title, area) in [("Radar", p.radar), (quota::TITLE, p.quota), ("Detalle", p.detail), (AETHER_TITLE, p.aether)] {
-                let block = theme::block(title);
+                let block = theme::panel(title, halo(title, state));
                 let inner = block.inner(area);
                 if title == quota::TITLE {
                     let lines = quota.lines(usize::from(inner.width), usize::from(inner.height));
@@ -602,7 +597,7 @@ fn render_board_chat(frame: &mut Frame, state: &State, hud: Option<&HudModel>, c
                 }
                 let rows = panel_rows(title, content, usize::from(inner.width), usize::from(inner.height));
                 let paragraph = if rows.is_empty() {
-                    Paragraph::new(SIN_LECTURA).style(Style::new().add_modifier(Modifier::DIM))
+                    Paragraph::new(SIN_LECTURA).style(Style::new().fg(theme::MUTED))
                 } else {
                     Paragraph::new(rows)
                 };
@@ -614,6 +609,28 @@ fn render_board_chat(frame: &mut Frame, state: &State, hud: Option<&HudModel>, c
             }
         }
     }
+}
+
+/// The halo of a panel (S26): the radar wears the cyan one while the keys move in it (navigation), AETHER the lavender one
+/// while it takes the text (input focus). Under the provider modal every panel rests: the modal has the halo.
+fn halo(title: &str, state: &State) -> theme::Halo {
+    match (title, state.focus) {
+        _ if state.modal.is_some() => theme::Halo::Idle,
+        ("Radar", Focus::Navigation) => theme::Halo::Cyan,
+        (AETHER_TITLE, Focus::Input) => theme::Halo::Lavender,
+        _ => theme::Halo::Idle,
+    }
+}
+
+/// The radar counters of the telemetry bar: the sum of the project headers (a folded project counts what it hides).
+fn stats(content: &Content) -> hud::Stats {
+    content.tree.iter().fold(hud::Stats::default(), |mut total, line| {
+        if let tree::TreeLine::Header { active, resting, .. } = line {
+            total.active += active;
+            total.resting += resting;
+        }
+        total
+    })
 }
 
 /// The area between the HUD and the input row, where the provider modal is centred (drawn and hit-tested alike).
@@ -649,12 +666,12 @@ fn panel_rows(title: &str, content: &Content, width: usize, height: usize) -> Ve
         "Radar" => {
             let mut rows = Vec::new();
             if let Some(header) = &content.header {
-                rows.push(Line::styled(header.clone(), Style::new().add_modifier(Modifier::BOLD)));
+                rows.push(Line::styled(header.clone(), Style::new().fg(theme::AMBER).add_modifier(Modifier::BOLD)));
             }
             let view = radar_view(content, width, height);
             rows.extend(view.cards.lines[view.span].iter().cloned());
             if content.radar.is_empty() && content.header.is_some() {
-                rows.push(Line::styled(SIN_LECTURA, Style::new().add_modifier(Modifier::DIM)));
+                rows.push(Line::styled(SIN_LECTURA, Style::new().fg(theme::MUTED)));
             }
             rows
         }
@@ -681,52 +698,85 @@ fn detail_rows(content: &Content, width: usize, height: usize) -> Vec<Line<'stat
         rows.push(Line::styled(last.head.clone(), Style::new().fg(who.color)));
     }
     let room = height.saturating_sub(rows.len());
-    let style = if last.placeholder { Style::new().add_modifier(Modifier::DIM) } else { Style::new() };
+    let style = Style::new().fg(if last.placeholder { theme::MUTED } else { theme::TEXT });
     rows.extend(body[body.len().saturating_sub(room)..].iter().map(|line| Line::styled(line.clone(), style)));
     rows
 }
 
-/// A detail row `label: value`: the label in DarkGray, the agent's name in its brand colour (bold).
+/// A detail row `label: value`: the label muted, the value in the text colour; the agent's name wears its brand colour
+/// (bold) and the observation reads emerald while it is live, amber when it is not.
 fn detail_line(text: &str, who: Option<theme::Identity>) -> Line<'static> {
-    let Some((label, value)) = text.split_once(": ") else { return Line::raw(text.to_owned()) };
-    let value = match who {
-        Some(who) if label == "agente" => Span::styled(value.to_owned(), Style::new().fg(who.color).add_modifier(Modifier::BOLD)),
-        _ => Span::raw(value.to_owned()),
+    let plain = Style::new().fg(theme::TEXT);
+    let Some((label, value)) = text.split_once(": ") else { return Line::styled(text.to_owned(), Style::new().fg(theme::MUTED)) };
+    let style = match (label, who) {
+        ("agente", Some(who)) => Style::new().fg(who.color).add_modifier(Modifier::BOLD),
+        ("observación", _) => Style::new().fg(if value == "en vivo" { theme::EMERALD } else { theme::AMBER }),
+        _ => plain,
     };
-    Line::from(vec![Span::styled(format!("{label}: "), Style::new().fg(theme::TIME)), value])
+    Line::from(vec![Span::styled(format!("{label}: "), Style::new().fg(theme::MUTED)), Span::styled(value.to_owned(), style)])
 }
 
-/// Input line: the command prefix (`/`, or the `:` alias) in command mode, `> ` while typing; otherwise the shortcut
-/// bar with its keys in Cyan. The terminal cursor is shown only while the input has focus, and the line scrolls so
-/// it stays visible.
-fn render_input(frame: &mut Frame, state: &State, area: Rect) {
-    let dim = Style::new().add_modifier(Modifier::DIM);
+/// A shortcut legend: each key in its cap, then what it does.
+fn legend(items: &[(&'static str, &'static str)]) -> Line<'static> {
+    let mut spans = Vec::new();
+    for (key, what) in items {
+        spans.push(theme::key(key));
+        spans.push(theme::hint(what));
+    }
+    Line::from(spans)
+}
+
+const NORMAL_KEYS: [(&str, &str); 6] = [("/", " comando  "), ("i", " escribir  "), ("m", " proveedor  "), ("j k", " mover  "), ("Tab", " plegar  "), ("q", " salir")];
+const MODAL_KEYS: [(&str, &str); 3] = [("j k", " mover  "), ("Enter", " ver cómo cambiar  "), ("Esc", " cerrar")];
+/// Shown in the empty input while it has the focus.
+const PLACEHOLDER: &str = "escribe a AETHER · Enter envía · / comando · Esc vuelve";
+const PROMPT: &str = "❯ ";
+
+/// The mode badge of the input row (S26), like a modal editor's: what the keys do right now.
+fn mode(state: &State) -> Span<'static> {
     if state.modal.is_some() {
-        frame.render_widget(Paragraph::new("proveedor: j/k mover · Enter: ver cómo cambiar · Esc o q cerrar").style(dim), area);
+        return theme::badge("PROVEEDOR", theme::FOCUS);
+    }
+    match state.focus {
+        Focus::Navigation => theme::badge("NORMAL", theme::CYAN),
+        // A plain line that starts with `/` is a command too (keys rule 5).
+        Focus::Input if state.command_mode || state.input.starts_with('/') => theme::badge("CMD", theme::AMBER),
+        Focus::Input => theme::badge("INPUT", theme::LAVENDER),
+    }
+}
+
+/// Input row: the mode badge, then the shortcut legend (navigation with nothing typed, or the provider modal) or the
+/// prompt. The prompt is `❯ ` while typing and the command prefix (`/`, or the `:` alias) in command mode. The terminal
+/// cursor is shown only while the input has focus, and the line scrolls so it stays visible.
+fn render_input(frame: &mut Frame, state: &State, area: Rect) {
+    frame.render_widget(Block::new().style(Style::new().fg(theme::TEXT).bg(theme::SURFACE)), area);
+    let badge = mode(state);
+    let badge_width = u16::try_from(badge.width() + 1).unwrap_or(u16::MAX).min(area.width);
+    frame.render_widget(Paragraph::new(Line::from(badge)), Rect::new(area.x, area.y, badge_width, area.height));
+    let area = Rect::new(area.x + badge_width, area.y, area.width - badge_width, area.height);
+    if state.modal.is_some() {
+        frame.render_widget(Paragraph::new(legend(&MODAL_KEYS)), area);
         return;
     }
     if state.focus == Focus::Navigation && state.input.is_empty() {
-        let hint = Line::from(vec![
-            theme::key("/"),
-            Span::styled(" comando · ", dim),
-            theme::key("i"),
-            Span::styled(" escribir · ", dim),
-            theme::key("m"),
-            Span::styled(" proveedor · ", dim),
-            theme::key("q"),
-            Span::styled(" salir", dim),
-        ]);
-        frame.render_widget(Paragraph::new(hint), area);
+        frame.render_widget(Paragraph::new(legend(&NORMAL_KEYS)), area);
         return;
     }
-    let prefix = if state.focus == Focus::Input && state.command_mode { state.command_prefix.to_string() } else { "> ".to_owned() };
+    let typing = state.focus == Focus::Input;
+    let command = typing && state.command_mode;
+    let prefix = if command { state.command_prefix.to_string() } else { PROMPT.to_owned() };
+    let accent = if command { theme::AMBER } else if typing { theme::LAVENDER } else { theme::MUTED };
     let width = |s: &str| u16::try_from(Line::from(s).width()).unwrap_or(u16::MAX);
     let before = width(&prefix).saturating_add(width(&state.input[..state.cursor]));
     let scroll = (before + 1).saturating_sub(area.width);
-    let style = if state.focus == Focus::Input { Style::new() } else { dim };
-    let line = Line::from(vec![Span::styled(prefix, Style::new().fg(ratatui::style::Color::Cyan)), Span::raw(state.input.clone())]);
-    frame.render_widget(Paragraph::new(line).style(style).scroll((0, scroll)), area);
-    if state.focus == Focus::Input {
+    let text = if typing && state.input.is_empty() && !command {
+        Span::styled(PLACEHOLDER, Style::new().fg(theme::MUTED))
+    } else {
+        Span::styled(state.input.clone(), Style::new().fg(if typing { theme::TEXT } else { theme::MUTED }))
+    };
+    let line = Line::from(vec![Span::styled(prefix, Style::new().fg(accent).add_modifier(Modifier::BOLD)), text]);
+    frame.render_widget(Paragraph::new(line).scroll((0, scroll)), area);
+    if typing && area.width > 0 {
         frame.set_cursor_position((area.x + before - scroll, area.y));
     }
 }

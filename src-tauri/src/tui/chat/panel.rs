@@ -138,6 +138,11 @@ impl Panel {
         self.turn.is_some()
     }
 
+    /// A confirmation is waiting for the user's answer.
+    pub(in crate::tui) fn asking(&self) -> bool {
+        self.asking
+    }
+
     pub(in crate::tui) fn note(&self) -> Option<&str> {
         self.note.as_deref()
     }
@@ -163,7 +168,8 @@ impl Panel {
         self.scroll.set(self.scroll.get().min(self.max_scroll()));
     }
 
-    fn max_scroll(&self) -> usize {
+    /// Rows of the conversation above the view when it is pinned to the bottom (0: everything fits).
+    pub(super) fn max_scroll(&self) -> usize {
         let (width, height) = self.view.get();
         chat_rows(&self.log, width).saturating_sub(height)
     }

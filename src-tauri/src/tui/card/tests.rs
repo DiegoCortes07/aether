@@ -43,7 +43,7 @@ fn an_expanded_project_is_a_card_with_its_orchestrator_mascot_beside_its_lines()
     assert!(header.contains(&tree[0].line()), "the header's model text: {header:?}");
     assert!(text(&rows.lines[2]).contains(&tree[1].line()), "the session's model text");
     assert_eq!(rows.selected, Some(2));
-    assert!(text(&rows.lines[2]).contains("> "));
+    assert!(text(&rows.lines[2]).contains("❯ "));
 }
 
 #[test]
@@ -53,7 +53,7 @@ fn a_collapsed_project_stays_one_plain_line_without_a_mascot() {
     let tree = lines_of(vec![event(Agent::Claude, "c", "C:\\work\\proj", None, 1_000)], &collapsed);
     let rows = rows(&tree, Some(0), 60);
     assert_eq!(rows.lines.len(), 1);
-    assert_eq!(text(&rows.lines[0]).trim_end(), format!("> {}", tree[0].line()));
+    assert_eq!(text(&rows.lines[0]).trim_end(), format!("❯ {}", tree[0].line()));
     assert_eq!(rows.selected, Some(0));
 }
 
@@ -61,7 +61,7 @@ fn a_collapsed_project_stays_one_plain_line_without_a_mascot() {
 fn narrower_than_min_width_keeps_the_plain_tree() {
     let tree = lines_of(vec![event(Agent::Claude, "c", "C:\\work\\proj", None, 1_000)], &HashSet::new());
     let rows = rows(&tree, Some(1), MIN_WIDTH - 1);
-    assert_eq!(rows.lines.iter().map(|l| text(l).trim_end().to_owned()).collect::<Vec<_>>(), vec![format!("  {}", tree[0].line()), format!("> {}", tree[1].line())]);
+    assert_eq!(rows.lines.iter().map(|l| text(l).trim_end().to_owned()).collect::<Vec<_>>(), vec![format!("  {}", tree[0].line()), format!("❯ {}", tree[1].line())]);
     assert_eq!(rows.selected, Some(1));
 }
 

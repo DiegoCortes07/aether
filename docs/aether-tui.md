@@ -1271,10 +1271,11 @@ workers) and only then restores the terminal; `Drop` does the same during a pani
 and terminal pins the order stop → restore and that the session is gone when `shutdown` returns. The bound is the
 mirrors' own: one poll or query in flight (≤ 3 × 500 ms) plus one 50 ms slice plus one callback.
 
-**HUD line.** `AETHER — <word>`: the observer status word, with the fixed words of the desktop badge
+**HUD line.** The observer status word, with the fixed words of the desktop badge
 (`observerBadge`, `ui/app.js:2597-2655`), ported over the serialized `ObserverView`; after a failed launch
-` · Motivo: <reason>` is appended. Panels still say «sin lectura» (data rendering is T8b/T8c). The loop wakes every
-250 ms and redraws only if the HUD text changed.
+` · Motivo: <reason>` is appended. Since T19a it is drawn inside the telemetry bar, beside a status pill (see
+«Celestial Obsidian look»); as plain text it is still `AETHER — <word>` (`HudModel::line`). Panels still say «sin
+lectura» (data rendering is T8b/T8c). The loop wakes every 250 ms and redraws only if the HUD text changed.
 
 | Source | Word |
 |---|---|
@@ -1293,9 +1294,10 @@ interactive console; both need the user's manual run.
 
 ## HUD from real data (T8b, T17a; S4, S13, S23)
 
-The HUD has **one row** (`layout::HUD_ROWS = 1`, was two until T17a). `tui/hud.rs` is pure text: `AETHER — <observer word>`
-(the T8a mapping, unfitted; the terminal clips it), followed by the stale-build warning when the joined observer runs another
-build (S22; the row turns Yellow). Row text and warning are byte-identical to before; the usage strip that was row 2 moved to
+The HUD has **one row** (`layout::HUD_ROWS = 1`, was two until T17a). `tui/hud.rs` holds the model, whose plain text is
+`AETHER — <observer word>` (the T8a mapping), followed by the stale-build warning when the joined observer runs another
+build (S22), and `hud::bar`, which draws it as the telemetry bar (T19a: the warning is bold amber beside the word; the
+terminal clips what does not fit). The word and the warning are byte-identical to before; the usage strip that was row 2 moved to
 the quota panel (next section). One row also frees a line of the body: at the 20×6 minimum the body is 4 rows, one for each of
 four stacked panels, so the 1×1..300×100 sweep still tiles exactly.
 
@@ -1320,16 +1322,16 @@ desktop's `QUOTA_AGENTS`, `ui/app.js:13`) with one battery per window. It mirror
 
 | Rule | Desktop | Terminal |
 |---|---|---|
-| Fill | the bar is the **used** percent, clamped 0–100 (`:1280-1286`) | `▕████░░░░░░▏`, 10 cells, `(used% × cells + 50) / 100` of the rounded percent; clamped |
-| Number | `Math.round(used)` and `100 − round` «restante» (`:1287`, `:1295`) | «58% restante» (halves up like `Math.round`) |
-| Colour | `pct >= 90` red, `>= 70` amber, else the brand hue (`:1282`, `ui/app.css:304-305`) | fill and text brand → amber (`theme::AMBER`) → red (`theme::RED`, bold) |
+| Fill | the bar is the **used** percent, clamped 0–100 (`:1280-1286`) | eighth blocks (`▏▎▍▌▋▊▉█`) over a track (a background colour): `(used% × cells × 8 + 50) / 100` eighths of the rounded percent, at least one for any use; up to 16 cells, so 128 steps (T19b, S26) |
+| Number | `Math.round(used)` and `100 − round` «restante» (`:1287`, `:1295`) | «58% restante» (halves up like `Math.round`), the percents right-aligned in one column |
+| Colour | `pct >= 90` red, `>= 70` amber, else the brand hue (`:1282`, `ui/app.css:304-305`) | by what is **left** (S26): emerald above 30 %, amber from 30 % to 10 %, ruby below 10 % (the same 70/90 % used, except that exactly 10 % left is still amber). The fill deepens towards its start; the percent is bold in the same hue. The brand hue stays on the provider's name |
 | Expired window | `resetsAt <= now`: 0 %, «reiniciado» (`:1279-1280`, `:1295`) | empty bar and «reiniciado», no reset text |
-| Reset | `reinicia en <fmtIn>` while in the future (`:1292`, `fmtIn` `:1176-1182`) | same text after the percentage, `· reinicia en 2h 05m` |
+| Reset | `reinicia en <fmtIn>` while in the future (`:1292`, `fmtIn` `:1176-1182`) | `reinicia en 2h 05m`, flush with the panel's right edge; `↻ 2h 05m` when the words do not leave a good bar |
 | Label | `winLabel` / `stripLabel` (`:1262-1275`, `:1449-1452`) | `5h`, `Sem` (10 080 min), `Nd`, `Nm`, else the label; words cleaned like the regexes |
 | No windows | `usageCards` copy (`:1427-1433`) | «sin lectura» (S13) and, for Claude, the reason on the next row: OAuth hint (`claudeOauthHint`, `:1385-1401`, only while waiting) or «Esperando la línea de estado» / «No se informaron límites de cuota» / «Esperando a Claude…» |
 
 A window without a finite percent reads «sin lectura» with no bar; an agent with an empty window list counts as absent. The
-plan name (`PlanUsage::plan`) follows the provider name when the usage carries one. Every digit comes from a `PlanUsage` field or the
+plan name (`PlanUsage::plan`) follows the provider name in a neutral pill when the usage carries one. Every digit comes from a `PlanUsage` field or the
 Claude status (property tests over random inputs); a provider without a reading never gets a bar.
 
 **Layout.** Wide (≥ 100 columns): the top band is split, radar on the left and `⚡ Cuotas` on the right (`width × 32 / 100`: 32 cells at
@@ -1339,12 +1341,15 @@ provider) from 20 body rows, below that a fifth of the body (at least one row, i
 Because the radar shares the stacked height with a fourth panel, at 80×40 it has 9 inner rows (the first project card; further
 projects are a selection away).
 
-**Narrow panels.** Each battery is exactly one row, never wrapped. When it does not fit: (1) the bar shrinks from 10 to 3 cells
-with the reset text kept; (2) the reset text is dropped and the bar grows back; (3) the bar is dropped (label and «N% restante»);
-(4) the text is cut with `…`. Labels are held to 8 cells. When the panel is too short for the full layout (a header and a row per
-window, with a blank row between providers when there is room), each provider becomes one compact row, `✳ Claude 5h ▕████░░░░░░▏ 58%  Sem ▕█░░░░░░░░░▏ 88%`: the
-bars shrink first, then whole trailing windows are dropped behind ` …`. An expired window reads `—` there (the strip's own
-symbol, `ui/app.js:1495`).
+**Columns and narrow panels (T19b).** Each battery is exactly one row, never wrapped, and every battery of the panel shares one
+set of columns (`Quota::columns`): label, bar, percent, reset time, so they line up across providers. The bar takes what is
+left, up to 16 cells. The wording gives way to keep a bar of at least 8 cells, in this order: (1) every word,
+`58% restante  reinicia en 2h 05m`; (2) the reset time shortens, `↻ 2h 05m`; (3) «restante» goes; (4) the reset time goes
+(and «restante» comes back while it fits). Under 8 cells the bar shrinks down to 4, then it is dropped (label and percent) and
+at last the text is cut with `…`. Labels are held to 8 cells. When the panel is too short for the full layout (a header and a row per
+window, with a blank row between providers when there is room), each provider becomes one compact row, `✳ Claude 5h ████▎ 58%  Sem █▎ 88%`
+(bars of 10 to 3 cells over their track): the bars shrink first, then whole trailing windows are dropped behind ` …`. An expired
+window reads `—` there (the strip's own symbol, `ui/app.js:1495`).
 
 ## Radar, selection and detail (T8c, T16b; S4, S13, S14, S22)
 
@@ -1479,16 +1484,16 @@ in `RadarRow::spans`, `panel_rows`, `render_input`, `provider::render` and `tui/
   ui/app.js:5-11) unless its source is `gentle-shell`, which wins, as in the desktop's `identityHue` (:295) and its
   «GENTLE AI» label (:1134, :2593). A Gentle Shell session is drawn `🌹 gentle-shell` (the radar *text* still says the
   agent). The thread's actors wear the colour of the session the thread belongs to.
-- **States.** `● trabajando` Green, `⚙ ejecutando herramienta` Cyan, `⏳ esperando permiso` Yellow, `✕ con error` Red,
-  `○ en reposo` DarkGray. The selected row has a bold Cyan `>` and the background Rgb(30,38,52) across the panel; nothing
-  uses REVERSED any more (the provider modal's cursor row uses the same background).
-- **Detail.** Detail labels are DarkGray and `agente:` takes the brand colour; the last-message separator is in the
-  brand colour and the message text is plain (S22). The old thread styles (turn headers, Magenta tool names, red `!`) went
-  with the panel.
-- **Blocks.** Every block is `BorderType::Rounded` with the border colour **Rgb(70,75,90)** (chosen over DarkGray to match
-  the Rgb selection background; subtler on dark themes) and a bold Cyan title. The provider modal colours each engine's
-  label with its brand (`auto` is Gray, it has none). The shortcut bar shows `/ comando · i escribir · m proveedor · q
-  salir` with `/`, `i`, `m`, `q` in Cyan.
+- **States.** `● trabajando` emerald, `⚙ ejecutando herramienta` bright cyan, `⏳ esperando permiso` amber, `✕ con error`
+  ruby, `○ en reposo` muted (T19c; the palette is in «Celestial Obsidian look»). The selected row has a bold bright-cyan `❯`
+  and the background Rgb(26,32,54), which in a card runs from the mascot to the card's edge with no cut; nothing uses
+  REVERSED (the provider modal's cursor row uses the same background).
+- **Detail.** Detail labels are muted, values are in the text colour, `agente:` takes the brand colour and `observación:`
+  reads emerald while live and amber when not; the last-message separator is in the brand colour and the message text is
+  plain (S22). The old thread styles (turn headers, Magenta tool names, red `!`) went with the panel.
+- **Blocks.** Every block is `BorderType::Rounded` with the resting border **Rgb(48,54,74)** and a bold title; the panel
+  in use wears a halo (T19a). The provider modal colours each engine's label with its brand (`auto` is neutral, it has
+  none). The input row starts with a mode badge and shows its shortcuts as key caps.
 - **Wide glyphs.** 🌹 🐋 🤖 ⚡ ⏳ are two cells; ✳ ✦ ⬡ ⚙ ● ○ ✕ one. ratatui measures with `unicode-width`, leaves the cell
   after a wide glyph empty and never splits one at a panel edge, so panels stay aligned; tests check every panel edge at
   120×40, 80×40 and 40×12. A terminal that draws a text-presentation glyph (✳, ⚙) two cells wide would shift that row by
@@ -1496,6 +1501,61 @@ in `RadarRow::spans`, `panel_rows`, `render_input`, `provider::render` and `tui/
 - **No truecolor.** Colours are `Color::Rgb`; crossterm sends 24-bit SGR sequences and does not down-sample. A 16-colour
   console approximates or ignores them (text stays readable because every colour sits on the word it decorates, only the
   hues degrade). No detection is added.
+
+### Celestial Obsidian look (T19a–T19e; S26)
+
+Render layer only: the model text (`TreeLine::line`, `radar::detail`, `HudModel::line`, `Picker::row_text` apart from its
+cursor), the S13 classification, the key rules (S14) and the mouse geometry are unchanged. Everything drawn is real data.
+
+| Token (`tui/theme.rs`) | Colour | Used for |
+|---|---|---|
+| `CANVAS` / `SURFACE` | Rgb(10,12,22) / Rgb(14,16,30) | the whole frame / the HUD bar, the input row and the floating window |
+| `BORDER` | Rgb(48,54,74) | a panel at rest |
+| `CYAN` / `FOCUS` | Rgb(100,220,255) / Rgb(188,150,255) | the halo of the radar in navigation, keys, the `❯` cursor / the halo of AETHER while typing and of the modal |
+| `EMERALD` `AMBER` `RUBY` | Rgb(52,211,153) Rgb(251,191,36) Rgb(248,113,113) | live and healthy / waiting and warnings / errors and danger |
+| `LAVENDER` | Rgb(196,167,255) | AETHER: the brand, its mark, its state |
+| `TEXT` / `NEUTRAL` / `MUTED` | Rgb(235,238,250) / Rgb(176,184,210) / Rgb(115,125,155) | text / quiet labels and resting titles / secondary text |
+| `SELECTED_BG` / `USER_BG` | Rgb(26,32,54) / Rgb(22,28,52) | the selected row / the user's block in the chat |
+
+- **Contrast (measured, `theme/tests.rs`).** WCAG 2.x ratios. `TEXT` and `NEUTRAL` are AAA (≥ 7:1) on every background.
+  Emerald, amber, cyan and lavender are AAA on the canvas, the bars, the night sky and the selected row. Ruby is AAA on
+  the canvas (7.05:1) and AA elsewhere. `MUTED` is the grey S26 names: about 4.8:1 on the canvas, AA and **not AAA**, so
+  it is used for secondary text on the plain backgrounds only and the selected row draws its secondary text in `NEUTRAL`.
+  Pills are AA at least, mode badges AAA. Brand hues are the desktop's (S19) and are not part of this measure (DeepSeek's
+  blue is about 4.5:1).
+- **Halo (T19a).** The radar wears the cyan halo while the keys move in it (navigation); AETHER the lavender one while it
+  takes the text (input focus). Under the provider modal every panel rests and the modal has the halo.
+- **Telemetry bar (T19a).** ` ✦ AETHER │ ● LIVE Observador conectado │ ● 3 activos ○ 2 en reposo … v0.1.0`: the brand, a
+  status pill, the observer's own word, the stale-build hint in bold amber, the radar counters (the sum of the project
+  headers) and this build's version at the right edge. The pill comes from the word's fixed head only: `● LIVE` for
+  «Observador conectado», `◐ PARCIAL` / `◐ OCUPADO`, `◌ CONECTANDO`, `◆ LOCAL`, `✕ OFFLINE` for the lost or stopped
+  states, `◇ ESTADO` for any word outside the tables and `○ SIN SEÑAL` with no observer connection, so nothing unknown is
+  ever painted as live. No latency is measured anywhere, so none is shown. What does not fit goes version first, then the
+  counters.
+- **Input row (T19a).** A mode badge: `NORMAL` (cyan), `INPUT` (lavender), `CMD` (amber; command mode or a line that
+  starts with `/`), `PROVEEDOR` (the modal). Then the shortcuts as key caps (`/` comando, `i` escribir, `m` proveedor,
+  `j k` mover, `Tab` plegar, `q` salir) or the prompt: `❯ ` while typing, the command prefix in command mode. An empty
+  input with focus shows a muted hint that typing replaces.
+- **Quota batteries (T19b).** See «Quota panel».
+- **Radar (T19c).** Sub-agents hang under their parent's icon with `├─`, and `└─` for the last one of that parent. The
+  project's active count is emerald; connectors, separators and ages are muted.
+- **AETHER chat (T19d).** The user's turn is a block with `❯ tú` and the words under the name. An answer starts with a bold
+  lavender `✧` and its body is indented to it. S26's brief names a `✧ AETHER` label per answer; the name stays in the
+  panel title alone because S25 asked that it never appear twice. The usual Markdown of an answer is drawn, not shown
+  raw: a fenced block is a darker slot behind a bar, with its language on the first row and its lines never re-flowed;
+  `#` headings are bold lavender; `-`, `*`, `+` items get a `•` and a hanging indent; `**bold**` and `` `code` `` are
+  styled inline, and a lone mark is left as text. A tool is a pill and its outcome, `⚙ git diff · OK` or `· ERROR` (the
+  event carries no duration, so none is shown). A confirmation is a banner behind a `▌` bar: amber for an ordinary one,
+  ruby between two hazard rules for a dangerous one, with the exact phrase as a badge. The state is a pill beside the
+  figure (neutral at rest, lavender while a turn runs, amber while a question waits), the footer keys are caps, and a
+  thumb in the right margin shows where the view is when the conversation does not fit.
+- **Provider modal (T19e).** A floating window: the backdrop keeps its text and loses most of its colour, the window casts
+  a shadow to the right and below, wears the lavender halo and sits on the surface colour; the cursor row has a bright
+  `❯` and the active background across the whole row. Outside the window only colours change, never a symbol.
+- **Preview.** `AETHER_TUI_PREVIEW=<file.html> cargo test --lib tui::preview -- --ignored` writes sample scenes of the
+  whole terminal as an HTML page (`tui/preview.rs`; sample data, not readings), to judge the look in a browser.
+- **Without truecolor.** Pills, key caps and bar tracks are background colours: a console that ignores 24-bit colour
+  loses them (the words stay). A real console run is still the user's.
 
 **Mascot in the radar cards (T12b → T15b; S20, S21).** The mascot no longer lives in the Detalle panel: each expanded project in the
 radar is a rounded card (`tui/card.rs`) with the 12×8 sprite of its orchestrator as 12 columns × 4 text rows beside its header and

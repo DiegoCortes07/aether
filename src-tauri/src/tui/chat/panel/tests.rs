@@ -290,7 +290,9 @@ fn the_panel_draws_the_universe_the_figure_and_the_conversation_at_120x60_and_80
                     continue; // the half blocks of the planet carry their own colours
                 }
                 let bg = buf[(x, y)].bg;
-                assert!(bg == universe::NIGHT || bg == crate::tui::chat::USER_BG, "{w}x{h} ({x},{y}) {bg:?}");
+                // One sheet of night: besides it, only the user block, the state pill and the key caps have a background.
+                let chips = [universe::NIGHT, crate::tui::chat::USER_BG, crate::tui::theme::PILL_BG, crate::tui::theme::tint(crate::tui::theme::NEUTRAL)];
+                assert!(chips.contains(&bg), "{w}x{h} ({x},{y}) {bg:?}");
             }
         }
         let figure_cells: String = (figure.y..figure.y + figure.height).flat_map(|y| (figure.x..figure.x + figure.width).map(move |x| (x, y))).map(|(x, y)| buf[(x, y)].symbol().to_owned()).collect();
@@ -432,9 +434,9 @@ fn the_aether_name_appears_once_in_the_panel() {
 }
 
 #[test]
-fn key_hints_are_one_dim_line_at_the_bottom_right() {
+fn key_hints_are_one_line_of_key_caps_at_the_bottom_right() {
     let (rows, inner) = screen(120, 40, &conversation());
-    let hint_rows: Vec<usize> = rows.iter().enumerate().filter(|(_, r)| text_of(r).contains("Esc cancelar")).map(|(i, _)| i).collect();
+    let hint_rows: Vec<usize> = rows.iter().enumerate().filter(|(_, r)| text_of(r).contains("cancelar")).map(|(i, _)| i).collect();
     assert_eq!(hint_rows, [rows.len() - 1], "one row, the last");
     let last = text_of(rows.last().unwrap());
     assert!(last.starts_with("  ") && last.ends_with("desplazar "), "right-aligned: {last:?}");
@@ -471,7 +473,7 @@ fn messages_sit_at_a_small_left_margin_and_use_the_width() {
     let (rows, inner) = screen(120, 40, &long_chat());
     let starts: Vec<usize> = rows[..rows.len() - 1].iter().filter(|r| r.iter().any(|c| c.symbol().chars().any(char::is_alphabetic))).map(|r| r.iter().position(|c| c.symbol() != " ").unwrap()).collect();
     assert!(starts.len() > 4, "{starts:?}");
-    assert!(starts.iter().all(|s| *s <= 3), "margin 1 plus the mark's hanging indent: {starts:?}");
+    assert!(starts.iter().all(|s| *s <= 4), "margin 1, then the mark's indent or the user block's padding: {starts:?}");
     assert!(starts.iter().any(|s| *s <= 1), "{starts:?}");
     let widest = rows.iter().map(|r| text_of(r).trim_end().chars().count()).max().unwrap();
     assert!(widest > usize::from(inner.width) / 2, "full width, not a narrow column: {widest}");

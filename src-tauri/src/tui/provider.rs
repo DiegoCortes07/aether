@@ -7,8 +7,10 @@
 use super::keys::Dir;
 use super::theme;
 use crate::assistant::engine::{capabilities, EngineCapability};
+use super::tree::CURSOR;
+use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
-use ratatui::style::{Color, Modifier, Style};
+use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Clear, Paragraph};
 use ratatui::Frame;
@@ -18,6 +20,7 @@ mod tests;
 
 pub(super) const SELECTION_UNKNOWN: &str = "Selección actual: no disponible en la terminal";
 pub(super) const CHOOSE_LATER: &str = "Cambiar llega con /provider (T10)";
+pub(super) const TITLE: &str = "Proveedor";
 const AVAILABLE: &str = "Disponible";
 const UNAVAILABLE: &str = "No disponible";
 const UNCHECKED: &str = "Disponibilidad no comprobada.";
@@ -94,7 +97,7 @@ impl Picker {
     /// One text line per engine: gutter, label, «(actual)» only for a known selection, availability.
     pub(super) fn row_text(&self, i: usize) -> String {
         let r = &self.rows[i];
-        let gutter = if i == self.cursor { "> " } else { "  " };
+        let gutter = if i == self.cursor { CURSOR } else { "  " };
         let mark = if self.current.as_deref() == Some(r.label) { " (actual)" } else { "" };
         format!("{gutter}{}{mark}: {}", r.label, r.word)
     }
@@ -162,8 +165,9 @@ pub(super) fn modal_area(body: Rect, picker: &Picker) -> Rect {
     Rect::new(body.x + (body.width - width) / 2, body.y + (body.height - height) / 2, width, height)
 }
 
-/// One engine row as drawn (S19): the text of `row_text` clipped to `width`, with the label (and its «(actual)» mark)
-/// in the provider's brand colour; the cursor row is bold on the subtle selection background (never REVERSED).
+/// One engine row as drawn (S19, S26): the text of `row_text` clipped to `width`, with the label (and its «(actual)» mark)
+/// in the provider's brand colour and the availability in its own hue. The cursor row has the bright `❯`, is bold and
+/// sits on the active background across the whole row (never REVERSED).
 fn row_line(picker: &Picker, i: usize, width: usize) -> Line<'static> {
     let text = clip(&picker.row_text(i), width);
     let row = &picker.rows[i];
@@ -175,25 +179,67 @@ fn row_line(picker: &Picker, i: usize, width: usize) -> Line<'static> {
     let (gutter, rest) = chars.split_at(2.min(chars.len()));
     let (label, rest) = rest.split_at((label_end - 2).min(rest.len()));
     let weight = if selected { Modifier::BOLD } else { Modifier::empty() };
-    let gutter_style = if selected { Style::new().fg(Color::Cyan).add_modifier(Modifier::BOLD) } else { Style::new() };
+    let word = match row.word.as_str() {
+        AVAILABLE => theme::EMERALD,
+        UNAVAILABLE => theme::RUBY,
+        _ if selected => theme::TEXT,
+        _ => theme::MUTED,
+    };
     let line = Line::from(vec![
-        Span::styled(gutter.iter().collect::<String>(), gutter_style),
+        Span::styled(gutter.iter().collect::<String>(), Style::new().fg(theme::CYAN).add_modifier(Modifier::BOLD)),
         Span::styled(label.iter().collect::<String>(), Style::new().fg(color).add_modifier(weight)),
-        Span::raw(rest.iter().collect::<String>()),
+        Span::styled(rest.iter().collect::<String>(), Style::new().fg(word)),
+        Span::raw(" ".repeat(width.saturating_sub(chars.len()))),
     ]);
     if selected { line.style(Style::new().bg(theme::SELECTED_BG)) } else { line }
 }
 
-/// Draws the modal inside `body` (the area between the HUD and the input row); nothing is drawn outside the returned area.
+/// Dims what is under the modal (S26): every cell of `body` keeps its symbol and loses most of its colour, so the
+/// floating window is the one bright thing on screen.
+fn dim_backdrop(buf: &mut Buffer, body: Rect) {
+    let body = body.intersection(buf.area);
+    for y in body.y..body.y + body.height {
+        for x in body.x..body.x + body.width {
+            let cell = &mut buf[(x, y)];
+            cell.fg = theme::mix(cell.fg, theme::CANVAS, 0.62);
+            cell.bg = theme::mix(cell.bg, theme::SHADOW, 0.5);
+            cell.modifier.remove(Modifier::BOLD);
+        }
+    }
+}
+
+/// The shadow the window casts on the backdrop: two columns to its right and one row under it, shifted like a light
+/// from the upper left. Only cells inside `body` are touched.
+fn cast_shadow(buf: &mut Buffer, body: Rect, area: Rect) {
+    let body = body.intersection(buf.area);
+    let right = Rect::new(area.x + area.width, area.y + 1, 2, area.height);
+    let under = Rect::new(area.x + 2, area.y + area.height, area.width.saturating_sub(2), 1);
+    for part in [right, under] {
+        let part = part.intersection(body);
+        for y in part.y..part.y + part.height {
+            for x in part.x..part.x + part.width {
+                let cell = &mut buf[(x, y)];
+                cell.fg = theme::mix(cell.fg, theme::SHADOW, 0.7);
+                cell.bg = theme::SHADOW;
+            }
+        }
+    }
+}
+
+/// Draws the modal inside `body` (the area between the HUD and the input row) as a floating window (S26): the backdrop
+/// is dimmed, the window casts a shadow, wears the lavender halo and sits on the lifted surface colour. Outside the
+/// returned area only colours change, never a symbol.
 pub(super) fn render(frame: &mut Frame, body: Rect, picker: &Picker) {
     let area = modal_area(body, picker);
     let inner = usize::from(area.width.saturating_sub(2));
     let mut lines: Vec<Line> = (0..picker.rows.len()).map(|i| row_line(picker, i, inner)).collect();
-    lines.extend(wrap(&picker.selection(), inner).into_iter().map(|l| Line::styled(l, Style::new().add_modifier(Modifier::DIM))));
-    let mut block = theme::block("Proveedor");
+    lines.extend(wrap(&picker.selection(), inner).into_iter().map(|l| Line::styled(l, Style::new().fg(theme::MUTED))));
+    let mut block = theme::panel(TITLE, theme::Halo::Lavender);
     if picker.chose {
-        block = block.title_bottom(Span::styled(CHOOSE_LATER, Style::new().add_modifier(Modifier::DIM)));
+        block = block.title_bottom(Span::styled(format!(" {CHOOSE_LATER} "), Style::new().fg(theme::AMBER)));
     }
+    dim_backdrop(frame.buffer_mut(), body);
+    cast_shadow(frame.buffer_mut(), body, area);
     frame.render_widget(Clear, area);
-    frame.render_widget(Paragraph::new(lines).block(block), area);
+    frame.render_widget(Paragraph::new(lines).block(block).style(Style::new().fg(theme::TEXT).bg(theme::SURFACE)), area);
 }

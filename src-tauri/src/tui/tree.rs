@@ -5,7 +5,8 @@
 //! ```text
 //! ▼ agent-radar (2 activos · 1 en reposo)        header, expanded
 //!   🌹 gentle-shell · [✳ claude] · ● trabajando · 5 min
-//!     └ ✳ subagente · ● trabajando · 18 min      sub-agent under its parent
+//!   ├─ ✳ subagente · ● trabajando · 18 min      sub-agent under its parent
+//!   └─ ⬡ subagente · ○ en reposo · 20 min       the last one of its parent closes the branch
 //! ▶ hackamine2026 (1 activo)                     header, collapsed: its sessions are hidden
 //! ```
 //!
@@ -21,9 +22,10 @@
 //! - Lines. A session line is the radar text without the project (the header says it) and with the state glyph:
 //!   `🌹 gentle-shell · [✳ claude-opus-5-5] · ● trabajando · 5 min` for a Gentle Shell session (rose, then the real
 //!   provider and model, S20 item 1; `theme::provider_tag`), `✳ claude · ● trabajando · 5 min` for any other, and
-//!   `└ ✳ subagente · ● trabajando · 18 min` for a sub-agent (its own provider's icon, no model). Ages keep the radar's
-//!   «N min» words. Text-only `line()`; `spans(selected)` adds the `> `/`  ` gutter and the style, and removing the
-//!   gutter gives back `line()` (a header's `line()` has no indent, its spans start after the gutter).
+//!   `├─ ✳ subagente · ● trabajando · 18 min` for a sub-agent (its own provider's icon, no model), drawn under its
+//!   parent's icon with `├─` and, for the last sub-agent of that parent, `└─` (S26). Ages keep the radar's «N min»
+//!   words. Text-only `line()`; `spans(selected)` adds the `❯ `/`  ` gutter and the style, and removing the gutter
+//!   gives back `line()` (a header's `line()` has no indent, its spans start after the gutter).
 //! - Ids. A session line's id is its session id; a header's is `header_id(project)`, the project key behind a private
 //!   prefix so it can never equal a session id. The collapsed set holds header ids.
 use super::radar::{age_text, clean, RadarRow};
@@ -37,6 +39,8 @@ use std::collections::HashSet;
 mod tests;
 
 const MAX_FIELD: usize = 40;
+/// The gutter of the selected line.
+pub(super) const CURSOR: &str = "❯ ";
 /// The group of the sessions with no project.
 const NO_PROJECT: &str = "sin proyecto";
 /// Prefix of a header id; a control character, so no session id starts with it.
@@ -59,7 +63,8 @@ pub(super) fn is_active(state: &str) -> bool {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum TreeLine {
     Header { id: String, name: String, collapsed: bool, active: usize, resting: usize },
-    Session { row: RadarRow },
+    /// `last`: no later sub-agent of the same parent follows (it closes the branch with `└─`); false for a root session.
+    Session { row: RadarRow, last: bool },
 }
 
 fn counters(active: usize, resting: usize) -> String {
@@ -82,11 +87,11 @@ struct Who {
     tag: Option<(String, Color)>,
 }
 
-/// Indent (with the `└ ` of a sub-agent) and the identity of a session line.
-fn session_parts(row: &RadarRow) -> (String, Who) {
+/// Indent (with the `├─ ` or `└─ ` of a sub-agent, under its parent's icon) and the identity of a session line.
+fn session_parts(row: &RadarRow, last: bool) -> (String, Who) {
     if row.depth > 0 {
         let who = theme::identity(&row.agent);
-        let indent = format!("{}└ ", " ".repeat(2 + 2 * row.depth));
+        let indent = format!("{}{} ", " ".repeat(2 * row.depth), if last { "└─" } else { "├─" });
         return (indent, Who { text: format!("{} subagente", who.icon), color: who.color, tag: None });
     }
     let who = theme::identity_of(&row.agent, row.source.as_deref());
@@ -115,7 +120,7 @@ impl TreeLine {
     pub(super) fn id(&self) -> &str {
         match self {
             TreeLine::Header { id, .. } => id,
-            TreeLine::Session { row } => &row.id,
+            TreeLine::Session { row, .. } => &row.id,
         }
     }
 
@@ -129,8 +134,8 @@ impl TreeLine {
             TreeLine::Header { name, collapsed, active, resting, .. } => {
                 format!("{} {name} ({})", if *collapsed { "▶" } else { "▼" }, counters(*active, *resting))
             }
-            TreeLine::Session { row } => {
-                let (indent, who) = session_parts(row);
+            TreeLine::Session { row, last } => {
+                let (indent, who) = session_parts(row, *last);
                 let tag = who.tag.map(|(t, _)| format!(" · {t}")).unwrap_or_default();
                 let (glyph, _) = theme::state_glyph(row.state);
                 format!("{indent}{}{tag} · {glyph} {}{}", who.text, row.word, age_and_tools(row))
@@ -152,30 +157,42 @@ impl TreeLine {
         Some(lines)
     }
 
-    /// The line as drawn: a `> ` (Cyan, bold) or two-space gutter, then `line()` styled. The selected line has the
-    /// subtle background across the row (never REVERSED).
+    /// The line as drawn: a `❯ ` (bright cyan, bold) or two-space gutter, then `line()` styled: the project name bold
+    /// with its active count in emerald, a session's name in its brand colour, its state in the state's colour, and the
+    /// connectors, separators and ages muted. The selected line has the tinted background across the row (never REVERSED).
     pub(super) fn spans(&self, selected: bool) -> Line<'static> {
-        let gutter = if selected { Span::styled("> ", Style::new().fg(Color::Cyan).add_modifier(Modifier::BOLD)) } else { Span::raw("  ") };
+        // Secondary text: muted, and one step lighter on the tinted background of the selected row so it stays readable.
+        let muted = Style::new().fg(if selected { theme::NEUTRAL } else { theme::MUTED });
+        let gutter = if selected { Span::styled(CURSOR, Style::new().fg(theme::CYAN).add_modifier(Modifier::BOLD)) } else { Span::raw("  ") };
         let mut spans = vec![gutter];
         match self {
             TreeLine::Header { name, collapsed, active, resting, .. } => {
-                spans.push(Span::styled(if *collapsed { "▶ " } else { "▼ " }, Style::new().fg(Color::DarkGray)));
-                spans.push(Span::styled(name.clone(), Style::new().add_modifier(Modifier::BOLD)));
-                spans.push(Span::raw(" "));
-                spans.push(Span::styled(format!("({})", counters(*active, *resting)), Style::new().fg(theme::TIME)));
+                spans.push(Span::styled(if *collapsed { "▶ " } else { "▼ " }, muted));
+                spans.push(Span::styled(name.clone(), Style::new().fg(theme::TEXT).add_modifier(Modifier::BOLD)));
+                spans.push(Span::styled(" (", muted));
+                let text = counters(*active, *resting);
+                // «N activos» is the first part whenever anything is active.
+                match text.split_once(" · ").filter(|_| *active > 0) {
+                    Some((working, resting)) => {
+                        spans.push(Span::styled(working.to_owned(), Style::new().fg(theme::EMERALD)));
+                        spans.push(Span::styled(format!(" · {resting}"), muted));
+                    }
+                    None => spans.push(Span::styled(text, if *active > 0 { Style::new().fg(theme::EMERALD) } else { muted })),
+                }
+                spans.push(Span::styled(")", muted));
             }
-            TreeLine::Session { row } => {
-                let (indent, who) = session_parts(row);
+            TreeLine::Session { row, last } => {
+                let (indent, who) = session_parts(row, *last);
                 let (glyph, state_color) = theme::state_glyph(row.state);
-                spans.push(Span::raw(indent));
+                spans.push(Span::styled(indent, muted));
                 spans.push(Span::styled(who.text, Style::new().fg(who.color).add_modifier(Modifier::BOLD)));
                 if let Some((tag, color)) = who.tag {
-                    spans.push(Span::raw(" · "));
+                    spans.push(Span::styled(" · ", muted));
                     spans.push(Span::styled(tag, Style::new().fg(color).add_modifier(Modifier::BOLD)));
                 }
-                spans.push(Span::raw(" · "));
+                spans.push(Span::styled(" · ", muted));
                 spans.push(Span::styled(format!("{glyph} {}", row.word), Style::new().fg(state_color)));
-                spans.push(Span::raw(age_and_tools(row)));
+                spans.push(Span::styled(age_and_tools(row), muted));
             }
         }
         let line = Line::from(spans);
@@ -230,7 +247,11 @@ pub(super) fn tree(rows: &[RadarRow], collapsed: &HashSet<String>) -> Vec<TreeLi
         let collapsed = collapsed.contains(&g.id);
         lines.push(TreeLine::Header { id: g.id, name: g.name, collapsed, active, resting: g.rows.len() - active });
         if !collapsed {
-            lines.extend(g.rows.into_iter().map(|row| TreeLine::Session { row: row.clone() }));
+            for (i, row) in g.rows.iter().enumerate() {
+                // The radar order is depth first, so the next row that is not deeper tells whether a sibling follows.
+                let sibling = g.rows[i + 1..].iter().find(|next| next.depth <= row.depth).is_some_and(|next| next.depth == row.depth);
+                lines.push(TreeLine::Session { row: (*row).clone(), last: row.depth > 0 && !sibling });
+            }
         }
     }
     lines

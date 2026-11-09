@@ -1,18 +1,25 @@
-//! Quota panel (T17a; S23, S13): the remaining quota of each provider in its own bordered box, one battery per window.
+//! Quota panel (T17a, T19b; S23, S26, S13): the remaining quota of each provider in its own bordered box, one battery per window.
 //!
 //! The semantics are the desktop's `usageRow` (`ui/app.js:1278-1305`) over the quota agents Claude, Codex and Antigravity
 //! (`QUOTA_AGENTS`, `ui/app.js:13`; OpenCode and DeepSeek are not quota agents):
 //! - the bar fills with what is USED, clamped to 0–100 (`:1280-1286`), and the text says what is left, `100 − round(used)`
-//!   (`:1287`, `:1295` «N% restante»); the colour goes brand → amber at 70 % used → red at 90 % (`:1282`, `ui/app.css:304-305`);
+//!   (`:1287`, `:1295` «N% restante»);
 //! - a window whose reset time has passed reads «reiniciado» with an empty bar (`:1279-1280`, `:1295`);
 //! - the reset countdown is `reinicia en <fmtIn>` while it lies in the future (`:1292`, `fmtIn` `:1176-1182`);
 //! - a provider without windows reads «sin lectura»; Claude adds why, in the desktop's words (`usageCards`, `:1427-1433`,
 //!   `claudeOauthHint`, `:1385-1401`). A window without a finite percent reads «sin lectura» too. Never a bar without a number (S13).
 //!
+//! The look is S26's. The bar is drawn with eighth blocks (`▏▎▍▌▋▊▉█`) over a track, so a 10-cell bar has 80 steps. Its
+//! hue follows what is LEFT: emerald above 30 %, amber from 30 % down to 10 %, ruby below 10 % (the desktop's 70/90 %
+//! used, except that exactly 10 % left is still amber), and it deepens towards the start of the bar. The percent is
+//! right-aligned in its column and the reset time sits flush with the panel's right edge.
+//!
 //! The model (`Quota`) is plain data, width independent and compared by the tick to decide whether to redraw; `Quota::lines`
-//! fits it to a panel. Every battery is exactly one row: when it does not fit, the bar shrinks first (10 → 3 cells), then the
-//! reset text goes (and the bar grows back), then the bar itself; as a last resort the text is cut with «…». A panel too short
-//! for the full layout (header, one row per window) falls back to one row per provider with all its windows side by side.
+//! fits it to a panel. Every battery is exactly one row and all of them share one set of columns (`Columns`), so labels,
+//! bars, percents and reset times line up across providers. When the full words do not leave a bar of `BAR_GOOD` cells,
+//! the reset time shortens to `↻ <time>`, then «restante» goes, then the reset time; below `BAR_MIN` cells the bar goes
+//! too and, as a last resort, the text is cut with «…». A panel too short for the full layout (header, one row per
+//! window) falls back to one row per provider with all its windows side by side.
 use super::theme;
 use crate::model::Agent;
 use crate::usage::{ClaudeUsageState, ClaudeUsageStatus, OauthState, PlanUsage, UsageWindow};
@@ -25,8 +32,16 @@ mod tests;
 pub(super) const TITLE: &str = "⚡ Cuotas";
 
 const SIN_LECTURA: &str = "sin lectura";
-const BAR_MAX: usize = 10;
-const BAR_MIN: usize = 3;
+/// Cells of a battery bar: as many as fit up to `BAR_MAX`; from `BAR_GOOD` the full words are kept beside it, and under
+/// `BAR_MIN` no bar is drawn.
+const BAR_MAX: usize = 16;
+const BAR_GOOD: usize = 8;
+const BAR_MIN: usize = 4;
+/// Bars of the compact row (one row per provider).
+const COMPACT_BAR_MAX: usize = 10;
+const COMPACT_BAR_MIN: usize = 3;
+/// The partial cell of a bar, by eighths filled (1–7).
+const EIGHTHS: [&str; 7] = ["▏", "▎", "▍", "▌", "▋", "▊", "▉"];
 /// Widest window label drawn; a longer one is cut with «…».
 const LABEL_MAX: usize = 8;
 const ELLIPSIS: &str = "…";
@@ -61,7 +76,8 @@ pub(super) struct Battery {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Reading {
-    /// `used` is the clamped, rounded percent; `level` comes from the unrounded value like the desktop's.
+    /// `used` is the clamped, rounded percent; `level` comes from the unrounded value like the desktop's; `reset` is the
+    /// time left until the window resets (`fmt_in`), when it lies in the future.
     Used { used: u8, level: Level, reset: Option<String> },
     Expired,
     Unreadable,
@@ -86,17 +102,44 @@ impl Quota {
         self.entries
             .iter()
             .map(|e| match &e.body {
-                Body::Windows(b) => format!("{} {}", e.name, b.iter().map(|b| format!("{} {}", b.label, b.text())).collect::<Vec<_>>().join(" · ")),
+                Body::Windows(b) => format!("{} {}", e.name, b.iter().map(|b| format!("{} {}", b.label, b.text(true))).collect::<Vec<_>>().join(" · ")),
                 Body::Missing { reason: Some(r) } => format!("{} {SIN_LECTURA} ({r})", e.name),
                 Body::Missing { reason: None } => format!("{} {SIN_LECTURA}", e.name),
             })
             .collect()
     }
 
+    fn batteries(&self) -> impl Iterator<Item = &Battery> {
+        self.entries.iter().flat_map(|e| match &e.body {
+            Body::Windows(batteries) => batteries.as_slice(),
+            Body::Missing { .. } => &[],
+        })
+    }
+
+    /// The columns every battery row shares at `width` cells: the widest label (held to `LABEL_MAX`), then the richest
+    /// wording that still leaves a bar, first asking for a bar of `BAR_GOOD` cells and then for one of `BAR_MIN`.
+    pub(super) fn columns(&self, width: usize) -> Columns {
+        let label = self.batteries().map(|b| cells(&b.label)).max().unwrap_or(0).min(LABEL_MAX);
+        let ladder = [(true, Reset::Words), (true, Reset::Short), (false, Reset::Short), (true, Reset::Hidden), (false, Reset::Hidden)];
+        for least in [BAR_GOOD, BAR_MIN] {
+            for (words, reset) in ladder {
+                let columns = Columns { label, bar: 0, text: 0, words, reset };
+                let (text, reset_width) = columns.widths(self.batteries());
+                // The label, the gaps around the bar, the text and, when any battery has one, the reset column.
+                let fixed = label + 1 + 1 + text + if reset_width > 0 { 2 + reset_width } else { 0 };
+                if let Some(bar) = width.checked_sub(fixed).filter(|room| *room >= least) {
+                    return Columns { bar: bar.min(BAR_MAX), text, ..columns };
+                }
+            }
+        }
+        Columns { label, bar: 0, text: 0, words: true, reset: Reset::Hidden }
+    }
+
     /// The panel rows for an inner `width`×`height`. Full layout (a header and one row per window, blank rows between
     /// providers when they fit) when it fits `height`, otherwise one compact row per provider (three rows).
     pub(super) fn lines(&self, width: usize, height: usize) -> Vec<Line<'static>> {
-        let full: Vec<Vec<Line<'static>>> = self.entries.iter().map(|e| e.full(width)).collect();
+        let columns = self.columns(width.saturating_sub(1));
+        let full: Vec<Vec<Line<'static>>> = self.entries.iter().map(|e| e.full(width, columns)).collect();
         let rows: usize = full.iter().map(Vec::len).sum();
         let gaps = full.len().saturating_sub(1);
         if rows + gaps <= height || rows <= height {
@@ -111,6 +154,36 @@ impl Quota {
             return out;
         }
         self.entries.iter().map(|e| e.compact(width)).collect()
+    }
+}
+
+/// How the reset time of a battery is written.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Reset {
+    /// `reinicia en 2h 05m`.
+    Words,
+    /// `↻ 2h 05m`.
+    Short,
+    Hidden,
+}
+
+/// The columns of a battery row: `label bar percent  reset`, the same for every battery of the panel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct Columns {
+    pub(super) label: usize,
+    /// Cells of the bar; 0 draws none.
+    pub(super) bar: usize,
+    /// Cells of the widest text: the percents are right-aligned in it.
+    pub(super) text: usize,
+    /// «N% restante» instead of «N%».
+    pub(super) words: bool,
+    pub(super) reset: Reset,
+}
+
+impl Columns {
+    /// Cells of the widest text and of the widest reset time among `batteries`, as these columns write them.
+    fn widths<'a>(&self, batteries: impl Iterator<Item = &'a Battery>) -> (usize, usize) {
+        batteries.fold((0, 0), |(text, reset), b| (text.max(cells(&b.text(self.words))), reset.max(b.reset(self.reset).map_or(0, |r| cells(&r)))))
     }
 }
 
@@ -140,8 +213,9 @@ impl Battery {
             Reading::Unreadable
         } else {
             let used = w.used_percent.clamp(0.0, 100.0);
-            let level = if used >= 90.0 { Level::High } else if used >= 70.0 { Level::Mid } else { Level::Ok };
-            let reset = w.resets_at.filter(|r| *r != 0 && *r > now_ms).map(|r| format!("reinicia en {}", fmt_in(r - now_ms)));
+            // What is left: under 10 % ruby, up to 30 % amber (S26); the unrounded value decides, like the desktop's.
+            let level = if used > 90.0 { Level::High } else if used >= 70.0 { Level::Mid } else { Level::Ok };
+            let reset = w.resets_at.filter(|r| *r != 0 && *r > now_ms).map(|r| fmt_in(r - now_ms));
             Reading::Used { used: js_round(used) as u8, level, reset }
         };
         Self { label: window_label(w), reading }
@@ -154,129 +228,141 @@ impl Battery {
         }
     }
 
-    /// «N% restante», «reiniciado» or «sin lectura».
-    fn text(&self) -> String {
+    /// «N% restante» (`words`) or «N%», «reiniciado» or «sin lectura».
+    fn text(&self, words: bool) -> String {
         match &self.reading {
-            Reading::Used { used, .. } => format!("{}% restante", 100 - used),
+            Reading::Used { used, .. } if words => format!("{}% restante", 100 - used),
+            Reading::Used { used, .. } => format!("{}%", 100 - used),
             Reading::Expired => "reiniciado".to_string(),
             Reading::Unreadable => SIN_LECTURA.to_string(),
         }
     }
 
-    fn reset(&self) -> Option<&str> {
-        match &self.reading {
-            Reading::Used { reset, .. } => reset.as_deref(),
-            _ => None,
+    /// The reset time as `form` writes it; `None` when the window has none ahead or the form hides it.
+    fn reset(&self, form: Reset) -> Option<String> {
+        let Reading::Used { reset: Some(time), .. } = &self.reading else { return None };
+        match form {
+            Reset::Words => Some(format!("reinicia en {time}")),
+            Reset::Short => Some(format!("↻ {time}")),
+            Reset::Hidden => None,
         }
     }
 
-    /// Cells of a `cells`-wide bar that are filled; `None` when the window has no number to draw a bar from.
+    /// Eighths of a `cells`-wide bar that are filled (any use shows at least one); `None` when the window has no number
+    /// to draw a bar from.
     fn filled(&self, cells: usize) -> Option<usize> {
         match &self.reading {
-            Reading::Used { used, .. } => Some((usize::from(*used) * cells + 50) / 100),
+            Reading::Used { used, .. } => Some(((usize::from(*used) * cells * 8 + 50) / 100).max(usize::from(*used > 0))),
             Reading::Expired => Some(0),
             Reading::Unreadable => None,
         }
     }
 
-    /// This battery as one row of at most `width` cells, its label held to `label_w` cells.
-    pub(super) fn row(&self, label_w: usize, width: usize) -> Row {
-        let label = pad(&clip(&self.label, label_w), label_w);
-        let (text, reset) = (self.text(), self.reset());
-        let fixed = cells(&label) + 1 + cells(&text);
-        let row = |bar: Option<usize>, reset: Option<&str>, text: String| Row {
-            label: label.clone(),
-            bar: bar.and_then(|c| self.filled(c).map(|f| (f, c))),
-            text,
-            reset: reset.map(str::to_string),
-            level: self.level(),
-        };
-        if self.filled(BAR_MAX).is_some() {
-            if let Some(reset) = reset {
-                if let Some(c) = (BAR_MIN..=BAR_MAX).rev().find(|c| fixed + 1 + c + 2 + 3 + cells(reset) <= width) {
-                    return row(Some(c), Some(reset), text);
-                }
-            }
-            if let Some(c) = (BAR_MIN..=BAR_MAX).rev().find(|c| fixed + 1 + c + 2 <= width) {
-                return row(Some(c), None, text);
-            }
+    /// This battery as one row of at most `width` cells, laid out in the panel's `columns`. Without a bar column the
+    /// text gives way: «restante» first, then it is cut with «…».
+    pub(super) fn row(&self, columns: Columns, width: usize) -> Row {
+        let label = pad(&clip(&self.label, columns.label), columns.label);
+        let level = self.level();
+        let bar = self.filled(columns.bar).filter(|_| columns.bar > 0).map(|eighths| (eighths, columns.bar));
+        let room = width.saturating_sub(cells(&label) + 1 + bar.map_or(0, |(_, c)| c + 1));
+        if room == 0 {
+            return Row { label: clip(&label, width), bar: None, indent: 0, text: String::new(), reset: None, level, percent: false };
         }
-        if fixed <= width {
-            return row(None, None, text);
-        }
-        match width.checked_sub(cells(&label) + 1).filter(|room| *room > 0) {
-            Some(room) => row(None, None, clip(&text, room)),
-            None => Row { label: clip(&label, width), bar: None, text: String::new(), reset: None, level: self.level() },
-        }
+        let text = [self.text(columns.words), self.text(false)].into_iter().find(|t| cells(t) <= room).unwrap_or_else(|| clip(&self.text(false), room));
+        let percent = matches!(self.reading, Reading::Used { .. });
+        // Percents end in the same column; the words («reiniciado», «sin lectura») start in it.
+        let indent = if percent { columns.text.saturating_sub(cells(&text)).min(room - cells(&text)) } else { 0 };
+        let left = width - room + indent + cells(&text);
+        let reset = self.reset(columns.reset).filter(|r| left + 2 + cells(r) <= width).map(|r| (width - left - cells(&r), r));
+        Row { label, bar, indent, text, reset, level, percent }
     }
 
-    /// The compact unit `label ▕bar▏ NN%` with a `c`-cell bar.
-    fn unit(&self, c: usize, brand: Color) -> Vec<Span<'static>> {
+    /// The compact unit `label bar NN%` with a `c`-cell bar.
+    fn unit(&self, c: usize) -> Vec<Span<'static>> {
+        let label = Style::new().fg(theme::NEUTRAL);
         let short = match &self.reading {
-            Reading::Used { used, .. } => format!("{}%", 100 - used),
+            Reading::Used { .. } => self.text(false),
             Reading::Expired => "—".to_string(),
-            Reading::Unreadable => return vec![Span::styled(self.label.clone(), Style::new().fg(Color::Gray)), Span::raw(format!(" {SIN_LECTURA}"))],
+            Reading::Unreadable => return vec![Span::styled(self.label.clone(), label), Span::styled(format!(" {SIN_LECTURA}"), Style::new().fg(theme::MUTED))],
         };
-        let mut spans = vec![Span::styled(format!("{} ", self.label), Style::new().fg(Color::Gray))];
-        spans.extend(bar_spans(self.filled(c).unwrap_or(0), c, self.level(), brand));
+        let mut spans = vec![Span::styled(format!("{} ", self.label), label)];
+        spans.extend(bar_spans(self.filled(c).unwrap_or(0), c, self.level()));
         spans.push(Span::styled(format!(" {short}"), level_style(self.level())));
         spans
     }
 }
 
-/// One battery row, fitted: `label ▕bar▏ text · reset`.
+/// One battery row, fitted: `label bar text  reset`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Row {
     label: String,
-    /// Filled and total cells of the bar.
+    /// Filled eighths and total cells of the bar.
     bar: Option<(usize, usize)>,
+    /// Spaces before the text, so the percents of the panel end in one column.
+    indent: usize,
     text: String,
-    reset: Option<String>,
+    /// The reset time and the spaces that push it to the right edge.
+    reset: Option<(usize, String)>,
     level: Level,
+    /// The text is a percent: it wears the level's colour.
+    percent: bool,
 }
 
 impl Row {
+    /// The row without its alignment spaces, the bar between `▕` `▏` with `░` for the track:
+    /// `5h ▕████▌░░░░░▏ 55% restante · reinicia en 2h 05m`.
     #[cfg(test)]
     pub(super) fn plain(&self) -> String {
         let mut out = self.label.clone();
-        if let Some((filled, cells)) = self.bar {
-            out.push_str(&format!(" ▕{}{}▏", "█".repeat(filled), "░".repeat(cells - filled)));
+        if let Some((eighths, cells)) = self.bar {
+            let (full, part) = (eighths / 8, eighths % 8);
+            let tip = if part > 0 { EIGHTHS[part - 1] } else { "" };
+            out.push_str(&format!(" ▕{}{tip}{}▏", "█".repeat(full), "░".repeat(cells - full - usize::from(part > 0))));
         }
         if !self.text.is_empty() {
             out.push(' ');
             out.push_str(&self.text);
         }
-        if let Some(reset) = &self.reset {
+        if let Some((_, reset)) = &self.reset {
             out.push_str(&format!(" · {reset}"));
         }
         out
     }
 
-    fn spans(&self, brand: Color) -> Vec<Span<'static>> {
-        let mut spans = vec![Span::styled(self.label.clone(), Style::new().fg(Color::Gray))];
-        if let Some((filled, cells)) = self.bar {
+    fn spans(&self) -> Vec<Span<'static>> {
+        let muted = Style::new().fg(theme::MUTED);
+        let mut spans = vec![Span::styled(self.label.clone(), Style::new().fg(theme::NEUTRAL))];
+        if let Some((eighths, cells)) = self.bar {
             spans.push(Span::raw(" "));
-            spans.extend(bar_spans(filled, cells, self.level, brand));
+            spans.extend(bar_spans(eighths, cells, self.level));
         }
         if !self.text.is_empty() {
-            spans.push(Span::styled(format!(" {}", self.text), level_style(self.level)));
+            spans.push(Span::raw(" ".repeat(1 + self.indent)));
+            match self.text.split_once(' ').filter(|_| self.percent) {
+                Some((number, word)) => {
+                    spans.push(Span::styled(number.to_owned(), level_style(self.level)));
+                    spans.push(Span::styled(format!(" {word}"), muted));
+                }
+                None if self.percent => spans.push(Span::styled(self.text.clone(), level_style(self.level))),
+                None => spans.push(Span::styled(self.text.clone(), muted)),
+            }
         }
-        if let Some(reset) = &self.reset {
-            spans.push(Span::styled(format!(" · {reset}"), Style::new().fg(theme::TIME)));
+        if let Some((gap, reset)) = &self.reset {
+            spans.push(Span::raw(" ".repeat(*gap)));
+            spans.push(Span::styled(reset.clone(), muted));
         }
         spans
     }
 }
 
 impl Entry {
-    fn brand(&self) -> Color {
-        theme::identity(self.id).color
-    }
-
+    /// The provider's badge: its icon and name in the brand colour and, when it has one, the plan in a neutral pill.
     fn title(&self) -> Vec<Span<'static>> {
-        let mut spans = vec![Span::styled(format!("{} {}", theme::identity(self.id).icon, self.name), Style::new().fg(self.brand()).add_modifier(Modifier::BOLD))];
+        let who = theme::identity(self.id);
+        let mut spans = vec![Span::styled(format!("{} {}", who.icon, self.name), Style::new().fg(who.color).add_modifier(Modifier::BOLD))];
         if let Some(plan) = &self.plan {
-            spans.push(Span::styled(format!(" · {plan}"), Style::new().fg(theme::TIME)));
+            spans.push(Span::raw(" "));
+            spans.push(Span::styled(format!(" {plan} "), Style::new().fg(theme::NEUTRAL).bg(theme::PILL_BG)));
         }
         spans
     }
@@ -288,20 +374,19 @@ impl Entry {
     }
 
     /// Header and one row per window (or per «sin lectura» line), each indented by one cell.
-    fn full(&self, width: usize) -> Vec<Line<'static>> {
+    fn full(&self, width: usize, columns: Columns) -> Vec<Line<'static>> {
         let mut lines = vec![clip_line(self.title(), width)];
         match &self.body {
             Body::Windows(batteries) => {
-                let label_w = batteries.iter().map(|b| cells(&b.label)).max().unwrap_or(0).min(LABEL_MAX);
                 for b in batteries {
                     let mut spans = vec![Span::raw(" ")];
-                    spans.extend(b.row(label_w, width.saturating_sub(1)).spans(self.brand()));
+                    spans.extend(b.row(columns, width.saturating_sub(1)).spans());
                     lines.push(Line::from(spans));
                 }
             }
             Body::Missing { reason } => {
                 for text in Self::missing(reason) {
-                    lines.push(Line::styled(format!(" {}", clip(&text, width.saturating_sub(1))), Style::new().add_modifier(Modifier::DIM)));
+                    lines.push(Line::styled(format!(" {}", clip(&text, width.saturating_sub(1))), Style::new().fg(theme::MUTED)));
                 }
             }
         }
@@ -317,19 +402,19 @@ impl Entry {
             Body::Missing { reason } => {
                 let mut spans = head;
                 let tail = reason.as_ref().map(|r| format!(" ({r})")).unwrap_or_default();
-                spans.push(Span::styled(format!(" {SIN_LECTURA}{tail}"), Style::new().add_modifier(Modifier::DIM)));
+                spans.push(Span::styled(format!(" {SIN_LECTURA}{tail}"), Style::new().fg(theme::MUTED)));
                 return clip_line(spans, width);
             }
         };
         for keep in (1..=batteries.len()).rev() {
-            for c in (BAR_MIN..=BAR_MAX).rev() {
+            for c in (COMPACT_BAR_MIN..=COMPACT_BAR_MAX).rev() {
                 let mut spans = head.clone();
                 for (i, b) in batteries[..keep].iter().enumerate() {
                     spans.push(Span::raw(if i == 0 { " " } else { "  " }));
-                    spans.extend(b.unit(c, self.brand()));
+                    spans.extend(b.unit(c));
                 }
                 if keep < batteries.len() {
-                    spans.push(Span::styled(format!(" {ELLIPSIS}"), Style::new().fg(theme::TIME)));
+                    spans.push(Span::styled(format!(" {ELLIPSIS}"), Style::new().fg(theme::MUTED)));
                 }
                 if fits(&spans) {
                     return Line::from(spans);
@@ -338,35 +423,41 @@ impl Entry {
         }
         let mut spans = head;
         spans.push(Span::raw(" "));
-        spans.extend(batteries[0].unit(BAR_MIN, self.brand()));
+        spans.extend(batteries[0].unit(COMPACT_BAR_MIN));
         clip_line(spans, width)
     }
 }
 
-fn level_style(level: Level) -> Style {
-    match level {
-        Level::Ok => Style::new(),
-        Level::Mid => Style::new().fg(theme::AMBER),
-        Level::High => Style::new().fg(theme::RED).add_modifier(Modifier::BOLD),
+impl Level {
+    /// Emerald while more than 30 % is left, amber down to 10 %, ruby below.
+    pub(super) fn color(self) -> Color {
+        match self {
+            Level::Ok => theme::EMERALD,
+            Level::Mid => theme::AMBER,
+            Level::High => theme::RUBY,
+        }
     }
 }
 
-/// `▕████░░░░░░▏`: the fill in the level's colour (the brand's while it is fine), the rest and the caps in the border colour.
-fn bar_spans(filled: usize, cells: usize, level: Level, brand: Color) -> Vec<Span<'static>> {
-    let fill = match level {
-        Level::Ok => brand,
-        Level::Mid => theme::AMBER,
-        Level::High => theme::RED,
-    };
-    let edge = Style::new().fg(theme::BORDER);
-    let mut spans = vec![Span::styled("▕", edge)];
-    if filled > 0 {
-        spans.push(Span::styled("█".repeat(filled), Style::new().fg(fill)));
+fn level_style(level: Level) -> Style {
+    Style::new().fg(level.color()).add_modifier(Modifier::BOLD)
+}
+
+/// A bar of `cells` cells with `eighths` eighths filled, over the track: full blocks, then one partial block. The fill
+/// wears the level's colour, deepening towards the start, so its tip is always the brightest cell.
+fn bar_spans(eighths: usize, cells: usize, level: Level) -> Vec<Span<'static>> {
+    let (full, part) = (eighths / 8, eighths % 8);
+    let lit = full + usize::from(part > 0);
+    let bright = level.color();
+    let deep = theme::mix(bright, theme::CANVAS, 0.45);
+    let tone = |i: usize| Style::new().fg(theme::mix(deep, bright, (i + 1) as f32 / lit.max(1) as f32)).bg(theme::TRACK);
+    let mut spans: Vec<Span<'static>> = (0..full).map(|i| Span::styled("█", tone(i))).collect();
+    if part > 0 {
+        spans.push(Span::styled(EIGHTHS[part - 1], tone(full)));
     }
-    if cells > filled {
-        spans.push(Span::styled("░".repeat(cells - filled), edge));
+    if cells > lit {
+        spans.push(Span::styled(" ".repeat(cells - lit), Style::new().bg(theme::TRACK)));
     }
-    spans.push(Span::styled("▏", edge));
     spans
 }
 

@@ -87,3 +87,94 @@ fn the_test_segments_are_one_plain_summary_per_provider() {
     assert_eq!(model.segments, ["Claude 5h 58% restante · Sem 88% restante", "Codex sin lectura", "Antigravity sin lectura"]);
     assert_eq!(hud_model(WORD, &[], None, NOW).segments[0], "Claude sin lectura (Esperando la línea de estado)");
 }
+
+// ---------- the telemetry bar (S26) ----------
+
+fn text(line: &Line) -> String {
+    line.spans.iter().map(|s| s.content.as_ref()).collect()
+}
+
+#[test]
+fn only_the_known_connected_word_is_live_and_an_unknown_word_is_never_painted_as_a_state() {
+    // The words are the fixed tables of `observer` (the desktop badge's); a detail after ` · ` does not change the signal.
+    let table = [
+        ("Observador conectado", Signal::Live, "● LIVE", theme::EMERALD),
+        ("Historial incompleto · pérdida de retención", Signal::Partial, "◐ PARCIAL", theme::AMBER),
+        ("Observador ocupado", Signal::Busy, "◐ OCUPADO", theme::AMBER),
+        ("Conectando…", Signal::Connecting, "◌ CONECTANDO", theme::CYAN),
+        ("Captura local (sin observador) · Motivo: desconocido", Signal::Local, "◆ LOCAL", theme::AMBER),
+        ("Sin observador", Signal::Offline, "✕ OFFLINE", theme::RUBY),
+        ("Conexión rechazada", Signal::Offline, "✕ OFFLINE", theme::RUBY),
+        ("Conexión perdida", Signal::Offline, "✕ OFFLINE", theme::RUBY),
+        ("Error del observador", Signal::Offline, "✕ OFFLINE", theme::RUBY),
+        ("Observación detenida", Signal::Offline, "✕ OFFLINE", theme::RUBY),
+        ("Observación caída", Signal::Offline, "✕ OFFLINE", theme::RUBY),
+        ("Estado desconocido", Signal::Other, "◇ ESTADO", theme::NEUTRAL),
+        ("observador conectado", Signal::Other, "◇ ESTADO", theme::NEUTRAL),
+        ("Observador conectado a medias", Signal::Other, "◇ ESTADO", theme::NEUTRAL),
+        ("", Signal::Other, "◇ ESTADO", theme::NEUTRAL),
+    ];
+    for (word, signal, label, accent) in table {
+        assert_eq!(Signal::of(word), signal, "{word:?}");
+        assert_eq!(signal.pill(), (label, accent), "{word:?}");
+    }
+    assert_eq!(Signal::None.pill(), ("○ SIN SEÑAL", theme::NEUTRAL));
+}
+
+#[test]
+fn the_bar_shows_the_observers_own_word_beside_its_pill_and_sin_lectura_without_a_model() {
+    let live = bar(Some(&hud_model(WORD, &[], None, NOW)), Stats::default(), 200);
+    assert!(text(&live).starts_with(" ✦ AETHER │  ● LIVE  Observador conectado"), "{:?}", text(&live));
+    let lost = bar(Some(&hud_model("Sin observador · Motivo: desconocido", &[], None, NOW)), Stats::default(), 200);
+    assert!(text(&lost).starts_with(" ✦ AETHER │  ✕ OFFLINE  Sin observador · Motivo: desconocido"), "{:?}", text(&lost));
+    let none = bar(None, Stats::default(), 200);
+    assert!(text(&none).starts_with(" ✦ AETHER │  ○ SIN SEÑAL  sin lectura"), "{:?}", text(&none));
+}
+
+#[test]
+fn the_counters_are_the_radars_and_are_absent_without_sessions() {
+    let model = hud_model(WORD, &[], None, NOW);
+    let none = text(&bar(Some(&model), Stats::default(), 200));
+    assert!(!none.contains("activo") && !none.contains("reposo"), "{none:?}");
+    let one = text(&bar(Some(&model), Stats { active: 1, resting: 0 }, 200));
+    assert!(one.contains("● 1 activo  ○ 0 en reposo"), "{one:?}");
+    let many = bar(Some(&model), Stats { active: 3, resting: 2 }, 200);
+    assert!(text(&many).contains("● 3 activos  ○ 2 en reposo"), "{:?}", text(&many));
+    let active = many.spans.iter().find(|s| s.content.contains("activos")).unwrap();
+    assert_eq!(active.style.fg, Some(theme::EMERALD));
+    // Nothing active: the counter is quiet, not emerald.
+    let idle = bar(Some(&model), Stats { active: 0, resting: 2 }, 200);
+    assert_eq!(idle.spans.iter().find(|s| s.content.contains("activos")).unwrap().style.fg, Some(theme::MUTED));
+}
+
+#[test]
+fn the_version_sits_at_the_right_edge_and_what_does_not_fit_goes_version_first_then_the_counters() {
+    let model = hud_model(WORD, &[], None, NOW);
+    let stats = Stats { active: 3, resting: 2 };
+    let version = concat!("v", env!("CARGO_PKG_VERSION"));
+    let full = bar(Some(&model), stats, 120);
+    assert_eq!(full.width(), 120, "the version is pushed to the right edge");
+    assert!(text(&full).ends_with(&format!("{version} ")), "{:?}", text(&full));
+    // The left part alone, with the counters: no room for the version beside it.
+    let left = text(&bar(Some(&model), stats, 200)).split("   ").next().unwrap().chars().count();
+    let tight = text(&bar(Some(&model), stats, left + 3));
+    assert!(tight.contains("3 activos") && !tight.contains(version), "{tight:?}");
+    // Narrower still: the counters go, the status stays.
+    let narrow = text(&bar(Some(&model), stats, 50));
+    assert!(narrow.contains("● LIVE") && narrow.contains(WORD) && !narrow.contains("activos"), "{narrow:?}");
+    // Any width is safe; the status itself is never dropped (the terminal cuts what does not fit).
+    for width in 0..160 {
+        assert!(text(&bar(Some(&model), stats, width)).contains("● LIVE"), "{width}");
+    }
+}
+
+#[test]
+fn a_stale_build_adds_its_restart_hint_in_bold_amber_after_the_word() {
+    let stale = hud_model(WORD, &[], None, NOW).with_build(Some(&facts(Some("old"))), "own");
+    let line = bar(Some(&stale), Stats::default(), 200);
+    let hint = line.spans.iter().find(|s| s.content.contains(STALE_BUILD)).expect("the hint");
+    assert_eq!(hint.style, Style::new().fg(theme::AMBER).add_modifier(Modifier::BOLD));
+    assert!(text(&line).contains(&format!("Observador conectado │ ⚠ {STALE_BUILD}")), "{:?}", text(&line));
+    let same = hud_model(WORD, &[], None, NOW).with_build(Some(&facts(Some("own"))), "own");
+    assert!(!text(&bar(Some(&same), Stats::default(), 200)).contains('⚠'));
+}

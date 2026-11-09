@@ -1,7 +1,7 @@
 use super::*;
 use crate::model::Agent;
 use crate::usage::{ClaudeUsageState, ClaudeUsageStatus, OauthState, OauthStatus, PlanUsage, UsageWindow};
-use ratatui::style::Color;
+use ratatui::style::{Color, Modifier, Style};
 
 const NOW: u64 = 10_000_000;
 const MIN: u64 = 60_000;
@@ -33,11 +33,12 @@ fn batteries<'a>(q: &'a Quota, id: &str) -> &'a [Battery] {
     batteries
 }
 
-/// The batteries of a provider as plain rows at a generous width.
+/// The batteries of a provider as plain rows with a 10-cell bar and every word, at a generous width.
 fn rows_of(q: &Quota, id: &str) -> Vec<String> {
     let b = batteries(q, id);
     let lw = b.iter().map(|b| b.label.chars().count()).max().unwrap();
-    b.iter().map(|b| b.row(lw, 200).plain()).collect()
+    let columns = Columns { label: lw, bar: 10, text: 0, words: true, reset: Reset::Words };
+    b.iter().map(|b| b.row(columns, 200).plain()).collect()
 }
 
 const WAITING: &str = "Esperando la línea de estado";
@@ -142,7 +143,7 @@ fn claude_windows_are_batteries_with_remaining_percent_and_the_desktop_reset_for
     // The bar fills with what is USED (ui/app.js:1280-1286); the text says what is left (:1287, :1295).
     assert_eq!(
         rows_of(&model(&usage, None), "claude"),
-        ["5h  ▕████░░░░░░▏ 58% restante · reinicia en 2h 05m", "Sem ▕█░░░░░░░░░▏ 87% restante · reinicia en 3d 4h"]
+        ["5h  ▕████▎░░░░░▏ 58% restante · reinicia en 2h 05m", "Sem ▕█▎░░░░░░░░▏ 87% restante · reinicia en 3d 4h"]
     );
 }
 
@@ -151,22 +152,28 @@ fn the_panel_draws_the_icon_name_and_one_row_per_window() {
     let usage = [plan(Agent::Claude, vec![window("5 hours", Some(300), 50.0, None)]), plan(Agent::Codex, vec![window("5 hours", Some(300), 10.0, None)])];
     let rows = text(&model(&usage, None), 60, 20);
     assert_eq!(rows[0], "✳ Claude");
-    assert_eq!(rows[1], " 5h ▕█████░░░░░▏ 50% restante");
+    // A 16-cell bar over its track (the track is background only), then the text.
+    assert_eq!(rows[1], format!(" 5h ████████{} 50% restante", " ".repeat(8)));
     assert_eq!(rows[2], "");
     assert_eq!(rows[3], "⬡ Codex");
-    assert_eq!(rows[4], " 5h ▕█░░░░░░░░░▏ 90% restante");
+    assert_eq!(rows[4], format!(" 5h █▋{} 90% restante", " ".repeat(14)));
 }
 
 #[test]
 fn the_plan_name_follows_the_provider_name() {
     let mut u = plan(Agent::Claude, vec![window("5 hours", Some(300), 50.0, None)]);
     u.plan = Some("Max".into());
-    assert_eq!(text(&model(&[u], None), 40, 20)[0], "✳ Claude · Max");
+    let lines = model(&[u], None).lines(40, 20);
+    assert_eq!(lines[0].to_string(), "✳ Claude  Max ");
+    // The plan is a neutral pill beside the name.
+    let pill = lines[0].spans.last().unwrap();
+    assert_eq!((pill.content.as_ref(), pill.style.bg), (" Max ", Some(theme::PILL_BG)));
 }
 
 #[test]
-fn percent_is_clamped_and_the_fill_rounds_the_rounded_percent_to_the_cells() {
-    // ui/app.js:1280 clamps 0..100 and :1287 rounds like Math.round (halves up).
+fn percent_is_clamped_and_the_fill_moves_in_eighths_of_a_cell() {
+    // ui/app.js:1280 clamps 0..100 and :1287 rounds like Math.round (halves up); the bar shows that rounded percent
+    // in eighths of a cell (S26), so a 10-cell bar has 80 steps and any use at all lights at least one eighth.
     let one = |used: f64| {
         let usage = [plan(Agent::Codex, vec![window("5 hours", Some(300), used, None)])];
         rows_of(&model(&usage, None), "codex").remove(0)
@@ -175,16 +182,19 @@ fn percent_is_clamped_and_the_fill_rounds_the_rounded_percent_to_the_cells() {
     assert_eq!(one(-5.0), "5h ▕░░░░░░░░░░▏ 100% restante");
     assert_eq!(one(100.0), "5h ▕██████████▏ 0% restante");
     assert_eq!(one(0.0), "5h ▕░░░░░░░░░░▏ 100% restante");
-    assert_eq!(one(4.0), "5h ▕░░░░░░░░░░▏ 96% restante");
-    assert_eq!(one(5.0), "5h ▕█░░░░░░░░░▏ 95% restante");
-    assert_eq!(one(94.0), "5h ▕█████████░▏ 6% restante");
-    assert_eq!(one(95.0), "5h ▕██████████▏ 5% restante");
-    assert_eq!(one(12.5), "5h ▕█░░░░░░░░░▏ 87% restante");
+    assert_eq!(one(1.0), "5h ▕▏░░░░░░░░░▏ 99% restante");
+    assert_eq!(one(4.0), "5h ▕▍░░░░░░░░░▏ 96% restante");
+    assert_eq!(one(5.0), "5h ▕▌░░░░░░░░░▏ 95% restante");
+    assert_eq!(one(50.0), "5h ▕█████░░░░░▏ 50% restante");
+    assert_eq!(one(94.0), "5h ▕█████████▍▏ 6% restante");
+    assert_eq!(one(95.0), "5h ▕█████████▌▏ 5% restante");
+    assert_eq!(one(12.5), "5h ▕█▎░░░░░░░░▏ 87% restante");
 }
 
 #[test]
-fn colour_thresholds_are_the_apps_70_and_90() {
-    // ui/app.js:1282: pct >= 90 high, >= 70 mid, else ok.
+fn the_level_follows_what_is_left_above_30_down_to_10_and_below() {
+    // S26: emerald above 30 % left, amber from 30 % down to 10 %, ruby below 10 %. These are the 70/90 % used of the
+    // desktop (ui/app.js:1282) except at exactly 10 % left, which is still amber here.
     let level = |used: f64| {
         let usage = [plan(Agent::Codex, vec![window("5 hours", Some(300), used, None)])];
         batteries(&model(&usage, None), "codex")[0].level()
@@ -193,21 +203,29 @@ fn colour_thresholds_are_the_apps_70_and_90() {
     assert_eq!(level(69.9), Level::Ok);
     assert_eq!(level(70.0), Level::Mid);
     assert_eq!(level(89.9), Level::Mid);
-    assert_eq!(level(90.0), Level::High);
+    assert_eq!(level(90.0), Level::Mid);
+    assert_eq!(level(90.1), Level::High);
     assert_eq!(level(250.0), Level::High);
+    assert_eq!([Level::Ok.color(), Level::Mid.color(), Level::High.color()], [theme::EMERALD, theme::AMBER, theme::RUBY]);
 }
 
-fn fill_colour(q: &Quota, row: usize) -> Color {
+/// The colours of the lit cells of the bar on `row`, start to tip.
+fn fill_colours(q: &Quota, row: usize) -> Vec<Color> {
     let lines = q.lines(60, 20);
-    lines[row].spans.iter().find(|s| s.content.contains('█')).unwrap().style.fg.unwrap()
+    lines[row].spans.iter().filter(|s| s.style.bg == Some(theme::TRACK) && !s.content.trim().is_empty()).map(|s| s.style.fg.unwrap()).collect()
 }
 
 #[test]
-fn the_fill_wears_the_brand_colour_then_amber_then_red() {
+fn the_fill_is_emerald_then_amber_then_ruby_and_deepens_towards_its_start() {
     let at = |used: f64| model(&[plan(Agent::Claude, vec![window("5 hours", Some(300), used, None)])], None);
-    assert_eq!(fill_colour(&at(20.0), 1), theme::identity("claude").color);
-    assert_eq!(fill_colour(&at(75.0), 1), theme::AMBER);
-    assert_eq!(fill_colour(&at(95.0), 1), theme::RED);
+    for (used, colour) in [(20.0, theme::EMERALD), (75.0, theme::AMBER), (95.0, theme::RUBY)] {
+        let cells = fill_colours(&at(used), 1);
+        assert_eq!(cells.last(), Some(&colour), "the tip of the fill at {used} % used");
+        assert!(cells.len() > 1 && cells[0] != colour, "the start is a deeper tone at {used} % used: {cells:?}");
+    }
+    // The percent wears the same hue, bold.
+    let percent = at(95.0).lines(60, 20)[1].spans.iter().find(|s| s.content.as_ref() == "5%").unwrap().style;
+    assert_eq!(percent, Style::new().fg(theme::RUBY).add_modifier(Modifier::BOLD));
     // The title wears the brand colour of its provider.
     assert_eq!(at(20.0).lines(60, 20)[0].spans[0].style.fg, Some(theme::identity("claude").color));
 }
@@ -226,7 +244,7 @@ fn an_expired_window_reads_reiniciado_with_an_empty_bar_and_no_reset() {
 #[test]
 fn a_window_without_a_reset_time_shows_no_reset_text() {
     let usage = [plan(Agent::Claude, vec![window("5 hours", Some(300), 7.0, None)])];
-    assert_eq!(rows_of(&model(&usage, None), "claude")[0], "5h ▕█░░░░░░░░░▏ 93% restante");
+    assert_eq!(rows_of(&model(&usage, None), "claude")[0], "5h ▕▊░░░░░░░░░▏ 93% restante");
 }
 
 #[test]
@@ -285,23 +303,67 @@ fn the_model_changes_only_when_what_it_shows_changes() {
 // ---------- narrow panels ----------
 
 #[test]
-fn a_battery_shrinks_first_then_drops_the_reset_text_and_never_wraps() {
+fn a_battery_keeps_a_good_bar_by_shortening_its_words_and_never_wraps() {
     let usage = [plan(Agent::Claude, vec![window("5 hours", Some(300), 42.4, Some(125 * MIN))])];
     let q = model(&usage, None);
     let b = &batteries(&q, "claude")[0];
-    let at = |w: usize| b.row(2, w).plain();
-    assert_eq!(at(49), "5h ▕████░░░░░░▏ 58% restante · reinicia en 2h 05m");
-    assert_eq!(at(45), "5h ▕███░░░▏ 58% restante · reinicia en 2h 05m");
-    assert_eq!(at(42), "5h ▕█░░▏ 58% restante · reinicia en 2h 05m");
-    // Below the smallest battery with its reset the reset goes and the battery grows back.
-    assert_eq!(at(41), "5h ▕████░░░░░░▏ 58% restante");
-    assert_eq!(at(28), "5h ▕████░░░░░░▏ 58% restante");
-    assert_eq!(at(27), "5h ▕████░░░░░▏ 58% restante");
-    assert_eq!(at(21), "5h ▕█░░▏ 58% restante");
-    // Without room for a battery only the label and the text stay; then the text is cut.
-    assert_eq!(at(20), "5h 58% restante");
-    assert_eq!(at(15), "5h 58% restante");
-    assert_eq!(at(14), "5h 58% restan…");
+    let at = |w: usize| b.row(q.columns(w), w).plain();
+    // Every word and a bar of up to 16 cells, down to 8.
+    assert_eq!(at(52), "5h ▕██████▊░░░░░░░░░▏ 58% restante · reinicia en 2h 05m");
+    assert_eq!(at(44), "5h ▕███▍░░░░▏ 58% restante · reinicia en 2h 05m");
+    // Then the reset time shortens and the bar grows back.
+    assert_eq!(at(43), "5h ▕██████▊░░░░░░░░░▏ 58% restante · ↻ 2h 05m");
+    assert_eq!(at(34), "5h ▕███▍░░░░▏ 58% restante · ↻ 2h 05m");
+    // Then «restante» goes.
+    assert_eq!(at(33), "5h ▕██████▊░░░░░░░░░▏ 58% · ↻ 2h 05m");
+    assert_eq!(at(25), "5h ▕███▍░░░░▏ 58% · ↻ 2h 05m");
+    // Then the reset time: the words come back while they leave 8 cells of bar.
+    assert_eq!(at(24), "5h ▕███▍░░░░▏ 58% restante");
+    assert_eq!(at(23), "5h ▕██████▊░░░░░░░░░▏ 58%");
+    assert_eq!(at(15), "5h ▕███▍░░░░▏ 58%");
+    // Under 8 cells the bar shrinks down to 4.
+    assert_eq!(at(14), "5h ▕███░░░░▏ 58%");
+    assert_eq!(at(11), "5h ▕█▋░░▏ 58%");
+    // Without room for a bar only the label and the percent stay; then the percent is cut.
+    assert_eq!(at(10), "5h 58%");
+    assert_eq!(at(6), "5h 58%");
+    assert_eq!(at(5), "5h 5…");
+}
+
+/// The column where the text `needle` ends in `line`.
+fn end_of(line: &Line, needle: &str) -> usize {
+    let text = line.to_string();
+    let at = text.find(needle).unwrap_or_else(|| panic!("{needle:?} not in {text:?}"));
+    Line::from(&text[..at]).width() + Line::from(needle).width()
+}
+
+#[test]
+fn every_battery_shares_its_columns_and_the_reset_time_ends_at_the_right_edge() {
+    // S26: «Tabular numbers y etiquetas con alineaciones perfectas», «tiempo restante … alineada en columna derecha».
+    let usage = [
+        plan(Agent::Claude, vec![window("5 hours", Some(300), 42.4, Some(125 * MIN)), window("Weekly", Some(10_080), 95.0, Some(5_000 * MIN))]),
+        plan(Agent::Codex, vec![window("5 hours", Some(300), 0.0, Some(42 * MIN))]),
+    ];
+    let lines = model(&usage, None).lines(60, 20);
+    let rows: Vec<&Line> = lines.iter().filter(|l| l.to_string().contains('%')).collect();
+    assert_eq!(rows.len(), 3);
+    // The bars start in one column and have one width.
+    let bars: Vec<(usize, usize)> = rows
+        .iter()
+        .map(|l| {
+            let before: usize = l.spans.iter().take_while(|s| s.style.bg != Some(theme::TRACK)).map(Span::width).sum();
+            (before, l.spans.iter().filter(|s| s.style.bg == Some(theme::TRACK)).map(Span::width).sum())
+        })
+        .collect();
+    assert!(bars.iter().all(|b| *b == bars[0]) && bars[0].1 >= 8, "{bars:?}");
+    // The percents end in one column: 58%, 5% and 100% are right-aligned.
+    let ends: Vec<usize> = [("58%", 0), (" 5%", 1), ("100%", 2)].iter().map(|(n, i)| end_of(rows[*i], n)).collect();
+    assert!(ends.iter().all(|e| *e == ends[0]), "{ends:?}");
+    // Every reset time ends at the right edge of the panel.
+    for (row, reset) in rows.iter().zip(["reinicia en 2h 05m", "reinicia en 3d 11h", "reinicia en 42m"]) {
+        assert_eq!(end_of(row, reset), 60, "{row}");
+        assert_eq!(row.width(), 60);
+    }
 }
 
 #[test]
@@ -334,8 +396,8 @@ fn a_short_band_gets_one_row_per_provider_with_every_window() {
     assert_eq!(
         rows,
         [
-            "✳ Claude 5h ▕████░░░░░░▏ 58%  Sem ▕█░░░░░░░░░▏ 88%",
-            "⬡ Codex 5h ▕████████░░▏ 20%",
+            "✳ Claude 5h ████▎      58%  Sem █▎         88%",
+            "⬡ Codex 5h ████████   20%",
             "✦ Antigravity sin lectura",
         ]
     );
@@ -346,10 +408,10 @@ fn a_compact_row_shrinks_its_bars_then_drops_whole_windows_with_an_ellipsis() {
     let usage = [plan(Agent::Claude, vec![window("5 hours", Some(300), 42.0, None), window("Weekly", Some(10_080), 12.0, None)])];
     let q = model(&usage, None);
     let row = |w: usize| text(&q, w, 3)[0].clone();
-    assert_eq!(row(50), "✳ Claude 5h ▕████░░░░░░▏ 58%  Sem ▕█░░░░░░░░░▏ 88%");
-    assert_eq!(row(41), "✳ Claude 5h ▕██░░░▏ 58%  Sem ▕█░░░░▏ 88%");
-    assert_eq!(row(36), "✳ Claude 5h ▕█░░▏ 58%  Sem ▕░░░▏ 88%");
-    assert_eq!(row(35), "✳ Claude 5h ▕████░░░░░░▏ 58% …");
+    assert_eq!(row(46), "✳ Claude 5h ████▎      58%  Sem █▎         88%");
+    assert_eq!(row(37), "✳ Claude 5h ██▏   58%  Sem ▋     88%");
+    assert_eq!(row(32), "✳ Claude 5h █▎  58%  Sem ▍   88%");
+    assert_eq!(row(31), "✳ Claude 5h ████▎      58% …");
 }
 
 // ---------- properties (S13) ----------
@@ -438,8 +500,10 @@ fn a_provider_without_windows_never_gets_a_bar_and_every_number_comes_from_the_i
         }
         for entry in &q.entries {
             if let Body::Missing { .. } = entry.body {
-                let rows = text(&Quota { entries: vec![entry.clone()] }, 60, 10).join("\n");
-                assert!(rows.contains("sin lectura") && !rows.contains('█') && !rows.contains('░') && !rows.contains('▕'), "{rows}");
+                let lines = Quota { entries: vec![entry.clone()] }.lines(60, 10);
+                let rows = lines.iter().map(Line::to_string).collect::<Vec<_>>().join("\n");
+                let bar = lines.iter().flat_map(|l| &l.spans).any(|s| s.style.bg == Some(theme::TRACK));
+                assert!(rows.contains("sin lectura") && !bar && !rows.contains('█'), "{rows}");
             }
         }
     }
