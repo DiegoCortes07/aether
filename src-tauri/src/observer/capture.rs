@@ -51,6 +51,14 @@ pub(crate) struct Capture {
 /// No stores, provider detection, quota preparation or UI state are created here.
 /// The collector's exact bind error is propagated before any producer below starts.
 pub(crate) fn start(input: Inputs, callbacks: Callbacks) -> Result<Capture, String> {
+    start_with_feed(input, callbacks, None)
+}
+
+/// `feed_sources: None` keeps the default feed (user roots and the OpenCode CLI store), as the
+/// desktop uses; `Some` replaces it, so a headless host can keep the feed on injected local roots.
+pub(crate) fn start_with_feed(
+    input: Inputs, callbacks: Callbacks, feed_sources: Option<agent_feed::worker::NativeSources>,
+) -> Result<Capture, String> {
     let Inputs { addr, roots, offline, sink, usage, capture_text, origin, memory, ticker,
         #[cfg(test)] on_start,
     } = input;
@@ -76,7 +84,13 @@ pub(crate) fn start(input: Inputs, callbacks: Callbacks) -> Result<Capture, Stri
         native.handles.push(agy_usage::spawn(usage.clone()));
     }
     // Same low-priority feed and Memory; never a second evidence store.
-    if let Some(m) = memory { native.feed = Some(agent_feed::worker::spawn(m)); }
+    if let Some(m) = memory {
+        native.feed = Some(match feed_sources {
+            None => agent_feed::worker::spawn(m),
+            Some(sources) => agent_feed::worker::spawn_with(
+                m, sources.clone(), sources, Arc::new(collector::now_ms), agent_feed::worker::WorkerConfig::default()),
+        });
+    }
     let tailer_worker = tailer.spawn_owned();
     let pi = pi_watcher::PiWatcher::new(sink, capture_text, roots.pi);
     let pi_worker = pi.spawn_owned();

@@ -70,7 +70,11 @@ fn usage_and_runtime_errors_have_fixed_exit_and_text() {
     assert!(!missing.0.exists());
 }
 
+// The binary now captures with the desktop defaults: it binds the real collector port 47821 and reads real
+// source roots, which no test may do (the ports/roots are not injectable from outside the process). The
+// in-process equivalents are cli::tests (exit 3, bind failure, stop) and ownership/startup tests.
 #[test]
+#[ignore = "starts a capturing observer: binds 127.0.0.1:47821 and reads real source roots"]
 fn second_instance_exits_3_and_guard_is_released_by_the_os() {
     let root = Root::new(true);
     let value = root.0.to_str().unwrap();

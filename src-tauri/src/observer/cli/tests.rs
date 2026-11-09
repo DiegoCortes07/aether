@@ -9,12 +9,12 @@ use std::thread::sleep;
 use std::time::{Duration, Instant};
 
 // Generated fixtures stay in the ignored build tree, never real app-data roots.
-fn temp_root() -> PathBuf {
+fn temp_root() -> crate::observer::headless::tests::Temp {
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("target")
         .join(format!("observer-cli-{}", uuid::Uuid::new_v4()));
     fs::create_dir_all(&path).unwrap();
-    path
+    crate::observer::headless::tests::Temp(path)
 }
 
 fn args(items: &[&str]) -> Vec<OsString> { items.iter().map(OsString::from).collect() }
@@ -94,27 +94,60 @@ fn missing_root_is_a_runtime_error_and_is_not_created() {
     assert!(!path.exists());
 }
 
-#[test]
-fn serves_status_without_capture_until_authenticated_stop_then_releases_ownership() {
-    let path = temp_root();
-    let root = DataRoot::new(path.clone()).unwrap();
-    let name = label(&root);
-    let argv = args(&["--data-root", path.to_str().unwrap()]);
-    let server = std::thread::spawn(move || execute(&argv));
+/// A free loopback port chosen up front, so tests never touch the real collector port.
+fn free_addr() -> String {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.local_addr().unwrap().to_string()
+}
+
+fn config(addr: String) -> Config {
+    let mut config = crate::observer::headless::tests::config(&temp_root(), true);
+    config.addr = addr;
+    config
+}
+
+fn connect(name: &str) -> Session<PipeStream> {
     let started = Instant::now();
-    let stream = loop {
-        match PipeStream::connect(&name, Duration::from_secs(5)) {
-            Ok(stream) => break stream,
+    loop {
+        match PipeStream::connect(name, Duration::from_secs(5)) {
+            Ok(stream) => return Session::connect(stream, |s| s.verify_peer_user()).unwrap(),
             Err(_) => {
                 assert!(started.elapsed() < Duration::from_secs(10), "observer never listened");
                 sleep(Duration::from_millis(20));
             }
         }
-    };
-    let mut session = Session::connect(stream, |s| s.verify_peer_user()).unwrap();
+    }
+}
+
+fn post_hook(addr: &str, body: &str) {
+    use std::io::{Read, Write};
+    let mut stream = std::net::TcpStream::connect(addr).unwrap();
+    stream.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+    write!(stream, "POST /hooks/claude HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+    let mut reply = String::new();
+    stream.read_to_string(&mut reply).unwrap();
+    assert!(reply.starts_with("HTTP/1.1 200"), "{reply}");
+}
+
+#[test]
+fn captures_and_persists_until_authenticated_stop_then_releases_everything() {
+    let path = temp_root();
+    let root = DataRoot::new(path.clone()).unwrap();
+    let name = label(&root);
+    let addr = free_addr();
+    let argv = args(&["--data-root", path.to_str().unwrap()]);
+    let cfg = config(addr.clone());
+    let server = std::thread::spawn(move || execute_with(&argv, cfg));
+    let mut session = connect(&name);
     session.write(&Request::Status {}).unwrap();
     match session.read::<Response>().unwrap() {
-        Response::Status { capture_enabled, highwater, .. } => assert_eq!((capture_enabled, highwater), (false, 0)),
+        Response::Status { capture_enabled, highwater, .. } => assert_eq!((capture_enabled, highwater), (true, 0)),
+        other => panic!("unexpected response {other:?}"),
+    }
+    post_hook(&addr, r#"{"session_id":"s","cwd":"/p","hook_event_name":"SessionEnd"}"#);
+    session.write(&Request::EventsAfter { cursor: None, limit: 10 }).unwrap();
+    match session.read::<Response>().unwrap() {
+        Response::Events { page, .. } => assert_eq!(page.events.len(), 1),
         other => panic!("unexpected response {other:?}"),
     }
     session.write(&Request::Stop {}).unwrap();
@@ -125,5 +158,19 @@ fn serves_status_without_capture_until_authenticated_stop_then_releases_ownershi
         sleep(Duration::from_millis(20));
     }
     assert_eq!(server.join().unwrap().0, 0);
+    assert!(std::net::TcpStream::connect(&addr).is_err(), "collector joined and released");
+    assert_eq!(crate::persistence::Memory::open(&root.memory_path()).unwrap().session("s").unwrap().status, "closed");
+    assert!(Ownership::try_acquire(&root).unwrap().is_some());
+}
+
+#[test]
+fn collector_bind_failure_is_a_runtime_error_that_releases_the_guard_and_creates_no_pipe() {
+    let path = temp_root();
+    let root = DataRoot::new(path.clone()).unwrap();
+    let occupied = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let cfg = config(occupied.local_addr().unwrap().to_string());
+    let (code, message) = execute_with(&args(&["--data-root", path.to_str().unwrap()]), cfg);
+    assert_eq!((code, message.as_str()), (1, "cannot bind the collector port"));
+    assert!(PipeStream::connect(&label(&root), Duration::from_millis(100)).is_err());
     assert!(Ownership::try_acquire(&root).unwrap().is_some());
 }

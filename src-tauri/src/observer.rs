@@ -20,6 +20,8 @@ pub(crate) mod windows_pipe;
 pub(crate) mod server;
 #[cfg(windows)]
 pub(crate) mod cli;
+#[cfg(windows)]
+pub(crate) mod headless;
 
 use crate::collector::Sink;
 use crate::store::EventStore;

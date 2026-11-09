@@ -1,14 +1,16 @@
 //! Standalone observer process entry (Windows only): `aether-observer --data-root <absolute path>`.
 //!
-//! Order: arguments, `DataRoot`, ownership guard, stores, `serve`. Ownership is taken before the
-//! pipe exists so two processes for one root cannot race to serve. On return the stores are
-//! dropped first and the guard last. No capture is composed here: `Status` reports
-//! `capture_enabled: false`. Messages are fixed strings; they never carry paths, SIDs or PIDs.
+//! Order: arguments, `DataRoot`, ownership guard, headless capture (`headless`: Memory, collector
+//! bind, producers), `serve`. Ownership is taken before the pipe exists so two processes for one
+//! root cannot race to serve. After `serve` returns (authenticated `Stop`) the workers and the
+//! collector are stopped and joined, stores and Memory are dropped, and the guard goes last.
+//! `Status` reports the real capture-text flag. If Memory cannot open, capture runs without
+//! persistence and says so on stderr. Messages are fixed strings; they never carry paths, SIDs or PIDs.
 //!
 //! | Exit | Meaning |
 //! |---|---|
 //! | 0 | stopped by an authenticated `Stop` |
-//! | 1 | runtime error (root unusable, server failure) |
+//! | 1 | runtime error (root unusable, collector port unavailable, server failure) |
 //! | 2 | usage error (anything but exactly `--data-root <absolute path>`) |
 //! | 3 | another observer owns this data root |
 //!
@@ -17,21 +19,17 @@
 //! It is identity derivation, not security (peers are authenticated by user, not by name).
 //! Different spellings of one directory (case, trailing `\`, `..`) yield different labels; the
 //! ownership lock, not the label, is what keeps a single observer per directory.
-use super::api::HostStatus;
 use super::data_root::DataRoot;
+use super::headless::{Config, Headless};
 use super::ownership::Ownership;
 use super::server::serve;
 use super::windows_pipe::DEFAULT_TIMEOUT;
-use crate::store::EventStore;
-use crate::usage::UsageStore;
 use std::ffi::OsString;
 use std::os::windows::ffi::OsStrExt;
 use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
 
 const USAGE: &str = "usage: aether-observer --data-root <absolute path>";
-/// The desktop's event retention (`lib.rs`), so clients see the same window.
-const EVENT_CAPACITY: usize = 5000;
 
 /// A fixed message with the exit code to return.
 #[derive(Debug, PartialEq, Eq)]
@@ -59,8 +57,14 @@ pub(crate) fn label(root: &DataRoot) -> String {
     format!("v1-{:016x}", fnv1a64(&bytes))
 }
 
-/// Runs the observer; returns the exit code and the fixed message to print, if any.
+/// Runs the observer with the desktop's collector address and source roots.
 pub(crate) fn execute(args: &[OsString]) -> (u8, String) {
+    execute_with(args, Config::desktop())
+}
+
+/// Returns the exit code and the fixed message to print, if any. Tests inject `config` so they
+/// never bind the real collector port or read real source roots.
+pub(crate) fn execute_with(args: &[OsString], config: Config) -> (u8, String) {
     let fail = |failure: Failure| (failure.code(), failure.message().to_owned());
     let root = match parse(args) {
         Ok(root) => root,
@@ -71,12 +75,17 @@ pub(crate) fn execute(args: &[OsString]) -> (u8, String) {
         Ok(None) => return fail(Failure(3, "observer already running for this data root")),
         Err(_) => return fail(Failure(1, "cannot open the observer data root")),
     };
-    let events = EventStore::new(EVENT_CAPACITY);
-    let usage = UsageStore::new();
+    // A bind failure leaves no producer running; the guard is released on return.
+    let Ok(headless) = Headless::start(&root, config) else {
+        return fail(Failure(1, "cannot bind the collector port"));
+    };
+    if !headless.persists() {
+        eprintln!("aether-observer: local memory unavailable; capturing without persistence");
+    }
     let stop = AtomicBool::new(false);
-    let result = serve(&label(&root), DEFAULT_TIMEOUT, &events, &usage,
-        || HostStatus { capture_enabled: false }, &stop);
-    drop((events, usage));
+    let result = serve(&label(&root), DEFAULT_TIMEOUT, headless.events(), headless.usage(),
+        || headless.status(), &stop);
+    headless.stop();
     drop(guard);
     match result {
         Ok(()) => (0, String::new()),

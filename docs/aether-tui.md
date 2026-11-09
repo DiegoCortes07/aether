@@ -605,14 +605,14 @@ creates only a 0-byte `observer.lock` in the existing root (the ownership guard 
 default root. The directory must already exist; it is never created. On other platforms the binary
 prints `unsupported platform` and exits 1.
 
-Order: arguments, `DataRoot`, `Ownership::try_acquire`, stores, `serve`, then stores dropped and the
-guard released last. Ownership precedes the pipe, so one root cannot have two servers. No capture is
-composed yet (U13): `Status` reports `capture_enabled: false` and the stores stay empty.
+Order: arguments, `DataRoot`, `Ownership::try_acquire`, headless capture (see U13b below), `serve`,
+then workers/collector joined, stores and Memory dropped, and the guard released last. Ownership
+precedes the pipe, so one root cannot have two servers.
 
 | Exit | Meaning | Message (stderr) |
 |---|---|---|
 | 0 | stopped by an authenticated `Stop` | none |
-| 1 | runtime error | `cannot open the observer data root` / `observer server failed` |
+| 1 | runtime error | `cannot open the observer data root` / `cannot bind the collector port` / `observer server failed` |
 | 2 | usage error | `usage: aether-observer --data-root <absolute path>` / `data root must be absolute` |
 | 3 | another observer owns the root | `observer already running for this data root` |
 
@@ -652,7 +652,40 @@ Known gaps recorded, not fixed here:
 - Cross-process proof lives in `observer::startup` unit tests (self-exec of the test binary): `decide`
   is `pub(crate)`, so `tests/observer_process.rs` cannot reach it without widening visibility.
 
-Not yet done (U13b/U14): the standalone observer still composes no capture, so while it holds the
-root the desktop shows no live events; a desktop read-only client mirror and who launches the observer
-remain open decisions. The Tauri setup is not unit-testable; `decide`, guard lifetime and the idle
+Not yet done (U14): a desktop read-only client mirror and the client-side launch of the observer. The Tauri setup is not unit-testable; `decide`, guard lifetime and the idle
 handles are covered by `observer::startup` tests and the wiring by `cargo build`.
+
+## Headless capture and persistence (T6c4d2 / U13b; S1/S4/S18, decisions D5/D6)
+
+`observer::headless::Headless::start` runs after the guard and composes only capture and
+persistence. Nothing here emits to a UI; there is no notifier, away log, monitor, verification
+scheduler, Jarvis/AETHER/Backend and no provider credential read (the DeepSeek key reader lives in
+`Backend`, which is not built).
+
+- Memory: `Memory::open(root.memory_path())`, the same call as the desktop, with no pragma or journal
+  change. If it cannot open, capture continues without persistence and stderr says
+  `local memory unavailable; capturing without persistence`.
+- Sink: `EventStore` (capacity 5000, as the desktop) → `GentleSessions::note` (Claude origin
+  routing) → `Memory::observe`. Usage goes only to the shared `UsageStore`.
+- Workers started: collector (default `127.0.0.1:47821`, bound before any producer), Claude
+  transcript tailer, Pi watcher, AGY and Codex watchers, and the digest feed when Memory opened (its
+  first pass waits 30 s). The feed gets `NativeSources::with_stores` built from the configured roots
+  (`headless::feed_sources`, via `capture::start_with_feed`): OpenCode is stubbed, so it reads only
+  those local roots and spawns no provider CLI. The default feed that `capture::start` (desktop, `None`)
+  keeps does spawn `opencode api GET` about every 60 s; an earlier version of this section wrongly
+  claimed the feed needed no CLI, which was fixed here.
+- Workers excluded with the existing `capture::Inputs::offline = true` switch: OpenCode watcher, AGY
+  usage, Codex usage and Claude OAuth usage pollers. OpenCode usage is off by its own constant; no
+  monitor ticker is passed.
+- `capture_text` is `true`, the desktop's constant (`lib.rs`); `Status.capture_enabled` reads that
+  flag on every request.
+- A collector bind failure exits 1 with `cannot bind the collector port`, starts no producer and
+  releases the guard.
+- Stop: after `serve` returns, collector/readers/native workers are signalled, then joined (collector,
+  readers, native workers), then stores and Memory drop, then the guard.
+- DB sharing: Memory keeps its rollback journal and `busy_timeout` 2000; with the observer owning the
+  root, the desktop (observed elsewhere) only opens it for the UI. Multi-process write contention is
+  unmeasured and persistence still swallows write errors.
+- Open: persistence transactions under multi-process writes (F2) are the next unit.
+- Tests inject `headless::Config` (ephemeral address, temp roots). The process test that starts a
+  capturing binary is `#[ignore]`d because it would bind the real port and read real roots.

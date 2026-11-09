@@ -1,0 +1,157 @@
+use super::*;
+use crate::observer::api::{dispatch, Inputs, Request, Response};
+use crate::observer::capture::Roots;
+use std::path::PathBuf;
+
+/// Temp root removed on drop, so tests do not leak directories under `target`.
+pub(crate) struct Temp(pub(crate) PathBuf);
+impl AsRef<std::path::Path> for Temp {
+    fn as_ref(&self) -> &std::path::Path { &self.0 }
+}
+impl std::ops::Deref for Temp {
+    type Target = PathBuf;
+    fn deref(&self) -> &PathBuf { &self.0 }
+}
+impl Drop for Temp {
+    fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); }
+}
+use std::time::Duration;
+
+// Synthetic, empty roots and an ephemeral collector address: no user data, no port 47821.
+pub(crate) fn temp() -> Temp {
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target").join(format!("observer-headless-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&path).unwrap();
+    Temp(path)
+}
+
+pub(crate) fn config(base: &std::path::Path, capture_text: bool) -> Config {
+    let dir = |name: &str| { let p = base.join(name); std::fs::create_dir_all(&p).unwrap(); p };
+    Config {
+        addr: "127.0.0.1:0".into(),
+        roots: Roots { claude: dir("claude"), agy: vec![dir("agy")], codex: vec![dir("codex")], pi: vec![dir("pi")] },
+        capture_text,
+    }
+}
+
+fn post(addr: std::net::SocketAddr, path: &str, body: &str) -> u16 {
+    use std::io::{Read, Write};
+    let mut stream = std::net::TcpStream::connect(addr).unwrap();
+    stream.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+    write!(stream, "POST {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+    let mut reply = String::new();
+    stream.read_to_string(&mut reply).unwrap();
+    reply.split_whitespace().nth(1).unwrap().parse().unwrap()
+}
+
+const SESSION_END: &str = r#"{"session_id":"s","cwd":"/p","hook_event_name":"SessionEnd"}"#;
+
+/// Joins in a helper thread so a regression fails within a bounded wait.
+fn stop_bounded(headless: Headless) {
+    let (done, wait) = std::sync::mpsc::channel();
+    std::thread::spawn(move || { headless.stop(); done.send(()).unwrap(); });
+    wait.recv_timeout(Duration::from_secs(10)).expect("headless observer must stop and join");
+}
+
+fn events_after(headless: &Headless) -> Vec<crate::model::AgentEvent> {
+    let inputs = Inputs { events: headless.events(), usage: headless.usage(), status: headless.status() };
+    match dispatch(&Request::EventsAfter { cursor: None, limit: 10 }, &inputs) {
+        Response::Events { page, .. } => page.events.into_iter().map(|e| e.event).collect(),
+        other => panic!("unexpected {other:?}"),
+    }
+}
+
+#[test]
+fn captured_events_are_served_and_persisted_then_everything_stops() {
+    let base = temp();
+    let root = DataRoot::new(base.to_path_buf()).unwrap();
+    let headless = Headless::start(&root, config(&base, true)).unwrap();
+    assert!(headless.persists());
+    let addr = headless.collector_addr();
+    assert!(addr.ip().is_loopback() && addr.port() != 47821);
+    assert_eq!(post(addr, "/hooks/claude", SESSION_END), 200);
+    let seen = events_after(&headless);
+    assert_eq!(seen.len(), 1);
+    assert_eq!(seen[0].session_id, "s");
+    let record = headless.memory.as_ref().unwrap().session("s").expect("observed session is persisted");
+    assert_eq!(record.status, "closed");
+    stop_bounded(headless);
+    assert!(std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(500)).is_err(), "collector released");
+    assert_eq!(crate::persistence::Memory::open(&root.memory_path()).unwrap().session("s").unwrap().status, "closed");
+}
+
+#[test]
+fn capture_enabled_reports_the_live_flag_for_each_request() {
+    let base = temp();
+    let root = DataRoot::new(base.to_path_buf()).unwrap();
+    for flag in [true, false] {
+        let headless = Headless::start(&root, config(&base, flag)).unwrap();
+        assert_eq!(headless.status().capture_enabled, flag);
+        headless.capture_text.store(!flag, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(headless.status().capture_enabled, !flag);
+        stop_bounded(headless);
+    }
+}
+
+#[test]
+fn composition_has_no_verification_notifier_backend_or_credentialed_pollers() {
+    let base = temp();
+    let root = DataRoot::new(base.to_path_buf()).unwrap();
+    let headless = Headless::start(&root, config(&base, true)).unwrap();
+    // Exhaustive: a new field (scheduler, notifier, backend, ...) must be added here on purpose.
+    let Headless { events: _, usage: _, capture_text: _, memory, capture } = &headless;
+    let native = &capture.native;
+    assert!(native.feed.is_some() && memory.is_some(), "digest feed persists local observations");
+    assert!(native.oauth.is_none() && native.codex_usage.is_none() && native.ticker.is_none());
+    assert_eq!(native.handles.len(), 2, "offline starts AGY and Codex watchers only");
+    stop_bounded(headless);
+}
+
+#[test]
+fn unusable_memory_still_captures_without_persistence() {
+    let base = temp();
+    std::fs::create_dir_all(base.join(crate::persistence::DB_FILE)).unwrap(); // a directory cannot be opened as a database
+    let root = DataRoot::new(base.to_path_buf()).unwrap();
+    let headless = Headless::start(&root, config(&base, true)).unwrap();
+    assert!(!headless.persists() && headless.memory.is_none());
+    assert_eq!(post(headless.collector_addr(), "/hooks/claude", SESSION_END), 200);
+    assert_eq!(events_after(&headless).len(), 1);
+    stop_bounded(headless);
+}
+
+#[test]
+fn occupied_collector_address_fails_without_starting_producers() {
+    let base = temp();
+    let root = DataRoot::new(base.to_path_buf()).unwrap();
+    let occupied = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut cfg = config(&base, true);
+    cfg.addr = occupied.local_addr().unwrap().to_string();
+    assert!(Headless::start(&root, cfg).is_err());
+}
+
+#[test]
+fn feed_sources_never_reach_a_provider_cli() {
+    use crate::agent_feed::schedule::{SessionLister, Source};
+    let base = temp();
+    let sources = feed_sources(&config(&base, true).roots);
+    // The injected OpenCode store fails its fetch with a fixed error, so the source is reported
+    // unavailable and no `opencode` process is constructed.
+    let listed = sources.list(Source::OpenCode, None, 5).unwrap();
+    assert_eq!(listed["state"], "unavailable");
+    assert_eq!(listed["sessions"].as_array().map(Vec::len), Some(0));
+}
+
+#[test]
+fn feed_sources_read_only_the_configured_roots() {
+    use crate::agent_feed::schedule::{SessionLister, Source};
+    let base = temp();
+    let cfg = config(&base, true);
+    let session = "11111111-2222-3333-4444-555555555555";
+    let project = cfg.roots.claude.join("project");
+    std::fs::create_dir_all(&project).unwrap();
+    std::fs::write(project.join(format!("{session}.jsonl")), "{}\n").unwrap();
+    let listed = feed_sources(&cfg.roots).list(Source::Claude, None, 10).unwrap().to_string();
+    assert!(listed.contains(session), "{listed}");
+    // A Codex root that is empty yields nothing, so no default user root contributes.
+    let codex = feed_sources(&cfg.roots).list(Source::Codex, None, 10).unwrap().to_string();
+    assert!(!codex.contains(session), "{codex}");
+}
