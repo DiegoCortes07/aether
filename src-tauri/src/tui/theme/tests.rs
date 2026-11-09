@@ -47,7 +47,6 @@ fn every_state_has_its_glyph_and_semantic_colour() {
 fn the_chosen_constants_are_the_documented_ones() {
     assert_eq!(BORDER, Color::Rgb(70, 75, 90));
     assert_eq!(SELECTED_BG, Color::Rgb(30, 38, 52));
-    assert_eq!(TOOL, Color::Magenta);
     assert_eq!(TIME, Color::DarkGray);
 }
 

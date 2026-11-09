@@ -54,10 +54,10 @@ fn run(events: Vec<Event>) -> (usize, usize) {
 fn wide_frame_shows_hud_three_titled_panels_and_sin_lectura_in_each() {
     let text = screen(&drawn(120, 30, &State::default()));
     assert!(text.lines().next().unwrap().starts_with("AETHER — sin lectura"), "{text}");
-    // The radar is a band on top; the thread and the detail share the row under it (T15b, S21).
+    // The radar is a band on top; the detail and the AETHER panel share the row under it (T15b, S21, S22).
     let title_row = |at: usize| text.lines().nth(at).unwrap();
     assert!(title_row(2).contains("Radar"), "{}", title_row(2));
-    for title in ["Hilo", "Detalle"] {
+    for title in ["Detalle", "✦ AETHER"] {
         assert!(title_row(14).contains(title), "{}", title_row(14));
     }
     assert_eq!(text.matches(SIN_LECTURA).count(), 4, "HUD plus one per panel\n{text}");
@@ -69,8 +69,9 @@ fn stacked_frame_below_100_columns_puts_titles_on_separate_rows() {
     let text = screen(&drawn(80, 40, &State::default()));
     let rows_with = |t: &str| text.lines().enumerate().filter(|(_, l)| l.contains(t)).map(|(i, _)| i).collect::<Vec<_>>();
     assert_eq!(rows_with("Radar"), [2]);
-    assert_eq!(rows_with("Hilo"), [14]);
-    assert_eq!(rows_with("Detalle"), [27]);
+    assert!(!text.contains("Hilo"), "the thread panel is gone");
+    assert_eq!(rows_with("Detalle"), [14]);
+    assert_eq!(rows_with("✦ AETHER"), [27]);
 }
 
 #[test]
@@ -370,15 +371,13 @@ mod board_tests {
     }
 
     #[test]
-    fn radar_thread_and_detail_are_drawn_from_the_mirrored_events() {
+    fn radar_and_detail_are_drawn_from_the_mirrored_events() {
         let mut board = Board::default();
         assert!(board.sync(Some(feed(two_sessions(), 3, Coverage::Live)), NOW));
         let text = drawn_board(&board, 260, 30);
         assert!(text.contains("▼ one (1 activo)") && text.contains("▼ two (1 activo)"), "{text}");
         assert!(text.contains(">   ✳ claude · ⚙ ejecutando herramienta"), "{text}");
         assert!(text.contains("✳ claude · ● trabajando · 1 min"), "{text}");
-        assert!(text.contains("── turno 17:46:10"), "{text}");
-        assert!(text.contains("herramienta Bash cargo test"), "{text}");
         assert!(text.contains("proyecto: one"), "{text}");
         assert!(!text.contains("datos posiblemente incompletos"), "{text}");
     }
@@ -432,21 +431,83 @@ mod board_tests {
         assert!(board.sync(Some(quiet(4, Coverage::Incomplete)), NOW), "losing the mirror alone changes the header");
     }
 
+    fn said(session: &str, ts: u64, text: Option<&str>) -> AgentEvent {
+        let mut e = ev(session, Kind::Message, ts);
+        e.text = text.map(str::to_owned);
+        e
+    }
+
     #[test]
-    fn the_thread_keeps_the_newest_lines_when_it_does_not_fit() {
-        let mut events = vec![ev("s", Kind::Prompt, NOW - 500_000)];
-        for i in 0..60u64 {
-            let mut t = ev("s", Kind::ToolStart, NOW - 400_000 + i * 1_000);
-            t.tool = Some(format!("Tool{i}"));
-            t.call_id = Some(format!("c{i}"));
-            events.push(t);
-        }
+    fn the_detail_ends_with_the_last_message_of_the_selected_session_under_its_separator() {
+        let mut events = two_sessions();
+        events.push(said("alpha", NOW - 180_000, Some("viejo")));
+        events.push(said("alpha", NOW - 125_000, Some("Listo: las pruebas pasan.")));
+        events.push(said("beta", NOW - 100_000, Some("mensaje de beta")));
         let mut board = Board::default();
-        board.sync(Some(feed(events, 61, Coverage::Live)), NOW);
-        let text = drawn_board(&board, 260, 20);
-        assert!(text.contains("Tool59"), "{text}");
-        assert!(!text.contains("Tool0 "), "{text}");
-        assert!(!text.contains("Tool1 "), "the oldest lines were cut\n{text}");
+        board.sync(Some(feed(events, 6, Coverage::Live)), NOW);
+        let c = board.content().unwrap();
+        let last = c.last.as_ref().expect("a session is selected");
+        assert_eq!((last.head.as_str(), last.body.as_str(), last.placeholder), ("── último mensaje · hace 2 min ──", "Listo: las pruebas pasan.", false));
+        let text = drawn_board(&board, 260, 40);
+        let (facts, sep, msg) = (text.find("motivo:").unwrap(), text.find("── último mensaje · hace 2 min ──").unwrap(), text.find("Listo: las pruebas pasan.").unwrap());
+        assert!(facts < sep && sep < msg, "facts, then the separator, then the message\n{text}");
+        assert!(!text.contains("viejo") && !text.contains("mensaje de beta"), "only the newest of the selected session\n{text}");
+    }
+
+    #[test]
+    fn the_detail_says_so_when_there_is_no_message_or_its_text_was_not_captured() {
+        let board = two_projects();
+        assert_eq!(board.content().unwrap().last.as_ref().unwrap().body, "sin mensajes del agente todavía");
+        assert!(drawn_board(&board, 260, 40).contains("sin mensajes del agente todavía"));
+        let mut events = two_sessions();
+        events.push(said("alpha", NOW - 10_000, None));
+        let mut board = Board::default();
+        board.sync(Some(feed(events, 4, Coverage::Live)), NOW);
+        assert!(drawn_board(&board, 260, 40).contains("el texto no se capturó"));
+    }
+
+    #[test]
+    fn the_message_follows_the_selection_and_a_new_one_is_a_change() {
+        let mut events = two_sessions();
+        events.push(said("alpha", NOW - 5_000, Some("dice alpha")));
+        events.push(said("beta", NOW - 6_000, Some("dice beta")));
+        let mut board = Board::default();
+        board.sync(Some(feed(events.clone(), 5, Coverage::Live)), NOW);
+        assert!(drawn_board(&board, 260, 40).contains("dice alpha"));
+        board.act(&Action::Move(keys::Dir::Down), NOW); // header two
+        board.act(&Action::Move(keys::Dir::Down), NOW); // beta
+        let text = drawn_board(&board, 260, 40);
+        assert!(text.contains("dice beta") && !text.contains("dice alpha"), "{text}");
+        events.push(said("beta", NOW - 1_000, Some("y ahora otra cosa")));
+        assert!(board.sync(Some(feed(events, 6, Coverage::Live)), NOW), "the text changed, so the screen did");
+        assert!(drawn_board(&board, 260, 40).contains("y ahora otra cosa"));
+    }
+
+    #[test]
+    fn a_long_message_is_wrapped_and_shows_its_end_when_it_does_not_fit() {
+        let words: Vec<String> = (0..300).map(|i| format!("w{i:03}")).collect();
+        let mut events = two_sessions();
+        events.push(said("alpha", NOW - 5_000, Some(&words.join(" "))));
+        let mut board = Board::default();
+        board.sync(Some(feed(events, 4, Coverage::Live)), NOW);
+        let text = drawn_board(&board, 120, 30);
+        assert!(text.contains("w299"), "the end of what was said\n{text}");
+        assert!(!text.contains("w000"), "the beginning was cut\n{text}");
+        assert!(text.contains("── último mensaje"), "the separator stays\n{text}");
+        // Even a short panel keeps the separator and a few message rows (the facts give way).
+        let text = drawn_board(&board, 80, 40);
+        assert!(text.contains("── último mensaje") && text.contains("w299"), "{text}");
+    }
+
+    #[test]
+    fn hostile_text_never_reaches_the_screen_as_control_characters() {
+        let mut events = two_sessions();
+        events.push(said("alpha", NOW - 5_000, Some("\x1b[2Jlimpio\x1b]0;titulo\x07\x07 fin")));
+        let mut board = Board::default();
+        board.sync(Some(feed(events, 4, Coverage::Live)), NOW);
+        let text = drawn_board(&board, 260, 40);
+        assert!(text.contains("limpio fin"), "{text}");
+        assert!(!text.contains('\x1b') && !text.contains('\x07') && !text.contains("titulo"), "{text}");
     }
 
     #[test]
@@ -487,7 +548,7 @@ mod board_tests {
             vec!["▼ one (1 activo)", "  ✳ claude · ⚙ ejecutando herramienta · <1 min · 1 herramienta abierta", "▼ two (1 activo)", "  ✳ claude · ● trabajando · 1 min"]
         );
         assert_eq!(board.content().unwrap().selected, Some(1));
-        assert!(board.content().unwrap().thread.iter().any(|l| l.contains("herramienta Bash cargo test")), "the thread follows the session");
+        assert!(board.content().unwrap().detail.iter().any(|l| l == "agente: claude"), "the detail follows the selected session");
     }
 
     #[test]
@@ -513,7 +574,7 @@ mod board_tests {
     }
 
     #[test]
-    fn enter_on_a_header_toggles_it_and_enter_on_a_session_still_pins_the_thread() {
+    fn enter_on_a_header_toggles_it_and_enter_on_a_session_folds_nothing() {
         let mut board = two_projects();
         board.act(&Action::Move(keys::Dir::Down), NOW); // header two
         board.act(&Action::Move(keys::Dir::Down), NOW); // beta
@@ -523,17 +584,15 @@ mod board_tests {
         assert!(board.act(&Action::Select, NOW));
         assert_eq!(lines_of(&board), vec!["▼ one (1 activo)", "  ✳ claude · ⚙ ejecutando herramienta · <1 min · 1 herramienta abierta", "▶ two (1 activo)"]);
         assert!(board.content().unwrap().detail.iter().any(|l| l == "proyecto: two"), "the header's summary");
-        assert!(board.content().unwrap().thread.iter().any(|l| l.contains("prompt")), "the pinned session's thread stays (beta)");
-        assert!(!board.content().unwrap().thread.iter().any(|l| l.contains("herramienta Bash")), "not alpha's");
     }
 
     #[test]
-    fn a_header_selected_shows_the_project_summary_and_keeps_the_last_thread() {
+    fn a_header_selected_shows_the_project_summary_and_no_message() {
         let mut board = two_projects();
         board.act(&Action::Move(keys::Dir::Up), NOW);
         let c = board.content().unwrap();
         assert_eq!(c.detail, vec!["proyecto: one", "sesiones: 1", "activos: 1", "selecciona una sesión para ver su detalle"]);
-        assert!(c.thread.iter().any(|l| l.contains("herramienta Bash cargo test")), "the thread keeps alpha, the last session followed");
+        assert_eq!(c.last, None, "a project has no last message of its own");
         assert_eq!(c.detail_who, None);
     }
 
@@ -616,7 +675,7 @@ mod board_tests {
     }
 
     #[test]
-    fn the_loop_moves_the_selection_with_j_and_enter_pins_the_thread() {
+    fn the_loop_moves_the_selection_with_j_and_enter_keeps_it() {
         let mut seen = Vec::new();
         let mut mirrors: VecDeque<Option<Mirror>> = VecDeque::new();
         mirrors.push_back(Some(feed(sessions_at(crate::collector::now_ms()), 3, Coverage::Live)));
@@ -892,30 +951,24 @@ mod visual {
     }
 
     #[test]
-    fn the_thread_header_actor_is_in_the_mascot_colour_and_times_and_tools_are_styled() {
-        let mut start = session(Agent::Codex, None, "x", Kind::ToolStart, 20_000, "p");
-        start.tool = Some("Bash".into());
-        start.call_id = Some("c".into());
-        start.actor = Some("Explore".into());
-        start.actor_id = Some("agent-1".into());
-        let board = board_of(vec![session(Agent::Codex, None, "x", Kind::Prompt, 30_000, "p"), start]);
-        let content = board.content().unwrap();
+    fn the_separator_wears_the_agent_colour_and_the_message_stays_plain() {
+        let mut said = session(Agent::Codex, None, "x", Kind::Message, 20_000, "p");
+        said.text = Some("todo listo".into());
+        let board = board_of(vec![session(Agent::Codex, None, "x", Kind::Prompt, 30_000, "p"), said]);
         let p = panels(260, 30);
         let buf = buffer(260, 30, &State::default(), &board, &Picker::default());
-        let header = content.thread.iter().find(|l| l.ends_with("· Explore")).expect("an actor turn");
-        let actor = cells(&buf, p.thread, "Explore");
-        assert_fg(&actor, Color::Rgb(66, 214, 166), "actor");
-        let clock = &content.thread.iter().find(|l| l.contains("herramienta Bash")).unwrap()[2..10];
-        assert_fg(&cells(&buf, p.thread, clock), Color::DarkGray, "timestamp");
-        assert_fg(&cells(&buf, p.thread, "Bash"), Color::Magenta, "tool");
-        assert!(header.starts_with("── turno "));
+        let separator = cells(&buf, p.detail, "── último mensaje · hace <1 min ──");
+        assert_fg(&separator, Color::Rgb(66, 214, 166), "separator");
+        let message = cells(&buf, p.detail, "todo listo");
+        assert_fg(&message, Color::Reset, "message");
+        assert!(message.iter().all(|c| c.modifier.is_empty()), "plain: no bold, no dim");
     }
 
     #[test]
     fn every_block_is_rounded_with_the_subtle_border_and_a_bold_cyan_title() {
         let p = panels(120, 40);
         let buf = buffer(120, 40, &State::default(), &board_of(fleet()), &Picker::default());
-        for (title, area) in [("Radar", p.radar), ("Hilo", p.thread), ("Detalle", p.detail)] {
+        for (title, area) in [("Radar", p.radar), ("Detalle", p.detail), ("✦ AETHER", p.aether)] {
             let (r, b) = (area.x + area.width - 1, area.y + area.height - 1);
             for ((x, y), symbol) in [((area.x, area.y), "╭"), ((r, area.y), "╮"), ((area.x, b), "╰"), ((r, b), "╯")] {
                 assert_eq!(buf[(x, y)].symbol(), symbol, "{title} corner");
@@ -980,7 +1033,7 @@ mod visual {
         for (w, h) in [(120, 40), (80, 40), (40, 12)] {
             let p = panels(w, h);
             let buf = buffer(w, h, &State::default(), &board_of(fleet()), &Picker::default());
-            for area in [p.radar, p.thread, p.detail] {
+            for area in [p.radar, p.detail, p.aether] {
                 for y in area.y..area.y + area.height {
                     let (first, last) = (y == area.y, y == area.y + area.height - 1);
                     let (l, r) = if first { ("╭", "╮") } else if last { ("╰", "╯") } else { ("│", "│") };
@@ -1112,11 +1165,10 @@ mod visual {
     }
 
     #[test]
-    fn the_thread_and_the_detail_text_are_the_models_text() {
+    fn the_detail_text_is_the_models_text() {
         let board = board_of(vec![session(Agent::Claude, None, "c", Kind::Prompt, 1_000, "proj")]);
         let c = board.content().unwrap();
         assert!(c.detail.iter().all(|l| !l.contains('▀') && !l.contains('▄')), "the model text carries no sprite");
-        assert_eq!(c.thread_styled.iter().map(|l| l.to_string()).collect::<Vec<_>>(), c.thread);
         let plain = panel_rows("Detalle", &Content { detail: c.detail.clone(), ..Content::default() }, 30, 20);
         assert_eq!(plain.iter().map(|l| l.to_string()).collect::<Vec<_>>(), c.detail, "the detail rows are the model's text");
     }

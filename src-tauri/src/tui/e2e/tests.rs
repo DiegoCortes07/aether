@@ -47,6 +47,8 @@ fn seed(store: &EventStore, now: u64) {
     (start.tool, start.detail, start.call_id) = (Some("Bash".into()), Some("cargo test".into()), Some("c1".into()));
     let mut end = ev("main", Kind::ToolEnd, now - 40_000);
     (end.tool, end.call_id) = (Some("Bash".into()), Some("c1".into()));
+    let mut said = ev("main", Kind::Message, now - 35_000);
+    said.text = Some("Las pruebas pasan [31mtodas[0m.".into());
     let done = ev("main", Kind::TurnEnd, now - 30_000);
     let mut broken = ev("broken", Kind::Prompt, now - 120_000);
     broken.project = Some(r"C:\work\beta".into());
@@ -55,7 +57,7 @@ fn seed(store: &EventStore, now: u64) {
     let mut sub = ev("helper", Kind::Prompt, now - 20_000);
     sub.project = Some(r"C:\work\alpha".into());
     sub.parent_session_id = Some("main".into());
-    for e in [broken, error, prompt, start, end, done, sub] {
+    for e in [broken, error, prompt, start, end, said, done, sub] {
         store.push(e);
     }
 }
@@ -114,22 +116,23 @@ fn the_terminal_shows_a_live_observer_then_says_so_when_it_goes_away() {
             assert_eq!(rows[0].trim_end(), "AETHER — Observador conectado", "{text}");
             assert!(rows[1].starts_with("Claude 5h 42% (reinicia en "), "{text}");
             assert!(rows[1].contains(" · Sem 17% (reinicia en "), "{text}");
-            // «sin lectura» belongs to the Codex/Antigravity HUD segments alone (and only when they fit).
+            // Below the HUD only the empty AETHER panel reads «sin lectura» (S22); the Codex/Antigravity HUD segments add theirs when they fit.
             let below_hud = rows[2..].join("\n");
-            assert!(!below_hud.contains(SIN_LECTURA), "{text}");
+            assert!(text.contains("✦ AETHER") && !text.contains("Hilo"), "{text}");
+            assert_eq!(below_hud.matches(SIN_LECTURA).count(), 1, "{text}");
             if w >= 100 {
                 assert!(rows[1].contains("Codex sin lectura · Antigravity sin lectura"), "{text}");
-                assert_eq!(text.matches(SIN_LECTURA).count(), 2, "{text}");
+                assert_eq!(text.matches(SIN_LECTURA).count(), 3, "{text}");
             } else {
-                assert_eq!(text.matches(SIN_LECTURA).count(), 0, "{text}");
+                assert_eq!(text.matches(SIN_LECTURA).count(), 1, "{text}");
             }
             // Radar: projects newest-activity first, each with its sessions, the sub-agent under its parent, states from session_rows.
             for line in ["▼ alpha (1 activo · 1 en reposo)", ">   ✳ claude · ○ en reposo", "    └ ✳ subagente · ● trabaj", "▼ beta (1 activo)", "    ✳ claude · ✕ con error"] {
                 assert!(text.contains(line), "{line}\n{text}");
             }
             assert!(!text.contains("datos posiblemente incompletos"), "{text}");
-            // The selected session's thread: one turn with its tool call, then the end of the turn.
-            for line in ["── turno ", "prompt", "herramienta Bash cargo test", "herramienta fin Bash", "fin de turno"] {
+            // The selected session's last message (S22) under the facts, cleaned of the escape sequence it carried; no thread.
+            for line in ["── último mensaje · hace <1 min ──", "Las pruebas pasan todas."] {
                 assert!(text.contains(line), "{line}\n{text}");
             }
             // Its detail facts. The mascot takes the first 4 rows of the panel (T12b), so the stacked 80-column layout
@@ -140,13 +143,14 @@ fn the_terminal_shows_a_live_observer_then_says_so_when_it_goes_away() {
             }
         }
 
-        // Moving the selection to the sub-agent follows the session: its own thread and state.
+        // Moving the selection to the sub-agent follows the session: its own state and no message of its own.
         board.act(&Action::Move(keys::Dir::Down), crate::collector::now_ms());
         board.act(&Action::Move(keys::Dir::Up), crate::collector::now_ms());
         board.act(&Action::Move(keys::Dir::Down), crate::collector::now_ms());
         let text = draw(&session, &mut board, 120, 40);
         assert!(text.contains(">     └ ✳ subagente · ● trabaj"), "{text}");
-        assert!(text.contains("estado: trabajando") && !text.contains("herramienta Bash"), "{text}");
+        assert!(text.contains("estado: trabajando") && !text.contains("Las pruebas pasan"), "{text}");
+        assert!(text.contains("sin mensajes del agente todavía") && !text.contains("Hilo"), "{text}");
         board.act(&Action::Move(keys::Dir::Up), crate::collector::now_ms());
 
         // The observer goes away: the terminal says so honestly and keeps what it had, flagged as possibly incomplete.

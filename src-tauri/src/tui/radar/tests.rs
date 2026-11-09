@@ -250,18 +250,16 @@ fn a_vanished_selection_falls_to_the_row_at_its_old_position_clamped() {
 }
 
 #[test]
-fn select_focuses_the_thread_and_it_keeps_following_that_session_while_moving() {
+fn enter_on_a_session_changes_nothing_and_the_selection_keeps_following_the_moves() {
     let rows = ids(&["a", "b"]);
     let mut s = Selection::default();
-    assert_eq!(s.focused(), None);
     s.reconcile(&rows);
-    assert_eq!(s.focused(), Some("a"), "before Enter the thread follows the selection");
     s.step(Dir::Down, &rows);
-    assert_eq!(s.focused(), Some("b"));
-    s.select();
+    assert_eq!(s.selected(), Some("b"));
+    assert!(s.apply(&Action::Select, &rows), "Enter is still a selection action (the caller redraws)");
+    assert_eq!((s.selected(), s.index()), (Some("b"), Some(1)), "Enter selects nothing new");
     s.step(Dir::Up, &rows);
-    assert_eq!(s.selected(), Some("a"));
-    assert_eq!(s.focused(), Some("b"), "Enter pinned the thread to b");
+    assert_eq!(s.selected(), Some("a"), "no pin: the selection moves on");
 }
 
 fn press(code: KeyCode) -> KeyEvent {
@@ -282,14 +280,13 @@ fn navigation_keys_move_but_typing_j_and_k_in_the_input_never_does() {
     assert!(apply(&mut s, &keys.handle(press(KeyCode::Char('k')))));
     assert_eq!(s.selected(), Some("b"));
     assert!(apply(&mut s, &keys.handle(press(KeyCode::Enter))));
-    assert_eq!(s.focused(), Some("b"));
     // Focus the input: every key is text, never a selection change.
     keys.handle(press(KeyCode::Char('i')));
     for code in [KeyCode::Char('j'), KeyCode::Char('k'), KeyCode::Down, KeyCode::Up, KeyCode::Enter, KeyCode::Char('j')] {
         let action = keys.handle(press(code));
         assert!(!apply(&mut s, &action), "{code:?} -> {action:?}");
     }
-    assert_eq!((s.selected(), s.focused()), (Some("b"), Some("b")));
+    assert_eq!(s.selected(), Some("b"));
 }
 
 // ---------- visible window ----------
@@ -442,7 +439,6 @@ mod tree_selection {
         let mut s = Selection::default();
         s.reconcile(&ids());
         assert_eq!((s.selected(), s.index()), (Some("a"), Some(1)));
-        assert_eq!(s.focused(), Some("a"));
     }
 
     #[test]
@@ -458,22 +454,6 @@ mod tree_selection {
         assert_eq!(seen, vec!["b".to_string(), header_id(Some("two")), "c".into(), "c".into()], "clamped at the end");
         s.step(Dir::Up, &ids);
         assert_eq!(s.selected(), Some(header_id(Some("two")).as_str()));
-    }
-
-    #[test]
-    fn a_header_selected_keeps_the_thread_on_the_last_session_and_enter_there_pins_nothing() {
-        let ids = ids();
-        let mut s = Selection::default();
-        s.reconcile(&ids);
-        s.step(Dir::Down, &ids); // b
-        s.step(Dir::Down, &ids); // header two
-        assert_eq!(s.focused(), Some("b"), "unpinned: the thread keeps the last session it followed");
-        s.select();
-        assert_eq!(s.focused(), Some("b"), "Enter on a header pins nothing");
-        s.step(Dir::Down, &ids); // c
-        s.select();
-        s.step(Dir::Up, &ids); // header two again
-        assert_eq!(s.focused(), Some("c"), "the pinned session stays");
     }
 
     #[test]

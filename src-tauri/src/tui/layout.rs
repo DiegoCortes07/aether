@@ -1,6 +1,6 @@
 //! Pure screen layout (T7b/T8b; S15). Two HUD rows on top (observer word, usage strip), one input row at the bottom, and between
-//! them three panels: from 100 columns the radar is a full-width top band with the thread and the detail side by side below it
-//! (T15b, S21), stacked vertically below that.
+//! them three panels: from 100 columns the radar is a full-width top band with the detail and AETHER side by side below it
+//! (T15b, S21, S22), stacked vertically below that.
 
 use ratatui::layout::Rect;
 
@@ -19,8 +19,8 @@ pub(crate) const HUD_ROWS: u16 = 2;
 pub(crate) struct Panels {
     pub(crate) hud: Rect,
     pub(crate) radar: Rect,
-    pub(crate) thread: Rect,
     pub(crate) detail: Rect,
+    pub(crate) aether: Rect,
     pub(crate) input: Rect,
 }
 
@@ -32,10 +32,10 @@ pub(crate) enum Screen {
 }
 
 /// The body is what remains between the HUD and the input row. At `MIN_HEIGHT` it is 3 rows, enough for three stacked one-row panels.
-/// Wide (width ≥ 100): radar a full-width top band of 9/20 of the body rows (room for its project cards); below it the thread
-/// (left, 60 % of the width) and the detail (right, the rest), both with the remaining height.
-/// Stacked (width < 100): radar, thread, detail top to bottom, full width; the body height is split
-/// in three and the remainder rows go to the thread. Every returned rect lies inside `area`, none
+/// Wide (width ≥ 100): radar a full-width top band of 9/20 of the body rows (room for its project cards); below it the detail
+/// (left, 45 % of the width) and AETHER (right, the rest), both with the remaining height.
+/// Stacked (width < 100): radar, detail, AETHER top to bottom, full width; the body height is split
+/// in three and the remainder rows go to the detail (the middle panel, the one with text to read). Every returned rect lies inside `area`, none
 /// overlap and none is empty, for every size at least `MIN_WIDTH`×`MIN_HEIGHT`.
 pub(crate) fn layout(area: Rect) -> Screen {
     if area.width < MIN_WIDTH || area.height < MIN_HEIGHT {
@@ -45,9 +45,9 @@ pub(crate) fn layout(area: Rect) -> Screen {
     let hud = Rect::new(x, y, width, HUD_ROWS);
     let input = Rect::new(x, y + height - 1, width, 1);
     let (by, bh) = (y + HUD_ROWS, height - HUD_ROWS - 1);
-    let (radar, thread, detail) = if width >= WIDE_FROM {
+    let (radar, detail, aether) = if width >= WIDE_FROM {
         let top = bh * 9 / 20;
-        let left = width * 6 / 10;
+        let left = width * 45 / 100;
         (
             Rect::new(x, by, width, top),
             Rect::new(x, by + top, left, bh - top),
@@ -62,5 +62,5 @@ pub(crate) fn layout(area: Rect) -> Screen {
             Rect::new(x, by + third + mid, width, third),
         )
     };
-    Screen::Panels(Panels { hud, radar, thread, detail, input })
+    Screen::Panels(Panels { hud, radar, detail, aether, input })
 }

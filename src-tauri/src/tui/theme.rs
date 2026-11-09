@@ -34,7 +34,6 @@ pub(super) struct Identity {
 
 pub(super) const BORDER: Color = Color::Rgb(70, 75, 90);
 pub(super) const SELECTED_BG: Color = Color::Rgb(30, 38, 52);
-pub(super) const TOOL: Color = Color::Magenta;
 pub(super) const TIME: Color = Color::DarkGray;
 /// The provider `auto` has no brand.
 pub(super) const NEUTRAL: Color = Color::Gray;

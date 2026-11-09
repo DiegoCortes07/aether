@@ -2,7 +2,7 @@
 
 The first sections are the shared groundwork (T5a/T5b engine, T6 observation extraction and ownership, the observer
 service and its protocol). The later ones describe the standalone `aether-tui` client built on it (T7–T8): a
-**read-only observer client** with a HUD, radar, thread, detail and a read-only provider modal. It has no chat
+**read-only observer client** with a HUD, radar, detail (with the agent's last message), an AETHER panel (empty until T16c) and a read-only provider modal. It has no chat
 (T9) and changes no setting, login or key (T10). See "What the TUI shows today" at the end.
 
 ## Preparatory observation seam
@@ -1216,9 +1216,9 @@ A command ends command mode (the next Enter is a plain submit). Esc keeps a plai
 `:` parks the draft, starts an empty command and Esc/Enter bring the draft back, dropping the command.
 
 **Layout (S15).** HUD is one row at the top and the input one row at the bottom in every layout.
-Width ≥ 100 (T15b, S21): the radar is a full-width top band (9/20 of the body rows) with the thread (left, 60 %) and the detail (right, 40 %) side by side below it.
-Width < 100: radar, thread, detail stacked, full width; the body height is split in three and the
-remainder rows go to the thread. Below 20 columns or 6 rows one «terminal demasiado pequeño» area
+Width ≥ 100 (T15b, S21, S22): the radar is a full-width top band (9/20 of the body rows) with the detail (left, `width * 45 / 100`) and the AETHER panel (right, the rest: 55 %) side by side below it.
+Width < 100: radar, detail, AETHER stacked, full width; the body height is split in three and the
+remainder rows go to the detail (the middle panel). The Hilo panel is gone (S22). Below 20 columns or 6 rows one «terminal demasiado pequeño» area
 replaces everything. Rects never overlap or leave the area, for every size (swept 1×1 to 300×100).
 
 **Paste decision.** Bracketed paste is **not** enabled in the guard: crossterm's Windows console
@@ -1335,9 +1335,9 @@ key and a network call, out of T8.
 The 250 ms tick compares the width-independent `HudModel` (word + segments) with the one on screen and redraws only on change,
 so the countdown refreshes once per minute; fitting happens at draw time with the real width.
 
-## Radar, selection, thread and detail (T8c; S4, S13, S14)
+## Radar, selection and detail (T8c, T16b; S4, S13, S14, S22)
 
-`tui/radar.rs` and `tui/thread.rs` are pure models over the events the session mirrored (`Session::mirror`); `tui.rs`
+`tui/radar.rs` and `tui/last.rs` are pure models over the events the session mirrored (`Session::mirror`); `tui.rs`
 holds the `Board` that caches them and draws. Without data every panel still says «sin lectura».
 
 **Classification (S13).** One line per `assistant::session_rows` row; nothing is re-derived from the events. A row is
@@ -1374,31 +1374,48 @@ terminó». A closed terminal is never reported as a finished task.
 
 **Selection (S14).** By session id: it survives re-ordering; when the selected id leaves the list the row now at its old
 position (clamped to the last row) is selected; moves are clamped (no wrap); the first row is selected when there was none.
-`Move(Up/Down)` moves, `Select` (Enter) pins the thread to the selected session; before any Enter the thread follows the
-selection, and the detail always follows the selection. Only `Move`/`Select` act, and the key machine emits them in navigation
+`Move(Up/Down)` moves; `Select` (Enter) selects nothing new (the thread panel and its pin went away with S22), and the
+detail always follows the selection. Only `Move`/`Select` act, and the key machine emits them in navigation
 focus alone (`j`/`k`/Enter typed in the input are text); the loop also checks `focus == Navigation` and no modal before
 applying them. Tests drive the real key machine through the loop and the selection.
 
-**Thread.** The selected session's events in `ts` order, grouped into turns by the desktop's rule (`feedGroups`,
-`ui/app.js:648-689`): a stream is agent + `skey` (`:284-285`); an item joins the stream's open turn unless there is none,
-it is closed, or it is a prompt (`:657-662`); `turn.end` closes the turn (`:670`). Items follow `updateFeed` (`:454-532`):
-`session.start`, `session.end`, `model.call` and a message with no text, detail and tool are not items (not listed, open no
-turn); a `tool.end`/`subagent.end` with a known start joins the start's turn and never opens one (`:488-499`); an unmatched
-one is its own item (`:508-512`); a finished sub-agent closes its own turn (`:504-507`). Lines: `── turno HH:MM:SS[ · actor]`
-then `  HH:MM:SS <kind> [tool] [detail]`, errors and failed tool ends marked with `! ` (and « falló»). Kind words: prompt,
-mensaje, observación, herramienta, herramienta fin, subagente, subagente fin, permiso, fin de turno, error. Time is local
-like `fmtTime` (`ui/app.js:35-38`) with the UTC offset of now (`GetTimeZoneInformation`; no per-date DST). Not ported: the
-extra Antigravity observation after a generic error (`:529`), which opens no turn.
-
-*Sub-agents:* a Claude sub-agent shares its parent's session id, so it is in this thread in turns of its own; a Gentle Shell
-or Antigravity child has its own id and radar row and is **not** merged into the parent's thread.
-*Text:* the desktop shows `text` of prompts and messages when text capture is on; the terminal **never** shows `text` (it
-cannot know that consent for this surface), only `detail` (already filtered, never prompt text: `model.rs`). A prompt reads
-just «prompt». Mirrored strings are stripped of control characters before they reach the terminal.
-*Long threads:* the last lines that fit are shown, newest at the bottom; there is no scrolling in this unit.
-
 **Detail.** agente, proyecto, modelo (+ esfuerzo; «sin lectura» when not reported), inicio, última actividad (+ age), estado,
-terminada sí/no, herramientas abiertas (count and up to 3 names), observación, motivo.
+terminada sí/no, herramientas abiertas (count and up to 3 names), observación, motivo (`radar::detail`, text unchanged).
+Below the facts (S22, T16b) comes the agent's **last message**, replacing the old Hilo panel:
+
+```
+── último mensaje · hace 3 min ──        separator, in the agent's brand colour (theme::identity_of)
+Listo: las pruebas pasan.                 the message wrapped to the panel width, plain text
+```
+
+* *Which message (`tui/last.rs`).* The newest `Kind::Message` with non-empty `text` of the **selected row**, scanning the
+  mirrored events backwards and stopping at the first match (the mirror is in arrival order). A radar row is one session
+  id (`assistant::session_rows`, `assistant.rs:632`). Claude sub-agents share their parent's session id and carry
+  `actor`/`actor_id`; they have no row, so the root row keeps only events with no actor and never shows what its
+  sub-agents said. Gentle Shell and Antigravity children have their own session id and row (`hasChildSessions`,
+  `ui/app.js:282`): their row matches by that id alone, and the parent never sees the child's messages. The separator names
+  the actor when the message has one (`── último mensaje · subagent · hace 3 min ──`).
+* *Cost.* No file read, no observer request, no model call: it uses the events the board already holds, only for the
+  selected row and only inside `Board::rebuild` (which runs when the mirror, the selection or the 10 s age bucket changed).
+  A new message is a change of text, so it redraws; a quiet mirror redraws nothing.
+* *Age.* The radar's words (`<1 min`, `N min`, `H h MM min`), from the message's own timestamp.
+* *Fit.* The message is wrapped by display cells (spaces break, longer words split, newlines and blank lines kept). When it
+  does not fit, its **last** lines show (the end of what was said). The facts give way (their tail is cut) so that the
+  separator and up to 3 message rows stay visible in a short panel.
+* *Sanitizing (`last::sanitize`).* Before anything else sees the text: ANSI escape sequences are dropped (CSI `ESC [ …`,
+  string sequences `ESC ] …` ended by BEL or `ESC \`, other `ESC` pairs), then every control character except newline
+  (a tab becomes a space; CR and C1 controls are dropped), then at most 4000 characters are kept, **the end** (the newest
+  words), and surrounding whitespace is trimmed.
+* *Empty states.* No message: `sin mensajes del agente todavía`. A message whose text is absent because capture is off:
+  `el texto no se capturó`. Both are dim. A project header selected keeps the project summary and shows no message.
+* *Text rule.* This is the only place the terminal draws `text`; prompts' text is still never shown, and every other line
+  carries `detail` (never prompt text: `model.rs`).
+
+The radar keeps its S13 classification, text and cards unchanged; `tui/thread.rs` (the S4 thread) was removed with the panel
+and with it the Enter pin on `Selection`.
+
+**AETHER panel (S22, empty until T16c).** The right 55 % of the bottom band is a bordered panel titled `✦ AETHER` that
+reads «sin lectura» like any empty panel. It reads nothing, requests nothing and calls no model.
 
 **Refresh.** `Session::mirror(last)` reads the mirror report's counters (`events_applied`, `epoch_resets`,
 `retention_losses`) as a change token and the coverage from the status view, and clones the event store (≤ 5000 events) only
@@ -1434,8 +1451,8 @@ literally (S14, so `a/b` is text); the one routing rule is on Enter: a submitted
 (`/provider`) is a command (`Action::Command` without the slash), never a chat message. `hola /provider` and ` /provider`
 stay messages; a bare `/` sends nothing. `/provider` opens the read-only modal exactly like `:provider` and `m`.
 
-**Look (render layer only).** `RadarRow::line()`, `thread::lines()` and `radar::detail()` are unchanged; styles are added
-in `RadarRow::spans`, `thread::styled_lines`, `panel_rows`, `render_input`, `provider::render` and `tui/theme.rs`.
+**Look (render layer only).** `RadarRow::line()` and `radar::detail()` are unchanged; styles are added
+in `RadarRow::spans`, `panel_rows`, `render_input`, `provider::render` and `tui/theme.rs`.
 
 | Agent key | Icon | Colour |
 |---|---|---|
@@ -1454,10 +1471,9 @@ in `RadarRow::spans`, `thread::styled_lines`, `panel_rows`, `render_input`, `pro
 - **States.** `● trabajando` Green, `⚙ ejecutando herramienta` Cyan, `⏳ esperando permiso` Yellow, `✕ con error` Red,
   `○ en reposo` DarkGray. The selected row has a bold Cyan `>` and the background Rgb(30,38,52) across the panel; nothing
   uses REVERSED any more (the provider modal's cursor row uses the same background).
-- **Thread/detail.** `── turno HH:MM:SS` and every item's `HH:MM:SS` are DarkGray (the text has no brackets, and it must
-  not change), the actor of a header is bold in the mascot colour, tool names are **Magenta** (Cyan already means
-  «ejecutando herramienta» and titles), a failure marker `!` is bold Red; detail labels are DarkGray and `agente:` takes
-  the brand colour.
+- **Detail.** Detail labels are DarkGray and `agente:` takes the brand colour; the last-message separator is in the
+  brand colour and the message text is plain (S22). The old thread styles (turn headers, Magenta tool names, red `!`) went
+  with the panel.
 - **Blocks.** Every block is `BorderType::Rounded` with the border colour **Rgb(70,75,90)** (chosen over DarkGray to match
   the Rgb selection background; subtler on dark themes) and a bold Cyan title. The provider modal colours each engine's
   label with its brand (`auto` is Gray, it has none). The shortcut bar shows `/ comando · i escribir · m proveedor · q
@@ -1505,8 +1521,8 @@ local usage producers); what is absent reads «sin lectura».
 | HUD row 1 | `AETHER — <observer word>` (Observador conectado, Conexión perdida, …) | mirror status, same words as the desktop badge |
 | HUD row 2 | Claude 5h / Sem percentages with reset countdown; Codex and Antigravity «sin lectura» | observer usage store (Claude only; no local producers) |
 | Radar | live sessions grouped under their project (collapsible tree, S20), each with its state word, sub-agents under their parent, «datos posiblemente incompletos…» when the mirror is not live | `assistant::session_rows` over mirrored events |
-| Hilo | the selected session's turns and items (never message text) | mirrored events |
-| Detalle | agent, project, model, times, state, open tools, observation and reason | mirrored events |
+| Detalle | agent, project, model, times, state, open tools, observation and reason, then the last message of the selected agent or sub-agent (S22) | mirrored events |
+| ✦ AETHER | an empty bordered panel, «sin lectura» (T16c fills it) | nothing |
 | Modal (`m`, `/provider`) | engines and fixed availability words, read-only | `assistant::engine::capabilities` |
 
 The input row hints at keys only (`/ comando · i escribir · m proveedor · q salir`, the four keys in Cyan); the modal's Enter shows how to change provider later and changes nothing.

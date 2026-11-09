@@ -17,7 +17,7 @@
 use super::sprite;
 use super::theme;
 use super::tree::TreeLine;
-use ratatui::style::{Color, Style};
+use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 
 #[cfg(test)]
@@ -137,6 +137,6 @@ fn fit(line: Line<'static>, width: usize) -> Vec<Span<'static>> {
 }
 
 #[cfg(test)]
-pub(super) fn border_color(line: &Line) -> Option<Color> {
+pub(super) fn border_color(line: &Line) -> Option<ratatui::style::Color> {
     line.spans.first().and_then(|s| s.style.fg)
 }

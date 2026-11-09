@@ -1,19 +1,24 @@
 //! Standalone AETHER terminal client (T7a/T7b/T8a): terminal guard, key state machine, panel layout and
 //! the observer connection (`observer`: launch-or-join, mirror into local stores, never capture).
-//! The HUD line shows the observer status word; the panels (T8c) show the radar, the thread and the detail of the
-//! events the session mirrored, and say «sin lectura» while there is nothing to read.
+//! The HUD line shows the observer status word; the panels (T8c) show the radar, the detail and the AETHER panel (an empty
+//! shell until T16c) of the events the session mirrored, and say «sin lectura» while there is nothing to read.
+//!
+//! Text of the agents (S22): the detail shows the last message the selected session said (`last`), the only place `text` is
+//! drawn. It comes from the events already mirrored (no read, no request), is found for the selected row alone inside
+//! `Board::rebuild`, and is stripped of escape sequences and control characters before it reaches the terminal.
+//! `detail` (never prompt text, model.rs) is what every other line carries; a prompt's text is never shown.
 
 mod assistant;
 mod card;
 mod guard;
 mod hud;
 mod keys;
+mod last;
 mod layout;
 mod provider;
 mod radar;
 mod sprite;
 mod theme;
-mod thread;
 mod tree;
 #[cfg(windows)]
 mod observer;
@@ -187,18 +192,18 @@ struct Mirror {
     events: Option<Vec<AgentEvent>>,
 }
 
-/// The text of the three panels, ready to draw.
+/// The text of the panels, ready to draw.
 #[derive(Debug, Default, PartialEq, Eq)]
 struct Content {
     header: Option<String>,
     radar: Vec<String>,
     selected: Option<usize>,
-    thread: Vec<String>,
     detail: Vec<String>,
-    /// What the render layer styles (S19, S20): the radar tree lines (same order as `radar`), the thread lines with the
-    /// same text as `thread`, and the identity of the selected session for the detail.
+    /// The last message of the selected session, under the detail facts (S22); `None` while a project header is selected.
+    last: Option<last::Shown>,
+    /// What the render layer styles (S19, S20): the radar tree lines (same order as `radar`) and the identity of the
+    /// selected session for the detail.
     tree: Vec<tree::TreeLine>,
-    thread_styled: Vec<Line<'static>>,
     detail_who: Option<theme::Identity>,
 }
 
@@ -210,9 +215,8 @@ impl Content {
         self.header == other.header
             && self.radar == other.radar
             && self.selected == other.selected
-            && self.thread == other.thread
             && self.detail == other.detail
-            && self.thread_styled == other.thread_styled
+            && self.last == other.last
             && self.detail_who == other.detail_who
             && identity(self) == identity(other)
     }
@@ -265,7 +269,7 @@ impl Board {
 
     /// A selection key: Move/Select/ToggleGroup act (the key machine emits them in navigation focus alone). Space or
     /// Tab (ToggleGroup) folds the group of the selected line, and so does Enter on a project header; Enter on a
-    /// session pins the thread as before.
+    /// session changes nothing (the detail already follows the selection).
     fn act(&mut self, action: &Action, now: u64) -> bool {
         let fold = match action {
             Action::ToggleGroup => true,
@@ -299,9 +303,6 @@ impl Board {
         self.ids = tree.iter().map(|l| l.id().to_owned()).collect();
         self.selection.reconcile(&self.ids);
         let who = |id: Option<&str>| id.and_then(|id| rows.iter().find(|r| r.id == id)).map(|r| theme::identity_of(&r.agent, r.source.as_deref()));
-        let turns = self.selection.focused().map(|id| thread::thread(&self.events, id, self.offset_min)).unwrap_or_default();
-        let thread_styled = thread::styled_lines(&turns, who(self.selection.focused()).unwrap_or_else(|| theme::identity("")));
-        let thread = thread::lines(&turns);
         // A project header selected shows the project summary; a session its own facts.
         let selected_line = self.selection.index().and_then(|i| tree.get(i));
         let detail = match selected_line {
@@ -309,15 +310,16 @@ impl Board {
             Some(line) => radar::detail(&rows, line.id(), now, coverage, self.offset_min).unwrap_or_default(),
             None => Vec::new(),
         };
+        // The last message is looked up for the selected session alone, here where the board already rebuilds on change.
+        let last = self.selection.selected().filter(|_| !self.selection.selected_is_header()).map(|id| last::shown(last::find(&self.events, id).as_ref(), now));
         let content = Content {
             header: radar.header(),
             radar: tree.iter().map(tree::TreeLine::line).collect(),
             selected: self.selection.index(),
-            thread,
             detail,
+            last,
             detail_who: if self.selection.selected_is_header() { None } else { who(self.selection.selected()) },
             tree,
-            thread_styled,
         };
         self.bucket = now / AGE_BUCKET_MS;
         let changed = !self.content.as_ref().is_some_and(|old| old.same_screen(&content));
@@ -419,6 +421,7 @@ where
 }
 
 const SIN_LECTURA: &str = "sin lectura";
+const AETHER_TITLE: &str = "✦ AETHER";
 
 #[cfg(test)]
 fn render(frame: &mut Frame, state: &State, hud: Option<&HudModel>) {
@@ -431,7 +434,7 @@ fn render_board(frame: &mut Frame, state: &State, hud: Option<&HudModel>, conten
 }
 
 /// `hud` is the observer word and usage strip; `None` (no observer connection) reads «sin lectura» on one row, never an invented state.
-/// `content` is the radar, thread and detail text; a panel with nothing to show reads «sin lectura» too.
+/// `content` is the radar and detail text (AETHER has none yet); a panel with nothing to show reads «sin lectura» too.
 fn render_board_with(frame: &mut Frame, state: &State, hud: Option<&HudModel>, content: Option<&Content>, picker: &Picker) {
     match layout(frame.area()) {
         Screen::TooSmall(area) => {
@@ -455,7 +458,7 @@ fn render_board_with(frame: &mut Frame, state: &State, hud: Option<&HudModel>, c
             frame.render_widget(Paragraph::new(rows), p.hud);
             let empty = Content::default();
             let content = content.unwrap_or(&empty);
-            for (title, area) in [("Radar", p.radar), ("Hilo", p.thread), ("Detalle", p.detail)] {
+            for (title, area) in [("Radar", p.radar), ("Detalle", p.detail), (AETHER_TITLE, p.aether)] {
                 let block = theme::block(title);
                 let inner = block.inner(area);
                 let rows = panel_rows(title, content, usize::from(inner.width), usize::from(inner.height));
@@ -476,9 +479,10 @@ fn render_board_with(frame: &mut Frame, state: &State, hud: Option<&HudModel>, c
 }
 
 /// The visible rows of one panel for `height` rows: radar rows scroll to keep the selection in view (with the
-/// incomplete-data header on top and a `> ` gutter on the selected row), the thread keeps its newest lines at the
-/// bottom, the radar draws each expanded project as a card with its mascot (T15b, S21) and the detail shows its first lines. Empty means «sin lectura». The text is the models' (`TreeLine::line`,
-/// `thread::lines`, `radar::detail`); only the spans carry the style (S19).
+/// incomplete-data header on top and a `> ` gutter on the selected row), the radar draws each expanded project as a card
+/// with its mascot (T15b, S21), the detail shows the session facts and, under them, the end of the last message (S22) and
+/// AETHER has nothing yet (T16c). Empty means «sin lectura». The text is the models' (`TreeLine::line`, `radar::detail`,
+/// `last`); only the spans carry the style (S19).
 fn panel_rows(title: &str, content: &Content, width: usize, height: usize) -> Vec<Line<'static>> {
     match title {
         "Radar" => {
@@ -495,11 +499,32 @@ fn panel_rows(title: &str, content: &Content, width: usize, height: usize) -> Ve
             }
             rows
         }
-        "Hilo" => thread::tail(&content.thread_styled, height).to_vec(),
-        _ => {
-            content.detail.iter().take(height).map(|text| detail_line(text, content.detail_who)).collect()
-        }
+        AETHER_TITLE => Vec::new(),
+        _ => detail_rows(content, width, height),
     }
+}
+
+/// Rows the last message keeps at least, so it is not pushed out of a short panel by the facts above it.
+const MIN_MESSAGE_ROWS: usize = 3;
+
+/// The detail panel: the facts first, then the separator row (in the agent's brand colour) and the message wrapped to
+/// `width`; when it does not fit, its last lines are shown (the end of what was said). The facts give way (their tail is
+/// cut) so that the separator and up to `MIN_MESSAGE_ROWS` message rows stay visible.
+fn detail_rows(content: &Content, width: usize, height: usize) -> Vec<Line<'static>> {
+    let Some(last) = &content.last else {
+        return content.detail.iter().take(height).map(|text| detail_line(text, content.detail_who)).collect();
+    };
+    let body = last::wrap(&last.body, width);
+    let facts = content.detail.len().min(height.saturating_sub(1 + body.len().min(MIN_MESSAGE_ROWS)));
+    let mut rows: Vec<Line<'static>> = content.detail[..facts].iter().map(|text| detail_line(text, content.detail_who)).collect();
+    let who = content.detail_who.unwrap_or_else(|| theme::identity(""));
+    if rows.len() < height {
+        rows.push(Line::styled(last.head.clone(), Style::new().fg(who.color)));
+    }
+    let room = height.saturating_sub(rows.len());
+    let style = if last.placeholder { Style::new().add_modifier(Modifier::DIM) } else { Style::new() };
+    rows.extend(body[body.len().saturating_sub(room)..].iter().map(|line| Line::styled(line.clone(), style)));
+    rows
 }
 
 /// A detail row `label: value`: the label in DarkGray, the agent's name in its brand colour (bold).

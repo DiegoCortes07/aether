@@ -1,4 +1,5 @@
 use super::*;
+use ratatui::style::Color;
 use crate::assistant::session_rows;
 use crate::model::{Agent, AgentEvent, Kind};
 use crate::tui::radar::{radar_rows, Coverage};
