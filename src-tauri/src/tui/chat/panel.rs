@@ -73,6 +73,8 @@ pub(in crate::tui) enum Submit {
 struct Turn {
     handle: JoinHandle<()>,
     done: Receiver<Result<(), String>>,
+    /// The result once read (`Some(None)`: the thread died without one); read before the events are drained.
+    result: Option<Option<Result<(), String>>>,
 }
 
 pub(in crate::tui) struct Panel {
@@ -160,7 +162,7 @@ impl Panel {
         self.asking = false;
         self.state = "escuchando";
         self.log.push(Entry::User(text.to_owned()));
-        self.turn = Some(Turn { handle, done });
+        self.turn = Some(Turn { handle, done, result: None });
         Submit::Sent
     }
 
@@ -179,6 +181,15 @@ impl Panel {
 
     /// Drains the engine's events (bounded) and notices a finished turn; true when anything on screen changed.
     pub(in crate::tui) fn poll(&mut self) -> bool {
+        // The result first: every event of a turn is sent before its result, so the drain below then holds all of
+        // them and an answer can never land after its own error.
+        if let Some(turn) = self.turn.as_mut().filter(|t| t.result.is_none()) {
+            turn.result = match turn.done.try_recv() {
+                Ok(result) => Some(Some(result)),
+                Err(TryRecvError::Empty) => None,
+                Err(TryRecvError::Disconnected) => Some(None),
+            };
+        }
         let mut changed = false;
         let mut drained = true;
         if let Some(events) = &self.events {
@@ -210,14 +221,9 @@ impl Panel {
         changed
     }
 
-    /// Joins the turn if its result is in.
+    /// Joins the turn if `poll` already read its result.
     fn finish_turn(&mut self) -> bool {
-        let Some(turn) = &self.turn else { return false };
-        let result = match turn.done.try_recv() {
-            Ok(result) => Some(result),
-            Err(TryRecvError::Empty) => return false,
-            Err(TryRecvError::Disconnected) => None,
-        };
+        let Some(result) = self.turn.as_mut().and_then(|t| t.result.take()) else { return false };
         if let Some(turn) = self.turn.take() {
             let _ = turn.handle.join();
         }

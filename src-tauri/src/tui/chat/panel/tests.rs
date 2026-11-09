@@ -382,3 +382,16 @@ fn a_real_turn_is_recorded_and_the_next_start_loads_it() {
         "the persisted conversation 'tui' is what the panel starts from"
     );
 }
+
+// S14/S10 (verifier probe): a ':x' typed while the input already has focus is chat text, not a command.
+#[test]
+fn a_colon_typed_inside_the_input_is_text_for_aether() {
+    let (fake, _, panel) = fixture(vec![], false);
+    fake.release.send(Ok(())).unwrap();
+    let mut script = vec![press(KeyCode::Char('i'))];
+    script.extend(typed(":x"));
+    script.push(press(KeyCode::Enter));
+    script.push(ctrl_c());
+    run(script, panel);
+    assert_eq!(*fake.said.lock().unwrap(), [":x"]);
+}
