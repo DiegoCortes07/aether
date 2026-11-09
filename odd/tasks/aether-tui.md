@@ -30,6 +30,7 @@ Numbered requirements quote the user's wording. The complete request and subsequ
 - S23 — "quiero que la sección de las cuotas que me quedan de mis proveedores sea tambien su propio cuadrado, que se pueda ver de forma mas facil y separada cuanto queda de cada cuota, que se vea con un estilo de bateria, al igual que se ve en la app." "haz que la estrella que se ve en el chat de aether se vea mas detallada y bonita, ahora está super simple"
 - S24 — "otra cosa que arreglar, cuando se inicia una sesión de gentle shell con claude, se suele quedar asi, no se termina de reconocer que en realidad es algo de gentle shell, y no deberiamos tomarlo en cuenta."
 - S25 — "arregla la visualizacion del chat de aether: [Image#1] aparecen 2 veces el nombre de Aether. ademas, el chat aparece desplazado a un lado, y se ve bastante feo el chat, necesito que se vea bien. colores y demas. necesito poder hacer scroll en el chat, y tambien, poder hacer uso del click dentro del tui, poder clickear todo y que interactue."
+- S26 — "Transformar estéticamente la interfaz de terminal (CLI/TUI) de **AETHER** (`aether-tui` en `agent-radar/src-tauri/src/tui/`) para llevarla de un aspecto funcional estándar a una experiencia visual **espectacular, premium y cinematográfica**, manteniendo una legibilidad de datos impecable (WCAG AAA) y respetando al 100% las garantías del motor." "DIRECCIÓN DE ARTE: «CELESTIAL OBSIDIAN CRAFT»" — palette: "Fondo ultra-oscuro obsidian (`Rgb(10, 12, 22)` y `Rgb(14, 16, 30)`)"; "Bordes sutiles en reposo (`Rgb(48, 54, 74)` en `BorderType::Rounded`), pero con **halo de foco activo** (el panel activo o con interacción resalta en lavanda etéreo `Rgb(188, 150, 255)` o cian brillante `Rgb(100, 220, 255)`)"; "Éxito / Live: Esmeralda neón (`Rgb(52, 211, 153)`)", "Warning: Ámbar cálido (`Rgb(251, 191, 36)`)", "Error: Rubí intenso (`Rgb(248, 113, 113)`)", "Aether / Cosmic: Lavanda suave (`Rgb(196, 167, 255)`)"; "Texto principal de alto contraste (`Rgb(235, 238, 250)`)", "Metadata secundaria y timestamps en gris azulado equilibrado (`Rgb(115, 125, 155)`)", "Tabular numbers y etiquetas con alineaciones perfectas". Components: A "barra de telemetría estilo cabina aeroespacial" with "*status pills* o badges estilizados: `[ ● LIVE ]` con glifo nítido, indicador de latencia/versión y un divisor sutil (`│` o `·`)"; B "**sub-bloques Unicode de alta resolución** (`█ ▉ ▊ ▋ ▌ ▍ ▎ ▏`)", "Verde esmeralda > 30% restante, Ámbar 10–30%, Rubí < 10%", "tiempo restante (`reinicia en 42m`) alineada en columna derecha"; C "sangrías limpias para sub-agentes (`├─`, `└─`)", "`● trabajando` con glifo esmeralda, `⚙ herramienta` en cian brillante", "un fondo tintado suave `Rgb(26, 32, 54)` que cubra la fila completa sin cortes"; D "Turno del usuario: bloque encapsulado con fondo sutil (`Rgb(22, 28, 52)`) y prefijo `❯ tú`", "marcador `✧ AETHER` en lavanda, bloques de código bien diferenciados con fondo contrastante, y sangría de lectura cuidada", "badge en píldora compacta `[ ⚙ git diff ] · 124ms · OK`", "Confirmaciones críticas (`AUTORIZO PELIGRO`): banner de alta visibilidad con borde rayado o barra lateral ámbar/rojo (`▌`)"; E "badge visual `[NORMAL]` o `[INPUT]` / `[CMD]`", "Prompt chevron elegante `❯ ` con color acentuado", "Leyenda de atajos (`/` comandos, `i` escribir, `m` proveedor, `q` salir) formateada con teclas resaltadas en mini-cajas o corchetes claros"; F "efecto de ventana flotante con sombreado de borde, backdrop atenuado y un cursor de selección `❯` vibrante con fondo activo". "y agrega lo que tu creas que haga que se vea espectacular." Scope: render layer only (`src-tauri/src/tui/`); model text, classification (S13), key rules (S14) and engine guarantees unchanged. Assumptions (marked): no latency is measured anywhere, so the HUD shows the version only; `AetherEvent::Tool` carries no duration, so the tool pill shows no `ms` (S13: never invented). Checks: `cargo test --lib tui::`, WCAG contrast test over the theme tokens, rendered preview.
 - S18 — "Aprobado el plan con la decisión de que la TUI sea un binario independiente." "Tienes autorización total para ejecutar de corrido e implementar todas las" "fases (Fases 1, 2, 3 y 4) hasta el final sin detenerte a pedir confirmación entre fases"
 
 ## Tasks
@@ -119,6 +120,11 @@ Each implementation task is ordered after its dependencies. Completed unit commi
 - T17b | S23 | AETHER figure: a larger, detailed pixel celestial figure (shading, glow, ring/rays) in the universe panel | bounded writer + verification | dependencies: T16c | status: done (worker mw9n5xr4-c-i3p6; L154) | commit: 326c4b5 | Risk: none (render only).
 - T18a | S25 | AETHER chat polish: one AETHER name, text in explicit colours over a star-free text area, no indent shift, tidy header, raw `{"say":…}` remnants never shown, chat scroll (keys + state) | bounded writer + verification | dependencies: T17b | status: done (worker mw9ob3jo-g-a1i9; tui:: 362; L156) | commit: ef515d7 | Risk: none expected (render).
 - T18b | S25 | Mouse: capture in the terminal guard (restored on exit/panic), click to select radar rows/fold projects, focus the chat input, pick provider modal items, wheel scrolls chat/radar | bounded writer + verification | dependencies: T18a | status: done (worker mw9op2mk-h-k5d3; tui:: 388; L156) | commit: fe2043f,4d6b73e | Risk: item 3 (terminal guard shared restore path).
+- T19a | S26 | Celestial Obsidian foundation: theme tokens (canvas, surface, borders, focus, state accents, text) with a WCAG contrast test, full-frame canvas, focus halo on the active panel, HUD telemetry bar (status pill, counters, version), input bar (mode badge, `❯` prompt, key caps); HTML preview tool (bd95674) | inline (one design system over a shared theme and a shared tests.rs; no writer reason) | dependencies: T18b | status: done (inline; RED 56 tests of the previous look; tui:: 415 passed, lib 2395; preview inspected; L158) | commit: 67922fd | Risk: none expected (render).
+- T19b | S26 | Quota batteries: eighth-block bars on a track, emerald/amber/ruby by remaining, tabular percent, reset text in a right column | inline | dependencies: T19a | status: done (inline; RED 56 tests of the previous look; tui:: 415 passed, lib 2395; preview inspected; L158) | commit: 67922fd | Risk: none expected (render; the desktop thresholds differ only at exactly 10 % left).
+- T19c | S26 | Radar and detail: `❯` cursor, `├─`/`└─` sub-agent connectors, state hues, selection tint across the whole row, aligned detail labels | inline | dependencies: T19a | status: done (inline; RED 56 tests of the previous look; tui:: 415 passed, lib 2395; preview inspected; L158) | commit: 67922fd | Risk: none expected (render).
+- T19d | S26 | AETHER chat: `❯ tú` block, lavender `✧` mark with reading indent (the name stays in the panel title, S25), Markdown of the answer, fenced code blocks, tool pill, confirmation banner (hazard stripes for danger), state pill, scroll thumb | inline | dependencies: T19a | status: done (inline; RED 56 tests of the previous look; tui:: 415 passed, lib 2395; preview inspected; L158) | commit: 67922fd | Risk: none expected (render).
+- T19e | S26 | Provider modal: floating window with shadow, dimmed backdrop, `❯` cursor on an active row | inline | dependencies: T19a | status: done (inline; RED 56 tests of the previous look; tui:: 415 passed, lib 2395; preview inspected; L158) | commit: 67922fd | Risk: none expected (render).
 - T10 | S9–S11 | Implement provider/model/login/key commands with atomic audited settings and same-tick HUD | implementation + independent verification | dependencies: T9 | status: pending | commit: none | Risk: item 2 (credentials; never log secret input).
 - T11 | S2–S5,S12 | Establish public Engram transport/capabilities and project-bound read-only adapter | implementation + independent verification | dependencies: T9 | status: pending | commit: none | Risk: item 2 (untrusted memory and cross-project disclosure).
 - T12 | S2–S5,S12 | Register hybrid context tools, provenance/coverage and mixed-source behavior | implementation + independent verification | dependencies: T11 | status: pending | commit: none | Risk: items 2,3 (untrusted inputs and shared tool contracts).
@@ -1489,3 +1495,95 @@ User (verbatim): "arregla la visualizacion del chat de aether: [Image#1] aparece
 ### L156 — T18a/T18b committed and verified; release rebuilt
 
 T18a ef515d7 (worker mw9ob3jo-g-a1i9; RED 57 compile errors; tui:: 362): one AETHER name (panel title), state beside the figure, one dim hint line, conversation rows cleared with explicit fg on NIGHT, user blocks on USER_BG with `tú`, lavender `✧` answers, dim steps/tools, amber confirmations, 1-cell margin, `say_text` shows the `say` of a JSON envelope (whole, fenced, raw newlines, `"}` tail); scroll: PageUp/PageDown, Ctrl+↑/↓, Ctrl+Home/End (plain Home/End only in navigation), pinned bottom with `↓ N nuevos`. Root cause of the remnant (not edited): `aether/protocol.rs:27-33` `parse_reply` falls back to the raw provider text when strict JSON fails (likely literal newlines inside `say`), stored via `aether.rs:329`/`:944`. T18b fe2043f (worker mw9op2mk-h-k5d3; RED 12 compile errors; tui:: 388): guard mouse capture (enable after hide; restore mouse_off first; panic hook/Drop share restore), `tui/mouse.rs` hit-test (radar row select / header select+fold / card border selects header, AETHER and input row focus the input, wheel: radar selection, chat ±3, modal cursor; modal click outside closes), `card::Rows.owners`, shared `radar_view`/`modal_body` for draw and click. Full `cargo test --lib` 2368 passed. Verifier mw9p0y7q-i-u5iu: no blockers; A1 (capture flag set after mouse_on) fixed by the parent with a RED-first test (4d6b73e); open advisories: A2 brace-free text ending in `"}` is trimmed, A3 malformed `{"say":"a" x}` keeps the brace; verifier scratch at %TEMP%\tmp.7fgncRJsFH and %TEMP%\aether_verify_scratch.txt (not removed). Release `aether-tui.exe` rebuilt; stale observer stopped with `--observer-stop` (exit 0).
+
+### L157 — New request S26 (Celestial Obsidian Craft redesign), 2026-11-09
+
+User (verbatim; pasted brief, then the user's own closing line):
+
+```text
+ Eres un **Principal TUI & Design Engineer** de clase mundial, especializado en Rust, `ratatui 0.30` y `crossterm 0.29`, con la sensibilidad visual de los mejores diseñadores de
+    interfaces de terminal contemporáneas (como *btop*, *lazygit*, el ecosistema Charm / *Lip Gloss*, y el lenguaje visual oscuro celestial estilo *Linear / Ghostty*).
+
+    ### 🎯 TU MISIÓN
+    Transformar estéticamente la interfaz de terminal (CLI/TUI) de **AETHER** (`aether-tui` en `agent-radar/src-tauri/src/tui/`) para llevarla de un aspecto funcional estándar a una
+    experiencia visual **espectacular, premium y cinematográfica**, manteniendo una legibilidad de datos impecable (WCAG AAA) y respetando al 100% las garantías del motor.
+
+    ---
+
+    ### 📂 CONTEXTO TÉCNICO Y ARQUITECTURA
+    El código reside en `src-tauri/src/tui/`:
+    - `theme.rs`: Paleta de colores, identidades de agentes (Claude, OpenAI, Gemini/AGY, DeepSeek, Gentle Shell), estilos de bloques y glifos.
+    - `layout.rs`: Split responsivo entre HUD superior, fila de input inferior, y los paneles centrales:
+      - Panel superior: **Radar** (izquierda, tarjetas de proyectos/árbol) + **Cuotas** (derecha, baterías de uso de API).
+      - Panel inferior: **Detalle** (izquierda, metadata + último mensaje) + **✦ AETHER** (derecha, chat y universo).
+    - `hud.rs`: Barra de estado y observador superior.
+    - `quota.rs`: Baterías y medidores de cuotas para Claude, Codex y Antigravity.
+    - `card.rs` y `tree.rs`: Tarjetas redondeadas de proyectos, mascotas y árbol de sesiones jerárquicas.
+    - `chat.rs`: Flujo de conversación, burbujas de turnos (`tú`, `✦ AETHER`), herramientas ejecutadas (`⚙`) y confirmaciones.
+    - `universe.rs` y `figure.rs`: Fondo estrellado (`NIGHT = Rgb(12, 14, 32)`), polvo estelar estático y figura del planeta con anillos.
+    - `provider.rs`: Modal flotante de selección de proveedor.
+    - `tui.rs`: Bucle de renderizado, barra de atajos e input.
+
+    ---
+
+    ### 🎨 DIRECCIÓN DE ARTE: «CELESTIAL OBSIDIAN CRAFT»
+
+    1. **Paleta y Jerarquía Cromática (TrueColor 24-bit):**
+       - **Lienzo Profundo:** Fondo ultra-oscuro obsidian (`Rgb(10, 12, 22)` y `Rgb(14, 16, 30)`), eliminando cualquier sensación de gris plano y lavado.
+       - **Bordes & Focus:** Bordes sutiles en reposo (`Rgb(48, 54, 74)` en `BorderType::Rounded`), pero con **halo de foco activo** (el panel activo o con interacción resalta en
+       lavanda etéreo `Rgb(188, 150, 255)` o cian brillante `Rgb(100, 220, 255)`).
+       - **Acentos de Estado:**
+         - Éxito / Live: Esmeralda neón (`Rgb(52, 211, 153)`), no verde terminal plano.
+         - Warning: Ámbar cálido (`Rgb(251, 191, 36)`).
+         - Error: Rubí intenso (`Rgb(248, 113, 113)`).
+         - Aether / Cosmic: Lavanda suave (`Rgb(196, 167, 255)`).
+       - **Micro-tipografía y Contraste:**
+         - Texto principal de alto contraste (`Rgb(235, 238, 250)`).
+         - Metadata secundaria y timestamps en gris azulado equilibrado (`Rgb(115, 125, 155)`).
+         - Tabular numbers y etiquetas con alineaciones perfectas.
+
+    2. **Componentes a Rediseñar y Pulir al Máximo:**
+
+       - **A. HUD Superior (Status Bar):**
+         - Transfórmalo de un simple texto a una barra de telemetría estilo cabina aeroespacial.
+         - Agrega *status pills* o badges estilizados: `[ ● LIVE ]` con glifo nítido, indicador de latencia/versión y un divisor sutil (`│` o `·`).
+
+       - **B. Panel de Cuotas (`quota.rs`):**
+         - Reemplaza las barras de progreso ASCII toscas por **sub-bloques Unicode de alta resolución** (`█ ▉ ▊ ▋ ▌ ▍ ▎ ▏`).
+         - Añade degradado o cambio de tonalidad según el nivel de consumo (Verde esmeralda > 30% restante, Ámbar 10–30%, Rubí < 10%).
+         - Badges de proveedor compactos y tipografía de tiempo restante (`reinicia en 42m`) alineada en columna derecha.
+
+       - **C. Tarjetas del Radar (`card.rs`, `tree.rs`):**
+         - Mejora el renderizado de las tarjetas de proyectos con un marco nítido, sangrías limpias para sub-agentes (`├─`, `└─`) y estados de actividad claros (`● trabajando` con glifo
+         esmeralda, `⚙ herramienta` en cian brillante).
+         - Añade micro-indicador de foco visual en la fila seleccionada (un fondo tintado suave `Rgb(26, 32, 54)` que cubra la fila completa sin cortes).
+
+       - **D. Chat de AETHER & Universo (`chat.rs`, `universe.rs`):**
+         - Eleva el estilo de las burbujas de diálogo:
+           - Turno del usuario: bloque encapsulado con fondo sutil (`Rgb(22, 28, 52)`) y prefijo `❯ tú`.
+           - Respuestas de AETHER: marcador `✧ AETHER` en lavanda, bloques de código bien diferenciados con fondo contrastante, y sangría de lectura cuidada.
+           - Herramientas (`⚙`): badge en píldora compacta `[ ⚙ git diff ] · 124ms · OK`.
+           - Confirmaciones críticas (`AUTORIZO PELIGRO`): banner de alta visibilidad con borde rayado o barra lateral ámbar/rojo (`▌`).
+
+       - **E. Barra de Input y Modos (`tui.rs`):**
+         - Agrega indicadores de modo tipo Vim / Starship: badge visual `[NORMAL]` o `[INPUT]` / `[CMD]`.
+         - Prompt chevron elegante `❯ ` con color acentuado.
+         - Leyenda de atajos (`/` comandos, `i` escribir, `m` proveedor, `q` salir) formateada con teclas resaltadas en mini-cajas o corchetes claros.
+
+       - **F. Modal de Proveedores (`provider.rs`):**
+         - Dale efecto de ventana flotante con sombreado de borde, backdrop atenuado y un cursor de selección `❯` vibrante con fondo activo.
+
+ y agrega lo que tu creas que haga que se vea espectacular.
+```
+
+Analysis. Render layer only; baseline `cargo test --lib tui::` 388 passed, 1 ignored. Review mode: off for the clone (L153), so no native review. Route: inline for T19a–T19e (one design system over a shared `theme.rs` and a shared `tui/tests.rs`: the units are not independent, no writer reason). Decisions the brief leaves open: pills are drawn as coloured blocks (` ● LIVE `), the brackets of the brief being its notation; the LIVE pill is shown only for the observer word «Observador conectado», every other word wears its own pill and hue; the brief's `✧ AETHER` per-answer label is a speaker label beside `❯ tú`, not the inner panel header S25 removed; quota fill stays what is USED (desktop semantics) and the hue follows what is left. Contrast: the brief's metadata grey `Rgb(115, 125, 155)` reaches WCAG AA (about 4.8:1) on the canvas, not AAA; primary text and state accents are measured by a test.
+
+### L158 — T19a–T19e committed and verified (2026-11-09)
+
+Commits: 67922fd `feat(tui): Celestial Obsidian look for the AETHER terminal` (T19a–T19e with their tests and `docs/aether-tui.md`; 21 files, +1824 −500) and bd95674 `test(tui): add an HTML design preview of the terminal` (`tui/preview.rs`). One commit holds the five tasks, above the 400-line heuristic, because they are one design system: `theme.rs` renames and removes tokens every panel uses (`RED`→`RUBY`, `TIME` gone, new border value) and `tui/tests.rs` pins all of them, so no smaller slice builds on its own. Route as planned: inline, no writer.
+
+Evidence. RED first: after the render changes 56 of the existing tests failed on the previous look (the `> ` cursor, `AETHER — <word>`, `▕████░░░░░░▏`, named colours, the modal drawing nothing outside itself), each then rewritten to the S26 rule it covers. `cargo test --lib tui::` 415 passed, 0 failed, 2 ignored (388 before; the second ignored one is the preview); `cargo test --lib` 2395 passed, 0 failed, 9 ignored. Spec coverage, one test per rule at least: palette and WCAG ratios (`theme/tests.rs`), halo per focus and under the modal, canvas on every cell, telemetry bar (pill table, counters, version, stale-build hint), mode badges, prompt, key caps, empty-input hint (`tui/tests.rs`, `hud/tests.rs`); eighth-cell fill, hue by what is left, shared columns, right-aligned reset time, fit ladder (`quota/tests.rs`); connectors, state hues, selection tint to the card edge (`tree/tests.rs`, `card/tests.rs`, `tui/tests.rs`); user block, mark and indent, fenced code, inline marks, lists and headings, tool pill, danger banner (`chat/tests.rs`); backdrop, shadow, halo, cursor row (`provider/tests.rs`). Previous behaviour kept and still pinned: mouse hit-testing and its geometry, key routing, radar scroll, modal read-only rules, the `segments` and `line()` text of the HUD, S13 property tests of the quota. Rendered check: the preview page was drawn at 140×44, 100×32, 84×44, 120×30 and 140×70 and inspected in a browser.
+
+Decisions. (1) S26 names a `✧ AETHER` label per answer; the first version drew it and `the_aether_name_appears_once_in_the_panel` (S25) failed. S25 is the user's own complaint («aparecen 2 veces el nombre de Aether»), so the answers carry the lavender `✧` mark alone and the name stays in the panel title; open to the user. (2) Contrast: the grey S26 names for metadata, `Rgb(115, 125, 155)`, measures about 4.8:1 on the canvas (AA, not AAA) and under 4.5:1 on the selected row, so the selected row and the resting pills use `NEUTRAL` (AAA) instead; primary text and the state accents are AAA where they are read, ruby is AAA on the canvas and AA on tinted backgrounds. S26's «WCAG AAA» therefore holds for data text, not for the muted grey it also names. (3) No latency exists to show: version only. No tool duration exists: `⚙ tool · OK|ERROR`. (4) Quota level at exactly 10 % left is amber (S26), where the desktop is red. (5) Extras under «agrega lo que tu creas»: Markdown in answers, chat scroll thumb, state pill, radar counters in the bar, empty-input hint, canvas under the whole frame, the preview tool.
+
+Not verified here: a real console (truecolor, glyph widths of `❯ ↻ ◐ ◌` in the user's font) and a real provider turn. The user's own `aether-tui.exe` (release, started 17:37) was running and locks the release binary, so the release build was not replaced; the debug binary was built instead, which the `aether` launcher prefers when newer. Risk: none (render layer; no stored data, credential, contract, concurrency or delivery surface touched).
