@@ -367,6 +367,31 @@ fn observer_status(state: tauri::State<AppState>) -> observer::status_view::Obse
     observer_view(&state)
 }
 
+/// The explicit, audited "Detener observador" action: asks the shared observer to stop (`observer::control`).
+/// Client mode only (otherwise `not_client`, nothing happens); blocking IO runs off the UI thread. Errors are
+/// fixed words. The mirror reports the observer unavailable on its next poll; nothing is faked here.
+#[tauri::command]
+async fn observer_stop(app: tauri::AppHandle) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        let worker = app.clone();
+        let result = tauri::async_runtime::spawn_blocking(move || {
+            let state = worker.state::<AppState>();
+            let label = worker.path().app_data_dir().ok()
+                .and_then(|dir| observer::data_root::DataRoot::new(dir).ok())
+                .map(|root| observer::cli::label(&root));
+            observer::control::run(
+                state.observer_mode, label.as_deref(), state.memory.as_deref(), collector::now_ms(),
+                observer::control::COMMAND_TIMEOUT, observer::control::stop,
+            )
+        }).await.unwrap_or(Err("broken"));
+        if result.is_ok() { publish_observer_status(&app); }
+        return result.map_err(str::to_owned);
+    }
+    #[cfg(not(windows))]
+    { let _ = app; Err("not_client".to_owned()) }
+}
+
 #[tauri::command]
 fn clear_events(state: tauri::State<AppState>) {
     state.store.clear();
@@ -991,6 +1016,7 @@ pub fn run() {
             get_claude_usage_status,
             get_opencode_usage,
             observer_status,
+            observer_stop,
             get_deepseek_usage,
             aether_engine_get,
             aether_engine_set,

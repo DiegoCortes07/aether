@@ -2659,6 +2659,7 @@
   }
   /** Paints the badge. Runs on every status change and on the 500 ms tick, so the age and the 15 s threshold keep moving. */
   function drawObserver() {
+    drawObserverStop();
     const chip = $('observer-status');
     if (!chip) return;
     const badge = observerBadge(observerView, Date.now());
@@ -2668,6 +2669,53 @@
     chip.setAttribute('title', badge.lines.join('\n'));
     if (badge.warn) chip.classList.add('hud-warn'); else chip.classList.remove('hud-warn');
   }
+  // ---- explicit "Detener observador" (D8 q4): the only way to stop the shared observer; closing the desktop never does ----
+  // The backend answers with fixed words; anything outside this table reads as unknown and is never echoed.
+  const OBSERVER_STOP_ERROR = {
+    unavailable: 'el observador no responde', busy: 'el observador está ocupado', rejected: 'conexión rechazada', broken: 'conexión interrumpida',
+    unexpected: 'respuesta inesperada', not_client: 'esta ventana no usa un observador compartido', audit_unavailable: 'sin registro de auditoría',
+  };
+  const OBSERVER_STOP_NOTE_MS = 8000;
+  let observerStop = { step: 'idle', note: null, at: 0 }; // step: idle | confirm | busy
+  const observerStopLive = (view) => view?.mode === 'client' && !view.mirror?.endedReason && (view.mirror?.status === 'live' || view.mirror?.status === 'gap');
+  function drawObserverStop() {
+    const slot = $('observer-stop');
+    if (!slot) return;
+    if (observerStop.note && Date.now() - observerStop.at > OBSERVER_STOP_NOTE_MS) observerStop.note = null;
+    const live = observerStopLive(observerView);
+    const show = live || observerStop.step !== 'idle' || !!observerStop.note;
+    slot.hidden = !show;
+    // Rebuilt only when what it shows changes, so the 500 ms tick never replaces a button under the pointer.
+    const shown = `${show}|${live}|${observerStop.step}|${observerStop.note}`;
+    if (!show || slot.dataset.shown === shown) return;
+    slot.dataset.shown = shown;
+    const button = (cls, text, fn) => { const b = el('button', 'btn ' + cls, text); b.type = 'button'; b.addEventListener('click', fn); return b; };
+    const set = (step) => { observerStop = { ...observerStop, step, note: null }; drawObserverStop(); };
+    if (observerStop.step === 'confirm') {
+      const row = el('div', 'term-confirm');
+      row.setAttribute('role', 'group');
+      row.append(el('span', 'term-confirm-text', '¿Detener el observador compartido? La observación se detendrá para todas las ventanas hasta que vuelvas a abrir la app.'),
+        button('term-confirm-yes observer-stop-yes', 'Detener', stopObserver), button('term-confirm-no observer-stop-no', 'Conservar', () => set('idle')));
+      slot.replaceChildren(row);
+    } else if (observerStop.step === 'busy') slot.replaceChildren(el('span', 'observer-stop-note', 'Deteniendo observador…'));
+    else if (observerStop.note) slot.replaceChildren(el('span', 'observer-stop-note', observerStop.note));
+    else slot.replaceChildren(button('observer-stop-btn', 'Detener observador', () => set('confirm')));
+  }
+  async function stopObserver() {
+    observerStop = { step: 'busy', note: null, at: 0 };
+    drawObserverStop();
+    let note;
+    try {
+      await tauri.core.invoke('observer_stop');
+      note = 'Observador detenido';
+    } catch (e) {
+      note = `No se pudo detener el observador (${typeof e === 'string' && Object.hasOwn(OBSERVER_STOP_ERROR, e) ? OBSERVER_STOP_ERROR[e] : 'error desconocido'})`;
+    }
+    observerStop = { step: 'idle', note, at: Date.now() };
+    drawObserverStop();
+    refreshObserver();
+  }
+
   function setObserverView(view) {
     observerView = view && typeof view === 'object' ? view : null;
     drawObserver();

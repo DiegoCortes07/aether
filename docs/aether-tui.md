@@ -1094,3 +1094,41 @@ causes a status transition by itself; it is part of the deduplicated view. `laun
 
 **Env var.** `AGENT_RADAR_OBSERVER=inprocess` (exact value, read once at setup) restores today's behavior: no launch, the desktop
 captures in-process if the root is free. Any other value or none launches. Intended for development (running in-process without an observer copy). Non-Windows builds have no launcher and always behave as the opt-out (`startup::plan_in_process`).
+
+## Explicit "Detener observador" (T6c5d; S4/S10 groundwork, D8 q4)
+
+Closing the desktop never stops the shared observer (D5); the only way to stop it is this
+explicit, audited action.
+
+- **One sender.** `observer::control::stop(label, timeout)` is the only code in the product that
+  sends `Request::Stop`. The mirror transport has no stop path (`Query` is Status/Usage only);
+  a source-level test fails if `Request::Stop` appears outside `control.rs`, `api.rs`
+  (definition/dispatch) and `server.rs` (handling), tests aside. It uses the mirror's
+  authenticated path (`PipeStream::connect` + `Session::connect` with the peer-user check) under
+  the same total-deadline idea (at most about 3x the timeout). `Stopping` is success.
+- **Fixed words, never OS text:** `unavailable` (no observer), `busy` (instance held),
+  `rejected` (peer/handshake refused, squatter), `broken` (IO failure, hang-up),
+  `unexpected` (any answer but `Stopping`).
+- **Command `observer_stop`** (async, blocking work in `spawn_blocking`, 2 s timeout): only in
+  `client` mode. In owner/unguarded mode it returns `not_client` and does nothing (no connection,
+  no audit row): there the capture is the window itself. The label is `cli::label` of the same
+  data root. On success it publishes the observer status; the mirror reports `unavailable` on
+  its next poll (nothing is faked).
+- **Audit** (existing `Memory::audit_insert`/`audit_update_status`, unchanged): fail closed like
+  other supervised actions, so without an audit log nothing is stopped (`audit_unavailable`).
+  One row per attempt, written `pending` before the stop and then updated:
+  `action_kind = "observer_stop"`, `target_session = NULL`, `payload = "{}"`,
+  `approved_by_user = 1`, `execution_status = "ok"` or `"failed:<word>"`.
+- **UI:** a "Detener observador" button next to the observer chip, shown only for a client whose
+  mirror is `live` or `gap`. It asks "¿Detener el observador compartido? La observación se
+  detendrá para todas las ventanas hasta que vuelvas a abrir la app." (Detener / Conservar), then
+  invokes `observer_stop`. Result: "Observador detenido", or "No se pudo detener el observador
+  (<motivo>)" with a fixed Spanish reason per word (unknown words read "error desconocido";
+  raw strings are never shown). The result stays 8 s.
+- **Approval and meaning of `ok`.** `approved_by_user = 1` is asserted by the caller after the UI
+  confirm, as other commands do; the backend cannot see the dialog. `ok` means the observer
+  acknowledged `Stop` (`Stopping`), not that it has already exited: the control can reappear
+  until the mirror's next failed poll reports the observer unavailable.
+- **Structural guard.** The source scan tokenizes each file (comments dropped) and catches
+  `Request::Stop` with any spacing, `Request as X` aliases, braced imports and `Request::*` /
+  `api::*` globs followed by a bare `Stop {`; the allowlist is keyed on full paths under `src/`.

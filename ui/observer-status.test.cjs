@@ -206,3 +206,77 @@ test('a client adds a title line for how the observer came to run', async () => 
     assert.ok(!/iniciado|ya en ejecución|no respondió al iniciar|weird/.test(t), t);
   }
 });
+
+// ---- the explicit, audited "Detener observador" action (D8 q4) ----
+const stopSlot = (app) => app.ids['observer-stop'];
+const buttons = (app) => stopSlot(app).all().filter((n) => n.tag === 'button');
+const stops = (app) => app.calls.filter(([n]) => n === 'observer_stop').length;
+const CONFIRM = '¿Detener el observador compartido? La observación se detendrá para todas las ventanas hasta que vuelvas a abrir la app.';
+const click = async (node) => { node.handlers.click(); await settle(); };
+const bootStop = (view, stop = async () => undefined) => boot(view, { commands: { observer_status: () => view, observer_stop: stop } });
+
+test('the stop control shows only for a client whose mirror is live or has a gap', async () => {
+  const shown = async (view) => { const app = await bootStop(view); await settle(); return !stopSlot(app).hidden; };
+  assert.equal(await shown(client({ status: 'live' })), true);
+  assert.equal(await shown(client({ status: 'gap', gapCause: 'retentionLoss' })), true);
+  for (const status of ['busy', 'unavailable', 'rejected', 'disconnected', 'observerError', 'notConnected']) assert.equal(await shown(client({ status })), false, status);
+  assert.equal(await shown(client({ status: 'live', endedReason: 'stopped' })), false);
+  assert.equal(await shown(OWNER), false);
+  assert.equal(await shown(UNGUARDED), false);
+  assert.equal(await shown({ ...OWNER, launch: { outcome: 'fallback', reason: 'notReady' } }), false);
+  const app = await bootStop(client()); await settle();
+  assert.deepEqual(buttons(app).map(text), ['Detener observador']);
+});
+
+test('the button asks first and nothing is invoked until the user confirms', async () => {
+  const app = await bootStop(client()); await settle();
+  await click(buttons(app)[0]);
+  assert.ok(text(stopSlot(app)).includes(CONFIRM), text(stopSlot(app)));
+  assert.deepEqual(buttons(app).map(text), ['Detener', 'Conservar']);
+  assert.equal(stops(app), 0);
+});
+
+test('cancelling invokes nothing and restores the button', async () => {
+  const app = await bootStop(client()); await settle();
+  await click(buttons(app)[0]);
+  await click(buttons(app)[1]);
+  assert.equal(stops(app), 0);
+  assert.deepEqual(buttons(app).map(text), ['Detener observador']);
+  assert.ok(!text(stopSlot(app)).includes('¿'));
+});
+
+test('confirming invokes observer_stop once and reports success', async () => {
+  const app = await bootStop(client()); await settle();
+  await click(buttons(app)[0]);
+  await click(buttons(app)[0]);
+  assert.equal(stops(app), 1);
+  assert.equal(text(stopSlot(app)), 'Observador detenido');
+  assert.equal(stopSlot(app).hidden, false);
+  assert.deepEqual(buttons(app), []);
+});
+
+test('each fixed error word has its Spanish copy and raw words are never echoed', async () => {
+  const copy = {
+    unavailable: 'el observador no responde', busy: 'el observador está ocupado', rejected: 'conexión rechazada', broken: 'conexión interrumpida',
+    unexpected: 'respuesta inesperada', not_client: 'esta ventana no usa un observador compartido', audit_unavailable: 'sin registro de auditoría',
+  };
+  for (const [word, spanish] of Object.entries(copy)) {
+    const app = await bootStop(client(), async () => { throw word; }); await settle();
+    await click(buttons(app)[0]); await click(buttons(app)[0]);
+    assert.equal(text(stopSlot(app)), `No se pudo detener el observador (${spanish})`, word);
+    assert.ok(!text(stopSlot(app)).includes(word), word);
+  }
+  for (const raw of ['C:\secret\<b>weird</b>', new Error('os error 5 secret'), { code: 'weird' }, 'toString']) {
+    const app = await bootStop(client(), async () => { throw raw; }); await settle();
+    await click(buttons(app)[0]); await click(buttons(app)[0]);
+    assert.equal(text(stopSlot(app)), 'No se pudo detener el observador (error desconocido)');
+  }
+});
+
+test('after a stop the status is read again and the preserved badge still works', async () => {
+  const app = await bootStop(client()); await settle();
+  const before = polls(app);
+  await click(buttons(app)[0]); await click(buttons(app)[0]);
+  assert.equal(polls(app), before + 1);
+  assert.equal(text(badge(app)), 'Observador conectado');
+});

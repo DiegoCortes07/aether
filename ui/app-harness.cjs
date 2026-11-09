@@ -52,7 +52,7 @@ class Node {
 async function startApp({ events = [], view = 'thread', now = Date.now(), store = {}, spend = null, balance = null, usage = [], aether = false, commands = {}, verifyReceipt = true, tauri = true } = {}) {
   const calls = [];
   const captured = {};
-  const ids = Object.fromEntries(['view', 'usage', 'usage-pop', 'theme', 'pause', 'clear', 'collector', 'away-slot', 'observer-status'].map((id) => [id, new Node()]));
+  const ids = Object.fromEntries(['view', 'usage', 'usage-pop', 'theme', 'pause', 'clear', 'collector', 'away-slot', 'observer-status', 'observer-stop'].map((id) => [id, new Node()]));
   const listeners = new Map(); const timers = []; const intervals = [];
   const docHandlers = {}; const counts = { update: 0 };
   const viewButtons = ['thread', 'aether'].map((name) => { const n = new Node('button'); n.dataset.view = name; return n; });
