@@ -1216,7 +1216,7 @@ A command ends command mode (the next Enter is a plain submit). Esc keeps a plai
 `:` parks the draft, starts an empty command and Esc/Enter bring the draft back, dropping the command.
 
 **Layout (S15).** HUD is one row at the top and the input one row at the bottom in every layout.
-Width ≥ 100: radar 30 % | thread (remaining ≈40 %, centre) | detail 30 %, full body height.
+Width ≥ 100 (T15b, S21): the radar is a full-width top band (9/20 of the body rows) with the thread (left, 60 %) and the detail (right, 40 %) side by side below it.
 Width < 100: radar, thread, detail stacked, full width; the body height is split in three and the
 remainder rows go to the thread. Below 20 columns or 6 rows one «terminal demasiado pequeño» area
 replaces everything. Rects never overlap or leave the area, for every size (swept 1×1 to 300×100).
@@ -1470,9 +1470,10 @@ in `RadarRow::spans`, `thread::styled_lines`, `panel_rows`, `render_input`, `pro
   console approximates or ignores them (text stays readable because every colour sits on the word it decorates, only the
   hues degrade). No detection is added.
 
-**Mascot in the Detail panel (T12b; S20).** The top of the Detalle panel draws the 12×8 sprite of the selected session's
-orchestrator as 12 columns × 4 text rows, then the unchanged `radar::detail()` text below it (the model text never
-carries the sprite; it is added in `panel_rows`, `tui/sprite.rs`). Sub-agents in the thread keep only their emoji.
+**Mascot in the radar cards (T12b → T15b; S20, S21).** The mascot no longer lives in the Detalle panel: each expanded project in the
+radar is a rounded card (`tui/card.rs`) with the 12×8 sprite of its orchestrator as 12 columns × 4 text rows beside its header and
+sessions; collapsed projects stay one line, and an inner radar width under 40 keeps the plain tree. The detail shows only the
+unchanged `radar::detail()` text. The model text never carries the sprite. Sub-agents in the thread keep only their emoji.
 
 - **Source and mapping.** The sprites are `SPRITES` of ui/aether-render.js:250-257 (claude, codex, agy, deepseek, opencode
   and the Gentle Shell `rose`), ported cell for cell as constants. The choice is the desktop's `spriteOf(agent, source)`

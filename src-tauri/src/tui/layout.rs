@@ -1,5 +1,6 @@
 //! Pure screen layout (T7b/T8b; S15). Two HUD rows on top (observer word, usage strip), one input row at the bottom, and between
-//! them three panels: side by side from 100 columns, stacked vertically below that.
+//! them three panels: from 100 columns the radar is a full-width top band with the thread and the detail side by side below it
+//! (T15b, S21), stacked vertically below that.
 
 use ratatui::layout::Rect;
 
@@ -31,7 +32,8 @@ pub(crate) enum Screen {
 }
 
 /// The body is what remains between the HUD and the input row. At `MIN_HEIGHT` it is 3 rows, enough for three stacked one-row panels.
-/// Wide (width ≥ 100): radar 30 % | thread (rest, centre) | detail 30 %, all full body height.
+/// Wide (width ≥ 100): radar a full-width top band of 9/20 of the body rows (room for its project cards); below it the thread
+/// (left, 60 % of the width) and the detail (right, the rest), both with the remaining height.
 /// Stacked (width < 100): radar, thread, detail top to bottom, full width; the body height is split
 /// in three and the remainder rows go to the thread. Every returned rect lies inside `area`, none
 /// overlap and none is empty, for every size at least `MIN_WIDTH`×`MIN_HEIGHT`.
@@ -44,12 +46,12 @@ pub(crate) fn layout(area: Rect) -> Screen {
     let input = Rect::new(x, y + height - 1, width, 1);
     let (by, bh) = (y + HUD_ROWS, height - HUD_ROWS - 1);
     let (radar, thread, detail) = if width >= WIDE_FROM {
-        let side = width * 3 / 10;
-        let mid = width - 2 * side;
+        let top = bh * 9 / 20;
+        let left = width * 6 / 10;
         (
-            Rect::new(x, by, side, bh),
-            Rect::new(x + side, by, mid, bh),
-            Rect::new(x + side + mid, by, side, bh),
+            Rect::new(x, by, width, top),
+            Rect::new(x, by + top, left, bh - top),
+            Rect::new(x + left, by + top, width - left, bh - top),
         )
     } else {
         let third = bh / 3;

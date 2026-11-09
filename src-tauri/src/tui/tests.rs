@@ -54,9 +54,11 @@ fn run(events: Vec<Event>) -> (usize, usize) {
 fn wide_frame_shows_hud_three_titled_panels_and_sin_lectura_in_each() {
     let text = screen(&drawn(120, 30, &State::default()));
     assert!(text.lines().next().unwrap().starts_with("AETHER — sin lectura"), "{text}");
-    let title_row = text.lines().nth(2).unwrap();
-    for title in ["Radar", "Hilo", "Detalle"] {
-        assert!(title_row.contains(title), "{title_row}");
+    // The radar is a band on top; the thread and the detail share the row under it (T15b, S21).
+    let title_row = |at: usize| text.lines().nth(at).unwrap();
+    assert!(title_row(2).contains("Radar"), "{}", title_row(2));
+    for title in ["Hilo", "Detalle"] {
+        assert!(title_row(14).contains(title), "{}", title_row(14));
     }
     assert_eq!(text.matches(SIN_LECTURA).count(), 4, "HUD plus one per panel\n{text}");
     assert!(text.lines().last().unwrap().contains("q salir"), "{text}");
@@ -823,8 +825,8 @@ mod visual {
 
     #[test]
     fn radar_names_are_bold_in_the_brand_colour_with_their_icon() {
-        let p = panels(260, 30);
-        let buf = buffer(260, 30, &State::default(), &board_of(fleet()), &Picker::default());
+        let p = panels(260, 100);
+        let buf = buffer(260, 100, &State::default(), &board_of(fleet()), &Picker::default());
         let brand = [
             ("gentle-shell", ROSE),
             ("claude", TERRACOTTA),
@@ -847,8 +849,8 @@ mod visual {
 
     #[test]
     fn every_state_word_and_glyph_has_its_semantic_colour() {
-        let p = panels(260, 30);
-        let buf = buffer(260, 30, &State::default(), &board_of(fleet()), &Picker::default());
+        let p = panels(260, 100);
+        let buf = buffer(260, 100, &State::default(), &board_of(fleet()), &Picker::default());
         let states = [
             ("● trabajando", Color::Green),
             ("⚙ ejecutando herramienta", Color::Cyan),
@@ -865,13 +867,19 @@ mod visual {
 
     #[test]
     fn the_selected_row_has_a_cyan_marker_and_a_subtle_background_and_nothing_is_reversed() {
-        let p = panels(260, 30);
-        let buf = buffer(260, 30, &State::default(), &board_of(fleet()), &Picker::default());
+        let p = panels(260, 100);
+        let buf = buffer(260, 100, &State::default(), &board_of(fleet()), &Picker::default());
         let marker = cells(&buf, p.radar, "> ");
         assert_eq!(marker[0].fg, Color::Cyan);
         assert_eq!(marker[0].bg, SELECTED);
-        let y = (p.radar.y..p.radar.y + p.radar.height).find(|&y| buf[(p.radar.x + 1, y)].symbol() == ">").unwrap();
-        for x in p.radar.x + 1..p.radar.x + p.radar.width - 1 {
+        // The row sits inside its card (`│ `, the mascot, a gap): the selection spans the card's text area, up to the card's ` │` edge.
+        let at = |x: u16, y: u16| buf[(x, y)].symbol().to_owned();
+        let right = p.radar.x + p.radar.width - 1;
+        let (mx, y) = (p.radar.y..p.radar.y + p.radar.height)
+            .find_map(|y| (p.radar.x..right).find(|&x| at(x, y) == ">" && at(x + 1, y) == " " && buf[(x, y)].fg == Color::Cyan).map(|x| (x, y)))
+            .unwrap();
+        assert_eq!(at(p.radar.x, y), "│", "the row is inside a card");
+        for x in mx..right - 2 {
             // The cell after a two-cell glyph is its other half: the terminal paints it with the glyph's background.
             if Line::from(buf[(x - 1, y)].symbol()).width() == 2 {
                 continue;
@@ -879,7 +887,7 @@ mod visual {
             assert_eq!(buf[(x, y)].bg, SELECTED, "the whole row at x={x}");
         }
         // Other rows keep the terminal background.
-        assert_ne!(buf[(p.radar.x + 1, y + 1)].bg, SELECTED);
+        assert_ne!(buf[(mx, y + 1)].bg, SELECTED);
         assert!(buf.content().iter().all(|c| !c.modifier.contains(Modifier::REVERSED)), "no REVERSED anywhere");
     }
 
@@ -997,16 +1005,16 @@ mod visual {
         }
     }
 
-    // ---- T12b (S20): the mascot at the top of the Detail panel ----
+    // ---- T15b (S21): the mascot lives in its project's card in the radar, not in the Detail panel ----
 
     fn inner(area: Rect) -> Rect {
         Rect::new(area.x + 1, area.y + 1, area.width - 2, area.height - 2)
     }
 
-    /// `(symbol, fg, bg)` of the first 4 rows × 12 columns inside the Detail panel.
+    /// `(symbol, fg, bg)` of the 4 mascot rows × 12 columns of the first card in the radar (inside `│ `).
     fn sprite_cells(buf: &Buffer, area: Rect) -> Vec<Vec<(String, Color, Color)>> {
         let i = inner(area);
-        (0..4).map(|r| (0..12).map(|c| { let cell = &buf[(i.x + c, i.y + r)]; (cell.symbol().to_owned(), cell.fg, cell.bg) }).collect()).collect()
+        (1..5).map(|r| (2..14).map(|c| { let cell = &buf[(i.x + c, i.y + r)]; (cell.symbol().to_owned(), cell.fg, cell.bg) }).collect()).collect()
     }
 
     fn row_text(buf: &Buffer, area: Rect, row: u16) -> String {
@@ -1020,69 +1028,83 @@ mod visual {
     }
 
     #[test]
-    fn a_claude_session_draws_its_sprite_above_the_detail_text() {
+    fn a_claude_session_draws_its_mascot_inside_its_project_card() {
+        let board = board_of(vec![session(Agent::Claude, None, "c", Kind::Prompt, 1_000, "proj")]);
+        let buf = buffer(120, 40, &State::default(), &board, &Picker::default());
+        let area = panels(120, 40).radar;
+        assert!(row_text(&buf, area, 0).starts_with('╭'), "{:?}", row_text(&buf, area, 0));
+        assert_eq!(sprite_cells(&buf, area), expected("claude", None));
+        assert_eq!(sprite_cells(&buf, area)[1][2].1, TERRACOTTA, "the body wears the S19 claude colour");
+        assert!(row_text(&buf, area, 1).contains("▼ proj"), "the project header sits beside the mascot");
+        assert!(row_text(&buf, area, 5).starts_with('╰'));
+        assert_eq!(buf[(inner(area).x, inner(area).y)].fg, TERRACOTTA, "the focused card border wears the mascot colour");
+    }
+
+    #[test]
+    fn the_detail_panel_no_longer_draws_a_mascot() {
         let board = board_of(vec![session(Agent::Claude, None, "c", Kind::Prompt, 1_000, "proj")]);
         let buf = buffer(120, 40, &State::default(), &board, &Picker::default());
         let area = panels(120, 40).detail;
-        assert_eq!(sprite_cells(&buf, area), expected("claude", None));
-        assert_eq!(sprite_cells(&buf, area)[1][2].1, TERRACOTTA, "the body wears the S19 claude colour");
-        assert!(row_text(&buf, area, 4).starts_with("agente: claude"), "the first detail line follows the sprite: {:?}", row_text(&buf, area, 4));
-        assert!((0..4).all(|r| !row_text(&buf, area, r).contains("agente")));
+        assert!(row_text(&buf, area, 0).starts_with("agente: claude"), "{:?}", row_text(&buf, area, 0));
+        let i = inner(area);
+        assert!((i.y..i.y + i.height).all(|y| (i.x..i.x + i.width).all(|x| !matches!(buf[(x, y)].symbol(), "▀" | "▄"))));
     }
 
     #[test]
-    fn a_gentle_shell_session_draws_the_rose() {
+    fn a_gentle_shell_project_wears_the_rose() {
         let board = board_of(vec![session(Agent::Claude, Some("gentle-shell"), "g", Kind::Prompt, 1_000, "proj")]);
         let buf = buffer(120, 40, &State::default(), &board, &Picker::default());
-        let area = panels(120, 40).detail;
+        let area = panels(120, 40).radar;
         assert_eq!(sprite_cells(&buf, area), expected("claude", Some("gentle-shell")));
         assert_ne!(sprite_cells(&buf, area), expected("claude", None), "the rose is not the claude sprite");
-        assert_eq!(sprite_cells(&buf, area)[0][3].1, Color::Rgb(0xc2, 0x18, 0x5b));
-        assert!(row_text(&buf, area, 4).starts_with("agente: claude"));
     }
 
     #[test]
-    fn every_agent_draws_its_own_sprite_when_selected() {
+    fn every_agent_wears_its_own_mascot_in_its_card() {
         for (agent, name) in [(Agent::Codex, "codex"), (Agent::Agy, "agy"), (Agent::Deepseek, "deepseek"), (Agent::Opencode, "opencode")] {
             let board = board_of(vec![session(agent, None, "s", Kind::Prompt, 1_000, "proj")]);
             let buf = buffer(120, 40, &State::default(), &board, &Picker::default());
-            assert_eq!(sprite_cells(&buf, panels(120, 40).detail), expected(name, None), "{name}");
+            assert_eq!(sprite_cells(&buf, panels(120, 40).radar), expected(name, None), "{name}");
         }
     }
 
     #[test]
-    fn the_sprite_is_skipped_when_the_panel_is_too_small_and_the_text_comes_first() {
+    fn stacked_80_columns_keeps_the_cards_and_a_narrow_radar_keeps_the_plain_tree() {
         let board = board_of(vec![session(Agent::Claude, None, "c", Kind::Prompt, 1_000, "proj")]);
+        let buf = buffer(80, 40, &State::default(), &board, &Picker::default());
+        assert_eq!(sprite_cells(&buf, panels(80, 40).radar), expected("claude", None));
         let content = board.content().unwrap();
-        let rows = |w, h| panel_rows("Detalle", content, w, h).iter().map(|l| l.to_string()).collect::<Vec<_>>();
-        assert!(rows(11, 20)[0].starts_with("agente"), "narrower than 12 columns");
-        assert!(rows(30, 4)[0].starts_with("agente"), "shorter than 4 + 1 rows");
-        assert_eq!(rows(30, 4).len(), 4);
-        assert!(!rows(12, 5)[0].starts_with("agente"), "12 columns and 5 rows fit the sprite");
-        assert_eq!(rows(12, 5).len(), 5);
-        assert!(rows(12, 5)[4].starts_with("agente"));
-        // 40×12 stacked: the detail panel has one inner row
-        let buf = buffer(40, 12, &State::default(), &board, &Picker::default());
-        assert!(row_text(&buf, panels(40, 12).detail, 0).starts_with("agente"));
+        let rows = panel_rows("Radar", content, card::MIN_WIDTH - 1, 10).iter().map(|l| l.to_string()).collect::<Vec<_>>();
+        assert_eq!(rows.iter().map(|r| r.trim_end().to_owned()).collect::<Vec<_>>(), vec![format!("  {}", content.radar[0]), format!("> {}", content.radar[1])]);
     }
 
     #[test]
-    fn a_header_selected_draws_no_sprite_only_the_project_summary() {
+    fn the_radar_scrolls_its_cards_to_keep_the_selection_visible() {
+        let events = (0..6).map(|n| session(Agent::Claude, None, &format!("s{n}"), Kind::Prompt, 1_000 + n * 1_000, &format!("p{n}"))).collect();
+        let mut board = board_of(events);
+        for _ in 0..20 { board.act(&Action::Move(keys::Dir::Down), NOW); }
+        let content = board.content().unwrap();
+        let rows = panel_rows("Radar", content, 60, 8).iter().map(|l| l.to_string()).collect::<Vec<_>>();
+        assert_eq!(rows.len(), 8);
+        assert!(rows.iter().any(|r| r.contains("> ")), "the selected row is on screen: {rows:#?}");
+    }
+
+    #[test]
+    fn a_header_selected_shows_the_project_summary_in_the_detail() {
         let mut board = board_of(vec![session(Agent::Claude, None, "c", Kind::Prompt, 1_000, "proj")]);
         board.act(&Action::Move(keys::Dir::Up), NOW);
-        assert!(board.content().unwrap().detail_sprite.is_empty());
         let buf = buffer(120, 40, &State::default(), &board, &Picker::default());
         assert!(row_text(&buf, panels(120, 40).detail, 0).starts_with("proyecto: proj"));
     }
 
     #[test]
-    fn the_thread_and_the_detail_text_are_unchanged_by_the_sprite() {
+    fn the_thread_and_the_detail_text_are_the_models_text() {
         let board = board_of(vec![session(Agent::Claude, None, "c", Kind::Prompt, 1_000, "proj")]);
         let c = board.content().unwrap();
         assert!(c.detail.iter().all(|l| !l.contains('▀') && !l.contains('▄')), "the model text carries no sprite");
         assert_eq!(c.thread_styled.iter().map(|l| l.to_string()).collect::<Vec<_>>(), c.thread);
         let plain = panel_rows("Detalle", &Content { detail: c.detail.clone(), ..Content::default() }, 30, 20);
-        assert_eq!(plain.iter().map(|l| l.to_string()).collect::<Vec<_>>(), c.detail, "without a sprite the detail rows are the model's text");
+        assert_eq!(plain.iter().map(|l| l.to_string()).collect::<Vec<_>>(), c.detail, "the detail rows are the model's text");
     }
 }
 

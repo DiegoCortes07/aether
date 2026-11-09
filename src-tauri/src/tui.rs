@@ -4,6 +4,7 @@
 //! events the session mirrored, and say «sin lectura» while there is nothing to read.
 
 mod assistant;
+mod card;
 mod guard;
 mod hud;
 mod keys;
@@ -192,8 +193,6 @@ struct Content {
     tree: Vec<tree::TreeLine>,
     thread_styled: Vec<Line<'static>>,
     detail_who: Option<theme::Identity>,
-    /// The mascot drawn above the detail text (T12b, S20): 4 half-block lines, empty for a header or no selection.
-    detail_sprite: Vec<Line<'static>>,
 }
 
 impl Content {
@@ -208,7 +207,6 @@ impl Content {
             && self.detail == other.detail
             && self.thread_styled == other.thread_styled
             && self.detail_who == other.detail_who
-            && self.detail_sprite == other.detail_sprite
             && identity(self) == identity(other)
     }
 }
@@ -304,7 +302,6 @@ impl Board {
             Some(line) => radar::detail(&rows, line.id(), now, coverage, self.offset_min).unwrap_or_default(),
             None => Vec::new(),
         };
-        let mascot = |id: Option<&str>| id.and_then(|id| rows.iter().find(|r| r.id == id)).map(|r| sprite::mascot(&r.agent, r.source.as_deref()));
         let content = Content {
             header: radar.header(),
             radar: tree.iter().map(tree::TreeLine::line).collect(),
@@ -312,7 +309,6 @@ impl Board {
             thread,
             detail,
             detail_who: if self.selection.selected_is_header() { None } else { who(self.selection.selected()) },
-            detail_sprite: if self.selection.selected_is_header() { Vec::new() } else { mascot(self.selection.selected()).unwrap_or_default() },
             tree,
             thread_styled,
         };
@@ -469,7 +465,7 @@ fn render_board_with(frame: &mut Frame, state: &State, hud: Option<&HudModel>, c
 
 /// The visible rows of one panel for `height` rows: radar rows scroll to keep the selection in view (with the
 /// incomplete-data header on top and a `> ` gutter on the selected row), the thread keeps its newest lines at the
-/// bottom, the detail shows its mascot (when it fits, T12b) and then its first lines. Empty means «sin lectura». The text is the models' (`TreeLine::line`,
+/// bottom, the radar draws each expanded project as a card with its mascot (T15b, S21) and the detail shows its first lines. Empty means «sin lectura». The text is the models' (`TreeLine::line`,
 /// `thread::lines`, `radar::detail`); only the spans carry the style (S19).
 fn panel_rows(title: &str, content: &Content, width: usize, height: usize) -> Vec<Line<'static>> {
     match title {
@@ -479,16 +475,9 @@ fn panel_rows(title: &str, content: &Content, width: usize, height: usize) -> Ve
                 rows.push(Line::styled(header.clone(), Style::new().add_modifier(Modifier::BOLD)));
             }
             let room = height.saturating_sub(rows.len());
-            let span = radar::window(content.tree.len(), content.selected, room);
-            for i in span {
-                let selected = content.selected == Some(i);
-                let mut line = content.tree[i].spans(selected);
-                if selected {
-                    // A line's background only covers its own cells: pad it so the selection spans the panel.
-                    line.spans.push(Span::raw(" ".repeat(width.saturating_sub(line.width()))));
-                }
-                rows.push(line);
-            }
+            let cards = card::rows(&content.tree, content.selected, width);
+            let span = radar::window(cards.lines.len(), cards.selected, room);
+            rows.extend(cards.lines[span].iter().cloned());
             if content.radar.is_empty() && content.header.is_some() {
                 rows.push(Line::styled(SIN_LECTURA, Style::new().add_modifier(Modifier::DIM)));
             }
@@ -496,10 +485,7 @@ fn panel_rows(title: &str, content: &Content, width: usize, height: usize) -> Ve
         }
         "Hilo" => thread::tail(&content.thread_styled, height).to_vec(),
         _ => {
-            // The mascot goes on top when it fits with at least one text row (S20); else the text comes first.
-            let sprite = if width >= sprite::COLS && height > usize::from(sprite::ROWS) { content.detail_sprite.as_slice() } else { &[] };
-            let text = content.detail.iter().take(height - sprite.len()).map(|text| detail_line(text, content.detail_who));
-            sprite.iter().cloned().chain(text).collect()
+            content.detail.iter().take(height).map(|text| detail_line(text, content.detail_who)).collect()
         }
     }
 }
