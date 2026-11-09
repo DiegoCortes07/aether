@@ -165,7 +165,8 @@ impl ClaudeOrigin {
     }
 
     fn note_emitted(&mut self, session: &str, releases: &[Release]) {
-        let Some(last) = releases.iter().flat_map(|r| r.events.iter()).last() else { return };
+        // Only this session's own events: an overflow can release another session's held events in the same call.
+        let Some(last) = releases.iter().flat_map(|r| r.events.iter()).filter(|e| e.session_id == session).last() else { return };
         if self.emitted.len() >= MAX_DECIDED && !self.emitted.contains_key(session) {
             self.emitted.clear();
         }
@@ -452,5 +453,26 @@ mod tests {
         assert!(g.is_live(if cfg!(windows) { "c:/work/proj/" } else { "C:/Work/Proj/" }, 2_000));
         assert!(!g.is_live("C:/Work/Other", 2_000));
         assert!(!g.is_live("C:/Work/Proj", 1_000 + GENTLE_LIVE_WINDOW_MS + 1));
+    }
+    /// Verifier probe (B1): an overflow release of another session must not make the new one count as emitted.
+    #[test]
+    fn an_overflow_release_of_another_session_does_not_make_the_new_one_emitted() {
+        use crate::model::Kind;
+        let mut o = ClaudeOrigin::new(Arc::new(|_| true), DEFAULT_HOLD_MS);
+        let file = temp("ov.jsonl", QUEUE);
+        for i in 0..MAX_HELD_SESSIONS {
+            let sid = format!("s{i}");
+            let mut e = AgentEvent::new(crate::model::Agent::Claude, &sid, 1, Kind::SessionStart);
+            e.project = Some(format!("/p{i}"));
+            assert!(o.route(&sid, Some("/gs"), Some(file.clone()), Some(e), 1).is_empty());
+        }
+        let mut e = AgentEvent::new(crate::model::Agent::Claude, "new", 2, Kind::SessionStart);
+        e.project = Some("/pnew".into());
+        let out = o.route("new", Some("/gs"), Some(file.clone()), Some(e), 2);
+        assert_eq!(emitted(&out).len(), 1, "only the oldest (s0) is released");
+        assert_eq!(emitted(&out)[0].session_id, "s0");
+        std::fs::write(&file, format!("{QUEUE}{{\"entrypoint\":\"sdk-ts\"}}\n")).unwrap();
+        let end = o.route("new", Some("/gs"), Some(file.clone()), hook_event(Kind::ToolStart, 3), 3);
+        assert!(emitted(&end).is_empty(), "new emitted nothing: no closing event");
     }
 }
