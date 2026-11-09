@@ -1158,9 +1158,9 @@ alternate screen, so it can never hang a test run. Exit codes: `0` quit, `1` ter
 
 **Terminal guard guarantees** (`src/tui/guard.rs`, behind a small `Term` trait tested with a recording fake):
 
-- `Guard::enter` enables raw mode → alternate screen → hidden cursor (nothing else). A failing step
+- `Guard::enter` enables raw mode → alternate screen → hidden cursor → mouse capture (T18b; nothing else). A failing step
   rolls back only what was already enabled, in reverse, and uninstalls the panic hook.
-- Drop restores in reverse (show cursor → leave alternate screen → raw mode off); every step is
+- Drop restores in reverse (mouse capture off → show cursor → leave alternate screen → raw mode off), on normal quit, error and panic alike; every step is
   attempted even if one fails, and restoring twice is a no-op.
 - A panic hook is installed before entering: it restores the terminal first and then calls the previous
   hook, so the panic message prints on the normal screen. On normal exit the previous hook is put back.
@@ -1797,3 +1797,25 @@ its own Pi path, so the Claude hooks must not add a second row (`claude_origin::
   never repeated, never sent for a session that emitted nothing, and never for an interactive session.
 - Known limit: a user's own SDK script run in the same cwd while Gentle Shell is live there is indistinguishable and is
   folded too.
+
+## Mouse (T18b; S25)
+
+The terminal guard turns on mouse capture after the cursor is hidden and turns it off first on every exit path (quit, error,
+panic), so the terminal is never left reporting mouse events. `src/tui/mouse.rs` is a pure hit-test: a click or wheel notch
+plus the geometry of the last frame in, one `keys::Action` out, so the loop reuses the existing state machine. Only a left press
+and the vertical wheel count; moves, drags, releases and other buttons are ignored and never redraw. The radar rows come from the
+same function that draws them (`radar_view`, the scroll window included), so a click lands on what the last frame showed. A mouse
+event never types text into the input (S14).
+
+| Where | Left click | Wheel |
+| --- | --- | --- |
+| Radar, a session row | selects it (like `j`/`k`) | selection one line up/down |
+| Radar, a project header's text | selects it and folds/unfolds the group (like Space) | idem |
+| Radar, a card's border or mascot | selects that card's header, no fold | idem |
+| AETHER panel | focuses the input (like `i`) | scrolls the chat 3 rows per notch (positive = older) |
+| Input row | focuses the input | nothing |
+| Detail, Cuotas, HUD | nothing | nothing |
+| Provider modal open | on an engine row: moves the cursor there; outside the modal: closes it (like Esc); on its frame: nothing | moves the cursor |
+
+**Selecting text.** With mouse capture on, the terminal no longer selects text by plain drag: hold `Shift` while dragging
+(Windows Terminal; most other terminals use the same key) to select and copy as usual.

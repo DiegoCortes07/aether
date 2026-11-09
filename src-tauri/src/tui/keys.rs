@@ -79,6 +79,13 @@ pub(crate) enum Action {
     ModalClose,
     /// A chat scroll key (rule 6).
     ChatScroll(Scroll),
+    /// Mouse (T18b, S25): a click on tree line `line` of the radar selects it; `fold` (a click on a project header's own
+    /// text) also folds or unfolds its group, like Space.
+    Pick { line: usize, fold: bool },
+    /// Mouse wheel over the AETHER panel: rows to scroll (positive: towards older messages).
+    ChatWheel(isize),
+    /// Mouse: a click on provider row `i` of the open modal moves the cursor there (nothing is chosen).
+    ModalPick(usize),
     /// State changed in a way that only needs a redraw (typing, cursor, resize).
     Redraw,
     None,

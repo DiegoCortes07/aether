@@ -1,4 +1,4 @@
-//! Terminal guard: raw mode, alternate screen and hidden cursor are restored on every exit path
+//! Terminal guard: raw mode, alternate screen, hidden cursor and mouse capture are restored on every exit path
 //! (normal return, error, unwinding, panic). Terminal operations sit behind [`Term`] so the
 //! order, idempotence, rollback and panic path are testable without a real console.
 
@@ -9,11 +9,14 @@ use std::sync::{Arc, Mutex, TryLockError};
 #[cfg(test)]
 mod tests;
 
-/// The six terminal operations the guard needs; nothing else is ever enabled.
+/// The eight terminal operations the guard needs; nothing else is ever enabled.
 pub(crate) trait Term {
     fn raw_on(&mut self) -> io::Result<()>;
     fn alt_on(&mut self) -> io::Result<()>;
     fn hide_cursor(&mut self) -> io::Result<()>;
+    /// Mouse reports (clicks and wheel) for the TUI (S25); off again on every exit path.
+    fn mouse_on(&mut self) -> io::Result<()>;
+    fn mouse_off(&mut self) -> io::Result<()>;
     fn show_cursor(&mut self) -> io::Result<()>;
     fn alt_off(&mut self) -> io::Result<()>;
     fn raw_off(&mut self) -> io::Result<()>;
@@ -34,6 +37,8 @@ impl Term for Console {
     fn raw_on(&mut self) -> io::Result<()> { crossterm::terminal::enable_raw_mode() }
     fn alt_on(&mut self) -> io::Result<()> { Self::exec(crossterm::terminal::EnterAlternateScreen) }
     fn hide_cursor(&mut self) -> io::Result<()> { Self::exec(crossterm::cursor::Hide) }
+    fn mouse_on(&mut self) -> io::Result<()> { Self::exec(crossterm::event::EnableMouseCapture) }
+    fn mouse_off(&mut self) -> io::Result<()> { Self::exec(crossterm::event::DisableMouseCapture) }
     fn show_cursor(&mut self) -> io::Result<()> { Self::exec(crossterm::cursor::Show) }
     fn alt_off(&mut self) -> io::Result<()> { Self::exec(crossterm::terminal::LeaveAlternateScreen) }
     fn raw_off(&mut self) -> io::Result<()> { crossterm::terminal::disable_raw_mode() }
@@ -45,6 +50,7 @@ struct Inner<T> {
     raw: bool,
     alt: bool,
     hidden: bool,
+    mouse: bool,
 }
 
 impl<T: Term> Inner<T> {
@@ -55,6 +61,8 @@ impl<T: Term> Inner<T> {
         self.alt = true;
         self.term.hide_cursor()?;
         self.hidden = true;
+        self.term.mouse_on()?;
+        self.mouse = true;
         Ok(())
     }
 
@@ -66,6 +74,9 @@ impl<T: Term> Inner<T> {
                 first = r;
             }
         };
+        if std::mem::take(&mut self.mouse) {
+            keep(self.term.mouse_off());
+        }
         if std::mem::take(&mut self.hidden) {
             keep(self.term.show_cursor());
         }
@@ -93,7 +104,7 @@ pub(crate) struct Guard<T: Term + Send + 'static> {
 }
 
 impl<T: Term + Send + 'static> Guard<T> {
-    /// Installs the panic hook, then enables raw mode → alternate screen → hidden cursor.
+    /// Installs the panic hook, then enables raw mode → alternate screen → hidden cursor → mouse capture.
     /// A failing step rolls back what was already enabled and uninstalls the hook.
     pub(crate) fn enter(term: T) -> io::Result<Self> {
         Self::enter_with(term, true)
@@ -106,7 +117,7 @@ impl<T: Term + Send + 'static> Guard<T> {
     }
 
     fn enter_with(term: T, hooked: bool) -> io::Result<Self> {
-        let inner = Arc::new(Mutex::new(Inner { term, raw: false, alt: false, hidden: false }));
+        let inner = Arc::new(Mutex::new(Inner { term, raw: false, alt: false, hidden: false, mouse: false }));
         let hook = hooked.then(|| install_hook(&inner));
         let mut guard = Guard { inner, hook };
         let enabled = guard.lock().enable();

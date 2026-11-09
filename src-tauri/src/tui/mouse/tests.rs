@@ -1,0 +1,271 @@
+//! Hit-testing against what the last frame drew (T18b, S25): every expectation is found on the drawn screen, never hardcoded.
+
+use super::*;
+use crate::model::{Agent, AgentEvent, Kind};
+use crate::tui::keys::{Dir, Modal, State};
+use crate::tui::layout::{layout, Panels, Screen};
+use crate::tui::radar::Coverage;
+use crate::tui::{render_board_chat, Board, Mirror};
+use crossterm::event::{KeyModifiers, MouseButton, MouseEventKind};
+use ratatui::backend::TestBackend;
+use ratatui::Terminal;
+
+const NOW: u64 = 10_000_000_000;
+
+fn ev(session: &str, ts: u64, project: &str) -> AgentEvent {
+    let mut e = AgentEvent::new(Agent::Claude, session, ts, Kind::Prompt);
+    e.project = Some(project.into());
+    e
+}
+
+/// Projects `one` and `two` with one session each, then `extra` more projects (a radar that has to scroll).
+fn board(extra: usize) -> Board {
+    let mut events = vec![ev("alpha", NOW - 30_000, "C:\\work\\one"), ev("beta", NOW - 70_000, "C:\\work\\two")];
+    for i in 0..extra {
+        events.push(ev(&format!("s{i}"), NOW - 100_000 - i as u64 * 1_000, &format!("C:\\work\\extra{i}")));
+    }
+    let mut board = Board::default();
+    board.sync(Some(Mirror { key: [1, 0, 0], coverage: Coverage::Live, offset_min: 0, events: Some(events) }), NOW);
+    board
+}
+
+fn area(w: u16, h: u16) -> Rect {
+    Rect::new(0, 0, w, h)
+}
+
+fn panels(w: u16, h: u16) -> Panels {
+    match layout(area(w, h)) {
+        Screen::Panels(p) => p,
+        Screen::TooSmall(_) => panic!("too small"),
+    }
+}
+
+/// The frame the loop would draw for `board`, one string per row.
+fn frame(board: &Board, w: u16, h: u16, modal: bool) -> Vec<String> {
+    let mut terminal = Terminal::new(TestBackend::new(w, h)).unwrap();
+    let mut state = State::default();
+    state.modal = modal.then_some(Modal::Provider);
+    terminal.draw(|f| render_board_chat(f, &state, None, board.content(), &Picker::default(), None)).unwrap();
+    let buf = terminal.backend().buffer();
+    (0..h).map(|y| (0..w).map(|x| buf[(x, y)].symbol()).collect::<String>()).collect()
+}
+
+/// Column and row of the first cell of `needle` on the drawn screen.
+fn find(rows: &[String], needle: &str) -> (u16, u16) {
+    for (y, row) in rows.iter().enumerate() {
+        if let Some(at) = row.find(needle) {
+            return (row[..at].chars().count() as u16, y as u16);
+        }
+    }
+    panic!("{needle:?} not drawn:\n{}", rows.join("\n"));
+}
+
+fn mouse(kind: MouseEventKind, column: u16, row: u16) -> MouseEvent {
+    MouseEvent { kind, column, row, modifiers: KeyModifiers::NONE }
+}
+fn click(column: u16, row: u16) -> MouseEvent {
+    mouse(MouseEventKind::Down(MouseButton::Left), column, row)
+}
+
+fn act_on(board: &Board, w: u16, h: u16, modal: bool, ev: MouseEvent) -> Action {
+    let picker = Picker::default();
+    act(&View { area: area(w, h), content: board.content(), modal, picker: &picker }, ev)
+}
+
+fn line_of(board: &Board, text: &str) -> usize {
+    board.content().unwrap().tree.iter().position(|l| l.line().contains(text)).unwrap_or_else(|| panic!("{text}"))
+}
+
+#[test]
+fn a_click_on_a_session_row_picks_that_line_without_folding() {
+    let b = board(0);
+    let rows = frame(&b, 120, 30, false);
+    // The session of project `two`: the second `claude` row drawn.
+    let y = rows.iter().enumerate().filter(|(_, r)| r.contains("✳ claude")).map(|(y, _)| y).nth(1).unwrap();
+    let (x, _) = find(&rows[y..=y], "✳ claude");
+    let expected = line_of(&b, "two") + 1;
+    assert_eq!(act_on(&b, 120, 30, false, click(x, y as u16)), Action::Pick { line: expected, fold: false });
+}
+
+#[test]
+fn a_click_on_a_project_header_row_picks_it_and_folds() {
+    let b = board(0);
+    let rows = frame(&b, 120, 30, false);
+    let (x, y) = find(&rows, "▼ two");
+    assert_eq!(act_on(&b, 120, 30, false, click(x, y)), Action::Pick { line: line_of(&b, "two"), fold: true });
+}
+
+#[test]
+fn a_click_on_a_folded_project_unfolds_it_too() {
+    let mut b = board(0);
+    b.act(&Action::Pick { line: line_of(&b, "two"), fold: true }, NOW);
+    let rows = frame(&b, 120, 30, false);
+    let (x, y) = find(&rows, "▶ two");
+    assert_eq!(act_on(&b, 120, 30, false, click(x, y)), Action::Pick { line: line_of(&b, "two"), fold: true });
+}
+
+#[test]
+fn card_borders_and_mascot_cells_pick_the_card_header_without_folding() {
+    let b = board(0);
+    let rows = frame(&b, 120, 30, false);
+    let header = line_of(&b, "one");
+    let (_, hy) = find(&rows, "▼ one");
+    // The card's left edge: the first `│╭` is the radar frame followed by the card's corner.
+    let (fx, by) = find(&rows, "│╭");
+    let bx = fx + 1;
+    // Top border of the card, any column inside it.
+    assert_eq!(act_on(&b, 120, 30, false, click(bx + 10, by)), Action::Pick { line: header, fold: false });
+    // The mascot cells (left of the text) of the header row and of the session row under it.
+    assert_eq!(act_on(&b, 120, 30, false, click(bx + 4, hy)), Action::Pick { line: header, fold: false });
+    assert_eq!(act_on(&b, 120, 30, false, click(bx + 4, hy + 1)), Action::Pick { line: header, fold: false });
+    // The left border cell of the session row.
+    assert_eq!(act_on(&b, 120, 30, false, click(bx, hy + 1)), Action::Pick { line: header, fold: false });
+}
+
+#[test]
+fn the_click_uses_the_scroll_window_the_radar_drew() {
+    let mut b = board(6);
+    for _ in 0..8 {
+        b.act(&Action::Move(Dir::Down), NOW);
+    }
+    // A short terminal: the radar scrolls to keep the selection in view.
+    let (w, h) = (120, 20);
+    let rows = frame(&b, w, h, false);
+    let p = panels(w, h);
+    let tree = &b.content().unwrap().tree;
+    let mut headers = 0;
+    for y in p.radar.y + 1..p.radar.y + p.radar.height - 1 {
+        let row = &rows[usize::from(y)];
+        // The tree lines whose own text is on this row (a session's text repeats; a header's does not).
+        let drawn: Vec<usize> = (0..tree.len()).filter(|&i| row.contains(tree[i].line().trim())).collect();
+        let Some(&first) = drawn.first() else { continue };
+        let (x, _) = find(&rows[usize::from(y)..=usize::from(y)], tree[first].line().trim());
+        let Action::Pick { line: got, .. } = act_on(&b, w, h, false, click(x, y)) else { panic!("{row}") };
+        assert!(drawn.contains(&got), "{got} is not what {row} shows");
+        headers += usize::from(tree[got].is_header());
+    }
+    assert!(headers >= 1, "the scrolled radar drew at least one project header\n{}", rows.join("\n"));
+    assert!(!rows.iter().any(|r| r.contains("▼ one")), "the first project scrolled out, so this is about a window\n{}", rows.join("\n"));
+}
+
+#[test]
+fn the_radar_header_row_and_empty_cells_pick_nothing() {
+    let mut b = Board::default();
+    b.sync(Some(Mirror { key: [1, 0, 0], coverage: Coverage::Incomplete, offset_min: 0, events: Some(vec![]) }), NOW);
+    let p = panels(120, 30);
+    assert_eq!(act_on(&b, 120, 30, false, click(p.radar.x + 2, p.radar.y + 1)), Action::None, "the incomplete-data header row");
+    assert_eq!(act_on(&b, 120, 30, false, click(p.radar.x + 2, p.radar.y + 5)), Action::None, "below the last row");
+    assert_eq!(act_on(&Board::default(), 120, 30, false, click(p.radar.x + 2, p.radar.y + 1)), Action::None, "no content yet");
+    // The radar frame itself is not a row.
+    assert_eq!(act_on(&board(0), 120, 30, false, click(p.radar.x, p.radar.y)), Action::None);
+}
+
+#[test]
+fn a_click_anywhere_in_the_aether_panel_focuses_the_input() {
+    let b = board(0);
+    for (w, h) in [(120, 30), (80, 30)] {
+        let p = panels(w, h);
+        for (x, y) in [(p.aether.x, p.aether.y), (p.aether.x + p.aether.width / 2, p.aether.y + p.aether.height / 2), (p.aether.x + p.aether.width - 1, p.aether.y + p.aether.height - 1)] {
+            assert_eq!(act_on(&b, w, h, false, click(x, y)), Action::FocusInput, "{w}x{h} at {x},{y}");
+        }
+    }
+}
+
+#[test]
+fn a_click_on_the_input_row_focuses_the_input() {
+    let p = panels(120, 30);
+    assert_eq!(act_on(&board(0), 120, 30, false, click(p.input.x + 4, p.input.y)), Action::FocusInput);
+}
+
+#[test]
+fn the_wheel_over_the_aether_panel_scrolls_the_chat_three_lines_per_notch() {
+    let b = board(0);
+    let p = panels(120, 30);
+    let (x, y) = (p.aether.x + 3, p.aether.y + 3);
+    assert_eq!(act_on(&b, 120, 30, false, mouse(MouseEventKind::ScrollUp, x, y)), Action::ChatWheel(3));
+    assert_eq!(act_on(&b, 120, 30, false, mouse(MouseEventKind::ScrollDown, x, y)), Action::ChatWheel(-3));
+}
+
+#[test]
+fn the_wheel_over_the_radar_moves_the_selection_one_line() {
+    let b = board(0);
+    let p = panels(120, 30);
+    let (x, y) = (p.radar.x + 3, p.radar.y + 3);
+    assert_eq!(act_on(&b, 120, 30, false, mouse(MouseEventKind::ScrollUp, x, y)), Action::Move(Dir::Up));
+    assert_eq!(act_on(&b, 120, 30, false, mouse(MouseEventKind::ScrollDown, x, y)), Action::Move(Dir::Down));
+}
+
+#[test]
+fn detail_quota_and_hud_ignore_clicks_and_the_wheel() {
+    let b = board(0);
+    for (w, h) in [(120, 30), (80, 30)] {
+        let p = panels(w, h);
+        for rect in [p.detail, p.quota, p.hud] {
+            let (x, y) = (rect.x + rect.width / 2, rect.y + rect.height / 2);
+            for kind in [MouseEventKind::Down(MouseButton::Left), MouseEventKind::ScrollUp, MouseEventKind::ScrollDown] {
+                assert_eq!(act_on(&b, w, h, false, mouse(kind, x, y)), Action::None, "{w}x{h} {rect:?} {kind:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn only_a_left_press_and_the_vertical_wheel_count() {
+    let b = board(0);
+    let p = panels(120, 30);
+    let (x, y) = (p.aether.x + 3, p.aether.y + 3);
+    for kind in [
+        MouseEventKind::Moved,
+        MouseEventKind::Drag(MouseButton::Left),
+        MouseEventKind::Up(MouseButton::Left),
+        MouseEventKind::Down(MouseButton::Right),
+        MouseEventKind::Down(MouseButton::Middle),
+        MouseEventKind::ScrollLeft,
+        MouseEventKind::ScrollRight,
+    ] {
+        assert_eq!(act_on(&b, 120, 30, false, mouse(kind, x, y)), Action::None, "{kind:?}");
+    }
+}
+
+#[test]
+fn a_terminal_too_small_for_panels_ignores_the_mouse() {
+    assert_eq!(act_on(&board(0), 10, 4, false, click(2, 2)), Action::None);
+}
+
+fn modal_rect(w: u16, h: u16) -> Rect {
+    provider::modal_area(crate::tui::modal_body(&panels(w, h)), &Picker::default())
+}
+
+#[test]
+fn with_the_modal_open_a_click_on_a_provider_row_selects_it() {
+    let b = board(0);
+    let rows = frame(&b, 120, 30, true);
+    for (i, engine) in ["auto", "claude", "openai"].iter().enumerate() {
+        let (x, y) = find(&rows, &format!("{engine}:"));
+        assert_eq!(act_on(&b, 120, 30, true, click(x, y)), Action::ModalPick(i), "{engine}");
+    }
+}
+
+#[test]
+fn with_the_modal_open_a_click_outside_closes_it_and_a_click_on_its_frame_does_nothing() {
+    let b = board(0);
+    let m = modal_rect(120, 30);
+    let p = panels(120, 30);
+    assert_eq!(act_on(&b, 120, 30, true, click(m.x + m.width, m.y + 2)), Action::ModalClose, "right of the modal");
+    let (far_x, far_y) = (p.aether.x + p.aether.width - 2, p.aether.y + p.aether.height - 2);
+    assert_eq!(act_on(&b, 120, 30, true, click(far_x, far_y)), Action::ModalClose, "the panel beside the modal is not reached");
+    assert_eq!(act_on(&b, 120, 30, true, click(p.radar.x + 1, p.radar.y + 2)), Action::ModalClose, "nor the radar");
+    assert_eq!(act_on(&b, 120, 30, true, click(p.input.x, p.input.y)), Action::ModalClose, "the input row too");
+    assert_eq!(act_on(&b, 120, 30, true, click(m.x, m.y + 1)), Action::None, "its own border");
+    assert_eq!(act_on(&b, 120, 30, true, click(m.x + 2, m.y + m.height - 2)), Action::None, "its selection footer");
+}
+
+#[test]
+fn with_the_modal_open_the_wheel_moves_the_provider_selection_anywhere() {
+    let b = board(0);
+    let p = panels(120, 30);
+    for (x, y) in [(p.radar.x + 3, p.radar.y + 3), (p.aether.x + 3, p.aether.y + 3)] {
+        assert_eq!(act_on(&b, 120, 30, true, mouse(MouseEventKind::ScrollUp, x, y)), Action::ModalMove(Dir::Up));
+        assert_eq!(act_on(&b, 120, 30, true, mouse(MouseEventKind::ScrollDown, x, y)), Action::ModalMove(Dir::Down));
+    }
+}

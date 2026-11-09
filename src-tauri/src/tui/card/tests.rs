@@ -92,3 +92,24 @@ fn a_gentle_shell_project_wears_the_rose_and_a_long_line_is_cut_with_an_ellipsis
     let cut = &rows.lines[2].spans[1 + sprite::COLS + 1..rows.lines[2].spans.len() - 1];
     assert!(cut.iter().all(|s| s.style.bg == Some(theme::SELECTED_BG)), "{cut:?}");
 }
+
+#[test]
+fn every_drawn_row_knows_its_tree_line_and_card_header_for_the_mouse() {
+    let events = vec![event(Agent::Claude, "c", r"C:\work\proj", None, 1_000), event(Agent::Claude, "d", r"C:\work\solo", None, 90_000)];
+    let mut collapsed = HashSet::new();
+    let full = lines_of(events.clone(), &collapsed);
+    let solo = full.iter().position(|l| l.line().contains("solo")).unwrap();
+    collapsed.insert(full[solo].id().to_owned());
+    let tree = lines_of(events, &collapsed);
+    let rows = rows(&tree, Some(1), 60);
+    assert_eq!(rows.owners.len(), rows.lines.len(), "one owner per drawn row");
+    let text_from = 2 + sprite::COLS + GAP;
+    // The card: borders belong to the header, the header row and the session row carry their own line in the text columns.
+    assert_eq!(rows.owners[0], Owner { line: 0, header: 0, text: 0..0 });
+    assert_eq!(rows.owners[1], Owner { line: 0, header: 0, text: text_from..60 - 2 });
+    assert_eq!(rows.owners[2], Owner { line: 1, header: 0, text: text_from..60 - 2 });
+    assert_eq!(rows.owners[3], Owner { line: 0, header: 0, text: 0..0 }, "a mascot-only row");
+    assert_eq!(rows.owners[5], Owner { line: 0, header: 0, text: 0..0 }, "the bottom border");
+    // The collapsed project is one plain line: its text spans the whole row.
+    assert_eq!(rows.owners[6], Owner { line: 2, header: 2, text: 0..60 });
+}

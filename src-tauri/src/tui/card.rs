@@ -28,16 +28,29 @@ pub(super) const MIN_WIDTH: usize = 40;
 const GAP: usize = 2;
 /// Cells a card spends outside its text: `│ `, the mascot, the gap and ` │`.
 const FRAME: usize = 4 + sprite::COLS + GAP;
+/// Where the text of a card row starts: after `│ `, the mascot and the gap.
+const TEXT_FROM: usize = 2 + sprite::COLS + GAP;
+
+/// What a drawn row belongs to, for the mouse (S25): the tree line whose text it carries, the header of its card (a click on
+/// a border or a mascot cell picks that) and the columns, counted from the radar's inner left edge, where the text is.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct Owner {
+    pub(super) line: usize,
+    pub(super) header: usize,
+    pub(super) text: std::ops::Range<usize>,
+}
 
 /// The radar rows as drawn and the row that holds the selection (for scrolling).
 pub(super) struct Rows {
     pub(super) lines: Vec<Line<'static>>,
     pub(super) selected: Option<usize>,
+    /// One per entry of `lines`.
+    pub(super) owners: Vec<Owner>,
 }
 
 /// The visual rows of `tree` for an inner width of `width` cells, `selected` being the selected tree line.
 pub(super) fn rows(tree: &[TreeLine], selected: Option<usize>, width: usize) -> Rows {
-    let mut out = Rows { lines: Vec::new(), selected: None };
+    let mut out = Rows { lines: Vec::new(), selected: None, owners: Vec::new() };
     let mut i = 0;
     while i < tree.len() {
         let end = (i + 1..tree.len()).find(|&j| tree[j].is_header()).unwrap_or(tree.len());
@@ -50,6 +63,7 @@ pub(super) fn rows(tree: &[TreeLine], selected: Option<usize>, width: usize) -> 
                         out.selected = Some(out.lines.len());
                     }
                     out.lines.push(plain(&tree[at], selected == Some(at), width));
+                    out.owners.push(Owner { line: at, header: at, text: 0..width });
                 }
             }
         }
@@ -81,12 +95,16 @@ fn card(out: &mut Rows, tree: &[TreeLine], span: std::ops::Range<usize>, selecte
     let sprite = sprite::mascot(agent, source);
     let text = width - FRAME;
     let height = span.len().max(sprite.len());
+    let own = |line: usize, text: std::ops::Range<usize>| Owner { line, header: span.start, text };
+    out.owners.push(own(span.start, 0..0));
     out.lines.push(Line::from(Span::styled(format!("╭{}╮", "─".repeat(width - 2)), border)));
     for k in 0..height {
         let at = span.start + k;
         let mut spans = vec![Span::styled("│ ", border)];
         spans.extend(sprite.get(k).map_or_else(|| vec![Span::raw(" ".repeat(sprite::COLS))], |l| l.spans.clone()));
         spans.push(Span::raw(" ".repeat(GAP)));
+        // Only the text cells carry the line; the frame and the mascot belong to the card.
+        out.owners.push(if at < span.end { own(at, TEXT_FROM..TEXT_FROM + text) } else { own(span.start, 0..0) });
         if at < span.end {
             if selected == Some(at) {
                 out.selected = Some(out.lines.len());
@@ -98,6 +116,7 @@ fn card(out: &mut Rows, tree: &[TreeLine], span: std::ops::Range<usize>, selecte
         spans.push(Span::styled(" │", border));
         out.lines.push(Line::from(spans));
     }
+    out.owners.push(own(span.start, 0..0));
     out.lines.push(Line::from(Span::styled(format!("╰{}╯", "─".repeat(width - 2)), border)));
 }
 

@@ -55,6 +55,8 @@ impl Term for Fake {
     fn raw_on(&mut self) -> io::Result<()> { self.step("raw_on") }
     fn alt_on(&mut self) -> io::Result<()> { self.step("alt_on") }
     fn hide_cursor(&mut self) -> io::Result<()> { self.step("hide") }
+    fn mouse_on(&mut self) -> io::Result<()> { self.step("mouse_on") }
+    fn mouse_off(&mut self) -> io::Result<()> { self.step("mouse_off") }
     fn show_cursor(&mut self) -> io::Result<()> { self.step("show") }
     fn alt_off(&mut self) -> io::Result<()> { self.step("alt_off") }
     fn raw_off(&mut self) -> io::Result<()> { self.step("raw_off") }
@@ -73,11 +75,11 @@ impl Drop for HookSaver {
     }
 }
 
-const ENTER: [&str; 3] = ["raw_on", "alt_on", "hide"];
-const LEAVE: [&str; 3] = ["show", "alt_off", "raw_off"];
+const ENTER: [&str; 4] = ["raw_on", "alt_on", "hide", "mouse_on"];
+const LEAVE: [&str; 4] = ["mouse_off", "show", "alt_off", "raw_off"];
 
 #[test]
-fn enter_enables_raw_then_alt_then_hides_cursor() {
+fn enter_enables_raw_then_alt_then_hides_cursor_then_captures_the_mouse() {
     let log = Log::new();
     let _guard = Guard::enter_unhooked(Fake::new(&log)).unwrap();
     assert_eq!(log.take(), ENTER);
@@ -127,6 +129,23 @@ fn failure_at_step_three_rolls_back_the_first_two_in_reverse() {
 }
 
 #[test]
+fn failure_enabling_the_mouse_rolls_back_everything_before_it_and_never_disables_the_mouse() {
+    let log = Log::new();
+    assert!(Guard::enter_unhooked(Fake::failing(&log, "mouse_on")).is_err());
+    assert_eq!(log.take(), ["raw_on", "alt_on", "hide", "show", "alt_off", "raw_off"]);
+}
+
+#[test]
+fn a_failing_mouse_off_does_not_skip_the_rest_of_the_restore() {
+    let log = Log::new();
+    let mut guard = Guard::enter_unhooked(Fake::new(&log)).unwrap();
+    log.take();
+    guard.inner.lock().unwrap().term.fail_on = Some("mouse_off");
+    assert_eq!(guard.restore().err().unwrap().to_string(), "mouse_off");
+    assert_eq!(log.take(), ["show", "alt_off", "raw_off"]);
+}
+
+#[test]
 fn a_failing_restore_step_does_not_skip_the_remaining_ones() {
     let log = Log::new();
     let mut guard = Guard::enter_unhooked(Fake::new(&log)).unwrap();
@@ -134,7 +153,7 @@ fn a_failing_restore_step_does_not_skip_the_remaining_ones() {
     guard.inner.lock().unwrap().term.fail_on = Some("alt_off");
     let err = guard.restore().err().unwrap();
     assert_eq!(err.to_string(), "alt_off");
-    assert_eq!(log.take(), ["show", "raw_off"]);
+    assert_eq!(log.take(), ["mouse_off", "show", "raw_off"]);
 }
 
 #[test]
@@ -224,6 +243,8 @@ impl Term for Panicky {
     fn raw_on(&mut self) -> io::Result<()> { self.step("raw_on") }
     fn alt_on(&mut self) -> io::Result<()> { self.step("alt_on") }
     fn hide_cursor(&mut self) -> io::Result<()> { self.step("hide") }
+    fn mouse_on(&mut self) -> io::Result<()> { self.step("mouse_on") }
+    fn mouse_off(&mut self) -> io::Result<()> { self.step("mouse_off") }
     fn show_cursor(&mut self) -> io::Result<()> { self.step("show") }
     fn alt_off(&mut self) -> io::Result<()> { self.step("alt_off") }
     fn raw_off(&mut self) -> io::Result<()> { self.step("raw_off") }

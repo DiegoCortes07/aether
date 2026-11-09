@@ -70,6 +70,15 @@ impl Picker {
         };
     }
 
+    /// Moves the cursor to row `i` (a click); true when it moved. An index past the last engine changes nothing.
+    pub(super) fn pick(&mut self, i: usize) -> bool {
+        let moved = i < self.rows.len() && i != self.cursor;
+        if moved {
+            self.cursor = i;
+        }
+        moved
+    }
+
     /// Enter: only shows the footer. Nothing is chosen or saved (T10).
     pub(super) fn choose(&mut self) {
         self.chose = true;

@@ -18,6 +18,7 @@ mod hud;
 mod keys;
 mod last;
 mod layout;
+mod mouse;
 mod provider;
 mod quota;
 mod radar;
@@ -295,6 +296,9 @@ impl Board {
     /// Tab (ToggleGroup) folds the group of the selected line, and so does Enter on a project header; Enter on a
     /// session changes nothing (the detail already follows the selection).
     fn act(&mut self, action: &Action, now: u64) -> bool {
+        if let Action::Pick { line, fold } = action {
+            return self.pick(*line, *fold) && self.rebuild(now);
+        }
         let fold = match action {
             Action::ToggleGroup => true,
             Action::Select => self.selection.selected_is_header(),
@@ -304,6 +308,18 @@ impl Board {
             return self.toggle_group() && self.rebuild(now);
         }
         self.selection.apply(action, &self.ids) && self.rebuild(now)
+    }
+
+    /// A click (T18b): selects tree line `line` (the same as moving there with j/k) and, on a project header's own text,
+    /// folds it like Space. False when nothing changed (no such line, already selected and not folding).
+    fn pick(&mut self, line: usize, fold: bool) -> bool {
+        let Some(id) = self.ids.get(line).cloned() else { return false };
+        let moved = self.selection.selected() != Some(id.as_str());
+        self.selection.select_id(&id, &self.ids);
+        if fold && self.selection.selected_is_header() {
+            return self.toggle_group();
+        }
+        moved
     }
 
     /// Folds or unfolds the group of the selected line and leaves the selection on its header (a session of a group
@@ -444,6 +460,35 @@ where
                 }
                 action
             }
+            Some(Event::Mouse(event)) => {
+                let size = terminal.size().map_err(io::Error::other)?;
+                let view = mouse::View { area: Rect::new(0, 0, size.width, size.height), content: board.content(), modal: state.modal.is_some(), picker: &picker };
+                let now = crate::collector::now_ms();
+                match mouse::act(&view, event) {
+                    // The same effect as `i`: only the focus moves, nothing is typed (S14).
+                    Action::FocusInput if state.focus == Focus::Input => Action::None,
+                    Action::FocusInput => {
+                        state.focus = Focus::Input;
+                        Action::FocusInput
+                    }
+                    // Redraw only when the radar changed.
+                    action @ (Action::Pick { .. } | Action::Move(_)) => if board.act(&action, now) { action } else { Action::None },
+                    Action::ChatWheel(lines) => match panel.as_mut() {
+                        Some(panel) => {
+                            let before = panel.scroll_offset();
+                            panel.scroll_by(lines);
+                            if panel.scroll_offset() != before { Action::Redraw } else { Action::None }
+                        }
+                        None => Action::None,
+                    },
+                    Action::ModalPick(i) => if picker.pick(i) { Action::Redraw } else { Action::None },
+                    Action::ModalClose => {
+                        state.close_modal();
+                        Action::ModalClose
+                    }
+                    other => other,
+                }
+            }
             Some(Event::Paste(text)) => state.paste(&text),
             Some(Event::Resize(..)) => Action::Redraw,
             Some(_) => Action::None,
@@ -565,11 +610,33 @@ fn render_board_chat(frame: &mut Frame, state: &State, hud: Option<&HudModel>, c
             }
             render_input(frame, state, p.input);
             if state.modal.is_some() {
-                let top = p.hud.y + p.hud.height;
-                provider::render(frame, Rect::new(p.hud.x, top, p.hud.width, p.input.y - top), picker);
+                provider::render(frame, modal_body(&p), picker);
             }
         }
     }
+}
+
+/// The area between the HUD and the input row, where the provider modal is centred (drawn and hit-tested alike).
+fn modal_body(p: &layout::Panels) -> Rect {
+    let top = p.hud.y + p.hud.height;
+    Rect::new(p.hud.x, top, p.hud.width, p.input.y - top)
+}
+
+/// What the radar shows in an inner `width`×`height`: `header_rows` of the incomplete-data notice, then the `span` of the
+/// card rows that fits and keeps the selection in view. Drawn and hit-tested through this one function, so a click lands on
+/// what the last frame showed.
+struct RadarView {
+    header_rows: usize,
+    cards: card::Rows,
+    span: std::ops::Range<usize>,
+}
+
+fn radar_view(content: &Content, width: usize, height: usize) -> RadarView {
+    let header_rows = usize::from(content.header.is_some());
+    let room = height.saturating_sub(header_rows);
+    let cards = card::rows(&content.tree, content.selected, width);
+    let span = radar::window(cards.lines.len(), cards.selected, room);
+    RadarView { header_rows, cards, span }
 }
 
 /// The visible rows of one panel for `height` rows: radar rows scroll to keep the selection in view (with the
@@ -584,10 +651,8 @@ fn panel_rows(title: &str, content: &Content, width: usize, height: usize) -> Ve
             if let Some(header) = &content.header {
                 rows.push(Line::styled(header.clone(), Style::new().add_modifier(Modifier::BOLD)));
             }
-            let room = height.saturating_sub(rows.len());
-            let cards = card::rows(&content.tree, content.selected, width);
-            let span = radar::window(cards.lines.len(), cards.selected, room);
-            rows.extend(cards.lines[span].iter().cloned());
+            let view = radar_view(content, width, height);
+            rows.extend(view.cards.lines[view.span].iter().cloned());
             if content.radar.is_empty() && content.header.is_some() {
                 rows.push(Line::styled(SIN_LECTURA, Style::new().add_modifier(Modifier::DIM)));
             }

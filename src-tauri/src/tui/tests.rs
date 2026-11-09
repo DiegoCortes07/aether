@@ -193,6 +193,8 @@ mod finish_tests {
         fn raw_on(&mut self) -> io::Result<()> { Ok(()) }
         fn alt_on(&mut self) -> io::Result<()> { Ok(()) }
         fn hide_cursor(&mut self) -> io::Result<()> { Ok(()) }
+        fn mouse_on(&mut self) -> io::Result<()> { Ok(()) }
+        fn mouse_off(&mut self) -> io::Result<()> { Ok(()) }
         fn show_cursor(&mut self) -> io::Result<()> { Ok(()) }
         fn alt_off(&mut self) -> io::Result<()> { Ok(()) }
         fn raw_off(&mut self) -> io::Result<()> { Err(io::Error::other("raw_off")) }
@@ -217,6 +219,8 @@ mod finish_tests {
             fn raw_on(&mut self) -> io::Result<()> { Ok(()) }
             fn alt_on(&mut self) -> io::Result<()> { Ok(()) }
             fn hide_cursor(&mut self) -> io::Result<()> { Ok(()) }
+            fn mouse_on(&mut self) -> io::Result<()> { Ok(()) }
+            fn mouse_off(&mut self) -> io::Result<()> { Ok(()) }
             fn show_cursor(&mut self) -> io::Result<()> { Ok(()) }
             fn alt_off(&mut self) -> io::Result<()> { Ok(()) }
             fn raw_off(&mut self) -> io::Result<()> { Ok(()) }
@@ -306,6 +310,8 @@ mod shutdown_tests {
         fn raw_on(&mut self) -> io::Result<()> { Ok(()) }
         fn alt_on(&mut self) -> io::Result<()> { Ok(()) }
         fn hide_cursor(&mut self) -> io::Result<()> { Ok(()) }
+        fn mouse_on(&mut self) -> io::Result<()> { Ok(()) }
+        fn mouse_off(&mut self) -> io::Result<()> { Ok(()) }
         fn show_cursor(&mut self) -> io::Result<()> { Ok(()) }
         fn alt_off(&mut self) -> io::Result<()> { Ok(()) }
         fn raw_off(&mut self) -> io::Result<()> { self.0.lock().unwrap().push("restore"); Ok(()) }
@@ -735,6 +741,123 @@ mod board_tests {
         let (_, text) = run_with(script, mirrors, &mut seen);
         assert!(text.contains(">   ✳ claude · ⚙ ejecutando herramienta"), "the first session is still selected\n{text}");
         assert!(text.contains("> jjkk"), "the keys were typed\n{text}");
+    }
+
+    fn mouse_event(kind: crossterm::event::MouseEventKind, (column, row): (u16, u16)) -> Option<Event> {
+        Some(Event::Mouse(crossterm::event::MouseEvent { kind, column, row, modifiers: KeyModifiers::NONE }))
+    }
+    fn left_click(at: (u16, u16)) -> Option<Event> {
+        mouse_event(crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left), at)
+    }
+
+    /// The first frame of the two-project board, 260x30 as `run_with` draws it.
+    fn first_frame() -> String {
+        let now = crate::collector::now_ms();
+        let mut b = Board::default();
+        b.sync(Some(feed(sessions_at(now), 3, Coverage::Live)), now);
+        drawn_board(&b, 260, 30)
+    }
+
+    /// Column and row of the `nth` (from 0) occurrence of a row containing `needle` on the first frame.
+    fn spot(needle: &str, nth: usize) -> (u16, u16) {
+        let text = first_frame();
+        let (y, row) = text.lines().enumerate().filter(|(_, r)| r.contains(needle)).nth(nth).unwrap_or_else(|| panic!("{needle}\n{text}"));
+        (row[..row.find(needle).unwrap()].chars().count() as u16, y as u16)
+    }
+
+    fn one_board() -> VecDeque<Option<Mirror>> {
+        let mut mirrors: VecDeque<Option<Mirror>> = VecDeque::new();
+        mirrors.push_back(Some(feed(sessions_at(crate::collector::now_ms()), 3, Coverage::Live)));
+        mirrors
+    }
+
+    #[test]
+    fn a_click_on_a_project_header_selects_and_folds_it_through_the_loop() {
+        let mut seen = Vec::new();
+        let (draws, text) = run_with(vec![left_click(spot("▼ one", 0)), Some(ctrl_c())], one_board(), &mut seen);
+        assert_eq!(draws, 2);
+        assert!(text.contains("▶ one (1 activo)") && text.contains("▼ two (1 activo)"), "{text}");
+        assert!(!text.contains("⚙ ejecutando herramienta"), "the folded session is gone\n{text}");
+        // The folded project is now one plain line on the first radar row: a click anywhere on it unfolds it again.
+        let (_, text) = run_with(vec![left_click(spot("▼ one", 0)), left_click((4, 2)), Some(ctrl_c())], one_board(), &mut seen);
+        assert!(text.contains("▼ one (1 activo)") && text.contains("⚙ ejecutando herramienta"), "{text}");
+    }
+
+    #[test]
+    fn a_click_on_a_session_row_selects_it_and_never_folds() {
+        let mut seen = Vec::new();
+        // The second `✳ claude` row is project two's session.
+        let (_, text) = run_with(vec![left_click(spot("✳ claude", 1)), Some(ctrl_c())], one_board(), &mut seen);
+        assert!(text.contains("proyecto: two"), "the detail follows the clicked session\n{text}");
+        assert!(text.contains("▼ one (1 activo)") && text.contains("▼ two (1 activo)"), "nothing folded\n{text}");
+    }
+
+    #[test]
+    fn a_click_on_the_aether_panel_focuses_the_input_and_typing_q_is_text_not_quit() {
+        let mut seen = Vec::new();
+        let script = vec![left_click((200, 20)), Some(press(KeyCode::Char('q'))), Some(press(KeyCode::Char('j'))), Some(ctrl_c())];
+        let (_, text) = run_with(script, one_board(), &mut seen);
+        assert!(text.contains("> qj"), "the click focused the input; nothing was injected by it\n{text}");
+        assert!(text.contains(">   ✳ claude · ⚙ ejecutando herramienta"), "j was typed, the selection stayed\n{text}");
+    }
+
+    #[test]
+    fn a_click_on_the_input_row_focuses_the_input() {
+        let mut seen = Vec::new();
+        let (_, text) = run_with(vec![left_click((5, 29)), Some(press(KeyCode::Char('x'))), Some(ctrl_c())], one_board(), &mut seen);
+        assert!(text.lines().last().unwrap().starts_with("> x"), "{text}");
+    }
+
+    #[test]
+    fn mouse_moves_drags_other_buttons_and_the_panels_that_ignore_it_never_redraw() {
+        use crossterm::event::{MouseButton, MouseEventKind};
+        let mut seen = Vec::new();
+        let script = vec![
+            mouse_event(MouseEventKind::Moved, (200, 20)),
+            mouse_event(MouseEventKind::Drag(MouseButton::Left), (200, 20)),
+            mouse_event(MouseEventKind::Up(MouseButton::Left), (200, 20)),
+            mouse_event(MouseEventKind::Down(MouseButton::Right), (200, 20)),
+            left_click((0, 0)),                                           // the HUD row
+            left_click((50, 20)),                                         // the detail panel
+            mouse_event(MouseEventKind::ScrollDown, (200, 5)),            // the quota panel
+            mouse_event(MouseEventKind::ScrollDown, (200, 20)),           // the AETHER panel, no chat
+            Some(ctrl_c()),
+        ];
+        let (draws, _) = run_with(script, one_board(), &mut seen);
+        assert_eq!(draws, 1, "only the first draw: none of these changes anything on screen");
+    }
+
+    #[test]
+    fn the_wheel_over_the_radar_moves_the_selection() {
+        use crossterm::event::MouseEventKind;
+        let mut seen = Vec::new();
+        let script = vec![mouse_event(MouseEventKind::ScrollDown, (3, 5)), mouse_event(MouseEventKind::ScrollDown, (3, 5)), Some(ctrl_c())];
+        let (draws, text) = run_with(script, one_board(), &mut seen);
+        assert_eq!(draws, 3);
+        assert!(text.contains("proyecto: two"), "alpha, then header two, then beta: one line per notch\n{text}");
+    }
+
+    #[test]
+    fn the_provider_modal_takes_clicks_and_the_wheel() {
+        use crossterm::event::MouseEventKind;
+        let mut seen = Vec::new();
+        let (_, text) = run_with(vec![Some(press(KeyCode::Char('m'))), mouse_event(MouseEventKind::ScrollDown, (3, 5)), mouse_event(MouseEventKind::ScrollDown, (3, 5)), Some(ctrl_c())], one_board(), &mut seen);
+        assert!(text.contains("> openai"), "the wheel moved the cursor two engines down\n{text}");
+        // A click on a row selects it; a click outside closes the modal without touching the focus.
+        let mut terminal = Terminal::new(TestBackend::new(260, 30)).unwrap();
+        let mut open = State::default();
+        open.modal = Some(Modal::Provider);
+        terminal.draw(|f| render(f, &open, None)).unwrap();
+        let text = screen(&terminal);
+        let (x, y) = {
+            let (y, row) = text.lines().enumerate().find(|(_, r)| r.contains("deepseek:")).unwrap();
+            (row[..row.find("deepseek:").unwrap()].chars().count() as u16, y as u16)
+        };
+        let (_, text) = run_with(vec![Some(press(KeyCode::Char('m'))), left_click((x, y)), Some(ctrl_c())], one_board(), &mut seen);
+        assert!(text.contains("> deepseek"), "{text}");
+        let (_, text) = run_with(vec![Some(press(KeyCode::Char('m'))), left_click((200, 20)), Some(ctrl_c())], one_board(), &mut seen);
+        assert!(!text.contains("Proveedor"), "a click outside closed the modal\n{text}");
+        assert!(!text.lines().last().unwrap().starts_with("> "), "and did not focus the input\n{text}");
     }
 }
 

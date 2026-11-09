@@ -192,6 +192,8 @@ impl guard::Term for Console {
     fn raw_on(&mut self) -> io::Result<()> { Ok(()) }
     fn alt_on(&mut self) -> io::Result<()> { Ok(()) }
     fn hide_cursor(&mut self) -> io::Result<()> { Ok(()) }
+    fn mouse_on(&mut self) -> io::Result<()> { Ok(()) }
+    fn mouse_off(&mut self) -> io::Result<()> { Ok(()) }
     fn show_cursor(&mut self) -> io::Result<()> { Ok(()) }
     fn alt_off(&mut self) -> io::Result<()> { Ok(()) }
     fn raw_off(&mut self) -> io::Result<()> { self.0.lock().unwrap().push("restore".into()); Ok(()) }
