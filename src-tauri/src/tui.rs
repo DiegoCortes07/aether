@@ -230,6 +230,8 @@ struct Content {
     detail: Vec<String>,
     /// The last message of the selected session, under the detail facts (S22); `None` while a project header is selected.
     last: Option<last::Shown>,
+    /// The files the selected session modified, newest first (T20e, S27); empty while a project header is selected.
+    files: Vec<String>,
     /// What the render layer styles (S19, S20): the radar tree lines (same order as `radar`) and the identity of the
     /// selected session for the detail.
     tree: Vec<tree::TreeLine>,
@@ -246,6 +248,7 @@ impl Content {
             && self.selected == other.selected
             && self.detail == other.detail
             && self.last == other.last
+            && self.files == other.files
             && self.detail_who == other.detail_who
             && identity(self) == identity(other)
     }
@@ -356,12 +359,14 @@ impl Board {
         };
         // The last message is looked up for the selected session alone, here where the board already rebuilds on change.
         let last = self.selection.selected().filter(|_| !self.selection.selected_is_header()).map(|id| last::shown(last::find(&self.events, id).as_ref(), now));
+        let files = self.selection.selected().filter(|_| !self.selection.selected_is_header()).map(|id| last::files(&self.events, id)).unwrap_or_default();
         let content = Content {
             header: radar.header(),
             radar: tree.iter().map(tree::TreeLine::line).collect(),
             selected: self.selection.index(),
             detail,
             last,
+            files,
             detail_who: if self.selection.selected_is_header() { None } else { who(self.selection.selected()) },
             tree,
         };
@@ -694,16 +699,22 @@ fn panel_rows(title: &str, content: &Content, width: usize, height: usize) -> Ve
 /// Rows the last message keeps at least, so it is not pushed out of a short panel by the facts above it.
 const MIN_MESSAGE_ROWS: usize = 3;
 
-/// The detail panel: the facts first, then the separator row (in the agent's brand colour) and the message wrapped to
-/// `width`; when it does not fit, its last lines are shown (the end of what was said). The facts give way (their tail is
-/// cut) so that the separator and up to `MIN_MESSAGE_ROWS` message rows stay visible.
+/// The detail panel: the facts first, then one brief row with the files the session modified (T20e), the separator row
+/// (in the agent's brand colour) and the message wrapped to `width`; when it does not fit, its last lines are shown (the
+/// end of what was said). The facts give way (their tail is cut) so that the files row, the separator and up to
+/// `MIN_MESSAGE_ROWS` message rows stay visible.
 fn detail_rows(content: &Content, width: usize, height: usize) -> Vec<Line<'static>> {
     let Some(last) = &content.last else {
         return content.detail.iter().take(height).map(|text| detail_line(text, content.detail_who)).collect();
     };
     let body = last::wrap(&last.body, width);
-    let facts = content.detail.len().min(height.saturating_sub(1 + body.len().min(MIN_MESSAGE_ROWS)));
+    let files = last::files_row(&content.files, width);
+    let kept = 1 + usize::from(files.is_some()) + body.len().min(MIN_MESSAGE_ROWS);
+    let facts = content.detail.len().min(height.saturating_sub(kept));
     let mut rows: Vec<Line<'static>> = content.detail[..facts].iter().map(|text| detail_line(text, content.detail_who)).collect();
+    if let Some(files) = files.filter(|_| rows.len() + 1 < height) {
+        rows.push(files_line(&files));
+    }
     let who = content.detail_who.unwrap_or_else(|| theme::identity(""));
     if rows.len() < height {
         rows.push(Line::styled(last.head.clone(), Style::new().fg(who.color)));
@@ -725,6 +736,19 @@ fn detail_line(text: &str, who: Option<theme::Identity>) -> Line<'static> {
         _ => plain,
     };
     Line::from(vec![Span::styled(format!("{label}: "), Style::new().fg(theme::MUTED)), Span::styled(value.to_owned(), style)])
+}
+
+/// The files row: its label muted, the names in the text colour and the `+N` of the ones that did not fit muted.
+fn files_line(row: &str) -> Line<'static> {
+    let muted = Style::new().fg(theme::MUTED);
+    let (label, names) = row.split_once(": ").unwrap_or(("", row));
+    let (names, more) = match names.rsplit_once(" +") {
+        Some((names, n)) if !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()) => (names, Some(n)),
+        _ => (names, None),
+    };
+    let mut spans = vec![Span::styled(format!("{label}: "), muted), Span::styled(names.to_owned(), Style::new().fg(theme::TEXT))];
+    spans.extend(more.map(|n| Span::styled(format!(" +{n}"), muted)));
+    Line::from(spans)
 }
 
 /// A shortcut legend: each key in its cap, then what it does.

@@ -172,3 +172,70 @@ pub(super) fn wrap(text: &str, width: usize) -> Vec<String> {
     }
     rows
 }
+
+/// Most files remembered for the detail panel; it shows the newest that fit and counts the rest.
+pub(super) const MAX_FILES: usize = 50;
+
+/// The files session `session` modified, newest first, each once, as short names (T20e, S27). Read from the events the
+/// board already holds (no file read, no request): an event of a file-writing tool (`assistant::classify_file_tool`:
+/// Edit, Write, MultiEdit, NotebookEdit, apply_patch and the like) whose `detail` is a path
+/// (`assistant::split_detail_path`), unless the event says the tool failed. Every event of the session counts, the
+/// ones of its Claude sub-agents too (they share its id and have no row of their own). A name is the file's base
+/// name; when two listed files share it, each gets its folder in front. Nothing is shown for a session whose adapter
+/// does not report paths (OpenCode) or while text capture is off, which strips `detail`: never a guessed name.
+pub(super) fn files(events: &[AgentEvent], session: &str) -> Vec<String> {
+    use crate::assistant::{base_name, classify_file_tool, split_detail_path};
+    let mut seen = std::collections::HashSet::new();
+    let mut paths: Vec<String> = Vec::new();
+    for e in events.iter().rev().filter(|e| e.session_id == session) {
+        let modifies = e.tool.as_deref().is_some_and(|t| classify_file_tool(t) == Some("modified"));
+        if !modifies || e.status == Some(crate::model::Status::Error) {
+            continue;
+        }
+        let clean = e.detail.as_deref().map(sanitize);
+        let Some(path) = clean.as_deref().and_then(split_detail_path).map(|(path, _)| path.to_owned()) else { continue };
+        if seen.insert(path.replace('\\', "/").to_lowercase()) {
+            paths.push(path);
+            if paths.len() == MAX_FILES {
+                break;
+            }
+        }
+    }
+    let name = |p: &str| super::radar::clean(base_name(p), 40);
+    paths
+        .iter()
+        .map(|p| {
+            let own = name(p);
+            if paths.iter().filter(|other| name(other) == own).count() < 2 {
+                return own;
+            }
+            // Same name twice: say which folder each one is in.
+            let folder = p.trim_end_matches(['/', '\\']).rsplit(['/', '\\']).nth(1).filter(|f| !f.is_empty());
+            folder.map_or(own.clone(), |f| format!("{}/{own}", super::radar::clean(f, 20)))
+        })
+        .collect()
+}
+
+/// The files row of the detail panel for `width` cells: `archivos: a.rs, b.rs +3`, the newest names that fit and how
+/// many more there are; `None` when the session modified none.
+pub(super) fn files_row(files: &[String], width: usize) -> Option<String> {
+    const LABEL: &str = "archivos: ";
+    let first = files.first()?;
+    let cells = |s: &str| Line::from(s).width();
+    let mut row = format!("{LABEL}{first}");
+    let mut shown = 1;
+    for name in &files[1..] {
+        let rest = files.len() - shown - 1;
+        let tail = if rest > 0 { format!(" +{rest}") } else { String::new() };
+        if cells(&row) + 2 + cells(name) + cells(&tail) > width {
+            break;
+        }
+        row.push_str(", ");
+        row.push_str(name);
+        shown += 1;
+    }
+    if files.len() > shown {
+        row.push_str(&format!(" +{}", files.len() - shown));
+    }
+    Some(row)
+}

@@ -1540,3 +1540,39 @@ fn other_arguments_are_not_a_helper() {
     assert_eq!(crate::dispatch_helper(&argv(&[])), None);
     assert_eq!(crate::dispatch_helper(&argv(&["--observer-stopx"])), None);
 }
+
+// ---------- T20e (S27): the detail shows the files the selected session modified, briefly ----------
+
+#[test]
+fn the_detail_lists_the_files_of_the_selected_session_above_its_last_message() {
+    use crate::model::{Agent, AgentEvent, Kind};
+    const NOW: u64 = 10_000_000_000;
+    let event = |kind: Kind, age: u64| {
+        let mut e = AgentEvent::new(Agent::Claude, "s", NOW - age, kind);
+        e.project = Some("proj".into());
+        e
+    };
+    let edit = |age: u64, path: &str| {
+        let mut e = event(Kind::ToolStart, age);
+        e.tool = Some("Edit".into());
+        e.detail = Some(path.into());
+        e
+    };
+    let mut said = event(Kind::Message, 1_000);
+    said.text = Some("listo".into());
+    let events = vec![event(Kind::Prompt, 9_000), edit(8_000, "src/theme.rs (+4/-2)"), edit(7_000, "src/quota.rs"), said];
+    let mut board = Board::default();
+    board.sync(Some(Mirror { key: [1, 0, 0], coverage: Coverage::Live, offset_min: 0, events: Some(events) }), NOW);
+    assert_eq!(board.content().unwrap().files, ["quota.rs", "theme.rs"]);
+    let rows: Vec<String> = panel_rows("Detalle", board.content().unwrap(), 60, 30).iter().map(|l| l.to_string()).collect();
+    let files = rows.iter().position(|r| r == "archivos: quota.rs, theme.rs").unwrap_or_else(|| panic!("{rows:#?}"));
+    assert!(rows[files + 1].starts_with("── último mensaje"), "right above the separator: {rows:#?}");
+    assert_eq!(rows[files + 2], "listo");
+    // A short panel cuts the facts, never the files row, the separator or the message.
+    let short: Vec<String> = panel_rows("Detalle", board.content().unwrap(), 60, 4).iter().map(|l| l.to_string()).collect();
+    assert_eq!(short[1..], ["archivos: quota.rs, theme.rs".to_string(), rows[files + 1].clone(), "listo".to_string()], "{short:#?}");
+    // A project header has no files of its own; a session that modified nothing has no row.
+    board.act(&Action::Move(keys::Dir::Up), NOW);
+    assert!(board.content().unwrap().files.is_empty());
+    assert!(!panel_rows("Detalle", board.content().unwrap(), 60, 30).iter().any(|l| l.to_string().starts_with("archivos")));
+}

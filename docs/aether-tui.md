@@ -1571,6 +1571,20 @@ cursor), the S13 classification, the key rules (S14) and the mouse geometry are 
   left column, a third of the rows each; the radar keeps `card::MIN_WIDTH` inner cells from 100 columns, so its cards
   are still drawn. Stacked: AETHER takes half of what the quota band leaves. Esc (navigation) brings the everyday layout
   back. The mouse is hit-tested through the same function, so a click lands on what the frame showed.
+- **Rested sub-agents leave the radar (T20d).** A row with a listed parent whose state is `idle` and whose last event is
+  older than `radar::SUBAGENT_REST_MS` (10 minutes; the request says «bastante inactivo» and gives no number) is not
+  listed, once every sub-agent under it has left too, so no row loses its parent. Working, a tool open, waiting for a
+  permission and an error all keep it, and any new event brings it back. Root sessions never leave this way. It is the
+  radar's own view: `session_rows` is untouched and AETHER still sees every session. The desktop has no timed rule (its
+  «Quitar» is manual and persisted); Claude's actor sub-agents have no row in either.
+- **Files in the detail (T20e).** One row above the last-message separator, `archivos: quota.rs, theme.rs +3`: the files
+  the selected session modified, newest first, each once, as base names (with the folder when two share a name), the
+  newest that fit the panel and a count of the rest. `last::files` reads them from the events the board already holds
+  (no file read, no request): an event of a file-writing tool (`assistant::classify_file_tool`) whose `detail` is a path
+  (`assistant::split_detail_path`), not marked as failed; the events of the session's Claude sub-agents count too. What
+  each adapter reports decides what can be shown: Claude and Gentle Shell give the path of every edit, Codex the first
+  file of an `apply_patch`, Antigravity the file it asked to write, OpenCode none; with text capture off no adapter
+  gives a path, and the row is then absent rather than guessed.
 
 **Mascot in the radar cards (T12b → T15b; S20, S21).** The mascot no longer lives in the Detalle panel: each expanded project in the
 radar is a rounded card (`tui/card.rs`) with the 12×8 sprite of its orchestrator as 12 columns × 4 text rows beside its header and

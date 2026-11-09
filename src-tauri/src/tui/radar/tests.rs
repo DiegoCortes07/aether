@@ -479,3 +479,66 @@ mod tree_selection {
         assert_eq!(s.selected(), Some(header_id(Some("one")).as_str()), "an id that is not displayed changes nothing");
     }
 }
+
+// ---------- T20d (S27): a sub-agent that finished and rested leaves the radar by itself ----------
+
+const REST: u64 = SUBAGENT_REST_MS;
+
+fn listed(events: &[AgentEvent]) -> Vec<String> {
+    let mut ids: Vec<String> = radar(events, NOW, Coverage::Live).rows.into_iter().map(|r| r.id).collect();
+    ids.sort_unstable();
+    ids
+}
+
+#[test]
+fn a_subagent_that_finished_and_rested_leaves_and_a_root_session_never_does() {
+    let events = vec![
+        ev("main", Kind::Prompt, NOW - 1_000),
+        child(ev("done", Kind::Prompt, NOW - REST - 60_000), "main"),
+        child(ev("done", Kind::TurnEnd, NOW - REST - 1), "main"),
+        // Idle for exactly the limit: still there. One millisecond more and it goes.
+        child(ev("fresh", Kind::TurnEnd, NOW - REST), "main"),
+        // A root session that rested just as long is the user's own session: it stays.
+        ev("root", Kind::TurnEnd, NOW - REST - 60_000),
+    ];
+    assert_eq!(listed(&events), ["fresh", "main", "root"]);
+    // The classification is untouched: `session_rows` still has the four sessions, so AETHER sees them all.
+    assert_eq!(crate::assistant::session_rows(&events).len(), 4);
+}
+
+#[test]
+fn a_subagent_that_is_doing_or_needs_something_stays_however_old() {
+    let old = NOW - REST - 60_000;
+    let events = vec![
+        ev("main", Kind::Prompt, NOW - 1_000),
+        child(ev("working", Kind::Prompt, old), "main"),
+        child(ev("asking", Kind::PermissionRequest, old), "main"),
+        child(ev("failed", Kind::Error, old), "main"),
+    ];
+    assert_eq!(listed(&events), ["asking", "failed", "main", "working"]);
+}
+
+#[test]
+fn a_rested_subagent_stays_while_something_under_it_is_listed_and_a_rested_branch_leaves_whole() {
+    let old = NOW - REST - 60_000;
+    let branch = |leaf: Kind, leaf_ts: u64| {
+        vec![
+            ev("main", Kind::Prompt, NOW - 1_000),
+            child(ev("mid", Kind::TurnEnd, old), "main"),
+            child(ev("leaf", leaf, leaf_ts), "mid"),
+        ]
+    };
+    // The leaf still works: its parent stays above it, at its depth, however long it rested.
+    let alive = radar(&branch(Kind::Prompt, NOW - 500), NOW, Coverage::Live);
+    assert_eq!(alive.rows.iter().map(|r| (r.id.as_str(), r.depth)).collect::<Vec<_>>(), [("main", 0), ("mid", 1), ("leaf", 2)]);
+    // Both rested: the leaf goes, then its parent, and nothing is left without its parent.
+    assert_eq!(listed(&branch(Kind::TurnEnd, old)), ["main"]);
+}
+
+#[test]
+fn new_activity_brings_a_subagent_back() {
+    let mut events = vec![ev("main", Kind::Prompt, NOW - 1_000), child(ev("sub", Kind::TurnEnd, NOW - REST - 60_000), "main")];
+    assert_eq!(listed(&events), ["main"]);
+    events.push(child(ev("sub", Kind::Prompt, NOW - 100), "main"));
+    assert_eq!(listed(&events), ["main", "sub"]);
+}

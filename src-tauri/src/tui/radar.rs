@@ -49,6 +49,9 @@ use std::ops::Range;
 mod tests;
 
 const MAX_DEPTH: usize = 4;
+/// How long a sub-agent may rest before it leaves the radar by itself (T20d, S27): it finished its work and nothing
+/// has happened in it since. The request says «bastante inactivo» without a number; ten minutes is the choice here.
+pub(super) const SUBAGENT_REST_MS: u64 = 10 * 60_000;
 const MAX_FIELD: usize = 40;
 const HEADER_INCOMPLETE: &str = "datos posiblemente incompletos: el observador no está en vivo";
 
@@ -179,6 +182,13 @@ pub(super) fn radar(events: &[crate::model::AgentEvent], now: u64, coverage: Cov
 }
 
 /// Rows of `session_rows` inside the live window, each sub-agent right under its listed parent.
+///
+/// A sub-agent that finished and stayed idle leaves by itself (T20d, S27): a row with a listed parent whose state is
+/// `idle` and whose last event is older than `SUBAGENT_REST_MS` is not listed, once every sub-agent under it has left
+/// too (so no row ever loses its parent). Anything else keeps it: working, a tool open, waiting for a permission, an
+/// error (it needs a look), or any new event, which brings it back. Root sessions never leave this way. This is the
+/// radar's own view: `session_rows` is untouched, so AETHER still sees every session. The desktop has no timed rule
+/// (its «Quitar» is manual); this one is the terminal's.
 pub(super) fn radar_rows(rows: &[SessionRow], now: u64, coverage: Coverage) -> Radar {
     let shown: Vec<&SessionRow> = rows.iter().filter(|r| !r.ended && now.saturating_sub(r.last_ts) <= LIVE_WINDOW_MS).collect();
     let listed: HashSet<&str> = shown.iter().map(|r| r.id.as_str()).collect();
@@ -190,7 +200,23 @@ pub(super) fn radar_rows(rows: &[SessionRow], now: u64, coverage: Coverage) -> R
             _ => roots.push(i),
         }
     }
-    let mut seen = vec![false; shown.len()];
+    let rested = |r: &SessionRow| r.state == "idle" && now.saturating_sub(r.last_ts) > SUBAGENT_REST_MS;
+    let is_child = |r: &SessionRow| r.parent.as_deref().is_some_and(|p| p != r.id && listed.contains(p));
+    let mut gone = vec![false; shown.len()];
+    // Leaves first: a pass hides the rested sub-agents with nothing listed under them, until a pass hides none.
+    loop {
+        let mut changed = false;
+        for (i, r) in shown.iter().enumerate() {
+            if !gone[i] && is_child(r) && rested(r) && kids.get(r.id.as_str()).is_none_or(|k| k.iter().all(|c| gone[*c])) {
+                gone[i] = true;
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    let mut seen = gone.clone();
     let mut order: Vec<(usize, usize)> = Vec::with_capacity(shown.len());
     // Roots first; whatever a parent cycle left unreached is walked as a root of its own, so no session disappears.
     for start in roots.into_iter().chain(0..shown.len()) {
@@ -204,7 +230,7 @@ pub(super) fn radar_rows(rows: &[SessionRow], now: u64, coverage: Coverage) -> R
             }
             order.push((i, depth));
             if let Some(children) = kids.get(shown[i].id.as_str()) {
-                stack.extend(children.iter().rev().map(|c| (*c, depth + 1)));
+                stack.extend(children.iter().rev().filter(|c| !gone[**c]).map(|c| (*c, depth + 1)));
             }
         }
     }
