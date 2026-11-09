@@ -123,7 +123,9 @@ fn long_input_scrolls_so_the_cursor_stays_on_screen() {
 fn open_modal_shows_its_keys_on_the_input_line() {
     let mut state = State::default();
     state.handle(KeyEvent::from(KeyCode::Char('m')));
-    assert!(screen(&drawn(120, 30, &state)).lines().last().unwrap().contains("Esc o q cerrar"));
+    let hint = screen(&drawn(120, 30, &state)).lines().last().unwrap().trim_end().to_owned();
+    assert_eq!(hint, "proveedor: j/k mover · Enter: ver cómo cambiar · Esc o q cerrar");
+    assert!(!hint.contains("elegir"), "Enter chooses nothing yet");
 }
 
 #[test]

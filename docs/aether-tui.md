@@ -1,8 +1,9 @@
 # AETHER terminal: staged shared groundwork
 
-This is T5a/T5b engine groundwork, T6a observation extraction and partial T6b ownership for a
-future standalone terminal client. No TUI binary, provider modal, login command
-or shared observer service is delivered here.
+The first sections are the shared groundwork (T5a/T5b engine, T6 observation extraction and ownership, the observer
+service and its protocol). The later ones describe the standalone `aether-tui` client built on it (T7–T8): a
+**read-only observer client** with a HUD, radar, thread, detail and a read-only provider modal. It has no chat
+(T9) and changes no setting, login or key (T10). See "What the TUI shows today" at the end.
 
 ## Preparatory observation seam
 
@@ -1423,3 +1424,31 @@ that the method calls with `Some(deepseek_ready)`; desktop JSON is unchanged and
 It never changes a setting, calls a provider, reads a key or touches Memory: choosing a provider, `:model`, `:login` and
 `:key` are T10. It is drawn inside the area between the HUD and the input row, so it fits 80×24 and 40×12 (rows are
 clipped with «…», the selection copy wraps).
+
+## What the TUI shows today (T8e)
+
+Everything on screen comes from the observer's protocol (the terminal captures nothing, opens no Memory and runs no
+local usage producers); what is absent reads «sin lectura».
+
+| Area | Shows | Source |
+|---|---|---|
+| HUD row 1 | `AETHER — <observer word>` (Observador conectado, Conexión perdida, …) | mirror status, same words as the desktop badge |
+| HUD row 2 | Claude 5h / Sem percentages with reset countdown; Codex and Antigravity «sin lectura» | observer usage store (Claude only; no local producers) |
+| Radar | live sessions with their state word, sub-agents indented, «datos posiblemente incompletos…» when the mirror is not live | `assistant::session_rows` over mirrored events |
+| Hilo | the selected session's turns and items (never message text) | mirrored events |
+| Detalle | agent, project, model, times, state, open tools, observation and reason | mirrored events |
+| Modal (`m`, `:provider`) | engines and fixed availability words, read-only | `assistant::engine::capabilities` |
+
+The input row hints at keys only; the modal's Enter shows how to change provider later and changes nothing.
+
+**Covered by tests.** `tui::e2e` runs a real `observer::server::serve` on a temporary root with a seeded event store
+(two sessions, a sub-agent, one error) and Claude usage, joins it through a real `Session` (launcher answering
+`AlreadyRunning`), and checks the whole screen at 120×40 and 80×40, then the honest «Conexión perdida» state after the
+server stops, then that the session stops before the terminal is restored.
+
+**Still to come.** T9: chat with the assistant in the input row. T10: `:provider <x>`, `:model`, `:login`, `:key` and
+the actual choice in the modal.
+
+**Manual checks still pending (not automated).** A real console (Windows Terminal and PowerShell): resize across 100
+columns, typing `q`, `ñ` and `:` in the input, the look of the panels. A real launch of the observer from a built
+`aether-tui` against the user's actual data root, including the slow-launch notice.

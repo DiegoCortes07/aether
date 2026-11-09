@@ -14,6 +14,8 @@ mod thread;
 mod observer;
 #[cfg(windows)]
 mod root;
+#[cfg(all(test, windows))]
+mod e2e;
 #[cfg(test)]
 mod tests;
 
@@ -421,7 +423,7 @@ fn panel_rows(title: &str, content: &Content, height: usize) -> Vec<Line<'static
 fn render_input(frame: &mut Frame, state: &State, area: Rect) {
     let dim = Style::new().add_modifier(Modifier::DIM);
     if state.modal.is_some() {
-        frame.render_widget(Paragraph::new("proveedor: j/k mover · Enter elegir · Esc o q cerrar").style(dim), area);
+        frame.render_widget(Paragraph::new("proveedor: j/k mover · Enter: ver cómo cambiar · Esc o q cerrar").style(dim), area);
         return;
     }
     if state.focus == Focus::Navigation && state.input.is_empty() {

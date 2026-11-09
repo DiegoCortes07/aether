@@ -1,0 +1,204 @@
+use super::super::observer::{start, Session};
+use super::super::guard::Guard;
+use super::super::*;
+use crate::model::{Agent, Kind};
+use crate::observer::api::{HostFacts, HostStatus};
+use crate::observer::cli::label;
+use crate::observer::data_root::DataRoot;
+use crate::observer::mirror::Status;
+use crate::observer::server::serve;
+use crate::observer::startup::LaunchResult;
+use crate::store::EventStore;
+use crate::usage::{ClaudeUsageState, ClaudeUsageStatus, PlanUsage, UsageStore, UsageWindow};
+use ratatui::backend::TestBackend;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::Instant;
+
+struct Temp(std::path::PathBuf);
+impl Drop for Temp {
+    fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); }
+}
+
+/// A failed assertion must not leave `serve` running: `thread::scope` would wait for it forever.
+struct StopOnDrop<'a>(&'a AtomicBool);
+impl Drop for StopOnDrop<'_> {
+    fn drop(&mut self) { self.0.store(true, Ordering::SeqCst); }
+}
+
+fn wait_until(what: &str, mut ready: impl FnMut() -> bool) {
+    let started = Instant::now();
+    while !ready() {
+        assert!(started.elapsed() < Duration::from_secs(10), "timed out waiting for {what}");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+fn ev(session: &str, kind: Kind, ts: u64) -> AgentEvent {
+    AgentEvent::new(Agent::Claude, session, ts, kind)
+}
+
+/// Two sessions (one finishes a turn with a tool, one fails) and a sub-agent of the first.
+fn seed(store: &EventStore, now: u64) {
+    let mut prompt = ev("main", Kind::Prompt, now - 60_000);
+    prompt.model = Some("claude-sonnet-4".into());
+    prompt.project = Some(r"C:\work\alpha".into());
+    let mut start = ev("main", Kind::ToolStart, now - 50_000);
+    (start.tool, start.detail, start.call_id) = (Some("Bash".into()), Some("cargo test".into()), Some("c1".into()));
+    let mut end = ev("main", Kind::ToolEnd, now - 40_000);
+    (end.tool, end.call_id) = (Some("Bash".into()), Some("c1".into()));
+    let done = ev("main", Kind::TurnEnd, now - 30_000);
+    let mut broken = ev("broken", Kind::Prompt, now - 120_000);
+    broken.project = Some(r"C:\work\beta".into());
+    let mut error = ev("broken", Kind::Error, now - 110_000);
+    error.detail = Some("fallo de compilación".into());
+    let mut sub = ev("helper", Kind::Prompt, now - 20_000);
+    sub.project = Some(r"C:\work\alpha".into());
+    sub.parent_session_id = Some("main".into());
+    for e in [broken, error, prompt, start, end, done, sub] {
+        store.push(e);
+    }
+}
+
+fn window(label: &str, mins: u64, percent: f64, now: u64) -> UsageWindow {
+    UsageWindow { label: label.into(), used_percent: percent, window_mins: Some(mins), resets_at: Some(now + 90 * 60_000) }
+}
+
+/// The screen as the loop draws it: HUD from the session, panels from the board.
+fn draw(session: &Session, board: &mut Board, w: u16, h: u16) -> String {
+    board.sync(Some(session.mirror(board.key())), crate::collector::now_ms());
+    let hud = session.hud();
+    let mut terminal = Terminal::new(TestBackend::new(w, h)).unwrap();
+    terminal.draw(|f| render_board_with(f, &State::default(), Some(&hud), board.content(), &Picker::default())).unwrap();
+    let buf = terminal.backend().buffer();
+    (0..h).map(|y| (0..w).map(|x| buf[(x, y)].symbol()).collect::<String>()).collect::<Vec<_>>().join("\n")
+}
+
+#[test]
+fn the_terminal_shows_a_live_observer_then_says_so_when_it_goes_away() {
+    let timings = Instant::now();
+    let temp = Temp(std::env::temp_dir().join(format!("aether-tui-e2e-{}", uuid::Uuid::new_v4())));
+    std::fs::create_dir_all(&temp.0).unwrap();
+    let root = DataRoot::new(temp.0.clone()).unwrap();
+    let now = crate::collector::now_ms();
+    let (remote, usage, stop) = (EventStore::new(64), UsageStore::new(), AtomicBool::new(false));
+    seed(&remote, now);
+    usage.set(PlanUsage {
+        agent: Agent::Claude,
+        plan: None,
+        windows: vec![window("5 hours", 300, 42.0, now), window("Weekly", 10_080, 17.0, now)],
+        updated_ms: now,
+        source: "test".into(),
+    });
+    let claude = ClaudeUsageStatus { state: ClaudeUsageState::Available, last_received_ms: Some(now), oauth: None };
+    std::thread::scope(|s| {
+        let server = s.spawn(|| serve(&label(&root), Duration::from_secs(3), &remote, &usage, || HostFacts { status: HostStatus { capture_enabled: true }, claude: Some(claude.clone()), write_failures: None }, &stop));
+        let _guard = StopOnDrop(&stop);
+        // The first usage query is immediate and the next is 10 s away: start the session only once the server listens.
+        let slot: std::sync::Arc<std::sync::Mutex<Option<crate::observer::mirror::Report>>> = Default::default();
+        let gate = crate::observer::startup::start_mirror(&root, crate::observer::event_sink(Arc::new(EventStore::new(8)), Arc::new(|_| {})), Arc::new(EventStore::new(8)), slot.clone(), Arc::new(|| {}), Arc::new(|| {}));
+        wait_until("the server to answer", || slot.lock().unwrap().is_some_and(|r| matches!(r.status, Status::Live { .. })));
+        gate.join().unwrap();
+
+        let mut session = start(&root, |_| LaunchResult::AlreadyRunning);
+        let mut board = Board::default();
+        wait_until("events and usage", || {
+            board.sync(Some(session.mirror(board.key())), crate::collector::now_ms());
+            board.content().is_some_and(|c| c.radar.len() == 3) && session.hud().segments.len() > 1 && session.hud().segments[0].contains("42%")
+        });
+        let live = timings.elapsed();
+
+        for (w, h) in [(120, 40), (80, 40)] {
+            let text = draw(&session, &mut board, w, h);
+            let rows: Vec<&str> = text.lines().collect();
+            assert_eq!(rows[0].trim_end(), "AETHER — Observador conectado", "{text}");
+            assert!(rows[1].starts_with("Claude 5h 42% (reinicia en "), "{text}");
+            assert!(rows[1].contains(" · Sem 17% (reinicia en "), "{text}");
+            // «sin lectura» belongs to the Codex/Antigravity HUD segments alone (and only when they fit).
+            let below_hud = rows[2..].join("\n");
+            assert!(!below_hud.contains(SIN_LECTURA), "{text}");
+            if w >= 100 {
+                assert!(rows[1].contains("Codex sin lectura · Antigravity sin lectura"), "{text}");
+                assert_eq!(text.matches(SIN_LECTURA).count(), 2, "{text}");
+            } else {
+                assert_eq!(text.matches(SIN_LECTURA).count(), 0, "{text}");
+            }
+            // Radar: the newest-first live sessions, the sub-agent indented under its parent, states from session_rows.
+            for line in ["> claude · alpha · en reposo", "    claude · alpha · trabajando", "  claude · beta · con error"] {
+                assert!(text.contains(line), "{line}\n{text}");
+            }
+            assert!(!text.contains("datos posiblemente incompletos"), "{text}");
+            // The selected session's thread: one turn with its tool call, then the end of the turn.
+            for line in ["── turno ", "prompt", "herramienta Bash cargo test", "herramienta fin Bash", "fin de turno"] {
+                assert!(text.contains(line), "{line}\n{text}");
+            }
+            // Its detail facts.
+            for line in ["agente: claude", "proyecto: alpha", "modelo: claude-sonnet-4", "estado: en reposo", "terminada: no", "herramientas abiertas: 0", "observación: en vivo", "motivo: turno completado"] {
+                assert!(text.contains(line), "{line}\n{text}");
+            }
+        }
+
+        // Moving the selection to the sub-agent follows the session: its own thread and state.
+        board.act(&Action::Move(keys::Dir::Down), crate::collector::now_ms());
+        board.act(&Action::Move(keys::Dir::Up), crate::collector::now_ms());
+        board.act(&Action::Move(keys::Dir::Down), crate::collector::now_ms());
+        let text = draw(&session, &mut board, 120, 40);
+        assert!(text.contains("  claude · alpha · trabajando"), "{text}");
+        assert!(text.contains("estado: trabajando") && !text.contains("herramienta Bash"), "{text}");
+        board.act(&Action::Move(keys::Dir::Up), crate::collector::now_ms());
+
+        // The observer goes away: the terminal says so honestly and keeps what it had, flagged as possibly incomplete.
+        let gone = Instant::now();
+        stop.store(true, Ordering::SeqCst);
+        assert!(server.join().unwrap().is_ok());
+        wait_until("the HUD to stop claiming a live observer", || {
+            board.sync(Some(session.mirror(board.key())), crate::collector::now_ms());
+            session.hud().word != "Observador conectado" && board.content().is_some_and(|c| c.header.is_some())
+        });
+        let down = gone.elapsed();
+        for (w, h) in [(120, 40), (80, 40)] {
+            let text = draw(&session, &mut board, w, h);
+            let rows: Vec<&str> = text.lines().collect();
+            assert_eq!(rows[0].trim_end(), "AETHER — Conexión perdida", "{text}");
+            assert!(rows[3].contains("datos posiblemente incompletos"), "{text}");
+            assert!(text.contains("claude · alpha · en reposo") && text.contains("claude · beta · con error"), "the last known rows stay\n{text}");
+            assert!(rows[1].starts_with("Claude 5h 42%"), "{text}");
+        }
+        eprintln!("e2e timings: live after {live:?}, honest after the observer left {down:?}, total {:?}", timings.elapsed());
+
+        // Shutdown: the real session is stopped (bounded, cleanly) BEFORE the terminal is restored.
+        let log: Log = Default::default();
+        let guard = Guard::enter_unhooked(Console(log.clone())).unwrap();
+        let started = Instant::now();
+        let exit = shutdown(Probe(session, log.clone()), guard, |_| Ok(()));
+        assert!(matches!(exit, Exit::Quit));
+        assert_eq!(log.lock().unwrap().as_slice(), ["stop:true", "restore"]);
+        assert!(started.elapsed() < Duration::from_secs(3), "{:?}", started.elapsed());
+    });
+    assert!(!root.memory_path().exists(), "the terminal never opens Memory");
+    assert!(!root.as_path().join("observer.lock").exists(), "the terminal never takes the observer lock");
+    drop(temp);
+}
+
+type Log = Arc<std::sync::Mutex<Vec<String>>>;
+
+struct Console(Log);
+impl guard::Term for Console {
+    fn raw_on(&mut self) -> io::Result<()> { Ok(()) }
+    fn alt_on(&mut self) -> io::Result<()> { Ok(()) }
+    fn hide_cursor(&mut self) -> io::Result<()> { Ok(()) }
+    fn show_cursor(&mut self) -> io::Result<()> { Ok(()) }
+    fn alt_off(&mut self) -> io::Result<()> { Ok(()) }
+    fn raw_off(&mut self) -> io::Result<()> { self.0.lock().unwrap().push("restore".into()); Ok(()) }
+}
+
+/// The real session, with its stop and the terminal restore logged in the order they happen.
+struct Probe(Session, Log);
+impl Stop for Probe {
+    fn stop(&mut self) -> bool {
+        let clean = self.0.stop();
+        self.1.lock().unwrap().push(format!("stop:{clean}"));
+        clean
+    }
+    fn hud(&self) -> Option<HudModel> { Some(self.0.hud()) }
+}
