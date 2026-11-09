@@ -1765,3 +1765,20 @@ que armarlo.») and Enter sends nothing; the radar, detail and HUD keep working.
 **Wiring status.** `tui::chat_panel` builds the real chat with `assistant::open` over the desktop's data root and the
 session's `Stop::chat_parts()`. The Windows observer `Session` does not offer `chat_parts` yet (its stores are private to
 `tui/observer.rs`), so until it does the panel shows the «sin datos» reason above.
+
+## Claude sessions spawned by Gentle Shell (S24)
+
+Gentle Shell drives Claude through the Agent SDK (transcript `entrypoint` `sdk-*`); those sessions already show through
+its own Pi path, so the Claude hooks must not add a second row (`claude_origin::ClaudeOrigin`). The rule:
+
+- An `sdk-*` session whose cwd has a live Gentle Shell session is Gentle Shell's: its further events are dropped and its
+  transcript is not tailed. `cli` (or any other entrypoint) is interactive and stays native for good.
+- The decision is not sticky on a timeout. Events held for 10 s without an entrypoint are released in order but the
+  session stays **undecided**: later hooks are emitted at once (no new hold) and each hook re-reads the bounded head of the
+  transcript, so an `entrypoint` that appears late still classifies it.
+- A session that already emitted native events (start race, or released by the wait) and is then classified `sdk-*` with
+  its cwd live is folded: one synthetic `SessionEnd` (same id, agent, cwd, actor fields; `detail` =
+  `sesión de Gentle Shell`, `source` and `status` unset) closes its row, since the radar lists live sessions only. It is
+  never repeated, never sent for a session that emitted nothing, and never for an interactive session.
+- Known limit: a user's own SDK script run in the same cwd while Gentle Shell is live there is indistinguishable and is
+  folded too.

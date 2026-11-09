@@ -629,9 +629,36 @@ mod tests {
         assert_eq!(request(addr, "GET", "/health", "").0, 200);
         assert_eq!(kinds(&seen), vec![Kind::SessionStart, Kind::ToolStart]);
         assert!(tailer.is_watching(&file));
-        // Once released as native the session stays native.
+        // Released but undecided: a hook whose transcript still says nothing is emitted at once.
         hook(addr, "late", "/gs", "Stop", &file);
         assert_eq!(kinds(&seen).len(), 3);
+        assert!(tailer.is_watching(&file));
+        // The entrypoint shows up after the release: the session is reclassified and folded.
+        write_transcript(&file, Some("sdk-ts"));
+        hook(addr, "late", "/gs", "PreToolUse", &file);
+        assert_eq!(kinds(&seen), vec![Kind::SessionStart, Kind::ToolStart, Kind::TurnEnd, Kind::SessionEnd]);
+        assert!(!tailer.is_watching(&file));
+        hook(addr, "late", "/gs", "Stop", &file);
+        assert_eq!(kinds(&seen).len(), 4, "dropped from then on, the closing event is not repeated");
+        let end = seen.lock().unwrap().last().cloned().unwrap();
+        assert_eq!(end.detail.as_deref(), Some(crate::claude_origin::FOLDED_DETAIL));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn an_interactive_entrypoint_after_the_release_stays_native_and_is_never_folded() {
+        use crate::model::Kind;
+        let (addr, seen, tailer, root) = collect_gentle("/gs", 200);
+        let file = root.join("late-cli.jsonl");
+        write_transcript(&file, None);
+        hook(addr, "lc", "/gs", "SessionStart", &file);
+        std::thread::sleep(Duration::from_millis(400));
+        assert_eq!(request(addr, "GET", "/health", "").0, 200);
+        write_transcript(&file, Some("cli"));
+        hook(addr, "lc", "/gs", "PreToolUse", &file);
+        hook(addr, "lc", "/gs", "Stop", &file);
+        assert_eq!(kinds(&seen), vec![Kind::SessionStart, Kind::ToolStart, Kind::TurnEnd]);
+        assert!(tailer.is_watching(&file));
         let _ = std::fs::remove_dir_all(root);
     }
 
@@ -660,8 +687,27 @@ mod tests {
         live.store(true, std::sync::atomic::Ordering::SeqCst);
         hook(addr, "early", "/gs", "PreToolUse", &file);
         hook(addr, "early", "/gs", "Stop", &file);
-        assert_eq!(kinds(&seen), vec![Kind::SessionStart], "no further events once it is Gentle Shell's");
+        assert_eq!(kinds(&seen), vec![Kind::SessionStart, Kind::SessionEnd], "no further events, one closing event");
         assert!(!tailer.is_watching(&file), "the transcript is no longer tailed");
+        let events = seen.lock().unwrap().clone();
+        let rows = crate::assistant::session_rows(&events);
+        assert_eq!(rows.len(), 1);
+        assert!(rows[0].ended, "the leaked row is closed");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn an_sdk_session_with_no_live_gentle_shell_is_never_closed() {
+        use crate::model::Kind;
+        let live = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (addr, seen, tailer, root) = collect_gentle_toggle(live, 60_000);
+        let file = root.join("own.jsonl");
+        write_transcript(&file, Some("sdk-ts"));
+        for name in ["SessionStart", "PreToolUse", "Stop"] {
+            hook(addr, "own", "/gs", name, &file);
+        }
+        assert_eq!(kinds(&seen), vec![Kind::SessionStart, Kind::ToolStart, Kind::TurnEnd]);
+        assert!(tailer.is_watching(&file));
         let _ = std::fs::remove_dir_all(root);
     }
 
