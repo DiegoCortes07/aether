@@ -27,7 +27,12 @@ pub(crate) struct State {
     pub monitor: Arc<monitor::Monitor>,
     pub gentle_sessions: Arc<claude_origin::GentleSessions>,
     pub jarvis_slot: Arc<OnceLock<Arc<jarvis::Jarvis>>>,
+    /// Owner delivery: every stage, including `Memory::observe`.
     pub sink: collector::Sink,
+    /// Client delivery of events mirrored from the observer, which already persisted them:
+    /// the same stages in the same order as `sink`, without `Memory::observe` (no double rows).
+    /// Memory still serves receipts to verification.
+    pub mirrored: collector::Sink,
 }
 
 impl State {
@@ -78,7 +83,8 @@ impl State {
         let watched = monitor.clone();
         let event_verify = verification.verify.clone();
         let event_scheduler = verification.scheduler.clone();
-        let sink = super::event_sink(input.store, Arc::new(move |event| {
+        let memory = input.memory.clone();
+        let deliver = Arc::new(move |event: AgentEvent, persist: bool| {
             gentle_noted.note(&event);
             watched.observe(&event);
             input.notifier.on_event(&event, collector::now_ms());
@@ -86,10 +92,13 @@ impl State {
             event_verify.on_event(&event, collector::now_ms());
             // A resume cancels the running check only after Verify has seen it.
             if let Some(scheduler) = &event_scheduler { scheduler.on_event(&event); }
-            if let Some(m) = &input.memory { m.observe(&event); }
+            if persist { if let Some(m) = &memory { m.observe(&event); } }
             (callbacks.event)(event);
-        }));
-        Self { verification, monitor, gentle_sessions, jarvis_slot, sink }
+        });
+        let owned = deliver.clone();
+        let sink = super::event_sink(input.store.clone(), Arc::new(move |event| owned(event, true)));
+        let mirrored = super::event_sink(input.store, Arc::new(move |event| deliver(event, false)));
+        Self { verification, monitor, gentle_sessions, jarvis_slot, sink, mirrored }
     }
 
     /// Kept separate so the host starts the monitor ticker before assembling usage.

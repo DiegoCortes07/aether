@@ -151,3 +151,60 @@ fn injected_scheduler_emits_states_and_releases_held_toast_as_unverified() {
     scheduler.stop();
     state.verification.verify.stop();
 }
+
+fn mirror_rig() -> (State, Arc<persistence::Memory>, Arc<EventStore>, Arc<Mutex<Vec<AgentEvent>>>) {
+    let memory = Arc::new(persistence::Memory::open_in_memory().unwrap());
+    let store = Arc::new(EventStore::new(16));
+    let notifier = Arc::new(notify::Notifier::new(Default::default(), Arc::new(Screen::default())));
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let (events, stored) = (seen.clone(), store.clone());
+    let state = State::new(Inputs {
+        store: store.clone(), memory: Some(memory.clone()), notifier, away: Arc::new(away::AwayLog::new(0)),
+    }, Callbacks {
+        event: Arc::new(move |event| {
+            assert_eq!(stored.snapshot().last(), Some(&event));
+            events.lock().unwrap().push(event);
+        }),
+        alert: Arc::new(|_| {}),
+        receipt: Arc::new(|_| {}),
+        verification: Arc::new(|_| {}),
+    }, |_, _| {
+        let config = Arc::new(verify::config::Config::new());
+        verify::runtime::Started { verify: Arc::new(verify::Verify::new(config.predicate(), Arc::new(NoGit))), config, scheduler: None }
+    });
+    (state, memory, store, seen)
+}
+
+fn turn_end(session: &str, ts: u64) -> AgentEvent {
+    let mut event = AgentEvent::new(Agent::Claude, session, ts, Kind::TurnEnd);
+    event.project = Some("/synthetic/project".into());
+    event.source = Some(crate::pi_session::SOURCE.into());
+    event
+}
+
+#[test]
+fn mirrored_events_reach_every_stage_but_are_never_written_to_memory() {
+    let (state, memory, store, seen) = mirror_rig();
+    let event = turn_end("mirrored", 100);
+    (state.mirrored)(event.clone());
+    assert_eq!(*seen.lock().unwrap(), vec![event.clone()]);
+    assert_eq!(store.snapshot(), vec![event]);
+    assert!(state.gentle_sessions.is_live("/synthetic/project", 100));
+    assert!(memory.session("mirrored").is_none(), "the observer already persisted it");
+    state.verification.verify.stop();
+}
+
+#[test]
+fn owner_and_mirrored_deliveries_interleave_in_order_and_only_owner_events_are_written() {
+    let (state, memory, store, seen) = mirror_rig();
+    let sequence = [(true, turn_end("owned-a", 100)), (false, turn_end("mirrored", 101)), (true, turn_end("owned-b", 102))];
+    for (owned, event) in &sequence {
+        if *owned { (state.sink)(event.clone()) } else { (state.mirrored)(event.clone()) }
+    }
+    let events: Vec<AgentEvent> = sequence.iter().map(|(_, e)| e.clone()).collect();
+    assert_eq!(*seen.lock().unwrap(), events);
+    assert_eq!(store.snapshot(), events);
+    assert!(memory.session("owned-a").is_some() && memory.session("owned-b").is_some());
+    assert!(memory.session("mirrored").is_none());
+    state.verification.verify.stop();
+}

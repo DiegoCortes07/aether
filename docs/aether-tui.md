@@ -781,3 +781,25 @@ loop or timer; the caller paces polls with `retry_delay_ms()`.
 - A peer that vanishes, stalls or times out during the hello reads `Rejected` (the session collapses handshake
   failures), so a crashing or restarting observer can show `Rejected` briefly; backoff is the same as for `Broken`.
   After the hello the same causes read `Broken`.
+
+## Mirrored delivery without persistence (T6c4e3 / U14a-3; S4/S13)
+
+`observer::state::State` now hands out two sinks over the same fan-out:
+
+| Sink | Used by | Stages |
+|---|---|---|
+| `sink` | the capture owner (desktop in `Own`, unchanged) | store push → Gentle sessions → monitor → notifier → away → verify → scheduler → `Memory::observe` → UI event |
+| `mirrored` | the desktop in client mode, for events read from the observer | the same stages in the same order, **without** `Memory::observe` |
+
+The observer already wrote every mirrored event to the shared database. Calling
+`Memory::observe` again would write the same session rows twice. Passing no `Memory` is not
+an option, because verification still reads receipts through it.
+
+The choice is two named sinks, not a flag at each call site, so client wiring cannot skip
+persistence on owned events by accident.
+
+No stage depends on rows `Memory::observe` wrote for the same event:
+- Verification reads events from the in-memory `EventStore`.
+- `on_receipt` reads only receipts that verification itself inserted.
+
+Not wired yet: client mode keeps the inert handles from U13a until T6c4e4.

@@ -668,7 +668,7 @@ pub fn run() {
             let receipts_handle = app.handle().clone();
             let state_handle = app.handle().clone();
             let alert_handle = app.handle().clone();
-            let observer::state::State { verification: started, monitor, gentle_sessions, jarvis_slot, sink } = observer::state::State::new(
+            let observer::state::State { verification: started, monitor, gentle_sessions, jarvis_slot, sink, mirrored: _ } = observer::state::State::new(
                 observer::state::Inputs { store: store.clone(), memory: memory.clone(), notifier: notifier.clone(), away: away.clone() },
                 observer::state::Callbacks {
                     event: Arc::new(move |event| { let _ = handle.emit("agent-event", event); }),
