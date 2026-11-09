@@ -33,8 +33,16 @@ pub(crate) enum ErrorCode {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub(crate) enum Response {
-    /// `epoch`/`highwater` come from the event store; `capture_enabled` from the host.
-    Status { epoch: String, highwater: u64, capture_enabled: bool },
+    /// `epoch`/`highwater` come from the event store; `capture_enabled` from the host. `write_failures` is
+    /// the host's count of observation writes that failed (its database); optional both ways like
+    /// `claude_status`, and absent when the host has no database.
+    Status {
+        epoch: String,
+        highwater: u64,
+        capture_enabled: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        write_failures: Option<u64>,
+    },
     /// `omitted` counts events skipped because one event alone exceeded the budget (else 0).
     Events { page: EventPage, omitted: u32 },
     /// `claude_status` is the observer's latest Claude connection status. Optional both ways: an
@@ -55,16 +63,18 @@ pub(crate) struct HostStatus {
     pub capture_enabled: bool,
 }
 
-/// What a host reports per request: the capture flag plus its latest Claude status, if any.
+/// What a host reports per request: the capture flag, its latest Claude status and its database
+/// write-failure count, when it has them.
 /// `HostStatus` converts, so a host with nothing else to report keeps returning it.
 #[derive(Debug, Clone)]
 pub(crate) struct HostFacts {
     pub status: HostStatus,
     pub claude: Option<ClaudeUsageStatus>,
+    pub write_failures: Option<u64>,
 }
 
 impl From<HostStatus> for HostFacts {
-    fn from(status: HostStatus) -> Self { Self { status, claude: None } }
+    fn from(status: HostStatus) -> Self { Self { status, claude: None, write_failures: None } }
 }
 
 pub(crate) struct Inputs<'a> {
@@ -80,16 +90,17 @@ fn fits(response: &Response) -> Result<bool, ()> {
 }
 
 #[cfg(test)]
-pub(crate) fn dispatch(request: &Request, inputs: &Inputs) -> Response { dispatch_with(request, inputs, None) }
+pub(crate) fn dispatch(request: &Request, inputs: &Inputs) -> Response { dispatch_with(request, inputs, None, None) }
 
-/// `dispatch` plus the host's Claude status, which only `Usage` carries.
-pub(crate) fn dispatch_with(request: &Request, inputs: &Inputs, claude: Option<ClaudeUsageStatus>) -> Response {
+/// `dispatch` plus the host's Claude status (only `Usage` carries it) and write-failure count (only `Status` does).
+pub(crate) fn dispatch_with(request: &Request, inputs: &Inputs, claude: Option<ClaudeUsageStatus>, write_failures: Option<u64>) -> Response {
     match request {
         Request::Status {} => match inputs.events.read_page(None, 1) {
             Ok(page) => Response::Status {
                 epoch: page.highwater.epoch,
                 highwater: page.highwater.sequence,
                 capture_enabled: inputs.status.capture_enabled,
+                write_failures,
             },
             Err(_) => error(ErrorCode::Internal),
         },

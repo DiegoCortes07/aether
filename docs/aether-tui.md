@@ -925,3 +925,64 @@ Known limits of the usage merge (verifier advisories, no code change; the status
 - **A2, backwards clock step.** The comparison uses `updated_ms` wall-clock values, so a clock moved backwards makes new
   entries look older and delays feeding until their time passes the held one.
 - **A3, sink panic.** A panic in the sink ends the merge thread; nothing is shown until exit, when `join` logs it.
+
+### Observation status surface (T6c4e5a; S1/S4/S10)
+
+The desktop tells its UI how much of the observation it can vouch for. The backend only: the badge, list clearing and
+the Pi notice are T6c4e5b. Everything is fixed words and numbers; no OS error text, path, PID or SID ever reaches it.
+
+**Command `observer_status`** returns an `ObserverView` (camelCase, every key always present, `null` when absent):
+
+```json
+{ "mode": "client",
+  "mirror": { "status": "live", "atMs": 5000, "gapCause": null, "endedReason": null, "lastOkAtMs": 5000,
+              "consecutiveFailures": 0, "eventsApplied": 12, "omitted": 0, "retentionLosses": 0, "epochResets": 0 },
+  "usageMergeRunning": true,
+  "observer": { "captureEnabled": true, "writeFailures": 0 } }
+```
+
+Owner and unguarded are static: `{"mode":"owner","mirror":null,"usageMergeRunning":null,"observer":null}`.
+
+| Field | Meaning |
+|---|---|
+| `mode: owner` | This process holds the capture guard and captures itself. |
+| `mode: client` | Another process owns capture; this one mirrors its observer. |
+| `mode: unguarded` | The guard could not be taken (`observer.lock` errored, or there is no data root): capture runs without any ownership claim, as before the guard existed. The view says so instead of pretending ownership. |
+| `mirror.status` | `notConnected` nothing exchanged yet; `live` the last poll succeeded (`atMs`); `gap` it succeeded but history was lost (`atMs` and `gapCause`: `retentionLoss`, `epochMismatch` or `futureCursor`); `busy` another client holds the observer's single pipe instance; `unavailable` no observer running; `rejected` peer or handshake refusal; `disconnected` IO failure mid-exchange; `observerError` the observer answered with an error code. |
+| `mirror.endedReason` | Only on the final report: `stopped` or `panicked`. `status` then describes the last poll, not a live link. A mirror thread found dead without its final report (its report callback panicked) reads `panicked`. |
+| `mirror.lastOkAtMs` and counters | `lastOkAtMs` survives failures; the counters are the mirror's (`omitted` events too large for one frame, `retentionLosses`, `epochResets`). |
+| `usageMergeRunning` | Client only: whether the usage merge thread is alive (it ends for good if its sink panics). |
+| `observer` | Client only: the observer's latest `Status` answer, last known while it is unreachable; `null` before the first. `writeFailures` is its database write-failure count (`Memory::write_failures`), `null` for an older observer or one without a database. |
+
+**Events**
+
+| Event | Payload | When |
+|---|---|---|
+| `observer://status` | `ObserverView` | Once at setup, then only when the view changes by value (`status_view::Dedupe`), checked once per mirror poll and once per status fetch. `atMs` and `lastOkAtMs` are not compared (they move on every healthy poll), so they refresh with the next real change or through the command. |
+| `radar://events-reset` | `{ "reason": "observerRestarted" }` | Client mode, when the observer's epoch changed (restart, clear): emitted after the local store was emptied and before the events delivered again, so the UI drops its list. The owner's `clear_events` command is unchanged and emits nothing. |
+
+**Wire change.** `Response::Status` gained optional `write_failures` (serde default, skipped when `None`, like
+`claude_status`); an old frame decodes and an old reader ignores it. `HostFacts` carries it from the headless observer
+(`Memory::write_failures()`, `None` without a database) to `dispatch_with`. The client fetches it with `Query::Status`
+inside the existing usage merge round (every 10 s, only after the usage query was answered), so no new thread exists and
+the stop bound is unchanged; the latest value sits in a poison-safe slot. Every slot in this surface is read and written
+with `unwrap_or_else(PoisonError::into_inner)`.
+
+**Pi live frames have no client-mode source (D7).** `pi-live-event` frames are produced only by the process that owns the
+collector, and the protocol has no frame for them, so a client-mode desktop shows completed events only. This is an
+accepted gap, not a bug; T6c4e5b states it in the live panel.
+
+Publishing is atomic (`status_view::Dedupe::publish`): the view is computed, compared and emitted under the dedupe lock,
+so the mirror thread and the usage merge thread cannot leave the UI on an older view while the dedupe holds the newer
+one. Lock order: dedupe, then the host's slots (every slot read copies out and drops its guard; no slot writer holds a
+guard while publishing, and nothing called from `compute` or `emit` takes the dedupe lock).
+
+Notes for the UI (T6c4e5b), from verification:
+
+- **A2, observer facts have no age.** While the observer is unreachable, `observer` keeps the last known values; read it
+  together with `mirror.status` (a `live` mirror vouches for it, `unavailable`/`busy` does not).
+- **A3, `eventsApplied` emits.** Each change of the counter is a view change, so during activity `observer://status` can
+  fire up to about once per second.
+- **A4, `atMs` is the last-change time.** The event's `atMs`/`lastOkAtMs` are those of the last view that changed, not of
+  the last poll; a UI that shows freshness must call `observer_status` periodically. A mirror hung inside `deliver` still
+  reads `live`, because no report is produced while it hangs.

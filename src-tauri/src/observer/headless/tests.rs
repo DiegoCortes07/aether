@@ -169,11 +169,31 @@ fn the_collectors_claude_status_reaches_the_slot_and_the_usage_response() {
     assert_eq!((status.state.clone(), status.oauth), (ClaudeUsageState::Available, None));
     let host = headless.status();
     let inputs = Inputs { events: headless.events(), usage: headless.usage(), status: host.status };
-    match dispatch_with(&Request::Usage {}, &inputs, host.claude) {
+    match dispatch_with(&Request::Usage {}, &inputs, host.claude, host.write_failures) {
         Response::Usage { usage, claude_status } => assert_eq!((usage.len(), claude_status), (1, Some(status))),
         other => panic!("unexpected {other:?}"),
     }
     assert_eq!(post(headless.collector_addr(), "/usage/claude", r#"{"x":1}"#), 200);
     assert_eq!(headless.status().claude.unwrap().state, ClaudeUsageState::ConnectedWithoutLimits, "the latest report replaces the slot");
+    stop_bounded(headless);
+}
+
+#[test]
+fn the_memory_write_failure_count_reaches_the_status_response_and_is_absent_without_memory() {
+    let base = temp();
+    let root = DataRoot::new(base.to_path_buf()).unwrap();
+    let headless = Headless::start(&root, config(&base, true)).unwrap();
+    let host = headless.status();
+    assert_eq!(host.write_failures, Some(0), "a healthy database has counted no failure");
+    let inputs = Inputs { events: headless.events(), usage: headless.usage(), status: host.status };
+    assert!(matches!(dispatch_with(&Request::Status {}, &inputs, None, host.write_failures),
+        Response::Status { write_failures: Some(0), capture_enabled: true, .. }));
+    stop_bounded(headless);
+
+    let broken = temp();
+    std::fs::create_dir_all(broken.join(crate::persistence::DB_FILE)).unwrap();
+    let root = DataRoot::new(broken.to_path_buf()).unwrap();
+    let headless = Headless::start(&root, config(&broken, true)).unwrap();
+    assert_eq!(headless.status().write_failures, None, "no database, no count (absent, not zero)");
     stop_bounded(headless);
 }

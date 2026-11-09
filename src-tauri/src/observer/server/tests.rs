@@ -68,7 +68,7 @@ fn status_reports_epoch_and_the_host_capture_flag() {
         for flag in [true, false, true] {
             f.capture.store(flag, Ordering::SeqCst);
             assert_eq!(f.ask(Request::Status {}),
-                Response::Status { epoch: epoch.clone(), highwater: 1, capture_enabled: flag });
+                Response::Status { epoch: epoch.clone(), highwater: 1, capture_enabled: flag, write_failures: None });
         }
     });
 }

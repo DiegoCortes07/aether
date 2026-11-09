@@ -30,7 +30,7 @@ fn status_reports_epoch_highwater_and_capture_flag() {
     let expected = events.read_page(None, 1).unwrap().highwater;
     for flag in [true, false] {
         assert_eq!(run(&Request::Status {}, &events, &usages, flag),
-            Response::Status { epoch: expected.epoch.clone(), highwater: 1, capture_enabled: flag });
+            Response::Status { epoch: expected.epoch.clone(), highwater: 1, capture_enabled: flag, write_failures: None });
     }
 }
 
@@ -118,7 +118,7 @@ fn wire_json_round_trips_and_rejects_unknown_fields() {
     for request in [Request::Status {}, Request::Usage {}, Request::Stop {}, after(Some(cursor), 5), after(None, 1)] {
         assert_eq!(serde_json::from_str::<Request>(&serde_json::to_string(&request).unwrap()).unwrap(), request);
     }
-    let responses = [Response::Status { epoch: "e".into(), highwater: 0, capture_enabled: false },
+    let responses = [Response::Status { epoch: "e".into(), highwater: 0, capture_enabled: false, write_failures: None },
         Response::Usage { usage: vec![usage(1)], claude_status: None }, Response::Stopping {}, Response::Error { code: ErrorCode::InvalidLimit }];
     for response in responses {
         assert_eq!(serde_json::from_str::<Response>(&serde_json::to_string(&response).unwrap()).unwrap(), response);
@@ -244,7 +244,7 @@ fn claude_status() -> ClaudeUsageStatus {
 }
 
 fn run_with(request: &Request, events: &EventStore, usage: &UsageStore, claude: Option<ClaudeUsageStatus>) -> Response {
-    dispatch_with(request, &Inputs { events, usage, status: HostStatus { capture_enabled: true } }, claude)
+    dispatch_with(request, &Inputs { events, usage, status: HostStatus { capture_enabled: true } }, claude, None)
 }
 
 #[test]
@@ -327,4 +327,58 @@ fn the_status_is_counted_in_the_budget_boundary() {
         let mut u = usage(1); u.plan = Some("p".repeat(n)); usages.set(u);
         assert_eq!(matches!(run_with(&Request::Usage {}, &events, &usages, Some(claude_status())), Response::Usage { .. }), fits, "n={n}");
     }
+}
+
+fn status_with(write_failures: Option<u64>) -> Response {
+    let events = EventStore::new(1);
+    dispatch_with(&Request::Status {}, &Inputs { events: &events, usage: &UsageStore::new(), status: HostStatus { capture_enabled: true } }, None, write_failures)
+}
+
+
+#[test]
+fn status_carries_the_hosts_write_failures_only_when_it_has_them() {
+    let with = status_with(Some(3));
+    assert!(matches!(&with, Response::Status { write_failures: Some(3), capture_enabled: true, highwater: 0, .. }));
+    assert!(matches!(status_with(Some(0)), Response::Status { write_failures: Some(0), .. }), "zero is a value, not absence");
+    assert!(matches!(status_with(None), Response::Status { write_failures: None, .. }));
+}
+
+#[test]
+fn the_write_failures_field_is_additive_on_the_wire() {
+    let with = Response::Status { epoch: "e".into(), highwater: 4, capture_enabled: true, write_failures: Some(2) };
+    let json = serde_json::to_string(&with).unwrap();
+    assert_eq!(json, r#"{"type":"status","epoch":"e","highwater":4,"capture_enabled":true,"write_failures":2}"#);
+    assert_eq!(serde_json::from_str::<Response>(&json).unwrap(), with);
+    let none = Response::Status { epoch: "e".into(), highwater: 4, capture_enabled: true, write_failures: None };
+    let old = r#"{"type":"status","epoch":"e","highwater":4,"capture_enabled":true}"#;
+    assert_eq!(serde_json::to_string(&none).unwrap(), old, "None is never serialized");
+    assert_eq!(serde_json::from_str::<Response>(old).unwrap(), none, "a frame from an older observer still decodes");
+}
+
+#[test]
+fn an_older_reader_tolerates_the_new_field() {
+    #[derive(Deserialize, Debug, PartialEq)] #[serde(tag = "type", rename_all = "snake_case")]
+    enum Old { Status { epoch: String, highwater: u64, capture_enabled: bool }, #[allow(dead_code)] Usage {} }
+    let json = serde_json::to_string(&status_with(Some(5))).unwrap();
+    let Old::Status { epoch, highwater, capture_enabled } = serde_json::from_str(&json).unwrap() else { panic!("not status") };
+    assert!(!epoch.is_empty());
+    assert_eq!((highwater, capture_enabled), (0, true));
+}
+
+// Designed by the independent verifier.
+#[test]
+fn status_frame_is_additive_in_bytes() {
+    let none = Response::Status { epoch: "e".into(), highwater: 5, capture_enabled: true, write_failures: None };
+    let some = Response::Status { epoch: "e".into(), highwater: 5, capture_enabled: true, write_failures: Some(7) };
+    const OLD: &str = r#"{"type":"status","epoch":"e","highwater":5,"capture_enabled":true}"#;
+    assert_eq!(serde_json::to_string(&none).unwrap(), OLD);
+    assert_eq!(serde_json::to_string(&some).unwrap(), r#"{"type":"status","epoch":"e","highwater":5,"capture_enabled":true,"write_failures":7}"#);
+    assert_eq!(serde_json::from_str::<Response>(OLD).unwrap(), none);
+    assert_eq!(serde_json::from_str::<Response>(r#"{"type":"status","epoch":"e","highwater":5,"capture_enabled":true,"write_failures":null}"#).unwrap(), none);
+    for hostile in ["-1", "\"x\"", "1.5", "18446744073709551616", "[]"] {
+        let frame = format!(r#"{{"type":"status","epoch":"e","highwater":5,"capture_enabled":true,"write_failures":{hostile}}}"#);
+        assert!(serde_json::from_str::<Response>(&frame).is_err(), "{hostile}");
+    }
+    assert_eq!(serde_json::to_string(&Request::Status {}).unwrap(), r#"{"type":"status"}"#);
+    assert!(serde_json::from_str::<Request>(r#"{"type":"status","write_failures":1}"#).is_err());
 }

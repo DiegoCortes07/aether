@@ -4,6 +4,7 @@ use crate::observer::api::{HostFacts, HostStatus};
 use crate::usage::{ClaudeUsageStatus, ClaudeStatusSink};
 use crate::observer::mirror::transport::{query, Query};
 use crate::observer::server::serve;
+use crate::observer::status_view::ObserverFacts;
 use crate::store::EventStore;
 use crate::usage::UsageWindow;
 use std::io;
@@ -32,17 +33,17 @@ fn plan(agent: Agent, percent: f64, updated_ms: u64) -> PlanUsage {
 }
 
 /// Real `serve` over in-memory stores on a unique local pipe.
-struct Fixture { events: EventStore, usage: UsageStore, claude: Mutex<Option<ClaudeUsageStatus>>, stop: AtomicBool, label: String }
+struct Fixture { events: EventStore, usage: UsageStore, claude: Mutex<Option<ClaudeUsageStatus>>, write_failures: Mutex<Option<u64>>, stop: AtomicBool, label: String }
 impl Fixture {
     fn new() -> Self {
-        Self { events: EventStore::new(16), usage: UsageStore::new(), claude: Mutex::new(None), stop: AtomicBool::new(false), label: label() }
+        Self { events: EventStore::new(16), usage: UsageStore::new(), claude: Mutex::new(None), write_failures: Mutex::new(None), stop: AtomicBool::new(false), label: label() }
     }
     fn run<R>(&self, body: impl FnOnce(&Self, &ScopedJoinHandle<'_, io::Result<()>>) -> R) -> R {
         struct StopOnDrop<'a>(&'a AtomicBool); // a panicking body must not leave the server running
         impl Drop for StopOnDrop<'_> { fn drop(&mut self) { self.0.store(true, Ordering::SeqCst); } }
         scope(|s| {
             let server = s.spawn(|| serve(&self.label, Duration::from_secs(3), &self.events, &self.usage,
-                || HostFacts { status: HostStatus { capture_enabled: true }, claude: self.claude.lock().unwrap().clone() }, &self.stop));
+                || HostFacts { status: HostStatus { capture_enabled: true }, claude: self.claude.lock().unwrap().clone(), write_failures: *self.write_failures.lock().unwrap() }, &self.stop));
             let _stop = StopOnDrop(&self.stop);
             let started = Instant::now();
             while query(&self.label, Query::Status, Duration::from_secs(2)).is_err() {
@@ -59,14 +60,16 @@ impl Fixture {
 
 /// The host side: a local store and a sink that records what was fed and, like the real usage
 /// sink, writes it into that store.
-struct Host { local: Arc<UsageStore>, fed: Arc<Mutex<Vec<PlanUsage>>>, statuses: Arc<Mutex<Vec<ClaudeUsageStatus>>> }
+struct Host { local: Arc<UsageStore>, fed: Arc<Mutex<Vec<PlanUsage>>>, statuses: Arc<Mutex<Vec<ClaudeUsageStatus>>>, facts: Arc<Mutex<Vec<ObserverFacts>>> }
 impl Host {
-    fn new() -> Self { Self { local: Arc::new(UsageStore::new()), fed: Arc::default(), statuses: Arc::default() } }
+    fn new() -> Self { Self { local: Arc::new(UsageStore::new()), fed: Arc::default(), statuses: Arc::default(), facts: Arc::default() } }
     fn sink(&self) -> UsageSink {
         let (local, fed) = (self.local.clone(), self.fed.clone());
         Arc::new(move |usage| { fed.lock().unwrap().push(usage.clone()); local.set(usage); })
     }
-    fn start(&self, label: &str) -> UsageMirror { UsageMirror::start_every(label.to_owned(), self.sink(), self.local.clone(), self.status_sink(), FAST) }
+    fn start(&self, label: &str) -> UsageMirror { UsageMirror::start_every(label.to_owned(), self.sink(), self.local.clone(), self.status_sink(), self.facts_sink(), FAST) }
+    fn facts_sink(&self) -> FactsSink { let seen = self.facts.clone(); Arc::new(move |facts| seen.lock().unwrap().push(facts)) }
+    fn facts(&self) -> Vec<ObserverFacts> { self.facts.lock().unwrap().clone() }
     fn status_sink(&self) -> ClaudeStatusSink { let seen = self.statuses.clone(); Arc::new(move |status| seen.lock().unwrap().push(status)) }
     fn statuses(&self) -> Vec<ClaudeUsageStatus> { self.statuses.lock().unwrap().clone() }
     fn fed(&self) -> Vec<(Agent, u64)> { self.fed.lock().unwrap().iter().map(|u| (u.agent, u.updated_ms)).collect() }
@@ -167,7 +170,7 @@ fn the_mirror_recovers_when_the_observer_appears_later() {
 #[test]
 fn stop_is_nonblocking_and_join_is_bounded_even_with_a_slow_interval() {
     let h = Host::new();
-    let mirror = UsageMirror::start_every(label(), h.sink(), h.local.clone(), Arc::new(|_| {}), Duration::from_secs(60));
+    let mirror = UsageMirror::start_every(label(), h.sink(), h.local.clone(), Arc::new(|_| {}), Arc::new(|_| {}), Duration::from_secs(60));
     sleep(Duration::from_millis(100));
     let started = Instant::now();
     mirror.stop();
@@ -181,7 +184,7 @@ fn the_first_query_does_not_wait_for_the_interval() {
     let (f, h) = (Fixture::new(), Host::new());
     f.usage.set(plan(Agent::Claude, 1.0, 1));
     f.run(|f, _| {
-        let mirror = UsageMirror::start_every(f.label.clone(), h.sink(), h.local.clone(), Arc::new(|_| {}), Duration::from_secs(60));
+        let mirror = UsageMirror::start_every(f.label.clone(), h.sink(), h.local.clone(), Arc::new(|_| {}), Arc::new(|_| {}), Duration::from_secs(60));
         wait_until("the immediate first query", || h.fed().len() == 1);
         mirror.join().unwrap();
     });
@@ -206,7 +209,7 @@ fn a_panicking_sink_ends_the_loop_and_join_reports_it() {
     let counted = calls.clone();
     let sink: UsageSink = Arc::new(move |_| { counted.fetch_add(1, Ordering::SeqCst); panic!("synthetic sink panic") });
     f.run(|f, _| {
-        let mirror = UsageMirror::start_every(f.label.clone(), sink, h.local.clone(), Arc::new(|_| {}), FAST);
+        let mirror = UsageMirror::start_every(f.label.clone(), sink, h.local.clone(), Arc::new(|_| {}), Arc::new(|_| {}), FAST);
         wait_until("the thread to end", || mirror.is_finished());
         sleep(SETTLE);
         assert_eq!(calls.load(Ordering::SeqCst), 1, "no polling resumes after a panic");
@@ -232,7 +235,7 @@ fn stop_requested_inside_the_sink_prevents_the_remaining_entries_of_the_response
         stop.store(true, Ordering::SeqCst);
     });
     f.run(|f, _| {
-        let mirror = UsageMirror::start_every(f.label.clone(), sink, local.clone(), Arc::new(|_| {}), Duration::from_secs(60));
+        let mirror = UsageMirror::start_every(f.label.clone(), sink, local.clone(), Arc::new(|_| {}), Arc::new(|_| {}), Duration::from_secs(60));
         flag.set(mirror.stop.clone()).unwrap();
         wait_until("the first entry", || calls.load(Ordering::SeqCst) >= 1);
         sleep(SETTLE);
@@ -249,7 +252,7 @@ fn stop_and_join_stay_bounded_while_an_idle_peer_holds_the_serial_server() {
     f.run(|f, _| {
         let holder = PipeStream::connect(&f.label, Duration::from_secs(1)).unwrap(); // idle: no handshake
         let client = Client::start(f.label.clone(), Arc::new(|_| {}), Arc::new(|| {}), Arc::new(|_| {}));
-        let merge = UsageMirror::start(f.label.clone(), h.sink(), h.local.clone(), h.status_sink());
+        let merge = UsageMirror::start(f.label.clone(), h.sink(), h.local.clone(), h.status_sink(), h.facts_sink());
         sleep(Duration::from_millis(100));
         let started = Instant::now();
         client.stop();
@@ -318,7 +321,44 @@ fn a_panicking_status_sink_ends_the_thread_and_join_reports_it() {
     let (f, h) = (Fixture::new(), Host::new());
     *f.claude.lock().unwrap() = Some(status(1));
     f.run(|f, _| {
-        let mirror = UsageMirror::start_every(f.label.clone(), h.sink(), h.local.clone(), Arc::new(|_| panic!("synthetic")), FAST);
+        let mirror = UsageMirror::start_every(f.label.clone(), h.sink(), h.local.clone(), Arc::new(|_| panic!("synthetic")), Arc::new(|_| {}), FAST);
+        wait_until("the thread to end", || mirror.is_finished());
+        assert!(mirror.join().is_err());
+    });
+}
+
+#[test]
+fn the_observers_write_failures_are_fetched_every_round_and_follow_the_observer() {
+    let (f, h) = (Fixture::new(), Host::new());
+    *f.write_failures.lock().unwrap() = Some(2);
+    f.run(|f, _| {
+        let mirror = h.start(&f.label);
+        wait_until("the first facts", || !h.facts().is_empty());
+        assert_eq!(h.facts()[0], ObserverFacts { capture_enabled: true, write_failures: Some(2) });
+        *f.write_failures.lock().unwrap() = Some(5);
+        wait_until("the changed count", || h.facts().last().is_some_and(|facts| facts.write_failures == Some(5)));
+        *f.write_failures.lock().unwrap() = None; // an observer that predates the field
+        wait_until("an absent count", || h.facts().last().is_some_and(|facts| facts.write_failures.is_none()));
+        mirror.join().unwrap();
+    });
+}
+
+#[test]
+fn without_a_server_no_facts_arrive_and_nothing_panics() {
+    let h = Host::new();
+    let mirror = UsageMirror::start_every(label(), h.sink(), h.local.clone(), h.status_sink(), h.facts_sink(), FAST);
+    sleep(SETTLE);
+    assert!(h.facts().is_empty());
+    assert!(h.fed().is_empty());
+    assert!(!mirror.is_finished());
+    assert!(mirror.join().is_ok());
+}
+
+#[test]
+fn a_panicking_facts_sink_ends_the_loop_and_join_reports_it() {
+    let (f, h) = (Fixture::new(), Host::new());
+    f.run(|f, _| {
+        let mirror = UsageMirror::start_every(f.label.clone(), h.sink(), h.local.clone(), h.status_sink(), Arc::new(|_| panic!("synthetic")), FAST);
         wait_until("the thread to end", || mirror.is_finished());
         assert!(mirror.join().is_err());
     });

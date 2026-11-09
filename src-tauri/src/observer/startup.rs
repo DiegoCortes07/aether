@@ -55,32 +55,41 @@ pub(crate) fn require_owner(owned: bool) -> Result<(), crate::backfill::Backfill
 
 /// Client mode: mirrors the observer owning `root` into the local store through `mirrored` (the
 /// non-persisting fan-out). `clear` empties `store`; each report replaces the latest in `slot`.
-/// The label is derived from `root` exactly as the observer derives it.
+/// `on_reset` runs right after the store was emptied (the observer's epoch changed) and before the
+/// events delivered again; `on_report` runs after each report was stored in `slot`. A panic in either
+/// ends the loop like any callback. The label is derived from `root` exactly as the observer derives it.
 #[cfg(windows)]
 pub(crate) fn start_mirror(
     root: &DataRoot,
     mirrored: Sink,
     store: Arc<crate::store::EventStore>,
     slot: Arc<std::sync::Mutex<Option<super::mirror::Report>>>,
+    on_reset: Arc<dyn Fn() + Send + Sync>,
+    on_report: Arc<dyn Fn() + Send + Sync>,
 ) -> super::mirror::Client {
     super::mirror::Client::start(
         super::cli::label(root),
         mirrored,
-        Arc::new(move || store.clear()),
-        Arc::new(move |report| *slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(*report)),
+        Arc::new(move || { store.clear(); on_reset(); }),
+        Arc::new(move |report| {
+            *slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(*report);
+            on_report();
+        }),
     )
 }
 
 /// Client mode: merges the usage snapshots of the observer owning `root` through `sink` (the
-/// normal usage sink), only entries newer than `store`'s. Same label derivation as `start_mirror`.
+/// normal usage sink), only entries newer than `store`'s, and reports the observer's own facts
+/// (`Status`) to `on_facts`. Same label derivation as `start_mirror`.
 #[cfg(windows)]
 pub(crate) fn start_usage_mirror(
     root: &DataRoot,
     sink: crate::usage::UsageSink,
     store: Arc<crate::usage::UsageStore>,
     on_status: crate::usage::ClaudeStatusSink,
+    on_facts: super::status_view::FactsSink,
 ) -> super::mirror::UsageMirror {
-    super::mirror::UsageMirror::start(super::cli::label(root), sink, store, on_status)
+    super::mirror::UsageMirror::start(super::cli::label(root), sink, store, on_status, on_facts)
 }
 
 /// Client mode Claude status rule. The observer reports only the status line half (its OAuth poller

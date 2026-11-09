@@ -83,10 +83,17 @@ struct AppState {
     ownership: Mutex<Option<observer::ownership::Guard>>,
     /// False when another process owns capture; backfill then refuses (it would write through the live sink).
     owns_capture: bool,
+    /// Fixed at setup: owner, client (another process captures) or unguarded (no ownership guard).
+    observer_mode: observer::status_view::Mode,
+    /// Client mode only: the observer's latest self-reported facts (`Status`), last known.
+    #[cfg(windows)]
+    observer_facts: Arc<Mutex<Option<observer::status_view::ObserverFacts>>>,
+    /// Remembers the last `observer://status` view so an unchanged one is not emitted again.
+    observer_dedupe: observer::status_view::Dedupe,
     /// Client mode only: the mirror of another process's observer; stopped early, joined off the UI thread on exit.
     #[cfg(windows)]
     mirror: Mutex<Option<observer::mirror::Client>>,
-    /// Latest mirror report (the status surface is T6c4e5).
+    /// Latest mirror report; read by `observer_view`.
     #[cfg(windows)]
     mirror_report: Arc<Mutex<Option<observer::mirror::Report>>>,
     /// Client mode only: the desktop's own Codex/AGY/OAuth usage producers (owner mode keeps them in `native`).
@@ -324,6 +331,38 @@ fn observed_projects(state: &AppState) -> Vec<String> {
 #[tauri::command]
 fn get_opencode_usage(state: tauri::State<AppState>) -> opencode_usage::Report {
     state.opencode_usage.lock().unwrap().clone()
+}
+
+/// The current observation coverage (`observer::status_view` documents the shape).
+fn observer_view(state: &AppState) -> observer::status_view::ObserverView {
+    use std::sync::PoisonError;
+    #[cfg(windows)]
+    if state.observer_mode == observer::status_view::Mode::Client {
+        let mut report = *state.mirror_report.lock().unwrap_or_else(PoisonError::into_inner);
+        // A thread that ended without its final report (the report callback itself panicked) is not live.
+        let dead = state.mirror.lock().unwrap_or_else(PoisonError::into_inner).as_ref().is_some_and(|client| client.is_finished());
+        if let Some(report) = report.as_mut().filter(|r| dead && r.ended.is_none()) { report.ended = Some(observer::mirror::End::Panicked); }
+        let merging = state.usage_mirror.lock().unwrap_or_else(PoisonError::into_inner).as_ref().is_some_and(|merge| !merge.is_finished());
+        let facts = *state.observer_facts.lock().unwrap_or_else(PoisonError::into_inner);
+        return observer::status_view::ObserverView::client(report.as_ref(), merging, facts);
+    }
+    observer::status_view::ObserverView::local(state.observer_mode)
+}
+
+/// Emits `observer://status` when the view differs from the last one emitted. Called once per mirror
+/// report and once per status fetch; does nothing before the state is managed.
+fn publish_observer_status(handle: &tauri::AppHandle) {
+    let Some(state) = handle.try_state::<AppState>() else { return };
+    // Compute, compare and emit under the dedupe lock (order: dedupe, then slots; slot writers never publish while holding a slot).
+    state.observer_dedupe.publish(
+        || observer_view(&state),
+        |view| { let _ = handle.emit(observer::status_view::STATUS_EVENT, view); },
+    );
+}
+
+#[tauri::command]
+fn observer_status(state: tauri::State<AppState>) -> observer::status_view::ObserverView {
+    observer_view(&state)
 }
 
 #[tauri::command]
@@ -662,6 +701,13 @@ pub fn run() {
                 Some(Err(e)) => { eprintln!("observer.lock: {e}; capturing without the ownership guard"); (None, false) }
                 None => (None, false),
             };
+            let observer_mode = if observed_elsewhere {
+                observer::status_view::Mode::Client
+            } else if ownership.is_some() {
+                observer::status_view::Mode::Owner
+            } else {
+                observer::status_view::Mode::Unguarded
+            };
             // Opening Memory creates no capture owner: the feed worker, its only observation writer, is not started when observed elsewhere.
             let memory = data_root.as_ref()
                 .and_then(|root| persistence::Memory::open(&root.memory_path()).ok())
@@ -837,8 +883,17 @@ pub fn run() {
             #[cfg(windows)]
             let mirror_report: Arc<Mutex<Option<observer::mirror::Report>>> = Arc::default();
             #[cfg(windows)]
-            let mirror = data_root.as_ref().filter(|_| observed_elsewhere)
-                .map(|root| observer::startup::start_mirror(root, mirrored, store.clone(), mirror_report.clone()));
+            let observer_facts: Arc<Mutex<Option<observer::status_view::ObserverFacts>>> = Arc::default();
+            #[cfg(windows)]
+            let mirror = data_root.as_ref().filter(|_| observed_elsewhere).map(|root| {
+                let (reset_handle, report_handle) = (app.handle().clone(), app.handle().clone());
+                observer::startup::start_mirror(
+                    root, mirrored, store.clone(), mirror_report.clone(),
+                    // After `store.clear()`, before the events delivered again: the UI drops its list.
+                    Arc::new(move || { let _ = reset_handle.emit(observer::status_view::EVENTS_RESET_EVENT, observer::status_view::EventsReset::observer_restarted()); }),
+                    Arc::new(move || publish_observer_status(&report_handle)),
+                )
+            });
             // Client mode also runs the desktop's own usage producers (same `offline` gate) and merges the observer's newer usage.
             #[cfg(windows)]
             let client_root = data_root.as_ref().filter(|_| observed_elsewhere);
@@ -858,7 +913,14 @@ pub fn run() {
                 })
             };
             #[cfg(windows)]
-            let usage_mirror = client_root.map(|root| observer::startup::start_usage_mirror(root, usage_sink, usage.clone(), observer_status_sink));
+            let usage_mirror = client_root.map(|root| {
+                let (facts_slot, facts_handle) = (observer_facts.clone(), app.handle().clone());
+                let on_facts: observer::status_view::FactsSink = Arc::new(move |facts| {
+                    *facts_slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(facts);
+                    publish_observer_status(&facts_handle);
+                });
+                observer::startup::start_usage_mirror(root, usage_sink, usage.clone(), observer_status_sink, on_facts)
+            });
             app.manage(terminal::commands::TerminalState(terminal.clone()));
             app.manage(AppState {
                 pi,
@@ -886,6 +948,10 @@ pub fn run() {
                 native: Mutex::new(native),
                 ownership: Mutex::new(ownership),
                 owns_capture: !observed_elsewhere,
+                observer_mode,
+                #[cfg(windows)]
+                observer_facts,
+                observer_dedupe: Default::default(),
                 #[cfg(windows)]
                 mirror: Mutex::new(mirror),
                 #[cfg(windows)]
@@ -898,6 +964,7 @@ pub fn run() {
                 tailer,
                 readers,
             });
+            publish_observer_status(app.handle()); // one emit at setup; later ones only on change
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -909,6 +976,7 @@ pub fn run() {
             get_usage,
             get_claude_usage_status,
             get_opencode_usage,
+            observer_status,
             get_deepseek_usage,
             aether_engine_get,
             aether_engine_set,
