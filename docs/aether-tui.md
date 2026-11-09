@@ -1668,5 +1668,5 @@ only if it exists; a root without one stops nothing. Output and exit code:
 | busy, rejected, broken, unexpected | 1 | `aether-tui: no se pudo detener el observador (<word>)` |
 | bad arguments | 2 | `aether-tui: usage: aether-tui --observer-stop [--data-root <absolute path>]` |
 
-Omitting `--data-root` asks for the TUI's data root (`tui/root.rs`, the desktop's folder); that wiring needs `tui.rs` and is
-pending (see the T16a report), so for now `--data-root` is required in practice.
+Omitting `--data-root` stops the observer of the TUI's data root (`tui::observer_stop` → `tui/root.rs`, the desktop's
+folder), the one the TUI joins.
