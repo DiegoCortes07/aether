@@ -52,8 +52,8 @@ class Node {
 async function startApp({ events = [], view = 'thread', now = Date.now(), store = {}, spend = null, balance = null, usage = [], aether = false, commands = {}, verifyReceipt = true, tauri = true } = {}) {
   const calls = [];
   const captured = {};
-  const ids = Object.fromEntries(['view', 'usage', 'usage-pop', 'theme', 'pause', 'clear', 'collector', 'away-slot'].map((id) => [id, new Node()]));
-  const listeners = new Map(); const timers = [];
+  const ids = Object.fromEntries(['view', 'usage', 'usage-pop', 'theme', 'pause', 'clear', 'collector', 'away-slot', 'observer-status'].map((id) => [id, new Node()]));
+  const listeners = new Map(); const timers = []; const intervals = [];
   const docHandlers = {}; const counts = { update: 0 };
   const viewButtons = ['thread', 'aether'].map((name) => { const n = new Node('button'); n.dataset.view = name; return n; });
   const Clock = class extends Date {
@@ -76,14 +76,14 @@ async function startApp({ events = [], view = 'thread', now = Date.now(), store 
   const sandbox = vm.createContext({
     document, window, location: { hash: '' }, console, Date: Clock,
     localStorage: { getItem: (k) => (k === 'view' ? view : store[k]), setItem: (k, v) => { store[k] = v; } },
-    matchMedia: () => ({ matches: false }), setTimeout: (fn) => { timers.push(fn); return timers.length; }, clearTimeout() {}, setInterval() {},
+    matchMedia: () => ({ matches: false }), setTimeout: (fn) => { timers.push(fn); return timers.length; }, clearTimeout() {}, setInterval: (fn, ms) => { intervals.push({ fn, ms }); },
   });
   for (const script of ['ui/diff-view.js', 'ui/away-summary.js', ...(verifyReceipt ? ['ui/verify-receipt.js'] : []), 'ui/app.js']) vm.runInContext(readFileSync(script, 'utf8'), sandbox);
   await new Promise((resolve) => setImmediate(resolve));
   const flush = () => { while (timers.length) timers.shift()(); };
   flush();
   return {
-    ids, view: ids.view, document, store, flush, calls, counts, get aetherDeps() { return captured.deps; },
+    ids, view: ids.view, document, store, flush, calls, counts, intervals, get aetherDeps() { return captured.deps; },
     /** The window is hidden or shown: only flips `document.hidden`; fire `visibilitychange` with `fireDocument`. */
     setHidden(hidden) { document.hidden = !!hidden; },
     /** Calls the handlers the app registered on `document` for this event name. */

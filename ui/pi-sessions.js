@@ -6,9 +6,12 @@
   let token = 0, cursor = null, loading = false;
   const streams = new Map(), sequences = new Map();
   const unknown = 'Sin observador: cobertura desconocida; puede ser necesario recargar Gentle Shell.';
+  // D7: a client-mode desktop has no source for live Pi frames, so say that instead of implying they may still arrive.
+  const clientNote = 'En modo cliente no hay eventos Pi en vivo; solo se muestran los completados.';
+  let clientMode = false;
   function renderLive() {
     live.replaceChildren();
-    if (!streams.size) { live.textContent = unknown; return; }
+    if (!streams.size) { live.textContent = clientMode ? clientNote : unknown; return; }
     for (const frame of streams.values()) {
       const row = document.createElement('div');
       row.textContent = `${frame.sessionId} · ${frame.kind}${frame.toolName ? ' · ' + frame.toolName : ''} · ${frame.phase}${frame.truncated ? ' · truncado' : ''}\n${frame.text}`;
@@ -47,6 +50,9 @@
   $('refresh').addEventListener('click', refresh); select.addEventListener('change', selectSession); load.addEventListener('click', page);
   renderLive();
   if (!native?.core?.invoke || !native?.event?.listen) { status.textContent = 'Sesiones disponibles en la aplicación de escritorio.'; return; }
+  const setMode = (view) => { const next = view?.mode === 'client'; if (next !== clientMode) { clientMode = next; renderLive(); } };
+  native.event.listen('observer://status', ({payload}) => setMode(payload)).catch(() => {});
+  native.core.invoke('observer_status').then(setMode).catch(() => {});
   native.event.listen('pi-live-event', ({payload: frame}) => {
     if (!frame || frame.schema !== 'aether.pi-live/v1' || frame.sequence <= (sequences.get(frame.observerId) || 0)) return;
     sequences.set(frame.observerId, frame.sequence);

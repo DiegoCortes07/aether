@@ -986,3 +986,28 @@ Notes for the UI (T6c4e5b), from verification:
 - **A4, `atMs` is the last-change time.** The event's `atMs`/`lastOkAtMs` are those of the last view that changed, not of
   the last poll; a UI that shows freshness must call `observer_status` periodically. A mirror hung inside `deliver` still
   reads `live`, because no report is produced while it hangs.
+
+#### The UI side (T6c4e5b; S1/S4/S10)
+
+A chip in the header bar (`#observer-status`, `ui/app.js` `observerBadge`) shows only in `client` and `unguarded` mode; in
+`owner` mode it is hidden. Its text is a fixed table, the `title` holds the detail, and any word the UI does not know reads
+"Estado desconocido" (raw backend strings never reach the DOM).
+
+| Condition | Text |
+|---|---|
+| `unguarded` | Captura sin propietario |
+| `endedReason` `stopped` / `panicked` (wins over `status`) | Observación detenida / Observación caída |
+| `live` or `gap` with `lastOkAtMs` older than 15 s | Sin confirmar (A4: a hung mirror still reads `live`) |
+| `live` / `gap` / `busy` / `unavailable` | Observador conectado / Historial incompleto / Observador ocupado / Sin observador |
+| `rejected` / `disconnected` / `observerError` / `notConnected` | Conexión rechazada / Conexión perdida / Error del observador / Conectando… |
+
+The title adds, when relevant: the age of the last observation, "Eventos omitidos", "Pérdidas de historial", "Reinicios del
+observador", "Fallos de escritura del observador" (also paints the chip with the warning colour), "Uso del observador sin
+actualizar", and (A2) "Datos del observador posiblemente desactualizados" when observer facts exist but the link is not
+live and recent.
+
+**Data flow.** `observer_status` is invoked once at start and on `observer://status`; in client mode it is invoked again
+every 10 s (an answer that raced a pushed event is dropped). The age and the 15 s threshold are re-evaluated by the
+500 ms interval (`drawObserver`), without asking the backend. `radar://events-reset` calls the UI's local reset only,
+never `clear_events`. The Pi live panel (`ui/pi-sessions.js`) reads the same command and event and, in client mode,
+says "En modo cliente no hay eventos Pi en vivo; solo se muestran los completados." (D7).
