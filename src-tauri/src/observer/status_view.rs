@@ -12,7 +12,9 @@
 //!                      "lastOkAtMs": n|null, "consecutiveFailures": n, "eventsApplied": n,
 //!                      "omitted": n, "retentionLosses": n, "epochResets": n },
 //!   "usageMergeRunning": null | bool,
-//!   "observer": null | { "captureEnabled": bool, "writeFailures": n|null } }
+//!   "observer": null | { "captureEnabled": bool, "writeFailures": n|null },
+//!   "launch": null | { "outcome": "launched" | "joined" | "fallback" | "disabled",
+//!                      "reason": null | "spawnFailed" | "exitedEarly" | "notReady" } }
 //! ```
 //!
 //! `mode`: `owner` this process holds the capture guard and captures itself (the view is static);
@@ -32,6 +34,14 @@
 //! `observer` (client only): the latest `Status` answer, `null` until one arrives and kept (last
 //! known) while the observer is unreachable. `writeFailures` is `null` when the observer is older
 //! than the field or has no database.
+//!
+//! `launch` (T6c5c1; `null` when no launch decision exists, e.g. no data root): how startup reached its mode.
+//! `launched` this desktop's launch attempt saw an observer answer (another client may have won the start race) and it runs as client; `joined` one already answered (client);
+//! `disabled` the opt-out env made startup behave as before launching existed; `fallback` the launch failed.
+//! A fallback owner is mode `owner` plus `reason` (`spawnFailed` the copy or process could not be created,
+//! `exitedEarly` the child died before answering, `notReady` no answer in time); it dies with the desktop (the UI
+//! warning is T6c5c2). A fallback whose lock is held by something that does not answer yet is mode `client`,
+//! `fallback` / `notReady`. `reason` is set only with `fallback`.
 //!
 //! Events: `observer://status` carries an `ObserverView` and is emitted only when the view
 //! changes (`Dedupe`); `radar://events-reset` carries `EventsReset` after the mirror emptied the
@@ -53,6 +63,29 @@ pub(crate) enum Mode { Owner, Client, Unguarded }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) enum EndedReason { Stopped, Panicked }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum LaunchOutcome { Launched, Joined, Fallback, Disabled }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum LaunchReason { SpawnFailed, ExitedEarly, NotReady }
+
+/// How startup reached its mode; fixed words only.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Launch {
+    pub outcome: LaunchOutcome,
+    pub reason: Option<LaunchReason>,
+}
+
+impl Launch {
+    pub(crate) const LAUNCHED: Self = Self { outcome: LaunchOutcome::Launched, reason: None };
+    pub(crate) const JOINED: Self = Self { outcome: LaunchOutcome::Joined, reason: None };
+    pub(crate) const DISABLED: Self = Self { outcome: LaunchOutcome::Disabled, reason: None };
+    pub(crate) const fn fallback(reason: LaunchReason) -> Self { Self { outcome: LaunchOutcome::Fallback, reason: Some(reason) } }
+}
 
 /// What the observer reported about itself through `Status`; `write_failures` is `None` when the
 /// observer does not send it.
@@ -126,17 +159,21 @@ pub(crate) struct ObserverView {
     mirror: Option<MirrorView>,
     usage_merge_running: Option<bool>,
     observer: Option<ObserverFacts>,
+    launch: Option<Launch>,
 }
 
 impl ObserverView {
     /// Owner and unguarded: nothing is mirrored, so the view is static.
     pub(crate) fn local(mode: Mode) -> Self {
-        Self { mode, mirror: None, usage_merge_running: None, observer: None }
+        Self { mode, mirror: None, usage_merge_running: None, observer: None, launch: None }
     }
+
+    /// The same view carrying how startup reached its mode (fixed for the whole run).
+    pub(crate) fn with_launch(self, launch: Option<Launch>) -> Self { Self { launch, ..self } }
 
     #[cfg(windows)]
     pub(crate) fn client(report: Option<&super::mirror::Report>, usage_merge_running: bool, observer: Option<ObserverFacts>) -> Self {
-        Self { mode: Mode::Client, mirror: report.map(MirrorView::from_report), usage_merge_running: Some(usage_merge_running), observer }
+        Self { mode: Mode::Client, mirror: report.map(MirrorView::from_report), usage_merge_running: Some(usage_merge_running), observer, launch: None }
     }
 }
 

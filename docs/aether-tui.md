@@ -1031,7 +1031,7 @@ stays locked and is skipped silently. `agent-radar-host-*` copies are never touc
 ## Observer launch module (T6c5b / D5, D8; S1/S4/S18)
 
 `observer::launch::launch(root, spawner, probe, clock, timing) -> Outcome` starts the observer when none runs. It is
-Windows-only and not wired into any host yet (T6c5c). Sequence: `Ownership::try_acquire` as a probe, guard dropped at once
+Windows-only; the desktop calls it at startup since T6c5c1 (see "Desktop launches the observer"). Sequence: `Ownership::try_acquire` as a probe, guard dropped at once
 (holding `observer.lock` would make the child exit 3); a held lock means no spawn, only polling; otherwise
 `ProcessSpawner` runs `exe_copy::ensure_copy` and `terminal::win::spawn_detached` with `--observer --data-root <root>`
 (root OsString as spelled, cwd = root, full environment), then the probe is polled every 100 ms up to 10 s. The real probe
@@ -1049,3 +1049,35 @@ one probe. A running child is never waited on or killed.
 Timing: the readiness deadline starts after the spawner returns, so the total bound is copy time + `DEADLINE` + one `PROBE_TIMEOUT`. The child's handle comes from `spawn_detached_with_handle` (the same `CreateProcessW` call as `spawn_detached`, which now wraps it); exit is detected by a zero-timeout `WaitForSingleObject` and only then `GetExitCodeProcess`, so a child that dies before the first check keeps its code and a real exit code of 259 is reported.
 
 Caller contract (T6c5c): `Running` and `AlreadyRunning` both mean "an observer for this root answers" and must be treated the same. `NotReady` may mean the lock is held by something without a pipe (e.g. an in-process owner): the caller decides through its own `Ownership` attempt.
+
+## Desktop launches the observer (T6c5c1 / D5, D8; S1/S4)
+
+Desktop setup now plans startup with `observer::startup::plan(root, launcher, decide, opt_out)` instead of calling `decide`
+directly. The launcher (`startup::launch_real` = `launch::launch` with `ProcessSpawner`, `pipe_probe`, `SystemClock`,
+`Timing::DEFAULT`) always runs before `decide`; the plan holds no ownership guard while it runs (the launch module probes the
+lock and drops it, or the child would exit 3). Everything after the plan is unchanged: capture starts only for an owner, a
+client starts the mirror and usage mirror, and the exit path never stops the observer (D5).
+
+| Situation | Role (view `mode`) | `launch` in the view | Capture here |
+|---|---|---|---|
+| `AGENT_RADAR_OBSERVER=inprocess` (opt-out), root free | owner | `{outcome: disabled, reason: null}` | yes (guard held) |
+| opt-out, root held by another process | client | `disabled` | no |
+| opt-out, lock error | unguarded | `disabled` | yes, no guard |
+| launcher `Running` (we started the observer) | client | `launched` | no |
+| launcher `AlreadyRunning` (one already answers) | client | `joined` | no |
+| launch failed, root free | owner (fallback) | `{outcome: fallback, reason: spawnFailed \| exitedEarly \| notReady}` | yes (guard held; dies with the desktop) |
+| launch failed, root held but nothing answers | client | `fallback` / `notReady` (the mirror status says it is not connected) | no |
+| launch failed, lock error | unguarded | `fallback` + the reason | yes, no guard |
+| no data root | unguarded | `null` | yes, no guard |
+
+`Running` and `AlreadyRunning` are treated the same (L122). On opt-out the launcher is never called; on a successful launch
+`decide` is never called. The reason words map from `launch::Reason`: `SpawnFailed` → `spawnFailed`, `ExitedEarly(_)` →
+`exitedEarly` (the exit code is dropped), `NotReady` → `notReady`. A fallback owner is mode `owner` plus `launch`; there is no new
+mode word. `ObserverView` gains `launch: null | { outcome, reason }` (fixed words, always present, `null` when absent). `launch` is constant for the whole run (decided once at setup), so it never
+causes a status transition by itself; it is part of the deduplicated view. `launched` means this desktop's launch saw an observer answer; another client may have won the start race (L122 A3). The visible UI warning for the fallback is T6c5c2.
+
+**Blocking bound.** Setup blocks while the launcher runs: typically ~250 ms; on failure at most the exe copy time + 10 s
+(`launch::DEADLINE`) + one 0.5 s probe (`launch::PROBE_TIMEOUT`). In that worst case the window appears late.
+
+**Env var.** `AGENT_RADAR_OBSERVER=inprocess` (exact value, read once at setup) restores today's behavior: no launch, the desktop
+captures in-process if the root is free. Any other value or none launches. Intended for development (running in-process without an observer copy). Non-Windows builds have no launcher and always behave as the opt-out (`startup::plan_in_process`).

@@ -6,6 +6,7 @@
 
 use super::data_root::DataRoot;
 use super::ownership::{Guard, Ownership};
+use super::status_view::{Launch, LaunchReason, Mode};
 use crate::{agy_watcher::AgyWatcher, collector::Sink, pi_watcher::PiWatcher, tailer::Tailer};
 use std::io;
 use std::path::PathBuf;
@@ -28,6 +29,80 @@ pub(crate) fn decide(root: &DataRoot) -> io::Result<Startup> {
         Some(guard) => Startup::Own(guard),
         None => Startup::ObservedElsewhere,
     })
+}
+
+/// What this process does for the root, and how startup got there.
+pub(crate) enum Role {
+    /// Captures in-process, holding the guard.
+    Owner(Guard),
+    /// Another process captures; this one mirrors it.
+    Client,
+    /// Captures in-process with no ownership claim (no data root, or the lock file errored; the error is kept for the log).
+    Unguarded(Option<io::Error>),
+}
+
+pub(crate) struct Plan {
+    pub role: Role,
+    pub launch: Option<Launch>,
+}
+
+impl Plan {
+    /// No data root: nothing to own, launch or mirror.
+    pub(crate) fn no_root() -> Self { Self { role: Role::Unguarded(None), launch: None } }
+
+    pub(crate) fn mode(&self) -> Mode {
+        match self.role { Role::Owner(_) => Mode::Owner, Role::Client => Mode::Client, Role::Unguarded(_) => Mode::Unguarded }
+    }
+
+    /// True when this process starts capture (everything but client mode). Test-only: lib.rs keys on `Role`.
+    #[cfg(test)]
+    pub(crate) fn owns_capture(&self) -> bool { !matches!(self.role, Role::Client) }
+
+    fn from_decision(decision: io::Result<Startup>, launch: Launch, not_ready: Launch) -> Self {
+        match decision {
+            Ok(Startup::Own(guard)) => Self { role: Role::Owner(guard), launch: Some(launch) },
+            Ok(Startup::ObservedElsewhere) => Self { role: Role::Client, launch: Some(not_ready) },
+            Err(e) => Self { role: Role::Unguarded(Some(e)), launch: Some(launch) },
+        }
+    }
+}
+
+/// Today's startup (no launch): the opt-out path, and the only path where there is no launcher.
+pub(crate) fn plan_in_process(root: &DataRoot, decide: impl FnOnce(&DataRoot) -> io::Result<Startup>) -> Plan {
+    Plan::from_decision(decide(root), Launch::DISABLED, Launch::DISABLED)
+}
+
+/// Startup plan for one data root. `opt_out` is today's decision with no launch. Otherwise `launcher`
+/// runs first (it probes and drops the lock itself; the plan holds no guard meanwhile): an observer
+/// that answers (`Running` / `AlreadyRunning`, treated alike) means client mode and `decide` is never
+/// asked. A failed launch asks `decide`: a free root is captured in-process with the failure as a fixed
+/// reason, a held one is a client whose mirror reports it, and a lock error stays unguarded.
+#[cfg(windows)]
+pub(crate) fn plan(
+    root: &DataRoot,
+    launcher: impl FnOnce(&DataRoot) -> super::launch::Outcome,
+    decide: impl FnOnce(&DataRoot) -> io::Result<Startup>,
+    opt_out: bool,
+) -> Plan {
+    use super::launch::{Outcome, Reason};
+    if opt_out { return plan_in_process(root, decide); }
+    let reason = match launcher(root) {
+        Outcome::Running => return Plan { role: Role::Client, launch: Some(Launch::LAUNCHED) },
+        Outcome::AlreadyRunning => return Plan { role: Role::Client, launch: Some(Launch::JOINED) },
+        Outcome::Failed(Reason::SpawnFailed) => LaunchReason::SpawnFailed,
+        Outcome::Failed(Reason::ExitedEarly(_)) => LaunchReason::ExitedEarly,
+        Outcome::Failed(Reason::NotReady) => LaunchReason::NotReady,
+    };
+    Plan::from_decision(decide(root), Launch::fallback(reason), Launch::fallback(LaunchReason::NotReady))
+}
+
+/// The real launcher: starts the detached observer for `root` unless one answers, with the default timing.
+/// Blocks the caller: typically ~250 ms; on failure up to the copy time + 10 s (`launch::DEADLINE`) + one
+/// 500 ms probe (`launch::PROBE_TIMEOUT`).
+#[cfg(windows)]
+pub(crate) fn launch_real(root: &DataRoot) -> super::launch::Outcome {
+    use super::launch::{launch, pipe_probe, ProcessSpawner, SystemClock, Timing};
+    launch(root, &ProcessSpawner, &pipe_probe(root), &SystemClock::new(), Timing::DEFAULT)
 }
 
 /// Handles the UI keeps (backfill, hosted-session replay) when no capture runs. Constructors

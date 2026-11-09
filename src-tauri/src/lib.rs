@@ -85,6 +85,8 @@ struct AppState {
     owns_capture: bool,
     /// Fixed at setup: owner, client (another process captures) or unguarded (no ownership guard).
     observer_mode: observer::status_view::Mode,
+    /// Fixed at setup: how startup reached the mode (launched, joined, fallback with its reason, disabled); `None` without a data root.
+    observer_launch: Option<observer::status_view::Launch>,
     /// Client mode only: the observer's latest self-reported facts (`Status`), last known.
     #[cfg(windows)]
     observer_facts: Arc<Mutex<Option<observer::status_view::ObserverFacts>>>,
@@ -344,9 +346,9 @@ fn observer_view(state: &AppState) -> observer::status_view::ObserverView {
         if let Some(report) = report.as_mut().filter(|r| dead && r.ended.is_none()) { report.ended = Some(observer::mirror::End::Panicked); }
         let merging = state.usage_mirror.lock().unwrap_or_else(PoisonError::into_inner).as_ref().is_some_and(|merge| !merge.is_finished());
         let facts = *state.observer_facts.lock().unwrap_or_else(PoisonError::into_inner);
-        return observer::status_view::ObserverView::client(report.as_ref(), merging, facts);
+        return observer::status_view::ObserverView::client(report.as_ref(), merging, facts).with_launch(state.observer_launch);
     }
-    observer::status_view::ObserverView::local(state.observer_mode)
+    observer::status_view::ObserverView::local(state.observer_mode).with_launch(state.observer_launch)
 }
 
 /// Emits `observer://status` when the view differs from the last one emitted. Called once per mirror
@@ -696,20 +698,28 @@ pub fn run() {
             let handle = app.handle().clone();
             // Local memory is best effort: without a usable database Radar runs exactly as before.
             let data_root = app.path().app_data_dir().ok().and_then(|dir| observer::data_root::DataRoot::new(dir).ok());
-            // One capture owner per root: take the guard before Memory opens or anything captures. An IO error keeps
-            // the previous unguarded behavior (reported, not hidden); a root held elsewhere starts no capture.
-            let (ownership, observed_elsewhere) = match data_root.as_ref().map(observer::startup::decide) {
-                Some(Ok(observer::startup::Startup::Own(guard))) => (Some(guard), false),
-                Some(Ok(observer::startup::Startup::ObservedElsewhere)) => (None, true),
-                Some(Err(e)) => { eprintln!("observer.lock: {e}; capturing without the ownership guard"); (None, false) }
-                None => (None, false),
+            // One capture owner per root, planned before Memory opens or anything captures (`observer::startup::plan`).
+            // Unless AGENT_RADAR_OBSERVER=inprocess (today's behavior, no launch), the first client launches the detached
+            // observer and every client mirrors it; if the launch fails this process captures itself (fallback owner).
+            // The launch BLOCKS setup: typically ~250 ms; on failure up to the exe copy time + 10 s + one 0.5 s probe, so
+            // the window can appear that late in the worst case. The launcher holds no guard while it runs. An IO error on
+            // the lock keeps the previous unguarded behavior (reported, not hidden); a root held elsewhere starts no capture.
+            let plan = match data_root.as_ref() {
+                #[cfg(windows)]
+                Some(root) => {
+                    let opt_out = std::env::var("AGENT_RADAR_OBSERVER").is_ok_and(|value| value == "inprocess");
+                    observer::startup::plan(root, observer::startup::launch_real, observer::startup::decide, opt_out)
+                }
+                #[cfg(not(windows))]
+                Some(root) => observer::startup::plan_in_process(root, observer::startup::decide),
+                None => observer::startup::Plan::no_root(),
             };
-            let observer_mode = if observed_elsewhere {
-                observer::status_view::Mode::Client
-            } else if ownership.is_some() {
-                observer::status_view::Mode::Owner
-            } else {
-                observer::status_view::Mode::Unguarded
+            let (observer_mode, observer_launch) = (plan.mode(), plan.launch);
+            let (ownership, observed_elsewhere) = match plan.role {
+                observer::startup::Role::Owner(guard) => (Some(guard), false),
+                observer::startup::Role::Client => (None, true),
+                observer::startup::Role::Unguarded(Some(e)) => { eprintln!("observer.lock: {e}; capturing without the ownership guard"); (None, false) }
+                observer::startup::Role::Unguarded(None) => (None, false),
             };
             // Opening Memory creates no capture owner: the feed worker, its only observation writer, is not started when observed elsewhere.
             let memory = data_root.as_ref()
@@ -952,6 +962,7 @@ pub fn run() {
                 ownership: Mutex::new(ownership),
                 owns_capture: !observed_elsewhere,
                 observer_mode,
+                observer_launch,
                 #[cfg(windows)]
                 observer_facts,
                 observer_dedupe: Default::default(),

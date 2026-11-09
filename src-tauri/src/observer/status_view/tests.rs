@@ -55,9 +55,9 @@ fn counters_and_failures_are_copied_and_a_missing_last_ok_stays_null() {
 #[test]
 fn owner_and_unguarded_have_no_mirror_merge_or_observer_facts() {
     assert_eq!(serde_json::to_string(&ObserverView::local(Mode::Owner)).unwrap(),
-        r#"{"mode":"owner","mirror":null,"usageMergeRunning":null,"observer":null}"#);
+        r#"{"mode":"owner","mirror":null,"usageMergeRunning":null,"observer":null,"launch":null}"#);
     assert_eq!(serde_json::to_string(&ObserverView::local(Mode::Unguarded)).unwrap(),
-        r#"{"mode":"unguarded","mirror":null,"usageMergeRunning":null,"observer":null}"#);
+        r#"{"mode":"unguarded","mirror":null,"usageMergeRunning":null,"observer":null,"launch":null}"#);
 }
 
 #[test]
@@ -65,16 +65,16 @@ fn a_client_view_combines_mirror_merge_and_observer_facts() {
     let view = ObserverView::client(
         Some(&report(Status::Live { at_ms: 5000 }, None)), true, Some(ObserverFacts { capture_enabled: true, write_failures: Some(2) }));
     assert_eq!(serde_json::to_string(&view).unwrap(), format!(
-        r#"{{"mode":"client","mirror":{{"status":"live","atMs":5000,"gapCause":null,"endedReason":null,{TAIL},"usageMergeRunning":true,"observer":{{"captureEnabled":true,"writeFailures":2}}}}"#));
+        r#"{{"mode":"client","mirror":{{"status":"live","atMs":5000,"gapCause":null,"endedReason":null,{TAIL},"usageMergeRunning":true,"observer":{{"captureEnabled":true,"writeFailures":2}},"launch":null}}"#));
 }
 
 #[test]
 fn a_client_before_any_report_or_fetch_has_nulls_and_an_old_observer_has_no_write_failures() {
     assert_eq!(serde_json::to_string(&ObserverView::client(None, false, None)).unwrap(),
-        r#"{"mode":"client","mirror":null,"usageMergeRunning":false,"observer":null}"#);
+        r#"{"mode":"client","mirror":null,"usageMergeRunning":false,"observer":null,"launch":null}"#);
     let old = ObserverView::client(None, true, Some(ObserverFacts { capture_enabled: false, write_failures: None }));
     assert_eq!(serde_json::to_string(&old).unwrap(),
-        r#"{"mode":"client","mirror":null,"usageMergeRunning":true,"observer":{"captureEnabled":false,"writeFailures":null}}"#);
+        r#"{"mode":"client","mirror":null,"usageMergeRunning":true,"observer":{"captureEnabled":false,"writeFailures":null},"launch":null}"#);
 }
 
 #[test]
@@ -266,4 +266,44 @@ mod publish {
         for _ in 0..3 { dedupe.publish(|| { computes += 1; view_of(1) }, |_| emits += 1); }
         assert_eq!((computes, emits), (3, 1));
     }
+}
+
+fn view_json(view: &ObserverView) -> String { serde_json::to_string(view).unwrap() }
+
+#[test]
+fn launch_serializes_to_fixed_words_for_every_value() {
+    let owner = || ObserverView::local(Mode::Owner);
+    let cases = [
+        (Launch::LAUNCHED, r#"{"outcome":"launched","reason":null}"#),
+        (Launch::JOINED, r#"{"outcome":"joined","reason":null}"#),
+        (Launch::DISABLED, r#"{"outcome":"disabled","reason":null}"#),
+        (Launch::fallback(LaunchReason::SpawnFailed), r#"{"outcome":"fallback","reason":"spawnFailed"}"#),
+        (Launch::fallback(LaunchReason::ExitedEarly), r#"{"outcome":"fallback","reason":"exitedEarly"}"#),
+        (Launch::fallback(LaunchReason::NotReady), r#"{"outcome":"fallback","reason":"notReady"}"#),
+    ];
+    for (launch, json) in cases {
+        assert_eq!(view_json(&owner().with_launch(Some(launch))),
+            format!(r#"{{"mode":"owner","mirror":null,"usageMergeRunning":null,"observer":null,"launch":{json}}}"#));
+    }
+    assert!(view_json(&owner().with_launch(None)).ends_with(r#""launch":null}"#));
+}
+
+#[test]
+fn an_owner_fallback_keeps_mode_owner_and_adds_no_mode_word() {
+    let view = ObserverView::local(Mode::Owner).with_launch(Some(Launch::fallback(LaunchReason::NotReady)));
+    assert_eq!(view_json(&view),
+        r#"{"mode":"owner","mirror":null,"usageMergeRunning":null,"observer":null,"launch":{"outcome":"fallback","reason":"notReady"}}"#);
+}
+
+#[test]
+fn a_launch_change_is_a_dedupe_transition() {
+    let d = Dedupe::default();
+    let base = ObserverView::local(Mode::Owner);
+    assert!(d.changed(&base));
+    assert!(!d.changed(&base));
+    assert!(d.changed(&base.clone().with_launch(Some(Launch::DISABLED))));
+    assert!(!d.changed(&base.clone().with_launch(Some(Launch::DISABLED))));
+    assert!(d.changed(&base.clone().with_launch(Some(Launch::fallback(LaunchReason::SpawnFailed)))));
+    assert!(d.changed(&base.clone().with_launch(Some(Launch::fallback(LaunchReason::NotReady)))));
+    assert!(d.changed(&base));
 }
