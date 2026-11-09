@@ -1,0 +1,57 @@
+//! Desktop startup decision: who owns capture for one data root.
+//!
+//! `Own` carries the OS-backed guard that must outlive every capture worker. `ObservedElsewhere`
+//! means another process holds the root, so this one must start no capture and write no
+//! observation data. Errors are returned, never turned into a choice.
+
+use super::data_root::DataRoot;
+use super::ownership::{Guard, Ownership};
+use crate::{agy_watcher::AgyWatcher, collector::Sink, pi_watcher::PiWatcher, tailer::Tailer};
+use std::io;
+use std::path::PathBuf;
+use std::sync::atomic::AtomicBool;
+use std::sync::Arc;
+
+/// Fixed status shown where the collector address normally is.
+pub(crate) const OBSERVED_ELSEWHERE: &str = "observador activo en otro proceso";
+
+pub(crate) enum Startup {
+    Own(Guard),
+    ObservedElsewhere,
+}
+
+/// Creates the root (the desktop already implies this by opening Memory there), then tries the
+/// guard. Must run before Memory is opened and before any capture starts.
+pub(crate) fn decide(root: &DataRoot) -> io::Result<Startup> {
+    std::fs::create_dir_all(root.as_path())?;
+    Ok(match Ownership::try_acquire(root)? {
+        Some(guard) => Startup::Own(guard),
+        None => Startup::ObservedElsewhere,
+    })
+}
+
+/// Handles the UI keeps (backfill, hosted-session replay) when no capture runs. Constructors
+/// start no thread and read nothing; nothing here emits an event.
+pub(crate) struct Idle {
+    pub tailer: Arc<Tailer>,
+    pub pi: Arc<PiWatcher>,
+    pub agy: Arc<AgyWatcher>,
+}
+
+pub(crate) fn idle(sink: Sink, capture_text: Arc<AtomicBool>, claude: PathBuf, agy: Vec<PathBuf>, pi: Vec<PathBuf>) -> Idle {
+    Idle {
+        tailer: Tailer::new(sink.clone(), capture_text.clone(), claude),
+        pi: PiWatcher::new(sink.clone(), capture_text.clone(), pi),
+        agy: AgyWatcher::new(sink, capture_text, agy),
+    }
+}
+
+/// Backfill replays through the live sink (Memory, verification), so only the capture owner may run it.
+/// The reason is fixed and carries no path or process detail.
+pub(crate) fn require_owner(owned: bool) -> Result<(), crate::backfill::BackfillError> {
+    if owned { return Ok(()); }
+    Err(crate::backfill::BackfillError { code: "observed_elsewhere".into(), message: OBSERVED_ELSEWHERE.into() })
+}
+
+#[cfg(test)]
+mod tests;

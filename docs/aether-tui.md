@@ -621,3 +621,38 @@ Pipe label: `v1-` + lowercase 16-digit hex FNV-1a 64-bit (offset `0xcbf29ce48422
 little-endian bytes. This is identity derivation, not security: peers are authenticated by user
 check. Different spellings of one directory (case, trailing `\`, `..`) give different labels; the
 ownership lock still allows a single observer per directory.
+
+## Desktop takes the ownership guard (T6c4d1 / U13a; S1/S4)
+
+Desktop setup order: resolve `app_data_dir` (unchanged) → `DataRoot` → `observer::startup::decide`
+(`create_dir_all`, then `Ownership::try_acquire` on `observer.lock`) → open Memory at the same
+path → `observer::capture::start`. The guard lives in `AppState` and is dropped only after
+the native workers are joined at exit (the OS also releases it if the process dies).
+
+- `Own`: behavior is unchanged (same collector bind, Memory path and workers). A `capture::start`
+  failure, such as a busy collector port, still fails desktop setup; this unit does not change that.
+- `ObservedElsewhere`: no collector, tailer/Pi/AGY/Codex/OpenCode watchers, pollers or feed worker are
+  started. Memory is still opened for the UI: it creates no capture owner, and the feed worker does not
+  run. The other writer, `backfill_session` (it replays through the live sink into Memory and
+  verification), is refused with code `observed_elsewhere` and the same fixed text via
+  `startup::require_owner`; the Tauri command itself is not unit-tested, the helper is. The existing `collector_address` command returns the fixed
+  text `observador activo en otro proceso` instead of an address; no new UI. Quota and
+  coverage stay empty/unknown, never invented.
+- `decide` IO error (root cannot be created, lock IO failure): reported on stderr and the desktop
+  keeps its previous unguarded behavior, so a broken lock file cannot make Radar unusable. In that
+  case the exclusion with an observer is not guaranteed.
+
+Known gaps recorded, not fixed here:
+
+- A2: the lock-error `eprintln!` is invisible in release builds (`windows_subsystem = "windows"`), so
+  the unguarded fallback is not user-visible yet.
+- A3: if `AppState` is dropped without `ExitRequested`, the guard may release before detached
+  joins finish.
+- A4: `verify::runtime::prepare` sweeps scratch at startup even when observed elsewhere.
+- Cross-process proof lives in `observer::startup` unit tests (self-exec of the test binary): `decide`
+  is `pub(crate)`, so `tests/observer_process.rs` cannot reach it without widening visibility.
+
+Not yet done (U13b/U14): the standalone observer still composes no capture, so while it holds the
+root the desktop shows no live events; a desktop read-only client mirror and who launches the observer
+remain open decisions. The Tauri setup is not unit-testable; `decide`, guard lifetime and the idle
+handles are covered by `observer::startup` tests and the wiring by `cargo build`.

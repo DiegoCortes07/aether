@@ -72,12 +72,17 @@ struct AppState {
     deepseek_balance: Arc<deepseek_balance::Service>,
     /// What AETHER's own model turns spent with DeepSeek (kept apart from the Gentle Shell sessions' spend).
     aether_spend: Arc<assistant_deepseek::SpendLog>,
+    /// The collector address, or the fixed `observer::startup::OBSERVED_ELSEWHERE` text when another process owns capture.
     collector_addr: String,
-    /// Retained listener owner; exit signals stop but never waits for active HTTP handlers.
-    collector: collector::Collector,
+    /// Retained listener owner; exit signals stop but never waits for active HTTP handlers. `None` when observed elsewhere.
+    collector: Option<collector::Collector>,
     /// Owned readers signal on exit/drop, never join on the GUI or exit helper.
-    readers: [observer::ReaderWorker; 2],
+    readers: Option<[observer::ReaderWorker; 2]>,
     native: Mutex<Option<NativeWorkers>>,
+    /// Capture ownership of the app-data root; released only after the native workers are joined.
+    ownership: Mutex<Option<observer::ownership::Guard>>,
+    /// False when another process owns capture; backfill then refuses (it would write through the live sink).
+    owns_capture: bool,
     assistant: Arc<assistant::Assistant>,
     /// Session records and project memory across restarts; `None` when the database could not be opened.
     memory: Option<Arc<persistence::Memory>>,
@@ -216,6 +221,7 @@ fn assistant_cancel(state: tauri::State<AppState>) -> bool {
 /// files, so it runs off the async executor. Safe to call again: it only adds what is missing.
 #[tauri::command]
 async fn backfill_session(session_id: String, state: tauri::State<'_, AppState>) -> Result<backfill::Outcome, backfill::BackfillError> {
+    observer::startup::require_owner(state.owns_capture)?;
     let (store, sink, tailer) = (state.store.clone(), state.sink.clone(), state.tailer.clone());
     tauri::async_runtime::spawn_blocking(move || {
         let limits = backfill::Limits { events: BACKFILL_EVENTS.min(backfill::MAX_EVENTS), ..backfill::Limits::default() };
@@ -635,8 +641,17 @@ pub fn run() {
             let store = Arc::new(EventStore::new(RING_CAPACITY));
             let handle = app.handle().clone();
             // Local memory is best effort: without a usable database Radar runs exactly as before.
-            let memory = app.path().app_data_dir().ok()
-                .and_then(|dir| observer::data_root::DataRoot::new(dir).ok())
+            let data_root = app.path().app_data_dir().ok().and_then(|dir| observer::data_root::DataRoot::new(dir).ok());
+            // One capture owner per root: take the guard before Memory opens or anything captures. An IO error keeps
+            // the previous unguarded behavior (reported, not hidden); a root held elsewhere starts no capture.
+            let (ownership, observed_elsewhere) = match data_root.as_ref().map(observer::startup::decide) {
+                Some(Ok(observer::startup::Startup::Own(guard))) => (Some(guard), false),
+                Some(Ok(observer::startup::Startup::ObservedElsewhere)) => (None, true),
+                Some(Err(e)) => { eprintln!("observer.lock: {e}; capturing without the ownership guard"); (None, false) }
+                None => (None, false),
+            };
+            // Opening Memory creates no capture owner: the feed worker, its only observation writer, is not started when observed elsewhere.
+            let memory = data_root.as_ref()
                 .and_then(|root| persistence::Memory::open(&root.memory_path()).ok())
                 .map(Arc::new);
             // Native toasts for the alerts that need the user, only while the window is out of view.
@@ -695,14 +710,14 @@ pub fn run() {
             let origin = claude_origin::ClaudeOrigin::new(Arc::new(move |cwd: &str| gentle_live.is_live(cwd, collector::now_ms())), claude_origin::DEFAULT_HOLD_MS);
             let oauth_store = claude_usage_status.clone();
             let oauth_handle = app.handle().clone();
-            let observer::capture::Capture { collector, tailer, pi, native, readers } = observer::capture::start(
+            let capture = if observed_elsewhere { None } else { Some(observer::capture::start(
                 observer::capture::Inputs {
                     addr: collector::DEFAULT_ADDR.into(), offline,
                     roots: observer::capture::Roots {
                         claude: tailer::claude_projects_dir(), agy: agy_watcher::default_roots(),
                         codex: codex_watcher::default_roots(), pi: pi_watcher::default_roots(),
                     },
-                    sink: sink.clone(), usage: usage_sink, capture_text, origin,
+                    sink: sink.clone(), usage: usage_sink, capture_text: capture_text.clone(), origin,
                     memory: memory.clone(), ticker: Some(ticker),
                     #[cfg(test)] on_start: Arc::new(|| {}),
                 },
@@ -722,9 +737,19 @@ pub fn run() {
                         let _ = oauth_handle.emit("claude-usage-status", merged);
                     }),
                 },
-            ).map_err(|e| Box::<dyn std::error::Error>::from(e))?;
-            let addr = collector.local_addr();
-            let agy_for_state = native.agy.clone();
+            ).map_err(|e| Box::<dyn std::error::Error>::from(e))?) };
+            let (collector, tailer, pi, agy_for_state, feed, native, readers) = match capture {
+                Some(observer::capture::Capture { collector, tailer, pi, native, readers }) => {
+                    let (agy, feed) = (native.agy.clone(), native.feed.as_ref().map(|feed| feed.coverage_snapshot()));
+                    (Some(collector), tailer, pi, agy, feed, Some(native), Some(readers))
+                }
+                None => {
+                    let roots = (tailer::claude_projects_dir(), agy_watcher::default_roots(), pi_watcher::default_roots());
+                    let observer::startup::Idle { tailer, pi, agy } = observer::startup::idle(sink.clone(), capture_text, roots.0, roots.1, roots.2);
+                    (None, tailer, pi, agy, None, None, None)
+                }
+            };
+            let addr = collector.as_ref().map_or_else(|| observer::startup::OBSERVED_ELSEWHERE.to_owned(), |c| c.local_addr().to_string());
             let primary = Arc::new(assistant_agy::AgyProvider::detect());
             // Off unless the user set AGENT_RADAR_ASSISTANT_FALLBACK=opencode and a model.
             let fallback = assistant_opencode::OpenCodeProvider::from_env().map(|p| Arc::new(p) as Arc<dyn assistant::Provider>);
@@ -741,7 +766,7 @@ pub fn run() {
             let backend = observer::backend::Backend::new(observer::backend::Inputs {
                 store: store.clone(), primary, fallback, limits, memory: memory.clone(), monitor: monitor.clone(),
                 key_reader: Arc::new(move || key_reader.stored_key()), spend: aether_spend.clone(),
-                jarvis_slot, feed: native.feed.as_ref().map(|feed| feed.coverage_snapshot()),
+                jarvis_slot, feed,
             }, observer::backend::Callbacks {
                 note: Arc::new(move |note| { let _ = note_handle.emit("radar://jarvis", note); }),
                 event: Arc::new(move |event| { let _ = aether_handle.emit("aether://event", event); }),
@@ -817,9 +842,11 @@ pub fn run() {
                 deepseek_usage: Arc::new(deepseek_usage::Reader::default_roots()),
                 deepseek_balance,
                 aether_spend,
-                collector_addr: addr.to_string(),
+                collector_addr: addr,
                 collector,
-                native: Mutex::new(Some(native)),
+                native: Mutex::new(native),
+                ownership: Mutex::new(ownership),
+                owns_capture: !observed_elsewhere,
                 sink,
                 tailer,
                 readers,
@@ -910,20 +937,22 @@ pub fn run() {
                 // Signal before the existing helper-thread shutdown. Do not join here or
                 // in that helper: a partial HTTP body or blocked sink must not hold exit.
                 // AppState Drop also signals without blocking; this is not full observer shutdown.
-                app.state::<AppState>().collector.stop();
-                for reader in &app.state::<AppState>().readers { reader.stop(); }
+                if let Some(collector) = &app.state::<AppState>().collector { collector.stop(); }
+                for reader in app.state::<AppState>().readers.iter().flatten() { reader.stop(); }
                 app.state::<AppState>().assistant.cancel();
                 // Only disconnect: hosted terminals must outlive Radar.
                 app.state::<AppState>().terminal.close();
                 // The running check is aborted and its thread joined before the verifier itself stops.
                 if let Some(scheduler) = &app.state::<AppState>().verify_scheduler { scheduler.stop(); }
                 app.state::<AppState>().verify.stop();
+                let ownership = app.state::<AppState>().ownership.lock().unwrap().take();
                 if let Some(mut workers) = app.state::<AppState>().native.lock().unwrap().take() {
                     api.prevent_exit();
                     workers.stop();
                     let app = app.clone();
                     std::thread::spawn(move || {
                         workers.join();
+                        drop(ownership);
                         tray::SHUTDOWN.finished();
                         app.exit(code.unwrap_or(0));
                     });
