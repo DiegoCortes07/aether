@@ -595,3 +595,29 @@ Cross-user squatting is not tested; same-user processes remain trusted.
 - Failure handling: accept error other than timeout (e.g. `ERROR_NO_DATA` from a client that
   connected and left) triggers `reset` plus a 10 ms pause; `reset` failing is retried 3 times
   (10 ms apart), then `serve` returns that error instead of spinning.
+
+## Standalone observer process (T6c4c / U12; S1/S18)
+
+Windows-only binary `aether-observer --data-root <absolute path>` (`src/bin/aether-observer.rs`,
+entry `observer::cli`). Exactly that flag and one absolute value are accepted; anything else
+(missing, relative, unknown or repeated flag) is a usage error and creates nothing. A valid start
+creates only a 0-byte `observer.lock` in the existing root (the ownership guard file). There is no
+default root. The directory must already exist; it is never created. On other platforms the binary
+prints `unsupported platform` and exits 1.
+
+Order: arguments, `DataRoot`, `Ownership::try_acquire`, stores, `serve`, then stores dropped and the
+guard released last. Ownership precedes the pipe, so one root cannot have two servers. No capture is
+composed yet (U13): `Status` reports `capture_enabled: false` and the stores stay empty.
+
+| Exit | Meaning | Message (stderr) |
+|---|---|---|
+| 0 | stopped by an authenticated `Stop` | none |
+| 1 | runtime error | `cannot open the observer data root` / `observer server failed` |
+| 2 | usage error | `usage: aether-observer --data-root <absolute path>` / `data root must be absolute` |
+| 3 | another observer owns the root | `observer already running for this data root` |
+
+Pipe label: `v1-` + lowercase 16-digit hex FNV-1a 64-bit (offset `0xcbf29ce484222325`, prime
+`0x100000001b3`) over the root as given: the UTF-16 code units of the path, each as two
+little-endian bytes. This is identity derivation, not security: peers are authenticated by user
+check. Different spellings of one directory (case, trailing `\`, `..`) give different labels; the
+ownership lock still allows a single observer per directory.

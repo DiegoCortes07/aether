@@ -3,6 +3,8 @@ name = "agent-radar"
 version = "0.1.0"
 description = "Real-time desktop view of AI coding agent activity"
 edition = "2021"
+# More than one binary exists (aether-observer); keep `cargo run` / Tauri on the desktop app.
+default-run = "agent-radar"
 
 [lib]
 name = "agent_radar_lib"

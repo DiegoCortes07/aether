@@ -595,6 +595,12 @@ fn collector_address(state: tauri::State<AppState>) -> String {
     state.collector_addr.clone()
 }
 
+/// Entry of the standalone `aether-observer` binary; returns its process exit code.
+#[cfg(windows)]
+pub fn run_observer(args: &[std::ffi::OsString]) -> i32 {
+    observer::cli::main(args)
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
