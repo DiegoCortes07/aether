@@ -491,3 +491,147 @@ fn the_hud_of_a_session_carries_the_last_balance_reading_and_stop_ends_its_reade
     assert_eq!(reads.load(Ordering::SeqCst), after);
     assert!(session.hud().quota.entries.iter().all(|e| e.id != "deepseek"));
 }
+
+// ---------- an observer built from other code is replaced, not warned about ----------
+
+use std::cell::{Cell, RefCell};
+
+/// An observer that reports `build`, accepts or refuses a stop and leaves after `leaves_after` questions (`None`: never).
+struct Fake {
+    build: Option<Option<String>>,
+    stop_ok: bool,
+    leaves_after: Option<usize>,
+    asked: Cell<usize>,
+    log: RefCell<Vec<&'static str>>,
+    naps: Cell<u32>,
+}
+
+impl Fake {
+    fn new(build: Option<Option<&str>>) -> Self {
+        Self { build: build.map(|b| b.map(str::to_owned)), stop_ok: true, leaves_after: Some(2), asked: Cell::new(0), log: RefCell::default(), naps: Cell::new(0) }
+    }
+}
+
+impl Observed for Fake {
+    fn build(&self) -> Option<Option<String>> { self.log.borrow_mut().push("build"); self.build.clone() }
+    fn stop(&self) -> bool { self.log.borrow_mut().push("stop"); self.stop_ok }
+    fn gone(&self) -> bool {
+        self.asked.set(self.asked.get() + 1);
+        self.leaves_after.is_some_and(|n| self.asked.get() > n)
+    }
+    fn nap(&self, _: Duration) { self.naps.set(self.naps.get() + 1); }
+}
+
+/// A launcher that answers `answers` in turn (the last repeats) and counts its calls.
+fn launcher<'a>(answers: &'a [LaunchResult], calls: &'a Cell<usize>) -> impl Fn(&DataRoot) -> LaunchResult + 'a {
+    move |_| {
+        let i = calls.get();
+        calls.set(i + 1);
+        answers[i.min(answers.len() - 1)]
+    }
+}
+
+const OWN: &str = "build-new";
+
+#[test]
+fn an_observer_of_another_build_is_stopped_and_replaced_by_one_of_this_build() {
+    let (_temp, root) = temp_root();
+    let (observed, calls) = (Fake::new(Some(Some("build-old"))), Cell::new(0));
+    let out = launch_current(&root, OWN, launcher(&[LaunchResult::AlreadyRunning, LaunchResult::Running], &calls), &observed);
+    assert_eq!(out, LaunchResult::Running, "the second launch is what stands");
+    assert_eq!(calls.get(), 2);
+    assert_eq!(*observed.log.borrow(), ["build", "stop"], "asked its build once, then told it to stop");
+    assert_eq!(observed.naps.get(), 2, "waited for it to leave, polling, before launching again");
+}
+
+#[test]
+fn an_observer_that_predates_build_identity_counts_as_another_build() {
+    let (_temp, root) = temp_root();
+    let (observed, calls) = (Fake::new(Some(None)), Cell::new(0));
+    let out = launch_current(&root, OWN, launcher(&[LaunchResult::AlreadyRunning, LaunchResult::Running], &calls), &observed);
+    assert_eq!((out, calls.get()), (LaunchResult::Running, 2));
+}
+
+#[test]
+fn an_observer_of_this_build_is_joined_untouched() {
+    let (_temp, root) = temp_root();
+    let (observed, calls) = (Fake::new(Some(Some(OWN))), Cell::new(0));
+    let out = launch_current(&root, OWN, launcher(&[LaunchResult::AlreadyRunning], &calls), &observed);
+    assert_eq!((out, calls.get()), (LaunchResult::AlreadyRunning, 1));
+    assert_eq!(*observed.log.borrow(), ["build"], "never stopped");
+}
+
+#[test]
+fn a_fresh_launch_or_a_failed_one_asks_nothing_about_the_build() {
+    let (_temp, root) = temp_root();
+    for first in [LaunchResult::Running, LaunchResult::Failed(LaunchFailure::NotReady), LaunchResult::Failed(LaunchFailure::SpawnFailed), LaunchResult::Failed(LaunchFailure::ExitedEarly(3))] {
+        let (observed, calls) = (Fake::new(Some(Some("build-old"))), Cell::new(0));
+        assert_eq!(launch_current(&root, OWN, launcher(&[first], &calls), &observed), first);
+        assert!(observed.log.borrow().is_empty() && calls.get() == 1, "{first:?}");
+    }
+}
+
+#[test]
+fn an_observer_that_does_not_answer_about_its_build_is_left_alone() {
+    let (_temp, root) = temp_root();
+    let (observed, calls) = (Fake::new(None), Cell::new(0));
+    let out = launch_current(&root, OWN, launcher(&[LaunchResult::AlreadyRunning, LaunchResult::Running], &calls), &observed);
+    assert_eq!((out, calls.get()), (LaunchResult::AlreadyRunning, 1), "busy or refused is not proof of another build");
+    assert_eq!(*observed.log.borrow(), ["build"]);
+}
+
+#[test]
+fn a_refused_stop_keeps_the_observer_that_was_joined() {
+    let (_temp, root) = temp_root();
+    let mut observed = Fake::new(Some(Some("build-old")));
+    observed.stop_ok = false;
+    let calls = Cell::new(0);
+    let out = launch_current(&root, OWN, launcher(&[LaunchResult::AlreadyRunning, LaunchResult::Running], &calls), &observed);
+    assert_eq!((out, calls.get(), observed.naps.get()), (LaunchResult::AlreadyRunning, 1, 0), "no waiting and no second launch");
+}
+
+#[test]
+fn an_observer_that_will_not_leave_is_given_a_bounded_time_and_then_kept() {
+    let (_temp, root) = temp_root();
+    let mut observed = Fake::new(Some(Some("build-old")));
+    observed.leaves_after = None;
+    let calls = Cell::new(0);
+    let out = launch_current(&root, OWN, launcher(&[LaunchResult::AlreadyRunning, LaunchResult::Running], &calls), &observed);
+    assert_eq!((out, calls.get()), (LaunchResult::AlreadyRunning, 1), "the first answer stands, nothing was launched over a live one");
+    assert_eq!(observed.naps.get(), (REPLACE_WAIT.as_millis() / REPLACE_POLL.as_millis()) as u32, "exactly the wait, in polls");
+}
+
+#[test]
+fn only_one_replacement_is_made_per_start() {
+    let (_temp, root) = temp_root();
+    let (observed, calls) = (Fake::new(Some(Some("build-old"))), Cell::new(0));
+    let out = launch_current(&root, OWN, launcher(&[LaunchResult::AlreadyRunning], &calls), &observed);
+    assert_eq!((out, calls.get()), (LaunchResult::AlreadyRunning, 2), "another observer won the race: joined, no second stop");
+    assert_eq!(observed.log.borrow().iter().filter(|w| **w == "stop").count(), 1);
+}
+
+#[test]
+fn a_session_started_over_a_replaced_observer_says_launched() {
+    let (_temp, root) = temp_root();
+    let (observed, calls) = (Fake::new(Some(Some("build-old"))), Cell::new(0));
+    let mut session = start(&root, |r| launch_current(r, OWN, launcher(&[LaunchResult::AlreadyRunning, LaunchResult::Running], &calls), &observed));
+    assert_eq!(view_json(&session)["launch"], json!({ "outcome": "launched", "reason": null }));
+    assert!(session.stop());
+}
+
+#[test]
+fn the_real_observer_is_asked_its_build_through_its_pipe_and_is_gone_once_it_stops() {
+    let (_temp, root) = temp_root();
+    let (remote, usage, stop) = (EventStore::new(8), UsageStore::new(), AtomicBool::new(false));
+    std::thread::scope(|s| {
+        let server = s.spawn(|| serve(&label(&root), Duration::from_secs(3), &remote, &usage, || HostFacts { status: HostStatus { capture_enabled: true }, claude: None, write_failures: None }, &stop));
+        let live = Live::new(&root);
+        wait_until("the server to answer", || live.build().is_some());
+        assert_eq!(live.build(), Some(Some(BUILD_ID.to_owned())), "the serving binary's own identity");
+        assert!(!live.gone(), "an observer that answers has not left");
+        stop.store(true, Ordering::SeqCst);
+        assert!(server.join().unwrap().is_ok());
+        wait_until("the pipe to close", || live.gone());
+        assert_eq!(live.build(), None, "nobody answers any more");
+    });
+}

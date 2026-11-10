@@ -14,6 +14,11 @@
 //! are reused as they are (`start_mirror`, `start_usage_mirror`) with the plain `event_sink`/`usage_sink`
 //! over local stores, never the desktop fan-out.
 //!
+//! A joined observer built from other code (it keeps running after a rebuild) is replaced, not warned about:
+//! `launch_current` asks its build through the pipe and, when it is not this binary's, stops it through the audited
+//! `--observer-stop` path, waits (bounded) for it to leave and launches a fresh one, once per start. Whatever cannot be
+//! done (no answer, a refused stop, an observer that stays) leaves the joined one and the HUD's version warning.
+//!
 //! Setup cost and the choice made: the launch blocks for about 250 ms (worst case the exe copy + 10 s +
 //! one 0.5 s probe). It runs BEFORE the alternate screen, in the foreground, so a launch failure never
 //! corrupts the screen and no render code needs a "connecting" frame for it; only when it exceeds
@@ -31,9 +36,11 @@ use super::balance::Balance;
 use super::hud::{hud_model, HudModel};
 use super::radar::Coverage;
 use super::{FeedKey, Mirror};
+use crate::observer::api::Response;
 use crate::observer::build_id::BUILD_ID;
 use crate::observer::data_root::DataRoot;
-use crate::observer::mirror::{Client, Report, UsageMirror};
+use crate::observer::mirror::{query, Client, Query, Report, TransportError, UsageMirror};
+use crate::observer::ownership::Ownership;
 use crate::observer::startup::{self, LaunchFailure, LaunchResult};
 use crate::observer::status_view::{Launch, LaunchReason, ObserverFacts, ObserverView};
 use crate::store::EventStore;
@@ -91,9 +98,92 @@ pub(super) struct Session {
     clean: bool,
 }
 
+
+// ---------- an observer built from other code ----------
+
+/// How long a replaced observer gets to leave (pipe closed and ownership lock free) before the old one is kept.
+const REPLACE_WAIT: Duration = Duration::from_secs(5);
+/// How often that is checked.
+const REPLACE_POLL: Duration = Duration::from_millis(50);
+/// How long one question about the observer's build may wait.
+const STATUS_TIMEOUT: Duration = Duration::from_millis(500);
+
+/// What replacing an observer needs from the outside world; `Live` is the real one, the tests bring their own.
+pub(super) trait Observed {
+    /// The build the observer answering for this root reports: `None` when it did not answer (busy, gone, refused),
+    /// `Some(None)` when it answered without a build (older than build identity).
+    fn build(&self) -> Option<Option<String>>;
+    /// Asks it to stop; true when it acknowledged.
+    fn stop(&self) -> bool;
+    /// Nobody answers for the root any more and its ownership lock is free, so a new observer can start.
+    fn gone(&self) -> bool;
+    fn nap(&self, how_long: Duration);
+}
+
+/// Launches or joins through `launch`; when it joined an observer whose build is not `own` (it keeps running after a
+/// rebuild), that observer is stopped and a fresh one is launched, so the terminal never mirrors a stale one. At most one
+/// replacement per start: whatever the second launch answers stands (a refused stop, an observer that will not leave or one
+/// that did not answer about its build leaves the first answer, and the HUD keeps saying it is another version).
+pub(super) fn launch_current(root: &DataRoot, own: &str, launch: impl Fn(&DataRoot) -> LaunchResult, observed: &impl Observed) -> LaunchResult {
+    let first = launch(root);
+    // A launch that started the observer just now is this build; a failure has nothing to compare.
+    if first != LaunchResult::AlreadyRunning { return first; }
+    match observed.build() {
+        Some(build) if build.as_deref() != Some(own) => {}
+        _ => return first,
+    }
+    if !observed.stop() { return first; }
+    let mut waited = Duration::ZERO;
+    while !observed.gone() {
+        if waited >= REPLACE_WAIT { return first; }
+        observed.nap(REPLACE_POLL);
+        waited += REPLACE_POLL;
+    }
+    launch(root)
+}
+
+/// The observer of `root`, reached through its pipe and stopped through the audited `--observer-stop` path.
+pub(super) struct Live<'a> {
+    root: &'a DataRoot,
+    label: String,
+}
+
+impl<'a> Live<'a> {
+    pub(super) fn new(root: &'a DataRoot) -> Self {
+        Self { root, label: crate::observer::cli::label(root) }
+    }
+}
+
+impl Observed for Live<'_> {
+    fn build(&self) -> Option<Option<String>> {
+        // A busy pipe (another client holds its single instance) is retried once; anything else is "no answer".
+        for attempt in 0..2 {
+            match query(&self.label, Query::Status, STATUS_TIMEOUT) {
+                Ok(Response::Status { build, .. }) => return Some(build),
+                Err(TransportError::Busy) if attempt == 0 => self.nap(Duration::from_millis(100)),
+                _ => return None,
+            }
+        }
+        None
+    }
+
+    fn stop(&self) -> bool {
+        let root = DataRoot::new(self.root.as_path().to_path_buf()).ok();
+        let (code, _) = crate::observer::cli::stop_with(&[], || root, crate::observer::control::stop);
+        code == 0
+    }
+
+    fn gone(&self) -> bool {
+        let pipe_gone = matches!(query(&self.label, Query::Status, Duration::from_millis(100)), Err(TransportError::Unavailable));
+        // The same probe `launch` makes first: a free lock is taken and dropped at once.
+        pipe_gone && matches!(Ownership::try_acquire(self.root), Ok(Some(_)))
+    }
+
+    fn nap(&self, how_long: Duration) { std::thread::sleep(how_long); }
+}
 /// The real session for `root`: the real launcher.
 pub(super) fn start_real(root: &DataRoot) -> Session {
-    let mut session = start(root, startup::launch_real);
+    let mut session = start(root, |r| launch_current(r, BUILD_ID, startup::launch_real, &Live::new(r)));
     session.balance = Some(Balance::system());
     session
 }
