@@ -152,6 +152,7 @@ impl Terminals for PathTerminals {
     fn kill(&self, _: &str) -> Result<(), TermError> { Err(no_host()) }
     fn tail(&self, _: &str, _: usize) -> Result<Vec<String>, TermError> { Err(no_host()) }
     fn spawn(&self, _: &str, _: &str, _: &str) -> Result<String, TermError> { Err(no_host()) }
+    fn spawn_refusal(&self) -> Option<&'static str> { Some(NO_HOST) }
 }
 
 fn no_host() -> TermError { TermError::new("no_host", NO_HOST) }

@@ -307,3 +307,19 @@ fn with_no_digest_yet_the_tool_says_so_instead_of_inventing_activity() {
     assert!(!prompts[1].contains("cargo"), "{}", prompts[1]);
     assert!(prompts[1].contains("\"rows\":[]") || prompts[1].contains("rows"), "an empty page, stated:\n{}", prompts[1]);
 }
+
+#[test]
+fn start_agent_is_refused_when_proposed_with_the_real_reason_instead_of_failing_after_the_yes() {
+    let (_path, terminals) = path_with(&["claude.exe"]);
+    let f = fixture("start");
+    f.create_db();
+    let on = crate::persistence::AutonomySettings { enabled: true, auto_spawn: true, auto_message: true, ..Default::default() };
+    Memory::open(&f.db()).unwrap().set_settings(&on, 1).unwrap();
+    let call = format!(r#"{{"say":"","calls":[{{"tool":"start_agent","args":{{"program":"claude","folder":{},"task":"hola"}}}}]}}"#, serde_json::json!(f.dir.to_string_lossy()));
+    let chat = assemble_with(&f.db(), parts(), || f.providers(&[&call, r#"{"say":"No pude."}"#]), Arc::new(terminals)).ok().unwrap();
+    let out = chat.backend.aether.say("inicia claude en esa carpeta").unwrap();
+    let tools: Vec<(bool, String)> = chat.events.try_iter().filter_map(|e| match e { AetherEvent::Tool { ok, summary, .. } => Some((ok, summary)), _ => None }).collect();
+    assert!(tools.iter().any(|(ok, why)| !ok && why.contains("no aloja agentes")), "{tools:?}");
+    assert!(!out.reply.contains("¿Lo hago?"), "no question is asked about something that cannot run: {}", out.reply);
+    assert!(f.prompts.lock().unwrap().iter().skip(1).any(|p| p.contains("no aloja agentes")), "the model is told why, to say it to the user");
+}

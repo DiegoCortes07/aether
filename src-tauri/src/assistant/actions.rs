@@ -42,6 +42,9 @@ pub trait Terminals: Send + Sync {
     fn tail(&self, id: &str, lines: usize) -> Result<Vec<String>, TermError>;
     /// Starts an allowlisted program in `cwd` and returns the new terminal's id.
     fn spawn(&self, program: &str, cwd: &str, title: &str) -> Result<String, TermError>;
+    /// Why this host cannot start programs at all, when it cannot: a proposal to start one is refused with these words
+    /// instead of being offered and failing after the user said yes. The default is a host that can.
+    fn spawn_refusal(&self) -> Option<&'static str> { None }
 }
 
 /// What the model may ask for. Unknown fields are refused.
@@ -315,6 +318,7 @@ impl Registry {
                 }
             }
             ACTION_SPAWN => {
+                if let Some(why) = term.spawn_refusal() { return Err(invalid(why)); }
                 let programs = term.programs().map_err(|_| invalid("No se pudo consultar los programas disponibles"))?;
                 let program = programs.iter().find(|p| p.id == raw.payload.trim() && spawnable(p))
                     .ok_or_else(|| invalid("Ese programa no está disponible para iniciarse desde una acción"))?;
