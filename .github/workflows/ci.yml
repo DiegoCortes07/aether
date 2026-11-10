@@ -27,14 +27,19 @@ jobs:
 
       - run: npm ci
 
-      - name: npm test
-        run: npm test
-
       - uses: dtolnay/rust-toolchain@stable
 
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: src-tauri -> target
 
+      # The Rust suite runs first because it produces a fixture the JS suite reads:
+      # `src-tauri/tests/native_activity.rs` writes `.tmp/native-activity/events.json`,
+      # which `ui/native-activity.test.cjs` requires. Run the other way round, that test
+      # fails with ENOENT on a clean checkout (it only passed locally because the file
+      # was already there from an earlier `cargo test`).
       - name: cargo test
         run: cargo test --manifest-path src-tauri/Cargo.toml
+
+      - name: npm test
+        run: npm test
