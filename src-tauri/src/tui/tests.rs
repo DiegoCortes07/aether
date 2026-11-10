@@ -603,6 +603,20 @@ mod board_tests {
         assert_eq!(selected.len(), 1, "{text}");
     }
 
+    #[test]
+    fn the_selected_session_is_the_full_id_of_the_row_and_a_project_header_is_none() {
+        assert_eq!(Board::default().selected_session(), None, "nothing mirrored yet");
+        let mut board = Board::default();
+        board.sync(Some(feed(two_sessions(), 3, Coverage::Live)), NOW);
+        let first = board.selected_session().expect("the first session is selected").to_owned();
+        assert!(["alpha", "beta"].contains(&first.as_str()), "the row's own session id, not its short tag: {first}");
+        board.act(&Action::Move(keys::Dir::Up), NOW);
+        assert!(board.selection.selected_is_header(), "moved onto the project header");
+        assert_eq!(board.selected_session(), None, "a header is not a session");
+        board.act(&Action::Move(keys::Dir::Down), NOW);
+        assert_eq!(board.selected_session(), Some(first.as_str()));
+    }
+
     // ---------- S20: the project tree on the board ----------
 
     fn lines_of(board: &Board) -> Vec<String> {

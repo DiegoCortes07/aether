@@ -44,13 +44,14 @@ const STATE_IDLE: &str = "reposo";
 /// What the panel needs from AETHER; `aether::Aether` is the real one.
 pub(in crate::tui) trait Engine: Send + Sync + 'static {
     /// One whole turn; the error is the text to show.
-    fn say(&self, text: &str) -> Result<(), String>;
+    /// `session` is the Radar row the user has selected (full id), given to the model as context, never as a command.
+    fn say(&self, text: &str, session: Option<&str>) -> Result<(), String>;
     fn cancel(&self);
 }
 
 impl Engine for aether::Aether {
-    fn say(&self, text: &str) -> Result<(), String> {
-        aether::Aether::say(self, text).map(drop).map_err(|e| e.message)
+    fn say(&self, text: &str, session: Option<&str>) -> Result<(), String> {
+        aether::Aether::say_scoped(self, text, false, session).map(drop).map_err(|e| e.message)
     }
     fn cancel(&self) {
         let _ = self.cancel_turn();
@@ -205,6 +206,11 @@ impl Panel {
 
     /// Enter on a plain line (commands never get here). Starts the background turn unless one runs.
     pub(in crate::tui) fn submit(&mut self, text: &str) -> Submit {
+        self.submit_scoped(text, None)
+    }
+
+    /// `submit` with the Radar row the user has selected, so AETHER answers "esta sesión" about the right one.
+    pub(in crate::tui) fn submit_scoped(&mut self, text: &str, session: Option<&str>) -> Submit {
         let Some(engine) = self.engine.clone() else {
             return Submit::Unavailable;
         };
@@ -217,9 +223,9 @@ impl Panel {
             return Submit::Busy;
         }
         let (tx, done) = channel();
-        let said = text.to_owned();
+        let (said, scope) = (text.to_owned(), session.map(str::to_owned));
         let handle = match thread::Builder::new().name("aether-turn".into()).spawn(move || {
-            let _ = tx.send(engine.say(&said));
+            let _ = tx.send(engine.say(&said, scope.as_deref()));
         }) {
             Ok(handle) => handle,
             Err(_) => {

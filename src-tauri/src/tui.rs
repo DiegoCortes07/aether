@@ -281,6 +281,11 @@ impl Board {
         self.key.as_ref()
     }
 
+    /// The session the user has selected in the radar (a project header is not one), for AETHER to treat as "esta sesión".
+    fn selected_session(&self) -> Option<&str> {
+        self.selection.selected().filter(|_| !self.selection.selected_is_header())
+    }
+
     fn content(&self) -> Option<&Content> {
         self.content.as_ref()
     }
@@ -522,7 +527,7 @@ where
         }
         // Plain text goes to AETHER; a refused line (turn running, no chat) stays in the input as a draft.
         if let (Action::Submit(text), Some(panel)) = (&action, panel.as_mut()) {
-            if matches!(panel.submit(text), Submit::Busy | Submit::Unavailable) {
+            if matches!(panel.submit_scoped(text, board.selected_session()), Submit::Busy | Submit::Unavailable) {
                 state.input = text.clone();
                 state.cursor = state.input.len();
             }

@@ -33,7 +33,7 @@ const MIN: u64 = 60_000;
 struct Sample;
 
 impl super::chat::Engine for Sample {
-    fn say(&self, _: &str) -> Result<(), String> {
+    fn say(&self, _: &str, _: Option<&str>) -> Result<(), String> {
         Ok(())
     }
     fn cancel(&self) {}

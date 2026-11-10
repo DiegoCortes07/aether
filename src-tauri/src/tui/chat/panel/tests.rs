@@ -20,6 +20,8 @@ use std::time::Instant;
 /// An engine that records what it is told and holds every turn until the test releases it.
 struct Fake {
     said: Mutex<Vec<String>>,
+    /// The Radar row each turn was said under.
+    scopes: Mutex<Vec<Option<String>>>,
     cancels: AtomicUsize,
     gate: Mutex<Receiver<Result<(), String>>>,
     release: Sender<Result<(), String>>,
@@ -28,7 +30,8 @@ struct Fake {
 }
 
 impl Engine for Fake {
-    fn say(&self, text: &str) -> Result<(), String> {
+    fn say(&self, text: &str, session: Option<&str>) -> Result<(), String> {
+        self.scopes.lock().unwrap().push(session.map(str::to_owned));
         self.said.lock().unwrap().push(text.to_owned());
         self.gate.lock().unwrap().recv().unwrap_or(Ok(()))
     }
@@ -46,7 +49,7 @@ fn turn(role: &str, text: &str) -> AetherTurn {
 
 fn fixture(history: Vec<AetherTurn>, cancel_ends_turn: bool) -> (Arc<Fake>, Sender<AetherEvent>, Panel) {
     let (release, gate) = channel();
-    let fake = Arc::new(Fake { said: Mutex::default(), cancels: AtomicUsize::new(0), gate: Mutex::new(gate), release, cancel_ends_turn });
+    let fake = Arc::new(Fake { said: Mutex::default(), scopes: Mutex::default(), cancels: AtomicUsize::new(0), gate: Mutex::new(gate), release, cancel_ends_turn });
     let (tx, rx) = channel();
     // The chat opens empty; `history` is what a test wants on screen from the start.
     let panel = Panel::new(fake.clone(), rx).seeded(&history);
@@ -70,7 +73,7 @@ fn texts(panel: &Panel) -> Vec<String> {
 fn a_new_chat_is_empty_and_says_so_with_one_quiet_line() {
     // S27: «cada vez que abra la sesión de aether, el chat se encuentre vacio».
     let (release, gate) = channel();
-    let fake = Arc::new(Fake { said: Mutex::default(), cancels: AtomicUsize::new(0), gate: Mutex::new(gate), release, cancel_ends_turn: false });
+    let fake = Arc::new(Fake { said: Mutex::default(), scopes: Mutex::default(), cancels: AtomicUsize::new(0), gate: Mutex::new(gate), release, cancel_ends_turn: false });
     let (_tx, rx) = channel();
     let panel = Panel::new(fake, rx);
     assert_eq!(panel.log().entries().count(), 0);
@@ -588,4 +591,28 @@ fn json_remnants_in_history_are_not_drawn() {
     let all = all_text(100, 30, &panel);
     assert!(all.contains("Faltan tres.") && all.contains("Sigue la T18."), "{all}");
     assert!(!all.contains('{') && !all.contains('}') && !all.contains("say"), "{all}");
+}
+
+#[test]
+fn the_selected_radar_session_travels_with_the_turn_and_a_plain_submit_carries_none() {
+    let (fake, _, mut panel) = fixture(vec![], false);
+    assert_eq!(panel.submit_scoped("¿qué hizo?", Some("0198a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b")), Submit::Sent);
+    fake.release.send(Ok(())).unwrap();
+    wait_idle(&mut panel);
+    assert_eq!(panel.submit("hola"), Submit::Sent);
+    fake.release.send(Ok(())).unwrap();
+    wait_idle(&mut panel);
+    assert_eq!(*fake.scopes.lock().unwrap(), [Some("0198a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b".to_owned()), None]);
+    assert_eq!(*fake.said.lock().unwrap(), ["¿qué hizo?", "hola"]);
+}
+
+#[test]
+fn a_refused_scoped_submit_never_reaches_the_engine() {
+    let (fake, _, mut panel) = fixture(vec![], false);
+    assert_eq!(panel.submit_scoped("uno", Some("s-1")), Submit::Sent);
+    assert_eq!(panel.submit_scoped("dos", Some("s-2")), Submit::Busy);
+    assert_eq!(panel.submit_scoped("   ", Some("s-2")), Submit::Empty);
+    fake.release.send(Ok(())).unwrap();
+    wait_idle(&mut panel);
+    assert_eq!(*fake.scopes.lock().unwrap(), [Some("s-1".to_owned())]);
 }
