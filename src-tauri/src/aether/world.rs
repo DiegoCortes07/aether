@@ -157,6 +157,7 @@ fn session_tree(events: &[AgentEvent], now: u64) -> String {
         let t = trace(&own);
         let state = if t.open.is_empty() && r.state == "running-tool" { "working" } else { r.state };
         let who = assistant::short_session(&r.id);
+        let tag = format!("{who} [id: {}]", line(&r.id, 120));
         let agent = format!("{}/{}", line(&r.agent, 20), line(r.source.as_deref().unwrap_or("native"), 24));
         let project = r.project.as_deref().map(|p| line(assistant::base_name(p), 40)).unwrap_or_else(|| "project unknown".into());
         let model = r.model.as_deref().map(|m| line(m, 40)).unwrap_or_else(|| "model unknown".into());
@@ -178,8 +179,8 @@ fn session_tree(events: &[AgentEvent], now: u64) -> String {
             }
         }).collect();
         nodes.insert(r.id.clone(), Node {
-            head: format!("{who}{role} {agent} · {project} · {model} · {state} · started {} · last {}", fmt_utc(r.first_ts), fmt_utc(r.last_ts)),
-            compact_head: format!("{who}{role} {agent} · {project} · {state} · last {}", fmt_utc(r.last_ts)),
+            head: format!("{tag}{role} {agent} · {project} · {model} · {state} · started {} · last {}", fmt_utc(r.first_ts), fmt_utc(r.last_ts)),
+            compact_head: format!("{tag}{role} {agent} · {project} · {state} · last {}", fmt_utc(r.last_ts)),
             live: live_at(r.last_ts, r.ended), trace: t, children,
         });
     }
@@ -195,7 +196,7 @@ fn session_tree(events: &[AgentEvent], now: u64) -> String {
     roots.sort_by_key(|n| !n.any_live()); // stable: newest first inside each group
     let total: usize = roots.iter().map(Node::count).sum();
     let live_count = rows.iter().filter(|r| live_at(r.last_ts, r.ended)).count();
-    let mut out = format!("Session tree ({live_count} live of {total} seen; subagents nested under their caller)\n");
+    let mut out = format!("Session tree ({live_count} live of {total} seen; subagents nested under their caller; pass the full [id: …] as sessionId to session_read)\n");
     let budget = TREE_CHARS.saturating_sub(out.chars().count() + 100);
     let render = |n: &Node, level: &Level| { let mut s = String::new(); n.render(&mut s, 0, level, n.any_live()); s };
     for level in &LEVELS {

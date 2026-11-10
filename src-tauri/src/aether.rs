@@ -606,13 +606,45 @@ impl Aether {
     #[cfg(test)]
     fn session_tool(&self, call: &Call) -> Result<String, String> { self.session_tool_budget(call, 12_000) }
 
+    /// The source a session tool asked for; `gentle-shell` is the label World shows for Gentle Shell sessions, which live in the Pi store.
+    fn asked_source(call: &Call) -> Result<&str, String> {
+        match call.args.get("source") {
+            None | Some(serde_json::Value::Null) => Ok("pi"),
+            Some(serde_json::Value::String(s)) => Ok(if s == "gentle-shell" { "pi" } else { s.as_str() }),
+            _ => Err("invalid source".into()),
+        }
+    }
+
+    /// A read that finds nothing in the store the model named tries the others: the model often guesses the
+    /// source from the agent's name (a Codex model inside Gentle Shell is still a Pi session). The first hit
+    /// wins and says where it came from; any other failure is the original error. OpenCode ids are not portable.
     fn session_tool_budget(&self, call: &Call, budget: usize) -> Result<String, String> {
+        let first = self.session_tool_in_source(call, budget);
+        if call.tool != "session_read" { return first; }
+        let unavailable = |s: &str| serde_json::from_str::<serde_json::Value>(s).is_ok_and(|v| v["state"] == "unavailable");
+        match &first { Err(e) if e == "session not found" => {}, Ok(s) if unavailable(s) => {}, _ => return first }
+        let Ok(asked) = Self::asked_source(call) else { return first };
+        if asked == "opencode" || !call.args.is_object() { return first; }
+        for other in ["pi", "claude", "codex", "agy"].into_iter().filter(|s| *s != asked) {
+            let mut args = call.args.clone();
+            args["source"] = serde_json::json!(other);
+            let Ok(found) = self.session_tool_in_source(&Call { tool: call.tool.clone(), args }, budget) else { continue };
+            if unavailable(&found) { continue; }
+            let mut value: serde_json::Value = serde_json::from_str(&found).unwrap_or_default();
+            if let Some(object) = value.as_object_mut() {
+                object.insert("foundIn".into(), serde_json::json!(other));
+                object.insert("note".into(), serde_json::json!(format!("not in the {asked} store; this is the {other} one")));
+                let annotated = value.to_string();
+                if block(&annotated, "tool_results").len() <= budget { return Ok(annotated); }
+            }
+            return Ok(found);
+        }
+        first
+    }
+
+    fn session_tool_in_source(&self, call: &Call, budget: usize) -> Result<String, String> {
         if call.tool == "source_coverage" { return self.coverage_tool(budget); }
-        let source=match call.args.get("source") {
-            None | Some(serde_json::Value::Null)=>"pi",Some(serde_json::Value::String(s))=>s.as_str(),_=>return Err("invalid source".into()),
-        };
-        // `gentle-shell` is the source label World shows for Gentle Shell sessions; they live in the Pi store.
-        let source = if source == "gentle-shell" { "pi" } else { source };
+        let source = Self::asked_source(call)?;
         if source!="pi" { return self.retained_tool_budget(call,source,budget); }
         let store = self.transcript_store();
         if call.tool == "session_list" {

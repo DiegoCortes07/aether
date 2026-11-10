@@ -2542,3 +2542,49 @@ fn retained_native_sessions_are_read_by_the_short_tag_world_prints() {
     let short = Call { tool: "session_read".into(), args: serde_json::json!({"source": "claude", "sessionId": "beef"}) };
     assert!(r.aether.session_tool(&short).is_err(), "four characters are not a reference");
 }
+
+#[test]
+fn the_session_tree_hands_the_model_each_full_session_id() {
+    let r = rig(&[r#"{"say":"ok"}"#], none());
+    let world = r.aether.world();
+    assert!(world.contains("[id: radar-1]"), "the full id sits next to the short tag: {world}");
+    assert!(world.contains("sessionId"), "and the tree says what to do with it");
+}
+
+fn read_call(source: &str, id: &str) -> Call { Call { tool: "session_read".into(), args: serde_json::json!({"source": source, "sessionId": id}) } }
+
+#[test]
+fn a_read_that_misses_in_the_named_store_finds_the_session_in_the_other_one() {
+    let r = rig(&[r#"{"say":"ok"}"#], none());
+    // A Gentle Shell session (Pi store) that a Codex model labels `codex`.
+    let pi_id = "0198a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b";
+    std::fs::write(r.folder.join("pi-one.jsonl"), format!("{}\n{}\n", serde_json::json!({"type":"session","id":pi_id}), serde_json::json!({"type":"message","id":"m","message":{"role":"user","content":"pi store text"}}))).unwrap();
+    for asked in ["codex", "claude", "agy"] {
+        let page: serde_json::Value = serde_json::from_str(&r.aether.session_tool(&read_call(asked, pi_id)).unwrap()).unwrap();
+        assert!(page["content"].as_str().unwrap().contains("pi store text"), "{asked}");
+        assert_eq!(page["foundIn"], "pi");
+    }
+    // And the other way round: a native session asked for under the Pi default.
+    retained_fixture(&r, "claude", false, "claude store text");
+    let page: serde_json::Value = serde_json::from_str(&r.aether.session_tool(&Call { tool: "session_read".into(), args: serde_json::json!({"sessionId": "native-root"}) }).unwrap()).unwrap();
+    assert!(page["content"].as_str().unwrap().contains("claude store text"));
+    assert_eq!(page["foundIn"], "claude");
+    // With the short tag as well.
+    let page: serde_json::Value = serde_json::from_str(&r.aether.session_tool(&read_call("gentle-shell", "ive-root")).unwrap()).unwrap();
+    assert_eq!(page["foundIn"], "claude");
+}
+
+#[test]
+fn a_session_in_the_named_store_is_not_annotated_and_a_missing_one_keeps_its_error() {
+    let r = rig(&[r#"{"say":"ok"}"#], none());
+    retained_fixture(&r, "claude", false, "claude store text");
+    let page: serde_json::Value = serde_json::from_str(&r.aether.session_tool(&read_call("claude", "native-root")).unwrap()).unwrap();
+    assert!(page.get("foundIn").is_none() && page.get("note").is_none(), "no detour, no annotation");
+    assert_eq!(r.aether.session_tool(&read_call("claude", "no-such-session-anywhere")).unwrap_err(), "session not found");
+    let none_there: serde_json::Value = serde_json::from_str(&r.aether.session_tool(&read_call("codex", "no-such-session-anywhere")).unwrap()).unwrap();
+    assert_eq!(none_there["state"], "unavailable", "a store that is not there still says so");
+    let oc: serde_json::Value = serde_json::from_str(&r.aether.session_tool(&read_call("opencode", "native-root")).unwrap()).unwrap();
+    assert!(oc["state"] == "unavailable" && oc.get("foundIn").is_none(), "OpenCode ids are not portable: no detour");
+    let bad = Call { tool: "session_read".into(), args: serde_json::json!({"source": "claude", "sessionId": "native-root", "cursor": {"bogus": 1}}) };
+    assert!(r.aether.session_tool(&bad).is_err(), "other errors stay as they are");
+}
