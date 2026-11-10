@@ -179,9 +179,11 @@ fn session_tree(events: &[AgentEvent], now: u64) -> String {
             let kind = line(aev.iter().find_map(|e| e.actor.as_deref()).unwrap_or("subagent"), 30);
             let live = live_at(at.last_ts, at.ended);
             let st = if live { "working" } else { "ended" };
+            // The whole actor id: `session_read` matches `actorId` exactly, so a cut one reads nothing.
+            let shown = id_text(id).map_or_else(|| line(id, 12), str::to_owned);
             Node {
-                head: format!("{kind} {} (Claude subagent of {who}) · {st} · last {}", line(id, 12), fmt_utc(at.last_ts)),
-                compact_head: format!("{kind} {} (Claude subagent of {who}) · {st}", line(id, 12)),
+                head: format!("{kind} {} (Claude subagent of {who}) · {st} · last {}", shown, fmt_utc(at.last_ts)),
+                compact_head: format!("{kind} {} (Claude subagent of {who}) · {st}", shown),
                 live, trace: at, children: vec![],
             }
         }).collect();

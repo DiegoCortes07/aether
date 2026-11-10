@@ -2650,3 +2650,15 @@ fn a_forged_session_id_cannot_smuggle_text_into_the_world() {
     assert!(!world.contains(&"x".repeat(121)), "an oversized id is left out whole");
     assert!(world.contains("[id: radar-1]"), "ordinary ids still show");
 }
+
+#[test]
+fn a_claude_subagent_shows_its_whole_actor_id_so_session_read_can_use_it() {
+    let actor = "a3f1c2d4e5b6a7890";
+    let r = rig_events(Arc::new(Seq { replies: Mutex::new(vec![r#"{"say":"ok"}"#.to_string()].into_iter().collect()), prompts: Mutex::new(vec![]) }) as Arc<dyn Provider>,
+        Arc::new(Seq { replies: Mutex::new(vec![].into_iter().collect()), prompts: Mutex::new(vec![]) }), none(), move |store, _| {
+            let mut e = AgentEvent::new(Agent::Claude, "radar-1", crate::collector::now_ms(), Kind::ToolStart);
+            e.actor_id = Some(actor.into());
+            store.push(e);
+        });
+    assert!(r.aether.world().contains(&format!(" {actor} (Claude subagent of")), "{}", r.aether.world());
+}
