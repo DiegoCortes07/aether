@@ -4,13 +4,14 @@
 //! typed agent store saves bounded, masked tool facts, not conversation bodies or complete logs.
 //! AETHER's own conversation is stored separately in `aether_turns` until cleared.
 //! Live observation is best effort: a database failure must never stop the event path, so `observe`
-//! swallows its own failures; explicit store operations return fixed errors.
+//! swallows its own failures (counted by `write_failures`, kept pending and retried); explicit store operations return fixed errors.
 use crate::assistant::{classify_file_tool, clean, fmt_utc, norm, short_session, split_detail_path, INFERENCE_MARKER};
 use crate::model::{AgentEvent, Kind, Status};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 
 pub mod agent_digest;
@@ -79,6 +80,15 @@ CREATE TABLE IF NOT EXISTS aether_turns (
   role TEXT NOT NULL,
   text TEXT NOT NULL
 );
+-- Conversations other than the desktop's (the terminal client keeps tui). Additive: aether_turns is not altered.
+CREATE TABLE IF NOT EXISTS aether_conversation_turns (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  conversation TEXT NOT NULL,
+  ts INTEGER NOT NULL,
+  role TEXT NOT NULL,
+  text TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS aether_conversation_turns_by_conversation ON aether_conversation_turns(conversation, id);
 CREATE TABLE IF NOT EXISTS aether_roots (
   path TEXT PRIMARY KEY,
   added_at INTEGER NOT NULL
@@ -184,8 +194,8 @@ pub struct SessionRecord {
 }
 
 /// What Jarvis may do on its own. Everything is off until the user turns it on, and `enabled` is the
-/// Which model AETHER thinks with: "auto" (DeepSeek when its key is saved, else AGY), "deepseek" or "agy"; and whether it
-/// may fall back to the other one when the chosen one fails. Not part of the autonomy switches: it does not let AETHER
+/// Which engine AETHER uses: "auto" (ready DeepSeek, else AGY), "claude", "openai", "deepseek" or "agy";
+/// and whether it may make one fallback attempt. Claude/OpenAI are saved choices, not enabled providers. Not part of the autonomy switches: it does not let AETHER
 /// do anything new, it only chooses who answers.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
@@ -199,7 +209,7 @@ impl Default for EngineSettings {
 }
 
 impl EngineSettings {
-    pub fn is_valid(&self) -> bool { matches!(self.engine.as_str(), "auto" | "deepseek" | "agy") }
+    pub fn is_valid(&self) -> bool { matches!(self.engine.as_str(), "auto" | "claude" | "openai" | "deepseek" | "agy") }
 }
 
 /// Whether AETHER stays resident in the background: closing the window hides it to the tray instead of quitting
@@ -300,6 +310,9 @@ struct Acc {
 pub struct Memory {
     conn: Mutex<Connection>,
     acc: Mutex<HashMap<String, Acc>>,
+    /// Session writes that failed (status, closed_at, ts), retried at the next flush point; at most one per tracked session.
+    pending: Mutex<HashMap<String, (&'static str, Option<u64>, u64)>>,
+    failures: AtomicU64,
 }
 
 fn agent_name(e: &AgentEvent) -> String {
@@ -329,6 +342,9 @@ impl Memory {
         Self::with(Connection::open(path).map_err(|e| e.to_string())?)
     }
 
+    /// How many session writes failed since opening (busy beyond the timeout or any database error). Monotonic.
+    pub fn write_failures(&self) -> u64 { self.failures.load(Ordering::Relaxed) }
+
     pub fn open_in_memory() -> Result<Self, String> {
         Self::with(Connection::open_in_memory().map_err(|e| e.to_string())?)
     }
@@ -337,12 +353,12 @@ impl Memory {
         // Deleted rows are overwritten, so "clear" really removes what was stored.
         conn.execute_batch("PRAGMA secure_delete = ON; PRAGMA busy_timeout = 2000;").map_err(|e| e.to_string())?;
         conn.execute_batch(SCHEMA).map_err(|e| e.to_string())?;
-        Ok(Self { conn: Mutex::new(conn), acc: Mutex::new(HashMap::new()) })
+        Ok(Self { conn: Mutex::new(conn), acc: Mutex::new(HashMap::new()), pending: Mutex::new(HashMap::new()), failures: AtomicU64::new(0) })
     }
 
     /// Feeds one live event. Cheap until a turn or a session ends, which writes that session's record.
     pub fn observe(&self, e: &AgentEvent) {
-        let flush = {
+        let jobs: Vec<(String, Acc, &'static str, Option<u64>, u64)> = {
             let mut map = self.acc.lock().unwrap();
             if !map.contains_key(&e.session_id) && map.len() >= MAX_TRACKED {
                 if let Some(oldest) = map.iter().min_by_key(|(_, a)| a.last).map(|(k, _)| k.clone()) { map.remove(&oldest); }
@@ -377,18 +393,34 @@ impl Memory {
                 Kind::SessionEnd => Some(("closed", Some(e.ts))),
                 _ => None,
             };
-            closing
-                .filter(|_| !acc.inference)
-                .map(|(status, closed)| (e.session_id.clone(), acc.clone(), status, closed, e.ts))
+            let due = closing.filter(|_| !acc.inference).map(|(status, closed)| (e.session_id.clone(), status, closed, e.ts));
+            // Evicted sessions can no longer be rebuilt, so their pending write goes with them (the documented limit).
+            let mut pending = self.pending.lock().unwrap();
+            pending.retain(|id, _| map.contains_key(id));
+            match due {
+                Some((id, status, closed, ts)) => {
+                    pending.insert(id.clone(), (status, closed, ts));
+                    // Every flush point also retries what earlier flushes could not write, this session first.
+                    let mut jobs: Vec<_> = pending.iter().filter(|(p, _)| **p != id).filter_map(|(id, &(status, closed, ts))| map.get(id).map(|a| (id.clone(), a.clone(), status, closed, ts))).collect();
+                    jobs.insert(0, (id.clone(), map[&id].clone(), status, closed, ts));
+                    jobs
+                }
+                None => Vec::new(),
+            }
         };
-        if let Some((id, acc, status, closed, ts)) = flush {
-            let _ = self.flush(&id, &acc, status, closed, ts);
+        for (id, acc, status, closed, ts) in jobs {
+            match self.flush(&id, &acc, status, closed, ts) {
+                Ok(()) => { self.pending.lock().unwrap().remove(&id); }
+                // The lock is held by someone else: the rest would wait out the timeout too, so stop here.
+                Err(_) => { self.failures.fetch_add(1, Ordering::Relaxed); break; }
+            }
         }
     }
 
     fn flush(&self, id: &str, acc: &Acc, status: &str, closed_at: Option<u64>, now: u64) -> rusqlite::Result<()> {
         let mut conn = self.conn.lock().unwrap();
-        let tx = conn.transaction()?;
+        // IMMEDIATE: the busy handler only runs when the write lock is taken up front, not on a read-to-write upgrade.
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let old: Option<SessionRecord> = tx.query_row(
             "SELECT parent_session_id, agent, source, project, model, turn_count, touched_files, status, started_at, closed_at FROM session_records WHERE session_id = ?1",
             [id],
@@ -626,6 +658,30 @@ impl Memory {
         conn.execute_batch("DELETE FROM aether_turns; VACUUM;").map_err(|e| e.to_string())
     }
 
+    /// Same as `aether_add_turn` for a named conversation (never the desktop's). Two single statements, each its own
+    /// implicit transaction: no read-then-write inside a deferred transaction, so no upgrade to SQLITE_BUSY.
+    pub fn conversation_add_turn(&self, conversation: &str, role: &str, text: &str, ts: u64) -> Result<(), String> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute("INSERT INTO aether_conversation_turns (conversation, ts, role, text) VALUES (?1, ?2, ?3, ?4)", params![conversation, ts as i64, role, text]).map_err(|e| e.to_string())?;
+        // Only the latest lines of this conversation are kept (ids are shared by all conversations, so count per key).
+        conn.execute("DELETE FROM aether_conversation_turns WHERE conversation = ?1 AND id NOT IN (SELECT id FROM aether_conversation_turns WHERE conversation = ?1 ORDER BY id DESC LIMIT 500)", [conversation]).map(|_| ()).map_err(|e| e.to_string())
+    }
+
+    /// The last `n` lines of a named conversation, oldest first.
+    pub fn conversation_turns(&self, conversation: &str, n: usize) -> Vec<AetherTurn> {
+        let conn = self.conn.lock().unwrap();
+        let Ok(mut stmt) = conn.prepare("SELECT id, ts, role, text FROM (SELECT id, ts, role, text FROM aether_conversation_turns WHERE conversation = ?1 ORDER BY id DESC LIMIT ?2) ORDER BY id ASC") else { return vec![] };
+        stmt.query_map(params![conversation, n as i64], |r| Ok(AetherTurn { id: r.get(0)?, ts: r.get::<_, i64>(1)? as u64, role: r.get(2)?, text: r.get(3)? }))
+            .map(|rows| rows.flatten().collect()).unwrap_or_default()
+    }
+
+    /// Clears one conversation only. No VACUUM: it would rewrite a database other processes share, and
+    /// `secure_delete` already overwrites the deleted rows.
+    pub fn conversation_clear_turns(&self, conversation: &str) -> Result<(), String> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute("DELETE FROM aether_conversation_turns WHERE conversation = ?1", [conversation]).map(|_| ()).map_err(|e| e.to_string())
+    }
+
     /// Folders where AETHER may create things without asking again, oldest first.
     pub fn aether_roots(&self) -> Vec<String> {
         let conn = self.conn.lock().unwrap();
@@ -645,12 +701,12 @@ impl Memory {
         tx.commit().map_err(|e| e.to_string())
     }
 
-    /// Wipes derived tool evidence, project/session memory, AETHER turns and live counters.
+    /// Wipes derived tool evidence, project/session memory, AETHER turns (the desktop's and every named conversation) and live counters.
     /// The audit log of supervised actions is a record of what the user authorized: it is never wiped here.
     pub fn clear(&self) -> Result<(), String> {
         self.acc.lock().unwrap().clear();
         let conn = self.conn.lock().unwrap();
-        conn.execute_batch("DELETE FROM project_memory; DELETE FROM session_records; DELETE FROM aether_turns; DELETE FROM agent_digest; DELETE FROM agent_feed_cursor; DELETE FROM decision_ledger; DELETE FROM verify_receipts; VACUUM;").map_err(|e| e.to_string())
+        conn.execute_batch("DELETE FROM project_memory; DELETE FROM session_records; DELETE FROM aether_turns; DELETE FROM aether_conversation_turns; DELETE FROM agent_digest; DELETE FROM agent_feed_cursor; DELETE FROM decision_ledger; DELETE FROM verify_receipts; VACUUM;").map_err(|e| e.to_string())
     }
 }
 
@@ -736,6 +792,8 @@ fn refresh_project(tx: &rusqlite::Transaction, project: &str, rec: &SessionRecor
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod engine_tests;
 
 /// Scoped forget: only the derived project summary row may go. Kept beside the code it guards because the
 /// rest of the memory tests live in `tests.rs`.

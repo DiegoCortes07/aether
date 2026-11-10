@@ -1,0 +1,180 @@
+use super::*;
+
+#[test]
+fn every_agent_key_has_its_exact_icon_and_brand_colour() {
+    let table: [(&str, &str, Color); 11] = [
+        ("gentle-shell", "🌹", Color::Rgb(255, 46, 136)),
+        ("claude", "✻", Color::Rgb(244, 140, 95)),
+        ("agy", "✦", Color::Rgb(188, 150, 255)),
+        ("gemini", "✦", Color::Rgb(188, 150, 255)),
+        ("codex", "⬡", Color::Rgb(66, 214, 166)),
+        ("openai", "⬡", Color::Rgb(66, 214, 166)),
+        ("deepseek", "🐋", Color::Rgb(77, 107, 254)),
+        ("opencode", "⚡", Color::Rgb(122, 166, 255)),
+        ("", "🤖", Color::Cyan),
+        ("something-new", "🤖", Color::Cyan),
+        ("Claude", "🤖", Color::Cyan),
+    ];
+    for (key, icon, color) in table {
+        assert_eq!(identity(key), Identity { icon, color }, "{key:?}");
+    }
+}
+
+#[test]
+fn the_identity_of_a_session_is_its_source_when_gentle_shell_else_its_agent() {
+    // ui/app.js identityHue (:295): source gentle-shell wins over the agent hue; any other source keeps the agent.
+    assert_eq!(identity_of("claude", Some("gentle-shell")).icon, "🌹");
+    assert_eq!(identity_of("claude", None).icon, "✻");
+    assert_eq!(identity_of("agy", Some("Antigravity CLI")).icon, "✦");
+    assert_eq!(identity_of("deepseek", Some("other")).icon, "🐋");
+    assert_eq!(identity_of("", None).icon, "🤖");
+    assert_eq!(display_name("claude", Some("gentle-shell")), "gentle-shell");
+    assert_eq!(display_name("codex", None), "codex");
+}
+
+#[test]
+fn every_state_has_its_glyph_and_semantic_colour() {
+    // S26: «● trabajando» with an emerald glyph, «⚙ herramienta» in bright cyan; amber waits, ruby fails, rest is muted.
+    assert_eq!(state_glyph("working"), ("●", EMERALD));
+    assert_eq!(state_glyph("running-tool"), ("⚙", CYAN));
+    assert_eq!(state_glyph("waiting-permission"), ("⏳", AMBER));
+    assert_eq!(state_glyph("error"), ("✕", RUBY));
+    assert_eq!(state_glyph("idle"), ("○", MUTED));
+    assert_eq!(state_glyph("ended"), ("○", MUTED));
+    assert_eq!(state_glyph("whatever"), ("○", MUTED));
+}
+
+#[test]
+fn the_palette_is_the_one_s26_names() {
+    assert_eq!([CANVAS, SURFACE], [Color::Rgb(10, 12, 22), Color::Rgb(14, 16, 30)]);
+    assert_eq!([BORDER, FOCUS, CYAN], [Color::Rgb(48, 54, 74), Color::Rgb(188, 150, 255), Color::Rgb(100, 220, 255)]);
+    assert_eq!([EMERALD, AMBER, RUBY, LAVENDER], [Color::Rgb(52, 211, 153), Color::Rgb(251, 191, 36), Color::Rgb(248, 113, 113), Color::Rgb(196, 167, 255)]);
+    assert_eq!([TEXT, MUTED], [Color::Rgb(235, 238, 250), Color::Rgb(115, 125, 155)]);
+    assert_eq!([SELECTED_BG, USER_BG], [Color::Rgb(26, 32, 54), Color::Rgb(22, 28, 52)]);
+}
+
+/// WCAG 2.x relative luminance of an `Rgb` colour.
+fn luminance(color: Color) -> f64 {
+    let Color::Rgb(r, g, b) = color else { panic!("{color:?} is not an Rgb colour") };
+    let channel = |c: u8| {
+        let c = f64::from(c) / 255.0;
+        if c <= 0.03928 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) }
+    };
+    0.2126 * channel(r) + 0.7152 * channel(g) + 0.0722 * channel(b)
+}
+
+/// WCAG contrast ratio of a text colour on a background.
+fn contrast(text: Color, on: Color) -> f64 {
+    let (a, b) = (luminance(text), luminance(on));
+    (a.max(b) + 0.05) / (a.min(b) + 0.05)
+}
+
+/// The night sky of the AETHER panel (`universe::NIGHT`).
+const NIGHT: Color = super::super::universe::NIGHT;
+const AAA: f64 = 7.0;
+const AA: f64 = 4.5;
+
+#[test]
+fn text_is_aaa_on_every_background_a_row_can_have() {
+    for text in [TEXT, NEUTRAL] {
+        for on in [CANVAS, SURFACE, SELECTED_BG, USER_BG, PILL_BG, NIGHT] {
+            assert!(contrast(text, on) >= AAA, "{text:?} on {on:?}: {:.2}", contrast(text, on));
+        }
+    }
+}
+
+#[test]
+fn state_accents_are_aaa_where_they_are_read_and_ruby_is_at_least_aa() {
+    for accent in [EMERALD, AMBER, CYAN, LAVENDER] {
+        for on in [CANVAS, SURFACE, SELECTED_BG, NIGHT] {
+            assert!(contrast(accent, on) >= AAA, "{accent:?} on {on:?}: {:.2}", contrast(accent, on));
+        }
+    }
+    // The halo colour is drawn on the canvas and on the floating window only.
+    assert!(contrast(FOCUS, CANVAS) >= AAA && contrast(FOCUS, SURFACE) >= AAA);
+    assert!(contrast(RUBY, CANVAS) >= AAA, "{:.2}", contrast(RUBY, CANVAS));
+    for on in [SURFACE, SELECTED_BG, NIGHT] {
+        assert!(contrast(RUBY, on) >= AA, "ruby on {on:?}: {:.2}", contrast(RUBY, on));
+    }
+}
+
+#[test]
+fn the_muted_grey_of_s26_is_aa_on_the_plain_backgrounds_and_not_meant_for_tinted_rows() {
+    // S26 names this grey for secondary text; it cannot be AAA and still be quieter than the text.
+    for on in [CANVAS, SURFACE, NIGHT] {
+        let ratio = contrast(MUTED, on);
+        assert!((AA..AAA).contains(&ratio), "muted on {on:?}: {ratio:.2}");
+    }
+    // On a tinted row it would fall under AA, which is why the selected row draws its secondary text in NEUTRAL.
+    assert!(contrast(MUTED, SELECTED_BG) < AA && contrast(NEUTRAL, SELECTED_BG) >= AAA);
+}
+
+#[test]
+fn pills_and_badges_keep_their_words_readable() {
+    for accent in [EMERALD, AMBER, CYAN, RUBY, LAVENDER, NEUTRAL] {
+        let ratio = contrast(accent, tint(accent));
+        assert!(ratio >= AA, "pill {accent:?}: {ratio:.2}");
+        assert_eq!(pill("x", accent).style, Style::new().fg(accent).bg(tint(accent)).add_modifier(Modifier::BOLD));
+    }
+    for accent in [CYAN, LAVENDER, AMBER, FOCUS] {
+        assert!(contrast(CANVAS, accent) >= AAA, "badge {accent:?}: {:.2}", contrast(CANVAS, accent));
+        assert_eq!(badge("X", accent).style, Style::new().fg(CANVAS).bg(accent).add_modifier(Modifier::BOLD));
+    }
+    assert_eq!(pill("● LIVE", EMERALD).content, " ● LIVE ");
+    assert!(contrast(CYAN, PILL_BG) >= AAA, "a key cap");
+}
+
+#[test]
+fn a_panel_wears_its_halo_and_mixing_moves_between_two_colours() {
+    assert_eq!([Halo::Idle.color(), Halo::Cyan.color(), Halo::Lavender.color()], [BORDER, CYAN, FOCUS]);
+    assert_eq!(mix(Color::Rgb(0, 0, 0), Color::Rgb(100, 200, 50), 0.5), Color::Rgb(50, 100, 25));
+    assert_eq!(mix(CANVAS, EMERALD, 0.0), CANVAS);
+    assert_eq!(mix(CANVAS, EMERALD, 1.0), EMERALD);
+    // A named colour has no channels to mix: it is returned as it is.
+    assert_eq!(mix(Color::Cyan, EMERALD, 0.5), Color::Cyan);
+}
+
+// ---------- dual identity (S20): the provider behind a Gentle Shell session ----------
+
+#[test]
+fn the_provider_tag_is_the_real_model_in_the_providers_brand() {
+    // SessionRow.agent of a Gentle Shell session is already the provider family (pi_session::agent_for_provider)
+    // and SessionRow.model the model it reported; the tag only names them.
+    let table = [
+        ("claude", Some("claude-opus-5-5"), "✻", Color::Rgb(244, 140, 95), "claude-opus-5-5"),
+        ("codex", Some("gpt-5.5"), "⬡", Color::Rgb(66, 214, 166), "gpt-5.5"),
+        ("agy", Some("gemini-3-pro"), "✦", Color::Rgb(188, 150, 255), "gemini-3-pro"),
+        ("deepseek", Some("deepseek-v4"), "🐋", Color::Rgb(77, 107, 254), "deepseek-v4"),
+    ];
+    for (agent, model, icon, color, label) in table {
+        assert_eq!(provider_tag(agent, model), (Identity { icon, color }, label.to_string()), "{agent}");
+    }
+}
+
+#[test]
+fn an_unknown_model_shows_the_provider_alone() {
+    assert_eq!(provider_tag("claude", None).1, "claude");
+    assert_eq!(provider_tag("codex", Some("")).1, "codex");
+    assert_eq!(provider_tag("deepseek", Some("  \n ")).1, "deepseek");
+}
+
+#[test]
+fn an_unknown_provider_wears_the_unknown_identity() {
+    let robot = Identity { icon: "🤖", color: Color::Cyan };
+    assert_eq!(provider_tag("", Some("mystery-1")), (robot, "mystery-1".to_string()));
+    assert_eq!(provider_tag("something-new", None), (robot, "something-new".to_string()));
+    assert_eq!(provider_tag("", None), (robot, "desconocido".to_string()));
+}
+
+#[test]
+fn the_claude_icon_is_a_text_glyph_that_no_console_swaps_for_an_emoji() {
+    // S27: U+2733, U+2734 and U+2747 have an emoji form, which Windows Terminal draws as a green tile whatever the colour
+    // asked. U+273B (the teardrop-spoked asterisk) has none, so it wears the terracotta of the brand.
+    let icon = identity("claude").icon;
+    assert_eq!(icon, "\u{273B}");
+    for emoji in ['\u{2733}', '\u{2734}', '\u{2747}', '\u{FE0F}'] {
+        assert!(!icon.contains(emoji), "{emoji:?}");
+    }
+    assert_eq!(identity_of("claude", None).icon, icon);
+    assert_eq!(provider_tag("claude", Some("claude-opus-5-5")).0.icon, icon, "the provider tag of a Gentle Shell session too");
+}

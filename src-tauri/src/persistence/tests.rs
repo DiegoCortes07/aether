@@ -540,3 +540,250 @@ fn closed_roots_carry_the_turns_and_modified_files_and_are_capped() {
     assert_eq!(m.closed_roots_between(0, 10_000).len(), 50, "never an unbounded list");
     assert_eq!(m.closed_roots_between(0, 10_000)[0].session_id, "many79", "the newest are the ones kept");
 }
+
+// --- two connections on one database file (observer + desktop) ---
+
+/// Holds the write lock of `path` from another connection for `hold`, signalling once it is taken.
+fn hold_write_lock(path: &std::path::Path, hold: std::time::Duration) -> std::thread::JoinHandle<()> {
+    let path = path.to_owned();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let handle = std::thread::spawn(move || {
+        let other = Connection::open(&path).unwrap();
+        other.execute_batch("BEGIN IMMEDIATE").unwrap();
+        tx.send(()).unwrap();
+        std::thread::sleep(hold);
+        other.execute_batch("COMMIT").unwrap();
+    });
+    rx.recv_timeout(std::time::Duration::from_secs(5)).expect("lock holder started");
+    handle
+}
+
+#[test]
+fn a_session_end_waits_for_a_shorter_foreign_write_lock_instead_of_being_lost() {
+    let dir = scratch("busy-short");
+    let path = dir.join("radar_memory.db");
+    let m = Memory::open(&path).unwrap();
+    let holder = hold_write_lock(&path, std::time::Duration::from_millis(1_200));
+    m.observe(&ev("s1", Some("C:/w/Alpha"), Kind::SessionEnd, 1_000));
+    holder.join().unwrap();
+    assert_eq!(m.session("s1").map(|r| r.status), Some("closed".to_owned()));
+    assert_eq!(m.write_failures(), 0);
+    drop(m);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn a_write_that_outlasts_the_busy_timeout_stays_pending_and_lands_on_the_next_flush() {
+    let dir = scratch("busy-long");
+    let path = dir.join("radar_memory.db");
+    let m = Memory::open(&path).unwrap();
+    let holder = hold_write_lock(&path, std::time::Duration::from_millis(2_800));
+    m.observe(&ev("s1", Some("C:/w/Alpha"), Kind::SessionEnd, 1_000));
+    assert!(m.write_failures() >= 1, "the failed write is counted");
+    holder.join().unwrap();
+    assert!(m.session("s1").is_none(), "nothing could be written while the lock was held");
+    m.observe(&ev("s2", Some("C:/w/Alpha"), Kind::TurnEnd, 2_000));
+    assert_eq!(m.session("s1").map(|r| r.status), Some("closed".to_owned()), "the pending session is retried");
+    assert!(m.session("s2").is_some());
+    let failures = m.write_failures();
+    m.observe(&ev("s2", Some("C:/w/Alpha"), Kind::TurnEnd, 3_000));
+    assert_eq!(m.write_failures(), failures, "the counter only moves on failures");
+    drop(m);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn one_closing_event_waits_for_the_lock_at_most_once_however_many_sessions_are_pending() {
+    let dir = scratch("busy-many");
+    let path = dir.join("radar_memory.db");
+    let m = std::sync::Arc::new(Memory::open(&path).unwrap());
+    let ids: Vec<String> = (0..4).map(|i| format!("p{i}")).collect();
+    for id in &ids {
+        m.observe(&ev(id, Some("C:/w/Alpha"), Kind::ToolStart, 500));
+        m.pending.lock().unwrap().insert(id.clone(), ("closed", Some(900), 900));
+    }
+    let holder = hold_write_lock(&path, std::time::Duration::from_millis(4_500));
+    let (done, wait) = std::sync::mpsc::channel();
+    let worker = { let m = m.clone(); std::thread::spawn(move || {
+        let t = std::time::Instant::now();
+        m.observe(&ev("now", Some("C:/w/Alpha"), Kind::SessionEnd, 1_000));
+        let _ = done.send(t.elapsed());
+    }) };
+    let took = wait.recv_timeout(std::time::Duration::from_secs(12)).expect("one event must not wait once per pending session");
+    assert!(took < std::time::Duration::from_millis(3_500), "one busy wait, not one per session: {took:?}");
+    assert_eq!(m.write_failures(), 1, "the retry pass stops at the first failure");
+    holder.join().unwrap();
+    worker.join().unwrap();
+    m.observe(&ev("later", Some("C:/w/Alpha"), Kind::SessionEnd, 2_000));
+    for id in ids.iter().map(String::as_str).chain(["now", "later"]) {
+        assert_eq!(m.session(id).map(|r| r.status), Some("closed".to_owned()), "{id}");
+    }
+    drop(m);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+// The three tests below were designed by the independent verifier of U13c.
+
+#[test]
+fn an_agent_digest_insert_waits_for_a_shorter_foreign_write_lock() {
+    use crate::agent_digest::extract::{Confidence, Record, Source};
+    use agent_digest::{AgentDigestInput, AgentDigestPolicy, SourcePointer};
+    let dir = scratch("digest-busy");
+    let path = dir.join("radar_memory.db");
+    let m = Memory::open(&path).unwrap();
+    let now = 4_000_000_000u64;
+    let input = AgentDigestInput {
+        pointer: SourcePointer { source: Source::Claude, session_id: "session-a".into(),
+            actor_id: Some("actor-a".into()), call_id: Some("call-1".into()), sequence: 1 },
+        timestamp_ms: now,
+        record: Record { source: Source::Claude, session_id: "session-a".into(), call_id: Some("call-1".into()),
+            command: Some("cargo test".into()), exit_code: Some(1), errors: vec!["error: failed".into()],
+            traces: vec![], files_modified: vec![], confidence: Confidence::Structured },
+    };
+    let holder = hold_write_lock(&path, std::time::Duration::from_millis(1_200));
+    assert_eq!(m.agent_store_insert(&input, now, AgentDigestPolicy::default()), Ok(()));
+    holder.join().unwrap();
+    assert_eq!(m.agent_store_rows(100).unwrap().len(), 1);
+    drop(m);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn an_evicted_session_drops_its_pending_write_and_the_counter_does_not_move() {
+    let dir = scratch("evict");
+    let m = Memory::open(&dir.join("radar_memory.db")).unwrap();
+    m.observe(&ev("victim", Some("C:/w/Alpha"), Kind::ToolStart, 1));
+    m.pending.lock().unwrap().insert("victim".into(), ("closed", Some(2), 2));
+    for i in 0..MAX_TRACKED {
+        m.observe(&ev(&format!("fill{i}"), Some("C:/w/Alpha"), Kind::ToolStart, 100 + i as u64));
+    }
+    assert!(!m.acc.lock().unwrap().contains_key("victim"), "the oldest session was evicted");
+    let failures = m.write_failures();
+    m.observe(&ev("closer", Some("C:/w/Alpha"), Kind::SessionEnd, 10_000));
+    assert!(m.pending.lock().unwrap().is_empty(), "the evicted session's pending write is dropped");
+    assert!(m.session("victim").is_none(), "the dropped write is never written");
+    assert_eq!(m.write_failures(), failures, "dropping is not a failure");
+    assert_eq!(m.session("closer").map(|r| r.status), Some("closed".to_owned()));
+    drop(m);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn a_non_closing_event_never_waits_on_a_foreign_lock() {
+    let dir = scratch("nonclosing");
+    let path = dir.join("radar_memory.db");
+    let m = Memory::open(&path).unwrap();
+    m.observe(&ev("s1", Some("C:/w/Alpha"), Kind::ToolStart, 500));
+    m.pending.lock().unwrap().insert("s1".into(), ("closed", Some(900), 900));
+    let holder = hold_write_lock(&path, std::time::Duration::from_millis(1_000));
+    let t = std::time::Instant::now();
+    m.observe(&edit("s1", "C:/w/Alpha", "src/lib.rs", 600));
+    let took = t.elapsed();
+    holder.join().unwrap();
+    assert!(took < std::time::Duration::from_millis(200), "a non-closing event must not wait: {took:?}");
+    assert!(m.session("s1").is_none());
+    drop(m);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+// ---- conversation-scoped turns (non-desktop conversations) ---------------------------------------
+
+fn dump_desktop_turns(path: &std::path::Path) -> Vec<(i64, i64, String, String)> {
+    let c = rusqlite::Connection::open(path).unwrap();
+    let mut s = c.prepare("SELECT id, ts, role, text FROM aether_turns ORDER BY id").unwrap();
+    s.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))).unwrap().flatten().collect()
+}
+
+#[test]
+fn conversations_are_isolated_from_each_other_and_from_the_desktop_table() {
+    let m = Memory::open_in_memory().unwrap();
+    m.aether_add_turn("user", "desktop hello", 1).unwrap();
+    m.conversation_add_turn("tui", "user", "tui hello", 2).unwrap();
+    m.conversation_add_turn("other", "user", "other hello", 3).unwrap();
+    let texts = |v: Vec<AetherTurn>| v.into_iter().map(|t| t.text).collect::<Vec<_>>();
+    assert_eq!(texts(m.aether_turns(10)), ["desktop hello"], "the desktop list never sees a conversation");
+    assert_eq!(texts(m.conversation_turns("tui", 10)), ["tui hello"]);
+    assert_eq!(texts(m.conversation_turns("other", 10)), ["other hello"]);
+    assert!(m.conversation_turns("nobody", 10).is_empty());
+
+    m.conversation_clear_turns("tui").unwrap();
+    assert!(m.conversation_turns("tui", 10).is_empty());
+    assert_eq!(texts(m.conversation_turns("other", 10)), ["other hello"], "clearing one conversation leaves the others");
+    assert_eq!(texts(m.aether_turns(10)), ["desktop hello"], "and the desktop's");
+
+    m.aether_clear_turns().unwrap();
+    assert_eq!(texts(m.conversation_turns("other", 10)), ["other hello"], "the desktop's clear leaves conversations alone");
+}
+
+#[test]
+fn a_conversation_lists_the_last_n_oldest_first_and_keeps_only_the_latest_five_hundred() {
+    let m = Memory::open_in_memory().unwrap();
+    for i in 0..510u64 { m.conversation_add_turn("tui", "user", &format!("t{i}"), i).unwrap(); }
+    m.conversation_add_turn("other", "user", "keep me", 1).unwrap();
+    let all = m.conversation_turns("tui", 1_000);
+    assert_eq!((all.len(), all[0].text.as_str(), all[499].text.as_str()), (500, "t10", "t509"));
+    let last = m.conversation_turns("tui", 2);
+    assert_eq!(last.iter().map(|t| t.text.as_str()).collect::<Vec<_>>(), ["t508", "t509"]);
+    assert_eq!(m.conversation_turns("other", 10).len(), 1, "trimming one conversation never reaches another");
+}
+
+#[test]
+fn opening_an_existing_desktop_database_adds_the_conversation_table_and_leaves_its_rows_alone() {
+    let dir = scratch("conversation-additive");
+    let path = dir.join("memory.db");
+    {
+        let m = Memory::open(&path).unwrap();
+        m.aether_add_turn("user", "primera", 10).unwrap();
+        m.aether_add_turn("aether", "segunda", 20).unwrap();
+    }
+    // An older build's database: no conversation table at all.
+    rusqlite::Connection::open(&path).unwrap().execute_batch("DROP TABLE IF EXISTS aether_conversation_turns;").unwrap();
+    let before = dump_desktop_turns(&path);
+    assert_eq!(before.len(), 2);
+
+    let m = Memory::open(&path).unwrap();
+    assert_eq!(dump_desktop_turns(&path), before, "rows, ids and timestamps of aether_turns are identical");
+    m.conversation_add_turn("tui", "user", "hola", 30).unwrap();
+    assert_eq!(m.conversation_turns("tui", 10).len(), 1, "the new table is usable after the plain open");
+    assert_eq!(dump_desktop_turns(&path), before, "a conversation write never touches aether_turns");
+    assert_eq!(m.aether_turns(10).len(), 2);
+    drop(m);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn a_database_only_the_desktop_writes_to_has_the_same_desktop_rows_as_before() {
+    // Differential: the desktop's calls produce exactly the rows the SQL always produced.
+    let m = Memory::open_in_memory().unwrap();
+    for i in 0..3u64 { m.aether_add_turn(if i % 2 == 0 { "user" } else { "aether" }, &format!("x{i}"), 100 + i).unwrap(); }
+    let t = m.aether_turns(2);
+    assert_eq!(t.iter().map(|t| (t.id, t.ts, t.role.as_str(), t.text.as_str())).collect::<Vec<_>>(), [(2, 101, "aether", "x1"), (3, 102, "user", "x2")]);
+    let n: i64 = m.conn.lock().unwrap().query_row("SELECT COUNT(*) FROM aether_conversation_turns", [], |r| r.get(0)).unwrap();
+    assert_eq!(n, 0, "the desktop's calls write nothing to the conversation table");
+    m.aether_clear_turns().unwrap();
+    assert!(m.aether_turns(10).is_empty());
+}
+
+// Designed by the independent verifier.
+#[test]
+fn memory_clear_also_wipes_every_conversation() {
+    let m = Memory::open_in_memory().unwrap();
+    m.aether_add_turn("user", "desktop", 1).unwrap();
+    m.conversation_add_turn("tui", "user", "tui secret", 2).unwrap();
+    m.clear().unwrap();
+    assert!(m.aether_turns(10).is_empty());
+    assert!(m.conversation_turns("tui", 10).is_empty(), "the wipe leaves the TUI conversation behind");
+}
+
+// Designed by the independent verifier.
+#[test]
+fn trimming_one_conversation_never_touches_a_sparse_one_with_interleaved_ids() {
+    let m = Memory::open_in_memory().unwrap();
+    for i in 0..700u64 {
+        m.conversation_add_turn("tui", "user", &format!("a{i}"), i).unwrap();
+        if i % 3 == 0 { m.conversation_add_turn("rare", "user", &format!("r{i}"), i).unwrap(); }
+    }
+    let t = m.conversation_turns("tui", 10_000);
+    assert_eq!((t.len(), t[0].text.as_str(), t[499].text.as_str()), (500, "a200", "a699"));
+    assert_eq!(m.conversation_turns("rare", 10_000).len(), 234);
+}

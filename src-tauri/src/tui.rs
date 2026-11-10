@@ -1,0 +1,824 @@
+//! Standalone AETHER terminal client (T7a/T7b/T8a): terminal guard, key state machine, panel layout and
+//! the observer connection (`observer`: launch-or-join, mirror into local stores, never capture).
+//! The HUD line shows the observer status word; the panels (T8c) show the radar, the detail and the AETHER panel of the
+//! events the session mirrored, and say «sin lectura» while there is nothing to read. The AETHER panel (T16c, S22) is its own
+//! chat view: `universe` (night sky and figure), `chat` (the conversation, the turn thread, cancel and quit rules).
+//! Without a chat (`run_loop_with`, the tests of the other panels) it stays the empty «sin lectura» shell.
+//!
+//! Text of the agents (S22): the detail shows the last message the selected session said (`last`), the only place `text` is
+//! drawn. It comes from the events already mirrored (no read, no request), is found for the selected row alone inside
+//! `Board::rebuild`, and is stripped of escape sequences and control characters before it reaches the terminal.
+//! `detail` (never prompt text, model.rs) is what every other line carries; a prompt's text is never shown.
+
+mod assistant;
+#[cfg(windows)]
+mod balance;
+mod card;
+mod chat;
+mod guard;
+mod hud;
+mod keys;
+mod last;
+mod layout;
+mod mouse;
+mod provider;
+mod quota;
+mod radar;
+mod sprite;
+mod theme;
+mod tree;
+mod universe;
+#[cfg(windows)]
+mod observer;
+#[cfg(windows)]
+mod root;
+#[cfg(all(test, windows))]
+mod e2e;
+#[cfg(test)]
+mod preview;
+#[cfg(test)]
+mod tests;
+
+use crate::model::AgentEvent;
+use crossterm::event::{self, Event, KeyCode, KeyEventKind};
+use ratatui::backend::{Backend, CrosstermBackend};
+use ratatui::layout::Rect;
+use ratatui::style::{Modifier, Style};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{Block, Paragraph, Wrap};
+use ratatui::{Frame, Terminal};
+use chat::{Panel, Submit};
+use std::collections::HashSet;
+use std::io::{self, IsTerminal};
+use std::time::Duration;
+
+use guard::{Console, Guard};
+use keys::{Action, Focus, Modal, State};
+use provider::Picker;
+use hud::HudModel;
+use quota::Quota;
+#[cfg(test)]
+use layout::layout;
+use layout::{layout_for, Screen};
+use radar::{Coverage, Selection};
+
+const NOT_INTERACTIVE: &str = "aether-tui needs an interactive terminal";
+const RESTORE_FAILED: &str = "aether-tui could not restore the terminal";
+/// How long the loop waits for a key before it checks whether the HUD text changed (status moves without input).
+const TICK: Duration = Duration::from_millis(250);
+
+/// `--observer-stop [--data-root <root>]` (dispatched by `dispatch_helper`): without `--data-root` it stops the observer of
+/// the desktop's data root, the one the TUI joins.
+#[cfg(windows)]
+pub(crate) fn observer_stop(args: &[std::ffi::OsString]) -> i32 {
+    crate::observer::cli::stop_main(args, || root::data_root().ok())
+}
+
+/// Exit codes: 0 quit by the user, 1 terminal/IO failure, unresolved data root or failed terminal restore, 2 not attached to an interactive terminal.
+pub(crate) fn run() -> i32 {
+    if !(io::stdin().is_terminal() && io::stdout().is_terminal()) {
+        // Decided before any terminal state is touched (and before any observer is launched), so tests and CI never hang or get escape codes.
+        eprintln!("{NOT_INTERACTIVE}");
+        return 2;
+    }
+    // The observer is launched or joined BEFORE the alternate screen (see `observer`), so its notice and any failure land on the normal screen.
+    #[cfg(windows)]
+    let session = match root::data_root() {
+        Ok(root) => observer::with_wait_notice(observer::WAIT_NOTICE_AFTER, || eprintln!("{}", observer::WAIT_NOTICE), || observer::start_real(&root)),
+        Err(e) => {
+            eprintln!("aether-tui: {e}");
+            return 1;
+        }
+    };
+    #[cfg(not(windows))]
+    let session = Detached;
+    let guard = match Guard::enter(Console) {
+        Ok(g) => g,
+        Err(e) => {
+            eprintln!("aether-tui: {e}");
+            return 1; // the session drops here and joins its workers
+        }
+    };
+    let body = |session: &mut Session| {
+        // Built before the first frame, inside the guard: opening the database and the providers is quick and prints nothing.
+        let panel = chat_panel(&*session);
+        let mut terminal = Terminal::new(CrosstermBackend::new(io::stdout()))?;
+        // The panel is dropped (a running turn cancelled and joined, bounded) before `shutdown` restores the terminal.
+        run_loop_chat(&mut terminal, next_event, || Stop::hud(&*session), |last| Stop::mirror(&*session, last), Some(panel), || {})
+    };
+    // The terminal is restored before anything is printed, so messages land on the normal screen.
+    match shutdown(session, guard, body) {
+        Exit::Quit => 0,
+        Exit::Failed(e) => {
+            eprintln!("aether-tui: {e}");
+            1
+        }
+        Exit::RestoreFailed => {
+            eprintln!("{RESTORE_FAILED}");
+            1
+        }
+    }
+}
+
+/// What `shutdown` needs from the observer session.
+trait Stop {
+    /// Ends the session's workers (bounded); true when they ended cleanly.
+    fn stop(&mut self) -> bool;
+    /// Status word for the HUD tick; `None` reads «sin lectura».
+    fn hud(&self) -> Option<HudModel>;
+    /// What the panels read; the events come only when `last` is not the current change key (no clone otherwise).
+    fn mirror(&self, _last: Option<&FeedKey>) -> Option<Mirror> { None }
+    /// What the AETHER chat is built from (the mirrored stores); `None` until the session offers them.
+    fn chat_parts(&self) -> Option<assistant::Parts> { None }
+}
+
+/// The chat of the AETHER panel: the real assembly over the desktop's data root, or the fixed reason it is not there
+/// (no database, unreadable database, no session data). The rest of the terminal works either way.
+fn chat_panel(session: &impl Stop) -> Panel {
+    #[cfg(windows)]
+    if let (Ok(root), Some(parts)) = (root::data_root(), session.chat_parts()) {
+        return assistant::open(&root, parts).map_or_else(Panel::unavailable, Panel::open);
+    }
+    let _ = session;
+    Panel::no_session()
+}
+
+#[cfg(windows)]
+impl Stop for observer::Session {
+    fn stop(&mut self) -> bool { observer::Session::stop(self) }
+    // Only the observer view is read here, never the stores: this runs every 250 ms.
+    fn hud(&self) -> Option<HudModel> { Some(observer::Session::hud(self)) }
+    fn mirror(&self, last: Option<&FeedKey>) -> Option<Mirror> { Some(observer::Session::mirror(self, last)) }
+    fn chat_parts(&self) -> Option<assistant::Parts> { Some(observer::Session::chat_parts(self)) }
+}
+
+/// Session for builds without a Windows observer (nothing to stop, no status).
+#[cfg(not(windows))]
+struct Detached;
+#[cfg(not(windows))]
+impl Stop for Detached {
+    fn stop(&mut self) -> bool { true }
+    fn hud(&self) -> Option<HudModel> { None }
+}
+
+#[cfg(windows)]
+type Session = observer::Session;
+#[cfg(not(windows))]
+type Session = Detached;
+
+/// Runs `body` with the session, stops the session (joins its workers) and only THEN restores the
+/// terminal through `finish`, so no worker thread can write after the terminal is back. The session is
+/// taken by value: it cannot outlive this call (no leak through the public path), and if `body`
+/// panics the session's `Drop` still stops it during the unwind.
+fn shutdown<S: Stop, T: guard::Term + Send + 'static>(
+    session: S,
+    guard: Guard<T>,
+    body: impl FnOnce(&mut S) -> io::Result<()>,
+) -> Exit {
+    let mut session = session;
+    finish(guard, || {
+        let result = body(&mut session);
+        session.stop();
+        result
+    })
+}
+
+/// How a guarded session ended.
+#[derive(Debug)]
+pub(crate) enum Exit {
+    Quit,
+    Failed(io::Error),
+    /// The body may have succeeded, but the terminal could not be put back.
+    RestoreFailed,
+}
+
+/// Runs `body`, then restores the terminal explicitly so a failed restore is reported instead of
+/// swallowed by `Drop` (which stays as the safety net for panics and early returns).
+fn finish<T: guard::Term + Send + 'static>(mut guard: Guard<T>, body: impl FnOnce() -> io::Result<()>) -> Exit {
+    let result = body();
+    if guard.restore().is_err() {
+        return Exit::RestoreFailed;
+    }
+    match result {
+        Ok(()) => Exit::Quit,
+        Err(e) => Exit::Failed(e),
+    }
+}
+
+/// Waits up to `TICK` for an event: `None` is an idle tick, not an event.
+fn next_event() -> io::Result<Option<Event>> {
+    if event::poll(TICK)? { event::read().map(Some) } else { Ok(None) }
+}
+
+/// Change key of the mirrored events: events applied, store resets and retention losses of the mirror report.
+type FeedKey = [u64; 3];
+
+/// What the panels need from the session on one tick.
+struct Mirror {
+    key: FeedKey,
+    coverage: Coverage,
+    /// Minutes to add to UTC for the local clock.
+    offset_min: i32,
+    /// `Some` only when `key` differs from the one the caller already holds.
+    events: Option<Vec<AgentEvent>>,
+}
+
+/// The text of the panels, ready to draw.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Content {
+    header: Option<String>,
+    radar: Vec<String>,
+    selected: Option<usize>,
+    detail: Vec<String>,
+    /// The last message of the selected session, under the detail facts (S22); `None` while a project header is selected.
+    last: Option<last::Shown>,
+    /// The files the selected session modified, newest first (T20e, S27); empty while a project header is selected.
+    files: Vec<String>,
+    /// What the render layer styles (S19, S20): the radar tree lines (same order as `radar`) and the identity of the
+    /// selected session for the detail.
+    tree: Vec<tree::TreeLine>,
+    detail_who: Option<theme::Identity>,
+}
+
+impl Content {
+    /// Whether `other` draws the same screen. `tree` also carries the raw ages, which move without the text
+    /// moving («<1 min» stays «<1 min»), so they are compared through the text and the identity instead.
+    fn same_screen(&self, other: &Content) -> bool {
+        let identity = |c: &Content| c.tree.iter().map(|l| match l { tree::TreeLine::Session { row, .. } => (row.source.clone(), row.depth), tree::TreeLine::Header { .. } => (None, 0) }).collect::<Vec<_>>();
+        self.header == other.header
+            && self.radar == other.radar
+            && self.selected == other.selected
+            && self.detail == other.detail
+            && self.last == other.last
+            && self.files == other.files
+            && self.detail_who == other.detail_who
+            && identity(self) == identity(other)
+    }
+}
+
+/// Ages move without events, so the panels are rebuilt from the cached events at least this often (ms).
+const AGE_BUCKET_MS: u64 = 10_000;
+
+/// The panels' state: the cached events, the selection and the text built from them. Rebuilt only when the mirror's
+/// change key or coverage moved, a key changed the selection, or the age bucket turned; never clones the store.
+#[derive(Default)]
+struct Board {
+    events: Vec<AgentEvent>,
+    key: Option<FeedKey>,
+    coverage: Option<Coverage>,
+    offset_min: i32,
+    bucket: u64,
+    selection: Selection,
+    /// Header ids of the folded project groups (S20).
+    collapsed: HashSet<String>,
+    /// The id of every displayed tree line, in order.
+    ids: Vec<String>,
+    content: Option<Content>,
+}
+
+impl Board {
+    fn key(&self) -> Option<&FeedKey> {
+        self.key.as_ref()
+    }
+
+    /// The session the user has selected in the radar (a project header is not one), for AETHER to treat as "esta sesión".
+    fn selected_session(&self) -> Option<&str> {
+        self.selection.selected().filter(|_| !self.selection.selected_is_header())
+    }
+
+    fn content(&self) -> Option<&Content> {
+        self.content.as_ref()
+    }
+
+    /// Takes what the mirror offered; true when what is on screen changed.
+    fn sync(&mut self, mirror: Option<Mirror>, now: u64) -> bool {
+        let mut dirty = now / AGE_BUCKET_MS != self.bucket && self.content.is_some();
+        if let Some(m) = mirror {
+            if let Some(events) = m.events {
+                self.events = events;
+                dirty = true;
+            }
+            dirty |= self.coverage != Some(m.coverage) || self.offset_min != m.offset_min || self.content.is_none();
+            self.key = Some(m.key);
+            self.coverage = Some(m.coverage);
+            self.offset_min = m.offset_min;
+        }
+        dirty && self.rebuild(now)
+    }
+
+    /// A selection key: Move/Select/ToggleGroup act (the key machine emits them in navigation focus alone). Space or
+    /// Tab (ToggleGroup) folds the group of the selected line, and so does Enter on a project header; Enter on a
+    /// session changes nothing (the detail already follows the selection).
+    fn act(&mut self, action: &Action, now: u64) -> bool {
+        if let Action::Pick { line, fold } = action {
+            return self.pick(*line, *fold) && self.rebuild(now);
+        }
+        let fold = match action {
+            Action::ToggleGroup => true,
+            Action::Select => self.selection.selected_is_header(),
+            _ => false,
+        };
+        if fold {
+            return self.toggle_group() && self.rebuild(now);
+        }
+        self.selection.apply(action, &self.ids) && self.rebuild(now)
+    }
+
+    /// A click (T18b): selects tree line `line` (the same as moving there with j/k) and, on a project header's own text,
+    /// folds it like Space. False when nothing changed (no such line, already selected and not folding).
+    fn pick(&mut self, line: usize, fold: bool) -> bool {
+        let Some(id) = self.ids.get(line).cloned() else { return false };
+        let moved = self.selection.selected() != Some(id.as_str());
+        self.selection.select_id(&id, &self.ids);
+        if fold && self.selection.selected_is_header() {
+            return self.toggle_group();
+        }
+        moved
+    }
+
+    /// Folds or unfolds the group of the selected line and leaves the selection on its header (a session of a group
+    /// that just folded is no longer displayed). False when nothing is selected.
+    fn toggle_group(&mut self) -> bool {
+        let Some(at) = self.selection.index() else { return false };
+        let Some(header) = self.content.as_ref().and_then(|c| c.tree.get(..=at)?.iter().rev().find(|l| l.is_header())) else { return false };
+        let id = header.id().to_owned();
+        if !self.collapsed.remove(&id) {
+            self.collapsed.insert(id.clone());
+        }
+        self.selection.select_id(&id, &self.ids);
+        true
+    }
+
+    fn rebuild(&mut self, now: u64) -> bool {
+        let Some(coverage) = self.coverage else { return false };
+        let rows = crate::assistant::session_rows(&self.events);
+        let radar = radar::radar_rows(&rows, now, coverage);
+        let tree = tree::tree(&radar.rows, &self.collapsed);
+        self.ids = tree.iter().map(|l| l.id().to_owned()).collect();
+        self.selection.reconcile(&self.ids);
+        let who = |id: Option<&str>| id.and_then(|id| rows.iter().find(|r| r.id == id)).map(|r| theme::identity_of(&r.agent, r.source.as_deref()));
+        // A project header selected shows the project summary; a session its own facts.
+        let selected_line = self.selection.index().and_then(|i| tree.get(i));
+        let detail = match selected_line {
+            Some(line) if line.is_header() => line.summary().unwrap_or_default(),
+            Some(line) => radar::detail(&rows, line.id(), now, coverage, self.offset_min).unwrap_or_default(),
+            None => Vec::new(),
+        };
+        // The last message is looked up for the selected session alone, here where the board already rebuilds on change.
+        let last = self.selection.selected().filter(|_| !self.selection.selected_is_header()).map(|id| last::shown(last::find(&self.events, id).as_ref(), now));
+        let files = self.selection.selected().filter(|_| !self.selection.selected_is_header()).map(|id| last::files(&self.events, id)).unwrap_or_default();
+        let content = Content {
+            header: radar.header(),
+            radar: tree.iter().map(tree::TreeLine::line).collect(),
+            selected: self.selection.index(),
+            detail,
+            last,
+            files,
+            detail_who: if self.selection.selected_is_header() { None } else { who(self.selection.selected()) },
+            tree,
+        };
+        self.bucket = now / AGE_BUCKET_MS;
+        let changed = !self.content.as_ref().is_some_and(|old| old.same_screen(&content));
+        self.content = Some(content);
+        changed
+    }
+}
+
+/// Draws once, then routes every event through the key state machine until `Quit`; any action
+/// other than `None` redraws (so ignored keys never do). Resize just redraws. An idle tick
+/// (`next_event` returning `None`) redraws only when `hud` now reads differently from what is on
+/// screen, so the status moves without input and a quiet terminal never repaints. `after_draw` lets
+/// tests count redraws.
+#[cfg(test)] // production goes through `run_loop_with`; the tests that only care about the HUD use this form
+fn run_loop<B>(
+    terminal: &mut Terminal<B>,
+    next_event: impl FnMut() -> io::Result<Option<Event>>,
+    hud: impl FnMut() -> Option<HudModel>,
+    after_draw: impl FnMut(),
+) -> io::Result<()>
+where
+    B: Backend,
+    B::Error: std::error::Error + Send + Sync + 'static,
+{
+    run_loop_with(terminal, next_event, hud, |_| None, after_draw)
+}
+
+/// `run_loop_chat` without a chat: the AETHER panel is the empty shell.
+#[cfg(test)]
+fn run_loop_with<B>(
+    terminal: &mut Terminal<B>,
+    next_event: impl FnMut() -> io::Result<Option<Event>>,
+    hud: impl FnMut() -> Option<HudModel>,
+    mirror: impl FnMut(Option<&FeedKey>) -> Option<Mirror>,
+    after_draw: impl FnMut(),
+) -> io::Result<()>
+where
+    B: Backend,
+    B::Error: std::error::Error + Send + Sync + 'static,
+{
+    run_loop_chat(terminal, next_event, hud, mirror, None, after_draw)
+}
+
+/// `run_loop` plus the panels' data: `mirror` is asked on every tick and after every action, with the change key the
+/// board holds, and answers with the events only when that key moved (so a quiet mirror clones nothing). A tick
+/// redraws when the HUD or the panels' text changed; a Move/Select key changes the selection only in navigation focus.
+///
+/// `panel` is AETHER's chat (`None`: the empty shell). Its events are drained and a finished turn noticed on every tick and
+/// after every key; Esc (outside the provider modal) cancels the running turn, a plain line (`Action::Submit`) is sent to
+/// AETHER on a background thread, and a refused one (turn running, no chat) keeps its text in the input. Leaving the loop,
+/// by `Quit`, an error or a panic, cancels a running turn and waits for it a bounded time (`Panel::shutdown` and `Drop`).
+fn run_loop_chat<B>(
+    terminal: &mut Terminal<B>,
+    mut next_event: impl FnMut() -> io::Result<Option<Event>>,
+    mut hud: impl FnMut() -> Option<HudModel>,
+    mut mirror: impl FnMut(Option<&FeedKey>) -> Option<Mirror>,
+    mut panel: Option<Panel>,
+    mut after_draw: impl FnMut(),
+) -> io::Result<()>
+where
+    B: Backend,
+    B::Error: std::error::Error + Send + Sync + 'static,
+{
+    let mut state = State::default();
+    let mut board = Board::default();
+    let mut picker = Picker::default();
+    let draw = |terminal: &mut Terminal<B>, state: &State, hud: Option<&HudModel>, board: &Board, picker: &Picker, panel: Option<&Panel>| {
+        terminal.draw(|frame| render_board_chat(frame, state, hud, board.content(), picker, panel)).map(drop).map_err(io::Error::other)
+    };
+    let mut shown = hud();
+    board.sync(mirror(board.key()), crate::collector::now_ms());
+    draw(terminal, &state, shown.as_ref(), &board, &picker, panel.as_ref())?;
+    after_draw();
+    loop {
+        let action = match next_event()? {
+            None => {
+                let now = hud();
+                let panels = board.sync(mirror(board.key()), crate::collector::now_ms());
+                let chat = panel.as_mut().is_some_and(Panel::poll);
+                if now != shown || panels || chat {
+                    shown = now;
+                    draw(terminal, &state, shown.as_ref(), &board, &picker, panel.as_ref())?;
+                    after_draw();
+                }
+                continue;
+            }
+            Some(Event::Key(key)) => {
+                // Esc reaches the chat before the key machine: it cancels whatever AETHER is doing, then does its usual job.
+                if key.code == KeyCode::Esc && key.kind == KeyEventKind::Press && state.modal.is_none() {
+                    if let Some(panel) = panel.as_mut() {
+                        panel.escape();
+                    }
+                }
+                let action = state.handle(key);
+                // The machine emits Move/Select in navigation focus only (S14); the focus check is a second guard.
+                if state.focus == Focus::Navigation && state.modal.is_none() {
+                    board.act(&action, crate::collector::now_ms());
+                }
+                action
+            }
+            Some(Event::Mouse(event)) => {
+                let size = terminal.size().map_err(io::Error::other)?;
+                let view = mouse::View { area: Rect::new(0, 0, size.width, size.height), content: board.content(), modal: state.modal.is_some(), chat: chatting(&state), picker: &picker };
+                let now = crate::collector::now_ms();
+                match mouse::act(&view, event) {
+                    // The same effect as `i`: only the focus moves, nothing is typed (S14).
+                    Action::FocusInput if state.focus == Focus::Input => Action::None,
+                    Action::FocusInput => {
+                        state.focus = Focus::Input;
+                        Action::FocusInput
+                    }
+                    // Redraw only when the radar changed.
+                    action @ (Action::Pick { .. } | Action::Move(_)) => if board.act(&action, now) { action } else { Action::None },
+                    Action::ChatWheel(lines) => match panel.as_mut() {
+                        Some(panel) => {
+                            let before = panel.scroll_offset();
+                            panel.scroll_by(lines);
+                            if panel.scroll_offset() != before { Action::Redraw } else { Action::None }
+                        }
+                        None => Action::None,
+                    },
+                    Action::ModalPick(i) => if picker.pick(i) { Action::Redraw } else { Action::None },
+                    Action::ModalClose => {
+                        state.close_modal();
+                        Action::ModalClose
+                    }
+                    other => other,
+                }
+            }
+            Some(Event::Paste(text)) => state.paste(&text),
+            Some(Event::Resize(..)) => Action::Redraw,
+            Some(_) => Action::None,
+        };
+        // The provider modal is read-only: moving and Enter touch only the picker, never a setting (choosing is T10).
+        match &action {
+            Action::OpenProviderModal => picker.reset(),
+            Action::ModalMove(dir) => picker.step(*dir),
+            Action::ModalChoose => picker.choose(),
+            // `/provider` (or `:provider`) without arguments opens the same modal; any other command waits for T10.
+            Action::Command(text) if text.trim() == "provider" => {
+                state.modal = Some(Modal::Provider);
+                picker.reset();
+            }
+            _ => {}
+        }
+        // Chat scroll keys (keys rule 6) move the AETHER view; the redraw below shows it.
+        if let (Action::ChatScroll(scroll), Some(panel)) = (&action, panel.as_mut()) {
+            panel.scroll(*scroll);
+        }
+        // Plain text goes to AETHER; a refused line (turn running, no chat) stays in the input as a draft.
+        if let (Action::Submit(text), Some(panel)) = (&action, panel.as_mut()) {
+            if matches!(panel.submit_scoped(text, board.selected_session()), Submit::Busy | Submit::Unavailable) {
+                state.input = text.clone();
+                state.cursor = state.input.len();
+            }
+        }
+        match action {
+            Action::Quit => {
+                if let Some(panel) = panel.as_mut() {
+                    panel.shutdown(chat::QUIT_WAIT);
+                }
+                return Ok(());
+            }
+            Action::None => {}
+            _ => {
+                shown = hud();
+                board.sync(mirror(board.key()), crate::collector::now_ms());
+                if let Some(panel) = panel.as_mut() {
+                    panel.poll();
+                }
+                draw(terminal, &state, shown.as_ref(), &board, &picker, panel.as_ref())?;
+                after_draw();
+            }
+        }
+    }
+}
+
+const SIN_LECTURA: &str = "sin lectura";
+const AETHER_TITLE: &str = "✦ AETHER";
+
+#[cfg(test)]
+fn render(frame: &mut Frame, state: &State, hud: Option<&HudModel>) {
+    render_board(frame, state, hud, None);
+}
+
+#[cfg(test)] // the loop draws through `render_board_with`; the panel tests have no picker of their own
+fn render_board(frame: &mut Frame, state: &State, hud: Option<&HudModel>, content: Option<&Content>) {
+    render_board_with(frame, state, hud, content, &Picker::default());
+}
+
+/// `hud` is the observer word and the quota panel data; `None` (no observer connection) reads «sin lectura» on one row, never an invented state.
+/// `content` is the radar and detail text (AETHER has none yet); a panel with nothing to show reads «sin lectura» too.
+#[cfg(test)] // the loop draws through `render_board_chat`
+fn render_board_with(frame: &mut Frame, state: &State, hud: Option<&HudModel>, content: Option<&Content>, picker: &Picker) {
+    render_board_chat(frame, state, hud, content, picker, None);
+}
+
+/// `render_board_with` plus AETHER's chat: with a `panel` the AETHER block is the universe, the figure and the conversation;
+/// without one it is the empty «sin lectura» shell.
+fn render_board_chat(frame: &mut Frame, state: &State, hud: Option<&HudModel>, content: Option<&Content>, picker: &Picker, panel: Option<&Panel>) {
+    // The obsidian canvas (S26) under everything: a cell nobody styles keeps this text colour and this background.
+    let area = frame.area();
+    frame.render_widget(Block::new().style(Style::new().fg(theme::TEXT).bg(theme::CANVAS)), area);
+    match layout_for(area, chatting(state)) {
+        Screen::TooSmall(area) => {
+            frame.render_widget(Paragraph::new("terminal demasiado pequeño").style(Style::new().fg(theme::AMBER)).wrap(Wrap { trim: true }), area);
+        }
+        Screen::Panels(p) => {
+            let empty = Content::default();
+            let content = content.unwrap_or(&empty);
+            // The telemetry bar: a stale observer (another build) adds its restart hint in amber, so it is noticed.
+            let bar = hud::bar(hud, stats(content), usize::from(p.hud.width));
+            frame.render_widget(Paragraph::new(bar).style(Style::new().fg(theme::TEXT).bg(theme::SURFACE)), p.hud);
+            // Without an observer connection every provider reads «sin lectura» (S13), never an invented bar.
+            let no_quota;
+            let quota = match hud {
+                Some(model) => &model.quota,
+                None => {
+                    no_quota = Quota::empty();
+                    &no_quota
+                }
+            };
+            for (title, area) in [("Radar", p.radar), (quota::TITLE, p.quota), ("Detalle", p.detail), (AETHER_TITLE, p.aether)] {
+                let block = theme::panel(title, halo(title, state));
+                let inner = block.inner(area);
+                if title == quota::TITLE {
+                    let lines = quota.lines(usize::from(inner.width), usize::from(inner.height));
+                    frame.render_widget(Paragraph::new(lines).block(block), area);
+                    continue;
+                }
+                if let (AETHER_TITLE, Some(panel)) = (title, panel) {
+                    frame.render_widget(block, area);
+                    chat::render(frame, inner, panel);
+                    continue;
+                }
+                let rows = panel_rows(title, content, usize::from(inner.width), usize::from(inner.height));
+                let paragraph = if rows.is_empty() {
+                    Paragraph::new(SIN_LECTURA).style(Style::new().fg(theme::MUTED))
+                } else {
+                    Paragraph::new(rows)
+                };
+                frame.render_widget(paragraph.block(block), area);
+            }
+            render_input(frame, state, p.input);
+            if state.modal.is_some() {
+                provider::render(frame, modal_body(&p), picker);
+            }
+        }
+    }
+}
+
+/// Whether the chat layout is on screen (T20c, S27): the input has the focus and what is typed goes to AETHER. Command
+/// mode keeps the everyday layout, so typing `/provider` does not move the panels. Drawn and hit-tested through this one
+/// function (`layout_for`), so a click lands on what the frame showed.
+fn chatting(state: &State) -> bool {
+    state.focus == Focus::Input && !state.command_mode
+}
+
+/// The halo of a panel (S26): the radar wears the cyan one while the keys move in it (navigation), AETHER the lavender one
+/// while it takes the text (input focus). Under the provider modal every panel rests: the modal has the halo.
+fn halo(title: &str, state: &State) -> theme::Halo {
+    match (title, state.focus) {
+        _ if state.modal.is_some() => theme::Halo::Idle,
+        ("Radar", Focus::Navigation) => theme::Halo::Cyan,
+        (AETHER_TITLE, Focus::Input) => theme::Halo::Lavender,
+        _ => theme::Halo::Idle,
+    }
+}
+
+/// The radar counters of the telemetry bar: the sum of the project headers (a folded project counts what it hides).
+fn stats(content: &Content) -> hud::Stats {
+    content.tree.iter().fold(hud::Stats::default(), |mut total, line| {
+        if let tree::TreeLine::Header { active, resting, .. } = line {
+            total.active += active;
+            total.resting += resting;
+        }
+        total
+    })
+}
+
+/// The area between the HUD and the input row, where the provider modal is centred (drawn and hit-tested alike).
+fn modal_body(p: &layout::Panels) -> Rect {
+    let top = p.hud.y + p.hud.height;
+    Rect::new(p.hud.x, top, p.hud.width, p.input.y - top)
+}
+
+/// What the radar shows in an inner `width`×`height`: `header_rows` of the incomplete-data notice, then the `span` of the
+/// card rows that fits and keeps the selection in view. Drawn and hit-tested through this one function, so a click lands on
+/// what the last frame showed.
+struct RadarView {
+    header_rows: usize,
+    cards: card::Rows,
+    span: std::ops::Range<usize>,
+}
+
+fn radar_view(content: &Content, width: usize, height: usize) -> RadarView {
+    let header_rows = usize::from(content.header.is_some());
+    let room = height.saturating_sub(header_rows);
+    let cards = card::rows(&content.tree, content.selected, width);
+    let span = radar::window(cards.lines.len(), cards.selected, room);
+    RadarView { header_rows, cards, span }
+}
+
+/// The visible rows of one panel for `height` rows: radar rows scroll to keep the selection in view (with the
+/// incomplete-data header on top and a `> ` gutter on the selected row), the radar draws each expanded project as a card
+/// with its mascot (T15b, S21), the detail shows the session facts and, under them, the end of the last message (S22) and
+/// AETHER has nothing yet (T16c). Empty means «sin lectura». The text is the models' (`TreeLine::line`, `radar::detail`,
+/// `last`); only the spans carry the style (S19).
+fn panel_rows(title: &str, content: &Content, width: usize, height: usize) -> Vec<Line<'static>> {
+    match title {
+        "Radar" => {
+            let mut rows = Vec::new();
+            if let Some(header) = &content.header {
+                rows.push(Line::styled(header.clone(), Style::new().fg(theme::AMBER).add_modifier(Modifier::BOLD)));
+            }
+            let view = radar_view(content, width, height);
+            rows.extend(view.cards.lines[view.span].iter().cloned());
+            if content.radar.is_empty() && content.header.is_some() {
+                rows.push(Line::styled(SIN_LECTURA, Style::new().fg(theme::MUTED)));
+            }
+            rows
+        }
+        AETHER_TITLE => Vec::new(),
+        _ => detail_rows(content, width, height),
+    }
+}
+
+/// Rows the last message keeps at least, so it is not pushed out of a short panel by the facts above it.
+const MIN_MESSAGE_ROWS: usize = 3;
+
+/// The detail panel: the facts first, then one brief row with the files the session modified (T20e), the separator row
+/// (in the agent's brand colour) and the message wrapped to `width`; when it does not fit, its last lines are shown (the
+/// end of what was said). The facts give way (their tail is cut) so that the files row, the separator and up to
+/// `MIN_MESSAGE_ROWS` message rows stay visible.
+fn detail_rows(content: &Content, width: usize, height: usize) -> Vec<Line<'static>> {
+    let Some(last) = &content.last else {
+        return content.detail.iter().take(height).map(|text| detail_line(text, content.detail_who)).collect();
+    };
+    let body = last::wrap(&last.body, width);
+    let files = last::files_row(&content.files, width);
+    let kept = 1 + usize::from(files.is_some()) + body.len().min(MIN_MESSAGE_ROWS);
+    let facts = content.detail.len().min(height.saturating_sub(kept));
+    let mut rows: Vec<Line<'static>> = content.detail[..facts].iter().map(|text| detail_line(text, content.detail_who)).collect();
+    if let Some(files) = files.filter(|_| rows.len() + 1 < height) {
+        rows.push(files_line(&files));
+    }
+    let who = content.detail_who.unwrap_or_else(|| theme::identity(""));
+    if rows.len() < height {
+        rows.push(Line::styled(last.head.clone(), Style::new().fg(who.color)));
+    }
+    let room = height.saturating_sub(rows.len());
+    let style = Style::new().fg(if last.placeholder { theme::MUTED } else { theme::TEXT });
+    rows.extend(body[body.len().saturating_sub(room)..].iter().map(|line| Line::styled(line.clone(), style)));
+    rows
+}
+
+/// A detail row `label: value`: the label muted, the value in the text colour; the agent's name wears its brand colour
+/// (bold) and the observation reads emerald while it is live, amber when it is not.
+fn detail_line(text: &str, who: Option<theme::Identity>) -> Line<'static> {
+    let plain = Style::new().fg(theme::TEXT);
+    let Some((label, value)) = text.split_once(": ") else { return Line::styled(text.to_owned(), Style::new().fg(theme::MUTED)) };
+    let style = match (label, who) {
+        ("agente", Some(who)) => Style::new().fg(who.color).add_modifier(Modifier::BOLD),
+        ("observación", _) => Style::new().fg(if value == "en vivo" { theme::EMERALD } else { theme::AMBER }),
+        _ => plain,
+    };
+    Line::from(vec![Span::styled(format!("{label}: "), Style::new().fg(theme::MUTED)), Span::styled(value.to_owned(), style)])
+}
+
+/// The files row: its label muted, the names in the text colour and the `+N` of the ones that did not fit muted.
+fn files_line(row: &str) -> Line<'static> {
+    let muted = Style::new().fg(theme::MUTED);
+    let (label, names) = row.split_once(": ").unwrap_or(("", row));
+    let (names, more) = match names.rsplit_once(" +") {
+        Some((names, n)) if !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()) => (names, Some(n)),
+        _ => (names, None),
+    };
+    let mut spans = vec![Span::styled(format!("{label}: "), muted), Span::styled(names.to_owned(), Style::new().fg(theme::TEXT))];
+    spans.extend(more.map(|n| Span::styled(format!(" +{n}"), muted)));
+    Line::from(spans)
+}
+
+/// A shortcut legend: each key in its cap, then what it does.
+fn legend(items: &[(&'static str, &'static str)]) -> Line<'static> {
+    let mut spans = Vec::new();
+    for (key, what) in items {
+        spans.push(theme::key(key));
+        spans.push(theme::hint(what));
+    }
+    Line::from(spans)
+}
+
+const NORMAL_KEYS: [(&str, &str); 6] = [("/", " comando  "), ("i", " escribir  "), ("m", " proveedor  "), ("j k", " mover  "), ("Tab", " plegar  "), ("q", " salir")];
+const MODAL_KEYS: [(&str, &str); 3] = [("j k", " mover  "), ("Enter", " ver cómo cambiar  "), ("Esc", " cerrar")];
+/// Shown in the empty input while it has the focus.
+const PLACEHOLDER: &str = "escribe a AETHER · Enter envía · / comando · Esc vuelve";
+const PROMPT: &str = "❯ ";
+
+/// The mode badge of the input row (S26), like a modal editor's: what the keys do right now.
+fn mode(state: &State) -> Span<'static> {
+    if state.modal.is_some() {
+        return theme::badge("PROVEEDOR", theme::FOCUS);
+    }
+    match state.focus {
+        Focus::Navigation => theme::badge("NORMAL", theme::CYAN),
+        // A plain line that starts with `/` is a command too (keys rule 5).
+        Focus::Input if state.command_mode || state.input.starts_with('/') => theme::badge("CMD", theme::AMBER),
+        Focus::Input => theme::badge("INPUT", theme::LAVENDER),
+    }
+}
+
+/// Input row: the mode badge, then the shortcut legend (navigation with nothing typed, or the provider modal) or the
+/// prompt. The prompt is `❯ ` while typing and the command prefix (`/`, or the `:` alias) in command mode. The terminal
+/// cursor is shown only while the input has focus, and the line scrolls so it stays visible.
+fn render_input(frame: &mut Frame, state: &State, area: Rect) {
+    frame.render_widget(Block::new().style(Style::new().fg(theme::TEXT).bg(theme::SURFACE)), area);
+    let badge = mode(state);
+    let badge_width = u16::try_from(badge.width() + 1).unwrap_or(u16::MAX).min(area.width);
+    frame.render_widget(Paragraph::new(Line::from(badge)), Rect::new(area.x, area.y, badge_width, area.height));
+    let area = Rect::new(area.x + badge_width, area.y, area.width - badge_width, area.height);
+    if state.modal.is_some() {
+        frame.render_widget(Paragraph::new(legend(&MODAL_KEYS)), area);
+        return;
+    }
+    if state.focus == Focus::Navigation && state.input.is_empty() {
+        frame.render_widget(Paragraph::new(legend(&NORMAL_KEYS)), area);
+        return;
+    }
+    let typing = state.focus == Focus::Input;
+    let command = typing && state.command_mode;
+    let prefix = if command { state.command_prefix.to_string() } else { PROMPT.to_owned() };
+    let accent = if command { theme::AMBER } else if typing { theme::LAVENDER } else { theme::MUTED };
+    let width = |s: &str| u16::try_from(Line::from(s).width()).unwrap_or(u16::MAX);
+    let before = width(&prefix).saturating_add(width(&state.input[..state.cursor]));
+    let scroll = (before + 1).saturating_sub(area.width);
+    let text = if typing && state.input.is_empty() && !command {
+        Span::styled(PLACEHOLDER, Style::new().fg(theme::MUTED))
+    } else {
+        Span::styled(state.input.clone(), Style::new().fg(if typing { theme::TEXT } else { theme::MUTED }))
+    };
+    let line = Line::from(vec![Span::styled(prefix, Style::new().fg(accent).add_modifier(Modifier::BOLD)), text]);
+    frame.render_widget(Paragraph::new(line).scroll((0, scroll)), area);
+    if typing && area.width > 0 {
+        frame.set_cursor_position((area.x + before - scroll, area.y));
+    }
+}

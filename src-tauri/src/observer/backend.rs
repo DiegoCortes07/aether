@@ -1,0 +1,61 @@
+//! Shared backend construction; no UI, provider detection, or worker startup.
+use crate::{aether, assistant, jarvis, monitor};
+use crate::agent_feed::worker::CoverageSnapshot;
+use crate::assistant::actions::Terminals;
+use crate::assistant_deepseek::{DeepseekProvider, KeySource, SpendLog};
+use crate::persistence::Memory;
+use crate::store::EventStore;
+use std::sync::{Arc, OnceLock};
+
+pub(crate) struct Inputs {
+    pub store: Arc<EventStore>,
+    pub primary: Arc<dyn assistant::Provider>,
+    pub fallback: Option<Arc<dyn assistant::Provider>>,
+    pub limits: assistant::Limits,
+    pub memory: Option<Arc<Memory>>,
+    pub monitor: Arc<monitor::Monitor>,
+    pub key_reader: KeySource,
+    pub spend: Arc<SpendLog>,
+    pub jarvis_slot: Arc<OnceLock<Arc<jarvis::Jarvis>>>,
+    pub feed: Option<CoverageSnapshot>,
+}
+
+pub(crate) struct Callbacks {
+    pub note: jarvis::NoteSink,
+    pub event: aether::EventSink,
+    pub quota: Arc<dyn Fn() -> String + Send + Sync>,
+}
+
+/// The desktop and future owner receive the very instances shared by both engines.
+/// This is an assembly seam, not another dispatcher or persistence owner.
+pub(crate) struct Backend {
+    pub assistant: Arc<assistant::Assistant>,
+    pub jarvis: Arc<jarvis::Jarvis>,
+    pub aether: Arc<aether::Aether>,
+}
+
+impl Backend {
+    pub fn new(input: Inputs, callbacks: Callbacks) -> Self {
+        let assistant = Arc::new(assistant::Assistant::new(
+            input.store, input.primary, input.fallback, input.limits,
+        ));
+        if let Some(memory) = input.memory { assistant.set_memory(memory); }
+        assistant.set_deepseek(Arc::new(DeepseekProvider::new(input.key_reader, input.spend)));
+        let jarvis = jarvis::Jarvis::new(assistant.clone(), callbacks.note);
+        let _ = input.jarvis_slot.set(jarvis.clone());
+        let aether = aether::Aether::new(assistant.clone(), input.monitor, callbacks.event);
+        if let Some(feed) = input.feed { aether.set_feed_coverage(feed); }
+        aether.set_quota_source(callbacks.quota);
+        Self { assistant, jarvis, aether }
+    }
+
+    /// Late host wiring preserves desktop startup order. Each dependency is
+    /// independent: an absent value does not clear or gate the other one.
+    pub fn wire_terminal(&self, tail: Option<assistant::TerminalTail>, actions: Option<Arc<dyn Terminals>>) {
+        if let Some(tail) = tail { self.assistant.set_terminal_tail(tail); }
+        if let Some(actions) = actions { self.assistant.set_terminals(actions); }
+    }
+}
+
+#[cfg(test)]
+mod tests;

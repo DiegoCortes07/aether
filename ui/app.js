@@ -2603,6 +2603,132 @@
     map.hidden = !lines.length;
   }
 
+  // ---- observation status: who vouches for the events on screen (client mirror / no capture owner) ----
+  // The backend sends fixed words and numbers only; anything outside these tables reads as unknown and is never echoed.
+  const OBSERVER_STALE_MS = 15000;
+  const OBSERVER_POLL_MS = 10000;
+  const OBSERVER_MIRROR = {
+    live: 'Observador conectado', gap: 'Historial incompleto', busy: 'Observador ocupado', unavailable: 'Sin observador',
+    rejected: 'Conexión rechazada', disconnected: 'Conexión perdida', observerError: 'Error del observador', notConnected: 'Conectando…',
+  };
+  const OBSERVER_ENDED = { stopped: 'Observación detenida', panicked: 'Observación caída' };
+  const OBSERVER_GAP_CAUSE = { retentionLoss: 'pérdida de retención', epochMismatch: 'el observador se reinició', futureCursor: 'cursor adelantado' };
+  const OBSERVER_LAUNCH_REASON = { spawnFailed: 'no se pudo lanzar el proceso', exitedEarly: 'el observador terminó al iniciar', notReady: 'el observador no respondió a tiempo' };
+  const OBSERVER_UNKNOWN = 'Estado desconocido';
+  let observerView = null, observerEvents = 0;
+  const observerCount = (v) => (typeof v === 'number' && Number.isFinite(v) && v > 0 ? Math.floor(v) : 0);
+  /** What the badge says for a view: { text, lines, warn }, or null when there is nothing to show (owner, or no answer). */
+  function observerBadge(view, nowMs) {
+    if (!view || typeof view !== 'object') return null;
+    const launch = view.launch && typeof view.launch === 'object' ? view.launch : {};
+    if (view.mode === 'owner') {
+      // Plain owner is quiet. An owner that is only here because the shared observer could not start (or was switched off) says so.
+      if (launch.outcome === 'fallback') {
+        const why = Object.hasOwn(OBSERVER_LAUNCH_REASON, launch.reason) ? OBSERVER_LAUNCH_REASON[launch.reason] : 'desconocido';
+        return { text: 'Captura local (sin observador)', warn: true, lines: ['No se pudo iniciar el observador compartido; esta ventana captura por su cuenta y la observación se detiene al cerrarla.', `Motivo: ${why}`] };
+      }
+      if (launch.outcome === 'disabled') return { text: 'Captura local', warn: false, lines: ['La observación compartida está desactivada (AGENT_RADAR_OBSERVER=inprocess).'] };
+      return null;
+    }
+    if (view.mode === 'unguarded') return { text: 'Captura sin propietario', lines: ['Sin guardia de captura: no se pudo reclamar la propiedad.'], warn: false };
+    if (view.mode !== 'client') return { text: OBSERVER_UNKNOWN, lines: [], warn: false };
+    const m = view.mirror && typeof view.mirror === 'object' ? view.mirror : { status: 'notConnected' };
+    const lines = ['Este proceso refleja al observador de otra instancia.'];
+    if (launch.outcome === 'launched') lines.push('Observador iniciado por esta ventana');
+    else if (launch.outcome === 'joined') lines.push('Observador ya en ejecución');
+    else if (launch.outcome === 'fallback' && launch.reason === 'notReady') lines.push('El observador no respondió al iniciar.');
+    const lastOk = typeof m.lastOkAtMs === 'number' && Number.isFinite(m.lastOkAtMs) ? m.lastOkAtMs : null;
+    const ageMs = lastOk == null ? null : Math.max(0, nowMs - lastOk);
+    const stale = !m.endedReason && (m.status === 'live' || m.status === 'gap') && ageMs != null && ageMs > OBSERVER_STALE_MS;
+    let text;
+    if (m.endedReason) text = Object.hasOwn(OBSERVER_ENDED, m.endedReason) ? OBSERVER_ENDED[m.endedReason] : OBSERVER_UNKNOWN;
+    else if (stale) text = 'Sin confirmar';
+    else text = typeof m.status === 'string' && Object.hasOwn(OBSERVER_MIRROR, m.status) ? OBSERVER_MIRROR[m.status] : OBSERVER_UNKNOWN;
+    if (m.status === 'gap' && typeof m.gapCause === 'string' && Object.hasOwn(OBSERVER_GAP_CAUSE, m.gapCause)) lines.push(`Causa del hueco: ${OBSERVER_GAP_CAUSE[m.gapCause]}`);
+    if (ageMs != null) lines.push(`Última observación hace ${Math.round(ageMs / 1000)} s`);
+    if (observerCount(m.omitted)) lines.push(`Eventos omitidos: ${observerCount(m.omitted)}`);
+    if (observerCount(m.retentionLosses)) lines.push(`Pérdidas de historial: ${observerCount(m.retentionLosses)}`);
+    if (observerCount(m.epochResets)) lines.push(`Reinicios del observador: ${observerCount(m.epochResets)}`);
+    const o = view.observer && typeof view.observer === 'object' ? view.observer : null;
+    const writeFailures = o ? observerCount(o.writeFailures) : 0;
+    if (writeFailures) lines.push(`Fallos de escritura del observador: ${writeFailures}`);
+    if (view.usageMergeRunning === false) lines.push('Uso del observador sin actualizar');
+    // A2: the observer's facts keep their last value while it is unreachable; only a live, recent link vouches for them.
+    if (o && (m.endedReason || stale || m.status !== 'live')) lines.push('Datos del observador posiblemente desactualizados');
+    return { text, lines, warn: writeFailures > 0 };
+  }
+  /** Paints the badge. Runs on every status change and on the 500 ms tick, so the age and the 15 s threshold keep moving. */
+  function drawObserver() {
+    drawObserverStop();
+    const chip = $('observer-status');
+    if (!chip) return;
+    const badge = observerBadge(observerView, Date.now());
+    chip.hidden = !badge;
+    if (!badge) return;
+    if (chip.textContent !== badge.text) chip.textContent = badge.text;
+    chip.setAttribute('title', badge.lines.join('\n'));
+    if (badge.warn) chip.classList.add('hud-warn'); else chip.classList.remove('hud-warn');
+  }
+  // ---- explicit "Detener observador" (D8 q4): the only way to stop the shared observer; closing the desktop never does ----
+  // The backend answers with fixed words; anything outside this table reads as unknown and is never echoed.
+  const OBSERVER_STOP_ERROR = {
+    unavailable: 'el observador no responde', busy: 'el observador está ocupado', rejected: 'conexión rechazada', broken: 'conexión interrumpida',
+    unexpected: 'respuesta inesperada', not_client: 'esta ventana no usa un observador compartido', audit_unavailable: 'sin registro de auditoría',
+  };
+  const OBSERVER_STOP_NOTE_MS = 8000;
+  let observerStop = { step: 'idle', note: null, at: 0 }; // step: idle | confirm | busy
+  const observerStopLive = (view) => view?.mode === 'client' && !view.mirror?.endedReason && (view.mirror?.status === 'live' || view.mirror?.status === 'gap');
+  function drawObserverStop() {
+    const slot = $('observer-stop');
+    if (!slot) return;
+    if (observerStop.note && Date.now() - observerStop.at > OBSERVER_STOP_NOTE_MS) observerStop.note = null;
+    const live = observerStopLive(observerView);
+    const show = live || observerStop.step !== 'idle' || !!observerStop.note;
+    slot.hidden = !show;
+    // Rebuilt only when what it shows changes, so the 500 ms tick never replaces a button under the pointer.
+    const shown = `${show}|${live}|${observerStop.step}|${observerStop.note}`;
+    if (!show || slot.dataset.shown === shown) return;
+    slot.dataset.shown = shown;
+    const button = (cls, text, fn) => { const b = el('button', 'btn ' + cls, text); b.type = 'button'; b.addEventListener('click', fn); return b; };
+    const set = (step) => { observerStop = { ...observerStop, step, note: null }; drawObserverStop(); };
+    if (observerStop.step === 'confirm') {
+      const row = el('div', 'term-confirm');
+      row.setAttribute('role', 'group');
+      row.append(el('span', 'term-confirm-text', '¿Detener el observador compartido? La observación se detendrá para todas las ventanas hasta que vuelvas a abrir la app.'),
+        button('term-confirm-yes observer-stop-yes', 'Detener', stopObserver), button('term-confirm-no observer-stop-no', 'Conservar', () => set('idle')));
+      slot.replaceChildren(row);
+    } else if (observerStop.step === 'busy') slot.replaceChildren(el('span', 'observer-stop-note', 'Deteniendo observador…'));
+    else if (observerStop.note) slot.replaceChildren(el('span', 'observer-stop-note', observerStop.note));
+    else slot.replaceChildren(button('observer-stop-btn', 'Detener observador', () => set('confirm')));
+  }
+  async function stopObserver() {
+    observerStop = { step: 'busy', note: null, at: 0 };
+    drawObserverStop();
+    let note;
+    try {
+      await tauri.core.invoke('observer_stop');
+      note = 'Observador detenido';
+    } catch (e) {
+      note = `No se pudo detener el observador (${typeof e === 'string' && Object.hasOwn(OBSERVER_STOP_ERROR, e) ? OBSERVER_STOP_ERROR[e] : 'error desconocido'})`;
+    }
+    observerStop = { step: 'idle', note, at: Date.now() };
+    drawObserverStop();
+    refreshObserver();
+  }
+
+  function setObserverView(view) {
+    observerView = view && typeof view === 'object' ? view : null;
+    drawObserver();
+  }
+  /** Asks the backend. An answer that raced a pushed event is dropped: the event is newer and the next poll catches up. */
+  async function refreshObserver() {
+    const before = observerEvents;
+    try {
+      const view = await tauri.core.invoke('observer_status');
+      if (observerEvents === before) setObserverView(view);
+    } catch (e) { /* older backend: no observation status, no badge */ }
+  }
+
   // ---- view change: a dithered tile wipe uncovers the new view in 150 ms (not under reduced motion) ----
   let wipeReady = false;
   function playWipe() {
@@ -4173,6 +4299,9 @@
     if (!tauri) return;
     $('clear').addEventListener('click', async () => { cardAsk.clear(); await tauri.core.invoke('clear_events'); resetAll(); });
     await tauri.event.listen('agent-event', (e) => onLive(e.payload));
+    await tauri.event.listen('observer://status', (e) => { observerEvents++; setObserverView(e.payload); });
+    // The observer restarted or cleared: its history arrives again, so drop ours. Not `clear_events`: that would wipe the observer's store.
+    await tauri.event.listen('radar://events-reset', () => { resetAll(); schedule(); });
     await tauri.event.listen('aether://event', (e) => { aetherPending.apply(e.payload); aetherView.onEvent(e.payload); });
     if (verifyReceipts) {
       await tauri.event.listen('verify://receipt', (e) => verifyReceipts.onReceipt(e.payload));
@@ -4203,6 +4332,9 @@
     deepseek.reload();
     setInterval(() => deepseek.reload(), 60000); // the files also change while no event reaches this window
     drawUsagePop();
+    refreshObserver();
+    // Client mode only: the pushed event carries the last change, not the last poll, so freshness needs the command.
+    setInterval(() => { if (observerView?.mode === 'client') refreshObserver(); }, OBSERVER_POLL_MS);
     const recent = await tauri.core.invoke('get_recent');
     for (const ev of recent) ingest(ev);
     schedule();
@@ -4213,6 +4345,7 @@
       if (states !== previousStates) { previousStates = states; views[current]?.update(); drawHud(); }
       views[current]?.tick();
     }, 500); // elapsed timers, growing bars and quiet-expiry card actions
+    setInterval(drawObserver, 500); // the age in the badge title and its 15 s stale threshold
   }
 
   init();

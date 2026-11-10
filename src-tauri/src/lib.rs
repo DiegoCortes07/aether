@@ -18,6 +18,7 @@ pub mod codex_usage;
 pub mod deepseek_balance;
 pub mod deepseek_usage;
 pub mod offline;
+pub mod observer;
 pub mod file_diff;
 pub mod codex_watcher;
 pub mod agy_usage;
@@ -43,6 +44,7 @@ pub mod terminal;
 pub mod timeutil;
 pub mod transcript;
 pub mod tray;
+mod tui;
 pub mod usage;
 pub mod verify;
 
@@ -55,50 +57,10 @@ use tauri::{Emitter, Manager};
 
 const RING_CAPACITY: usize = 5000;
 
-/// The single storage/emission path shared by collector and native watchers.
-pub fn event_sink(store: Arc<EventStore>, emit: collector::Sink) -> collector::Sink {
-    Arc::new(move |event| {
-        store.push(event.clone());
-        emit(event);
-    })
-}
+// Preserve the existing entry point for callers sharing the desktop event path.
+pub use observer::event_sink;
 
-struct NativeWorkers {
-    agy: Arc<agy_watcher::AgyWatcher>,
-    opencode: Arc<opencode_watcher::OpenCodeWatcher>,
-    codex: Arc<codex_watcher::CodexWatcher>,
-    /// Derived agent evidence fed in the background; `None` when local memory could not be opened.
-    feed: Option<agent_feed::worker::FeedWorker>,
-    handles: Vec<std::thread::JoinHandle<()>>,
-}
-impl NativeWorkers {
-    fn stop(&self) {
-        self.agy.stop();
-        self.opencode.stop();
-        self.codex.stop();
-        opencode_usage::stop();
-        agy_usage::stop();
-        if let Some(feed) = &self.feed { feed.stop(); }
-    }
-    fn join(&mut self) {
-        if let Some(mut feed) = self.feed.take() { feed.stop_and_join(); }
-        for handle in self.handles.drain(..) { let _ = handle.join(); }
-    }
-}
-impl Drop for NativeWorkers {
-    fn drop(&mut self) {
-        self.stop();
-        let handles = std::mem::take(&mut self.handles);
-        let mut feed = self.feed.take();
-        if !handles.is_empty() || feed.is_some() {
-            // Also covers setup/build unwinding without blocking the UI thread.
-            std::thread::spawn(move || {
-                if let Some(feed) = feed.as_mut() { feed.stop_and_join(); }
-                for h in handles { let _ = h.join(); }
-            });
-        }
-    }
-}
+use observer::runtime::NativeWorkers;
 
 struct AppState {
     store: Arc<EventStore>,
@@ -111,8 +73,38 @@ struct AppState {
     deepseek_balance: Arc<deepseek_balance::Service>,
     /// What AETHER's own model turns spent with DeepSeek (kept apart from the Gentle Shell sessions' spend).
     aether_spend: Arc<assistant_deepseek::SpendLog>,
+    /// The collector address, or the fixed `observer::startup::OBSERVED_ELSEWHERE` text when another process owns capture.
     collector_addr: String,
+    /// Retained listener owner; exit signals stop but never waits for active HTTP handlers. `None` when observed elsewhere.
+    collector: Option<collector::Collector>,
+    /// Owned readers signal on exit/drop, never join on the GUI or exit helper.
+    readers: Option<[observer::ReaderWorker; 2]>,
     native: Mutex<Option<NativeWorkers>>,
+    /// Capture ownership of the app-data root; released only after the native workers are joined.
+    ownership: Mutex<Option<observer::ownership::Guard>>,
+    /// False when another process owns capture; backfill then refuses (it would write through the live sink).
+    owns_capture: bool,
+    /// Fixed at setup: owner, client (another process captures) or unguarded (no ownership guard).
+    observer_mode: observer::status_view::Mode,
+    /// Fixed at setup: how startup reached the mode (launched, joined, fallback with its reason, disabled); `None` without a data root.
+    observer_launch: Option<observer::status_view::Launch>,
+    /// Client mode only: the observer's latest self-reported facts (`Status`), last known.
+    #[cfg(windows)]
+    observer_facts: Arc<Mutex<Option<observer::status_view::ObserverFacts>>>,
+    /// Remembers the last `observer://status` view so an unchanged one is not emitted again.
+    observer_dedupe: observer::status_view::Dedupe,
+    /// Client mode only: the mirror of another process's observer; stopped early, joined off the UI thread on exit.
+    #[cfg(windows)]
+    mirror: Mutex<Option<observer::mirror::Client>>,
+    /// Latest mirror report; read by `observer_view`.
+    #[cfg(windows)]
+    mirror_report: Arc<Mutex<Option<observer::mirror::Report>>>,
+    /// Client mode only: the desktop's own Codex/AGY/OAuth usage producers (owner mode keeps them in `native`).
+    #[cfg(windows)]
+    usage_workers: Mutex<Option<observer::capture::UsageWorkers>>,
+    /// Client mode only: merges the observer's newer usage snapshots; stopped early, joined off the UI thread on exit.
+    #[cfg(windows)]
+    usage_mirror: Mutex<Option<observer::mirror::UsageMirror>>,
     assistant: Arc<assistant::Assistant>,
     /// Session records and project memory across restarts; `None` when the database could not be opened.
     memory: Option<Arc<persistence::Memory>>,
@@ -251,6 +243,7 @@ fn assistant_cancel(state: tauri::State<AppState>) -> bool {
 /// files, so it runs off the async executor. Safe to call again: it only adds what is missing.
 #[tauri::command]
 async fn backfill_session(session_id: String, state: tauri::State<'_, AppState>) -> Result<backfill::Outcome, backfill::BackfillError> {
+    observer::startup::require_owner(state.owns_capture)?;
     let (store, sink, tailer) = (state.store.clone(), state.sink.clone(), state.tailer.clone());
     tauri::async_runtime::spawn_blocking(move || {
         let limits = backfill::Limits { events: BACKFILL_EVENTS.min(backfill::MAX_EVENTS), ..backfill::Limits::default() };
@@ -341,6 +334,63 @@ fn observed_projects(state: &AppState) -> Vec<String> {
 #[tauri::command]
 fn get_opencode_usage(state: tauri::State<AppState>) -> opencode_usage::Report {
     state.opencode_usage.lock().unwrap().clone()
+}
+
+/// The current observation coverage (`observer::status_view` documents the shape).
+fn observer_view(state: &AppState) -> observer::status_view::ObserverView {
+    use std::sync::PoisonError;
+    #[cfg(windows)]
+    if state.observer_mode == observer::status_view::Mode::Client {
+        let mut report = *state.mirror_report.lock().unwrap_or_else(PoisonError::into_inner);
+        // A thread that ended without its final report (the report callback itself panicked) is not live.
+        let dead = state.mirror.lock().unwrap_or_else(PoisonError::into_inner).as_ref().is_some_and(|client| client.is_finished());
+        if let Some(report) = report.as_mut().filter(|r| dead && r.ended.is_none()) { report.ended = Some(observer::mirror::End::Panicked); }
+        let merging = state.usage_mirror.lock().unwrap_or_else(PoisonError::into_inner).as_ref().is_some_and(|merge| !merge.is_finished());
+        let facts = state.observer_facts.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        return observer::status_view::ObserverView::client(report.as_ref(), merging, facts).with_launch(state.observer_launch);
+    }
+    observer::status_view::ObserverView::local(state.observer_mode).with_launch(state.observer_launch)
+}
+
+/// Emits `observer://status` when the view differs from the last one emitted. Called once per mirror
+/// report and once per status fetch; does nothing before the state is managed.
+fn publish_observer_status(handle: &tauri::AppHandle) {
+    let Some(state) = handle.try_state::<AppState>() else { return };
+    // Compute, compare and emit under the dedupe lock (order: dedupe, then slots; slot writers never publish while holding a slot).
+    state.observer_dedupe.publish(
+        || observer_view(&state),
+        |view| { let _ = handle.emit(observer::status_view::STATUS_EVENT, view); },
+    );
+}
+
+#[tauri::command]
+fn observer_status(state: tauri::State<AppState>) -> observer::status_view::ObserverView {
+    observer_view(&state)
+}
+
+/// The explicit, audited "Detener observador" action: asks the shared observer to stop (`observer::control`).
+/// Client mode only (otherwise `not_client`, nothing happens); blocking IO runs off the UI thread. Errors are
+/// fixed words. The mirror reports the observer unavailable on its next poll; nothing is faked here.
+#[tauri::command]
+async fn observer_stop(app: tauri::AppHandle) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        let worker = app.clone();
+        let result = tauri::async_runtime::spawn_blocking(move || {
+            let state = worker.state::<AppState>();
+            let label = worker.path().app_data_dir().ok()
+                .and_then(|dir| observer::data_root::DataRoot::new(dir).ok())
+                .map(|root| observer::cli::label(&root));
+            observer::control::run(
+                state.observer_mode, label.as_deref(), state.memory.as_deref(), collector::now_ms(),
+                observer::control::COMMAND_TIMEOUT, observer::control::stop,
+            )
+        }).await.unwrap_or(Err("broken"));
+        if result.is_ok() { publish_observer_status(&app); }
+        return result.map_err(str::to_owned);
+    }
+    #[cfg(not(windows))]
+    { let _ = app; Err("not_client".to_owned()) }
 }
 
 #[tauri::command]
@@ -630,6 +680,56 @@ fn collector_address(state: tauri::State<AppState>) -> String {
     state.collector_addr.clone()
 }
 
+/// First argument that makes the packaged executable run the headless observer instead of the desktop.
+pub const OBSERVER_FLAG: &str = "--observer";
+
+/// Helper mode that stops the observer of a data root: `--observer-stop [--data-root <absolute path>]`.
+pub const OBSERVER_STOP_FLAG: &str = "--observer-stop";
+
+/// Entry of the headless observer (`aether-observer` binary and `agent-radar --observer`); returns its process exit code.
+#[cfg(windows)]
+pub fn run_observer(args: &[std::ffi::OsString]) -> i32 {
+    observer::cli::main(args)
+}
+
+/// Helper-mode dispatch shared by `agent-radar` and `aether-tui`, which are both copied and respawned as helpers.
+/// `args` is the full argv (program name first). Returns the exit code when argv[1] selects a helper
+/// (`--terminal-host`, `--observer-stop`, then `--observer`; arguments after the flag are passed on unconverted), or `None`
+/// to run the normal entry. Must run before any UI, terminal or Tauri work.
+pub fn dispatch_helper(args: &[std::ffi::OsString]) -> Option<i32> {
+    let first = args.get(1)?;
+    // The terminal host is the same executable; it must never reach Tauri, windows or watchers.
+    if first == terminal::HOST_FLAG {
+        return Some(terminal::host::main());
+    }
+    // So is the stop helper. Checked before `--observer`: it is a different flag, not a prefix match.
+    if first == OBSERVER_STOP_FLAG {
+        #[cfg(windows)]
+        return Some(tui::observer_stop(&args[2..]));
+        #[cfg(not(windows))]
+        {
+            eprintln!("aether-tui: unsupported platform (Windows only)");
+            return Some(1);
+        }
+    }
+    // So is the headless observer: `--observer --data-root <root>`.
+    if first == OBSERVER_FLAG {
+        #[cfg(windows)]
+        return Some(run_observer(&args[2..]));
+        #[cfg(not(windows))]
+        {
+            eprintln!("aether-observer: unsupported platform (Windows only)");
+            return Some(1);
+        }
+    }
+    None
+}
+
+/// Entry of the standalone terminal client (`aether-tui` binary); returns its process exit code.
+pub fn run_tui() -> i32 {
+    tui::run()
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -664,10 +764,34 @@ pub fn run() {
             let store = Arc::new(EventStore::new(RING_CAPACITY));
             let handle = app.handle().clone();
             // Local memory is best effort: without a usable database Radar runs exactly as before.
-            let memory = app.path().app_data_dir().ok()
-                .and_then(|dir| persistence::Memory::open(&dir.join(persistence::DB_FILE)).ok())
+            let data_root = app.path().app_data_dir().ok().and_then(|dir| observer::data_root::DataRoot::new(dir).ok());
+            // One capture owner per root, planned before Memory opens or anything captures (`observer::startup::plan`).
+            // Unless AGENT_RADAR_OBSERVER=inprocess (today's behavior, no launch), the first client launches the detached
+            // observer and every client mirrors it; if the launch fails this process captures itself (fallback owner).
+            // The launch BLOCKS setup: typically ~250 ms; on failure up to the exe copy time + 10 s + one 0.5 s probe, so
+            // the window can appear that late in the worst case. The launcher holds no guard while it runs. An IO error on
+            // the lock keeps the previous unguarded behavior (reported, not hidden); a root held elsewhere starts no capture.
+            let plan = match data_root.as_ref() {
+                #[cfg(windows)]
+                Some(root) => {
+                    let opt_out = std::env::var("AGENT_RADAR_OBSERVER").is_ok_and(|value| value == "inprocess");
+                    observer::startup::plan(root, observer::startup::launch_real, observer::startup::decide, opt_out)
+                }
+                #[cfg(not(windows))]
+                Some(root) => observer::startup::plan_in_process(root, observer::startup::decide),
+                None => observer::startup::Plan::no_root(),
+            };
+            let (observer_mode, observer_launch) = (plan.mode(), plan.launch);
+            let (ownership, observed_elsewhere) = match plan.role {
+                observer::startup::Role::Owner(guard) => (Some(guard), false),
+                observer::startup::Role::Client => (None, true),
+                observer::startup::Role::Unguarded(Some(e)) => { eprintln!("observer.lock: {e}; capturing without the ownership guard"); (None, false) }
+                observer::startup::Role::Unguarded(None) => (None, false),
+            };
+            // Opening Memory creates no capture owner: the feed worker, its only observation writer, is not started when observed elsewhere.
+            let memory = data_root.as_ref()
+                .and_then(|root| persistence::Memory::open(&root.memory_path()).ok())
                 .map(Arc::new);
-            let observed = memory.clone();
             // Native toasts for the alerts that need the user, only while the window is out of view.
             let notifier = Arc::new(notify::Notifier::new(
                 memory.as_ref().map(|m| m.notify_settings()).unwrap_or_default(),
@@ -678,99 +802,33 @@ pub fn run() {
                 std::thread::sleep(std::time::Duration::from_secs(1));
                 tick_notifier.tick_safely(collector::now_ms());
             });
-            let alert_notifier = notifier.clone();
-            let event_notifier = notifier.clone();
-            let usage_notifier = notifier.clone();
             let away = Arc::new(away::AwayLog::new(collector::now_ms()));
-            let alert_away = away.clone();
-            let event_away = away.clone();
-            let usage_away = away.clone();
-            // Only projects the user confirmed (with their check) are ever verified; with no database nothing can be.
-            let started = {
-                let events_of = store.clone();
-                let events: Arc<dyn Fn(&str) -> Vec<AgentEvent> + Send + Sync> = Arc::new(move |session: &str| {
-                    events_of.snapshot().into_iter().filter(|e| e.session_id == session || e.parent_session_id.as_deref() == Some(session)).collect()
-                });
-                let receipts_memory = memory.clone();
-                let receipts_handle = app.handle().clone();
-                let verdict_notifier = notifier.clone();
-                let on_receipt: verify::scheduler::OnReceipt = Arc::new(move |_id, receipt| {
-                    // The toast of a finished turn waits for this verdict: only the verdict and a count travel, never text.
-                    let verdict = notify::Verdict::from_receipt(&receipt.verdict, receipt.exit_code, receipt.test_count, &receipt.integrity);
-                    verdict_notifier.on_verification(&receipt.session_id, &receipt.agent, Some(&receipt.project), verdict, collector::now_ms());
-                    // The UI gets the stored (masked) row, never the raw one.
-                    let filter = persistence::verify_receipts::ReceiptFilter { session_id: Some(&receipt.session_id), project: None };
-                    if let Some(row) = receipts_memory.as_ref().and_then(|m| m.verify_receipts(filter, 1).ok()).and_then(|rows| rows.into_iter().next()) {
-                        let _ = receipts_handle.emit("verify://receipt", row);
-                    }
-                });
-                verify::runtime::assemble(memory.clone(), events, verify::runtime::default_base(), on_receipt, std::time::Duration::from_secs(1))
-            };
-            if let Some(scheduler) = &started.scheduler {
-                // "verificando…" in the UI: told when a check starts and how it ended.
-                let state_handle = app.handle().clone();
-                let state_notifier = notifier.clone();
-                scheduler.set_on_state(Arc::new(move |event| {
-                    let _ = state_handle.emit("verify://state", verify::runtime::state_json(event));
-                    // A job that ended without a receipt (nothing changed, or it failed before saving) is "sin verificar".
-                    if let verify::scheduler::Phase::Finished(verify::scheduler::Finish::Skipped | verify::scheduler::Finish::Failed) = &event.phase {
-                        state_notifier.on_verification(&event.session_id, "", Some(&event.project), notify::Verdict::Unverified, collector::now_ms());
-                    }
-                }));
-                // Only a project that can really be verified holds its "terminó" toast for the verdict.
-                let enabled_config = started.config.clone();
-                notifier.set_verifier(Arc::new(move |project: &str| enabled_config.enabled(project)));
-            }
+            let receipts_handle = app.handle().clone();
+            let state_handle = app.handle().clone();
+            let alert_handle = app.handle().clone();
+            let observer::state::State { verification: started, monitor, gentle_sessions, jarvis_slot, sink, mirrored } = observer::state::State::new(
+                observer::state::Inputs { store: store.clone(), memory: memory.clone(), notifier: notifier.clone(), away: away.clone() },
+                observer::state::Callbacks {
+                    event: Arc::new(move |event| { let _ = handle.emit("agent-event", event); }),
+                    alert: Arc::new(move |alert| { let _ = alert_handle.emit("radar://alert", alert); }),
+                    receipt: Arc::new(move |row| { let _ = receipts_handle.emit("verify://receipt", row); }),
+                    verification: Arc::new(move |event| { let _ = state_handle.emit("verify://state", verify::runtime::state_json(event)); }),
+                },
+                |events, on_receipt| verify::runtime::assemble(memory.clone(), events, verify::runtime::default_base(), on_receipt, std::time::Duration::from_secs(1)),
+            );
             let verify = started.verify.clone();
             let verify_config = started.config.clone();
             let verify_scheduler = started.scheduler.clone();
-            let event_verify = verify.clone();
-            let event_scheduler = verify_scheduler.clone();
-            // Anomaly rules run in plain Rust on every live event (no model, no tokens).
-            let alert_handle = app.handle().clone();
-            // Filled once the assistant exists: the monitor starts first so no event is missed.
-            let jarvis_slot: Arc<std::sync::OnceLock<Arc<jarvis::Jarvis>>> = Arc::new(std::sync::OnceLock::new());
-            let alert_jarvis = jarvis_slot.clone();
-            let monitor = Arc::new(monitor::Monitor::new(Arc::new(move |alert: &monitor::Alert| {
-                let _ = alert_handle.emit("radar://alert", alert);
-                alert_notifier.on_alert(alert, collector::now_ms());
-                alert_away.on_alert(alert);
-                // Proactive Jarvis (off unless the user turned it on) studies the alert on its own thread.
-                if let Some(j) = alert_jarvis.get() { j.on_alert(alert); }
-            })));
-            monitor::Monitor::spawn_ticker(&monitor, std::time::Duration::from_secs(15));
-            let watched = monitor.clone();
-            let gentle_sessions = Arc::new(claude_origin::GentleSessions::new());
-            let gentle_noted = gentle_sessions.clone();
-            let sink = event_sink(store.clone(), Arc::new(move |event| {
-                gentle_noted.note(&event);
-                watched.observe(&event);
-                event_notifier.on_event(&event, collector::now_ms());
-                event_away.on_event(&event, collector::now_ms());
-                event_verify.on_event(&event, collector::now_ms());
-                // After `Verify` has seen it: a resumed session aborts the check that is running for it.
-                if let Some(scheduler) = &event_scheduler { scheduler.on_event(&event); }
-                if let Some(m) = &observed { m.observe(&event); }
-                let _ = handle.emit("agent-event", event);
-            }));
+            let ticker = monitor::Monitor::spawn_ticker_owned(&monitor, std::time::Duration::from_secs(15));
             // Prompt and reply text is always shown. The watchers still take the flag, which now never changes.
             let capture_text = Arc::new(AtomicBool::new(true));
-            let tailer = tailer::Tailer::new(
-                sink.clone(),
-                capture_text.clone(),
-                tailer::claude_projects_dir(),
-            );
 
             // Plan usage: Claude arrives through the collector, Codex is polled from its app-server.
             let usage = Arc::new(UsageStore::new());
             let usage_handle = app.handle().clone();
-            let usage_store = usage.clone();
-            let usage_sink: UsageSink = Arc::new(move |u: PlanUsage| {
-                usage_store.set(u.clone());
-                usage_notifier.on_usage(&u, collector::now_ms());
-                usage_away.on_usage(&u, collector::now_ms());
+            let usage_sink: UsageSink = observer::state::State::usage_sink(usage.clone(), notifier.clone(), away.clone(), Arc::new(move |u: PlanUsage| {
                 let _ = usage_handle.emit("usage-update", u);
-            });
+            }));
 
             let opencode_usage = Arc::new(Mutex::new(opencode_usage::Report::default()));
             let oc_store = opencode_usage.clone();
@@ -788,83 +846,76 @@ pub fn run() {
             let live_sink: collector::LiveSink = Arc::new(move |frame| { let _ = live_handle.emit("pi-live-event", frame); });
             let gentle_live = gentle_sessions.clone();
             let origin = claude_origin::ClaudeOrigin::new(Arc::new(move |cwd: &str| gentle_live.is_live(cwd, collector::now_ms())), claude_origin::DEFAULT_HOLD_MS);
-            let addr = collector::start_with_origin(collector::DEFAULT_ADDR, sink.clone(), tailer.clone(), usage_sink.clone(), status_sink, Some(live_sink), origin)
-                .map_err(|e| Box::<dyn std::error::Error>::from(e))?;
-            let agy = agy_watcher::AgyWatcher::new(sink.clone(), capture_text.clone(), agy_watcher::default_roots());
-            let agy_for_state = agy.clone();
-            let opencode = opencode_watcher::OpenCodeWatcher::new(sink.clone(), capture_text.clone());
-            let codex = codex_watcher::CodexWatcher::new(sink.clone(), capture_text.clone(), codex_watcher::default_roots());
-            let mut native = NativeWorkers { agy, opencode, codex, feed: None, handles: Vec::new() };
-            native.handles.push(native.agy.spawn());
-            if !offline {
-                native.handles.push(native.opencode.spawn());
-            }
-            native.handles.push(native.codex.spawn());
-            if opencode_usage::ENABLED {
-                native.handles.push(opencode_usage::spawn(Arc::new(move |report| {
-                    *oc_store.lock().unwrap() = report.clone();
-                    let _ = oc_handle.emit("opencode-usage", report);
-                })));
-            }
-            if !offline {
-                native.handles.push(agy_usage::spawn(usage_sink.clone()));
-            }
-            // Derived agent evidence (masked, bounded, cleared with local memory) is fed by a
-            // low-priority thread over the same Memory; it never delays the window opening.
-            if let Some(m) = &memory { native.feed = Some(agent_feed::worker::spawn(m.clone())); }
-            tailer.spawn();
-            let pi = pi_watcher::PiWatcher::new(sink.clone(), capture_text.clone(), pi_watcher::default_roots());
-            pi.spawn();
-            if !offline {
-                codex_usage::spawn(usage_sink.clone());
-            }
-            if !offline {
-                // Claude quota from the user's own OAuth token (read-only); the status line stays a second source.
-                let oauth_store = claude_usage_status.clone();
-                let oauth_handle = app.handle().clone();
-                claude_oauth_usage::spawn(usage_sink.clone(), Arc::new(move |oauth| {
-                    let merged = {
-                        let mut slot = oauth_store.lock().unwrap();
-                        *slot = slot.with_oauth(oauth, collector::now_ms());
-                        slot.clone()
-                    };
-                    let _ = oauth_handle.emit("claude-usage-status", merged);
-                }));
-            }
-            let assistant = Arc::new(assistant::Assistant::new(
-                store.clone(),
-                Arc::new(assistant_agy::AgyProvider::detect()),
-                // Off unless the user set AGENT_RADAR_ASSISTANT_FALLBACK=opencode and a model.
-                assistant_opencode::OpenCodeProvider::from_env().map(|p| Arc::new(p) as Arc<dyn assistant::Provider>),
-                assistant::Limits::from_env(),
-            ));
-            if let Some(m) = &memory { assistant.set_memory(m.clone()); }
-            // DeepSeek as a second engine: the key is the one the balance client keeps, read for each request.
+            let oauth_store = claude_usage_status.clone();
+            let oauth_handle = app.handle().clone();
+            // OAuth remains a second source, merged by the desktop adapter; owner and client mode share this callback.
+            let oauth_callback: Arc<dyn Fn(usage::OauthStatus) + Send + Sync> = Arc::new(move |oauth| {
+                let merged = {
+                    let mut slot = oauth_store.lock().unwrap();
+                    *slot = slot.with_oauth(oauth, collector::now_ms());
+                    slot.clone()
+                };
+                let _ = oauth_handle.emit("claude-usage-status", merged);
+            });
+            let capture = if observed_elsewhere { None } else { Some(observer::capture::start(
+                observer::capture::Inputs {
+                    addr: collector::DEFAULT_ADDR.into(), offline,
+                    roots: observer::capture::Roots {
+                        claude: tailer::claude_projects_dir(), agy: agy_watcher::default_roots(),
+                        codex: codex_watcher::default_roots(), pi: pi_watcher::default_roots(),
+                    },
+                    sink: sink.clone(), usage: usage_sink.clone(), capture_text: capture_text.clone(), origin,
+                    memory: memory.clone(), ticker: Some(ticker),
+                    #[cfg(test)] on_start: Arc::new(|| {}),
+                },
+                observer::capture::Callbacks {
+                    status: status_sink, live: Some(live_sink),
+                    opencode_usage: Arc::new(move |report| {
+                        *oc_store.lock().unwrap() = report.clone();
+                        let _ = oc_handle.emit("opencode-usage", report);
+                    }),
+                    oauth: oauth_callback.clone(),
+                },
+            ).map_err(|e| Box::<dyn std::error::Error>::from(e))?) };
+            let (collector, tailer, pi, agy_for_state, feed, native, readers) = match capture {
+                Some(observer::capture::Capture { collector, tailer, pi, native, readers }) => {
+                    let (agy, feed) = (native.agy.clone(), native.feed.as_ref().map(|feed| feed.coverage_snapshot()));
+                    (Some(collector), tailer, pi, agy, feed, Some(native), Some(readers))
+                }
+                None => {
+                    let roots = (tailer::claude_projects_dir(), agy_watcher::default_roots(), pi_watcher::default_roots());
+                    let observer::startup::Idle { tailer, pi, agy } = observer::startup::idle(sink.clone(), capture_text, roots.0, roots.1, roots.2);
+                    (None, tailer, pi, agy, None, None, None)
+                }
+            };
+            let addr = collector.as_ref().map_or_else(|| observer::startup::OBSERVED_ELSEWHERE.to_owned(), |c| c.local_addr().to_string());
+            let primary = Arc::new(assistant_agy::AgyProvider::detect());
+            // Off unless the user set AGENT_RADAR_ASSISTANT_FALLBACK=opencode and a model.
+            let fallback = assistant_opencode::OpenCodeProvider::from_env().map(|p| Arc::new(p) as Arc<dyn assistant::Provider>);
+            let limits = assistant::Limits::from_env();
+            // DeepSeek's key remains owned by the balance client, read for each request.
             let deepseek_balance = Arc::new(deepseek_balance::Service::system());
             let aether_spend = Arc::new(assistant_deepseek::SpendLog::new());
             let key_reader = deepseek_balance.clone();
-            assistant.set_deepseek(Arc::new(assistant_deepseek::DeepseekProvider::new(Arc::new(move || key_reader.stored_key()), aether_spend.clone())));
             let note_handle = app.handle().clone();
-            let jarvis = jarvis::Jarvis::new(assistant.clone(), Arc::new(move |note: &jarvis::Note| {
-                let _ = note_handle.emit("radar://jarvis", note);
-            }));
-            let _ = jarvis_slot.set(jarvis.clone());
             let aether_handle = app.handle().clone();
-            let aether = aether::Aether::new(assistant.clone(), monitor.clone(), Arc::new(move |event: &aether::AetherEvent| {
-                let _ = aether_handle.emit("aether://event", event);
-            }));
-            if let Some(feed) = &native.feed { aether.set_feed_coverage(feed.coverage_snapshot()); }
-            {
-                let quota_usage = usage.clone();
-                let quota_status = claude_usage_status.clone();
-                let quota_opencode = opencode_usage.clone();
-                aether.set_quota_source(Arc::new(move || aether::quota::brief(
+            let quota_usage = usage.clone();
+            let quota_status = claude_usage_status.clone();
+            let quota_opencode = opencode_usage.clone();
+            let backend = observer::backend::Backend::new(observer::backend::Inputs {
+                store: store.clone(), primary, fallback, limits, memory: memory.clone(), monitor: monitor.clone(),
+                key_reader: Arc::new(move || key_reader.stored_key()), spend: aether_spend.clone(),
+                jarvis_slot, feed,
+            }, observer::backend::Callbacks {
+                note: Arc::new(move |note| { let _ = note_handle.emit("radar://jarvis", note); }),
+                event: Arc::new(move |event| { let _ = aether_handle.emit("aether://event", event); }),
+                quota: Arc::new(move || aether::quota::brief(
                     &quota_usage.all(),
                     &quota_status.lock().unwrap().clone(),
                     &quota_opencode.lock().unwrap(),
                     collector::now_ms(),
-                )));
-            }
+                )),
+            });
             // Every session list from the host (spawn, exit, forget, reconnect) also replays the
             // history of hosted sessions, like the `term_list` command does.
             let to_ui = terminal::commands::tauri_sink(app.handle().clone());
@@ -882,7 +933,7 @@ pub fn run() {
             // Ask with "include its terminal": the last 200 lines of the hosted terminal linked to
             // the session, only from a host that already runs (never started for this).
             let tail_client = Arc::downgrade(&terminal);
-            assistant.set_terminal_tail(Arc::new(move |sid: &str| {
+            backend.wire_terminal(Some(Arc::new(move |sid: &str| {
                 let client = tail_client.upgrade()?;
                 if !host_running(&client, &terminal::base_dir()) {
                     return None;
@@ -890,7 +941,7 @@ pub fn run() {
                 let id = hosted_id_for(&client.list().ok()?, sid)?;
                 let lines = client.tail(&id, 200).ok()?;
                 if lines.is_empty() { None } else { Some(lines.join("\n")) }
-            }));
+            })), None);
             // Ties each agent started inside a console to its Radar session when exactly one session fits.
             // It only looks at a host that already runs and never starts one.
             let link_client = Arc::downgrade(&terminal);
@@ -906,7 +957,50 @@ pub fn run() {
                     let _ = client.link(&console, &session);
                 }
             });
-            assistant.set_terminals(Arc::new(HostedTerminals(Arc::downgrade(&terminal))));
+            backend.wire_terminal(None, Some(Arc::new(HostedTerminals(Arc::downgrade(&terminal)))));
+            let observer::backend::Backend { assistant, jarvis, aether } = backend;
+            // Client mode: another process owns capture, so show its events through the non-persisting fan-out.
+            #[cfg(windows)]
+            let mirror_report: Arc<Mutex<Option<observer::mirror::Report>>> = Arc::default();
+            #[cfg(windows)]
+            let observer_facts: Arc<Mutex<Option<observer::status_view::ObserverFacts>>> = Arc::default();
+            #[cfg(windows)]
+            let mirror = data_root.as_ref().filter(|_| observed_elsewhere).map(|root| {
+                let (reset_handle, report_handle) = (app.handle().clone(), app.handle().clone());
+                observer::startup::start_mirror(
+                    root, mirrored, store.clone(), mirror_report.clone(),
+                    // After `store.clear()`, before the events delivered again: the UI drops its list.
+                    Arc::new(move || { let _ = reset_handle.emit(observer::status_view::EVENTS_RESET_EVENT, observer::status_view::EventsReset::observer_restarted()); }),
+                    Arc::new(move || publish_observer_status(&report_handle)),
+                )
+            });
+            // Client mode also runs the desktop's own usage producers (same `offline` gate) and merges the observer's newer usage.
+            #[cfg(windows)]
+            let client_root = data_root.as_ref().filter(|_| observed_elsewhere);
+            #[cfg(windows)]
+            let usage_workers = client_root.map(|_| observer::capture::start_usage(offline, usage_sink.clone(), oauth_callback.clone()));
+            // Client mode status: the observer owns the status line half, the desktop's OAuth poller the `oauth` half (see `merge_observer_claude_status`).
+            #[cfg(windows)]
+            let observer_status_sink: ClaudeStatusSink = {
+                let (store, handle) = (claude_usage_status.clone(), app.handle().clone());
+                Arc::new(move |observed| {
+                    let merged = {
+                        let mut slot = store.lock().unwrap();
+                        *slot = observer::startup::merge_observer_claude_status(&slot, observed);
+                        slot.clone()
+                    };
+                    let _ = handle.emit("claude-usage-status", merged);
+                })
+            };
+            #[cfg(windows)]
+            let usage_mirror = client_root.map(|root| {
+                let (facts_slot, facts_handle) = (observer_facts.clone(), app.handle().clone());
+                let on_facts: observer::status_view::FactsSink = Arc::new(move |facts| {
+                    *facts_slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(facts);
+                    publish_observer_status(&facts_handle);
+                });
+                observer::startup::start_usage_mirror(root, usage_sink, usage.clone(), observer_status_sink, on_facts)
+            });
             app.manage(terminal::commands::TerminalState(terminal.clone()));
             app.manage(AppState {
                 pi,
@@ -929,11 +1023,29 @@ pub fn run() {
                 deepseek_usage: Arc::new(deepseek_usage::Reader::default_roots()),
                 deepseek_balance,
                 aether_spend,
-                collector_addr: addr.to_string(),
-                native: Mutex::new(Some(native)),
+                collector_addr: addr,
+                collector,
+                native: Mutex::new(native),
+                ownership: Mutex::new(ownership),
+                owns_capture: !observed_elsewhere,
+                observer_mode,
+                observer_launch,
+                #[cfg(windows)]
+                observer_facts,
+                observer_dedupe: Default::default(),
+                #[cfg(windows)]
+                mirror: Mutex::new(mirror),
+                #[cfg(windows)]
+                mirror_report,
+                #[cfg(windows)]
+                usage_workers: Mutex::new(usage_workers),
+                #[cfg(windows)]
+                usage_mirror: Mutex::new(usage_mirror),
                 sink,
                 tailer,
+                readers,
             });
+            publish_observer_status(app.handle()); // one emit at setup; later ones only on change
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -945,6 +1057,8 @@ pub fn run() {
             get_usage,
             get_claude_usage_status,
             get_opencode_usage,
+            observer_status,
+            observer_stop,
             get_deepseek_usage,
             aether_engine_get,
             aether_engine_set,
@@ -1017,19 +1131,56 @@ pub fn run() {
                     tray::ShutdownStep::Exit => return,
                     tray::ShutdownStep::Begin => {}
                 }
+                // Signal before the existing helper-thread shutdown. Do not join here or
+                // in that helper: a partial HTTP body or blocked sink must not hold exit.
+                // AppState Drop also signals without blocking; this is not full observer shutdown.
+                if let Some(collector) = &app.state::<AppState>().collector { collector.stop(); }
+                for reader in app.state::<AppState>().readers.iter().flatten() { reader.stop(); }
+                #[cfg(windows)]
+                let mirror = app.state::<AppState>().mirror.lock().unwrap().take();
+                #[cfg(windows)]
+                if let Some(client) = &mirror { client.stop(); }
+                #[cfg(not(windows))]
+                let mirror: Option<()> = None;
+                #[cfg(windows)]
+                let usage_mirror = app.state::<AppState>().usage_mirror.lock().unwrap().take();
+                #[cfg(windows)]
+                if let Some(merge) = &usage_mirror { merge.stop(); }
+                #[cfg(not(windows))]
+                let usage_mirror: Option<()> = None;
+                #[cfg(windows)]
+                let usage_workers = app.state::<AppState>().usage_workers.lock().unwrap().take();
+                #[cfg(windows)]
+                if let Some(producers) = &usage_workers { producers.stop(); }
+                #[cfg(not(windows))]
+                let usage_workers: Option<()> = None;
                 app.state::<AppState>().assistant.cancel();
                 // Only disconnect: hosted terminals must outlive Radar.
                 app.state::<AppState>().terminal.close();
                 // The running check is aborted and its thread joined before the verifier itself stops.
                 if let Some(scheduler) = &app.state::<AppState>().verify_scheduler { scheduler.stop(); }
                 app.state::<AppState>().verify.stop();
-                if let Some(mut workers) = app.state::<AppState>().native.lock().unwrap().take() {
+                let ownership = app.state::<AppState>().ownership.lock().unwrap().take();
+                let workers = app.state::<AppState>().native.lock().unwrap().take();
+                if workers.is_some() || mirror.is_some() || usage_workers.is_some() || usage_mirror.is_some() {
                     api.prevent_exit();
-                    workers.stop();
+                    let workers = workers.map(|w| { w.stop(); w });
                     let app = app.clone();
                     std::thread::spawn(move || {
-                        workers.join();
-                        codex_usage::stop();
+                        if let Some(mut workers) = workers { workers.join(); }
+                        // Client mode: the producers feed the merge's sink, so they end first.
+                        #[cfg(windows)]
+                        if let Some(producers) = usage_workers { producers.join(); }
+                        #[cfg(windows)]
+                        if let Some(merge) = usage_mirror {
+                            if merge.join().is_err() { eprintln!("usage mirror ended by a panic"); }
+                        }
+                        #[cfg(windows)]
+                        if let Some(client) = mirror {
+                            // A callback panic ended the loop earlier; report it without the payload text.
+                            if client.join().is_err() { eprintln!("mirror client ended by a panic"); }
+                        }
+                        drop(ownership);
                         tray::SHUTDOWN.finished();
                         app.exit(code.unwrap_or(0));
                     });
@@ -1053,7 +1204,7 @@ mod tests {
         let codex = codex_watcher::CodexWatcher::new(sink, capture, vec![]);
         opencode.stop(); // No real CLI invocation in this lifecycle check.
         let handles = vec![agy.spawn(), opencode.spawn(), codex.spawn()];
-        let mut owner = NativeWorkers { agy, opencode, codex, feed: None, handles };
+        let mut owner = NativeWorkers { agy, opencode, codex, feed: None, handles, oauth: None, codex_usage: None, ticker: None };
         owner.stop();
         std::thread::spawn(move || { owner.join(); assert!(owner.handles.is_empty()); }).join().unwrap();
     }

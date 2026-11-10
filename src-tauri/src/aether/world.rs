@@ -35,6 +35,13 @@ fn cap(s: &str, max: usize) -> String {
     if s.chars().count() <= max { s.to_owned() } else { format!("{}…", s.chars().take(max.saturating_sub(1)).collect::<String>()) }
 }
 
+/// A session id as the model must copy it back into `session_read`: whole, not run through `line` (which would mask a UUID as
+/// a token). Only id characters pass, so a forged id cannot carry text; anything else is left out and the short tag stands alone.
+fn id_text(id: &str) -> Option<&str> {
+    let id_char = |c: char| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | ':');
+    (!id.is_empty() && id.len() <= 120 && id.chars().all(id_char)).then_some(id)
+}
+
 /// One line of text that may have been written by another process: no line breaks, no credentials.
 fn line(s: &str, max: usize) -> String { assistant::clean(s, max) }
 
@@ -157,6 +164,7 @@ fn session_tree(events: &[AgentEvent], now: u64) -> String {
         let t = trace(&own);
         let state = if t.open.is_empty() && r.state == "running-tool" { "working" } else { r.state };
         let who = assistant::short_session(&r.id);
+        let tag = match id_text(&r.id) { Some(id) => format!("{who} [id: {id}]"), None => who.clone() };
         let agent = format!("{}/{}", line(&r.agent, 20), line(r.source.as_deref().unwrap_or("native"), 24));
         let project = r.project.as_deref().map(|p| line(assistant::base_name(p), 40)).unwrap_or_else(|| "project unknown".into());
         let model = r.model.as_deref().map(|m| line(m, 40)).unwrap_or_else(|| "model unknown".into());
@@ -171,15 +179,17 @@ fn session_tree(events: &[AgentEvent], now: u64) -> String {
             let kind = line(aev.iter().find_map(|e| e.actor.as_deref()).unwrap_or("subagent"), 30);
             let live = live_at(at.last_ts, at.ended);
             let st = if live { "working" } else { "ended" };
+            // The whole actor id: `session_read` matches `actorId` exactly, so a cut one reads nothing.
+            let shown = id_text(id).map_or_else(|| line(id, 12), str::to_owned);
             Node {
-                head: format!("{kind} {} (Claude subagent of {who}) · {st} · last {}", line(id, 12), fmt_utc(at.last_ts)),
-                compact_head: format!("{kind} {} (Claude subagent of {who}) · {st}", line(id, 12)),
+                head: format!("{kind} {} (Claude subagent of {who}) · {st} · last {}", shown, fmt_utc(at.last_ts)),
+                compact_head: format!("{kind} {} (Claude subagent of {who}) · {st}", shown),
                 live, trace: at, children: vec![],
             }
         }).collect();
         nodes.insert(r.id.clone(), Node {
-            head: format!("{who}{role} {agent} · {project} · {model} · {state} · started {} · last {}", fmt_utc(r.first_ts), fmt_utc(r.last_ts)),
-            compact_head: format!("{who}{role} {agent} · {project} · {state} · last {}", fmt_utc(r.last_ts)),
+            head: format!("{tag}{role} {agent} · {project} · {model} · {state} · started {} · last {}", fmt_utc(r.first_ts), fmt_utc(r.last_ts)),
+            compact_head: format!("{tag}{role} {agent} · {project} · {state} · last {}", fmt_utc(r.last_ts)),
             live: live_at(r.last_ts, r.ended), trace: t, children,
         });
     }
@@ -195,7 +205,7 @@ fn session_tree(events: &[AgentEvent], now: u64) -> String {
     roots.sort_by_key(|n| !n.any_live()); // stable: newest first inside each group
     let total: usize = roots.iter().map(Node::count).sum();
     let live_count = rows.iter().filter(|r| live_at(r.last_ts, r.ended)).count();
-    let mut out = format!("Session tree ({live_count} live of {total} seen; subagents nested under their caller)\n");
+    let mut out = format!("Session tree ({live_count} live of {total} seen; subagents nested under their caller; pass the full [id: …] as sessionId to session_read)\n");
     let budget = TREE_CHARS.saturating_sub(out.chars().count() + 100);
     let render = |n: &Node, level: &Level| { let mut s = String::new(); n.render(&mut s, 0, level, n.any_live()); s };
     for level in &LEVELS {

@@ -1,0 +1,651 @@
+use super::*;
+use crate::model::Agent;
+use crate::usage::{ClaudeUsageState, ClaudeUsageStatus, OauthState, OauthStatus, PlanUsage, UsageWindow};
+use ratatui::style::{Color, Modifier, Style};
+
+const NOW: u64 = 10_000_000;
+const MIN: u64 = 60_000;
+
+fn window(label: &str, mins: Option<u64>, used: f64, resets_in_ms: Option<u64>) -> UsageWindow {
+    UsageWindow { label: label.into(), used_percent: used, window_mins: mins, resets_at: resets_in_ms.map(|d| NOW + d) }
+}
+
+fn plan(agent: Agent, windows: Vec<UsageWindow>) -> PlanUsage {
+    PlanUsage { agent, plan: None, windows, updated_ms: NOW, source: "test".into() }
+}
+
+fn status(state: ClaudeUsageState, oauth: Option<(OauthState, Option<u64>)>) -> ClaudeUsageStatus {
+    ClaudeUsageStatus { state, last_received_ms: None, oauth: oauth.map(|(state, retry_in_mins)| OauthStatus { state, retry_in_mins }) }
+}
+
+fn model(usage: &[PlanUsage], claude: Option<&ClaudeUsageStatus>) -> Quota {
+    quota_model(usage, claude, NOW)
+}
+
+/// The panel as text, one string per drawn row.
+fn text(q: &Quota, width: usize, height: usize) -> Vec<String> {
+    q.lines(width, height).iter().map(|l| l.to_string()).collect()
+}
+
+fn batteries<'a>(q: &'a Quota, id: &str) -> &'a [Battery] {
+    let entry = q.entries.iter().find(|e| e.id == id).unwrap();
+    let Body::Windows(batteries) = &entry.body else { panic!("{id} has no windows") };
+    batteries
+}
+
+/// The batteries of a provider as plain rows with a 10-cell bar and every word, at a generous width.
+fn rows_of(q: &Quota, id: &str) -> Vec<String> {
+    let b = batteries(q, id);
+    let lw = b.iter().map(|b| b.label.chars().count()).max().unwrap();
+    let columns = Columns { label: lw, bar: 10, text: 0, words: true, reset: Reset::Words };
+    b.iter().map(|b| b.row(columns, 200).plain()).collect()
+}
+
+const WAITING: &str = "Esperando la línea de estado";
+
+// ---------- providers and S13 ----------
+
+#[test]
+fn one_entry_per_quota_provider_in_the_hud_order() {
+    let q = model(&[], None);
+    let ids: Vec<_> = q.entries.iter().map(|e| (e.id, e.name)).collect();
+    assert_eq!(ids, [("claude", "Claude"), ("codex", "Codex"), ("agy", "Antigravity")]);
+}
+
+#[test]
+fn agents_outside_the_desktop_quota_agents_are_never_shown() {
+    let usage = [plan(Agent::Deepseek, vec![window("x", Some(300), 50.0, None)]), plan(Agent::Opencode, vec![window("x", Some(300), 60.0, None)])];
+    assert_eq!(model(&usage, None), model(&[], None));
+}
+
+#[test]
+fn no_usage_reads_sin_lectura_for_every_provider_and_claude_gives_its_reason() {
+    let rows = text(&model(&[], None), 60, 20);
+    assert_eq!(
+        rows,
+        ["✻ Claude", " sin lectura", " (Esperando la línea de estado)", "", "⬡ Codex", " sin lectura", "", "✦ Antigravity", " sin lectura"]
+    );
+    // The default status is the desktop's initial one (app.js:344): waiting for the status line.
+    let waiting = ClaudeUsageStatus::default();
+    assert_eq!(model(&[], Some(&waiting)), model(&[], None));
+}
+
+#[test]
+fn a_provider_with_an_empty_window_list_is_absent_like_on_the_desktop() {
+    let usage = [plan(Agent::Codex, vec![])];
+    assert_eq!(model(&usage, None), model(&[], None));
+}
+
+#[test]
+fn claude_status_copy_matches_the_desktop_for_each_state() {
+    // ui/app.js:1427-1433 (usageCards).
+    let cases = [
+        (status(ClaudeUsageState::WaitingForStatusline, None), "Esperando la línea de estado"),
+        (status(ClaudeUsageState::ConnectedWithoutLimits, None), "No se informaron límites de cuota"),
+        (status(ClaudeUsageState::Available, None), "Esperando a Claude…"),
+    ];
+    for (st, copy) in cases {
+        let q = model(&[], Some(&st));
+        assert_eq!(q.entries[0].body, Body::Missing { reason: Some(copy.to_string()) });
+        assert_eq!(q.entries[1].body, Body::Missing { reason: None });
+    }
+}
+
+#[test]
+fn claude_oauth_hints_match_claudeoauthhint_and_only_apply_while_waiting() {
+    // ui/app.js:1385-1401.
+    let hints = [
+        (OauthState::TokenExpired, None, "Token caducado: abre Claude Code para renovarlo"),
+        (OauthState::NoCredentials, None, "Sin acceso OAuth: no hay credenciales de Claude Code"),
+        (OauthState::NoOauthToken, None, "Sin acceso OAuth: la cuenta no usa token OAuth"),
+        (OauthState::CredentialsInvalid, None, "Sin acceso OAuth: credenciales de Claude Code ilegibles"),
+        (OauthState::Unauthorized, None, "Sin acceso OAuth: Anthropic rechazó el token; abre Claude Code"),
+        (OauthState::RateLimited, Some(7), "Límite de consultas, reintento en 7 min"),
+        (OauthState::RateLimited, Some(0), "Límite de consultas, se reintentará"),
+        (OauthState::RateLimited, None, "Límite de consultas, se reintentará"),
+        (OauthState::Network, None, "Sin conexión con el endpoint de uso; se reintenta"),
+        (OauthState::ParseError, None, "Respuesta de uso ilegible; se reintenta"),
+    ];
+    let reason = |q: &Quota| match &q.entries[0].body {
+        Body::Missing { reason } => reason.clone().unwrap(),
+        other => panic!("{other:?}"),
+    };
+    for (state, retry, hint) in hints {
+        let waiting = status(ClaudeUsageState::WaitingForStatusline, Some((state, retry)));
+        assert_eq!(reason(&model(&[], Some(&waiting))), hint, "{state:?}");
+        let connected = status(ClaudeUsageState::ConnectedWithoutLimits, Some((state, retry)));
+        assert_eq!(reason(&model(&[], Some(&connected))), "No se informaron límites de cuota", "{state:?}");
+    }
+    let ok = status(ClaudeUsageState::WaitingForStatusline, Some((OauthState::Ok, None)));
+    assert_eq!(reason(&model(&[], Some(&ok))), WAITING);
+}
+
+#[test]
+fn claude_with_windows_shows_no_status_copy() {
+    let usage = [plan(Agent::Claude, vec![window("5 hours", Some(300), 3.0, None)])];
+    for (i, state) in [ClaudeUsageState::WaitingForStatusline, ClaudeUsageState::ConnectedWithoutLimits, ClaudeUsageState::Available].into_iter().enumerate() {
+        let q = model(&usage, Some(&status(state, Some((OauthState::TokenExpired, None)))));
+        assert!(matches!(q.entries[0].body, Body::Windows(_)), "{i}");
+    }
+}
+
+// ---------- the battery ----------
+
+#[test]
+fn claude_windows_are_batteries_with_remaining_percent_and_the_desktop_reset_format() {
+    let usage = [plan(
+        Agent::Claude,
+        vec![
+            window("5 hours", Some(300), 42.4, Some(125 * MIN)),
+            window("Weekly", Some(10_080), 12.5, Some((3 * 24 * 60 + 4 * 60) * MIN)),
+        ],
+    )];
+    // The bar fills with what is USED (ui/app.js:1280-1286); the text says what is left (:1287, :1295).
+    assert_eq!(
+        rows_of(&model(&usage, None), "claude"),
+        ["5h  ▕████▎░░░░░▏ 58% restante · reinicia en 2h 05m", "Sem ▕█▎░░░░░░░░▏ 87% restante · reinicia en 3d 4h"]
+    );
+}
+
+#[test]
+fn the_panel_draws_the_icon_name_and_one_row_per_window() {
+    let usage = [plan(Agent::Claude, vec![window("5 hours", Some(300), 50.0, None)]), plan(Agent::Codex, vec![window("5 hours", Some(300), 10.0, None)])];
+    let rows = text(&model(&usage, None), 60, 20);
+    assert_eq!(rows[0], "✻ Claude");
+    // A 16-cell bar over its track (the track is background only), then the text.
+    assert_eq!(rows[1], format!(" 5h ████████{} 50% restante", " ".repeat(8)));
+    assert_eq!(rows[2], "");
+    assert_eq!(rows[3], "⬡ Codex");
+    assert_eq!(rows[4], format!(" 5h █▋{} 90% restante", " ".repeat(14)));
+}
+
+#[test]
+fn the_plan_name_follows_the_provider_name() {
+    let mut u = plan(Agent::Claude, vec![window("5 hours", Some(300), 50.0, None)]);
+    u.plan = Some("Max".into());
+    let lines = model(&[u], None).lines(40, 20);
+    assert_eq!(lines[0].to_string(), "✻ Claude  Max ");
+    // The plan is a neutral pill beside the name.
+    let pill = lines[0].spans.last().unwrap();
+    assert_eq!((pill.content.as_ref(), pill.style.bg), (" Max ", Some(theme::PILL_BG)));
+}
+
+#[test]
+fn percent_is_clamped_and_the_fill_moves_in_eighths_of_a_cell() {
+    // ui/app.js:1280 clamps 0..100 and :1287 rounds like Math.round (halves up); the bar shows that rounded percent
+    // in eighths of a cell (S26), so a 10-cell bar has 80 steps and any use at all lights at least one eighth.
+    let one = |used: f64| {
+        let usage = [plan(Agent::Codex, vec![window("5 hours", Some(300), used, None)])];
+        rows_of(&model(&usage, None), "codex").remove(0)
+    };
+    assert_eq!(one(130.0), "5h ▕██████████▏ 0% restante");
+    assert_eq!(one(-5.0), "5h ▕░░░░░░░░░░▏ 100% restante");
+    assert_eq!(one(100.0), "5h ▕██████████▏ 0% restante");
+    assert_eq!(one(0.0), "5h ▕░░░░░░░░░░▏ 100% restante");
+    assert_eq!(one(1.0), "5h ▕▏░░░░░░░░░▏ 99% restante");
+    assert_eq!(one(4.0), "5h ▕▍░░░░░░░░░▏ 96% restante");
+    assert_eq!(one(5.0), "5h ▕▌░░░░░░░░░▏ 95% restante");
+    assert_eq!(one(50.0), "5h ▕█████░░░░░▏ 50% restante");
+    assert_eq!(one(94.0), "5h ▕█████████▍▏ 6% restante");
+    assert_eq!(one(95.0), "5h ▕█████████▌▏ 5% restante");
+    assert_eq!(one(12.5), "5h ▕█▎░░░░░░░░▏ 87% restante");
+}
+
+#[test]
+fn the_level_follows_what_is_left_above_30_down_to_10_and_below() {
+    // S26: emerald above 30 % left, amber from 30 % down to 10 %, ruby below 10 %. These are the 70/90 % used of the
+    // desktop (ui/app.js:1282) except at exactly 10 % left, which is still amber here.
+    let level = |used: f64| {
+        let usage = [plan(Agent::Codex, vec![window("5 hours", Some(300), used, None)])];
+        batteries(&model(&usage, None), "codex")[0].level()
+    };
+    assert_eq!(level(0.0), Level::Ok);
+    assert_eq!(level(69.9), Level::Ok);
+    assert_eq!(level(70.0), Level::Mid);
+    assert_eq!(level(89.9), Level::Mid);
+    assert_eq!(level(90.0), Level::Mid);
+    assert_eq!(level(90.1), Level::High);
+    assert_eq!(level(250.0), Level::High);
+    assert_eq!([Level::Ok.color(), Level::Mid.color(), Level::High.color()], [theme::EMERALD, theme::AMBER, theme::RUBY]);
+}
+
+/// The colours of the lit cells of the bar on `row`, start to tip.
+fn fill_colours(q: &Quota, row: usize) -> Vec<Color> {
+    let lines = q.lines(60, 20);
+    lines[row].spans.iter().filter(|s| s.style.bg == Some(theme::TRACK) && !s.content.trim().is_empty()).map(|s| s.style.fg.unwrap()).collect()
+}
+
+#[test]
+fn the_fill_is_emerald_then_amber_then_ruby_and_deepens_towards_its_start() {
+    let at = |used: f64| model(&[plan(Agent::Claude, vec![window("5 hours", Some(300), used, None)])], None);
+    for (used, colour) in [(20.0, theme::EMERALD), (75.0, theme::AMBER), (95.0, theme::RUBY)] {
+        let cells = fill_colours(&at(used), 1);
+        assert_eq!(cells.last(), Some(&colour), "the tip of the fill at {used} % used");
+        assert!(cells.len() > 1 && cells[0] != colour, "the start is a deeper tone at {used} % used: {cells:?}");
+    }
+    // The percent wears the same hue, bold.
+    let percent = at(95.0).lines(60, 20)[1].spans.iter().find(|s| s.content.as_ref() == "5%").unwrap().style;
+    assert_eq!(percent, Style::new().fg(theme::RUBY).add_modifier(Modifier::BOLD));
+    // The title wears the brand colour of its provider.
+    assert_eq!(at(20.0).lines(60, 20)[0].spans[0].style.fg, Some(theme::identity("claude").color));
+}
+
+#[test]
+fn an_expired_window_reads_reiniciado_with_an_empty_bar_and_no_reset() {
+    // ui/app.js:1279-1280, 1295: expired = resetsAt <= now → 0 % and «reiniciado».
+    for resets in [NOW, NOW - 1, 0] {
+        let mut w = window("5 hours", Some(300), 88.0, None);
+        w.resets_at = Some(resets);
+        let row = rows_of(&model(&[plan(Agent::Claude, vec![w])], None), "claude").remove(0);
+        assert_eq!(row, "5h ▕░░░░░░░░░░▏ reiniciado", "{resets}");
+    }
+}
+
+#[test]
+fn a_window_without_a_reset_time_shows_no_reset_text() {
+    let usage = [plan(Agent::Claude, vec![window("5 hours", Some(300), 7.0, None)])];
+    assert_eq!(rows_of(&model(&usage, None), "claude")[0], "5h ▕▊░░░░░░░░░▏ 93% restante");
+}
+
+#[test]
+fn a_window_without_a_finite_percent_reads_sin_lectura_and_has_no_bar() {
+    let usage = [plan(Agent::Claude, vec![window("5 hours", Some(300), f64::NAN, Some(MIN))])];
+    assert_eq!(rows_of(&model(&usage, None), "claude")[0], "5h sin lectura");
+}
+
+#[test]
+fn reset_time_uses_the_desktop_fmtin_steps() {
+    // ui/app.js:1176-1182 fmtIn.
+    for (ms, expected) in [
+        (30 * MIN, "30m"),
+        (59 * MIN + 29_000, "59m"),
+        (60 * MIN, "1h 00m"),
+        (47 * 60 * MIN + 59 * MIN, "47h 59m"),
+        (48 * 60 * MIN, "2d 0h"),
+        (50 * 60 * MIN, "2d 2h"),
+    ] {
+        let usage = [plan(Agent::Claude, vec![window("x", Some(300), 1.0, Some(ms))])];
+        assert!(rows_of(&model(&usage, None), "claude")[0].ends_with(&format!("· reinicia en {expected}")), "{expected}");
+    }
+}
+
+#[test]
+fn window_labels_follow_the_desktop_strip() {
+    // ui/app.js:1262-1275 winLabel + 1449-1452 stripLabel.
+    let cases = [
+        (Some(10_080), "x", "Sem"),
+        (Some(300), "5 hours", "5h"),
+        (Some(1440), "x", "1d"),
+        (Some(4320), "x", "3d"),
+        (Some(45), "x", "45m"),
+        (None, "Limit", "Limit"),
+        (Some(0), "Mystery", "Mystery"),
+        (Some(10_081), "x", "10081m"),
+        (Some(300), "Gemini 3 Pro models · 5h", "Pro 5h"),
+        (Some(10_000), "Claude and Gemini models · x", "Claude+Gemini 10000m"),
+    ];
+    for (mins, label, expected) in cases {
+        let usage = [plan(Agent::Agy, vec![window(label, mins, 10.0, None)])];
+        assert_eq!(batteries(&model(&usage, None), "agy")[0].label, expected, "{label}");
+    }
+}
+
+#[test]
+fn the_model_changes_only_when_what_it_shows_changes() {
+    let a = [plan(Agent::Claude, vec![window("5 hours", Some(300), 42.0, Some(125 * MIN)), window("Weekly", Some(10_080), 12.0, None)])];
+    let same_text = [plan(Agent::Claude, vec![window("5 hours", Some(300), 42.2, Some(125 * MIN + 5_000)), window("Weekly", Some(10_080), 12.0, None)])];
+    let other = [plan(Agent::Claude, vec![window("5 hours", Some(300), 43.0, Some(125 * MIN)), window("Weekly", Some(10_080), 12.0, None)])];
+    assert_eq!(model(&a, None), model(&same_text, None));
+    assert_ne!(model(&a, None), model(&other, None));
+    assert_ne!(model(&a, None), quota_model(&a, None, NOW + 2 * MIN));
+}
+
+// ---------- narrow panels ----------
+
+#[test]
+fn a_battery_keeps_a_good_bar_by_shortening_its_words_and_never_wraps() {
+    let usage = [plan(Agent::Claude, vec![window("5 hours", Some(300), 42.4, Some(125 * MIN))])];
+    let q = model(&usage, None);
+    let b = &batteries(&q, "claude")[0];
+    let at = |w: usize| b.row(q.columns(w), w).plain();
+    // Every word and a bar of up to 16 cells, down to 8.
+    assert_eq!(at(52), "5h ▕██████▊░░░░░░░░░▏ 58% restante · reinicia en 2h 05m");
+    assert_eq!(at(44), "5h ▕███▍░░░░▏ 58% restante · reinicia en 2h 05m");
+    // Then the reset time shortens and the bar grows back.
+    assert_eq!(at(43), "5h ▕██████▊░░░░░░░░░▏ 58% restante · ↻ 2h 05m");
+    assert_eq!(at(34), "5h ▕███▍░░░░▏ 58% restante · ↻ 2h 05m");
+    // Then «restante» goes.
+    assert_eq!(at(33), "5h ▕██████▊░░░░░░░░░▏ 58% · ↻ 2h 05m");
+    assert_eq!(at(25), "5h ▕███▍░░░░▏ 58% · ↻ 2h 05m");
+    // Then the reset time: the words come back while they leave 8 cells of bar.
+    assert_eq!(at(24), "5h ▕███▍░░░░▏ 58% restante");
+    assert_eq!(at(23), "5h ▕██████▊░░░░░░░░░▏ 58%");
+    assert_eq!(at(15), "5h ▕███▍░░░░▏ 58%");
+    // Under 8 cells the bar shrinks down to 4.
+    assert_eq!(at(14), "5h ▕███░░░░▏ 58%");
+    assert_eq!(at(11), "5h ▕█▋░░▏ 58%");
+    // Without room for a bar only the label and the percent stay; then the percent is cut.
+    assert_eq!(at(10), "5h 58%");
+    assert_eq!(at(6), "5h 58%");
+    assert_eq!(at(5), "5h 5…");
+}
+
+/// The column where the text `needle` ends in `line`.
+fn end_of(line: &Line, needle: &str) -> usize {
+    let text = line.to_string();
+    let at = text.find(needle).unwrap_or_else(|| panic!("{needle:?} not in {text:?}"));
+    Line::from(&text[..at]).width() + Line::from(needle).width()
+}
+
+#[test]
+fn every_battery_shares_its_columns_and_the_reset_time_ends_at_the_right_edge() {
+    // S26: «Tabular numbers y etiquetas con alineaciones perfectas», «tiempo restante … alineada en columna derecha».
+    let usage = [
+        plan(Agent::Claude, vec![window("5 hours", Some(300), 42.4, Some(125 * MIN)), window("Weekly", Some(10_080), 95.0, Some(5_000 * MIN))]),
+        plan(Agent::Codex, vec![window("5 hours", Some(300), 0.0, Some(42 * MIN))]),
+    ];
+    let lines = model(&usage, None).lines(60, 20);
+    let rows: Vec<&Line> = lines.iter().filter(|l| l.to_string().contains('%')).collect();
+    assert_eq!(rows.len(), 3);
+    // The bars start in one column and have one width.
+    let bars: Vec<(usize, usize)> = rows
+        .iter()
+        .map(|l| {
+            let before: usize = l.spans.iter().take_while(|s| s.style.bg != Some(theme::TRACK)).map(Span::width).sum();
+            (before, l.spans.iter().filter(|s| s.style.bg == Some(theme::TRACK)).map(Span::width).sum())
+        })
+        .collect();
+    assert!(bars.iter().all(|b| *b == bars[0]) && bars[0].1 >= 8, "{bars:?}");
+    // The percents end in one column: 58%, 5% and 100% are right-aligned.
+    let ends: Vec<usize> = [("58%", 0), (" 5%", 1), ("100%", 2)].iter().map(|(n, i)| end_of(rows[*i], n)).collect();
+    assert!(ends.iter().all(|e| *e == ends[0]), "{ends:?}");
+    // Every reset time ends at the right edge of the panel.
+    for (row, reset) in rows.iter().zip(["reinicia en 2h 05m", "reinicia en 3d 11h", "reinicia en 42m"]) {
+        assert_eq!(end_of(row, reset), 60, "{row}");
+        assert_eq!(row.width(), 60);
+    }
+}
+
+#[test]
+fn no_row_is_ever_wider_than_the_panel_for_any_width() {
+    let usage = [
+        plan(Agent::Claude, vec![window("5 hours", Some(300), 42.4, Some(125 * MIN)), window("Weekly", Some(10_080), 99.0, Some(5_000 * MIN))]),
+        plan(Agent::Agy, vec![window("Claude and Gemini models · x", Some(10_000), 12.0, Some(1_000 * MIN)), window("x", None, f64::NAN, None)]),
+    ];
+    let q = model(&usage, Some(&status(ClaudeUsageState::WaitingForStatusline, Some((OauthState::Unauthorized, None)))));
+    for width in 1..120 {
+        for height in [1, 3, 6, 12, 30] {
+            let lines = q.lines(width, height);
+            assert!(lines.len() <= height.max(3), "{width}x{height}: {} rows", lines.len());
+            for line in &lines {
+                assert!(line.width() <= width, "{width}x{height}: {line}");
+            }
+        }
+    }
+}
+
+// ---------- compact (short bands) ----------
+
+#[test]
+fn a_short_band_gets_one_row_per_provider_with_every_window() {
+    let usage = [
+        plan(Agent::Claude, vec![window("5 hours", Some(300), 42.0, Some(125 * MIN)), window("Weekly", Some(10_080), 12.0, None)]),
+        plan(Agent::Codex, vec![window("5 hours", Some(300), 80.0, None)]),
+    ];
+    let rows = text(&model(&usage, None), 70, 3);
+    assert_eq!(
+        rows,
+        [
+            "✻ Claude 5h ████▎      58%  Sem █▎         88%",
+            "⬡ Codex 5h ████████   20%",
+            "✦ Antigravity sin lectura",
+        ]
+    );
+}
+
+#[test]
+fn a_compact_row_shrinks_its_bars_then_drops_whole_windows_with_an_ellipsis() {
+    let usage = [plan(Agent::Claude, vec![window("5 hours", Some(300), 42.0, None), window("Weekly", Some(10_080), 12.0, None)])];
+    let q = model(&usage, None);
+    let row = |w: usize| text(&q, w, 3)[0].clone();
+    assert_eq!(row(46), "✻ Claude 5h ████▎      58%  Sem █▎         88%");
+    assert_eq!(row(37), "✻ Claude 5h ██▏   58%  Sem ▋     88%");
+    assert_eq!(row(32), "✻ Claude 5h █▎  58%  Sem ▍   88%");
+    assert_eq!(row(31), "✻ Claude 5h ████▎      58% …");
+}
+
+// ---------- properties (S13) ----------
+
+struct Rng(u64);
+impl Rng {
+    fn next(&mut self) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0
+    }
+    fn below(&mut self, n: u64) -> u64 { self.next() % n }
+}
+
+fn random_usage(rng: &mut Rng) -> (Vec<PlanUsage>, ClaudeUsageStatus) {
+    let agents = [Agent::Claude, Agent::Codex, Agent::Agy, Agent::Opencode, Agent::Deepseek];
+    let mut usage = Vec::new();
+    for agent in agents {
+        if rng.below(3) == 0 { continue }
+        let mut windows = Vec::new();
+        for _ in 0..rng.below(4) {
+            let mins = [None, Some(0), Some(45), Some(300), Some(1440), Some(10_080), Some(4321)][rng.below(7) as usize];
+            let used = (rng.below(2000) as f64) / 10.0 - 20.0;
+            let resets = match rng.below(3) {
+                0 => None,
+                1 => Some(NOW.saturating_sub(rng.below(5_000_000))),
+                _ => Some(NOW + rng.below(900_000_000)),
+            };
+            windows.push(UsageWindow { label: format!("w{}", rng.below(99)), used_percent: used, window_mins: mins, resets_at: resets });
+        }
+        usage.push(plan(agent, windows));
+    }
+    let state = [ClaudeUsageState::WaitingForStatusline, ClaudeUsageState::ConnectedWithoutLimits, ClaudeUsageState::Available].into_iter().nth(rng.below(3) as usize).unwrap();
+    (usage, ClaudeUsageStatus { state, last_received_ms: None, oauth: None })
+}
+
+fn digit_runs(text: &str) -> Vec<String> {
+    let mut runs = Vec::new();
+    let mut cur = String::new();
+    for c in text.chars() {
+        if c.is_ascii_digit() {
+            cur.push(c);
+        } else if !cur.is_empty() {
+            runs.push(std::mem::take(&mut cur));
+        }
+    }
+    if !cur.is_empty() { runs.push(cur) }
+    runs
+}
+
+fn allowed_runs(usage: &[PlanUsage]) -> Vec<String> {
+    let mut ok: Vec<String> = Vec::new();
+    for u in usage {
+        for w in &u.windows {
+            let used = w.used_percent.clamp(0.0, 100.0);
+            ok.push((100 - ((used + 0.5).floor() as i64)).to_string());
+            if let Some(m) = w.window_mins.filter(|m| *m != 0) {
+                ok.extend([m, m / 60, m / 1440].iter().map(u64::to_string));
+            }
+            if let Some(r) = w.resets_at.filter(|r| *r > NOW) {
+                let m = ((r - NOW) as f64 / 60_000.0 + 0.5).floor() as u64;
+                let h = m / 60;
+                ok.extend([m, h, m % 60, h / 24, h % 24].iter().map(u64::to_string));
+                ok.push(format!("{:02}", m % 60));
+            }
+            ok.extend(digit_runs(&w.label));
+        }
+    }
+    ok
+}
+
+#[test]
+fn a_provider_without_windows_never_gets_a_bar_and_every_number_comes_from_the_inputs() {
+    let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
+    for _ in 0..1500 {
+        let (usage, claude) = random_usage(&mut rng);
+        let allowed = allowed_runs(&usage);
+        let q = model(&usage, Some(&claude));
+        for (width, height) in [(60, 30), (34, 30), (70, 3)] {
+            for row in text(&q, width, height) {
+                for run in digit_runs(&row) {
+                    assert!(allowed.contains(&run), "{run:?} in {row:?} is not derived from {usage:?}");
+                }
+            }
+        }
+        for entry in &q.entries {
+            if let Body::Missing { .. } = entry.body {
+                let lines = Quota { entries: vec![entry.clone()] }.lines(60, 10);
+                let rows = lines.iter().map(Line::to_string).collect::<Vec<_>>().join("\n");
+                let bar = lines.iter().flat_map(|l| &l.spans).any(|s| s.style.bg == Some(theme::TRACK));
+                assert!(rows.contains("sin lectura") && !bar && !rows.contains('█'), "{rows}");
+            }
+        }
+    }
+}
+
+#[test]
+fn without_a_balance_reading_nothing_is_shown_for_deepseek_or_any_money() {
+    // The plan usage never becomes money: DeepSeek and an amount appear only through `with_balance` (T20f).
+    let mut rng = Rng(42);
+    for _ in 0..300 {
+        let (usage, claude) = random_usage(&mut rng);
+        let all = text(&model(&usage, Some(&claude)), 80, 30).join("\n");
+        assert!(!all.contains("DeepSeek") && !all.contains("Saldo") && !all.contains('$'), "{all}");
+    }
+}
+
+// ---------- T20f (S27): what is left in DeepSeek ----------
+
+use crate::deepseek_balance::Report;
+
+fn left(total: f64, currency: &str) -> Report {
+    Report::Ok { available: true, currency: currency.into(), total, granted: 1.0, topped_up: 2.0, updated_ms: NOW }
+}
+
+fn failed(reason: &str) -> Report {
+    Report::Error { reason: reason.into() }
+}
+
+/// The DeepSeek entry of a panel that has `report`, as its plain summary (`None`: DeepSeek is not listed).
+fn deepseek(report: Option<&Report>) -> Option<String> {
+    let q = model(&[], None).with_balance(report);
+    let at = q.entries.iter().position(|e| e.id == "deepseek")?;
+    assert_eq!(at, q.entries.len() - 1, "DeepSeek comes after the quota providers");
+    Some(q.segments()[at].clone())
+}
+
+#[test]
+fn deepseek_shows_what_is_left_in_the_desktops_words() {
+    // ui/app.js `money`: dollars with two decimals, four under a cent, zero as $0.00; any other currency after its amount.
+    assert_eq!(deepseek(Some(&left(12.345, "USD"))).as_deref(), Some("DeepSeek Saldo $12.35"));
+    assert_eq!(deepseek(Some(&left(0.0042, "USD"))).as_deref(), Some("DeepSeek Saldo $0.0042"));
+    assert_eq!(deepseek(Some(&left(0.0, "USD"))).as_deref(), Some("DeepSeek Saldo $0.00"));
+    assert_eq!(deepseek(Some(&left(85.2, "CNY"))).as_deref(), Some("DeepSeek Saldo 85.20 CNY"));
+    // `balanceText`: an account with nothing available says so.
+    let empty = Report::Ok { available: false, currency: "USD".into(), total: 0.0, granted: 0.0, topped_up: 0.0, updated_ms: NOW };
+    assert_eq!(deepseek(Some(&empty)).as_deref(), Some("DeepSeek Saldo sin saldo"));
+}
+
+#[test]
+fn a_failed_reading_gives_one_of_the_desktops_fixed_reasons_and_never_the_raw_word() {
+    // ui/app.js `WHY`.
+    for (reason, words) in [
+        ("unauthorized", "clave rechazada"),
+        ("network", "sin conexión"),
+        ("rate_limited", "demasiadas consultas"),
+        ("store", "credenciales no disponibles"),
+        ("unexpected", "respuesta inesperada"),
+        ("sk-whatever-a-server-sent", "respuesta inesperada"),
+        ("", "respuesta inesperada"),
+    ] {
+        assert_eq!(deepseek(Some(&failed(reason))), Some(format!("DeepSeek Saldo {words}")), "{reason:?}");
+    }
+}
+
+#[test]
+fn an_answer_that_is_not_an_amount_and_a_currency_code_is_never_printed() {
+    // The desktop's `validBalance`: a finite total and a currency of capital letters. Anything else is unexpected.
+    for report in [left(f64::NAN, "USD"), left(f64::INFINITY, "USD"), left(1.0, ""), left(1.0, "usd"), left(1.0, "US D"), left(1.0, "\u{1b}[31mUSD"), left(1.0, "TOOLONGCODE")] {
+        assert_eq!(deepseek(Some(&report)).as_deref(), Some("DeepSeek Saldo respuesta inesperada"), "{report:?}");
+    }
+}
+
+#[test]
+fn without_a_key_or_before_the_first_reading_deepseek_is_not_listed() {
+    // S13: nothing to say is not «$0.00». As on the desktop, the card exists only with a balance to show.
+    assert_eq!(deepseek(None), None);
+    assert_eq!(deepseek(Some(&Report::NoKey)), None);
+    assert_eq!(model(&[], None).with_balance(None), model(&[], None), "the panel is exactly the one without DeepSeek");
+}
+
+#[test]
+fn a_new_reading_replaces_the_one_before_it() {
+    let q = model(&[], None).with_balance(Some(&left(5.0, "USD"))).with_balance(Some(&left(4.5, "USD")));
+    assert_eq!(q.entries.iter().filter(|e| e.id == "deepseek").count(), 1);
+    assert_eq!(q.segments().last().map(String::as_str), Some("DeepSeek Saldo $4.50"));
+    // The key was removed: the entry goes with it.
+    assert_eq!(q.with_balance(Some(&Report::NoKey)), model(&[], None));
+}
+
+#[test]
+fn the_balance_is_a_row_under_its_provider_with_a_number_and_never_a_bar() {
+    let usage = [plan(Agent::Claude, vec![window("5 hours", Some(300), 50.0, None), window("Weekly", Some(10_080), 10.0, None)])];
+    let lines = model(&usage, None).with_balance(Some(&left(12.34, "USD"))).lines(60, 30);
+    let rows: Vec<String> = lines.iter().map(Line::to_string).collect();
+    let head = rows.iter().position(|r| r == "🐋 DeepSeek").unwrap_or_else(|| panic!("{rows:#?}"));
+    // «Saldo» sits in the label column of the batteries («5h», «Sem»), one cell in.
+    assert_eq!(rows[head + 1], " Saldo $12.34");
+    assert_eq!(head + 2, rows.len(), "the last provider of the panel");
+    let row = &lines[head + 1];
+    assert!(row.spans.iter().all(|s| s.style.bg != Some(theme::TRACK)), "no bar: money is not a share of a window");
+    let amount = row.spans.iter().find(|s| s.content == "$12.34").unwrap().style;
+    assert_eq!(amount, Style::new().fg(theme::EMERALD).add_modifier(Modifier::BOLD));
+    assert_eq!(lines[head].spans[0].style.fg, Some(theme::identity("deepseek").color), "its name wears its brand");
+    // Nothing left is ruby; a failed reading is amber.
+    let hue = |report: &Report, words: &str| {
+        let lines = model(&[], None).with_balance(Some(report)).lines(60, 30);
+        lines.iter().flat_map(|l| &l.spans).find(|s| s.content == words).unwrap_or_else(|| panic!("{words}")).style.fg
+    };
+    let empty = Report::Ok { available: false, currency: "USD".into(), total: 0.0, granted: 0.0, topped_up: 0.0, updated_ms: NOW };
+    assert_eq!(hue(&empty, "sin saldo"), Some(theme::RUBY));
+    assert_eq!(hue(&failed("network"), "sin conexión"), Some(theme::AMBER));
+}
+
+#[test]
+fn a_short_band_keeps_the_providers_with_a_reading_and_drops_sin_lectura_rows_first() {
+    // Claude and DeepSeek have readings; Codex and Antigravity do not. Three rows: one «sin lectura» row gives way,
+    // the last one, and DeepSeek stays.
+    let usage = [plan(Agent::Claude, vec![window("5 hours", Some(300), 42.0, None)])];
+    let q = model(&usage, None).with_balance(Some(&left(3.5, "USD")));
+    let rows = text(&q, 70, 3);
+    assert_eq!(rows.len(), 3);
+    assert!(rows[0].starts_with("✻ Claude 5h "), "{rows:#?}");
+    assert_eq!(rows[1], "⬡ Codex sin lectura");
+    assert_eq!(rows[2], "🐋 DeepSeek Saldo $3.50");
+    // Two rows: both «sin lectura» rows go.
+    let rows = text(&q, 70, 2);
+    assert_eq!(rows.len(), 2);
+    assert!(rows[0].starts_with("✻ Claude") && rows[1] == "🐋 DeepSeek Saldo $3.50", "{rows:#?}");
+    // Without DeepSeek nothing changes: the three providers are the three rows whatever the height, Claude first,
+    // «sin lectura» rows included (the panel shows the ones that fit).
+    for height in [1, 2, 3] {
+        let rows = text(&model(&usage, None), 70, height);
+        assert_eq!(rows.len(), 3, "height {height}");
+        assert_eq!(rows[1..], ["⬡ Codex sin lectura", "✦ Antigravity sin lectura"]);
+    }
+    let unread = text(&model(&[], None), 70, 1);
+    assert!(unread.len() == 3 && unread[0].starts_with("✻ Claude sin lectura"), "{unread:#?}");
+    for width in 1..80 {
+        for height in [1, 2, 3, 5, 12] {
+            for line in q.lines(width, height) {
+                assert!(line.width() <= width, "{width}x{height}: {line}");
+            }
+        }
+    }
+}

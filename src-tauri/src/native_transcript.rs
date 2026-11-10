@@ -1,7 +1,7 @@
 //! Read-only, bounded access to retained Claude Code, Codex and Antigravity JSONL transcripts.
 //! Pi keeps its own reader (`pi_transcript`). Callers select a session by source, id and, for a
 //! Claude subagent, its actor id; they never pass filesystem paths, and none are returned.
-use crate::pi_transcript::{network, regular, safe_id, sanitize, sanitize_content, sensitive};
+use crate::pi_transcript::{network, regular, resolve_session, safe_id, sanitize, sanitize_content, sensitive};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{collections::HashSet, fs, io::Read, path::{Path, PathBuf}, time::UNIX_EPOCH};
@@ -169,9 +169,8 @@ impl NativeTranscriptStore {
             }
         };
         let Some((entries, _)) = self.scan(source) else { return Ok(unavailable(source, "no retained source directory for this agent")) };
-        let mut matches = entries.into_iter().filter(|e| e.id == session_id && e.actor.as_deref() == actor_id);
-        let found = matches.next().ok_or("session not found")?;
-        if matches.next().is_some() { return Err("duplicate session id".into()); }
+        // The id may be the full one or the short tag World prints (see `resolve_session`).
+        let found = resolve_session(entries.into_iter().filter(|e| e.actor.as_deref() == actor_id).map(|e| (e.id.clone(), e)), session_id)?;
         let session = |state: &str, content: &str, next: Value, eof: bool, warnings: Vec<String>| {
             let mut v = json!({"source":source.name(),"sessionId":session_id,"state":state,"content":content,"next":next,"eof":eof,"warnings":warnings});
             if let Some(actor) = actor_id { v["actorId"] = json!(actor); }

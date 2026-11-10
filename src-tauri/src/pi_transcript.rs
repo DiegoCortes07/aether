@@ -53,6 +53,25 @@ pub struct TranscriptStore {
 pub fn safe_id(id: &str) -> bool {
     !id.is_empty() && id.len() <= 160 && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
 }
+/// Shortest id suffix accepted as a reference to a session. World prints the last eight characters of an id
+/// (`assistant::short_session`), so anything from six up is a plausible copy of that tag.
+pub const MIN_SUFFIX: usize = 6;
+
+/// Picks the one candidate `target` names: an exact id first, else the one whose id is
+/// the target's `short_session` tag or ends with it. More than one match is an error, never a guess.
+pub fn resolve_session<T>(candidates: impl IntoIterator<Item = (String, T)>, target: &str) -> Result<T, String> {
+    let (mut exact, mut suffix) = (Vec::new(), Vec::new());
+    for (id, value) in candidates {
+        if id == target { exact.push(value); }
+        else if target.len() >= MIN_SUFFIX && id.ends_with(target) { suffix.push(value); }
+    }
+    let (mut pool, many) = if exact.is_empty() { (suffix, "ambiguous session id") } else { (exact, "duplicate session id") };
+    match pool.len() {
+        0 => Err("session not found".into()),
+        1 => Ok(pool.remove(0)),
+        _ => Err(many.into()),
+    }
+}
 fn hash(s: &str) -> u64 {
     s.bytes().fold(14695981039346656037u64, |h, b| (h ^ u64::from(b)).wrapping_mul(1099511628211))
 }
@@ -166,14 +185,11 @@ impl TranscriptStore {
     }
     /// The whole session as sanitized JSONL, one filtered record per line.
     fn sanitized(&self, id: &str) -> Result<(String, Vec<String>), String> {
-        let mut found = None;
-        for path in self.files()? {
-            if header(&path).ok().and_then(|v| v["id"].as_str().map(str::to_owned)).as_deref() == Some(id) {
-                if found.is_some() { return Err("duplicate session id".into()); }
-                found = Some(path);
-            }
-        }
-        let path = found.ok_or("session not found")?;
+        let headers = self.files()?.into_iter().filter_map(|path| {
+            let id = header(&path).ok()?["id"].as_str()?.to_owned();
+            Some((id, path))
+        });
+        let path = resolve_session(headers, id)?;
         let file = fs::File::open(path).map_err(|e| e.to_string())?;
         if file.metadata().map_err(|e| e.to_string())?.len() > MAX_BYTES { return Err(READ_LIMIT_ERROR.into()); }
         let mut reader = BufReader::new(file.take(MAX_BYTES + 1));

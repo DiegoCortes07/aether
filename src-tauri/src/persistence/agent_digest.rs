@@ -117,7 +117,7 @@ impl Memory {
         };
         let confidence = confidence_code(record.confidence);
         let mut conn = self.conn.lock().map_err(|_| UNAVAILABLE.to_owned())?;
-        let tx = conn.transaction().map_err(|_| UNAVAILABLE.to_owned())?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(|_| UNAVAILABLE.to_owned())?;
         // INSERT OR IGNORE with AUTOINCREMENT would still consume a sequence value. Checking under
         // this same connection lock/transaction makes duplicates true no-ops, even for row IDs.
         let exists: bool = tx.query_row(

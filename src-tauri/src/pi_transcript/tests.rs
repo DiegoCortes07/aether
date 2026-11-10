@@ -423,3 +423,48 @@ fn ordinary_user_and_assistant_messages_are_not_compacted() {
     assert!(!page.content.contains("system prompt omitted"));
     let _ = std::fs::remove_dir_all(root);
 }
+
+fn session_file(root: &Path, id: &str, text: &str) {
+    let body = format!("{}\n{}\n", serde_json::json!({"type":"session","id":id}), serde_json::json!({"type":"message","id":"m","message":{"role":"user","content":text}}));
+    std::fs::write(root.join(format!("{id}.jsonl")), body).unwrap();
+}
+
+#[test]
+fn a_session_is_found_by_its_full_id_its_short_tag_or_a_suffix() {
+    let (root, _) = fixture();
+    let full = "0198a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b";
+    session_file(&root, full, "the one we want");
+    session_file(&root, "0198ffff-0000-7000-8000-aaaaaaaaaaaa", "another session");
+    let store = TranscriptStore::new(vec![root]);
+    let short = crate::assistant::short_session(full);
+    for target in [full, short.as_str(), "2e3f4a5b", &full[full.len() - 12..]] {
+        let page = store.read(target, None, 4000).unwrap_or_else(|e| panic!("{target}: {e}"));
+        assert!(page.content.contains("the one we want"), "{target} read the wrong session");
+        assert!(store.read_tail(target, 4000).unwrap().content.contains("the one we want"));
+    }
+}
+
+#[test]
+fn a_short_reference_is_never_a_guess() {
+    let (root, _) = fixture();
+    session_file(&root, "aaaaaaaa-1111-4111-8111-00000000beef", "first");
+    session_file(&root, "bbbbbbbb-2222-4222-8222-00000000beef", "second");
+    let store = TranscriptStore::new(vec![root]);
+    // Two sessions whose ids end the same way: the short tag names both, so it is refused.
+    assert_eq!(store.read("0000beef", None, 100).unwrap_err(), "ambiguous session id");
+    // Too short to be a suffix, and a tag that nothing ends with.
+    assert_eq!(store.read("beef", None, 100).unwrap_err(), "session not found");
+    assert_eq!(store.read("00000000", None, 100).unwrap_err(), "session not found");
+    // The full id still reads exactly the one it names.
+    assert!(store.read("aaaaaaaa-1111-4111-8111-00000000beef", None, 100).unwrap().content.contains("first"));
+    assert!(store.read("bbbbbbbb-2222-4222-8222-00000000beef", None, 100).unwrap().content.contains("second"));
+}
+
+#[test]
+fn an_exact_id_wins_over_a_longer_id_that_ends_with_it() {
+    let (root, _) = fixture();
+    session_file(&root, "abcdef12", "exact");
+    session_file(&root, "0000-abcdef12", "suffix holder");
+    let store = TranscriptStore::new(vec![root]);
+    assert!(store.read("abcdef12", None, 100).unwrap().content.contains("exact"));
+}

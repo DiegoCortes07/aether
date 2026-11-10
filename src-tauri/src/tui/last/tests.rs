@@ -1,0 +1,219 @@
+use super::*;
+use crate::model::{Agent, AgentEvent, Kind};
+
+fn msg(session: &str, ts: u64, text: Option<&str>) -> AgentEvent {
+    let mut e = AgentEvent::new(Agent::Claude, session, ts, Kind::Message);
+    e.text = text.map(str::to_owned);
+    e
+}
+fn by_actor(mut e: AgentEvent, actor: &str, id: &str) -> AgentEvent {
+    e.actor = Some(actor.into());
+    e.actor_id = Some(id.into());
+    e
+}
+fn found(events: &[AgentEvent], session: &str) -> Option<(u64, Option<String>, Option<String>)> {
+    find(events, session).map(|l| (l.ts, l.actor, l.text))
+}
+
+// ---------- which message ----------
+
+#[test]
+fn the_last_message_with_text_in_the_mirrored_order_wins_and_the_scan_stops_there() {
+    let events = vec![msg("s", 1_000, Some("first")), msg("s", 3_000, Some("third")), msg("s", 2_000, Some("second"))];
+    assert_eq!(found(&events, "s"), Some((2_000, None, Some("second".into()))), "the mirror is in arrival order: scan backwards, first match");
+}
+
+#[test]
+fn other_kinds_and_other_sessions_are_never_the_last_message() {
+    let mut prompt = AgentEvent::new(Agent::Claude, "s", 9_000, Kind::Prompt);
+    prompt.text = Some("what the user typed".into());
+    let events = vec![msg("s", 1_000, Some("mine")), prompt, msg("t", 8_000, Some("someone else"))];
+    assert_eq!(found(&events, "s"), Some((1_000, None, Some("mine".into()))));
+    assert_eq!(found(&events, "nobody"), None);
+}
+
+#[test]
+fn a_root_row_ignores_the_sub_agents_of_its_session_and_a_sub_agent_session_keeps_its_own() {
+    // Claude: a sub-agent shares the session id and is told apart by actor/actor_id.
+    let events = vec![msg("s", 1_000, Some("root says")), by_actor(msg("s", 2_000, Some("explorer says")), "Explore", "a1")];
+    assert_eq!(found(&events, "s"), Some((1_000, None, Some("root says".into()))));
+    let only_sub = vec![by_actor(msg("s", 2_000, Some("explorer says")), "Explore", "a1")];
+    assert_eq!(found(&only_sub, "s"), None, "the root has said nothing itself");
+    // Gentle Shell / Antigravity: the child has its own session id, so its row matches by that id (actor or not).
+    let mut child = by_actor(msg("child", 3_000, Some("child says")), "subagent", "c1");
+    child.source = Some("gentle-shell".into());
+    let mut parent = msg("s", 1_000, Some("parent says"));
+    parent.source = Some("gentle-shell".into());
+    child.parent_session_id = Some("s".into());
+    let events = vec![parent, child];
+    assert_eq!(found(&events, "child"), Some((3_000, Some("subagent".into()), Some("child says".into()))));
+    assert_eq!(found(&events, "s"), Some((1_000, None, Some("parent says".into()))), "the parent does not pick up the child's message");
+}
+
+#[test]
+fn an_empty_text_is_skipped_and_a_message_without_text_is_reported_as_not_captured() {
+    let events = vec![msg("s", 1_000, Some("older text")), msg("s", 2_000, Some("")), msg("s", 3_000, None)];
+    assert_eq!(found(&events, "s"), Some((1_000, None, Some("older text".into()))), "the newest message WITH text");
+    let capture_off = vec![msg("s", 1_000, None), msg("s", 2_000, Some("   \n"))];
+    assert_eq!(found(&capture_off, "s"), Some((2_000, None, None)), "text absent: the newest message, no text");
+}
+
+// ---------- sanitizing ----------
+
+#[test]
+fn ansi_sequences_and_control_characters_never_reach_the_screen() {
+    assert_eq!(sanitize("\x1b[31mred\x1b[0m text"), "red text");
+    assert_eq!(sanitize("a\x1b]0;window title\x07b"), "ab", "OSC ended by BEL");
+    assert_eq!(sanitize("a\x1b]8;;http://x\x1b\x5clink\x1b]8;;\x1b\x5cb"), "alinkb", "OSC ended by ST");
+    assert_eq!(sanitize("x\x1bcy"), "xy", "a two-byte escape");
+    assert_eq!(sanitize("bell\x07 nul\0 del\x7f c1\u{9b}31m"), "bell nul del c131m");
+    assert_eq!(sanitize("one\ttwo"), "one two", "tabs become spaces");
+    assert_eq!(sanitize("line1\r\nline2\nline3"), "line1\nline2\nline3", "newlines stay, CR goes");
+    assert_eq!(sanitize("\x1b[31"), "", "an unterminated sequence is dropped, not printed");
+    assert_eq!(sanitize("ñandú ✓ 日本"), "ñandú ✓ 日本", "plain text is untouched");
+}
+
+#[test]
+fn a_long_message_keeps_its_end_up_to_the_cap() {
+    let long: String = (0..5_000).map(|i| char::from(b'a' + (i % 26) as u8)).collect();
+    let out = sanitize(&long);
+    assert_eq!(out.chars().count(), MAX_CHARS);
+    assert!(long.ends_with(&out), "the newest words are kept");
+    let exact = "x".repeat(MAX_CHARS);
+    assert_eq!(sanitize(&exact), exact);
+}
+
+#[test]
+fn the_found_text_is_already_sanitized() {
+    let events = vec![msg("s", 1_000, Some("\x1b[1mhola\x1b[0m\x07"))];
+    assert_eq!(found(&events, "s").unwrap().2.as_deref(), Some("hola"));
+}
+
+// ---------- what the panel shows ----------
+
+#[test]
+fn the_separator_uses_the_radar_age_words_and_the_placeholders_are_fixed() {
+    let last = Last { ts: 1_000_000, actor: None, text: Some("hola".into()) };
+    let s = shown(Some(&last), 1_000_000 + 3 * 60_000);
+    assert_eq!((s.head.as_str(), s.body.as_str(), s.placeholder), ("── último mensaje · hace 3 min ──", "hola", false));
+    assert_eq!(shown(Some(&last), 1_000_000 + 10_000).head, "── último mensaje · hace <1 min ──");
+    assert_eq!(shown(Some(&last), 1_000_000 + 135 * 60_000).head, "── último mensaje · hace 2 h 15 min ──");
+    assert_eq!(shown(Some(&last), 5).head, "── último mensaje · hace <1 min ──", "a clock behind the event never underflows");
+    let none = shown(None, 1);
+    assert_eq!((none.body.as_str(), none.placeholder), ("sin mensajes del agente todavía", true));
+    let off = Last { ts: 1_000_000, actor: None, text: None };
+    let s = shown(Some(&off), 1_000_000 + 60_000);
+    assert_eq!((s.head.as_str(), s.body.as_str(), s.placeholder), ("── último mensaje · hace 1 min ──", "el texto no se capturó", true));
+}
+
+#[test]
+fn a_sub_agent_actor_is_named_in_the_separator() {
+    let last = Last { ts: 0, actor: Some("Explore".into()), text: Some("x".into()) };
+    assert_eq!(shown(Some(&last), 0).head, "── último mensaje · Explore · hace <1 min ──");
+}
+
+// ---------- wrapping ----------
+
+#[test]
+fn wrap_breaks_at_spaces_keeps_newlines_and_splits_words_longer_than_the_width() {
+    assert_eq!(wrap("hello brave new world", 11), vec!["hello brave", "new world"]);
+    assert_eq!(wrap("a\n\nb", 10), vec!["a", "", "b"], "blank lines are kept");
+    assert_eq!(wrap("abcdefghij", 4), vec!["abcd", "efgh", "ij"]);
+    assert_eq!(wrap("", 10), Vec::<String>::new());
+    assert_eq!(wrap("x", 0), Vec::<String>::new(), "no room, no rows");
+}
+
+#[test]
+fn wrap_measures_display_cells_so_a_wide_glyph_never_overflows() {
+    for line in wrap("日本語のテキストです ✓ 🌹🌹🌹 ok", 6) {
+        assert!(ratatui::text::Line::from(line.as_str()).width() <= 6, "{line:?}");
+    }
+    assert_eq!(wrap("日本語", 4), vec!["日本", "語"]);
+}
+
+// ---------- T20e (S27): the files a session modified, briefly ----------
+
+fn tool(session: &str, ts: u64, kind: Kind, name: &str, detail: Option<&str>) -> AgentEvent {
+    let mut e = AgentEvent::new(Agent::Claude, session, ts, kind);
+    e.tool = Some(name.to_owned());
+    e.detail = detail.map(str::to_owned);
+    e
+}
+
+#[test]
+fn the_files_a_session_modified_come_newest_first_each_once_as_base_names() {
+    let events = vec![
+        tool("s", 1_000, Kind::ToolStart, "Edit", Some("C:\\work\\app\\src\\main.rs (+3/-1)")),
+        tool("s", 2_000, Kind::ToolStart, "Write", Some("C:\\work\\app\\README.md (+12)")),
+        // Claude repeats the path on the start and on the end of the same call: one file, not two.
+        tool("s", 2_100, Kind::ToolEnd, "Write", Some("C:\\work\\app\\README.md (+12)")),
+        tool("s", 3_000, Kind::ToolStart, "apply_patch", Some("src/lib.rs")),
+        // The same file again, written with the other separator and case: still one, and now the newest.
+        tool("s", 4_000, Kind::ToolStart, "MultiEdit", Some("c:/work/app/src/MAIN.rs (+1/-1)")),
+        tool("other", 5_000, Kind::ToolStart, "Edit", Some("C:\\elsewhere\\secret.rs")),
+    ];
+    assert_eq!(files(&events, "s"), ["MAIN.rs", "lib.rs", "README.md"]);
+    assert_eq!(files(&events, "other"), ["secret.rs"]);
+    assert!(files(&events, "nobody").is_empty());
+}
+
+#[test]
+fn only_file_writing_tools_with_a_path_count_and_a_failed_one_does_not() {
+    let mut failed = tool("s", 6_000, Kind::ToolEnd, "Edit", Some("C:\\work\\broken.rs"));
+    failed.status = Some(crate::model::Status::Error);
+    let events = vec![
+        tool("s", 1_000, Kind::ToolStart, "Read", Some("C:\\work\\read-only.rs")),
+        tool("s", 2_000, Kind::ToolStart, "Bash", Some("cargo test --lib")),
+        tool("s", 3_000, Kind::ToolStart, "Edit", None),
+        tool("s", 4_000, Kind::ToolStart, "Edit", Some("Tool request: Edit")),
+        tool("s", 5_000, Kind::ToolStart, "mcp:write_file", Some("docs/notes.md")),
+        failed,
+        msg("s", 7_000, Some("edité C:\\work\\not-a-tool.rs")),
+    ];
+    assert_eq!(files(&events, "s"), ["notes.md"], "a read, a command, no detail, capture off, a failure and a message are not files");
+}
+
+#[test]
+fn the_files_of_claude_sub_agents_count_for_their_session() {
+    // Claude sub-agents share the session id and have no row of their own: what they wrote is the session's work.
+    let events = vec![
+        tool("s", 1_000, Kind::ToolStart, "Edit", Some("src/a.rs")),
+        by_actor(tool("s", 2_000, Kind::ToolStart, "Write", Some("src/b.rs")), "Explore", "a1"),
+    ];
+    assert_eq!(files(&events, "s"), ["b.rs", "a.rs"]);
+}
+
+#[test]
+fn two_files_with_one_name_say_their_folder_and_hostile_names_are_cleaned() {
+    let events = vec![
+        tool("s", 1_000, Kind::ToolStart, "Edit", Some("src/tui/tests.rs")),
+        tool("s", 2_000, Kind::ToolStart, "Edit", Some("src/chat/tests.rs")),
+        tool("s", 3_000, Kind::ToolStart, "Edit", Some("src/\u{1b}[31mred.rs")),
+    ];
+    assert_eq!(files(&events, "s"), ["red.rs", "chat/tests.rs", "tui/tests.rs"]);
+}
+
+#[test]
+fn at_most_fifty_files_are_remembered() {
+    let events: Vec<AgentEvent> = (0..80).map(|i| tool("s", 1_000 + i, Kind::ToolStart, "Write", Some(&format!("src/f{i}.rs")))).collect();
+    let all = files(&events, "s");
+    assert_eq!(all.len(), MAX_FILES);
+    assert_eq!(all[0], "f79.rs", "the newest are the ones kept");
+}
+
+#[test]
+fn the_files_row_is_brief_it_shows_the_newest_that_fit_and_counts_the_rest() {
+    let names: Vec<String> = ["theme.rs", "quota.rs", "chat.rs", "tree.rs", "card.rs"].iter().map(|s| s.to_string()).collect();
+    assert_eq!(files_row(&[], 80), None, "a session that modified nothing has no row");
+    assert_eq!(files_row(&names[..1], 80).as_deref(), Some("archivos: theme.rs"));
+    assert_eq!(files_row(&names, 80).as_deref(), Some("archivos: theme.rs, quota.rs, chat.rs, tree.rs, card.rs"));
+    assert_eq!(files_row(&names, 40).as_deref(), Some("archivos: theme.rs, quota.rs, chat.rs +2"));
+    assert_eq!(files_row(&names, 31).as_deref(), Some("archivos: theme.rs, quota.rs +3"));
+    assert_eq!(files_row(&names, 30).as_deref(), Some("archivos: theme.rs +4"), "one cell short for the second name");
+    // Too narrow for a second name: the newest one and the count.
+    assert_eq!(files_row(&names, 12).as_deref(), Some("archivos: theme.rs +4"));
+    for width in 22..100 {
+        let row = files_row(&names, width).unwrap();
+        assert!(Line::from(row.as_str()).width() <= width, "{width}: {row}");
+    }
+}

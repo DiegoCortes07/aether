@@ -5,8 +5,9 @@
 //! hook events and transcript would only be a duplicate agent in Aether. A session is classified by
 //! the first `entrypoint` of its transcript: `cli` is interactive, `sdk-*` was spawned by an SDK
 //! host. An SDK session whose cwd matches a live Gentle Shell session belongs to Gentle Shell and is
-//! dropped. Until the transcript says which one it is, its events are held in a small bounded buffer
-//! and released as native when the wait runs out, so an interactive session never loses events.
+//! dropped (or, if it already emitted, closed once with a synthetic `SessionEnd`). Until the transcript
+//! says which one it is, its events are held in a small bounded buffer
+//! and released, still undecided, when the wait runs out, so an interactive session never loses events.
 //!
 //! State lives on the collector thread (`&mut self`); only `GentleSessions` is shared.
 
@@ -26,6 +27,8 @@ pub const MAX_HELD_EVENTS: usize = 64;
 /// Sessions held at once; one more releases the oldest as native.
 pub const MAX_HELD_SESSIONS: usize = 32;
 const MAX_DECIDED: usize = 512;
+/// `detail` of the synthetic `SessionEnd` that folds a leaked SDK session into Gentle Shell.
+pub const FOLDED_DETAIL: &str = "sesión de Gentle Shell";
 /// A Gentle Shell session counts as live this long after its last event.
 pub const GENTLE_LIVE_WINDOW_MS: u64 = 2 * 60 * 60 * 1000;
 const MAX_GENTLE_PROJECTS: usize = 256;
@@ -125,17 +128,28 @@ impl Held {
     }
 }
 
+/// What a closing event needs from a session that already emitted as native but is not decided.
+struct Emitted {
+    agent: crate::model::Agent,
+    parent_session_id: Option<String>,
+    project: Option<String>,
+    actor: Option<String>,
+    actor_id: Option<String>,
+}
+
 pub struct ClaudeOrigin {
     gentle: GentleLive,
     hold_ms: u64,
     decided: HashMap<String, Route>,
+    /// Undecided sessions that already emitted native events (start race, or released by the wait).
+    emitted: HashMap<String, Emitted>,
     /// Oldest first.
     held: Vec<Held>,
 }
 
 impl ClaudeOrigin {
     pub fn new(gentle: GentleLive, hold_ms: u64) -> Self {
-        Self { gentle, hold_ms, decided: HashMap::new(), held: Vec::new() }
+        Self { gentle, hold_ms, decided: HashMap::new(), emitted: HashMap::new(), held: Vec::new() }
     }
 
     /// No Gentle Shell ever matches: every session is native, nothing is held.
@@ -150,6 +164,21 @@ impl ClaudeOrigin {
         self.decided.insert(session.to_owned(), route);
     }
 
+    fn note_emitted(&mut self, session: &str, releases: &[Release]) {
+        // Only this session's own events: an overflow can release another session's held events in the same call.
+        let Some(last) = releases.iter().flat_map(|r| r.events.iter()).filter(|e| e.session_id == session).last() else { return };
+        if self.emitted.len() >= MAX_DECIDED && !self.emitted.contains_key(session) {
+            self.emitted.clear();
+        }
+        self.emitted.insert(session.to_owned(), Emitted {
+            agent: last.agent,
+            parent_session_id: last.parent_session_id.clone(),
+            project: last.project.clone(),
+            actor: last.actor.clone(),
+            actor_id: last.actor_id.clone(),
+        });
+    }
+
     fn take_held(&mut self, session: &str) -> Option<Held> {
         let at = self.held.iter().position(|h| h.session == session)?;
         Some(self.held.remove(at))
@@ -157,6 +186,14 @@ impl ClaudeOrigin {
 
     /// Routes one hook. `transcript` must already be inside the allowed root (or `None`).
     pub fn route(&mut self, session: &str, cwd: Option<&str>, transcript: Option<PathBuf>, event: Option<AgentEvent>, now: u64) -> Vec<Release> {
+        let out = self.route_inner(session, cwd, transcript, event, now);
+        if !self.decided.contains_key(session) {
+            self.note_emitted(session, &out);
+        }
+        out
+    }
+
+    fn route_inner(&mut self, session: &str, cwd: Option<&str>, transcript: Option<PathBuf>, event: Option<AgentEvent>, now: u64) -> Vec<Release> {
         match self.decided.get(session) {
             Some(Route::Gentle) => return Vec::new(),
             Some(Route::Native) => return vec![Release { events: event.into_iter().collect(), watch: transcript, unwatch: None }],
@@ -180,6 +217,7 @@ impl ClaudeOrigin {
         match classify_transcript(&path) {
             Class::Interactive => {
                 self.decide(session, Route::Native);
+                self.emitted.remove(session);
                 let mut events = self.take_held(session).map(|h| h.events).unwrap_or_default();
                 events.extend(event);
                 vec![Release { events, watch: Some(path), unwatch: None }]
@@ -187,8 +225,22 @@ impl ClaudeOrigin {
             Class::Sdk => {
                 self.decide(session, Route::Gentle);
                 self.take_held(session);
-                // It may have been followed as native before Gentle Shell was live in this cwd.
-                vec![Release { events: Vec::new(), watch: None, unwatch: Some(path) }]
+                // It may have been followed as native before Gentle Shell was live in this cwd; if it
+                // already emitted, close its row once (it is not an observed end by the user).
+                let events = self.emitted.remove(session).map(|e| {
+                    let mut end = AgentEvent::new(e.agent, session, now, crate::model::Kind::SessionEnd);
+                    end.parent_session_id = e.parent_session_id;
+                    end.project = e.project;
+                    end.actor = e.actor;
+                    end.actor_id = e.actor_id;
+                    end.detail = Some(FOLDED_DETAIL.to_owned());
+                    end
+                });
+                vec![Release { events: events.into_iter().collect(), watch: None, unwatch: Some(path) }]
+            }
+            // Released by the wait and still undecided: no new hold, keep classifying.
+            Class::Unknown if self.emitted.contains_key(session) => {
+                vec![Release { events: event.into_iter().collect(), watch: Some(path), unwatch: None }]
             }
             Class::Unknown => self.hold(session, path, event, now),
         }
@@ -218,16 +270,19 @@ impl ClaudeOrigin {
         out
     }
 
-    /// Releases as native every session still unclassified after the wait.
+    /// Releases as native every session still unclassified after the wait (without deciding it).
     pub fn tick(&mut self, now: u64) -> Vec<Release> {
         let hold = self.hold_ms;
         let (expired, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut self.held).into_iter().partition(|h| now.saturating_sub(h.since) >= hold);
         self.held = kept;
+        // Released, not decided: a transcript whose entrypoint appears later is still classified.
         expired
             .into_iter()
             .map(|h| {
-                self.decide(&h.session.clone(), Route::Native);
-                h.release()
+                let session = h.session.clone();
+                let release = h.release();
+                self.note_emitted(&session, std::slice::from_ref(&release));
+                release
             })
             .collect()
     }
@@ -289,6 +344,88 @@ mod tests {
         assert!(o.tick(u64::MAX).is_empty(), "nothing is left to release");
     }
 
+    fn hook_event(kind: crate::model::Kind, ts: u64) -> Option<AgentEvent> {
+        let mut e = AgentEvent::new(crate::model::Agent::Claude, "s", ts, kind);
+        e.project = Some("/gs".into());
+        e.actor = Some("Explore".into());
+        e.actor_id = Some("a1".into());
+        Some(e)
+    }
+
+    fn emitted(rs: &[Release]) -> Vec<&AgentEvent> {
+        rs.iter().flat_map(|r| r.events.iter()).collect()
+    }
+
+    #[test]
+    fn a_session_that_already_emitted_and_turns_out_sdk_gets_exactly_one_closing_event() {
+        use crate::model::Kind;
+        let live = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let l2 = live.clone();
+        let mut o = ClaudeOrigin::new(Arc::new(move |_| l2.load(std::sync::atomic::Ordering::SeqCst)), DEFAULT_HOLD_MS);
+        let file = temp("race.jsonl", &format!("{QUEUE}{{\"entrypoint\":\"sdk-ts\"}}\n"));
+        let first = o.route("s", Some("/gs"), Some(file.clone()), hook_event(Kind::SessionStart, 1), 1);
+        assert_eq!(emitted(&first).len(), 1, "not live yet: native");
+        live.store(true, std::sync::atomic::Ordering::SeqCst);
+        let folded = o.route("s", Some("/gs"), Some(file.clone()), hook_event(Kind::ToolStart, 5), 5);
+        let ev = emitted(&folded);
+        assert_eq!(ev.len(), 1);
+        assert_eq!(ev[0].kind, Kind::SessionEnd);
+        assert_eq!(ev[0].session_id, "s");
+        assert_eq!(ev[0].agent, crate::model::Agent::Claude);
+        assert_eq!(ev[0].project.as_deref(), Some("/gs"));
+        assert_eq!(ev[0].actor.as_deref(), Some("Explore"));
+        assert_eq!(ev[0].actor_id.as_deref(), Some("a1"));
+        assert_eq!(ev[0].detail.as_deref(), Some(FOLDED_DETAIL));
+        assert_eq!(ev[0].source, None, "never mistaken for a Gentle Shell Pi row");
+        assert!(folded.iter().any(|r| r.unwatch.is_some()));
+        for now in 6..9 {
+            assert!(o.route("s", Some("/gs"), Some(file.clone()), hook_event(Kind::TurnEnd, now), now).is_empty());
+        }
+    }
+
+    #[test]
+    fn a_session_that_emitted_nothing_is_dropped_without_a_closing_event() {
+        use crate::model::Kind;
+        let mut o = ClaudeOrigin::new(Arc::new(|_| true), DEFAULT_HOLD_MS);
+        let file = temp("quiet.jsonl", QUEUE);
+        assert!(o.route("s", Some("/gs"), Some(file.clone()), hook_event(Kind::SessionStart, 1), 1).is_empty());
+        std::fs::write(&file, format!("{QUEUE}{{\"entrypoint\":\"sdk-ts\"}}\n")).unwrap();
+        let out = o.route("s", Some("/gs"), Some(file), hook_event(Kind::ToolStart, 2), 2);
+        assert!(emitted(&out).is_empty(), "held events are dropped, nothing is closed");
+    }
+
+    #[test]
+    fn the_release_by_the_clock_does_not_decide_and_later_hooks_are_not_held() {
+        use crate::model::Kind;
+        let mut o = ClaudeOrigin::new(Arc::new(|_| true), 10);
+        let file = temp("clock.jsonl", QUEUE);
+        assert!(o.route("s", Some("/gs"), Some(file.clone()), hook_event(Kind::SessionStart, 1), 1).is_empty());
+        let released = o.tick(100);
+        assert_eq!(emitted(&released).len(), 1);
+        let next = o.route("s", Some("/gs"), Some(file.clone()), hook_event(Kind::ToolStart, 101), 101);
+        assert_eq!(emitted(&next).len(), 1, "emitted at once, no new hold");
+        assert!(next.iter().any(|r| r.watch.is_some()));
+        std::fs::write(&file, format!("{QUEUE}{{\"entrypoint\":\"sdk-ts\"}}\n")).unwrap();
+        let end = o.route("s", Some("/gs"), Some(file.clone()), hook_event(Kind::TurnEnd, 102), 102);
+        assert_eq!(emitted(&end).iter().map(|e| e.kind).collect::<Vec<_>>(), vec![Kind::SessionEnd]);
+        assert!(o.tick(u64::MAX).is_empty());
+    }
+
+    #[test]
+    fn an_interactive_session_is_never_closed_even_after_it_emitted() {
+        use crate::model::Kind;
+        let mut o = ClaudeOrigin::new(Arc::new(|_| true), 10);
+        let file = temp("cli-late.jsonl", QUEUE);
+        o.route("s", Some("/gs"), Some(file.clone()), hook_event(Kind::SessionStart, 1), 1);
+        o.tick(100);
+        std::fs::write(&file, format!("{QUEUE}{{\"entrypoint\":\"cli\"}}\n")).unwrap();
+        for now in 101..104 {
+            let out = o.route("s", Some("/gs"), Some(file.clone()), hook_event(Kind::ToolStart, now), now);
+            assert_eq!(emitted(&out).iter().map(|e| e.kind).collect::<Vec<_>>(), vec![Kind::ToolStart]);
+            assert!(out.iter().all(|r| r.unwatch.is_none()));
+        }
+    }
+
     #[test]
     fn malformed_transcripts_never_panic_and_stay_unknown() {
         let long = format!("{}\n", "a".repeat(200_000));
@@ -316,5 +453,26 @@ mod tests {
         assert!(g.is_live(if cfg!(windows) { "c:/work/proj/" } else { "C:/Work/Proj/" }, 2_000));
         assert!(!g.is_live("C:/Work/Other", 2_000));
         assert!(!g.is_live("C:/Work/Proj", 1_000 + GENTLE_LIVE_WINDOW_MS + 1));
+    }
+    /// Verifier probe (B1): an overflow release of another session must not make the new one count as emitted.
+    #[test]
+    fn an_overflow_release_of_another_session_does_not_make_the_new_one_emitted() {
+        use crate::model::Kind;
+        let mut o = ClaudeOrigin::new(Arc::new(|_| true), DEFAULT_HOLD_MS);
+        let file = temp("ov.jsonl", QUEUE);
+        for i in 0..MAX_HELD_SESSIONS {
+            let sid = format!("s{i}");
+            let mut e = AgentEvent::new(crate::model::Agent::Claude, &sid, 1, Kind::SessionStart);
+            e.project = Some(format!("/p{i}"));
+            assert!(o.route(&sid, Some("/gs"), Some(file.clone()), Some(e), 1).is_empty());
+        }
+        let mut e = AgentEvent::new(crate::model::Agent::Claude, "new", 2, Kind::SessionStart);
+        e.project = Some("/pnew".into());
+        let out = o.route("new", Some("/gs"), Some(file.clone()), Some(e), 2);
+        assert_eq!(emitted(&out).len(), 1, "only the oldest (s0) is released");
+        assert_eq!(emitted(&out)[0].session_id, "s0");
+        std::fs::write(&file, format!("{QUEUE}{{\"entrypoint\":\"sdk-ts\"}}\n")).unwrap();
+        let end = o.route("new", Some("/gs"), Some(file.clone()), hook_event(Kind::ToolStart, 3), 3);
+        assert!(emitted(&end).is_empty(), "new emitted nothing: no closing event");
     }
 }

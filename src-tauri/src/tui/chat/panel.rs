@@ -1,0 +1,347 @@
+//! The live side of AETHER's panel (T16c; S22): the engine, its event stream and the one background turn.
+//!
+//! Threading. The UI thread never waits for a turn. Enter (`submit`) starts ONE `std::thread` that calls the engine's
+//! `say` (blocking, up to six model calls) and reports its result through a channel; while it is alive further Enters are
+//! refused with a visible note (never queued). The engine's own events (`AetherEvent`) arrive on the receiver the assembly
+//! built and are drained with `try_recv`, at most `MAX_PER_TICK` per `poll` (the loop polls on every tick and after every
+//! key), so a burst cannot hold a frame. The result is only looked at once the queue is empty, so an answer is never
+//! shown after its own error.
+//!
+//! Cancelling. Esc calls the engine's `cancel_turn` while a turn runs, or while a confirmation waits for its answer (it
+//! discards that question). The turn then ends by itself (its provider notices the stop flag) and its error, if any, is shown.
+//!
+//! Quitting. `shutdown` cancels a running turn and waits at most `QUIT_WAIT` for it to end. If it does not, the thread is
+//! left to the process exit: it only owns the engine and a channel and never touches the terminal, so the terminal guard
+//! restores the screen right after, as before. `Drop` runs the same shutdown, so a panic or an early return cannot leave a turn behind.
+use crate::tui::assistant;
+use super::{total_rows as chat_rows, Entry, Log};
+use crate::tui::keys::Scroll;
+use std::cell::Cell;
+use crate::aether::{self, AetherEvent};
+use crate::observer::backend::Backend;
+#[cfg(test)]
+use crate::persistence::AetherTurn;
+use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, TryRecvError};
+use std::sync::Arc;
+use std::thread::{self, JoinHandle};
+use std::time::Duration;
+
+#[cfg(test)]
+mod tests;
+
+/// Events applied per `poll`.
+pub(in crate::tui) const MAX_PER_TICK: usize = 64;
+/// How long quitting waits for a cancelled turn.
+pub(in crate::tui) const QUIT_WAIT: Duration = Duration::from_secs(2);
+
+const BUSY_NOTE: &str = "AETHER sigue con el turno anterior: espera o pulsa Esc para cancelarlo";
+const CANCELLING_NOTE: &str = "cancelando…";
+const QUESTION_CANCELLED_NOTE: &str = "confirmación cancelada";
+const NO_SESSION: &str = "Chat no disponible: esta sesión no tiene datos de Radar con los que armarlo.";
+const DIED: &str = "AETHER se detuvo de forma inesperada";
+const STATE_IDLE: &str = "reposo";
+
+/// What the panel needs from AETHER; `aether::Aether` is the real one.
+pub(in crate::tui) trait Engine: Send + Sync + 'static {
+    /// One whole turn; the error is the text to show.
+    /// `session` is the Radar row the user has selected (full id), given to the model as context, never as a command.
+    fn say(&self, text: &str, session: Option<&str>) -> Result<(), String>;
+    fn cancel(&self);
+}
+
+impl Engine for aether::Aether {
+    fn say(&self, text: &str, session: Option<&str>) -> Result<(), String> {
+        aether::Aether::say_scoped(self, text, false, session).map(drop).map_err(|e| e.message)
+    }
+    fn cancel(&self) {
+        let _ = self.cancel_turn();
+    }
+}
+
+/// The view before the first draw tells the real one.
+const DEFAULT_VIEW: (usize, usize) = (80, 20);
+/// Rows a `Ctrl+↑`/`Ctrl+↓` moves.
+const LINE_STEP: usize = 3;
+
+/// What `submit` did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::tui) enum Submit {
+    Sent,
+    /// A turn is running: refused, the note says so.
+    Busy,
+    /// There is no chat: refused.
+    Unavailable,
+    /// Blank text.
+    Empty,
+}
+
+struct Turn {
+    handle: JoinHandle<()>,
+    done: Receiver<Result<(), String>>,
+    /// The result once read (`Some(None)`: the thread died without one); read before the events are drained.
+    result: Option<Option<Result<(), String>>>,
+}
+
+pub(in crate::tui) struct Panel {
+    log: Log,
+    engine: Option<Arc<dyn Engine>>,
+    events: Option<Receiver<AetherEvent>>,
+    turn: Option<Turn>,
+    state: &'static str,
+    note: Option<String>,
+    /// A confirmation was shown and no message has answered it since.
+    asking: bool,
+    /// Rows between the view and the newest row (0: pinned to the bottom). Clamped when drawn, so a `Cell`.
+    scroll: Cell<usize>,
+    /// The text area of the last draw (columns, rows): what the scroll limits and a page are measured in.
+    view: Cell<(usize, usize)>,
+    /// `Log::pushed` when the view left the bottom; what arrived since is `unseen`.
+    mark: usize,
+    /// Keeps the assembly alive (its engine, assistant and database); `None` for fakes.
+    _backend: Option<Backend>,
+}
+
+impl Panel {
+    /// A chat over `engine`. It opens empty (S27): the turns of earlier sessions stay stored, and the engine still gives
+    /// them to the model as context, but they are not drawn again; only what is said from now on is.
+    pub(in crate::tui) fn new(engine: Arc<dyn Engine>, events: Receiver<AetherEvent>) -> Self {
+        let log = Log::default();
+        Self { log, engine: Some(engine), events: Some(events), turn: None, state: STATE_IDLE, note: None, asking: false, scroll: Cell::new(0), view: Cell::new(DEFAULT_VIEW), mark: 0, _backend: None }
+    }
+
+    /// A conversation already on screen, for the tests and the preview that need one.
+    #[cfg(test)]
+    pub(in crate::tui) fn seeded(mut self, turns: &[AetherTurn]) -> Self {
+        self.log = Log::from_history(turns);
+        self
+    }
+
+    /// The assembled chat of `assistant::open`.
+    pub(in crate::tui) fn open(chat: assistant::Chat) -> Self {
+        let assistant::Chat { backend, events } = chat;
+        let mut panel = Self::new(backend.aether.clone(), events);
+        panel._backend = Some(backend);
+        panel
+    }
+
+    /// No chat: the panel shows `reason` (fixed words) and nothing is ever sent.
+    pub(in crate::tui) fn unavailable(reason: &str) -> Self {
+        let mut log = Log::default();
+        log.push(Entry::Notice(reason.to_owned()));
+        Self { log, engine: None, events: None, turn: None, state: STATE_IDLE, note: None, asking: false, scroll: Cell::new(0), view: Cell::new(DEFAULT_VIEW), mark: 0, _backend: None }
+    }
+
+    /// For a session that has nothing to build the chat from.
+    pub(in crate::tui) fn no_session() -> Self {
+        Self::unavailable(NO_SESSION)
+    }
+
+    pub(in crate::tui) fn log(&self) -> &Log {
+        &self.log
+    }
+
+    pub(in crate::tui) fn busy(&self) -> bool {
+        self.turn.is_some()
+    }
+
+    /// A confirmation is waiting for the user's answer.
+    pub(in crate::tui) fn asking(&self) -> bool {
+        self.asking
+    }
+
+    pub(in crate::tui) fn note(&self) -> Option<&str> {
+        self.note.as_deref()
+    }
+
+    /// What AETHER is doing: its last announced state while a turn runs or a question waits, else `reposo`.
+    pub(in crate::tui) fn state_word(&self) -> String {
+        if self.busy() || self.asking { format!("{}…", self.state) } else { STATE_IDLE.to_owned() }
+    }
+
+    /// Rows the view is above the newest one (0: pinned to the bottom).
+    pub(in crate::tui) fn scroll_offset(&self) -> usize {
+        self.scroll.get()
+    }
+
+    /// Entries that arrived while the view was scrolled up (shown as `↓ N nuevos`); 0 at the bottom.
+    pub(in crate::tui) fn unseen(&self) -> usize {
+        if self.scroll.get() == 0 { 0 } else { self.log.pushed().saturating_sub(self.mark) }
+    }
+
+    /// Called by the draw: the size of the text area.
+    pub(super) fn set_view(&self, width: usize, height: usize) {
+        self.view.set((width, height));
+        self.scroll.set(self.scroll.get().min(self.max_scroll()));
+    }
+
+    /// Rows of the conversation above the view when it is pinned to the bottom (0: everything fits).
+    pub(super) fn max_scroll(&self) -> usize {
+        let (width, height) = self.view.get();
+        chat_rows(&self.log, width).saturating_sub(height)
+    }
+
+    /// Moves the view `lines` rows: positive towards older messages, negative towards the newest (the mouse wheel of T18b
+    /// uses it too). Clamped to the log; reaching the bottom pins the view again.
+    pub(in crate::tui) fn scroll_by(&mut self, lines: isize) {
+        let now = self.scroll.get();
+        let next = if lines >= 0 { now.saturating_add(lines.unsigned_abs()).min(self.max_scroll()) } else { now.saturating_sub(lines.unsigned_abs()) };
+        if now == 0 && next > 0 {
+            self.mark = self.log.pushed();
+        }
+        self.scroll.set(next);
+    }
+
+    /// A chat scroll key (`keys` rule 6).
+    pub(in crate::tui) fn scroll(&mut self, key: Scroll) {
+        let page = self.view.get().1.saturating_sub(1).max(1) as isize;
+        match key {
+            Scroll::PageUp => self.scroll_by(page),
+            Scroll::PageDown => self.scroll_by(-page),
+            Scroll::LineUp => self.scroll_by(LINE_STEP as isize),
+            Scroll::LineDown => self.scroll_by(-(LINE_STEP as isize)),
+            Scroll::Top => self.scroll_by(isize::MAX),
+            Scroll::Bottom => self.scroll_by(isize::MIN),
+        }
+    }
+
+    /// Enter on a plain line (commands never get here). Starts the background turn unless one runs.
+    pub(in crate::tui) fn submit(&mut self, text: &str) -> Submit {
+        self.submit_scoped(text, None)
+    }
+
+    /// `submit` with the Radar row the user has selected, so AETHER answers "esta sesión" about the right one.
+    pub(in crate::tui) fn submit_scoped(&mut self, text: &str, session: Option<&str>) -> Submit {
+        let Some(engine) = self.engine.clone() else {
+            return Submit::Unavailable;
+        };
+        let text = text.trim();
+        if text.is_empty() {
+            return Submit::Empty;
+        }
+        if self.turn.is_some() {
+            self.note = Some(BUSY_NOTE.to_owned());
+            return Submit::Busy;
+        }
+        let (tx, done) = channel();
+        let (said, scope) = (text.to_owned(), session.map(str::to_owned));
+        let handle = match thread::Builder::new().name("aether-turn".into()).spawn(move || {
+            let _ = tx.send(engine.say(&said, scope.as_deref()));
+        }) {
+            Ok(handle) => handle,
+            Err(_) => {
+                self.log.push(Entry::Error("no se pudo iniciar el turno".into()));
+                return Submit::Unavailable;
+            }
+        };
+        self.note = None;
+        self.asking = false;
+        self.state = "escuchando";
+        self.log.push(Entry::User(text.to_owned()));
+        self.scroll.set(0);
+        self.turn = Some(Turn { handle, done, result: None });
+        Submit::Sent
+    }
+
+    /// Esc: cancels the running turn, or the question waiting for an answer. True when it cancelled something.
+    pub(in crate::tui) fn escape(&mut self) -> bool {
+        let Some(engine) = &self.engine else { return false };
+        if self.turn.is_none() && !self.asking {
+            return false;
+        }
+        let note = if self.turn.is_some() { CANCELLING_NOTE } else { QUESTION_CANCELLED_NOTE };
+        engine.cancel();
+        self.asking = false;
+        self.note = Some(note.to_owned());
+        true
+    }
+
+    /// Drains the engine's events (bounded) and notices a finished turn; true when anything on screen changed. A view that
+    /// is scrolled up keeps its rows still while the new ones arrive below it.
+    pub(in crate::tui) fn poll(&mut self) -> bool {
+        let (pushed, rows) = (self.log.pushed(), (self.scroll.get() > 0).then(|| chat_rows(&self.log, self.view.get().0)));
+        let changed = self.poll_events();
+        if let Some(rows) = rows.filter(|_| self.log.pushed() > pushed) {
+            let grown = chat_rows(&self.log, self.view.get().0).saturating_sub(rows);
+            self.scroll.set(self.scroll.get() + grown);
+        }
+        changed
+    }
+
+    fn poll_events(&mut self) -> bool {
+        // The result first: every event of a turn is sent before its result, so the drain below then holds all of
+        // them and an answer can never land after its own error.
+        if let Some(turn) = self.turn.as_mut().filter(|t| t.result.is_none()) {
+            turn.result = match turn.done.try_recv() {
+                Ok(result) => Some(Some(result)),
+                Err(TryRecvError::Empty) => None,
+                Err(TryRecvError::Disconnected) => Some(None),
+            };
+        }
+        let mut changed = false;
+        let mut drained = true;
+        if let Some(events) = &self.events {
+            for taken in 0..=MAX_PER_TICK {
+                if taken == MAX_PER_TICK {
+                    drained = false;
+                    break;
+                }
+                match events.try_recv() {
+                    Ok(AetherEvent::State { state }) => {
+                        changed |= self.state != state;
+                        self.state = state;
+                    }
+                    Ok(event) => {
+                        if matches!(event, AetherEvent::Confirm { .. }) {
+                            self.asking = true;
+                        } else if matches!(event, AetherEvent::Cleared) {
+                            self.asking = false;
+                        }
+                        changed |= self.log.apply(&event);
+                    }
+                    Err(_) => break,
+                }
+            }
+        }
+        if drained {
+            changed |= self.finish_turn();
+        }
+        changed
+    }
+
+    /// Joins the turn if `poll` already read its result.
+    fn finish_turn(&mut self) -> bool {
+        let Some(result) = self.turn.as_mut().and_then(|t| t.result.take()) else { return false };
+        if let Some(turn) = self.turn.take() {
+            let _ = turn.handle.join();
+        }
+        self.note = None;
+        match result {
+            Some(Ok(())) => {}
+            Some(Err(message)) => self.log.push(Entry::Error(message)),
+            None => self.log.push(Entry::Error(DIED.into())),
+        }
+        true
+    }
+
+    /// Cancels a running turn and waits at most `wait` for it to end. False when it did not end in time (the thread is
+    /// left to the process exit); true when there was none or it ended. Safe to call again.
+    pub(in crate::tui) fn shutdown(&mut self, wait: Duration) -> bool {
+        let Some(turn) = self.turn.take() else { return true };
+        if let Some(engine) = &self.engine {
+            engine.cancel();
+        }
+        match turn.done.recv_timeout(wait) {
+            Err(RecvTimeoutError::Timeout) => false,
+            Ok(_) | Err(RecvTimeoutError::Disconnected) => {
+                let _ = turn.handle.join();
+                true
+            }
+        }
+    }
+}
+
+impl Drop for Panel {
+    fn drop(&mut self) {
+        self.shutdown(QUIT_WAIT);
+    }
+}

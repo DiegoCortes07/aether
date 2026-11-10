@@ -1,0 +1,637 @@
+use super::*;
+use crate::model::{Agent, AgentEvent, Kind};
+use crate::observer::api::{HostFacts, HostStatus};
+use crate::observer::cli::label;
+use crate::observer::mirror::Status;
+use crate::observer::ownership::Ownership;
+use crate::observer::server::serve;
+use crate::observer::startup::{LaunchFailure, LaunchResult};
+use crate::store::EventStore;
+use crate::usage::{ClaudeUsageState, ClaudeUsageStatus, PlanUsage, UsageStore};
+use serde_json::{json, Value};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
+
+// ---------- HUD words: the fixed table of ui/app.js observerBadge (lines 2603-2655) ----------
+
+fn text(view: Value) -> String {
+    badge(&view, 1_000_000).unwrap().text
+}
+
+fn client(mirror: Value) -> Value {
+    json!({ "mode": "client", "mirror": mirror, "usageMergeRunning": true, "observer": null, "launch": null })
+}
+
+#[test]
+fn each_mirror_status_has_its_exact_spanish_word() {
+    // ui/app.js:2603-2606 OBSERVER_MIRROR
+    for (status, word) in [
+        ("live", "Observador conectado"),
+        ("gap", "Historial incompleto"),
+        ("busy", "Observador ocupado"),
+        ("unavailable", "Sin observador"),
+        ("rejected", "Conexión rechazada"),
+        ("disconnected", "Conexión perdida"),
+        ("observerError", "Error del observador"),
+        ("notConnected", "Conectando…"),
+    ] {
+        assert_eq!(text(client(json!({ "status": status, "lastOkAtMs": null }))), word, "{status}");
+    }
+}
+
+#[test]
+fn a_missing_mirror_reads_as_connecting_and_unknown_words_are_never_echoed() {
+    assert_eq!(text(json!({ "mode": "client", "mirror": null, "launch": null })), "Conectando…"); // app.js:2631 default
+    for status in ["totally-new", "", "__proto__", "toString"] {
+        assert_eq!(text(client(json!({ "status": status }))), "Estado desconocido", "{status}");
+    }
+    assert_eq!(text(client(json!({ "status": 7 }))), "Estado desconocido");
+    assert_eq!(text(json!({ "mode": "weird" })), "Estado desconocido"); // app.js:2630
+    assert_eq!(text(json!({ "mode": null })), "Estado desconocido");
+}
+
+#[test]
+fn an_ended_mirror_says_so_and_beats_every_status() {
+    // ui/app.js:2607 OBSERVER_ENDED
+    assert_eq!(text(client(json!({ "status": "live", "endedReason": "stopped" }))), "Observación detenida");
+    assert_eq!(text(client(json!({ "status": "live", "endedReason": "panicked" }))), "Observación caída");
+    assert_eq!(text(client(json!({ "status": "live", "endedReason": "new" }))), "Estado desconocido");
+}
+
+#[test]
+fn a_live_or_gap_link_older_than_15_seconds_is_unconfirmed() {
+    // ui/app.js:2600 OBSERVER_STALE_MS = 15000, compared with `>`
+    let now = 1_000_000;
+    for (age, live_word) in [(0, "Observador conectado"), (15_000, "Observador conectado"), (15_001, "Sin confirmar")] {
+        let view = client(json!({ "status": "live", "lastOkAtMs": now - age }));
+        assert_eq!(badge(&view, now).unwrap().text, live_word, "age {age}");
+    }
+    assert_eq!(badge(&client(json!({ "status": "gap", "lastOkAtMs": now - 20_000 })), now).unwrap().text, "Sin confirmar");
+    // Only live/gap can be stale; a failed link keeps its own word.
+    assert_eq!(badge(&client(json!({ "status": "unavailable", "lastOkAtMs": now - 60_000 })), now).unwrap().text, "Sin observador");
+    // A clock behind the observation never goes negative.
+    assert_eq!(badge(&client(json!({ "status": "live", "lastOkAtMs": now + 5 })), now).unwrap().text, "Observador conectado");
+}
+
+#[test]
+fn the_detail_lines_keep_the_desktop_copy_and_only_known_causes() {
+    let view = json!({
+        "mode": "client",
+        "mirror": { "status": "gap", "gapCause": "epochMismatch", "lastOkAtMs": 990_000u64, "omitted": 3, "retentionLosses": 2, "epochResets": 1 },
+        "usageMergeRunning": false,
+        "observer": { "captureEnabled": true, "writeFailures": 4 },
+        "launch": { "outcome": "launched", "reason": null },
+    });
+    let b = badge(&view, 1_000_000).unwrap();
+    assert_eq!(b.text, "Historial incompleto");
+    assert!(b.warn);
+    assert_eq!(
+        b.lines,
+        [
+            "Este proceso refleja al observador de otra instancia.",
+            "Observador iniciado por esta ventana",
+            "Causa del hueco: el observador se reinició",
+            "Última observación hace 10 s",
+            "Eventos omitidos: 3",
+            "Pérdidas de historial: 2",
+            "Reinicios del observador: 1",
+            "Fallos de escritura del observador: 4",
+            "Uso del observador sin actualizar",
+            "Datos del observador posiblemente desactualizados", // a gap is not a live link (app.js:2652)
+        ]
+    );
+    for (cause, word) in [("retentionLoss", "pérdida de retención"), ("futureCursor", "cursor adelantado")] {
+        let lines = badge(&client(json!({ "status": "gap", "gapCause": cause })), 0).unwrap().lines;
+        assert!(lines.contains(&format!("Causa del hueco: {word}")), "{lines:?}");
+    }
+    let lines = badge(&client(json!({ "status": "gap", "gapCause": "secret path" })), 0).unwrap().lines;
+    assert!(lines.iter().all(|l| !l.contains("secret")), "{lines:?}");
+    let joined = badge(&json!({ "mode": "client", "mirror": null, "launch": { "outcome": "joined" } }), 0).unwrap().lines;
+    assert!(joined.contains(&"Observador ya en ejecución".to_string()));
+}
+
+#[test]
+fn observer_facts_are_flagged_as_possibly_stale_unless_the_link_is_live_and_recent() {
+    let facts = json!({ "captureEnabled": true, "writeFailures": null });
+    let mut view = client(json!({ "status": "live", "lastOkAtMs": 999_000u64 }));
+    view["observer"] = facts.clone();
+    let stale_note = "Datos del observador posiblemente desactualizados".to_string();
+    assert!(!badge(&view, 1_000_000).unwrap().lines.contains(&stale_note));
+    let mut down = client(json!({ "status": "unavailable", "lastOkAtMs": 999_000u64 }));
+    down["observer"] = facts;
+    assert!(badge(&down, 1_000_000).unwrap().lines.contains(&stale_note));
+}
+
+#[test]
+fn owner_unguarded_and_fallback_words_match_the_desktop() {
+    // ui/app.js:2619-2629
+    let fallback = |reason: &str| json!({ "mode": "owner", "launch": { "outcome": "fallback", "reason": reason } });
+    for (reason, why) in [
+        ("spawnFailed", "no se pudo lanzar el proceso"),
+        ("exitedEarly", "el observador terminó al iniciar"),
+        ("notReady", "el observador no respondió a tiempo"),
+        ("unheard-of", "desconocido"),
+    ] {
+        let b = badge(&fallback(reason), 0).unwrap();
+        assert_eq!(b.text, "Captura local (sin observador)");
+        assert!(b.warn);
+        assert_eq!(b.lines.last().unwrap(), &format!("Motivo: {why}"));
+    }
+    let disabled = badge(&json!({ "mode": "owner", "launch": { "outcome": "disabled" } }), 0).unwrap();
+    assert_eq!((disabled.text.as_str(), disabled.warn), ("Captura local", false));
+    assert!(badge(&json!({ "mode": "owner", "launch": null }), 0).is_none());
+    assert_eq!(badge(&json!({ "mode": "unguarded" }), 0).unwrap().text, "Captura sin propietario");
+    assert!(badge(&json!(null), 0).is_none());
+    assert!(badge(&json!("client"), 0).is_none());
+}
+
+#[test]
+fn a_client_fallback_not_ready_adds_the_desktop_note() {
+    let view = json!({ "mode": "client", "mirror": { "status": "unavailable" }, "launch": { "outcome": "fallback", "reason": "notReady" } });
+    assert!(badge(&view, 0).unwrap().lines.contains(&"El observador no respondió al iniciar.".to_string()));
+}
+
+#[test]
+fn the_hud_line_is_the_word_plus_the_launch_reason_only_after_a_failed_launch() {
+    let ok = client(json!({ "status": "live" }));
+    assert_eq!(hud_text(&ok, 0), "Observador conectado");
+    let mut failed = client(json!({ "status": "unavailable" }));
+    failed["launch"] = json!({ "outcome": "fallback", "reason": "spawnFailed" });
+    assert_eq!(hud_text(&failed, 0), "Sin observador · Motivo: no se pudo lanzar el proceso");
+    failed["launch"] = json!({ "outcome": "fallback", "reason": "who-knows" });
+    assert_eq!(hud_text(&failed, 0), "Sin observador · Motivo: desconocido");
+    // A view with nothing to show (the quiet owner) is not silently blank.
+    assert_eq!(hud_text(&json!({ "mode": "owner", "launch": null }), 0), "Estado desconocido");
+}
+
+// ---------- launch wait ----------
+
+#[test]
+fn a_launch_that_takes_longer_than_the_threshold_prints_the_notice_once() {
+    let shown = AtomicUsize::new(0);
+    let out = with_wait_notice(Duration::from_millis(40), || { shown.fetch_add(1, Ordering::SeqCst); }, || {
+        std::thread::sleep(Duration::from_millis(400));
+        7
+    });
+    assert_eq!((out, shown.load(Ordering::SeqCst)), (7, 1));
+}
+
+#[test]
+fn a_quick_launch_prints_nothing() {
+    let shown = AtomicUsize::new(0);
+    let started = Instant::now();
+    let out = with_wait_notice(Duration::from_secs(5), || { shown.fetch_add(1, Ordering::SeqCst); }, || "done");
+    assert_eq!(out, "done");
+    assert_eq!(shown.load(Ordering::SeqCst), 0);
+    assert!(started.elapsed() < Duration::from_secs(2), "the notice thread must not hold the caller until the threshold");
+}
+
+#[test]
+fn the_notice_is_the_fixed_spanish_line_after_500_ms() {
+    assert_eq!(WAIT_NOTICE, "aether-tui: esperando al observador…");
+    assert_eq!(WAIT_NOTICE_AFTER, Duration::from_millis(500));
+}
+
+// ---------- session ----------
+
+struct Temp(std::path::PathBuf);
+impl Drop for Temp {
+    fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); }
+}
+
+fn temp_root() -> (Temp, DataRoot) {
+    let temp = Temp(std::env::temp_dir().join(format!("aether-tui-session-{}", uuid::Uuid::new_v4())));
+    std::fs::create_dir_all(&temp.0).unwrap();
+    let root = DataRoot::new(temp.0.clone()).unwrap();
+    (temp, root)
+}
+
+fn wait_until(what: &str, mut ready: impl FnMut() -> bool) {
+    let started = Instant::now();
+    while !ready() {
+        assert!(started.elapsed() < Duration::from_secs(10), "timed out waiting for {what}");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// A failed assertion must not leave `serve` running: `thread::scope` would wait for it forever.
+struct StopOnDrop<'a>(&'a AtomicBool);
+impl Drop for StopOnDrop<'_> {
+    fn drop(&mut self) { self.0.store(true, Ordering::SeqCst); }
+}
+
+fn event(ts: u64) -> AgentEvent { AgentEvent::new(Agent::Claude, "s", ts, Kind::ToolStart) }
+
+fn timestamps(session: &Session) -> Vec<u64> { session.snapshot().events.iter().map(|e| e.ts).collect() }
+
+fn view_json(session: &Session) -> Value { serde_json::to_value(session.status()).unwrap() }
+
+#[test]
+fn a_launched_observer_is_mirrored_into_local_stores_only() {
+    let (_temp, root) = temp_root();
+    let (remote, usage, stop) = (EventStore::new(64), UsageStore::new(), AtomicBool::new(false));
+    usage.set(PlanUsage { agent: Agent::Claude, plan: None, windows: vec![], updated_ms: 7, source: "test".into() });
+    let claude = ClaudeUsageStatus { state: ClaudeUsageState::Available, last_received_ms: Some(5), oauth: None };
+    std::thread::scope(|s| {
+        let server = s.spawn(|| serve(&label(&root), Duration::from_secs(3), &remote, &usage, || HostFacts { status: HostStatus { capture_enabled: true }, claude: Some(claude.clone()), write_failures: Some(2) }, &stop));
+        let _guard = StopOnDrop(&stop);
+        // The first usage query is immediate and the next is 10 s away: start the session only once the server listens.
+        let slot: std::sync::Arc<std::sync::Mutex<Option<crate::observer::mirror::Report>>> = Default::default();
+        let gate = crate::observer::startup::start_mirror(
+            &root, crate::observer::event_sink(Arc::new(EventStore::new(8)), Arc::new(|_| {})), Arc::new(EventStore::new(8)), slot.clone(), Arc::new(|| {}), Arc::new(|| {}),
+        );
+        wait_until("the server to answer", || slot.lock().unwrap().is_some_and(|r| matches!(r.status, Status::Live { .. })));
+        gate.join().unwrap();
+        let mut session = start(&root, |_| LaunchResult::Running);
+        for ts in 1..=3 { remote.push(event(ts)); }
+        wait_until("events", || timestamps(&session) == [1, 2, 3]);
+        wait_until("usage, claude status and facts", || {
+            let snap = session.snapshot();
+            snap.usage.len() == 1 && snap.claude == claude && !view_json(&session)["observer"].is_null()
+        });
+        let view = view_json(&session);
+        assert_eq!(view["mode"], "client");
+        assert_eq!(view["launch"], json!({ "outcome": "launched", "reason": null }));
+        assert_eq!(view["mirror"]["status"], "live");
+        assert_eq!(view["usageMergeRunning"], true);
+        assert_eq!(view["observer"], json!({ "captureEnabled": true, "writeFailures": 2 }));
+        assert!(matches!(session.snapshot().report.unwrap().status, Status::Live { .. }));
+        assert_eq!(session.hud().word, "Observador conectado");
+        assert_eq!(session.hud().segments[0], "Claude sin lectura (Esperando a Claude…)", "the observer sent Claude status Available without windows");
+        // The observer cleared its list: the local store follows (clear → store.clear()).
+        remote.clear();
+        remote.push(event(10));
+        wait_until("clear then refill", || timestamps(&session) == [10]);
+
+        // Stop is bounded and afterwards nothing writes into the stores.
+        let started = Instant::now();
+        assert!(session.stop(), "both workers ended cleanly");
+        assert!(started.elapsed() < Duration::from_secs(3), "{:?}", started.elapsed());
+        let (events, report) = (timestamps(&session), session.snapshot().report);
+        remote.push(event(11));
+        std::thread::sleep(Duration::from_millis(1300)); // longer than the 1 s poll interval
+        assert_eq!(timestamps(&session), events);
+        assert_eq!(session.snapshot().report, report);
+        assert!(session.stop(), "stopping twice is harmless");
+        stop.store(true, Ordering::SeqCst);
+        assert!(server.join().unwrap().is_ok());
+    });
+    // No Memory anywhere: the TUI never opens the database and never writes the root.
+    assert!(!root.memory_path().exists());
+    assert!(!root.as_path().join("observer.lock").exists());
+}
+
+#[test]
+fn a_joined_observer_reports_joined() {
+    let (_temp, root) = temp_root();
+    let mut session = start(&root, |_| LaunchResult::AlreadyRunning);
+    assert_eq!(view_json(&session)["launch"], json!({ "outcome": "joined", "reason": null }));
+    assert!(session.stop());
+}
+
+// The three tests below and the stress were designed by the independent verifier of T8a.
+
+#[test]
+fn a_failed_launch_never_creates_or_takes_the_ownership_lock() {
+    let (_temp, root) = temp_root();
+    let mut session = start(&root, |_| LaunchResult::Failed(LaunchFailure::NotReady));
+    assert!(!root.as_path().join("observer.lock").exists());
+    assert_eq!(view_json(&session)["launch"], json!({ "outcome": "fallback", "reason": "notReady" }));
+    assert!(session.stop());
+}
+
+#[test]
+fn the_actual_failure_reason_passes_through_and_nothing_is_captured() {
+    for (failure, reason, why) in [
+        (LaunchFailure::SpawnFailed, "spawnFailed", "no se pudo lanzar el proceso"),
+        (LaunchFailure::ExitedEarly(3), "exitedEarly", "el observador terminó al iniciar"),
+        (LaunchFailure::NotReady, "notReady", "el observador no respondió a tiempo"),
+    ] {
+        let (_temp, root) = temp_root();
+        let mut session = start(&root, |_| LaunchResult::Failed(failure));
+        assert!(!root.as_path().join("observer.lock").exists(), "{reason}");
+        wait_until("an honest status", || matches!(session.snapshot().report.map(|r| r.status), Some(Status::ObserverUnavailable)));
+        let view = view_json(&session);
+        assert_eq!(view["mode"], "client", "{reason}");
+        assert_eq!(view["launch"], json!({ "outcome": "fallback", "reason": reason }));
+        assert_eq!(session.hud().word, format!("Sin observador · Motivo: {why}"));
+        assert!(timestamps(&session).is_empty());
+        assert!(session.snapshot().usage.is_empty());
+        assert!(!root.memory_path().exists());
+        assert!(session.stop());
+    }
+}
+
+#[test]
+fn a_failed_launch_does_not_create_an_absent_root() {
+    let absent = std::env::temp_dir().join(format!("aether-tui-absent-{}", uuid::Uuid::new_v4()));
+    let root = DataRoot::new(absent.clone()).unwrap();
+    let mut session = start(&root, |_| LaunchResult::Failed(LaunchFailure::SpawnFailed));
+    assert!(session.stop());
+    assert!(!absent.exists(), "the terminal must never create the observer's folder");
+}
+
+#[test]
+fn a_root_held_by_someone_else_is_left_alone() {
+    let (_temp, root) = temp_root();
+    let held = Ownership::try_acquire(&root).unwrap().unwrap();
+    let mut session = start(&root, |_| LaunchResult::Failed(LaunchFailure::ExitedEarly(3)));
+    assert_eq!(view_json(&session)["launch"], json!({ "outcome": "fallback", "reason": "exitedEarly" }));
+    assert!(session.stop());
+    drop(held);
+}
+
+#[test]
+fn the_status_accessor_matches_the_snapshot_view_without_cloning_events() {
+    let (_temp, root) = temp_root();
+    let mut session = start(&root, |_| LaunchResult::AlreadyRunning);
+    assert_eq!(serde_json::to_value(session.status()).unwrap()["launch"], json!({ "outcome": "joined", "reason": null }));
+    assert!(session.stop());
+}
+
+#[test]
+fn an_observer_that_appears_later_is_picked_up_by_a_client_that_started_unavailable() {
+    let (_temp, root) = temp_root();
+    let mut session = start(&root, |_| LaunchResult::Failed(LaunchFailure::NotReady));
+    wait_until("unavailable", || matches!(session.snapshot().report.map(|r| r.status), Some(Status::ObserverUnavailable)));
+    let (remote, usage, stop) = (EventStore::new(8), UsageStore::new(), AtomicBool::new(false));
+    remote.push(event(42));
+    std::thread::scope(|s| {
+        let server = s.spawn(|| serve(&label(&root), Duration::from_secs(3), &remote, &usage, || HostStatus { capture_enabled: true }, &stop));
+        let _guard = StopOnDrop(&stop);
+        wait_until("the late observer", || timestamps(&session) == [42]);
+        assert!(session.stop());
+        stop.store(true, Ordering::SeqCst);
+        assert!(server.join().unwrap().is_ok());
+    });
+}
+
+#[test]
+fn dropping_a_session_joins_its_workers_too() {
+    let (_temp, root) = temp_root();
+    let session = start(&root, |_| LaunchResult::Running);
+    let started = Instant::now();
+    drop(session);
+    assert!(started.elapsed() < Duration::from_secs(3));
+}
+
+fn round(offset_us: i64) -> (bool, bool, bool) {
+    let root = temp_root().1;
+    let child_root = DataRoot::new(root.as_path().to_path_buf()).unwrap();
+    let mut handle = None;
+    let launcher = |_: &DataRoot| {
+        let t0 = Instant::now();
+        let target = t0 + Duration::from_nanos((3_000_000i64 + offset_us * 1000).max(0) as u64);
+        handle = Some(std::thread::spawn(move || {
+            while Instant::now() < target { std::hint::spin_loop(); }
+            Ownership::try_acquire(&child_root)
+        }));
+        while t0.elapsed() < Duration::from_millis(3) { std::hint::spin_loop(); }
+        LaunchResult::Failed(LaunchFailure::NotReady)
+    };
+    let session = start(&root, launcher);
+    let child = handle.unwrap().join().unwrap();
+    let (won, lost) = (matches!(child, Ok(Some(_))), matches!(child, Ok(None)));
+    let free = Ownership::try_acquire(&root).map(|g| g.is_some()).unwrap_or(false);
+    drop(session);
+    (won, lost, free)
+}
+
+#[test]
+#[ignore = "stress: ~2 min"]
+fn a_slow_child_is_never_orphaned_by_the_tui() {
+    let mut orphans = 0;
+    for off in (-300i64..=700).step_by(25) {
+        for _ in 0..40 { let (_, lost, free) = round(off); if lost && free { orphans += 1; } }
+    }
+    println!("orphans: {orphans}");
+    assert_eq!(orphans, 0);
+}
+
+// ---------- what the panels read (T8c) ----------
+
+#[test]
+fn coverage_is_live_exactly_when_the_badge_says_the_observer_is_connected() {
+    use crate::tui::radar::Coverage;
+    let now = 1_000_000u64;
+    let mut checked = 0;
+    for status in ["live", "gap", "busy", "unavailable", "rejected", "disconnected", "observerError", "notConnected", "weird"] {
+        for ended in [json!(null), json!("stopped"), json!("panicked"), json!("")] {
+            for last_ok in [json!(null), json!(now), json!(now - 14_999), json!(now - 15_001), json!(now + 5_000)] {
+                let view = client(json!({ "status": status, "lastOkAtMs": last_ok, "endedReason": ended }));
+                let live = coverage(&view, now) == Coverage::Live;
+                assert_eq!(live, badge(&view, now).unwrap().text == "Observador conectado", "{view}");
+                checked += 1;
+            }
+        }
+    }
+    assert_eq!(checked, 9 * 4 * 5);
+    assert_eq!(coverage(&json!({ "mode": "client", "mirror": null }), now), Coverage::Incomplete);
+    assert_eq!(coverage(&json!({}), now), Coverage::Incomplete);
+}
+
+#[test]
+fn the_local_offset_is_a_real_timezone_offset() {
+    let offset = local_offset_min();
+    assert!((-14 * 60..=14 * 60).contains(&offset), "{offset}");
+}
+
+#[test]
+fn the_panels_clone_the_event_store_only_when_the_change_token_moved() {
+    use crate::tui::radar::Coverage;
+    let (_temp, root) = temp_root();
+    let mut session = start(&root, |_| LaunchResult::Failed(LaunchFailure::NotReady));
+    wait_until("unavailable", || matches!(session.snapshot().report.map(|r| r.status), Some(Status::ObserverUnavailable)));
+    let first = session.mirror(None);
+    assert!(first.events.is_some(), "a caller with no token gets the events");
+    assert_eq!(first.coverage, Coverage::Incomplete, "an unavailable observer is not live");
+    let again = session.mirror(Some(&first.key));
+    assert!(again.events.is_none(), "same token: nothing cloned");
+    assert_eq!(again.key, first.key);
+    assert!(session.mirror(Some(&[u64::MAX; 3])).events.is_some(), "a different token refetches");
+    assert!(session.stop());
+}
+
+// ---------- T20f (S27): what is left in DeepSeek ----------
+
+#[test]
+fn a_session_built_by_start_reads_no_balance_and_shows_none() {
+    // Only `start_real` gives the session a balance reader: every other session, the tests' included, never touches the
+    // credential store or the network, and its quota panel has no DeepSeek entry.
+    let (_temp, root) = temp_root();
+    let mut session = start(&root, |_| LaunchResult::Failed(LaunchFailure::NotReady));
+    assert!(session.balance.is_none());
+    assert!(session.hud().quota.entries.iter().all(|e| e.id != "deepseek"));
+    assert!(session.stop());
+}
+
+#[test]
+fn the_hud_of_a_session_carries_the_last_balance_reading_and_stop_ends_its_reader() {
+    use crate::deepseek_balance::Report;
+    let (_temp, root) = temp_root();
+    let mut session = start(&root, |_| LaunchResult::Failed(LaunchFailure::NotReady));
+    let reads = std::sync::Arc::new(AtomicUsize::new(0));
+    let count = reads.clone();
+    session.balance = Some(Balance::start(Duration::from_millis(5), move |_| {
+        count.fetch_add(1, Ordering::SeqCst);
+        Report::Ok { available: true, currency: "USD".into(), total: 7.25, granted: 0.0, topped_up: 7.25, updated_ms: 1 }
+    }));
+    let start_at = Instant::now();
+    while session.hud().quota.entries.iter().all(|e| e.id != "deepseek") {
+        assert!(start_at.elapsed() < Duration::from_secs(5), "the reading never reached the HUD");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert_eq!(session.hud().segments.last().map(String::as_str), Some("DeepSeek Saldo $7.25"));
+    // Stopping the session drops the reader: no reading after it, and the HUD no longer lists DeepSeek.
+    assert!(session.stop());
+    assert!(session.balance.is_none());
+    std::thread::sleep(Duration::from_millis(40));
+    let after = reads.load(Ordering::SeqCst);
+    std::thread::sleep(Duration::from_millis(60));
+    assert_eq!(reads.load(Ordering::SeqCst), after);
+    assert!(session.hud().quota.entries.iter().all(|e| e.id != "deepseek"));
+}
+
+// ---------- an observer built from other code is replaced, not warned about ----------
+
+use std::cell::{Cell, RefCell};
+
+/// An observer that reports `build`, accepts or refuses a stop and leaves after `leaves_after` questions (`None`: never).
+struct Fake {
+    build: Option<Option<String>>,
+    stop_ok: bool,
+    leaves_after: Option<usize>,
+    asked: Cell<usize>,
+    log: RefCell<Vec<&'static str>>,
+    naps: Cell<u32>,
+}
+
+impl Fake {
+    fn new(build: Option<Option<&str>>) -> Self {
+        Self { build: build.map(|b| b.map(str::to_owned)), stop_ok: true, leaves_after: Some(2), asked: Cell::new(0), log: RefCell::default(), naps: Cell::new(0) }
+    }
+}
+
+impl Observed for Fake {
+    fn build(&self) -> Option<Option<String>> { self.log.borrow_mut().push("build"); self.build.clone() }
+    fn stop(&self) -> bool { self.log.borrow_mut().push("stop"); self.stop_ok }
+    fn gone(&self) -> bool {
+        self.asked.set(self.asked.get() + 1);
+        self.leaves_after.is_some_and(|n| self.asked.get() > n)
+    }
+    fn nap(&self, _: Duration) { self.naps.set(self.naps.get() + 1); }
+}
+
+/// A launcher that answers `answers` in turn (the last repeats) and counts its calls.
+fn launcher<'a>(answers: &'a [LaunchResult], calls: &'a Cell<usize>) -> impl Fn(&DataRoot) -> LaunchResult + 'a {
+    move |_| {
+        let i = calls.get();
+        calls.set(i + 1);
+        answers[i.min(answers.len() - 1)]
+    }
+}
+
+const OWN: &str = "build-new";
+
+#[test]
+fn an_observer_of_another_build_is_stopped_and_replaced_by_one_of_this_build() {
+    let (_temp, root) = temp_root();
+    let (observed, calls) = (Fake::new(Some(Some("build-old"))), Cell::new(0));
+    let out = launch_current(&root, OWN, launcher(&[LaunchResult::AlreadyRunning, LaunchResult::Running], &calls), &observed);
+    assert_eq!(out, LaunchResult::Running, "the second launch is what stands");
+    assert_eq!(calls.get(), 2);
+    assert_eq!(*observed.log.borrow(), ["build", "stop"], "asked its build once, then told it to stop");
+    assert_eq!(observed.naps.get(), 2, "waited for it to leave, polling, before launching again");
+}
+
+#[test]
+fn an_observer_that_predates_build_identity_counts_as_another_build() {
+    let (_temp, root) = temp_root();
+    let (observed, calls) = (Fake::new(Some(None)), Cell::new(0));
+    let out = launch_current(&root, OWN, launcher(&[LaunchResult::AlreadyRunning, LaunchResult::Running], &calls), &observed);
+    assert_eq!((out, calls.get()), (LaunchResult::Running, 2));
+}
+
+#[test]
+fn an_observer_of_this_build_is_joined_untouched() {
+    let (_temp, root) = temp_root();
+    let (observed, calls) = (Fake::new(Some(Some(OWN))), Cell::new(0));
+    let out = launch_current(&root, OWN, launcher(&[LaunchResult::AlreadyRunning], &calls), &observed);
+    assert_eq!((out, calls.get()), (LaunchResult::AlreadyRunning, 1));
+    assert_eq!(*observed.log.borrow(), ["build"], "never stopped");
+}
+
+#[test]
+fn a_fresh_launch_or_a_failed_one_asks_nothing_about_the_build() {
+    let (_temp, root) = temp_root();
+    for first in [LaunchResult::Running, LaunchResult::Failed(LaunchFailure::NotReady), LaunchResult::Failed(LaunchFailure::SpawnFailed), LaunchResult::Failed(LaunchFailure::ExitedEarly(3))] {
+        let (observed, calls) = (Fake::new(Some(Some("build-old"))), Cell::new(0));
+        assert_eq!(launch_current(&root, OWN, launcher(&[first], &calls), &observed), first);
+        assert!(observed.log.borrow().is_empty() && calls.get() == 1, "{first:?}");
+    }
+}
+
+#[test]
+fn an_observer_that_does_not_answer_about_its_build_is_left_alone() {
+    let (_temp, root) = temp_root();
+    let (observed, calls) = (Fake::new(None), Cell::new(0));
+    let out = launch_current(&root, OWN, launcher(&[LaunchResult::AlreadyRunning, LaunchResult::Running], &calls), &observed);
+    assert_eq!((out, calls.get()), (LaunchResult::AlreadyRunning, 1), "busy or refused is not proof of another build");
+    assert_eq!(*observed.log.borrow(), ["build"]);
+}
+
+#[test]
+fn a_refused_stop_keeps_the_observer_that_was_joined() {
+    let (_temp, root) = temp_root();
+    let mut observed = Fake::new(Some(Some("build-old")));
+    observed.stop_ok = false;
+    let calls = Cell::new(0);
+    let out = launch_current(&root, OWN, launcher(&[LaunchResult::AlreadyRunning, LaunchResult::Running], &calls), &observed);
+    assert_eq!((out, calls.get(), observed.naps.get()), (LaunchResult::AlreadyRunning, 1, 0), "no waiting and no second launch");
+}
+
+#[test]
+fn an_observer_that_will_not_leave_is_given_a_bounded_time_and_then_kept() {
+    let (_temp, root) = temp_root();
+    let mut observed = Fake::new(Some(Some("build-old")));
+    observed.leaves_after = None;
+    let calls = Cell::new(0);
+    let out = launch_current(&root, OWN, launcher(&[LaunchResult::AlreadyRunning, LaunchResult::Running], &calls), &observed);
+    assert_eq!((out, calls.get()), (LaunchResult::AlreadyRunning, 1), "the first answer stands, nothing was launched over a live one");
+    assert_eq!(observed.naps.get(), (REPLACE_WAIT.as_millis() / REPLACE_POLL.as_millis()) as u32, "exactly the wait, in polls");
+}
+
+#[test]
+fn only_one_replacement_is_made_per_start() {
+    let (_temp, root) = temp_root();
+    let (observed, calls) = (Fake::new(Some(Some("build-old"))), Cell::new(0));
+    let out = launch_current(&root, OWN, launcher(&[LaunchResult::AlreadyRunning], &calls), &observed);
+    assert_eq!((out, calls.get()), (LaunchResult::AlreadyRunning, 2), "another observer won the race: joined, no second stop");
+    assert_eq!(observed.log.borrow().iter().filter(|w| **w == "stop").count(), 1);
+}
+
+#[test]
+fn a_session_started_over_a_replaced_observer_says_launched() {
+    let (_temp, root) = temp_root();
+    let (observed, calls) = (Fake::new(Some(Some("build-old"))), Cell::new(0));
+    let mut session = start(&root, |r| launch_current(r, OWN, launcher(&[LaunchResult::AlreadyRunning, LaunchResult::Running], &calls), &observed));
+    assert_eq!(view_json(&session)["launch"], json!({ "outcome": "launched", "reason": null }));
+    assert!(session.stop());
+}
+
+#[test]
+fn the_real_observer_is_asked_its_build_through_its_pipe_and_is_gone_once_it_stops() {
+    let (_temp, root) = temp_root();
+    let (remote, usage, stop) = (EventStore::new(8), UsageStore::new(), AtomicBool::new(false));
+    std::thread::scope(|s| {
+        let server = s.spawn(|| serve(&label(&root), Duration::from_secs(3), &remote, &usage, || HostFacts { status: HostStatus { capture_enabled: true }, claude: None, write_failures: None }, &stop));
+        let live = Live::new(&root);
+        wait_until("the server to answer", || live.build().is_some());
+        assert_eq!(live.build(), Some(Some(BUILD_ID.to_owned())), "the serving binary's own identity");
+        assert!(!live.gone(), "an observer that answers has not left");
+        stop.store(true, Ordering::SeqCst);
+        assert!(server.join().unwrap().is_ok());
+        wait_until("the pipe to close", || live.gone());
+        assert_eq!(live.build(), None, "nobody answers any more");
+    });
+}

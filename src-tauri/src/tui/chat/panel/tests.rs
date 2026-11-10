@@ -1,0 +1,618 @@
+use super::*;
+use crate::assistant::{AssistantError, Provider, ProviderReply};
+use crate::model::{Agent, AgentEvent, Kind as EventKind};
+use crate::persistence::{AetherTurn, Memory};
+use crate::store::EventStore;
+use crate::tui::keys::State;
+use crate::tui::universe;
+use crate::tui::layout::{layout, Screen};
+use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use ratatui::backend::TestBackend;
+use ratatui::layout::Rect;
+use ratatui::style::Modifier;
+use ratatui::Terminal;
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::mpsc::{channel, Sender};
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
+
+/// An engine that records what it is told and holds every turn until the test releases it.
+struct Fake {
+    said: Mutex<Vec<String>>,
+    /// The Radar row each turn was said under.
+    scopes: Mutex<Vec<Option<String>>>,
+    cancels: AtomicUsize,
+    gate: Mutex<Receiver<Result<(), String>>>,
+    release: Sender<Result<(), String>>,
+    /// `cancel` ends the held turn with this error, like the real engine whose provider notices the stop flag.
+    cancel_ends_turn: bool,
+}
+
+impl Engine for Fake {
+    fn say(&self, text: &str, session: Option<&str>) -> Result<(), String> {
+        self.scopes.lock().unwrap().push(session.map(str::to_owned));
+        self.said.lock().unwrap().push(text.to_owned());
+        self.gate.lock().unwrap().recv().unwrap_or(Ok(()))
+    }
+    fn cancel(&self) {
+        self.cancels.fetch_add(1, Ordering::SeqCst);
+        if self.cancel_ends_turn {
+            let _ = self.release.send(Err("turno cancelado".into()));
+        }
+    }
+}
+
+fn turn(role: &str, text: &str) -> AetherTurn {
+    AetherTurn { id: 0, ts: 0, role: role.into(), text: text.into() }
+}
+
+fn fixture(history: Vec<AetherTurn>, cancel_ends_turn: bool) -> (Arc<Fake>, Sender<AetherEvent>, Panel) {
+    let (release, gate) = channel();
+    let fake = Arc::new(Fake { said: Mutex::default(), scopes: Mutex::default(), cancels: AtomicUsize::new(0), gate: Mutex::new(gate), release, cancel_ends_turn });
+    let (tx, rx) = channel();
+    // The chat opens empty; `history` is what a test wants on screen from the start.
+    let panel = Panel::new(fake.clone(), rx).seeded(&history);
+    (fake, tx, panel)
+}
+
+fn wait_idle(panel: &mut Panel) {
+    let start = Instant::now();
+    while panel.busy() {
+        panel.poll();
+        assert!(start.elapsed() < Duration::from_secs(5), "the turn never ended");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+fn texts(panel: &Panel) -> Vec<String> {
+    panel.log().entries().map(|e| format!("{e:?}")).collect()
+}
+
+#[test]
+fn a_new_chat_is_empty_and_says_so_with_one_quiet_line() {
+    // S27: «cada vez que abra la sesión de aether, el chat se encuentre vacio».
+    let (release, gate) = channel();
+    let fake = Arc::new(Fake { said: Mutex::default(), scopes: Mutex::default(), cancels: AtomicUsize::new(0), gate: Mutex::new(gate), release, cancel_ends_turn: false });
+    let (_tx, rx) = channel();
+    let panel = Panel::new(fake, rx);
+    assert_eq!(panel.log().entries().count(), 0);
+    assert!(!panel.busy());
+    let all = all_text(120, 40, &panel);
+    assert!(all.contains("✧ sesión nueva · pulsa i y pregunta por tus agentes"), "{all}");
+    assert_eq!(all.matches("sesión nueva").count(), 1);
+    // The line goes as soon as something is said.
+    let (_, _, talking) = fixture(vec![turn("user", "hola")], false);
+    assert!(!all_text(120, 40, &talking).contains("sesión nueva"));
+}
+
+#[test]
+fn enter_sends_on_a_background_thread_and_the_ui_never_waits_for_the_turn() {
+    let (fake, _, mut panel) = fixture(vec![], false);
+    let start = Instant::now();
+    assert_eq!(panel.submit("  hola  "), Submit::Sent);
+    assert!(start.elapsed() < Duration::from_secs(1), "submit returned while the turn is held open");
+    assert!(panel.busy());
+    assert!(matches!(panel.log().entries().last(), Some(Entry::User(t)) if t == "hola"));
+    assert!(!panel.poll(), "nothing new while the turn is held: polling does not block either");
+    fake.release.send(Ok(())).unwrap();
+    wait_idle(&mut panel);
+    assert_eq!(*fake.said.lock().unwrap(), ["hola"]);
+    assert!(panel.note().is_none());
+}
+
+#[test]
+fn a_second_enter_during_a_turn_is_refused_visibly_and_never_queued() {
+    let (fake, _, mut panel) = fixture(vec![], false);
+    assert_eq!(panel.submit("uno"), Submit::Sent);
+    assert_eq!(panel.submit("dos"), Submit::Busy);
+    assert!(panel.note().is_some_and(|n| n.contains("Esc")), "{:?}", panel.note());
+    assert!(!texts(&panel).iter().any(|t| t.contains("dos")), "the refused text is not in the conversation");
+    fake.release.send(Ok(())).unwrap();
+    wait_idle(&mut panel);
+    assert_eq!(*fake.said.lock().unwrap(), ["uno"], "it was not queued behind the first one");
+    assert_eq!(panel.submit("tres"), Submit::Sent, "free again");
+    assert!(panel.note().is_none(), "the note goes away with the next accepted message");
+    fake.release.send(Ok(())).unwrap();
+    wait_idle(&mut panel);
+    assert_eq!(*fake.said.lock().unwrap(), ["uno", "tres"]);
+}
+
+#[test]
+fn blank_input_is_not_sent() {
+    let (fake, _, mut panel) = fixture(vec![], false);
+    assert_eq!(panel.submit("   "), Submit::Empty);
+    assert!(fake.said.lock().unwrap().is_empty() && !panel.busy());
+}
+
+#[test]
+fn state_and_events_are_applied_in_order_and_bounded_per_tick() {
+    let (fake, tx, mut panel) = fixture(vec![], false);
+    assert_eq!(panel.state_word(), "reposo");
+    panel.submit("x");
+    let before_turn = panel.log().entries().count();
+    tx.send(AetherEvent::State { state: "pensando" }).unwrap();
+    tx.send(AetherEvent::Say { text: "paso".into(), is_final: false }).unwrap();
+    tx.send(AetherEvent::Say { text: "fin".into(), is_final: true }).unwrap();
+    assert!(panel.poll());
+    assert_eq!(panel.state_word(), "pensando…");
+    fake.release.send(Ok(())).unwrap();
+    wait_idle(&mut panel);
+    assert_eq!(panel.state_word(), "reposo");
+    panel.log.entries.drain(..before_turn);
+    assert_eq!(
+        panel.log().entries().cloned().collect::<Vec<_>>(),
+        [Entry::Aether { text: "paso".into(), is_final: false }, Entry::Aether { text: "fin".into(), is_final: true }]
+    );
+    for i in 0..(MAX_PER_TICK + 10) {
+        tx.send(AetherEvent::Say { text: format!("m{i}"), is_final: true }).unwrap();
+    }
+    let before = panel.log().entries().count();
+    panel.poll();
+    assert_eq!(panel.log().entries().count() - before, MAX_PER_TICK);
+    panel.poll();
+    assert_eq!(panel.log().entries().count() - before, MAX_PER_TICK + 10);
+}
+
+#[test]
+fn esc_cancels_the_running_turn_and_the_error_it_ends_with_is_shown() {
+    let (fake, _, mut panel) = fixture(vec![], true);
+    assert!(!panel.escape(), "nothing to cancel while idle");
+    assert_eq!(fake.cancels.load(Ordering::SeqCst), 0);
+    panel.submit("largo");
+    assert!(panel.escape());
+    assert_eq!(fake.cancels.load(Ordering::SeqCst), 1);
+    wait_idle(&mut panel);
+    assert!(matches!(panel.log().entries().last(), Some(Entry::Error(e)) if e == "turno cancelado"));
+}
+
+#[test]
+fn esc_also_cancels_an_unanswered_confirmation() {
+    let (fake, tx, mut panel) = fixture(vec![], false);
+    tx.send(AetherEvent::Confirm { title: "Crear".into(), what: "algo".into(), danger: vec![], expires_at: 1 }).unwrap();
+    panel.poll();
+    assert!(panel.escape());
+    assert_eq!(fake.cancels.load(Ordering::SeqCst), 1);
+    assert!(!panel.escape(), "once");
+}
+
+#[test]
+fn a_confirmation_is_answered_by_sending_the_users_own_words() {
+    let (fake, tx, mut panel) = fixture(vec![], false);
+    tx.send(AetherEvent::Confirm { title: "Crear".into(), what: "algo".into(), danger: vec![], expires_at: 1 }).unwrap();
+    panel.poll();
+    assert_eq!(panel.submit("sí"), Submit::Sent, "the answer is an ordinary message: aether.rs reads it before anything else");
+    fake.release.send(Ok(())).unwrap();
+    wait_idle(&mut panel);
+    assert_eq!(*fake.said.lock().unwrap(), ["sí"]);
+    assert!(!panel.escape(), "the question was taken by the answer");
+}
+
+#[test]
+fn quitting_cancels_and_joins_within_the_bound() {
+    let (fake, _, mut panel) = fixture(vec![], true);
+    panel.submit("largo");
+    let start = Instant::now();
+    assert!(panel.shutdown(Duration::from_secs(2)), "the cancelled turn ended");
+    assert!(start.elapsed() < Duration::from_secs(2));
+    assert_eq!(fake.cancels.load(Ordering::SeqCst), 1);
+    assert!(!panel.busy());
+    assert!(panel.shutdown(Duration::ZERO), "idempotent");
+}
+
+#[test]
+fn quitting_never_waits_longer_than_the_bound_for_a_turn_that_ignores_cancel() {
+    let (fake, _, mut panel) = fixture(vec![], false);
+    panel.submit("atascado");
+    let start = Instant::now();
+    assert!(!panel.shutdown(Duration::from_millis(100)), "gave up: the turn did not end");
+    assert!(start.elapsed() < Duration::from_secs(2), "{:?}", start.elapsed());
+    assert_eq!(fake.cancels.load(Ordering::SeqCst), 1);
+    let _ = fake.release.send(Ok(())); // lets the detached thread finish
+}
+
+#[test]
+fn an_unavailable_chat_shows_its_reason_and_never_sends() {
+    let mut panel = Panel::unavailable(assistant::UNAVAILABLE);
+    assert!(matches!(panel.log().entries().next(), Some(Entry::Notice(n)) if n == assistant::UNAVAILABLE));
+    assert_eq!(panel.submit("hola"), Submit::Unavailable);
+    assert!(!panel.busy() && !panel.poll() && !panel.escape());
+    assert_eq!(panel.log().entries().count(), 1, "the refused text is not shown as sent");
+    assert!(panel.shutdown(Duration::ZERO));
+}
+
+// ---------- loop and screen ----------
+
+fn press(code: KeyCode) -> Event {
+    Event::Key(KeyEvent::new_with_kind(code, KeyModifiers::NONE, KeyEventKind::Press))
+}
+fn typed(text: &str) -> Vec<Event> {
+    text.chars().map(|c| press(KeyCode::Char(c))).collect()
+}
+fn ctrl_c() -> Event {
+    Event::Key(KeyEvent::new_with_kind(KeyCode::Char('c'), KeyModifiers::CONTROL, KeyEventKind::Press))
+}
+
+fn run(script: Vec<Event>, panel: Panel) {
+    let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
+    let mut script: VecDeque<Event> = script.into();
+    crate::tui::run_loop_chat(&mut terminal, || Ok(script.pop_front()), || None, |_| None, Some(panel), || {}).unwrap();
+}
+
+#[test]
+fn commands_stay_commands_and_plain_text_goes_to_aether() {
+    let (fake, _, panel) = fixture(vec![], false);
+    fake.release.send(Ok(())).unwrap();
+    let mut script = vec![press(KeyCode::Char('i'))];
+    script.extend(typed("/provider"));
+    script.push(press(KeyCode::Enter)); // a command: opens the modal, reaches nobody
+    script.push(press(KeyCode::Esc)); // closes the modal
+    script.extend(typed("q hola"));
+    script.push(press(KeyCode::Enter)); // plain text, even though it starts with the quit key (S14)
+    script.push(ctrl_c());
+    run(script, panel);
+    assert_eq!(*fake.said.lock().unwrap(), ["q hola"], "the command reached nobody; the plain line went to AETHER");
+}
+
+#[test]
+fn esc_in_the_loop_cancels_the_running_turn() {
+    let (fake, _, panel) = fixture(vec![], true);
+    let mut script = vec![press(KeyCode::Char('i'))];
+    script.extend(typed("largo"));
+    script.push(press(KeyCode::Enter));
+    script.push(press(KeyCode::Esc));
+    script.push(ctrl_c());
+    run(script, panel);
+    assert_eq!(*fake.said.lock().unwrap(), ["largo"]);
+    let cancels = fake.cancels.load(Ordering::SeqCst);
+    assert!((1..=2).contains(&cancels), "Esc cancelled; quitting cancels again only if the turn had not been seen to end: {cancels}");
+}
+
+fn drawn(w: u16, h: u16, panel: &Panel) -> (Terminal<TestBackend>, Rect) {
+    let mut terminal = Terminal::new(TestBackend::new(w, h)).unwrap();
+    terminal.draw(|f| crate::tui::render_board_chat(f, &State::default(), None, None, &Default::default(), Some(panel))).unwrap();
+    let Screen::Panels(p) = layout(Rect::new(0, 0, w, h)) else { panic!("too small") };
+    (terminal, p.aether)
+}
+
+fn conversation() -> Panel {
+    let (_, _, panel) = fixture(vec![turn("user", "hola AETHER"), turn("aether", "Hola, Diego."), turn("user", "¿qué hay?")], false);
+    panel
+}
+
+#[test]
+fn the_panel_draws_the_universe_the_figure_and_the_conversation_at_120x60_and_80x60() {
+    for (w, h) in [(120, 60), (80, 60)] {
+        let (terminal, area) = drawn(w, h, &conversation());
+        let buf = terminal.backend().buffer();
+        let inner = crate::tui::theme::block(crate::tui::AETHER_TITLE).inner(area);
+        let rows: Vec<String> = (inner.y..inner.y + inner.height).map(|y| (inner.x..inner.x + inner.width).map(|x| buf[(x, y)].symbol()).collect()).collect();
+        let all = rows.join("\n");
+        assert!(all.contains("hola AETHER") && all.contains("✧ Hola, Diego.") && all.contains("¿qué hay?") && all.contains("tú"), "{w}x{h}\n{all}");
+        assert!(rows[rows.len() - 2].contains("¿qué hay?"), "newest just above the footer line\n{all}");
+        let figure = universe::layout(inner).figure.expect("fits");
+        for y in inner.y..inner.y + inner.height {
+            for x in inner.x..inner.x + inner.width {
+                if figure.contains((x, y).into()) {
+                    continue; // the half blocks of the planet carry their own colours
+                }
+                let bg = buf[(x, y)].bg;
+                // One sheet of night: besides it, only the user block, the state pill and the key caps have a background.
+                let chips = [universe::NIGHT, crate::tui::chat::USER_BG, crate::tui::theme::PILL_BG, crate::tui::theme::tint(crate::tui::theme::NEUTRAL)];
+                assert!(chips.contains(&bg), "{w}x{h} ({x},{y}) {bg:?}");
+            }
+        }
+        let figure_cells: String = (figure.y..figure.y + figure.height).flat_map(|y| (figure.x..figure.x + figure.width).map(move |x| (x, y))).map(|(x, y)| buf[(x, y)].symbol().to_owned()).collect();
+        assert!(figure_cells.contains('▀') && figure_cells.chars().all(|c| "▀▄ ".contains(c)), "{figure_cells:?}");
+        // The message text never reaches the figure's rows on its side.
+        assert!(rows[..4].iter().all(|r| !r.contains("hola AETHER")), "{all}");
+    }
+}
+
+#[test]
+fn a_busy_panel_shows_the_state_and_the_refusal_note() {
+    let (fake, tx, mut panel) = fixture(vec![], false);
+    panel.submit("uno");
+    tx.send(AetherEvent::State { state: "pensando" }).unwrap();
+    panel.poll();
+    panel.submit("dos");
+    let (terminal, area) = drawn(120, 40, &panel);
+    let buf = terminal.backend().buffer();
+    let all: String = (area.y..area.y + area.height).map(|y| (area.x..area.x + area.width).map(|x| buf[(x, y)].symbol()).collect::<String>() + "\n").collect();
+    assert!(all.contains("pensando…"), "{all}");
+    assert!(all.contains("Esc"), "{all}");
+    let _ = fake.release.send(Ok(()));
+}
+
+#[test]
+fn an_unavailable_panel_draws_its_fixed_reason() {
+    let (terminal, area) = drawn(120, 40, &Panel::unavailable(assistant::UNREADABLE));
+    let buf = terminal.backend().buffer();
+    let all: String = (area.y..area.y + area.height).map(|y| (area.x..area.x + area.width).map(|x| buf[(x, y)].symbol()).collect::<String>() + "\n").collect();
+    assert!(all.contains("no se pudo abrir"), "{all}");
+    assert!(all.contains("✦ AETHER"));
+    let _ = Modifier::DIM;
+}
+
+// ---------- the real engine, over a temporary database and a fake provider ----------
+
+struct Canned(&'static str);
+impl Provider for Canned {
+    fn name(&self) -> &'static str { "agy" }
+    fn model(&self) -> String { "canned".into() }
+    fn readiness(&self) -> Result<(), String> { Ok(()) }
+    fn run(&self, _: &str, _: &AtomicBool, _: &crate::assistant::Limits) -> Result<ProviderReply, AssistantError> {
+        Ok(ProviderReply { response: self.0.to_owned(), model: "canned".into() })
+    }
+}
+
+struct Dir(std::path::PathBuf);
+impl Drop for Dir {
+    fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); }
+}
+
+fn open_chat(db: &std::path::Path) -> assistant::Chat {
+    let store = Arc::new(EventStore::new(8));
+    store.push(AgentEvent::new(Agent::Claude, "s1", crate::collector::now_ms(), EventKind::Prompt));
+    let parts = assistant::Parts { store, usage: Arc::new(Vec::new), claude: Arc::new(crate::usage::ClaudeUsageStatus::default) };
+    assistant::assemble(db, parts, || assistant::Providers {
+        primary: Arc::new(Canned(r#"{"say":"Hola desde la TUI."}"#)),
+        fallback: None,
+        limits: crate::assistant::Limits::default(),
+        key_reader: Arc::new(|| None),
+    })
+    .ok()
+    .expect("assembles over an existing database")
+}
+
+#[test]
+fn a_real_turn_is_recorded_and_the_next_start_opens_empty_with_the_conversation_still_stored() {
+    let dir = Dir(std::env::temp_dir().join(format!("agent-radar-tui-chat-{}", uuid::Uuid::new_v4())));
+    std::fs::create_dir_all(&dir.0).unwrap();
+    let db = dir.0.join(crate::persistence::DB_FILE);
+    drop(Memory::open(&db).unwrap());
+
+    let mut panel = Panel::open(open_chat(&db));
+    assert_eq!(panel.log().entries().count(), 0);
+    assert_eq!(panel.submit("hola"), Submit::Sent);
+    wait_idle(&mut panel);
+    panel.poll();
+    assert_eq!(
+        panel.log().entries().cloned().collect::<Vec<_>>(),
+        [Entry::User("hola".into()), Entry::Aether { text: "Hola desde la TUI.".into(), is_final: true }],
+        "the user turn first, then what AETHER said (the final Say event), each once"
+    );
+    assert!(panel.shutdown(Duration::from_secs(2)));
+    drop(panel);
+
+    // S27: the next session draws nothing of it...
+    let again = Panel::open(open_chat(&db));
+    assert_eq!(again.log().entries().count(), 0, "the chat opens empty");
+    drop(again);
+    // ...and nothing was deleted: the conversation `tui` still holds both turns, which the engine reads as context.
+    let stored = Memory::open(&db).unwrap().conversation_turns("tui", 10);
+    assert_eq!(stored.iter().map(|t| (t.role.as_str(), t.text.as_str())).collect::<Vec<_>>(), [("user", "hola"), ("aether", "Hola desde la TUI.")]);
+}
+
+// S14/S10 (verifier probe): a ':x' typed while the input already has focus is chat text, not a command.
+#[test]
+fn a_colon_typed_inside_the_input_is_text_for_aether() {
+    let (fake, _, panel) = fixture(vec![], false);
+    fake.release.send(Ok(())).unwrap();
+    let mut script = vec![press(KeyCode::Char('i'))];
+    script.extend(typed(":x"));
+    script.push(press(KeyCode::Enter));
+    script.push(ctrl_c());
+    run(script, panel);
+    assert_eq!(*fake.said.lock().unwrap(), [":x"]);
+}
+
+// ---------- T18a (S25): one name, star-free text, margins, scroll ----------
+
+type Row = Vec<ratatui::buffer::Cell>;
+
+fn screen(w: u16, h: u16, panel: &Panel) -> (Vec<Row>, Rect) {
+    let (terminal, area) = drawn(w, h, panel);
+    let buf = terminal.backend().buffer();
+    let inner = crate::tui::theme::block(crate::tui::AETHER_TITLE).inner(area);
+    let rows = (inner.y..inner.y + inner.height).map(|y| (inner.x..inner.x + inner.width).map(|x| buf[(x, y)].clone()).collect()).collect();
+    (rows, inner)
+}
+fn text_of(row: &[ratatui::buffer::Cell]) -> String {
+    row.iter().map(|c| c.symbol()).collect()
+}
+fn all_text(w: u16, h: u16, panel: &Panel) -> String {
+    screen(w, h, panel).0.iter().map(|r| text_of(r)).collect::<Vec<_>>().join("\n")
+}
+fn long_chat() -> Panel {
+    let turns: Vec<AetherTurn> = (0..30).map(|i| turn(if i % 2 == 0 { "user" } else { "aether" }, &format!("mensaje número {i} con algo de texto para ocupar sitio"))).collect();
+    fixture(turns, false).2
+}
+
+#[test]
+fn the_aether_name_appears_once_in_the_panel() {
+    let (_, _, panel) = fixture(vec![turn("user", "hola"), turn("aether", "Hola, Diego.")], false);
+    for (w, h) in [(120, 40), (80, 40), (60, 20)] {
+        let (terminal, area) = drawn(w, h, &panel);
+        let buf = terminal.backend().buffer();
+        let all: String = (area.y..area.y + area.height).map(|y| (area.x..area.x + area.width).map(|x| buf[(x, y)].symbol()).collect::<String>() + "\n").collect();
+        assert_eq!(all.matches("AETHER").count(), 1, "{w}x{h}\n{all}");
+        assert!(all.contains("reposo"), "the state is still shown\n{all}");
+    }
+}
+
+#[test]
+fn key_hints_are_one_line_of_key_caps_at_the_bottom_right() {
+    let (rows, inner) = screen(120, 40, &conversation());
+    let hint_rows: Vec<usize> = rows.iter().enumerate().filter(|(_, r)| text_of(r).contains("cancelar")).map(|(i, _)| i).collect();
+    assert_eq!(hint_rows, [rows.len() - 1], "one row, the last");
+    let last = text_of(rows.last().unwrap());
+    assert!(last.starts_with("  ") && last.ends_with("desplazar "), "right-aligned: {last:?}");
+    assert_eq!(last.chars().count(), usize::from(inner.width));
+}
+
+#[test]
+fn the_text_area_has_no_stars_and_every_letter_has_an_explicit_colour() {
+    for (w, h) in [(120, 40), (80, 30)] {
+        let (rows, inner) = screen(w, h, &long_chat());
+        let figure_rows = universe::layout(inner).figure.map_or(0, |f| usize::from(f.height));
+        let mut checked = 0;
+        for (y, row) in rows.iter().enumerate() {
+            if !row.iter().any(|c| c.symbol().chars().any(char::is_alphabetic)) {
+                continue;
+            }
+            for (x, c) in row.iter().enumerate() {
+                if y < figure_rows && !c.symbol().chars().any(char::is_alphabetic) {
+                    continue; // beside the figure only the letters of the status are text; the rest is sky
+                }
+                assert!(!matches!(c.symbol(), "✦" | "⋆"), "{w}x{h} star glyph in a text row at ({x},{y})");
+                assert!(c.fg != universe::BRIGHT_STAR && !universe::STAR_COLORS.contains(&c.fg), "{w}x{h} star colour at ({x},{y}) {:?}", c.fg);
+                assert!(c.fg != ratatui::style::Color::Reset, "{w}x{h} no explicit fg at ({x},{y}) {:?}", c.symbol());
+                assert!(c.bg != ratatui::style::Color::Reset, "{w}x{h} no bg at ({x},{y})");
+                checked += 1;
+            }
+        }
+        assert!(checked > 20, "enough text rows were checked: {checked} in {}x{}", inner.width, inner.height);
+    }
+}
+
+#[test]
+fn messages_sit_at_a_small_left_margin_and_use_the_width() {
+    let (rows, inner) = screen(120, 40, &long_chat());
+    let starts: Vec<usize> = rows[..rows.len() - 1].iter().filter(|r| r.iter().any(|c| c.symbol().chars().any(char::is_alphabetic))).map(|r| r.iter().position(|c| c.symbol() != " ").unwrap()).collect();
+    assert!(starts.len() > 4, "{starts:?}");
+    assert!(starts.iter().all(|s| *s <= 4), "margin 1, then the mark's indent or the user block's padding: {starts:?}");
+    assert!(starts.iter().any(|s| *s <= 1), "{starts:?}");
+    let widest = rows.iter().map(|r| text_of(r).trim_end().chars().count()).max().unwrap();
+    assert!(widest > usize::from(inner.width) / 2, "full width, not a narrow column: {widest}");
+}
+
+#[test]
+fn the_message_text_never_goes_under_the_figure() {
+    let (rows, inner) = screen(120, 40, &long_chat());
+    let figure = universe::layout(inner).figure.expect("fits");
+    for y in figure.y..figure.y + figure.height {
+        let row = &rows[usize::from(y - inner.y)];
+        let cells: String = row[usize::from(figure.x - inner.x)..usize::from(figure.x + figure.width - inner.x)].iter().map(|c| c.symbol()).collect();
+        assert!(cells.chars().all(|c| "▀▄ ".contains(c)), "{cells:?}");
+    }
+}
+
+#[test]
+fn scroll_offset_clamps_and_pages_follow_the_view() {
+    let mut panel = long_chat();
+    let _ = screen(100, 30, &panel); // the first draw tells the panel its view
+    assert_eq!(panel.scroll_offset(), 0);
+    panel.scroll_by(-5);
+    assert_eq!(panel.scroll_offset(), 0, "already at the bottom");
+    panel.scroll_by(5);
+    assert_eq!(panel.scroll_offset(), 5);
+    panel.scroll_by(1_000_000);
+    let top = panel.scroll_offset();
+    assert!(top > 5 && top < 1_000_000, "clamped to the oldest row: {top}");
+    panel.scroll_by(1);
+    assert_eq!(panel.scroll_offset(), top);
+    panel.scroll_by(-3);
+    assert_eq!(panel.scroll_offset(), top - 3);
+    panel.scroll_by(isize::MIN / 2);
+    assert_eq!(panel.scroll_offset(), 0);
+}
+
+#[test]
+fn scrolling_up_shows_older_messages() {
+    let mut panel = long_chat();
+    let all = all_text(100, 30, &panel);
+    assert!(all.contains("número 29") && !all.contains("número 0 "), "{all}");
+    panel.scroll_by(1_000_000);
+    let all = all_text(100, 30, &panel);
+    assert!(all.contains("número 0 ") && !all.contains("número 29"), "{all}");
+}
+
+#[test]
+fn the_view_stays_pinned_to_the_bottom_and_scrolled_views_get_a_new_content_hint() {
+    let (_, tx, mut panel) = fixture((0..30).map(|i| turn("user", &format!("antiguo {i}"))).collect(), false);
+    let _ = screen(100, 30, &panel);
+    tx.send(AetherEvent::Say { text: "nuevo uno".into(), is_final: true }).unwrap();
+    panel.poll();
+    assert_eq!((panel.scroll_offset(), panel.unseen()), (0, 0), "pinned at the bottom");
+    let all = all_text(100, 30, &panel);
+    assert!(all.contains("nuevo uno") && !all.contains("nuevos"), "{all}");
+
+    panel.scroll_by(6);
+    let before = all_text(100, 30, &panel);
+    tx.send(AetherEvent::Say { text: "nuevo dos".into(), is_final: true }).unwrap();
+    tx.send(AetherEvent::Say { text: "nuevo tres".into(), is_final: true }).unwrap();
+    panel.poll();
+    assert_eq!(panel.unseen(), 2);
+    assert!(panel.scroll_offset() > 6, "the view does not slide under the reader");
+    let after = all_text(100, 30, &panel);
+    assert!(after.contains("↓ 2 nuevos"), "{after}");
+    assert!(!after.contains("nuevo tres"), "{after}");
+    assert_eq!(before.matches("antiguo").count(), after.matches("antiguo").count(), "the same old rows stay in view");
+
+    panel.scroll_by(-1_000_000);
+    assert_eq!((panel.scroll_offset(), panel.unseen()), (0, 0));
+    let end = all_text(100, 30, &panel);
+    assert!(end.contains("nuevo tres") && !end.contains("nuevos"), "{end}");
+}
+
+#[test]
+fn sending_a_message_returns_the_view_to_the_bottom() {
+    let (fake, _tx, mut panel) = fixture((0..30).map(|i| turn("user", &format!("antiguo {i}"))).collect(), false);
+    let _ = screen(100, 30, &panel);
+    panel.scroll_by(10);
+    assert_eq!(panel.submit("hola"), Submit::Sent);
+    assert_eq!((panel.scroll_offset(), panel.unseen()), (0, 0));
+    let _ = fake.release.send(Ok(()));
+}
+
+#[test]
+fn a_scroll_key_scrolls_a_page_and_the_ends_jump() {
+    use crate::tui::keys::Scroll;
+    let mut panel = long_chat();
+    let _ = screen(100, 30, &panel);
+    panel.scroll(Scroll::PageUp);
+    let page = panel.scroll_offset();
+    assert!(page >= 3, "a page is about a screen: {page}");
+    panel.scroll(Scroll::LineUp);
+    assert_eq!(panel.scroll_offset(), page + 3);
+    panel.scroll(Scroll::LineDown);
+    panel.scroll(Scroll::PageDown);
+    assert_eq!(panel.scroll_offset(), 0);
+    panel.scroll(Scroll::Top);
+    assert!(panel.scroll_offset() > page);
+    panel.scroll(Scroll::Bottom);
+    assert_eq!(panel.scroll_offset(), 0);
+}
+
+#[test]
+fn json_remnants_in_history_are_not_drawn() {
+    let (_, _, panel) = fixture(vec![turn("user", "¿qué falta?"), turn("aether", "{\"say\":\"Faltan tres.\n\nSigue la T18.\"}")], false);
+    let all = all_text(100, 30, &panel);
+    assert!(all.contains("Faltan tres.") && all.contains("Sigue la T18."), "{all}");
+    assert!(!all.contains('{') && !all.contains('}') && !all.contains("say"), "{all}");
+}
+
+#[test]
+fn the_selected_radar_session_travels_with_the_turn_and_a_plain_submit_carries_none() {
+    let (fake, _, mut panel) = fixture(vec![], false);
+    assert_eq!(panel.submit_scoped("¿qué hizo?", Some("0198a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b")), Submit::Sent);
+    fake.release.send(Ok(())).unwrap();
+    wait_idle(&mut panel);
+    assert_eq!(panel.submit("hola"), Submit::Sent);
+    fake.release.send(Ok(())).unwrap();
+    wait_idle(&mut panel);
+    assert_eq!(*fake.scopes.lock().unwrap(), [Some("0198a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b".to_owned()), None]);
+    assert_eq!(*fake.said.lock().unwrap(), ["¿qué hizo?", "hola"]);
+}
+
+#[test]
+fn a_refused_scoped_submit_never_reaches_the_engine() {
+    let (fake, _, mut panel) = fixture(vec![], false);
+    assert_eq!(panel.submit_scoped("uno", Some("s-1")), Submit::Sent);
+    assert_eq!(panel.submit_scoped("dos", Some("s-2")), Submit::Busy);
+    assert_eq!(panel.submit_scoped("   ", Some("s-2")), Submit::Empty);
+    fake.release.send(Ok(())).unwrap();
+    wait_idle(&mut panel);
+    assert_eq!(*fake.scopes.lock().unwrap(), [Some("s-1".to_owned())]);
+}

@@ -1,0 +1,234 @@
+use super::*;
+use crate::observer::api::{dispatch, dispatch_with, Inputs, Request, Response};
+use crate::observer::capture::Roots;
+use std::path::PathBuf;
+
+/// Temp root removed on drop, so tests do not leak directories under `target`.
+pub(crate) struct Temp(pub(crate) PathBuf);
+impl AsRef<std::path::Path> for Temp {
+    fn as_ref(&self) -> &std::path::Path { &self.0 }
+}
+impl std::ops::Deref for Temp {
+    type Target = PathBuf;
+    fn deref(&self) -> &PathBuf { &self.0 }
+}
+impl Drop for Temp {
+    fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); }
+}
+use std::time::Duration;
+
+// Synthetic, empty roots and an ephemeral collector address: no user data, no port 47821.
+pub(crate) fn temp() -> Temp {
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target").join(format!("observer-headless-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&path).unwrap();
+    Temp(path)
+}
+
+pub(crate) fn config(base: &std::path::Path, capture_text: bool) -> Config {
+    let dir = |name: &str| { let p = base.join(name); std::fs::create_dir_all(&p).unwrap(); p };
+    Config {
+        addr: "127.0.0.1:0".into(),
+        roots: Roots { claude: dir("claude"), agy: vec![dir("agy")], codex: vec![dir("codex")], pi: vec![dir("pi")] },
+        capture_text,
+        // Never the real credentialed/network pollers in tests.
+        usage_pollers: false,
+    }
+}
+
+fn post(addr: std::net::SocketAddr, path: &str, body: &str) -> u16 {
+    use std::io::{Read, Write};
+    let mut stream = std::net::TcpStream::connect(addr).unwrap();
+    stream.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+    write!(stream, "POST {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+    let mut reply = String::new();
+    stream.read_to_string(&mut reply).unwrap();
+    reply.split_whitespace().nth(1).unwrap().parse().unwrap()
+}
+
+const SESSION_END: &str = r#"{"session_id":"s","cwd":"/p","hook_event_name":"SessionEnd"}"#;
+
+/// Joins in a helper thread so a regression fails within a bounded wait.
+fn stop_bounded(headless: Headless) {
+    let (done, wait) = std::sync::mpsc::channel();
+    std::thread::spawn(move || { headless.stop(); done.send(()).unwrap(); });
+    wait.recv_timeout(Duration::from_secs(10)).expect("headless observer must stop and join");
+}
+
+fn events_after(headless: &Headless) -> Vec<crate::model::AgentEvent> {
+    let inputs = Inputs { events: headless.events(), usage: headless.usage(), status: headless.status().status };
+    match dispatch(&Request::EventsAfter { cursor: None, limit: 10 }, &inputs) {
+        Response::Events { page, .. } => page.events.into_iter().map(|e| e.event).collect(),
+        other => panic!("unexpected {other:?}"),
+    }
+}
+
+#[test]
+fn captured_events_are_served_and_persisted_then_everything_stops() {
+    let base = temp();
+    let root = DataRoot::new(base.to_path_buf()).unwrap();
+    let headless = Headless::start(&root, config(&base, true)).unwrap();
+    assert!(headless.persists());
+    let addr = headless.collector_addr();
+    assert!(addr.ip().is_loopback() && addr.port() != 47821);
+    assert_eq!(post(addr, "/hooks/claude", SESSION_END), 200);
+    let seen = events_after(&headless);
+    assert_eq!(seen.len(), 1);
+    assert_eq!(seen[0].session_id, "s");
+    let record = headless.memory.as_ref().unwrap().session("s").expect("observed session is persisted");
+    assert_eq!(record.status, "closed");
+    stop_bounded(headless);
+    assert!(std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(500)).is_err(), "collector released");
+    assert_eq!(crate::persistence::Memory::open(&root.memory_path()).unwrap().session("s").unwrap().status, "closed");
+}
+
+#[test]
+fn capture_enabled_reports_the_live_flag_for_each_request() {
+    let base = temp();
+    let root = DataRoot::new(base.to_path_buf()).unwrap();
+    for flag in [true, false] {
+        let headless = Headless::start(&root, config(&base, flag)).unwrap();
+        assert_eq!(headless.status().status.capture_enabled, flag);
+        headless.capture_text.store(!flag, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(headless.status().status.capture_enabled, !flag);
+        stop_bounded(headless);
+    }
+}
+
+#[test]
+fn composition_has_no_verification_notifier_backend_or_credentialed_pollers() {
+    let base = temp();
+    let root = DataRoot::new(base.to_path_buf()).unwrap();
+    let headless = Headless::start(&root, config(&base, true)).unwrap();
+    // Exhaustive: a new field (scheduler, notifier, backend, ...) must be added here on purpose.
+    let Headless { events: _, usage: _, capture_text: _, claude_status: _, memory, capture, usage_workers } = &headless;
+    let native = &capture.native;
+    assert!(native.feed.is_some() && memory.is_some(), "digest feed persists local observations");
+    assert!(native.oauth.is_none() && native.codex_usage.is_none() && native.ticker.is_none());
+    assert_eq!(native.handles.len(), 2, "offline starts AGY and Codex watchers only");
+    assert!(usage_workers.is_empty(), "usage_pollers off starts no quota poller");
+    stop_bounded(headless);
+}
+
+/// S21: the observer the TUI mirrors is the one that reads the quotas, so the real launch turns them on.
+#[test]
+fn the_desktop_config_runs_the_usage_pollers() {
+    assert!(Config::desktop().usage_pollers);
+}
+
+/// The pollers are started apart from the capture (which stays `offline`, so no OpenCode CLI) and gated
+/// only by `usage_pollers`.
+#[test]
+fn start_gates_the_usage_pollers_by_the_config_flag_only() {
+    let source = include_str!("../headless.rs");
+    assert_eq!(source.matches("capture::start_usage(").count(), 1);
+    assert!(source.contains("capture::start_usage(!config.usage_pollers,"));
+    assert!(source.contains("offline: true"), "capture keeps leaving out the OpenCode CLI watcher");
+}
+
+/// An OAuth poll outcome folds into the status the `Usage` reply carries, like the desktop adapter.
+#[test]
+fn an_oauth_outcome_folds_into_the_claude_status_slot() {
+    use crate::usage::{ClaudeUsageState, OauthState, OauthStatus};
+    let slot: Arc<Mutex<Option<ClaudeUsageStatus>>> = Arc::default();
+    let sink = oauth_sink(slot.clone());
+    sink(OauthStatus { state: OauthState::TokenExpired, retry_in_mins: None });
+    let waiting = slot.lock().unwrap().clone().unwrap();
+    assert_eq!(waiting.state, ClaudeUsageState::WaitingForStatusline);
+    assert_eq!(waiting.oauth.map(|o| o.state), Some(OauthState::TokenExpired));
+    sink(OauthStatus { state: OauthState::Ok, retry_in_mins: None });
+    let ok = slot.lock().unwrap().clone().unwrap();
+    assert_eq!(ok.state, ClaudeUsageState::Available);
+    assert!(ok.last_received_ms.is_some());
+}
+
+#[test]
+fn unusable_memory_still_captures_without_persistence() {
+    let base = temp();
+    std::fs::create_dir_all(base.join(crate::persistence::DB_FILE)).unwrap(); // a directory cannot be opened as a database
+    let root = DataRoot::new(base.to_path_buf()).unwrap();
+    let headless = Headless::start(&root, config(&base, true)).unwrap();
+    assert!(!headless.persists() && headless.memory.is_none());
+    assert_eq!(post(headless.collector_addr(), "/hooks/claude", SESSION_END), 200);
+    assert_eq!(events_after(&headless).len(), 1);
+    stop_bounded(headless);
+}
+
+#[test]
+fn occupied_collector_address_fails_without_starting_producers() {
+    let base = temp();
+    let root = DataRoot::new(base.to_path_buf()).unwrap();
+    let occupied = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut cfg = config(&base, true);
+    cfg.addr = occupied.local_addr().unwrap().to_string();
+    assert!(Headless::start(&root, cfg).is_err());
+}
+
+#[test]
+fn feed_sources_never_reach_a_provider_cli() {
+    use crate::agent_feed::schedule::{SessionLister, Source};
+    let base = temp();
+    let sources = feed_sources(&config(&base, true).roots);
+    // The injected OpenCode store fails its fetch with a fixed error, so the source is reported
+    // unavailable and no `opencode` process is constructed.
+    let listed = sources.list(Source::OpenCode, None, 5).unwrap();
+    assert_eq!(listed["state"], "unavailable");
+    assert_eq!(listed["sessions"].as_array().map(Vec::len), Some(0));
+}
+
+#[test]
+fn feed_sources_read_only_the_configured_roots() {
+    use crate::agent_feed::schedule::{SessionLister, Source};
+    let base = temp();
+    let cfg = config(&base, true);
+    let session = "11111111-2222-3333-4444-555555555555";
+    let project = cfg.roots.claude.join("project");
+    std::fs::create_dir_all(&project).unwrap();
+    std::fs::write(project.join(format!("{session}.jsonl")), "{}\n").unwrap();
+    let listed = feed_sources(&cfg.roots).list(Source::Claude, None, 10).unwrap().to_string();
+    assert!(listed.contains(session), "{listed}");
+    // A Codex root that is empty yields nothing, so no default user root contributes.
+    let codex = feed_sources(&cfg.roots).list(Source::Codex, None, 10).unwrap().to_string();
+    assert!(!codex.contains(session), "{codex}");
+}
+
+#[test]
+fn the_collectors_claude_status_reaches_the_slot_and_the_usage_response() {
+    use crate::usage::ClaudeUsageState;
+    let base = temp();
+    let root = DataRoot::new(base.to_path_buf()).unwrap();
+    let headless = Headless::start(&root, config(&base, true)).unwrap();
+    assert_eq!(headless.status().claude, None, "nothing reported yet");
+    let body = r#"{"rate_limits":{"five_hour":{"used_percentage":10.0,"resets_at":4102444800}}}"#;
+    assert_eq!(post(headless.collector_addr(), "/usage/claude", body), 200);
+    let status = headless.status().claude.expect("the status line report is kept");
+    assert_eq!((status.state.clone(), status.oauth), (ClaudeUsageState::Available, None));
+    let host = headless.status();
+    let inputs = Inputs { events: headless.events(), usage: headless.usage(), status: host.status };
+    match dispatch_with(&Request::Usage {}, &inputs, host.claude, host.write_failures) {
+        Response::Usage { usage, claude_status } => assert_eq!((usage.len(), claude_status), (1, Some(status))),
+        other => panic!("unexpected {other:?}"),
+    }
+    assert_eq!(post(headless.collector_addr(), "/usage/claude", r#"{"x":1}"#), 200);
+    assert_eq!(headless.status().claude.unwrap().state, ClaudeUsageState::ConnectedWithoutLimits, "the latest report replaces the slot");
+    stop_bounded(headless);
+}
+
+#[test]
+fn the_memory_write_failure_count_reaches_the_status_response_and_is_absent_without_memory() {
+    let base = temp();
+    let root = DataRoot::new(base.to_path_buf()).unwrap();
+    let headless = Headless::start(&root, config(&base, true)).unwrap();
+    let host = headless.status();
+    assert_eq!(host.write_failures, Some(0), "a healthy database has counted no failure");
+    let inputs = Inputs { events: headless.events(), usage: headless.usage(), status: host.status };
+    assert!(matches!(dispatch_with(&Request::Status {}, &inputs, None, host.write_failures),
+        Response::Status { write_failures: Some(0), capture_enabled: true, .. }));
+    stop_bounded(headless);
+
+    let broken = temp();
+    std::fs::create_dir_all(broken.join(crate::persistence::DB_FILE)).unwrap();
+    let root = DataRoot::new(broken.to_path_buf()).unwrap();
+    let headless = Headless::start(&root, config(&broken, true)).unwrap();
+    assert_eq!(headless.status().write_failures, None, "no database, no count (absent, not zero)");
+    stop_bounded(headless);
+}

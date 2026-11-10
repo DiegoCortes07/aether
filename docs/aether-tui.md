@@ -1,0 +1,1939 @@
+# AETHER terminal: staged shared groundwork
+
+The first sections are the shared groundwork (T5a/T5b engine, T6 observation extraction and ownership, the observer
+service and its protocol). The later ones describe the standalone `aether-tui` client built on it (T7–T8): a
+**read-only observer client** with a HUD, radar, detail (with the agent's last message), an AETHER chat panel (T16c) and a read-only provider modal. Its chat is wired through `tui/chat`
+(T9b, T16c) and changes no setting, login or key (T10). See "What the TUI shows today" at the end.
+
+## Preparatory observation seam
+
+`observer::event_sink` and `observer::usage_sink` compose the existing shared
+`EventStore` and `UsageStore` with caller-supplied callbacks. Desktop uses both;
+the root `event_sink` entry point remains available to existing callers. Assembly
+starts no collectors, threads or model calls and creates no second buffer.
+
+Each input is stored before its callback runs synchronously, unchanged and once.
+Events retain the existing bounded oldest-first ring (desktop capacity 5000).
+Usage retains the latest arrival per agent, even if its timestamp is older;
+missing usage remains absent, never a fabricated zero. Event callbacks keep their
+existing order: origin tracking, monitor, notification, away log, verification,
+scheduler, persistence, then Tauri emission. Usage callbacks retain notification,
+away log, then Tauri emission. Tauri-specific adapters stay in desktop setup.
+
+This supports S1/S13 extraction only: observation still belongs solely to desktop,
+and classification remains `assistant::session_rows`. It does not implement D2's
+persistent process, IPC, complete observer stop/join ownership or observation after
+UI exit. Those require later lifecycle and client migration work; no second observer
+is started.
+
+## Explicit persistence root (T6c2b4; S1/S12/S18 groundwork)
+
+Desktop passes the exact `app.path().app_data_dir()` result through crate-private
+`observer::data_root::DataRoot` before the existing best-effort `Memory::open`.
+Tauri's resolver is unchanged: Tauri 2.12.5 honors the configured app-data override,
+otherwise uses `dirs::data_dir()` plus the application identifier (Windows Roaming,
+not a guessed Local directory). Resolution, validation or open failure leaves Memory
+absent; startup order and the existing `persistence::DB_FILE` name are unchanged.
+
+`DataRoot::new(PathBuf)` accepts only platform-absolute paths (on Windows neither
+`C:data` nor `\data` qualifies). It preserves spelling, `..` and non-Unicode data;
+`memory_path()` only joins `DB_FILE`. Neither operation reads files/environment,
+creates directories, canonicalizes or resolves symlinks. Directory creation remains
+in `Memory::open`. This is not a permission guard: unsafe absolute paths can still
+be supplied, and different spellings may name the same directory. Synthetic tests
+cover legacy join equivalence and absence of constructor filesystem mutation.
+
+A future observer caller must inject the same resolved root; no headless default,
+root migration, endpoint/token path, singleton identity or service is delivered.
+
+## Inert observer ownership (T6c3a / U9a; S1/S4/S12 groundwork)
+
+Crate-private `Ownership::try_acquire(&DataRoot)` opens the stable `observer.lock`
+file read/write/create without truncation, then uses standard `File::try_lock`
+(exclusive, nonblocking). Building now requires Rust 1.89 or newer. The directory
+must already exist: no root discovery, directory creation or canonicalization is
+performed. `Ok(Some(Guard))` owns the private file handle; contention is `Ok(None)`;
+other open/lock IO errors propagate. Contents are never interpreted or modified.
+The handle is not cloned/exposed or unlocked early. Drop closes it without deleting
+the file; process exit also releases its OS lock without running Rust destructors.
+
+This requires advisory cooperation, not a permission/ACL or root-trust boundary.
+Windows locks can also block IO through other handles while held; content tests
+check exact bytes after release (and accept Windows error 33 while held). Ordinary
+aliases naming the same physical lock file contend; distinct roots are independent.
+Removing/replacing a locked file can defeat that identity, so cooperating callers
+must retain the stable file. No PID/staleness guessing, path hashing, case folding
+or lossy text conversion is used. The primitive is inert: desktop startup and the
+existing DB path join are unchanged. Future process assembly must acquire it before
+DB/capture startup. No daemon, token, port, authenticated transport, model path or
+complete singleton service is delivered here; S1/S4/S12 integration remains pending.
+
+Synthetic tests cover two-handle exclusion, drop/reacquire, independent roots,
+missing-root errors, unchanged contents and `child/..` aliases with an existing
+child. The ignored child-fixture test is explicitly run by the cross-process test:
+it signals readiness while holding the lock, waits for stdin EOF and calls
+`process::exit(0)` without Drop. Parent observes contention before requesting exit,
+then reacquires after exit. Readiness/exit have deadlines; cleanup targets only the
+owned child. UUID fixture data remains under the ignored build tree.
+
+## Windows security primitives (T6c3c / U9c; S1/S12 groundwork)
+
+Windows-only `observer::windows_security` queries OS TokenUser metadata, not
+credentials, provider state or account names. `ProcessIdentity::current/query`
+retains a non-inheritable real process handle with QUERY_LIMITED_INFORMATION;
+a temporary TOKEN_QUERY handle closes after the bounded, aligned two-call query.
+Only private canonical SID text is retained; `same_user` returns a boolean.
+Invalid PID 0 fails closed. No identity type implements Debug or exports tokens.
+These are snapshots: arbitrary PID equality is **not** connection authentication
+or liveness proof. Future transport must bind and verify the actual OS pipe peer.
+
+`PrivatePipeDescriptor::current_user` owns a LocalFree-managed self-relative
+security descriptor with a protected explicit DACL containing exactly one allow
+ACE for that user. Mask `0x00120087` grants FILE_READ_DATA, FILE_WRITE_DATA,
+FILE_READ_ATTRIBUTES, READ_CONTROL, SYNCHRONIZE, and deliberately
+FILE_CREATE_PIPE_INSTANCE for future multiple instances. It grants neither
+generic write/all nor WRITE_DAC, WRITE_OWNER, EA or write-attribute rights.
+No Everyone/anonymous/default/null DACL is used. Same-user processes are trusted,
+not isolated from each other. The borrowed descriptor pointer is valid only while
+its owner lives and must remain alive through a future unsafe CreateNamedPipe call.
+
+Native tests inspect descriptor control, DACL, ACE count/type/flags/mask and SID
+against freshly queried OS TokenUser data; Everyone is explicitly unequal.
+Repeated local creation/drop exercises ownership without process-wide handle counts;
+RAII/FFI lifetime review remains necessary, not replaced by a leak-proof claim.
+No pipe is created, no protocol checker is wired, and no other-user connection
+rejection is claimed. Non-Windows builds omit this module, with no success fallback.
+Desktop, terminal and AETHER dispatch remain unchanged; S1/S12 integration is pending.
+
+## Inert private pipe endpoint (T6c3d / U9d; S1/S12 groundwork)
+
+Windows-only crate-private `observer::windows_pipe::LocalPipeEndpoint::create(label)`
+creates the first instance of `\\.\pipe\aether-observer-<label>`. The caller injects the
+label (no DataRoot hash or default discovery yet): 1..=96 ASCII alphanumeric or `-`
+characters. Empty, longer, NUL, slash, dot, underscore, space, non-ASCII, remote or full-path
+input fails with `InvalidInput: invalid observer pipe label` before any OS call.
+
+Creation uses `CreateNamedPipeW` with explicit non-inheritable `SECURITY_ATTRIBUTES`
+holding the U9c descriptor, which now also names the current user as explicit owner
+(`O:<sid>D:P(A;;0x00120087;;;<sid>)`; the default owner may be the Administrators group).
+Flags: `PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE | FILE_FLAG_OVERLAPPED`; mode
+`PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS`; 255
+instances reserved for a future accept loop; 4096-byte buffers. A second first-instance
+create of the same name fails; dropping the owning handle lets the name be bound again
+once all handles are closed. Since U11b the server keeps this one instance for its whole lifetime. The endpoint owns an `OwnedHandle`, is not constructible from
+an arbitrary handle and exposes only a borrowed handle for future unsafe IO.
+
+`validate_pipe_metadata` queries the actual handle with `GetKernelObjectSecurity`
+(OWNER | DACL, needs READ_CONTROL) into an aligned buffer bounded to 65,536 bytes (two
+calls), then inspects it with `GetSecurityDescriptorOwner/Dacl/Control` and `GetAce`.
+It requires the exact current-user owner, a protected non-null DACL and one non-inherited
+allow ACE for the current user with mask `0x00120087`. A policy mismatch is the static
+`PermissionDenied: observer pipe security rejected` (no SID/ACL/user name); native query
+errors propagate, failing closed. `create` runs it immediately and never returns an
+unvalidated endpoint. This is owner/DACL metadata only: not peer authentication, not
+liveness, and same-user processes remain trusted rather than isolated. Cross-account and
+remote-client rejection are not exercised here.
+
+Native tests use unique PID+counter labels and inspect the real endpoint; they also create
+default and Everyone-allowed raw pipes (test only) and check rejection. No connection,
+WaitNamedPipe/ConnectNamedPipe/ReadFile/WriteFile (added by U9e below), daemon, client migration or service is
+delivered. Overlapped IO and Session integration with an OS-backed peer checker remain
+future work. Non-Windows builds omit the module.
+
+## Overlapped pipe stream, accept and verified connect (T6c3e / U9e; S1/S4/S12 groundwork)
+
+`PipeStream` (crate-private, Windows only) owns an `OwnedHandle` and implements
+`Read`/`Write`. Every operation gets a heap-pinned `OVERLAPPED`, its own manual-reset event
+(owned, closed on return) and uses a stream-owned 4096-byte buffer; bytes are copied to or
+from the caller only outside the kernel operation, so no caller buffer is ever referenced
+by pending IO. Each operation waits with `GetOverlappedResultEx(timeout)`. On any wait
+failure the sequence is `CancelIoEx(handle, overlapped)` then
+`GetOverlappedResult(wait = TRUE)` to drain, and only then are the OVERLAPPED, event and
+buffer released. A deadline yields `TimedOut: observer pipe operation timed out`; any
+other wait failure returns its OS error. Cancel may
+race with a normal completion: when the drain reports success, that result is returned
+(the byte count) instead of `TimedOut`, because the bytes were already moved; reporting a
+timeout would silently drop read data or misreport a delivered write. A stress test pins
+this: 300 one-byte writes against a 1 ms read deadline must all arrive. `ERROR_IO_PENDING` is not a
+failure; `ERROR_BROKEN_PIPE`/`ERROR_PIPE_NOT_CONNECTED` on read is EOF (`Ok(0)`); other
+errors carry only the OS code. The deadline is a constructor parameter
+(`DEFAULT_TIMEOUT` = 5 s); `flush` is a no-op.
+
+`LocalPipeEndpoint::accept(&mut self, timeout)` runs overlapped `ConnectNamedPipe` under the same
+deadline (`ERROR_PIPE_CONNECTED` is success) and returns the server stream on a same-access,
+non-inheritable `DuplicateHandle` of the one instance, so the endpoint keeps the name for its
+whole lifetime (U11b below). `PipeStream::connect(label, timeout)`
+validates the label before any OS call, then `CreateFileW` with access
+`FILE_READ_DATA|FILE_WRITE_DATA|FILE_READ_ATTRIBUTES|READ_CONTROL|SYNCHRONIZE` (`0x00120083`;
+never `GENERIC_WRITE`, which implies rights the `0x00120087` DACL does not grant), share 0,
+`OPEN_EXISTING`, `FILE_FLAG_OVERLAPPED|SECURITY_SQOS_PRESENT|SECURITY_IDENTIFICATION`
+(identification-only; `SQOS_PRESENT` alone defaults to impersonation). `ERROR_PIPE_BUSY`
+waits with `WaitNamedPipeW` for the remaining time, then `TimedOut`; a missing pipe is
+`NotFound`. The opened handle must pass `validate_pipe_metadata` or it is dropped with
+`PermissionDenied: observer pipe security rejected` (squatting defense). Owner/DACL metadata
+is not peer authentication: process-user checks and Session over the real pipe remain U9f.
+Tests use real local pipes inside one process; cross-account and remote clients are not
+exercised.
+
+## Inert wire protocol (T6c3b / U9b; S1/S4/S12 groundwork)
+
+Crate-private `observer::protocol::Session<S: Read + Write>` owns one connection.
+`accept` and `connect` require a fallible, once-only peer checker, called before
+any wire IO/allocation. Rejection is `PermissionDenied: observer peer rejected`,
+with no callback diagnostics or IO. Production must supply a future OS-backed
+checker, never an unconditional-success fallback. This unit provides no actual
+OS authentication, secure transport, pipe/socket, token file or process adapter.
+Same-user Windows named-pipe identity/ACL proof remains future work.
+
+Client sends hello then validates the server acknowledgment; server validates
+hello before acknowledging. Both use exactly `{"protocol":"aether-observer","version":1}`;
+unknown fields, other versions/protocols and commands as first frames fail.
+Only then is a Session returned, with generic serde message reads/writes on the
+same private stream. There is no dispatcher, handler, history/control operation,
+raw stream accessor/rebinding or generic Read/Write implementation for Session.
+
+Frames are a four-byte little-endian byte length followed by JSON, limited to
+1..=1,048,576 bytes (header excluded). Invalid lengths fail before body allocation
+or reading with `InvalidData: invalid observer frame size`. Truncation, empty EOF,
+invalid UTF-8/JSON and read IO errors use `InvalidData: invalid observer frame`;
+handshake errors use `InvalidData: invalid observer handshake`. Outgoing JSON is
+serialized into a limited writer before transport IO; oversize/serialization
+failure returns `InvalidData: invalid observer outgoing frame`, leaving transport
+unchanged. Successful writes use write_all for header/body and flush.
+
+Every session read/write error poisons it, even pre-IO outgoing rejection.
+Subsequent operations return `NotConnected: observer session closed` without IO
+or reauthentication. Transport write/flush errors retain their IO kind with
+`observer transport failure`; partial writes are not atomic and the connection
+must be discarded, never resynchronized. The transport adapter owns deadlines.
+Synthetic duplex tests prove framing/sequencing only, not endpoint security.
+Desktop ownership and AETHER routing are unchanged; S1/S4/S12 integration remains pending.
+
+## Shared observation state (T6c2b3; S1/S4/S12/S18 groundwork)
+
+Desktop uses Tauri-free `observer::state::State::new` with the existing EventStore,
+optional Memory, notifier and away log. It composes verification, monitor, Gentle
+origin tracking and the event sink without duplicating stores or subscribers.
+Typed host callbacks emit events, alerts, masked receipt rows and verification
+states; the existing notifier Surface still owns native toast/UI access.
+
+Verification startup is injected at the existing boundary: config load and opt-in
+policy remain in `verify::runtime::assemble`, with root selection in desktop.
+Receipt delivery settles the notifier first, then reads the masked persisted row;
+no raw receipt text reaches the host. State delivery precedes skipped/failed job
+fallback to “sin verificar”. Alerts retain emit → notifier → away → published
+Jarvis order; Jarvis's shared OnceLock is filled later by the existing backend.
+The event and usage order described above is unchanged.
+
+Desktop still starts the notifier ticker first and the owned monitor ticker before
+capture bind/start, transfers the latter into Capture, and keeps terminal linking.
+State assembly starts no additional ticker, feed or model work. Fake host/scheduler
+and in-memory tests cover event persistence/provenance, optional-memory delivery,
+receipt masking, usage fanout/toasts and verification-state fallback. No daemon,
+IPC, data-root unification or standalone TUI is delivered by this extraction.
+
+## Concrete capture assembly (T6c2b2; S1/S4/S12/S18 groundwork)
+
+Desktop now calls crate-private, Tauri-free `observer::capture::start`. Inputs are
+explicit source roots/address, offline/capture flags, the existing event/usage
+sinks, origin classifier, optional Memory and already-running monitor ticker.
+Typed callbacks carry collector status/live frames, OpenCode usage and OAuth status;
+desktop retains notification, emission and OAuth status merging. No store is created.
+Default roots and app-data resolution remain desktop adapter responsibilities.
+
+The helper constructs the tailer, then binds the collector, preserving its exact
+`cannot bind <address>: <cause>` error. Only after success does it start AGY,
+optional online OpenCode, Codex, enabled OpenCode usage, online AGY usage, optional
+feed, tailer, Pi, online Codex usage and online OAuth, in that order. The existing
+monitor ticker precedes this boundary; bind failure starts none of these capture
+producers. Offline still captures native transcripts, without online quota workers.
+
+The returned bundle holds the same concrete collector, tailer, Pi watcher,
+`NativeWorkers` and two reader handles. Desktop destructures it into its existing
+owners; backend feed coverage and exit signaling/join behavior remain unchanged.
+Provider/quota/backend and terminal construction stay after capture startup.
+Tests use empty synthetic roots, offline mode and local ephemeral HTTP ports,
+checking bind rejection, unchanged native capture/store delivery, collector usage,
+status/live callbacks and cooperative owned stop/join. This is reusable assembly,
+not a persistent service, transport, new data-root identity or alternate AETHER path.
+Shared process composition, authentication and client migration remain pending.
+
+## Retained event cursors (T6c1; S1/S4/S13)
+
+`EventStore::read_page(cursor, limit)` is an additive in-process API on the same
+store used by legacy `push`, `snapshot`, `clear` and `earliest_ts`. One mutex owns
+retained events, epoch and sequence. Pages contain at most 256 records; limits
+outside `1..=MAX_EVENT_PAGE_SIZE` return `PageLimitError` without changing state.
+This bounds record count, not event bytes. Existing event serialization is unchanged;
+only the new cursor/page envelopes add serializable metadata.
+
+A cursor contains an opaque UUID epoch and a sequence (zero before the first push).
+Epochs are generated per store lifetime and every clear, not from event timestamps.
+Each push advances sequence, including duplicate events. Pages preserve insertion
+order, source timestamps and provenance, not chronological UI order. `next` points
+to the last returned record; continue from it, **not** `highwater`, which describes
+the atomic read boundary and can include retained records not yet returned.
+
+Passing `None` starts at the oldest retained record, not proof of complete history.
+An expired cursor reports `retention_loss`; a clear, new store/restart or sequence
+rollover reports `epoch_mismatch`; an ahead-of-store cursor reports `future_cursor`.
+All three restart pagination at the oldest retained record, explicitly reporting the
+gap even if empty. With no records, `next` is the current epoch's zero cursor.
+A cursor immediately before the oldest retained record has no retention gap.
+
+On u64 sequence exhaustion, push creates a new epoch and rebases retained records
+before appending, without losing legacy events. Clear still leaves an empty snapshot.
+Capacity zero intentionally retains its legacy behavior: after the first push the
+buffer grows without eviction; the new page read is still count-bounded. Positive
+capacities retain their existing eviction behavior. Cursors are scoped to one store,
+not durable replay tokens or authentication credentials. Observed timestamps do not
+prove capture freshness; a future authenticated service must supply receive-clock
+freshness, transport authorization and lifecycle/reconnect handling. No service,
+IPC, TUI, model calls or alternate session classification is added here.
+
+## Collector listener ownership (T6b1; S1/S4)
+
+`collector::start_owned_with_origin` binds before spawning its listener and returns
+`Collector`. Desktop retains that owner in `AppState`. `local_addr()` exposes the
+bound address; `stop()` is an idempotent, nonblocking signal. An idle listener checks
+the signal at its existing one-second receive tick. `join(self)` signals stop,
+consumes ownership and waits for listener completion, returning any worker panic.
+Cooperative callers must perform this blocking join off their GUI thread.
+
+Requests still run synchronously: a partial HTTP body or blocked user sink can delay
+completion indefinitely. Stop does not interrupt the active handler; it can finish
+its existing response and callbacks. Callbacks run without ownership locks. No new
+shutdown flush, event reordering, model call, route or guard change is introduced.
+
+Drop signals stop and detaches the join handle without waiting or spawning a reaper.
+Desktop signals stop before the existing helper-thread shutdown, but deliberately
+does **not** join the listener there: a stuck HTTP handler must not prevent desktop
+exit. Neither stop nor Drop proves completed observation or a successful agent task;
+process exit can leave an active request unfinished. This is cooperative listener
+ownership, not bounded complete shutdown or persistent observation after UI exit.
+
+The address-only `start`, `start_with_status`, `start_with_live` and
+`start_with_origin` wrappers remain detached compatibility APIs with their original
+process-lifetime behavior; discarding their returned address does not stop them.
+Tailer/Pi ownership is described below; remaining pollers still need T6b2 work.
+No external agent is stopped, no process tree is killed, and no service/TUI/IPC is
+added by this slice.
+
+## Transcript reader ownership (T6b2 first slice; S1/S4)
+
+`Tailer::spawn_owned` and `PiWatcher::spawn_owned` return a shared small
+`observer::ReaderWorker` handle. Each creates exactly the existing one reader
+thread. Construction of stores and sinks starts none. Legacy `spawn(&Arc<Self>)`
+keeps its unit return and deliberately detaches without signaling stop.
+
+`stop()` is idempotent and signals without blocking. Idle polling uses park/unpark
+with a retained wake token to avoid a lost stop between the check and wait.
+Claude retains its initial wait and 250 ms interval; Pi retains its immediate
+scan, 500 ms interval and scan every four polls. Parsing, capture flags, retention,
+classification, stores and ordered synchronous callback delivery are unchanged.
+
+Consuming `join(self)` signals stop and waits for current work, returning worker
+panic. A scan or callback can delay join; a current batch may still emit after
+stop, but no reader callbacks remain after a successful join. Drop only signals
+and detaches, without waiting or creating a reaper thread.
+
+Desktop retains both handles in `AppState`, uses only owned starts, and signals
+on exit; neither the GUI thread nor its shutdown helper joins these readers.
+Setup unwinding also signals through Drop. Stopping observation never stops an
+observed agent or proves its task completed. Full runtime shutdown remains pending;
+this is not D2's persistent shared observer service.
+
+## OAuth and monitor ownership (T6b3 compiling seam; S1/S4/S13)
+
+`claude_oauth_usage::spawn_owned` returns `Worker`; `Monitor::spawn_ticker_owned`
+returns `Ticker`. Both expose idempotent `stop()` and consuming `join(self)`.
+Stop wakes an idle condvar wait without a lost wake; callbacks run without the
+stop lock. A current HTTP request, usage/status sink or monitor tick may finish
+after stop and delay join. Drop signals and detaches, never waits. The legacy
+unit-returning starts deliberately detach without stopping; a detached monitor
+ticker still terminates when its weak Monitor reference cannot be upgraded.
+
+Desktop retains both in `NativeWorkers`, signals them on exit and joins only on
+its existing background shutdown/reaper paths. Local owners also signal during
+setup unwind. Offline mode still suppresses OAuth polling; the monitor still
+runs every 15 seconds, with its first tick after that delay. OAuth polls immediately,
+then waits 5 minutes; consecutive rate limits wait 10, 20, then at most 30 minutes,
+with retry status reporting that delay. Other outcomes reset to 5 minutes. The
+credential reader, transport, sanitized failures and last-good usage stay unchanged.
+No additional model startup, classification, toast or terminal-worker change is made.
+
+## Codex quota ownership (T6b3b; S1/S4/S13)
+
+`codex_usage::spawn_owned` returns `Worker`: idempotent `stop()` wakes retry waits
+and signals a dedicated canceller to kill/reap only that owner's app-server tree.
+Launch and process registration share the stop lock, so a stopped owner cannot
+launch again. Each owner has private cancellation; stopping an old owner cannot
+revive it or stop a future owner. No lock is held during sinks, process waits or
+retry waits. The stdout reader is joined after process cleanup.
+
+Consuming `join(self)` signals and waits for the loop and canceller; an active sink
+may finish and delay join. Drop only signals and detaches, without waiting for
+callbacks or process cleanup. Process kill/reap remains asynchronous and uses the
+existing Windows tree-kill mechanism; it is not a bounded shutdown guarantee.
+The unit-returning `spawn` deliberately detaches. Public `stop()` now signals all
+currently live quota owners, including detached starts, rather than merely killing
+the active child and allowing another retry. Owners started later are unaffected.
+
+Desktop starts exactly one owned quota loop when online, retains it in
+`NativeWorkers`, signals at exit/unwind and joins on existing background helpers.
+Offline gating, app-server protocol, parsing, quota updates, one-minute reads,
+25-second reply timeout and 30-second/10-minute retries remain unchanged. No
+credentials, observed agent processes or conversational provider are accessed.
+Stopping quota observation does not prove an agent task completed. This is not a
+shared observer service, TUI or complete runtime shutdown.
+
+## Native ownership extraction (T6c2a; S1/S4)
+
+`observer::runtime::NativeWorkers` is the Tauri-free concrete ownership aggregate
+used by desktop setup and shutdown. It retains the same native watcher, feed,
+legacy polling handles, OAuth, Codex quota and monitor owners; it constructs no
+workers. Its crate-only fields and operations allow the existing desktop assembly
+to use that same type, without duplicating ownership.
+
+Stop order remains AGY, OpenCode, Codex, legacy OpenCode usage, legacy AGY usage,
+feed, OAuth, Codex quota, then monitor. Explicit join retains feed, OAuth, Codex
+quota, monitor, then retained thread handles. Drop signals stop and moves joins to
+the existing background reaper rather than blocking the GUI. The desktop exit
+sequence is unchanged. Collector, transcript readers and terminal ownership remain
+in `AppState`; stopping observation still does not prove an agent task completed.
+
+This is a headless ownership seam, not headless runtime construction. Shared
+data-root identity remains T6c2b work; the backend constructor slice is below.
+Desktop is still the sole observation owner: no second runtime, persistent process,
+service, IPC or standalone TUI is implemented by this relocation.
+
+## Usage producer seam (T6c4e4c1; S1/S18)
+
+`observer::capture::start_usage(offline, usage, oauth)` is the single place that spawns the
+AGY usage poller, the Codex app-server poller and Claude OAuth (OpenCode usage stays disabled
+in `start`). It returns `UsageWorkers` with a nonblocking `stop()` and a consuming `join()`
+(OAuth, Codex, then AGY, as `NativeWorkers` joins). `offline` starts nothing, and `stop()` then
+leaves AGY's process-global STOPPED flag alone. `capture::start` calls it and moves the handles
+into the unchanged `NativeWorkers` fields (`handles`, `codex_usage`, `oauth`), so owner stop,
+join and the reaper Drop are untouched. One ordering change: AGY usage now spawns after the
+feed, tailer and Pi readers (together with Codex and OAuth) instead of before the feed; its
+position in `handles` is unchanged. Client-mode use is T6c4e4c2.
+
+## Shared backend constructor (T6c2b1; S1/S11/S12)
+
+`observer::backend::Backend` assembles the existing Assistant, attaches optional
+Memory and DeepSeek, publishes Jarvis to the existing monitor slot, then constructs
+AETHER with that same Assistant and Monitor. Optional feed coverage precedes the
+quota callback; terminal tail and action dependencies are independently attached
+later, at their original desktop startup points. The returned Arcs enter `AppState`.
+
+Desktop supplies detected providers, limits, the shared stores/Memory/spend log,
+key-reader closure and typed note/event/quota callbacks. Detection, environment,
+credential access and Tauri captures remain in `lib.rs`; Memory still opens only
+under `app.path().app_data_dir()`. No new data-root identity is inferred. Assembly
+starts no workers or model calls. Existing AETHER world/quota prompts, engine
+routing, audited settings and confirmations are reused, not replaced. Fake-provider
+tests exercise shared settings/history, live quota/feed handles, callback delivery
+and independent optional terminal wiring without credentials or tool execution.
+This does not deliver persistent observation, authenticated IPC, a daemon or a TUI.
+
+## Saved selection versus availability
+
+The shared `Assistant::set_engine(engine, fallback, now)` accepts exactly
+`auto | claude | openai | deepseek | agy`. It uses the existing transactional
+`Memory::set_engine_settings` store and audit log. Unknown names return
+`Motor desconocido` without changing settings, selection or audit entries.
+Persistence failures do not report an applied selection.
+
+Claude and OpenAI can be saved, but neither can execute. They report
+`unsupported`: `Proveedor deshabilitado: aislamiento no verificado.` No CLI
+is probed, no login is launched, and no binary/authentication status is guessed.
+Functional Claude and Codex CLI providers remain deferred until pre-execution
+isolation is proven; there is no substitute API integration.
+
+`Assistant::engine_capabilities()` is an additive passive interface, separate
+from the unchanged serialized `EngineInfo` fields. `supported` describes the
+implemented adapter; `ready: null` means unknown, not ready. AGY is not probed
+because its existing readiness check can prepare files. It reports
+`Disponibilidad no comprobada.` DeepSeek uses its existing readiness check and
+reports `Sin clave.` when unavailable. Auto reports known readiness only when
+DeepSeek is ready; otherwise AGY availability remains unchecked.
+
+## Routing compatibility
+
+- Auto still selects ready DeepSeek, otherwise AGY. It never selects Claude/OpenAI.
+- Explicit DeepSeek/AGY preserve their existing one-step fallback to each other,
+  provider input budgets and cancellation/oversize no-hop behavior.
+- A disabled explicit choice with fallback off returns its fixed error without
+  dispatching AGY. With fallback on, it permits only one attempt at the legacy
+  auto target: ready DeepSeek, otherwise AGY. That attempt cannot recursively
+  fall back. `EngineUse.fell_back_from` identifies the disabled choice and
+  `reason` carries the fixed isolation message, including when the target fails.
+- Cancellation or an oversized prompt does not cause a disabled choice to hop.
+- Saving a choice updates the next-turn selection; an existing sticky provider
+  remains first for the current turn. `EngineInfo.effective` is routing selection,
+  not proof that the provider is available or currently running.
+
+## Turn-scoped routing
+
+AETHER captures one routing snapshot at accepted turn entry, before history,
+world/quota collection or the first model call. It retains the initial resolved
+engine, fallback toggle and eligibility, provider instances and input limits.
+Prompt budgeting, subsequent tool steps and the single native-tool reminder
+retry all use that snapshot. Successful fallback remains sticky for the turn;
+each completion still permits at most one hop with the same prompt.
+
+Saving settings is immediate and audited even while a turn runs. Replacing the
+DeepSeek provider also takes effect on the next turn, not halfway through the
+current one. AGY's model is immutable per instance; DeepSeek uses a fixed model
+constant, so retaining the provider retains its model. Secret values are not
+copied: provider execution still consults the live KeyStore, preserving credential
+revocation. No additional AGY readiness probe is performed.
+
+`EngineInfo` describes the saved next-turn selection, not the active turn.
+Consumers must distinguish that selection from the active provider reported by
+AETHER's existing Engine events, including explicit fallback metadata. Serialized
+public fields are unchanged. Legacy `complete_engine` calls use the same dispatcher
+with a fresh snapshot per call; multi-step AETHER turns share one snapshot.
+
+HUD implementation, interactive commands, CLI authentication diagnostics and
+Windows terminal operational validation are not claimed by this stage.
+
+## OS-backed peer user check (T6c3f / U9f; S1/S4/S12)
+
+`PipeStream` privately records its role (server end from `accept`, client end from
+`connect`). `verify_peer_user()` reads the peer PID with `GetNamedPipeClientProcessId`
+(server) or `GetNamedPipeServerProcessId` (client), queries it with
+`ProcessIdentity::query` (which retains a process handle), compares `same_user` with
+`ProcessIdentity::current()`, then re-reads the PID from the pipe and requires it unchanged (the pipe records the PID at connect time, so this almost always matches and does not detect PID reuse before the process query).
+Any mismatch or OS failure is `PermissionDenied: observer peer rejected`; no PID, SID or
+user name is printed. It is designed as the checker for `Session::accept/connect`
+(`|s| s.verify_peer_user()`), which runs it before any wire IO.
+
+The private DACL remains the primary gate. This check is defense in depth: it does not make
+same-user processes untrusted, and PID-based identity keeps a residual reuse window.
+
+Tests use real local pipes in one process: both roles verify, the Session hello handshake
+and a framed JSON roundtrip complete both ways, and a failing checker on either side yields
+`PermissionDenied` with the peer reading EOF (no hello). Cross-account and remote peers are
+not exercised. Fail-closed after peer disconnect is not asserted: a server end still reports
+the client PID after the client closes, and a same-process peer is still alive and same-user,
+so `Ok` is the observed result there; it would not be a deterministic rejection.
+No daemon, server loop or app startup wiring exists yet (U9g).
+
+## Read-only observer dispatcher (T6c4a / U10; S1/S4/S13)
+
+`observer::api::dispatch(&Request, &Inputs) -> Response` is a pure, synchronous,
+transport-independent function over `&EventStore`, `&UsageStore` and a host status
+struct. It starts no pipe, thread or server and never mutates a store. Requests
+(`type`-tagged, unknown fields rejected): `status`, `events_after {cursor, limit}`,
+`usage`, plus `stop` (U11), which `dispatch` only acknowledges with `stopping`; it stops nothing.
+
+- `status` returns `epoch` and `highwater` (the event store's `highwater` cursor from
+  `read_page`) and `capture_enabled` (supplied by the host; the stores do not hold it).
+  No last-event time is reported because the store does not track one.
+- `events_after` returns the store's `EventPage` unchanged. Events are exactly as
+  retained, so text is absent when capture was off; the dispatcher never adds or
+  reconstructs it. Continue from `next`, never `highwater`; gaps are reported as the
+  store reports them. `limit` 0 or above 256 gives `error: invalid_limit`.
+- `usage` returns `UsageStore::all()` plus, when the host has one, `claude_status` (T6c4e6): the observer's latest
+  `ClaudeUsageStatus` from a Claude status line report (state, last report time; no token, credential or server
+  text). The field is optional both ways: `#[serde(default, skip_serializing_if = "Option::is_none")]`, so a frame
+  without it (older observer) decodes as `None`, a `None` is never written, and an older client ignores it. It counts
+  toward the byte budget. Hosts report it through `HostFacts { status, claude }` (a bare `HostStatus` converts, so
+  `serve` callers that only report the capture flag are unchanged); `dispatch_with` carries it, `dispatch` passes
+  `None`. No OAuth, credential or error text.
+- Byte budget: a serialized response must be at most `RESPONSE_BUDGET_BYTES`
+  (`MAX_FRAME_BYTES` − 64 KiB = 983 040), so it can never poison a session. If a page is
+  too large the limit is halved and the page re-read from the same cursor, down to 1
+  event. One event over budget is skipped and counted (see below); an over-budget usage list returns `error: response_too_large`;
+  events are never truncated.
+- Errors carry only a fixed code (`invalid_limit`, `response_too_large`, `internal`)
+  and never echo input.
+
+Oversize events (liveness correction): `events` responses carry an always-serialized
+`omitted` count. Normal pages report `0`. If a single event alone exceeds the budget,
+the response is an empty page whose `next` is the store's cursor just past that event,
+with `gap` and `highwater` from the store and `omitted: 1`, so the client continues
+from `next` without stalling, duplicating or silently losing the event; event content
+is never truncated. `response_too_large` remains only for cases that cannot be advanced,
+such as an over-budget `usage` list.
+
+## Serial authenticated server loop (T6c4b / U11; S1/S4/S12)
+
+`observer::server::serve(label, timeout, events, usage, host_status, stop)` (Windows
+only) serves the U10 dispatcher over the private pipe. It is a library function: no
+binary, capture composition or ownership guard is wired to it yet (U12/U13).
+
+- Serial: one connection at a time. Accept, handshake, every request read and every
+  response write share `timeout`, so an idle client holds the server for at most about
+  one deadline before it is dropped; a client that sends a request and never reads the reply holds it about two (the reply write, then the best-effort flush in `reset`). Fairness is this bound only.
+- `host_status` is called per request, so `capture_enabled` is the host's live value.
+- The peer user is verified before the handshake (`Session::accept`); a client that
+  fails either is dropped. Nothing is logged and errors carry no request data.
+- `stop` is checked between connections and before each request read, so a caller-set stop takes effect within about one `timeout` even with an active client. An
+  authenticated `stop` request is acknowledged (`stopping`), sets the flag and ends
+  the loop even if the acknowledgement could not be written. A disconnect never stops it.
+
+| Event | Action |
+|---|---|
+| endpoint creation fails (incl. name already owned) | return the error; never two servers per label |
+| accept timeout | keep listening (no reset), re-check stop |
+| accept failure (incl. early connect-then-disconnect) | `reset`, 10 ms pause, continue |
+| session over (any reason) | drop stream, `reset`, continue |
+| `reset` fails 3 times | return the error |
+| peer check or handshake failure | drop connection, continue |
+| request timeout, EOF, invalid frame, write failure | end that connection only |
+| authenticated `stop` | acknowledge, set stop, return `Ok` |
+
+## One reused instance (T6c4b2 / U11b; S1/S4)
+
+The name is owned for the whole server lifetime: `serve` creates the single instance once
+(unchanged `FIRST_PIPE_INSTANCE`, owner/DACL `0x00120087`; no second instance, no wider mask)
+and reuses it for every connection, so no other process can bind the name in a gap between
+connections (the same-user squatting that made `serve` fail with `PermissionDenied` in U11).
+Cross-user squatting is not tested; same-user processes remain trusted.
+
+- `accept(&mut self, timeout)` returns a stream owning a duplicate of the instance. Peer
+  checks work on the duplicate. Dropping the stream only closes the duplicate: the connection
+  and the name stay until `reset`.
+- `reset(&mut self)` calls `DisconnectNamedPipe` so the instance can listen again; the client
+  then reads EOF/broken pipe. `reset` is idempotent (an already-disconnected pipe, os error 233, is success) and its cancel is re-issued every 5 ms until the flush returns, so even a zero deadline cannot hang it. Because disconnect discards bytes the client has not read, it
+  first waits (best effort, at most the last accept deadline, on a helper thread cancelled with
+  `CancelIoEx`) in `FlushFileBuffers` for the client to read the server's last write (e.g. the
+  `stopping` ack). Both `accept` and `reset` fail with `observer pipe connection still open`
+  while the previous stream is alive (an `Arc` lease the stream holds), so a disconnect cannot
+  race a live stream; every stream operation drains its IO before returning, so nothing is
+  pending on a dropped duplicate.
+- Observed: an accept `TimedOut` leaves the instance listening (a client can connect and a
+  later `accept` returns it) so no reset is needed; after `reset` the instance only listens
+  once `accept` runs.
+- A client arriving while a connection is active (or between `reset` and the next `accept`)
+  gets `ERROR_PIPE_BUSY` and is served via `WaitNamedPipe` after the current client leaves,
+  within its own connect deadline. Order among several waiting clients is not guaranteed.
+- Failure handling: accept error other than timeout (e.g. `ERROR_NO_DATA` from a client that
+  connected and left) triggers `reset` plus a 10 ms pause; `reset` failing is retried 3 times
+  (10 ms apart), then `serve` returns that error instead of spinning.
+
+## Standalone observer process (T6c4c / U12; S1/S18)
+
+Windows-only binary `aether-observer --data-root <absolute path>` (`src/bin/aether-observer.rs`,
+entry `observer::cli`). Exactly that flag and one absolute value are accepted; anything else
+(missing, relative, unknown or repeated flag) is a usage error and creates nothing. A valid start
+creates only a 0-byte `observer.lock` in the existing root (the ownership guard file). There is no
+default root. The directory must already exist; it is never created. On other platforms the binary
+prints `unsupported platform` and exits 1.
+
+Order: arguments, `DataRoot`, `Ownership::try_acquire`, headless capture (see U13b below), `serve`,
+then workers/collector joined, stores and Memory dropped, and the guard released last. Ownership
+precedes the pipe, so one root cannot have two servers.
+
+| Exit | Meaning | Message (stderr) |
+|---|---|---|
+| 0 | stopped by an authenticated `Stop` | none |
+| 1 | runtime error | `cannot open the observer data root` / `cannot bind the collector port` / `observer server failed` |
+| 2 | usage error | `usage: aether-observer --data-root <absolute path>` / `data root must be absolute` |
+| 3 | another observer owns the root | `observer already running for this data root` |
+
+Pipe label: `v1-` + lowercase 16-digit hex FNV-1a 64-bit (offset `0xcbf29ce484222325`, prime
+`0x100000001b3`) over the root as given: the UTF-16 code units of the path, each as two
+little-endian bytes. This is identity derivation, not security: peers are authenticated by user
+check. Different spellings of one directory (case, trailing `\`, `..`) give different labels; the
+ownership lock still allows a single observer per directory.
+
+## Desktop takes the ownership guard (T6c4d1 / U13a; S1/S4)
+
+Desktop setup order: resolve `app_data_dir` (unchanged) → `DataRoot` → `observer::startup::decide`
+(`create_dir_all`, then `Ownership::try_acquire` on `observer.lock`) → open Memory at the same
+path → `observer::capture::start`. The guard lives in `AppState` and is dropped only after
+the native workers are joined at exit (the OS also releases it if the process dies).
+
+- `Own`: behavior is unchanged (same collector bind, Memory path and workers). A `capture::start`
+  failure, such as a busy collector port, still fails desktop setup; this unit does not change that.
+- `ObservedElsewhere`: no collector, tailer/Pi/AGY/Codex/OpenCode watchers, pollers or feed worker are
+  started. Memory is still opened for the UI: it creates no capture owner, and the feed worker does not
+  run. The other writer, `backfill_session` (it replays through the live sink into Memory and
+  verification), is refused with code `observed_elsewhere` and the same fixed text via
+  `startup::require_owner`; the Tauri command itself is not unit-tested, the helper is. The existing `collector_address` command returns the fixed
+  text `observador activo en otro proceso` instead of an address; no new UI. Quota and
+  coverage stay empty/unknown, never invented.
+- `decide` IO error (root cannot be created, lock IO failure): reported on stderr and the desktop
+  keeps its previous unguarded behavior, so a broken lock file cannot make Radar unusable. In that
+  case the exclusion with an observer is not guaranteed.
+
+Known gaps recorded, not fixed here:
+
+- A2: the lock-error `eprintln!` is invisible in release builds (`windows_subsystem = "windows"`), so
+  the unguarded fallback is not user-visible yet.
+- A3: if `AppState` is dropped without `ExitRequested`, the guard may release before detached
+  joins finish.
+- A4: `verify::runtime::prepare` sweeps scratch at startup even when observed elsewhere.
+- Cross-process proof lives in `observer::startup` unit tests (self-exec of the test binary): `decide`
+  is `pub(crate)`, so `tests/observer_process.rs` cannot reach it without widening visibility.
+
+Not yet done (U14): a desktop read-only client mirror and the client-side launch of the observer. The Tauri setup is not unit-testable; `decide`, guard lifetime and the idle
+handles are covered by `observer::startup` tests and the wiring by `cargo build`.
+
+## Headless capture and persistence (T6c4d2 / U13b; S1/S4/S18, decisions D5/D6)
+
+`observer::headless::Headless::start` runs after the guard and composes only capture and
+persistence. Nothing here emits to a UI; there is no notifier, away log, monitor, verification
+scheduler, Jarvis/AETHER/Backend and no provider credential read (the DeepSeek key reader lives in
+`Backend`, which is not built).
+
+- Memory: `Memory::open(root.memory_path())`, the same call as the desktop, with no pragma or journal
+  change. If it cannot open, capture continues without persistence and stderr says
+  `local memory unavailable; capturing without persistence`.
+- Sink: `EventStore` (capacity 5000, as the desktop) → `GentleSessions::note` (Claude origin
+  routing) → `Memory::observe`. Usage goes only to the shared `UsageStore`.
+- Workers started: collector (default `127.0.0.1:47821`, bound before any producer), Claude
+  transcript tailer, Pi watcher, AGY and Codex watchers, and the digest feed when Memory opened (its
+  first pass waits 30 s). The feed gets `NativeSources::with_stores` built from the configured roots
+  (`headless::feed_sources`, via `capture::start_with_feed`): OpenCode is stubbed, so it reads only
+  those local roots and spawns no provider CLI. The default feed that `capture::start` (desktop, `None`)
+  keeps does spawn `opencode api GET` about every 60 s; an earlier version of this section wrongly
+  claimed the feed needed no CLI, which was fixed here.
+- Workers excluded with the existing `capture::Inputs::offline = true` switch: OpenCode watcher, AGY
+  usage, Codex usage and Claude OAuth usage pollers. OpenCode usage is off by its own constant; no
+  monitor ticker is passed.
+- `capture_text` is `true`, the desktop's constant (`lib.rs`); `Status.capture_enabled` reads that
+  flag on every request.
+- A collector bind failure exits 1 with `cannot bind the collector port`, starts no producer and
+  releases the guard.
+- Stop: after `serve` returns, collector/readers/native workers are signalled, then joined (collector,
+  readers, native workers), then stores and Memory drop, then the guard.
+- DB sharing: Memory keeps its rollback journal and `busy_timeout` 2000; with the observer owning the
+  root, the desktop (observed elsewhere) only opens it for the UI. Multi-process write contention is
+  unmeasured and persistence still swallows write errors.
+- Tests inject `headless::Config` (ephemeral address, temp roots). The process test that starts a
+  capturing binary is `#[ignore]`d because it would bind the real port and read real roots.
+
+## Session writes under a shared database (T6c4d3 / U13c; S4/S13, finding F2)
+
+The observer and the desktop write the same `radar_memory.db`. A deferred transaction that reads and then
+writes cannot wait: SQLite does not run the busy handler on a read-to-write upgrade, so `observe(SessionEnd)`
+failed at once while the other process held the write lock, and the error was discarded.
+
+- `Memory::flush` and the agent-digest insert now begin `IMMEDIATE`, so they wait up to `busy_timeout` (2000 ms)
+  for the write lock before reading anything. Without contention nothing changes: same rows, no extra wait.
+- A flush that still fails (lock held longer than the timeout, or any error) is counted in the monotonic
+  `Memory::write_failures()` and stays pending in memory (status, close time, timestamp). Every later flush
+  point (a `TurnEnd` or `SessionEnd` of any session) retries all pending sessions with their latest accumulated
+  state, and a successful write clears the entry. Non-closing events never block on retries.
+- Limits: at most one pending entry per tracked session, so growth is bounded by `MAX_TRACKED` (400). When a
+  session is evicted from the tracked map its pending write is dropped with it; a session that ended during a
+  long outage and gets no later flush point stays unwritten until one arrives (or the process exits).
+  Errors are counted, never printed, so no SQL text with user data leaks.
+- Audit of transactions (file:line before this change): read-then-write: `persistence.rs` flush (SELECT then
+  INSERT), `agent_digest.rs:120` (EXISTS then INSERT), `ledger.rs:38` (COUNT/SELECT then INSERT),
+  `verify_config.rs:82` (SELECT then INSERT). Write-first: `persistence.rs` set_settings/engine/residency/notify/
+  aether_add_root (audit INSERT first), `agent_feed.rs:94`, `verify_receipts.rs:103`.
+  Left as is: `ledger.rs` and `verify_config.rs` are user-driven desktop actions that return an error to the
+  caller instead of swallowing it, and they are not observation data.
+- Retry bound: a closing event flushes its own session first, then the other pending ones, and the pass stops
+  at the first failure (a held lock would make the rest wait out the timeout too). One event therefore waits
+  for the lock at most once (about `busy_timeout`, 2 s), not once per pending session. The failure is counted
+  once per failed attempt; entries not reached stay pending and are retried by the next closing event.
+- `write_failures()` is counted but not yet shown anywhere; it is to be surfaced in the observer Status with the client work (U14).
+
+## Mirror state machine (T6c4e1 / U14a-1; S1/S4)
+
+`observer::mirror::Mirror` is the pure, I/O-free logic a client drives to keep a local `EventStore` in step with
+the observer. It has no pipe, thread, timer or clock (the caller passes `now_ms`) and is not wired anywhere yet.
+
+- Loop: `next_request()` → `EventsAfter { cursor, limit: 128 }` → transport → `apply(response, now_ms)`, or
+  `on_transport_error(kind, now_ms)` when nothing arrived. The caller waits `retry_delay_ms()` after a failure.
+- `Outcome`: if `clear_store`, clear the local store first; then push `events` in order (store and fan-out);
+  `omitted` and `counters` are for reporting.
+- Gap rules: `RetentionLoss` is applied (the page resumes at the oldest retained record), counts one loss and
+  shows `Gap` until the next page without a gap. `EpochMismatch`, `FutureCursor`, a page whose epoch differs from
+  the held cursor, or a gapless page whose `next` is behind the cursor is a reset: the page's events and omitted
+  count are discarded (the refetch from `None` re-delivers them), the cursor becomes `None`, `clear_store` is
+  set, one epoch reset is counted and status is `Gap` until a page without a gap. `omitted` is added to a total,
+  never stalls the cursor.
+- Errors: `Response::Error` and unexpected variants (`Status`/`Usage`/`Stopping`) change only counters and status;
+  the cursor is untouched. Unexpected variants are `Rejected` (protocol violation).
+- Status: `NotConnected` (initial) → `Live{at_ms}` / `Gap{at_ms,cause}` after a successful page; `ObserverBusy`,
+  `ObserverUnavailable`, `Rejected`, `Disconnected` (Broken) from transport errors; `ObserverError` from an
+  error response. Any failure leaves a live state; `Live` is only produced by a successful page.
+- Backoff: `min(30 000, 500 · 2^(n-1))` ms for n consecutive failures (500, 1000, 2000, 4000, 8000, 16000,
+  30000…), 0 when healthy; deterministic, no jitter. The failure count resets on any successful Events response,
+  including a reset page, but not on error responses. `last_ok_at_ms()` keeps the caller time of that last success
+  across failures (freshness for the UI).
+- Trust: the mirror trusts the real store's page invariants (monotonic `next`, ordered events); it does not
+  validate them beyond the epoch/cursor checks above.
+
+## Mirror transport (T6c4e2 / U14a-2; S1/S4)
+
+`observer::mirror::transport` (Windows only) is the one-shot pipe client for the mirror. Still unwired: no thread,
+loop or timer; the caller paces polls with `retry_delay_ms()`.
+
+- `poll_once(label, &mut mirror, timeout, now_ms) -> PollResult`: connect by label → `Session::connect` with
+  `verify_peer_user` → write `mirror.next_request()` → read one response → drop the connection. `Applied(Outcome)`
+  carries `mirror.apply(..)`'s effects (an observer error response is applied too); `Failed(kind)` means
+  `mirror.on_transport_error(kind, now_ms)` was already called.
+- `query(label, Query::{Status,Usage}, timeout)` is the same exchange for read-only requests. The generic exchange is private and `Query` has no stop variant, so this module cannot send `Stop`:
+  the mirror never stops the observer.
+- The connection never outlives the call, so the serial observer is held for about one round trip. `timeout`
+  bounds the connect and the exchange (see the time bound below).
+- Error mapping (kinds only; no PID, SID, payload or OS text is exposed):
+
+  | Where | Cause | Kind |
+  |---|---|---|
+  | connect | `NotFound` (no pipe); any other OS error | `Unavailable` |
+  | connect | `TimedOut` (pipe busy until the deadline) | `Busy` |
+  | connect | `PermissionDenied` (owner/DACL squatter); `InvalidInput` (bad label) | `Rejected` |
+  | peer check / hello | `PermissionDenied`; `InvalidData` | `Rejected` |
+  | request write / response read | any error, EOF, timeout or undecodable frame | `Broken` |
+
+  The hello exchange maps every failure to `InvalidData`, so a peer that vanishes or stalls during the handshake
+  also reads as `Rejected`; after the handshake the same causes read as `Broken`.
+- Observed (tests, real pipes): a missing pipe fails in well under 1 ms; a busy poll returns `Busy` after the
+  timeout (300 ms in the test) and the server serves normally once the holder leaves; a stopped server is
+  `Unavailable` on the next poll; a server that drops after reading the request is `Broken`.
+- Time bound (`T` = timeout): connect waits at most `T` for a busy pipe; then handshake, request and response share
+  one IO deadline of `T` (a wrapper stream refuses every read/write after it passes). `PipeStream` cannot shorten
+  its per-operation deadline, so an operation begun just before the deadline may run up to `T` more: total at
+  most `3T` plus scheduling noise, however slowly a peer drips bytes. Measured with `T` = 300 ms and a peer
+  dripping 1 byte per 150 ms: 301 ms in the response and 301 ms inside the hello (before the fix: 4.22 s, only
+  ended by the drip stopping). A deadline hit inside the hello reads `Rejected`.
+- A peer that vanishes, stalls or times out during the hello reads `Rejected` (the session collapses handshake
+  failures), so a crashing or restarting observer can show `Rejected` briefly; backoff is the same as for `Broken`.
+  After the hello the same causes read `Broken`.
+
+## Mirrored delivery without persistence (T6c4e3 / U14a-3; S4/S13)
+
+`observer::state::State` now hands out two sinks over the same fan-out:
+
+| Sink | Used by | Stages |
+|---|---|---|
+| `sink` | the capture owner (desktop in `Own`, unchanged) | store push → Gentle sessions → monitor → notifier → away → verify → scheduler → `Memory::observe` → UI event |
+| `mirrored` | the desktop in client mode, for events read from the observer | the same stages in the same order, **without** `Memory::observe` |
+
+The observer already wrote every mirrored event to the shared database. Calling
+`Memory::observe` again would write the same session rows twice. Passing no `Memory` is not
+an option, because verification still reads receipts through it.
+
+The choice is two named sinks, not a flag at each call site, so client wiring cannot skip
+persistence on owned events by accident.
+
+No stage depends on rows `Memory::observe` wrote for the same event:
+- Verification reads events from the in-memory `EventStore`.
+- `on_receipt` reads only receipts that verification itself inserted.
+
+Not wired yet: client mode keeps the inert handles from U13a until T6c4e4.
+
+### Stale mirrored events and the client loop (T6c4e4a / U14a-4a; S1/S4)
+
+The first poll from no cursor (and the poll after an epoch reset) delivers the observer's whole retained backlog.
+`mirrored` therefore pushes an event older than `notify::FRESH_MS` (60 s at delivery) to the store and emits it to
+the UI, and skips every other stage: the stages drop old events by age anyway, and the monitor's inference marker
+would otherwise silence a session before its age check. `sink` (owner) is unchanged.
+
+`observer::mirror::client::Client` (Windows only, still unwired) is one thread looping `transport::poll_once` and
+calling injected callbacks: `clear()` first when the outcome says `clear_store`, then `deliver(event)` per event in
+order, then `report(&Report)` after every poll (status, counters, last ok time, consecutive failures).
+
+| Constant | Value | Meaning |
+|---|---|---|
+| `POLL_TIMEOUT` | 500 ms | transport `T`; one poll takes at most `3T` = 1.5 s |
+| `INTERVAL` | 1000 ms | wait after a healthy, non-full poll |
+| `SLICE` | 50 ms | longest sleep before the stop flag is checked |
+
+A full page (`PAGE_LIMIT`) or the first store reset in a row is followed by an immediate poll (catch-up); a second consecutive reset waits `INTERVAL`; after a failure the wait is
+`Mirror::retry_delay_ms`. `stop()` only sets a flag; `join()` returns within `3 * POLL_TIMEOUT` plus one `SLICE` plus one callback (the flag is also checked between the events of a page)
+(plus the callbacks' time for a page already received). `Drop` signals but does not join. The client never sends a
+stop request to the observer.
+
+A panic in `deliver`, `clear` or `report` ends the loop for good: the cursor already advanced, so polling on would
+skip events. `is_finished()` becomes true and `join()` returns `Err`. A best-effort final `Report` carries
+`ended: Some(End::Panicked)` (skipped if `report` itself panicked); a normal stop publishes `End::Stopped`. The
+`status` of a final report describes the last poll, never a live link. Hosts must treat `ended.is_some()` as "no
+longer mirroring".
+
+### Desktop client mode is wired (T6c4e4b / U14a-4b; S1/S4)
+
+When the desktop finds the data root held by an observer (`Startup::ObservedElsewhere`), it still starts no capture, and now
+also starts `observer::startup::start_mirror`: a mirror `Client` on the pipe label `cli::label(data_root)` (the same
+root spelling the observer uses; another spelling is a different label). Mirrored events go through `State::mirrored`
+(the whole fan-out, no `Memory::observe`); an epoch reset calls `EventStore::clear()`; each `Report` replaces the latest
+one in `AppState.mirror_report` (no UI event yet: status surface is T6c4e5). Owner mode starts no client.
+
+Shutdown (`ExitRequested`): the client is taken and `stop()`ped with the other early stop signals; the helper thread
+joins native workers (if any), then the client (bounded, see above; a callback panic is logged without its text), then
+drops the ownership guard, `SHUTDOWN.finished()` and `app.exit`. The UI thread never joins.
+
+Still without a source in client mode (T6c4e5, D7): live Pi frames only. `claude-usage-status` now comes from the observer
+(see "Claude status in client mode"); `opencode-usage` is disabled by its own constant. A desktop that is `ObservedElsewhere` because another *desktop* holds the lock has no pipe server, so the status
+honestly stays `ObserverUnavailable`.
+
+### Usage in client mode (T6c4e4c2 / U14a-4c2; S1/S4/S18)
+
+In client mode the desktop also runs two usage pieces, both only while it is open:
+
+- **Local producers.** `observer::capture::start_usage(offline, usage_sink, oauth_callback)` with the same `offline`
+  flag, the same `State::usage_sink` (notifier, away log, `usage-update`) and the same OAuth callback (merges into
+  `claude_usage_status`, emits `claude-usage-status`) that owner mode hands to `capture::start`. Codex, AGY and Claude
+  OAuth therefore poll as they do for an owner; `offline` starts none of them. Owner mode is unchanged (`NativeWorkers`
+  keeps the handles).
+- **Observer merge.** `observer::startup::start_usage_mirror(root, sink, store, on_status)` starts `mirror::UsageMirror`
+  (Windows only): one thread, first query immediately, then every `USAGE_INTERVAL` (10 s; usage moves in minutes) it asks
+  `transport::query(cli::label(root), Query::Usage, POLL_TIMEOUT)` and feeds the *normal* usage sink only the entries whose
+  `updated_ms` is strictly newer than the local `UsageStore` entry for the same agent (no local entry: fed). An unchanged
+  entry is never fed twice (no repeated alerts) and a fresher local entry (the desktop's own OAuth/Codex/AGY) is never
+  overwritten: the newest wins, like arrival order in owner mode. A failed query is skipped until the next round without
+  a signal; the event mirror's `Report` already shows the connection state. The observer's usage holds in practice only
+  the Claude status line, since the observer runs offline.
+
+Shutdown (`ExitRequested`): both handles are taken and `stop()`ped early (non-blocking). The helper thread then joins, in
+order: native workers (if any), the usage producers, the usage merge, the event mirror client; after that it drops the
+ownership guard, `SHUTDOWN.finished()` and `app.exit`. The producers end before the merge because they feed the same sink.
+`UsageMirror::join` is bounded by one query in flight (`3 * POLL_TIMEOUT`) plus one 50 ms slice plus one sink call; a sink
+panic ends the thread and `join` returns `Err` (logged without the payload). Dropping signals without joining. The UI
+thread never joins.
+
+Still without a source (T6c4e5, D7): live Pi frames only (`opencode-usage` is disabled by its own constant).
+
+### Claude status in client mode (T6c4e6 / D7; S1/S4/S18)
+
+The observer keeps the latest `ClaudeUsageStatus` its collector produced (`Headless` slot, replaced on every status line
+report, never merged) and sends it as `claude_status` with `usage`. `UsageMirror` hands it to an injected
+`ClaudeStatusSink` the first time one arrives and again only when it differs by value from the last one delivered; a
+response without one calls nothing. In `lib.rs` client mode that sink merges into `claude_usage_status` and emits
+`claude-usage-status` like the owner path.
+
+Merge rule (`observer::startup::merge_observer_claude_status`): the observer reports only the status line half (it runs
+offline, so its `oauth` is always `None`). The observer's `state` and `last_received_ms` replace the local ones only when
+`observed.last_received_ms >= local.last_received_ms` (`None` is oldest; both `None` applies); an older observer report
+keeps the local pair unchanged (A2: a fresher local OAuth success is never rolled back). The local
+`oauth` (the desktop's own OAuth poller, `with_oauth`) is kept and the observer's `oauth` is ignored. A later local OAuth
+poll folds into the merged value as usual, so neither side erases the other. Owner mode is unchanged (its `status_sink`
+still replaces the whole value). `ClaudeUsageStatus`, `OauthState`, `OauthStatus` and `ClaudeUsageState` gained
+`Deserialize`; the JSON the desktop emits is pinned by a test.
+
+Verifier notes (T6c4e6):
+
+- **A2.** The timestamp guard above is the parent's decision.
+- **A3.** After a status line report, client mode keeps the local `oauth`, whereas the owner's `status_sink` clears it
+  (`received` sets `oauth: None`). Intended: in client mode the OAuth poller is the desktop's own.
+- **A4.** An oversize usage list returns `error: response_too_large` for the whole response, so the status is dropped
+  with it until the list fits again.
+
+Known limits of the usage merge (verifier advisories, no code change; the status surface is T6c4e5):
+
+- **A1, read-then-feed window.** `is_newer` reads the store and the sink writes afterwards. A newer local entry written in
+  between can be replaced by the older observer entry until the next poll corrects it.
+- **A2, backwards clock step.** The comparison uses `updated_ms` wall-clock values, so a clock moved backwards makes new
+  entries look older and delays feeding until their time passes the held one.
+- **A3, sink panic.** A panic in the sink ends the merge thread; nothing is shown until exit, when `join` logs it.
+
+### Observation status surface (T6c4e5a; S1/S4/S10)
+
+The desktop tells its UI how much of the observation it can vouch for. The backend only: the badge, list clearing and
+the Pi notice are T6c4e5b. Everything is fixed words and numbers; no OS error text, path, PID or SID ever reaches it.
+
+**Command `observer_status`** returns an `ObserverView` (camelCase, every key always present, `null` when absent):
+
+```json
+{ "mode": "client",
+  "mirror": { "status": "live", "atMs": 5000, "gapCause": null, "endedReason": null, "lastOkAtMs": 5000,
+              "consecutiveFailures": 0, "eventsApplied": 12, "omitted": 0, "retentionLosses": 0, "epochResets": 0 },
+  "usageMergeRunning": true,
+  "observer": { "captureEnabled": true, "writeFailures": 0 } }
+```
+
+Owner and unguarded are static: `{"mode":"owner","mirror":null,"usageMergeRunning":null,"observer":null}`.
+
+| Field | Meaning |
+|---|---|
+| `mode: owner` | This process holds the capture guard and captures itself. |
+| `mode: client` | Another process owns capture; this one mirrors its observer. |
+| `mode: unguarded` | The guard could not be taken (`observer.lock` errored, or there is no data root): capture runs without any ownership claim, as before the guard existed. The view says so instead of pretending ownership. |
+| `mirror.status` | `notConnected` nothing exchanged yet; `live` the last poll succeeded (`atMs`); `gap` it succeeded but history was lost (`atMs` and `gapCause`: `retentionLoss`, `epochMismatch` or `futureCursor`); `busy` another client holds the observer's single pipe instance; `unavailable` no observer running; `rejected` peer or handshake refusal; `disconnected` IO failure mid-exchange; `observerError` the observer answered with an error code. |
+| `mirror.endedReason` | Only on the final report: `stopped` or `panicked`. `status` then describes the last poll, not a live link. A mirror thread found dead without its final report (its report callback panicked) reads `panicked`. |
+| `mirror.lastOkAtMs` and counters | `lastOkAtMs` survives failures; the counters are the mirror's (`omitted` events too large for one frame, `retentionLosses`, `epochResets`). |
+| `usageMergeRunning` | Client only: whether the usage merge thread is alive (it ends for good if its sink panics). |
+| `observer` | Client only: the observer's latest `Status` answer, last known while it is unreachable; `null` before the first. `writeFailures` is its database write-failure count (`Memory::write_failures`), `null` for an older observer or one without a database. |
+
+**Events**
+
+| Event | Payload | When |
+|---|---|---|
+| `observer://status` | `ObserverView` | Once at setup, then only when the view changes by value (`status_view::Dedupe`), checked once per mirror poll and once per status fetch. `atMs` and `lastOkAtMs` are not compared (they move on every healthy poll), so they refresh with the next real change or through the command. |
+| `radar://events-reset` | `{ "reason": "observerRestarted" }` | Client mode, when the observer's epoch changed (restart, clear): emitted after the local store was emptied and before the events delivered again, so the UI drops its list. The owner's `clear_events` command is unchanged and emits nothing. |
+
+**Wire change.** `Response::Status` gained optional `write_failures` (serde default, skipped when `None`, like
+`claude_status`); an old frame decodes and an old reader ignores it. `HostFacts` carries it from the headless observer
+(`Memory::write_failures()`, `None` without a database) to `dispatch_with`. The client fetches it with `Query::Status`
+inside the existing usage merge round (every 10 s, only after the usage query was answered), so no new thread exists and
+the stop bound is unchanged; the latest value sits in a poison-safe slot. Every slot in this surface is read and written
+with `unwrap_or_else(PoisonError::into_inner)`.
+
+**Pi live frames have no client-mode source (D7).** `pi-live-event` frames are produced only by the process that owns the
+collector, and the protocol has no frame for them, so a client-mode desktop shows completed events only. This is an
+accepted gap, not a bug; T6c4e5b states it in the live panel.
+
+Publishing is atomic (`status_view::Dedupe::publish`): the view is computed, compared and emitted under the dedupe lock,
+so the mirror thread and the usage merge thread cannot leave the UI on an older view while the dedupe holds the newer
+one. Lock order: dedupe, then the host's slots (every slot read copies out and drops its guard; no slot writer holds a
+guard while publishing, and nothing called from `compute` or `emit` takes the dedupe lock).
+
+Notes for the UI (T6c4e5b), from verification:
+
+- **A2, observer facts have no age.** While the observer is unreachable, `observer` keeps the last known values; read it
+  together with `mirror.status` (a `live` mirror vouches for it, `unavailable`/`busy` does not).
+- **A3, `eventsApplied` emits.** Each change of the counter is a view change, so during activity `observer://status` can
+  fire up to about once per second.
+- **A4, `atMs` is the last-change time.** The event's `atMs`/`lastOkAtMs` are those of the last view that changed, not of
+  the last poll; a UI that shows freshness must call `observer_status` periodically. A mirror hung inside `deliver` still
+  reads `live`, because no report is produced while it hangs.
+
+#### The UI side (T6c4e5b; S1/S4/S10)
+
+A chip in the header bar (`#observer-status`, `ui/app.js` `observerBadge`) shows only in `client` and `unguarded` mode; in
+`owner` mode it is hidden. Its text is a fixed table, the `title` holds the detail, and any word the UI does not know reads
+"Estado desconocido" (raw backend strings never reach the DOM).
+
+| Condition | Text |
+|---|---|
+| `unguarded` | Captura sin propietario |
+| `endedReason` `stopped` / `panicked` (wins over `status`) | Observación detenida / Observación caída |
+| `live` or `gap` with `lastOkAtMs` older than 15 s | Sin confirmar (A4: a hung mirror still reads `live`) |
+| `live` / `gap` / `busy` / `unavailable` | Observador conectado / Historial incompleto / Observador ocupado / Sin observador |
+| `rejected` / `disconnected` / `observerError` / `notConnected` | Conexión rechazada / Conexión perdida / Error del observador / Conectando… |
+
+The title adds, when relevant: the age of the last observation, "Eventos omitidos", "Pérdidas de historial", "Reinicios del
+observador", "Fallos de escritura del observador" (also paints the chip with the warning colour), "Uso del observador sin
+actualizar", and (A2) "Datos del observador posiblemente desactualizados" when observer facts exist but the link is not
+live and recent.
+
+**Launch outcome (T6c5c2).** `launch` says how this window came to its role. In `owner` mode the chip stays hidden unless
+the shared observer could not start or is switched off:
+
+| mode + `launch` | Chip | Title |
+|---|---|---|
+| owner + `fallback` | Captura local (sin observador), warning colour | the shared observer could not start, this window captures alone and observation stops when it closes; plus "Motivo: no se pudo lanzar el proceso" (`spawnFailed`) / "el observador terminó al iniciar" (`exitedEarly`) / "el observador no respondió a tiempo" (`notReady`) / "desconocido" |
+| owner + `disabled` | Captura local, neutral | La observación compartida está desactivada (AGENT_RADAR_OBSERVER=inprocess). |
+| owner + `null` / `launched` / `joined` / unknown | hidden | — |
+| client + `launched` / `joined` | unchanged | adds "Observador iniciado por esta ventana" / "Observador ya en ejecución" |
+| client + `fallback` with `notReady` | unchanged | adds "El observador no respondió al iniciar." |
+
+Unknown outcome or reason words never reach the DOM. "Estado desconocido" remains only for an unknown `mode`.
+
+**Data flow.** `observer_status` is invoked once at start and on `observer://status`; in client mode it is invoked again
+every 10 s (an answer that raced a pushed event is dropped). The age and the 15 s threshold are re-evaluated by the
+500 ms interval (`drawObserver`), without asking the backend. `radar://events-reset` calls the UI's local reset only,
+never `clear_events`. The Pi live panel (`ui/pi-sessions.js`) reads the same command and event and, in client mode,
+says "En modo cliente no hay eventos Pi en vivo; solo se muestran los completados." (D7).
+
+## Same-exe observer entry (T6c5a / D8; S1/S18)
+
+`agent-radar --observer --data-root <absolute root>` runs the headless observer from the packaged executable, with no
+second binary and no installer change. `main.rs` checks the first argument in this order, each branch before any Tauri,
+window, tray or collector start: `--terminal-host` → `--observer` (`agent_radar_lib::OBSERVER_FLAG`) → desktop `run()`.
+The remaining arguments go unconverted (`OsString`) to `observer::cli::main`, the same code as `aether-observer`: same
+parsing, messages (still prefixed `aether-observer:`) and exit codes (0 stopped, 1 runtime, 2 usage, 3 already running).
+Release builds use the Windows GUI subsystem, so the messages are only visible from a debug build or a redirected launch.
+
+`observer::exe_copy::ensure_copy(exe, data_root)` copies the running exe to
+`<data_root>\bin\agent-radar-observer-<hash>.exe` once per build (an existing copy of the right length is never rewritten; a truncated one is replaced through a unique temp file and rename, and a wrong file that cannot be replaced is an error) and returns that
+path, so updates are not blocked by a running observer. `<hash>` is 12 hex digits of FNV-1a over exe size and modified
+time, the same identity as the terminal host's `host_copy_name` minus its protocol version; both must keep agreeing on
+"one copy per build". Cleanup: other `agent-radar-observer-*.exe` files are removed after the copy; a copy still running
+stays locked and is skipped silently. `agent-radar-host-*` copies are never touched. `observer::launch` (below) is what starts it.
+
+## Observer launch module (T6c5b / D5, D8; S1/S4/S18)
+
+`observer::launch::launch(root, spawner, probe, clock, timing) -> Outcome` starts the observer when none runs. It is
+Windows-only; the desktop calls it at startup since T6c5c1 (see "Desktop launches the observer"). Sequence: `Ownership::try_acquire` as a probe, guard dropped at once
+(holding `observer.lock` would make the child exit 3); a held lock means no spawn, only polling; otherwise
+`ProcessSpawner` runs `exe_copy::ensure_copy` and `terminal::win::spawn_detached` with `--observer --data-root <root>`
+(root OsString as spelled, cwd = root, full environment), then the probe is polled every 100 ms up to 10 s. The real probe
+(`pipe_probe`) is one read-only `Query::Status` (500 ms bound) on `cli::label(root)`; a launch can overrun the deadline by
+one probe. A running child is never waited on or killed.
+
+| Outcome | When |
+|---|---|
+| `Running` | we spawned it and the pipe answered |
+| `AlreadyRunning` | lock held before spawning, or our child exited 3 (lost the race), and the pipe answers |
+| `Failed(SpawnFailed)` | copy or process creation failed; the probe is not polled |
+| `Failed(ExitedEarly(code))` | child exited with any code but 3 (0 included) before the pipe answered |
+| `Failed(NotReady)` | deadline passed (also: lock held or exit 3 but no pipe) |
+
+Timing: the readiness deadline starts after the spawner returns, so the total bound is copy time + `DEADLINE` + one `PROBE_TIMEOUT`. The child's handle comes from `spawn_detached_with_handle` (the same `CreateProcessW` call as `spawn_detached`, which now wraps it); exit is detected by a zero-timeout `WaitForSingleObject` and only then `GetExitCodeProcess`, so a child that dies before the first check keeps its code and a real exit code of 259 is reported.
+
+Caller contract (T6c5c): `Running` and `AlreadyRunning` both mean "an observer for this root answers" and must be treated the same. `NotReady` may mean the lock is held by something without a pipe (e.g. an in-process owner): the caller decides through its own `Ownership` attempt.
+
+## Desktop launches the observer (T6c5c1 / D5, D8; S1/S4)
+
+Desktop setup now plans startup with `observer::startup::plan(root, launcher, decide, opt_out)` instead of calling `decide`
+directly. The launcher (`startup::launch_real` = `launch::launch` with `ProcessSpawner`, `pipe_probe`, `SystemClock`,
+`Timing::DEFAULT`) always runs before `decide`; the plan holds no ownership guard while it runs (the launch module probes the
+lock and drops it, or the child would exit 3). Everything after the plan is unchanged: capture starts only for an owner, a
+client starts the mirror and usage mirror, and the exit path never stops the observer (D5).
+
+| Situation | Role (view `mode`) | `launch` in the view | Capture here |
+|---|---|---|---|
+| `AGENT_RADAR_OBSERVER=inprocess` (opt-out), root free | owner | `{outcome: disabled, reason: null}` | yes (guard held) |
+| opt-out, root held by another process | client | `disabled` | no |
+| opt-out, lock error | unguarded | `disabled` | yes, no guard |
+| launcher `Running` (we started the observer) | client | `launched` | no |
+| launcher `AlreadyRunning` (one already answers) | client | `joined` | no |
+| launch failed, root free | owner (fallback) | `{outcome: fallback, reason: spawnFailed \| exitedEarly \| notReady}` | yes (guard held; dies with the desktop) |
+| launch failed, root held but nothing answers | client | `fallback` / `notReady` (the mirror status says it is not connected) | no |
+| launch failed, lock error | unguarded | `fallback` + the reason | yes, no guard |
+| no data root | unguarded | `null` | yes, no guard |
+
+`Running` and `AlreadyRunning` are treated the same (L122). On opt-out the launcher is never called; on a successful launch
+`decide` is never called. The reason words map from `launch::Reason`: `SpawnFailed` → `spawnFailed`, `ExitedEarly(_)` →
+`exitedEarly` (the exit code is dropped), `NotReady` → `notReady`. A fallback owner is mode `owner` plus `launch`; there is no new
+mode word. `ObserverView` gains `launch: null | { outcome, reason }` (fixed words, always present, `null` when absent). `launch` is constant for the whole run (decided once at setup), so it never
+causes a status transition by itself; it is part of the deduplicated view. `launched` means this desktop's launch saw an observer answer; another client may have won the start race (L122 A3). The visible UI warning for the fallback is T6c5c2.
+
+**Blocking bound.** Setup blocks while the launcher runs: typically ~250 ms; on failure at most the exe copy time + 10 s
+(`launch::DEADLINE`) + one 0.5 s probe (`launch::PROBE_TIMEOUT`). In that worst case the window appears late.
+
+**Env var.** `AGENT_RADAR_OBSERVER=inprocess` (exact value, read once at setup) restores today's behavior: no launch, the desktop
+captures in-process if the root is free. Any other value or none launches. Intended for development (running in-process without an observer copy). Non-Windows builds have no launcher and always behave as the opt-out (`startup::plan_in_process`).
+
+## Explicit "Detener observador" (T6c5d; S4/S10 groundwork, D8 q4)
+
+Closing the desktop never stops the shared observer (D5); the only way to stop it is this
+explicit, audited action.
+
+- **One sender.** `observer::control::stop(label, timeout)` is the only code in the product that
+  sends `Request::Stop`. The mirror transport has no stop path (`Query` is Status/Usage only);
+  a source-level test fails if `Request::Stop` appears outside `control.rs`, `api.rs`
+  (definition/dispatch) and `server.rs` (handling), tests aside. It uses the mirror's
+  authenticated path (`PipeStream::connect` + `Session::connect` with the peer-user check) under
+  the same total-deadline idea (at most about 3x the timeout). `Stopping` is success.
+- **Fixed words, never OS text:** `unavailable` (no observer), `busy` (instance held),
+  `rejected` (peer/handshake refused, squatter), `broken` (IO failure, hang-up),
+  `unexpected` (any answer but `Stopping`).
+- **Command `observer_stop`** (async, blocking work in `spawn_blocking`, 2 s timeout): only in
+  `client` mode. In owner/unguarded mode it returns `not_client` and does nothing (no connection,
+  no audit row): there the capture is the window itself. The label is `cli::label` of the same
+  data root. On success it publishes the observer status; the mirror reports `unavailable` on
+  its next poll (nothing is faked).
+- **Audit** (existing `Memory::audit_insert`/`audit_update_status`, unchanged): fail closed like
+  other supervised actions, so without an audit log nothing is stopped (`audit_unavailable`).
+  One row per attempt, written `pending` before the stop and then updated:
+  `action_kind = "observer_stop"`, `target_session = NULL`, `payload = "{}"`,
+  `approved_by_user = 1`, `execution_status = "ok"` or `"failed:<word>"`.
+- **UI:** a "Detener observador" button next to the observer chip, shown only for a client whose
+  mirror is `live` or `gap`. It asks "¿Detener el observador compartido? La observación se
+  detendrá para todas las ventanas hasta que vuelvas a abrir la app." (Detener / Conservar), then
+  invokes `observer_stop`. Result: "Observador detenido", or "No se pudo detener el observador
+  (<motivo>)" with a fixed Spanish reason per word (unknown words read "error desconocido";
+  raw strings are never shown). The result stays 8 s.
+- **Approval and meaning of `ok`.** `approved_by_user = 1` is asserted by the caller after the UI
+  confirm, as other commands do; the backend cannot see the dialog. `ok` means the observer
+  acknowledged `Stop` (`Stopping`), not that it has already exited: the control can reappear
+  until the mirror's next failed poll reports the observer unavailable.
+- **Structural guard.** The source scan tokenizes each file (comments dropped) and catches
+  `Request::Stop` with any spacing, `Request as X` aliases, braced imports and `Request::*` /
+  `api::*` globs followed by a bare `Stop {`; the allowlist is keyed on full paths under `src/`.
+
+## Standalone TUI (T7a; S14/S18, D9)
+
+`aether-tui` is a separate console binary (`src/bin/aether-tui.rs` → `agent_radar_lib::run_tui()`,
+module `src/tui/`). It is not bundled in the installer and has no `windows_subsystem` attribute.
+Dependencies (D9): `ratatui 0.30` (crossterm backend only, default features off) and `crossterm 0.29`;
+`cargo tree -i crossterm` shows a single crossterm shared by both.
+
+**Run:** `cargo run --bin aether-tui` (needs an interactive terminal).
+
+**Today it does only this:** draws one frame, the title `AETHER` and the status line `sin lectura`
+(S13: no data is never an invented bar), redraws on terminal resize, and exits on `q` or `Ctrl+C`.
+There is no observer connection, no AETHER and no data panel yet (T8+). Nothing is printed on stdout
+outside the TUI.
+
+**Keys (S14).** Only key *presses* count (Windows also reports releases). `Ctrl+C` always quits.
+A bare `q` quits only when no input has focus; T7a has no input, so it always quits, and the
+decision is the pure helper `tui::is_quit(key, input_focus)`. The real keyboard state machine is T7b.
+
+**Not a terminal.** If stdin or stdout is not a terminal (pipes, CI) the binary prints
+`aether-tui needs an interactive terminal` on stderr and exits `2` before touching raw mode or the
+alternate screen, so it can never hang a test run. Exit codes: `0` quit, `1` terminal/IO error, `2` no terminal.
+
+**Terminal guard guarantees** (`src/tui/guard.rs`, behind a small `Term` trait tested with a recording fake):
+
+- `Guard::enter` enables raw mode → alternate screen → hidden cursor → mouse capture (T18b; nothing else). A failing step
+  rolls back only what was already enabled, in reverse, and uninstalls the panic hook.
+- Drop restores in reverse (mouse capture off → show cursor → leave alternate screen → raw mode off), on normal quit, error and panic alike; every step is
+  attempted even if one fails, and restoring twice is a no-op.
+- A panic hook is installed before entering: it restores the terminal first and then calls the previous
+  hook, so the panic message prints on the normal screen. On normal exit the previous hook is put back.
+  If the guard is dropped while unwinding, `set_hook` is not allowed, so the (inert, idempotent) hook
+  stays installed; the process is ending anyway.
+- Not covered: a hard kill (`TerminateProcess`, power loss) cannot run any restore code.
+
+### T7a correction round (independent verification)
+
+- **Exit codes:** `0` quit, `1` terminal/IO error **or failed terminal restore**, `2` no interactive terminal.
+  The normal path calls `Guard::restore()` explicitly (`tui::finish`); if it fails, the binary prints
+  `aether-tui could not restore the terminal` on stderr, after the restore attempt, and exits `1`
+  (a failed restore wins over a body error). `Drop` remains the safety net for panics and early returns.
+- **A2, outside the guarantee:** Ctrl+Break, closing the console window, or killing the process end it
+  without running the guard. S14 promises restoration only for `q`, Ctrl+C and panics. A console-control
+  handler is a possible follow-up.
+- **A3:** `run_tui` is exported from the shared lib, so the `staticlib` artifact grows. The desktop
+  executable does not link ratatui.
+- **A5:** the mio `log` feature is now enabled in the desktop build (through crossterm); no behaviour effect.
+
+## Keys and layout (T7b; S10 routing, S13, S14, S15)
+
+Pure logic in `tui/keys.rs` (state machine) and `tui/layout.rs` (rects), wired into the loop in
+`tui.rs`. Still no observer connection, no AETHER and no data: every panel says «sin lectura».
+
+**Key events.** Only `Press` counts; `Release` is ignored. `Repeat` is honored only for Up/Down in
+navigation and in the modal, and for characters, Backspace, Delete, Left and Right while typing
+(holding a key types); a repeated `q`, Enter or Esc never fires twice. Ctrl+C is `Quit` everywhere.
+
+| Context | Key | Action |
+|---|---|---|
+| any | Ctrl+C | `Quit` |
+| navigation | `q` | `Quit` |
+| navigation | `j` / Down, `k` / Up | `Move(Down)` / `Move(Up)` |
+| navigation | Enter | `Select` (on a project header it folds the group, S20) |
+| navigation | Space or Tab | `ToggleGroup`: fold or unfold the project group of the selected line (S20; Tab no longer focuses the input) |
+| navigation | `i` | `FocusInput` |
+| navigation | `:` | `FocusInput` in command mode, input empty |
+| navigation | `m` | `OpenProviderModal` (modal state set; the modal itself is T10) |
+| input | any printable char (`q j k m :`, `ñ`, `é`, Shift+letter → uppercase) | typed, `Redraw` |
+| input | Backspace, Delete, Left, Right, Home, End | edit / move cursor, `Redraw` |
+| input | Enter | `Submit(text)`, or `Command(text)` in command mode (text without `:`) |
+| input | Esc | `LeaveInput` |
+| modal | `j` / Down, `k` / Up | `ModalMove(Down)` / `ModalMove(Up)` |
+| modal | Enter | `ModalChoose` (modal stays open until its owner calls `close_modal`, T10) |
+| modal | Esc or `q` | `ModalClose` (`q` closes the modal, it does not quit) |
+
+**Focus rules (S14).** In input focus no printable character is ever a shortcut: Space is typed, Tab inserts nothing and neither folds a group (S20).
+Alt/Ctrl combinations other than Ctrl+C do nothing and never insert text — except Ctrl+Alt on a
+character in input, which Windows uses to report AltGr (`@` on Spanish layouts) and therefore types.
+Enter on blank text sends nothing. After a send the input is cleared and focus stays in the input.
+A command ends command mode (the next Enter is a plain submit). Esc keeps a plain draft for later;
+`:` parks the draft, starts an empty command and Esc/Enter bring the draft back, dropping the command.
+
+**Layout (S15, S23).** HUD is one row at the top and the input one row at the bottom in every layout.
+Width ≥ 100 (T15b, T17a, S21–S23): a top band (9/20 of the body rows) holds the radar (left) and the `⚡ Cuotas` panel (right, `width * 32 / 100`), with the detail (left, `width * 45 / 100`) and the AETHER panel (right, the rest: 55 %) side by side below it.
+Width < 100: radar, quota band, detail, AETHER stacked, full width; the quota band is 5 rows from 20 body rows (else a fifth of the body, at least 1), the rest is split in three and the
+remainder rows go to the detail (the third panel). The Hilo panel is gone (S22). Below 20 columns or 6 rows one «terminal demasiado pequeño» area
+replaces everything. Rects never overlap or leave the area, for every size (swept 1×1 to 300×100).
+
+**Paste decision.** Bracketed paste is **not** enabled in the guard: crossterm's Windows console
+backend does not support it (enabling it would fail on Windows), so there is nothing to restore and
+the guard's order is unchanged. `State::paste` is implemented and wired for `Event::Paste` (control
+characters, newlines included, stripped; ignored outside input focus and in the modal), and pasted
+text on Windows already arrives as ordinary key events, typed under the same rules.
+
+## Observer client (T8a; S1/S4, decisions D5 and L128)
+
+`aether-tui` is a **client** of the shared observer, like the desktop in client mode. It may launch the
+observer (D5), but it never captures in-process: no ownership guard is kept, no Memory is opened, there
+is no notifier, verification, away log or fan-out, and no local usage producers. Everything it will show
+arrives through the observer's protocol into local `EventStore` / `UsageStore` slots.
+
+**Data root without Tauri (`tui/root.rs`).** Windows: `SHGetKnownFolderPath(FOLDERID_RoamingAppData, 0, null)`
+(raw FFI like `observer/windows_security.rs`; the returned buffer is freed with `CoTaskMemFree`, also on
+failure) joined with the identifier `dev.diegocortes.agentradar`. Why this equals the desktop's
+`app_data_dir()` byte for byte: in Tauri 2.12.5 it is `dirs::data_dir().join(identifier)` unless
+`appDirectoriesOverride` is configured (`tauri-2.12.5/src/path/desktop.rs:251-256` in the cargo registry), and
+on Windows `dirs::data_dir()` is that same known folder. No canonicalization, case folding or trailing
+separator, because the pipe label hashes the exact spelling. The constant is not trusted: one test reads
+`src-tauri/tauri.conf.json` (`include_str!`) and asserts it equals `identifier`; another asserts no key
+containing `override` exists anywhere in the config and no platform config file (`tauri.windows.conf.json`,
+`tauri.conf.json5`, `Tauri.toml`) exists. Limit: a `TAURI_CONFIG` environment merge at desktop build time
+is not visible to these tests. Failure to resolve prints one fixed line and exits 1.
+
+**Launch or join (`tui/observer.rs`).** `start(root, launcher)` calls the launcher **only** and never
+`startup::decide`: the terminal takes no `observer.lock` and creates no folder. Why: after a failed launch a
+slow observer may still be starting; if the terminal held the lock even briefly, that observer would exit with
+code 3 and nobody would capture (measured by the verifier: 98 orphaned observers in 2460 rounds with `decide`).
+Launch field mapping: `Running` → `launched`; `AlreadyRunning` → `joined`; `Failed(SpawnFailed | ExitedEarly | NotReady)`
+→ `fallback` with that actual reason. In every case the terminal is a client: the mirror `Client` and the
+`UsageMirror` keep polling, so an observer that appears later is picked up, and the HUD shows the reason in fixed
+words meanwhile. The mirrors are the desktop's (`start_mirror`, `start_usage_mirror`) over the plain `event_sink` /
+`usage_sink` into local stores; the Claude status and the observer facts go to local slots; the latest mirror
+`Report` is kept. `Session::snapshot()` (events, usage, Claude status, report and an `ObserverView`) is for
+rendering the panels (T8b/T8c); `Session::status()` returns only the `ObserverView` (report, facts, launch) and is
+what the 250 ms HUD tick reads, so a quiet terminal never clones the event store. The ignored stress
+`a_slow_child_is_never_orphaned_by_the_tui` replays the race.
+
+**Launch wait (choice).** The launch blocks (typically ~250 ms; worst case exe copy + 10 s + one 0.5 s probe).
+It runs in the foreground **before** the alternate screen, after the interactive-terminal check (so piped runs
+and CI never launch anything). Only if it exceeds 500 ms, one fixed line goes to stderr:
+`aether-tui: esperando al observador…`. A background thread with a "Conectando…" first frame was rejected (the
+first frame would depend on a race and a second thread would outlive the setup). A fast launch prints nothing.
+
+**Stop.** `shutdown(session, guard, body)` takes the session by value, runs the body, stops the session (joins both
+workers) and only then restores the terminal; `Drop` does the same during a panic unwind. A test with a fake session
+and terminal pins the order stop → restore and that the session is gone when `shutdown` returns. The bound is the
+mirrors' own: one poll or query in flight (≤ 3 × 500 ms) plus one 50 ms slice plus one callback.
+
+**HUD line.** The observer status word, with the fixed words of the desktop badge
+(`observerBadge`, `ui/app.js:2597-2655`), ported over the serialized `ObserverView`; after a failed launch
+` · Motivo: <reason>` is appended. Since T19a it is drawn inside the telemetry bar, beside a status pill (see
+«Celestial Obsidian look»); as plain text it is still `AETHER — <word>` (`HudModel::line`). Panels still say «sin
+lectura» (data rendering is T8b/T8c). The loop wakes every 250 ms and redraws only if the HUD text changed.
+
+| Source | Word |
+|---|---|
+| mirror `live` / `gap` | Observador conectado / Historial incompleto |
+| `busy` / `unavailable` | Observador ocupado / Sin observador |
+| `rejected` / `disconnected` / `observerError` | Conexión rechazada / Conexión perdida / Error del observador |
+| `notConnected` (or no report yet) | Conectando… |
+| live/gap with last success > 15 s ago | Sin confirmar |
+| ended `stopped` / `panicked` | Observación detenida / Observación caída |
+| launch fallback reason `spawnFailed` / `exitedEarly` / `notReady` | no se pudo lanzar el proceso / el observador terminó al iniciar / el observador no respondió a tiempo |
+| owner fallback / disabled / unguarded (desktop-only modes, ported for parity) | Captura local (sin observador) / Captura local / Captura sin propietario |
+| anything else | Estado desconocido |
+
+Unverified: a real launch from the terminal (a valid root binds 127.0.0.1:47821 and captures real sessions) and the
+interactive console; both need the user's manual run.
+
+## HUD from real data (T8b, T17a; S4, S13, S23)
+
+The HUD has **one row** (`layout::HUD_ROWS = 1`, was two until T17a). `tui/hud.rs` holds the model, whose plain text is
+`AETHER — <observer word>` (the T8a mapping), followed by the stale-build warning when the joined observer runs another
+build (S22), and `hud::bar`, which draws it as the telemetry bar (T19a: the warning is bold amber beside the word; the
+terminal clips what does not fit). The word and the warning are byte-identical to before; the usage strip that was row 2 moved to
+the quota panel (next section). One row also frees a line of the body: at the 20×6 minimum the body is 4 rows, one for each of
+four stacked panels, so the 1×1..300×100 sweep still tiles exactly.
+
+`HudModel` still carries the quota panel's data (`HudModel::quota`): the 250 ms tick compares whole models with the one on screen
+and redraws only on change (so the reset countdown refreshes once per minute). `Session::hud()` reads only `status()`, the
+(few-entry) usage store and the Claude slot, never the event store. Tests read a `#[cfg(test)]` `segments` field (one plain
+summary per provider) so the session tests keep a text view of the model.
+
+**Staleness.** The desktop has **no age rule for `PlanUsage`**: `STALE_MS` (`ui/app.js:24`) is for sessions. Its only marker is
+an expired window (`resetsAt <= now`), shown by the quota panel as «reiniciado». Whether the observer still vouches for the data
+is the HUD row (`Sin confirmar`, `Conexión perdida`…); no extra age rule is invented.
+
+**Never shown, and why.** No invented numbers or bars (S13). Codex and Antigravity read «sin lectura» because the terminal runs
+**no local usage producers** (L128) and the observer's `Usage` carries only what it has; OpenCode is not a quota agent.
+**DeepSeek's balance** is the one reading the terminal fetches itself (T20f, S27; see «After the redesign»): the observer's
+`Usage` reply holds plan windows, not money. With no key stored it is not shown at all, as on the desktop.
+
+## Quota panel (T17a; S23, S13)
+
+`⚡ Cuotas` is its own rounded box (`tui/quota.rs`), one block per provider (Claude, Codex, Antigravity, the HUD's order and the
+desktop's `QUOTA_AGENTS`, `ui/app.js:13`) with one battery per window. It mirrors the desktop's `usageRow`
+(`ui/app.js:1278-1305`) and `usageCards` (`:1403-1445`):
+
+| Rule | Desktop | Terminal |
+|---|---|---|
+| Fill | the bar is the **used** percent, clamped 0–100 (`:1280-1286`) | eighth blocks (`▏▎▍▌▋▊▉█`) over a track (a background colour): `(used% × cells × 8 + 50) / 100` eighths of the rounded percent, at least one for any use; up to 16 cells, so 128 steps (T19b, S26) |
+| Number | `Math.round(used)` and `100 − round` «restante» (`:1287`, `:1295`) | «58% restante» (halves up like `Math.round`), the percents right-aligned in one column |
+| Colour | `pct >= 90` red, `>= 70` amber, else the brand hue (`:1282`, `ui/app.css:304-305`) | by what is **left** (S26): emerald above 30 %, amber from 30 % to 10 %, ruby below 10 % (the same 70/90 % used, except that exactly 10 % left is still amber). The fill deepens towards its start; the percent is bold in the same hue. The brand hue stays on the provider's name |
+| Expired window | `resetsAt <= now`: 0 %, «reiniciado» (`:1279-1280`, `:1295`) | empty bar and «reiniciado», no reset text |
+| Reset | `reinicia en <fmtIn>` while in the future (`:1292`, `fmtIn` `:1176-1182`) | `reinicia en 2h 05m`, flush with the panel's right edge; `↻ 2h 05m` when the words do not leave a good bar |
+| Label | `winLabel` / `stripLabel` (`:1262-1275`, `:1449-1452`) | `5h`, `Sem` (10 080 min), `Nd`, `Nm`, else the label; words cleaned like the regexes |
+| No windows | `usageCards` copy (`:1427-1433`) | «sin lectura» (S13) and, for Claude, the reason on the next row: OAuth hint (`claudeOauthHint`, `:1385-1401`, only while waiting) or «Esperando la línea de estado» / «No se informaron límites de cuota» / «Esperando a Claude…» |
+
+A window without a finite percent reads «sin lectura» with no bar; an agent with an empty window list counts as absent. The
+plan name (`PlanUsage::plan`) follows the provider name in a neutral pill when the usage carries one. Every digit comes from a `PlanUsage` field or the
+Claude status (property tests over random inputs); a provider without a reading never gets a bar.
+
+**Layout.** Wide (≥ 100 columns): the top band is split, radar on the left and `⚡ Cuotas` on the right (`width × 32 / 100`: 32 cells at
+100 columns, 38 at 120), so the radar keeps 66 inner cells at 100 columns, above `card::MIN_WIDTH` (40); the detail and AETHER stay
+under it. Stacked (< 100): radar, quota, detail, AETHER top to bottom; the quota band is 5 rows (borders + one compact row per
+provider) from 20 body rows, below that a fifth of the body (at least one row, in which case it shows what fits, Claude first).
+Because the radar shares the stacked height with a fourth panel, at 80×40 it has 9 inner rows (the first project card; further
+projects are a selection away).
+
+**Columns and narrow panels (T19b).** Each battery is exactly one row, never wrapped, and every battery of the panel shares one
+set of columns (`Quota::columns`): label, bar, percent, reset time, so they line up across providers. The bar takes what is
+left, up to 16 cells. The wording gives way to keep a bar of at least 8 cells, in this order: (1) every word,
+`58% restante  reinicia en 2h 05m`; (2) the reset time shortens, `↻ 2h 05m`; (3) «restante» goes; (4) the reset time goes
+(and «restante» comes back while it fits). Under 8 cells the bar shrinks down to 4, then it is dropped (label and percent) and
+at last the text is cut with `…`. Labels are held to 8 cells. When the panel is too short for the full layout (a header and a row per
+window, with a blank row between providers when there is room), each provider becomes one compact row, `✻ Claude 5h ████▎ 58%  Sem █▎ 88%`
+(bars of 10 to 3 cells over their track): the bars shrink first, then whole trailing windows are dropped behind ` …`. An expired
+window reads `—` there (the strip's own symbol, `ui/app.js:1495`).
+
+## Radar, selection and detail (T8c, T16b; S4, S13, S14, S22)
+
+`tui/radar.rs` and `tui/last.rs` are pure models over the events the session mirrored (`Session::mirror`); `tui.rs`
+holds the `Board` that caches them and draws. Without data every panel still says «sin lectura».
+
+**Classification (S13).** One line per `assistant::session_rows` row; nothing is re-derived from the events. A row is
+listed by the callers' own rule (`global_overview`, `assistant.rs:687`): `!ended && now - last_ts <= LIVE_WINDOW_MS` (2 h,
+saturating, boundary inclusive). Ended sessions therefore leave the radar, as they leave the assistant's overview.
+Format: `<agent> · <project> · <state word> · <age>[ · N herramienta(s) abierta(s)]`, the project being the base name
+(`sin proyecto` when unknown), the age `<1 min` / `N min` / `H h MM min`. Sub-agents (`parent`) sit indented under a listed
+parent (2 spaces per level, at most 4); a sub-agent whose parent is not listed is top level, and a parent cycle cannot hide
+a session. Rows are in `session_rows` order (newest first). A panel narrower than the line clips it (no wrap, so one row
+stays one row); the detail panel carries the rest.
+
+| `session_rows` state | Word | Source |
+|---|---|---|
+| `working` | trabajando | `aether.rs:213` (private closure, sentence form), shortened for a column |
+| `running-tool` | ejecutando herramienta | same |
+| `waiting-permission` | esperando permiso | same |
+| `idle` | en reposo | same |
+| `error` | con error | same |
+| `ended` | terminada | new (that closure sends it to «activo»); only reachable in the detail |
+| anything else | estado desconocido | neutral, never echoed |
+
+A property test over 300 random event sequences checks that every listed row's word is the table entry of `session_rows`'
+own state.
+
+**Loss of observation (S4).** `observer::coverage` reads the serialized view like the HUD badge: `Live` only for status
+`live`, no `endedReason`, last success ≤ 15 s (a test proves `Live` ⇔ the badge says «Observador conectado» over 180 views).
+Anything else is `Incomplete`; the radar then shows the fixed header «datos posiblemente incompletos: el observador no está
+en vivo» (also with no rows). The detail panel's `motivo` keeps three things apart: «terminó: fin de sesión observado»
+(a `session.end` was seen), «falló: error observado» (an `error` was seen), and «observación perdida: no se puede confirmar
+si sigue activa» (the mirror is not live and the session merely looked active). A session that was observed ending or failing
+keeps that fact even when the mirror is later lost; its `observación:` line says «no en vivo, datos posiblemente incompletos».
+An idle session reads «turno completado (observado)», a silent one past the window «sin actividad reciente: no se sabe si
+terminó». A closed terminal is never reported as a finished task.
+
+**Selection (S14).** By session id: it survives re-ordering; when the selected id leaves the list the row now at its old
+position (clamped to the last row) is selected; moves are clamped (no wrap); the first row is selected when there was none.
+`Move(Up/Down)` moves; `Select` (Enter) selects nothing new (the thread panel and its pin went away with S22), and the
+detail always follows the selection. Only `Move`/`Select` act, and the key machine emits them in navigation
+focus alone (`j`/`k`/Enter typed in the input are text); the loop also checks `focus == Navigation` and no modal before
+applying them. Tests drive the real key machine through the loop and the selection.
+
+**Detail.** agente, proyecto, modelo (+ esfuerzo; «sin lectura» when not reported), inicio, última actividad (+ age), estado,
+terminada sí/no, herramientas abiertas (count and up to 3 names), observación, motivo (`radar::detail`, text unchanged).
+Below the facts (S22, T16b) comes the agent's **last message**, replacing the old Hilo panel:
+
+```
+── último mensaje · hace 3 min ──        separator, in the agent's brand colour (theme::identity_of)
+Listo: las pruebas pasan.                 the message wrapped to the panel width, plain text
+```
+
+* *Which message (`tui/last.rs`).* The newest `Kind::Message` with non-empty `text` of the **selected row**, scanning the
+  mirrored events backwards and stopping at the first match (the mirror is in arrival order). A radar row is one session
+  id (`assistant::session_rows`, `assistant.rs:632`). Claude sub-agents share their parent's session id and carry
+  `actor`/`actor_id`; they have no row, so the root row keeps only events with no actor and never shows what its
+  sub-agents said. Gentle Shell and Antigravity children have their own session id and row (`hasChildSessions`,
+  `ui/app.js:282`): their row matches by that id alone, and the parent never sees the child's messages. The separator names
+  the actor when the message has one (`── último mensaje · subagent · hace 3 min ──`).
+* *Cost.* No file read, no observer request, no model call: it uses the events the board already holds, only for the
+  selected row and only inside `Board::rebuild` (which runs when the mirror, the selection or the 10 s age bucket changed).
+  A new message is a change of text, so it redraws; a quiet mirror redraws nothing.
+* *Age.* The radar's words (`<1 min`, `N min`, `H h MM min`), from the message's own timestamp.
+* *Fit.* The message is wrapped by display cells (spaces break, longer words split, newlines and blank lines kept). When it
+  does not fit, its **last** lines show (the end of what was said). The facts give way (their tail is cut) so that the
+  separator and up to 3 message rows stay visible in a short panel.
+* *Sanitizing (`last::sanitize`).* Before anything else sees the text: ANSI escape sequences are dropped (CSI `ESC [ …`,
+  string sequences `ESC ] …` ended by BEL or `ESC \`, other `ESC` pairs), then every control character except newline
+  (a tab becomes a space; CR and C1 controls are dropped), then at most 4000 characters are kept, **the end** (the newest
+  words), and surrounding whitespace is trimmed.
+* *Empty states.* No message: `sin mensajes del agente todavía`. A message whose text is absent because capture is off:
+  `el texto no se capturó`. Both are dim. A project header selected keeps the project summary and shows no message.
+* *Text rule.* This is the only place the terminal draws `text`; prompts' text is still never shown, and every other line
+  carries `detail` (never prompt text: `model.rs`).
+
+The radar keeps its S13 classification, text and cards unchanged; `tui/thread.rs` (the S4 thread) was removed with the panel
+and with it the Enter pin on `Selection`.
+
+**AETHER panel (S22, empty until T16c).** The right 55 % of the bottom band is a bordered panel titled `✦ AETHER` that
+reads «sin lectura» like any empty panel. It reads nothing, requests nothing and calls no model.
+
+**Refresh.** `Session::mirror(last)` reads the mirror report's counters (`events_applied`, `epoch_resets`,
+`retention_losses`) as a change token and the coverage from the status view, and clones the event store (≤ 5000 events) only
+when the token differs from the one the board holds; the token is read before the events, so a race repeats a snapshot and
+never skips one. The board rebuilds when the token or coverage moved, a selection key was applied, or the 10 s age bucket
+turned (ages are shown by the minute, so at most 10 s stale), and the loop redraws only if the resulting text changed.
+
+## Read-only provider modal (T8d; S10)
+
+`m` (navigation focus), `/provider` + Enter or the alias `:provider` + Enter (exactly that word; `/provider openai`, `/model …` and the rest wait for
+T10) opens a centred, bordered list inside the body area. One line per engine, in the order of
+`assistant::engine::capabilities` (the fixed table `Assistant::engine_capabilities` also serves, now a `pub(crate)` function
+that the method calls with `Some(deepseek_ready)`; desktop JSON is unchanged and pinned by a test):
+`auto`, `claude`, `openai`, `deepseek`, `agy`.
+
+- Claude and OpenAI show the fixed «Proveedor deshabilitado: aislamiento no verificado.».
+- The terminal builds no providers, so DeepSeek's readiness is unchecked: `auto`, `deepseek` and `agy` read
+  «Disponibilidad no comprobada.». It never says «Sin clave.» because it never looked for a key.
+- The terminal opens no Memory (that could create or migrate the database or race the observer), so the saved selection is
+  unknown: the modal says «Selección actual: no disponible en la terminal» and never prints «(actual)».
+- `j`/`k`/arrows move the cursor (clamped); Enter only shows «Cambiar llega con /provider (T10)» on the bottom border;
+  Esc or `q` closes it; Ctrl+C still quits. Reopening starts at the first row without the footer.
+
+It never changes a setting, calls a provider, reads a key or touches Memory: choosing a provider, `/model`, `/login` and
+`/key` are T10. It is drawn inside the area between the HUD and the input row, so it fits 80×24 and 40×12 (rows are
+clipped with «…», the selection copy wraps).
+
+## Commands and visual identity (T11; S19, S10 updated)
+
+**Command prefix.** `/` is the primary command prefix and `:` a secondary alias. In navigation focus `/` (or `:`) enters
+command mode with input focus and the prefix shown in front of the input. In input focus every character is typed
+literally (S14, so `a/b` is text); the one routing rule is on Enter: a submitted line whose FIRST character is `/`
+(`/provider`) is a command (`Action::Command` without the slash), never a chat message. `hola /provider` and ` /provider`
+stay messages; a bare `/` sends nothing. `/provider` opens the read-only modal exactly like `:provider` and `m`.
+
+**Look (render layer only).** `RadarRow::line()` and `radar::detail()` are unchanged; styles are added
+in `RadarRow::spans`, `panel_rows`, `render_input`, `provider::render` and `tui/theme.rs`.
+
+| Agent key | Icon | Colour |
+|---|---|---|
+| `gentle-shell` | 🌹 | Rgb(255,46,136) |
+| `claude` | ✻ | Rgb(244,140,95) |
+| `agy`, `gemini` | ✦ | Rgb(188,150,255) |
+| `codex`, `openai` | ⬡ | Rgb(66,214,166) |
+| `deepseek` | 🐋 | Rgb(77,107,254) |
+| `opencode` | ⚡ | Rgb(122,166,255) |
+| anything else | 🤖 | Cyan |
+
+- **Agent key.** No second classification: the key is the session's agent (`SessionRow.agent`, the ids of `AGENTS` in
+  ui/app.js:5-11) unless its source is `gentle-shell`, which wins, as in the desktop's `identityHue` (:295) and its
+  «GENTLE AI» label (:1134, :2593). A Gentle Shell session is drawn `🌹 gentle-shell` (the radar *text* still says the
+  agent). The thread's actors wear the colour of the session the thread belongs to.
+- **States.** `● trabajando` emerald, `⚙ ejecutando herramienta` bright cyan, `⏳ esperando permiso` amber, `✕ con error`
+  ruby, `○ en reposo` muted (T19c; the palette is in «Celestial Obsidian look»). The selected row has a bold bright-cyan `❯`
+  and the background Rgb(26,32,54), which in a card runs from the mascot to the card's edge with no cut; nothing uses
+  REVERSED (the provider modal's cursor row uses the same background).
+- **Detail.** Detail labels are muted, values are in the text colour, `agente:` takes the brand colour and `observación:`
+  reads emerald while live and amber when not; the last-message separator is in the brand colour and the message text is
+  plain (S22). The old thread styles (turn headers, Magenta tool names, red `!`) went with the panel.
+- **Blocks.** Every block is `BorderType::Rounded` with the resting border **Rgb(48,54,74)** and a bold title; the panel
+  in use wears a halo (T19a). The provider modal colours each engine's label with its brand (`auto` is neutral, it has
+  none). The input row starts with a mode badge and shows its shortcuts as key caps.
+- **Wide glyphs.** 🌹 🐋 🤖 ⚡ ⏳ are two cells; ✻ ✦ ⬡ ⚙ ● ○ ✕ one. ratatui measures with `unicode-width`, leaves the cell
+  after a wide glyph empty and never splits one at a panel edge, so panels stay aligned; tests check every panel edge at
+  120×40, 80×40 and 40×12. A terminal that draws a text-presentation glyph (✻, ⚙) two cells wide would shift that row by
+  one cell: a terminal font matter the program cannot detect.
+- **No truecolor.** Colours are `Color::Rgb`; crossterm sends 24-bit SGR sequences and does not down-sample. A 16-colour
+  console approximates or ignores them (text stays readable because every colour sits on the word it decorates, only the
+  hues degrade). No detection is added.
+
+### Celestial Obsidian look (T19a–T19e; S26)
+
+Render layer only: the model text (`TreeLine::line`, `radar::detail`, `HudModel::line`, `Picker::row_text` apart from its
+cursor), the S13 classification, the key rules (S14) and the mouse geometry are unchanged. Everything drawn is real data.
+
+| Token (`tui/theme.rs`) | Colour | Used for |
+|---|---|---|
+| `CANVAS` / `SURFACE` | Rgb(10,12,22) / Rgb(14,16,30) | the whole frame / the HUD bar, the input row and the floating window |
+| `BORDER` | Rgb(48,54,74) | a panel at rest |
+| `CYAN` / `FOCUS` | Rgb(100,220,255) / Rgb(188,150,255) | the halo of the radar in navigation, keys, the `❯` cursor / the halo of AETHER while typing and of the modal |
+| `EMERALD` `AMBER` `RUBY` | Rgb(52,211,153) Rgb(251,191,36) Rgb(248,113,113) | live and healthy / waiting and warnings / errors and danger |
+| `LAVENDER` | Rgb(196,167,255) | AETHER: the brand, its mark, its state |
+| `TEXT` / `NEUTRAL` / `MUTED` | Rgb(235,238,250) / Rgb(176,184,210) / Rgb(115,125,155) | text / quiet labels and resting titles / secondary text |
+| `SELECTED_BG` / `USER_BG` | Rgb(26,32,54) / Rgb(22,28,52) | the selected row / the user's block in the chat |
+
+- **Contrast (measured, `theme/tests.rs`).** WCAG 2.x ratios. `TEXT` and `NEUTRAL` are AAA (≥ 7:1) on every background.
+  Emerald, amber, cyan and lavender are AAA on the canvas, the bars, the night sky and the selected row. Ruby is AAA on
+  the canvas (7.05:1) and AA elsewhere. `MUTED` is the grey S26 names: about 4.8:1 on the canvas, AA and **not AAA**, so
+  it is used for secondary text on the plain backgrounds only and the selected row draws its secondary text in `NEUTRAL`.
+  Pills are AA at least, mode badges AAA. Brand hues are the desktop's (S19) and are not part of this measure (DeepSeek's
+  blue is about 4.5:1).
+- **Halo (T19a).** The radar wears the cyan halo while the keys move in it (navigation); AETHER the lavender one while it
+  takes the text (input focus). Under the provider modal every panel rests and the modal has the halo.
+- **Telemetry bar (T19a).** ` ✦ AETHER │ ● LIVE Observador conectado │ ● 3 activos ○ 2 en reposo … v0.1.0`: the brand, a
+  status pill, the observer's own word, the stale-build hint in bold amber, the radar counters (the sum of the project
+  headers) and this build's version at the right edge. The pill comes from the word's fixed head only: `● LIVE` for
+  «Observador conectado», `◐ PARCIAL` / `◐ OCUPADO`, `◌ CONECTANDO`, `◆ LOCAL`, `✕ OFFLINE` for the lost or stopped
+  states, `◇ ESTADO` for any word outside the tables and `○ SIN SEÑAL` with no observer connection, so nothing unknown is
+  ever painted as live. No latency is measured anywhere, so none is shown. What does not fit goes version first, then the
+  counters.
+- **Input row (T19a).** A mode badge: `NORMAL` (cyan), `INPUT` (lavender), `CMD` (amber; command mode or a line that
+  starts with `/`), `PROVEEDOR` (the modal). Then the shortcuts as key caps (`/` comando, `i` escribir, `m` proveedor,
+  `j k` mover, `Tab` plegar, `q` salir) or the prompt: `❯ ` while typing, the command prefix in command mode. An empty
+  input with focus shows a muted hint that typing replaces.
+- **Quota batteries (T19b).** See «Quota panel».
+- **Radar (T19c).** Sub-agents hang under their parent's icon with `├─`, and `└─` for the last one of that parent. The
+  project's active count is emerald; connectors, separators and ages are muted.
+- **AETHER chat (T19d).** The user's turn is a block with `❯ tú` and the words under the name. An answer starts with a bold
+  lavender `✧` and its body is indented to it. S26's brief names a `✧ AETHER` label per answer; the name stays in the
+  panel title alone because S25 asked that it never appear twice. The usual Markdown of an answer is drawn, not shown
+  raw: a fenced block is a darker slot behind a bar, with its language on the first row and its lines never re-flowed;
+  `#` headings are bold lavender; `-`, `*`, `+` items get a `•` and a hanging indent; `**bold**` and `` `code` `` are
+  styled inline, and a lone mark is left as text. A tool is a pill and its outcome, `⚙ git diff · OK` or `· ERROR` (the
+  event carries no duration, so none is shown). A confirmation is a banner behind a `▌` bar: amber for an ordinary one,
+  ruby between two hazard rules for a dangerous one, with the exact phrase as a badge. The state is a pill beside the
+  figure (neutral at rest, lavender while a turn runs, amber while a question waits), the footer keys are caps, and a
+  thumb in the right margin shows where the view is when the conversation does not fit.
+- **Provider modal (T19e).** A floating window: the backdrop keeps its text and loses most of its colour, the window casts
+  a shadow to the right and below, wears the lavender halo and sits on the surface colour; the cursor row has a bright
+  `❯` and the active background across the whole row. Outside the window only colours change, never a symbol.
+- **Preview.** `AETHER_TUI_PREVIEW=<file.html> cargo test --lib tui::preview -- --ignored` writes sample scenes of the
+  whole terminal as an HTML page (`tui/preview.rs`; sample data, not readings), to judge the look in a browser.
+- **Without truecolor.** Pills, key caps and bar tracks are background colours: a console that ignores 24-bit colour
+  loses them (the words stay). A real console run is still the user's.
+
+### After the redesign (T20a–T20g; S27)
+
+- **Claude's icon (T20a).** `✻` (U+273B) replaced `✳` (U+2733): the latter has an emoji form that Windows Terminal draws
+  as a green tile whatever colour is asked. U+273B has none and wears the brand's terracotta.
+- **The chat opens empty (T20b).** `Panel::new` starts with an empty log: the turns of earlier sessions are not drawn
+  again. Nothing is deleted: they stay in the `tui` conversation and the engine still hands the recent ones to the model
+  as context (`aether.rs`, `recent_turns`). An empty chat shows one quiet line, `✧ sesión nueva · pulsa i y pregunta por
+  tus agentes`, which goes with the first message.
+- **Chat layout (T20c).** While the input writes to AETHER (input focus, not command mode) `layout::layout_for(area,
+  true)` is on screen. Wide (≥ 100 columns): AETHER is a column of the whole body height on the right, 58 % of the width
+  (about twice the cells of its everyday panel at 120×40), and the radar, the quota panel and the detail stack in the
+  left column, a third of the rows each; the radar keeps `card::MIN_WIDTH` inner cells from 100 columns, so its cards
+  are still drawn. Stacked: AETHER takes half of what the quota band leaves. Esc (navigation) brings the everyday layout
+  back. The mouse is hit-tested through the same function, so a click lands on what the frame showed.
+- **Rested sub-agents leave the radar (T20d).** A row with a listed parent whose state is `idle` and whose last event is
+  older than `radar::SUBAGENT_REST_MS` (10 minutes; the request says «bastante inactivo» and gives no number) is not
+  listed, once every sub-agent under it has left too, so no row loses its parent. Working, a tool open, waiting for a
+  permission and an error all keep it, and any new event brings it back. Root sessions never leave this way. It is the
+  radar's own view: `session_rows` is untouched and AETHER still sees every session. The desktop has no timed rule (its
+  «Quitar» is manual and persisted); Claude's actor sub-agents have no row in either.
+- **Files in the detail (T20e).** One row above the last-message separator, `archivos: quota.rs, theme.rs +3`: the files
+  the selected session modified, newest first, each once, as base names (with the folder when two share a name), the
+  newest that fit the panel and a count of the rest. `last::files` reads them from the events the board already holds
+  (no file read, no request): an event of a file-writing tool (`assistant::classify_file_tool`) whose `detail` is a path
+  (`assistant::split_detail_path`), not marked as failed; the events of the session's Claude sub-agents count too. What
+  each adapter reports decides what can be shown: Claude and Gentle Shell give the path of every edit, Codex the first
+  file of an `apply_patch`, Antigravity the file it asked to write, OpenCode none; with text capture off no adapter
+  gives a path, and the row is then absent rather than guessed.
+- **What is left in DeepSeek (T20f).** The quota panel lists DeepSeek after the quota providers with one row,
+  `Saldo $12.34`, in the desktop's words (`ui/app.js` `money`, `balanceText`, `WHY`): dollars with two decimals (four
+  under a cent), another currency after its amount, «sin saldo» when the account has nothing available, and one of the
+  fixed reasons when the reading failed («clave rechazada», «sin conexión», «demasiadas consultas», «credenciales no
+  disponibles», «respuesta inesperada»). It is money, not a share of a window: a number and never a bar. With no key
+  stored, or before the first reading, DeepSeek is not listed. An answer that is not a finite amount with a currency
+  code of capital letters is «respuesta inesperada» and nothing of it is printed.
+  - *Where it comes from.* `tui/balance.rs`: the real session (`observer::start_real`, never the `start` the tests use)
+    owns a reader thread that calls `deepseek_balance::Service::report`, the service the desktop uses, behind
+    `offline::guarded_balance`: at start and every 60 s, the service reusing a good answer for two minutes. The key
+    stays in the Windows credential store, travels only in the `Authorization` header of one `GET /user/balance` to
+    `api.deepseek.com` (no redirects), and never reaches the terminal's code, its screen or a log. `AETHER_OFFLINE=1`
+    reads no key and makes no request.
+  - *Why the terminal and not the observer.* The observer's `Usage` reply would need a new field and both the desktop
+    and the terminal a new sink; the terminal process already holds this service for AETHER's own DeepSeek turns. This
+    is the one exception to «no local usage producers» (L128).
+  - *Stop.* The reader is dropped when the session stops and is never joined: it ends at once, or when a request in
+    flight returns (10 s at most), and writes to neither the terminal nor a file.
+  - *Short bands.* With DeepSeek listed, when a band cannot hold one row per provider the «sin lectura» rows give way first, from the
+    last, so a provider with a reading (DeepSeek included) is not the one cut.
+- **AETHER reads what the agents do (T20g).** Checked through the terminal's own assembly
+  (`tui/assistant/tests.rs`): the sessions the terminal mirrors are in the world of every prompt; `agent_status` and
+  `last_failure` read the digest rows the headless observer's feed writes into the shared database (the command, how it
+  ended, its errors, the files modified); `session_list` and `session_read` read the agents' transcripts from disk.
+  Known limits of the terminal, by design: `terminal_tail` and the actions on agents (message, stop, start) are refused
+  because no Radar terminal is wired; `verification_status` only has the receipts the desktop wrote; the digest's
+  coverage is reported as unknown because the feed's coverage snapshot lives in the observer process; and the digest
+  is empty for the first 30 s after the observer starts.
+
+**Mascot in the radar cards (T12b → T15b; S20, S21).** The mascot no longer lives in the Detalle panel: each expanded project in the
+radar is a rounded card (`tui/card.rs`) with the 12×8 sprite of its orchestrator as 12 columns × 4 text rows beside its header and
+sessions; collapsed projects stay one line, and an inner radar width under 40 keeps the plain tree. The detail shows only the
+unchanged `radar::detail()` text. The model text never carries the sprite. Sub-agents in the thread keep only their emoji.
+
+- **Source and mapping.** The sprites are `SPRITES` of ui/aether-render.js:250-257 (claude, codex, agy, deepseek, opencode
+  and the Gentle Shell `rose`), ported cell for cell as constants. The choice is the desktop's `spriteOf(agent, source)`
+  (:259): source `gentle-shell` → rose; else the agent's sprite (`openai` is codex, `gemini` is agy); an unknown agent
+  wears the `claude` sprite. The desktop already has the rose, so there is no TUI-only sprite.
+- **Colours.** As `drawSprite` (:273): `#` = the identity colour, `a` = `shade(colour, 0.55)`, `m` = `shade(colour, -0.5)`,
+  `e` = `#14181e`. The identity colour is the S19 brand colour of the session (`theme::identity_of`); the unknown agent's
+  Cyan is used as Rgb(0,255,255) so it can be shaded. The rose keeps the desktop's fixed `ROSE` palette (:258:
+  `r #c2185b`, `p #ff1f7a`, `c #880e4f`, `g #3f9d5a`, `s #2e7d46`), not the S19 rose Rgb(255,46,136). Only the base pose is
+  drawn (the app's idle/failed/finished poses are animation states).
+- **Half blocks.** Two pixel rows per text row: `▀` with fg = top pixel and bg = bottom pixel. Transparent pixels: top
+  transparent + bottom opaque → `▄` (fg = bottom, default background); top opaque + bottom transparent → `▀` with the
+  foreground only; both transparent → a space with the default style.
+- **Fit.** The sprite is drawn only when the panel is at least 12 columns wide and has at least 5 rows (4 + one text row);
+  otherwise the text comes first and nothing else changes. With a project header selected there is no sprite: the panel
+  shows the project summary only (a project has no orchestrator). Stacked terminals under about 24 rows therefore show
+  text only (the Detalle panel is then too short).
+- **Anti-drift.** `tui/sprite/tests.rs` reads ui/aether-render.js with `include_str!`, parses the `SPRITES` literal and
+  fails when any entry differs from the Rust constants (or when the desktop adds one the TUI does not port); the `ROSE`
+  palette, the eye colour and the shading factors are pinned the same way.
+
+## What the TUI shows today (T8e)
+
+Everything on screen comes from the observer's protocol (the terminal captures nothing, opens no Memory and runs no
+local usage producers); what is absent reads «sin lectura».
+
+| Area | Shows | Source |
+|---|---|---|
+| HUD (one row) | `AETHER — <observer word>` (Observador conectado, Conexión perdida, …) | mirror status, same words as the desktop badge |
+| ⚡ Cuotas | one box, one battery per window («58% restante», reset countdown) for Claude, Codex, Antigravity; «sin lectura» when absent (T17a) | observer usage store (no local producers) |
+| Radar | live sessions grouped under their project (collapsible tree, S20), each with its state word, sub-agents under their parent, «datos posiblemente incompletos…» when the mirror is not live | `assistant::session_rows` over mirrored events |
+| Detalle | agent, project, model, times, state, open tools, observation and reason, then the last message of the selected agent or sub-agent (S22) | mirrored events |
+| ✦ AETHER | an empty bordered panel, «sin lectura» (T16c fills it) | nothing |
+| Modal (`m`, `/provider`) | engines and fixed availability words, read-only | `assistant::engine::capabilities` |
+
+The input row hints at keys only (`/ comando · i escribir · m proveedor · q salir`, the four keys in Cyan); the modal's Enter shows how to change provider later and changes nothing.
+
+**Covered by tests.** `tui::e2e` runs a real `observer::server::serve` on a temporary root with a seeded event store
+(two sessions, a sub-agent, one error) and Claude usage, joins it through a real `Session` (launcher answering
+`AlreadyRunning`), and checks the whole screen at 120×40 and 80×40, then the honest «Conexión perdida» state after the
+server stops, then that the session stops before the terminal is restored.
+
+**Still to come.** T9: chat with the assistant in the input row. T10: `/provider <x>`, `/model`, `/login`, `/key` and
+the actual choice in the modal.
+
+**Manual checks still pending (not automated).** A real console (Windows Terminal and PowerShell): resize across 100
+columns, typing `q`, `ñ`, `:` and `/` in the input, the look of the panels (colours, rounded borders, wide icons). A real launch of the observer from a built
+`aether-tui` against the user's actual data root, including the slow-launch notice.
+
+## Helper dispatch (T8f; S1/S18)
+
+The TUI launches the observer (and, from T9, the terminal host) by copying its own executable, which inside the TUI is
+`aether-tui.exe`. Both `aether-tui` and `agent-radar` therefore call the one shared `agent_radar_lib::dispatch_helper(argv)`
+first, before any UI or terminal work: argv[1] `--terminal-host` runs the terminal host, argv[1] `--observer-stop` runs the stop
+helper (see "Build identity and the stop helper"), argv[1] `--observer` runs
+`run_observer(argv[2..])` (arguments unconverted), anything else returns `None` and the normal entry runs (TUI or desktop).
+The observer copy of `aether-tui.exe` gets its own hash in its name and keeps running after the TUI is rebuilt, so a joined
+observer can be an older build: both copies speak the same wire protocol, which is why the join succeeds, but they may not
+capture the same things (an observer started before the usage pollers existed shows no quotas). The build identity below
+makes that visible. Stale-copy cleanup skips running copies. `aether-tui` with no flag and no terminal still exits 2.
+
+## AETHER inside the TUI: assembly (T9b; D10; S6, S7, S11, S12)
+
+The TUI runs its own instance of the desktop's engine, in its own process: `aether.rs` with `world.rs` and `quota.rs`,
+built without Tauri by `observer::backend::Backend::new` (`src/tui/assistant.rs`). It shares the database, the audit
+log and the settings (autonomy, engine choice) with the desktop. It does not share the conversation.
+There is no panel yet (T9c) and no terminal wiring yet (T9a).
+
+**One engine, one prompt (S12).** Nothing in RULES, the prompts, the world, the quota text or the tools changed. Every
+message enters through `Aether::say`, so provider selection, the one-step fallback and the sticky engine inside a
+turn (S6/S7) are the desktop's code, unchanged. A test builds the prompt for the same world and history through a
+desktop-bound and a `tui`-bound instance and asserts the two strings are byte-identical.
+
+**Separate conversation.** `Aether::bind_conversation(key)` chooses where turns are stored. Unset (the desktop) it is
+`aether_turns`, with its SQL untouched. The TUI binds `tui`, stored in a new table `aether_conversation_turns`
+(`conversation, id, ts, role, text` plus an index), created with `CREATE TABLE IF NOT EXISTS` when any build opens the
+database. `aether_turns` is not altered, so an older desktop build never sees TUI turns and a database opened by the
+TUI keeps every existing row (tested with a checksum of the rows before and after). `forget` in the TUI deletes only
+the `tui` rows (no `VACUUM`: `secure_delete` is on and a full rewrite of a shared file is not worth it). Writes are two
+single statements, as for the desktop; there is no read-then-write inside a deferred transaction. Each
+conversation keeps its latest 500 lines. The desktop's full wipe (`Memory::clear`, «Memoria local borrada.») now
+also deletes every conversation, so the TUI text does not survive it. An older desktop build's wipe cannot know the new
+table and leaves those rows in a database this build has touched; that is unavoidable. The per-conversation `forget`
+stays separate (D10): the desktop's forgets only the desktop conversation, the TUI's only the TUI one.
+Turn writes ignore their error exactly as the desktop always did: under extreme contention on the shared file ("database
+is locked" past the 2 s busy timeout) a turn can be lost. That is pre-existing behaviour, not introduced here.
+
+**The database must already exist.** `Memory::open` would create it, and the terminal never does: if `memory.db` is
+not a file under the data root, the chat is unavailable with the fixed text «Chat no disponible: la base de datos de
+Aether todavía no existe. Ábrela una vez con la aplicación de escritorio.» No file or folder is created and no provider
+is built. If the file exists but cannot be opened, the reason is «Chat no disponible: no se pudo abrir la base de datos
+de Aether.» Opening an existing database does add the conversation table (one additive statement).
+
+**What is assembled.** The TUI's local `EventStore` (mirrored from the observer), `AgyProvider::detect()` as the
+primary, `OpenCodeProvider::from_env()` as the fallback (off unless the environment asks), `Limits::from_env()`, and
+the DeepSeek key read through `deepseek_balance::Service::system().stored_key()` on each request: the same path as the
+desktop, never read at assembly, never copied or logged (tests inject a fake reader). The quota section is
+`aether::quota::brief` with the TUI's mirrored usage and Claude status and an empty OpenCode report, so what this client
+does not have reads «sin datos», never zero. `AetherEvent`s go to a channel (`Chat::events`) that 9c will render; Jarvis
+notes are ignored (Jarvis is not started here); the coverage feed is `None`.
+
+**What it can and cannot do today.** It can answer from what the TUI mirrors, run the read-only lookups, keep its own
+history and use the shared settings. It cannot act on terminals: `wire_terminal` is not called until 9a, so every action
+the model asks for is refused with the existing «no hay conexión con las terminales de Radar».
+
+**Per-process limits (shared with a desktop running at the same time).** These are not in the database and are not shared:
+- the stop flag and epoch ("parar todo" also sets `enabled = false` in the shared database, which blocks new autonomous
+  actions in both processes; a turn already running in the other process finishes its current step);
+- pending confirmations (in memory, 60 s, any other text cancels them), so a confirmation asked in one process cannot be
+  answered in the other;
+- DeepSeek spend: `SpendLog` is an in-memory list, so the figure restarts at zero with each process and the two
+  processes do not add up;
+- the monitor: built without a ticker and never fed, so this instance's world lists no alerts (the timer rules never
+  run and no event reaches it), and Jarvis state;
+- the quota is partial: only the reports this client mirrors.
+
+The audit log is shared and ordered by each process's clock.
+
+## Dual identity and project tree (T12a; S20 items 1, 2 and 4)
+
+`tui/tree.rs` (new, pure) regroups the radar rows under their project; `tui.rs` draws its lines in the Radar panel.
+`RadarRow::line()` is untouched (the S19 `RadarRow::spans` stays as a test-only reference); the tree has its own text
+(`TreeLine::line()`) and styled form (`TreeLine::spans(selected)`). The classification is still `assistant::session_rows`
+(S13): the tree never reads an event, it counts the rows' own `state`.
+
+```text
+▼ agent-radar (2 activos · 1 en reposo)
+> 🌹 gentle-shell · [✻ claude-opus-5-5] · ● trabajando · 5 min
+    └ ✻ subagente · ● trabajando · 18 min
+▶ hackamine2026 (1 activo)
+```
+
+**Dual identity (S20 item 1).** A session whose source is `gentle-shell` is drawn `🌹 gentle-shell` (rose, bold) followed by
+`[<provider icon> <model>]` in the provider's S19 brand colour (bold), e.g. `[✻ claude-opus-5-5]`, `[⬡ gpt-5.5]`,
+`[✦ gemini-3-pro]`, `[🐋 deepseek-v4]`. Where the data comes from: a Gentle Shell (Pi) session's `SessionRow.agent` is already
+the provider family (`pi_session::agent_for_provider` / `agent_for_model`, pi_session.rs:24-60, resolved at :184-200: openai/openai-codex → codex,
+anthropic/claude-bridge → claude, google/gemini → agy, deepseek → deepseek) and `SessionRow.model` is the model the events
+reported (assistant.rs:649). The desktop names the model of a Gentle Shell card from its last group that has one (`aetherSessions`,
+ui/app.js:2384) but shortens it with `shortModel` (:286, drops `claude-`); S20 shows the full name, so it is not shortened.
+Unknown model → provider only (`[✻ claude]`); unknown provider → the S19 robot (`[🤖 <model>]`, or `[🤖 <agent>]`, or `[🤖 desconocido]`
+with neither). Any other session keeps its single S19 identity (`✻ claude`). A sub-agent line is `└ <its provider's icon> subagente`.
+`theme::provider_tag(agent, model)` builds the tag.
+
+**Project tree (S20 item 2).**
+
+- *Counters.* «activos» = every listed session whose `session_rows` state is not `idle` (`working`, `running-tool`,
+  `waiting-permission`, `error`); «en reposo» = `idle`; sub-agents count; `ended` never reaches the radar. A zero part is
+  omitted, Spanish singular/plural: `(1 activo)`, `(2 activos · 1 en reposo)`, `(3 en reposo)`. A folded group still counts what it hides.
+- *Groups.* By project path; a sub-agent stays under its parent. Sessions with no project: the fixed group «sin proyecto».
+  Order: most recent activity first (smallest age in the group); inside a group, the radar's order. `▼` expanded, `▶` folded.
+- *Keys.* Space or Tab in navigation → `Action::ToggleGroup`: folds/unfolds the group of the selected line (header or
+  session) and leaves the selection on the header (a hidden session cannot stay selected). Enter on a header does the same;
+  Enter on a session pins the thread as before. In input focus Space is typed and Tab ignored (S14, unchanged); `i` (or `/`, `:`) enters the input.
+  `j`/`k` walk the visible lines, headers included, clamped.
+- *Selection.* By id: a session's id or the header id `header_id(project)` (the project key behind a private control-character
+  prefix, so it cannot equal a session id). It survives refreshes and folds; the first selection is the first *session*;
+  a vanished id falls to the line now at its position.
+- *Detail and thread.* They follow the selected session. With a header selected the detail shows the fixed project
+  summary (`proyecto:`, `sesiones:`, `activos:`/`en reposo:` when non-zero, «selecciona una sesión para ver su detalle») and the thread
+  keeps the pinned session, or else the last session the selection stood on.
+- *Ages* keep the radar's «N min» words (`5 min`, `1 h 05 min`).
+
+## Build identity and the stop helper (T16a; S22)
+
+**Problem.** The TUI joins whatever observer answers. An observer started by an older build keeps running its old code
+(for example offline, with no usage pollers), so the HUD said «Observador conectado» with no quotas.
+
+**Build id.** `observer::build_id::BUILD_ID` is 16 lowercase hex digits: `build.rs` hashes (FNV-1a) the relative path and
+bytes of every file under `src/`, sorted by path, and exports it as `AETHER_BUILD_ID` (`rerun-if-changed=src`). Cargo runs
+the build script once per package, so `agent-radar` and `aether-tui` from one cargo build embed the same id, and any
+source change gives a new one. The algorithm lives in `observer/build_id/digest.rs`, included by `build.rs` by path and
+recomputed by a test, so the two cannot drift.
+
+**Wire.** `Response::Status` gains an optional `build` (the serving binary's `BUILD_ID`), skipped when `None` and
+defaulting to `None` when absent, so older peers keep parsing and an older observer simply lacks it. The usage mirror
+carries it into `ObserverFacts.build`; it is not part of the view the desktop reads.
+
+**HUD.** When facts exist and the observer's build is missing or differs from the TUI's own, row 1 is the usual
+`AETHER — <word>` followed by ` · observador de otra versión · reinícialo con: aether-tui --observer-stop`. Without
+facts (no observer reached yet) or with equal builds, the rows are byte-identical to before.
+
+**Stop helper.** `aether-tui --observer-stop [--data-root <absolute path>]` (also `agent-radar --observer-stop`) goes through
+`observer::control::run` and `control::stop`, the same audited path as the desktop's «Detener observador» (client mode,
+one `observer_stop` audit row: `pending`, then `ok` or `failed:<word>`). The audit log is the root's own database, opened
+only if it exists; a root without one stops nothing. Output and exit code:
+
+| Result | Exit | Line |
+|---|---|---|
+| stopped | 0 | `observador detenido` (stdout) |
+| no observer for that root | 1 | `aether-tui: no hay un observador en ejecución para esta carpeta de datos` |
+| no database to audit into | 1 | `aether-tui: no se pudo auditar la detención; no se detuvo nada` |
+| busy, rejected, broken, unexpected | 1 | `aether-tui: no se pudo detener el observador (<word>)` |
+| bad arguments | 2 | `aether-tui: usage: aether-tui --observer-stop [--data-root <absolute path>]` |
+
+Omitting `--data-root` stops the observer of the TUI's data root (`tui::observer_stop` → `tui/root.rs`, the desktop's
+folder), the one the TUI joins.
+
+## AETHER panel: universe and chat (T16c; S22 "Ver y escribir", S12, S14)
+
+The right-hand panel (`✦ AETHER`) is AETHER's own view: a night sky, a pixel figure and the whole conversation. Code:
+`tui/universe.rs` (sky, figure, placement), `tui/chat.rs` (conversation log and rendering), `tui/chat/panel.rs` (engine,
+events, the turn thread). Every message still enters through `Aether::say` (S12); the panel adds no prompt.
+
+**Universe.** `Rgb(12,14,32)` on every cell of the panel's inside; stars are a pure function of the cell offset (about
+3.5 % of cells, `·` mostly, some `⋆`, few `✦`, in dim lavender, cyan or pink, plus about 0.3 % bright `✦` hearts with four
+dim `·` arms): static, no timer, no extra redraw; every cell keeps the night background so text stays readable (T17b, S23).
+The figure (`tui/universe/figure.rs`) is a TUI design: the `SPRITES` of `ui/aether-render.js` hold only the agents and the
+rose, so there is nothing to pin. Large: 24×16 pixels as 24 columns × 8 rows of half blocks, a planet lit from the upper
+left in five lavender tones (`#bc96ff` body, light, mid shadow, shadow, bright core), a two-tone glow halo, a ring tilted up
+to the right (back arc behind the body, front arc over it) and three satellite sparkles (plus two dim specks). Small (fallback): the 12×8-pixel
+ringed planet as 12 × 4. Transparent pixels show the night colour. It sits top right (one column from the border), drawn by
+`universe::paint` after the sky; the state and a note are on its left and the conversation starts below it:
+
+| panel inside (width × height) | figure | header rows | conversation |
+|---|---|---|---|
+| ≥ 53 × ≥ 14 | large 24×8 | 8 (≥ 28 columns wide) | ≥ 6 rows |
+| ≥ 30 × ≥ 8 | small 12×4 | 4 (≥ 17 columns wide) | ≥ 4 rows |
+| smaller | none | 1 | the rest |
+
+**Conversation.** Loaded once from `Aether::history()` (conversation `tui`, last 50 turns), then appended from the
+`AetherEvent`s drained on each loop tick and after each key (`try_recv`, at most 64 per poll). The log keeps the last 500
+entries. Rendering (T18a, S25): the name AETHER appears once, in the block title; the panel inside shows the state
+(`reposo`, `pensando…`) top-left beside the figure (a note, e.g. a refusal, under it in yellow) and one dim hint line at
+the bottom right (`i escribir · Esc cancelar · PgUp/PgDn desplazar`). The messages use the full width below the figure with
+a one-cell left margin (never under the figure), newest at the bottom, a blank row between turns and long words broken:
+
+| Entry | Look |
+|---|---|
+| user turn | block on a slightly lighter night colour: label `tú` (Cyan, bold) on its own row, then the text |
+| answer (`Say` final) | lavender `✧` mark, plain light text, continuation rows indented under the text |
+| intermediate step (`Say` not final) | same mark, dim text |
+| tool | one dim line `⚙ <tool> · ok` or `· error` (summary not shown), hugging the entry before it |
+| confirmation | amber `▌` marker on a dark amber block, yellow text: title, what, dangers in red, and how to answer |
+| notice / error | dim / red `✕` |
+
+The text area never shows stars: every row that carries conversation is cleared (a space on the night colour) before it is
+drawn, and every span has an explicit foreground and the night background, so no letter can inherit a star's colour. Sky
+shows only where there is no text. All text goes through `last::sanitize` (no escape sequences or control characters).
+`State` is not an entry. The provider's JSON envelope never shows: a stored or live answer that is `{"say":"…"}` (strict,
+with literal newlines, fenced, or only its tail ending in `"}`) is shown as its `say` text (`chat::say_text`).
+Root cause of the remnant (outside the TUI): `aether/protocol.rs::parse_reply` falls back to the whole raw response as
+`say` when serde rejects the JSON, and `Aether::speak` stores and emits that raw text.
+
+**Scroll (T18a).** The panel keeps an offset in rows above the newest one (`Panel::scroll_by(lines)`, positive = older,
+negative = newer; the mouse wheel of T18b reuses it). Keys, in navigation and input focus, never in a modal: `PageUp` /
+`PageDown` scroll a page, `Ctrl+↑` / `Ctrl+↓` three rows, `Ctrl+Home` / `Ctrl+End` jump to the oldest / newest, and in
+navigation focus plain `Home` / `End` do too (while typing they still move the cursor). `j`/`k`/`↑`/`↓` stay the radar's.
+Offset 0 is pinned to the bottom: new content follows. Scrolled up, the rows stay put as content arrives and the footer
+says `↓ N nuevos` (N entries); returning to the bottom, or sending a message, pins the view again.
+
+**Keys.** `i` focuses the input and Enter sends the line to AETHER; a line starting with `/` (and `/` or `:` pressed in
+navigation) stays a command, as before. Typed text is never intercepted (S14): `q`, `j`, `m` are just letters in the input.
+`Esc` cancels the running turn (`Aether::cancel_turn`) in navigation or input focus, and also discards an unanswered
+confirmation; it then does its usual job (leave the input, close the modal first: with the modal open Esc only closes it).
+`q` and Ctrl+C quit as before.
+
+**Confirmations.** AETHER asks and the turn ends; the answer is the user's next message, read by Rust before anything else
+(`parse_answer`): «sí» (dale, ok, vale, hazlo, confirmo, adelante...) or «no» (cancela, olvídalo...); for something dangerous
+the exact phrase `AUTORIZO PELIGRO`; anything else cancels the question and is a new message. The question lasts 60 s in
+AETHER's memory. There is no extra key: `i`, the words, Enter.
+
+**Concurrency (risk items 2 and 4).**
+- One turn at a time. Enter starts one `std::thread` (`aether-turn`) that runs `Aether::say`; the UI thread never waits.
+  While it runs, another Enter is refused with a visible note («AETHER sigue con el turno anterior… Esc para cancelarlo»),
+  never queued; the refused text stays in the input as a draft. (`Aether::say` has its own per-process turn lock as well.)
+- The turn reports through a channel; the result is looked at only when the event queue is empty, so an answer never shows
+  after its own error. An error (including a cancelled turn's) is shown as `✕ …`.
+- Quit (`q`, Ctrl+C) and any other exit of the loop (error, panic: `Drop`) cancel a running turn and wait at most 2 s for its
+  thread. If it does not end, the thread is left to the process exit: it owns only the engine and a channel and never writes
+  to the terminal. The terminal guard restores the terminal after the loop returns, as before.
+- `Esc` while idle with nothing pending does nothing.
+
+**Unavailable chat.** No database, an unreadable one, or a session without the data to build the chat: the panel shows the
+fixed reason (`assistant::UNAVAILABLE`, `UNREADABLE`, or «Chat no disponible: esta sesión no tiene datos de Radar con los
+que armarlo.») and Enter sends nothing; the radar, detail and HUD keep working.
+
+**Wiring status.** `tui::chat_panel` builds the real chat with `assistant::open` over the desktop's data root and the
+session's `Stop::chat_parts()`. The Windows observer `Session` does not offer `chat_parts` yet (its stores are private to
+`tui/observer.rs`), so until it does the panel shows the «sin datos» reason above.
+
+## Claude sessions spawned by Gentle Shell (S24)
+
+Gentle Shell drives Claude through the Agent SDK (transcript `entrypoint` `sdk-*`); those sessions already show through
+its own Pi path, so the Claude hooks must not add a second row (`claude_origin::ClaudeOrigin`). The rule:
+
+- An `sdk-*` session whose cwd has a live Gentle Shell session is Gentle Shell's: its further events are dropped and its
+  transcript is not tailed. `cli` (or any other entrypoint) is interactive and stays native for good.
+- The decision is not sticky on a timeout. Events held for 10 s without an entrypoint are released in order but the
+  session stays **undecided**: later hooks are emitted at once (no new hold) and each hook re-reads the bounded head of the
+  transcript, so an `entrypoint` that appears late still classifies it.
+- A session that already emitted native events (start race, or released by the wait) and is then classified `sdk-*` with
+  its cwd live is folded: one synthetic `SessionEnd` (same id, agent, cwd, actor fields; `detail` =
+  `sesión de Gentle Shell`, `source` and `status` unset) closes its row, since the radar lists live sessions only. It is
+  never repeated, never sent for a session that emitted nothing, and never for an interactive session.
+- Known limit: a user's own SDK script run in the same cwd while Gentle Shell is live there is indistinguishable and is
+  folded too.
+
+## Mouse (T18b; S25)
+
+The terminal guard turns on mouse capture after the cursor is hidden and turns it off first on every exit path (quit, error,
+panic), so the terminal is never left reporting mouse events. `src/tui/mouse.rs` is a pure hit-test: a click or wheel notch
+plus the geometry of the last frame in, one `keys::Action` out, so the loop reuses the existing state machine. Only a left press
+and the vertical wheel count; moves, drags, releases and other buttons are ignored and never redraw. The radar rows come from the
+same function that draws them (`radar_view`, the scroll window included), so a click lands on what the last frame showed. A mouse
+event never types text into the input (S14).
+
+| Where | Left click | Wheel |
+| --- | --- | --- |
+| Radar, a session row | selects it (like `j`/`k`) | selection one line up/down |
+| Radar, a project header's text | selects it and folds/unfolds the group (like Space) | idem |
+| Radar, a card's border or mascot | selects that card's header, no fold | idem |
+| AETHER panel | focuses the input (like `i`) | scrolls the chat 3 rows per notch (positive = older) |
+| Input row | focuses the input | nothing |
+| Detail, Cuotas, HUD | nothing | nothing |
+| Provider modal open | on an engine row: moves the cursor there; outside the modal: closes it (like Esc); on its frame: nothing | moves the cursor |
+
+**Selecting text.** With mouse capture on, the terminal no longer selects text by plain drag: hold `Shift` while dragging
+(Windows Terminal; most other terminals use the same key) to select and copy as usual.

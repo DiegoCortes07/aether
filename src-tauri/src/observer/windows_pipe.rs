@@ -1,0 +1,334 @@
+//! Local pipe endpoint plus an owned overlapped stream with per-operation deadlines.
+//!
+//! No worker or discovery. Owner/DACL metadata is not peer authentication; `PipeStream::
+//! verify_peer_user` adds the OS-backed process-user check. Same-user processes remain trusted.
+//!
+//! Creates only the first instance of `\\.\pipe\aether-observer-<label>` and checks the
+//! live handle's owner/DACL metadata. The label is injected: 1..=96 ASCII alphanumeric
+//! or `-` characters (so the full name stays far below the 256-character pipe limit).
+use super::windows_security::{PrivatePipeDescriptor, ProcessIdentity, validate_pipe_metadata};
+use std::os::windows::io::{AsHandle, AsRawHandle, BorrowedHandle, FromRawHandle, OwnedHandle};
+use std::sync::{mpsc::RecvTimeoutError, Arc};
+use std::time::{Duration, Instant};
+use std::{ffi::c_void, io, io::{Read, Write}, ptr::null_mut};
+
+#[repr(C)]
+pub(super) struct SecurityAttributes { length: u32, descriptor: *mut c_void, inherit: i32 }
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    pub(super) fn CreateNamedPipeW(name: *const u16, open_mode: u32, pipe_mode: u32,
+        instances: u32, out_size: u32, in_size: u32, timeout: u32,
+        attributes: *mut SecurityAttributes) -> *mut c_void;
+    fn CreateEventW(attributes: *mut SecurityAttributes, manual: i32, initial: i32,
+        name: *const u16) -> *mut c_void;
+    fn CreateFileW(name: *const u16, access: u32, share: u32, attributes: *mut SecurityAttributes,
+        disposition: u32, flags: u32, template: *mut c_void) -> *mut c_void;
+    fn ConnectNamedPipe(pipe: *mut c_void, overlapped: *mut Overlapped) -> i32;
+    fn ReadFile(file: *mut c_void, buffer: *mut u8, len: u32, done: *mut u32,
+        overlapped: *mut Overlapped) -> i32;
+    fn WriteFile(file: *mut c_void, buffer: *const u8, len: u32, done: *mut u32,
+        overlapped: *mut Overlapped) -> i32;
+    fn GetOverlappedResultEx(file: *mut c_void, overlapped: *mut Overlapped, done: *mut u32,
+        millis: u32, alertable: i32) -> i32;
+    fn GetOverlappedResult(file: *mut c_void, overlapped: *mut Overlapped, done: *mut u32,
+        wait: i32) -> i32;
+    fn CancelIoEx(file: *mut c_void, overlapped: *mut Overlapped) -> i32;
+    fn DisconnectNamedPipe(pipe: *mut c_void) -> i32;
+    fn FlushFileBuffers(file: *mut c_void) -> i32;
+    fn GetCurrentProcess() -> *mut c_void;
+    fn DuplicateHandle(source_process: *mut c_void, source: *mut c_void, target_process: *mut c_void,
+        target: *mut *mut c_void, access: u32, inherit: i32, options: u32) -> i32;
+    fn WaitNamedPipeW(name: *const u16, millis: u32) -> i32;
+    // Valid only for a named-pipe instance handle of the matching end.
+    fn GetNamedPipeClientProcessId(pipe: *mut c_void, pid: *mut u32) -> i32;
+    fn GetNamedPipeServerProcessId(pipe: *mut c_void, pid: *mut u32) -> i32;
+}
+// Native OVERLAPPED layout (the offset union is unused for pipes).
+#[repr(C)]
+struct Overlapped { internal: usize, internal_high: usize, offset: u32, offset_high: u32, event: *mut c_void }
+// DUPLEX | FIRST_PIPE_INSTANCE | OVERLAPPED; BYTE | READMODE_BYTE | WAIT | REJECT_REMOTE_CLIENTS.
+const OPEN_MODE: u32 = 3 | 0x0008_0000 | 0x4000_0000;
+const PIPE_MODE: u32 = 8;
+const INVALID_HANDLE: *mut c_void = -1isize as *mut c_void;
+const MAX_LABEL: usize = 96;
+const PREFIX: &str = "\\\\.\\pipe\\aether-observer-";
+/// Default per-operation (and connect) deadline; callers pass the value they want.
+pub(crate) const DEFAULT_TIMEOUT: Duration = Duration::from_secs(5);
+const BUFFER: usize = 4096;
+// Win32 error codes: BROKEN_PIPE, PIPE_NOT_CONNECTED, PIPE_CONNECTED, IO_PENDING, PIPE_BUSY,
+// WAIT_TIMEOUT, IO_INCOMPLETE.
+const BROKEN: i32 = 109;
+const NOT_CONNECTED: i32 = 233;
+const CONNECTED: i32 = 535;
+const PENDING: i32 = 997;
+const BUSY: i32 = 231;
+const TIMEOUT: i32 = 258;
+const INCOMPLETE: i32 = 996;
+
+/// Label validation (before any OS call) and the NUL-terminated wide pipe name.
+fn pipe_name(label: &str) -> io::Result<Vec<u16>> {
+    if label.is_empty() || label.len() > MAX_LABEL
+        || !label.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid observer pipe label"));
+    }
+    Ok(PREFIX.encode_utf16().chain(label.encode_utf16()).chain(Some(0)).collect())
+}
+
+fn timed_out() -> io::Error {
+    io::Error::new(io::ErrorKind::TimedOut, "observer pipe operation timed out")
+}
+
+/// Runs one overlapped operation to completion or deadline; nothing is pending on return.
+/// The OVERLAPPED is heap-pinned and the event owned for the whole operation. On any wait
+/// failure (deadline included) the operation is cancelled with `CancelIoEx` and drained with
+/// `GetOverlappedResult(wait)` before anything is released. A cancel that loses the race to a
+/// successful completion keeps that result: the bytes were already moved, so reporting
+/// `TimedOut` would silently drop read data or misreport a delivered write.
+/// `Ok` is the byte count; other errors carry the OS code only.
+///
+/// # Safety
+/// `handle` must be a valid overlapped-opened handle, and `start` must begin IO only on the
+/// given OVERLAPPED, referencing only memory that outlives this call.
+unsafe fn run_overlapped(handle: *mut c_void, timeout: Duration,
+    start: impl FnOnce(*mut Overlapped) -> i32) -> io::Result<u32> {
+    let event = unsafe { CreateEventW(null_mut(), 1, 0, std::ptr::null()) };
+    if event.is_null() { return Err(io::Error::last_os_error()); }
+    let event = unsafe { OwnedHandle::from_raw_handle(event) };
+    let mut overlapped = Box::new(Overlapped { internal: 0, internal_high: 0, offset: 0,
+        offset_high: 0, event: event.as_raw_handle() });
+    let pointer: *mut Overlapped = &mut *overlapped;
+    if start(pointer) == 0 {
+        let error = io::Error::last_os_error();
+        if error.raw_os_error() != Some(PENDING) { return Err(error); }
+    }
+    let (mut done, millis) = (0u32, timeout.as_millis().min(0xFFFF_FFFE) as u32);
+    if unsafe { GetOverlappedResultEx(handle, pointer, &mut done, millis, 0) } != 0 {
+        return Ok(done);
+    }
+    let error = io::Error::last_os_error();
+    // Completed-with-error operations make both calls below immediate no-ops.
+    let completed = unsafe { CancelIoEx(handle, pointer); GetOverlappedResult(handle, pointer, &mut done, 1) };
+    if completed != 0 && matches!(error.raw_os_error(), Some(TIMEOUT | INCOMPLETE)) {
+        return Ok(done); // Cancel lost the race: the operation finished successfully.
+    }
+    match error.raw_os_error() {
+        Some(TIMEOUT | INCOMPLETE) => Err(timed_out()),
+        _ => Err(error),
+    }
+}
+
+/// An owned, connected pipe end with one deadline applied to every read/write. All kernel
+/// IO targets the stream-owned buffer, never the caller's; data is copied after completion.
+/// A server stream also holds a lease on its endpoint, so the endpoint can tell the connection
+/// is still alive.
+pub(crate) struct PipeStream {
+    handle: OwnedHandle, role: Role, timeout: Duration, buffer: Box<[u8]>, _lease: Option<Arc<()>>,
+}
+
+/// Which end of the pipe this stream is; selects the peer-PID query.
+#[derive(Clone, Copy)]
+enum Role { Server, Client }
+
+impl PipeStream {
+    fn new(handle: OwnedHandle, role: Role, timeout: Duration) -> Self {
+        Self { handle, role, timeout, buffer: vec![0; BUFFER].into_boxed_slice(), _lease: None }
+    }
+
+    fn peer_pid(&self) -> io::Result<u32> {
+        let (raw, mut pid) = (self.handle.as_raw_handle(), 0u32);
+        let ok = unsafe { match self.role {
+            Role::Server => GetNamedPipeClientProcessId(raw, &mut pid),
+            Role::Client => GetNamedPipeServerProcessId(raw, &mut pid),
+        } };
+        if ok == 0 || pid == 0 { return Err(io::Error::last_os_error()); }
+        Ok(pid)
+    }
+
+    /// OS-backed peer check, meant for `Session::accept/connect`'s checker. Sequence: read the
+    /// peer PID from the pipe, query that process (the identity retains a process handle),
+    /// compare its user with ours, then re-read the PID and require it unchanged. The pipe
+    /// records the peer PID at connect time, so the re-read almost always matches and does not
+    /// detect PID reuse before `OpenProcess`. Any mismatch or OS failure is the static
+    /// `PermissionDenied: observer peer rejected`; no PID, SID or user name is exposed. A peer
+    /// that has disconnected is not guaranteed to be rejected (its recorded PID may still
+    /// resolve to a live same-user process).
+    ///
+    /// The private DACL is the primary gate (only the current user may open the pipe). This is
+    /// defense in depth: it does not make same-user processes untrusted, and PID-based
+    /// identity keeps a residual reuse window. Cross-account peers are not tested.
+    pub(crate) fn verify_peer_user(&self) -> io::Result<()> {
+        let rejected = || io::Error::new(io::ErrorKind::PermissionDenied, "observer peer rejected");
+        let pid = self.peer_pid().map_err(|_| rejected())?;
+        let peer = ProcessIdentity::query(pid).map_err(|_| rejected())?;
+        let me = ProcessIdentity::current().map_err(|_| rejected())?;
+        if !peer.same_user(&me) || self.peer_pid().ok() != Some(pid) { return Err(rejected()); }
+        Ok(())
+    }
+
+    /// Connects to `\\.\pipe\aether-observer-<label>` with identification-only impersonation
+    /// and exactly the rights the private DACL grants (never GENERIC_WRITE, which implies
+    /// WRITE_EA/WRITE_ATTRIBUTES). A busy pipe is waited on until the deadline; then the live
+    /// handle's owner/DACL must match the private policy (squatting defense) or it is dropped
+    /// with PermissionDenied. `timeout` is the connect deadline and the stream's IO deadline.
+    /// Metadata only: the server process identity is not checked here.
+    pub(crate) fn connect(label: &str, timeout: Duration) -> io::Result<Self> {
+        let name = pipe_name(label)?;
+        let deadline = Instant::now() + timeout;
+        loop {
+            // FILE_READ_DATA|FILE_WRITE_DATA|FILE_READ_ATTRIBUTES|READ_CONTROL|SYNCHRONIZE;
+            // share 0, OPEN_EXISTING; OVERLAPPED|SQOS_PRESENT|SECURITY_IDENTIFICATION.
+            let raw = unsafe { CreateFileW(name.as_ptr(), 0x0012_0083, 0, null_mut(), 3,
+                0x4000_0000 | 0x0010_0000 | 0x0001_0000, null_mut()) };
+            if raw != INVALID_HANDLE {
+                if raw.is_null() { return Err(io::Error::other("invalid pipe handle")); }
+                let handle = unsafe { OwnedHandle::from_raw_handle(raw) };
+                validate_pipe_metadata(handle.as_handle())?; // Drop closes on rejection.
+                return Ok(Self::new(handle, Role::Client, timeout));
+            }
+            let error = io::Error::last_os_error();
+            if error.raw_os_error() != Some(BUSY) { return Err(error); }
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() { return Err(timed_out()); }
+            let millis = left.as_millis().clamp(1, 0xFFFF_FFFE) as u32;
+            if unsafe { WaitNamedPipeW(name.as_ptr(), millis) } == 0 {
+                let error = io::Error::last_os_error();
+                if error.raw_os_error() != Some(TIMEOUT) { return Err(error); }
+            }
+        }
+    }
+}
+
+impl Read for PipeStream {
+    /// Broken/disconnected pipe is EOF (`Ok(0)`). A deadline yields `TimedOut`.
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        if out.is_empty() { return Ok(0); }
+        let len = out.len().min(BUFFER);
+        let (handle, buffer) = (self.handle.as_raw_handle(), self.buffer.as_mut_ptr());
+        match unsafe { run_overlapped(handle, self.timeout, |o|
+            ReadFile(handle, buffer, len as u32, null_mut(), o)) } {
+            Ok(done) => {
+                let done = (done as usize).min(len);
+                out[..done].copy_from_slice(&self.buffer[..done]);
+                Ok(done)
+            }
+            Err(error) if matches!(error.raw_os_error(), Some(BROKEN | NOT_CONNECTED)) => Ok(0),
+            Err(error) => Err(error),
+        }
+    }
+}
+
+impl Write for PipeStream {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        if data.is_empty() { return Ok(0); }
+        let len = data.len().min(BUFFER);
+        self.buffer[..len].copy_from_slice(&data[..len]);
+        let (handle, buffer) = (self.handle.as_raw_handle(), self.buffer.as_ptr());
+        let done = unsafe { run_overlapped(handle, self.timeout, |o|
+            WriteFile(handle, buffer, len as u32, null_mut(), o)) }?;
+        Ok((done as usize).min(len))
+    }
+    /// No-op: writes are handed to the pipe buffer on completion.
+    fn flush(&mut self) -> io::Result<()> { Ok(()) }
+}
+
+/// The single server instance of a private local pipe, owned for the endpoint's whole
+/// lifetime so the name is never released between connections. Dropping the endpoint closes
+/// the instance; the name disappears once every handle (including a live stream's duplicate)
+/// is closed. Not constructible from an arbitrary handle. `accept` hands out one connection at
+/// a time as a `PipeStream` on a duplicated handle; `reset` makes the instance listen again.
+pub(crate) struct LocalPipeEndpoint { handle: OwnedHandle, lease: Arc<()>, timeout: Duration }
+
+fn still_open() -> io::Error { io::Error::other("observer pipe connection still open") }
+
+impl LocalPipeEndpoint {
+    /// Validates the label before any OS call, then refuses to return an endpoint
+    /// whose actual owner/DACL does not match the private policy.
+    pub(crate) fn create(label: &str) -> io::Result<Self> {
+        let name = pipe_name(label)?;
+        // Must outlive CreateNamedPipeW; the OS copies the descriptor into the object.
+        let descriptor = PrivatePipeDescriptor::current_user()?;
+        let mut attributes = SecurityAttributes {
+            length: std::mem::size_of::<SecurityAttributes>() as u32,
+            descriptor: descriptor.as_ptr().cast_mut(),
+            inherit: 0,
+        };
+        let raw = unsafe { CreateNamedPipeW(name.as_ptr(), OPEN_MODE, PIPE_MODE, 255,
+            4096, 4096, 0, &mut attributes) };
+        if raw == INVALID_HANDLE { return Err(io::Error::last_os_error()); }
+        if raw.is_null() { return Err(io::Error::other("invalid pipe handle")); }
+        let handle = unsafe { OwnedHandle::from_raw_handle(raw) };
+        let endpoint = Self { handle, lease: Arc::new(()), timeout: DEFAULT_TIMEOUT };
+        endpoint.validate_metadata()?; // Drop closes the handle on rejection.
+        Ok(endpoint)
+    }
+
+    /// Re-query the actual handle's owner/DACL. Metadata only, not peer authentication.
+    pub(crate) fn validate_metadata(&self) -> io::Result<()> {
+        validate_pipe_metadata(self.handle.as_handle())
+    }
+
+    /// Waits for one client (overlapped `ConnectNamedPipe`, same deadline/cancel-drain as
+    /// stream IO; `ERROR_PIPE_CONNECTED` is success) and returns the server stream, which owns
+    /// a same-access, non-inheritable duplicate of the instance. The endpoint keeps the name.
+    /// Errors: `TimedOut` leaves the instance listening (`reset` not needed; see the tests);
+    /// any other error (e.g. a client that connected and left: `ERROR_NO_DATA`) needs `reset`.
+    /// While a previous stream is alive the call fails and touches nothing. The owner/DACL
+    /// invariant was checked at creation and is not weakened here.
+    pub(crate) fn accept(&mut self, timeout: Duration) -> io::Result<PipeStream> {
+        if Arc::strong_count(&self.lease) > 1 { return Err(still_open()); }
+        let handle = self.handle.as_raw_handle();
+        match unsafe { run_overlapped(handle, timeout, |o| ConnectNamedPipe(handle, o)) } {
+            Ok(_) => {}
+            Err(error) if error.raw_os_error() == Some(CONNECTED) => {}
+            Err(error) => return Err(error),
+        }
+        self.timeout = timeout;
+        let (process, mut duplicate) = (unsafe { GetCurrentProcess() }, null_mut());
+        // Same access (option 2), not inheritable.
+        if unsafe { DuplicateHandle(process, handle, process, &mut duplicate, 0, 0, 2) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if duplicate.is_null() { return Err(io::Error::other("invalid pipe handle")); }
+        let mut stream = PipeStream::new(unsafe { OwnedHandle::from_raw_handle(duplicate) },
+            Role::Server, timeout);
+        stream._lease = Some(Arc::clone(&self.lease));
+        Ok(stream)
+    }
+
+    /// Ends the current connection (`DisconnectNamedPipe`) so `accept` can listen again; the
+    /// client sees a broken pipe. Fails, touching nothing, while the stream from `accept` is
+    /// alive, so a disconnect can never race a live stream. Every stream operation drains its IO
+    /// (`run_overlapped`) before returning, so a dropped stream leaves nothing pending. Disconnect
+    /// discards bytes the client has not read yet, so first wait (best effort, at most the last
+    /// accept deadline) for the client to read what the server wrote, then cancel that wait. The cancel
+    /// is re-issued every 5 ms until the helper reports back: a single `CancelIoEx` can run before
+    /// the helper has entered `FlushFileBuffers` (e.g. a zero deadline) and cancel nothing. Already
+    /// disconnected (`ERROR_PIPE_NOT_CONNECTED`) counts as success, so `reset` is idempotent.
+    pub(crate) fn reset(&mut self) -> io::Result<()> {
+        if Arc::strong_count(&self.lease) > 1 { return Err(still_open()); }
+        let raw = self.handle.as_raw_handle() as usize;
+        let (done, finished) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            scope.spawn(move || {
+                unsafe { FlushFileBuffers(raw as *mut c_void) };
+                let _ = done.send(());
+            });
+            if finished.recv_timeout(self.timeout).is_err() {
+                while finished.recv_timeout(Duration::from_millis(5)) == Err(RecvTimeoutError::Timeout) {
+                    unsafe { CancelIoEx(raw as *mut c_void, null_mut()) };
+                }
+            }
+        });
+        if unsafe { DisconnectNamedPipe(self.handle.as_raw_handle()) } == 0 {
+            let error = io::Error::last_os_error();
+            if error.raw_os_error() != Some(NOT_CONNECTED) { return Err(error); }
+        }
+        Ok(())
+    }
+
+    /// Borrowed for future unsafe IO only; ownership stays with the endpoint.
+    pub(crate) fn borrowed_handle(&self) -> BorrowedHandle<'_> { self.handle.as_handle() }
+}
+
+#[cfg(test)]
+mod tests;

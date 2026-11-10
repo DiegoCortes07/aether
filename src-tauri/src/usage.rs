@@ -9,11 +9,11 @@
 //!   token (see `claude_oauth_usage`). The most recent snapshot of either source wins.
 
 use crate::model::Agent;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::sync::Mutex;
 
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UsageWindow {
     /// "5 hours", "Weekly", ...
@@ -24,7 +24,7 @@ pub struct UsageWindow {
     pub resets_at: Option<u64>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PlanUsage {
     pub agent: Agent,
@@ -39,7 +39,7 @@ pub type UsageSink = std::sync::Arc<dyn Fn(PlanUsage) + Send + Sync>;
 pub type ClaudeStatusSink = std::sync::Arc<dyn Fn(ClaudeUsageStatus) + Send + Sync>;
 
 /// Connection observations, separate from quota snapshots (missing is never zero).
-#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ClaudeUsageStatus {
     pub state: ClaudeUsageState,
@@ -50,7 +50,7 @@ pub struct ClaudeUsageStatus {
 }
 
 /// Named result of one OAuth usage poll. Never carries the token or any server text.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum OauthState {
     Ok,
@@ -64,7 +64,7 @@ pub enum OauthState {
     ParseError,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct OauthStatus {
     pub state: OauthState,
@@ -73,7 +73,7 @@ pub struct OauthStatus {
     pub retry_in_mins: Option<u64>,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum ClaudeUsageState {
     #[default]

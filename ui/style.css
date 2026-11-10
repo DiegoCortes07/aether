@@ -1529,13 +1529,19 @@ body { background:
 .sc-file:has(> .sc-stat)::after { margin-left: 0; }
 /* Top bar: a status strip (like tmux) under the controls with arcade counters (glyph + word + number) and a git-graph minimap. */
 .statusbar { order: 9; flex: 1 1 100%; display: flex; align-items: center; gap: 12px; padding-top: 8px; border-top: 2px dashed var(--rule); }
-.statusbar:has(.hud:empty) { display: none; }
+.statusbar:has(.hud:empty), .statusbar:not(:has(.hud > :not([hidden]))) { display: none; }
 .hud { display: flex; flex-wrap: wrap; gap: 6px; }
 @media (max-width: 900px) { .minimap { display: none; } }
 .hud-i { display: inline-flex; align-items: center; gap: 6px; padding: 4px 9px; background: var(--wash); clip-path: var(--notch-2);
   font: 400 10px var(--pix); letter-spacing: 0.06em; text-transform: uppercase; color: var(--muted); white-space: nowrap; }
 .hud-alert { border: 0; font: 700 12px var(--mono); cursor: pointer; background: var(--amber-bg); color: var(--amber); }
 .hud-alert:hover, .hud-alert:focus-visible { outline: 1px solid var(--amber); }
+.hud-observer[hidden] { display: none; }
+.hud-observer { text-transform: none; font: 400 11px var(--mono); cursor: help; }
+.hud-warn { background: var(--amber-bg); color: var(--amber); }
+.hud-stop[hidden] { display: none; }
+.hud-stop { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 6px; font: 400 11px var(--mono); }
+.hud-stop .btn { padding: 3px 10px; font-size: 12px; }
 .att-row[data-kind="alert"] .att-ic { color: var(--amber); }
 @keyframes retro-tick { from { transform: translateY(-70%); opacity: 0; } to { transform: none; opacity: 1; } }
 .minimap { margin: 0 0 0 auto; padding: 2px 8px; border-left: 2px solid var(--rule); font: 11px/1.25 var(--mono); color: var(--muted); white-space: pre; }

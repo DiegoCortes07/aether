@@ -3,10 +3,16 @@ name = "agent-radar"
 version = "0.1.0"
 description = "Real-time desktop view of AI coding agent activity"
 edition = "2021"
+# More than one binary exists (aether-observer); keep `cargo run` / Tauri on the desktop app.
+default-run = "agent-radar"
 
 [lib]
 name = "agent_radar_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]
+
+[[bin]]
+name = "agent-radar-history"
+path = "src/bin/history.rs"
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
@@ -25,6 +31,9 @@ uuid = { version = "1", features = ["v4"] }
 portable-pty = "0.9"
 rusqlite = { version = "0.35", features = ["bundled"] }
 ureq = { version = "2", default-features = false, features = ["tls"] }
+# Standalone terminal UI (src/tui/, bin aether-tui). One crossterm: ratatui's backend must resolve to the direct 0.29.
+ratatui = { version = "0.30", default-features = false, features = ["crossterm"] }
+crossterm = "0.29"
 
 [target."cfg(windows)".dependencies]
 keyring = { version = "3", default-features = false, features = ["windows-native"] }

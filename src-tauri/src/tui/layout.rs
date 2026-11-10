@@ -1,0 +1,112 @@
+//! Pure screen layout (T7b/T8b/T17a/T20c; S15, S23, S27). One HUD row on top (the observer status), one input row at the bottom, and between
+//! them four panels: from 100 columns the radar and the quota panel share a full-width top band (radar left, quota right) with
+//! the detail and AETHER side by side below it (T15b, S21, S22), stacked vertically below that. While the input writes to
+//! AETHER the chat layout takes over (`layout_for`): the conversation gets a column of the whole body.
+
+use ratatui::layout::Rect;
+
+#[cfg(test)]
+mod tests;
+
+/// Width at which the panels stop stacking and sit side by side.
+pub(crate) const WIDE_FROM: u16 = 100;
+/// Smaller than this (either dimension) nothing useful fits: one notice area is used.
+pub(crate) const MIN_WIDTH: u16 = 20;
+pub(crate) const MIN_HEIGHT: u16 = 6;
+/// Rows of the HUD: the observer status. The usage strip left for the quota panel (S23); this also frees the row that lets
+/// four panels (radar, quota, detail, AETHER) stay non-empty at `MIN_HEIGHT`.
+pub(crate) const HUD_ROWS: u16 = 1;
+/// Rows the stacked quota band takes when the body has room for the full compact layout: borders plus one row per provider.
+const QUOTA_BAND: u16 = 5;
+/// Body rows from which the stacked quota band is `QUOTA_BAND`; below it the band is a fifth of the body.
+const QUOTA_BAND_FROM: u16 = 20;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Panels {
+    pub(crate) hud: Rect,
+    pub(crate) radar: Rect,
+    pub(crate) quota: Rect,
+    pub(crate) detail: Rect,
+    pub(crate) aether: Rect,
+    pub(crate) input: Rect,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Screen {
+    /// The whole area is one «terminal demasiado pequeño» notice.
+    TooSmall(Rect),
+    Panels(Panels),
+}
+
+/// The body is what remains between the HUD and the input row. At `MIN_HEIGHT` it is 4 rows, one for each of four stacked panels.
+/// Wide (width ≥ 100): a top band of 9/20 of the body rows (room for the project cards) holds the radar (left) and the quota
+/// panel (right, 32 % of the width, so the radar keeps 66 inner cells at 100 columns, above `card::MIN_WIDTH`); below it the
+/// detail (left, 45 % of the width) and AETHER (right, the rest), both with the remaining height.
+/// Stacked (width < 100): radar, quota, detail, AETHER top to bottom, full width. The quota band is `QUOTA_BAND` rows (borders plus a
+/// compact row per provider) from 20 body rows, else a fifth of the body (at least one row); the rest is split in three
+/// and the remainder rows go to the detail (the panel with text to read). Every returned rect lies inside `area`, none
+/// overlap and none is empty, for every size at least `MIN_WIDTH`×`MIN_HEIGHT`.
+#[cfg(test)] // the loop and the mouse go through `layout_for`; the tests of the everyday layout use this form
+pub(crate) fn layout(area: Rect) -> Screen {
+    layout_for(area, false)
+}
+
+/// `layout` for what the user is doing (T20c, S27). `chat` is true while the input writes to AETHER: the conversation
+/// then gets the room. Wide: AETHER becomes a column of the whole body height on the right (58 % of the width) and the
+/// radar, the quota panel and the detail stack in the left column, a third of the rows each (the remainder rows go to
+/// the detail); at 100 columns the radar keeps 40 inner cells, `card::MIN_WIDTH`, so its cards are still drawn. Stacked:
+/// AETHER takes half of what the quota band leaves and the radar and the detail share the rest. The same guarantees hold
+/// (inside `area`, no overlap, none empty). With `chat` false this is the everyday layout described on `layout`.
+pub(crate) fn layout_for(area: Rect, chat: bool) -> Screen {
+    if area.width < MIN_WIDTH || area.height < MIN_HEIGHT {
+        return Screen::TooSmall(area);
+    }
+    let Rect { x, y, width, height } = area;
+    let hud = Rect::new(x, y, width, HUD_ROWS);
+    let input = Rect::new(x, y + height - 1, width, 1);
+    let (by, bh) = (y + HUD_ROWS, height - HUD_ROWS - 1);
+    let (radar, quota, detail, aether) = if width >= WIDE_FROM && chat {
+        let left = width * 42 / 100;
+        let third = bh / 3;
+        (
+            Rect::new(x, by, left, third),
+            Rect::new(x, by + third, left, third),
+            Rect::new(x, by + 2 * third, left, bh - 2 * third),
+            Rect::new(x + left, by, width - left, bh),
+        )
+    } else if width >= WIDE_FROM {
+        let top = bh * 9 / 20;
+        let left = width * 45 / 100;
+        let side = width * 32 / 100;
+        (
+            Rect::new(x, by, width - side, top),
+            Rect::new(x + width - side, by, side, top),
+            Rect::new(x, by + top, left, bh - top),
+            Rect::new(x + left, by + top, width - left, bh - top),
+        )
+    } else if chat {
+        let band = if bh >= QUOTA_BAND_FROM { QUOTA_BAND } else { (bh / 5).max(1) };
+        let rest = bh - band;
+        let talk = rest / 2;
+        let top = (rest - talk) / 2;
+        let mid = rest - talk - top;
+        (
+            Rect::new(x, by, width, top),
+            Rect::new(x, by + top, width, band),
+            Rect::new(x, by + top + band, width, mid),
+            Rect::new(x, by + top + band + mid, width, talk),
+        )
+    } else {
+        let band = if bh >= QUOTA_BAND_FROM { QUOTA_BAND } else { (bh / 5).max(1) };
+        let rest = bh - band;
+        let third = rest / 3;
+        let mid = third + rest % 3;
+        (
+            Rect::new(x, by, width, third),
+            Rect::new(x, by + third, width, band),
+            Rect::new(x, by + third + band, width, mid),
+            Rect::new(x, by + third + band + mid, width, third),
+        )
+    };
+    Screen::Panels(Panels { hud, radar, quota, detail, aether, input })
+}

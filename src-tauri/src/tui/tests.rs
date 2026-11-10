@@ -1,0 +1,1592 @@
+use super::*;
+use crate::tui::hud::hud_model;
+use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use ratatui::backend::TestBackend;
+use ratatui::layout::Position;
+
+fn key(code: KeyCode, mods: KeyModifiers, kind: KeyEventKind) -> KeyEvent {
+    KeyEvent::new_with_kind(code, mods, kind)
+}
+fn press(code: KeyCode) -> Event {
+    Event::Key(key(code, KeyModifiers::NONE, KeyEventKind::Press))
+}
+fn chars(text: &str) -> Vec<Event> {
+    text.chars().map(|c| press(KeyCode::Char(c))).collect()
+}
+fn ctrl_c() -> Event {
+    Event::Key(key(KeyCode::Char('c'), KeyModifiers::CONTROL, KeyEventKind::Press))
+}
+
+fn screen(terminal: &Terminal<TestBackend>) -> String {
+    let buf = terminal.backend().buffer();
+    (0..buf.area.height)
+        .map(|y| (0..buf.area.width).map(|x| buf[(x, y)].symbol()).collect::<String>())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn drawn(w: u16, h: u16, state: &State) -> Terminal<TestBackend> {
+    let mut terminal = Terminal::new(TestBackend::new(w, h)).unwrap();
+    terminal.draw(|f| render(f, state, None)).unwrap();
+    terminal
+}
+
+/// Runs the loop over `events` (then a `q` press to stop), returning the draw count and final state
+/// reached through the same routing; `Err` from running out of events is a test bug.
+fn run(events: Vec<Event>) -> (usize, usize) {
+    let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
+    let mut queue: std::collections::VecDeque<_> = events.into();
+    let (mut reads, mut draws) = (0, 0);
+    run_loop(
+        &mut terminal,
+        || {
+            reads += 1;
+            Ok(Some(queue.pop_front().expect("loop read past the scripted events without quitting")))
+        },
+        || None,
+        || draws += 1,
+    )
+    .unwrap();
+    (reads, draws)
+}
+
+#[test]
+fn wide_frame_shows_hud_four_titled_panels_and_sin_lectura_in_each() {
+    let text = screen(&drawn(120, 30, &State::default()));
+    // The telemetry bar (S26): the brand, a neutral pill and «sin lectura», never a state nobody reported.
+    let hud = text.lines().next().unwrap();
+    assert!(hud.starts_with(" ✦ AETHER │  ○ SIN SEÑAL  sin lectura") && !hud.contains("LIVE"), "{text}");
+    assert!(hud.trim_end().ends_with(concat!("v", env!("CARGO_PKG_VERSION"))), "the version sits at the right edge: {hud:?}");
+    // The radar and the quota panel are a band on top; the detail and the AETHER panel share the row under it (T15b, T17a, S21-S23).
+    let title_row = |at: usize| text.lines().nth(at).unwrap();
+    for title in ["Radar", "Cuotas"] {
+        assert!(title_row(1).contains(title), "{}", title_row(1));
+    }
+    for title in ["Detalle", "✦ AETHER"] {
+        assert!(title_row(13).contains(title), "{}", title_row(13));
+    }
+    assert_eq!(text.matches(SIN_LECTURA).count(), 7, "HUD, one per panel and one per provider of the quota panel\n{text}");
+    let last = text.lines().last().unwrap();
+    assert!(last.starts_with(" NORMAL ") && last.contains(" q  salir"), "{text}");
+}
+
+/// The words of a row, single-spaced: what it says, whatever the padding of its pills and key caps.
+fn words(row: &str) -> String {
+    row.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+#[test]
+fn stacked_frame_below_100_columns_puts_titles_on_separate_rows() {
+    let text = screen(&drawn(80, 40, &State::default()));
+    let rows_with = |t: &str| text.lines().enumerate().filter(|(_, l)| l.contains(t)).map(|(i, _)| i).collect::<Vec<_>>();
+    assert_eq!(rows_with("Radar"), [1]);
+    assert!(!text.contains("Hilo"), "the thread panel is gone");
+    assert_eq!(rows_with("Cuotas"), [12]);
+    assert_eq!(rows_with("Detalle"), [17]);
+    assert_eq!(rows_with("✦ AETHER"), [0, 28], "the brand of the telemetry bar and the panel title");
+}
+
+#[test]
+fn no_data_is_never_a_bar_or_a_number() {
+    let text = screen(&drawn(120, 30, &State::default()));
+    for glyph in ['█', '▉', '▊', '▋', '▌', '▍', '▎', '▏', '░', '▒', '▓', '%'] {
+        assert!(!text.contains(glyph), "{glyph}");
+    }
+    // A bar is also its track: no cell of the screen has the track's background.
+    let terminal = drawn(120, 30, &State::default());
+    assert!(terminal.backend().buffer().content().iter().all(|c| c.bg != theme::TRACK));
+}
+
+#[test]
+fn tiny_terminal_shows_the_notice_and_never_panics() {
+    let text = screen(&drawn(20, 5, &State::default()));
+    assert!(text.contains("terminal"), "{text}");
+    for (w, h) in [(0, 0), (1, 1), (3, 1), (10, 2), (19, 6), (20, 6), (30, 8), (99, 7), (100, 6)] {
+        drawn(w, h, &State::default());
+    }
+}
+
+#[test]
+fn input_line_shows_prompt_cursor_only_in_input_focus() {
+    let mut state = State::default();
+    let mut nav = drawn(120, 30, &state);
+    assert_eq!(nav.get_cursor_position().unwrap(), Position::new(0, 0), "navigation draws no cursor");
+    state.handle(KeyEvent::from(KeyCode::Char('i')));
+    state.paste("añ");
+    let mut typing = drawn(120, 30, &state);
+    // S26: the mode badge, then the `❯ ` prompt; the cursor sits after the typed text.
+    assert!(screen(&typing).lines().last().unwrap().starts_with(" INPUT  ❯ añ"));
+    assert_eq!(typing.get_cursor_position().unwrap(), Position::new(12, 29));
+}
+
+#[test]
+fn the_mode_badge_says_what_the_keys_do() {
+    let badge = |state: &State| words(screen(&drawn(120, 30, state)).lines().last().unwrap()).split(' ').next().unwrap().to_owned();
+    let mut state = State::default();
+    assert_eq!(badge(&state), "NORMAL");
+    state.handle(KeyEvent::from(KeyCode::Char('i')));
+    assert_eq!(badge(&state), "INPUT");
+    // A plain line that starts with `/` is a command (keys rule 5), and so is command mode.
+    state.paste("/provider");
+    assert_eq!(badge(&state), "CMD");
+    let mut command = State::default();
+    command.handle(KeyEvent::from(KeyCode::Char('/')));
+    assert_eq!(badge(&command), "CMD");
+    let mut modal = State::default();
+    modal.handle(KeyEvent::from(KeyCode::Char('m')));
+    assert_eq!(badge(&modal), "PROVEEDOR");
+}
+
+#[test]
+fn an_empty_input_with_focus_says_what_to_do_and_typing_replaces_it() {
+    let mut state = State::default();
+    state.handle(KeyEvent::from(KeyCode::Char('i')));
+    let mut empty = drawn(120, 30, &state);
+    let row = screen(&empty).lines().last().unwrap().to_owned();
+    assert!(row.starts_with(" INPUT  ❯ escribe a AETHER"), "{row:?}");
+    assert_eq!(empty.get_cursor_position().unwrap(), Position::new(10, 29), "the cursor is where the text will start");
+    state.paste("x");
+    let row = screen(&drawn(120, 30, &state)).lines().last().unwrap().to_owned();
+    assert_eq!(row.trim_end(), " INPUT  ❯ x");
+}
+
+#[test]
+fn command_mode_shows_a_colon_prefix() {
+    let mut state = State::default();
+    state.handle(KeyEvent::from(KeyCode::Char(':')));
+    state.paste("provider");
+    let mut t = drawn(120, 30, &state);
+    assert!(screen(&t).lines().last().unwrap().starts_with(" CMD  :provider"));
+    assert_eq!(t.get_cursor_position().unwrap(), Position::new(15, 29));
+}
+
+#[test]
+fn long_input_scrolls_so_the_cursor_stays_on_screen() {
+    let mut state = State::default();
+    state.handle(KeyEvent::from(KeyCode::Char('i')));
+    state.paste(&"x".repeat(200));
+    let mut t = drawn(40, 10, &state);
+    assert_eq!(t.get_cursor_position().unwrap(), Position::new(39, 9));
+}
+
+#[test]
+fn open_modal_shows_its_keys_on_the_input_line() {
+    let mut state = State::default();
+    state.handle(KeyEvent::from(KeyCode::Char('m')));
+    let hint = screen(&drawn(120, 30, &state)).lines().last().unwrap().trim_end().to_owned();
+    assert_eq!(words(&hint), "PROVEEDOR j k mover Enter ver cómo cambiar Esc cerrar");
+    assert!(!hint.contains("elegir"), "Enter chooses nothing yet");
+}
+
+#[test]
+fn loop_redraws_on_resize_ignores_noise_and_quits_on_q() {
+    let (reads, draws) = run(vec![
+        Event::Resize(30, 4),
+        press(KeyCode::Char('x')),
+        Event::Key(key(KeyCode::Char('q'), KeyModifiers::NONE, KeyEventKind::Release)),
+        press(KeyCode::Char('q')),
+    ]);
+    assert_eq!(reads, 4);
+    // Initial frame plus the resize redraw; ignored keys never redraw.
+    assert_eq!(draws, 2);
+}
+
+#[test]
+fn typing_q_in_the_input_does_not_quit_but_ctrl_c_does() {
+    let mut events = vec![press(KeyCode::Char('i'))];
+    events.extend(chars("qqj:m"));
+    events.push(ctrl_c());
+    let (reads, draws) = run(events);
+    assert_eq!(reads, 7);
+    assert_eq!(draws, 1 + 6, "initial + focus + five typed characters");
+}
+
+#[test]
+fn esc_then_q_quits_after_typing() {
+    let (reads, _) = run(vec![press(KeyCode::Char('i')), press(KeyCode::Char('q')), press(KeyCode::Esc), press(KeyCode::Char('q'))]);
+    assert_eq!(reads, 4);
+}
+
+#[test]
+fn q_closes_the_modal_instead_of_quitting() {
+    let (reads, _) = run(vec![press(KeyCode::Char('m')), press(KeyCode::Char('q')), press(KeyCode::Char('q'))]);
+    assert_eq!(reads, 3);
+}
+
+#[test]
+fn paste_events_are_routed_into_the_input_only() {
+    let (_, draws) = run(vec![Event::Paste("hola".into()), press(KeyCode::Char('i')), Event::Paste("hola".into()), ctrl_c()]);
+    assert_eq!(draws, 1 + 2, "the first paste is ignored (navigation focus)");
+}
+
+#[test]
+fn loop_propagates_read_errors() {
+    let mut terminal = Terminal::new(TestBackend::new(40, 5)).unwrap();
+    let err = run_loop(&mut terminal, || Err(io::Error::other("read")), || None, || {}).err().unwrap();
+    assert_eq!(err.to_string(), "read");
+}
+
+mod finish_tests {
+    use super::super::guard::{Guard, Term};
+    use super::super::{finish, Exit};
+    use std::io;
+
+    /// Terminal whose restore fails at `raw_off`.
+    struct BadRestore;
+    impl Term for BadRestore {
+        fn raw_on(&mut self) -> io::Result<()> { Ok(()) }
+        fn alt_on(&mut self) -> io::Result<()> { Ok(()) }
+        fn hide_cursor(&mut self) -> io::Result<()> { Ok(()) }
+        fn mouse_on(&mut self) -> io::Result<()> { Ok(()) }
+        fn mouse_off(&mut self) -> io::Result<()> { Ok(()) }
+        fn show_cursor(&mut self) -> io::Result<()> { Ok(()) }
+        fn alt_off(&mut self) -> io::Result<()> { Ok(()) }
+        fn raw_off(&mut self) -> io::Result<()> { Err(io::Error::other("raw_off")) }
+    }
+
+    #[test]
+    fn a_failed_restore_on_the_normal_path_is_reported_not_swallowed() {
+        let guard = Guard::enter_unhooked(BadRestore).unwrap();
+        assert!(matches!(finish(guard, || Ok(())), Exit::RestoreFailed));
+    }
+
+    #[test]
+    fn a_failed_restore_wins_over_a_body_error() {
+        let guard = Guard::enter_unhooked(BadRestore).unwrap();
+        assert!(matches!(finish(guard, || Err(io::Error::other("x"))), Exit::RestoreFailed));
+    }
+
+    #[test]
+    fn clean_restore_reports_quit_or_the_body_error() {
+        struct Ok_;
+        impl Term for Ok_ {
+            fn raw_on(&mut self) -> io::Result<()> { Ok(()) }
+            fn alt_on(&mut self) -> io::Result<()> { Ok(()) }
+            fn hide_cursor(&mut self) -> io::Result<()> { Ok(()) }
+            fn mouse_on(&mut self) -> io::Result<()> { Ok(()) }
+            fn mouse_off(&mut self) -> io::Result<()> { Ok(()) }
+            fn show_cursor(&mut self) -> io::Result<()> { Ok(()) }
+            fn alt_off(&mut self) -> io::Result<()> { Ok(()) }
+            fn raw_off(&mut self) -> io::Result<()> { Ok(()) }
+        }
+        let g = Guard::enter_unhooked(Ok_).unwrap();
+        assert!(matches!(finish(g, || Ok(())), Exit::Quit));
+        let g = Guard::enter_unhooked(Ok_).unwrap();
+        match finish(g, || Err(io::Error::other("boom"))) {
+            Exit::Failed(e) => assert_eq!(e.to_string(), "boom"),
+            other => panic!("{other:?}"),
+        }
+    }
+}
+
+#[test]
+fn the_hud_shows_the_observer_word_and_the_quota_panel_the_providers_without_reading() {
+    let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
+    let model = hud_model("Observador conectado", &[], None, 0);
+    terminal.draw(|f| render(f, &State::default(), Some(&model))).unwrap();
+    let text = screen(&terminal);
+    let rows: Vec<&str> = text.lines().collect();
+    assert!(rows[0].starts_with(" ✦ AETHER │  ● LIVE  Observador conectado"), "{text}");
+    assert!(!rows[0].contains("Claude"), "the usage strip left the HUD\n{text}");
+    assert!(!rows[0].contains("activo") && !rows[0].contains("reposo"), "no counters without sessions\n{text}");
+    assert!(rows[1].contains("Radar") && rows[1].contains("Cuotas"), "the HUD takes exactly one row\n{text}");
+    // The quota panel: its own box on the right of the radar, one block per provider, Claude with its reason (S13, S23).
+    let panel = text.lines().skip(2).map(|l| l.chars().skip(82).collect::<String>()).collect::<Vec<_>>().join("\n");
+    for line in ["✻ Claude", "(Esperando la línea de estado)", "⬡ Codex", "✦ Antigravity"] {
+        assert!(panel.contains(line), "{line}\n{text}");
+    }
+    assert_eq!(panel.matches(SIN_LECTURA).count(), 3, "one per provider\n{text}");
+}
+
+#[test]
+fn the_quota_panel_draws_batteries_that_never_wrap_in_a_narrow_box() {
+    use crate::model::Agent;
+    use crate::usage::{PlanUsage, UsageWindow};
+    let now = 10_000_000;
+    let w = |label: &str, mins: u64, used: f64, resets: u64| UsageWindow { label: label.into(), used_percent: used, window_mins: Some(mins), resets_at: Some(now + resets) };
+    let usage = [PlanUsage { agent: Agent::Claude, plan: None, windows: vec![w("5 hours", 300, 42.4, 125 * 60_000), w("Weekly", 10_080, 95.0, 5_000 * 60_000)], updated_ms: now, source: "t".into() }];
+    let model = hud_model("Observador conectado", &usage, None, now);
+    // 100 columns: the quota box is 32 wide, 30 inside. A battery is one row, never wrapped: the words give way
+    // («restante» goes, the reset time shortens to `↻`) so that the bar keeps 11 cells.
+    let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
+    terminal.draw(|f| render(f, &State::default(), Some(&model))).unwrap();
+    let text = screen(&terminal);
+    let buf = terminal.backend().buffer();
+    let row = |y: u16| (68..100).map(|x| buf[(x, y)].symbol()).collect::<String>();
+    assert!(row(1).starts_with("╭ ⚡") && row(1).contains("Cuotas") && row(1).ends_with("╮"), "{}", row(1));
+    assert_eq!(row(2), "│✻ Claude                      │");
+    assert_eq!(row(3), "│ 5h  ████▋       58%  ↻ 2h 05m│");
+    assert_eq!(row(4), "│ Sem ██████████▌  5%  ↻ 3d 11h│");
+    assert!(!text.contains("reinicia en"), "no room for the words of the reset time in 30 cells\n{text}");
+    // The tip of each fill wears the hue of what is left: emerald for the healthy 5h, ruby for the 5 % of the week.
+    let tip = |y: u16, glyph: &str| (68..100).map(|x| &buf[(x, y)]).find(|c| c.symbol() == glyph).unwrap();
+    assert_eq!((tip(3, "▋").fg, tip(3, "▋").bg), (theme::EMERALD, theme::TRACK));
+    assert_eq!(tip(4, "▌").fg, theme::RUBY);
+    // The bar is 11 cells of track in both rows, from the same column.
+    for y in [3, 4] {
+        let track: Vec<u16> = (68..100).filter(|x| buf[(*x, y)].bg == theme::TRACK).collect();
+        assert_eq!(track, (74..85).collect::<Vec<u16>>(), "row {y}");
+    }
+}
+
+#[test]
+fn an_idle_tick_redraws_only_when_the_hud_text_changed() {
+    let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
+    let mut script: std::collections::VecDeque<Option<Event>> = vec![None, None, None, Some(ctrl_c())].into();
+    // One reading per draw or tick: the first draw, then three ticks.
+    let mut hud = ["Conectando…", "Conectando…", "Observador conectado", "Observador conectado"].into_iter();
+    let mut draws = 0;
+    run_loop(
+        &mut terminal,
+        || Ok(script.pop_front().expect("read past the script")),
+        || hud.next().map(|word| hud_model(word, &[], None, 0)),
+        || draws += 1,
+    )
+    .unwrap();
+    assert_eq!(draws, 1 + 1, "only the tick whose text differs from the one on screen redraws");
+    assert!(screen(&terminal).lines().next().unwrap().starts_with(" ✦ AETHER │  ● LIVE  Observador conectado"));
+}
+
+mod shutdown_tests {
+    use super::super::guard::{Guard, Term};
+    use super::super::{shutdown, Exit, Stop};
+    use std::io;
+    use std::sync::{Arc, Mutex};
+
+    type Log = Arc<Mutex<Vec<&'static str>>>;
+
+    struct Console(Log);
+    impl Term for Console {
+        fn raw_on(&mut self) -> io::Result<()> { Ok(()) }
+        fn alt_on(&mut self) -> io::Result<()> { Ok(()) }
+        fn hide_cursor(&mut self) -> io::Result<()> { Ok(()) }
+        fn mouse_on(&mut self) -> io::Result<()> { Ok(()) }
+        fn mouse_off(&mut self) -> io::Result<()> { Ok(()) }
+        fn show_cursor(&mut self) -> io::Result<()> { Ok(()) }
+        fn alt_off(&mut self) -> io::Result<()> { Ok(()) }
+        fn raw_off(&mut self) -> io::Result<()> { self.0.lock().unwrap().push("restore"); Ok(()) }
+    }
+
+    struct Fake(Log);
+    impl Stop for Fake {
+        fn stop(&mut self) -> bool { self.0.lock().unwrap().push("stop"); true }
+        fn hud(&self) -> Option<super::super::hud::HudModel> { None }
+    }
+    impl Drop for Fake {
+        fn drop(&mut self) { self.0.lock().unwrap().push("drop"); }
+    }
+
+    fn run(body: impl FnOnce(&mut Fake) -> io::Result<()>) -> (Exit, Vec<&'static str>) {
+        let log: Log = Arc::default();
+        let guard = Guard::enter_unhooked(Console(log.clone())).unwrap();
+        let exit = shutdown(Fake(log.clone()), guard, body);
+        let seen = log.lock().unwrap().clone();
+        (exit, seen)
+    }
+
+    #[test]
+    fn the_session_is_stopped_before_the_terminal_is_restored() {
+        let (exit, order) = run(|_| Ok(()));
+        assert!(matches!(exit, Exit::Quit));
+        assert_eq!(&order[..2], ["stop", "restore"], "{order:?}");
+    }
+
+    #[test]
+    fn a_body_error_still_stops_first_and_is_reported() {
+        let (exit, order) = run(|_| Err(io::Error::other("boom")));
+        assert!(matches!(exit, Exit::Failed(e) if e.to_string() == "boom"));
+        assert_eq!(&order[..2], ["stop", "restore"], "{order:?}");
+    }
+
+    #[test]
+    fn the_session_is_consumed_so_it_is_gone_when_shutdown_returns() {
+        // Taken by value: its Drop has run by the time the call returns, never later.
+        let (_, order) = run(|_| Ok(()));
+        assert_eq!(order.last(), Some(&"drop"), "{order:?}");
+        assert_eq!(order.iter().filter(|e| **e == "drop").count(), 1);
+    }
+}
+
+mod board_tests {
+    use super::*;
+    use crate::model::{Agent, AgentEvent, Kind};
+    use std::collections::VecDeque;
+
+    const NOW: u64 = 10_000_000_000;
+
+    fn ev(session: &str, kind: Kind, ts: u64) -> AgentEvent {
+        AgentEvent::new(Agent::Claude, session, ts, kind)
+    }
+
+    fn feed(events: Vec<AgentEvent>, counter: u64, coverage: Coverage) -> Mirror {
+        Mirror { key: [counter, 0, 0], coverage, offset_min: 0, events: Some(events) }
+    }
+
+    /// The same counter with no events: what the session answers when nothing changed.
+    fn quiet(counter: u64, coverage: Coverage) -> Mirror {
+        Mirror { key: [counter, 0, 0], coverage, offset_min: 0, events: None }
+    }
+
+    fn two_sessions() -> Vec<AgentEvent> {
+        sessions_at(NOW)
+    }
+
+    fn sessions_at(now: u64) -> Vec<AgentEvent> {
+        let mut a = ev("alpha", Kind::Prompt, now - 30_000);
+        a.project = Some("C:\\work\\one".into());
+        let mut t = ev("alpha", Kind::ToolStart, now - 20_000);
+        t.tool = Some("Bash".into());
+        t.detail = Some("cargo test".into());
+        t.call_id = Some("c".into());
+        let mut b = ev("beta", Kind::Prompt, now - 70_000);
+        b.project = Some("C:\\work\\two".into());
+        vec![b, a, t]
+    }
+
+    fn drawn_board(board: &Board, w: u16, h: u16) -> String {
+        let mut terminal = Terminal::new(TestBackend::new(w, h)).unwrap();
+        terminal.draw(|f| render_board(f, &State::default(), None, board.content())).unwrap();
+        screen(&terminal)
+    }
+
+    #[test]
+    fn radar_and_detail_are_drawn_from_the_mirrored_events() {
+        let mut board = Board::default();
+        assert!(board.sync(Some(feed(two_sessions(), 3, Coverage::Live)), NOW));
+        let text = drawn_board(&board, 260, 30);
+        assert!(text.contains("▼ one (1 activo)") && text.contains("▼ two (1 activo)"), "{text}");
+        assert!(text.contains("❯   ✻ claude · ⚙ ejecutando herramienta"), "{text}");
+        assert!(text.contains("✻ claude · ● trabajando · 1 min"), "{text}");
+        assert!(text.contains("proyecto: one"), "{text}");
+        assert!(!text.contains("datos posiblemente incompletos"), "{text}");
+    }
+
+    #[test]
+    fn without_data_every_panel_reads_sin_lectura() {
+        let board = Board::default();
+        let text = drawn_board(&board, 120, 30);
+        // Radar, detail and AETHER, plus the three providers of the quota panel.
+        let below_hud: String = text.lines().skip(1).collect::<Vec<_>>().join("\n");
+        assert_eq!(below_hud.matches(SIN_LECTURA).count(), 6, "{text}");
+        let mut empty = Board::default();
+        empty.sync(Some(feed(vec![], 0, Coverage::Live)), NOW);
+        let below_hud: String = drawn_board(&empty, 120, 30).lines().skip(1).collect::<Vec<_>>().join("\n");
+        assert_eq!(below_hud.matches(SIN_LECTURA).count(), 6);
+    }
+
+    #[test]
+    fn a_non_live_mirror_announces_incomplete_data_in_the_radar_and_the_detail() {
+        let mut board = Board::default();
+        board.sync(Some(feed(two_sessions(), 3, Coverage::Incomplete)), NOW);
+        let text = drawn_board(&board, 260, 30);
+        assert!(text.contains("datos posiblemente incompletos: el observador no está en vivo"), "{text}");
+        assert!(text.contains("motivo: observación perdida"), "{text}");
+        // Even with nothing to list the warning is not lost, and no row is invented.
+        let mut empty = Board::default();
+        empty.sync(Some(feed(vec![], 0, Coverage::Incomplete)), NOW);
+        let text = drawn_board(&empty, 260, 30);
+        assert!(text.contains("datos posiblemente incompletos"), "{text}");
+        assert!(text.contains(SIN_LECTURA));
+    }
+
+    #[test]
+    fn an_unchanged_mirror_changes_nothing_until_the_age_bucket_turns() {
+        let mut board = Board::default();
+        board.sync(Some(feed(two_sessions(), 3, Coverage::Live)), NOW);
+        assert!(!board.sync(Some(quiet(3, Coverage::Live)), NOW + 1_000), "same token, same bucket");
+        assert!(!board.sync(None, NOW + 2_000));
+        // 10 s later the ages are rebuilt from the cached events; only a changed text counts as a change.
+        assert!(!board.sync(Some(quiet(3, Coverage::Live)), NOW + 10_000), "<1 min stays <1 min");
+        assert!(board.sync(Some(quiet(3, Coverage::Live)), NOW + 60_000), "the radar row now reads 1 min");
+        assert!(drawn_board(&board, 260, 30).contains("✻ claude · ⚙ ejecutando herramienta · 1 min"));
+    }
+
+    #[test]
+    fn new_events_and_a_coverage_change_are_changes() {
+        let mut board = Board::default();
+        board.sync(Some(feed(two_sessions(), 3, Coverage::Live)), NOW);
+        let mut more = two_sessions();
+        more.push(ev("gamma", Kind::Prompt, NOW - 1_000));
+        assert!(board.sync(Some(feed(more, 4, Coverage::Live)), NOW));
+        assert!(board.sync(Some(quiet(4, Coverage::Incomplete)), NOW), "losing the mirror alone changes the header");
+    }
+
+    fn said(session: &str, ts: u64, text: Option<&str>) -> AgentEvent {
+        let mut e = ev(session, Kind::Message, ts);
+        e.text = text.map(str::to_owned);
+        e
+    }
+
+    #[test]
+    fn the_detail_ends_with_the_last_message_of_the_selected_session_under_its_separator() {
+        let mut events = two_sessions();
+        events.push(said("alpha", NOW - 180_000, Some("viejo")));
+        events.push(said("alpha", NOW - 125_000, Some("Listo: las pruebas pasan.")));
+        events.push(said("beta", NOW - 100_000, Some("mensaje de beta")));
+        let mut board = Board::default();
+        board.sync(Some(feed(events, 6, Coverage::Live)), NOW);
+        let c = board.content().unwrap();
+        let last = c.last.as_ref().expect("a session is selected");
+        assert_eq!((last.head.as_str(), last.body.as_str(), last.placeholder), ("── último mensaje · hace 2 min ──", "Listo: las pruebas pasan.", false));
+        let text = drawn_board(&board, 260, 40);
+        let (facts, sep, msg) = (text.find("motivo:").unwrap(), text.find("── último mensaje · hace 2 min ──").unwrap(), text.find("Listo: las pruebas pasan.").unwrap());
+        assert!(facts < sep && sep < msg, "facts, then the separator, then the message\n{text}");
+        assert!(!text.contains("viejo") && !text.contains("mensaje de beta"), "only the newest of the selected session\n{text}");
+    }
+
+    #[test]
+    fn the_detail_says_so_when_there_is_no_message_or_its_text_was_not_captured() {
+        let board = two_projects();
+        assert_eq!(board.content().unwrap().last.as_ref().unwrap().body, "sin mensajes del agente todavía");
+        assert!(drawn_board(&board, 260, 40).contains("sin mensajes del agente todavía"));
+        let mut events = two_sessions();
+        events.push(said("alpha", NOW - 10_000, None));
+        let mut board = Board::default();
+        board.sync(Some(feed(events, 4, Coverage::Live)), NOW);
+        assert!(drawn_board(&board, 260, 40).contains("el texto no se capturó"));
+    }
+
+    #[test]
+    fn the_message_follows_the_selection_and_a_new_one_is_a_change() {
+        let mut events = two_sessions();
+        events.push(said("alpha", NOW - 5_000, Some("dice alpha")));
+        events.push(said("beta", NOW - 6_000, Some("dice beta")));
+        let mut board = Board::default();
+        board.sync(Some(feed(events.clone(), 5, Coverage::Live)), NOW);
+        assert!(drawn_board(&board, 260, 40).contains("dice alpha"));
+        board.act(&Action::Move(keys::Dir::Down), NOW); // header two
+        board.act(&Action::Move(keys::Dir::Down), NOW); // beta
+        let text = drawn_board(&board, 260, 40);
+        assert!(text.contains("dice beta") && !text.contains("dice alpha"), "{text}");
+        events.push(said("beta", NOW - 1_000, Some("y ahora otra cosa")));
+        assert!(board.sync(Some(feed(events, 6, Coverage::Live)), NOW), "the text changed, so the screen did");
+        assert!(drawn_board(&board, 260, 40).contains("y ahora otra cosa"));
+    }
+
+    #[test]
+    fn a_long_message_is_wrapped_and_shows_its_end_when_it_does_not_fit() {
+        let words: Vec<String> = (0..300).map(|i| format!("w{i:03}")).collect();
+        let mut events = two_sessions();
+        events.push(said("alpha", NOW - 5_000, Some(&words.join(" "))));
+        let mut board = Board::default();
+        board.sync(Some(feed(events, 4, Coverage::Live)), NOW);
+        let text = drawn_board(&board, 120, 30);
+        assert!(text.contains("w299"), "the end of what was said\n{text}");
+        assert!(!text.contains("w000"), "the beginning was cut\n{text}");
+        assert!(text.contains("── último mensaje"), "the separator stays\n{text}");
+        // Even a short panel keeps the separator and a few message rows (the facts give way).
+        let text = drawn_board(&board, 80, 40);
+        assert!(text.contains("── último mensaje") && text.contains("w299"), "{text}");
+    }
+
+    #[test]
+    fn hostile_text_never_reaches_the_screen_as_control_characters() {
+        let mut events = two_sessions();
+        events.push(said("alpha", NOW - 5_000, Some("\x1b[2Jlimpio\x1b]0;titulo\x07\x07 fin")));
+        let mut board = Board::default();
+        board.sync(Some(feed(events, 4, Coverage::Live)), NOW);
+        let text = drawn_board(&board, 260, 40);
+        assert!(text.contains("limpio fin"), "{text}");
+        assert!(!text.contains('\x1b') && !text.contains('\x07') && !text.contains("titulo"), "{text}");
+    }
+
+    #[test]
+    fn a_long_radar_scrolls_to_keep_the_selection_in_view() {
+        let events: Vec<AgentEvent> = (0..30).map(|i| ev(&format!("s{i:02}"), Kind::Prompt, NOW - 1_000 - i as u64 * 100)).collect();
+        let mut board = Board::default();
+        board.sync(Some(feed(events, 30, Coverage::Live)), NOW);
+        for _ in 0..25 {
+            board.act(&Action::Move(keys::Dir::Down), NOW);
+        }
+        let text = drawn_board(&board, 260, 14);
+        let selected: Vec<&str> = text.lines().filter(|l| l.contains("❯   ✻ claude")).collect();
+        assert_eq!(selected.len(), 1, "{text}");
+    }
+
+    #[test]
+    fn the_selected_session_is_the_full_id_of_the_row_and_a_project_header_is_none() {
+        assert_eq!(Board::default().selected_session(), None, "nothing mirrored yet");
+        let mut board = Board::default();
+        board.sync(Some(feed(two_sessions(), 3, Coverage::Live)), NOW);
+        let first = board.selected_session().expect("the first session is selected").to_owned();
+        assert!(["alpha", "beta"].contains(&first.as_str()), "the row's own session id, not its short tag: {first}");
+        board.act(&Action::Move(keys::Dir::Up), NOW);
+        assert!(board.selection.selected_is_header(), "moved onto the project header");
+        assert_eq!(board.selected_session(), None, "a header is not a session");
+        board.act(&Action::Move(keys::Dir::Down), NOW);
+        assert_eq!(board.selected_session(), Some(first.as_str()));
+    }
+
+    // ---------- S20: the project tree on the board ----------
+
+    fn lines_of(board: &Board) -> Vec<String> {
+        board.content().unwrap().radar.clone()
+    }
+
+    fn selected_text(board: &Board) -> String {
+        let c = board.content().unwrap();
+        c.radar[c.selected.unwrap()].clone()
+    }
+
+    fn two_projects() -> Board {
+        let mut board = Board::default();
+        board.sync(Some(feed(two_sessions(), 3, Coverage::Live)), NOW);
+        board
+    }
+
+    #[test]
+    fn the_radar_lists_headers_and_sessions_and_selects_the_first_session() {
+        let board = two_projects();
+        assert_eq!(
+            lines_of(&board),
+            vec!["▼ one (1 activo)", "  ✻ claude · ⚙ ejecutando herramienta · <1 min · 1 herramienta abierta", "▼ two (1 activo)", "  ✻ claude · ● trabajando · 1 min"]
+        );
+        assert_eq!(board.content().unwrap().selected, Some(1));
+        assert!(board.content().unwrap().detail.iter().any(|l| l == "agente: claude"), "the detail follows the selected session");
+    }
+
+    #[test]
+    fn toggle_on_a_header_collapses_it_and_again_expands_it_keeping_the_selection_on_the_header() {
+        let mut board = two_projects();
+        board.act(&Action::Move(keys::Dir::Up), NOW);
+        assert_eq!(selected_text(&board), "▼ one (1 activo)");
+        assert!(board.act(&Action::ToggleGroup, NOW));
+        assert_eq!(lines_of(&board), vec!["▶ one (1 activo)", "▼ two (1 activo)", "  ✻ claude · ● trabajando · 1 min"]);
+        assert_eq!(selected_text(&board), "▶ one (1 activo)");
+        assert!(board.act(&Action::ToggleGroup, NOW));
+        assert_eq!(lines_of(&board).len(), 4);
+        assert_eq!(selected_text(&board), "▼ one (1 activo)");
+    }
+
+    #[test]
+    fn toggling_with_a_session_selected_collapses_its_group_and_selects_the_header() {
+        let mut board = two_projects();
+        assert!(board.act(&Action::ToggleGroup, NOW));
+        assert_eq!(lines_of(&board)[0], "▶ one (1 activo)");
+        assert_eq!(selected_text(&board), "▶ one (1 activo)", "the hidden session is replaced by its header");
+        assert_eq!(board.content().unwrap().selected, Some(0));
+    }
+
+    #[test]
+    fn enter_on_a_header_toggles_it_and_enter_on_a_session_folds_nothing() {
+        let mut board = two_projects();
+        board.act(&Action::Move(keys::Dir::Down), NOW); // header two
+        board.act(&Action::Move(keys::Dir::Down), NOW); // beta
+        board.act(&Action::Select, NOW);
+        assert_eq!(lines_of(&board).len(), 4, "Enter on a session does not fold anything");
+        board.act(&Action::Move(keys::Dir::Up), NOW); // header two
+        assert!(board.act(&Action::Select, NOW));
+        assert_eq!(lines_of(&board), vec!["▼ one (1 activo)", "  ✻ claude · ⚙ ejecutando herramienta · <1 min · 1 herramienta abierta", "▶ two (1 activo)"]);
+        assert!(board.content().unwrap().detail.iter().any(|l| l == "proyecto: two"), "the header's summary");
+    }
+
+    #[test]
+    fn a_header_selected_shows_the_project_summary_and_no_message() {
+        let mut board = two_projects();
+        board.act(&Action::Move(keys::Dir::Up), NOW);
+        let c = board.content().unwrap();
+        assert_eq!(c.detail, vec!["proyecto: one", "sesiones: 1", "activos: 1", "selecciona una sesión para ver su detalle"]);
+        assert_eq!(c.last, None, "a project has no last message of its own");
+        assert_eq!(c.detail_who, None);
+    }
+
+    #[test]
+    fn the_selection_survives_a_refresh_and_a_collapse_by_id() {
+        let mut board = two_projects();
+        board.act(&Action::Move(keys::Dir::Down), NOW);
+        board.act(&Action::Move(keys::Dir::Down), NOW); // beta
+        assert_eq!(selected_text(&board), "  ✻ claude · ● trabajando · 1 min");
+        // A newer project appears above everything: beta keeps the selection although its index moved.
+        let mut more = two_sessions();
+        let mut g = ev("gamma", Kind::Prompt, NOW - 1_000);
+        g.project = Some("C:\\work\\three".into());
+        more.push(g);
+        board.sync(Some(feed(more, 4, Coverage::Live)), NOW);
+        assert_eq!(lines_of(&board)[0], "▼ three (1 activo)");
+        assert_eq!(board.content().unwrap().selected, Some(5));
+        assert_eq!(selected_text(&board), "  ✻ claude · ● trabajando · 1 min");
+        // Collapsing another group does not move it off its session either.
+        board.act(&Action::Move(keys::Dir::Up), NOW);
+        board.act(&Action::Move(keys::Dir::Up), NOW);
+        board.act(&Action::Move(keys::Dir::Up), NOW);
+        board.act(&Action::Move(keys::Dir::Up), NOW);
+        board.act(&Action::Move(keys::Dir::Up), NOW); // header three
+        assert!(board.act(&Action::ToggleGroup, NOW));
+        assert_eq!(selected_text(&board), "▶ three (1 activo)");
+    }
+
+    #[test]
+    fn moves_clamp_over_the_visible_tree_lines() {
+        let mut board = two_projects();
+        for _ in 0..10 {
+            board.act(&Action::Move(keys::Dir::Down), NOW);
+        }
+        assert_eq!(board.content().unwrap().selected, Some(3));
+        for _ in 0..10 {
+            board.act(&Action::Move(keys::Dir::Up), NOW);
+        }
+        assert_eq!(board.content().unwrap().selected, Some(0));
+    }
+
+    #[test]
+    fn space_and_tab_fold_the_group_through_the_loop_in_navigation() {
+        for fold in [KeyCode::Char(' '), KeyCode::Tab] {
+            let mut seen = Vec::new();
+            let mut mirrors: VecDeque<Option<Mirror>> = VecDeque::new();
+            mirrors.push_back(Some(feed(sessions_at(crate::collector::now_ms()), 3, Coverage::Live)));
+            let (_, text) = run_with(vec![Some(press(fold)), Some(ctrl_c())], mirrors, &mut seen);
+            assert!(text.contains("▶ one (1 activo)") && !text.contains("⚙ ejecutando herramienta"), "{fold:?}\n{text}");
+        }
+    }
+
+    #[test]
+    fn space_and_tab_in_the_input_never_fold_anything() {
+        let mut seen = Vec::new();
+        let mut mirrors: VecDeque<Option<Mirror>> = VecDeque::new();
+        mirrors.push_back(Some(feed(sessions_at(crate::collector::now_ms()), 3, Coverage::Live)));
+        let script = vec![Some(press(KeyCode::Char('i'))), Some(press(KeyCode::Char(' '))), Some(press(KeyCode::Tab)), Some(press(KeyCode::Char('x'))), Some(ctrl_c())];
+        let (_, text) = run_with(script, mirrors, &mut seen);
+        assert!(text.contains("▼ one (1 activo)") && text.contains("⚙ ejecutando herramienta"), "nothing folded\n{text}");
+        assert!(text.contains("❯  x"), "Space was typed, Tab ignored, and the input kept the focus\n{text}");
+    }
+
+    fn run_with(script: Vec<Option<Event>>, mut mirrors: VecDeque<Option<Mirror>>, seen: &mut Vec<Option<FeedKey>>) -> (usize, String) {
+        let mut terminal = Terminal::new(TestBackend::new(260, 30)).unwrap();
+        let mut script: VecDeque<Option<Event>> = script.into();
+        let mut draws = 0;
+        run_loop_with(
+            &mut terminal,
+            || Ok(script.pop_front().expect("read past the script")),
+            || None,
+            |last| {
+                seen.push(last.copied());
+                mirrors.pop_front().flatten()
+            },
+            || draws += 1,
+        )
+        .unwrap();
+        (draws, screen(&terminal))
+    }
+
+    #[test]
+    fn the_loop_moves_the_selection_with_j_and_enter_keeps_it() {
+        let mut seen = Vec::new();
+        let mut mirrors: VecDeque<Option<Mirror>> = VecDeque::new();
+        mirrors.push_back(Some(feed(sessions_at(crate::collector::now_ms()), 3, Coverage::Live)));
+        let script = vec![Some(press(KeyCode::Char('j'))), Some(press(KeyCode::Char('j'))), Some(press(KeyCode::Enter)), Some(ctrl_c())];
+        let (draws, text) = run_with(script, mirrors, &mut seen);
+        assert_eq!(draws, 4);
+        assert!(text.contains("❯   ✻ claude · ● trabajando"), "j j moved past the header of two to its session\n{text}");
+        assert!(text.contains("proyecto: two"), "{text}");
+        assert_eq!(seen[0], None, "the first ask carries no token");
+    }
+
+    #[test]
+    fn the_loop_asks_with_the_held_token_so_a_quiet_mirror_clones_nothing() {
+        let mut seen = Vec::new();
+        let mut mirrors: VecDeque<Option<Mirror>> = VecDeque::new();
+        mirrors.push_back(Some(feed(sessions_at(crate::collector::now_ms()), 3, Coverage::Live)));
+        mirrors.push_back(Some(quiet(3, Coverage::Live)));
+        let script = vec![None, None, Some(ctrl_c())];
+        let (draws, _) = run_with(script, mirrors, &mut seen);
+        assert_eq!(draws, 1, "idle ticks over an unchanged mirror never repaint");
+        assert_eq!(seen[1], Some([3, 0, 0]), "the held token is what the session is asked with");
+    }
+
+    #[test]
+    fn typing_j_and_k_in_the_input_never_moves_the_selection() {
+        let mut seen = Vec::new();
+        let mut mirrors: VecDeque<Option<Mirror>> = VecDeque::new();
+        mirrors.push_back(Some(feed(sessions_at(crate::collector::now_ms()), 3, Coverage::Live)));
+        let mut script = vec![Some(press(KeyCode::Char('i')))];
+        script.extend(chars("jjkk").into_iter().map(Some));
+        script.push(Some(press(KeyCode::Down)));
+        script.push(Some(ctrl_c()));
+        let (_, text) = run_with(script, mirrors, &mut seen);
+        assert!(text.contains("❯   ✻ claude · ⚙ ejecutando herramienta"), "the first session is still selected\n{text}");
+        assert!(text.contains("❯ jjkk"), "the keys were typed\n{text}");
+    }
+
+    fn mouse_event(kind: crossterm::event::MouseEventKind, (column, row): (u16, u16)) -> Option<Event> {
+        Some(Event::Mouse(crossterm::event::MouseEvent { kind, column, row, modifiers: KeyModifiers::NONE }))
+    }
+    fn left_click(at: (u16, u16)) -> Option<Event> {
+        mouse_event(crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left), at)
+    }
+
+    /// The first frame of the two-project board, 260x30 as `run_with` draws it.
+    fn first_frame() -> String {
+        let now = crate::collector::now_ms();
+        let mut b = Board::default();
+        b.sync(Some(feed(sessions_at(now), 3, Coverage::Live)), now);
+        drawn_board(&b, 260, 30)
+    }
+
+    /// Column and row of the `nth` (from 0) occurrence of a row containing `needle` on the first frame.
+    fn spot(needle: &str, nth: usize) -> (u16, u16) {
+        let text = first_frame();
+        let (y, row) = text.lines().enumerate().filter(|(_, r)| r.contains(needle)).nth(nth).unwrap_or_else(|| panic!("{needle}\n{text}"));
+        (row[..row.find(needle).unwrap()].chars().count() as u16, y as u16)
+    }
+
+    fn one_board() -> VecDeque<Option<Mirror>> {
+        let mut mirrors: VecDeque<Option<Mirror>> = VecDeque::new();
+        mirrors.push_back(Some(feed(sessions_at(crate::collector::now_ms()), 3, Coverage::Live)));
+        mirrors
+    }
+
+    #[test]
+    fn a_click_on_a_project_header_selects_and_folds_it_through_the_loop() {
+        let mut seen = Vec::new();
+        let (draws, text) = run_with(vec![left_click(spot("▼ one", 0)), Some(ctrl_c())], one_board(), &mut seen);
+        assert_eq!(draws, 2);
+        assert!(text.contains("▶ one (1 activo)") && text.contains("▼ two (1 activo)"), "{text}");
+        assert!(!text.contains("⚙ ejecutando herramienta"), "the folded session is gone\n{text}");
+        // The folded project is now one plain line on the first radar row: a click anywhere on it unfolds it again.
+        let (_, text) = run_with(vec![left_click(spot("▼ one", 0)), left_click((4, 2)), Some(ctrl_c())], one_board(), &mut seen);
+        assert!(text.contains("▼ one (1 activo)") && text.contains("⚙ ejecutando herramienta"), "{text}");
+    }
+
+    #[test]
+    fn a_click_on_a_session_row_selects_it_and_never_folds() {
+        let mut seen = Vec::new();
+        // The second `✻ claude` row is project two's session.
+        let (_, text) = run_with(vec![left_click(spot("✻ claude", 1)), Some(ctrl_c())], one_board(), &mut seen);
+        assert!(text.contains("proyecto: two"), "the detail follows the clicked session\n{text}");
+        assert!(text.contains("▼ one (1 activo)") && text.contains("▼ two (1 activo)"), "nothing folded\n{text}");
+    }
+
+    #[test]
+    fn a_click_on_the_aether_panel_focuses_the_input_and_typing_q_is_text_not_quit() {
+        let mut seen = Vec::new();
+        let script = vec![left_click((200, 20)), Some(press(KeyCode::Char('q'))), Some(press(KeyCode::Char('j'))), Some(ctrl_c())];
+        let (_, text) = run_with(script, one_board(), &mut seen);
+        assert!(text.contains("❯ qj"), "the click focused the input; nothing was injected by it\n{text}");
+        assert!(text.contains("❯   ✻ claude · ⚙ ejecutando herramienta"), "j was typed, the selection stayed\n{text}");
+    }
+
+    #[test]
+    fn a_click_on_the_input_row_focuses_the_input() {
+        let mut seen = Vec::new();
+        let (_, text) = run_with(vec![left_click((5, 29)), Some(press(KeyCode::Char('x'))), Some(ctrl_c())], one_board(), &mut seen);
+        assert!(text.lines().last().unwrap().starts_with(" INPUT  ❯ x"), "{text}");
+    }
+
+    #[test]
+    fn mouse_moves_drags_other_buttons_and_the_panels_that_ignore_it_never_redraw() {
+        use crossterm::event::{MouseButton, MouseEventKind};
+        let mut seen = Vec::new();
+        let script = vec![
+            mouse_event(MouseEventKind::Moved, (200, 20)),
+            mouse_event(MouseEventKind::Drag(MouseButton::Left), (200, 20)),
+            mouse_event(MouseEventKind::Up(MouseButton::Left), (200, 20)),
+            mouse_event(MouseEventKind::Down(MouseButton::Right), (200, 20)),
+            left_click((0, 0)),                                           // the HUD row
+            left_click((50, 20)),                                         // the detail panel
+            mouse_event(MouseEventKind::ScrollDown, (200, 5)),            // the quota panel
+            mouse_event(MouseEventKind::ScrollDown, (200, 20)),           // the AETHER panel, no chat
+            Some(ctrl_c()),
+        ];
+        let (draws, _) = run_with(script, one_board(), &mut seen);
+        assert_eq!(draws, 1, "only the first draw: none of these changes anything on screen");
+    }
+
+    #[test]
+    fn the_wheel_over_the_radar_moves_the_selection() {
+        use crossterm::event::MouseEventKind;
+        let mut seen = Vec::new();
+        let script = vec![mouse_event(MouseEventKind::ScrollDown, (3, 5)), mouse_event(MouseEventKind::ScrollDown, (3, 5)), Some(ctrl_c())];
+        let (draws, text) = run_with(script, one_board(), &mut seen);
+        assert_eq!(draws, 3);
+        assert!(text.contains("proyecto: two"), "alpha, then header two, then beta: one line per notch\n{text}");
+    }
+
+    #[test]
+    fn the_provider_modal_takes_clicks_and_the_wheel() {
+        use crossterm::event::MouseEventKind;
+        let mut seen = Vec::new();
+        let (_, text) = run_with(vec![Some(press(KeyCode::Char('m'))), mouse_event(MouseEventKind::ScrollDown, (3, 5)), mouse_event(MouseEventKind::ScrollDown, (3, 5)), Some(ctrl_c())], one_board(), &mut seen);
+        assert!(text.contains("❯ openai"), "the wheel moved the cursor two engines down\n{text}");
+        // A click on a row selects it; a click outside closes the modal without touching the focus.
+        let mut terminal = Terminal::new(TestBackend::new(260, 30)).unwrap();
+        let mut open = State::default();
+        open.modal = Some(Modal::Provider);
+        terminal.draw(|f| render(f, &open, None)).unwrap();
+        let text = screen(&terminal);
+        let (x, y) = {
+            let (y, row) = text.lines().enumerate().find(|(_, r)| r.contains("deepseek:")).unwrap();
+            (row[..row.find("deepseek:").unwrap()].chars().count() as u16, y as u16)
+        };
+        let (_, text) = run_with(vec![Some(press(KeyCode::Char('m'))), left_click((x, y)), Some(ctrl_c())], one_board(), &mut seen);
+        assert!(text.contains("❯ deepseek"), "{text}");
+        let (_, text) = run_with(vec![Some(press(KeyCode::Char('m'))), left_click((200, 20)), Some(ctrl_c())], one_board(), &mut seen);
+        assert!(!text.contains("Proveedor"), "a click outside closed the modal\n{text}");
+        assert!(text.lines().last().unwrap().starts_with(" NORMAL "), "and did not focus the input\n{text}");
+    }
+}
+
+/// Runs the loop over `events` and returns the last frame drawn (the events must end with Ctrl+C, which draws nothing).
+fn last_screen(w: u16, h: u16, events: Vec<Event>) -> String {
+    let mut terminal = Terminal::new(TestBackend::new(w, h)).unwrap();
+    let mut queue: std::collections::VecDeque<_> = events.into();
+    run_loop(&mut terminal, || Ok(Some(queue.pop_front().expect("loop read past the scripted events"))), || None, || {}).unwrap();
+    screen(&terminal)
+}
+
+fn cursor_row(screen: &str) -> Vec<&str> {
+    screen.lines().filter(|l| l.contains("❯ ") && ["auto", "claude", "openai", "deepseek", "agy"].iter().any(|e| l.contains(e))).collect()
+}
+
+#[test]
+fn m_opens_the_provider_modal_with_every_engine() {
+    let text = last_screen(80, 24, vec![press(KeyCode::Char('m')), ctrl_c()]);
+    for engine in ["auto", "claude", "openai", "deepseek", "agy"] {
+        assert!(text.contains(engine), "{text}");
+    }
+    assert!(text.contains("Proveedor deshabilitado: aislamiento no verificado."), "{text}");
+    assert!(text.contains("Selección actual: no disponible en la terminal"), "{text}");
+    assert!(!text.contains("Sin clave"), "{text}");
+}
+
+#[test]
+fn colon_provider_enter_opens_the_same_modal() {
+    let mut events = vec![press(KeyCode::Char(':'))];
+    events.extend(chars("provider"));
+    events.extend([press(KeyCode::Enter), ctrl_c()]);
+    let text = last_screen(80, 24, events);
+    assert!(text.contains("Proveedor") && text.contains("deepseek"), "{text}");
+    let last = text.lines().last().unwrap();
+    assert!(last.starts_with(" PROVEEDOR ") && last.contains("cerrar"), "{text}");
+}
+
+#[test]
+fn other_commands_and_provider_with_arguments_do_not_open_the_modal() {
+    for command in ["model x", "provider openai", "login openai"] {
+        let mut events = vec![press(KeyCode::Char(':'))];
+        events.extend(chars(command));
+        events.extend([press(KeyCode::Enter), ctrl_c()]);
+        let text = last_screen(80, 24, events);
+        assert!(!text.contains("Selección actual"), "{command}\n{text}");
+    }
+}
+
+#[test]
+fn j_and_k_move_the_cursor_and_clamp() {
+    let mut events = vec![press(KeyCode::Char('m'))];
+    events.extend(std::iter::repeat_with(|| press(KeyCode::Char('j'))).take(9));
+    events.push(ctrl_c());
+    assert_eq!(cursor_row(&last_screen(80, 24, events)).len(), 1);
+    let down = last_screen(80, 24, vec![press(KeyCode::Char('m')), press(KeyCode::Down), press(KeyCode::Char('j')), ctrl_c()]);
+    assert!(cursor_row(&down)[0].contains("openai"), "{down}");
+    let up = last_screen(80, 24, vec![press(KeyCode::Char('m')), press(KeyCode::Up), press(KeyCode::Char('k')), ctrl_c()]);
+    assert!(cursor_row(&up)[0].contains("auto"), "{up}");
+}
+
+#[test]
+fn enter_shows_the_fixed_footer_and_keeps_the_modal_open() {
+    let before = last_screen(80, 24, vec![press(KeyCode::Char('m')), press(KeyCode::Char('j')), ctrl_c()]);
+    assert!(!before.contains(provider::CHOOSE_LATER));
+    let after = last_screen(80, 24, vec![press(KeyCode::Char('m')), press(KeyCode::Char('j')), press(KeyCode::Enter), ctrl_c()]);
+    assert!(after.contains(provider::CHOOSE_LATER), "{after}");
+    assert!(cursor_row(&after)[0].contains("claude"), "nothing is chosen, the cursor stays\n{after}");
+    // The footer is gone when the modal is reopened.
+    let again = last_screen(80, 24, vec![press(KeyCode::Char('m')), press(KeyCode::Enter), press(KeyCode::Esc), press(KeyCode::Char('m')), ctrl_c()]);
+    assert!(!again.contains(provider::CHOOSE_LATER), "{again}");
+}
+
+#[test]
+fn esc_and_q_close_the_modal_and_ctrl_c_quits_from_it() {
+    for close in [KeyCode::Esc, KeyCode::Char('q')] {
+        let text = last_screen(80, 24, vec![press(KeyCode::Char('m')), press(close), ctrl_c()]);
+        assert!(!text.contains("Selección actual") && text.contains("Radar"), "{text}");
+    }
+    let (reads, _) = run(vec![press(KeyCode::Char('m')), ctrl_c()]);
+    assert_eq!(reads, 2);
+}
+
+#[test]
+fn the_modal_fits_the_narrow_terminals() {
+    for (w, h) in [(80, 24), (40, 12)] {
+        let text = last_screen(w, h, vec![press(KeyCode::Char('m')), press(KeyCode::Enter), ctrl_c()]);
+        assert_eq!(text.lines().count(), usize::from(h));
+        assert!(text.lines().all(|l| l.chars().count() == usize::from(w)));
+        assert!(text.contains("claude") && text.contains("agy"), "{text}");
+        assert!(text.lines().last().unwrap().starts_with(" PROVEEDOR "), "the input row keeps its modal badge\n{text}");
+    }
+}
+
+/// S19: the look. Styles are read from the cells of a `TestBackend` buffer.
+mod visual {
+    use super::*;
+    use crate::model::{Agent, AgentEvent, Kind};
+    use ratatui::buffer::{Buffer, Cell};
+    use ratatui::style::Color;
+
+    const NOW: u64 = 10_000_000_000;
+    const ROSE: Color = Color::Rgb(255, 46, 136);
+    const TERRACOTTA: Color = Color::Rgb(244, 140, 95);
+    const SELECTED: Color = Color::Rgb(26, 32, 54);
+
+    fn session(agent: Agent, source: Option<&str>, id: &str, kind: Kind, age_ms: u64, project: &str) -> AgentEvent {
+        let mut e = AgentEvent::new(agent, id, NOW - age_ms, kind);
+        e.source = source.map(str::to_owned);
+        e.project = Some(project.to_owned());
+        e
+    }
+
+    /// One session per agent identity and per state, newest first (so the rose one is selected).
+    fn fleet() -> Vec<AgentEvent> {
+        let mut tool = session(Agent::Claude, None, "c", Kind::ToolStart, 2_000, "p-c");
+        tool.tool = Some("Bash".into());
+        tool.call_id = Some("t".into());
+        vec![
+            session(Agent::Claude, Some("gentle-shell"), "g", Kind::Prompt, 1_000, "p-rose"),
+            tool,
+            session(Agent::Codex, None, "x", Kind::PermissionRequest, 3_000, "p-x"),
+            session(Agent::Agy, None, "a", Kind::Error, 4_000, "p-a"),
+            session(Agent::Deepseek, None, "d", Kind::TurnEnd, 5_000, "p-deep"),
+            session(Agent::Opencode, None, "o", Kind::Prompt, 6_000, "p-open"),
+        ]
+    }
+
+    fn board_of(events: Vec<AgentEvent>) -> Board {
+        let mut board = Board::default();
+        board.sync(Some(Mirror { key: [1, 0, 0], coverage: Coverage::Live, offset_min: 0, events: Some(events) }), NOW);
+        board
+    }
+
+    fn buffer(w: u16, h: u16, state: &State, board: &Board, picker: &Picker) -> Buffer {
+        let mut terminal = Terminal::new(TestBackend::new(w, h)).unwrap();
+        terminal.draw(|f| render_board_with(f, state, None, board.content(), picker)).unwrap();
+        terminal.backend().buffer().clone()
+    }
+
+    fn panels(w: u16, h: u16) -> layout::Panels {
+        match layout(Rect::new(0, 0, w, h)) {
+            Screen::Panels(p) => p,
+            Screen::TooSmall(_) => panic!("too small"),
+        }
+    }
+
+    /// The cells of the first `needle` inside `area` (the needle must be made of one-cell characters).
+    fn cells<'a>(buf: &'a Buffer, area: Rect, needle: &str) -> Vec<&'a Cell> {
+        let n = needle.chars().count() as u16;
+        for y in area.y..area.y + area.height {
+            let row: Vec<&Cell> = (area.x..area.x + area.width).map(|x| &buf[(x, y)]).collect();
+            let joined: String = row.iter().map(|c| c.symbol()).collect();
+            if let Some(at) = joined.find(needle) {
+                let start = joined[..at].chars().count();
+                if row[start..start + usize::from(n)].iter().map(|c| c.symbol()).collect::<String>() == needle {
+                    return row[start..start + usize::from(n)].to_vec();
+                }
+            }
+        }
+        panic!("{needle:?} not found in {area:?}");
+    }
+
+    fn assert_fg(cells: &[&Cell], color: Color, what: &str) {
+        for c in cells {
+            assert_eq!(c.fg, color, "{what}: {:?}", c.symbol());
+        }
+    }
+
+    fn assert_bold(cells: &[&Cell], what: &str) {
+        assert!(cells.iter().all(|c| c.modifier.contains(Modifier::BOLD)), "{what} is bold");
+    }
+
+    #[test]
+    fn radar_names_are_bold_in_the_brand_colour_with_their_icon() {
+        let p = panels(260, 100);
+        let buf = buffer(260, 100, &State::default(), &board_of(fleet()), &Picker::default());
+        let brand = [
+            ("gentle-shell", ROSE),
+            ("claude", TERRACOTTA),
+            ("codex", Color::Rgb(66, 214, 166)),
+            ("agy", Color::Rgb(188, 150, 255)),
+            ("deepseek", Color::Rgb(77, 107, 254)),
+            ("opencode", Color::Rgb(122, 166, 255)),
+        ];
+        for (name, color) in brand {
+            let name_cells = cells(&buf, p.radar, name);
+            assert_fg(&name_cells, color, name);
+            assert_bold(&name_cells, name);
+        }
+        // The icon sits right before the name, in the same colour.
+        let rose = cells(&buf, p.radar, "🌹");
+        assert_eq!(rose[0].fg, ROSE);
+        let star = cells(&buf, p.radar, "✻");
+        assert_eq!(star[0].fg, TERRACOTTA);
+    }
+
+    #[test]
+    fn every_state_word_and_glyph_has_its_semantic_colour() {
+        let p = panels(260, 100);
+        let buf = buffer(260, 100, &State::default(), &board_of(fleet()), &Picker::default());
+        // S26: «`● trabajando` con glifo esmeralda, `⚙ herramienta` en cian brillante»; ruby fails, rest is muted.
+        let states = [
+            ("● trabajando", theme::EMERALD),
+            ("⚙ ejecutando herramienta", theme::CYAN),
+            ("✕ con error", theme::RUBY),
+            ("○ en reposo", theme::MUTED),
+        ];
+        for (text, color) in states {
+            assert_fg(&cells(&buf, p.radar, text), color, text);
+        }
+        // «⏳» takes two cells: the glyph and the word are checked apart.
+        assert_fg(&cells(&buf, p.radar, "⏳"), theme::AMBER, "⏳");
+        assert_fg(&cells(&buf, p.radar, "esperando permiso"), theme::AMBER, "esperando permiso");
+    }
+
+    #[test]
+    fn the_selected_row_has_a_cyan_marker_and_a_tint_from_the_mascot_to_the_card_edge_and_nothing_is_reversed() {
+        let p = panels(260, 100);
+        let buf = buffer(260, 100, &State::default(), &board_of(fleet()), &Picker::default());
+        let marker = cells(&buf, p.radar, "❯ ");
+        assert_eq!(marker[0].fg, theme::CYAN);
+        assert_eq!(marker[0].bg, SELECTED);
+        // The row sits inside its card (`│ `, the mascot, a gap). S26: «un fondo tintado suave … que cubra la fila completa
+        // sin cortes»: the tint runs from the gap after the mascot to the padding cell before the card's `│`.
+        let at = |x: u16, y: u16| buf[(x, y)].symbol().to_owned();
+        let right = p.radar.x + p.radar.width - 1;
+        let (mx, y) = (p.radar.y..p.radar.y + p.radar.height)
+            .find_map(|y| (p.radar.x..right).find(|&x| at(x, y) == "❯" && at(x + 1, y) == " " && buf[(x, y)].fg == theme::CYAN).map(|x| (x, y)))
+            .unwrap();
+        assert_eq!(at(p.radar.x, y), "│", "the row is inside a card");
+        assert_eq!(at(right - 1, y), "│", "the card's right edge");
+        for x in mx - 2..right - 1 {
+            // The cell after a two-cell glyph is its other half: the terminal paints it with the glyph's background.
+            if Line::from(buf[(x - 1, y)].symbol()).width() == 2 {
+                continue;
+            }
+            assert_eq!(buf[(x, y)].bg, SELECTED, "the whole row at x={x}");
+        }
+        // The card's own edge and the other rows keep the canvas.
+        assert_eq!(buf[(right - 1, y)].bg, theme::CANVAS);
+        assert_eq!(buf[(mx, y + 1)].bg, theme::CANVAS);
+        assert!(buf.content().iter().all(|c| !c.modifier.contains(Modifier::REVERSED)), "no REVERSED anywhere");
+    }
+
+    #[test]
+    fn the_whole_frame_sits_on_the_obsidian_canvas_and_the_two_bars_on_the_surface() {
+        // S26: «Fondo ultra-oscuro obsidian (`Rgb(10, 12, 22)` y `Rgb(14, 16, 30)`)»: no cell keeps the terminal's own colours.
+        for (w, h) in [(120, 40), (80, 40), (20, 5)] {
+            let buf = buffer(w, h, &State::default(), &board_of(fleet()), &Picker::default());
+            for y in 0..h {
+                for x in 0..w {
+                    // The cell after a two-cell glyph is its other half: it is never written, the glyph covers it.
+                    if x > 0 && Line::from(buf[(x - 1, y)].symbol()).width() == 2 {
+                        continue;
+                    }
+                    assert!(buf[(x, y)].bg != Color::Reset && buf[(x, y)].fg != Color::Reset, "{w}x{h} ({x},{y}) {:?}", buf[(x, y)].symbol());
+                }
+            }
+        }
+        let p = panels(120, 40);
+        let buf = buffer(120, 40, &State::default(), &board_of(vec![]), &Picker::default());
+        assert_eq!(buf[(p.radar.x + 1, p.radar.y + 2)].bg, theme::CANVAS);
+        assert_eq!(buf[(p.radar.x + 2, p.radar.y + 1)].fg, theme::MUTED, "«sin lectura» is quiet");
+        for bar in [p.hud, p.input] {
+            // Past the last pill of the bar there is only the surface.
+            assert_eq!(buf[(bar.x + bar.width - 20, bar.y)].bg, theme::SURFACE);
+        }
+    }
+
+    #[test]
+    fn the_separator_wears_the_agent_colour_and_the_message_stays_plain() {
+        let mut said = session(Agent::Codex, None, "x", Kind::Message, 20_000, "p");
+        said.text = Some("todo listo".into());
+        let board = board_of(vec![session(Agent::Codex, None, "x", Kind::Prompt, 30_000, "p"), said]);
+        let p = panels(260, 30);
+        let buf = buffer(260, 30, &State::default(), &board, &Picker::default());
+        let separator = cells(&buf, p.detail, "── último mensaje · hace <1 min ──");
+        assert_fg(&separator, Color::Rgb(66, 214, 166), "separator");
+        let message = cells(&buf, p.detail, "todo listo");
+        assert_fg(&message, theme::TEXT, "message");
+        assert!(message.iter().all(|c| c.modifier.is_empty()), "plain: no bold, no dim");
+    }
+
+    #[test]
+    fn every_block_is_rounded_and_the_panel_in_use_wears_the_halo() {
+        // S26: «Bordes sutiles en reposo (`Rgb(48, 54, 74)` …), pero con halo de foco activo (… lavanda etéreo … o cian
+        // brillante …)». Navigation moves in the radar (cyan); the input writes to AETHER (lavender); under the modal
+        // every panel rests.
+        let typing = {
+            let mut state = State::default();
+            state.focus = Focus::Input;
+            state
+        };
+        let rest = (theme::BORDER, theme::NEUTRAL);
+        let cyan = (theme::CYAN, theme::CYAN);
+        let lavender = (theme::FOCUS, theme::FOCUS);
+        for (state, radar, aether) in [(State::default(), cyan, rest), (typing, rest, lavender)] {
+            // While typing, the chat layout is on screen (T20c): AETHER is the tall column.
+            let p = match layout::layout_for(Rect::new(0, 0, 120, 40), chatting(&state)) {
+                Screen::Panels(p) => p,
+                other => panic!("{other:?}"),
+            };
+            let buf = buffer(120, 40, &state, &board_of(vec![]), &Picker::default());
+            for (title, area, (border, name)) in [("Radar", p.radar, radar), ("Cuotas", p.quota, rest), ("Detalle", p.detail, rest), ("✦ AETHER", p.aether, aether)] {
+                let (r, b) = (area.x + area.width - 1, area.y + area.height - 1);
+                for ((x, y), symbol) in [((area.x, area.y), "╭"), ((r, area.y), "╮"), ((area.x, b), "╰"), ((r, b), "╯")] {
+                    assert_eq!(buf[(x, y)].symbol(), symbol, "{title} corner");
+                    assert_eq!(buf[(x, y)].fg, border, "{title} border colour in {:?}", state.focus);
+                }
+                let t = cells(&buf, Rect::new(area.x, area.y, area.width, 1), title);
+                assert_fg(&t, name, title);
+                assert_bold(&t, title);
+            }
+            let corners = ["┌", "┐", "└", "┘"];
+            assert!(buf.content().iter().all(|c| !corners.contains(&c.symbol())), "no square corners");
+        }
+        // Under the modal no panel has the halo: they all rest, dimmed, and the window alone is bright.
+        let mut modal = State::default();
+        modal.modal = Some(Modal::Provider);
+        let p = panels(120, 40);
+        let buf = buffer(120, 40, &modal, &board_of(vec![]), &Picker::default());
+        // A corner of each panel that the centred window does not cover: the top of the upper band, the bottom of the lower one.
+        for (x, y) in [(p.radar.x, p.radar.y), (p.quota.x + p.quota.width - 1, p.quota.y), (p.detail.x, p.detail.y + p.detail.height - 1), (p.aether.x, p.aether.y + p.aether.height - 1)] {
+            assert_eq!(buf[(x, y)].fg, theme::mix(theme::BORDER, theme::CANVAS, 0.62), "a resting border, dimmed, at ({x},{y})");
+        }
+    }
+
+    #[test]
+    fn the_provider_modal_is_rounded_with_the_lavender_halo_and_a_bold_title() {
+        let mut state = State::default();
+        state.handle(KeyEvent::from(KeyCode::Char('m')));
+        let p = panels(120, 40);
+        let top = p.hud.y + p.hud.height;
+        let body = Rect::new(p.hud.x, top, p.hud.width, p.input.y - top);
+        let area = provider::modal_area(body, &Picker::default());
+        let buf = buffer(120, 40, &state, &board_of(vec![]), &Picker::default());
+        assert_eq!(buf[(area.x, area.y)].symbol(), "╭");
+        assert_eq!(buf[(area.x + area.width - 1, area.y)].symbol(), "╮");
+        assert_eq!(buf[(area.x, area.y + area.height - 1)].symbol(), "╰");
+        assert_eq!(buf[(area.x + area.width - 1, area.y + area.height - 1)].symbol(), "╯");
+        assert_eq!(buf[(area.x, area.y)].fg, theme::FOCUS);
+        let t = cells(&buf, area, "Proveedor");
+        assert_fg(&t, theme::FOCUS, "title");
+        assert_bold(&t, "title");
+    }
+
+    #[test]
+    fn the_shortcut_bar_has_a_mode_badge_and_its_keys_in_caps() {
+        // S26: «badge visual `[NORMAL]`» and «teclas resaltadas en mini-cajas».
+        let p = panels(120, 30);
+        let buf = buffer(120, 30, &State::default(), &board_of(vec![]), &Picker::default());
+        let row: String = (0..120).map(|x| buf[(x, p.input.y)].symbol()).collect();
+        assert_eq!(words(&row), "NORMAL / comando i escribir m proveedor j k mover Tab plegar q salir");
+        let badge = cells(&buf, p.input, "NORMAL");
+        assert!(badge.iter().all(|c| c.fg == theme::CANVAS && c.bg == theme::CYAN), "a solid badge");
+        assert_bold(&badge, "badge");
+        for (key, word) in [("/", "comando"), ("i", "escribir"), ("m", "proveedor"), ("q", "salir")] {
+            let cap = format!(" {key}  {word}");
+            let at = row[..row.find(&cap).unwrap_or_else(|| panic!("{cap:?} in {row:?}"))].chars().count() as u16;
+            // The cap is three cells on the pill background, its key bright and bold.
+            for x in at..at + 3 {
+                assert_eq!(buf[(x, p.input.y)].bg, theme::PILL_BG, "{key} cap at {x}");
+            }
+            assert_eq!(buf[(at + 1, p.input.y)].fg, theme::CYAN, "{key}");
+            assert!(buf[(at + 1, p.input.y)].modifier.contains(Modifier::BOLD), "{key}");
+            // The word after the key is quiet, on the bar itself.
+            let first = &buf[(at + 4, p.input.y)];
+            assert_eq!((first.fg, first.bg), (theme::MUTED, theme::SURFACE), "{word}");
+        }
+    }
+
+    #[test]
+    fn a_slash_command_is_drawn_with_its_badge_and_a_slash_prefix() {
+        let mut state = State::default();
+        state.handle(KeyEvent::from(KeyCode::Char('/')));
+        state.paste("provider");
+        let p = panels(120, 30);
+        let buf = buffer(120, 30, &state, &board_of(vec![]), &Picker::default());
+        let row: String = (0..120).map(|x| buf[(x, p.input.y)].symbol()).collect();
+        assert!(row.starts_with(" CMD  /provider"), "{row:?}");
+        assert_eq!(buf[(1, p.input.y)].bg, theme::AMBER, "the badge");
+        assert_eq!(buf[(6, p.input.y)].fg, theme::AMBER, "the prefix");
+        assert_eq!(buf[(7, p.input.y)].fg, theme::TEXT, "the typed text");
+    }
+
+    #[test]
+    fn the_prompt_is_a_lavender_chevron_while_typing() {
+        // S26: «Prompt chevron elegante `❯ ` con color acentuado».
+        let mut state = State::default();
+        state.handle(KeyEvent::from(KeyCode::Char('i')));
+        state.paste("hola");
+        let p = panels(120, 30);
+        let buf = buffer(120, 30, &state, &board_of(vec![]), &Picker::default());
+        let row: String = (0..120).map(|x| buf[(x, p.input.y)].symbol()).collect();
+        assert!(row.starts_with(" INPUT  ❯ hola"), "{row:?}");
+        assert_eq!(buf[(1, p.input.y)].bg, theme::LAVENDER, "the badge");
+        assert_eq!(buf[(8, p.input.y)].fg, theme::LAVENDER, "the chevron");
+        assert!(buf[(8, p.input.y)].modifier.contains(Modifier::BOLD));
+    }
+
+    #[test]
+    fn wide_glyphs_never_push_a_panel_edge_out_of_place() {
+        for (w, h) in [(120, 40), (80, 40), (40, 12)] {
+            let p = panels(w, h);
+            let buf = buffer(w, h, &State::default(), &board_of(fleet()), &Picker::default());
+            for area in [p.radar, p.detail, p.aether] {
+                for y in area.y..area.y + area.height {
+                    let (first, last) = (y == area.y, y == area.y + area.height - 1);
+                    let (l, r) = if first { ("╭", "╮") } else if last { ("╰", "╯") } else { ("│", "│") };
+                    assert_eq!(buf[(area.x, y)].symbol(), l, "{w}x{h} left edge at y={y}");
+                    assert_eq!(buf[(area.x + area.width - 1, y)].symbol(), r, "{w}x{h} right edge at y={y}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_wide_icons_are_drawn_whole_or_not_at_all() {
+        // At 40 columns the radar panel is cut inside the row: a two-cell icon is never split in half.
+        let buf = buffer(40, 12, &State::default(), &board_of(fleet()), &Picker::default());
+        let p = panels(40, 12);
+        for y in p.radar.y..p.radar.y + p.radar.height {
+            for x in p.radar.x..p.radar.x + p.radar.width {
+                if buf[(x, y)].symbol() == "🌹" {
+                    assert!(x + 2 < p.radar.x + p.radar.width, "the rose and its second cell stay inside the border");
+                }
+            }
+        }
+    }
+
+    // ---- T15b (S21): the mascot lives in its project's card in the radar, not in the Detail panel ----
+
+    fn inner(area: Rect) -> Rect {
+        Rect::new(area.x + 1, area.y + 1, area.width - 2, area.height - 2)
+    }
+
+    /// `(symbol, fg, bg)` of the 4 mascot rows × 12 columns of the first card in the radar (inside `│ `).
+    fn sprite_cells(buf: &Buffer, area: Rect) -> Vec<Vec<(String, Color, Color)>> {
+        let i = inner(area);
+        (1..5).map(|r| (2..14).map(|c| { let cell = &buf[(i.x + c, i.y + r)]; (cell.symbol().to_owned(), cell.fg, cell.bg) }).collect()).collect()
+    }
+
+    fn row_text(buf: &Buffer, area: Rect, row: u16) -> String {
+        let i = inner(area);
+        (i.x..i.x + i.width).map(|x| buf[(x, i.y + row)].symbol()).collect()
+    }
+
+    /// What the sprite module says the cells must be (a colour the sprite leaves out reads back as the canvas's own:
+    /// a transparent pixel shows the obsidian background).
+    fn expected(agent: &str, source: Option<&str>) -> Vec<Vec<(String, Color, Color)>> {
+        sprite::mascot(agent, source).iter().map(|l| l.spans.iter().map(|s| (s.content.to_string(), s.style.fg.unwrap_or(theme::TEXT), s.style.bg.unwrap_or(theme::CANVAS))).collect()).collect()
+    }
+
+    #[test]
+    fn a_claude_session_draws_its_mascot_inside_its_project_card() {
+        let board = board_of(vec![session(Agent::Claude, None, "c", Kind::Prompt, 1_000, "proj")]);
+        let buf = buffer(120, 40, &State::default(), &board, &Picker::default());
+        let area = panels(120, 40).radar;
+        assert!(row_text(&buf, area, 0).starts_with('╭'), "{:?}", row_text(&buf, area, 0));
+        assert_eq!(sprite_cells(&buf, area), expected("claude", None));
+        assert_eq!(sprite_cells(&buf, area)[1][2].1, TERRACOTTA, "the body wears the S19 claude colour");
+        assert!(row_text(&buf, area, 1).contains("▼ proj"), "the project header sits beside the mascot");
+        assert!(row_text(&buf, area, 5).starts_with('╰'));
+        assert_eq!(buf[(inner(area).x, inner(area).y)].fg, TERRACOTTA, "the focused card border wears the mascot colour");
+    }
+
+    #[test]
+    fn the_detail_panel_no_longer_draws_a_mascot() {
+        let board = board_of(vec![session(Agent::Claude, None, "c", Kind::Prompt, 1_000, "proj")]);
+        let buf = buffer(120, 40, &State::default(), &board, &Picker::default());
+        let area = panels(120, 40).detail;
+        assert!(row_text(&buf, area, 0).starts_with("agente: claude"), "{:?}", row_text(&buf, area, 0));
+        let i = inner(area);
+        assert!((i.y..i.y + i.height).all(|y| (i.x..i.x + i.width).all(|x| !matches!(buf[(x, y)].symbol(), "▀" | "▄"))));
+    }
+
+    #[test]
+    fn a_gentle_shell_project_wears_the_rose() {
+        let board = board_of(vec![session(Agent::Claude, Some("gentle-shell"), "g", Kind::Prompt, 1_000, "proj")]);
+        let buf = buffer(120, 40, &State::default(), &board, &Picker::default());
+        let area = panels(120, 40).radar;
+        assert_eq!(sprite_cells(&buf, area), expected("claude", Some("gentle-shell")));
+        assert_ne!(sprite_cells(&buf, area), expected("claude", None), "the rose is not the claude sprite");
+    }
+
+    #[test]
+    fn every_agent_wears_its_own_mascot_in_its_card() {
+        for (agent, name) in [(Agent::Codex, "codex"), (Agent::Agy, "agy"), (Agent::Deepseek, "deepseek"), (Agent::Opencode, "opencode")] {
+            let board = board_of(vec![session(agent, None, "s", Kind::Prompt, 1_000, "proj")]);
+            let buf = buffer(120, 40, &State::default(), &board, &Picker::default());
+            assert_eq!(sprite_cells(&buf, panels(120, 40).radar), expected(name, None), "{name}");
+        }
+    }
+
+    #[test]
+    fn stacked_80_columns_keeps_the_cards_and_a_narrow_radar_keeps_the_plain_tree() {
+        let board = board_of(vec![session(Agent::Claude, None, "c", Kind::Prompt, 1_000, "proj")]);
+        let buf = buffer(80, 40, &State::default(), &board, &Picker::default());
+        assert_eq!(sprite_cells(&buf, panels(80, 40).radar), expected("claude", None));
+        let content = board.content().unwrap();
+        let rows = panel_rows("Radar", content, card::MIN_WIDTH - 1, 10).iter().map(|l| l.to_string()).collect::<Vec<_>>();
+        assert_eq!(rows.iter().map(|r| r.trim_end().to_owned()).collect::<Vec<_>>(), vec![format!("  {}", content.radar[0]), format!("❯ {}", content.radar[1])]);
+    }
+
+    #[test]
+    fn the_radar_scrolls_its_cards_to_keep_the_selection_visible() {
+        let events = (0..6).map(|n| session(Agent::Claude, None, &format!("s{n}"), Kind::Prompt, 1_000 + n * 1_000, &format!("p{n}"))).collect();
+        let mut board = board_of(events);
+        for _ in 0..20 { board.act(&Action::Move(keys::Dir::Down), NOW); }
+        let content = board.content().unwrap();
+        let rows = panel_rows("Radar", content, 60, 8).iter().map(|l| l.to_string()).collect::<Vec<_>>();
+        assert_eq!(rows.len(), 8);
+        assert!(rows.iter().any(|r| r.contains("❯ ")), "the selected row is on screen: {rows:#?}");
+    }
+
+    /// T16a (S22), T19a (S26): a stale observer adds its restart hint to the telemetry bar in bold amber; the matching
+    /// build shows no warning at all.
+    #[test]
+    fn a_stale_observer_adds_an_amber_warning_to_the_status_row() {
+        let facts = |build: &str| crate::observer::status_view::ObserverFacts { capture_enabled: true, write_failures: None, build: Some(build.to_owned()) };
+        let drawn = |build: &str| {
+            let hud = hud::hud_model("Observador conectado", &[], None, NOW).with_build(Some(&facts(build)), "own");
+            let mut terminal = Terminal::new(TestBackend::new(160, 40)).unwrap();
+            terminal.draw(|f| render_board_with(f, &State::default(), Some(&hud), None, &Picker::default())).unwrap();
+            terminal.backend().buffer().clone()
+        };
+        let hud_row = Rect::new(0, 0, 160, 1);
+        let old = drawn("old");
+        let warning = cells(&old, hud_row, hud::STALE_BUILD);
+        assert_fg(&warning, theme::AMBER, "the restart hint");
+        assert_bold(&warning, "the restart hint");
+        // The observer is still connected: its pill stays, the warning is beside it.
+        assert_fg(&cells(&old, hud_row, "● LIVE"), theme::EMERALD, "pill");
+        let own = drawn("own");
+        let row: String = (0..160).map(|x| own[(x, 0)].symbol()).collect();
+        assert!(!row.contains("otra versión") && !row.contains('⚠'), "{row:?}");
+    }
+
+    #[test]
+    fn the_telemetry_bar_has_the_brand_a_status_pill_the_radar_counters_and_the_version() {
+        // S26: «barra de telemetría estilo cabina aeroespacial», «`[ ● LIVE ]` con glifo nítido, indicador de
+        // latencia/versión y un divisor sutil (`│` o `·`)». No latency is measured anywhere, so the version is shown.
+        let hud = hud::hud_model("Observador conectado", &[], None, NOW);
+        let board = board_of(fleet());
+        let mut terminal = Terminal::new(TestBackend::new(140, 40)).unwrap();
+        terminal.draw(|f| render_board_with(f, &State::default(), Some(&hud), board.content(), &Picker::default())).unwrap();
+        let buf = terminal.backend().buffer();
+        let bar = Rect::new(0, 0, 140, 1);
+        let row: String = (0..140).map(|x| buf[(x, 0)].symbol()).collect();
+        assert_eq!(words(&row), format!("✦ AETHER │ ● LIVE Observador conectado │ ● 5 activos ○ 1 en reposo v{}", env!("CARGO_PKG_VERSION")));
+        assert_fg(&cells(buf, bar, "✦ AETHER"), theme::LAVENDER, "brand");
+        let pill = cells(buf, bar, " ● LIVE ");
+        assert!(pill.iter().all(|c| c.fg == theme::EMERALD && c.bg == theme::tint(theme::EMERALD)), "the pill is emerald on its own tint");
+        assert_fg(&cells(buf, bar, "│"), theme::FAINT, "divider");
+        assert_fg(&cells(buf, bar, "● 5 activos"), theme::EMERALD, "active");
+        assert_fg(&cells(buf, bar, "○ 1 en reposo"), theme::MUTED, "resting");
+        // The version ends at the right edge, one cell in.
+        assert_eq!(row.trim_end().chars().count(), 139, "{row:?}");
+        assert!(buf.content()[..140].iter().all(|c| c.bg == theme::SURFACE || c.bg == theme::tint(theme::EMERALD)), "one bar");
+    }
+
+    #[test]
+    fn a_header_selected_shows_the_project_summary_in_the_detail() {
+        let mut board = board_of(vec![session(Agent::Claude, None, "c", Kind::Prompt, 1_000, "proj")]);
+        board.act(&Action::Move(keys::Dir::Up), NOW);
+        let buf = buffer(120, 40, &State::default(), &board, &Picker::default());
+        assert!(row_text(&buf, panels(120, 40).detail, 0).starts_with("proyecto: proj"));
+    }
+
+    #[test]
+    fn the_detail_text_is_the_models_text() {
+        let board = board_of(vec![session(Agent::Claude, None, "c", Kind::Prompt, 1_000, "proj")]);
+        let c = board.content().unwrap();
+        assert!(c.detail.iter().all(|l| !l.contains('▀') && !l.contains('▄')), "the model text carries no sprite");
+        let plain = panel_rows("Detalle", &Content { detail: c.detail.clone(), ..Content::default() }, 30, 20);
+        assert_eq!(plain.iter().map(|l| l.to_string()).collect::<Vec<_>>(), c.detail, "the detail rows are the model's text");
+    }
+}
+
+#[test]
+fn slash_provider_enter_opens_the_same_modal_from_navigation_and_from_the_chat_input() {
+    // Navigation: `/` enters command mode, `provider`, Enter.
+    let mut events = vec![press(KeyCode::Char('/'))];
+    events.extend(chars("provider"));
+    events.extend([press(KeyCode::Enter), ctrl_c()]);
+    let from_navigation = last_screen(80, 24, events);
+    assert!(from_navigation.contains("Proveedor") && from_navigation.contains("deepseek"), "{from_navigation}");
+    assert!(from_navigation.lines().last().unwrap().starts_with(" PROVEEDOR "), "{from_navigation}");
+    // Input focus: the typed line `/provider` is a command, not a chat message.
+    let mut events = vec![press(KeyCode::Char('i'))];
+    events.extend(chars("/provider"));
+    events.extend([press(KeyCode::Enter), ctrl_c()]);
+    let from_input = last_screen(80, 24, events);
+    assert!(from_input.contains("Proveedor") && from_input.contains("deepseek"), "{from_input}");
+}
+
+#[test]
+fn a_line_that_merely_contains_slash_provider_is_not_a_command() {
+    let mut events = vec![press(KeyCode::Char('i'))];
+    events.extend(chars("hola /provider"));
+    events.extend([press(KeyCode::Enter), ctrl_c()]);
+    let text = last_screen(80, 24, events);
+    assert!(!text.contains("Selección actual"), "{text}");
+}
+
+// ---------- helper dispatch: --observer-stop (S22) ----------
+
+fn argv(items: &[&str]) -> Vec<std::ffi::OsString> {
+    std::iter::once("aether-tui").chain(items.iter().copied()).map(Into::into).collect()
+}
+
+#[test]
+fn the_stop_helper_is_dispatched_before_any_terminal_work() {
+    // A usage error proves the flag reached the helper (2) without touching any real observer.
+    assert_eq!(crate::dispatch_helper(&argv(&["--observer-stop", "--bogus"])), Some(2));
+    assert_eq!(crate::dispatch_helper(&argv(&["--observer-stop", "--data-root", "relative"])), Some(2));
+}
+
+#[test]
+fn the_stop_helper_reports_nothing_to_stop_for_a_root_without_an_observer() {
+    let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target").join(format!("tui-stop-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&root).unwrap();
+    let code = crate::dispatch_helper(&argv(&["--observer-stop", "--data-root", root.to_str().unwrap()]));
+    let _ = std::fs::remove_dir_all(&root);
+    assert_eq!(code, Some(1));
+}
+
+#[test]
+fn other_arguments_are_not_a_helper() {
+    assert_eq!(crate::dispatch_helper(&argv(&[])), None);
+    assert_eq!(crate::dispatch_helper(&argv(&["--observer-stopx"])), None);
+}
+
+// ---------- T20e (S27): the detail shows the files the selected session modified, briefly ----------
+
+#[test]
+fn the_detail_lists_the_files_of_the_selected_session_above_its_last_message() {
+    use crate::model::{Agent, AgentEvent, Kind};
+    const NOW: u64 = 10_000_000_000;
+    let event = |kind: Kind, age: u64| {
+        let mut e = AgentEvent::new(Agent::Claude, "s", NOW - age, kind);
+        e.project = Some("proj".into());
+        e
+    };
+    let edit = |age: u64, path: &str| {
+        let mut e = event(Kind::ToolStart, age);
+        e.tool = Some("Edit".into());
+        e.detail = Some(path.into());
+        e
+    };
+    let mut said = event(Kind::Message, 1_000);
+    said.text = Some("listo".into());
+    let events = vec![event(Kind::Prompt, 9_000), edit(8_000, "src/theme.rs (+4/-2)"), edit(7_000, "src/quota.rs"), said];
+    let mut board = Board::default();
+    board.sync(Some(Mirror { key: [1, 0, 0], coverage: Coverage::Live, offset_min: 0, events: Some(events) }), NOW);
+    assert_eq!(board.content().unwrap().files, ["quota.rs", "theme.rs"]);
+    let rows: Vec<String> = panel_rows("Detalle", board.content().unwrap(), 60, 30).iter().map(|l| l.to_string()).collect();
+    let files = rows.iter().position(|r| r == "archivos: quota.rs, theme.rs").unwrap_or_else(|| panic!("{rows:#?}"));
+    assert!(rows[files + 1].starts_with("── último mensaje"), "right above the separator: {rows:#?}");
+    assert_eq!(rows[files + 2], "listo");
+    // A short panel cuts the facts, never the files row, the separator or the message.
+    let short: Vec<String> = panel_rows("Detalle", board.content().unwrap(), 60, 4).iter().map(|l| l.to_string()).collect();
+    assert_eq!(short[1..], ["archivos: quota.rs, theme.rs".to_string(), rows[files + 1].clone(), "listo".to_string()], "{short:#?}");
+    // A project header has no files of its own; a session that modified nothing has no row.
+    board.act(&Action::Move(keys::Dir::Up), NOW);
+    assert!(board.content().unwrap().files.is_empty());
+    assert!(!panel_rows("Detalle", board.content().unwrap(), 60, 30).iter().any(|l| l.to_string().starts_with("archivos")));
+}
