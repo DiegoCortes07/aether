@@ -95,20 +95,92 @@ fn without_a_database_the_chat_is_unavailable_and_nothing_is_created() {
 }
 
 #[test]
-fn an_action_the_model_asks_for_is_refused_while_no_terminal_is_wired() {
+fn an_action_the_model_asks_for_is_refused_because_this_client_hosts_no_terminal() {
     let f = fixture("refusal");
     f.create_db();
     let on = crate::persistence::AutonomySettings { enabled: true, auto_message: true, ..Default::default() };
     Memory::open(&f.db()).unwrap().set_settings(&on, 1).unwrap();
     let call = r#"{"say":"","calls":[{"tool":"message_agent","args":{"target":"t-gs1","text":"ls"}}]}"#;
-    let chat = assemble(&f.db(), parts(), || f.providers(&[call, r#"{"say":"No pude."}"#])).ok().unwrap();
+    let chat = assemble_with(&f.db(), parts(), || f.providers(&[call, r#"{"say":"No pude."}"#]), Arc::new(PathTerminals::with_env(|_| None))).ok().unwrap();
     chat.backend.aether.say("escribe ls en la terminal").unwrap();
     let refused: Vec<String> = chat.events.try_iter().filter_map(|e| match e {
         AetherEvent::Tool { ok: false, summary, .. } => Some(summary),
         _ => None,
     }).collect();
-    assert!(refused.iter().any(|s| s.to_lowercase().contains("no hay conexión con las terminales de radar")), "{refused:?}");
-    assert_eq!(chat.backend.assistant.terminals().is_none(), true, "no terminal is wired by the assembly");
+    assert!(!refused.is_empty(), "the action did not run: {refused:?}");
+    let terminals = chat.backend.assistant.terminals().expect("the assembly wires the program detection");
+    assert!(terminals.list().unwrap().is_empty(), "this client hosts no terminal, so there is no target to write to");
+}
+
+/// A `PATH` of one folder holding empty files named like the executables.
+fn path_with(files: &[&str]) -> (Fixture, PathTerminals) {
+    let f = fixture("path");
+    for name in files { std::fs::write(f.dir.join(name), b"").unwrap(); }
+    let path = f.dir.to_string_lossy().into_owned();
+    let terminals = PathTerminals::with_env(move |key| (key == "PATH").then(|| path.clone()));
+    (f, terminals)
+}
+
+fn availability(terminals: &PathTerminals) -> Vec<(String, bool)> {
+    terminals.programs().unwrap().into_iter().filter(|p| p.id != "shell").map(|p| (p.id, p.available)).collect()
+}
+
+#[test]
+fn the_programs_found_on_the_path_are_the_ones_reported_available() {
+    let (_none, empty) = path_with(&[]);
+    assert!(availability(&empty).iter().all(|(_, available)| !available), "nothing installed, nothing available");
+    let (_all, some) = path_with(&["claude.exe", "codex.cmd", "agy.exe", "opencode.cmd"]);
+    let found = availability(&some);
+    for id in ["claude", "codex", "agy", "opencode"] {
+        assert!(found.contains(&(id.to_owned(), true)), "{id} is on the PATH: {found:?}");
+    }
+    assert!(found.contains(&("gentle-shell".to_owned(), false)), "gentle-shell lives under LOCALAPPDATA, which this env does not have: {found:?}");
+    let (_wrong, odd) = path_with(&["claude.cmd", "codex.ps1", "claude-code.exe"]);
+    assert!(availability(&odd).iter().all(|(_, available)| !available), "only the fixed executable names count");
+}
+
+#[test]
+fn gentle_shell_is_available_when_its_launcher_is_installed() {
+    let f = fixture("gentle");
+    let bin = f.dir.join("gentle-shell").join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    std::fs::write(bin.join("gentle-shell.cmd"), b"").unwrap();
+    let local = f.dir.to_string_lossy().into_owned();
+    let terminals = PathTerminals::with_env(move |key| (key == "LOCALAPPDATA").then(|| local.clone()));
+    assert!(availability(&terminals).contains(&("gentle-shell".to_owned(), true)));
+}
+
+#[test]
+fn this_client_hosts_no_terminal_so_everything_but_the_program_list_is_refused() {
+    let (_f, terminals) = path_with(&["claude.exe"]);
+    assert!(terminals.list().unwrap().is_empty());
+    let owner = ExpectedOwner { session_id: "s".into(), run_id: None };
+    for refused in [
+        terminals.write_guarded("t", b"ls", &owner).unwrap_err(),
+        terminals.kill("t").unwrap_err(),
+        terminals.tail("t", 5).map(drop).unwrap_err(),
+        terminals.spawn("claude", "C:\\w", "x").map(drop).unwrap_err(),
+    ] {
+        assert_eq!((refused.code.as_str(), refused.message.as_str()), ("no_host", NO_HOST));
+    }
+}
+
+#[test]
+fn the_world_of_the_chat_lists_the_programs_it_can_start_instead_of_none_available() {
+    let (_f, some) = path_with(&["claude.exe", "codex.cmd"]);
+    let f = fixture("world");
+    f.create_db();
+    let chat = assemble_with(&f.db(), parts(), || f.providers(&[r#"{"say":"Hola."}"#]), Arc::new(some)).ok().unwrap();
+    chat.backend.aether.say("¿qué agentes puedes iniciar?").unwrap();
+    let prompt = f.prompts.lock().unwrap()[0].clone();
+    assert!(prompt.contains("## Programs you can start\nclaude (Claude Code), codex (Codex)"), "{prompt}");
+    assert!(!prompt.contains("(none available)"), "{prompt}");
+    let (_none, empty) = path_with(&[]);
+    let g = fixture("world-empty");
+    g.create_db();
+    let bare = assemble_with(&g.db(), parts(), || g.providers(&[r#"{"say":"Hola."}"#]), Arc::new(empty)).ok().unwrap();
+    bare.backend.aether.say("hola").unwrap();
+    assert!(g.prompts.lock().unwrap()[0].contains("## Programs you can start\n(none available)"), "an empty PATH still says so honestly");
 }
 
 #[test]
