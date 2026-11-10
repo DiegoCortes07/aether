@@ -16,11 +16,12 @@
 //!
 //! A joined observer built from other code (it keeps running after a rebuild) is replaced, not warned about:
 //! `launch_current` asks its build through the pipe and, when it is not this binary's, stops it through the audited
-//! `--observer-stop` path, waits (bounded) for it to leave and launches a fresh one, once per start. Whatever cannot be
+//! `--observer-stop` path (its audit row is `observer_replace`, not approved), waits (bounded) for it to leave and launches a fresh one, once per start. Whatever cannot be
 //! done (no answer, a refused stop, an observer that stays) leaves the joined one and the HUD's version warning.
 //!
 //! Setup cost and the choice made: the launch blocks for about 250 ms (worst case the exe copy + 10 s +
-//! one 0.5 s probe). It runs BEFORE the alternate screen, in the foreground, so a launch failure never
+//! one 0.5 s probe; replacing an observer of another build adds, at worst, its stop (up to 3 x 2 s), a 5 s wait for it to
+//! leave and a second launch with the same worst case as the first). It runs BEFORE the alternate screen, in the foreground, so a launch failure never
 //! corrupts the screen and no render code needs a "connecting" frame for it; only when it exceeds
 //! `WAIT_NOTICE_AFTER` does one fixed line (`WAIT_NOTICE`) go to stderr, so the user sees why nothing
 //! appears. (The alternative, a background thread plus a "Conectando…" frame, was rejected: it would make
@@ -38,11 +39,13 @@ use super::radar::Coverage;
 use super::{FeedKey, Mirror};
 use crate::observer::api::Response;
 use crate::observer::build_id::BUILD_ID;
+use crate::observer::control;
+use crate::persistence::Memory;
 use crate::observer::data_root::DataRoot;
 use crate::observer::mirror::{query, Client, Query, Report, TransportError, UsageMirror};
 use crate::observer::ownership::Ownership;
 use crate::observer::startup::{self, LaunchFailure, LaunchResult};
-use crate::observer::status_view::{Launch, LaunchReason, ObserverFacts, ObserverView};
+use crate::observer::status_view::{Launch, LaunchReason, Mode, ObserverFacts, ObserverView};
 use crate::store::EventStore;
 use crate::usage::{ClaudeStatusSink, ClaudeUsageStatus, PlanUsage, UsageSink, UsageStore};
 use serde_json::Value;
@@ -168,9 +171,10 @@ impl Observed for Live<'_> {
     }
 
     fn stop(&self) -> bool {
-        let root = DataRoot::new(self.root.as_path().to_path_buf()).ok();
-        let (code, _) = crate::observer::cli::stop_with(&[], || root, crate::observer::control::stop);
-        code == 0
+        // The audited path of `--observer-stop` (the root's own database, opened only if it exists), recorded as the
+        // terminal's own doing, never as a user approval. Without that database nothing is stopped.
+        let memory = self.root.memory_path().is_file().then(|| Memory::open(&self.root.memory_path()).ok()).flatten();
+        control::run_as(control::Origin::Replacement, Mode::Client, Some(&self.label), memory.as_ref(), crate::collector::now_ms(), control::COMMAND_TIMEOUT, control::stop).is_ok()
     }
 
     fn gone(&self) -> bool {

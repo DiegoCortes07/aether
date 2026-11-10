@@ -281,3 +281,22 @@ fn only_control_sends_the_stop_request() {
     let transport = std::fs::read_to_string(src.join("observer/mirror/transport.rs")).unwrap();
     assert!(!mentions_stop_request(&transport) && !transport.contains("Stop {}"));
 }
+
+#[test]
+fn an_automatic_replacement_is_recorded_under_its_own_kind_and_never_as_a_user_approval() {
+    let memory = Memory::open_in_memory().unwrap();
+    let result = run_as(Origin::Replacement, Mode::Client, Some("v1-abc"), Some(&memory), 77, WAIT, |_, _| Ok(()));
+    assert_eq!(result, Ok(()));
+    let row = &memory.audit_list(10)[0];
+    assert_eq!((row.action_kind.as_str(), row.approved_by_user, row.execution_status.as_str()), ("observer_replace", false, "ok"));
+    // It fails closed like the user's stop, and a failed attempt keeps the kind and the fixed word.
+    assert_eq!(run_as(Origin::Replacement, Mode::Client, Some("v1-abc"), None, 78, WAIT, |_, _| Ok(())), Err("audit_unavailable"));
+    let failed = Memory::open_in_memory().unwrap();
+    assert_eq!(run_as(Origin::Replacement, Mode::Client, Some("v1-abc"), Some(&failed), 79, WAIT, |_, _| Err(StopError::Busy)), Err("busy"));
+    let row = &failed.audit_list(10)[0];
+    assert_eq!((row.action_kind.as_str(), row.approved_by_user, row.execution_status.as_str()), ("observer_replace", false, "failed:busy"));
+    // The user's own path is untouched.
+    let theirs = Memory::open_in_memory().unwrap();
+    run(Mode::Client, Some("v1-abc"), Some(&theirs), 80, WAIT, |_, _| Ok(())).unwrap();
+    assert_eq!((theirs.audit_list(10)[0].action_kind.as_str(), theirs.audit_list(10)[0].approved_by_user), ("observer_stop", true));
+}

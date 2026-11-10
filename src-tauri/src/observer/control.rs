@@ -19,6 +19,8 @@ use std::time::{Duration, Instant};
 
 /// Audit `action_kind` of a stop request.
 pub(crate) const ACTION_KIND: &str = "observer_stop";
+/// Audit `action_kind` when the terminal replaces an observer built from other code, with nobody asking: not an approval.
+pub(crate) const REPLACE_KIND: &str = "observer_replace";
 /// Upper bound the desktop command passes as `timeout` (so the whole action takes at most ~3×).
 pub(crate) const COMMAND_TIMEOUT: Duration = Duration::from_secs(2);
 
@@ -108,12 +110,35 @@ pub(crate) fn run(
     timeout: Duration,
     stopper: impl FnOnce(&str, Duration) -> Result<(), StopError>,
 ) -> Result<(), &'static str> {
+    run_as(Origin::User, mode, label, memory, now_ms, timeout, stopper)
+}
+
+/// Who asked for the stop, which is what its audit row says.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Origin {
+    /// The user, with the desktop button or `--observer-stop`: `observer_stop`, approved.
+    User,
+    /// The terminal client replacing an observer built from other code at startup: `observer_replace`, not an approval.
+    Replacement,
+}
+
+/// `run` for either origin; only the audit row differs (`action_kind` and `approved_by_user`).
+pub(crate) fn run_as(
+    origin: Origin,
+    mode: Mode,
+    label: Option<&str>,
+    memory: Option<&Memory>,
+    now_ms: u64,
+    timeout: Duration,
+    stopper: impl FnOnce(&str, Duration) -> Result<(), StopError>,
+) -> Result<(), &'static str> {
     if mode != Mode::Client { return Err("not_client"); }
     let memory = memory.ok_or("audit_unavailable")?;
     let label = label.ok_or("unavailable")?;
+    let (action_kind, approved_by_user) = match origin { Origin::User => (ACTION_KIND, true), Origin::Replacement => (REPLACE_KIND, false) };
     let entry = AuditEntry {
-        id: uuid::Uuid::new_v4().to_string(), timestamp: now_ms, action_kind: ACTION_KIND.to_owned(), target_session: None,
-        payload: "{}".to_owned(), approved_by_user: true, execution_status: "pending".to_owned(),
+        id: uuid::Uuid::new_v4().to_string(), timestamp: now_ms, action_kind: action_kind.to_owned(), target_session: None,
+        payload: "{}".to_owned(), approved_by_user, execution_status: "pending".to_owned(),
     };
     memory.audit_insert(&entry).map_err(|_| "audit_unavailable")?;
     let result = stopper(label, timeout);
