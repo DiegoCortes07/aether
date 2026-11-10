@@ -2527,3 +2527,18 @@ fn a_bound_instance_keeps_the_sticky_engine_and_the_single_hop() {
     assert_eq!(ds.runs(), 2);
     assert_eq!(r.memory.aether_turns(10).len(), 0, "nothing reached the desktop table");
 }
+
+#[test]
+fn retained_native_sessions_are_read_by_the_short_tag_world_prints() {
+    let r = rig(&[r#"{"say":"ok"}"#], none());
+    retained_fixture(&r, "claude", false, "claude root text");
+    retained_fixture(&r, "codex", false, "codex rollout text");
+    for (source, id, wanted) in [("claude", "native-root", "claude root text"), ("codex", "11111111-aaaa-4aaa-8aaa-111111111111", "codex rollout text")] {
+        let tag = crate::assistant::short_session(id);
+        assert_eq!(tag.chars().count(), 8);
+        let page: serde_json::Value = serde_json::from_str(&r.aether.session_tool(&Call { tool: "session_read".into(), args: serde_json::json!({"source": source, "sessionId": tag}) }).unwrap()).unwrap();
+        assert!(page["content"].as_str().unwrap().contains(wanted), "{source} by its short tag");
+    }
+    let short = Call { tool: "session_read".into(), args: serde_json::json!({"source": "claude", "sessionId": "beef"}) };
+    assert!(r.aether.session_tool(&short).is_err(), "four characters are not a reference");
+}
