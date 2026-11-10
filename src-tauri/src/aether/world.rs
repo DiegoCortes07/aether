@@ -35,6 +35,13 @@ fn cap(s: &str, max: usize) -> String {
     if s.chars().count() <= max { s.to_owned() } else { format!("{}…", s.chars().take(max.saturating_sub(1)).collect::<String>()) }
 }
 
+/// A session id as the model must copy it back into `session_read`: whole, not run through `line` (which would mask a UUID as
+/// a token). Only id characters pass, so a forged id cannot carry text; anything else is left out and the short tag stands alone.
+fn id_text(id: &str) -> Option<&str> {
+    let id_char = |c: char| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | ':');
+    (!id.is_empty() && id.len() <= 120 && id.chars().all(id_char)).then_some(id)
+}
+
 /// One line of text that may have been written by another process: no line breaks, no credentials.
 fn line(s: &str, max: usize) -> String { assistant::clean(s, max) }
 
@@ -157,7 +164,7 @@ fn session_tree(events: &[AgentEvent], now: u64) -> String {
         let t = trace(&own);
         let state = if t.open.is_empty() && r.state == "running-tool" { "working" } else { r.state };
         let who = assistant::short_session(&r.id);
-        let tag = format!("{who} [id: {}]", line(&r.id, 120));
+        let tag = match id_text(&r.id) { Some(id) => format!("{who} [id: {id}]"), None => who.clone() };
         let agent = format!("{}/{}", line(&r.agent, 20), line(r.source.as_deref().unwrap_or("native"), 24));
         let project = r.project.as_deref().map(|p| line(assistant::base_name(p), 40)).unwrap_or_else(|| "project unknown".into());
         let model = r.model.as_deref().map(|m| line(m, 40)).unwrap_or_else(|| "model unknown".into());
