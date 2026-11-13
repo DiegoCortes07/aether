@@ -1,0 +1,93 @@
+# AETHER full visibility, command preview fix, real providers and models
+Five requested areas: project and agent visibility for AETHER, the `/` preview fix, real `/provider` availability, `/model`, and Claude/OpenAI providers.
+Branch `feat/aether-full-visibility` from `fix/tui-agent-visibility` (bd71b88). Prior history: odd/tasks/aether-tui.md (T10d `/model` and T3/T4 providers move here).
+
+## Specs
+- S1 — "Haz que AETHER pueda inspeccionar y responder sobre cualquier proyecto autorizado sin limitarse solo a sesiones activas (`known_projects`), manteniendo la lista dorada de protección de secretos (`.claude`, `.gemini`, `appdata`, credenciales)."
+- S2 — "Enriquece `project_card` y la exploración de archivos/estructura/git para que entienda stack, dependencias, ramas, últimos commits, archivos modificados y arquitectura del proyecto de forma rápida y fiable."
+- S3 — "Verifica y asegura que la integración de lectura con **Engram** (`src-tauri/src/engram.rs`, `memory_search` / `memory_context`) funcione de extremo a punta en turnos reales combinando memoria persistente + estado actual del proyecto."
+- S4 — "Conecta `digestCoverage` y el estado real del feed en `src-tauri/src/tui/assistant.rs` (actualmente pasa `feed: None`) para que desde `aether-tui` también tenga visibilidad completa de cobertura y digest."
+- S5 — "Asegúrate de que AETHER pueda responder con precisión: qué está haciendo cada agente ahora, qué archivos modificó, qué comandos corrió y con qué resultado, **qué subagentes invocó cada orquestador, por qué los llamó (su prompt/objetivo) y en qué estado están o terminaron** (cubriendo Claude, Codex, Antigravity, OpenCode y Gentle Shell / Pi, incluyendo el seguimiento de hijos vivos en Pi/Gentle Shell)."
+- S6 — "Actualmente al escribir `/` en el chat, si pulso `Tab` o `Enter` sobre una sugerencia del popup, el autocompletado se queda pegado / no completa ni ejecuta correctamente lo seleccionado."
+- S7 — "`Up` / `Down` navegan la lista de sugerencias." "`Tab` debe autocompletar el comando seleccionado en el input (con un espacio si espera argumentos, o listo para enviar si no lleva argumentos) y actualizar el preview sin trabarse." "`Enter` cuando hay una sugerencia seleccionada en `Preview::List` y el usuario aún está completando el comando (o cuando ya está completo) debe comportarse de forma natural e intuitiva: autocompletar/ejecutar sin quedarse atascado." "Agrega pruebas unitarias e integradas en `tui/keys/tests.rs` y `tui/commands/tests.rs` cubriendo el flujo completo con `/` + flechas + `Tab` + `Enter`."
+- S8 — "Actualmente, al abrir `/provider`, **Antigravity (`agy`)** figura como no disponible / sin comprobar (`ready: None` en `capabilities()`) aunque sí esté instalado y funcional."
+- S9 — "Haz que `/provider` refleje la **disponibilidad real** de cada proveedor (detectando correctamente `agy`, `deepseek`, `openai` y `claude` de forma pasiva y segura, sin disparar flujos interactivos ni escribir archivos innecesarios al solo abrir el modal)." "Muestra con claridad el estado real de cada uno (`Disponible`, motivo específico si falta clave/sesión/CLI, y cuál está seleccionado actualmente)."
+- S10 — "Permite elegir el modelo deseado para el proveedor activo mediante `/model <nombre>` (y/o selector interactivo en el modal o autocompletado cuando aplique), validando los modelos soportados de cada proveedor y persistiendo la selección de forma auditada junto a la configuración del motor."
+- S11 — "**Muestra en pantalla el proveedor y el modelo activo actualmente** (en el HUD superior y/o en la cabecera del panel `✦ AETHER`), actualizándose en el mismo tick cuando se cambie con `/provider` o `/model`."
+- S12 — "Implementa `ClaudeProvider` (Anthropic) y `OpenAiProvider` (OpenAI / Codex) siguiendo el contrato de aislamiento y seguridad del repositorio (sin permitir ejecución de herramientas no autorizadas dentro del turno del proveedor; si se usa CLI local con flags estrictos de solo-respuesta o el contrato seguro correspondiente, documéntalo y pruébalo con procesos falsos/tests deterministas antes de habilitarlo)."
+- S13 — "Habilita ambos en el selector `/provider` (y en `assistant::engine::capabilities`) junto a `auto`, `deepseek` y `agy`, incluyendo soporte para elegir sus modelos con `/model` y ver su estado real de sesión/disponibilidad."
+- S14 — "Mantén intactas las guardas de privacidad/redacción, el flujo de confirmación de acciones peligrosas (`AUTORIZO PELIGRO`) y la separación entre evidencia observada, memoria de Engram e inferencias."
+- S15 — "Escribe pruebas deterministas (RED → GREEN) para cada nuevo comportamiento y bugfix."
+- S16 — "Al finalizar, ejecuta `cargo test --lib` y `cargo build --bin aether-tui --bin agent-radar` asegurando 0 fallos (si `CARGO_BUILD_JOBS=3` está activo, respétalo), y preséntame un resumen claro de los cambios, archivos tocados y resultados de las pruebas."
+
+## Tasks
+- T1 | S6,S7,S15 | Fix the `/` preview state machine: Up/Down, Tab completes, Enter on a selected suggestion completes or runs; unit + loop tests | bounded writer | status: pending | commit: none | Risk: none expected (input routing).
+- T2 | S8,S9,S14,S15 | Passive real availability in `/provider` for agy, deepseek, claude, openai (CLI present, session/credential present) without spawning interactive flows or writing files; specific reasons; current selection | explorer map + bounded writer + independent verification | status: pending | commit: none | Risk: item 2 (reads credential/session presence; must never read secrets' contents or start a login).
+- T3 | S10,S11,S15 | `/model <name>` per provider, validated against each provider's supported list, persisted audited with the engine settings (additive, backward-compatible field), autocomplete; provider + model shown in the HUD/AETHER header in the same tick | bounded writer + independent verification | status: pending | commit: none | Risk: item 1/3 (stored settings format: additive optional field, old rows must keep loading).
+- T4 | S12,S13,S14,S15 | ClaudeProvider (claude CLI) and OpenAiProvider (Codex CLI) with a verified answer-only isolation contract, fake-process tests, then enabled in capabilities and `/provider`/`/model` | research + bounded writer + independent verification | status: pending | commit: none | Risk: item 2 (a provider turn must not run unauthorized tools).
+- T5 | S1,S2,S14,S15 | Projects: inspect any authorized project (not only active sessions), keep the secret deny-list; richer project card (stack, deps, branches, recent commits, modified files, architecture) | explorer map + bounded writer + independent verification | status: pending | commit: none | Risk: item 2 (filesystem reach beyond current projects).
+- T6 | S4,S5,S14,S15 | TUI feed wiring (`feed: None` → real feed, digestCoverage) and agent/sub-agent visibility: what each agent does, files, commands and results, sub-agents per orchestrator with their prompt/objective and state, across Claude, Codex, Antigravity, OpenCode, Gentle Shell/Pi | explorer map + bounded writer + independent verification | status: pending | commit: none | Risk: item 2 (prompt text of sub-agents is captured text: capture/privacy flags apply).
+- T7 | S3,S14,S15 | Engram end to end in AETHER turns: memory + current project state, through the real `Aether::say` path with a scripted provider, plus a live read-only check | bounded writer + parent live check | status: pending | commit: none | Risk: none beyond T12 of aether-tui (read only).
+- T8 | S16 | Final `cargo test --lib`, `cargo build --bin aether-tui --bin agent-radar` (CARGO_BUILD_JOBS=3), summary | parent | status: pending | commit: none | Risk: none.
+
+## Log
+### L1 — User request (verbatim)
+### 1. AETHER como conocedor total de los proyectos y de la actividad de cada agente
+    Quiero que al chatear con AETHER tenga visibilidad completa, rápida y precisa tanto de mis proyectos como de lo que hace cada agente:
+    - **Contexto completo de proyectos (`src-tauri/src/aether/projects.rs`, `project_card.rs`, `aether.rs`):**
+      - Haz que AETHER pueda inspeccionar y responder sobre cualquier proyecto autorizado sin limitarse solo a sesiones activas (`known_projects`), manteniendo la lista dorada de
+      protección de secretos (`.claude`, `.gemini`, `appdata`, credenciales).
+      - Enriquece `project_card` y la exploración de archivos/estructura/git para que entienda stack, dependencias, ramas, últimos commits, archivos modificados y arquitectura del
+      proyecto de forma rápida y fiable.
+      - Verifica y asegura que la integración de lectura con **Engram** (`src-tauri/src/engram.rs`, `memory_search` / `memory_context`) funcione de extremo a punta en turnos reales
+      combinando memoria persistente + estado actual del proyecto.
+    - **Visibilidad total de agentes y subagentes (`agent_status`, `session_read`, `world.rs`, `tui/assistant.rs`, `agent_feed`):**
+      - Conecta `digestCoverage` y el estado real del feed en `src-tauri/src/tui/assistant.rs` (actualmente pasa `feed: None`) para que desde `aether-tui` también tenga visibilidad
+      completa de cobertura y digest.
+      - Asegúrate de que AETHER pueda responder con precisión: qué está haciendo cada agente ahora, qué archivos modificó, qué comandos corrió y con qué resultado, **qué subagentes
+      invocó cada orquestador, por qué los llamó (su prompt/objetivo) y en qué estado están o terminaron** (cubriendo Claude, Codex, Antigravity, OpenCode y Gentle Shell / Pi,
+      incluyendo el seguimiento de hijos vivos en Pi/Gentle Shell).
+
+    ### 2. Arreglar el autocompletado de `/` en el chat de la TUI
+    En `src-tauri/src/tui/keys.rs`, `src-tauri/src/tui/commands.rs` y `src-tauri/src/tui.rs`:
+    - Actualmente al escribir `/` en el chat, si pulso `Tab` o `Enter` sobre una sugerencia del popup, el autocompletado se queda pegado / no completa ni ejecuta correctamente lo
+    seleccionado.
+    - Arregla la máquina de estados del preview (`State::preview`, `complete`, manejo de `Tab` y `Enter` en `Focus::Input`):
+      - `Up` / `Down` navegan la lista de sugerencias.
+      - `Tab` debe autocompletar el comando seleccionado en el input (con un espacio si espera argumentos, o listo para enviar si no lleva argumentos) y actualizar el preview sin
+      trabarse.
+      - `Enter` cuando hay una sugerencia seleccionada en `Preview::List` y el usuario aún está completando el comando (o cuando ya está completo) debe comportarse de forma natural e
+      intuitiva: autocompletar/ejecutar sin quedarse atascado.
+      - Agrega pruebas unitarias e integradas en `tui/keys/tests.rs` y `tui/commands/tests.rs` cubriendo el flujo completo con `/` + flechas + `Tab` + `Enter`.
+
+    ### 3. Corregir la disponibilidad real en `/provider` (Antigravity aparecía no disponible)
+    En `src-tauri/src/tui/provider.rs` y `src-tauri/src/assistant/engine.rs`:
+    - Actualmente, al abrir `/provider`, **Antigravity (`agy`)** figura como no disponible / sin comprobar (`ready: None` en `capabilities()`) aunque sí esté instalado y funcional.
+    - Haz que `/provider` refleje la **disponibilidad real** de cada proveedor (detectando correctamente `agy`, `deepseek`, `openai` y `claude` de forma pasiva y segura, sin disparar
+    flujos interactivos ni escribir archivos innecesarios al solo abrir el modal).
+    - Muestra con claridad el estado real de cada uno (`Disponible`, motivo específico si falta clave/sesión/CLI, y cuál está seleccionado actualmente).
+
+    ### 4. Selector de modelo por proveedor (`/model`) y visualización en pantalla
+    Implementa la tarea pendiente `/model` (`T10d`):
+    - Permite elegir el modelo deseado para el proveedor activo mediante `/model <nombre>` (y/o selector interactivo en el modal o autocompletado cuando aplique), validando los modelos
+    soportados de cada proveedor y persistiendo la selección de forma auditada junto a la configuración del motor.
+    - **Muestra en pantalla el proveedor y el modelo activo actualmente** (en el HUD superior y/o en la cabecera del panel `✦ AETHER`), actualizándose en el mismo tick cuando se cambie
+    con `/provider` o `/model`.
+
+    ### 5. Implementar y habilitar proveedores de OpenAI (Codex) y Anthropic (Claude)
+    En `src-tauri/src/assistant/engine.rs`, `src-tauri/src/assistant.rs` y sus módulos de proveedor:
+    - Implementa `ClaudeProvider` (Anthropic) y `OpenAiProvider` (OpenAI / Codex) siguiendo el contrato de aislamiento y seguridad del repositorio (sin permitir ejecución de
+    herramientas no autorizadas dentro del turno del proveedor; si se usa CLI local con flags estrictos de solo-respuesta o el contrato seguro correspondiente, documéntalo y pruébalo
+    con procesos falsos/tests deterministas antes de habilitarlo).
+    - Habilita ambos en el selector `/provider` (y en `assistant::engine::capabilities`) junto a `auto`, `deepseek` y `agy`, incluyendo soporte para elegir sus modelos con `/model` y
+    ver su estado real de sesión/disponibilidad.
+
+    ### Criterios de cierre y verificación
+    1. Mantén intactas las guardas de privacidad/redacción, el flujo de confirmación de acciones peligrosas (`AUTORIZO PELIGRO`) y la separación entre evidencia observada, memoria de
+    Engram e inferencias.
+    2. Escribe pruebas deterministas (RED → GREEN) para cada nuevo comportamiento y bugfix.
+    3. Al finalizar, ejecuta `cargo test --lib` y `cargo build --bin aether-tui --bin agent-radar` asegurando 0 fallos (si `CARGO_BUILD_JOBS=3` está activo, respétalo), y preséntame un
+    resumen claro de los cambios, archivos tocados y resultados de las pruebas.
+
+### L2 — Context at start
+The previous decision L6 of odd/tasks/aether-tui.md deferred Claude/OpenAI ("aislamiento no verificado"); this request (S12, S13) explicitly asks to implement and enable them under an isolation contract, which supersedes that deferral. T10d (`/model`) moves here (S10). `aether-tui.exe` (PID 30920) and an observer are running: `cargo build --bin aether-tui` in the workspace target will fail with os error 5 while the TUI is open.
