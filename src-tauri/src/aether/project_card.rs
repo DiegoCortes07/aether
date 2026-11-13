@@ -2,6 +2,7 @@
 //! Pure: files are read from a fixed list of names (manifests and README, each capped), git goes through the
 //! injected `Runner`, and everything that reaches the card is redacted. No database, no clock, no network.
 use super::workspace::Runner;
+use crate::assistant::lookups::{secret_dir, secretish, SKIP_DIRS};
 use crate::assistant::redact;
 use std::io::Read;
 use std::path::Path;
@@ -14,6 +15,14 @@ const MAX_COMMANDS: usize = 30;
 const MAX_COMMITS: usize = 5;
 const MAX_CHANGES: usize = 20;
 const MAX_RECENT: usize = 10;
+const MAX_BRANCHES: usize = 15;
+const MAX_ENTRIES: usize = 30;
+const MAX_MEMBERS: usize = 15;
+const MAX_CHILDREN: usize = 12;
+/// Directory reads never look at more than this many names.
+const MAX_SCANNED: usize = 500;
+/// Folders that usually hold the main source, in the order they are described.
+const SOURCE_DIRS: [&str; 10] = ["src", "src-tauri/src", "app", "lib", "crates", "packages", "apps", "cmd", "internal", "pkg"];
 /// Framework labels, in the order they appear in the stack.
 const FRAMEWORKS: [&str; 5] = ["next", "react", "vue", "svelte", "tauri"];
 
@@ -29,7 +38,7 @@ pub struct ProjectCard {
     /// (name, command line)
     pub commands: Vec<(String, String)>,
     pub branch: Option<String>,
-    /// "abc1234 subject", at most 5
+    /// "abc1234 2026-11-10 Author · subject", at most 5
     pub commits: Vec<String>,
     /// `git status --porcelain` lines, at most 20
     pub changes: Vec<String>,
@@ -37,6 +46,16 @@ pub struct ProjectCard {
     pub readme: String,
     /// at most 10
     pub recent_files: Vec<String>,
+    /// Local branches, the current one first and marked `* `; at most 15 of `branches_total`
+    pub branches: Vec<String>,
+    pub branches_total: usize,
+    /// Top-level entries (`dir/` first, then files; no noise, secrets or links); at most 30 of `entries_total`
+    pub entries: Vec<String>,
+    pub entries_total: usize,
+    /// `cargo: member`, `npm: pattern`, `tauri: src-tauri`; at most 15
+    pub workspace: Vec<String>,
+    /// `src/: child/, file.rs` for the main source folders, one level deep
+    pub source_dirs: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -221,6 +240,118 @@ fn recent_files(out: &str) -> Vec<String> {
     seen.into_iter().map(|l| bounded(l, LINE_MAX)).collect()
 }
 
+/// `git log` output: `\x01hash\x1fdate\x1fauthor\x1fsubject` for each commit, then the names of its files.
+/// Gives the commit rows (at most 5) and the file names of those same commits.
+fn parse_log(out: &str) -> (Vec<String>, String) {
+    let (mut commits, mut files) = (Vec::new(), Vec::new());
+    for line in out.lines() {
+        if let Some(header) = line.strip_prefix('\x01') {
+            if commits.len() == MAX_COMMITS { break; }
+            let mut parts = header.splitn(4, '\x1f');
+            let (hash, date, author, subject) = (parts.next().unwrap_or(""), parts.next().unwrap_or(""), parts.next().unwrap_or(""), parts.next().unwrap_or(""));
+            let author = bounded(author, 40);
+            let meta = [hash, date, author.as_str()].iter().map(|p| p.trim()).filter(|p| !p.is_empty()).collect::<Vec<_>>().join(" ");
+            let row = if subject.trim().is_empty() { meta } else { format!("{meta} · {}", subject.trim()) };
+            commits.push(bounded(&row, LINE_MAX));
+        } else if !line.trim().is_empty() {
+            files.push(line);
+        }
+    }
+    (commits, files.join("\n"))
+}
+
+/// `git branch --format=%(HEAD)%(refname:short)`: `*` marks the current branch, ` ` or `+` the others.
+fn parse_branches(out: &str) -> (Vec<String>, usize) {
+    let (mut current, mut others, mut total) = (None, Vec::new(), 0);
+    for line in non_blank_lines(out) {
+        let (marker, name) = match line.chars().next() { Some(m @ ('*' | '+' | ' ')) => (m, &line[1..]), _ => (' ', line) };
+        let name = bounded(name.trim(), LINE_MAX);
+        if name.is_empty() { continue; }
+        total += 1;
+        if marker == '*' && current.is_none() { current = Some(format!("* {name}")); } else { others.push(name); }
+    }
+    (current.into_iter().chain(others).take(MAX_BRANCHES).collect(), total)
+}
+
+// ---- structure ----
+
+/// `Some(is_dir)` for a real file or folder; links and junctions are never followed or listed.
+fn plain_kind(path: &Path) -> Option<bool> {
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    if meta.file_type().is_symlink() { return None; }
+    #[cfg(windows)]
+    { use std::os::windows::fs::MetadataExt; if meta.file_attributes() & 0x400 != 0 { return None; } }
+    Some(meta.is_dir())
+}
+
+/// A name worth showing: not build noise, not a secret folder and not credential-like.
+fn listable(name: &str) -> bool {
+    !(secretish(name) || secret_dir(name) || name.contains(':') || SKIP_DIRS.contains(&name.to_lowercase().as_str()))
+}
+
+/// The listable names of one folder, folders first and then files, each group in case-insensitive order.
+fn children(dir: &Path) -> Vec<(String, bool)> {
+    let Ok(read) = std::fs::read_dir(dir) else { return vec![] };
+    let mut out: Vec<(String, bool)> = read.take(MAX_SCANNED).flatten()
+        .filter_map(|e| { let name = e.file_name().to_string_lossy().into_owned(); listable(&name).then_some(())?; Some((name, plain_kind(&e.path())?)) })
+        .collect();
+    out.sort_by(|a, b| (!a.1, a.0.to_lowercase()).cmp(&(!b.1, b.0.to_lowercase())));
+    out
+}
+
+fn shown((name, is_dir): &(String, bool)) -> String { if *is_dir { format!("{name}/") } else { name.clone() } }
+
+/// Top-level entries (at most 30) and how many there are in all.
+fn top_level(dir: &Path) -> (Vec<String>, usize) {
+    let all = children(dir);
+    (all.iter().take(MAX_ENTRIES).map(|c| bounded(&shown(c), LINE_MAX)).collect(), all.len())
+}
+
+/// The main source folders that exist, each with its own children (at most 12), one level and no deeper.
+fn source_dirs_of(dir: &Path) -> Vec<String> {
+    SOURCE_DIRS.iter().filter_map(|rel| {
+        let mut path = dir.to_path_buf();
+        for part in rel.split('/') { path.push(part); if plain_kind(&path) != Some(true) { return None; } }
+        let kids: Vec<String> = children(&path).iter().take(MAX_CHILDREN).map(shown).collect();
+        Some(bounded(&if kids.is_empty() { format!("{rel}/") } else { format!("{rel}/: {}", kids.join(", ")) }, LINE_MAX))
+    }).collect()
+}
+
+/// Every double-quoted string of a TOML array value.
+fn quoted_items(value: &str) -> Vec<String> {
+    value.split('"').skip(1).step_by(2).map(str::to_owned).collect()
+}
+
+/// `members = [...]` of the `[workspace]` table of a Cargo.toml; anything unparseable gives nothing.
+fn cargo_members(text: &str) -> Vec<String> {
+    let mut in_workspace = false;
+    let mut out = Vec::new();
+    let mut lines = text.lines().map(|raw| strip_comment(raw).trim()).peekable();
+    while let Some(line) = lines.next() {
+        if let Some(header) = line.strip_prefix('[') {
+            in_workspace = header.strip_suffix(']').is_some_and(|h| h.trim() == "workspace");
+        } else if let (true, Some((key, value))) = (in_workspace, line.split_once('=')) {
+            if key.trim() == "members" { out.extend(quoted_items(&continued(value.trim(), &mut lines))); }
+        }
+    }
+    out
+}
+
+/// `workspaces` of a package.json: an array of patterns or `{ "packages": [...] }`.
+fn npm_workspaces(text: &str) -> Vec<String> {
+    let Ok(json) = serde_json::from_str::<serde_json::Value>(text) else { return vec![] };
+    let list = match json.get("workspaces") { Some(v) if v.is_array() => v.as_array(), Some(v) => v.get("packages").and_then(|p| p.as_array()), None => None };
+    list.into_iter().flatten().filter_map(|v| v.as_str().map(str::to_owned)).collect()
+}
+
+/// Workspace members and the Tauri backend, from the manifests already read; at most 15 rows.
+fn workspace_of(dir: &Path, cargo: Option<&str>, package: Option<&str>) -> Vec<String> {
+    let mut rows: Vec<String> = cargo.map(cargo_members).unwrap_or_default().into_iter().map(|m| format!("cargo: {m}"))
+        .chain(package.map(npm_workspaces).unwrap_or_default().into_iter().map(|m| format!("npm: {m}"))).collect();
+    if plain_kind(&dir.join("src-tauri")) == Some(true) { rows.push("tauri: src-tauri".to_owned()); }
+    rows.into_iter().take(MAX_MEMBERS).map(|r| bounded(&r, LINE_MAX)).collect()
+}
+
 // ---- README ----
 
 /// `#`..`######` followed by a space (or nothing) is a heading; its level is the number of `#`.
@@ -263,8 +394,10 @@ fn readme_of(dir: &Path) -> String {
 /// Builds the card of `dir`; git failures only empty the git fields.
 pub fn build_card(runner: &dyn Runner, dir: &Path) -> Result<ProjectCard, CardError> {
     if !dir.is_dir() { return Err(CardError::NotADirectory); }
-    let (node_deps, scripts) = read_capped(&dir.join("package.json")).map(|t| parse_package(&t)).unwrap_or_default();
-    let cargo_deps = read_capped(&dir.join("Cargo.toml")).map(|t| parse_cargo(&t)).unwrap_or_default();
+    let package_text = read_capped(&dir.join("package.json"));
+    let cargo_text = read_capped(&dir.join("Cargo.toml"));
+    let (node_deps, scripts) = package_text.as_deref().map(parse_package).unwrap_or_default();
+    let cargo_deps = cargo_text.as_deref().map(parse_cargo).unwrap_or_default();
     let mut all_deps: Vec<Dependency> = node_deps.iter().cloned().chain(cargo_deps).collect();
     let stack = stack_of(dir, &node_deps, &all_deps);
     all_deps.sort_by(|a, b| (&a.name, &a.version).cmp(&(&b.name, &b.version)));
@@ -273,9 +406,11 @@ pub fn build_card(runner: &dyn Runner, dir: &Path) -> Result<ProjectCard, CardEr
 
     let branch = git(runner, dir, &["symbolic-ref", "--quiet", "--short", "HEAD"])
         .map(|o| bounded(o.trim(), LINE_MAX)).filter(|b| !b.is_empty());
-    let commits = git(runner, dir, &["log", "-5", "--pretty=format:%h %s"]).unwrap_or_default();
+    // One log call gives the commit rows and, below each, the files it touched.
+    let (commits, files) = git(runner, dir, &["log", "-n", "5", "--name-only", "--format=%x01%h%x1f%as%x1f%an%x1f%s"]).map(|o| parse_log(&o)).unwrap_or_default();
     let status = git(runner, dir, &["status", "--porcelain"]).unwrap_or_default();
-    let files = git(runner, dir, &["log", "-5", "--name-only", "--pretty=format:"]).unwrap_or_default();
+    let (branches, branches_total) = git(runner, dir, &["branch", "--format=%(HEAD)%(refname:short)"]).map(|o| parse_branches(&o)).unwrap_or_default();
+    let (entries, entries_total) = top_level(dir);
     Ok(ProjectCard {
         path: redacted(&dir.to_string_lossy()),
         name: redacted(&dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()),
@@ -283,11 +418,14 @@ pub fn build_card(runner: &dyn Runner, dir: &Path) -> Result<ProjectCard, CardEr
         dependencies: all_deps,
         commands: commands_of(dir, scripts),
         branch,
-        commits: non_blank_lines(&commits).take(MAX_COMMITS).map(|l| bounded(l, LINE_MAX)).collect(),
+        commits,
         changes: non_blank_lines(&status).take(MAX_CHANGES).map(|l| bounded(l, LINE_MAX)).collect(),
         changed_total: non_blank_lines(&status).count(),
         readme: readme_of(dir),
         recent_files: recent_files(&files),
+        branches, branches_total, entries, entries_total,
+        workspace: workspace_of(dir, cargo_text.as_deref(), package_text.as_deref()),
+        source_dirs: source_dirs_of(dir),
     })
 }
 
@@ -305,7 +443,7 @@ fn block(out: &mut Vec<String>, title: String, rows: Vec<String>) {
     out.extend(rows);
 }
 
-/// Priority order: header, path, changes, commits, recent files, commands, dependencies, README.
+/// Priority order: header, path, changes, commits, branches, structure, recent files, commands, dependencies, README.
 fn card_lines(card: &ProjectCard) -> Vec<String> {
     let mut head = vec![card.name.clone()];
     if !card.stack.is_empty() { head.push(card.stack.join(", ")); }
@@ -314,6 +452,10 @@ fn card_lines(card: &ProjectCard) -> Vec<String> {
     let rows = |items: &[String]| items.iter().map(|i| format!("  {i}")).collect::<Vec<_>>();
     block(&mut out, format!("Changes ({} total):", card.changed_total), rows(&card.changes));
     block(&mut out, "Commits:".to_owned(), rows(&card.commits));
+    block(&mut out, format!("Branches ({}):", card.branches_total), rows(&card.branches));
+    if !card.entries.is_empty() { out.push(format!("Structure ({} top-level): {}", card.entries_total, card.entries.join(", "))); }
+    block(&mut out, "Workspace:".to_owned(), rows(&card.workspace));
+    block(&mut out, "Source:".to_owned(), rows(&card.source_dirs));
     block(&mut out, "Recent files:".to_owned(), rows(&card.recent_files));
     block(&mut out, "Commands:".to_owned(), card.commands.iter().map(|(n, l)| format!("  {n}: {l}")).collect());
     block(&mut out, format!("Dependencies ({}):", card.dependencies.len()), card.dependencies.iter().map(|d| format!("  {} {}", d.name, d.version)).collect());
