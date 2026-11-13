@@ -428,8 +428,10 @@ fn a_slash_that_is_not_the_first_character_stays_a_message() {
 
 #[test]
 fn a_bare_slash_line_sends_nothing() {
+    // T1: with the list open Enter completes the first suggestion (nothing is sent); Esc hides the list and Enter then sends nothing.
     let mut s = typing();
     type_str(&mut s, "/");
+    assert_eq!(s.handle(key(K::Esc)), Action::Redraw);
     assert_eq!(s.handle(key(K::Enter)), Action::None);
     assert!(s.input.is_empty());
 }
@@ -790,7 +792,8 @@ fn esc_hides_the_popup_for_this_line_keeps_the_input_and_a_second_esc_leaves_as_
     // The next line shows it again.
     s.handle(ch('i'));
     assert!(s.preview().is_some(), "the draft is a command line again");
-    s.handle(key(K::Enter));
+    s.handle(key(K::Enter)); // T1: completes `/prov` to `/provider `
+    s.handle(key(K::Enter)); // runs it and empties the line
     type_str(&mut s, "/");
     assert_eq!(listed(&s), all_names());
 }
@@ -807,15 +810,17 @@ fn esc_in_command_mode_hides_the_popup_first_and_then_drops_the_command() {
 }
 
 #[test]
-fn enter_runs_the_typed_line_never_the_suggestion() {
+fn enter_runs_a_complete_word_and_completes_a_partial_one_never_running_a_suggestion() {
     let mut s = slashing("/pro");
     s.handle(key(K::Down)); // the choice is `key`, the line is still `/pro`
-    assert_eq!(s.handle(key(K::Enter)), Action::Command("pro".into()), "`pro` is not `provider`");
+    assert_eq!(s.handle(key(K::Enter)), Action::Redraw, "T1: `pro` is not a command, Enter completes the chosen one");
+    assert_eq!(s.input, "/provider ", "the chosen one is `provider`, the only match of `pro`");
     let mut s = commanding();
     type_str(&mut s, "pro");
-    assert_eq!(s.handle(key(K::Enter)), Action::Command("pro".into()));
-    let mut s = slashing("/");
-    assert_eq!(s.handle(key(K::Enter)), Action::None, "a bare slash still sends nothing");
+    assert_eq!(s.handle(key(K::Enter)), Action::Redraw);
+    assert_eq!(s.input, "provider ");
+    let mut s = slashing("/provider");
+    assert_eq!(s.handle(key(K::Enter)), Action::Command("provider".into()));
 }
 
 #[test]
@@ -885,3 +890,116 @@ fn a_completed_line_still_runs_as_the_command_it_names() {
     assert_eq!(s.handle(key(K::Enter)), Action::Command("provider ".into()));
 }
 
+
+// ---------- T1 (S6, S7): Enter on a half-typed command completes the chosen suggestion; the flow never sticks ----------
+
+fn press_all(s: &mut State, keys: &[K]) -> Action {
+    keys.iter().map(|k| s.handle(key(*k))).last().unwrap_or(Action::None)
+}
+
+#[test]
+fn slash_down_tab_completes_key_with_a_space_and_shows_its_usage() {
+    let mut s = slashing("/");
+    assert_eq!(press_all(&mut s, &[K::Down, K::Tab]), Action::Redraw);
+    assert_eq!((s.input.as_str(), s.cursor), ("/key ", 5));
+    assert!(matches!(s.preview(), Some(Preview::Usage(c)) if c.name == "key"));
+    type_str(&mut s, "deepseek");
+    assert_eq!(s.handle(key(K::Enter)), Action::SecretStart, "the completed line still starts the secret entry");
+    assert!(s.secret.is_some() && s.input.is_empty());
+}
+
+#[test]
+fn enter_on_a_half_typed_word_completes_the_chosen_suggestion_like_tab() {
+    let mut s = slashing("/pr");
+    assert_eq!(s.handle(key(K::Enter)), Action::Redraw);
+    assert_eq!((s.input.as_str(), s.cursor), ("/provider ", 10), "nothing was run, the line is completed");
+    assert!(matches!(s.preview(), Some(Preview::Usage(c)) if c.name == "provider"), "the hint row follows");
+    assert_eq!(s.handle(key(K::Enter)), Action::Command("provider ".into()), "the next Enter runs it");
+}
+
+#[test]
+fn a_bare_slash_then_arrows_then_enter_completes_the_chosen_one_and_does_not_swallow_the_line() {
+    let mut s = slashing("/");
+    assert_eq!(press_all(&mut s, &[K::Down, K::Down, K::Enter]), Action::Redraw);
+    assert_eq!(s.input, "/login ");
+    assert!(matches!(s.preview(), Some(Preview::Usage(c)) if c.name == "login"));
+    let mut s = slashing("/");
+    assert_eq!(s.handle(key(K::Enter)), Action::Redraw, "the first suggestion");
+    assert_eq!(s.input, "/provider ");
+}
+
+#[test]
+fn a_command_without_arguments_is_completed_by_tab_or_enter_and_the_next_enter_runs_it() {
+    for first in [K::Tab, K::Enter] {
+        let mut s = slashing("/mo");
+        assert_eq!(s.handle(key(first)), Action::Redraw, "{first:?}");
+        assert_eq!((s.input.as_str(), s.cursor), ("/model", 6), "no trailing space: it takes no arguments");
+        assert_eq!(s.handle(key(K::Enter)), Action::Command("model".into()), "{first:?}");
+        assert!(s.input.is_empty());
+    }
+}
+
+#[test]
+fn enter_on_a_complete_word_runs_it_even_with_the_list_open() {
+    let mut s = slashing("/provider");
+    assert!(matches!(s.preview(), Some(Preview::List { .. })));
+    assert_eq!(s.handle(key(K::Enter)), Action::Command("provider".into()));
+    let mut s = slashing("/PROVIDER");
+    assert_eq!(s.handle(key(K::Enter)), Action::Command("PROVIDER".into()), "case is ignored");
+    let mut s = slashing("/key deepseek");
+    assert_eq!(s.handle(key(K::Enter)), Action::SecretStart);
+}
+
+#[test]
+fn enter_on_an_unknown_word_or_with_the_popup_hidden_runs_what_was_typed() {
+    let mut s = slashing("/zzz");
+    assert_eq!(s.handle(key(K::Enter)), Action::Command("zzz".into()), "no suggestion, nothing to complete");
+    let mut s = slashing("/pr");
+    s.handle(key(K::Esc));
+    assert_eq!(s.handle(key(K::Enter)), Action::Command("pr".into()), "Esc hid the list: Enter is a plain submit");
+}
+
+#[test]
+fn enter_completes_in_command_mode_and_keeps_the_mode_until_the_command_runs() {
+    let mut s = commanding();
+    type_str(&mut s, "pr");
+    assert_eq!(s.handle(key(K::Enter)), Action::Redraw);
+    assert_eq!((s.input.as_str(), s.command_mode), ("provider ", true));
+    assert_eq!(s.handle(key(K::Enter)), Action::Command("provider ".into()));
+    assert!(!s.command_mode);
+}
+
+#[test]
+fn the_flow_never_sticks_after_a_completion() {
+    // Tab, edit the word back, choose another one, complete again, with Up/Down/Tab/Enter all still answering.
+    let mut s = slashing("/");
+    press_all(&mut s, &[K::Tab]);
+    assert_eq!(s.input, "/provider ");
+    press_all(&mut s, &[K::Backspace; 10]);
+    assert_eq!((s.input.as_str(), chosen(&s)), ("", None));
+    type_str(&mut s, "/");
+    assert_eq!((listed(&s), chosen(&s)), (all_names(), Some(0)));
+    assert_eq!(press_all(&mut s, &[K::Down, K::Down, K::Down, K::Down]), Action::None, "clamped at the last one");
+    assert_eq!(chosen(&s), Some(3));
+    assert_eq!(s.handle(key(K::Up)), Action::Redraw);
+    assert_eq!(press_all(&mut s, &[K::Tab]), Action::Redraw);
+    assert_eq!(s.handle(key(K::Tab)), Action::None, "a second Tab on a completed line (the hint row) is harmless");
+    assert_eq!(s.input, "/login ");
+    // The first Enter after a Tab on a no-argument command runs it; the line is then empty and free again.
+    let mut s = slashing("/mo");
+    press_all(&mut s, &[K::Tab, K::Tab, K::Tab]);
+    assert_eq!(s.input, "/model", "repeated Tab stays put");
+    assert_eq!(s.handle(key(K::Enter)), Action::Command("model".into()));
+    type_str(&mut s, "/");
+    assert_eq!(listed(&s), all_names(), "a fresh line gets a fresh list");
+}
+
+#[test]
+fn the_list_is_not_acted_on_by_enter_during_secret_entry_or_under_the_modal() {
+    let mut s = slashing("/key deepseek");
+    s.handle(key(K::Enter));
+    type_str(&mut s, "/pr");
+    assert_eq!(s.handle(key(K::Enter)), Action::SecretSubmit);
+    let mut s = with_modal();
+    assert_eq!(s.handle(key(K::Enter)), Action::ModalChoose);
+}

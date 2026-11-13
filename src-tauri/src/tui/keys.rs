@@ -22,8 +22,10 @@
 //!
 //! 8. Command preview (T21b, S28): while the line is a command (plain input starting with `/`, or command mode) and no modal or secret
 //!    entry is open, `State::preview` lists the matching commands (`commands`). Up/Down choose (clamped), Tab completes the chosen
-//!    one, Esc hides the popup for this line (a second Esc leaves as before); Enter still runs exactly what was typed and every
-//!    character is still text (S14).
+//!    one, Esc hides the popup for this line (a second Esc leaves as before); Enter (T1, S7) on a word that is not a command yet
+//!    completes the chosen one exactly like Tab (`/pr` -> `/provider `, `/mo` -> `/model`) and runs nothing; on a complete word
+//!    (`/provider`, `/model`, `/key deepseek`) or with the popup hidden it runs what was typed, so a no-argument command takes
+//!    Tab or Enter, then Enter. Every character is still text (S14).
 //!
 //! Alt/Ctrl combinations other than Ctrl+C do nothing and never insert text. The one exception is
 //! Ctrl+Alt on a character: Windows reports AltGr (needed for `@` on Spanish layouts) that way, so
@@ -163,6 +165,11 @@ impl State {
         self.cursor = self.input.len();
         self.choice = 0;
         true
+    }
+
+    /// Whether the word being typed (after the optional slash) already names a command, so Enter runs it.
+    fn word_is_command(&self) -> bool {
+        commands::find(self.input.strip_prefix('/').unwrap_or(&self.input)).is_some()
     }
 
     /// Up/Down over the suggestions; true when the choice moved (it clamps at both ends, like the provider picker).
@@ -370,6 +377,12 @@ impl State {
                     return if moved { Action::Redraw } else { Action::None };
                 }
                 KeyCode::Tab if list => {
+                    let at = self.choice;
+                    return if self.complete(at) { Action::Redraw } else { Action::None };
+                }
+                // Enter on a word that is not a command yet completes the chosen suggestion, like Tab; on a complete word
+                // (or with no list) it falls through and runs the line.
+                KeyCode::Enter if list && !self.word_is_command() => {
                     let at = self.choice;
                     return if self.complete(at) { Action::Redraw } else { Action::None };
                 }

@@ -89,3 +89,25 @@ fn a_narrow_popup_cuts_with_an_ellipsis_and_never_leaves_its_area() {
         assert!(row.chars().take(2).all(|c| c == ' ') && row.chars().skip(22).all(|c| c == ' '), "outside the area: {row:?}");
     }
 }
+
+#[test]
+fn the_preview_after_a_completion_is_the_hint_row_or_the_one_matching_name() {
+    // T1 (S7): what `State::complete` leaves in the input maps to the hint row (arguments) or the single matching name.
+    for c in COMMANDS.iter().filter(|c| c.takes_args) {
+        assert!(matches!(Preview::for_line(&format!("{} ", c.name), 0), Some(Preview::Usage(u)) if u == c), "{}", c.name);
+    }
+    for c in COMMANDS.iter().filter(|c| !c.takes_args) {
+        assert!(matches!(Preview::for_line(c.name, 0), Some(Preview::List { ref items, cursor: 0 }) if items == &[c]), "{}", c.name);
+        assert!(Preview::for_line(&format!("{} ", c.name), 0).is_none(), "{} takes no arguments: nothing after the space", c.name);
+    }
+}
+
+#[test]
+fn every_name_in_the_table_is_found_and_a_proper_prefix_is_not() {
+    // The key machine runs Enter on a word `find` knows and completes any other one `matching` lists.
+    for c in &COMMANDS {
+        assert_eq!(find(c.name), Some(c));
+        assert!(find(&c.name[..c.name.len() - 1]).is_none(), "{}", c.name);
+        assert!(matching(&c.name[..c.name.len() - 1]).contains(&c), "{}", c.name);
+    }
+}

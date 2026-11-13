@@ -1204,7 +1204,7 @@ navigation and in the modal, and for characters, Backspace, Delete, Left and Rig
 | input | Backspace, Delete, Left, Right, Home, End | edit / move cursor, `Redraw` |
 | input | Enter | `Submit(text)`, or `Command(text)` in command mode (text without `:`) |
 | input | Esc | `LeaveInput` (with the command preview shown: it hides the preview first, `Redraw`; a second Esc leaves) |
-| input, preview shown | Up / Down, Tab | choose the previous / next suggestion (clamped); Tab completes the chosen command into the input. `Redraw`; any other key keeps its meaning (T21b, S28) |
+| input, preview shown | Up / Down, Tab | choose the previous / next suggestion (clamped); Tab completes the chosen command into the input. Enter does the same while the word is not a command yet (T1, S7), and runs the line otherwise. `Redraw`; any other key keeps its meaning (T21b, S28) |
 | modal | `j` / Down, `k` / Up | `ModalMove(Down)` / `ModalMove(Up)` |
 | modal | Enter | `ModalChoose` (modal stays open until its owner calls `close_modal`, T10) |
 | modal | Esc or `q` | `ModalClose` (`q` closes the modal, it does not quit) |
@@ -1501,8 +1501,12 @@ walks the table through the loop and fails when a listed command is answered by 
 - **Keys (keys rule 8).** Up/Down choose a suggestion and clamp at both ends (the provider picker's convention); Tab puts the
   chosen command in the input (its name plus a space when it takes arguments; a typed slash is kept, none is added in command
   mode); Esc hides the popup for this line without clearing it (the loop then does not cancel a running turn with that Esc; the
-  next Esc does what it always did), and the popup is back on the next line; Enter runs exactly the typed line (`/pro` +
-  Enter is the unknown command `pro`, never `provider`). Every character stays text (S14): `q`, `i`, `j`, `m` typed after `/` go
+  next Esc does what it always did), and the popup is back on the next line; Enter (T1, S6/S7) depends on the word: while it is
+  not a command yet and the list is shown, Enter completes the chosen suggestion exactly like Tab and runs nothing (`/pro` +
+  Enter gives `/provider ` and its hint row; `/` + Down + Down + Enter gives `/login `; a bare `/` no longer swallows the line); once
+  the word is a command (`/provider`, `/model`, `/key deepseek`, any case) or the popup is hidden, Enter runs the typed line.
+  A command without arguments is therefore completed by Tab or Enter as `/model` (no space, the one-row list stays) and the
+  next Enter runs it; the choice is deliberate: a completion never runs by itself, so Enter always shows before it does. Every character stays text (S14): `q`, `i`, `j`, `m` typed after `/` go
   into the input. A click on a suggestion fills the input like Tab and runs nothing.
 - **Look.** A bordered list titled «Comandos» (lavender halo, `SURFACE` background, `❯` cursor and the selection tint on the chosen
   row, like the other lists) drawn by `commands::render` at `layout::preview_area`: bottom-left of the area between the HUD and the

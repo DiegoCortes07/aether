@@ -2001,16 +2001,18 @@ fn shortcut_letters_are_text_with_the_popup_open() {
 }
 
 #[test]
-fn enter_on_a_partial_word_runs_what_was_typed_and_never_the_suggestion() {
+fn enter_on_a_partial_word_completes_it_in_the_loop_and_runs_nothing() {
+    // T1 (S7): `/pro` + Enter used to answer «Comando desconocido»; now it completes the chosen suggestion and runs nothing.
     let mut events = vec![press(KeyCode::Char('i'))];
     events.extend(chars("/pro"));
-    events.extend([press(KeyCode::Enter), ctrl_c()]);
-    let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
-    let mut queue: std::collections::VecDeque<_> = events.into();
-    run_loop_chat(&mut terminal, || Ok(queue.pop_front()), || None, |_| None, Some(Panel::no_session()), || {}, || {}).unwrap();
-    let text = screen(&terminal);
-    assert!(text.contains("Comando desconocido"), "{text}");
-    assert!(!text.contains("Selección actual"), "provider was not run:\n{text}");
+    events.push(press(KeyCode::Enter));
+    let text = bare_chat_screen(events);
+    assert!(!text.contains("Comando desconocido") && !text.contains("Selección actual"), "nothing ran:
+{text}");
+    assert!(text.lines().last().unwrap().contains("/provider "), "the line was completed:
+{text}");
+    assert!(text.contains("/provider <deepseek|auto|agy>"), "and the hint row follows:
+{text}");
 }
 
 /// The last frame after `events` with a panel that has no chat (notes are still answered and drawn).
@@ -2094,4 +2096,74 @@ fn typing_a_slash_during_the_real_secret_entry_draws_no_popup() {
     let frame = run_chat(panel, events);
     assert!(frame.contains("clave de DeepSeek"), "the secret entry is on:\n{frame}");
     assert!(!frame.contains("Comandos"), "{frame}");
+}
+
+// ---- T1 (S6, S7): the whole `/` + arrows + Tab + Enter flow through the real loop ---------------------------------
+
+/// `i`, the typed `line`, then `keys`; the last frame with a panel that has no chat.
+fn flow(line: &str, keys: &[KeyCode]) -> String {
+    let mut events = vec![press(KeyCode::Char('i'))];
+    events.extend(chars(line));
+    events.extend(keys.iter().map(|k| press(*k)));
+    bare_chat_screen(events)
+}
+
+#[test]
+fn slash_down_tab_completes_key_and_shows_its_hint_in_the_loop() {
+    let text = flow("/", &[KeyCode::Down, KeyCode::Tab]);
+    assert!(text.lines().last().unwrap().contains("/key "), "{text}");
+    assert!(text.contains("/key deepseek") && !text.contains(ABOUTS[0]), "one hint row replaced the list:\n{text}");
+}
+
+#[test]
+fn slash_down_down_enter_completes_login_and_the_next_enter_runs_it() {
+    let text = flow("/", &[KeyCode::Down, KeyCode::Down, KeyCode::Enter]);
+    assert!(text.lines().last().unwrap().contains("/login "), "{text}");
+    assert!(text.contains("/login openai") && !text.contains("Comando desconocido"), "completed, nothing run yet:\n{text}");
+    let text = flow("/", &[KeyCode::Down, KeyCode::Down, KeyCode::Enter, KeyCode::Enter]);
+    assert!(text.contains("Uso: /login openai"), "the note of /login:\n{text}");
+}
+
+#[test]
+fn a_partial_provider_is_completed_by_enter_and_then_opens_the_modal() {
+    let text = flow("/pr", &[KeyCode::Enter]);
+    assert!(!text.contains("Selección actual") && text.lines().last().unwrap().contains("/provider "), "{text}");
+    let text = flow("/pr", &[KeyCode::Enter, KeyCode::Enter]);
+    assert!(text.contains("Selección actual"), "{text}");
+}
+
+#[test]
+fn model_is_completed_by_tab_and_the_following_enter_runs_it() {
+    let text = flow("/model", &[KeyCode::Tab]);
+    assert!(text.lines().last().unwrap().contains("/model") && !text.contains("/model llega"), "completed, not run:\n{text}");
+    let text = flow("/mo", &[KeyCode::Tab, KeyCode::Enter]);
+    assert!(text.contains("/model llega más adelante"), "{text}");
+    let text = flow("/mo", &[KeyCode::Enter, KeyCode::Enter]);
+    assert!(text.contains("/model llega más adelante"), "Enter completes, Enter runs:\n{text}");
+}
+
+#[test]
+fn enter_on_a_complete_word_runs_it_and_the_loop_keeps_answering_afterwards() {
+    let text = flow("/provider", &[KeyCode::Enter]);
+    assert!(text.contains("Selección actual"), "{text}");
+    // After a completion the popup keeps working: a second round on the same line.
+    let mut events = vec![press(KeyCode::Char('i'))];
+    events.extend(chars("/mo"));
+    events.extend([press(KeyCode::Tab), press(KeyCode::Enter)]);
+    events.extend(chars("/"));
+    events.extend([press(KeyCode::Down), press(KeyCode::Tab)]);
+    let text = bare_chat_screen(events);
+    assert!(text.lines().last().unwrap().contains("/key ") && text.contains("/key deepseek"), "{text}");
+}
+
+#[test]
+fn key_completed_by_tab_then_deepseek_starts_the_real_secret_entry() {
+    let (_d, _db, panel) = key_chat(&Arc::new(FakeStore::default()));
+    let mut events = vec![press(KeyCode::Char('i'))];
+    events.extend(chars("/"));
+    events.extend([press(KeyCode::Down), press(KeyCode::Tab)]);
+    events.extend(chars("deepseek"));
+    events.push(press(KeyCode::Enter));
+    let frame = run_chat(panel, events);
+    assert!(frame.contains("clave de DeepSeek") && !frame.contains("Comandos"), "the secret entry is on and the popup is gone:\n{frame}");
 }
