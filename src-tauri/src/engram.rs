@@ -10,8 +10,8 @@
 //! - The adapter never starts, spawns or installs anything: no server on the port simply means unavailable.
 //!   With `AETHER_OFFLINE=1` it never opens a socket.
 //!
-//! `Context::bound` is true only when the server echoed the requested project. An unbound context (a bare string, or an
-//! object without `project`) is untrusted: T12 must never present it as project-bound provenance.
+//! `Context::echoed` records whether the server repeated the requested project; a contradicting or non-string echo drops the context.
+//! A context without an echo is attributed to the requested project by the request (live Engram 3.7.1: `/context` selects by the explicit `project` and 404s an unknown one). `/observations/{id}` is different: the server IGNORES `project` there (an id of another project is returned whatever is asked), so only the row's own `project` field binds it.
 //!
 //! Not wired into AETHER tools yet (that is T12), hence the module-wide `dead_code` allowance.
 #![allow(dead_code)]
@@ -93,8 +93,9 @@ pub struct Page {
 pub struct Context {
     pub text: String,
     pub omitted: usize,
-    /// True only when the server echoed the requested project.
-    pub bound: bool,
+    /// True when the server repeated the requested project in its answer (informational: Engram 3.7.1 does not). The context is
+    /// attributed to the requested project by the request itself, because the server selects by the explicit `project`.
+    pub echoed: bool,
 }
 
 pub struct Engram {
@@ -147,20 +148,20 @@ impl Engram {
     pub fn context(&self, project: &str) -> Result<Context, Failure> {
         let project = validate_project(project)?;
         let v = self.get("/context", &[("project", &project)])?;
-        let mut bound = false;
+        let mut echoed = false;
         let text = match &v {
             Value::String(s) => s.as_str(),
             Value::Object(o) => {
                 match o.get("project") {
                     None => {}
-                    Some(Value::String(p)) if *p == project => bound = true,
-                    Some(_) => return Ok(Context { text: String::new(), omitted: 1, bound: false }),
+                    Some(Value::String(p)) if *p == project => echoed = true,
+                    Some(_) => return Ok(Context { text: String::new(), omitted: 1, echoed: false }),
                 }
                 ["context", "content"].iter().find_map(|k| o.get(*k)?.as_str()).ok_or(Failure::Malformed)?
             }
             _ => return Err(Failure::Malformed),
         };
-        Ok(Context { text: sanitize(text, MAX_CONTEXT, true), omitted: 0, bound })
+        Ok(Context { text: sanitize(text, MAX_CONTEXT, true), omitted: 0, echoed })
     }
 
     /// One observation by numeric id, still bound to `project`.

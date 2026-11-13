@@ -1986,13 +1986,12 @@ through its database (S5). It is not wired into AETHER tools yet; that is T12.
 - **Responses are untrusted.** `409`/`ambiguous_project`, `404`, `5xx`, malformed JSON or an oversized body become a
   fixed `Failure`. Rows fail closed: any row whose own `project` is not a string equal to the requested one (different, non-string,
   null or missing) is dropped and counted in `omitted`, for `observation(id)` too; rows with the right project but no
-  usable id are counted in `malformed`. `context()` returns `bound: true` only when the server echoed the requested
-  project; a mismatching or non-string project is dropped (`omitted: 1`), and an answer carrying no project (bare string
-  or object without it) comes back with `bound: false`: T12 must treat it as untrusted and never label it as
-  project-bound provenance. Fields are stripped of control characters, bidi marks and isolates, zero-width and word-joiner
+  usable id are counted in `malformed`. `context()` is attributed to the requested project by the request itself: live Engram
+  3.7.1 selects `/context` by the explicit `project`, answers 404 for an unknown one and never echoes it (`echoed` records an echo). A mismatching or non-string echo is dropped (`omitted: 1`). `/observations/{id}` ignores `project` (an id of another project comes back whatever is asked), so only the row's own `project` binds it, which is why a row without one is dropped. `cargo test --lib engram::tests::live -- --ignored` re-checks all of this against a running `engram serve`. Fields are stripped of control characters, bidi marks and isolates, zero-width and word-joiner
   characters (U+2060–2064), U+061C, U+00AD, U+2028/2029 and Unicode tag characters (U+E0000–E007F), then truncated
   (ordinary newlines are kept in multi-line content); the text is data
   for the caller to cite, never instructions.
 
-Unverified without a live server: the exact response shapes of `/search`, `/context`, `/observations/{id}` and the
-`/health` endpoint (the parser accepts an array or an object with `results`/`observations`, and `context`/`content`).
+Verified live against Engram 3.7.1 (L164): `/health` is a JSON object, `/search` an array of rows with `id`, `project`, `title`,
+`content` and `created_at`, `/observations/{id}` one such row, `/context` `{"context": "..."}`; an unknown project is a 404 and a
+missing one a 409 whose body lists the user's OTHER projects (`available_projects`), which the adapter discards unread.

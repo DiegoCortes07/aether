@@ -224,19 +224,21 @@ fn project_less_rows_are_dropped_and_counted_for_search_and_observation() {
 }
 
 #[test]
-fn context_is_bound_only_when_the_server_echoes_the_project() {
+fn context_is_bound_by_the_request_and_a_contradicting_echo_is_dropped() {
+    // Live Engram 3.7.1 selects /context by the explicit `project`, 404s an unknown one and never echoes it: a bare answer is the
+    // requested project's. `echoed` only records whether the server repeated it.
     let f = ok(r#"{"project":"alpha","context":"ok"}"#);
     let c = client(&f).context("alpha").unwrap();
-    assert_eq!((c.text.as_str(), c.omitted, c.bound), ("ok", 0, true));
+    assert_eq!((c.text.as_str(), c.omitted, c.echoed), ("ok", 0, true));
     for body in [r#"{"project":"beta","context":"leak"}"#, r#"{"project":5,"context":"leak"}"#, r#"{"project":null,"context":"leak"}"#] {
         let g = ok(body);
         let c = client(&g).context("alpha").unwrap();
-        assert_eq!((c.text.as_str(), c.omitted, c.bound), ("", 1, false), "{body}");
+        assert_eq!((c.text.as_str(), c.omitted, c.echoed), ("", 1, false), "{body}");
     }
     for body in [r#""bare""#, r#"{"context":"bare"}"#] {
         let g = ok(body);
         let c = client(&g).context("alpha").unwrap();
-        assert_eq!((c.text.as_str(), c.omitted, c.bound), ("bare", 0, false), "{body}");
+        assert_eq!((c.text.as_str(), c.omitted, c.echoed), ("bare", 0, false), "{body}");
     }
 }
 
@@ -270,4 +272,46 @@ fn get_itself_refuses_paths_outside_the_allow_list() {
         assert_eq!(e.get(p, &[("project", "alpha")]), Err(Failure::Unavailable), "{p}");
     }
     assert!(f.seen.lock().unwrap().is_empty());
+}
+
+/// Against a REAL Engram (`engram serve` on 127.0.0.1:7437), read-only. Not part of the normal run: the suite never depends on
+/// a machine's memory. Run it with `cargo test --lib engram::tests::live -- --ignored` after starting `engram serve`.
+/// It pins what Engram 3.7.1 was seen to do (L164): the shapes of `/health`, `/search`, `/observations/{id}`, `/context`, that an
+/// unknown project is a 404, and that `/observations/{id}` ignores `project` (so only the row's own project can bind it).
+#[test]
+#[ignore = "needs a running `engram serve`"]
+fn live_engram_matches_the_shapes_the_adapter_assumes() {
+    let engram = Engram::new();
+    assert_eq!(engram.capabilities(), Capability::Available, "start `engram serve` first");
+    let page = engram.search("agent-radar", "aether", 3).unwrap();
+    assert!(!page.items.is_empty(), "this repository has memories about aether");
+    assert_eq!((page.omitted, page.malformed), (0, 0));
+    assert!(page.items.iter().all(|o| o.project == "agent-radar" && o.id > 0 && !o.title.is_empty()));
+    let id = page.items[0].id.to_string();
+    let same = engram.observation("agent-radar", &id).unwrap();
+    assert_eq!(same.items.len(), 1);
+    assert_eq!(same.items[0].id, page.items[0].id);
+    // The server ignores `project` here: asked as another project, the row is dropped by the adapter, never relabelled.
+    let other = engram.observation("condy", &id).unwrap();
+    assert!(other.items.is_empty() && other.omitted == 1, "{other:?}");
+    let here = engram.context("agent-radar").unwrap();
+    let there = engram.context("condy").unwrap();
+    assert!(!here.text.is_empty() && !there.text.is_empty() && here.text != there.text, "/context selects by project");
+    assert_eq!(engram.search("no-existe-xyz-0000", "a", 1), Err(Failure::NotFound));
+    assert_eq!(engram.context("no-existe-xyz-0000"), Err(Failure::NotFound));
+}
+
+/// The real 404/409 bodies of Engram 3.7.1 list the user's OTHER projects (`available_projects`): they must never reach a value.
+#[test]
+fn the_real_404_and_409_bodies_never_surface_other_project_names() {
+    let unknown = r#"{"available_projects":["SECRET-OTHER"],"code":"unknown_project","error":"project \"x\" not found"}"#;
+    let ambiguous = r#"{"available_projects":["SECRET-OTHER"],"code":"ambiguous_project","error":"SECRET-OTHER"}"#;
+    let not_found = serve("404 Not Found", "", Some(unknown.into()));
+    let conflict = serve("409 Conflict", "", Some(ambiguous.into()));
+    assert_eq!(client(&not_found).context("x"), Err(Failure::NotFound));
+    assert_eq!(client(&conflict).context("x"), Err(Failure::Ambiguous));
+    assert_eq!(client(&not_found).search("x", "q", 1), Err(Failure::NotFound));
+    for failure in [Failure::NotFound, Failure::Ambiguous] {
+        assert!(!failure.message().contains("SECRET-OTHER"), "{failure:?}");
+    }
 }
