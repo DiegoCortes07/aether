@@ -535,7 +535,8 @@ struct. It starts no pipe, thread or server and never mutates a store. Requests
 
 - `status` returns `epoch` and `highwater` (the event store's `highwater` cursor from
   `read_page`) and `capture_enabled` (supplied by the host; the stores do not hold it).
-  No last-event time is reported because the store does not track one.
+  No last-event time is reported because the store does not track one. It also carries, when the observer runs a feed
+  worker, the optional `feed` (T6a / S4): the last feed coverage, see "Feed coverage in the TUI" below.
 - `events_after` returns the store's `EventPage` unchanged. Events are exactly as
   retained, so text is absent when capture was off; the dispatcher never adds or
   reconstructs it. Continue from `next`, never `highwater`; gaps are reported as the
@@ -972,6 +973,30 @@ Owner and unguarded are static: `{"mode":"owner","mirror":null,"usageMergeRunnin
 inside the existing usage merge round (every 10 s, only after the usage query was answered), so no new thread exists and
 the stop bound is unchanged; the latest value sits in a poison-safe slot. Every slot in this surface is read and written
 with `unwrap_or_else(PoisonError::into_inner)`.
+
+### Feed coverage in the TUI (T6a; S4, decision 3 "enviarla por el canal del observador")
+
+The feed worker lives only in the observer process (`capture::start_with_feed`, when Memory opened), so the terminal
+could not see its coverage (`Inputs.feed` was `None`). The coverage now rides the same channel as everything else:
+
+- **Wire.** `Response::Status` gained optional `feed: [{source, session, actor?, status}]` (serde default, skipped
+  when `None`; `Response` does not deny unknown fields, so an older client ignores it, and a frame without it decodes as
+  absent). `source` is `claude|codex|pi|opencode|agy`, `status` is `complete|partial|limited|stalled|unavailable`; the
+  failure text of an `unavailable` stream never crosses the wire. `None` = the observer has no feed worker or predates
+  the field; `Some([])` = the worker has not finished a pass.
+- **Bounds.** At most 256 streams (`feed_wire::MAX_STREAMS`, applied by the observer and again by the client), session
+  and actor ids stripped of control characters and cut at 128 characters, unknown sources/statuses skipped. A `Status`
+  that still exceeded `RESPONSE_BUDGET_BYTES` would be sent without `feed` (the bound makes that unreachable).
+- **Locks.** The host hands `dispatch_with` the `CoverageSnapshot` handle (`HostFacts.feed`); the lock is held only to
+  copy the vector, before the frame is serialized or written. The client decodes first and then replaces its own
+  snapshot under a brief lock (`UsageMirror::start_with_feed`, `FeedSink`); no lock is held across IPC.
+- **Cadence.** None added: it is read in the usage merge round's existing `Status` query (every 10 s). A reply without
+  `feed` leaves the last received coverage untouched.
+- **Client.** `tui::observer::Session::chat_feed()` is the snapshot the chat passes to `Backend` as `Inputs.feed`
+  (`assistant::open_with_feed`), so `digestCoverage` and `agent_status` coverage in `aether-tui` is built by the very same
+  `aether/coverage.rs` as in the desktop. Empty or never received reads `status: null`, `observedStreams: 0` («sin datos»),
+  never zero failures. The terminal starts no feed worker and writes no feed cursor. Digest rows were already readable
+  through the shared database; only live coverage was missing.
 
 **Pi live frames have no client-mode source (D7).** `pi-live-event` frames are produced only by the process that owns the
 collector, and the protocol has no frame for them, so a client-mode desktop shows completed events only. This is an
@@ -1816,7 +1841,8 @@ the DeepSeek key read through `deepseek_balance::Service::system().stored_key()`
 desktop, never read at assembly, never copied or logged (tests inject a fake reader). The quota section is
 `aether::quota::brief` with the TUI's mirrored usage and Claude status and an empty OpenCode report, so what this client
 does not have reads «sin datos», never zero. `AetherEvent`s go to a channel (`Chat::events`) that 9c will render; Jarvis
-notes are ignored (Jarvis is not started here); the coverage feed is `None`.
+notes are ignored (Jarvis is not started here); the coverage feed is the snapshot the observer mirrors (T6a, "Feed
+coverage in the TUI" above), empty until the first one arrives.
 
 **What it can and cannot do today.** It can answer from what the TUI mirrors, run the read-only lookups, keep its own
 history and use the shared settings. It cannot act on terminals: `wire_terminal` is not called until 9a, so every action

@@ -15,6 +15,9 @@
 //! * **Monitor**: built without a ticker and never fed, so the world of this instance lists no alerts.
 //! * **Quota**: the usage and Claude status this client mirrors, and an empty OpenCode report; what it does
 //!   not have reads «sin datos», never zero.
+//! * **Feed coverage** (S4): the last coverage the observer reported in its `Status` answer (`Inputs.feed`), so
+//!   `digestCoverage` and `agent_status` read what the desktop reads. The terminal starts no feed worker and writes no
+//!   cursor; an observer that sends none leaves it empty, which reads «sin datos», never zero.
 //! * **Spend**: `SpendLog` lives only in memory, so DeepSeek spend is counted per process and starts at zero.
 //! * **DeepSeek key**: read from the credential store on each request (never here, never copied or logged).
 //!
@@ -27,6 +30,7 @@
 #![cfg_attr(not(test), allow(dead_code))] // the chat panel (T9c) is its only caller
 
 use crate::aether::{self, AetherEvent};
+use crate::agent_feed::worker::CoverageSnapshot;
 use crate::assistant::actions::Terminals;
 use crate::assistant::{self, Provider};
 use crate::assistant_deepseek::{KeySource, SpendLog};
@@ -87,9 +91,13 @@ pub(super) struct Chat {
     pub events: Receiver<AetherEvent>,
 }
 
-/// The real assembly for `root`. The providers are only built once the database is known to exist.
-pub(super) fn open(root: &DataRoot, parts: Parts) -> Result<Chat, &'static str> {
-    assemble(&root.memory_path(), parts, Providers::from_env)
+/// `open_with_feed` without a feed (the observer sends none): coverage reads «sin datos».
+pub(super) fn open(root: &DataRoot, parts: Parts) -> Result<Chat, &'static str> { open_with_feed(root, parts, None) }
+
+/// The real assembly for `root`. The providers are only built once the database is known to exist. The feed coverage
+/// the observer sends (S4) goes in with it: AETHER's coverage tools read it exactly as the desktop's.
+pub(super) fn open_with_feed(root: &DataRoot, parts: Parts, feed: Option<CoverageSnapshot>) -> Result<Chat, &'static str> {
+    assemble_feed(&root.memory_path(), parts, Providers::from_env, Arc::new(PathTerminals::system()), feed)
 }
 
 /// Builds the chat over the database at `db`, which must already be a file.
@@ -99,6 +107,12 @@ pub(super) fn assemble(db: &Path, parts: Parts, providers: impl FnOnce() -> Prov
 
 /// `assemble` over any terminals, so a test does not depend on what this machine has installed.
 pub(super) fn assemble_with(db: &Path, parts: Parts, providers: impl FnOnce() -> Providers, terminals: Arc<dyn Terminals>) -> Result<Chat, &'static str> {
+    assemble_feed(db, parts, providers, terminals, None)
+}
+
+/// `assemble_with` plus the coverage snapshot handed to AETHER (`Inputs.feed`). The TUI never starts a feed worker
+/// nor writes a cursor: the snapshot is only ever filled from what the observer reported.
+pub(super) fn assemble_feed(db: &Path, parts: Parts, providers: impl FnOnce() -> Providers, terminals: Arc<dyn Terminals>, feed: Option<CoverageSnapshot>) -> Result<Chat, &'static str> {
     // `Memory::open` creates what is missing, and the terminal must not create the database.
     if !db.is_file() { return Err(UNAVAILABLE); }
     let memory = Arc::new(Memory::open(db).map_err(|_| UNREADABLE)?);
@@ -111,7 +125,7 @@ pub(super) fn assemble_with(db: &Path, parts: Parts, providers: impl FnOnce() ->
         store: parts.store, primary, fallback, limits, memory: Some(memory),
         monitor: Arc::new(Monitor::new(Arc::new(|_| {}))),
         key_reader, spend: Arc::new(SpendLog::new()),
-        jarvis_slot: Arc::new(OnceLock::new()), feed: None,
+        jarvis_slot: Arc::new(OnceLock::new()), feed,
     }, Callbacks {
         // Jarvis is not started in the terminal, so there is nothing to note.
         note: Arc::new(|_| {}),

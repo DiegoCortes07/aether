@@ -132,6 +132,8 @@ trait Stop {
     fn mirror(&self, _last: Option<&FeedKey>) -> Option<Mirror> { None }
     /// What the AETHER chat is built from (the mirrored stores); `None` until the session offers them.
     fn chat_parts(&self) -> Option<assistant::Parts> { None }
+    /// The observer's feed coverage for the chat; `None` reads «sin datos».
+    fn chat_feed(&self) -> Option<crate::agent_feed::worker::CoverageSnapshot> { None }
 }
 
 /// The chat of the AETHER panel: the real assembly over the desktop's data root, or the fixed reason it is not there
@@ -139,7 +141,7 @@ trait Stop {
 fn chat_panel(session: &impl Stop) -> Panel {
     #[cfg(windows)]
     if let (Ok(root), Some(parts)) = (root::data_root(), session.chat_parts()) {
-        return assistant::open(&root, parts).map_or_else(Panel::unavailable, Panel::open);
+        return assistant::open_with_feed(&root, parts, session.chat_feed()).map_or_else(Panel::unavailable, Panel::open);
     }
     let _ = session;
     Panel::no_session()
@@ -152,6 +154,7 @@ impl Stop for observer::Session {
     fn hud(&self) -> Option<HudModel> { Some(observer::Session::hud(self)) }
     fn mirror(&self, last: Option<&FeedKey>) -> Option<Mirror> { Some(observer::Session::mirror(self, last)) }
     fn chat_parts(&self) -> Option<assistant::Parts> { Some(observer::Session::chat_parts(self)) }
+    fn chat_feed(&self) -> Option<crate::agent_feed::worker::CoverageSnapshot> { Some(observer::Session::chat_feed(self)) }
 }
 
 /// Session for builds without a Windows observer (nothing to stop, no status).

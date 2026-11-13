@@ -518,3 +518,33 @@ fn without_an_engram_client_the_tui_tool_is_unavailable_and_the_turn_continues()
     assert_eq!(tools(&chat), [("memory_context".to_owned(), false)]);
     assert!(f.prompts.lock().unwrap()[1].contains("\"state\":\"unavailable\""));
 }
+
+fn coverage_prompt(feed: Option<crate::agent_feed::worker::CoverageSnapshot>) -> String {
+    let f = fixture("feed-coverage");
+    f.create_db();
+    let chat = assemble_feed(&f.db(), parts(), || f.providers(&[r#"{"say":"miro","calls":[{"tool":"agent_status","args":{}}]}"#, r#"{"say":"listo"}"#]), Arc::new(PathTerminals::with_env(|_| None)), feed).ok().expect("builds");
+    chat.backend.aether.say("¿cómo va la cobertura?").unwrap();
+    assert_eq!(tools(&chat), [("agent_status".to_owned(), true)]);
+    let prompt = f.prompts.lock().unwrap()[1].clone();
+    prompt
+}
+
+#[test]
+fn the_mirrored_feed_coverage_is_what_aether_reports_in_the_terminal() {
+    use crate::agent_feed::{schedule::{Source, StreamKey}, Coverage};
+    let feed: crate::agent_feed::worker::CoverageSnapshot = Arc::new(Mutex::new(vec![
+        (StreamKey { source: Source::Claude, session_id: "s1".into(), actor_id: None }, Coverage::Complete),
+        (StreamKey { source: Source::Claude, session_id: "s2".into(), actor_id: None }, Coverage::Stalled),
+    ]));
+    let prompt = coverage_prompt(Some(feed.clone()));
+    assert!(prompt.contains(r#""observedStreams":2,"source":"claude","status":"stalled""#), "the worst of the observed claude streams:\n{prompt}");
+    assert!(prompt.contains(r#""observedStreams":0,"source":"codex","status":null"#), "what was not observed stays unknown:\n{prompt}");
+}
+
+#[test]
+fn without_a_mirrored_feed_coverage_reads_unknown_never_zero() {
+    for prompt in [coverage_prompt(None), coverage_prompt(Some(Arc::default()))] {
+        assert!(prompt.contains(r#""source":"claude","status":null"#), "{prompt}");
+        assert!(!prompt.contains(r#""status":"complete""#), "{prompt}");
+    }
+}

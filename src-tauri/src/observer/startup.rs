@@ -174,6 +174,19 @@ pub(crate) fn start_usage_mirror(
     super::mirror::UsageMirror::start(super::cli::label(root), sink, store, on_status, on_facts)
 }
 
+/// `start_usage_mirror` plus the observer's feed coverage, handed to `on_feed` on each `Status` answer that carries one.
+#[cfg(windows)]
+pub(crate) fn start_usage_mirror_with_feed(
+    root: &DataRoot,
+    sink: crate::usage::UsageSink,
+    store: Arc<crate::usage::UsageStore>,
+    on_status: crate::usage::ClaudeStatusSink,
+    on_facts: super::status_view::FactsSink,
+    on_feed: super::mirror::FeedSink,
+) -> super::mirror::UsageMirror {
+    super::mirror::UsageMirror::start_with_feed(super::cli::label(root), sink, store, on_status, on_facts, on_feed)
+}
+
 /// Client mode Claude status rule. The desktop uses only the observer's status line half (the observer
 /// also polls OAuth since S21, but its `oauth` is ignored here); the desktop's own OAuth poller owns the `oauth` half.
 /// The observer's `state` and `last_received_ms` replace the local ones only when its report is not

@@ -69,7 +69,7 @@ fn status_reports_epoch_and_the_host_capture_flag() {
             f.capture.store(flag, Ordering::SeqCst);
             assert_eq!(f.ask(Request::Status {}),
                 Response::Status { epoch: epoch.clone(), highwater: 1, capture_enabled: flag, write_failures: None,
-                    build: Some(crate::observer::build_id::BUILD_ID.to_owned()) });
+                    build: Some(crate::observer::build_id::BUILD_ID.to_owned()), feed: None });
         }
     });
 }

@@ -233,7 +233,7 @@ fn a_launched_observer_is_mirrored_into_local_stores_only() {
     usage.set(PlanUsage { agent: Agent::Claude, plan: None, windows: vec![], updated_ms: 7, source: "test".into() });
     let claude = ClaudeUsageStatus { state: ClaudeUsageState::Available, last_received_ms: Some(5), oauth: None };
     std::thread::scope(|s| {
-        let server = s.spawn(|| serve(&label(&root), Duration::from_secs(3), &remote, &usage, || HostFacts { status: HostStatus { capture_enabled: true }, claude: Some(claude.clone()), write_failures: Some(2) }, &stop));
+        let server = s.spawn(|| serve(&label(&root), Duration::from_secs(3), &remote, &usage, || HostFacts { status: HostStatus { capture_enabled: true }, claude: Some(claude.clone()), write_failures: Some(2), feed: None }, &stop));
         let _guard = StopOnDrop(&stop);
         // The first usage query is immediate and the next is 10 s away: start the session only once the server listens.
         let slot: std::sync::Arc<std::sync::Mutex<Option<crate::observer::mirror::Report>>> = Default::default();
@@ -624,7 +624,7 @@ fn the_real_observer_is_asked_its_build_through_its_pipe_and_is_gone_once_it_sto
     let (_temp, root) = temp_root();
     let (remote, usage, stop) = (EventStore::new(8), UsageStore::new(), AtomicBool::new(false));
     std::thread::scope(|s| {
-        let server = s.spawn(|| serve(&label(&root), Duration::from_secs(3), &remote, &usage, || HostFacts { status: HostStatus { capture_enabled: true }, claude: None, write_failures: None }, &stop));
+        let server = s.spawn(|| serve(&label(&root), Duration::from_secs(3), &remote, &usage, || HostFacts { status: HostStatus { capture_enabled: true }, claude: None, write_failures: None, feed: None }, &stop));
         let live = Live::new(&root);
         wait_until("the server to answer", || live.build().is_some());
         assert_eq!(live.build(), Some(Some(BUILD_ID.to_owned())), "the serving binary's own identity");
@@ -633,5 +633,51 @@ fn the_real_observer_is_asked_its_build_through_its_pipe_and_is_gone_once_it_sto
         assert!(server.join().unwrap().is_ok());
         wait_until("the pipe to close", || live.gone());
         assert_eq!(live.build(), None, "nobody answers any more");
+    });
+}
+
+fn feed_of(source: crate::agent_feed::schedule::Source, session: &str, coverage: crate::agent_feed::Coverage) -> crate::agent_feed::worker::CoverageSnapshot {
+    Arc::new(Mutex::new(vec![(crate::agent_feed::schedule::StreamKey { source, session_id: session.to_owned(), actor_id: None }, coverage)]))
+}
+
+#[test]
+fn the_observers_feed_coverage_is_mirrored_into_the_sessions_snapshot() {
+    use crate::agent_feed::{schedule::Source, Coverage};
+    let (_temp, root) = temp_root();
+    let (remote, usage, stop) = (EventStore::new(8), UsageStore::new(), AtomicBool::new(false));
+    let observed = feed_of(Source::Codex, "c1", Coverage::Partial);
+    std::thread::scope(|s| {
+        let server = s.spawn(|| serve(&label(&root), Duration::from_secs(3), &remote, &usage, || HostFacts { status: HostStatus { capture_enabled: true }, claude: None, write_failures: None, feed: Some(observed.clone()) }, &stop));
+        let _guard = StopOnDrop(&stop);
+        let slot: Arc<Mutex<Option<crate::observer::mirror::Report>>> = Default::default();
+        let gate = crate::observer::startup::start_mirror(
+            &root, crate::observer::event_sink(Arc::new(EventStore::new(8)), Arc::new(|_| {})), Arc::new(EventStore::new(8)), slot.clone(), Arc::new(|| {}), Arc::new(|| {}),
+        );
+        wait_until("the server to answer", || slot.lock().unwrap().is_some_and(|r| matches!(r.status, Status::Live { .. })));
+        gate.join().unwrap();
+        let mut session = start(&root, |_| LaunchResult::Running);
+        let mirrored = session.chat_feed();
+        assert!(mirrored.lock().unwrap().is_empty(), "nothing is known before the first answer");
+        wait_until("the coverage", || !mirrored.lock().unwrap().is_empty());
+        assert_eq!(*mirrored.lock().unwrap(), vec![(crate::agent_feed::schedule::StreamKey { source: Source::Codex, session_id: "c1".into(), actor_id: None }, Coverage::Partial)]);
+        assert!(session.stop());
+        stop.store(true, Ordering::SeqCst);
+        assert!(server.join().unwrap().is_ok());
+    });
+}
+
+#[test]
+fn an_observer_without_a_feed_leaves_the_sessions_coverage_empty() {
+    let (_temp, root) = temp_root();
+    let (remote, usage, stop) = (EventStore::new(8), UsageStore::new(), AtomicBool::new(false));
+    std::thread::scope(|s| {
+        let server = s.spawn(|| serve(&label(&root), Duration::from_secs(3), &remote, &usage, || HostFacts { status: HostStatus { capture_enabled: true }, claude: None, write_failures: None, feed: None }, &stop));
+        let _guard = StopOnDrop(&stop);
+        let mut session = start(&root, |_| LaunchResult::Running);
+        wait_until("facts, so Status was answered", || !view_json(&session)["observer"].is_null());
+        assert!(session.chat_feed().lock().unwrap().is_empty(), "absent is unknown, never an invented stream");
+        assert!(session.stop());
+        stop.store(true, Ordering::SeqCst);
+        assert!(server.join().unwrap().is_ok());
     });
 }
