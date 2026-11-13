@@ -3,17 +3,17 @@ use super::*;
 use crate::engram::{Context as MemContext, Failure as MemFailure, MemoryClient, Observation, Page};
 use std::sync::{Arc, Mutex};
 
-struct FakeMemory {
+pub(super) struct FakeMemory {
     search: Mutex<Result<Page, MemFailure>>,
     context: Mutex<Result<MemContext, MemFailure>>,
     calls: Mutex<Vec<String>>,
 }
 
 impl FakeMemory {
-    fn new(search: Result<Page, MemFailure>, context: Result<MemContext, MemFailure>) -> Arc<Self> {
+    pub(super) fn new(search: Result<Page, MemFailure>, context: Result<MemContext, MemFailure>) -> Arc<Self> {
         Arc::new(Self { search: Mutex::new(search), context: Mutex::new(context), calls: Mutex::new(vec![]) })
     }
-    fn calls(&self) -> Vec<String> { self.calls.lock().unwrap().clone() }
+    pub(super) fn calls(&self) -> Vec<String> { self.calls.lock().unwrap().clone() }
 }
 
 impl MemoryClient for FakeMemory {
@@ -27,12 +27,12 @@ impl MemoryClient for FakeMemory {
     }
 }
 
-fn row(id: u64, title: &str, content: &str) -> Observation {
+pub(super) fn row(id: u64, title: &str, content: &str) -> Observation {
     Observation { id, title: title.into(), kind: "decision".into(), project: "proj-a".into(), topic_key: "k/1".into(), content: content.into(), created_at: "2026-11-01T10:00:00Z".into() }
 }
 
-fn page(items: Vec<Observation>) -> Page { Page { items, omitted: 0, malformed: 0 } }
-fn ctx(text: &str) -> MemContext { MemContext { text: text.into(), omitted: 0, echoed: true } }
+pub(super) fn page(items: Vec<Observation>) -> Page { Page { items, omitted: 0, malformed: 0 } }
+pub(super) fn ctx(text: &str) -> MemContext { MemContext { text: text.into(), omitted: 0, echoed: true } }
 fn search_args() -> serde_json::Value { serde_json::json!({"project":"proj-a","query":"q"}) }
 fn context_args() -> serde_json::Value { serde_json::json!({"project":"proj-a"}) }
 

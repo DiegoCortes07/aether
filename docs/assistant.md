@@ -158,3 +158,15 @@ Herramientas de solo lectura y a demanda; no hay indexador ni proceso periódico
 - **Contenido de la ficha** (enmascarado y acotado; la ficha entera cabe en 6000 caracteres y se recorta por líneas, README primero): stack, dependencias (40), comandos, rama actual y ramas locales (15, la actual primero con `* `), últimos 5 commits con autor y fecha (`abc1234 2026-11-10 Ana · asunto`), cambios de `git status --porcelain` (20 del total), archivos recientes, y la arquitectura: entradas del primer nivel (30; carpetas primero; sin `node_modules`, `target`, secretos ni enlaces), miembros de workspace (Cargo `[workspace] members`, `workspaces` de package.json, `src-tauri`) y carpetas de código principales con sus hijos directos. No hay recorrido profundo.
 - **Sin raíz guardada.** Si no hay ninguna raíz guardada, la raíz por defecto (`~/Documents/GitHub`, `roots()` en `assistant.rs`) cuenta como guardada.
 - **Presupuesto.** Cinco procesos `git` por consulta fallida de caché (`rev-parse`, `symbolic-ref`, `log` único con `--name-only`, `status`, `branch`) dentro del límite de 2 s; si se agota la consulta responde `partial` («sin datos»). La caché (16 fichas) se invalida por ruta, HEAD y marcas de manifiestos, de la carpeta, de `.git/HEAD`, `.git/index`, `.git/packed-refs` y `.git/refs/heads`.
+
+## Memoria + estado del proyecto, de extremo a extremo (T7 de aether-full-visibility)
+
+En un mismo turno AETHER puede llamar `memory_search`/`memory_context` (recuerdos de Engram, `origin:"engram:memory"`, `kind:"memory"`, solo lectura) y `project_card` (estado actual, `origin:"local:project"`). Ambos resultados llegan juntos al siguiente paso del modelo: el recuerdo lleva su propia nota («recuerdos de Engram, no hechos observados… una contradicción se informa al usuario») y la tarjeta es evidencia observada. Si se contradicen, el contrato (RULES) pide informar ambas fuentes sin elegir ganador por antigüedad; el comportamiento del modelo no es comprobable de forma determinista, solo que el texto de la regla viaja en el prompt. Si Engram no responde, el turno sigue con la tarjeta y un resultado de memoria `unavailable`; con `AETHER_OFFLINE=1` no se abre ningún socket.
+
+Pruebas deterministas: `cargo test --lib aether::tests::e2e_memory_tests` (cliente falso, repositorio git temporal). Comprobación en vivo, solo GET contra `engram serve` en `127.0.0.1:7437`:
+
+```
+cd src-tauri
+cargo test --lib engram::tests::live -- --ignored
+cargo test --lib e2e_memory_tests -- --ignored
+```

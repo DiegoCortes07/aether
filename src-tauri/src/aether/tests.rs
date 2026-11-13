@@ -2765,6 +2765,8 @@ fn a_claude_subagent_shows_its_whole_actor_id_so_session_read_can_use_it() {
 
 #[path = "memory/tests.rs"]
 mod memory_tests;
+#[path = "e2e_memory_tests.rs"]
+mod e2e_memory_tests;
 #[test]
 fn ordinary_project_names_that_look_like_words_for_secrets_still_get_a_card() {
     let r=rig(&[r#"{"say":"ok"}"#],none());let tree=ScratchTree::new();
