@@ -3,6 +3,7 @@
 //!
 //! The terminal has no providers and no Memory, so two facts are deliberately unknown here: DeepSeek's readiness
 //! (read as «Disponibilidad no comprobada.», never «Sin clave.») and the current selection (fixed copy, no «(actual)»).
+//! With a chat the rows come from the passive probe (`assistant::availability`): opening the modal only stats files.
 
 use super::keys::Dir;
 use super::theme;
@@ -24,8 +25,10 @@ pub(super) const TITLE: &str = "Proveedor";
 const AVAILABLE: &str = "Disponible";
 const UNAVAILABLE: &str = "No disponible";
 const UNCHECKED: &str = "Disponibilidad no comprobada.";
-/// The modal never grows wider than this (cells, borders included).
-const MAX_WIDTH: u16 = 64;
+/// The modal never grows wider than this (cells, borders included); a disabled provider's row carries the isolation sentence plus its CLI/session state.
+const MAX_WIDTH: u16 = 92;
+/// The width of the modal when its rows are short (the unchecked picker).
+const BASE_WIDTH: u16 = 64;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Row {
@@ -183,9 +186,12 @@ fn wrap(text: &str, width: usize) -> Vec<String> {
     lines
 }
 
-/// Where the modal sits inside `body`: centred, at most `MAX_WIDTH` wide, and as tall as its text needs (never taller than `body`).
+/// Where the modal sits inside `body`: centred, `BASE_WIDTH` wide (up to `MAX_WIDTH` when a row needs it and the two shadow columns still fit), and as tall as its text needs (never taller than `body`).
 pub(super) fn modal_area(body: Rect, picker: &Picker) -> Rect {
-    let width = body.width.min(MAX_WIDTH);
+    let longest = (0..picker.rows.len()).map(|i| picker.row_text(i).chars().count() + 2).max().unwrap_or(0);
+    let base = body.width.min(BASE_WIDTH);
+    let room = body.width.saturating_sub(4).max(base);
+    let width = u16::try_from(longest).unwrap_or(MAX_WIDTH).clamp(base, MAX_WIDTH).min(room);
     let inner = usize::from(width.saturating_sub(2));
     let height = u16::try_from(2 + picker.rows.len() + wrap(&picker.selection(), inner).len() + picker.notice_lines(inner).len()).unwrap_or(u16::MAX).min(body.height);
     Rect::new(body.x + (body.width - width) / 2, body.y + (body.height - height) / 2, width, height)

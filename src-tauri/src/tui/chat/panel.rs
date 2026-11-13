@@ -150,6 +150,8 @@ impl Panel {
             _ => self.note = Some(commands::unknown_note()),
         }
     }
+    /// True when `provider_state` has something to show; unlike it, probes nothing (no file is stat-ed).
+    pub(in crate::tui) fn has_provider_state(&self) -> bool { self._backend.is_some() }
 
     /// What the provider modal shows (T21a, S28): the capability table with DeepSeek's readiness and the saved engine. Reads only
     /// local state (DeepSeek's readiness is a credential-store read; AGY is never probed, no CLI is spawned, no network) and writes

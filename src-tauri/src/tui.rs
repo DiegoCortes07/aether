@@ -526,7 +526,7 @@ where
             // The row under the cursor goes through the audited `/provider` path and the rows are rebuilt for this same
             // redraw; without a chat there is nothing to apply and Enter only shows the footer.
             Action::ModalChoose => match (panel.as_mut(), picker.cursor_label()) {
-                (Some(panel), Some(label)) if panel.provider_state().is_some() => {
+                (Some(panel), Some(label)) if panel.has_provider_state() => {
                     panel.set_provider(label);
                     if let Some((caps, saved)) = panel.provider_state() {
                         picker.refresh(&caps, &saved);

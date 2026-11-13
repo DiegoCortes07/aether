@@ -1824,7 +1824,7 @@ fn the_modal_shows_the_real_capabilities_and_the_saved_engine_when_there_is_a_ch
     let frame = run_chat(panel, vec![press(KeyCode::Char('m'))]);
     assert!(row_of(&frame, "auto").contains("(actual)"), "{frame}");
     assert!(row_of(&frame, "deepseek").contains("Sin clave."), "{frame}");
-    assert!(row_of(&frame, "agy").contains("Disponibilidad no comprobada."), "{frame}");
+    assert!(row_of(&frame, "agy").contains("CLI no encontrada."), "{frame}");
     for engine in ["claude", "openai"] {
         assert!(row_of(&frame, engine).contains("Proveedor deshabilitado: aislamiento no verificado."), "{frame}");
     }
@@ -2166,4 +2166,61 @@ fn key_completed_by_tab_then_deepseek_starts_the_real_secret_entry() {
     events.push(press(KeyCode::Enter));
     let frame = run_chat(panel, events);
     assert!(frame.contains("clave de DeepSeek") && !frame.contains("Comandos"), "the secret entry is on and the popup is gone:\n{frame}");
+}
+
+#[test]
+fn the_modal_shows_the_real_availability_of_each_cli_and_writes_nothing_while_opening() {
+    use crate::assistant::availability::{tests::Tmp, tests_host, Host};
+    let home = Tmp::new();
+    let touch = |rel: &str| { let p = home.0.join(rel); std::fs::create_dir_all(p.parent().unwrap()).unwrap(); std::fs::write(p, "x").unwrap(); };
+    let exe = |n: &str| if cfg!(windows) { format!("{n}.exe") } else { n.to_owned() };
+    touch(&format!("local/agy/bin/{}", exe("agy")));
+    touch(&format!("home/.local/bin/{}", exe("claude")));
+    touch("home/.claude/.credentials.json");
+    tests_host::set(Host { home: Some(home.0.join("home")), local_app_data: Some(home.0.join("local")), app_data: Some(home.0.join("roaming")), ..Host::default() });
+    let listing = |root: &std::path::Path| {
+        fn walk(p: &std::path::Path, out: &mut Vec<(std::path::PathBuf, u64)>) {
+            for e in std::fs::read_dir(p).unwrap().flatten() {
+                let m = e.metadata().unwrap();
+                out.push((e.path(), m.len()));
+                if m.is_dir() { walk(&e.path(), out); }
+            }
+        }
+        let mut out = vec![];
+        walk(root, &mut out);
+        out.sort();
+        out
+    };
+    let before = listing(&home.0);
+    let (_dir, _db, panel) = key_chat(&Arc::new(FakeStore::default()));
+    let frame = run_chat(panel, vec![press(KeyCode::Char('m'))]);
+    assert_eq!(listing(&home.0), before, "opening /provider must not create or change any file under the profile");
+    assert!(row_of(&frame, "agy").contains("Disponible"), "{frame}");
+    assert!(row_of(&frame, "auto").contains("(actual)"), "{frame}");
+    assert!(row_of(&frame, "claude").contains("CLI encontrada, con sesión."), "{frame}");
+    assert!(row_of(&frame, "openai").contains("CLI no encontrada."), "{frame}");
+    assert!(row_of(&frame, "deepseek").contains("Sin clave."), "{frame}");
+}
+
+/// A primary provider that counts every `readiness()` (AGY's writes files, so the modal must never call it).
+struct CountingReadiness(Arc<std::sync::atomic::AtomicUsize>);
+impl crate::assistant::Provider for CountingReadiness {
+    fn name(&self) -> &'static str { "agy" }
+    fn model(&self) -> String { "counting".into() }
+    fn readiness(&self) -> Result<(), String> { self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst); Ok(()) }
+    fn run(&self, _: &str, _: &std::sync::atomic::AtomicBool, _: &crate::assistant::Limits) -> Result<crate::assistant::ProviderReply, crate::assistant::AssistantError> {
+        Ok(crate::assistant::ProviderReply { response: r#"{"say":"ok"}"#.into(), model: "counting".into() })
+    }
+}
+
+#[test]
+fn opening_the_provider_modal_never_calls_the_primary_providers_readiness() {
+    for events in [vec![press(KeyCode::Char('m'))], command("provider"), { let mut e = vec![press(KeyCode::Char('m'))]; e.extend([press(KeyCode::Char('j')), press(KeyCode::Char('j')), press(KeyCode::Enter)]); e }] {
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (_dir, _db, panel) = key_chat_with(&Arc::new(FakeStore::default()), Arc::new(CountingReadiness(calls.clone())));
+        let before = calls.load(std::sync::atomic::Ordering::SeqCst);
+        let frame = run_chat(panel, events);
+        assert!(frame.contains("Proveedor"), "{frame}");
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), before, "the modal must not call readiness()");
+    }
 }

@@ -447,17 +447,21 @@ Persistence failures do not report an applied selection.
 
 Claude and OpenAI can be saved, but neither can execute. They report
 `unsupported`: `Proveedor deshabilitado: aislamiento no verificado.` No CLI
-is probed, no login is launched, and no binary/authentication status is guessed.
+is spawned and no login is launched; the capability reason only adds the passive CLI/session state.
 Functional Claude and Codex CLI providers remain deferred until pre-execution
 isolation is proven; there is no substitute API integration.
 
 `Assistant::engine_capabilities()` is an additive passive interface, separate
 from the unchanged serialized `EngineInfo` fields. `supported` describes the
-implemented adapter; `ready: null` means unknown, not ready. AGY is not probed
-because its existing readiness check can prepare files. It reports
-`Disponibilidad no comprobada.` DeepSeek uses its existing readiness check and
-reports `Sin clave.` when unavailable. Auto reports known readiness only when
-DeepSeek is ready; otherwise AGY availability remains unchecked.
+implemented adapter; `ready: null` means unknown, not ready. The method fills
+`auto`, `claude`, `openai` and `agy` from `assistant::availability` (see the
+provider modal section): AGY is ready when its CLI is found (its `readiness()`
+is never called because it prepares files) and `Some(false)` + «CLI no
+encontrada.» otherwise; `auto` follows ready DeepSeek, else AGY. `claude` and
+`openai` stay `supported: false`, their reason keeping the fixed isolation
+sentence followed by the CLI/session state. DeepSeek uses its existing
+readiness check and reports `Sin clave.` when unavailable. The free function
+`capabilities(None|Some)` keeps the unprobed table for clients without a host.
 
 ## Routing compatibility
 
@@ -1451,11 +1455,30 @@ that the method calls with `Some(deepseek_ready)`; desktop JSON is unchanged and
 
 **With a chat (T21a).** Each time the modal opens, and after each applied change, the picker is rebuilt from `Panel::provider_state`
 (`engine_capabilities()` plus `engine_settings().engine`). It is a local read only: DeepSeek's readiness is one credential-store read
-(no network, no CLI spawn), AGY is never probed and nothing is written.
+(no network, no CLI spawn), AGY's `readiness()` is never called and nothing is written.
 
-- `deepseek` reads «Disponible» when a key is stored, else the fixed «Sin clave.»; `auto` reads «Disponible» when DeepSeek is ready,
-  else «Disponibilidad no comprobada.» (it still resolves, to AGY); `agy` reads «Disponibilidad no comprobada.» and is selectable.
-- Claude and OpenAI show the fixed «Proveedor deshabilitado: aislamiento no verificado.» and are not selectable.
+- Availability is detected passively (T2; S8, S9) by `assistant::availability`: files are only stat-ed (`is_file`), never opened, and
+  nothing is spawned, written or logged in. Opening the modal creates no file (a test opens it over a temp profile and compares the tree).
+
+  | Row | Detected by | «Disponible» when | Otherwise |
+  |---|---|---|---|
+  | `deepseek` | the credential-store read the assistant already uses (no network) | a key is stored | «Sin clave.» |
+  | `agy` | the executable `agy` on `PATH` or in `%LOCALAPPDATA%\agy\bin` | it is found. No passive session check exists for AGY, so CLI presence is all that is known; a missing login only shows up in the turn | «CLI no encontrada.» |
+  | `auto` | what it resolves to: ready DeepSeek, else AGY | that engine is available | AGY's reason |
+  | `claude` | `claude` on `PATH`, `~/.local/bin` or `%APPDATA%\npm`; then `$CLAUDE_CONFIG_DIR` or `~/.claude` `.credentials.json` | never selectable (T4 enables it) | «Proveedor deshabilitado: aislamiento no verificado.» + «CLI no encontrada.» / «CLI encontrada, sin sesión.» / «CLI encontrada, con sesión.» |
+  | `openai` | `codex` on `PATH`, `%APPDATA%\npm` or `~/.local/bin`; then `$CODEX_HOME` or `~/.codex` `auth.json` | never selectable (T4 enables it) | the same sentences as `claude` |
+
+  The modal never shows «Sin sesión.» alone: claude and openai rows read «… CLI encontrada, sin sesión.» when the CLI is installed but
+  its credential/session file is missing («Sin sesión.» is the probe's internal reason; `agy` and DeepSeek have no session check).
+  Only executables a provider can run count as «CLI encontrada» (`availability::executables`): `agy.exe` on Windows (exactly what
+  the AGY provider spawns; an `agy.cmd` shim or extensionless file does not count), `claude.exe`/`claude.cmd`, `codex.cmd`/`codex.exe`;
+  elsewhere the bare name. The AGY readiness check that writes `.agents/agents/radar-summarizer.md` is never called by the modal, and
+  Enter probes once per row refresh, not twice.
+
+  Advisory (false «sin sesión»): the probe only sees files. Claude on macOS keeps its login in the keychain, and Codex can be
+  configured to keep its login in the OS keyring instead of `auth.json`; both read «sin sesión» although a session exists. The
+  keychain/keyring are not queried.
+- A disabled row is longer than the others: the modal widens from 64 up to 92 columns when the terminal leaves room for the shadow, else the row is clipped with «…».
 - The saved engine row carries «(actual)».
 - Enter applies the row under the cursor through `Panel::set_provider` (the audited `set_engine` path of T10: one `engine_settings`
   audit row per change). The rows are rebuilt in the same redraw, so «(actual)» moves, and the panel's note («Proveedor: … · responde: …»,
@@ -1463,7 +1486,7 @@ that the method calls with `Some(deepseek_ready)`; desktop JSON is unchanged and
   the bottom border shows «Enter elige · /provider <deepseek|auto|agy>». A refused or failed change writes nothing and is never shown as applied.
 
 **Without a chat (no database).** The terminal builds no providers and opens no Memory, so DeepSeek's readiness is unchecked: `auto`, `deepseek`
-and `agy` read «Disponibilidad no comprobada.» and the modal says «Selección actual: no disponible en la terminal» (never «(actual)»).
+and `agy` read «Disponibilidad no comprobada.» (nothing is probed without a chat) and the modal says «Selección actual: no disponible en la terminal» (never «(actual)»).
 Enter only shows the footer; nothing is saved.
 
 `j`/`k`/arrows move the cursor (clamped); Ctrl+C still quits. Reopening starts at the first row without the footer or the notice. `/model`, `/login` and

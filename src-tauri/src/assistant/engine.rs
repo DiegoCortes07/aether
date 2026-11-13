@@ -41,28 +41,56 @@ pub struct EngineCapability {
     pub reason: Option<&'static str>,
 }
 
-/// The fixed capability table. `deepseek` is DeepSeek's readiness when a caller knows it; `None` means unchecked
-/// (a client without providers), never a missing key.
+/// The capability table with nothing probed: AGY and the disabled CLIs show no real state. `deepseek` is DeepSeek's
+/// readiness when a caller knows it; `None` means unchecked (a client without providers), never a missing key.
 pub(crate) fn capabilities(deepseek: Option<bool>) -> Vec<EngineCapability> {
+    table(deepseek, None)
+}
+
+/// The same table with the passive availability of `host` (T2): `agy` is ready when its CLI is found, `auto` shows what
+/// it resolves to (ready DeepSeek, otherwise AGY), and `claude`/`openai` stay disabled but say whether their CLI and
+/// session exist. The shape (rows, fields) never changes. Only stats files: no spawn, no write, no secret read.
+pub(crate) fn capabilities_for(deepseek: Option<bool>, host: &availability::Host) -> Vec<EngineCapability> {
+    table(deepseek, Some(host))
+}
+
+fn disabled(state: Option<availability::Availability>) -> &'static str {
+    use availability::{Availability::*, CLI_MISSING, NO_SESSION};
+    match state {
+        None => ISOLATION_UNVERIFIED,
+        Some(Missing(CLI_MISSING)) => "Proveedor deshabilitado: aislamiento no verificado. CLI no encontrada.",
+        Some(Missing(NO_SESSION)) => "Proveedor deshabilitado: aislamiento no verificado. CLI encontrada, sin sesión.",
+        Some(_) => "Proveedor deshabilitado: aislamiento no verificado. CLI encontrada, con sesión.",
+    }
+}
+
+fn table(deepseek: Option<bool>, host: Option<&availability::Host>) -> Vec<EngineCapability> {
+    let agy_state = host.map(availability::agy);
+    let (agy_ready, agy_reason) = match agy_state {
+        None => (None, Some(READINESS_UNCHECKED)),
+        Some(availability::Availability::Ready) => (Some(true), None),
+        Some(availability::Availability::Missing(why)) => (Some(false), Some(why)),
+    };
     let (auto, ds) = match deepseek {
         Some(true) => ((Some(true), None), (Some(true), None)),
-        Some(false) => ((None, Some(READINESS_UNCHECKED)), (Some(false), Some("Sin clave."))),
+        Some(false) => ((agy_ready, agy_reason), (Some(false), Some("Sin clave."))),
         None => ((None, Some(READINESS_UNCHECKED)), (None, Some(READINESS_UNCHECKED))),
     };
     vec![
         EngineCapability { engine: "auto", supported: true, ready: auto.0, reason: auto.1 },
-        EngineCapability { engine: "claude", supported: false, ready: Some(false), reason: Some(ISOLATION_UNVERIFIED) },
-        EngineCapability { engine: "openai", supported: false, ready: Some(false), reason: Some(ISOLATION_UNVERIFIED) },
+        EngineCapability { engine: "claude", supported: false, ready: Some(false), reason: Some(disabled(host.map(availability::claude))) },
+        EngineCapability { engine: "openai", supported: false, ready: Some(false), reason: Some(disabled(host.map(availability::openai))) },
         EngineCapability { engine: "deepseek", supported: true, ready: ds.0, reason: ds.1 },
-        EngineCapability { engine: "agy", supported: true, ready: None, reason: Some(READINESS_UNCHECKED) },
+        EngineCapability { engine: "agy", supported: true, ready: agy_ready, reason: agy_reason },
     ]
 }
 
 impl Assistant {
-    /// Does not probe AGY (its readiness prepares files), spawn CLIs, or attempt login.
+    /// Passive: never calls AGY's `readiness()` (it prepares files), never spawns a CLI or attempts a login; the CLIs and
+    /// session files are only stat-ed (see `availability`).
     /// DeepSeek uses its existing readiness contract; all displayed reasons are fixed.
     pub fn engine_capabilities(&self) -> Vec<EngineCapability> {
-        capabilities(Some(self.deepseek_ready()))
+        capabilities_for(Some(self.deepseek_ready()), &availability::Host::current())
     }
 
     /// The current choice and what it resolves to (not a readiness guarantee).
@@ -392,13 +420,13 @@ mod tests {
             for c in &capabilities[1..3] {
                 assert!(!c.supported);
                 assert_eq!(c.ready, Some(false));
-                assert_eq!(c.reason, Some("Proveedor deshabilitado: aislamiento no verificado."));
+                assert_eq!(c.reason, Some("Proveedor deshabilitado: aislamiento no verificado. CLI no encontrada."));
             }
             assert!(capabilities[0].supported && capabilities[3].supported && capabilities[4].supported);
-            assert_eq!(capabilities[0].ready, if ready { Some(true) } else { None });
+            assert_eq!((capabilities[0].ready, capabilities[0].reason), if ready { (Some(true), None) } else { (Some(false), Some("CLI no encontrada.")) });
             assert_eq!(capabilities[3].ready, Some(ready));
             assert_eq!(capabilities[3].reason, if ready { None } else { Some("Sin clave.") });
-            assert_eq!((capabilities[4].ready, capabilities[4].reason), (None, Some("Disponibilidad no comprobada.")));
+            assert_eq!((capabilities[4].ready, capabilities[4].reason), (Some(false), Some("CLI no encontrada.")));
             assert_eq!(agy.readiness_checks.load(Ordering::SeqCst), 0);
             assert_eq!((agy.runs(), ds.runs()), (0, 0));
             assert_eq!(a.engine_settings(), before);
@@ -406,16 +434,38 @@ mod tests {
         }
     }
 
+
+    #[test]
+    fn capabilities_report_the_real_passive_state_of_each_cli() {
+        use super::availability::{tests::Tmp, tests_host, Host};
+        let d = Tmp::new();
+        let touch = |rel: &str| { let p = d.0.join(rel); std::fs::create_dir_all(p.parent().unwrap()).unwrap(); std::fs::write(p, "x").unwrap(); };
+        let exe = |n: &str| if cfg!(windows) { format!("{n}.exe") } else { n.to_owned() };
+        tests_host::set(Host { path: vec![d.0.join("bin")], home: Some(d.0.join("home")), local_app_data: Some(d.0.join("local")), app_data: Some(d.0.join("roaming")), ..Host::default() });
+        touch(&format!("bin/{}", exe("agy")));
+        touch(&format!("home/.local/bin/{}", exe("claude")));
+        touch("home/.claude/.credentials.json");
+        touch(&format!("bin/{}", if cfg!(windows) { "codex.cmd" } else { "codex" }));
+        let agy = Fake::new("agy", vec![]);
+        let a = rig(&agy, Some(&Fake::not_ready("deepseek")), "auto", true);
+        let caps = a.engine_capabilities();
+        assert_eq!((caps[4].ready, caps[4].reason), (Some(true), None), "agy found");
+        assert_eq!((caps[0].ready, caps[0].reason), (Some(true), None), "auto resolves to agy");
+        assert_eq!(caps[1].reason, Some("Proveedor deshabilitado: aislamiento no verificado. CLI encontrada, con sesión."));
+        assert_eq!(caps[2].reason, Some("Proveedor deshabilitado: aislamiento no verificado. CLI encontrada, sin sesión."));
+        for c in &caps[1..3] { assert!(!c.supported && c.ready == Some(false)); }
+        assert_eq!(agy.readiness_checks.load(Ordering::SeqCst), 0, "AGY readiness writes files and is never called");
+    }
     #[test]
     fn capabilities_table_matches_the_method_and_the_serialized_desktop_output() {
-        // Literals captured from the code before `capabilities` was extracted.
-        const NOT_READY: &str = r#"[{"engine":"auto","supported":true,"ready":null,"reason":"Disponibilidad no comprobada."},{"engine":"claude","supported":false,"ready":false,"reason":"Proveedor deshabilitado: aislamiento no verificado."},{"engine":"openai","supported":false,"ready":false,"reason":"Proveedor deshabilitado: aislamiento no verificado."},{"engine":"deepseek","supported":true,"ready":false,"reason":"Sin clave."},{"engine":"agy","supported":true,"ready":null,"reason":"Disponibilidad no comprobada."}]"#;
-        const READY: &str = r#"[{"engine":"auto","supported":true,"ready":true,"reason":null},{"engine":"claude","supported":false,"ready":false,"reason":"Proveedor deshabilitado: aislamiento no verificado."},{"engine":"openai","supported":false,"ready":false,"reason":"Proveedor deshabilitado: aislamiento no verificado."},{"engine":"deepseek","supported":true,"ready":true,"reason":null},{"engine":"agy","supported":true,"ready":null,"reason":"Disponibilidad no comprobada."}]"#;
+        // Same shape as before the availability probe; only the readiness and reasons of auto/claude/openai/agy are real now (empty host: nothing installed).
+        const NOT_READY: &str = r#"[{"engine":"auto","supported":true,"ready":false,"reason":"CLI no encontrada."},{"engine":"claude","supported":false,"ready":false,"reason":"Proveedor deshabilitado: aislamiento no verificado. CLI no encontrada."},{"engine":"openai","supported":false,"ready":false,"reason":"Proveedor deshabilitado: aislamiento no verificado. CLI no encontrada."},{"engine":"deepseek","supported":true,"ready":false,"reason":"Sin clave."},{"engine":"agy","supported":true,"ready":false,"reason":"CLI no encontrada."}]"#;
+        const READY: &str = r#"[{"engine":"auto","supported":true,"ready":true,"reason":null},{"engine":"claude","supported":false,"ready":false,"reason":"Proveedor deshabilitado: aislamiento no verificado. CLI no encontrada."},{"engine":"openai","supported":false,"ready":false,"reason":"Proveedor deshabilitado: aislamiento no verificado. CLI no encontrada."},{"engine":"deepseek","supported":true,"ready":true,"reason":null},{"engine":"agy","supported":true,"ready":false,"reason":"CLI no encontrada."}]"#;
         for (ready, literal) in [(false, NOT_READY), (true, READY)] {
             let agy = Fake::new("agy", vec![]);
             let ds = if ready { Fake::new("deepseek", vec![]) } else { Fake::not_ready("deepseek") };
             let a = rig(&agy, Some(&ds), "auto", true);
-            assert_eq!(a.engine_capabilities(), capabilities(Some(ready)));
+            assert_eq!(a.engine_capabilities(), capabilities_for(Some(ready), &availability::Host::current()));
             assert_eq!(serde_json::to_string(&a.engine_capabilities()).unwrap(), literal);
         }
         let unchecked = capabilities(None);
