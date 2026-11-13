@@ -1967,3 +1967,32 @@ event never types text into the input (S14).
 
 **Selecting text.** With mouse capture on, the terminal no longer selects text by plain drag: hold `Shift` while dragging
 (Windows Terminal; most other terminals use the same key) to select and copy as usual.
+
+## Engram read adapter (T11; S2–S5, S12; decision L163, transport C)
+
+`src-tauri/src/engram.rs` reads Engram through its **public local HTTP API** (`http://127.0.0.1:7437` by default), never
+through its database (S5). It is not wired into AETHER tools yet; that is T12.
+
+- **The adapter never starts the server.** It does not spawn, install or run any process. If nothing answers on the
+  loopback port, `capabilities()` returns `Unavailable` with a fixed Spanish sentence (never raw OS or server text); the
+  same for a timeout (3 s) or an answer that is not a JSON object. With `AETHER_OFFLINE=1` it opens no socket at all.
+- **Read-only by construction.** The module's single network function sends `GET`, with redirects disabled, only to
+  `127.0.0.1`, and only to `/search`, `/context`, `/observations/{digits}` (plus `/health` for the capability check, which
+  carries no memory). Responses are capped at 64 KiB.
+- **Project binding.** Every query needs an explicit project (non-empty, at most 100 characters, no control characters,
+  no `/`, `\` or `..`), always sent as the `project` query parameter. There is no code path that sends `all_projects`
+  or any scope override. Invalid project, query or id is rejected before any connection. Query text is percent-encoded
+  and bounded (200 characters); the limit is capped at 20.
+- **Responses are untrusted.** `409`/`ambiguous_project`, `404`, `5xx`, malformed JSON or an oversized body become a
+  fixed `Failure`. Rows fail closed: any row whose own `project` is not a string equal to the requested one (different, non-string,
+  null or missing) is dropped and counted in `omitted`, for `observation(id)` too; rows with the right project but no
+  usable id are counted in `malformed`. `context()` returns `bound: true` only when the server echoed the requested
+  project; a mismatching or non-string project is dropped (`omitted: 1`), and an answer carrying no project (bare string
+  or object without it) comes back with `bound: false`: T12 must treat it as untrusted and never label it as
+  project-bound provenance. Fields are stripped of control characters, bidi marks and isolates, zero-width and word-joiner
+  characters (U+2060–2064), U+061C, U+00AD, U+2028/2029 and Unicode tag characters (U+E0000–E007F), then truncated
+  (ordinary newlines are kept in multi-line content); the text is data
+  for the caller to cite, never instructions.
+
+Unverified without a live server: the exact response shapes of `/search`, `/context`, `/observations/{id}` and the
+`/health` endpoint (the parser accepts an array or an object with `results`/`observations`, and `context`/`content`).

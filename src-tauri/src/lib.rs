@@ -16,6 +16,7 @@ pub mod opencode_session;
 pub mod opencode_watcher;
 pub mod codex_usage;
 pub mod deepseek_balance;
+mod engram;
 pub mod deepseek_usage;
 pub mod offline;
 pub mod observer;
