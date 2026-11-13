@@ -344,6 +344,17 @@ fn agy_diff_stat(args: &Value) -> Option<String> {
     None
 }
 
+/// Strips what a capture-off sink must not see from an event parsed while capture was on:
+/// the body text and the tool path folded into a tool request's detail.
+pub fn withhold_capture(e: &mut AgentEvent) {
+    e.text = None;
+    if e.kind == Kind::Message && e.id.contains(":request-") {
+        if let Some(name) = e.tool.as_deref() {
+            e.detail = Some(describe_agy_tool_call(name, &Value::Null, false));
+        }
+    }
+}
+
 fn describe_agy_tool_call(name: &str, args: &Value, capture: bool) -> String {
     if capture {
         let raw_path = ["Path", "TargetFile", "AbsolutePath", "file_path", "path", "SearchPath", "DirectoryPath"]

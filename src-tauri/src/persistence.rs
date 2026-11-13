@@ -480,12 +480,18 @@ impl Memory {
     }
 
     pub fn session(&self, id: &str) -> Option<SessionRecord> {
-        let conn = self.conn.lock().unwrap();
+        self.session_result(id).ok().flatten()
+    }
+
+    /// Distinguishes an absent session from an unreadable store; callers can fail closed.
+    pub(crate) fn session_result(&self, id: &str) -> Result<Option<SessionRecord>, String> {
+        let conn = self.conn.lock().map_err(|_| "session lookup unavailable".to_owned())?;
         conn.query_row(
             "SELECT parent_session_id, agent, source, project, model, turn_count, touched_files, status, started_at, closed_at FROM session_records WHERE session_id = ?1",
             [id],
             |r| Ok(record_from(id, r)),
-        ).optional().ok().flatten().and_then(Result::ok)
+        ).optional().map_err(|_| "session lookup unavailable".to_owned())?
+            .transpose().map_err(|_| "session lookup unavailable".to_owned())
     }
 
     /// The saved autonomy switches (all off when nothing was ever saved or the stored value is unreadable).

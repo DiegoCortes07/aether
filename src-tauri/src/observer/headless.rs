@@ -117,7 +117,7 @@ impl Headless {
                 status: Arc::new(move |status| *status_slot.lock().unwrap_or_else(PoisonError::into_inner) = Some(status)), live: None,
                 opencode_usage: Arc::new(|_| {}), oauth: Arc::new(|_| {}),
             },
-            Some(feed),
+            Some(feed), true,
         )?;
         // After the bind: a bind error starts no poller either.
         let usage_workers = capture::start_usage(!config.usage_pollers, usage_sink, oauth);

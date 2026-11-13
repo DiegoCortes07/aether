@@ -51,13 +51,14 @@ pub(crate) struct Capture {
 /// No stores, provider detection, quota preparation or UI state are created here.
 /// The collector's exact bind error is propagated before any producer below starts.
 pub(crate) fn start(input: Inputs, callbacks: Callbacks) -> Result<Capture, String> {
-    start_with_feed(input, callbacks, None)
+    start_with_feed(input, callbacks, None, false)
 }
 
 /// `feed_sources: None` keeps the default feed (user roots and the OpenCode CLI store), as the
 /// desktop uses; `Some` replaces it, so a headless host can keep the feed on injected local roots.
 pub(crate) fn start_with_feed(
     input: Inputs, callbacks: Callbacks, feed_sources: Option<agent_feed::worker::NativeSources>,
+    replay_agy_recent: bool,
 ) -> Result<Capture, String> {
     let Inputs { addr, roots, offline, sink, usage, capture_text, origin, memory, ticker,
         #[cfg(test)] on_start,
@@ -69,6 +70,9 @@ pub(crate) fn start_with_feed(
     #[cfg(test)]
     on_start();
     let agy = agy_watcher::AgyWatcher::new(sink.clone(), capture_text.clone(), roots.agy);
+    if replay_agy_recent {
+        if let Some(memory) = memory.as_deref() { agy.replay_recent_history(memory); }
+    }
     let opencode = opencode_watcher::OpenCodeWatcher::new(sink.clone(), capture_text.clone());
     let codex = codex_watcher::CodexWatcher::new(sink.clone(), capture_text.clone(), roots.codex);
     let mut native = NativeWorkers { agy, opencode, codex, feed: None, handles: Vec::new(), oauth: None, codex_usage: None, ticker };

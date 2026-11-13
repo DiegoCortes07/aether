@@ -63,6 +63,80 @@ fn events_after(headless: &Headless) -> Vec<crate::model::AgentEvent> {
 }
 
 #[test]
+fn agy_existing_recent_observation_reaches_headless_store_without_resurrection() {
+    use crate::model::{Agent, AgentEvent, Kind};
+    // This fixture lives in the task's isolated runtime temp area, not target or user roots.
+    let base = std::env::temp_dir().join(format!("agy-headless-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&base).unwrap();
+    let root = DataRoot::new(base.clone()).unwrap();
+    let cfg = config(&base, false);
+    let now = collector::now_ms();
+    let recent = (now - 60_000) / 1000 * 1000;
+    let stale = now - 3 * 60 * 60 * 1000;
+    let iso = |ms| crate::assistant::fmt_utc(ms).replace(' ', "T");
+    let record = |created: Option<String>| {
+        let mut value = serde_json::json!({"step_index": 0, "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE", "content": "synthetic private response"});
+        if let Some(created) = created { value["created_at"] = created.into(); }
+        format!("{value}\n")
+    };
+    for (id, timestamp) in [("recent", Some(iso(recent))), ("old", Some(iso(stale))),
+        ("undated", None), ("ended", Some(iso(recent)))] {
+        let path = cfg.roots.agy[0].join(id).join(".system_generated/logs/transcript.jsonl");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, record(timestamp)).unwrap();
+    }
+    let memory = Memory::open(&root.memory_path()).unwrap();
+    memory.observe(&AgentEvent::new(Agent::Agy, "agy:ended", now - 10_000, Kind::SessionEnd));
+    assert_eq!(memory.session("agy:ended").unwrap().status, "closed");
+    drop(memory);
+
+    let headless = Headless::start(&root, cfg).unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while !headless.events().snapshot().iter().any(|e| e.session_id == "agy:recent")
+        && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    // Serialize with any in-flight watcher pass before taking the complete snapshot.
+    headless.capture.native.agy.follow_once();
+    let events = headless.events().snapshot();
+    let ended = headless.memory.as_ref().unwrap().session("agy:ended").unwrap();
+    stop_bounded(headless);
+
+    assert_eq!(events.len(), 3, "only the timestamped recent observation is replayed: {events:?}");
+    assert!(events.iter().all(|e| e.session_id == "agy:recent" && e.ts == recent && e.text.is_none()));
+    assert_eq!(events.iter().map(|e| e.kind).collect::<Vec<_>>(), [Kind::ModelCall, Kind::Message, Kind::TurnEnd]);
+    let rows = crate::assistant::session_rows(&events);
+    assert_eq!(rows.len(), 1);
+    assert_eq!((rows[0].id.as_str(), rows[0].last_ts, rows[0].state, rows[0].ended),
+        ("agy:recent", recent, "idle", false));
+    assert_eq!(ended.status, "closed");
+    assert_eq!(ended.closed_at, Some(now - 10_000));
+}
+
+#[test]
+fn agy_old_subagent_metadata_does_not_invent_a_live_session() {
+    let base = std::env::temp_dir().join(format!("agy-old-child-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&base).unwrap();
+    let root = DataRoot::new(base.clone()).unwrap();
+    let cfg = config(&base, false);
+    let old = crate::assistant::fmt_utc(collector::now_ms() - 3 * 60 * 60 * 1000).replace(' ', "T");
+    let parent = serde_json::json!({"step_index":0,"source":"MODEL","type":"GENERIC","status":"DONE", "created_at":old,
+        "content":"Created the following subagent:\n{\n  \"conversationId\":  \"child\"\n}\n"});
+    let child = serde_json::json!({"step_index":0,"source":"SYSTEM","type":"SYSTEM_MESSAGE","status":"DONE", "created_at":old,
+        "content":"<SYSTEM_MESSAGE>\n[Message] timestamp=2026-11-03T02:49:37Z sender=parent priority=MESSAGE_PRIORITY_HIGH content=synthetic\n</SYSTEM_MESSAGE>"});
+    for (id, record) in [("parent", parent), ("child", child)] {
+        let path = cfg.roots.agy[0].join(id).join(".system_generated/logs/transcript.jsonl");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, format!("{record}\n")).unwrap();
+    }
+    let headless = Headless::start(&root, cfg).unwrap();
+    headless.capture.native.agy.follow_once();
+    let events = headless.events().snapshot();
+    stop_bounded(headless);
+    assert!(events.is_empty(), "old child metadata must not synthesize a current session: {events:?}");
+}
+
+#[test]
 fn captured_events_are_served_and_persisted_then_everything_stops() {
     let base = temp();
     let root = DataRoot::new(base.to_path_buf()).unwrap();

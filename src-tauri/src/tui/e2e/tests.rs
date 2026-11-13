@@ -185,6 +185,41 @@ fn the_terminal_shows_a_live_observer_then_says_so_when_it_goes_away() {
     drop(temp);
 }
 
+#[test]
+fn agy_recent_transcript_reaches_the_rendered_tui() {
+    use crate::observer::headless::{Config, Headless};
+    let temp = Temp(std::env::temp_dir().join(format!("aether-agy-e2e-{}", uuid::Uuid::new_v4())));
+    std::fs::create_dir_all(&temp.0).unwrap();
+    let root = DataRoot::new(temp.0.clone()).unwrap();
+    let config: Config = crate::observer::headless::tests::config(&temp.0, true);
+    let agy = &config.roots.agy[0];
+    std::fs::write(agy.join("history.jsonl"), "{\"conversationId\":\"recent\",\"workspace\":\"C:\\\\synthetic\\\\alpha\"}\n").unwrap();
+    let ts = (crate::collector::now_ms() - 30_000) / 1000 * 1000;
+    let created = crate::assistant::fmt_utc(ts).replace(' ', "T");
+    let transcript = agy.join("recent/.system_generated/logs/transcript.jsonl");
+    std::fs::create_dir_all(transcript.parent().unwrap()).unwrap();
+    std::fs::write(transcript, format!("{}\n", serde_json::json!({"step_index":0,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":created,"content":"synthetic response"}))).unwrap();
+    let headless = Headless::start(&root, config).unwrap();
+    let captured = headless.events().snapshot();
+    assert_eq!(captured.len(), 3);
+    assert!(captured.iter().all(|e| e.session_id == "agy:recent" && e.ts == ts));
+    let stop = AtomicBool::new(false);
+    std::thread::scope(|s| {
+        let server = s.spawn(|| serve(&label(&root), Duration::from_secs(3), headless.events(), headless.usage(),
+            || headless.status(), &stop));
+        let _guard = StopOnDrop(&stop);
+        let mut session = start(&root, |_| LaunchResult::AlreadyRunning);
+        let mut board = Board::default();
+        wait_until("captured AGY event to reach the terminal", || draw(&session, &mut board, 120, 40).contains("✦ agy"));
+        let text = draw(&session, &mut board, 120, 40);
+        assert!(text.contains("alpha") && text.contains("en reposo") && text.contains("synthetic response"), "{text}");
+        assert!(session.stop());
+        stop.store(true, Ordering::SeqCst);
+        assert!(server.join().unwrap().is_ok());
+    });
+    headless.stop();
+}
+
 type Log = Arc<std::sync::Mutex<Vec<String>>>;
 
 struct Console(Log);
