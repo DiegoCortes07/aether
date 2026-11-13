@@ -1429,7 +1429,7 @@ fn the_safety_rules_and_every_tool_survive_the_rewrite() {
         "session_list", "session_read", "source_coverage", "message_agent", "stop_agent", "start_agent", "create_project",
         "create_github_repo", "push_initial", "add_root", "list_workspaces", "list_dir", "read_file", "search",
         "terminal_tail", "memory", "audit", "agent_status", "last_failure", "verification_status",
-        "project_card", "list_projects", "scan_projects",
+        "project_card", "list_projects", "scan_projects", "memory_search", "memory_context",
     ] {
         assert!(RULES.contains(&format!("\"tool\":\"{tool}\"")), "tool missing from the prompt: {tool}");
     }
@@ -2662,3 +2662,6 @@ fn a_claude_subagent_shows_its_whole_actor_id_so_session_read_can_use_it() {
         });
     assert!(r.aether.world().contains(&format!(" {actor} (Claude subagent of")), "{}", r.aether.world());
 }
+
+#[path = "memory/tests.rs"]
+mod memory_tests;

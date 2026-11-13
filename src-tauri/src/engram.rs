@@ -13,7 +13,7 @@
 //! `Context::echoed` records whether the server repeated the requested project; a contradicting or non-string echo drops the context.
 //! A context without an echo is attributed to the requested project by the request (live Engram 3.7.1: `/context` selects by the explicit `project` and 404s an unknown one). `/observations/{id}` is different: the server IGNORES `project` there (an id of another project is returned whatever is asked), so only the row's own `project` field binds it.
 //!
-//! Not wired into AETHER tools yet (that is T12), hence the module-wide `dead_code` allowance.
+//! AETHER reaches it only through `MemoryClient` (`aether/memory.rs`); the rest of the adapter is not used yet, hence the module-wide `dead_code` allowance.
 #![allow(dead_code)]
 
 use serde_json::Value;
@@ -216,6 +216,17 @@ impl Engram {
     }
 }
 
+/// The two reads AETHER's memory tools need, so tests inject a fake and never open a socket.
+pub trait MemoryClient: Send + Sync {
+    fn search(&self, project: &str, query: &str, limit: usize) -> Result<Page, Failure>;
+    fn context(&self, project: &str) -> Result<Context, Failure>;
+}
+
+impl MemoryClient for Engram {
+    fn search(&self, project: &str, query: &str, limit: usize) -> Result<Page, Failure> { Engram::search(self, project, query, limit) }
+    fn context(&self, project: &str) -> Result<Context, Failure> { Engram::context(self, project) }
+}
+
 impl Default for Engram {
     fn default() -> Self {
         Self::new()
@@ -268,7 +279,7 @@ fn invisible(c: char) -> bool {
 }
 
 /// Drops control/format characters (keeping `\n` when `multiline`) and truncates to `max` characters.
-fn sanitize(s: &str, max: usize, multiline: bool) -> String {
+pub(crate) fn sanitize(s: &str, max: usize, multiline: bool) -> String {
     s.chars().filter(|&c| (multiline && c == '\n') || !invisible(c)).take(max).collect()
 }
 

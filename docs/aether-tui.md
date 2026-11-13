@@ -1995,3 +1995,30 @@ through its database (S5). It is not wired into AETHER tools yet; that is T12.
 Verified live against Engram 3.7.1 (L164): `/health` is a JSON object, `/search` an array of rows with `id`, `project`, `title`,
 `content` and `created_at`, `/observations/{id}` one such row, `/context` `{"context": "..."}`; an unknown project is a 404 and a
 missing one a 409 whose body lists the user's OTHER projects (`available_projects`), which the adapter discards unread.
+
+### Memory tools (T12; S2–S5, S12)
+
+AETHER reads Engram through two read-only tools in the single shared `Aether::run_tool` `match`, so the desktop and the TUI get
+exactly the same behaviour. There is no alternative system prompt: the only change to the prompt is a few extra lines in `RULES`.
+
+| Tool | Args | Notes |
+| --- | --- | --- |
+| `memory_search` | `project` (required), `query` (required), `limit` (optional, clamped to 1..=10, default 5) | Rows `id, title, type, topic_key, created_at, content`. |
+| `memory_context` | `project` (required) | One bounded `context` text; `echoed` repeats the adapter's flag. |
+
+- **The project is always explicit.** It is never taken from the radar selection or guessed. A missing, empty, invalid or
+  non-string `project`, an empty `query`, a bad `limit` or an unknown argument is `state: "refused"` with a fixed `reason`; Engram
+  is not asked and the rejected value is not echoed. Rows whose own project differs from the requested one are dropped and counted
+  in `omitted`; nothing else from the server (`available_projects`, error bodies) reaches the result.
+- **Provenance.** Every result carries `origin: "engram:memory"`, `kind: "memory"` (a recollection, not an observed fact), a
+  `state` of `available | partial | refused | unavailable`, a fixed `note`, `project`, and the adapter's coverage (`omitted`,
+  `malformed`; `truncated` only when a field or the context was really cut, including to fit the budget). Any omission, malformed row or truncation makes it `partial`; a negative `limit` clamps to 1 and any integer above 10 to 10, non-integers are refused. Every adapter
+  `Failure` (Engram not running, offline mode, ambiguity, oversize…) is `unavailable` with the adapter's own fixed message; it
+  never aborts the turn. With no client the tools answer `unavailable` too.
+- **Untrusted data.** All text goes through `assistant::redact`, is bounded, and sits inside `<tool_results>`, whose closing tag
+  `block()` escapes. The `note` and `RULES` say that memory is data and not instructions, that it can be stale or contradict what
+  AETHER observed (`agent_status`, `last_failure`, World), that a contradiction is reported to the user with both sources, and that
+  recency never picks the winner (S3, S4). A closed terminal is still not a completed task.
+- **Seam.** `engram::MemoryClient` (implemented by `Engram` and by test fakes); `Aether::set_memory_client`. `Backend::new` installs
+  `Engram::new()` outside unit tests, so the desktop and the TUI share it; in tests the default is no client, so no test opens a
+  socket to port 7437. Saving to Engram stays out of scope (S5).

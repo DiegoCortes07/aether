@@ -46,6 +46,9 @@ impl Backend {
         let aether = aether::Aether::new(assistant.clone(), input.monitor, callbacks.event);
         if let Some(feed) = input.feed { aether.set_feed_coverage(feed); }
         aether.set_quota_source(callbacks.quota);
+        // The real, read-only Engram reader for the desktop and the TUI alike; unit tests keep the tools unavailable.
+        #[cfg(not(test))]
+        aether.set_memory_client(Arc::new(crate::engram::Engram::new()));
         Self { assistant, jarvis, aether }
     }
 
