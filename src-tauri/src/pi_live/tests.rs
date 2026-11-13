@@ -77,33 +77,24 @@ fn frame(session: &str, parent: Option<&str>, kind: Kind, phase: Phase, tool: Op
 }
 
 #[test]
-fn live_frames_become_lifecycle_events_with_the_parent_and_no_invented_outcome() {
-    use crate::model::Kind as EventKind;
-    let start = to_event(&frame("kid", Some("orch"), Kind::Session, Phase::Start, None, ""), true, 5).expect("start");
-    assert_eq!((start.kind, start.session_id.as_str(), start.parent_session_id.as_deref(), start.ts), (EventKind::SessionStart, "kid", Some("orch"), 5));
+fn live_frames_become_lifecycle_events_only_with_the_parent_and_no_invented_outcome() {
+    use crate::model::{Agent, Kind as EventKind};
+    let start = to_event(&frame("kid", Some("orch"), Kind::Session, Phase::Start, None, ""), Agent::Codex, 5).expect("start");
+    assert_eq!((start.kind, start.session_id.as_str(), start.parent_session_id.as_deref(), start.ts, start.agent), (EventKind::SessionStart, "kid", Some("orch"), 5, Agent::Codex));
     assert_eq!(start.source.as_deref(), Some(crate::pi_session::SOURCE));
-    let end = to_event(&frame("kid", Some("orch"), Kind::Session, Phase::Shutdown, None, ""), true, 6).expect("shutdown");
+    let end = to_event(&frame("kid", Some("orch"), Kind::Session, Phase::Shutdown, None, ""), Agent::Codex, 6).expect("shutdown");
     assert_eq!(end.kind, EventKind::SessionEnd);
     assert!(end.status.is_none(), "a closed child says nothing about success");
-    let ts = to_event(&frame("kid", None, Kind::Tool, Phase::Start, Some(("bash", "c1")), "cargo test"), true, 7).unwrap();
-    assert_eq!((ts.kind, ts.tool.as_deref(), ts.call_id.as_deref()), (EventKind::ToolStart, Some("bash"), Some("c1")));
-    let te = to_event(&frame("kid", None, Kind::Tool, Phase::End, Some(("bash", "c1")), "ok"), true, 8).unwrap();
-    assert_eq!((te.kind, te.call_id.as_deref()), (EventKind::ToolEnd, Some("c1")));
-    for (k, p) in [(Kind::Message, Phase::Update), (Kind::Session, Phase::Update), (Kind::Tool, Phase::Update)] {
-        let is_tool = k == Kind::Tool;
+    for (k, p) in [(Kind::Message, Phase::Update), (Kind::Session, Phase::Update), (Kind::Tool, Phase::Update), (Kind::Tool, Phase::Start), (Kind::Tool, Phase::End)] {
         let label = format!("{k:?} {p:?}");
-        let tool = is_tool.then_some(("bash", "c1"));
-        assert!(to_event(&frame("kid", None, k, p, tool, "x"), true, 9).is_none(), "{label} is not an event");
+        let tool = (k == Kind::Tool).then_some(("bash", "c1"));
+        assert!(to_event(&frame("kid", None, k, p, tool, "cargo test"), Agent::Codex, 9).is_none(), "{label} is not a store event");
     }
 }
 
 #[test]
-fn live_tool_text_only_with_capture_on_and_always_redacted() {
-    let f = parse(&valid().replace("\"message\"", "\"tool\"").replace("\"update\"", "\"start\"").replace("hola", "curl api_key=sk-abcdefghijklmnopqrstuvwxyz123456")
-        .replace("\"truncated\":false", "\"toolName\":\"bash\",\"toolCallId\":\"c1\",\"truncated\":false")).unwrap();
-    let on = to_event(&f, true, 1).unwrap();
-    let shown = format!("{:?} {:?}", on.text, on.detail);
-    assert!(shown.contains("curl") && !shown.contains("sk-abcdefghijklmnopqrstuvwxyz123456"), "{shown}");
-    let off = to_event(&f, false, 1).unwrap();
-    assert!(off.text.is_none() && off.detail.is_none(), "capture off carries no text");
+fn live_lifecycle_events_carry_no_text_at_all() {
+    use crate::model::Agent;
+    let e = to_event(&frame("kid", None, Kind::Session, Phase::Start, None, "secret text"), Agent::Codex, 1).unwrap();
+    assert!(e.text.is_none() && e.detail.is_none() && e.tool.is_none() && e.call_id.is_none());
 }

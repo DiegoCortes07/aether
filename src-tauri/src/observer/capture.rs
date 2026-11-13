@@ -63,8 +63,8 @@ pub(crate) fn start_with_feed(
     let Inputs { addr, roots, offline, sink, usage, capture_text, origin, memory, ticker,
         #[cfg(test)] on_start,
     } = input;
-    let sink = dedupe_pi_tools(sink);
-    let live = live_sink(sink.clone(), capture_text.clone(), callbacks.live);
+    let (sink, agents) = track_pi_agents(sink);
+    let live = live_sink(sink.clone(), callbacks.live, agents);
     let tailer = tailer::Tailer::new(sink.clone(), capture_text.clone(), roots.claude);
     let collector = collector::start_owned_with_origin(
         &addr, sink.clone(), tailer.clone(), usage.clone(), callbacks.status, live, origin,
@@ -157,89 +157,119 @@ impl Drop for UsageWorkers {
 #[cfg(test)]
 mod tests;
 
-/// Live Pi frames also feed AETHER: every frame still goes to the desktop UI sink unchanged, and the ones that mean a child
-/// started, ended or ran a tool become events in the store. Present even without a UI sink, so a headless observer accepts
-/// the route too. The capture flag is read per frame.
-pub(crate) fn live_sink(sink: collector::Sink, capture: Arc<AtomicBool>, ui: Option<collector::LiveSink>) -> Option<collector::LiveSink> {
-    Some(Arc::new(move |frame| {
-        if let Some(event) = crate::pi_live::to_event(&frame, capture.load(std::sync::atomic::Ordering::Relaxed), collector::now_ms()) { sink(event); }
-        if let Some(ui) = &ui { ui(frame); }
-    }))
-}
+/// The agent of every gentle-shell session already seen in tailed events, so a live lifecycle event can borrow it.
+pub(crate) type PiAgents = Arc<std::sync::Mutex<std::collections::HashMap<String, crate::model::Agent>>>;
 
-/// A Gentle Shell tool call can be reported twice (the tailed session file and the live frame): the second report of the same
-/// (session, call, kind) is dropped. Only gentle-shell tool events are looked at; the memory is bounded and simply restarts.
-pub(crate) fn dedupe_pi_tools(sink: collector::Sink) -> collector::Sink {
-    use std::collections::HashSet;
-    let seen: std::sync::Mutex<HashSet<(String, String, bool)>> = std::sync::Mutex::new(HashSet::new());
-    Arc::new(move |event| {
-        let tool = matches!(event.kind, crate::model::Kind::ToolStart | crate::model::Kind::ToolEnd);
-        if tool && event.source.as_deref() == Some(crate::pi_session::SOURCE) {
-            if let Some(call) = event.call_id.clone() {
-                let mut seen = seen.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                if seen.len() >= 8192 { seen.clear(); }
-                if !seen.insert((event.session_id.clone(), call, event.kind == crate::model::Kind::ToolEnd)) { return; }
-            }
+/// Wraps the sink to remember the agent of each gentle-shell session. Live events (id `pi-live:`) never teach it anything.
+pub(crate) fn track_pi_agents(sink: collector::Sink) -> (collector::Sink, PiAgents) {
+    let agents = PiAgents::default();
+    let known = agents.clone();
+    let wrapped: collector::Sink = Arc::new(move |event| {
+        if event.source.as_deref() == Some(crate::pi_session::SOURCE) && !event.id.starts_with("pi-live:") {
+            let mut map = known.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            if map.len() >= 4096 { map.clear(); }
+            map.insert(event.session_id.clone(), event.agent);
         }
         sink(event);
-    })
+    });
+    (wrapped, agents)
+}
+
+/// Live Pi frames also feed AETHER, lifecycle only (start, shutdown) and only for a session whose agent a tailed event already
+/// showed. Every frame still goes to the desktop UI sink unchanged. Present even without a UI sink, so a headless observer
+/// accepts the route too.
+pub(crate) fn live_sink(sink: collector::Sink, ui: Option<collector::LiveSink>, agents: PiAgents) -> Option<collector::LiveSink> {
+    Some(Arc::new(move |frame| {
+        let agent = agents.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(&frame.session_id).copied();
+        if let Some(event) = agent.and_then(|a| crate::pi_live::to_event(&frame, a, collector::now_ms())) { sink(event); }
+        if let Some(ui) = &ui { ui(frame); }
+    }))
 }
 
 #[cfg(test)]
 mod live_tests {
     use super::*;
-    use crate::model::{AgentEvent, Kind};
+    use crate::model::{Agent, AgentEvent, Kind, Status};
     use crate::pi_live::{Frame, Kind as FrameKind, Phase};
-    use std::sync::{Mutex, atomic::Ordering};
+    use std::sync::Mutex;
 
-    fn tool_frame(seq: u64, phase: Phase) -> Frame {
-        Frame { schema: "aether.pi-live/v1".into(), observer_id: "o".into(), session_id: "kid".into(), parent_session_id: Some("orch".into()),
-            cwd: "/w".into(), stream_id: "s".into(), sequence: seq, kind: FrameKind::Tool, phase, text: "cargo test".into(),
-            tool_name: Some("bash".into()), tool_call_id: Some("c1".into()), truncated: false }
+    fn frame(session: &str, seq: u64, kind: FrameKind, phase: Phase) -> Frame {
+        let tool = kind == FrameKind::Tool;
+        Frame { schema: "aether.pi-live/v1".into(), observer_id: "o".into(), session_id: session.into(), parent_session_id: Some("orch".into()),
+            cwd: "/w".into(), stream_id: "session".into(), sequence: seq, kind, phase, text: "cargo test".into(),
+            tool_name: tool.then(|| "bash".to_owned()), tool_call_id: tool.then(|| "c1".to_owned()), truncated: false }
     }
     fn collect() -> (collector::Sink, Arc<Mutex<Vec<AgentEvent>>>) {
         let seen = Arc::new(Mutex::new(Vec::new()));
         let copy = seen.clone();
         (Arc::new(move |e| copy.lock().unwrap().push(e)), seen)
     }
+    fn tailed(session: &str, agent: Agent, kind: Kind) -> AgentEvent {
+        let mut e = AgentEvent::new(agent, session, 1, kind);
+        e.source = Some("gentle-shell".into());
+        e
+    }
 
     #[test]
-    fn the_live_route_exists_without_a_ui_sink_and_delivers_events_honouring_the_capture_flag() {
+    fn a_live_tool_frame_produces_no_store_event_while_the_tailed_tool_end_with_its_status_is_kept() {
         let (sink, seen) = collect();
-        let capture = Arc::new(AtomicBool::new(true));
-        let live = live_sink(sink, capture.clone(), None).expect("headless gets a live sink too");
-        live(tool_frame(1, Phase::Start));
-        capture.store(false, Ordering::Relaxed);
-        live(tool_frame(2, Phase::End));
+        let (sink, agents) = track_pi_agents(sink);
+        let live = live_sink(sink.clone(), None, agents).expect("headless gets a live sink too");
+        sink(tailed("kid", Agent::Codex, Kind::ToolStart));
+        live(frame("kid", 1, FrameKind::Tool, Phase::Start));
+        live(frame("kid", 2, FrameKind::Tool, Phase::End));
+        let mut end = tailed("kid", Agent::Codex, Kind::ToolEnd);
+        end.status = Some(Status::Error);
+        end.call_id = Some("c1".into());
+        sink(end);
         let seen = seen.lock().unwrap();
         assert_eq!(seen.iter().map(|e| e.kind).collect::<Vec<_>>(), vec![Kind::ToolStart, Kind::ToolEnd]);
-        assert!(seen[0].text.is_some() && seen[1].text.is_none() && seen[1].detail.is_none(), "the flag is read per frame");
+        assert_eq!(seen[1].status, Some(Status::Error));
+        assert!(seen.iter().all(|e| !e.id.starts_with("pi-live:")), "no live tool event reached the store");
+    }
+
+    #[test]
+    fn a_live_start_does_not_relabel_a_codex_pi_session() {
+        let (sink, seen) = collect();
+        let (sink, agents) = track_pi_agents(sink);
+        let live = live_sink(sink.clone(), None, agents).unwrap();
+        live(frame("unknown", 1, FrameKind::Session, Phase::Start));
+        assert!(seen.lock().unwrap().is_empty(), "a live event never decides a session's agent: nothing is emitted for an unknown session");
+        sink(tailed("kid", Agent::Codex, Kind::Prompt));
+        live(frame("kid", 2, FrameKind::Session, Phase::Start));
+        live(frame("kid", 3, FrameKind::Session, Phase::Shutdown));
+        let seen = seen.lock().unwrap();
+        let lifecycle: Vec<&AgentEvent> = seen.iter().filter(|e| e.id.starts_with("pi-live:")).collect();
+        assert_eq!(lifecycle.iter().map(|e| e.kind).collect::<Vec<_>>(), vec![Kind::SessionStart, Kind::SessionEnd]);
+        assert!(lifecycle.iter().all(|e| e.agent == Agent::Codex && e.status.is_none()));
+    }
+
+    #[test]
+    fn live_event_ids_are_unique_across_sessions() {
+        let (sink, seen) = collect();
+        let (sink, agents) = track_pi_agents(sink);
+        let live = live_sink(sink.clone(), None, agents).unwrap();
+        for s in ["a", "b"] {
+            sink(tailed(s, Agent::Codex, Kind::Prompt));
+            live(frame(s, 1, FrameKind::Session, Phase::Start));
+            live(frame(s, 2, FrameKind::Session, Phase::Shutdown));
+        }
+        let seen = seen.lock().unwrap();
+        let ids: Vec<&String> = seen.iter().filter(|e| e.id.starts_with("pi-live:")).map(|e| &e.id).collect();
+        assert_eq!(ids.len(), 4);
+        assert_eq!(ids.iter().collect::<std::collections::HashSet<_>>().len(), 4, "{ids:?}");
     }
 
     #[test]
     fn the_ui_sink_still_receives_every_frame_unchanged() {
         let (sink, _) = collect();
+        let (sink, agents) = track_pi_agents(sink);
         let ui_seen = Arc::new(Mutex::new(Vec::<Frame>::new()));
         let copy = ui_seen.clone();
         let ui: collector::LiveSink = Arc::new(move |f| copy.lock().unwrap().push(f));
-        let live = live_sink(sink, Arc::new(AtomicBool::new(false)), Some(ui)).unwrap();
-        live(tool_frame(1, Phase::Update));
-        assert_eq!(ui_seen.lock().unwrap().len(), 1, "even a frame that is no event reaches the desktop UI");
-    }
-
-    #[test]
-    fn a_gentle_shell_tool_call_seen_by_both_paths_is_delivered_once() {
-        let (sink, seen) = collect();
-        let sink = dedupe_pi_tools(sink);
-        let call = |kind: Kind, source: Option<&str>| {
-            let mut e = AgentEvent::new(crate::model::Agent::Claude, "kid", 1, kind);
-            e.call_id = Some("c1".into());
-            e.source = source.map(str::to_owned);
-            e
-        };
-        for _ in 0..2 { sink(call(Kind::ToolStart, Some("gentle-shell"))); sink(call(Kind::ToolEnd, Some("gentle-shell"))); }
-        for _ in 0..2 { sink(call(Kind::ToolStart, None)); }
-        let kinds: Vec<Kind> = seen.lock().unwrap().iter().map(|e| e.kind).collect();
-        assert_eq!(kinds, vec![Kind::ToolStart, Kind::ToolEnd, Kind::ToolStart, Kind::ToolStart], "only gentle-shell tool calls are deduped");
+        let live = live_sink(sink, Some(ui), agents).unwrap();
+        live(frame("kid", 1, FrameKind::Tool, Phase::Update));
+        live(frame("kid", 2, FrameKind::Tool, Phase::Start));
+        assert_eq!(ui_seen.lock().unwrap().len(), 2, "every frame reaches the desktop UI, event or not");
     }
 }

@@ -59,30 +59,22 @@ pub fn parse(input: &str) -> Result<Frame, String> {
 #[cfg(test)]
 mod tests;
 
-/// What AETHER may learn from a live frame: lifecycle and tool start/end only (message and update frames are the desktop UI's).
-/// The frame has no outcome, so an end carries no status; its text is the already-masked frame text and travels only with
-/// capture on. The agent family is not in the frame: `Claude` is the harness default, the tailed session file refines it.
-pub fn to_event(frame: &Frame, capture: bool, now: u64) -> Option<crate::model::AgentEvent> {
-    use crate::model::{Agent, AgentEvent, Kind as EventKind};
+/// What AETHER may learn from a live frame: only that a Pi session started or shut down. Tool activity is NOT taken from live
+/// frames: the tailed session file carries the richer record (status, duration, files), so a live copy would only shadow it.
+/// A live event must never decide a session's agent, so the caller passes the agent already known from tailed events and
+/// emits nothing when there is none. The frame has no outcome, so an end carries no status; no text travels at all.
+pub fn to_event(frame: &Frame, agent: crate::model::Agent, now: u64) -> Option<crate::model::AgentEvent> {
+    use crate::model::{AgentEvent, Kind as EventKind};
     let kind = match (&frame.kind, &frame.phase) {
         (Kind::Session, Phase::Start) => EventKind::SessionStart,
         (Kind::Session, Phase::End | Phase::Shutdown) => EventKind::SessionEnd,
-        (Kind::Tool, Phase::Start) => EventKind::ToolStart,
-        (Kind::Tool, Phase::End) => EventKind::ToolEnd,
         _ => return None,
     };
-    let mut e = AgentEvent::new(Agent::Claude, &frame.session_id, now, kind);
-    e.id = format!("pi-live:{}:{}", frame.stream_id, frame.sequence);
+    let mut e = AgentEvent::new(agent, &frame.session_id, now, kind);
+    // Unique per observer, session, stream and sequence: sequences restart at 1 in every session.
+    e.id = format!("pi-live:{}:{}:{}:{}", frame.observer_id, frame.session_id, frame.stream_id, frame.sequence);
     e.source = Some(crate::pi_session::SOURCE.to_owned());
     e.parent_session_id = frame.parent_session_id.clone();
     e.project = Some(frame.cwd.clone());
-    if matches!(kind, EventKind::ToolStart | EventKind::ToolEnd) {
-        e.tool = frame.tool_name.clone();
-        e.call_id = frame.tool_call_id.clone();
-        if capture && !frame.text.trim().is_empty() {
-            e.text = Some(crate::assistant::clean(&frame.text, 400));
-            e.detail = Some(crate::assistant::clean(&frame.text, 120));
-        }
-    }
     Some(e)
 }

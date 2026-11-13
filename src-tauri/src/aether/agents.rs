@@ -241,7 +241,8 @@ impl Ctx<'_> {
     fn session_view(&self, id: &str, depth: usize) -> Value {
         let row = self.rows[id];
         let evs = self.by_session.get(id).cloned().unwrap_or_default();
-        let is_child = self.parent_known(id);
+        // A session that names a parent is a child even when that parent fell out of the window: it has no sub-agents of itself.
+        let is_child = row.parent.is_some();
         let own: Vec<&AgentEvent> = if is_child { evs.clone() } else { evs.iter().copied().filter(|e| e.actor_id.is_none()).collect() };
         let mut a = act(&own);
         // Activity of its sub-agents is activity of the session: an orchestrator that only waits on them is not idle.
@@ -270,10 +271,6 @@ impl Ctx<'_> {
             "filesModified": files(&a, &mine), "commands": commands(&a, &mine, COMMANDS_ORCH),
             "subagents": subs, "subagentsOmitted": omitted, "subagentsNote": note,
         })
-    }
-
-    fn parent_known(&self, id: &str) -> bool {
-        self.rows[id].parent.as_deref().is_some_and(|p| self.rows.contains_key(p) && p != id)
     }
 
     /// A child that is its own session (Pi, Antigravity, OpenCode, Claude children carried with a parent link).

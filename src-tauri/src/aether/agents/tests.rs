@@ -309,7 +309,8 @@ fn live_events(capture: bool) -> Vec<AgentEvent> {
         live_frame("pi-kid2", Some("pi-orch"), 4, K::Session, P::Start, None, ""),
         live_frame("pi-kid2", Some("pi-orch"), 5, K::Session, P::Shutdown, None, ""),
     ];
-    frames.iter().enumerate().filter_map(|(i, f)| crate::pi_live::to_event(f, capture, T0 + 1_000 + i as u64 * 100)).collect()
+    let _ = capture;
+    frames.iter().enumerate().filter_map(|(i, f)| crate::pi_live::to_event(f, Agent::Codex, T0 + 1_000 + i as u64 * 100)).collect()
 }
 
 #[test]
@@ -318,15 +319,21 @@ fn live_pi_children_show_under_their_orchestrator_with_state_and_no_invented_out
     let o = orchestrator(&v, "pi-orch");
     let kid1 = sub(o, "pi-kid1");
     assert_eq!(kid1["state"], "working");
-    assert!(kid1["now"].as_str().unwrap().contains("cargo test"), "{kid1}");
     assert!(!v.to_string().contains("ghp_abcdefghijklmnopqrstuvwxyz0123456789"));
     let kid2 = sub(o, "pi-kid2");
     assert_eq!(kid2["state"], "ended_result_unobserved", "a closed live child is not a success: {kid2}");
 }
 
 #[test]
-fn live_pi_frames_with_capture_off_carry_no_command_text() {
+fn live_pi_frames_never_put_command_text_in_the_tree() {
     let v = tree(&live_events(false), &no_store, T0 + 2_000, &query());
     assert!(!v.to_string().contains("cargo test"), "{v}");
-    assert_eq!(sub(orchestrator(&v, "pi-orch"), "pi-kid1")["state"], "working");
+}
+
+#[test]
+fn an_agy_child_whose_parent_is_outside_the_window_is_not_its_own_subagent() {
+    let kid = child_of(actor(prompt(Agent::Agy, "agy:kid", 2_000, Some("Find files")), "Researcher", "kid"), "agy:gone");
+    let v = tree(&[kid], &no_store, NOW, &query());
+    let o = orchestrator(&v, "agy:kid");
+    assert_eq!(o["subagents"].as_array().unwrap().len(), 0, "{o}");
 }
