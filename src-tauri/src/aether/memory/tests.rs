@@ -2,6 +2,8 @@
 use super::*;
 #[path = "projects_tests.rs"]
 mod projects_tests;
+#[path = "save_tests.rs"]
+mod save_tests;
 use crate::engram::{Context as MemContext, Failure as MemFailure, MemoryClient, Observation, Page};
 use std::sync::{Arc, Mutex};
 

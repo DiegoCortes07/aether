@@ -6,6 +6,7 @@
 //! The project is never inferred (not from the radar selection, not from the conversation): a missing or invalid one is a
 //! refusal and Engram is not asked. Rows whose own project differs from the requested one are dropped and counted.
 mod projects;
+mod save;
 
 use super::{Aether, AetherEvent, Call, ToolOutcome};
 use crate::assistant::redact;

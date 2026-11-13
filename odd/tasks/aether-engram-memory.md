@@ -15,8 +15,8 @@ All work stays in `C:/Users/diego/agent-radar-worktrees/aether-engram-memory`; n
 ## Tasks
 - T1 [done] S1,S2,S7 — Full project-bound observation tool; route: bounded worker (context backstop), parent commit; commit: 7a5d27e.
 - T2 [done] S1,S3,S7 — Safe project discovery and exact key resolution; route: bounded worker (context backstop), parent commit; commit: bc399d9.
-- T3 [in_progress] S1,S4,S7 — Redacted bounded saves through Pending/Confirm; route: bounded worker (context backstop), parent commit; commit: pending.
-- T4 [pending] S1,S5,S6,S7 — Nonblocking connection indicator and provenance guidance; route: bounded worker (context backstop), parent commit; commit: pending.
+- T3 [done] S1,S4,S7 — Redacted bounded saves through Pending/Confirm; route: bounded worker (context backstop), parent commit; commit: pending.
+- T4 [in_progress] S1,S5,S6,S7 — Nonblocking connection indicator and provenance guidance; route: bounded worker (context backstop), parent commit; commit: pending.
 - T5 [pending] S1-S8 — Independent security verification, final library tests/binary checks and exact delivery ledger; route: verifier + parent; commit: pending.
 
 ## Log
@@ -87,3 +87,6 @@ Slice 2: 7a5d27e..bc399d9 (395 changed lines including tracking). T3 will use tw
 
 ### L8 — T3 transport evidence (partial task)
 Validated immutable SaveRequest and isolated-session/observation POST transport implemented; no tool caller yet. RED six new failures; initial GREEN 7 passed/1 failed on repeated redaction markers; correction 1/2 normalized markers. Final eight save tests pass; adapter filter 33 passed/1 live ignored. 314 source/test/doc changed lines. Risk: item 2. Pending/Confirm remains required before T3 is complete.
+
+### L9 — T3 confirmation evidence
+Transport slice bc399d9..a713f1d: 322 changed lines including ledger. Confirmation slice RED four expected failures (one prior test-import compile failure, zero tests); GREEN six save-flow tests pass. AETHER preservation initially 174 passed/1 failed from changed voice wording; restored existing non-save wording and final 176 passed. One correction cycle consumed. Frozen redacted snapshot and client, typed single-use approval, cancellation/expiry/no/stop gates, no automatic calls, empty audit payload. Risk: item 2 (write authorization) and item 3 (shared speech/confirmation preservation); independent verification remains T5.

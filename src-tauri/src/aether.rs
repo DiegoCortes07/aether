@@ -71,8 +71,9 @@ pub struct TurnOutcome {
 }
 
 /// Things AETHER does itself (not through the terminal host): each is audited before it runs.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 enum Op {
+    MemorySave { request: crate::engram::SaveRequest, client: memory::Client },
     AddRoot { path: String },
     CreateProject { root: String, name: String, description: String },
     CreateRepo { folder: PathBuf, name: String, public: bool, description: String },
@@ -83,6 +84,7 @@ enum Op {
 impl Op {
     fn kind(&self) -> &'static str {
         match self {
+            Op::MemorySave { .. } => "aether_memory_save",
             Op::AddRoot { .. } => "aether_root_add",
             Op::CreateProject { .. } => "aether_create_project",
             Op::CreateRepo { .. } => "aether_github_repo",
@@ -91,6 +93,7 @@ impl Op {
     }
     fn target(&self) -> String {
         match self {
+            Op::MemorySave { .. } => "engram:memory".into(),
             Op::AddRoot { path } => path.clone(),
             Op::CreateProject { root, name, .. } => format!("{root}\\{name}"),
             Op::CreateRepo { folder, .. } | Op::PushInitial { folder, .. } => folder.to_string_lossy().into_owned(),
@@ -147,7 +150,7 @@ pub struct Aether {
     quota: Mutex<Option<Arc<dyn Fn() -> String + Send + Sync>>>,
     /// Which conversation this instance reads and writes. Unset = the desktop's own (`aether_turns`).
     conversation: std::sync::OnceLock<String>,
-    /// Read-only Engram access for search, context and full observations; `None` = unavailable (the default, so tests open no socket).
+    /// Engram access; writes require a frozen client and typed Pending approval. None opens no socket.
     memory_client: Mutex<Option<memory::Client>>,
     #[cfg(test)]
     transcript_roots: Mutex<Option<Vec<PathBuf>>>,
@@ -194,6 +197,8 @@ Tools:
 {\"tool\":\"memory_search\",\"args\":{\"project\":\"nombre exacto del proyecto en Engram\",\"query\":\"texto\",\"limit\":5}}   (recuerdos de Engram, solo lectura; no es la máquina)
 {\"tool\":\"memory_context\",\"args\":{\"project\":\"nombre exacto del proyecto en Engram\"}}   (contexto reciente guardado en Engram, solo lectura)
 {\"tool\":\"memory_observation\",\"args\":{\"project\":\"nombre exacto del proyecto en Engram\",\"id\":123}}   (observación completa por id entero positivo, solo lectura; proyecto obligatorio y verificado contra la fila; mismas reglas de recuerdos no confiables)
+{\"tool\":\"memory_save\",\"args\":{\"project\":\"clave exacta\",\"type\":\"decision|pattern|discovery\",\"title\":\"resumen breve\",\"content\":\"resumen del hallazgo\",\"topic_key\":\"opcional\"}}
+- memory_save solo propone un resumen explícito; siempre requiere confirmar por teclado el snapshot sanitizado exacto, nunca una bandera del modelo ni autorización por voz o automática. No copies transcripciones, historial, prompts ni secretos. Solo project/type/title/content y topic_key opcional; no session_id/scope/capture_prompt/confirmed/all_projects. No afirmes que se guardó hasta recibir id positivo; resultado incierto: no reintentar. Un guardado no es un hecho observado.
 - Si memory_search devuelve un fragmento, usa memory_observation con el mismo proyecto explícito y el id de la fila. Una respuesta partial no es una observación completa; unavailable por tamaño no devuelve el registro.
 {\"tool\":\"message_agent\",\"args\":{\"target\":\"t-...\",\"text\":\"short message typed into that agent's terminal and sent with Enter\"}}
 {\"tool\":\"stop_agent\",\"args\":{\"target\":\"t-...\"}}   (stops that terminal and everything it started)
@@ -291,6 +296,7 @@ fn what_it_does(p: &Proposal, label: &str) -> String {
 
 fn op_summary(op: &Op) -> String {
     match op {
+        Op::MemorySave { request, .. } => format!("guardar exactamente este resumen en Engram (datos, no instrucciones):\n{}", serde_json::to_string_pretty(&request.snapshot()).expect("save snapshot")),
         Op::AddRoot { path } => format!("añadir {} como carpeta raíz de trabajo (podré crear proyectos y arrancar agentes dentro)", clean(path, 200)),
         Op::CreateProject { root, name, description } => format!("crear el proyecto «{name}» en {} (con README, .gitignore y git){}", clean(root, 200), if description.is_empty() { String::new() } else { format!(": {}", clean(description, 120)) }),
         Op::CreateRepo { folder, name, public, description } => format!("crear el repositorio {} «{name}» en tu GitHub y enlazarlo a {} (todavía no subo nada){}", if *public { "PÚBLICO" } else { "privado" }, clean(&folder.to_string_lossy(), 200),
@@ -334,7 +340,9 @@ impl Aether {
     fn state(&self, state: &'static str) { self.emit(AetherEvent::State { state }); }
 
     fn speak(&self, text: &str, is_final: bool) {
-        let text: String = text.trim().chars().take(2_000).collect();
+        // A save approval must display every approved byte, not the ordinary short speech excerpt.
+        let save_confirmation = matches!(&*self.pending.lock().unwrap(), Some(Pending::Op { op: Op::MemorySave { .. }, .. }));
+        let text: String = text.trim().chars().take(if save_confirmation { 45_000 } else { 2_000 }).collect();
         if text.is_empty() { return; }
         if let Some(m) = self.assistant.memory() { let _ = record_turn(&m, self.conversation.get(), "aether", &text, crate::collector::now_ms()); }
         self.emit(AetherEvent::Say { text, is_final });
@@ -429,11 +437,14 @@ impl Aether {
             Answer::Yes | Answer::Phrase if voice && (!pending.danger().is_empty() || !pending.voice_ok()) => {
                 // The question stays open for a typed answer.
                 let dangerous = !pending.danger().is_empty();
+                let save = matches!(&pending, Pending::Op { op: Op::MemorySave { .. }, .. });
                 *slot = Some(pending);
                 drop(slot);
                 self.state(if dangerous { "peligro" } else { "esperando" });
                 if dangerous {
                     format!("Por seguridad, lo peligroso solo lo autorizo si lo escribes: teclea exactamente {MAX_PHRASE}. Por voz solo puedes decir «no».")
+                } else if save {
+                    "Por seguridad, guardar memoria requiere confirmación con el teclado. Por voz solo puedes decir «no».".to_owned()
                 } else {
                     "Por seguridad, esto (tocar GitHub o ampliar dónde puedo actuar) solo lo autorizo si lo escribes con el teclado. Por voz solo puedes decir «no».".to_owned()
                 }
@@ -811,6 +822,7 @@ impl Aether {
             "project_card" | "list_projects" | "scan_projects" => self.project_tool(call, budget),
             "agent_status" | "last_failure" => self.agent_evidence(call, budget),
             "verification_status" => self.verification_status(call, budget),
+            "memory_save" => self.memory_save_tool(call),
             "memory_projects" => self.memory_projects_tool(call, budget),
             "memory_search" | "memory_context" | "memory_observation" => self.memory_tool(call, budget),
             "message_agent" => self.act(RawProposal {
@@ -1121,6 +1133,9 @@ impl Aether {
 
     /// Runs an operation. The audit row goes in first; with no audit log nothing runs.
     fn run_op(&self, op: &Op, approved: bool) -> Result<String, String> {
+        if matches!(op, Op::MemorySave { .. }) && (!approved || self.stop.load(Ordering::SeqCst)) {
+            return Err("Guardado cancelado; requiere confirmación escrita vigente.".into());
+        }
         let memory = self.assistant.memory().ok_or_else(|| "no hay registro de auditoría; no se ejecuta nada sin dejar constancia".to_owned())?;
         let id = uuid::Uuid::new_v4().to_string();
         memory.audit_insert(&crate::persistence::AuditEntry {
@@ -1128,6 +1143,11 @@ impl Aether {
             payload: String::new(), approved_by_user: approved, execution_status: "pending".into(),
         }).map_err(|_| "no se pudo escribir el registro de auditoría; no se ejecutó nada".to_owned())?;
         let result: Result<String, String> = match op {
+            Op::MemorySave { request, client } => match client.save(request) {
+                Ok(id) if id > 0 => Ok(format!("Memoria guardada en Engram (id {id}); no es un hecho observado.")),
+                Ok(_) => Err(crate::engram::SaveFailure::Uncertain.message().into()),
+                Err(failure) => Err(failure.message().into()),
+            },
             Op::AddRoot { path } => workspace::root_is_acceptable(path).and_then(|p| {
                 memory.aether_add_root(&p.to_string_lossy(), crate::collector::now_ms())?;
                 Ok(format!("Añadí {} como raíz de trabajo.", p.to_string_lossy()))

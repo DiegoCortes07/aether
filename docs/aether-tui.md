@@ -2044,19 +2044,33 @@ never describe a partial result as complete. Search/context defaults and limits 
 - **Seam.** `engram::MemoryClient` (implemented by `Engram` and by test fakes); `Aether::set_memory_client`. `Backend::new` installs
   `Engram::new()` outside unit tests, so the desktop and the TUI share it; in tests the default is no client, so no test opens a
   socket to port 7437. Clients without observation support default to `Failure::Unavailable`, never a fallback read.
-  Saving remains unavailable to chat tools; the inert transport below is groundwork only.
+  Clients without save support default to `SaveFailure::Unsupported`, never a fallback write.
 
-### Explicit-save transport groundwork (T3; S4/S7, not complete)
+### Confirmed memory saves (T3; S4/S7)
 
-No write tool is registered and no save is called automatically. Pending/Confirm integration is the next slice.
-The confirmation worker must reject unknown arguments, require explicit approval, and never use turn history or
-`current_prompt` as content. Only decision, pattern or discovery summaries belong here; role-labelled transcripts
-and transcript categories are rejected, but format checks cannot establish that arbitrary prose is a summary.
+`memory_save` proposes a bounded summary; it never writes during tool execution, even with autonomy enabled
+or an initial request to save. A typed chat yes is always required after showing the exact sanitized snapshot.
+The complete snapshot appears in both Confirm and chat, without the ordinary speech truncation.
+
+| Required args | Optional arg | Allowed types |
+| --- | --- | --- |
+| `project`, `type`, `title`, `content` (strings) | `topic_key` (string) | `decision`, `pattern`, `discovery` |
+
+Unknown arguments (including `session_id`, `scope`, `capture_prompt`, `confirmed`, `all_projects` and transcript
+arguments) are rejected before client calls or audit writes. Missing clients are reported before asking.
+An unrelated pending operation is never replaced by a save proposal. The immutable request **and client** stay
+frozen until approval. Voice cannot approve; no, cancellation, stop-all, expiry or a different answer discard the
+proposal without writing. Confirmation is single-use. The existing operation audit is inserted before sending;
+it contains a fixed target and empty payload, not the summary or raw arguments. Without an audit store, no write runs.
+
+Never use turn history, transcripts or `current_prompt` as content. Only decision, pattern or discovery summaries
+belong here; role-labelled transcripts and transcript categories are rejected, but format checks cannot establish
+that arbitrary prose is a summary. Saved memories remain recollections, not observed facts; provenance rules above apply.
 
 1. Construct `engram::SaveRequest::new(project, kind, title, content, topic_key)` using an exact safe project key.
 2. Show `request.snapshot()` for confirmation: this is already sanitized and `assistant::redact`-processed.
-   Fields are private and immutable; there is no JSON deserializer. Keep this same request in Pending.
-3. Only after approval, call `MemoryClient::save(&request)`; unsupported clients deny by default.
+   Fields are private and immutable; there is no JSON deserializer. Pending retains this same request and client.
+3. Only the user-answer path calls `MemoryClient::save(&request)` through the audited operation; unsupported clients deny by default.
    `Engram::save_confirmed` revalidates/sanitizes/redacts again at the HTTP boundary and returns a positive `u64` id.
 
 Limits apply before sanitization: title/topic key 200 characters, content 8,000; raw field bytes and each serialized

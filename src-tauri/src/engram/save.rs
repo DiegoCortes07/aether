@@ -57,7 +57,7 @@ fn transcript(text: &str) -> bool {
         })
 }
 impl Engram {
-    /// Call only after approval of this exact snapshot. No caller exists until Pending/Confirm integration.
+    /// Called by the audited Pending user-answer path after approval of this exact snapshot.
     pub fn save_confirmed(&self, request: &SaveRequest) -> Result<u64, SaveFailure> {
         let request = SaveRequest::new(&request.project, &request.kind, &request.title, &request.content, request.topic_key.as_deref())?;
         if self.offline { return Err(SaveFailure::Offline); }
