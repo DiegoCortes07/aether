@@ -2116,3 +2116,38 @@ exactly the same behaviour. There is no alternative system prompt: the only chan
 - **Seam.** `engram::MemoryClient` (implemented by `Engram` and by test fakes); `Aether::set_memory_client`. `Backend::new` installs
   `Engram::new()` outside unit tests, so the desktop and the TUI share it; in tests the default is no client, so no test opens a
   socket to port 7437. Saving to Engram stays out of scope (S5).
+
+### Agents and sub-agents: `agent_tree` (T6b; aether-full-visibility S5, S14, S15)
+
+`agent_tree` answers "what is each orchestrator doing, what did it touch and run, which sub-agents did it launch, why and in what
+state". It is read-only and sits in the same `Aether::run_tool` `match` as the other tools (desktop and TUI behave the same). It is a
+separate tool because `agent_status` / `last_failure` are contractually store-only; `agent_tree` reads the events the process already
+holds (`assistant.events()`), plus the derived digest rows for exit codes and files. No transcript, file or terminal is opened and no
+text is captured that was not captured before. Args: `sessionId` (optional, exact id), `limit` (1..=12, default 6); anything else is
+refused with a fixed sentence and the value is not echoed. A child's id returns its orchestrator's subtree with a `sessionNote`; an id nobody observed returns an empty list with a `sessionNote` saying so, never a bare empty answer. Ids are cleaned before being listed; a missing timestamp is `null`, never 1970.
+
+Per orchestrator: `state`, `now` (open tool, or the age of the last activity), `filesModified`, last `commands` (each with `exitCode`
+only when the digest observed one; otherwise the tool's own ok/failed status labelled "sin código de salida observado"; otherwise
+`resultado no observado`), `subagents` and `subagentsNote`. Per sub-agent: `id`, `label` (agent type / role), `model`, `state`,
+`now`, `objective`, `objectiveStatus`, `startedAt`, `endedAt` (only when ended), files and commands.
+
+- **State.** `working` (not ended, activity inside the live window), `ended_ok` / `ended_failed` (an end event that carried a status, or
+  an error as its last event; the orchestrator's own activity includes its sub-agents' events, so one that only waits on them is not idle), `ended_result_unobserved` (it ended but nobody reported how), `observation_lost` (not ended and quiet
+  past the live window: a closed terminal is not a completed task).
+- **Objective and the capture flag.** `objective` is the child's own first prompt (or, for Antigravity, the spawn request prompt) only
+  when capture stored its text, redacted by `assistant::clean`, one line, 300 chars. A brief that was seen without text reads
+  `objectiveStatus: "encargo registrado; contenido no capturado"`. For Claude the `Task`/`Agent` call is linked to its sub-agent only
+  when that call's response names the actor id; otherwise `sin vínculo observado` (never guessed by order or time).
+- **Untrusted data.** The answer is one JSON line inside `<tool_results>`, whose closing tag `block()` escapes; every text is
+  flattened, redacted and capped, so a forged brief cannot end the fence or start a tool call. The `AUTORIZO PELIGRO` flow and the
+  observed / memory / inference separation are untouched.
+- **Size.** The answer shrinks to the per-result budget: fewer orchestrators, then a compact form (ids and states only), then an empty
+  `orchestrators` with `truncated: true`.
+
+| Family | Orchestrator, now, files, commands | Sub-agents | Objective | Not possible with the data available |
+| --- | --- | --- | --- | --- |
+| Claude | Hook events: tool, command detail, tool status; exit code and files from the digest | Actors inside the session (`SubagentStart/Stop`, `agent_id`) | `Task` input, linked only when the response JSON's `agentId` equals the actor id (a response that merely mentions an id links nothing) and capture is on | Link when the response has no `agentId` (reported as `sin vínculo observado`); end outcome (the stop hook carries no status, so `ended_result_unobserved`) |
+| Codex | Same, from the rollout parser | None observable: `no tiene subagentes observables` | n/a | Codex rollouts parsed by Radar carry no parent/child link |
+| Antigravity | Same, from `transcript.jsonl` | Child conversations with `parent_session_id`, role as label, model | Child's first prompt; the parent's `invoke_subagent` prompt (300 chars) rides on the child's metadata `SessionStart`, now forwarded with the child's first lines (the sink strips it when capture is off) | Per-tool completion (GENERIC records are not correlated), so most results are `resultado no observado` |
+| OpenCode | Same, from the session API | Child sessions (`parentID`) | Child's first prompt | Exit codes outside the digest |
+| Gentle Shell / Pi | Same, from the Pi session files plus live frames | Child sessions with `parentSessionId`, from the tailed files and from `pi-live` frames (`pi_live::to_event`: session start, shutdown, tool start/end; the desktop UI still gets every frame unchanged, and the headless observer now accepts the route) | Child's first prompt (from the tailed file) | A live frame has no outcome, so a closed child is `ended_result_unobserved`; the agent family is not in a frame (events say `claude`, the tailed file refines it); a tool call reported by both paths is delivered once (`dedupe_pi_tools`, keyed by session, call id and start/end) |

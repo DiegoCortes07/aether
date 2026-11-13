@@ -304,7 +304,8 @@ fn with_no_digest_yet_the_tool_says_so_instead_of_inventing_activity() {
     chat.backend.aether.say("¿qué hizo claude?").unwrap();
     assert_eq!(tools(&chat), [("agent_status".to_owned(), true)]);
     let prompts = f.prompts.lock().unwrap();
-    assert!(!prompts[1].contains("cargo"), "{}", prompts[1]);
+    assert!(!prompts[1].contains("cargo test") && !prompts[1].contains("cargo build") && !prompts[1].contains("\"exitCode\":0"), "no invented command or exit code row:
+{}", prompts[1]);
     assert!(prompts[1].contains("\"rows\":[]") || prompts[1].contains("rows"), "an empty page, stated:\n{}", prompts[1]);
 }
 

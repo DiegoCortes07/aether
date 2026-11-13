@@ -317,12 +317,17 @@ impl AgyWatcher {
                     f.replayed = true;
                     replay_self = Some((path.clone(), f.conversation.clone(), f.history_until, spawned.get(&f.conversation).cloned()));
                 }
+                let mut held_meta: Option<crate::model::AgentEvent> = None;
                 let now = now_ms();
                 let had_emitted = f.replayed && f.cursor.offset() > 0;
                 if let Some(m) = spawned.get(&f.conversation) {
                     if let Some(ev) = f.parser.attach_meta(m, now) {
                         if had_emitted {
                             pending.push(ev);
+                        } else {
+                            // A child that was never emitted yet: its metadata (role, model, parent brief) goes out only together
+                            // with the first lines it really produces, never alone for a purely historical child.
+                            held_meta = Some(ev);
                         }
                     }
                 }
@@ -333,11 +338,14 @@ impl AgyWatcher {
                     for (k, v) in f.parser.spawned() {
                         spawned.insert(k.clone(), v.clone());
                     }
-                    if let Some(m) = spawned.get(&f.conversation) {
-                        let _ = f.parser.attach_meta(m, now);
-                    }
                     pending.extend(evs);
+                    // The metadata update (role, model and the parent's brief) follows the child's first lines instead of being dropped;
+                    // `attach_meta` answers only when something changed, and the sink strips the brief when capture is off.
+                    if let Some(m) = spawned.get(&f.conversation) {
+                        if let Some(ev) = f.parser.attach_meta(m, now) { pending.push(ev); }
+                    }
                 }
+                if let (Some(ev), false) = (held_meta, pending.is_empty()) { pending.push(ev); }
                 if !pending.is_empty() {
                     parent_id = f.parser.parent_session_id().map(str::to_owned);
                 }
@@ -676,6 +684,50 @@ mod tests {
         }));
     }
 
+
+    fn parent_brief_probe(capture: bool) -> Vec<AgentEvent> {
+        let root = std::env::temp_dir().join(format!("agy-{}", uuid::Uuid::new_v4()));
+        let parent_path = root.join("parent-1/.system_generated/logs/transcript.jsonl");
+        std::fs::create_dir_all(parent_path.parent().unwrap()).unwrap();
+        let parent_user = r#"{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","content":"investigate"}"#;
+        let parent_invoke = serde_json::json!({
+            "step_index": 1, "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE", "content": "Delegating",
+            "tool_calls": [{"name": "invoke_subagent", "args": {"Prompt": "\"PARENTBRIEF find the flaky tests\"", "Role": "\"Researcher\""}}]
+        }).to_string();
+        let parent_created = serde_json::json!({
+            "step_index": 2, "source": "MODEL", "type": "GENERIC", "status": "DONE",
+            "content": "Created the following subagent:\n{\n  \"conversationId\":  \"child-1\"\n}\n"
+        }).to_string();
+        std::fs::write(&parent_path, format!("{parent_user}\n{parent_invoke}\n{parent_created}\n")).unwrap();
+        let events = Arc::new(Mutex::new(Vec::<AgentEvent>::new()));
+        let copy = events.clone();
+        let sink: Sink = Arc::new(move |e| copy.lock().unwrap().push(e));
+        let w = AgyWatcher::new(sink, Arc::new(AtomicBool::new(capture)), vec![root.clone()]);
+        w.scan();
+        w.follow_once();
+        std::thread::sleep(Duration::from_millis(30));
+        let child_path = root.join("child-1/.system_generated/logs/transcript.jsonl");
+        std::fs::create_dir_all(child_path.parent().unwrap()).unwrap();
+        let step0 = serde_json::json!({
+            "step_index": 0, "source": "SYSTEM", "type": "SYSTEM_MESSAGE", "status": "DONE",
+            "content": "<SYSTEM_MESSAGE>\n[Message] timestamp=2026-11-03T02:49:37Z sender=parent-1 priority=MESSAGE_PRIORITY_HIGH content=short\n</SYSTEM_MESSAGE>"
+        }).to_string();
+        std::fs::write(&child_path, format!("{step0}\n")).unwrap();
+        w.scan();
+        w.follow_once();
+        let seen = events.lock().unwrap().clone();
+        let _ = std::fs::remove_dir_all(&root);
+        seen
+    }
+
+    #[test]
+    fn agy_watcher_forwards_the_parent_brief_on_the_child_only_with_capture_on() {
+        let on = parent_brief_probe(true);
+        assert!(on.iter().any(|e| e.session_id == "agy:child-1" && e.text.as_deref().is_some_and(|t| t.contains("PARENTBRIEF"))), "capture on: the child carries the parent brief: {:?}", on.iter().map(|e| (e.session_id.clone(), e.kind, e.text.clone())).collect::<Vec<_>>());
+        let off = parent_brief_probe(false);
+        assert!(!off.is_empty());
+        assert!(off.iter().all(|e| !serde_json::to_string(e).unwrap().contains("PARENTBRIEF")), "capture off: no emitted event holds the parent brief");
+    }
     #[test]
     fn agy_watcher_enriches_workspace_and_default_model_from_agy_dir_and_replays_hosted() {
         let agy_dir = std::env::temp_dir().join(format!("agy-dir-{}", uuid::Uuid::new_v4()));
