@@ -136,6 +136,7 @@ impl Headless {
             status: HostStatus { capture_enabled: self.capture_text.load(Ordering::SeqCst) },
             claude: self.claude_status.lock().unwrap_or_else(PoisonError::into_inner).clone(),
             write_failures: self.memory.as_ref().map(|memory| memory.write_failures()),
+            feed: self.capture.native.feed.as_ref().map(|feed| feed.coverage_snapshot()),
         }
     }
 

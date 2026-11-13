@@ -2,6 +2,8 @@
 //! store mutation. Events are returned exactly as retained (text already stripped when
 //! capture was off); nothing is added, reconstructed or truncated.
 use super::build_id::BUILD_ID;
+use super::feed_wire::{self, FeedStream};
+use crate::agent_feed::worker::CoverageSnapshot;
 use super::protocol::MAX_FRAME_BYTES;
 use crate::store::{EventCursor, EventPage, EventStore, MAX_EVENT_PAGE_SIZE};
 use crate::usage::{ClaudeUsageStatus, PlanUsage, UsageStore};
@@ -46,6 +48,11 @@ pub(crate) enum Response {
         /// The serving binary's `BUILD_ID`; absent from an observer that predates build identity.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         build: Option<String>,
+        /// The last coverage of the observer's feed worker, bounded (`feed_wire::MAX_STREAMS`). Absent from an
+        /// observer without a feed worker or one that predates the field: a client then reads «sin datos»,
+        /// never zero. `Some(vec![])` means the worker exists and has not finished a pass.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        feed: Option<Vec<FeedStream>>,
     },
     /// `omitted` counts events skipped because one event alone exceeded the budget (else 0).
     Events { page: EventPage, omitted: u32 },
@@ -75,10 +82,12 @@ pub(crate) struct HostFacts {
     pub status: HostStatus,
     pub claude: Option<ClaudeUsageStatus>,
     pub write_failures: Option<u64>,
+    /// The feed worker's shared snapshot (a handle only; copied under its lock when `Status` is answered).
+    pub feed: Option<CoverageSnapshot>,
 }
 
 impl From<HostStatus> for HostFacts {
-    fn from(status: HostStatus) -> Self { Self { status, claude: None, write_failures: None } }
+    fn from(status: HostStatus) -> Self { Self { status, claude: None, write_failures: None, feed: None } }
 }
 
 pub(crate) struct Inputs<'a> {
@@ -94,19 +103,27 @@ fn fits(response: &Response) -> Result<bool, ()> {
 }
 
 #[cfg(test)]
-pub(crate) fn dispatch(request: &Request, inputs: &Inputs) -> Response { dispatch_with(request, inputs, None, None) }
+pub(crate) fn dispatch(request: &Request, inputs: &Inputs) -> Response { dispatch_with(request, inputs, None, None, None) }
 
-/// `dispatch` plus the host's Claude status (only `Usage` carries it) and write-failure count (only `Status` does).
-pub(crate) fn dispatch_with(request: &Request, inputs: &Inputs, claude: Option<ClaudeUsageStatus>, write_failures: Option<u64>) -> Response {
+/// `dispatch` plus the host's Claude status (only `Usage` carries it), write-failure count and feed coverage (only `Status` does).
+/// The feed lock is held only for the copy; a `Status` over budget with it is sent without it.
+pub(crate) fn dispatch_with(request: &Request, inputs: &Inputs, claude: Option<ClaudeUsageStatus>, write_failures: Option<u64>, feed: Option<&CoverageSnapshot>) -> Response {
     match request {
         Request::Status {} => match inputs.events.read_page(None, 1) {
-            Ok(page) => Response::Status {
-                epoch: page.highwater.epoch,
-                highwater: page.highwater.sequence,
-                capture_enabled: inputs.status.capture_enabled,
-                write_failures,
-                build: Some(BUILD_ID.to_owned()),
-            },
+            Ok(page) => {
+                let mut response = Response::Status {
+                    epoch: page.highwater.epoch,
+                    highwater: page.highwater.sequence,
+                    capture_enabled: inputs.status.capture_enabled,
+                    write_failures,
+                    build: Some(BUILD_ID.to_owned()),
+                    feed: feed.map(feed_wire::read),
+                };
+                if !matches!(fits(&response), Ok(true)) {
+                    if let Response::Status { feed, .. } = &mut response { *feed = None; }
+                }
+                response
+            }
             Err(_) => error(ErrorCode::Internal),
         },
         Request::Stop {} => Response::Stopping {},

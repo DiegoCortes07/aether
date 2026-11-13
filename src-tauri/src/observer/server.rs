@@ -90,8 +90,8 @@ fn converse<H: Into<HostFacts>>(
     // `stop` is checked before every read, so a caller-set stop ends even an active connection.
     while !stop.load(Ordering::SeqCst) {
         let Ok(request) = session.read::<Request>() else { break };
-        let HostFacts { status, claude, write_failures } = host_status().into();
-        let response = dispatch_with(&request, &Inputs { events, usage, status }, claude, write_failures);
+        let HostFacts { status, claude, write_failures, feed } = host_status().into();
+        let response = dispatch_with(&request, &Inputs { events, usage, status }, claude, write_failures, feed.as_ref());
         let wrote = session.write(&response).is_ok();
         // An authenticated stop is honoured even if the acknowledgement could not be delivered.
         if request == (Request::Stop {}) { return true; }

@@ -42,7 +42,8 @@ use crate::observer::build_id::BUILD_ID;
 use crate::observer::control;
 use crate::persistence::Memory;
 use crate::observer::data_root::DataRoot;
-use crate::observer::mirror::{query, Client, Query, Report, TransportError, UsageMirror};
+use crate::agent_feed::worker::CoverageSnapshot;
+use crate::observer::mirror::{query, Client, FeedSink, Query, Report, TransportError, UsageMirror};
 use crate::observer::ownership::Ownership;
 use crate::observer::startup::{self, LaunchFailure, LaunchResult};
 use crate::observer::status_view::{Launch, LaunchReason, Mode, ObserverFacts, ObserverView};
@@ -91,6 +92,9 @@ pub(super) struct Session {
     usage: Arc<UsageStore>,
     claude: Arc<Mutex<ClaudeUsageStatus>>,
     facts: Arc<Mutex<Option<ObserverFacts>>>,
+    /// The observer's last feed coverage (S4): replaced whole on each `Status` answer that carries one, never written by
+    /// the terminal itself, so a reader copies it under a brief lock and AETHER sees what the desktop sees.
+    feed: CoverageSnapshot,
     report: Arc<Mutex<Option<Report>>>,
     launch: Option<Launch>,
     mirror: Option<Client>,
@@ -225,9 +229,13 @@ pub(super) fn start(root: &DataRoot, launcher: impl FnOnce(&DataRoot) -> LaunchR
     let on_status: ClaudeStatusSink = Arc::new(move |status| *claude_slot.lock().unwrap_or_else(PoisonError::into_inner) = status);
     let facts_slot = facts.clone();
     let on_facts = Arc::new(move |observed| *facts_slot.lock().unwrap_or_else(PoisonError::into_inner) = Some(observed));
-    let usage_mirror = startup::start_usage_mirror(root, usage_sink, usage.clone(), on_status, on_facts);
+    let feed: CoverageSnapshot = Arc::default();
+    let feed_slot = feed.clone();
+    // The copy is made by the mirror before this runs; the lock is held only for the swap, never across IPC.
+    let on_feed: FeedSink = Arc::new(move |coverage| *feed_slot.lock().unwrap_or_else(PoisonError::into_inner) = coverage);
+    let usage_mirror = startup::start_usage_mirror_with_feed(root, usage_sink, usage.clone(), on_status, on_facts, on_feed);
 
-    Session { events, usage, claude, facts, report, launch, mirror: Some(mirror), usage_mirror: Some(usage_mirror), balance: None, clean: true }
+    Session { events, usage, claude, facts, feed, report, launch, mirror: Some(mirror), usage_mirror: Some(usage_mirror), balance: None, clean: true }
 }
 
 fn read<T: Clone>(slot: &Mutex<T>) -> T {
@@ -244,6 +252,9 @@ impl Session {
             claude: Arc::new(move || read(&claude)),
         }
     }
+
+    /// The handle AETHER reads its feed coverage through (`Inputs.feed`); empty until the observer sends one.
+    pub(super) fn chat_feed(&self) -> CoverageSnapshot { self.feed.clone() }
 
     /// The observer view alone: reads only the report, facts and launch, never the event or usage
     /// stores (those are cloned by `snapshot`). This is what the 250 ms HUD tick uses.

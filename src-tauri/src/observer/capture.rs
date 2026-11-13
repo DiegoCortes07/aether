@@ -63,9 +63,11 @@ pub(crate) fn start_with_feed(
     let Inputs { addr, roots, offline, sink, usage, capture_text, origin, memory, ticker,
         #[cfg(test)] on_start,
     } = input;
+    let sink = dedupe_pi_tools(sink);
+    let live = live_sink(sink.clone(), capture_text.clone(), callbacks.live);
     let tailer = tailer::Tailer::new(sink.clone(), capture_text.clone(), roots.claude);
     let collector = collector::start_owned_with_origin(
-        &addr, sink.clone(), tailer.clone(), usage.clone(), callbacks.status, callbacks.live, origin,
+        &addr, sink.clone(), tailer.clone(), usage.clone(), callbacks.status, live, origin,
     )?;
     #[cfg(test)]
     on_start();
@@ -154,3 +156,90 @@ impl Drop for UsageWorkers {
 
 #[cfg(test)]
 mod tests;
+
+/// Live Pi frames also feed AETHER: every frame still goes to the desktop UI sink unchanged, and the ones that mean a child
+/// started, ended or ran a tool become events in the store. Present even without a UI sink, so a headless observer accepts
+/// the route too. The capture flag is read per frame.
+pub(crate) fn live_sink(sink: collector::Sink, capture: Arc<AtomicBool>, ui: Option<collector::LiveSink>) -> Option<collector::LiveSink> {
+    Some(Arc::new(move |frame| {
+        if let Some(event) = crate::pi_live::to_event(&frame, capture.load(std::sync::atomic::Ordering::Relaxed), collector::now_ms()) { sink(event); }
+        if let Some(ui) = &ui { ui(frame); }
+    }))
+}
+
+/// A Gentle Shell tool call can be reported twice (the tailed session file and the live frame): the second report of the same
+/// (session, call, kind) is dropped. Only gentle-shell tool events are looked at; the memory is bounded and simply restarts.
+pub(crate) fn dedupe_pi_tools(sink: collector::Sink) -> collector::Sink {
+    use std::collections::HashSet;
+    let seen: std::sync::Mutex<HashSet<(String, String, bool)>> = std::sync::Mutex::new(HashSet::new());
+    Arc::new(move |event| {
+        let tool = matches!(event.kind, crate::model::Kind::ToolStart | crate::model::Kind::ToolEnd);
+        if tool && event.source.as_deref() == Some(crate::pi_session::SOURCE) {
+            if let Some(call) = event.call_id.clone() {
+                let mut seen = seen.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                if seen.len() >= 8192 { seen.clear(); }
+                if !seen.insert((event.session_id.clone(), call, event.kind == crate::model::Kind::ToolEnd)) { return; }
+            }
+        }
+        sink(event);
+    })
+}
+
+#[cfg(test)]
+mod live_tests {
+    use super::*;
+    use crate::model::{AgentEvent, Kind};
+    use crate::pi_live::{Frame, Kind as FrameKind, Phase};
+    use std::sync::{Mutex, atomic::Ordering};
+
+    fn tool_frame(seq: u64, phase: Phase) -> Frame {
+        Frame { schema: "aether.pi-live/v1".into(), observer_id: "o".into(), session_id: "kid".into(), parent_session_id: Some("orch".into()),
+            cwd: "/w".into(), stream_id: "s".into(), sequence: seq, kind: FrameKind::Tool, phase, text: "cargo test".into(),
+            tool_name: Some("bash".into()), tool_call_id: Some("c1".into()), truncated: false }
+    }
+    fn collect() -> (collector::Sink, Arc<Mutex<Vec<AgentEvent>>>) {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let copy = seen.clone();
+        (Arc::new(move |e| copy.lock().unwrap().push(e)), seen)
+    }
+
+    #[test]
+    fn the_live_route_exists_without_a_ui_sink_and_delivers_events_honouring_the_capture_flag() {
+        let (sink, seen) = collect();
+        let capture = Arc::new(AtomicBool::new(true));
+        let live = live_sink(sink, capture.clone(), None).expect("headless gets a live sink too");
+        live(tool_frame(1, Phase::Start));
+        capture.store(false, Ordering::Relaxed);
+        live(tool_frame(2, Phase::End));
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.iter().map(|e| e.kind).collect::<Vec<_>>(), vec![Kind::ToolStart, Kind::ToolEnd]);
+        assert!(seen[0].text.is_some() && seen[1].text.is_none() && seen[1].detail.is_none(), "the flag is read per frame");
+    }
+
+    #[test]
+    fn the_ui_sink_still_receives_every_frame_unchanged() {
+        let (sink, _) = collect();
+        let ui_seen = Arc::new(Mutex::new(Vec::<Frame>::new()));
+        let copy = ui_seen.clone();
+        let ui: collector::LiveSink = Arc::new(move |f| copy.lock().unwrap().push(f));
+        let live = live_sink(sink, Arc::new(AtomicBool::new(false)), Some(ui)).unwrap();
+        live(tool_frame(1, Phase::Update));
+        assert_eq!(ui_seen.lock().unwrap().len(), 1, "even a frame that is no event reaches the desktop UI");
+    }
+
+    #[test]
+    fn a_gentle_shell_tool_call_seen_by_both_paths_is_delivered_once() {
+        let (sink, seen) = collect();
+        let sink = dedupe_pi_tools(sink);
+        let call = |kind: Kind, source: Option<&str>| {
+            let mut e = AgentEvent::new(crate::model::Agent::Claude, "kid", 1, kind);
+            e.call_id = Some("c1".into());
+            e.source = source.map(str::to_owned);
+            e
+        };
+        for _ in 0..2 { sink(call(Kind::ToolStart, Some("gentle-shell"))); sink(call(Kind::ToolEnd, Some("gentle-shell"))); }
+        for _ in 0..2 { sink(call(Kind::ToolStart, None)); }
+        let kinds: Vec<Kind> = seen.lock().unwrap().iter().map(|e| e.kind).collect();
+        assert_eq!(kinds, vec![Kind::ToolStart, Kind::ToolEnd, Kind::ToolStart, Kind::ToolStart], "only gentle-shell tool calls are deduped");
+    }
+}

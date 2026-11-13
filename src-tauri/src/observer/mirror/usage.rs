@@ -26,13 +26,18 @@
 //! does not join it.
 use super::client::{POLL_TIMEOUT, SLICE};
 use super::transport::{query, Query};
+use crate::agent_feed::{schedule::StreamKey, Coverage};
 use crate::observer::api::Response;
+use crate::observer::feed_wire::from_wire;
 use crate::observer::status_view::{FactsSink, ObserverFacts};
 use crate::usage::{ClaudeStatusSink, ClaudeUsageStatus, PlanUsage, UsageSink, UsageStore};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
+
+/// Callback receiving the observer's feed coverage (replace, never merge).
+pub(crate) type FeedSink = Arc<dyn Fn(Vec<(StreamKey, Coverage)>) + Send + Sync>;
 
 /// Wait between usage queries. Usage moves in minutes, so this is far slower than the event poll.
 pub(crate) const USAGE_INTERVAL: Duration = Duration::from_secs(10);
@@ -50,10 +55,20 @@ impl UsageMirror {
         Self::start_every(label, sink, store, on_status, on_facts, USAGE_INTERVAL)
     }
 
+    /// `start` plus the observer's feed coverage: every `Status` answer that carries one is handed to `on_feed`
+    /// (already bounded and sanitized, never holding a lock of the caller); an answer without it calls nothing.
+    pub(crate) fn start_with_feed(label: String, sink: UsageSink, store: Arc<UsageStore>, on_status: ClaudeStatusSink, on_facts: FactsSink, on_feed: FeedSink) -> Self {
+        Self::spawn(label, sink, store, on_status, on_facts, Some(on_feed), USAGE_INTERVAL)
+    }
+
     fn start_every(label: String, sink: UsageSink, store: Arc<UsageStore>, on_status: ClaudeStatusSink, on_facts: FactsSink, interval: Duration) -> Self {
+        Self::spawn(label, sink, store, on_status, on_facts, None, interval)
+    }
+
+    fn spawn(label: String, sink: UsageSink, store: Arc<UsageStore>, on_status: ClaudeStatusSink, on_facts: FactsSink, on_feed: Option<FeedSink>, interval: Duration) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
         let flag = stop.clone();
-        let thread = thread::spawn(move || run(&label, &flag, &sink, &store, &on_status, &on_facts, interval));
+        let thread = thread::spawn(move || run(&label, &flag, &sink, &store, &on_status, &on_facts, on_feed.as_ref(), interval));
         Self { stop, thread: Some(thread) }
     }
 
@@ -75,7 +90,7 @@ impl Drop for UsageMirror {
     fn drop(&mut self) { self.stop(); }
 }
 
-fn run(label: &str, stop: &AtomicBool, sink: &UsageSink, store: &UsageStore, on_status: &ClaudeStatusSink, on_facts: &FactsSink, interval: Duration) {
+fn run(label: &str, stop: &AtomicBool, sink: &UsageSink, store: &UsageStore, on_status: &ClaudeStatusSink, on_facts: &FactsSink, on_feed: Option<&FeedSink>, interval: Duration) {
     let mut delivered: Option<ClaudeUsageStatus> = None;
     while !stop.load(Ordering::SeqCst) {
         let reply = query(label, Query::Usage, POLL_TIMEOUT);
@@ -93,7 +108,8 @@ fn run(label: &str, stop: &AtomicBool, sink: &UsageSink, store: &UsageStore, on_
         // Same cadence, one more short exchange, and only when the observer just answered: an absent or
         // busy observer is already reported by the event mirror, and the last facts stay as they were.
         if reachable && !stop.load(Ordering::SeqCst) {
-            if let Ok(Response::Status { capture_enabled, write_failures, build, .. }) = query(label, Query::Status, POLL_TIMEOUT) {
+            if let Ok(Response::Status { capture_enabled, write_failures, build, feed, .. }) = query(label, Query::Status, POLL_TIMEOUT) {
+                if let (Some(on_feed), Some(feed)) = (on_feed, feed) { on_feed(from_wire(&feed)); }
                 on_facts(ObserverFacts { capture_enabled, write_failures, build });
             }
         }
