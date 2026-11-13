@@ -147,7 +147,7 @@ pub struct Aether {
     quota: Mutex<Option<Arc<dyn Fn() -> String + Send + Sync>>>,
     /// Which conversation this instance reads and writes. Unset = the desktop's own (`aether_turns`).
     conversation: std::sync::OnceLock<String>,
-    /// Read-only Engram access for `memory_search` / `memory_context`; `None` = unavailable (the default, so tests open no socket).
+    /// Read-only Engram access for search, context and full observations; `None` = unavailable (the default, so tests open no socket).
     memory_client: Mutex<Option<memory::Client>>,
     #[cfg(test)]
     transcript_roots: Mutex<Option<Vec<PathBuf>>>,
@@ -191,6 +191,8 @@ Tools:
 {\"tool\":\"verification_status\",\"args\":{\"sessionId\":\"opcional\",\"project\":\"opcional\",\"limit\":5}}   (recibos de verificación guardados, más recientes primero; no es la máquina)
 {\"tool\":\"memory_search\",\"args\":{\"project\":\"nombre exacto del proyecto en Engram\",\"query\":\"texto\",\"limit\":5}}   (recuerdos de Engram, solo lectura; no es la máquina)
 {\"tool\":\"memory_context\",\"args\":{\"project\":\"nombre exacto del proyecto en Engram\"}}   (contexto reciente guardado en Engram, solo lectura)
+{\"tool\":\"memory_observation\",\"args\":{\"project\":\"nombre exacto del proyecto en Engram\",\"id\":123}}   (observación completa por id entero positivo, solo lectura; proyecto obligatorio y verificado contra la fila; mismas reglas de recuerdos no confiables)
+- Si memory_search devuelve un fragmento, usa memory_observation con el mismo proyecto explícito y el id de la fila. Una respuesta partial no es una observación completa; unavailable por tamaño no devuelve el registro.
 {\"tool\":\"message_agent\",\"args\":{\"target\":\"t-...\",\"text\":\"short message typed into that agent's terminal and sent with Enter\"}}
 {\"tool\":\"stop_agent\",\"args\":{\"target\":\"t-...\"}}   (stops that terminal and everything it started)
 {\"tool\":\"project_card\",\"args\":{\"path\":\"absolute local project path\"}}
@@ -807,7 +809,7 @@ impl Aether {
             "project_card" | "list_projects" | "scan_projects" => self.project_tool(call, budget),
             "agent_status" | "last_failure" => self.agent_evidence(call, budget),
             "verification_status" => self.verification_status(call, budget),
-            "memory_search" | "memory_context" => self.memory_tool(call, budget),
+            "memory_search" | "memory_context" | "memory_observation" => self.memory_tool(call, budget),
             "message_agent" => self.act(RawProposal {
                 title: "Mensaje a un agente".into(), target_session: call.text("target"), action: "term_write".into(),
                 payload: call.text("text"), explanation: "Pedido por el usuario en el chat".into(),

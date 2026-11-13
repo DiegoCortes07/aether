@@ -1,0 +1,77 @@
+# AETHER Engram project memory
+Base: `e5e1148`; branch: `feat/aether-engram-memory`.
+All work stays in `C:/Users/diego/agent-radar-worktrees/aether-engram-memory`; never push or create a PR.
+
+## Specs
+- S1: "Trabaja exclusivamente dentro de C:\Users\diego\agent-radar-worktrees\aether-engram-memory." "Respeta CARGO_BUILD_JOBS=3 al compilar/testear para no saturar la RAM. No hagas push ni PR." Base correction: "usa e5e1148"
+- S2: "Agrega memory_observation (args: { \"project\": \"...\", \"id\": 123 }) al catálogo de aether.rs (RULES y run_tool)" "respetando la sanitización, redacción de secretos (redact) y el bloqueo estricto de proyecto (project requerido y verificado contra la fila devuelta)."
+- S3: "Agrega una herramienta de solo lectura o mecanismo seguro (por ejemplo memory_projects usando /projects o el endpoint público de Engram v3.7.1, o mapeo explícito contra los proyectos conocidos sin filtrar datos de otros proyectos)" "manteniendo el aislamiento por proyecto (sin all_projects)." Example: "C:\Users\diego\agent-radar" / "agent-radar".
+- S4: "Permite que AETHER guarde decisiones, convenciones o hallazgos importantes en Engram únicamente cuando el usuario lo pida explícitamente o apruebe una confirmación en el chat" "(usando el flujo de Pending / Confirm de aether.rs, nunca de forma automática ni guardando transcripciones o secretos)." "Sanitiza y redacta (assistant::redact) el contenido antes de enviarlo por HTTP POST a Engram, con límites de tamaño estrictos."
+- S5: "Expón un indicador ligero y no bloqueante del estado de Engram (127.0.0.1:7437 disponible / no disponible) para el HUD/estado de AETHER sin frenar el arranque si Engram está apagado."
+- S6: "Mejora RULES en src-tauri/src/aether.rs (sin romper los tests existentes ni las reglas de procedencia)" "memory_context → memory_search →" "memory_observation" "World, agent_status, project_card" "distinguiendo siempre Observado vs Recordado vs Inferido y reportando contradicciones sin resolverlas en silencio."
+- S7: "Trabaja con ODD / test-first (RED → GREEN) usando mocks/stubs de MemoryClient o servidores HTTP locales efímeros en tests (que ningún test unitario abra sockets reales al puerto" "7437 por defecto)." "Verifica si engram HTTP está activo en 127.0.0.1:7437 solo para pruebas --ignored si aplica, sin modificar la base de datos real de Engram durante los tests."
+- S8: "Al terminar, ejecuta cargo test --lib (en el worktree) y cargo check --bins" "entrégame un resumen exacto de los commits en feat/aether-engram-memory, archivos modificados y" "resultados de las pruebas."
+
+## Tasks
+- T1 [done] S1,S2,S7 — Full project-bound observation tool; route: bounded worker (context backstop), parent commit; commit: pending.
+- T2 [in_progress] S1,S3,S7 — Safe project discovery and exact key resolution; route: bounded worker (context backstop), parent commit; commit: pending.
+- T3 [pending] S1,S4,S7 — Redacted bounded saves through Pending/Confirm; route: bounded worker (context backstop), parent commit; commit: pending.
+- T4 [pending] S1,S5,S6,S7 — Nonblocking connection indicator and provenance guidance; route: bounded worker (context backstop), parent commit; commit: pending.
+- T5 [pending] S1-S8 — Independent security verification, final library tests/binary checks and exact delivery ledger; route: verifier + parent; commit: pending.
+
+## Log
+### L1 — Original request (verbatim)
+Trabaja en el repositorio `agent-radar`, pero **NO toques ni modifiques el checkout principal `C:\Users\diego\agent-radar`** porque hay otro agente (Gentle Shell) trabajando
+    activamente ahí en la rama `feat/aether-full-visibility`.
+
+    ### 1. Preparación obligatoria (Worktree aislado)
+    1. Crea un git worktree separado desde `main` (o la base limpia actual) en una nueva rama:
+       ```powershell
+       git -C C:\Users\diego\agent-radar worktree add C:\Users\diego\agent-radar-worktrees\aether-engram-memory -b feat/aether-engram-memory
+
+  2. Trabaja exclusivamente dentro de C:\Users\diego\agent-radar-worktrees\aether-engram-memory.
+  3. Respeta CARGO_BUILD_JOBS=3 al compilar/testear para no saturar la RAM. No hagas push ni PR.
+
+  ### 2. Objetivo: Hacer que AETHER aproveche Engram como memoria real del proyecto
+
+  Actualmente src-tauri/src/engram.rs y src-tauri/src/aether/memory.rs solo exponen memory_search y memory_context de forma muy básica (y memory_search trunca los resultados a 1.200
+  caracteres). Necesito que implementes las piezas que faltan para que AETHER use Engram de forma completa y profesional:
+
+  1. Herramienta memory_observation (lectura completa por ID):
+      • engram.rs ya consulta /observations/{id} con validación estricta de project, pero aether/memory.rs y aether.rs aún no lo exponen como herramienta.
+      • Agrega memory_observation (args: { "project": "...", "id": 123 }) al catálogo de aether.rs (RULES y run_tool) para que cuando memory_search devuelva un resultado truncado,
+      AETHER pueda leer la observación completa, respetando la sanitización, redacción de secretos (redact) y el bloqueo estricto de proyecto (project requerido y verificado contra la
+      fila devuelta).
+  2. Resolución segura de proyectos Engram (memory_projects / mapeo carpeta ↔ proyecto):
+      • Hoy AETHER falla si el usuario menciona una ruta local (ej. C:\Users\diego\agent-radar) pero en Engram el proyecto se llama agent-radar, o si hay nombres distintos.
+      • Agrega una herramienta de solo lectura o mecanismo seguro (por ejemplo memory_projects usando /projects o el endpoint público de Engram v3.7.1, o mapeo explícito contra los
+      proyectos conocidos sin filtrar datos de otros proyectos) para que AETHER pueda descubrir la clave exacta de proyecto en Engram antes de llamar a memory_search / memory_context,
+      manteniendo el aislamiento por proyecto (sin all_projects).
+  3. Guardado explícito en Engram (memory_save) protegido por confirmación:
+      • Permite que AETHER guarde decisiones, convenciones o hallazgos importantes en Engram únicamente cuando el usuario lo pida explícitamente o apruebe una confirmación en el chat
+      (usando el flujo de Pending / Confirm de aether.rs, nunca de forma automática ni guardando transcripciones o secretos).
+      • Sanitiza y redacta (assistant::redact) el contenido antes de enviarlo por HTTP POST a Engram, con límites de tamaño estrictos.
+  4. Estado de conexión de Engram visible y diagnóstico claro:
+      • Expón un indicador ligero y no bloqueante del estado de Engram (127.0.0.1:7437 disponible / no disponible) para el HUD/estado de AETHER sin frenar el arranque si Engram está
+      apagado.
+      • Mejora RULES en src-tauri/src/aether.rs (sin romper los tests existentes ni las reglas de procedencia) para que AETHER sepa combinar memory_context → memory_search →
+      memory_observation con la evidencia en vivo (World, agent_status, project_card), distinguiendo siempre Observado vs Recordado vs Inferido y reportando contradicciones sin
+      resolverlas en silencio.
+
+
+  ### 3. Restricciones y verificación
+
+  • Trabaja con ODD / test-first (RED → GREEN) usando mocks/stubs de MemoryClient o servidores HTTP locales efímeros en tests (que ningún test unitario abra sockets reales al puerto
+  7437 por defecto).
+  • Verifica si engram HTTP está activo en 127.0.0.1:7437 solo para pruebas --ignored si aplica, sin modificar la base de datos real de Engram durante los tests.
+  • Al terminar, ejecuta cargo test --lib (en el worktree) y cargo check --bins, y entrégame un resumen exacto de los commits en feat/aether-engram-memory, archivos modificados y
+  resultados de las pruebas.
+
+### L2 — Base approval (verbatim)
+usa e5e1148
+
+### L3 — Preparation evidence
+Created the dedicated worktree from main. Fast-forward attempt failed because main contains a merge commit absent from the chosen lineage; zero changes applied by that attempt. After confirming a clean worktree with no authored commits, rebased its empty branch onto the explicitly approved e5e1148. Principal checkout files untouched. No real Engram HTTP or database accessed. Risk: item 2 (project boundaries, secret redaction, write confirmation); independent verification required. RDD off.
+
+### L4 — T1 evidence
+RED (job-2): memory tools 16 passed/6 failed; adapter observations 0 passed/2 failed. GREEN (job-3): memory tools and full adapter suite passed; live Engram test ignored. Initial compilation job-1 failed on a transient test-edit typo and ran zero tests; repaired before RED. No 7437 accessed. Risk: item 2 (strict project/ID binding and redaction). Independent verification remains T5.

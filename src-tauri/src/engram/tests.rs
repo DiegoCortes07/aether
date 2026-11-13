@@ -111,6 +111,28 @@ fn foreign_project_rows_are_dropped_and_counted() {
 }
 
 #[test]
+fn observation_preserves_full_content_beyond_the_search_cap() {
+    let content = format!("{}END-OF-OBSERVATION", "é".repeat(3_000));
+    let mut body: Value = serde_json::from_str(ROW).unwrap();
+    body["content"] = serde_json::json!(content);
+    let f = ok(&body.to_string());
+    let page = client(&f).observation("alpha", "7").unwrap();
+    assert_eq!((page.omitted, page.malformed), (0, 0));
+    assert_eq!(page.items.len(), 1);
+    assert_eq!(page.items[0].content, content);
+    assert_eq!(f.seen.lock().unwrap().as_slice(), &["GET /observations/7?project=alpha HTTP/1.1"]);
+}
+
+#[test]
+fn observation_zero_id_is_rejected_before_transport() {
+    // Offline is deliberate: a transport attempt would return Offline, not InvalidId.
+    let e = Engram::with_base("http://127.0.0.1:1", true).unwrap();
+    for id in ["0", "00", "000"] {
+        assert_eq!(e.observation("alpha", id), Err(Failure::InvalidId), "{id}");
+    }
+}
+
+#[test]
 fn server_text_is_sanitized_and_bounded() {
     let long = "x".repeat(5000);
     let body = format!("[{{\"id\":\"3\",\"title\":\"a\\u001b[31mb\\u202ec\",\"content\":\"{long}\",\"project\":\"alpha\"}}]");
