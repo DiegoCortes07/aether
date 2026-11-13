@@ -118,9 +118,20 @@ pub(crate) fn agent_data_path(path: &Path) -> bool {
         || names.windows(3).any(|parts| parts == [".local", "share", "opencode"])
 }
 
+/// Strict deny-list for a whole path: ANY component (case-insensitive, trailing dots and spaces ignored), including the
+/// folder itself and everything above it, must not be exactly a secret directory, and none may name an alternate data
+/// stream. Whole names only: ordinary project names such as `token-service` are fine (file-name substrings, `secretish`,
+/// stay for listings). Meant for paths chosen as a project or a root.
+pub(crate) fn denied_anywhere(path: &Path) -> bool {
+    path.components().any(|part| matches!(part, Component::Normal(name) if {
+        let name = name.to_string_lossy();
+        secret_dir(name.trim_end_matches(['.', ' '])) || name.contains(':')
+    })) || agent_data_path(path)
+}
+
 /// A folder that holds far more than one project: a drive root, the user's home, or anything above it.
 /// Lookups there would reach every other program's files.
-fn too_broad(root: &Path) -> bool {
+pub(crate) fn too_broad(root: &Path) -> bool {
     if root.parent().is_none() { return true; }
     ["USERPROFILE", "HOME"].iter()
         .filter_map(|v| std::env::var_os(v))

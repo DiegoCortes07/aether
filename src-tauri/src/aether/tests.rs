@@ -340,14 +340,103 @@ fn project_card_tool_is_on_demand_cached_and_invalidates_manifests() {
     let first=evidence(&r,"project_card",args.clone());
     assert_eq!(first["origin"],"local:project");assert_eq!(first["state"],"available");
     assert_eq!(first["cached"],false);assert!(!first.to_string().contains("sk-synthetic"));
+    assert!(first["card"].as_str().unwrap().contains("Structure ("),"{first}");
     assert_eq!(evidence(&r,"project_card",args.clone())["cached"],true);
     std::fs::write(r.folder.join("package.json"),r#"{"dependencies":{"next":"15"}}"#).unwrap();
     let changed=evidence(&r,"project_card",args);assert_eq!(changed["cached"],false);
     assert!(changed["card"].as_str().unwrap().to_lowercase().contains("next"));
 }
+fn save_root(r: &Rig, path: &std::path::Path) { r.memory.aether_add_root(&path.to_string_lossy(),1).unwrap(); }
+struct ScratchTree(std::path::PathBuf);
+impl ScratchTree {
+    fn new() -> Self {
+        let path=std::env::current_dir().unwrap().join(".tmp").join(format!("agent-radar-roots-{}",uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&path).unwrap();Self(path)
+    }
+    fn project(&self, relative: &str) -> std::path::PathBuf {
+        let dir=relative.split('/').fold(self.0.clone(),|p,part|p.join(part));std::fs::create_dir_all(&dir).unwrap();std::fs::write(dir.join("package.json"),"{}").unwrap();dir
+    }
+}
+impl Drop for ScratchTree {fn drop(&mut self){let _=std::fs::remove_dir_all(&self.0);}}
+const SEEN_ONLY_NOTE: &str = "scan_projects solo recorre dentro de las raíces de trabajo guardadas";
+#[test]
+fn project_tools_accept_any_path_under_a_saved_root_without_an_active_session() {
+    let r=rig(&[r#"{"say":"ok"}"#],none());let tree=ScratchTree::new();
+    let root=tree.0.join("work");let proj=tree.project("work/apps/demo");tree.project("work/other");
+    let outside=tree.project("elsewhere/lonely");
+    assert_eq!(evidence(&r,"project_card",serde_json::json!({"path":proj}))["state"],"refused","unsaved and unseen");
+    save_root(&r,&root);
+    let card=evidence(&r,"project_card",serde_json::json!({"path":proj}));
+    assert_eq!(card["state"],"available");assert!(card["card"].as_str().unwrap().contains("demo"));
+    assert_eq!(evidence(&r,"project_card",serde_json::json!({"path":root}))["state"],"available");
+    let scan=evidence(&r,"scan_projects",serde_json::json!({"base":root}));
+    assert_eq!(scan["state"],"available");
+    assert_eq!(scan["projects"],serde_json::json!([root.join("apps").join("demo"),root.join("other")]));
+    for path in [outside.clone(),root.join("..").join("elsewhere").join("lonely"),root.join("apps").join("..").join("..").join("elsewhere")] {
+        assert_eq!(evidence(&r,"project_card",serde_json::json!({"path":path}))["state"],"refused");
+        assert_eq!(evidence(&r,"scan_projects",serde_json::json!({"base":path}))["state"],"refused");
+    }
+}
+#[test]
+fn a_junction_inside_a_saved_root_never_reaches_outside_it() {
+    struct Junction(std::path::PathBuf);impl Drop for Junction {fn drop(&mut self){let _=std::fs::remove_dir(&self.0);}}
+    let r=rig(&[r#"{"say":"ok"}"#],none());let tree=ScratchTree::new();
+    let root=tree.0.join("work");std::fs::create_dir_all(&root).unwrap();let outside=tree.project("elsewhere/lonely");
+    save_root(&r,&root);let alias=root.join("alias");
+    let made=std::process::Command::new("cmd").args(["/D","/C","mklink","/J"]).arg(&alias).arg(&outside).output().unwrap();
+    assert!(made.status.success(),"junction setup: {}",String::from_utf8_lossy(&made.stderr));let _link=Junction(alias.clone());
+    assert_eq!(evidence(&r,"project_card",serde_json::json!({"path":alias}))["state"],"refused");
+    assert_eq!(evidence(&r,"scan_projects",serde_json::json!({"base":alias}))["state"],"refused");
+}
+#[test]
+fn a_project_only_seen_in_sessions_gets_a_card_but_scan_is_refused_with_a_fixed_note() {
+    let r=rig(&[r#"{"say":"ok"}"#],none());
+    assert!(!r.aether.roots().iter().any(|root|std::path::Path::new(root)==r.folder));
+    assert_eq!(evidence(&r,"project_card",serde_json::json!({"path":r.folder}))["state"],"available");
+    let scan=evidence(&r,"scan_projects",serde_json::json!({"base":r.folder}));
+    assert_eq!(scan["state"],"refused");assert_eq!(scan["note"],SEEN_ONLY_NOTE);
+    assert!(scan.get("projects").is_none());
+}
+#[test]
+fn the_secret_deny_list_holds_for_every_component_of_a_seen_project_or_a_saved_root() {
+    const DENIED: [&str;8] = [".claude",".gemini","appdata","AppData","APPDATA",".codex",".gentle-shell",".ssh"];
+    let tree=ScratchTree::new();
+    let seq=Arc::new(Seq{replies:Mutex::new(VecDeque::new()),prompts:Mutex::new(vec![])});
+    let seen_in=|store:&EventStore,dir:&std::path::Path,tag:&str|{
+        let mut e=AgentEvent::new(Agent::Claude,tag,crate::collector::now_ms(),Kind::Prompt);
+        e.project=Some(dir.to_string_lossy().into_owned());store.push(e);
+    };
+    let r=rig_events(seq.clone() as Arc<dyn Provider>,seq,none(),|store,_|{
+        for name in DENIED {let dir=tree.project(&format!("{name}/proj"));seen_in(store,&dir,&format!("p-{name}"));seen_in(store,dir.parent().unwrap(),&format!("o-{name}"));}
+        seen_in(store,&tree.project("fine"),"fine");
+    });
+    let sibling=tree.0.join("fine");
+    for name in DENIED {
+        let dir=tree.0.join(name).join("proj");
+        for path in [dir.clone(),tree.0.join(name)] {
+            let seen=evidence(&r,"project_card",serde_json::json!({"path":path}));
+            assert_eq!(seen["state"],"refused","seen project at {path:?}: {seen}");
+        }
+        save_root(&r,&tree.0.join(name));
+        for path in [tree.0.join(name),dir.clone()] {
+            assert_eq!(evidence(&r,"project_card",serde_json::json!({"path":path}))["state"],"refused","root {name}");
+            assert_eq!(evidence(&r,"scan_projects",serde_json::json!({"base":path}))["state"],"refused","root {name}");
+        }
+    }
+    assert_eq!(evidence(&r,"project_card",serde_json::json!({"path":sibling}))["state"],"available","ordinary siblings stay readable");
+}
+#[test]
+fn list_projects_is_still_roots_plus_seen_projects_without_disk_discovery() {
+    let r=rig(&[r#"{"say":"ok"}"#],none());let tree=ScratchTree::new();
+    let root=tree.0.join("work");tree.project("work/apps/demo");save_root(&r,&root);
+    let want:std::collections::BTreeSet<String>=[root.to_string_lossy().into_owned(),r.folder.to_string_lossy().into_owned()].into_iter().collect();
+    let value=evidence(&r,"list_projects",serde_json::json!({}));
+    assert_eq!(value,serde_json::json!({"origin":"local:project","state":"available","projects":want,"truncated":false}));
+    assert_eq!(evidence(&r,"list_projects",serde_json::json!({"x":1}))["state"],"refused");
+}
 #[test]
 fn project_card_tool_lists_known_projects_and_scans_only_explicit_safe_base() {
-    let r=rig(&[r#"{"say":"ok"}"#],none());
+    let r=rig(&[r#"{"say":"ok"}"#],none());save_root(&r,&r.folder);
     for relative in ["child","node_modules/hidden",".codex/hidden",".local/share/opencode/hidden"] {
         let dir=r.folder.join(relative);std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("package.json"),"{}").unwrap();
@@ -373,7 +462,7 @@ fn project_card_tool_cache_tracks_head_and_scan_reports_depth_limit() {
             Ok((0,if args.first().is_some_and(|s|s=="rev-parse") {format!("{:040x}",self.0.load(Ordering::SeqCst))} else {String::new()}))
         }
     }
-    let mut r=rig(&[r#"{"say":"ok"}"#],none());
+    let mut r=rig(&[r#"{"say":"ok"}"#],none());save_root(&r,&r.folder);
     let head=Arc::new(std::sync::atomic::AtomicU64::new(1));
     Arc::get_mut(&mut r.aether).unwrap().runner=Arc::new(Head(head.clone()));
     let args=serde_json::json!({"path":r.folder});
@@ -391,7 +480,7 @@ fn project_card_tool_cache_tracks_head_and_scan_reports_depth_limit() {
 #[test]
 fn project_card_tool_scan_caps_results_and_directory_entries() {
     for count in [65,2001] {
-        let r=rig(&[r#"{"say":"ok"}"#],none());
+        let r=rig(&[r#"{"say":"ok"}"#],none());save_root(&r,&r.folder);
         for n in 0..count {
             let path=r.folder.join(format!("item-{n}"));
             if count==65 {std::fs::create_dir(&path).unwrap();std::fs::write(path.join("Cargo.toml"),"").unwrap();}
@@ -1432,6 +1521,17 @@ fn the_safety_rules_and_every_tool_survive_the_rewrite() {
         "project_card", "list_projects", "scan_projects", "memory_search", "memory_context",
     ] {
         assert!(RULES.contains(&format!("\"tool\":\"{tool}\"")), "tool missing from the prompt: {tool}");
+    }
+}
+
+#[test]
+fn the_project_tool_rules_state_roots_seen_projects_the_richer_card_and_the_secret_refusal() {
+    for phrase in ["under a saved working root or already seen in sessions/memory", "branches, last commits with author and date, modified files, top-level structure, workspace members",
+        "a project only seen in sessions is refused", "never starts a crawler", ".claude, .gemini, appdata, .codex, .gentle-shell or .ssh anywhere in the path are always refused"] {
+        assert!(RULES.contains(phrase), "project rule missing: {phrase}");
+    }
+    for line in RULES.lines().filter(|l| l.contains("\"tool\":\"project_card\"") || l.contains("\"tool\":\"scan_projects\"")) {
+        assert!(line.contains("working root"), "{line}");
     }
 }
 
@@ -2665,3 +2765,43 @@ fn a_claude_subagent_shows_its_whole_actor_id_so_session_read_can_use_it() {
 
 #[path = "memory/tests.rs"]
 mod memory_tests;
+#[test]
+fn ordinary_project_names_that_look_like_words_for_secrets_still_get_a_card() {
+    let r=rig(&[r#"{"say":"ok"}"#],none());let tree=ScratchTree::new();
+    let root=tree.0.join("work");save_root(&r,&root);
+    for name in ["token-service","history-app","my-secret-santa","password-manager","auth-token","api-key-rotator","tokenizer","credentials"] {
+        let dir=tree.project(&format!("work/{name}"));
+        assert_eq!(evidence(&r,"project_card",serde_json::json!({"path":dir}))["state"],"available","{name}");
+        let scan=evidence(&r,"scan_projects",serde_json::json!({"base":dir}));assert_eq!(scan["state"],"available","{name}");
+    }
+    let dir=tree.project("work/.claude./p");
+    assert_eq!(evidence(&r,"project_card",serde_json::json!({"path":dir}))["state"],"refused","trailing dot still names .claude");
+}
+#[test]
+fn a_denied_written_path_is_refused_even_when_it_does_not_exist() {
+    let r=rig(&[r#"{"say":"ok"}"#],none());let tree=ScratchTree::new();save_root(&r,&tree.0);
+    for name in [".claude","AppData",".gemini"] {
+        let ghost=tree.0.join(name).join("never-created");
+        assert!(!ghost.exists());
+        assert_eq!(evidence(&r,"project_card",serde_json::json!({"path":ghost}))["state"],"refused");
+        assert_eq!(evidence(&r,"scan_projects",serde_json::json!({"base":ghost}))["state"],"refused");
+    }
+}
+#[test]
+fn the_card_cache_refreshes_when_the_branch_changes_on_the_same_commit() {
+    struct Same;
+    impl Runner for Same {
+        fn run(&self,_: &str,args: &[String],_: &std::path::Path)->Result<(i32,String),String> {
+            Ok((0,if args.first().is_some_and(|s|s=="rev-parse") {format!("{:040x}",1)} else {String::new()}))
+        }
+    }
+    let mut r=rig(&[r#"{"say":"ok"}"#],none());save_root(&r,&r.folder);
+    Arc::get_mut(&mut r.aether).unwrap().runner=Arc::new(Same);
+    std::fs::create_dir_all(r.folder.join(".git")).unwrap();
+    std::fs::write(r.folder.join(".git").join("HEAD"),"ref: refs/heads/main\n").unwrap();
+    let args=serde_json::json!({"path":r.folder});
+    assert_eq!(evidence(&r,"project_card",args.clone())["cached"],false);
+    assert_eq!(evidence(&r,"project_card",args.clone())["cached"],true);
+    std::fs::write(r.folder.join(".git").join("HEAD"),"ref: refs/heads/a-longer-branch-name\n").unwrap();
+    assert_eq!(evidence(&r,"project_card",args)["cached"],false,"a branch switch must refresh the card");
+}

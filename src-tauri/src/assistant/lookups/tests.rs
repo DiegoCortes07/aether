@@ -266,3 +266,24 @@ fn a_folder_named_by_the_model_inside_a_root_is_checked_below_the_root_too() {
     let listing = one(&e, lookup("list_dir", &format!("{base}/proj/app/.git"), ""));
     assert!(!listing.1.ok);
 }
+
+#[test]
+fn the_strict_deny_list_checks_every_component_of_a_path_case_insensitively() {
+    for denied in ["C:/w/.claude/proj", "C:/w/AppData/Local/x", "C:/w/APPDATA", "/h/.Gemini/p", "C:/w/.codex", "C:/w/.gentle-shell/x", "/h/.ssh", "C:/w/.claude./p", "C:/w/.CLAUDE /p", "C:/w/.git/modules/x", "C:/w/a:stream"] {
+        assert!(denied_anywhere(Path::new(denied)), "{denied}");
+    }
+    for fine in ["C:/w/GitHub/agent-radar", "/home/me/code/app", "C:/w/.tmp/x", "C:/w/src-tauri"] {
+        assert!(!denied_anywhere(Path::new(fine)), "{fine}");
+    }
+}
+
+#[test]
+fn the_strict_deny_list_matches_whole_components_not_ordinary_project_names() {
+    for fine in ["C:/code/token-service", "C:/code/history-app", "C:/code/my-secret-santa", "C:/code/password-manager", "C:/code/auth-token",
+        "C:/code/api-key-rotator", "C:/code/tokenizer", "C:/code/credentials", "C:/code/terraform-tfstate-tools", "/h/kubeconfig-gen"] {
+        assert!(!denied_anywhere(Path::new(fine)), "{fine}");
+    }
+    for denied in ["C:/code/.claude/p", "C:/code/x/.gemini", "C:/code/AppData", "C:/code/.claude./p"] {
+        assert!(denied_anywhere(Path::new(denied)), "{denied}");
+    }
+}

@@ -131,3 +131,18 @@ node --test ui/assistant.test.cjs
 ## Qué ve AETHER de las sesiones (World)
 
 World incluye un árbol de sesiones: cada sesión viva con su último prompt (enmascarado y acotado), la herramienta en curso, los subagentes que lanzó y su actividad reciente, con los subagentes anidados bajo quien los llamó. El detalle completo está en `aether-retained-sources.md` (“What World carries about sessions”). El interruptor «Investigar por su cuenta» solo controla la búsqueda local y las colas de terminal, no `session_read`/`session_list`.
+
+## Proyectos: `project_card`, `scan_projects` y `list_projects` (T5 de aether-full-visibility)
+
+Herramientas de solo lectura y a demanda; no hay indexador ni proceso periódico. Todas devuelven datos locales no confiables (`origin: local:project`).
+
+| Herramienta | Qué acepta |
+|---|---|
+| `list_projects` | Sin argumentos. Raíces guardadas + proyectos vistos en sesiones + proyectos de la memoria. No toca el disco. |
+| `project_card(path)` | Cualquier carpeta **dentro de una raíz de trabajo guardada** (aunque no tenga sesión activa) o un proyecto **ya visto** en sesiones o memoria. |
+| `scan_projects(base)` | Solo una base **dentro de una raíz guardada**. Una ruta que solo fue «vista» se rechaza con la nota fija «scan_projects solo recorre dentro de las raíces de trabajo guardadas». |
+
+- **Lista dorada estricta.** Se rechaza cualquier ruta en la que **algún componente** (sin distinguir mayúsculas) sea `.claude`, `.gemini`, `appdata`, `.codex`, `.gentle-shell`, `.ssh`, `.git`, `.config` u otro directorio de secretos, (coincidencia exacta del nombre del componente, sin subcadenas: `token-service` o `history-app` son proyectos normales). Se aplica a la ruta escrita, a la ruta canónica y a la raíz que la autoriza, no solo a lo que queda por debajo de la raíz. `..`, enlaces simbólicos y junctions se rechazan; la carpeta personal y la raíz de un disco siguen siendo demasiado amplias. `lookups::resolve` no cambia para `list_dir`/`read_file`/`search`.
+- **Contenido de la ficha** (enmascarado y acotado; la ficha entera cabe en 6000 caracteres y se recorta por líneas, README primero): stack, dependencias (40), comandos, rama actual y ramas locales (15, la actual primero con `* `), últimos 5 commits con autor y fecha (`abc1234 2026-11-10 Ana · asunto`), cambios de `git status --porcelain` (20 del total), archivos recientes, y la arquitectura: entradas del primer nivel (30; carpetas primero; sin `node_modules`, `target`, secretos ni enlaces), miembros de workspace (Cargo `[workspace] members`, `workspaces` de package.json, `src-tauri`) y carpetas de código principales con sus hijos directos. No hay recorrido profundo.
+- **Sin raíz guardada.** Si no hay ninguna raíz guardada, la raíz por defecto (`~/Documents/GitHub`, `roots()` en `assistant.rs`) cuenta como guardada.
+- **Presupuesto.** Cinco procesos `git` por consulta fallida de caché (`rev-parse`, `symbolic-ref`, `log` único con `--name-only`, `status`, `branch`) dentro del límite de 2 s; si se agota la consulta responde `partial` («sin datos»). La caché (16 fichas) se invalida por ruta, HEAD y marcas de manifiestos, de la carpeta, de `.git/HEAD`, `.git/index`, `.git/packed-refs` y `.git/refs/heads`.
