@@ -689,14 +689,14 @@ fn no_match_and_no_slash_mean_no_popup() {
 }
 
 #[test]
-fn a_complete_word_shows_its_usage_as_one_row_or_nothing_when_it_takes_no_arguments() {
-    for (line, usage) in [("/provider ", "/provider <deepseek|auto|agy>"), ("/PROVIDER au", "/provider <deepseek|auto|agy>"), ("/key deepseek", "/key deepseek"), ("/login ", "/login openai")] {
+fn a_complete_word_shows_its_usage_as_one_row_or_nothing_for_a_word_that_is_no_command() {
+    for (line, usage) in [("/provider ", "/provider <deepseek|auto|agy>"), ("/PROVIDER au", "/provider <deepseek|auto|agy>"), ("/key deepseek", "/key deepseek"), ("/login ", "/login openai"), ("/model ", "/model <nombre>"), ("/model x", "/model <nombre>")] {
         match slashing(line).preview() {
             Some(Preview::Usage(c)) => assert_eq!(c.usage, usage, "{line:?}"),
             other => panic!("{line:?}: {other:?}"),
         }
     }
-    for line in ["/model ", "/model x", "/zzz ", "/provide "] {
+    for line in ["/zzz ", "/provide "] {
         assert!(slashing(line).preview().is_none(), "{line:?}");
     }
 }
@@ -747,10 +747,10 @@ fn tab_completes_the_chosen_command_with_a_space_only_when_it_takes_arguments() 
     assert!(matches!(s.preview(), Some(Preview::Usage(c)) if c.name == "key"), "the usage takes over");
     let mut s = slashing("/mo");
     s.handle(key(K::Tab));
-    assert_eq!((s.input.as_str(), s.cursor), ("/model", 6));
-    assert!(matches!(s.preview(), Some(Preview::List { ref items, .. }) if items.len() == 1), "still the one that matches, no usage row: model takes no arguments");
-    s.handle(ch(' '));
-    assert!(s.preview().is_none(), "model takes no arguments");
+    assert_eq!((s.input.as_str(), s.cursor), ("/model ", 7), "T3: /model takes a name, so Tab leaves the space");
+    assert!(matches!(s.preview(), Some(Preview::Usage(c)) if c.name == "model"), "the usage takes over");
+    s.set_model_names(vec!["deepseek-flash", "deepseek-v4-pro"]);
+    assert!(matches!(s.preview(), Some(Preview::Models(c, ref names)) if c.name == "model" && names.len() == 2), "with the active provider's models known, the hint lists them");
     // Command mode keeps what it had: no slash was typed, none is added.
     let mut s = commanding();
     type_str(&mut s, "pr");
@@ -769,7 +769,7 @@ fn tab_completes_the_one_that_is_chosen_not_the_first() {
         s.handle(key(K::Down));
     }
     s.handle(key(K::Tab));
-    assert_eq!(s.input, "/model");
+    assert_eq!(s.input, "/model ");
 }
 
 #[test]
@@ -929,12 +929,12 @@ fn a_bare_slash_then_arrows_then_enter_completes_the_chosen_one_and_does_not_swa
 }
 
 #[test]
-fn a_command_without_arguments_is_completed_by_tab_or_enter_and_the_next_enter_runs_it() {
+fn a_command_taking_a_name_is_completed_by_tab_or_enter_and_the_next_enter_runs_it_bare() {
     for first in [K::Tab, K::Enter] {
         let mut s = slashing("/mo");
         assert_eq!(s.handle(key(first)), Action::Redraw, "{first:?}");
-        assert_eq!((s.input.as_str(), s.cursor), ("/model", 6), "no trailing space: it takes no arguments");
-        assert_eq!(s.handle(key(K::Enter)), Action::Command("model".into()), "{first:?}");
+        assert_eq!((s.input.as_str(), s.cursor), ("/model ", 7), "the trailing space waits for the name");
+        assert_eq!(s.handle(key(K::Enter)), Action::Command("model ".into()), "{first:?}");
         assert!(s.input.is_empty());
     }
 }
@@ -985,11 +985,11 @@ fn the_flow_never_sticks_after_a_completion() {
     assert_eq!(press_all(&mut s, &[K::Tab]), Action::Redraw);
     assert_eq!(s.handle(key(K::Tab)), Action::None, "a second Tab on a completed line (the hint row) is harmless");
     assert_eq!(s.input, "/login ");
-    // The first Enter after a Tab on a no-argument command runs it; the line is then empty and free again.
+    // The first Enter after a Tab on /model (it waits for a name) runs it bare; the line is then empty and free again.
     let mut s = slashing("/mo");
     press_all(&mut s, &[K::Tab, K::Tab, K::Tab]);
-    assert_eq!(s.input, "/model", "repeated Tab stays put");
-    assert_eq!(s.handle(key(K::Enter)), Action::Command("model".into()));
+    assert_eq!(s.input, "/model ", "repeated Tab stays put");
+    assert_eq!(s.handle(key(K::Enter)), Action::Command("model ".into()));
     type_str(&mut s, "/");
     assert_eq!(listed(&s), all_names(), "a fresh line gets a fresh list");
 }

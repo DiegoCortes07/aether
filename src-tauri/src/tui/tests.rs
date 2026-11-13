@@ -1621,6 +1621,11 @@ fn key_chat_with(store: &Arc<FakeStore>, primary: Arc<dyn crate::assistant::Prov
 
 /// `key_chat_with`, where DeepSeek's stored key is there (`keyed`) or not.
 fn key_chat_keyed(store: &Arc<FakeStore>, primary: Arc<dyn crate::assistant::Provider>, keyed: bool) -> (KeyDir, std::path::PathBuf, Panel) {
+    key_chat_reader(store, primary, Arc::new(move || keyed.then(|| "sk-synthetic".to_owned())))
+}
+
+/// `key_chat_keyed` with any DeepSeek key reader (a counting one, for the tests that watch the credential store).
+fn key_chat_reader(store: &Arc<FakeStore>, primary: Arc<dyn crate::assistant::Provider>, key_reader: crate::assistant_deepseek::KeySource) -> (KeyDir, std::path::PathBuf, Panel) {
     use crate::model::{Agent, AgentEvent, Kind};
     let dir = KeyDir(std::env::temp_dir().join(format!("agent-radar-tui-key-{}", uuid::Uuid::new_v4())));
     std::fs::create_dir_all(&dir.0).unwrap();
@@ -1633,7 +1638,7 @@ fn key_chat_keyed(store: &Arc<FakeStore>, primary: Arc<dyn crate::assistant::Pro
         primary,
         fallback: None,
         limits: crate::assistant::Limits::default(),
-        key_reader: Arc::new(move || keyed.then(|| "sk-synthetic".to_owned())),
+        key_reader,
     })
     .ok()
     .expect("assembles");
@@ -1898,7 +1903,7 @@ fn typed_screen(w: u16, h: u16, line: &str) -> String {
     last_screen(w, h, events)
 }
 
-const ABOUTS: [&str; 4] = ["abre el selector de proveedor", "guarda la clave de DeepSeek", "inicia sesión con OpenAI", "llega más adelante"];
+const ABOUTS: [&str; 4] = ["abre el selector de proveedor", "guarda la clave de DeepSeek", "inicia sesión con OpenAI", "elige el modelo del proveedor activo"];
 
 #[test]
 fn a_bare_slash_draws_every_command_just_above_the_input_bar_at_80x24() {
@@ -1941,7 +1946,7 @@ fn a_complete_word_shows_its_usage_in_one_row_and_a_command_without_arguments_sh
     let text = typed_screen(80, 24, "/provider ");
     assert!(text.contains("Comandos") && text.contains("/provider <deepseek|auto|agy>"), "{text}");
     assert!(!text.contains(ABOUTS[1]), "one row only:\n{text}");
-    assert!(!typed_screen(80, 24, "/model ").contains("Comandos"));
+    assert!(typed_screen(80, 24, "/model ").contains("/model <nombre>"), "T3: /model takes a name now");
 }
 
 #[test]
@@ -2135,11 +2140,11 @@ fn a_partial_provider_is_completed_by_enter_and_then_opens_the_modal() {
 #[test]
 fn model_is_completed_by_tab_and_the_following_enter_runs_it() {
     let text = flow("/model", &[KeyCode::Tab]);
-    assert!(text.lines().last().unwrap().contains("/model") && !text.contains("/model llega"), "completed, not run:\n{text}");
+    assert!(text.lines().last().unwrap().contains("/model") && !text.contains("Sin chat"), "completed, not run:\n{text}");
     let text = flow("/mo", &[KeyCode::Tab, KeyCode::Enter]);
-    assert!(text.contains("/model llega más adelante"), "{text}");
+    assert!(text.contains("Sin chat no hay modelo que cambiar."), "{text}");
     let text = flow("/mo", &[KeyCode::Enter, KeyCode::Enter]);
-    assert!(text.contains("/model llega más adelante"), "Enter completes, Enter runs:\n{text}");
+    assert!(text.contains("Sin chat no hay modelo que cambiar."), "Enter completes, Enter runs:\n{text}");
 }
 
 #[test]
@@ -2223,4 +2228,124 @@ fn opening_the_provider_modal_never_calls_the_primary_providers_readiness() {
         assert!(frame.contains("Proveedor"), "{frame}");
         assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), before, "the modal must not call readiness()");
     }
+}
+
+// ---- T3 (S10, S11): the provider and the model on the AETHER header, in the redraw of the change ------------------
+
+/// The row of the frame that carries the AETHER panel's title (the HUD brand above it says AETHER too, without a border).
+fn header_row(frame: &str) -> &str {
+    frame.lines().find(|l| l.contains("✦ AETHER") && l.contains('╭')).unwrap_or_else(|| panic!("no AETHER header:\n{frame}"))
+}
+
+#[test]
+fn without_a_chat_the_header_is_the_plain_title() {
+    let frame = bare_chat_screen(vec![]);
+    let row = header_row(&frame);
+    assert!(!row.contains(" · ") && !row.contains("auto"), "{row}");
+}
+
+#[test]
+fn the_header_shows_the_engine_and_the_real_model_of_the_provider() {
+    let (_d, _db, panel) = key_chat(&Arc::new(FakeStore::default()));
+    let frame = run_chat(panel, vec![]);
+    assert!(header_row(&frame).contains("✦ AETHER · auto→agy · silent"), "{frame}");
+}
+
+#[test]
+fn a_provider_command_changes_the_header_in_the_same_redraw() {
+    let (_d, _db, panel) = key_chat(&Arc::new(FakeStore::default()));
+    let frame = run_chat(panel, command("provider deepseek"));
+    assert!(frame.contains("Proveedor: deepseek"), "{frame}");
+    assert!(header_row(&frame).contains("✦ AETHER · deepseek · deepseek-flash"), "the note and the header agree:\n{frame}");
+}
+
+#[test]
+fn a_model_command_changes_the_header_in_the_same_redraw_and_audits_the_change() {
+    let (_d, db, panel) = key_chat(&Arc::new(FakeStore::default()));
+    let mut events = command("provider deepseek");
+    events.extend(command("model deepseek-v4-pro"));
+    let frame = run_chat(panel, events);
+    assert!(header_row(&frame).contains("✦ AETHER · deepseek · deepseek-v4-pro"), "{frame}");
+    assert!(frame.contains("deepseek-v4-pro") && frame.contains("próximo turno"), "{frame}");
+    let memory = crate::persistence::Memory::open(&db).unwrap();
+    assert_eq!(memory.engine_models().get("deepseek").map(String::as_str), Some("deepseek-v4-pro"));
+}
+
+#[test]
+fn a_refused_model_leaves_the_header_and_the_store_alone() {
+    let (_d, db, panel) = key_chat(&Arc::new(FakeStore::default()));
+    let mut events = command("provider deepseek");
+    events.extend(command("model gpt-9"));
+    let frame = run_chat(panel, events);
+    assert!(header_row(&frame).contains("deepseek · deepseek-flash"), "{frame}");
+    assert!(frame.contains("deepseek-v4-pro") && !frame.contains("gpt-9"), "the note lists the valid names:\n{frame}");
+    assert!(crate::persistence::Memory::open(&db).unwrap().engine_models().is_empty());
+}
+
+#[test]
+fn the_provider_picker_changes_the_header_in_the_same_redraw() {
+    let (_d, _db, panel) = key_chat(&Arc::new(FakeStore::default()));
+    let mut events = command("provider");
+    events.extend(std::iter::repeat_with(|| press(KeyCode::Down)).take(3));
+    events.push(press(KeyCode::Enter));
+    let frame = run_chat(panel, events);
+    assert!(header_row(&frame).contains("✦ AETHER · deepseek · deepseek-flash"), "{frame}");
+}
+
+#[test]
+fn the_model_hint_row_lists_the_models_of_the_active_provider() {
+    let (_d, _db, panel) = key_chat(&Arc::new(FakeStore::default()));
+    let mut events = command("provider deepseek");
+    events.push(press(KeyCode::Char('/')));
+    events.extend(chars("model "));
+    let frame = run_chat(panel, events);
+    assert!(frame.contains("/model <nombre>") && frame.contains("deepseek-flash · deepseek-v4-pro"), "{frame}");
+}
+
+#[test]
+fn a_narrow_header_is_cut_with_an_ellipsis_and_keeps_its_border() {
+    let (_d, _db, panel) = key_chat(&Arc::new(FakeStore::default()));
+    let mut full = None;
+    for width in [120u16, 90, 70, 60, 50, 40] {
+        let mut terminal = Terminal::new(TestBackend::new(width, 30)).unwrap();
+        terminal.draw(|f| render_board_chat(f, &State::default(), None, None, &Picker::default(), Some(&panel))).unwrap();
+        let frame = screen(&terminal);
+        let row = header_row(&frame);
+        assert_eq!(row.chars().count(), usize::from(width), "never wider than the terminal: {row}");
+        assert!(row.trim_end().ends_with('╮'), "the corner survives at {width}: {row}");
+        match full {
+            None => { assert!(row.contains("auto→agy · silent"), "{row}"); full = Some(width); }
+            Some(_) if row.contains("auto→agy · silent") => {}
+            Some(_) => assert!(row.contains('…'), "cut, not silently dropped at {width}: {row}"),
+        }
+    }
+}
+
+// ---- T3 verification D1: the header and the hint never read the credential store on every frame --------------------
+
+#[test]
+fn typing_redraws_without_reading_the_credential_store_on_every_frame() {
+    let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counter = reads.clone();
+    let reader: crate::assistant_deepseek::KeySource = Arc::new(move || { counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst); Some("sk-synthetic".to_owned()) });
+    let (_d, _db, panel) = key_chat_reader(&Arc::new(FakeStore::default()), Arc::new(Silent), reader);
+    let mut events = vec![press(KeyCode::Char('/'))];
+    events.extend(chars("model deepseek-flash 1234"));
+    let draws = events.len();
+    let frame = run_chat(panel, events);
+    assert!(draws >= 20, "{draws}");
+    assert!(reads.load(std::sync::atomic::Ordering::SeqCst) <= 4, "{} credential reads for {draws} frames", reads.load(std::sync::atomic::Ordering::SeqCst));
+    assert!(frame.contains("✦ AETHER · "), "the header is still drawn:\n{frame}");
+}
+
+#[test]
+fn the_cached_header_follows_the_key_being_stored_in_the_same_redraw() {
+    let store = Arc::new(FakeStore::default());
+    let (_d, _db, panel) = key_chat(&store);
+    let mut events = command("key deepseek");
+    events.push(Event::Paste(MARKER.to_owned()));
+    events.push(press(KeyCode::Enter));
+    events.extend(command("provider auto"));
+    let frame = run_chat(panel, events);
+    assert!(header_row(&frame).contains("auto→"), "{frame}");
 }

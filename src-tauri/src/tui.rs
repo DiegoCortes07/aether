@@ -460,6 +460,7 @@ where
                 let chat = panel.as_mut().is_some_and(Panel::poll);
                 if now != shown || panels || chat {
                     shown = now;
+                    sync_model_names(&mut state, panel.as_ref());
                     draw(terminal, &state, shown.as_ref(), &board, &picker, panel.as_ref())?;
                     after_draw();
                 }
@@ -593,6 +594,7 @@ where
                 if let Some(panel) = panel.as_mut() {
                     panel.poll();
                 }
+                sync_model_names(&mut state, panel.as_ref());
                 draw(terminal, &state, shown.as_ref(), &board, &picker, panel.as_ref())?;
                 after_draw();
             }
@@ -611,6 +613,25 @@ fn open_picker(picker: &mut Picker, panel: Option<&Panel>) {
 
 const SIN_LECTURA: &str = "sin lectura";
 const AETHER_TITLE: &str = "✦ AETHER";
+
+/// The AETHER panel with its engine and model in the title (T3, S11): `✦ AETHER · <engine> · <model>`. `AETHER_TITLE` stays the
+/// key every match arm uses; only this drawing adds the label. Cut with «…» when the panel is too narrow for it (the two border
+/// cells and the one-cell padding on each side are not available to the text), so the title never runs into the corner.
+fn aether_block(halo: theme::Halo, label: &str, width: u16) -> Block<'static> {
+    let text = commands::clip(&format!("{AETHER_TITLE} · {label}"), usize::from(width).saturating_sub(4));
+    let title_color = if halo == theme::Halo::Idle { theme::NEUTRAL } else { halo.color() };
+    Block::bordered()
+        .border_type(ratatui::widgets::BorderType::Rounded)
+        .border_style(Style::new().fg(halo.color()))
+        .title(Span::styled(format!(" {text} "), Style::new().fg(title_color).add_modifier(ratatui::style::Modifier::BOLD)))
+}
+
+/// Gives the key machine the models of the active provider while a `/model` line is on its way, for the hint row.
+fn sync_model_names(state: &mut State, panel: Option<&Panel>) {
+    if state.wants_model_names() {
+        state.set_model_names(panel.map(Panel::model_choices).unwrap_or_default());
+    }
+}
 
 #[cfg(test)]
 fn render(frame: &mut Frame, state: &State, hud: Option<&HudModel>) {
@@ -654,8 +675,13 @@ fn render_board_chat(frame: &mut Frame, state: &State, hud: Option<&HudModel>, c
                     &no_quota
                 }
             };
+            // The cached label, taken once per frame: drawing reads no credential and no database.
+            let label = panel.and_then(Panel::engine_label);
             for (title, area) in [("Radar", p.radar), (quota::TITLE, p.quota), ("Detalle", p.detail), (AETHER_TITLE, p.aether)] {
-                let block = theme::panel(title, halo(title, state));
+                let block = match (title, label.as_deref()) {
+                    (AETHER_TITLE, Some(label)) => aether_block(halo(title, state), label, area.width),
+                    _ => theme::panel(title, halo(title, state)),
+                };
                 let inner = block.inner(area);
                 if title == quota::TITLE {
                     let lines = quota.lines(usize::from(inner.width), usize::from(inner.height));

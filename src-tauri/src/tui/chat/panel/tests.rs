@@ -625,7 +625,7 @@ fn login_and_model_commands_are_answered_with_fixed_notes_and_start_nothing() {
     panel.run_command("login");
     assert!(panel.note().unwrap().contains("/login openai"), "{:?}", panel.note());
     panel.run_command("model gpt-x");
-    assert!(panel.note().unwrap().contains("/model"), "{:?}", panel.note());
+    assert!(panel.note().unwrap().contains("modelo"), "no chat, no model to change: {:?}", panel.note());
     assert!(!panel.note().unwrap().contains("gpt-x"), "the typed name is never echoed");
     panel.run_command("frobnicate now");
     assert_eq!(panel.note(), Some(crate::tui::commands::unknown_note().as_str()), "an unknown command is answered, never silently dropped");
@@ -633,4 +633,136 @@ fn login_and_model_commands_are_answered_with_fixed_notes_and_start_nothing() {
         assert!(panel.note().unwrap().contains(command.usage), "the note lists {} from the table", command.usage);
     }
     assert!(fake.said.lock().unwrap().is_empty(), "no command is ever sent to the model");
+}
+
+// ---------- /model (T3, S10, S11) over the real engine and a temporary database ----------
+
+fn real_panel() -> (Dir, std::path::PathBuf, Panel) {
+    let dir = Dir(std::env::temp_dir().join(format!("agent-radar-tui-model-{}", uuid::Uuid::new_v4())));
+    std::fs::create_dir_all(&dir.0).unwrap();
+    let db = dir.0.join(crate::persistence::DB_FILE);
+    drop(Memory::open(&db).unwrap());
+    let panel = Panel::open(open_chat(&db));
+    (dir, db, panel)
+}
+
+fn stored(db: &std::path::Path) -> (std::collections::BTreeMap<String, String>, usize) {
+    let m = Memory::open(db).unwrap();
+    (m.engine_models(), m.audit_list(100).iter().filter(|e| e.action_kind == "engine_settings").count())
+}
+
+#[test]
+fn model_sets_the_model_of_the_active_provider_audited_and_says_which_engine_got_it() {
+    let (_dir, db, mut panel) = real_panel();
+    panel.run_command("provider deepseek");
+    let before = stored(&db).1;
+    panel.run_command("model deepseek-v4-pro");
+    let note = panel.note().unwrap().to_owned();
+    assert!(note.contains("deepseek") && note.contains("deepseek-v4-pro") && note.contains("próximo turno"), "{note}");
+    let (models, audits) = stored(&db);
+    assert_eq!(models.get("deepseek").map(String::as_str), Some("deepseek-v4-pro"));
+    assert_eq!(audits, before + 1, "one audit row per change");
+    assert_eq!(panel.engine_label().as_deref(), Some("deepseek · deepseek-v4-pro"), "the header reads it on the very next redraw");
+}
+
+#[test]
+fn model_under_auto_goes_to_what_auto_resolves_to_and_the_note_says_so() {
+    let (_dir, db, mut panel) = real_panel();
+    panel.run_command("provider auto");
+    panel.run_command("model gemini-3.8-flash-low");
+    let note = panel.note().unwrap().to_owned();
+    assert!(note.contains("auto") && note.contains("agy") && note.contains("gemini-3.8-flash-low"), "no key: auto is AGY\n{note}");
+    assert_eq!(stored(&db).0.get("agy").map(String::as_str), Some("gemini-3.8-flash-low"));
+    assert_eq!(stored(&db).0.len(), 1);
+}
+
+#[test]
+fn an_unknown_model_writes_nothing_lists_the_valid_ones_and_never_echoes_the_text() {
+    let (_dir, db, mut panel) = real_panel();
+    panel.run_command("provider deepseek");
+    let before = stored(&db);
+    for typed in ["model gpt-9", "model sonnet", "model --evil", "model deepseek-flash extra"] {
+        panel.run_command(typed);
+        let note = panel.note().unwrap();
+        assert!(note.contains("deepseek-flash") && note.contains("deepseek-v4-pro") && note.contains("/model <nombre>"), "{typed}: {note}");
+        assert!(!note.contains("gpt-9") && !note.contains("--evil") && !note.contains("extra") && !note.contains("aplicado"), "{typed}: {note}");
+        assert_eq!(stored(&db), before, "{typed}");
+    }
+    assert_eq!(panel.engine_label().as_deref(), Some("deepseek · deepseek-flash"), "still the old model on screen");
+}
+
+#[test]
+fn model_alone_shows_the_current_model_and_the_valid_names_and_writes_nothing() {
+    let (_dir, db, mut panel) = real_panel();
+    panel.run_command("provider deepseek");
+    let before = stored(&db);
+    panel.run_command("model");
+    let note = panel.note().unwrap();
+    assert!(note.contains("deepseek-flash") && note.contains("deepseek-v4-pro") && note.contains("deepseek"), "{note}");
+    assert_eq!(stored(&db), before);
+    assert_eq!(panel.model_choices(), ["deepseek-flash", "deepseek-v4-pro"]);
+}
+
+#[test]
+fn a_model_of_a_disabled_provider_is_only_a_stored_preference_and_the_note_says_so() {
+    let (_dir, db, mut panel) = real_panel();
+    panel._backend.as_ref().unwrap().assistant.set_engine("claude", true, 1).unwrap();
+    panel.run_command("model opus");
+    let note = panel.note().unwrap().to_owned();
+    assert!(note.contains("claude") && note.contains("opus") && note.contains("preferencia") && note.contains("deshabilitado"), "{note}");
+    assert_eq!(stored(&db).0.get("claude").map(String::as_str), Some("opus"));
+    assert_eq!(panel.engine_label().as_deref(), Some("claude · opus"));
+    panel.run_command("model gpt-9");
+    assert!(panel.note().unwrap().contains("sonnet"), "{:?}", panel.note());
+}
+
+#[test]
+fn the_header_label_shows_the_engine_the_real_model_and_what_auto_resolves_to() {
+    let (_dir, _db, mut panel) = real_panel();
+    assert_eq!(panel.engine_label().as_deref(), Some("auto→agy · canned"), "the provider's own model while nothing is saved");
+    panel.run_command("provider agy");
+    assert_eq!(panel.engine_label().as_deref(), Some("agy · canned"));
+    let (_, _, bare) = fixture(vec![], false);
+    assert_eq!(bare.engine_label(), None, "without a chat there is only the plain title");
+    assert!(bare.model_choices().is_empty());
+}
+
+#[test]
+fn model_without_a_chat_changes_nothing_and_says_so() {
+    let (_, _, mut panel) = fixture(vec![], false);
+    panel.run_command("model deepseek-flash");
+    assert_eq!(panel.note(), Some("Sin chat no hay modelo que cambiar."));
+}
+
+#[test]
+fn model_default_clears_the_saved_model_of_the_active_provider_and_the_header_follows() {
+    let (_dir, db, mut panel) = real_panel();
+    panel.run_command("provider deepseek");
+    panel.run_command("model deepseek-v4-pro");
+    assert_eq!(panel.engine_label().as_deref(), Some("deepseek · deepseek-v4-pro"));
+    let audits = stored(&db).1;
+    for word in ["default", "-"] {
+        panel.run_command("model deepseek-v4-pro");
+        panel.run_command(&format!("model {word}"));
+        let note = panel.note().unwrap().to_owned();
+        assert!(note.contains("deepseek") && note.contains("deepseek-flash") && note.contains("predeterminado"), "{word}: {note}");
+        assert!(stored(&db).0.is_empty(), "{word}");
+        assert_eq!(panel.engine_label().as_deref(), Some("deepseek · deepseek-flash"));
+    }
+    assert!(stored(&db).1 > audits);
+    let before = stored(&db);
+    panel.run_command("model default");
+    assert_eq!(stored(&db), before, "nothing saved: nothing written");
+}
+
+#[test]
+fn the_cached_label_and_choices_are_refreshed_by_a_slow_interval_too() {
+    let (_dir, _db, mut panel) = real_panel();
+    assert_eq!(panel.engine_label().as_deref(), Some("auto→agy · canned"));
+    panel._backend.as_ref().unwrap().assistant.set_engine("deepseek", true, 1).unwrap();
+    assert_eq!(panel.engine_label().as_deref(), Some("auto→agy · canned"), "a change made behind the panel's back waits for the interval");
+    panel.refresh_after(std::time::Duration::from_secs(6));
+    assert!(panel.poll() || panel.engine_label().as_deref() == Some("deepseek · deepseek-flash"));
+    assert_eq!(panel.engine_label().as_deref(), Some("deepseek · deepseek-flash"));
+    assert_eq!(panel.model_choices(), ["deepseek-flash", "deepseek-v4-pro"]);
 }

@@ -1,5 +1,7 @@
 //! Which engine answers AETHER's turns, and its single fallback hop.
 //!
+//! The model of each engine is chosen apart (`models`, `/model`) and frozen with the snapshot of the turn.
+//!
 //! Choices are `auto`, `claude`, `openai`, `deepseek` and `agy`, with fallback on or off. Claude/OpenAI remain
 //! disabled pending isolation proof. `auto` still means ready DeepSeek, otherwise AGY. A failing engine hands
 //! the same prompt to the legacy fallback target at most once
@@ -8,6 +10,7 @@
 //! why it was not the first choice.
 
 use super::*;
+use crate::assistant::models;
 
 /// DeepSeek's prompt budget (the model takes far more; AGY's own 64 KiB stays as it is).
 pub(crate) const DEEPSEEK_INPUT_BYTES: usize = 256 * 1024;
@@ -95,8 +98,10 @@ impl Assistant {
 
     /// The current choice and what it resolves to (not a readiness guarantee).
     pub fn engine_info(&self) -> EngineInfo {
-        let s = self.engine_settings();
-        EngineInfo { engine: s.engine, fallback: s.fallback, effective: self.engine_order(None).first().copied().unwrap_or("agy"), deepseek_ready: self.deepseek_ready() }
+        // One snapshot: DeepSeek's key (a credential-store read) is looked at once, not once per field.
+        let snapshot = self.engine_snapshot();
+        let effective = snapshot.order(None).first().copied().unwrap_or("agy");
+        EngineInfo { engine: snapshot.settings.engine.clone(), fallback: snapshot.settings.fallback, effective, deepseek_ready: snapshot.deepseek_ready }
     }
 
     /// Saves a new choice (audited) and returns what it resolves to. An unknown engine changes nothing.
@@ -104,6 +109,41 @@ impl Assistant {
         let memory = self.memory.lock().unwrap().clone().ok_or_else(|| "La memoria local no está disponible".to_owned())?;
         memory.set_engine_settings(&crate::persistence::EngineSettings { engine: engine.to_owned(), fallback }, now)?;
         Ok(self.engine_info())
+    }
+
+    /// Saves the model of one engine (`/model`, T3): audited with the engine settings, one atomic write, engine and fallback
+    /// kept. Applies from the next turn (a turn's snapshot is frozen). Returns the table's spelling of the model. A model that
+    /// is not one of that engine's, or an engine without a model list (`auto` included), changes nothing.
+    pub fn set_model(&self, engine: &str, model: &str, now: u64) -> Result<String, String> {
+        let memory = self.memory.lock().unwrap().clone().ok_or_else(|| "La memoria local no está disponible".to_owned())?;
+        if models::models_for(engine).is_empty() { return Err("Motor desconocido".into()); }
+        let model = models::find(engine, model).ok_or_else(|| "Modelo desconocido".to_owned())?;
+        memory.set_engine_model(engine, model, now)?;
+        Ok(model.to_owned())
+    }
+
+    /// Forgets the model saved for `engine` (`/model default`): audited, from the next turn the provider's own model applies again.
+    pub fn clear_model(&self, engine: &str, now: u64) -> Result<(), String> {
+        let memory = self.memory.lock().unwrap().clone().ok_or_else(|| "La memoria local no está disponible".to_owned())?;
+        memory.clear_engine_model(engine, now)
+    }
+
+    /// The model `engine` answers with on its next turn: the saved one, else the one its provider has (AGY's own default,
+    /// `AGENT_RADAR_ASSISTANT_MODEL` included), else the table's default.
+    pub fn engine_model(&self, engine: &str) -> String {
+        if let Some(saved) = self.memory.lock().unwrap().as_ref().and_then(|m| m.engine_models().remove(engine)) { return saved; }
+        let provider = match engine {
+            "deepseek" => self.deepseek.lock().unwrap().clone(),
+            "agy" => Some(self.primary.clone()),
+            _ => None,
+        };
+        provider.map(|p| p.model()).or_else(|| models::default_model(engine).map(str::to_owned)).unwrap_or_default()
+    }
+
+    /// The engine that answers next (what `auto` resolves to) and its model: what the header of the panel shows.
+    pub fn active_model(&self) -> (&'static str, String) {
+        let engine = self.engine_info().effective;
+        (engine, self.engine_model(engine))
     }
 
     /// Wires the DeepSeek provider in. Without it only AGY exists.
@@ -120,12 +160,18 @@ impl Assistant {
     }
 
     /// Freeze selection/readiness, not secrets. Provider runs still use the live KeyStore.
-    /// Production providers have immutable models: retaining their Arc also retains the model.
+    /// Providers have immutable models: the snapshot holds the providers already configured with the model saved when the
+    /// turn started (`Provider::with_model`), so a `/model` during the turn is for the next one and never mixes two models in it.
     pub(crate) fn engine_snapshot(&self) -> EngineSnapshot {
         let settings = self.engine_settings();
-        let deepseek = self.deepseek.lock().unwrap().clone();
+        let saved = self.memory.lock().unwrap().as_ref().map(|m| m.engine_models()).unwrap_or_default();
+        let configured = |engine: &str, provider: Arc<dyn Provider>| match saved.get(engine) {
+            Some(model) if *model != provider.model() => provider.with_model(model).unwrap_or(provider),
+            _ => provider,
+        };
+        let deepseek = self.deepseek.lock().unwrap().clone().map(|p| configured("deepseek", p));
         let deepseek_ready = deepseek.as_ref().is_some_and(|p| p.readiness().is_ok());
-        EngineSnapshot { settings, deepseek, deepseek_ready, primary: self.primary.clone(), limits: self.limits.clone() }
+        EngineSnapshot { settings, deepseek, deepseek_ready, primary: configured("agy", self.primary.clone()), limits: self.limits.clone() }
     }
 
     /// The engines to try for the next call, in order: the first choice (or the one the turn already settled on)
@@ -687,5 +733,146 @@ mod tests {
         a.set_deepseek(ds.clone() as Arc<dyn Provider>);
         assert_eq!(a.engine_settings(), EngineSettings::default());
         assert_eq!(a.engine_order(None), ["deepseek", "agy"], "no memory wired: still sensible");
+    }
+
+    // ---- models (T3, S10) ---------------------------------------------------------------------------------------
+    /// A provider that can be rebuilt for another model, and says which model each run used.
+    struct Swappable { name: &'static str, model: String, used: Arc<Mutex<Vec<String>>> }
+    impl Swappable {
+        fn new(name: &'static str, model: &str) -> (Arc<Self>, Arc<Mutex<Vec<String>>>) {
+            let used = Arc::new(Mutex::new(vec![]));
+            (Arc::new(Self { name, model: model.into(), used: used.clone() }), used)
+        }
+    }
+    impl Provider for Swappable {
+        fn name(&self) -> &'static str { self.name }
+        fn model(&self) -> String { self.model.clone() }
+        fn readiness(&self) -> Result<(), String> { Ok(()) }
+        fn with_model(&self, model: &str) -> Option<Arc<dyn Provider>> {
+            Some(Arc::new(Self { name: self.name, model: model.into(), used: self.used.clone() }))
+        }
+        fn run(&self, _: &str, _: &AtomicBool, _: &Limits) -> Result<ProviderReply, AssistantError> {
+            self.used.lock().unwrap().push(self.model.clone());
+            Ok(ProviderReply { response: OK.into(), model: self.model.clone() })
+        }
+    }
+    fn swap_rig(engine: &str) -> (Assistant, Arc<Mutex<Vec<String>>>, Arc<Mutex<Vec<String>>>) {
+        let (agy, agy_used) = Swappable::new("agy", "gemini-3.8-flash-low");
+        let (ds, ds_used) = Swappable::new("deepseek", "deepseek-flash");
+        let a = Assistant::new(Arc::new(EventStore::new(10)), agy as Arc<dyn Provider>, None, Limits::default());
+        let memory = Arc::new(Memory::open_in_memory().unwrap());
+        memory.set_engine_settings(&EngineSettings { engine: engine.into(), fallback: false }, 1).unwrap();
+        a.set_memory(memory);
+        a.set_deepseek(ds as Arc<dyn Provider>);
+        (a, agy_used, ds_used)
+    }
+
+    #[test]
+    fn a_saved_model_reaches_the_provider_from_the_next_turn_and_never_mixes_inside_a_turn() {
+        let (a, _, ds_used) = swap_rig("deepseek");
+        let turn = a.engine_snapshot();
+        assert_eq!(a.set_model("deepseek", "deepseek-v4-pro", 9).unwrap(), "deepseek-v4-pro");
+        for _ in 0..2 {
+            let (reply, _) = turn.complete("prompt", &AtomicBool::new(false), Some("deepseek"));
+            assert_eq!(reply.unwrap().model, "deepseek-flash", "the turn that started before the change keeps its model");
+        }
+        let (reply, used) = a.engine_snapshot().complete("prompt", &AtomicBool::new(false), None);
+        assert_eq!((reply.unwrap().model.as_str(), used.engine), ("deepseek-v4-pro", "deepseek"));
+        assert_eq!(*ds_used.lock().unwrap(), ["deepseek-flash", "deepseek-flash", "deepseek-v4-pro"]);
+    }
+
+    #[test]
+    fn the_agy_model_is_chosen_the_same_way_and_the_other_engine_is_untouched() {
+        let (a, agy_used, ds_used) = swap_rig("agy");
+        a.set_model("agy", "gemini-3.8-flash-low", 5).unwrap();
+        a.set_model("deepseek", "deepseek-v4-pro", 6).unwrap();
+        let (reply, used) = go(&a, None);
+        assert_eq!((reply.unwrap().model.as_str(), used.engine), ("gemini-3.8-flash-low", "agy"));
+        assert_eq!((agy_used.lock().unwrap().len(), ds_used.lock().unwrap().len()), (1, 0));
+    }
+
+    #[test]
+    fn without_a_saved_model_the_provider_keeps_its_own() {
+        let (a, _, _) = swap_rig("deepseek");
+        assert_eq!(a.engine_model("deepseek"), "deepseek-flash");
+        assert_eq!(a.engine_model("agy"), "gemini-3.8-flash-low");
+        assert_eq!(a.engine_model("claude"), "sonnet", "a provider that is not wired falls back to the table's default");
+        assert_eq!(go(&a, None).0.unwrap().model, "deepseek-flash");
+        a.set_model("deepseek", "deepseek-v4-pro", 3).unwrap();
+        assert_eq!(a.engine_model("deepseek"), "deepseek-v4-pro");
+    }
+
+    #[test]
+    fn an_unknown_model_or_engine_is_an_error_that_writes_nothing() {
+        let (a, _, _) = swap_rig("deepseek");
+        a.set_model("deepseek", "deepseek-v4-pro", 3).unwrap();
+        let audit = |a: &Assistant| a.memory.lock().unwrap().as_ref().unwrap().audit_list(100);
+        let before = (audit(&a), a.engine_model("deepseek"), a.engine_settings());
+        for (engine, model) in [("deepseek", "gpt-9"), ("deepseek", "sonnet"), ("auto", "deepseek-flash"), ("gpt", "x"), ("deepseek", "")] {
+            assert!(a.set_model(engine, model, 9).is_err(), "{engine}/{model}");
+            assert_eq!((audit(&a), a.engine_model("deepseek"), a.engine_settings()), before);
+        }
+        assert_eq!(a.set_model("deepseek", "nope", 9).unwrap_err(), "Modelo desconocido");
+        assert_eq!(a.set_model("gpt", "nope", 9).unwrap_err(), "Motor desconocido");
+        let bare = Assistant::new(Arc::new(EventStore::new(10)), Fake::new("agy", vec![]) as Arc<dyn Provider>, None, Limits::default());
+        assert!(bare.set_model("agy", "gemini-3.8-flash-low", 1).unwrap_err().contains("memoria"));
+    }
+
+    #[test]
+    fn the_desktop_save_keeps_the_models_and_the_engine_info_shape_does_not_change() {
+        let (a, _, _) = swap_rig("deepseek");
+        a.set_model("deepseek", "deepseek-v4-pro", 3).unwrap();
+        a.set_model("claude", "opus", 4).unwrap();
+        let info = a.set_engine("agy", true, 5).unwrap();
+        assert_eq!(serde_json::to_value(&info).unwrap().as_object().unwrap().keys().cloned().collect::<Vec<_>>(), ["deepseekReady", "effective", "engine", "fallback"]);
+        assert_eq!(a.engine_model("deepseek"), "deepseek-v4-pro");
+        assert_eq!(a.engine_model("claude"), "opus");
+    }
+
+    #[test]
+    fn a_disabled_provider_may_store_a_model_preference_and_still_never_runs() {
+        let (a, agy_used, ds_used) = swap_rig("claude");
+        assert_eq!(a.set_model("claude", "opus", 3).unwrap(), "opus");
+        assert_eq!(a.engine_model("claude"), "opus");
+        let (result, used) = go(&a, None);
+        assert_eq!(result.unwrap_err().code, "unsupported");
+        assert_eq!(used.engine, "claude");
+        assert_eq!((agy_used.lock().unwrap().len(), ds_used.lock().unwrap().len()), (0, 0));
+    }
+
+    #[test]
+    fn the_active_engine_and_model_follow_what_auto_resolves_to() {
+        let (a, _, _) = swap_rig("auto");
+        assert_eq!(a.active_model(), ("deepseek", "deepseek-flash".to_owned()));
+        a.set_model("deepseek", "deepseek-v4-pro", 3).unwrap();
+        assert_eq!(a.active_model(), ("deepseek", "deepseek-v4-pro".to_owned()));
+        a.set_engine("agy", true, 4).unwrap();
+        assert_eq!(a.active_model(), ("agy", "gemini-3.8-flash-low".to_owned()));
+    }
+
+    #[test]
+    fn engine_info_reads_the_deepseek_key_once() {
+        let (agy, ds) = (Fake::new("agy", vec![]), Fake::new("deepseek", vec![]));
+        let a = rig(&agy, Some(&ds), "auto", true);
+        let before = ds.readiness_checks.load(Ordering::SeqCst);
+        let info = a.engine_info();
+        assert_eq!((info.effective, info.deepseek_ready), ("deepseek", true));
+        assert_eq!(ds.readiness_checks.load(Ordering::SeqCst) - before, 1, "one credential read per call");
+    }
+
+    #[test]
+    fn model_default_clears_the_saved_model_with_one_audited_write() {
+        let (a, _, _) = swap_rig("deepseek");
+        a.set_model("deepseek", "deepseek-v4-pro", 3).unwrap();
+        a.set_model("claude", "opus", 4).unwrap();
+        let audit = |a: &Assistant| a.memory.lock().unwrap().as_ref().unwrap().audit_list(100).len();
+        let before = audit(&a);
+        a.clear_model("deepseek", 5).unwrap();
+        assert_eq!(audit(&a), before + 1);
+        assert_eq!(a.engine_model("deepseek"), "deepseek-flash", "the provider's own model applies again");
+        assert_eq!(a.engine_model("claude"), "opus", "other engines keep theirs");
+        a.clear_model("deepseek", 6).unwrap();
+        assert_eq!(audit(&a), before + 1, "nothing saved: nothing written");
+        assert_eq!(a.clear_model("auto", 7).unwrap_err(), "Motor desconocido");
     }
 }

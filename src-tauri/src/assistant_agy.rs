@@ -11,7 +11,7 @@
 use crate::assistant::{valid_model, AssistantError, Limits, Provider, ProviderReply};
 use crate::opencode_process::{self, Failure};
 use serde_json::Value;
-use std::{ffi::OsString, path::{Path, PathBuf}, process::Command, sync::atomic::AtomicBool};
+use std::{ffi::OsString, path::{Path, PathBuf}, process::Command, sync::{atomic::AtomicBool, Arc}};
 
 pub const AGENT_NAME: &str = "radar-summarizer";
 pub const DEFAULT_MODEL: &str = "gemini-3.8-flash-low";
@@ -38,7 +38,8 @@ pub struct AgyProvider {
 }
 
 impl AgyProvider {
-    /// The installed CLI, the Radar-owned workspace and the model (AGENT_RADAR_ASSISTANT_MODEL if valid).
+    /// The installed CLI, the Radar-owned workspace and the default model (AGENT_RADAR_ASSISTANT_MODEL if valid). A model
+    /// the user saved with `/model` replaces it for the next turns (`with_model`); the variable only sets what is used until then.
     pub fn detect() -> Self {
         let model = std::env::var("AGENT_RADAR_ASSISTANT_MODEL").ok().map(|m| m.trim().to_owned()).filter(|m| valid_model(m)).unwrap_or_else(|| DEFAULT_MODEL.into());
         Self { program: find_agy().unwrap_or_else(|| PathBuf::from("agy")), prefix: vec![], workspace: default_workspace(), model }
@@ -129,6 +130,11 @@ pub fn parse_stream(bytes: &[u8]) -> Result<ProviderReply, AssistantError> {
 impl Provider for AgyProvider {
     fn name(&self) -> &'static str { "agy" }
     fn model(&self) -> String { self.model.clone() }
+
+    fn with_model(&self, model: &str) -> Option<Arc<dyn Provider>> {
+        if !valid_model(model) { return None; }
+        Some(Arc::new(Self { program: self.program.clone(), prefix: self.prefix.clone(), workspace: self.workspace.clone(), model: model.to_owned() }))
+    }
 
     fn readiness(&self) -> Result<(), String> {
         let located = if self.program.parent().is_some_and(|p| !p.as_os_str().is_empty()) { self.program.is_file() } else { find_agy().is_some() };

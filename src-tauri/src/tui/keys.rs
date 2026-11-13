@@ -130,6 +130,8 @@ pub(crate) struct State {
     choice: usize,
     /// Esc hid the command preview for the line being typed.
     preview_off: bool,
+    /// The models the active provider accepts, for the hint row of `/model ` (T3); the loop refreshes it, empty when unknown.
+    model_names: Vec<&'static str>,
 }
 
 /// Modifiers that leave the key meaning "the plain key": Shift only changes the character.
@@ -152,7 +154,17 @@ impl State {
             return None;
         }
         let line = if self.command_mode { self.input.strip_prefix('/').unwrap_or(&self.input) } else { self.input.strip_prefix('/')? };
-        Preview::for_line(line, self.choice)
+        Preview::for_line_with(line, self.choice, &self.model_names)
+    }
+
+    /// The valid models of the active provider, listed by the hint row after `/model `.
+    pub(crate) fn set_model_names(&mut self, names: Vec<&'static str>) {
+        self.model_names = names;
+    }
+
+    /// Whether the line is on its way to a `/model` hint, so the loop only reads the active provider's models then.
+    pub(crate) fn wants_model_names(&self) -> bool {
+        self.input.trim_start_matches(['/', ':']).starts_with("model")
     }
 
     /// Puts suggestion `i` of the preview into the input (Tab, or a click): its name, a space after it when it takes

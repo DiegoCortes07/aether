@@ -37,7 +37,7 @@ pub(crate) const COMMANDS: [Command; 4] = [
     Command { name: "provider", usage: "/provider <deepseek|auto|agy>", about: "abre el selector de proveedor", takes_args: true },
     Command { name: KEY, usage: "/key deepseek", about: "guarda la clave de DeepSeek", takes_args: true },
     Command { name: "login", usage: "/login openai", about: "inicia sesión con OpenAI (aún no disponible)", takes_args: true },
-    Command { name: "model", usage: "/model", about: "llega más adelante", takes_args: false },
+    Command { name: "model", usage: "/model <nombre>", about: "elige el modelo del proveedor activo", takes_args: true },
 ];
 
 /// The command named `word` (case-insensitive).
@@ -64,32 +64,44 @@ pub(crate) enum Preview {
     List { items: Vec<&'static Command>, cursor: usize },
     /// The first word is a complete command that takes arguments: its usage, as one row.
     Usage(&'static Command),
+    /// `/model ` and what follows: its usage and, as the hint, the models the active provider accepts (one row).
+    Models(&'static Command, Vec<&'static str>),
 }
 
 impl Preview {
-    /// `line` is the command line without its prefix; `choice` the suggestion the user moved to (clamped).
+    /// `line` is the command line without its prefix; `choice` the suggestion the user moved to (clamped). Without the models of
+    /// the active provider (the loop uses `for_line_with`).
+    #[cfg(test)]
     pub(crate) fn for_line(line: &str, choice: usize) -> Option<Preview> {
+        Self::for_line_with(line, choice, &[])
+    }
+
+    /// `for_line` that knows the models of the active provider (`models`, empty when unknown): after `model ` the hint row lists them.
+    pub(crate) fn for_line_with(line: &str, choice: usize, models: &[&'static str]) -> Option<Preview> {
         match line.find(char::is_whitespace) {
             None => {
                 let items = matching(line);
                 let cursor = choice.min(items.len().checked_sub(1)?);
                 Some(Preview::List { items, cursor })
             }
-            Some(end) => find(&line[..end]).filter(|c| c.takes_args).map(Preview::Usage),
+            Some(end) => {
+                let command = find(&line[..end]).filter(|c| c.takes_args)?;
+                Some(if command.name == "model" && !models.is_empty() { Preview::Models(command, models.to_vec()) } else { Preview::Usage(command) })
+            }
         }
     }
 
     pub(crate) fn rows(&self) -> usize {
         match self {
             Preview::List { items, .. } => items.len(),
-            Preview::Usage(_) => 1,
+            Preview::Usage(_) | Preview::Models(..) => 1,
         }
     }
 
     fn cursor(&self) -> Option<usize> {
         match self {
             Preview::List { cursor, .. } => Some(*cursor),
-            Preview::Usage(_) => None,
+            Preview::Usage(_) | Preview::Models(..) => None,
         }
     }
 }
@@ -119,7 +131,7 @@ pub(crate) fn suggestion_at(area: Rect, preview: &Preview, at: ratatui::layout::
 }
 
 /// `text` cut to `width` characters, ending in «…» when something was dropped.
-fn clip(text: &str, width: usize) -> String {
+pub(super) fn clip(text: &str, width: usize) -> String {
     if text.chars().count() <= width {
         return text.to_owned();
     }
@@ -160,6 +172,7 @@ pub(super) fn render(frame: &mut Frame, area: Rect, preview: &Preview) {
                 .collect()
         }
         Preview::Usage(c) => vec![row_line(c.usage, &format!("  {}", c.about), false, width)],
+        Preview::Models(c, names) => vec![row_line(c.usage, &format!("  {}", names.join(" · ")), false, width)],
     };
     let mut block = theme::panel(TITLE, theme::Halo::Lavender);
     if matches!(preview, Preview::List { .. }) {

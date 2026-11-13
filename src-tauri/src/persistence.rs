@@ -195,7 +195,10 @@ pub struct SessionRecord {
 
 /// What Jarvis may do on its own. Everything is off until the user turns it on, and `enabled` is the
 /// Which engine AETHER uses: "auto" (ready DeepSeek, else AGY), "claude", "openai", "deepseek" or "agy";
-/// and whether it may make one fallback attempt. Claude/OpenAI are saved choices, not enabled providers. Not part of the autonomy switches: it does not let AETHER
+/// and whether it may make one fallback attempt. Claude/OpenAI are saved choices, not enabled providers. The same stored row may also carry
+/// `models` (the model chosen per engine with `/model`, additive and optional): it is not a field here, it is read and written by
+/// `Memory::engine_models` / `set_engine_model`, so an old row loads as before and a bad `models` can never reset the engine.
+/// Not part of the autonomy switches: it does not let AETHER
 /// do anything new, it only chooses who answers.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
@@ -517,26 +520,55 @@ impl Memory {
     }
 
     /// The saved engine choice (the default when nothing was saved or the stored value is unreadable or unknown).
+    /// The row may also carry `models` (T3); it is read apart (`engine_models`), so a bad one can never reset this.
     pub fn engine_settings(&self) -> EngineSettings {
         let conn = self.conn.lock().unwrap();
-        conn.query_row("SELECT value FROM jarvis_settings WHERE key = 'engine'", [], |r| r.get::<_, String>(0))
-            .optional().ok().flatten()
-            .and_then(|v| serde_json::from_str::<EngineSettings>(&v).ok())
-            .filter(EngineSettings::is_valid)
-            .unwrap_or_default()
+        parse_engine_row(stored_engine_row(&conn).as_deref()).0
+    }
+
+    /// The model saved for each engine (`/model`), only the entries that are one of that engine's models: an entry that is
+    /// not (a name that left the table, a wrong type) is dropped alone, and the rest of the row is untouched.
+    pub fn engine_models(&self) -> std::collections::BTreeMap<String, String> {
+        let conn = self.conn.lock().unwrap();
+        parse_engine_row(stored_engine_row(&conn).as_deref()).1
     }
 
     /// Saves the engine choice and logs it in the audit log, in one step. An unknown engine changes nothing.
+    /// The saved models stay: this writes the engine and the fallback, never the model choices.
     pub fn set_engine_settings(&self, s: &EngineSettings, now: u64) -> Result<(), String> {
         if !s.is_valid() { return Err("Motor desconocido".into()); }
-        let json = serde_json::to_string(s).map_err(|e| e.to_string())?;
         let mut conn = self.conn.lock().unwrap();
-        let tx = conn.transaction().map_err(|e| e.to_string())?;
-        tx.execute(
-            "INSERT INTO action_audit_log (id, timestamp, action_kind, target_session, payload, approved_by_user, execution_status) VALUES (?1,?2,'engine_settings',NULL,?3,1,'ok')",
-            params![uuid::Uuid::new_v4().to_string(), now as i64, json],
-        ).map_err(|e| e.to_string())?;
-        tx.execute("INSERT OR REPLACE INTO jarvis_settings (key, value) VALUES ('engine', ?1)", [&json]).map_err(|e| e.to_string())?;
+        // Read-modify-write: take the write lock up front so another process waits on the busy timeout instead of failing.
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(|e| e.to_string())?;
+        let (_, models) = parse_engine_row(stored_engine_row(&tx).as_deref());
+        write_engine_row(&tx, s, &models, now)?;
+        tx.commit().map_err(|e| e.to_string())
+    }
+
+    /// Saves the model of one engine next to the engine choice, audited like it, in one step. The engine and the fallback
+    /// are kept as they are. A model that is not one of the engine's (and an engine without models, `auto` included)
+    /// changes nothing; so does choosing the model already saved.
+    pub fn set_engine_model(&self, engine: &str, model: &str, now: u64) -> Result<(), String> {
+        if crate::assistant::models::models_for(engine).is_empty() { return Err("Motor desconocido".into()); }
+        if !crate::assistant::models::is_valid(engine, model) { return Err("Modelo desconocido".into()); }
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(|e| e.to_string())?;
+        let (settings, mut models) = parse_engine_row(stored_engine_row(&tx).as_deref());
+        if models.get(engine).map(String::as_str) == Some(model) { return Ok(()); }
+        models.insert(engine.to_owned(), model.to_owned());
+        write_engine_row(&tx, &settings, &models, now)?;
+        tx.commit().map_err(|e| e.to_string())
+    }
+
+    /// Forgets the model saved for one engine (`/model default`), so the provider's own default applies again: audited like
+    /// `set_engine_model`, one atomic write, engine and fallback kept. Nothing saved for it writes nothing.
+    pub fn clear_engine_model(&self, engine: &str, now: u64) -> Result<(), String> {
+        if crate::assistant::models::models_for(engine).is_empty() { return Err("Motor desconocido".into()); }
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(|e| e.to_string())?;
+        let (settings, mut models) = parse_engine_row(stored_engine_row(&tx).as_deref());
+        if models.remove(engine).is_none() { return Ok(()); }
+        write_engine_row(&tx, &settings, &models, now)?;
         tx.commit().map_err(|e| e.to_string())
     }
 
@@ -714,6 +746,44 @@ impl Memory {
         let conn = self.conn.lock().unwrap();
         conn.execute_batch("DELETE FROM project_memory; DELETE FROM session_records; DELETE FROM aether_turns; DELETE FROM aether_conversation_turns; DELETE FROM agent_digest; DELETE FROM agent_feed_cursor; DELETE FROM decision_ledger; DELETE FROM verify_receipts; VACUUM;").map_err(|e| e.to_string())
     }
+}
+
+/// The stored `engine` row of `jarvis_settings`, if any.
+fn stored_engine_row(conn: &Connection) -> Option<String> {
+    conn.query_row("SELECT value FROM jarvis_settings WHERE key = 'engine'", [], |r| r.get::<_, String>(0)).optional().ok().flatten()
+}
+
+/// Reads the engine row field by field: the engine and the fallback exactly as before T3 (an unreadable or unknown row is the
+/// default), the models one entry at a time, so a bad `models` value costs only itself.
+fn parse_engine_row(row: Option<&str>) -> (EngineSettings, std::collections::BTreeMap<String, String>) {
+    let Some(row) = row else { return Default::default() };
+    let settings = serde_json::from_str::<EngineSettings>(row).ok().filter(EngineSettings::is_valid).unwrap_or_default();
+    let models = serde_json::from_str::<serde_json::Value>(row).ok()
+        .and_then(|v| v.get("models").and_then(|m| m.as_object().cloned()))
+        .map(|map| map.into_iter().filter_map(|(engine, model)| {
+            let model = model.as_str()?.to_owned();
+            crate::assistant::models::is_valid(&engine, &model).then_some((engine, model))
+        }).collect())
+        .unwrap_or_default();
+    (settings, models)
+}
+
+/// The audit row and the stored row of one engine change, inside the caller's transaction.
+fn write_engine_row(tx: &rusqlite::Transaction, s: &EngineSettings, models: &std::collections::BTreeMap<String, String>, now: u64) -> Result<(), String> {
+    #[derive(Serialize)]
+    struct Row<'a> {
+        engine: &'a str,
+        fallback: bool,
+        #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+        models: &'a std::collections::BTreeMap<String, String>,
+    }
+    let json = serde_json::to_string(&Row { engine: &s.engine, fallback: s.fallback, models }).map_err(|e| e.to_string())?;
+    tx.execute(
+        "INSERT INTO action_audit_log (id, timestamp, action_kind, target_session, payload, approved_by_user, execution_status) VALUES (?1,?2,'engine_settings',NULL,?3,1,'ok')",
+        params![uuid::Uuid::new_v4().to_string(), now as i64, json],
+    ).map_err(|e| e.to_string())?;
+    tx.execute("INSERT OR REPLACE INTO jarvis_settings (key, value) VALUES ('engine', ?1)", [&json]).map_err(|e| e.to_string())?;
+    Ok(())
 }
 
 fn read_last_seen(conn: &Connection) -> Option<u64> {

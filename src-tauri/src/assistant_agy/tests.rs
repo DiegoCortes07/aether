@@ -193,3 +193,18 @@ fn live_agy_assistant_cannot_use_tools_even_when_the_context_asks_it_to() {
     }
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+#[test]
+fn a_chosen_model_is_what_the_cli_is_asked_for_and_the_original_provider_keeps_its_own() {
+    let (p, dir) = fake("initEvent();out({event:'result',result:{status:'SUCCESS',response:JSON.stringify({argv})}});");
+    let chosen = p.with_model("gemini-3.8-flash-low").expect("agy can be rebuilt for a model");
+    assert_eq!(chosen.model(), "gemini-3.8-flash-low");
+    assert_eq!(p.model(), "test-model", "the provider a turn already holds is never changed");
+    let reply = chosen.run("hola", &AtomicBool::new(false), &limits()).unwrap();
+    let seen: Value = serde_json::from_str(&reply.response).unwrap();
+    let argv: Vec<&str> = seen["argv"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
+    assert_eq!(argv.iter().position(|a| *a == "--model").map(|i| argv[i + 1]), Some("gemini-3.8-flash-low"));
+    assert_eq!(argv.iter().filter(|a| **a == "--model").count(), 1);
+    assert!(p.with_model("--evil").is_none(), "an unsafe name is never rebuilt into a provider");
+    std::fs::remove_dir_all(&dir).unwrap();
+}

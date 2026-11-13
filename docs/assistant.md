@@ -89,13 +89,25 @@ Una solicitud a la vez (`busy` en otro caso), cancelable. Valores por defecto: p
 
 | Variable | Significado |
 |---|---|
-| `AGENT_RADAR_ASSISTANT_MODEL` | Id del modelo de AGY; por defecto `gemini-3.8-flash-low` (consulta `agy models`). |
+| `AGENT_RADAR_ASSISTANT_MODEL` | Id del modelo de AGY; por defecto `gemini-3.8-flash-low` (consulta `agy models`). Un modelo guardado con `/model` en AETHER tiene prioridad sobre esta variable. |
 | `AGENT_RADAR_ASSISTANT_INPUT_KB`, `_OUTPUT_KB`, `_TIMEOUT_SECS` | Límites (4-512, 16-4096, 10-600). |
 | `AGENT_RADAR_ASSISTANT_DIR` | Carpeta de trabajo de AGY propiedad de Radar. |
 
 La carpeta de AGY debe ser de confianza para `agy` (cuenta una carpeta superior, como tu carpeta personal); si no, el agente
 no se encuentra y el asistente se detiene con esa explicación. Cada ejecución crea una conversación en tu historial de AGY
 y gasta un poco de la cuota de tu plan.
+
+## Motor y modelo de AETHER (`/model`)
+
+El motor (`auto`, `claude`, `openai`, `deepseek`, `agy`) y el respaldo se guardan en la fila `engine` de `jarvis_settings`, con un
+registro de auditoría por cambio. Esa fila puede llevar además `models`, un objeto opcional y aditivo `{motor: modelo}` que
+`/model` escribe en la terminal; una fila antigua sin `models` se carga igual, y un valor de `models` que no sirva solo pierde
+esa entrada, nunca reinicia el motor ni el respaldo. La ventana de escritorio (`aether_engine_set`) guarda motor y respaldo y
+**conserva** los modelos guardados; `/model default` borra el modelo guardado del motor activo (vuelve el predeterminado). Los modelos válidos están en una sola tabla (`assistant/models.rs`): `deepseek-flash` (por
+defecto) y `deepseek-v4-pro` (verificado en la página de precios de DeepSeek el 2026-11-13; más caro que flash, y el gasto `≤ $…` de AETHER usa la tarifa pico de cada modelo); `gemini-3.8-flash-low` para AGY (el único
+documentado en el repositorio); `sonnet`, `opus`, `fable` para Claude (los alias de `claude --help`); `default` y `o3` para OpenAI
+(`o3` solo aparece como ejemplo en `codex exec --help`). El modelo elegido se usa desde el siguiente turno; un turno en curso
+conserva el suyo. Claude y OpenAI siguen deshabilitados: su modelo solo se guarda como preferencia.
 
 ## Respaldo con OpenCode (opcional)
 

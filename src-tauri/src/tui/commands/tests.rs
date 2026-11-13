@@ -111,3 +111,41 @@ fn every_name_in_the_table_is_found_and_a_proper_prefix_is_not() {
         assert!(matching(&c.name[..c.name.len() - 1]).contains(&c), "{}", c.name);
     }
 }
+
+// ---- T3 (S10): /model <nombre> and the hint row with the valid models ---------------------------------------------
+
+#[test]
+fn model_takes_a_name_and_says_so_in_the_table() {
+    let model = find("model").unwrap();
+    assert_eq!((model.usage, model.takes_args), ("/model <nombre>", true));
+    assert_eq!(model.about, "elige el modelo del proveedor activo");
+    assert!(matches!(Preview::for_line("model ", 0), Some(Preview::Usage(c)) if c == model), "no models known: the plain usage row");
+}
+
+#[test]
+fn after_model_and_a_space_the_hint_row_lists_the_models_of_the_active_provider() {
+    let names = ["deepseek-flash", "deepseek-v4-pro"];
+    let model = find("model").unwrap();
+    for line in ["model ", "model deep", "model  x"] {
+        let preview = Preview::for_line_with(line, 0, &names).unwrap();
+        assert!(matches!(&preview, Preview::Models(c, n) if *c == model && n == &names), "{line}");
+        assert_eq!(preview.rows(), 1);
+    }
+    assert!(matches!(Preview::for_line_with("provider ", 0, &names), Some(Preview::Usage(_))), "only /model lists models");
+    assert!(matches!(Preview::for_line_with("mod", 0, &names), Some(Preview::List { .. })), "while the word is typed it is the command list");
+    assert!(matches!(Preview::for_line_with("model ", 0, &[]), Some(Preview::Usage(_))), "nothing to list");
+    let rows = drawn(80, 5, Rect::new(0, 1, 80, 3), &Preview::for_line_with("model ", 0, &names).unwrap());
+    assert!(rows[2].contains("/model <nombre>") && rows[2].contains("deepseek-flash · deepseek-v4-pro"), "{rows:?}");
+    assert!(!rows[2].contains('❯'), "a hint, not a suggestion");
+    assert_eq!(suggestion_at(Rect::new(0, 0, 80, 3), &Preview::for_line_with("model ", 0, &names).unwrap(), Position::new(5, 1)), None);
+}
+
+#[test]
+fn a_narrow_model_hint_cuts_with_an_ellipsis_inside_its_area() {
+    let preview = Preview::for_line_with("model ", 0, &["deepseek-flash", "deepseek-v4-pro"]).unwrap();
+    let rows = drawn(30, 5, Rect::new(2, 1, 24, 3), &preview);
+    assert!(rows[2].contains('…'), "{rows:?}");
+    for row in &rows {
+        assert!(row.chars().take(2).all(|c| c == ' ') && row.chars().skip(26).all(|c| c == ' '), "outside the area: {row:?}");
+    }
+}

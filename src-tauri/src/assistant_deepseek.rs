@@ -5,7 +5,7 @@
 //! completion cannot run anything, so "the model has no tools" holds by construction. Errors are short fixed
 //! Spanish sentences; nothing the server sends back is shown, and the key never appears in any of them.
 
-use crate::assistant::{AssistantError, Limits, Provider, ProviderReply};
+use crate::assistant::{valid_model, AssistantError, Limits, Provider, ProviderReply};
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -31,14 +31,28 @@ pub struct AetherSpend { pub calls: u64, pub input: u64, pub output: u64, pub ca
 
 /// Every answer's usage with its time (bounded). Kept apart from the Gentle Shell sessions' spend.
 #[derive(Default)]
-pub struct SpendLog { rows: Mutex<Vec<(u64, Usage)>> }
+pub struct SpendLog { rows: Mutex<Vec<(u64, String, Usage)>> }
+
+/// Peak-hour prices of DeepSeek's pricing page (https://api-docs.deepseek.com/quick_start/pricing, checked 2026-11-13), USD per
+/// million tokens: (cache hit, cache miss, output). Off-peak is half of that, so these are an upper bound. A model the table
+/// does not know is priced at the dearest known rates, never below a real price.
+fn peak_rates(model: &str) -> (f64, f64, f64) {
+    match model {
+        "deepseek-flash" => (0.006, 0.30, 1.20),
+        _ => (0.044, 1.32, 3.96),
+    }
+}
 
 impl SpendLog {
     pub fn new() -> Self { Self::default() }
 
-    pub fn add(&self, ts: u64, usage: Usage) {
+    /// One answer of the default model (`MODEL`).
+    pub fn add(&self, ts: u64, usage: Usage) { self.add_for(MODEL, ts, usage); }
+
+    /// One answer of `model`, priced later with that model's own rates.
+    pub fn add_for(&self, model: &str, ts: u64, usage: Usage) {
         let mut rows = self.rows.lock().unwrap();
-        rows.push((ts, usage));
+        rows.push((ts, model.to_owned(), usage));
         if rows.len() > SPEND_ROWS {
             let extra = rows.len() - SPEND_ROWS;
             rows.drain(..extra);
@@ -47,26 +61,26 @@ impl SpendLog {
 
     pub fn since(&self, since_ms: u64) -> AetherSpend {
         let rows = self.rows.lock().unwrap();
-        let (mut calls, mut hit, mut miss, mut output) = (0u64, 0u64, 0u64, 0u64);
-        for (_, u) in rows.iter().filter(|(ts, _)| *ts >= since_ms) {
+        let (mut calls, mut hit, mut miss, mut output, mut est_usd) = (0u64, 0u64, 0u64, 0u64, 0f64);
+        for (_, model, u) in rows.iter().filter(|(ts, _, _)| *ts >= since_ms) {
             calls += 1;
             hit += u.cache_hit;
             miss += u.cache_miss;
             output += u.output;
+            // An upper bound: each call at its own model's peak-hour prices (`peak_rates`).
+            let (r_hit, r_miss, r_out) = peak_rates(model);
+            est_usd += (u.cache_hit as f64 * r_hit + u.cache_miss as f64 * r_miss + u.output as f64 * r_out) / 1e6;
         }
-        // An upper bound: the peak-hour prices of DeepSeek's pricing page, in USD per million tokens
-        // (cache hit 0.006, cache miss 0.30, output 1.20). Off-peak is half of that.
-        let est_usd = (hit as f64 * 0.006 + miss as f64 * 0.30 + output as f64 * 1.20) / 1e6;
         AetherSpend { calls, input: hit + miss, output, cache_hit: hit, est_usd }
     }
 }
 
-pub struct DeepseekProvider { base: String, key: KeySource, spend: Arc<SpendLog> }
+pub struct DeepseekProvider { base: String, key: KeySource, spend: Arc<SpendLog>, model: String }
 
 impl DeepseekProvider {
-    pub fn new(key: KeySource, spend: Arc<SpendLog>) -> Self { Self { base: crate::deepseek_balance::BASE.to_owned(), key, spend } }
+    pub fn new(key: KeySource, spend: Arc<SpendLog>) -> Self { Self { base: crate::deepseek_balance::BASE.to_owned(), key, spend, model: MODEL.to_owned() } }
     #[cfg(test)]
-    fn with_base(base: &str, key: KeySource, spend: Arc<SpendLog>) -> Self { Self { base: base.to_owned(), key, spend } }
+    fn with_base(base: &str, key: KeySource, spend: Arc<SpendLog>) -> Self { Self { base: base.to_owned(), key, spend, model: MODEL.to_owned() } }
     fn stored_key(&self) -> Option<String> { (self.key)().map(|k| k.trim().to_owned()).filter(|k| !k.is_empty()) }
 }
 
@@ -75,9 +89,12 @@ fn invalid() -> AssistantError { fail("invalid", "DeepSeek devolvió una respues
 
 /// The body of one request. `thinking` is off (a chat answer does not need the chain of thought, which is slower and
 /// dearer), JSON mode is on only when the prompt says "json" (the API requires it), and there is no `tools`.
-pub fn request_body(prompt: &str) -> Value {
+pub fn request_body(prompt: &str) -> Value { request_body_for(MODEL, prompt) }
+
+/// `request_body` for the chosen `model`.
+pub fn request_body_for(model: &str, prompt: &str) -> Value {
     let mut body = json!({
-        "model": MODEL,
+        "model": model,
         "messages": [{ "role": "user", "content": prompt }],
         "stream": false,
         "thinking": { "type": "disabled" },
@@ -150,7 +167,12 @@ fn post(url: &str, key: &str, body: &str, timeout: Duration, cap: u64) -> Result
 
 impl Provider for DeepseekProvider {
     fn name(&self) -> &'static str { "deepseek" }
-    fn model(&self) -> String { MODEL.into() }
+    fn model(&self) -> String { self.model.clone() }
+
+    fn with_model(&self, model: &str) -> Option<Arc<dyn Provider>> {
+        if !valid_model(model) { return None; }
+        Some(Arc::new(Self { base: self.base.clone(), key: self.key.clone(), spend: self.spend.clone(), model: model.to_owned() }))
+    }
 
     fn readiness(&self) -> Result<(), String> {
         if self.stored_key().is_some() { Ok(()) } else { Err("No hay una clave de DeepSeek guardada".into()) }
@@ -164,7 +186,7 @@ impl Provider for DeepseekProvider {
         if !crate::deepseek_balance::allowed(&self.base) { return Err(invalid()); }
 
         let url = format!("{}/chat/completions", self.base.trim_end_matches('/'));
-        let body = request_body(prompt).to_string();
+        let body = request_body_for(&self.model, prompt).to_string();
         let (timeout, cap) = (limits.timeout, limits.output_bytes as u64);
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || { let _ = tx.send(post(&url, &key, &body, timeout, cap)); });
@@ -181,8 +203,8 @@ impl Provider for DeepseekProvider {
             }
         };
         let (response, usage) = parse_answer(&text)?;
-        self.spend.add(crate::deepseek_balance::now_ms(), usage);
-        Ok(ProviderReply { response, model: MODEL.into() })
+        self.spend.add_for(&self.model, crate::deepseek_balance::now_ms(), usage);
+        Ok(ProviderReply { response, model: self.model.clone() })
     }
 }
 
@@ -263,6 +285,58 @@ mod tests {
         assert!(request_body("Return a json object").get("response_format").is_some());
         assert!(request_body("¿cómo vamos?").get("response_format").is_none(), "the API rejects JSON mode without the word");
         assert!(request_body("¿cómo vamos?").get("tools").is_none());
+    }
+
+
+    // ---- the model ---------------------------------------------------------------------------------------------
+    #[test]
+    fn a_chosen_model_is_sent_and_reported_and_the_default_stays_deepseek_flash() {
+        let s = serve(200, vec![], answer(r#"{"say":"hola"}"#), 0);
+        let (p, _) = provider(&s);
+        assert_eq!(p.model(), "deepseek-flash");
+        let pro = p.with_model("deepseek-v4-pro").expect("deepseek can be rebuilt for a model");
+        assert_eq!(pro.model(), "deepseek-v4-pro");
+        assert_eq!(p.model(), "deepseek-flash", "the provider a turn already holds is never changed");
+        let reply = pro.run(PROMPT, &AtomicBool::new(false), &limits()).unwrap();
+        assert_eq!(reply.model, "deepseek-v4-pro");
+        let sent: Value = serde_json::from_str(&s.seen.lock().unwrap()[0].3).unwrap();
+        assert_eq!(sent["model"], "deepseek-v4-pro");
+        assert!(p.with_model("-bad").is_none(), "an unsafe name is never rebuilt into a provider");
+        assert_eq!(request_body_for("deepseek-v4-pro", "x")["model"], "deepseek-v4-pro");
+        assert_eq!(request_body("x")["model"], "deepseek-flash");
+    }
+
+    // ---- the spend per model (D2) ------------------------------------------------------------------------------
+    #[test]
+    fn each_call_is_priced_with_its_own_models_peak_rates_as_an_upper_bound() {
+        let usage = || Usage { cache_hit: 800, cache_miss: 200, output: 50 };
+        let flash = SpendLog::new();
+        flash.add_for("deepseek-flash", 1, usage());
+        let pro = SpendLog::new();
+        pro.add_for("deepseek-v4-pro", 1, usage());
+        let (f, p) = (flash.since(0).est_usd, pro.since(0).est_usd);
+        assert!((f - (800.0 * 0.006 + 200.0 * 0.30 + 50.0 * 1.20) / 1e6).abs() < 1e-12, "{f}");
+        assert!((p - (800.0 * 0.044 + 200.0 * 1.32 + 50.0 * 3.96) / 1e6).abs() < 1e-12, "{p}");
+        assert!(p > f);
+        let mixed = SpendLog::new();
+        mixed.add_for("deepseek-flash", 1, usage());
+        mixed.add_for("deepseek-v4-pro", 2, usage());
+        assert!((mixed.since(0).est_usd - (f + p)).abs() < 1e-12);
+        let unknown = SpendLog::new();
+        unknown.add_for("something-new", 1, usage());
+        assert!(unknown.since(0).est_usd >= p, "an unknown model is priced at the highest known rates, never below a real price");
+    }
+
+    #[test]
+    fn a_real_v4_pro_call_is_recorded_with_its_model() {
+        let s = serve(200, vec![], answer(r#"{"say":"hola"}"#), 0);
+        let (p, spend) = provider(&s);
+        let pro = p.with_model("deepseek-v4-pro").unwrap();
+        pro.run(PROMPT, &AtomicBool::new(false), &limits()).unwrap();
+        p.run(PROMPT, &AtomicBool::new(false), &limits()).unwrap();
+        let all = spend.since(0);
+        assert_eq!(all.calls, 2);
+        assert!(all.est_usd > 2.0 * (800.0 * 0.006 + 200.0 * 0.30 + 50.0 * 1.20) / 1e6);
     }
 
     // ---- the answer --------------------------------------------------------------------------------------------

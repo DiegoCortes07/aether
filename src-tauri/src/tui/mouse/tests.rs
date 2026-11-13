@@ -315,7 +315,7 @@ fn a_click_on_a_suggestion_picks_it_and_a_click_on_its_frame_does_nothing() {
     for (w, h) in [(120, 30), (80, 24)] {
         let state = typed("/");
         let rows = preview_frame(&state, w, h);
-        for (i, about) in ["abre el selector", "guarda la clave", "inicia sesión", "llega más adelante"].iter().enumerate() {
+        for (i, about) in ["abre el selector", "guarda la clave", "inicia sesión", "elige el modelo del proveedor activo"].iter().enumerate() {
             let (x, y) = find(&rows, about);
             assert_eq!(act_over(&state, w, h, click(x, y)), Action::PreviewPick(i), "{w}x{h} {about}");
         }

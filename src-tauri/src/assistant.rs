@@ -8,6 +8,7 @@ pub mod actions;
 pub mod policy;
 pub mod lookups;
 pub mod engine;
+pub mod models;
 pub(crate) mod availability;
 use crate::model::{AgentEvent, Kind, Status as EventStatus};
 use crate::store::EventStore;
@@ -971,6 +972,9 @@ pub trait Provider: Send + Sync {
     fn model(&self) -> String;
     /// Whether the provider can be started at all (executable found, restrictions installable).
     fn readiness(&self) -> Result<(), String>;
+    /// The same provider configured for `model` (a new value: the one a turn already holds never changes), or `None`
+    /// when it has a single fixed model or the name is not a safe argument. Models are validated by `models` before this.
+    fn with_model(&self, _model: &str) -> Option<Arc<dyn Provider>> { None }
     fn run(&self, prompt: &str, stop: &AtomicBool, limits: &Limits) -> Result<ProviderReply, AssistantError>;
 }
 
