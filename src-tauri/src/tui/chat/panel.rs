@@ -37,6 +37,9 @@ pub(in crate::tui) const QUIT_WAIT: Duration = Duration::from_secs(2);
 const BUSY_NOTE: &str = "AETHER sigue con el turno anterior: espera o pulsa Esc para cancelarlo";
 const CANCELLING_NOTE: &str = "cancelando…";
 const QUESTION_CANCELLED_NOTE: &str = "confirmación cancelada";
+const PROVIDER_USAGE: &str = "Uso: /provider <deepseek|auto>";
+const PROVIDER_NOT_SAVED: &str = "No se pudo guardar el proveedor; no se cambió nada.";
+const NO_PROVIDER_CHAT: &str = "Sin chat no hay ajustes que cambiar.";
 const NO_SESSION: &str = "Chat no disponible: esta sesión no tiene datos de Radar con los que armarlo.";
 const DIED: &str = "AETHER se detuvo de forma inesperada";
 const STATE_IDLE: &str = "reposo";
@@ -107,6 +110,30 @@ impl Panel {
     pub(in crate::tui) fn new(engine: Arc<dyn Engine>, events: Receiver<AetherEvent>) -> Self {
         let log = Log::default();
         Self { log, engine: Some(engine), events: Some(events), turn: None, state: STATE_IDLE, note: None, asking: false, scroll: Cell::new(0), view: Cell::new(DEFAULT_VIEW), mark: 0, _backend: None }
+    }
+
+    /// `/provider <name>` (T10, S10, S11): saves the choice through the assistant (one audited, atomic write), reads it back, and
+    /// reports the saved state in the note in the same tick. A deferred provider (claude, openai) or an unknown name is refused
+    /// before anything is written, so a failed change is never shown as applied.
+    pub(in crate::tui) fn set_provider(&mut self, name: &str) {
+        self.note = Some(self.choose_provider(name).unwrap_or_else(|refusal| refusal));
+    }
+
+    fn choose_provider(&self, name: &str) -> Result<String, String> {
+        let name = name.trim().to_ascii_lowercase();
+        match name.as_str() {
+            "deepseek" | "auto" => {}
+            "claude" | "openai" => return Err(crate::assistant::engine::ISOLATION_UNVERIFIED.to_owned()),
+            _ => return Err(PROVIDER_USAGE.to_owned()),
+        }
+        let backend = self._backend.as_ref().ok_or_else(|| NO_PROVIDER_CHAT.to_owned())?;
+        let fallback = backend.assistant.engine_settings().fallback;
+        let info = backend.assistant.set_engine(&name, fallback, crate::collector::now_ms()).map_err(|_| PROVIDER_NOT_SAVED.to_owned())?;
+        if info.engine != name {
+            return Err(PROVIDER_NOT_SAVED.to_owned());
+        }
+        let key = if name == "deepseek" && !info.deepseek_ready { " (sin clave: usa /key deepseek)" } else { "" };
+        Ok(format!("Proveedor: {} · responde: {}{key}", info.engine, info.effective))
     }
 
     /// A conversation already on screen, for the tests and the preview that need one.

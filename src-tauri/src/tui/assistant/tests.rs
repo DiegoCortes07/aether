@@ -323,3 +323,34 @@ fn start_agent_is_refused_when_proposed_with_the_real_reason_instead_of_failing_
     assert!(!out.reply.contains("¿Lo hago?"), "no question is asked about something that cannot run: {}", out.reply);
     assert!(f.prompts.lock().unwrap().iter().skip(1).any(|p| p.contains("no aloja agentes")), "the model is told why, to say it to the user");
 }
+
+/// T10 (S10, S11): `/provider <name>` saves the choice through the assistant, audited in the same step, says so in the panel's
+/// note, and a refused or unknown name changes neither the setting nor the audit log.
+#[test]
+fn a_provider_chosen_in_the_chat_is_saved_audited_and_reported_and_a_refusal_changes_nothing() {
+    let f = fixture("provider");
+    f.create_db();
+    let chat = assemble(&f.db(), parts(), || f.providers(&["ok"])).unwrap();
+    let mut panel = crate::tui::chat::Panel::open(chat);
+    let db = Memory::open(&f.db()).unwrap();
+    let audited = |db: &Memory| db.audit_list(50).iter().filter(|e| e.action_kind == "engine_settings").count();
+    assert_eq!(db.engine_settings().engine, "auto");
+
+    panel.set_provider("deepseek");
+    assert_eq!(db.engine_settings().engine, "deepseek");
+    assert_eq!(audited(&db), 1, "one audit row, written with the setting");
+    let note = panel.note().unwrap().to_owned();
+    assert!(note.contains("deepseek"), "the note reports the saved choice: {note}");
+
+    for refused in ["openai", "claude", "nope", ""] {
+        panel.set_provider(refused);
+        assert_eq!(db.engine_settings().engine, "deepseek", "{refused:?} changes nothing");
+        assert_eq!(audited(&db), 1, "{refused:?} writes no audit row");
+        assert!(panel.note().is_some_and(|n| n != note), "{refused:?} is answered, never shown as applied");
+    }
+    assert!(panel.note().unwrap().contains("deepseek|auto"), "usage names the valid choices");
+    panel.set_provider("openai");
+    assert!(panel.note().unwrap().contains("aislamiento no verificado"), "a deferred provider keeps its fixed reason");
+    panel.set_provider("AUTO");
+    assert_eq!(db.engine_settings().engine, "auto");
+}

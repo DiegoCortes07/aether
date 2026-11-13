@@ -19,7 +19,7 @@ use ratatui::Frame;
 mod tests;
 
 pub(super) const SELECTION_UNKNOWN: &str = "Selección actual: no disponible en la terminal";
-pub(super) const CHOOSE_LATER: &str = "Cambiar llega con /provider (T10)";
+pub(super) const CHOOSE_LATER: &str = "Cambiar: /provider <deepseek|auto>";
 pub(super) const TITLE: &str = "Proveedor";
 const AVAILABLE: &str = "Disponible";
 const UNAVAILABLE: &str = "No disponible";

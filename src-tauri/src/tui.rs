@@ -519,6 +519,12 @@ where
                 state.modal = Some(Modal::Provider);
                 picker.reset();
             }
+            // `/provider <name>` saves the choice (T10) and reports it in the chat panel's note on this same redraw.
+            Action::Command(text) => {
+                if let (Some(("provider", name)), Some(panel)) = (text.trim().split_once(char::is_whitespace), panel.as_mut()) {
+                    panel.set_provider(name);
+                }
+            }
             _ => {}
         }
         // Chat scroll keys (keys rule 6) move the AETHER view; the redraw below shows it.

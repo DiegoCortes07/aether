@@ -11,7 +11,7 @@ use super::*;
 
 /// DeepSeek's prompt budget (the model takes far more; AGY's own 64 KiB stays as it is).
 pub(crate) const DEEPSEEK_INPUT_BYTES: usize = 256 * 1024;
-const ISOLATION_UNVERIFIED: &str = "Proveedor deshabilitado: aislamiento no verificado.";
+pub(crate) const ISOLATION_UNVERIFIED: &str = "Proveedor deshabilitado: aislamiento no verificado.";
 const READINESS_UNCHECKED: &str = "Disponibilidad no comprobada.";
 
 /// Who answered one call.
