@@ -113,3 +113,28 @@ fn every_drawn_row_knows_its_tree_line_and_card_header_for_the_mouse() {
     // The collapsed project is one plain line: its text spans the whole row.
     assert_eq!(rows.owners[6], Owner { line: 2, header: 2, text: 0..60 });
 }
+
+#[test]
+fn every_root_agent_of_a_project_wears_its_own_full_size_mascot_beside_its_sub_agents() {
+    let mut sub_a = event(Agent::Claude, "ca", r"C:\work\proj", None, 2_000);
+    sub_a.parent_session_id = Some("c".into());
+    let mut sub_b = event(Agent::Codex, "xb", r"C:\work\proj", None, 3_000);
+    sub_b.parent_session_id = Some("x".into());
+    let events = vec![
+        event(Agent::Claude, "c", r"C:\work\proj", None, 1_000), sub_a,
+        event(Agent::Codex, "x", r"C:\work\proj", None, 4_000), sub_b,
+    ];
+    let tree = lines_of(events, &HashSet::new());
+    let rows = rows(&tree, Some(1), 60);
+    assert!(rows.lines.iter().all(|l| l.width() == 60), "every row fills the panel");
+    let claude = sprite::mascot("claude", None);
+    let codex = sprite::mascot("codex", None);
+    let drawn = |mascot: &[Line<'static>]| (0..rows.lines.len().saturating_sub(sprite::ROWS as usize - 1))
+        .filter(|&at| (0..sprite::ROWS as usize).all(|k| rows.lines[at + k].spans.get(1..1 + sprite::COLS) == Some(&mascot[k].spans[..])))
+        .count();
+    assert_eq!(drawn(&claude), 1, "the first root keeps its mascot at full size");
+    assert_eq!(drawn(&codex), 1, "the second root is not left without an identity or shrunk");
+    for line in &tree[1..] {
+        assert!(rows.lines.iter().any(|l| text(l).contains(&line.line())), "line stays whole and readable: {}", line.line());
+    }
+}

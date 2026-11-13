@@ -1616,8 +1616,8 @@ cursor), the S13 classification, the key rules (S14) and the mouse geometry are 
   is empty for the first 30 s after the observer starts.
 
 **Mascot in the radar cards (T12b → T15b; S20, S21).** The mascot no longer lives in the Detalle panel: each expanded project in the
-radar is a rounded card (`tui/card.rs`) with the 12×8 sprite of its orchestrator as 12 columns × 4 text rows beside its header and
-sessions; collapsed projects stay one line, and an inner radar width under 40 keeps the plain tree. The detail shows only the
+radar is a rounded card (`tui/card.rs`) with the 12×8 sprite of each of its root agents as 12 columns × 4 text rows beside that root and its
+sub-agents (a project with two root agents shows two equal mascots, never one shrunk or missing; S2 of tui-agent-visibility); collapsed projects stay one line, and an inner radar width under 40 keeps the plain tree. The detail shows only the
 unchanged `radar::detail()` text. The model text never carries the sprite. Sub-agents in the thread keep only their emoji.
 
 - **Source and mapping.** The sprites are `SPRITES` of ui/aether-render.js:250-257 (claude, codex, agy, deepseek, opencode
