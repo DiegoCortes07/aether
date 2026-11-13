@@ -107,7 +107,7 @@ esa entrada, nunca reinicia el motor ni el respaldo. La ventana de escritorio (`
 defecto) y `deepseek-v4-pro` (verificado en la página de precios de DeepSeek el 2026-11-13; más caro que flash, y el gasto `≤ $…` de AETHER usa la tarifa pico de cada modelo); `gemini-3.8-flash-low` para AGY (el único
 documentado en el repositorio); `sonnet`, `opus`, `fable` para Claude (los alias de `claude --help`); `default` y `o3` para OpenAI
 (`o3` solo aparece como ejemplo en `codex exec --help`). El modelo elegido se usa desde el siguiente turno; un turno en curso
-conserva el suyo. Claude y OpenAI siguen deshabilitados: su modelo solo se guarda como preferencia.
+conserva el suyo. Claude (CLI de Claude Code) y OpenAI (CLI de Codex) están habilitados como motores de AETHER y su modelo se elige igual que el de los demás. Cada turno corre en modo «solo respuesta» con tu propia sesión y se descarta si muestra cualquier uso de herramientas; las invocaciones exactas, la fuente de cada flag y el riesgo residual están en [aether-providers.md](aether-providers.md). `auto` nunca los elige.
 
 ## Respaldo con OpenCode (opcional)
 

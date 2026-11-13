@@ -77,7 +77,7 @@ fn the_list_draws_every_command_with_the_cursor_on_the_chosen_one_and_the_usage_
         assert_eq!(rows[2 + i].contains('❯'), i == 1, "only the chosen row has the cursor: {}", rows[2 + i]);
     }
     let rows = drawn(60, 5, Rect::new(0, 1, 60, 3), &Preview::for_line("provider a", 0).unwrap());
-    assert!(rows[2].contains("/provider <deepseek|auto|agy>"), "{rows:?}");
+    assert!(rows[2].contains("/provider <deepseek|auto|agy|claude|openai>"), "{rows:?}");
     assert!(!rows[2].contains('❯'));
 }
 

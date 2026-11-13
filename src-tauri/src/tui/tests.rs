@@ -942,7 +942,7 @@ fn m_opens_the_provider_modal_with_every_engine() {
     for engine in ["auto", "claude", "openai", "deepseek", "agy"] {
         assert!(text.contains(engine), "{text}");
     }
-    assert!(text.contains("Proveedor deshabilitado: aislamiento no verificado."), "{text}");
+    assert!(text.contains("Disponibilidad no comprobada.") && !text.contains("deshabilitado"), "{text}");
     assert!(text.contains("Selección actual: no disponible en la terminal"), "{text}");
     assert!(!text.contains("Sin clave"), "{text}");
 }
@@ -1831,7 +1831,7 @@ fn the_modal_shows_the_real_capabilities_and_the_saved_engine_when_there_is_a_ch
     assert!(row_of(&frame, "deepseek").contains("Sin clave."), "{frame}");
     assert!(row_of(&frame, "agy").contains("CLI no encontrada."), "{frame}");
     for engine in ["claude", "openai"] {
-        assert!(row_of(&frame, engine).contains("Proveedor deshabilitado: aislamiento no verificado."), "{frame}");
+        assert!(row_of(&frame, engine).contains("CLI no encontrada.") && !frame.contains("deshabilitado"), "{frame}");
     }
     assert!(!frame.contains("Selección actual: no disponible"), "the selection is known here\n{frame}");
 
@@ -1874,15 +1874,14 @@ fn enter_on_agy_auto_and_deepseek_saves_one_audited_row_each_and_the_mark_follow
 }
 
 #[test]
-fn enter_on_claude_or_openai_writes_nothing_and_says_the_fixed_reason() {
-    for down in [1, 2] {
+fn enter_on_claude_or_openai_saves_one_audited_row_and_the_mark_follows_in_the_same_redraw() {
+    for (down, engine) in [(1, "claude"), (2, "openai")] {
         let (_dir, db, panel) = key_chat(&Arc::new(FakeStore::default()));
         let frame = run_chat(panel, pick_row(down));
-        assert_eq!(engine_rows(&db), ("auto".into(), 0), "row {down}");
-        assert!(row_of(&frame, "auto").contains("(actual)"), "{frame}");
-        let reason = "Proveedor deshabilitado: aislamiento no verificado.";
-        assert!(frame.matches(reason).count() >= 3, "two rows and the answer\n{frame}");
-        assert!(!frame.contains("Proveedor: "), "never shown as applied\n{frame}");
+        assert_eq!(engine_rows(&db), (engine.into(), 1), "row {down}");
+        assert!(row_of(&frame, engine).contains("(actual)") && !row_of(&frame, "auto").contains("(actual)"), "{frame}");
+        assert!(frame.contains(&format!("Proveedor: {engine}")), "the result is on screen in that redraw\n{frame}");
+        assert!(row_of(&frame, engine).contains("CLI no encontrada."), "the row keeps its passive reason\n{frame}");
     }
 }
 
@@ -1944,7 +1943,7 @@ fn an_unknown_word_draws_no_popup_and_the_line_stays_a_normal_one() {
 #[test]
 fn a_complete_word_shows_its_usage_in_one_row_and_a_command_without_arguments_shows_nothing() {
     let text = typed_screen(80, 24, "/provider ");
-    assert!(text.contains("Comandos") && text.contains("/provider <deepseek|auto|agy>"), "{text}");
+    assert!(text.contains("Comandos") && text.contains("/provider <deepseek|auto|agy|claude|openai>"), "{text}");
     assert!(!text.contains(ABOUTS[1]), "one row only:\n{text}");
     assert!(typed_screen(80, 24, "/model ").contains("/model <nombre>"), "T3: /model takes a name now");
 }
@@ -1993,7 +1992,7 @@ fn up_down_and_tab_in_the_loop_move_the_cursor_and_complete_the_line() {
     events.extend([press(KeyCode::Tab), ctrl_c()]);
     let text = last_screen(80, 24, events);
     assert!(text.lines().last().unwrap().contains("/provider "), "{text}");
-    assert!(text.contains("/provider <deepseek|auto|agy>"), "the usage takes the list's place:\n{text}");
+    assert!(text.contains("/provider <deepseek|auto|agy|claude|openai>"), "the usage takes the list's place:\n{text}");
 }
 
 #[test]
@@ -2016,7 +2015,7 @@ fn enter_on_a_partial_word_completes_it_in_the_loop_and_runs_nothing() {
 {text}");
     assert!(text.lines().last().unwrap().contains("/provider "), "the line was completed:
 {text}");
-    assert!(text.contains("/provider <deepseek|auto|agy>"), "and the hint row follows:
+    assert!(text.contains("/provider <deepseek|auto|agy|claude|openai>"), "and the hint row follows:
 {text}");
 }
 
@@ -2202,7 +2201,7 @@ fn the_modal_shows_the_real_availability_of_each_cli_and_writes_nothing_while_op
     assert_eq!(listing(&home.0), before, "opening /provider must not create or change any file under the profile");
     assert!(row_of(&frame, "agy").contains("Disponible"), "{frame}");
     assert!(row_of(&frame, "auto").contains("(actual)"), "{frame}");
-    assert!(row_of(&frame, "claude").contains("CLI encontrada, con sesión."), "{frame}");
+    assert!(row_of(&frame, "claude").contains("Disponible"), "{frame}");
     assert!(row_of(&frame, "openai").contains("CLI no encontrada."), "{frame}");
     assert!(row_of(&frame, "deepseek").contains("Sin clave."), "{frame}");
 }

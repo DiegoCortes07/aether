@@ -1,0 +1,141 @@
+# AETHER providers: Claude Code and Codex (T4; S12, S13)
+
+`ClaudeProvider` (`src-tauri/src/assistant_claude.rs`, engine `claude`) and `OpenAiProvider` (`src-tauri/src/assistant_codex.rs`,
+engine `openai`) answer AETHER's turns through the user's own installed CLIs and sessions. Radar never reads a credential, never
+starts a login and never calls an API of its own for them.
+
+## The contract
+
+1. **Answer only.** The turn must not run a tool. Each CLI is started with every flag its `--help` offers to remove tools, MCP,
+   hooks, plugins and persistence (below).
+2. **Fail closed.** The output is checked after the run, and the answer is returned only when the output proves a turn with no tool
+   use. Any sign of one discards the answer with a fixed error (`tool_use`): the text of the answer is never returned, logged or
+   echoed. A flag that did not take effect therefore turns into «no answer», not into «an answer after a tool ran».
+3. **Bounded.** Prompt on stdin (never in the command line), at most `Limits.input_bytes` in (64 KiB), `output_bytes` out (1 MiB),
+   `timeout` (120 s), the stop flag honoured. The process runs in a job object (`opencode_process::run_with_input`): a timeout, a
+   cancel or an oversize output kills the whole process tree.
+4. **Isolated cwd.** The CLI starts in an empty Radar-owned folder (`<AGENT_RADAR_ASSISTANT_DIR or %LOCALAPPDATA%\agent-radar\assistant>\claude`
+   or `\codex`), never in a project.
+5. **Fixed errors.** CLI diagnostics (stdout text of an error, stderr) are never passed through: they are mapped to short fixed
+   Spanish sentences (quota, no session, generic error, timeout, oversize).
+6. **Passive readiness.** `readiness()` is `assistant::availability` (T2): the CLI file is found (`claude.exe|claude.cmd`,
+   `codex.cmd|codex.exe`, the same finder the modal uses) and the session file exists (`is_file` only; contents never opened).
+   Reasons: «CLI no encontrada.» / «Sin sesión.». Nothing is spawned or written.
+7. **Not in `auto`.** `auto` keeps resolving to ready DeepSeek, otherwise AGY. Claude/OpenAI run only when chosen (`/provider`, the
+   picker or the desktop selector: `ui/aether-settings.js` lists both, and a hop from one of them is announced as «Claude Code no respondió … Respondió DeepSeek.»). Fallback (one hop to the legacy target) and the sticky engine of a turn are unchanged.
+
+## Claude Code (`claude` 2.1.323)
+
+```
+claude -p --output-format json --tools "" --restricted --safe-mode --strict-mcp-config --disable-slash-commands
+       --no-session-persistence --no-chrome --permission-mode dontAsk --permission-prompts none --model <m>
+```
+cwd = the empty workspace; the prompt is on stdin. `<m>` is `sonnet` (default), `opus` or `fable` (`/model`).
+
+| Flag | Source (`claude --help`) | Why |
+| --- | --- | --- |
+| `-p` / `--print` | «Print response and exit» | non-interactive |
+| `--output-format json` | «"json" (single result)» | one parseable result with `num_turns`, `permission_denials`, `modelUsage` |
+| `--tools ""` | «Use "" to disable all tools» | no built-in tool at all |
+| `--restricted` | «removes the built-in tools that run commands or code … ignores user, project and local settings files … confines the file tools to the working directories … refuses bypassPermissions» | second line behind `--tools ""`; user settings cannot re-enable anything |
+| `--safe-mode` | «all customizations (CLAUDE.md, skills, installed plugins, hooks, MCP servers, custom commands and agents …) disabled … Auth, model selection, built-in tools and plugins, and permissions work normally» | hooks, plugins and MCP off while the user's login keeps working |
+| `--strict-mcp-config` | «Only use MCP servers from --mcp-config» (none is given) | no MCP server |
+| `--disable-slash-commands` | «Disable all skills and commands» | |
+| `--no-session-persistence` | «sessions will not be saved to disk» | the turn leaves no transcript |
+| `--no-chrome` | «Disable Claude in Chrome integration» | no browser tool |
+| `--permission-mode dontAsk` | choices of `--permission-mode` | anything that would need approval is not approved |
+| `--permission-prompts none` | «nobody: anything that would prompt is denied automatically» | no prompt can be answered by anyone |
+| `--model <m>` | «an alias … ('fable', 'opus', or 'sonnet') or a model's full name» | the model chosen with `/model` (one `--model`) |
+
+**Not used: `--bare`.** Its help says «Anthropic auth is strictly ANTHROPIC_API_KEY or apiKeyHelper (OAuth and keychain are never
+read)». That would stop the user's own login (the session T2 checks) from working, or silently require an API key. `--safe-mode` +
+`--restricted` give the same "no hooks/plugins/MCP/settings" result without it. There is no `--max-turns` in this version; `num_turns`
+is checked afterwards instead.
+
+**Environment scrub.** Removed before the spawn, because each would switch the credential, billing, endpoint or model of the user's
+login: `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`, `ANTHROPIC_BASE_URL`, `ANTHROPIC_MODEL`, `ANTHROPIC_CUSTOM_HEADERS`,
+`CLAUDE_CODE_USE_BEDROCK`, `CLAUDE_CODE_USE_VERTEX`, `CLAUDE_CODE_USE_FOUNDRY`, `ANTHROPIC_BEDROCK_BASE_URL`,
+`ANTHROPIC_VERTEX_BASE_URL`, `CLAUDE_CODE_OAUTH_TOKEN`, `CLAUDE_CODE_SIMPLE`. `CLAUDE_CONFIG_DIR` is kept (where the session lives).
+
+**Output check (`parse_output`).** Errors are read first (`is_error`/`subtype`: a run that failed before any turn, e.g. not logged in, has `num_turns: 0` and is the fixed session error, not tool use). Accepted only when: the JSON is a `result` object (or the array of the run's messages ending
+in one); no message carries `tool_use`/`tool_result`/`server_tool_use` content; `permission_denials` is null or empty (a non-empty value of any shape is `tool_use`); `num_turns` is
+present and exactly 1; `is_error` is false and `subtype` is `success`; the `result` text is not empty. A missing `num_turns` or any
+other shape is `unsupported` (not proven, so not accepted); more than one turn, a denial or a tool message is `tool_use`
+(«Claude Code intentó usar herramientas; respuesta descartada.»).
+
+**Residual risk (Claude).** What is proven is what the help text says; the invocation was parsed by the real CLI with `--help`
+(never a turn was run). Not covered by any flag: admin-managed (policy) settings still apply (`--safe-mode` says so), so an
+enterprise policy could add behaviour; `--tools ""` travels as an empty argument, which cmd.exe handles through the `claude.cmd`
+shim differently from the native `claude.exe` (if the empty argument were lost, the tools would be on and the `num_turns`/
+`tool_use` check would discard such a turn, but a tool could already have run before the discard); a CLI version that renames a flag
+fails to start (an error, not a weaker run). Not verified in this task: a real turn.
+
+## Codex CLI (`codex` 0.167.0)
+
+```
+codex exec --sandbox read-only --ephemeral --ignore-user-config --ignore-rules --skip-git-repo-check -C <workspace> --json
+      --disable shell_tool --disable unified_exec --disable apps --disable browser_use --disable browser_use_external
+      --disable browser_use_full_cdp_access --disable computer_use --disable image_generation --disable in_app_browser
+      --disable multi_agent --disable hooks --disable plugins --disable view_image --disable skill_search --disable tool_suggest
+      -c web_search=disabled  [-m <m>]  -
+```
+cwd = the same empty workspace; the prompt is on stdin (`-`). `-m` is omitted for the model `default` (Codex picks); `/model o3`
+adds `-m o3`.
+
+| Flag | Source | Why |
+| --- | --- | --- |
+| `exec` | `codex exec --help`: «Run Codex non-interactively» | |
+| `--sandbox read-only` | «Select the sandbox policy to use when executing model-generated shell commands» (`read-only`, `workspace-write`, `danger-full-access`) | decision 1 of the task: enabled read-only |
+| `--ephemeral` | «Run without persisting session files to disk» | no transcript |
+| `--ignore-user-config` | «Do not load $CODEX_HOME/config.toml; auth still uses CODEX_HOME» | user MCP servers, profiles and tool settings cannot leak in; the login still works |
+| `--ignore-rules` | «Do not load user or project execpolicy .rules files» | |
+| `--skip-git-repo-check` | «Allow running Codex outside a Git repository» | the workspace is not a repo |
+| `-C <workspace>` | «Tell the agent to use the specified directory as its working root» | the empty Radar folder |
+| `--json` | «Print events to stdout as JSONL» | the stream Radar checks |
+| `--disable <f>` (×15) | «Disable a feature (repeatable). Equivalent to -c features.<name>=false»; every `<f>` is listed by `codex features list` (checked) | turns off the shell and every other tool feature the CLI lists (see below) |
+| `-c web_search=disabled` | `-c key=value`, «parsed as TOML; if it fails … the raw string is used as a literal» | web search off. Unquoted on purpose: a `"` in an argument is not safe through the `codex.cmd` shim. The key name is from Codex's config, not from `--help`: not proven by the help |
+| `-m <m>` | «Model the agent should use» | the model of `/model`, only when not `default` |
+| `-` | «if `-` is used, instructions are read from stdin» | prompt on stdin |
+
+Features turned off: `shell_tool`, `unified_exec` (the shell), `apps`, `browser_use`, `browser_use_external`,
+`browser_use_full_cdp_access`, `computer_use`, `image_generation`, `in_app_browser` (browser and computer use), `multi_agent`,
+`hooks`, `plugins`, `view_image`, `skill_search`, `tool_suggest`. A unit test pins this
+list; adding or renaming one is a reviewed edit.
+
+**Environment scrub.** `OPENAI_API_KEY`, `CODEX_API_KEY`, `OPENAI_BASE_URL`, `OPENAI_API_BASE`, `OPENAI_ORG_ID`, `OPENAI_PROJECT_ID`
+(credential, billing or endpoint switches). `CODEX_HOME` is kept (where `auth.json` lives).
+
+**Event check (`parse_stream`).** Default-deny. Allowed top-level events: `thread.started`, `turn.started`, `turn.completed`, `turn.failed`, `error` (a reconnect/stream notice, judged harmless: it carries no tool and does not complete a turn) and `item.started|updated|completed` whose item is `agent_message`, `reasoning` or `error`. Any other event type (for example `exec_command_begin`), an item event with no item or a null item, is `tool_use`. An item is accepted only when it is
+`agent_message` or `reasoning`. `command_execution`, `file_change`, `mcp_tool_call`, `web_search`, sub-agent calls and any item type
+this code does not know are `tool_use`, even when the turn completed afterwards: the answer is discarded with
+«Codex intentó usar herramientas; respuesta descartada.». The answer is the last completed `agent_message` of a stream that has a
+`turn.completed`; `turn.failed` and `error` items map to fixed sentences.
+
+**Residual risk (Codex), accepted by Diego (decision 1: «Habilitarlo en solo lectura asumiendo el riesgo»).** Codex has no flag
+that removes its read tools. The tool features are switched off above, but if one of them still works (a feature name this version
+does not honour, a built-in read tool, a future version), the model may **read files and run read-only commands inside the
+read-only sandbox before Radar sees the event and discards the answer**. Radar turns «read-only» into «answer-only or nothing» at
+its own boundary: nothing the model read is ever shown or returned. The read itself cannot be undone, and the sandbox does not stop
+reads outside the workspace on a platform where it allows them. Also unverified: that Codex 0.167.0 still starts when its shell tool
+is disabled (if it does not, the turn fails with a fixed error and nothing runs); `web_search=disabled` is not proven by `--help`. A
+real turn was never run for this task.
+
+**Model reported (Claude).** `modelUsage` can list auxiliary models and its keys come out alphabetically, so only a single entry names the model; with several, the model the turn was asked for (`--model`) is reported.
+
+## Live checks (real turn, the user's own session; ignored by default)
+
+```
+cd src-tauri
+cargo test --lib claude_answers_a_synthetic_prompt_without_any_tool -- --ignored --nocapture
+cargo test --lib codex_answers_a_synthetic_prompt_without_any_tool -- --ignored --nocapture
+```
+Each builds the real provider (real finder, real argv, isolated workspace), runs ONE turn with «Responde únicamente con la palabra LISTO.» and prints the model and the duration. For Claude, `Ok` implies `num_turns == 1`.
+
+## Tests (all deterministic, fake `node` processes; no real CLI)
+
+`assistant_claude/tests.rs` and `assistant_codex/tests.rs`: exact argv (every isolation flag, written out by hand in the test),
+prompt on stdin and not in the command line, cwd is the empty workspace, env scrub, JSON/JSONL parsing, every tool-use shape →
+fixed error with the answer absent from the error, exit-code/empty/garbage output, timeout and stop kill, output cap, input cap
+before any spawn, missing CLI, readiness reasons from T2, `with_model` (one `--model`/`-m`, an unsafe name refused).
+`assistant/engine.rs`: enabled capabilities with real readiness, `auto` unchanged, one hop, sticky engine, the saved model reaching
+the provider from the next turn.

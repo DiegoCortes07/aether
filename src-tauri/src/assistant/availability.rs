@@ -80,22 +80,30 @@ pub(crate) fn executables(cli: &str) -> Vec<String> {
     }
 }
 
-fn find(cli: &str, host: &Host, extra: &[Option<PathBuf>]) -> bool {
+fn find_in(cli: &str, host: &Host, extra: &[Option<PathBuf>]) -> Option<PathBuf> {
     let names = executables(cli);
-    host.path.iter().cloned().chain(extra.iter().flatten().cloned()).any(|d| names.iter().any(|n| d.join(n).is_file()))
+    host.path.iter().cloned().chain(extra.iter().flatten().cloned()).find_map(|d| names.iter().map(|n| d.join(n)).find(|p| p.is_file()))
+}
+
+fn find(cli: &str, host: &Host, extra: &[Option<PathBuf>]) -> bool { find_in(cli, host, extra).is_some() }
+
+/// Where the CLI of `cli` (`claude` or `codex`) lives, by the same search and executable names as the probe, so the provider
+/// starts exactly the file the modal reported. Only stats files.
+pub(crate) fn locate(cli: &str, host: &Host) -> Option<PathBuf> {
+    match cli {
+        "claude" => find_in("claude", host, &[host.home.as_ref().map(|h| h.join(".local").join("bin")), host.app_data.as_ref().map(|d| d.join("npm"))]),
+        "codex" => find_in("codex", host, &[host.app_data.as_ref().map(|d| d.join("npm")), host.home.as_ref().map(|h| h.join(".local").join("bin"))]),
+        _ => None,
+    }
 }
 
 pub(crate) fn agy_cli(host: &Host) -> bool {
     find("agy", host, &[host.local_app_data.as_ref().map(|d| d.join("agy").join("bin"))])
 }
 
-pub(crate) fn claude_cli(host: &Host) -> bool {
-    find("claude", host, &[host.home.as_ref().map(|h| h.join(".local").join("bin")), host.app_data.as_ref().map(|d| d.join("npm"))])
-}
+pub(crate) fn claude_cli(host: &Host) -> bool { locate("claude", host).is_some() }
 
-pub(crate) fn codex_cli(host: &Host) -> bool {
-    find("codex", host, &[host.app_data.as_ref().map(|d| d.join("npm")), host.home.as_ref().map(|h| h.join(".local").join("bin"))])
-}
+pub(crate) fn codex_cli(host: &Host) -> bool { locate("codex", host).is_some() }
 
 /// Existence of the Claude credentials file; its content is never opened.
 pub(crate) fn claude_session(host: &Host) -> bool {

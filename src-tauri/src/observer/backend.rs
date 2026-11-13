@@ -41,6 +41,12 @@ impl Backend {
         ));
         if let Some(memory) = input.memory { assistant.set_memory(memory); }
         assistant.set_deepseek(Arc::new(DeepseekProvider::new(input.key_reader, input.spend)));
+        // The Claude Code and Codex CLI engines (T4), for the desktop and the TUI alike. Unit tests never wire them: a test must not find a real CLI.
+        #[cfg(not(test))]
+        {
+            assistant.set_claude(Arc::new(crate::assistant_claude::ClaudeProvider::detect()));
+            assistant.set_openai(Arc::new(crate::assistant_codex::OpenAiProvider::detect()));
+        }
         let jarvis = jarvis::Jarvis::new(assistant.clone(), callbacks.note);
         let _ = input.jarvis_slot.set(jarvis.clone());
         let aether = aether::Aether::new(assistant.clone(), input.monitor, callbacks.event);

@@ -1039,6 +1039,9 @@ pub struct Assistant {
     actions: actions::Registry,
     /// The DeepSeek engine, when it was wired in (see `engine`).
     deepseek: Mutex<Option<Arc<dyn Provider>>>,
+    /// The Claude Code and Codex CLI engines (T4), when the client wired them in. A client that does not (tests, tools) has none.
+    claude: Mutex<Option<Arc<dyn Provider>>>,
+    openai: Mutex<Option<Arc<dyn Provider>>>,
 }
 
 /// Returns the plain-text tail of the Radar-hosted terminal linked to a session id, if there is one.
@@ -1049,7 +1052,7 @@ impl Drop for Busy<'_> { fn drop(&mut self) { *self.0.lock().unwrap() = None; } 
 
 impl Assistant {
     pub fn new(store: Arc<EventStore>, primary: Arc<dyn Provider>, fallback: Option<Arc<dyn Provider>>, limits: Limits) -> Self {
-        Self { store, primary, fallback, limits, running: Mutex::new(None), seq: AtomicU64::new(0), cache: Mutex::new(VecDeque::new()), terminal_tail: Mutex::new(None), memory: Mutex::new(None), terminals: Mutex::new(None), actions: actions::Registry::new(), deepseek: Mutex::new(None) }
+        Self { store, primary, fallback, limits, running: Mutex::new(None), seq: AtomicU64::new(0), cache: Mutex::new(VecDeque::new()), terminal_tail: Mutex::new(None), memory: Mutex::new(None), terminals: Mutex::new(None), actions: actions::Registry::new(), deepseek: Mutex::new(None), claude: Mutex::new(None), openai: Mutex::new(None) }
     }
 
     /// Wires the terminal host in; until then a requested terminal tail reads as "not attached".
@@ -1352,6 +1355,30 @@ fn is_network_path(p: &str) -> bool { norm(p).starts_with("//") }
 /// Model identifiers are passed as a separate argument; still keep them flag-free and short.
 pub fn valid_model(model: &str) -> bool {
     !model.is_empty() && model.len() <= 64 && !model.starts_with('-') && model.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '/' | ':'))
+}
+
+/// The Radar-owned folder a CLI provider runs in: empty, never a project. `AGENT_RADAR_ASSISTANT_DIR` (or the per-user data folder)
+/// is the base and each provider gets its own subfolder, so no provider sees another one's files.
+pub(crate) fn provider_workspace(name: &str) -> std::path::PathBuf {
+    use std::path::PathBuf;
+    let base = std::env::var_os("AGENT_RADAR_ASSISTANT_DIR").filter(|d| !d.is_empty()).map(PathBuf::from).unwrap_or_else(|| {
+        std::env::var_os("LOCALAPPDATA").or_else(|| std::env::var_os("XDG_DATA_HOME")).map(PathBuf::from)
+            .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local").join("share")))
+            .unwrap_or_else(std::env::temp_dir).join("agent-radar").join("assistant")
+    });
+    base.join(name)
+}
+
+/// The fixed sentence of a spawn failure shared by the CLI providers; `who` is the CLI's display name. Never carries CLI text.
+pub(crate) fn process_failure(who: &str, failure: crate::opencode_process::Failure) -> AssistantError {
+    use crate::opencode_process::Failure;
+    match failure {
+        Failure::Stopped => AssistantError::new("cancelled", "Cancelado"),
+        Failure::Timeout => AssistantError::new("timeout", format!("{who} no respondió dentro del límite de tiempo")),
+        Failure::Oversize => AssistantError::new("oversize", format!("{who} produjo más salida que el límite configurado")),
+        Failure::Unsupported => AssistantError::new("unsupported", "El asistente necesita compatibilidad con objetos de trabajo de Windows, que no está disponible aquí"),
+        _ => AssistantError::new("provider", format!("No se pudo iniciar {who}")),
+    }
 }
 
 #[cfg(test)]

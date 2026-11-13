@@ -621,7 +621,7 @@ fn a_refused_scoped_submit_never_reaches_the_engine() {
 fn login_and_model_commands_are_answered_with_fixed_notes_and_start_nothing() {
     let (fake, _, mut panel) = fixture(vec![], false);
     panel.run_command("login openai");
-    assert!(panel.note().unwrap().contains("aislamiento no verificado"), "OpenAI is deferred: {:?}", panel.note());
+    assert!(panel.note().unwrap().contains("codex login"), "OpenAI uses the user's own Codex session: {:?}", panel.note());
     panel.run_command("login");
     assert!(panel.note().unwrap().contains("/login openai"), "{:?}", panel.note());
     panel.run_command("model gpt-x");
@@ -704,12 +704,12 @@ fn model_alone_shows_the_current_model_and_the_valid_names_and_writes_nothing() 
 }
 
 #[test]
-fn a_model_of_a_disabled_provider_is_only_a_stored_preference_and_the_note_says_so() {
+fn a_model_of_claude_is_saved_like_any_other_and_the_note_says_when_it_applies() {
     let (_dir, db, mut panel) = real_panel();
     panel._backend.as_ref().unwrap().assistant.set_engine("claude", true, 1).unwrap();
     panel.run_command("model opus");
     let note = panel.note().unwrap().to_owned();
-    assert!(note.contains("claude") && note.contains("opus") && note.contains("preferencia") && note.contains("deshabilitado"), "{note}");
+    assert!(note.contains("claude") && note.contains("opus") && note.contains("próximo turno") && !note.contains("deshabilitado"), "{note}");
     assert_eq!(stored(&db).0.get("claude").map(String::as_str), Some("opus"));
     assert_eq!(panel.engine_label().as_deref(), Some("claude · opus"));
     panel.run_command("model gpt-9");

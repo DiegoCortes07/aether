@@ -5,6 +5,8 @@ pub mod aether;
 pub mod away;
 pub mod assistant;
 pub mod assistant_agy;
+pub mod assistant_claude;
+pub mod assistant_codex;
 pub mod assistant_deepseek;
 pub mod assistant_opencode;
 pub mod agy_session;

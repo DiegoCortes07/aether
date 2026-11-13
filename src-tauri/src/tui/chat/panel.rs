@@ -53,10 +53,12 @@ pub(in crate::tui) const QUIT_WAIT: Duration = Duration::from_secs(2);
 const BUSY_NOTE: &str = "AETHER sigue con el turno anterior: espera o pulsa Esc para cancelarlo";
 const CANCELLING_NOTE: &str = "cancelando…";
 const QUESTION_CANCELLED_NOTE: &str = "confirmación cancelada";
-const LOGIN_USAGE: &str = "Uso: /login openai (OpenAI aún no está disponible)";
+const LOGIN_USAGE: &str = "Uso: /login openai (te dice cómo iniciar sesión en Codex)";
+/// `/login openai`: Radar never starts a login; OpenAI answers with the user's own Codex session.
+const LOGIN_OPENAI: &str = "OpenAI usa tu sesión de Codex: inicia sesión con `codex login` en otra terminal. Radar no inicia sesiones.";
 const NO_MODEL_CHAT: &str = "Sin chat no hay modelo que cambiar.";
 const MODEL_NOT_SAVED: &str = "No se pudo guardar el modelo; no se cambió nada.";
-const PROVIDER_USAGE: &str = "Uso: /provider <deepseek|auto|agy>";
+const PROVIDER_USAGE: &str = "Uso: /provider <deepseek|auto|agy|claude|openai>";
 const PROVIDER_NOT_SAVED: &str = "No se pudo guardar el proveedor; no se cambió nada.";
 const NO_PROVIDER_CHAT: &str = "Sin chat no hay ajustes que cambiar.";
 const KEY_USAGE: &str = "Solo se puede guardar la clave de DeepSeek: /key deepseek";
@@ -148,7 +150,7 @@ impl Panel {
     }
 
     /// `/provider <name>` (T10, S10, S11): saves the choice through the assistant (one audited, atomic write), reads it back, and
-    /// reports the saved state in the note in the same tick. A deferred provider (claude, openai) or an unknown name is refused
+    /// reports the saved state in the note in the same tick. An unknown name is refused
     /// before anything is written, so a failed change is never shown as applied.
     pub(in crate::tui) fn set_provider(&mut self, name: &str) {
         self.note = Some(self.choose_provider(name).unwrap_or_else(|refusal| refusal));
@@ -164,7 +166,7 @@ impl Panel {
         match word {
             "provider" if !arg.is_empty() => self.set_provider(arg),
             "login" => {
-                self.note = Some(if arg.trim().eq_ignore_ascii_case("openai") { crate::assistant::engine::ISOLATION_UNVERIFIED } else { LOGIN_USAGE }.to_owned());
+                self.note = Some(if arg.trim().eq_ignore_ascii_case("openai") { LOGIN_OPENAI } else { LOGIN_USAGE }.to_owned());
             }
             "model" => self.note = Some(self.model_command(arg)),
             _ => self.note = Some(commands::unknown_note()),
@@ -174,7 +176,7 @@ impl Panel {
     /// `/model [name]` (T3, S10): with a name, saves the model of the ACTIVE provider (what `auto` resolves to) through the
     /// assistant (one audited, atomic write) and reads it back; without one, says the current model and the valid names. An unknown
     /// name, or more than one word, is refused with the valid names before anything is written, and what was typed is never
-    /// echoed. A model of a provider that is still disabled (claude, openai) is stored as a preference and the note says so.
+    /// echoed. The models of claude and openai come from the same table (T4: both engines are enabled).
     fn model_command(&self, arg: &str) -> String {
         let Some(backend) = self._backend.as_ref() else { return NO_MODEL_CHAT.to_owned() };
         let assistant = &backend.assistant;
@@ -195,13 +197,7 @@ impl Panel {
         let refusal = || format!("Modelo desconocido para {engine}; válidos: {valid}. Uso: /model <nombre> (o /model default)");
         let Some(model) = models::find(engine, arg) else { return refusal() };
         match assistant.set_model(engine, model, crate::collector::now_ms()) {
-            Ok(saved) if assistant.engine_model(engine) == saved => {
-                if matches!(engine, "claude" | "openai") {
-                    format!("Modelo de {engine}: {saved} guardado como preferencia (desde el próximo turno); {engine} sigue deshabilitado.")
-                } else {
-                    format!("Modelo de {target}: {saved} (desde el próximo turno)")
-                }
-            }
+            Ok(saved) if assistant.engine_model(engine) == saved => format!("Modelo de {target}: {saved} (desde el próximo turno)"),
             Ok(_) | Err(_) => MODEL_NOT_SAVED.to_owned(),
         }
     }
@@ -256,8 +252,7 @@ impl Panel {
     fn choose_provider(&self, name: &str) -> Result<String, String> {
         let name = name.trim().to_ascii_lowercase();
         match name.as_str() {
-            "deepseek" | "auto" | "agy" => {}
-            "claude" | "openai" => return Err(crate::assistant::engine::ISOLATION_UNVERIFIED.to_owned()),
+            "deepseek" | "auto" | "agy" | "claude" | "openai" => {}
             _ => return Err(PROVIDER_USAGE.to_owned()),
         }
         let backend = self._backend.as_ref().ok_or_else(|| NO_PROVIDER_CHAT.to_owned())?;

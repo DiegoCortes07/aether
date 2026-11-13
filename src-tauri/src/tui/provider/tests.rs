@@ -21,10 +21,11 @@ fn the_list_and_its_order_come_from_the_assistant_table() {
 }
 
 #[test]
-fn claude_and_openai_show_the_exact_isolation_reason() {
+fn claude_and_openai_are_unchecked_like_agy_until_a_chat_probes_them() {
     let p = Picker::default();
     for i in [1, 2] {
-        assert!(text(&p, i).ends_with("Proveedor deshabilitado: aislamiento no verificado."), "{}", text(&p, i));
+        assert!(text(&p, i).ends_with("Disponibilidad no comprobada."), "{}", text(&p, i));
+        assert!(!text(&p, i).contains("deshabilitado"), "{}", text(&p, i));
     }
 }
 

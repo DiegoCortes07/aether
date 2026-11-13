@@ -20,12 +20,12 @@ use ratatui::Frame;
 mod tests;
 
 pub(super) const SELECTION_UNKNOWN: &str = "Selección actual: no disponible en la terminal";
-pub(super) const CHOOSE_LATER: &str = "Enter elige · /provider <deepseek|auto|agy>";
+pub(super) const CHOOSE_LATER: &str = "Enter elige · /provider <deepseek|auto|agy|claude|openai>";
 pub(super) const TITLE: &str = "Proveedor";
 const AVAILABLE: &str = "Disponible";
 const UNAVAILABLE: &str = "No disponible";
 const UNCHECKED: &str = "Disponibilidad no comprobada.";
-/// The modal never grows wider than this (cells, borders included); a disabled provider's row carries the isolation sentence plus its CLI/session state.
+/// The modal never grows wider than this (cells, borders included); a row carries the provider's passive reason (CLI missing, no session).
 const MAX_WIDTH: u16 = 92;
 /// The width of the modal when its rows are short (the unchecked picker).
 const BASE_WIDTH: u16 = 64;

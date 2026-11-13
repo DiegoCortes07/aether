@@ -343,20 +343,24 @@ fn a_provider_chosen_in_the_chat_is_saved_audited_and_reported_and_a_refusal_cha
     let note = panel.note().unwrap().to_owned();
     assert!(note.contains("deepseek"), "the note reports the saved choice: {note}");
 
-    for refused in ["openai", "claude", "nope", ""] {
+    for refused in ["nope", "", "gpt"] {
         panel.set_provider(refused);
         assert_eq!(db.engine_settings().engine, "deepseek", "{refused:?} changes nothing");
         assert_eq!(audited(&db), 1, "{refused:?} writes no audit row");
         assert!(panel.note().is_some_and(|n| n != note), "{refused:?} is answered, never shown as applied");
     }
-    assert!(panel.note().unwrap().contains("deepseek|auto"), "usage names the valid choices");
-    panel.set_provider("openai");
-    assert!(panel.note().unwrap().contains("aislamiento no verificado"), "a deferred provider keeps its fixed reason");
+    assert!(panel.note().unwrap().contains("deepseek|auto|agy|claude|openai"), "usage names every valid choice");
+    for chosen in ["openai", "CLAUDE"] {
+        let before = audited(&db);
+        panel.set_provider(chosen);
+        assert_eq!(db.engine_settings().engine, chosen.to_ascii_lowercase(), "claude and openai are valid choices now");
+        assert_eq!(audited(&db), before + 1, "one audit row each");
+    }
     panel.set_provider("AUTO");
     assert_eq!(db.engine_settings().engine, "auto");
     panel.set_provider("agy");
     assert_eq!(db.engine_settings().engine, "agy", "agy is a valid choice now");
-    assert_eq!(audited(&db), 3, "deepseek, auto and agy: one audit row each");
+    assert_eq!(audited(&db), 5, "deepseek, openai, claude, auto and agy: one audit row each");
 }
 
 // ---- T10b: `/key deepseek` through the panel ----------------------------------------------------

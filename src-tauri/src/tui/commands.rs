@@ -34,9 +34,9 @@ pub(crate) struct Command {
 pub(crate) const KEY: &str = "key";
 
 pub(crate) const COMMANDS: [Command; 4] = [
-    Command { name: "provider", usage: "/provider <deepseek|auto|agy>", about: "abre el selector de proveedor", takes_args: true },
+    Command { name: "provider", usage: "/provider <deepseek|auto|agy|claude|openai>", about: "abre el selector de proveedor", takes_args: true },
     Command { name: KEY, usage: "/key deepseek", about: "guarda la clave de DeepSeek", takes_args: true },
-    Command { name: "login", usage: "/login openai", about: "inicia sesión con OpenAI (aún no disponible)", takes_args: true },
+    Command { name: "login", usage: "/login openai", about: "inicia sesión con OpenAI (Codex)", takes_args: true },
     Command { name: "model", usage: "/model <nombre>", about: "elige el modelo del proveedor activo", takes_args: true },
 ];
 

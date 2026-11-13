@@ -445,8 +445,11 @@ is what it resolves to (ready DeepSeek, else AGY), and the note says so (`Modelo
 (or more than one word) writes nothing: the note lists the valid names and `Uso: /model <nombre>`; the typed text is never echoed
 and a refused change is never shown as applied. Without a chat the note is «Sin chat no hay modelo que cambiar.».
 
-**Disabled providers.** If the saved engine is `claude` or `openai` (still disabled until T4) their models can be chosen as a
-**stored preference**: the note says «guardado como preferencia … sigue deshabilitado», and nothing runs. (Tested: `a_disabled_provider_may_store_a_model_preference_and_still_never_runs`.)
+**Claude and OpenAI (T4).** Both engines are enabled, so their models are chosen like any other: the note is
+`Modelo de claude: opus (desde el próximo turno)` and the next turn's snapshot passes it to the CLI (`--model opus`; for `openai`
+the model `default` passes no `-m`). A client that did not wire the engine in answers a turn with «Proveedor no disponible en este
+cliente.» and the model is still stored. (Tested: `a_model_of_claude_is_saved_like_any_other_and_the_note_says_when_it_applies`,
+`an_unwired_provider_may_store_a_model_preference_and_still_never_runs`, `a_sticky_cli_engine_stays_first_and_the_saved_model_reaches_it_from_the_next_turn`.)
 
 **Where the models live.** One table, `assistant/models.rs`: `models_for(engine)`, default first. `verified` and `source` say where
 each name comes from (never from running a turn):
@@ -484,11 +487,11 @@ The shared `Assistant::set_engine(engine, fallback, now)` accepts exactly
 `Motor desconocido` without changing settings, selection or audit entries.
 Persistence failures do not report an applied selection.
 
-Claude and OpenAI can be saved, but neither can execute. They report
-`unsupported`: `Proveedor deshabilitado: aislamiento no verificado.` No CLI
-is spawned and no login is launched; the capability reason only adds the passive CLI/session state.
-Functional Claude and Codex CLI providers remain deferred until pre-execution
-isolation is proven; there is no substitute API integration.
+Claude and OpenAI are enabled (T4): `ClaudeProvider` (Claude Code CLI) and `OpenAiProvider` (Codex CLI) answer with the user's own
+session under an answer-only contract, and a turn that shows any tool use is discarded. The exact invocations, the flag-by-flag
+sources and the residual risk of each are in [aether-providers.md](aether-providers.md). The desktop and the terminal wire both through
+`observer::backend::Backend::new` (`Assistant::set_claude` / `set_openai`); unit tests never wire them, so a test cannot find a real
+CLI, and an unwired choice answers «Proveedor no disponible en este cliente.» No login is ever launched; there is no substitute API integration.
 
 `Assistant::engine_capabilities()` is an additive passive interface, separate
 from the unchanged serialized `EngineInfo` fields. `supported` describes the
@@ -497,8 +500,8 @@ implemented adapter; `ready: null` means unknown, not ready. The method fills
 provider modal section): AGY is ready when its CLI is found (its `readiness()`
 is never called because it prepares files) and `Some(false)` + «CLI no
 encontrada.» otherwise; `auto` follows ready DeepSeek, else AGY. `claude` and
-`openai` stay `supported: false`, their reason keeping the fixed isolation
-sentence followed by the CLI/session state. DeepSeek uses its existing
+`openai` are `supported: true` and carry the same passive state: ready, «CLI no encontrada.» or «Sin sesión.» (the T2 reasons, no
+isolation sentence any more). DeepSeek uses its existing
 readiness check and reports `Sin clave.` when unavailable. The free function
 `capabilities(None|Some)` keeps the unprobed table for clients without a host.
 
@@ -507,12 +510,12 @@ readiness check and reports `Sin clave.` when unavailable. The free function
 - Auto still selects ready DeepSeek, otherwise AGY. It never selects Claude/OpenAI.
 - Explicit DeepSeek/AGY preserve their existing one-step fallback to each other,
   provider input budgets and cancellation/oversize no-hop behavior.
-- A disabled explicit choice with fallback off returns its fixed error without
-  dispatching AGY. With fallback on, it permits only one attempt at the legacy
+- An explicit `claude`/`openai` choice with fallback off returns its own error (a tool-use discard included) without
+  dispatching anything else. With fallback on, a failure permits only one attempt at the legacy
   auto target: ready DeepSeek, otherwise AGY. That attempt cannot recursively
-  fall back. `EngineUse.fell_back_from` identifies the disabled choice and
-  `reason` carries the fixed isolation message, including when the target fails.
-- Cancellation or an oversized prompt does not cause a disabled choice to hop.
+  fall back. `EngineUse.fell_back_from` identifies the CLI engine and
+  `reason` carries its fixed sentence, including when the target fails. (Tested: `a_failing_cli_engine_hops_once_to_the_legacy_target_and_a_tool_use_discard_is_a_failure_like_any_other`, `a_wired_cli_engine_answers_when_chosen_and_never_when_auto_decides`.)
+- Cancellation or an oversized prompt does not cause a CLI engine to hop.
 - Saving a choice updates the next-turn selection; an existing sticky provider
   remains first for the current turn. `EngineInfo.effective` is routing selection,
   not proof that the provider is available or currently running.
@@ -1546,8 +1549,8 @@ that the method calls with `Some(deepseek_ready)`; desktop JSON is unchanged and
 - The saved engine row carries «(actual)».
 - Enter applies the row under the cursor through `Panel::set_provider` (the audited `set_engine` path of T10: one `engine_settings`
   audit row per change). The rows are rebuilt in the same redraw, so «(actual)» moves, and the panel's note («Proveedor: … · responde: …»,
-  or the fixed refusal for claude/openai) is also written inside the modal under the rows. The modal stays open (Esc or `q` closes it);
-  the bottom border shows «Enter elige · /provider <deepseek|auto|agy>». A refused or failed change writes nothing and is never shown as applied.
+  or the fixed refusal of an unknown name) is also written inside the modal under the rows. The modal stays open (Esc or `q` closes it);
+  the bottom border shows «Enter elige · /provider <deepseek|auto|agy|claude|openai>». Enter on `claude` or `openai` saves it like the others (T4). A refused or failed change writes nothing and is never shown as applied.
 
 **Without a chat (no database).** The terminal builds no providers and opens no Memory, so DeepSeek's readiness is unchecked: `auto`, `deepseek`
 and `agy` read «Disponibilidad no comprobada.» (nothing is probed without a chat) and the modal says «Selección actual: no disponible en la terminal» (never «(actual)»).
@@ -1565,8 +1568,8 @@ literally (S14, so `a/b` is text); the one routing rule is on Enter: a submitted
 (`/provider`) is a command (`Action::Command` without the slash), never a chat message. `hola /provider` and ` /provider`
 stay messages; a bare `/` sends nothing. `/provider` opens the modal exactly like `:provider` and `m`.
 
-**Command list (S10).** `/provider` (modal) · `/provider <deepseek|auto|agy>` (audited, reported in the AETHER panel's note) ·
-`/key deepseek` (below) · `/login openai` answers that OpenAI is not available yet (T4 is deferred) and starts nothing; `/model [name]` shows or sets the model of the active provider (below, T3); any unknown command is answered with the list of commands (T10c), built from the command table (`tui/commands.rs`).
+**Command list (S10).** `/provider` (modal) · `/provider <deepseek|auto|agy|claude|openai>` (audited, reported in the AETHER panel's note) ·
+`/key deepseek` (below) · `/login openai` answers how to sign in to Codex (`codex login` in another terminal) and starts nothing; `/model [name]` shows or sets the model of the active provider (below, T3); any unknown command is answered with the list of commands (T10c), built from the command table (`tui/commands.rs`).
 
 **Command preview (T21b; S28).** The user asked for «una vista previa de los comandos disponibles, al poner / deberia aparecer
 recomendaciones de los comandos que existen». `tui/commands.rs` holds the one table (`COMMANDS`: name, usage, one-line Spanish
@@ -1575,16 +1578,16 @@ walks the table through the loop and fails when a listed command is answered by 
 
 | Command | Usage | What it does |
 | --- | --- | --- |
-| `provider` | `/provider <deepseek\|auto\|agy>` | abre el selector de proveedor (alone) or saves the choice |
+| `provider` | `/provider <deepseek\|auto\|agy\|claude\|openai>` | abre el selector de proveedor (alone) or saves the choice |
 | `key` | `/key deepseek` | guarda la clave de DeepSeek (secret entry) |
-| `login` | `/login openai` | OpenAI, aún no disponible |
+| `login` | `/login openai` | inicia sesión con OpenAI (Codex): only says how, Radar never logs in |
 | `model` | `/model <nombre>` | elige el modelo del proveedor activo (alone: shows the current one and the valid names) |
 
 - **When.** The line is a command (plain input whose first character is `/`, or command mode opened with `/` or `:`), the
   input has the focus and neither the provider modal nor the secret entry is open. A bare `/` lists every command; otherwise
   the commands whose name starts with the first word (case-insensitive). No match, no popup: the line is a normal message or an
   unknown command, as before. Once the first word is a complete command followed by a space or argument, the popup is one row
-  with its usage (`/provider <deepseek|auto|agy>`); after `/model ` the row also lists the models the active provider accepts (`/model <nombre>  deepseek-flash · deepseek-v4-pro`, T3). No command lacks arguments any more, so a typed word that is not a command shows nothing.
+  with its usage (`/provider <deepseek|auto|agy|claude|openai>`); after `/model ` the row also lists the models the active provider accepts (`/model <nombre>  deepseek-flash · deepseek-v4-pro`, T3). No command lacks arguments any more, so a typed word that is not a command shows nothing.
 - **Keys (keys rule 8).** Up/Down choose a suggestion and clamp at both ends (the provider picker's convention); Tab puts the
   chosen command in the input (its name plus a space when it takes arguments; a typed slash is kept, none is added in command
   mode); Esc hides the popup for this line without clearing it (the loop then does not cancel a running turn with that Esc; the

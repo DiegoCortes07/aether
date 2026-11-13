@@ -690,7 +690,7 @@ fn no_match_and_no_slash_mean_no_popup() {
 
 #[test]
 fn a_complete_word_shows_its_usage_as_one_row_or_nothing_for_a_word_that_is_no_command() {
-    for (line, usage) in [("/provider ", "/provider <deepseek|auto|agy>"), ("/PROVIDER au", "/provider <deepseek|auto|agy>"), ("/key deepseek", "/key deepseek"), ("/login ", "/login openai"), ("/model ", "/model <nombre>"), ("/model x", "/model <nombre>")] {
+    for (line, usage) in [("/provider ", "/provider <deepseek|auto|agy|claude|openai>"), ("/PROVIDER au", "/provider <deepseek|auto|agy|claude|openai>"), ("/key deepseek", "/key deepseek"), ("/login ", "/login openai"), ("/model ", "/model <nombre>"), ("/model x", "/model <nombre>")] {
         match slashing(line).preview() {
             Some(Preview::Usage(c)) => assert_eq!(c.usage, usage, "{line:?}"),
             other => panic!("{line:?}: {other:?}"),
