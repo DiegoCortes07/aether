@@ -185,12 +185,14 @@ fn write_the_preview_page() {
     };
     let typing = state(Focus::Input, "y ahora el modal", false, false);
     let command = state(Focus::Input, "provider", true, false);
+    let slash = state(Focus::Input, "/", false, false);
     let modal = state(Focus::Navigation, "", false, true);
     let scenes = [
         ("140×44 · navegación", scene(140, 44, &State::default(), true)),
         ("140×44 · escribiendo", scene(140, 44, &typing, true)),
         ("140×44 · proveedor", scene(140, 44, &modal, true)),
         ("100×32 · comando", scene(100, 32, &command, true)),
+        ("100×32 · vista previa de comandos (/)", scene(100, 32, &slash, true)),
         ("84×44 · apilado", scene(84, 44, &State::default(), true)),
         ("120×30 · sin lectura", scene(120, 30, &State::default(), false)),
         ("140×70 · conversación", scene(140, 70, &typing, true)),

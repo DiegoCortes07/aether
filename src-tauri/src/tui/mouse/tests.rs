@@ -69,7 +69,7 @@ fn click(column: u16, row: u16) -> MouseEvent {
 
 fn act_on(board: &Board, w: u16, h: u16, modal: bool, ev: MouseEvent) -> Action {
     let picker = Picker::default();
-    act(&View { area: area(w, h), content: board.content(), modal, chat: false, picker: &picker }, ev)
+    act(&View { area: area(w, h), content: board.content(), modal, chat: false, picker: &picker, preview: None }, ev)
 }
 
 fn line_of(board: &Board, text: &str) -> usize {
@@ -278,7 +278,7 @@ fn clicks_follow_the_chat_layout_while_it_is_on_screen() {
     // column of the whole body, so the same cell focuses the input, and the wheel there scrolls the chat.
     let board = board(0);
     let picker = Picker::default();
-    let view = |chat: bool| View { area: area(120, 40), content: board.content(), modal: false, chat, picker: &picker };
+    let view = |chat: bool| View { area: area(120, 40), content: board.content(), modal: false, chat, picker: &picker, preview: None };
     assert_eq!(act(&view(false), click(100, 5)), Action::None);
     assert_eq!(act(&view(true), click(100, 5)), Action::FocusInput);
     assert_eq!(act(&view(true), mouse(MouseEventKind::ScrollUp, 100, 5)), Action::ChatWheel(3));
@@ -287,4 +287,69 @@ fn clicks_follow_the_chat_layout_while_it_is_on_screen() {
     // What was the radar's right half in the everyday layout belongs to AETHER now.
     assert_eq!(act(&view(false), mouse(MouseEventKind::ScrollDown, 70, 5)), Action::Move(Dir::Down));
     assert_eq!(act(&view(true), mouse(MouseEventKind::ScrollDown, 70, 5)), Action::ChatWheel(-3));
+}
+
+// ---- T21b: the command preview takes the clicks it covers ----
+
+fn typed(line: &str) -> State {
+    let mut state = State::default();
+    (state.focus, state.input, state.cursor) = (crate::tui::keys::Focus::Input, line.to_owned(), line.len());
+    state
+}
+
+fn preview_frame(state: &State, w: u16, h: u16) -> Vec<String> {
+    let mut terminal = Terminal::new(TestBackend::new(w, h)).unwrap();
+    terminal.draw(|f| render_board_chat(f, state, None, None, &Picker::default(), None)).unwrap();
+    let buf = terminal.backend().buffer();
+    (0..h).map(|y| (0..w).map(|x| buf[(x, y)].symbol()).collect::<String>()).collect()
+}
+
+/// What the loop would give `act` for `state`: the preview it draws and the layout it hit-tests.
+fn act_over(state: &State, w: u16, h: u16, ev: MouseEvent) -> Action {
+    let (picker, preview) = (Picker::default(), state.preview());
+    act(&View { area: area(w, h), content: None, modal: state.modal.is_some(), chat: crate::tui::chatting(state), picker: &picker, preview: preview.as_ref() }, ev)
+}
+
+#[test]
+fn a_click_on_a_suggestion_picks_it_and_a_click_on_its_frame_does_nothing() {
+    for (w, h) in [(120, 30), (80, 24)] {
+        let state = typed("/");
+        let rows = preview_frame(&state, w, h);
+        for (i, about) in ["abre el selector", "guarda la clave", "inicia sesión", "llega más adelante"].iter().enumerate() {
+            let (x, y) = find(&rows, about);
+            assert_eq!(act_over(&state, w, h, click(x, y)), Action::PreviewPick(i), "{w}x{h} {about}");
+        }
+        let (x, y) = find(&rows, "Comandos");
+        assert_eq!(act_over(&state, w, h, click(x, y)), Action::None, "{w}x{h}: its border does not fall through to the panel below");
+    }
+}
+
+#[test]
+fn the_popup_has_hit_test_priority_over_the_panels_it_covers_and_the_wheel_does_not_scroll_the_chat() {
+    let state = typed("/");
+    let rows = preview_frame(&state, 80, 24);
+    let (x, y) = find(&rows, "guarda la clave");
+    // Without the popup the same cell is inside AETHER: a click focuses the input and the wheel scrolls the chat.
+    let bare = |ev| act(&View { area: area(80, 24), content: None, modal: false, chat: true, picker: &Picker::default(), preview: None }, ev);
+    assert_eq!(bare(mouse(MouseEventKind::ScrollUp, x, y)), Action::ChatWheel(3), "the cell is over the chat");
+    assert_eq!(act_over(&state, 80, 24, mouse(MouseEventKind::ScrollUp, x, y)), Action::None);
+    assert_eq!(act_over(&state, 80, 24, mouse(MouseEventKind::ScrollDown, x, y)), Action::None);
+}
+
+#[test]
+fn outside_the_popup_the_clicks_keep_their_meaning_and_a_usage_hint_is_not_clickable() {
+    let state = typed("/");
+    assert_eq!(act_over(&state, 80, 24, click(2, 23)), Action::FocusInput, "the input row is below the popup");
+    let hint = typed("/provider ");
+    let rows = preview_frame(&hint, 80, 24);
+    let (x, y) = find(&rows, "/provider <deepseek|auto|agy>");
+    assert_eq!(act_over(&hint, 80, 24, click(x, y)), Action::None);
+    assert!(hint.preview().is_some());
+}
+
+#[test]
+fn without_a_popup_nothing_changes() {
+    let plain = typed("hola");
+    assert!(plain.preview().is_none());
+    assert_eq!(act_over(&plain, 80, 24, click(2, 20)), Action::FocusInput);
 }

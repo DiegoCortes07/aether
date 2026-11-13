@@ -628,6 +628,9 @@ fn login_and_model_commands_are_answered_with_fixed_notes_and_start_nothing() {
     assert!(panel.note().unwrap().contains("/model"), "{:?}", panel.note());
     assert!(!panel.note().unwrap().contains("gpt-x"), "the typed name is never echoed");
     panel.run_command("frobnicate now");
-    assert_eq!(panel.note(), Some(super::NOT_A_COMMAND), "an unknown command is answered, never silently dropped");
+    assert_eq!(panel.note(), Some(crate::tui::commands::unknown_note().as_str()), "an unknown command is answered, never silently dropped");
+    for command in &crate::tui::commands::COMMANDS {
+        assert!(panel.note().unwrap().contains(command.usage), "the note lists {} from the table", command.usage);
+    }
     assert!(fake.said.lock().unwrap().is_empty(), "no command is ever sent to the model");
 }

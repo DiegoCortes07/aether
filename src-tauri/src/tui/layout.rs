@@ -110,3 +110,20 @@ pub(crate) fn layout_for(area: Rect, chat: bool) -> Screen {
     };
     Screen::Panels(Panels { hud, radar, quota, detail, aether, input })
 }
+
+/// Most suggestions the command preview draws.
+const PREVIEW_MAX_ROWS: usize = 6;
+/// The preview never grows wider than this (cells, borders included).
+const PREVIEW_MAX_WIDTH: u16 = 64;
+
+/// Where the command preview (T21b, S28) sits inside `body` (the area between the HUD and the input row): at the bottom
+/// left, right above the input bar, `rows` rows (at most `PREVIEW_MAX_ROWS`) plus a border row on each side. A short body
+/// gets fewer rows; `None` when it cannot hold a border and one row, or is narrower than `MIN_WIDTH`. Drawn and hit-tested
+/// through this one function.
+pub(crate) fn preview_area(body: Rect, rows: usize) -> Option<Rect> {
+    if rows == 0 || body.width < MIN_WIDTH || body.height < 3 {
+        return None;
+    }
+    let height = (rows.min(PREVIEW_MAX_ROWS) as u16 + 2).min(body.height);
+    Some(Rect::new(body.x, body.y + body.height - height, body.width.min(PREVIEW_MAX_WIDTH), height))
+}

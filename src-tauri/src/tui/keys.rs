@@ -20,10 +20,16 @@
 //! 7. Secret entry (T10b): `/key deepseek` + Enter makes every character and paste go to a private `Secret` buffer (`State::secret`),
 //!    never to `input`; Enter is `SecretSubmit`, Esc cancels and wipes. No `Action` ever carries the text.
 //!
+//! 8. Command preview (T21b, S28): while the line is a command (plain input starting with `/`, or command mode) and no modal or secret
+//!    entry is open, `State::preview` lists the matching commands (`commands`). Up/Down choose (clamped), Tab completes the chosen
+//!    one, Esc hides the popup for this line (a second Esc leaves as before); Enter still runs exactly what was typed and every
+//!    character is still text (S14).
+//!
 //! Alt/Ctrl combinations other than Ctrl+C do nothing and never insert text. The one exception is
 //! Ctrl+Alt on a character: Windows reports AltGr (needed for `@` on Spanish layouts) that way, so
 //! in input focus it types the character.
 
+use super::commands::{self, Preview};
 use super::secret::Secret;
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
@@ -96,6 +102,8 @@ pub(crate) enum Action {
     ChatWheel(isize),
     /// Mouse: a click on provider row `i` of the open modal moves the cursor there (nothing is chosen).
     ModalPick(usize),
+    /// Mouse (T21b, S28): a click on suggestion `i` of the command preview; it fills the input like Tab.
+    PreviewPick(usize),
     /// State changed in a way that only needs a redraw (typing, cursor, resize).
     Redraw,
     None,
@@ -116,6 +124,10 @@ pub(crate) struct State {
     pub(crate) secret: Option<Secret>,
     /// The plain-input draft parked while a `:` command is typed; restored when command mode ends.
     stash: String,
+    /// The suggestion of the command preview Up/Down moved to (T21b); starts over on every edit.
+    choice: usize,
+    /// Esc hid the command preview for the line being typed.
+    preview_off: bool,
 }
 
 /// Modifiers that leave the key meaning "the plain key": Shift only changes the character.
@@ -131,6 +143,47 @@ fn types_text(mods: KeyModifiers) -> bool {
 }
 
 impl State {
+    /// The command preview (T21b, S28), when the input shows one: the line is a command (plain input starting with `/`, or
+    /// command mode) and no modal, secret entry or Esc has hidden it. It only reads the line; it never changes it.
+    pub(crate) fn preview(&self) -> Option<Preview> {
+        if self.modal.is_some() || self.secret.is_some() || self.focus != Focus::Input || self.preview_off {
+            return None;
+        }
+        let line = if self.command_mode { self.input.strip_prefix('/').unwrap_or(&self.input) } else { self.input.strip_prefix('/')? };
+        Preview::for_line(line, self.choice)
+    }
+
+    /// Puts suggestion `i` of the preview into the input (Tab, or a click): its name, a space after it when it takes
+    /// arguments, and the cursor at the end. A slash already typed stays. False when there is no such suggestion.
+    pub(crate) fn complete(&mut self, i: usize) -> bool {
+        let Some(Preview::List { items, .. }) = self.preview() else { return false };
+        let Some(command) = items.get(i) else { return false };
+        let slash = if self.input.starts_with('/') { "/" } else { "" };
+        self.input = format!("{slash}{}{}", command.name, if command.takes_args { " " } else { "" });
+        self.cursor = self.input.len();
+        self.choice = 0;
+        true
+    }
+
+    /// Up/Down over the suggestions; true when the choice moved (it clamps at both ends, like the provider picker).
+    fn choose(&mut self, dir: Dir) -> bool {
+        let Some(Preview::List { items, cursor }) = self.preview() else { return false };
+        let next = match dir {
+            Dir::Up => cursor.saturating_sub(1),
+            Dir::Down => (cursor + 1).min(items.len() - 1),
+        };
+        self.choice = next;
+        next != cursor
+    }
+
+    /// The line changed: the choice starts over, and an emptied line is a new one for the popup Esc hid.
+    fn edited(&mut self) {
+        self.choice = 0;
+        if self.input.is_empty() {
+            self.preview_off = false;
+        }
+    }
+
     pub(crate) fn handle(&mut self, key: KeyEvent) -> Action {
         if key.kind == KeyEventKind::Release {
             return Action::None;
@@ -287,6 +340,7 @@ impl State {
             KeyCode::Char(prefix @ ('/' | ':')) => {
                 self.stash = std::mem::take(&mut self.input);
                 self.cursor = 0;
+                self.edited();
                 self.command_mode = true;
                 self.command_prefix = prefix;
                 self.focus = Focus::Input;
@@ -307,10 +361,31 @@ impl State {
         if !plain(key.modifiers) {
             return Action::None;
         }
+        // The command preview (T21b) takes Up/Down/Tab/Esc while it is shown; every other key keeps its meaning.
+        if let Some(preview) = self.preview() {
+            let list = matches!(preview, Preview::List { .. });
+            match key.code {
+                KeyCode::Up | KeyCode::Down if list => {
+                    let moved = self.choose(if key.code == KeyCode::Up { Dir::Up } else { Dir::Down });
+                    return if moved { Action::Redraw } else { Action::None };
+                }
+                KeyCode::Tab if list => {
+                    let at = self.choice;
+                    return if self.complete(at) { Action::Redraw } else { Action::None };
+                }
+                KeyCode::Esc => {
+                    self.preview_off = true;
+                    return Action::Redraw;
+                }
+                _ => {}
+            }
+        }
         match key.code {
             KeyCode::Esc => {
                 // A plain draft is kept for the next time; a half-typed command is dropped.
                 self.end_command_mode();
+                self.edited();
+                self.preview_off = false;
                 self.focus = Focus::Navigation;
                 Action::LeaveInput
             }
@@ -319,6 +394,7 @@ impl State {
                 Some(at) => {
                     self.input.drain(at..self.cursor);
                     self.cursor = at;
+                    self.edited();
                     Action::Redraw
                 }
                 None => Action::None,
@@ -326,6 +402,7 @@ impl State {
             KeyCode::Delete => match self.next_boundary() {
                 Some(to) => {
                     self.input.drain(self.cursor..to);
+                    self.edited();
                     Action::Redraw
                 }
                 None => Action::None,
@@ -344,6 +421,7 @@ impl State {
     fn submit(&mut self) -> Action {
         let text = std::mem::take(&mut self.input);
         self.cursor = 0;
+        self.edited();
         if self.command_mode {
             self.end_command_mode();
             // `/` then `/provider` is still `provider`.
@@ -362,7 +440,7 @@ impl State {
     /// other `key ...` is refused, so a key typed after the command is dropped here instead of travelling.
     fn command(&mut self, command: &str) -> Action {
         let mut words = command.split_whitespace();
-        if words.next().is_some_and(|w| w.eq_ignore_ascii_case("key")) {
+        if words.next().is_some_and(|w| w.eq_ignore_ascii_case(commands::KEY)) {
             let name = words.next();
             return if name.is_some_and(|n| n.eq_ignore_ascii_case("deepseek")) && words.next().is_none() {
                 self.secret = Some(Secret::default());
@@ -385,6 +463,7 @@ impl State {
     fn insert(&mut self, c: char) {
         self.input.insert(self.cursor, c);
         self.cursor += c.len_utf8();
+        self.choice = 0;
     }
 
     fn prev_boundary(&self) -> Option<usize> {

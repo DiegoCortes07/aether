@@ -5,15 +5,19 @@
 //! 1. Only a left press and the vertical wheel count; moves, drags, releases and other buttons are `Action::None`.
 //! 2. With the provider modal open it takes every event: a click on an engine row picks it (`ModalPick`), a click outside it
 //!    closes it (like Esc), a click on its frame does nothing, the wheel moves the cursor.
-//! 3. A click on the input row or anywhere in the AETHER panel focuses the input (like `i`); the wheel over AETHER scrolls the
+//! 3. The command preview (T21b, S28) is drawn over the lower part of the panels, so it takes the events inside it first: a
+//!    click on a suggestion fills the input like Tab (`PreviewPick`); its frame and its usage hint do nothing; the wheel
+//!    over it does nothing (the chat below does not scroll).
+//! 4. A click on the input row or anywhere in the AETHER panel focuses the input (like `i`); the wheel over AETHER scrolls the
 //!    chat `WHEEL_LINES` rows per notch.
-//! 4. Radar: a click on the text of a session row picks that line; on the text of a project header it picks and folds it; on a
+//! 5. Radar: a click on the text of a session row picks that line; on the text of a project header it picks and folds it; on a
 //!    card's border or mascot it picks the card's header. The rows are those of the last frame (`radar_view`, the same
 //!    scroll window the radar drew). The wheel moves the selection one line.
-//! 5. Detail, Cuotas, the HUD and the empty cells do nothing.
+//! 6. Detail, Cuotas, the HUD and the empty cells do nothing.
 
 use super::keys::{Action, Dir};
-use super::layout::{layout_for, Screen};
+use super::layout::{self, layout_for, Screen};
+use super::commands;
 use super::provider::{self, Picker};
 use super::{modal_body, radar_view, theme, Content};
 use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
@@ -34,6 +38,8 @@ pub(super) struct View<'a> {
     /// The chat layout is on screen (`layout_for`): the input writes to AETHER.
     pub(super) chat: bool,
     pub(super) picker: &'a Picker,
+    /// The command preview the last frame showed (T21b).
+    pub(super) preview: Option<&'a super::commands::Preview>,
 }
 
 pub(super) fn act(view: &View, event: MouseEvent) -> Action {
@@ -52,6 +58,14 @@ pub(super) fn act(view: &View, event: MouseEvent) -> Action {
             None if !modal.contains(at) => Action::ModalClose,
             None => modal_row(modal, at, view.picker.rows().len()).map_or(Action::None, Action::ModalPick),
         };
+    }
+    if let Some(preview) = view.preview {
+        if let Some(popup) = layout::preview_area(modal_body(&p), preview.rows()).filter(|a| a.contains(at)) {
+            return match (wheel, commands::suggestion_at(popup, preview, at)) {
+                (None, Some(i)) => Action::PreviewPick(i),
+                _ => Action::None,
+            };
+        }
     }
     match wheel {
         Some(dir) if p.aether.contains(at) => Action::ChatWheel(if dir == Dir::Up { WHEEL_LINES } else { -WHEEL_LINES }),

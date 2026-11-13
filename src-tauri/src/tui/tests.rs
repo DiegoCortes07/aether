@@ -1887,3 +1887,211 @@ fn without_a_chat_the_modal_keeps_the_unchecked_picker_and_enter_only_shows_the_
     assert!(text.contains("Selección actual: no disponible en la terminal") && text.contains(provider::CHOOSE_LATER), "{text}");
     assert!(!text.contains("(actual)") && !text.contains("Sin clave"), "{text}");
 }
+
+// ---- T21b: the command preview (S28) -----------------------------------------------------------------------------
+
+/// The screen after typing `line` in the input of the chat layout (`i`, then the text), at `w`×`h`.
+fn typed_screen(w: u16, h: u16, line: &str) -> String {
+    let mut events = vec![press(KeyCode::Char('i'))];
+    events.extend(chars(line));
+    events.push(ctrl_c());
+    last_screen(w, h, events)
+}
+
+const ABOUTS: [&str; 4] = ["abre el selector de proveedor", "guarda la clave de DeepSeek", "inicia sesión con OpenAI", "llega más adelante"];
+
+#[test]
+fn a_bare_slash_draws_every_command_just_above_the_input_bar_at_80x24() {
+    let text = typed_screen(80, 24, "/");
+    let rows: Vec<&str> = text.lines().collect();
+    assert_eq!(rows.len(), 24);
+    for about in ABOUTS {
+        assert!(text.contains(about), "{about}\n{text}");
+    }
+    let top = rows.iter().position(|r| r.contains("Comandos")).expect(&text);
+    assert!(rows[top].contains('╭') && rows[23 - 1].contains('╰'), "framed, bottom border right above the input row:\n{text}");
+    assert!(rows[top + 1..23 - 1].iter().all(|r| r.contains('│')) && 23 - 1 - top - 1 == ABOUTS.len(), "one row per command:\n{text}");
+    assert!(rows[top + 1].contains('❯') && rows[top + 1].contains("/provider"), "the first one is chosen:\n{text}");
+    assert!(rows[23].starts_with(" CMD ") && !rows[23].contains("Comandos"), "{}", rows[23]);
+}
+
+#[test]
+fn the_same_popup_opens_in_command_mode_and_follows_the_typed_word() {
+    let mut events = vec![press(KeyCode::Char('/'))];
+    events.extend(chars("pr"));
+    events.push(ctrl_c());
+    let text = last_screen(80, 24, events);
+    assert!(text.contains("/provider") && text.contains(ABOUTS[0]), "{text}");
+    for about in &ABOUTS[1..] {
+        assert!(!text.contains(about), "only provider matches /pr: {about}\n{text}");
+    }
+    assert!(text.lines().last().unwrap().contains("/pr"), "{text}");
+}
+
+#[test]
+fn an_unknown_word_draws_no_popup_and_the_line_stays_a_normal_one() {
+    for line in ["/zzz", "hola /pr", "plain text"] {
+        let text = typed_screen(80, 24, line);
+        assert!(!text.contains("Comandos"), "{line}\n{text}");
+    }
+}
+
+#[test]
+fn a_complete_word_shows_its_usage_in_one_row_and_a_command_without_arguments_shows_nothing() {
+    let text = typed_screen(80, 24, "/provider ");
+    assert!(text.contains("Comandos") && text.contains("/provider <deepseek|auto|agy>"), "{text}");
+    assert!(!text.contains(ABOUTS[1]), "one row only:\n{text}");
+    assert!(!typed_screen(80, 24, "/model ").contains("Comandos"));
+}
+
+#[test]
+fn the_popup_is_not_drawn_during_secret_entry_nor_under_the_modal() {
+    // Without a chat the secret entry is refused up front, so the state is built by hand for the drawn frame.
+    let mut state = State::default();
+    (state.focus, state.input, state.cursor) = (Focus::Input, "/pr".into(), 3);
+    state.secret = Some(crate::tui::secret::Secret::default());
+    state.secret.as_mut().unwrap().push('/');
+    assert!(!screen(&drawn(80, 24, &state)).contains("Comandos"));
+    let mut state = State::default();
+    (state.focus, state.input, state.cursor) = (Focus::Input, "/pr".into(), 3);
+    assert!(screen(&drawn(80, 24, &state)).contains("Comandos"), "control: it is there without the modal");
+    state.modal = Some(Modal::Provider);
+    let text = screen(&drawn(80, 24, &state));
+    assert!(!text.contains("Comandos") && text.contains("Proveedor"), "{text}");
+}
+
+#[test]
+fn narrow_and_short_terminals_draw_fewer_rows_or_none_and_never_panic() {
+    for (w, h) in [(20, 6), (24, 6), (28, 8), (39, 10), (40, 7), (60, 12), (200, 60)] {
+        let text = typed_screen(w, h, "/");
+        assert_eq!(text.lines().count(), usize::from(h), "{w}x{h}");
+        assert!(text.lines().all(|r| r.chars().count() <= usize::from(w) + 1), "{w}x{h}\n{text}");
+        if w >= 24 && h >= 8 {
+            assert!(text.contains("Comandos"), "{w}x{h} has room for a frame and a row:\n{text}");
+        }
+    }
+    let small = typed_screen(28, 8, "/");
+    assert!(small.contains('…'), "rows are cut with an ellipsis:\n{small}");
+    assert!(small.lines().last().unwrap().starts_with(" CMD "), "{small}");
+}
+
+#[test]
+fn up_down_and_tab_in_the_loop_move_the_cursor_and_complete_the_line() {
+    let mut events = vec![press(KeyCode::Char('i'))];
+    events.extend(chars("/"));
+    events.extend([press(KeyCode::Down), press(KeyCode::Down), ctrl_c()]);
+    let text = last_screen(80, 24, events);
+    let chosen: Vec<&str> = text.lines().filter(|l| l.contains("│❯ /")).collect();
+    assert!(chosen.len() == 1 && chosen[0].contains("/login"), "{text}");
+    let mut events = vec![press(KeyCode::Char('i'))];
+    events.extend(chars("/pr"));
+    events.extend([press(KeyCode::Tab), ctrl_c()]);
+    let text = last_screen(80, 24, events);
+    assert!(text.lines().last().unwrap().contains("/provider "), "{text}");
+    assert!(text.contains("/provider <deepseek|auto|agy>"), "the usage takes the list's place:\n{text}");
+}
+
+#[test]
+fn shortcut_letters_are_text_with_the_popup_open() {
+    let mut events = vec![press(KeyCode::Char('i'))];
+    events.extend(chars("/qjkim"));
+    events.push(ctrl_c());
+    let text = last_screen(80, 24, events);
+    assert!(text.lines().last().unwrap().contains("/qjkim"), "nothing quit, nothing moved:\n{text}");
+}
+
+#[test]
+fn enter_on_a_partial_word_runs_what_was_typed_and_never_the_suggestion() {
+    let mut events = vec![press(KeyCode::Char('i'))];
+    events.extend(chars("/pro"));
+    events.extend([press(KeyCode::Enter), ctrl_c()]);
+    let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
+    let mut queue: std::collections::VecDeque<_> = events.into();
+    run_loop_chat(&mut terminal, || Ok(queue.pop_front()), || None, |_| None, Some(Panel::no_session()), || {}, || {}).unwrap();
+    let text = screen(&terminal);
+    assert!(text.contains("Comando desconocido"), "{text}");
+    assert!(!text.contains("Selección actual"), "provider was not run:\n{text}");
+}
+
+/// The last frame after `events` with a panel that has no chat (notes are still answered and drawn).
+fn bare_chat_screen(mut events: Vec<Event>) -> String {
+    events.push(ctrl_c());
+    let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
+    let mut queue: std::collections::VecDeque<_> = events.into();
+    run_loop_chat(&mut terminal, || Ok(queue.pop_front()), || None, |_| None, Some(Panel::no_session()), || {}, || {}).unwrap();
+    screen(&terminal)
+}
+
+#[test]
+fn every_command_of_the_table_is_answered_by_something_other_than_the_unknown_note() {
+    let control = bare_chat_screen(command("zzz"));
+    assert!(control.contains("Comando desconocido"), "the note is drawn, so its absence below means something:\n{control}");
+    for c in &crate::tui::commands::COMMANDS {
+        let text = bare_chat_screen(command(c.name));
+        assert!(!text.contains("Comando desconocido"), "/{} is in the table but nothing answers it:\n{text}", c.name);
+        let text = bare_chat_screen(command(&format!("{} deepseek", c.name)));
+        assert!(!text.contains("Comando desconocido"), "/{} with an argument:\n{text}", c.name);
+    }
+}
+
+#[test]
+fn tab_then_enter_runs_the_completed_command() {
+    let mut events = vec![press(KeyCode::Char('i'))];
+    events.extend(chars("/pr"));
+    events.extend([press(KeyCode::Tab), press(KeyCode::Enter)]);
+    let text = bare_chat_screen(events);
+    assert!(text.contains("Selección actual"), "the completed `/provider ` opens the picker:\n{text}");
+}
+
+#[test]
+fn esc_hides_the_popup_before_it_cancels_a_running_turn() {
+    let run = |after: &[KeyCode]| {
+        let release = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (_d, _db, panel) = key_chat_with(&Arc::new(FakeStore::default()), Arc::new(Held(release.clone())));
+        let mut events = vec![press(KeyCode::Char('i'))];
+        events.extend(chars("hola"));
+        events.push(press(KeyCode::Enter)); // the turn starts and keeps running
+        events.extend(chars("/pr"));
+        events.extend(after.iter().map(|c| press(*c)));
+        let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
+        let mut queue: std::collections::VecDeque<_> = events.into();
+        run_loop_chat(&mut terminal, || {
+            Ok(Some(queue.pop_front().unwrap_or_else(|| {
+                release.store(true, std::sync::atomic::Ordering::SeqCst);
+                ctrl_c()
+            })))
+        }, || None, |_| None, Some(panel), || {}, || {}).unwrap();
+        screen(&terminal)
+    };
+    let once = run(&[KeyCode::Esc]);
+    assert!(!once.contains("Comandos") && !once.contains("cancelando"), "the popup went, the turn was not cancelled:\n{once}");
+    assert!(once.lines().last().unwrap().contains("/pr"), "the input is kept:\n{once}");
+    let twice = run(&[KeyCode::Esc, KeyCode::Esc]);
+    assert!(twice.contains("cancelando"), "with no popup Esc cancels the turn as before:\n{twice}");
+}
+
+#[test]
+fn clicking_a_suggestion_in_the_loop_fills_the_input() {
+    use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+    let before = typed_screen(80, 24, "/");
+    let (y, row) = before.lines().enumerate().find(|(_, l)| l.contains(ABOUTS[1])).expect(&before);
+    let x = row.chars().take_while(|c| *c != 'g').count() as u16;
+    let click = Event::Mouse(MouseEvent { kind: MouseEventKind::Down(MouseButton::Left), column: x, row: y as u16, modifiers: KeyModifiers::NONE });
+    let mut events = vec![press(KeyCode::Char('i'))];
+    events.extend(chars("/"));
+    events.extend([click, ctrl_c()]);
+    let text = last_screen(80, 24, events);
+    assert!(text.lines().last().unwrap().contains("/key "), "{text}");
+    assert!(text.contains("/key deepseek"), "the usage hint follows:\n{text}");
+}
+
+
+#[test]
+fn typing_a_slash_during_the_real_secret_entry_draws_no_popup() {
+    let (_d, _db, panel) = key_chat(&Arc::new(FakeStore::default()));
+    let mut events = command("key deepseek");
+    events.extend(chars("/pr"));
+    let frame = run_chat(panel, events);
+    assert!(frame.contains("clave de DeepSeek"), "the secret entry is on:\n{frame}");
+    assert!(!frame.contains("Comandos"), "{frame}");
+}

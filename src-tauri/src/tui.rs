@@ -15,6 +15,7 @@ mod assistant;
 mod balance;
 mod card;
 mod chat;
+mod commands;
 mod guard;
 mod hud;
 mod keys;
@@ -467,7 +468,8 @@ where
             Some(Event::Key(key)) => {
                 // Esc reaches the chat before the key machine: it cancels whatever AETHER is doing, then does its usual job.
                 let mut cancelled = false;
-                if key.code == KeyCode::Esc && key.kind == KeyEventKind::Press && state.modal.is_none() && state.secret.is_none() {
+                // While the command preview is shown, Esc hides it first and cancels nothing (T21b).
+                if key.code == KeyCode::Esc && key.kind == KeyEventKind::Press && state.modal.is_none() && state.secret.is_none() && state.preview().is_none() {
                     if let Some(panel) = panel.as_mut() {
                         cancelled = panel.escape();
                     }
@@ -483,7 +485,8 @@ where
             }
             Some(Event::Mouse(event)) => {
                 let size = terminal.size().map_err(io::Error::other)?;
-                let view = mouse::View { area: Rect::new(0, 0, size.width, size.height), content: board.content(), modal: state.modal.is_some(), chat: chatting(&state), picker: &picker };
+                let preview = state.preview();
+                let view = mouse::View { area: Rect::new(0, 0, size.width, size.height), content: board.content(), modal: state.modal.is_some(), chat: chatting(&state), picker: &picker, preview: preview.as_ref() };
                 let now = crate::collector::now_ms();
                 match mouse::act(&view, event) {
                     // The same effect as `i`: only the focus moves, nothing is typed (S14).
@@ -503,6 +506,8 @@ where
                         None => Action::None,
                     },
                     Action::ModalPick(i) => if picker.pick(i) { Action::Redraw } else { Action::None },
+                    // A click on a suggestion of the command preview fills the input like Tab (nothing is run).
+                    Action::PreviewPick(i) => if state.complete(i) { Action::Redraw } else { Action::None },
                     Action::ModalClose => {
                         state.close_modal();
                         Action::ModalClose
@@ -671,6 +676,12 @@ fn render_board_chat(frame: &mut Frame, state: &State, hud: Option<&HudModel>, c
                 frame.render_widget(paragraph.block(block), area);
             }
             render_input(frame, state, p.input);
+            // The command preview floats over the lower part of the panels, right above the input bar (T21b).
+            if let Some(preview) = state.preview() {
+                if let Some(area) = layout::preview_area(modal_body(&p), preview.rows()) {
+                    commands::render(frame, area, &preview);
+                }
+            }
             if state.modal.is_some() {
                 provider::render(frame, modal_body(&p), picker);
             }

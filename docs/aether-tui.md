@@ -1203,7 +1203,8 @@ navigation and in the modal, and for characters, Backspace, Delete, Left and Rig
 | input | any printable char (`q j k m :`, `ñ`, `é`, Shift+letter → uppercase) | typed, `Redraw` |
 | input | Backspace, Delete, Left, Right, Home, End | edit / move cursor, `Redraw` |
 | input | Enter | `Submit(text)`, or `Command(text)` in command mode (text without `:`) |
-| input | Esc | `LeaveInput` |
+| input | Esc | `LeaveInput` (with the command preview shown: it hides the preview first, `Redraw`; a second Esc leaves) |
+| input, preview shown | Up / Down, Tab | choose the previous / next suggestion (clamped); Tab completes the chosen command into the input. `Redraw`; any other key keeps its meaning (T21b, S28) |
 | modal | `j` / Down, `k` / Up | `ModalMove(Down)` / `ModalMove(Up)` |
 | modal | Enter | `ModalChoose` (modal stays open until its owner calls `close_modal`, T10) |
 | modal | Esc or `q` | `ModalClose` (`q` closes the modal, it does not quit) |
@@ -1478,7 +1479,37 @@ literally (S14, so `a/b` is text); the one routing rule is on Enter: a submitted
 stay messages; a bare `/` sends nothing. `/provider` opens the modal exactly like `:provider` and `m`.
 
 **Command list (S10).** `/provider` (modal) · `/provider <deepseek|auto|agy>` (audited, reported in the AETHER panel's note) ·
-`/key deepseek` (below) · `/login openai` answers that OpenAI is not available yet (T4 is deferred) and starts nothing; `/model` answers a fixed «llega más adelante» note until it has its own storage (T10d); any unknown command is answered with the list of commands (T10c). Any other `/key <name>`, and a bare `/key`, answers
+`/key deepseek` (below) · `/login openai` answers that OpenAI is not available yet (T4 is deferred) and starts nothing; `/model` answers a fixed «llega más adelante» note until it has its own storage (T10d); any unknown command is answered with the list of commands (T10c), built from the command table (`tui/commands.rs`).
+
+**Command preview (T21b; S28).** The user asked for «una vista previa de los comandos disponibles, al poner / deberia aparecer
+recomendaciones de los comandos que existen». `tui/commands.rs` holds the one table (`COMMANDS`: name, usage, one-line Spanish
+description, takes-args); the popup, the unknown-command note and the `key` word of `State::command` all read it, and a test
+walks the table through the loop and fails when a listed command is answered by nothing (the unknown note).
+
+| Command | Usage | What it does |
+| --- | --- | --- |
+| `provider` | `/provider <deepseek\|auto\|agy>` | abre el selector de proveedor (alone) or saves the choice |
+| `key` | `/key deepseek` | guarda la clave de DeepSeek (secret entry) |
+| `login` | `/login openai` | OpenAI, aún no disponible |
+| `model` | `/model` | llega más adelante |
+
+- **When.** The line is a command (plain input whose first character is `/`, or command mode opened with `/` or `:`), the
+  input has the focus and neither the provider modal nor the secret entry is open. A bare `/` lists every command; otherwise
+  the commands whose name starts with the first word (case-insensitive). No match, no popup: the line is a normal message or an
+  unknown command, as before. Once the first word is a complete command followed by a space or argument, the popup is one row
+  with its usage (`/provider <deepseek|auto|agy>`), or gone for a command without arguments (`/model`).
+- **Keys (keys rule 8).** Up/Down choose a suggestion and clamp at both ends (the provider picker's convention); Tab puts the
+  chosen command in the input (its name plus a space when it takes arguments; a typed slash is kept, none is added in command
+  mode); Esc hides the popup for this line without clearing it (the loop then does not cancel a running turn with that Esc; the
+  next Esc does what it always did), and the popup is back on the next line; Enter runs exactly the typed line (`/pro` +
+  Enter is the unknown command `pro`, never `provider`). Every character stays text (S14): `q`, `i`, `j`, `m` typed after `/` go
+  into the input. A click on a suggestion fills the input like Tab and runs nothing.
+- **Look.** A bordered list titled «Comandos» (lavender halo, `SURFACE` background, `❯` cursor and the selection tint on the chosen
+  row, like the other lists) drawn by `commands::render` at `layout::preview_area`: bottom-left of the area between the HUD and the
+  input row, right above the input bar, at most six rows and 64 columns, rows cut with `…`. A short body gets fewer rows; below
+  `MIN_WIDTH` columns or with no room for a border and a row nothing is drawn.
+- **Mouse.** The popup has hit-test priority over the panels it covers (`mouse` rule 3): a click on a suggestion is
+  `PreviewPick(i)`, its frame and the usage hint do nothing, the wheel over it does not scroll the chat. Any other `/key <name>`, and a bare `/key`, answers
 the fixed note «Solo se puede guardar la clave de DeepSeek: /key deepseek» and changes nothing.
 
 **`/key deepseek` (T10b; S9–S11).** `/key deepseek` (or the alias `:key deepseek`) + Enter turns the input bar into a
@@ -1575,7 +1606,8 @@ cursor), the S13 classification, the key rules (S14) and the mouse geometry are 
 - **Input row (T19a).** A mode badge: `NORMAL` (cyan), `INPUT` (lavender), `CMD` (amber; command mode or a line that
   starts with `/`), `PROVEEDOR` (the modal). Then the shortcuts as key caps (`/` comando, `i` escribir, `m` proveedor,
   `j k` mover, `Tab` plegar, `q` salir) or the prompt: `❯ ` while typing, the command prefix in command mode. An empty
-  input with focus shows a muted hint that typing replaces.
+  input with focus shows a muted hint that typing replaces. A line that is a command also floats the command preview
+  above the row (see «Command preview»); `AETHER_TUI_PREVIEW` has a scene for it («vista previa de comandos»).
 - **Quota batteries (T19b).** See «Quota panel».
 - **Radar (T19c).** Sub-agents hang under their parent's icon with `├─`, and `└─` for the last one of that parent. The
   project's active count is emerald; connectors, separators and ages are muted.

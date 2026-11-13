@@ -14,6 +14,7 @@
 //! left to the process exit: it only owns the engine and a channel and never touches the terminal, so the terminal guard
 //! restores the screen right after, as before. `Drop` runs the same shutdown, so a panic or an early return cannot leave a turn behind.
 use crate::tui::assistant;
+use crate::tui::commands;
 use super::{total_rows as chat_rows, Entry, Log};
 use crate::tui::keys::Scroll;
 use crate::tui::secret::Secret;
@@ -42,7 +43,6 @@ const CANCELLING_NOTE: &str = "cancelando…";
 const QUESTION_CANCELLED_NOTE: &str = "confirmación cancelada";
 const LOGIN_USAGE: &str = "Uso: /login openai (OpenAI aún no está disponible)";
 const MODEL_LATER: &str = "/model llega más adelante: por ahora cada proveedor usa su modelo fijo.";
-const NOT_A_COMMAND: &str = "Comando desconocido. Disponibles: /provider, /key deepseek, /login openai, /model.";
 const PROVIDER_USAGE: &str = "Uso: /provider <deepseek|auto|agy>";
 const PROVIDER_NOT_SAVED: &str = "No se pudo guardar el proveedor; no se cambió nada.";
 const NO_PROVIDER_CHAT: &str = "Sin chat no hay ajustes que cambiar.";
@@ -147,7 +147,7 @@ impl Panel {
                 self.note = Some(if arg.trim().eq_ignore_ascii_case("openai") { crate::assistant::engine::ISOLATION_UNVERIFIED } else { LOGIN_USAGE }.to_owned());
             }
             "model" => self.note = Some(MODEL_LATER.to_owned()),
-            _ => self.note = Some(NOT_A_COMMAND.to_owned()),
+            _ => self.note = Some(commands::unknown_note()),
         }
     }
 
