@@ -1,7 +1,8 @@
-//! Read-only, project-bound adapter over Engram's LOCAL HTTP API (transport C, decision L163).
+//! Project-bound adapter over Engram's LOCAL HTTP API (transport C, decision L163).
 //!
 //! Safety by construction:
-//! - The only HTTP verb used is GET, only against `127.0.0.1`, only on the allow-listed paths below.
+//! - Reads use GET against `127.0.0.1` on the allow-listed paths below.
+//! - Explicit-save transport is isolated in `save`; it has no automatic caller or exposed tool.
 //! - Every memory query needs an explicit, validated `project`, always sent as the `project` query parameter.
 //!   `/projects` is a metadata-only exception for exact key discovery; it never returns memory content.
 //!   There is no way to ask for another scope (no `all_projects`, no `scope`, no `--all`).
@@ -17,6 +18,8 @@
 //! AETHER reaches it only through `MemoryClient` (`aether/memory.rs`); the rest of the adapter is not used yet, hence the module-wide `dead_code` allowance.
 #![allow(dead_code)]
 
+mod save;
+pub use save::{SaveFailure, SaveRequest};
 mod projects;
 pub use projects::{ProjectIdentity, Projects, MAX_PROJECTS};
 pub(crate) use projects::safe_key;
@@ -189,7 +192,7 @@ impl Engram {
         Ok(page)
     }
 
-    /// The single network primitive of the module: GET, no redirects, capped body, allow-listed path.
+    /// Read primitive: GET, no redirects, capped body, allow-listed path.
     fn get(&self, path: &str, params: &[(&str, &str)]) -> Result<Value, Failure> {
         if self.offline {
             return Err(Failure::Offline);
@@ -228,8 +231,10 @@ impl Engram {
     }
 }
 
-/// Project-bound reads for AETHER. Fakes inject data without opening a socket.
+/// Project-bound memory for AETHER. Fakes inject data without opening a socket.
 pub trait MemoryClient: Send + Sync {
+    /// Writes are opt-in for implementations; callers must obtain confirmation first.
+    fn save(&self, _request: &SaveRequest) -> Result<u64, SaveFailure> { Err(SaveFailure::Unsupported) }
     /// Discovery never falls back to a memory read on clients without support.
     fn projects(&self) -> Result<Projects, Failure> { Err(Failure::Unavailable) }
     fn search(&self, project: &str, query: &str, limit: usize) -> Result<Page, Failure>;
@@ -239,6 +244,7 @@ pub trait MemoryClient: Send + Sync {
 }
 
 impl MemoryClient for Engram {
+    fn save(&self, request: &SaveRequest) -> Result<u64, SaveFailure> { self.save_confirmed(request) }
     fn projects(&self) -> Result<Projects, Failure> { Engram::projects(self) }
     fn search(&self, project: &str, query: &str, limit: usize) -> Result<Page, Failure> { Engram::search(self, project, query, limit) }
     fn context(&self, project: &str) -> Result<Context, Failure> { Engram::context(self, project) }

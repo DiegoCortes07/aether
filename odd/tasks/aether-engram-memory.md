@@ -14,7 +14,7 @@ All work stays in `C:/Users/diego/agent-radar-worktrees/aether-engram-memory`; n
 
 ## Tasks
 - T1 [done] S1,S2,S7 — Full project-bound observation tool; route: bounded worker (context backstop), parent commit; commit: 7a5d27e.
-- T2 [done] S1,S3,S7 — Safe project discovery and exact key resolution; route: bounded worker (context backstop), parent commit; commit: pending.
+- T2 [done] S1,S3,S7 — Safe project discovery and exact key resolution; route: bounded worker (context backstop), parent commit; commit: bc399d9.
 - T3 [in_progress] S1,S4,S7 — Redacted bounded saves through Pending/Confirm; route: bounded worker (context backstop), parent commit; commit: pending.
 - T4 [pending] S1,S5,S6,S7 — Nonblocking connection indicator and provenance guidance; route: bounded worker (context backstop), parent commit; commit: pending.
 - T5 [pending] S1-S8 — Independent security verification, final library tests/binary checks and exact delivery ledger; route: verifier + parent; commit: pending.
@@ -81,3 +81,9 @@ User-approved base e5e1148 (earlier inherited commits are not authored by this t
 
 ### L6 — T2 evidence
 Pinned Engram v3.7.1 GET /projects returns keys and directory evidence; tools expose only exact safe keys and explicit mapping status, never counts, foreign directories or memory contents. RED: 0/7 passed; GREEN discovery 7/7. Preservation initially failed 2 HTTP fixtures (31 passed); unchanged reproduction passed 33/33. Correction 1/2 fixed demonstrable incomplete-read/detached-thread defects; historic trigger unproven. Final 33 memory tests + 21 adapter tests passed; 1 live ignored. Risk: item 2. T2 slice approximately 383 source/test/doc changed lines plus ledger; independent review remains T5.
+
+### L7 — Save implementation slices
+Slice 2: 7a5d27e..bc399d9 (395 changed lines including tracking). T3 will use two dependent reviewable commits: validated/redacted HTTP save transport with tests, then Pending/Confirm integration with tests/docs. No writes to Engram before user confirmation; capture_prompt:false; project-owned isolated session registration is part of the confirmed operation. Pinned v3.7.1 HTTP requires session registration before POST /observations, returning 201 {id,status:saved}.
+
+### L8 — T3 transport evidence (partial task)
+Validated immutable SaveRequest and isolated-session/observation POST transport implemented; no tool caller yet. RED six new failures; initial GREEN 7 passed/1 failed on repeated redaction markers; correction 1/2 normalized markers. Final eight save tests pass; adapter filter 33 passed/1 live ignored. 314 source/test/doc changed lines. Risk: item 2. Pending/Confirm remains required before T3 is complete.

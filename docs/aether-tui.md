@@ -1976,9 +1976,9 @@ through its database (S5). AETHER's shared memory tools use this adapter.
 - **The adapter never starts the server.** It does not spawn, install or run any process. If nothing answers on the
   loopback port, `capabilities()` returns `Unavailable` with a fixed Spanish sentence (never raw OS or server text); the
   same for a timeout (3 s) or an answer that is not a JSON object. With `AETHER_OFFLINE=1` it opens no socket at all.
-- **Read-only by construction.** The module's single network function sends `GET`, with redirects disabled, only to
+- **Read primitive stays read-only.** The GET function sends `GET`, with redirects disabled, only to
   `127.0.0.1`, and only to `/search`, `/context`, `/observations/{digits}` (plus `/health` for the capability check, which
-  carries no memory). Responses are capped at 64 KiB.
+  carries no memory) and `/projects` for identity discovery. Responses are capped at 64 KiB.
 - **Project binding.** Every query needs an explicit project (non-empty, at most 100 characters, no control characters,
   no `/`, `\` or `..`), always sent as the `project` query parameter. There is no code path that sends `all_projects`
   or any scope override. Invalid project, query or id is rejected before any connection. Query text is percent-encoded
@@ -2044,4 +2044,29 @@ never describe a partial result as complete. Search/context defaults and limits 
 - **Seam.** `engram::MemoryClient` (implemented by `Engram` and by test fakes); `Aether::set_memory_client`. `Backend::new` installs
   `Engram::new()` outside unit tests, so the desktop and the TUI share it; in tests the default is no client, so no test opens a
   socket to port 7437. Clients without observation support default to `Failure::Unavailable`, never a fallback read.
-  Saving to Engram stays out of scope (S5).
+  Saving remains unavailable to chat tools; the inert transport below is groundwork only.
+
+### Explicit-save transport groundwork (T3; S4/S7, not complete)
+
+No write tool is registered and no save is called automatically. Pending/Confirm integration is the next slice.
+The confirmation worker must reject unknown arguments, require explicit approval, and never use turn history or
+`current_prompt` as content. Only decision, pattern or discovery summaries belong here; role-labelled transcripts
+and transcript categories are rejected, but format checks cannot establish that arbitrary prose is a summary.
+
+1. Construct `engram::SaveRequest::new(project, kind, title, content, topic_key)` using an exact safe project key.
+2. Show `request.snapshot()` for confirmation: this is already sanitized and `assistant::redact`-processed.
+   Fields are private and immutable; there is no JSON deserializer. Keep this same request in Pending.
+3. Only after approval, call `MemoryClient::save(&request)`; unsupported clients deny by default.
+   `Engram::save_confirmed` revalidates/sanitizes/redacts again at the HTTP boundary and returns a positive `u64` id.
+
+Limits apply before sanitization: title/topic key 200 characters, content 8,000; raw field bytes and each serialized
+request are capped at 40,000 bytes. Blank or oversized values are refused, never silently truncated.
+Each approved operation creates a fresh `aether-<UUID>` session via `POST /sessions` with the exact project,
+`ownership_mode: "project_owned"`, `isolated: true`, and no directory. Only a matching HTTP 201 `created` acknowledgement
+permits `POST /observations`, carrying `scope: "project"` and **`capture_prompt: false`** (no automatic prompt capture).
+Optional `topic_key` is omitted when absent. Success requires HTTP 201, `status: "saved"` and a positive integer id.
+
+Both POST paths are independently allowlisted, loopback-only, redirect-free and bounded to 4,096 response bytes.
+Offline opens no socket. There are no retries; HTTP/transport/timeout/malformed acknowledgement failures return fixed
+`SaveFailure` diagnostics, never raw bodies. `Uncertain` means a session or observation may exist: do not retry
+automatically. Tests use ephemeral fixtures only, never the real Engram service or database.
