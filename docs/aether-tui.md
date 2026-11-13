@@ -1999,14 +1999,28 @@ missing one a 409 whose body lists the user's OTHER projects (`available_project
 
 ### Memory tools (T12; S2–S5, S12)
 
-AETHER reads Engram through three read-only tools in the single shared `Aether::run_tool` `match`, so the desktop and the TUI get
+AETHER reads Engram through four read-only tools in the single shared `Aether::run_tool` `match`, so the desktop and the TUI get
 exactly the same behaviour. There is no alternative system prompt: the only change to the prompt is a few extra lines in `RULES`.
 
 | Tool | Args | Notes |
 | --- | --- | --- |
+| `memory_projects` | `folder` (optional explicit path) | Safe exact project `keys`, `mapping`, fixed `diagnostic`; no memory content, statistics or directories. |
 | `memory_search` | `project` (required), `query` (required), `limit` (optional, clamped to 1..=10, default 5) | Rows `id, title, type, topic_key, created_at, content`. |
 | `memory_context` | `project` (required) | One bounded `context` text; `echoed` repeats the adapter's flag. |
 | `memory_observation` | `project` (required), `id` (required, positive JSON integer fitting `u64`) | One full observation in `rows`; exact returned-project and id checks. Strings, zero, negative and fractional ids are refused. |
+
+To resolve a folder first, call `{"tool":"memory_projects","args":{"folder":"C:\\work\\agent-radar"}}`
+(or `{}` to list known keys). This reads only `GET /projects` from the pinned Engram v3.7.1 protocol.
+`mapping.status: "exact"` selects one key only when its returned session directory matches the explicit path.
+Only slash direction and trailing separators are normalized; no filesystem access, basename inference or case guessing.
+Basename matches are labelled `candidate`, never proof. Ambiguous, missing or partial mappings require the user to
+select an exact known key before calling any memory read. Discovery never calls search/context/observation itself.
+
+Unsafe, invisible, whitespace-altered or secret-redacted names are dropped, never renamed into another key.
+Responses are capped at 64 KiB and 50 project rows; omitted/invalid metadata makes discovery `partial`, and
+row/budget cuts set `truncated`. Partial results never select a project. Only identities, mapping and fixed diagnostics
+leave the discovery boundary: observation content, titles, counts, raw error payloads and foreign directories do not.
+Unsupported clients fail closed. Existing memory reads still require their explicit `project` unchanged.
 
 To expand a search snippet, call `{"tool":"memory_observation","args":{"project":"agent-radar","id":123}}`
 with the same explicit project and the returned id. Content is not capped at search's 1,200 characters (or the adapter's

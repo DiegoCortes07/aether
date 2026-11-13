@@ -1,4 +1,6 @@
 use super::*;
+#[path = "projects_tests.rs"]
+mod projects_tests;
 use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::sync::{Arc, Mutex};

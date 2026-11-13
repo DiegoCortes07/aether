@@ -189,6 +189,8 @@ Tools:
 {\"tool\":\"agent_status\",\"args\":{\"source\":\"claude|codex|pi|opencode|agy (opcional)\",\"sessionId\":\"opcional\",\"actorId\":\"opcional, subagentes de Claude\",\"limit\":20}}   (evidencia derivada y enmascarada del propio AETHER, no la máquina; cada fila es un puntero, no la página original)
 {\"tool\":\"last_failure\",\"args\":{\"source\":\"claude|codex|pi (opcional)\",\"sessionId\":\"opcional\",\"limit\":10}}   (los mismos filtros, solo fallos: salida distinta de 0 o error registrado)
 {\"tool\":\"verification_status\",\"args\":{\"sessionId\":\"opcional\",\"project\":\"opcional\",\"limit\":5}}   (recibos de verificación guardados, más recientes primero; no es la máquina)
+{\"tool\":\"memory_projects\",\"args\":{\"folder\":\"ruta explícita opcional\"}}   (solo claves de proyecto; GET /projects, nunca recuerdos ni all_projects)
+- Descubre la clave exacta antes de leer recuerdos si solo conoces una carpeta. Solo mapping.status=exact prueba el directorio explícito; los candidatos por basename no son prueba. Si hay ambigüedad, respuesta partial o ninguna correspondencia, pide al usuario seleccionar una clave exacta conocida. Nunca elijas otro proyecto en silencio ni consultes memoria implícitamente.
 {\"tool\":\"memory_search\",\"args\":{\"project\":\"nombre exacto del proyecto en Engram\",\"query\":\"texto\",\"limit\":5}}   (recuerdos de Engram, solo lectura; no es la máquina)
 {\"tool\":\"memory_context\",\"args\":{\"project\":\"nombre exacto del proyecto en Engram\"}}   (contexto reciente guardado en Engram, solo lectura)
 {\"tool\":\"memory_observation\",\"args\":{\"project\":\"nombre exacto del proyecto en Engram\",\"id\":123}}   (observación completa por id entero positivo, solo lectura; proyecto obligatorio y verificado contra la fila; mismas reglas de recuerdos no confiables)
@@ -809,6 +811,7 @@ impl Aether {
             "project_card" | "list_projects" | "scan_projects" => self.project_tool(call, budget),
             "agent_status" | "last_failure" => self.agent_evidence(call, budget),
             "verification_status" => self.verification_status(call, budget),
+            "memory_projects" => self.memory_projects_tool(call, budget),
             "memory_search" | "memory_context" | "memory_observation" => self.memory_tool(call, budget),
             "message_agent" => self.act(RawProposal {
                 title: "Mensaje a un agente".into(), target_session: call.text("target"), action: "term_write".into(),

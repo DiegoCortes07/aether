@@ -5,6 +5,8 @@
 //! returns is untrusted data: redacted and bounded here, escaped by `block()` when the prompt is built, and never interpreted.
 //! The project is never inferred (not from the radar selection, not from the conversation): a missing or invalid one is a
 //! refusal and Engram is not asked. Rows whose own project differs from the requested one are dropped and counted.
+mod projects;
+
 use super::{Aether, AetherEvent, Call, ToolOutcome};
 use crate::assistant::redact;
 use crate::engram::{self, MemoryClient};

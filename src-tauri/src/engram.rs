@@ -3,6 +3,7 @@
 //! Safety by construction:
 //! - The only HTTP verb used is GET, only against `127.0.0.1`, only on the allow-listed paths below.
 //! - Every memory query needs an explicit, validated `project`, always sent as the `project` query parameter.
+//!   `/projects` is a metadata-only exception for exact key discovery; it never returns memory content.
 //!   There is no way to ask for another scope (no `all_projects`, no `scope`, no `--all`).
 //! - Whatever the server answers is UNTRUSTED text: control, bidi, tag and other invisible characters are stripped, lengths
 //!   are bounded, a row whose own `project` is not a string equal to the requested one (missing and null included) is
@@ -15,6 +16,10 @@
 //!
 //! AETHER reaches it only through `MemoryClient` (`aether/memory.rs`); the rest of the adapter is not used yet, hence the module-wide `dead_code` allowance.
 #![allow(dead_code)]
+
+mod projects;
+pub use projects::{ProjectIdentity, Projects, MAX_PROJECTS};
+pub(crate) use projects::safe_key;
 
 use serde_json::Value;
 use std::io::Read;
@@ -225,6 +230,8 @@ impl Engram {
 
 /// Project-bound reads for AETHER. Fakes inject data without opening a socket.
 pub trait MemoryClient: Send + Sync {
+    /// Discovery never falls back to a memory read on clients without support.
+    fn projects(&self) -> Result<Projects, Failure> { Err(Failure::Unavailable) }
     fn search(&self, project: &str, query: &str, limit: usize) -> Result<Page, Failure>;
     fn context(&self, project: &str) -> Result<Context, Failure>;
     /// Unsupported clients fail closed; no fallback search or implicit network access.
@@ -232,6 +239,7 @@ pub trait MemoryClient: Send + Sync {
 }
 
 impl MemoryClient for Engram {
+    fn projects(&self) -> Result<Projects, Failure> { Engram::projects(self) }
     fn search(&self, project: &str, query: &str, limit: usize) -> Result<Page, Failure> { Engram::search(self, project, query, limit) }
     fn context(&self, project: &str) -> Result<Context, Failure> { Engram::context(self, project) }
     fn observation(&self, project: &str, id: &str) -> Result<Page, Failure> { Engram::observation(self, project, id) }
@@ -252,7 +260,7 @@ fn loopback(base: &str) -> bool {
 fn path_allowed(path: &str) -> bool {
     match path {
         // `/health` carries no memory content; it only tells whether a server is there.
-        "/health" | "/search" | "/context" => true,
+        "/health" | "/search" | "/context" | "/projects" => true,
         _ => path.strip_prefix("/observations/").is_some_and(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit())),
     }
 }

@@ -1,5 +1,7 @@
 // T12: read-only Engram memory tools (memory_search, memory_context). The client is always a fake: no test opens a socket.
 use super::*;
+#[path = "projects_tests.rs"]
+mod projects_tests;
 use crate::engram::{Context as MemContext, Failure as MemFailure, MemoryClient, Observation, Page};
 use std::sync::{Arc, Mutex};
 
@@ -336,9 +338,9 @@ fn a_context_with_a_contradicting_echo_is_partial_and_empty() {
     assert_eq!(out["omitted"], 1);
 }
 
-// One-shot, ephemeral HTTP fixture: exercises the public adapter without prescribing a new trait signature.
-// The worker is joined before returning, including when the tool assertion panics.
-fn with_observation_http(body: serde_json::Value, check: impl FnOnce(&Rig)) {
+// Ephemeral HTTP fixture: complete bounded headers, explicit blocking accepted sockets,
+// and a joined worker even when a public-interface assertion panics.
+fn with_memory_http<T>(body: serde_json::Value, expected: &str, check: impl FnOnce(&Rig) -> T) -> T {
     use std::io::{Read, Write};
     use std::net::TcpListener;
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -348,21 +350,36 @@ fn with_observation_http(body: serde_json::Value, check: impl FnOnce(&Rig)) {
     let done = Arc::new(AtomicBool::new(false));
     let stop = done.clone();
     let worker = std::thread::spawn(move || {
-        while !stop.load(Ordering::SeqCst) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !stop.load(Ordering::SeqCst) && std::time::Instant::now() < deadline {
             match listener.accept() {
                 Ok((mut stream, _)) => {
+                    // Accepted sockets may inherit nonblocking mode on Windows. A WouldBlock
+                    // is not EOF and must never cause a premature response with empty headers.
+                    stream.set_nonblocking(false).unwrap();
                     stream.set_read_timeout(Some(std::time::Duration::from_secs(2))).unwrap();
+                    stream.set_write_timeout(Some(std::time::Duration::from_secs(2))).unwrap();
                     let mut request = Vec::new();
                     let mut byte = [0];
                     while !request.ends_with(b"\r\n\r\n") {
-                        if stream.read(&mut byte).unwrap_or(0) == 0 { break; }
-                        request.push(byte[0]);
+                        assert!(std::time::Instant::now() < deadline, "fixture header deadline exceeded");
+                        assert!(request.len() < 8192, "fixture request headers exceeded limit");
+                        match stream.read(&mut byte) {
+                            Ok(0) => break,
+                            Ok(_) => request.push(byte[0]),
+                            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                            Err(e) => panic!("fixture request read failed: {e}; {} bytes", request.len()),
+                        }
                     }
+                    // A connection closed without sending anything is not the HTTP request.
+                    if request.is_empty() { continue; }
+                    assert!(request.ends_with(b"\r\n\r\n"), "incomplete fixture request headers");
                     let body = body.to_string();
                     write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
                     return String::from_utf8(request).unwrap();
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => std::thread::sleep(std::time::Duration::from_millis(5)),
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
                 Err(e) => panic!("ephemeral fixture: {e}"),
             }
         }
@@ -373,9 +390,14 @@ fn with_observation_http(body: serde_json::Value, check: impl FnOnce(&Rig)) {
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| check(&r)));
     done.store(true, Ordering::SeqCst);
     let request = worker.join().unwrap();
-    if let Err(panic) = result { std::panic::resume_unwind(panic); }
-    assert_eq!(request.lines().next(), Some("GET /observations/7?project=proj-a HTTP/1.1"));
+    let value = match result { Ok(value) => value, Err(panic) => std::panic::resume_unwind(panic) };
+    assert_eq!(request.lines().next(), Some(expected));
     assert!(r.host.log.lock().unwrap().is_empty(), "reading memory never performs an action");
+    value
+}
+
+fn with_observation_http(body: serde_json::Value, check: impl FnOnce(&Rig)) {
+    with_memory_http(body, "GET /observations/7?project=proj-a HTTP/1.1", check);
 }
 
 fn observation_body(content: &str) -> serde_json::Value {

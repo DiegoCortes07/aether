@@ -13,9 +13,9 @@ All work stays in `C:/Users/diego/agent-radar-worktrees/aether-engram-memory`; n
 - S8: "Al terminar, ejecuta cargo test --lib (en el worktree) y cargo check --bins" "entrégame un resumen exacto de los commits en feat/aether-engram-memory, archivos modificados y" "resultados de las pruebas."
 
 ## Tasks
-- T1 [done] S1,S2,S7 — Full project-bound observation tool; route: bounded worker (context backstop), parent commit; commit: pending.
-- T2 [in_progress] S1,S3,S7 — Safe project discovery and exact key resolution; route: bounded worker (context backstop), parent commit; commit: pending.
-- T3 [pending] S1,S4,S7 — Redacted bounded saves through Pending/Confirm; route: bounded worker (context backstop), parent commit; commit: pending.
+- T1 [done] S1,S2,S7 — Full project-bound observation tool; route: bounded worker (context backstop), parent commit; commit: 7a5d27e.
+- T2 [done] S1,S3,S7 — Safe project discovery and exact key resolution; route: bounded worker (context backstop), parent commit; commit: pending.
+- T3 [in_progress] S1,S4,S7 — Redacted bounded saves through Pending/Confirm; route: bounded worker (context backstop), parent commit; commit: pending.
 - T4 [pending] S1,S5,S6,S7 — Nonblocking connection indicator and provenance guidance; route: bounded worker (context backstop), parent commit; commit: pending.
 - T5 [pending] S1-S8 — Independent security verification, final library tests/binary checks and exact delivery ledger; route: verifier + parent; commit: pending.
 
@@ -75,3 +75,9 @@ Created the dedicated worktree from main. Fast-forward attempt failed because ma
 
 ### L4 — T1 evidence
 RED (job-2): memory tools 16 passed/6 failed; adapter observations 0 passed/2 failed. GREEN (job-3): memory tools and full adapter suite passed; live Engram test ignored. Initial compilation job-1 failed on a transient test-edit typo and ran zero tests; repaired before RED. No 7437 accessed. Risk: item 2 (strict project/ID binding and redaction). Independent verification remains T5.
+
+### L5 — Reviewable slice boundary
+User-approved base e5e1148 (earlier inherited commits are not authored by this task). Slice 1: e5e1148..7a5d27e, 390 authored changed lines including tracking. Remaining slices stay by behavior, no push/PR. T1 checks: 25 tool tests + 20 adapter tests passed; 1 live test ignored.
+
+### L6 — T2 evidence
+Pinned Engram v3.7.1 GET /projects returns keys and directory evidence; tools expose only exact safe keys and explicit mapping status, never counts, foreign directories or memory contents. RED: 0/7 passed; GREEN discovery 7/7. Preservation initially failed 2 HTTP fixtures (31 passed); unchanged reproduction passed 33/33. Correction 1/2 fixed demonstrable incomplete-read/detached-thread defects; historic trigger unproven. Final 33 memory tests + 21 adapter tests passed; 1 live ignored. Risk: item 2. T2 slice approximately 383 source/test/doc changed lines plus ledger; independent review remains T5.
