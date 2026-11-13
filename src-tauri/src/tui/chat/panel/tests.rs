@@ -616,3 +616,18 @@ fn a_refused_scoped_submit_never_reaches_the_engine() {
     wait_idle(&mut panel);
     assert_eq!(*fake.scopes.lock().unwrap(), [Some("s-1".to_owned())]);
 }
+
+#[test]
+fn login_and_model_commands_are_answered_with_fixed_notes_and_start_nothing() {
+    let (fake, _, mut panel) = fixture(vec![], false);
+    panel.run_command("login openai");
+    assert!(panel.note().unwrap().contains("aislamiento no verificado"), "OpenAI is deferred: {:?}", panel.note());
+    panel.run_command("login");
+    assert!(panel.note().unwrap().contains("/login openai"), "{:?}", panel.note());
+    panel.run_command("model gpt-x");
+    assert!(panel.note().unwrap().contains("/model"), "{:?}", panel.note());
+    assert!(!panel.note().unwrap().contains("gpt-x"), "the typed name is never echoed");
+    panel.run_command("frobnicate now");
+    assert_eq!(panel.note(), Some(super::NOT_A_COMMAND), "an unknown command is answered, never silently dropped");
+    assert!(fake.said.lock().unwrap().is_empty(), "no command is ever sent to the model");
+}

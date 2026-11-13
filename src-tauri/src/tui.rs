@@ -544,10 +544,10 @@ where
                     panel.key_refused();
                 }
             }
-            // `/provider <name>` saves the choice (T10) and reports it in the chat panel's note on this same redraw.
+            // `/provider <name>` and every other command are answered by the chat panel's note on this same redraw (T10).
             Action::Command(text) => {
-                if let (Some(("provider", name)), Some(panel)) = (text.trim().split_once(char::is_whitespace), panel.as_mut()) {
-                    panel.set_provider(name);
+                if let Some(panel) = panel.as_mut() {
+                    panel.run_command(text);
                 }
             }
             _ => {}

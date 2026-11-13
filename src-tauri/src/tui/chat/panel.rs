@@ -40,6 +40,9 @@ pub(in crate::tui) const QUIT_WAIT: Duration = Duration::from_secs(2);
 const BUSY_NOTE: &str = "AETHER sigue con el turno anterior: espera o pulsa Esc para cancelarlo";
 const CANCELLING_NOTE: &str = "cancelando…";
 const QUESTION_CANCELLED_NOTE: &str = "confirmación cancelada";
+const LOGIN_USAGE: &str = "Uso: /login openai (OpenAI aún no está disponible)";
+const MODEL_LATER: &str = "/model llega más adelante: por ahora cada proveedor usa su modelo fijo.";
+const NOT_A_COMMAND: &str = "Comando desconocido. Disponibles: /provider, /key deepseek, /login openai, /model.";
 const PROVIDER_USAGE: &str = "Uso: /provider <deepseek|auto>";
 const PROVIDER_NOT_SAVED: &str = "No se pudo guardar el proveedor; no se cambió nada.";
 const NO_PROVIDER_CHAT: &str = "Sin chat no hay ajustes que cambiar.";
@@ -130,6 +133,22 @@ impl Panel {
     /// before anything is written, so a failed change is never shown as applied.
     pub(in crate::tui) fn set_provider(&mut self, name: &str) {
         self.note = Some(self.choose_provider(name).unwrap_or_else(|refusal| refusal));
+    }
+
+    /// A command line of the input bar (prefix stripped) that the chat panel answers in its note on the same redraw (T10):
+    /// `provider <name>` saves the choice, `login` and `model` answer with fixed words, anything else is said not to exist.
+    /// Nothing typed after the command word is ever echoed, and no command reaches the model.
+    pub(in crate::tui) fn run_command(&mut self, text: &str) {
+        let text = text.trim();
+        let (word, arg) = text.split_once(char::is_whitespace).unwrap_or((text, ""));
+        match word {
+            "provider" if !arg.is_empty() => self.set_provider(arg),
+            "login" => {
+                self.note = Some(if arg.trim().eq_ignore_ascii_case("openai") { crate::assistant::engine::ISOLATION_UNVERIFIED } else { LOGIN_USAGE }.to_owned());
+            }
+            "model" => self.note = Some(MODEL_LATER.to_owned()),
+            _ => self.note = Some(NOT_A_COMMAND.to_owned()),
+        }
     }
 
     fn choose_provider(&self, name: &str) -> Result<String, String> {

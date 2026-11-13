@@ -1469,7 +1469,7 @@ literally (S14, so `a/b` is text); the one routing rule is on Enter: a submitted
 stay messages; a bare `/` sends nothing. `/provider` opens the read-only modal exactly like `:provider` and `m`.
 
 **Command list (S10).** `/provider` (modal) · `/provider <deepseek|auto>` (audited, reported in the AETHER panel's note) ·
-`/key deepseek` (below) · `/model` and `/login` wait for T10c/T10d. Any other `/key <name>`, and a bare `/key`, answers
+`/key deepseek` (below) · `/login openai` answers that OpenAI is not available yet (T4 is deferred) and starts nothing; `/model` answers a fixed «llega más adelante» note until it has its own storage (T10d); any unknown command is answered with the list of commands (T10c). Any other `/key <name>`, and a bare `/key`, answers
 the fixed note «Solo se puede guardar la clave de DeepSeek: /key deepseek» and changes nothing.
 
 **`/key deepseek` (T10b; S9–S11).** `/key deepseek` (or the alias `:key deepseek`) + Enter turns the input bar into a
@@ -1691,7 +1691,7 @@ The input row hints at keys only (`/ comando · i escribir · m proveedor · q s
 `AlreadyRunning`), and checks the whole screen at 120×40 and 80×40, then the honest «Conexión perdida» state after the
 server stops, then that the session stops before the terminal is restored.
 
-**Still to come.** T10c/T10d: `/model`, `/login` and
+**Still to come.** T10d: `/model <name>` with its own storage, and
 the actual choice in the modal.
 
 **Manual checks still pending (not automated).** A real console (Windows Terminal and PowerShell): resize across 100
