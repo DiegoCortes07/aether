@@ -354,3 +354,133 @@ fn a_provider_chosen_in_the_chat_is_saved_audited_and_reported_and_a_refusal_cha
     panel.set_provider("AUTO");
     assert_eq!(db.engine_settings().engine, "auto");
 }
+
+// ---- T10b: `/key deepseek` through the panel ----------------------------------------------------
+
+use crate::tui::secret::tests::{FakeStore, MARKER};
+use crate::tui::secret::Secret;
+
+fn secret_of(text: &str) -> Secret {
+    let mut secret = Secret::default();
+    secret.push_str(text);
+    secret
+}
+
+/// A panel over a fresh database whose credential store is the fake one.
+fn key_panel(f: &Fixture, store: &Arc<FakeStore>) -> crate::tui::chat::Panel {
+    f.create_db();
+    let chat = assemble(&f.db(), parts(), || f.providers(&["ok"])).unwrap();
+    crate::tui::chat::Panel::open_with_keys(chat, Box::new(store.clone()))
+}
+
+fn key_rows(db: &Memory) -> Vec<crate::persistence::AuditEntry> {
+    db.audit_list(50).into_iter().filter(|e| e.action_kind == "deepseek_key").collect()
+}
+
+fn assert_key_free(panel: &crate::tui::chat::Panel, db: &Memory) {
+    let everything = format!("{:?} {:?} {:?}", panel.note(), db.audit_list(50), panel.log());
+    assert!(!everything.contains(MARKER) && !everything.contains("syntheticMarker"), "the key leaked: {everything}");
+}
+
+#[test]
+fn a_valid_key_is_stored_audited_without_the_key_and_reported_in_the_note() {
+    let f = fixture("key-ok");
+    let store = Arc::new(FakeStore::default());
+    let mut panel = key_panel(&f, &store);
+    let db = Memory::open(&f.db()).unwrap();
+    assert!(panel.can_set_key());
+
+    panel.set_deepseek_key(secret_of(MARKER));
+
+    assert_eq!(store.saved().as_deref(), Some(MARKER), "written through the injected store");
+    let rows = key_rows(&db);
+    assert_eq!(rows.len(), 1);
+    assert_eq!((rows[0].payload.as_str(), rows[0].execution_status.as_str()), ("set", "ok"));
+    assert!(panel.note().unwrap().contains("guardada"), "{:?}", panel.note());
+    assert_key_free(&panel, &db);
+}
+
+#[test]
+fn a_rejected_key_stores_nothing_audits_the_error_and_never_shows_success() {
+    for bad in ["short", "sk-conÑandú-123456789", ""] {
+        let f = fixture("key-bad");
+        let store = Arc::new(FakeStore::default());
+        let mut panel = key_panel(&f, &store);
+        let db = Memory::open(&f.db()).unwrap();
+
+        panel.set_deepseek_key(secret_of(bad));
+
+        assert_eq!(store.saved(), None, "{bad:?}: the store is unchanged");
+        let rows = key_rows(&db);
+        assert_eq!(rows.len(), 1, "{bad:?}: one audit row");
+        assert_eq!((rows[0].payload.as_str(), rows[0].execution_status.as_str()), ("set", "error"));
+        let note = panel.note().unwrap();
+        assert!(note.contains("no se guardó") && !note.contains("guardada"), "{note}");
+        assert_key_free(&panel, &db);
+    }
+}
+
+#[test]
+fn a_failed_write_audits_the_error_and_never_shows_success() {
+    let f = fixture("key-fail");
+    let store = FakeStore::failing();
+    let mut panel = key_panel(&f, &store);
+    let db = Memory::open(&f.db()).unwrap();
+
+    panel.set_deepseek_key(secret_of(MARKER));
+
+    assert_eq!(store.saved(), None);
+    let rows = key_rows(&db);
+    assert_eq!((rows.len(), rows[0].execution_status.as_str()), (1, "error"));
+    let note = panel.note().unwrap();
+    assert!(note.contains("no se guardó") && !note.contains("guardada"), "{note}");
+    assert_key_free(&panel, &db);
+}
+
+#[test]
+fn without_a_chat_the_key_is_refused_and_nothing_is_written() {
+    let mut panel = crate::tui::chat::Panel::no_session();
+    assert!(!panel.can_set_key());
+    panel.set_deepseek_key(secret_of(MARKER));
+    assert!(panel.note().is_some_and(|n| n.contains("Sin chat") && !n.contains(MARKER)), "{:?}", panel.note());
+}
+
+#[test]
+fn other_key_names_get_a_fixed_refusal_and_change_nothing() {
+    let f = fixture("key-refused");
+    let store = Arc::new(FakeStore::default());
+    let mut panel = key_panel(&f, &store);
+    let db = Memory::open(&f.db()).unwrap();
+    panel.key_refused();
+    assert!(panel.note().unwrap().contains("/key deepseek"));
+    assert!(store.saved().is_none() && key_rows(&db).is_empty());
+}
+
+/// A store whose write succeeds and then removes the audit table through another connection, so the row cannot be closed.
+struct Sabotage { inner: Arc<FakeStore>, db: std::path::PathBuf }
+impl crate::deepseek_balance::KeyStore for Sabotage {
+    fn get(&self) -> Result<Option<String>, String> { Ok(self.inner.saved()) }
+    fn set(&self, key: &str) -> Result<(), String> {
+        *self.inner.value.lock().unwrap() = Some(key.to_owned());
+        rusqlite::Connection::open(&self.db).unwrap().execute("DELETE FROM action_audit_log", []).unwrap();
+        Ok(())
+    }
+    fn clear(&self) -> Result<(), String> { Ok(()) }
+}
+
+#[test]
+fn a_saved_key_whose_audit_row_cannot_be_closed_says_so_and_still_leaks_nothing() {
+    let f = fixture("key-audit");
+    f.create_db();
+    let inner = Arc::new(FakeStore::default());
+    let chat = assemble(&f.db(), parts(), || f.providers(&["ok"])).unwrap();
+    let mut panel = crate::tui::chat::Panel::open_with_keys(chat, Box::new(Sabotage { inner: inner.clone(), db: f.db() }));
+    let db = Memory::open(&f.db()).unwrap();
+
+    assert!(panel.set_deepseek_key(secret_of(MARKER)), "the key is stored, so the balance is worth re-reading");
+
+    assert_eq!(inner.saved().as_deref(), Some(MARKER));
+    let note = panel.note().unwrap();
+    assert!(note.contains("guardada, pero"), "{note}");
+    assert_key_free(&panel, &db);
+}

@@ -536,3 +536,96 @@ fn a_modal_swallows_the_scroll_keys_and_a_held_page_key_repeats() {
     assert_eq!(s.handle(ev(K::PageUp, M::NONE, Kind::Repeat)), Action::ChatScroll(Scroll::PageUp));
     assert_eq!(s.handle(ev(K::PageUp, M::NONE, Kind::Release)), Action::None);
 }
+
+// ---- T10b: secret entry (`/key deepseek`) -----------------------------------------------------
+
+use crate::tui::secret::tests::MARKER;
+
+fn enter_key(s: &mut State, line: &str) -> Action {
+    type_str(s, line);
+    s.handle(key(K::Enter))
+}
+
+#[test]
+fn key_deepseek_starts_secret_entry_and_is_never_a_command() {
+    for line in ["/key deepseek", "/KEY  DeepSeek ", "/key deepseek"] {
+        let mut s = typing();
+        assert_eq!(enter_key(&mut s, line), Action::SecretStart, "{line:?}");
+        assert!(s.secret.is_some() && s.input.is_empty() && !s.command_mode);
+    }
+    let mut s = commanding();
+    assert_eq!(enter_key(&mut s, "key deepseek"), Action::SecretStart, ":key deepseek is the alias");
+    assert!(s.secret.is_some());
+}
+
+#[test]
+fn typed_characters_and_paste_go_to_the_secret_buffer_only() {
+    let mut s = typing();
+    enter_key(&mut s, "/key deepseek");
+    let half = &MARKER[..10];
+    for c in half.chars() {
+        assert_eq!(s.handle(ch(c)), Action::Redraw);
+    }
+    assert_eq!(s.paste(&format!("{}\n", &MARKER[10..])), Action::Redraw);
+    assert!(s.input.is_empty(), "nothing reaches the plain input");
+    assert_eq!(s.secret.as_ref().unwrap().expose(), MARKER);
+    assert!(!format!("{s:?}").contains("sk-"), "Debug of the state is redacted: {s:?}");
+    // `/`, `q` and `i` are text here, never shortcuts or commands.
+    assert_eq!(s.handle(ch('/')), Action::Redraw);
+    assert_eq!(s.handle(ch('q')), Action::Redraw);
+    s.handle(key(K::Backspace));
+    s.handle(key(K::Backspace));
+    assert_eq!(s.secret.as_ref().unwrap().expose(), MARKER);
+}
+
+#[test]
+fn enter_submits_without_an_action_carrying_the_secret_and_leaves_the_mode() {
+    let mut s = typing();
+    enter_key(&mut s, "/key deepseek");
+    type_str(&mut s, MARKER);
+    let action = s.handle(key(K::Enter));
+    assert_eq!(action, Action::SecretSubmit);
+    assert!(!format!("{action:?}").contains("sk-"));
+    let secret = s.take_secret().expect("the buffer is handed over once");
+    assert_eq!(secret.expose(), MARKER);
+    assert!(s.secret.is_none() && s.take_secret().is_none(), "the mode ended");
+    assert_eq!(s.handle(ch('a')), Action::Redraw);
+    assert_eq!(s.input, "a", "typing is plain again");
+}
+
+#[test]
+fn escape_cancels_and_wipes_the_secret() {
+    let mut s = typing();
+    enter_key(&mut s, "/key deepseek");
+    type_str(&mut s, MARKER);
+    assert_eq!(s.handle(key(K::Esc)), Action::LeaveInput);
+    assert!(s.secret.is_none() && s.input.is_empty());
+    assert_eq!(s.focus, Focus::Navigation);
+    assert!(!format!("{s:?}").contains("sk-"));
+}
+
+#[test]
+fn other_key_names_are_refused_before_any_text_is_kept() {
+    for line in ["/key openai", "/key", "/key deepseek extra", "/key sk-abc12345"] {
+        let mut s = typing();
+        assert_eq!(enter_key(&mut s, line), Action::KeyRefused, "{line:?}");
+        assert!(s.secret.is_none() && s.input.is_empty());
+    }
+}
+
+#[test]
+fn commands_keep_their_previous_behaviour() {
+    let mut s = typing();
+    assert_eq!(enter_key(&mut s, "/model fast"), Action::Command("model fast".into()));
+    assert_eq!(enter_key(&mut s, "/provider"), Action::Command("provider".into()));
+    assert_eq!(enter_key(&mut s, "/keyboard x"), Action::Command("keyboard x".into()), "only the word `key` is special");
+    assert!(s.secret.is_none());
+}
+
+#[test]
+fn a_doubled_slash_is_a_command_named_slash_key_and_never_the_secret_entry() {
+    // Pinned as it behaves: only the first `/` is the prefix, so `//key …` is the unknown command `/key …`.
+    let mut s = typing();
+    assert_eq!(enter_key(&mut s, "//key sk-abc12345"), Action::Command("/key sk-abc12345".into()));
+    assert!(s.secret.is_none() && s.input.is_empty());
+}

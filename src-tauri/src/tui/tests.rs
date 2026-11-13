@@ -1590,3 +1590,207 @@ fn the_detail_lists_the_files_of_the_selected_session_above_its_last_message() {
     assert!(board.content().unwrap().files.is_empty());
     assert!(!panel_rows("Detalle", board.content().unwrap(), 60, 30).iter().any(|l| l.to_string().starts_with("archivos")));
 }
+
+// ---- T10b: `/key deepseek` in the loop ----------------------------------------------------------
+
+use crate::tui::secret::tests::{FakeStore, MARKER};
+use std::sync::Arc;
+
+struct KeyDir(std::path::PathBuf);
+impl Drop for KeyDir {
+    fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); }
+}
+
+struct Silent;
+impl crate::assistant::Provider for Silent {
+    fn name(&self) -> &'static str { "agy" }
+    fn model(&self) -> String { "silent".into() }
+    fn readiness(&self) -> Result<(), String> { Ok(()) }
+    fn run(&self, _: &str, _: &std::sync::atomic::AtomicBool, _: &crate::assistant::Limits) -> Result<crate::assistant::ProviderReply, crate::assistant::AssistantError> {
+        Ok(crate::assistant::ProviderReply { response: r#"{"say":"ok"}"#.into(), model: "silent".into() })
+    }
+}
+
+/// A panel over a fresh database with the fake credential store; the directory lives as long as the guard.
+fn key_chat(store: &Arc<FakeStore>) -> (KeyDir, std::path::PathBuf, Panel) {
+    key_chat_with(store, Arc::new(Silent))
+}
+
+fn key_chat_with(store: &Arc<FakeStore>, primary: Arc<dyn crate::assistant::Provider>) -> (KeyDir, std::path::PathBuf, Panel) {
+    use crate::model::{Agent, AgentEvent, Kind};
+    let dir = KeyDir(std::env::temp_dir().join(format!("agent-radar-tui-key-{}", uuid::Uuid::new_v4())));
+    std::fs::create_dir_all(&dir.0).unwrap();
+    let db = dir.0.join(crate::persistence::DB_FILE);
+    drop(crate::persistence::Memory::open(&db).unwrap());
+    let events = Arc::new(crate::store::EventStore::new(8));
+    events.push(AgentEvent::new(Agent::Claude, "s1", crate::collector::now_ms(), Kind::Prompt));
+    let parts = assistant::Parts { store: events, usage: Arc::new(Vec::new), claude: Arc::new(crate::usage::ClaudeUsageStatus::default) };
+    let chat = assistant::assemble(&db, parts, || assistant::Providers {
+        primary,
+        fallback: None,
+        limits: crate::assistant::Limits::default(),
+        key_reader: Arc::new(|| None),
+    })
+    .ok()
+    .expect("assembles");
+    (dir, db, Panel::open_with_keys(chat, Box::new(store.clone())))
+}
+
+/// Runs the loop over `events` with `panel`, then quits; returns the last frame drawn.
+fn run_chat(panel: Panel, mut events: Vec<Event>) -> String {
+    events.push(ctrl_c());
+    let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
+    let mut queue: std::collections::VecDeque<_> = events.into();
+    run_loop_chat(&mut terminal, || Ok(queue.pop_front()), || None, |_| None, Some(panel), || {}, || {}).unwrap();
+    screen(&terminal)
+}
+
+fn command(line: &str) -> Vec<Event> {
+    let mut events = vec![press(KeyCode::Char('/'))];
+    events.extend(chars(line));
+    events.push(press(KeyCode::Enter));
+    events
+}
+
+#[test]
+fn key_deepseek_in_the_loop_stores_the_key_and_reports_it_without_ever_drawing_it() {
+    let store = Arc::new(FakeStore::default());
+    let (_dir, db, panel) = key_chat(&store);
+    let mut events = command("key deepseek");
+    events.push(Event::Paste(MARKER.to_owned()));
+    events.push(press(KeyCode::Enter));
+    let frame = run_chat(panel, events);
+    assert!(frame.contains("Clave de DeepSeek guardada"), "the note is in the redraw of the Enter:\n{frame}");
+    assert!(!frame.contains(MARKER), "{frame}");
+    assert_eq!(store.saved().as_deref(), Some(MARKER));
+    let audit = crate::persistence::Memory::open(&db).unwrap().audit_list(50);
+    assert!(audit.iter().any(|e| e.action_kind == "deepseek_key" && e.payload == "set" && e.execution_status == "ok"));
+    assert!(!format!("{audit:?}").contains(MARKER));
+}
+
+#[test]
+fn escaping_the_secret_entry_in_the_loop_stores_nothing() {
+    let store = Arc::new(FakeStore::default());
+    let (_dir, db, panel) = key_chat(&store);
+    let mut events = command("key deepseek");
+    events.extend(chars(MARKER));
+    events.push(press(KeyCode::Esc));
+    let frame = run_chat(panel, events);
+    assert!(!frame.contains(MARKER) && !frame.contains("guardada"), "{frame}");
+    assert_eq!(store.saved(), None);
+    assert!(crate::persistence::Memory::open(&db).unwrap().audit_list(50).iter().all(|e| e.action_kind != "deepseek_key"));
+}
+
+#[test]
+fn key_with_another_name_is_refused_in_the_note() {
+    let store = Arc::new(FakeStore::default());
+    let (_dir, _db, panel) = key_chat(&store);
+    let frame = run_chat(panel, command("key openai"));
+    assert!(frame.contains("/key deepseek"), "{frame}");
+    assert_eq!(store.saved(), None);
+}
+
+#[test]
+fn the_secret_bar_shows_the_prompt_and_bullets_never_the_characters() {
+    let mut state = State::default();
+    state.handle(key(KeyCode::Char('i'), KeyModifiers::NONE, KeyEventKind::Press));
+    for c in "/key deepseek".chars() {
+        state.handle(key(KeyCode::Char(c), KeyModifiers::NONE, KeyEventKind::Press));
+    }
+    assert_eq!(state.handle(key(KeyCode::Enter, KeyModifiers::NONE, KeyEventKind::Press)), Action::SecretStart);
+    for c in MARKER.chars() {
+        state.handle(key(KeyCode::Char(c), KeyModifiers::NONE, KeyEventKind::Press));
+        let text = screen(&drawn(120, 30, &state));
+        assert!(!text.contains("sk-") && !text.contains("Marker"), "{text}");
+    }
+    let text = screen(&drawn(120, 30, &state));
+    assert!(text.contains("DeepSeek") && text.contains(&"•".repeat(MARKER.len())), "{text}");
+    assert_eq!(state.handle(key(KeyCode::Esc, KeyModifiers::NONE, KeyEventKind::Press)), Action::LeaveInput);
+    assert!(!screen(&drawn(120, 30, &state)).contains('•'));
+}
+
+#[test]
+fn a_provider_command_in_the_loop_still_reports_in_the_note() {
+    let store = Arc::new(FakeStore::default());
+    let (_dir, _db, panel) = key_chat(&store);
+    let frame = run_chat(panel, command("provider auto"));
+    assert!(frame.contains("Proveedor: auto"), "{frame}");
+    assert_eq!(store.saved(), None);
+}
+
+/// Like `run_chat`, counting how many times the loop asked for the DeepSeek balance to be re-read.
+fn run_counting_refreshes(panel: Panel, mut events: Vec<Event>) -> usize {
+    events.push(ctrl_c());
+    let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
+    let mut queue: std::collections::VecDeque<_> = events.into();
+    let mut refreshes = 0;
+    run_loop_chat(&mut terminal, || Ok(queue.pop_front()), || None, |_| None, Some(panel), || refreshes += 1, || {}).unwrap();
+    refreshes
+}
+
+#[test]
+fn a_saved_key_refreshes_the_balance_once_and_a_failed_or_cancelled_one_never_does() {
+    let submit = |key: &str| {
+        let mut events = command("key deepseek");
+        events.push(Event::Paste(key.to_owned()));
+        events.push(press(KeyCode::Enter));
+        events
+    };
+    let store = Arc::new(FakeStore::default());
+    let (_d, _db, panel) = key_chat(&store);
+    assert_eq!(run_counting_refreshes(panel, submit(MARKER)), 1, "saved");
+    let (_d, _db, panel) = key_chat(&Arc::new(FakeStore::default()));
+    assert_eq!(run_counting_refreshes(panel, submit("short")), 0, "rejected format");
+    let (_d, _db, panel) = key_chat(&FakeStore::failing());
+    assert_eq!(run_counting_refreshes(panel, submit(MARKER)), 0, "failed write");
+    let (_d, _db, panel) = key_chat(&Arc::new(FakeStore::default()));
+    let mut cancelled = command("key deepseek");
+    cancelled.extend(chars(MARKER));
+    cancelled.push(press(KeyCode::Esc));
+    assert_eq!(run_counting_refreshes(panel, cancelled), 0, "cancelled");
+}
+
+/// A provider whose turn lasts until `release` is set (it ignores the stop flag), so a turn is running while keys are sent.
+struct Held(Arc<std::sync::atomic::AtomicBool>);
+impl crate::assistant::Provider for Held {
+    fn name(&self) -> &'static str { "agy" }
+    fn model(&self) -> String { "held".into() }
+    fn readiness(&self) -> Result<(), String> { Ok(()) }
+    fn run(&self, _: &str, _: &std::sync::atomic::AtomicBool, _: &crate::assistant::Limits) -> Result<crate::assistant::ProviderReply, crate::assistant::AssistantError> {
+        let start = std::time::Instant::now();
+        while !self.0.load(std::sync::atomic::Ordering::SeqCst) && start.elapsed() < std::time::Duration::from_secs(10) {
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        Ok(crate::assistant::ProviderReply { response: r#"{"say":"ok"}"#.into(), model: "held".into() })
+    }
+}
+
+/// Starts a turn that stays running, opens the secret entry, sends `after`, and returns the last frame drawn before quitting.
+fn frame_with_a_running_turn_after(after: &[KeyCode]) -> String {
+    let release = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (_d, _db, panel) = key_chat_with(&Arc::new(FakeStore::default()), Arc::new(Held(release.clone())));
+    let mut events = vec![press(KeyCode::Char('i'))];
+    events.extend(chars("hola"));
+    events.push(press(KeyCode::Enter)); // the turn starts and keeps running
+    events.extend(chars("/key deepseek"));
+    events.push(press(KeyCode::Enter)); // secret entry
+    events.extend(after.iter().map(|c| press(*c)));
+    let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
+    let mut queue: std::collections::VecDeque<_> = events.into();
+    run_loop_chat(&mut terminal, || {
+        Ok(Some(queue.pop_front().unwrap_or_else(|| {
+            release.store(true, std::sync::atomic::Ordering::SeqCst); // everything was drawn: let the turn end
+            ctrl_c()
+        })))
+    }, || None, |_| None, Some(panel), || {}, || {}).unwrap();
+    screen(&terminal)
+}
+
+#[test]
+fn the_first_esc_in_secret_entry_cancels_only_the_entry_and_the_second_cancels_the_turn() {
+    let once = frame_with_a_running_turn_after(&[KeyCode::Esc]);
+    assert!(!once.contains('•') && !once.contains("cancelando"), "the entry ended and the turn was not cancelled:\n{once}");
+    assert!(once.contains("hola"), "the turn was sent (the second Esc below proves it still ran):\n{once}");
+    let twice = frame_with_a_running_turn_after(&[KeyCode::Esc, KeyCode::Esc]);
+    assert!(twice.contains("cancelando"), "the second Esc cancels the turn:\n{twice}");
+}

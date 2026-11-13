@@ -17,10 +17,14 @@
 //!    jump too. None of these is a character, so typed text (S14) and radar `j`/`k`/Up/Down are untouched; in input
 //!    focus plain Home/End keep moving the cursor.
 //!
+//! 7. Secret entry (T10b): `/key deepseek` + Enter makes every character and paste go to a private `Secret` buffer (`State::secret`),
+//!    never to `input`; Enter is `SecretSubmit`, Esc cancels and wipes. No `Action` ever carries the text.
+//!
 //! Alt/Ctrl combinations other than Ctrl+C do nothing and never insert text. The one exception is
 //! Ctrl+Alt on a character: Windows reports AltGr (needed for `@` on Spanish layouts) that way, so
 //! in input focus it types the character.
 
+use super::secret::Secret;
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
 #[cfg(test)]
@@ -73,6 +77,12 @@ pub(crate) enum Action {
     Submit(String),
     /// Enter in command mode, or on a plain line starting with `/`: the command text without its prefix.
     Command(String),
+    /// `/key deepseek` (T10b): the input bar now takes a secret. Carries nothing: the text is in `State::secret`.
+    SecretStart,
+    /// Enter in secret entry: the owner takes the buffer with `State::take_secret`. Carries nothing either.
+    SecretSubmit,
+    /// `/key` with anything but exactly `deepseek`: refused. The typed text is dropped, never carried.
+    KeyRefused,
     OpenProviderModal,
     ModalMove(Dir),
     ModalChoose,
@@ -101,6 +111,9 @@ pub(crate) struct State {
     /// The key that opened command mode (`/` or `:`), shown in front of the input.
     pub(crate) command_prefix: char,
     pub(crate) modal: Option<Modal>,
+    /// The secret entry of `/key deepseek` (T10b): while it is `Some`, typed characters and pastes go here and
+    /// nowhere else. Its `Debug` is redacted.
+    pub(crate) secret: Option<Secret>,
     /// The plain-input draft parked while a `:` command is typed; restored when command mode ends.
     stash: String,
 }
@@ -137,6 +150,9 @@ impl State {
         if let Some(scroll) = self.scroll_key(key) {
             return Action::ChatScroll(scroll);
         }
+        if self.secret.is_some() {
+            return self.secret_key(key);
+        }
         match self.focus {
             Focus::Navigation => self.navigation_key(key),
             Focus::Input => self.input_key(key),
@@ -148,6 +164,11 @@ impl State {
     pub(crate) fn paste(&mut self, text: &str) -> Action {
         if self.modal.is_some() || self.focus != Focus::Input {
             return Action::None;
+        }
+        if let Some(secret) = self.secret.as_mut() {
+            let before = secret.bullets().len();
+            secret.push_str(text);
+            return if secret.bullets().len() != before { Action::Redraw } else { Action::None };
         }
         let mut any = false;
         for c in text.chars().filter(|c| !c.is_control()) {
@@ -204,6 +225,45 @@ impl State {
             }
             _ => Action::None,
         }
+    }
+
+    /// Secret entry (T10b): every character is typed into the private buffer, none is a shortcut. Enter submits (the owner
+    /// takes the buffer), Esc cancels and wipes; anything else does nothing.
+    fn secret_key(&mut self, key: KeyEvent) -> Action {
+        let Some(secret) = self.secret.as_mut() else { return Action::None };
+        if let KeyCode::Char(c) = key.code {
+            if !types_text(key.modifiers) {
+                return Action::None;
+            }
+            secret.push(c);
+            return Action::Redraw;
+        }
+        if !plain(key.modifiers) {
+            return Action::None;
+        }
+        match key.code {
+            KeyCode::Enter => Action::SecretSubmit,
+            KeyCode::Backspace if !secret.is_empty() => {
+                secret.pop();
+                Action::Redraw
+            }
+            KeyCode::Esc => {
+                self.secret = None; // dropping it wipes it
+                self.focus = Focus::Navigation;
+                Action::LeaveInput
+            }
+            _ => Action::None,
+        }
+    }
+
+    /// Hands the secret buffer over and ends the entry (the buffer is the caller's to wipe; dropping it does).
+    pub(crate) fn take_secret(&mut self) -> Option<Secret> {
+        self.secret.take()
+    }
+
+    /// Leaves the secret entry without a submit, wiping the buffer.
+    pub(crate) fn cancel_secret(&mut self) {
+        self.secret = None;
     }
 
     fn navigation_key(&mut self, key: KeyEvent) -> Action {
@@ -288,14 +348,30 @@ impl State {
             self.end_command_mode();
             // `/` then `/provider` is still `provider`.
             let command = text.strip_prefix('/').unwrap_or(&text);
-            return if command.trim().is_empty() { Action::None } else { Action::Command(command.to_owned()) };
+            return if command.trim().is_empty() { Action::None } else { self.command(command) };
         }
         match text.strip_prefix('/') {
             Some(command) if command.trim().is_empty() => Action::None,
-            Some(command) => Action::Command(command.to_owned()),
+            Some(command) => self.command(command),
             None if text.trim().is_empty() => Action::None,
             None => Action::Submit(text),
         }
+    }
+
+    /// A command line. `key` (T10b) never becomes an `Action::Command`: `key deepseek` starts the secret entry and any
+    /// other `key ...` is refused, so a key typed after the command is dropped here instead of travelling.
+    fn command(&mut self, command: &str) -> Action {
+        let mut words = command.split_whitespace();
+        if words.next().is_some_and(|w| w.eq_ignore_ascii_case("key")) {
+            let name = words.next();
+            return if name.is_some_and(|n| n.eq_ignore_ascii_case("deepseek")) && words.next().is_none() {
+                self.secret = Some(Secret::default());
+                Action::SecretStart
+            } else {
+                Action::KeyRefused
+            };
+        }
+        Action::Command(command.to_owned())
     }
 
     fn end_command_mode(&mut self) {

@@ -16,6 +16,9 @@
 use crate::tui::assistant;
 use super::{total_rows as chat_rows, Entry, Log};
 use crate::tui::keys::Scroll;
+use crate::tui::secret::Secret;
+use crate::deepseek_balance::{self, KeyStore};
+use crate::persistence::AuditEntry;
 use std::cell::Cell;
 use crate::aether::{self, AetherEvent};
 use crate::observer::backend::Backend;
@@ -40,6 +43,14 @@ const QUESTION_CANCELLED_NOTE: &str = "confirmación cancelada";
 const PROVIDER_USAGE: &str = "Uso: /provider <deepseek|auto>";
 const PROVIDER_NOT_SAVED: &str = "No se pudo guardar el proveedor; no se cambió nada.";
 const NO_PROVIDER_CHAT: &str = "Sin chat no hay ajustes que cambiar.";
+const KEY_USAGE: &str = "Solo se puede guardar la clave de DeepSeek: /key deepseek";
+const KEY_SAVED: &str = "Clave de DeepSeek guardada.";
+const KEY_REJECTED: &str = "La clave no tiene un formato válido; no se guardó nada.";
+const KEY_NOT_SAVED: &str = "No se pudo guardar la clave; no se guardó nada.";
+const KEY_AUDIT_OPEN: &str = "No se pudo escribir el registro de auditoría; no se guardó nada.";
+const KEY_AUDIT_CLOSE: &str = "Clave de DeepSeek guardada, pero no se pudo cerrar su registro de auditoría.";
+const NO_KEY_CHAT: &str = "Sin chat no hay dónde guardar la clave.";
+const KEY_ACTION: &str = "deepseek_key";
 const NO_SESSION: &str = "Chat no disponible: esta sesión no tiene datos de Radar con los que armarlo.";
 const DIED: &str = "AETHER se detuvo de forma inesperada";
 const STATE_IDLE: &str = "reposo";
@@ -100,6 +111,8 @@ pub(in crate::tui) struct Panel {
     view: Cell<(usize, usize)>,
     /// `Log::pushed` when the view left the bottom; what arrived since is `unseen`.
     mark: usize,
+    /// Where `/key deepseek` writes (the OS credential store, or a fake in the tests); `None` without a chat.
+    keys: Option<deepseek_balance::Service>,
     /// Keeps the assembly alive (its engine, assistant and database); `None` for fakes.
     _backend: Option<Backend>,
 }
@@ -109,7 +122,7 @@ impl Panel {
     /// them to the model as context, but they are not drawn again; only what is said from now on is.
     pub(in crate::tui) fn new(engine: Arc<dyn Engine>, events: Receiver<AetherEvent>) -> Self {
         let log = Log::default();
-        Self { log, engine: Some(engine), events: Some(events), turn: None, state: STATE_IDLE, note: None, asking: false, scroll: Cell::new(0), view: Cell::new(DEFAULT_VIEW), mark: 0, _backend: None }
+        Self { log, engine: Some(engine), events: Some(events), turn: None, state: STATE_IDLE, note: None, asking: false, scroll: Cell::new(0), view: Cell::new(DEFAULT_VIEW), mark: 0, keys: None, _backend: None }
     }
 
     /// `/provider <name>` (T10, S10, S11): saves the choice through the assistant (one audited, atomic write), reads it back, and
@@ -145,17 +158,69 @@ impl Panel {
 
     /// The assembled chat of `assistant::open`.
     pub(in crate::tui) fn open(chat: assistant::Chat) -> Self {
+        Self::open_with_keys(chat, default_store())
+    }
+
+    /// `open` with the store `/key deepseek` writes to (built like `Providers::from_env` does, over any `KeyStore`).
+    pub(in crate::tui) fn open_with_keys(chat: assistant::Chat, store: Box<dyn KeyStore>) -> Self {
         let assistant::Chat { backend, events } = chat;
         let mut panel = Self::new(backend.aether.clone(), events);
         panel._backend = Some(backend);
+        panel.keys = Some(deepseek_balance::Service::new(store, deepseek_balance::BASE));
         panel
+    }
+
+    /// Whether a key can be saved here: there is a chat with its database (for the audit row) and a store.
+    pub(in crate::tui) fn can_set_key(&self) -> bool {
+        self.keys.is_some() && self._backend.as_ref().is_some_and(|b| b.assistant.memory().is_some())
+    }
+
+    /// `/key deepseek` where nothing can be saved (no chat, no database): a fixed refusal, asked before the key is typed.
+    pub(in crate::tui) fn key_unavailable(&mut self) {
+        self.note = Some(NO_KEY_CHAT.to_owned());
+    }
+
+    /// `/key <other>` or `/key` alone: a fixed refusal; nothing is written.
+    pub(in crate::tui) fn key_refused(&mut self) {
+        self.note = Some(KEY_USAGE.to_owned());
+    }
+
+    /// Submit of the secret entry (T10b, S9–S11): checks the format, writes through the credential store and audits it as
+    /// `deepseek_key` (payload `set`, never the key or its length): `pending` before, `ok` or `error` after. The note says what
+    /// happened in the same redraw and success is shown only after the write. The buffer is wiped before returning.
+    /// True when the key now sits in the store (even if its audit row could not be closed), so the caller refreshes the balance.
+    pub(in crate::tui) fn set_deepseek_key(&mut self, mut secret: Secret) -> bool {
+        let (note, stored) = self.store_key(&secret);
+        self.note = Some(note);
+        secret.wipe();
+        stored
+    }
+
+    fn store_key(&self, secret: &Secret) -> (String, bool) {
+        let (Some(keys), Some(backend)) = (self.keys.as_ref(), self._backend.as_ref()) else { return (NO_KEY_CHAT.to_owned(), false) };
+        let Some(memory) = backend.assistant.memory() else { return (NO_KEY_CHAT.to_owned(), false) };
+        let id = uuid::Uuid::new_v4().to_string();
+        let audit = |status: &str| AuditEntry {
+            id: id.clone(), timestamp: crate::collector::now_ms(), action_kind: KEY_ACTION.into(), target_session: None,
+            payload: "set".into(), approved_by_user: true, execution_status: status.into(),
+        };
+        if memory.audit_insert(&audit("pending")).is_err() {
+            return (KEY_AUDIT_OPEN.to_owned(), false);
+        }
+        let outcome = deepseek_balance::validate_key(secret.expose()).map_err(|_| KEY_REJECTED).and_then(|_| keys.set_key(secret.expose()).map_err(|_| KEY_NOT_SAVED));
+        let closed = memory.audit_update_status(&id, if outcome.is_ok() { "ok" } else { "error" });
+        match (outcome, closed) {
+            (Ok(()), Ok(())) => (KEY_SAVED.to_owned(), true),
+            (Ok(()), Err(_)) => (KEY_AUDIT_CLOSE.to_owned(), true),
+            (Err(note), _) => (note.to_owned(), false),
+        }
     }
 
     /// No chat: the panel shows `reason` (fixed words) and nothing is ever sent.
     pub(in crate::tui) fn unavailable(reason: &str) -> Self {
         let mut log = Log::default();
         log.push(Entry::Notice(reason.to_owned()));
-        Self { log, engine: None, events: None, turn: None, state: STATE_IDLE, note: None, asking: false, scroll: Cell::new(0), view: Cell::new(DEFAULT_VIEW), mark: 0, _backend: None }
+        Self { log, engine: None, events: None, turn: None, state: STATE_IDLE, note: None, asking: false, scroll: Cell::new(0), view: Cell::new(DEFAULT_VIEW), mark: 0, keys: None, _backend: None }
     }
 
     /// For a session that has nothing to build the chat from.
@@ -365,6 +430,23 @@ impl Panel {
             }
         }
     }
+}
+
+/// The real credential store; under test it refuses, so no test can reach the user's credentials by forgetting a fake.
+#[cfg(not(test))]
+fn default_store() -> Box<dyn KeyStore> {
+    Box::new(deepseek_balance::OsKeyStore)
+}
+
+#[cfg(test)]
+fn default_store() -> Box<dyn KeyStore> {
+    struct Refuse;
+    impl KeyStore for Refuse {
+        fn get(&self) -> Result<Option<String>, String> { Ok(None) }
+        fn set(&self, _: &str) -> Result<(), String> { Err("tests never use the OS credential store".into()) }
+        fn clear(&self) -> Result<(), String> { Ok(()) }
+    }
+    Box::new(Refuse)
 }
 
 impl Drop for Panel {

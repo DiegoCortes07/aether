@@ -22,6 +22,7 @@ mod last;
 mod layout;
 mod mouse;
 mod provider;
+mod secret;
 mod quota;
 mod radar;
 mod sprite;
@@ -104,7 +105,7 @@ pub(crate) fn run() -> i32 {
         let panel = chat_panel(&*session);
         let mut terminal = Terminal::new(CrosstermBackend::new(io::stdout()))?;
         // The panel is dropped (a running turn cancelled and joined, bounded) before `shutdown` restores the terminal.
-        run_loop_chat(&mut terminal, next_event, || Stop::hud(&*session), |last| Stop::mirror(&*session, last), Some(panel), || {})
+        run_loop_chat(&mut terminal, next_event, || Stop::hud(&*session), |last| Stop::mirror(&*session, last), Some(panel), key_saved, || {})
     };
     // The terminal is restored before anything is printed, so messages land on the normal screen.
     match shutdown(session, guard, body) {
@@ -416,7 +417,7 @@ where
     B: Backend,
     B::Error: std::error::Error + Send + Sync + 'static,
 {
-    run_loop_chat(terminal, next_event, hud, mirror, None, after_draw)
+    run_loop_chat(terminal, next_event, hud, mirror, None, || {}, after_draw)
 }
 
 /// `run_loop` plus the panels' data: `mirror` is asked on every tick and after every action, with the change key the
@@ -433,6 +434,7 @@ fn run_loop_chat<B>(
     mut hud: impl FnMut() -> Option<HudModel>,
     mut mirror: impl FnMut(Option<&FeedKey>) -> Option<Mirror>,
     mut panel: Option<Panel>,
+    mut key_saved: impl FnMut(),
     mut after_draw: impl FnMut(),
 ) -> io::Result<()>
 where
@@ -464,12 +466,15 @@ where
             }
             Some(Event::Key(key)) => {
                 // Esc reaches the chat before the key machine: it cancels whatever AETHER is doing, then does its usual job.
-                if key.code == KeyCode::Esc && key.kind == KeyEventKind::Press && state.modal.is_none() {
+                let mut cancelled = false;
+                if key.code == KeyCode::Esc && key.kind == KeyEventKind::Press && state.modal.is_none() && state.secret.is_none() {
                     if let Some(panel) = panel.as_mut() {
-                        panel.escape();
+                        cancelled = panel.escape();
                     }
                 }
                 let action = state.handle(key);
+                // A cancel from navigation focus changes no key state, but its note must be drawn now.
+                let action = if cancelled && action == Action::None { Action::Redraw } else { action };
                 // The machine emits Move/Select in navigation focus only (S14); the focus check is a second guard.
                 if state.focus == Focus::Navigation && state.modal.is_none() {
                     board.act(&action, crate::collector::now_ms());
@@ -518,6 +523,26 @@ where
             Action::Command(text) if text.trim() == "provider" => {
                 state.modal = Some(Modal::Provider);
                 picker.reset();
+            }
+            // `/key deepseek` (T10b): refused up front when nothing can store the key (no chat, no database), so it is never typed.
+            Action::SecretStart if !panel.as_ref().is_some_and(Panel::can_set_key) => {
+                state.cancel_secret();
+                if let Some(panel) = panel.as_mut() {
+                    panel.key_unavailable();
+                }
+            }
+            // The buffer goes straight from the key machine into the panel and is wiped there; it is in no `Action`.
+            Action::SecretSubmit => {
+                if let (Some(secret), Some(panel)) = (state.take_secret(), panel.as_mut()) {
+                    if panel.set_deepseek_key(secret) {
+                        key_saved();
+                    }
+                }
+            }
+            Action::KeyRefused => {
+                if let Some(panel) = panel.as_mut() {
+                    panel.key_refused();
+                }
             }
             // `/provider <name>` saves the choice (T10) and reports it in the chat panel's note on this same redraw.
             Action::Command(text) => {
@@ -779,11 +804,16 @@ const MODAL_KEYS: [(&str, &str); 3] = [("j k", " mover  "), ("Enter", " ver cóm
 /// Shown in the empty input while it has the focus.
 const PLACEHOLDER: &str = "escribe a AETHER · Enter envía · / comando · Esc vuelve";
 const PROMPT: &str = "❯ ";
+/// What the bar says while it takes the DeepSeek key (T10b): the characters are drawn as bullets.
+const SECRET_PROMPT: &str = "clave de DeepSeek (oculta) ❯ ";
 
 /// The mode badge of the input row (S26), like a modal editor's: what the keys do right now.
 fn mode(state: &State) -> Span<'static> {
     if state.modal.is_some() {
         return theme::badge("PROVEEDOR", theme::FOCUS);
+    }
+    if state.secret.is_some() {
+        return theme::badge("CLAVE", theme::AMBER);
     }
     match state.focus {
         Focus::Navigation => theme::badge("NORMAL", theme::CYAN),
@@ -810,6 +840,19 @@ fn render_input(frame: &mut Frame, state: &State, area: Rect) {
         frame.render_widget(Paragraph::new(legend(&NORMAL_KEYS)), area);
         return;
     }
+    if let Some(secret) = &state.secret {
+        // The secret entry (T10b): what the bar asks for, then one bullet per character, never the characters.
+        let width = |s: &str| u16::try_from(Line::from(s).width()).unwrap_or(u16::MAX);
+        let bullets = secret.bullets();
+        let before = width(SECRET_PROMPT).saturating_add(width(&bullets));
+        let scroll = (before + 1).saturating_sub(area.width);
+        let line = Line::from(vec![Span::styled(SECRET_PROMPT, Style::new().fg(theme::AMBER).add_modifier(Modifier::BOLD)), Span::styled(bullets, Style::new().fg(theme::TEXT))]);
+        frame.render_widget(Paragraph::new(line).scroll((0, scroll)), area);
+        if area.width > 0 {
+            frame.set_cursor_position((area.x + before - scroll, area.y));
+        }
+        return;
+    }
     let typing = state.focus == Focus::Input;
     let command = typing && state.command_mode;
     let prefix = if command { state.command_prefix.to_string() } else { PROMPT.to_owned() };
@@ -827,4 +870,10 @@ fn render_input(frame: &mut Frame, state: &State, area: Rect) {
     if typing && area.width > 0 {
         frame.set_cursor_position((area.x + before - scroll, area.y));
     }
+}
+
+/// A key was saved by `/key deepseek` (T10b, S11): the quota panel's balance is read again at once, cache bypassed.
+fn key_saved() {
+    #[cfg(windows)]
+    balance::refresh_system();
 }

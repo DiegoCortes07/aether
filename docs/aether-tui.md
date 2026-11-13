@@ -1468,6 +1468,36 @@ literally (S14, so `a/b` is text); the one routing rule is on Enter: a submitted
 (`/provider`) is a command (`Action::Command` without the slash), never a chat message. `hola /provider` and ` /provider`
 stay messages; a bare `/` sends nothing. `/provider` opens the read-only modal exactly like `:provider` and `m`.
 
+**Command list (S10).** `/provider` (modal) · `/provider <deepseek|auto>` (audited, reported in the AETHER panel's note) ·
+`/key deepseek` (below) · `/model` and `/login` wait for T10c/T10d. Any other `/key <name>`, and a bare `/key`, answers
+the fixed note «Solo se puede guardar la clave de DeepSeek: /key deepseek» and changes nothing.
+
+**`/key deepseek` (T10b; S9–S11).** `/key deepseek` (or the alias `:key deepseek`) + Enter turns the input bar into a
+secret entry: the badge reads `CLAVE`, the prompt `clave de DeepSeek (oculta) ❯ ` and every typed or pasted character
+(`Event::Paste` too) goes to a private buffer (`tui/secret.rs`, `Secret`) drawn only as `•` bullets. Enter submits, Esc
+cancels and wipes. Guarantees:
+
+- The key is in no `Action` (`SecretStart`, `SecretSubmit` and `KeyRefused` carry nothing; `State::take_secret` hands the
+  buffer over), never in the chat, the history, the log, the note, a frame, or a `Debug` string (`Secret` prints
+  `Secret(<redacted>)`, not even its length). The buffer is overwritten with zeros and cleared when wiped or dropped.
+  A key typed after the command (`/key sk-…`) is dropped by the key machine, never turned into a command.
+- On submit the panel checks the format (`deepseek_balance::validate_key`), writes through the existing store
+  (`Service::set_key`, the OS credential store in production) and audits through `Memory`: one `deepseek_key` row whose payload is
+  only the word `set` (never the key or its length), `pending` before the write and `ok` or `error` after it.
+- A bad format, a failed write or an audit that cannot be opened store nothing and say so in the note («La clave no tiene
+  un formato válido; no se guardó nada.», «No se pudo guardar la clave; no se guardó nada.»); success («Clave de DeepSeek
+  guardada.») is shown only after the write, in the same redraw as the Enter. Without a chat or its database the command is
+  refused before the key is typed («Sin chat no hay dónde guardar la clave.»).
+- Tests inject a fake `KeyStore` (`Panel::open_with_keys`); under test `Panel::open` uses a store that refuses, so no test
+  can touch the real credential store.
+- After a saved key (also when only its audit row could not be closed) the loop asks the quota panel's balance reader to
+  read again at once with the service cache bypassed (`balance::refresh_system`, a `Refresh` message to the poller thread;
+  dropping the balance still ends the thread), so the next redraw can show the DeepSeek amount instead of «sin clave». A
+  failed, rejected or cancelled entry never triggers it.
+- Esc during secret entry cancels only the entry: the first Esc wipes the buffer and leaves the bar, a running AETHER turn
+  keeps running; a second Esc (the entry is over) cancels the turn, and its «cancelando…» note is drawn at once.
+- `//key …` is not the secret entry: only the first `/` is the prefix, so it is the unknown command `/key …`.
+
 **Look (render layer only).** `RadarRow::line()` and `radar::detail()` are unchanged; styles are added
 in `RadarRow::spans`, `panel_rows`, `render_input`, `provider::render` and `tui/theme.rs`.
 
@@ -1661,7 +1691,7 @@ The input row hints at keys only (`/ comando · i escribir · m proveedor · q s
 `AlreadyRunning`), and checks the whole screen at 120×40 and 80×40, then the honest «Conexión perdida» state after the
 server stops, then that the session stops before the terminal is restored.
 
-**Still to come.** T9: chat with the assistant in the input row. T10: `/provider <x>`, `/model`, `/login`, `/key` and
+**Still to come.** T10c/T10d: `/model`, `/login` and
 the actual choice in the modal.
 
 **Manual checks still pending (not automated).** A real console (Windows Terminal and PowerShell): resize across 100
