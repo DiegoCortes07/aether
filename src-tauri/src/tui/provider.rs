@@ -19,7 +19,7 @@ use ratatui::Frame;
 mod tests;
 
 pub(super) const SELECTION_UNKNOWN: &str = "Selección actual: no disponible en la terminal";
-pub(super) const CHOOSE_LATER: &str = "Cambiar: /provider <deepseek|auto>";
+pub(super) const CHOOSE_LATER: &str = "Enter elige · /provider <deepseek|auto|agy>";
 pub(super) const TITLE: &str = "Proveedor";
 const AVAILABLE: &str = "Disponible";
 const UNAVAILABLE: &str = "No disponible";
@@ -41,6 +41,8 @@ pub(super) struct Picker {
     current: Option<String>,
     pub(super) cursor: usize,
     pub(super) chose: bool,
+    /// What the last Enter answered (the panel's note), drawn inside the modal so it is seen in the same redraw.
+    notice: Option<String>,
 }
 
 impl Default for Picker {
@@ -52,17 +54,37 @@ impl Default for Picker {
 
 impl Picker {
     pub(super) fn new(caps: &[EngineCapability], current: Option<&str>) -> Self {
-        Self { rows: caps.iter().map(row).collect(), current: current.map(str::to_owned), cursor: 0, chose: false }
+        Self { rows: caps.iter().map(row).collect(), current: current.map(str::to_owned), cursor: 0, chose: false, notice: None }
     }
 
     pub(super) fn rows(&self) -> &[Row] {
         &self.rows
     }
 
-    /// Back to the first engine with no footer (every time the modal opens).
+    /// Back to the first engine with no footer (the tests open a modal this way; the loop rebuilds the picker instead).
+    #[cfg(test)]
     pub(super) fn reset(&mut self) {
         self.cursor = 0;
         self.chose = false;
+        self.notice = None;
+    }
+
+    /// The engine under the cursor.
+    pub(super) fn cursor_label(&self) -> Option<&'static str> {
+        self.rows.get(self.cursor).map(|r| r.label)
+    }
+
+    /// Rebuilds the rows and the saved engine from `caps`/`saved`, keeping the cursor, the footer and the notice.
+    pub(super) fn refresh(&mut self, caps: &[EngineCapability], saved: &str) {
+        self.rows = caps.iter().map(row).collect();
+        self.current = Some(saved.to_owned());
+        self.cursor = self.cursor.min(self.rows.len().saturating_sub(1));
+    }
+
+    /// Enter on a row that was applied or refused: the footer and what the panel answered.
+    pub(super) fn answered(&mut self, note: Option<&str>) {
+        self.chose = true;
+        self.notice = note.map(str::to_owned);
     }
 
     /// Moves the cursor one row; it clamps at both ends.
@@ -82,9 +104,13 @@ impl Picker {
         moved
     }
 
-    /// Enter: only shows the footer. Nothing is chosen or saved (T10).
+    /// Enter without a chat to apply it: only shows the footer. Nothing is chosen or saved.
     pub(super) fn choose(&mut self) {
         self.chose = true;
+    }
+
+    fn notice_lines(&self, width: usize) -> Vec<String> {
+        self.notice.as_deref().map(|n| wrap(n, width)).unwrap_or_default()
     }
 
     fn selection(&self) -> String {
@@ -161,7 +187,7 @@ fn wrap(text: &str, width: usize) -> Vec<String> {
 pub(super) fn modal_area(body: Rect, picker: &Picker) -> Rect {
     let width = body.width.min(MAX_WIDTH);
     let inner = usize::from(width.saturating_sub(2));
-    let height = u16::try_from(2 + picker.rows.len() + wrap(&picker.selection(), inner).len()).unwrap_or(u16::MAX).min(body.height);
+    let height = u16::try_from(2 + picker.rows.len() + wrap(&picker.selection(), inner).len() + picker.notice_lines(inner).len()).unwrap_or(u16::MAX).min(body.height);
     Rect::new(body.x + (body.width - width) / 2, body.y + (body.height - height) / 2, width, height)
 }
 
@@ -234,6 +260,7 @@ pub(super) fn render(frame: &mut Frame, body: Rect, picker: &Picker) {
     let inner = usize::from(area.width.saturating_sub(2));
     let mut lines: Vec<Line> = (0..picker.rows.len()).map(|i| row_line(picker, i, inner)).collect();
     lines.extend(wrap(&picker.selection(), inner).into_iter().map(|l| Line::styled(l, Style::new().fg(theme::MUTED))));
+    lines.extend(picker.notice_lines(inner).into_iter().map(|l| Line::styled(l, Style::new().fg(theme::AMBER))));
     let mut block = theme::panel(TITLE, theme::Halo::Lavender);
     if picker.chose {
         block = block.title_bottom(Span::styled(format!(" {CHOOSE_LATER} "), Style::new().fg(theme::AMBER)));

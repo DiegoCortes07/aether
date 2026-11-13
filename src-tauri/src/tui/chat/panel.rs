@@ -43,7 +43,7 @@ const QUESTION_CANCELLED_NOTE: &str = "confirmación cancelada";
 const LOGIN_USAGE: &str = "Uso: /login openai (OpenAI aún no está disponible)";
 const MODEL_LATER: &str = "/model llega más adelante: por ahora cada proveedor usa su modelo fijo.";
 const NOT_A_COMMAND: &str = "Comando desconocido. Disponibles: /provider, /key deepseek, /login openai, /model.";
-const PROVIDER_USAGE: &str = "Uso: /provider <deepseek|auto>";
+const PROVIDER_USAGE: &str = "Uso: /provider <deepseek|auto|agy>";
 const PROVIDER_NOT_SAVED: &str = "No se pudo guardar el proveedor; no se cambió nada.";
 const NO_PROVIDER_CHAT: &str = "Sin chat no hay ajustes que cambiar.";
 const KEY_USAGE: &str = "Solo se puede guardar la clave de DeepSeek: /key deepseek";
@@ -151,10 +151,18 @@ impl Panel {
         }
     }
 
+    /// What the provider modal shows (T21a, S28): the capability table with DeepSeek's readiness and the saved engine. Reads only
+    /// local state (DeepSeek's readiness is a credential-store read; AGY is never probed, no CLI is spawned, no network) and writes
+    /// nothing. `None` without a chat and its backend: the modal then keeps its unchecked rows.
+    pub(in crate::tui) fn provider_state(&self) -> Option<(Vec<crate::assistant::engine::EngineCapability>, String)> {
+        let backend = self._backend.as_ref()?;
+        Some((backend.assistant.engine_capabilities(), backend.assistant.engine_settings().engine))
+    }
+
     fn choose_provider(&self, name: &str) -> Result<String, String> {
         let name = name.trim().to_ascii_lowercase();
         match name.as_str() {
-            "deepseek" | "auto" => {}
+            "deepseek" | "auto" | "agy" => {}
             "claude" | "openai" => return Err(crate::assistant::engine::ISOLATION_UNVERIFIED.to_owned()),
             _ => return Err(PROVIDER_USAGE.to_owned()),
         }

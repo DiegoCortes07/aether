@@ -174,8 +174,7 @@ fn open_modal_shows_its_keys_on_the_input_line() {
     let mut state = State::default();
     state.handle(KeyEvent::from(KeyCode::Char('m')));
     let hint = screen(&drawn(120, 30, &state)).lines().last().unwrap().trim_end().to_owned();
-    assert_eq!(words(&hint), "PROVEEDOR j k mover Enter ver cómo cambiar Esc cerrar");
-    assert!(!hint.contains("elegir"), "Enter chooses nothing yet");
+    assert_eq!(words(&hint), "PROVEEDOR j k mover Enter elegir Esc cerrar");
 }
 
 #[test]
@@ -1617,6 +1616,11 @@ fn key_chat(store: &Arc<FakeStore>) -> (KeyDir, std::path::PathBuf, Panel) {
 }
 
 fn key_chat_with(store: &Arc<FakeStore>, primary: Arc<dyn crate::assistant::Provider>) -> (KeyDir, std::path::PathBuf, Panel) {
+    key_chat_keyed(store, primary, false)
+}
+
+/// `key_chat_with`, where DeepSeek's stored key is there (`keyed`) or not.
+fn key_chat_keyed(store: &Arc<FakeStore>, primary: Arc<dyn crate::assistant::Provider>, keyed: bool) -> (KeyDir, std::path::PathBuf, Panel) {
     use crate::model::{Agent, AgentEvent, Kind};
     let dir = KeyDir(std::env::temp_dir().join(format!("agent-radar-tui-key-{}", uuid::Uuid::new_v4())));
     std::fs::create_dir_all(&dir.0).unwrap();
@@ -1629,7 +1633,7 @@ fn key_chat_with(store: &Arc<FakeStore>, primary: Arc<dyn crate::assistant::Prov
         primary,
         fallback: None,
         limits: crate::assistant::Limits::default(),
-        key_reader: Arc::new(|| None),
+        key_reader: Arc::new(move || keyed.then(|| "sk-synthetic".to_owned())),
     })
     .ok()
     .expect("assembles");
@@ -1793,4 +1797,93 @@ fn the_first_esc_in_secret_entry_cancels_only_the_entry_and_the_second_cancels_t
     assert!(once.contains("hola"), "the turn was sent (the second Esc below proves it still ran):\n{once}");
     let twice = frame_with_a_running_turn_after(&[KeyCode::Esc, KeyCode::Esc]);
     assert!(twice.contains("cancelando"), "the second Esc cancels the turn:\n{twice}");
+}
+
+// ---- T21a: the provider modal shows the real capabilities and Enter applies the row (S10, S11, S28) ----
+
+fn engine_rows(db: &std::path::Path) -> (String, usize) {
+    let memory = crate::persistence::Memory::open(db).unwrap();
+    (memory.engine_settings().engine, memory.audit_list(50).iter().filter(|e| e.action_kind == "engine_settings").count())
+}
+
+fn row_of<'a>(frame: &'a str, label: &str) -> &'a str {
+    frame.lines().find(|l| l.contains(&format!("{label}:")) || l.contains(&format!("{label} (actual):"))).unwrap_or_else(|| panic!("no {label} row in\n{frame}"))
+}
+
+/// `m`, then `down` presses of `j`, then Enter.
+fn pick_row(down: usize) -> Vec<Event> {
+    let mut events = vec![press(KeyCode::Char('m'))];
+    events.extend(std::iter::repeat_with(|| press(KeyCode::Char('j'))).take(down));
+    events.push(press(KeyCode::Enter));
+    events
+}
+
+#[test]
+fn the_modal_shows_the_real_capabilities_and_the_saved_engine_when_there_is_a_chat() {
+    let (_dir, _db, panel) = key_chat(&Arc::new(FakeStore::default()));
+    let frame = run_chat(panel, vec![press(KeyCode::Char('m'))]);
+    assert!(row_of(&frame, "auto").contains("(actual)"), "{frame}");
+    assert!(row_of(&frame, "deepseek").contains("Sin clave."), "{frame}");
+    assert!(row_of(&frame, "agy").contains("Disponibilidad no comprobada."), "{frame}");
+    for engine in ["claude", "openai"] {
+        assert!(row_of(&frame, engine).contains("Proveedor deshabilitado: aislamiento no verificado."), "{frame}");
+    }
+    assert!(!frame.contains("Selección actual: no disponible"), "the selection is known here\n{frame}");
+
+    let (_dir, _db, panel) = key_chat_keyed(&Arc::new(FakeStore::default()), Arc::new(Silent), true);
+    let frame = run_chat(panel, vec![press(KeyCode::Char('m'))]);
+    assert!(row_of(&frame, "deepseek").contains("Disponible"), "{frame}");
+    assert!(row_of(&frame, "auto").contains("Disponible"), "{frame}");
+}
+
+#[test]
+fn the_slash_provider_command_opens_the_same_real_modal() {
+    let (_dir, _db, panel) = key_chat(&Arc::new(FakeStore::default()));
+    let frame = run_chat(panel, command("provider"));
+    assert!(row_of(&frame, "deepseek").contains("Sin clave."), "{frame}");
+    assert!(row_of(&frame, "auto").contains("(actual)"), "{frame}");
+}
+
+#[test]
+fn enter_on_agy_auto_and_deepseek_saves_one_audited_row_each_and_the_mark_follows_in_the_same_redraw() {
+    let (_dir, db, panel) = key_chat(&Arc::new(FakeStore::default()));
+    assert_eq!(engine_rows(&db), ("auto".into(), 0));
+    let frame = run_chat(panel, pick_row(4));
+    assert_eq!(engine_rows(&db), ("agy".into(), 1));
+    assert!(row_of(&frame, "agy").contains("(actual)") && !row_of(&frame, "auto").contains("(actual)"), "{frame}");
+    assert!(frame.contains("Proveedor: agy"), "the result is on screen in that redraw\n{frame}");
+
+    let (_dir, db, panel) = key_chat(&Arc::new(FakeStore::default()));
+    let frame = run_chat(panel, pick_row(3));
+    assert_eq!(engine_rows(&db), ("deepseek".into(), 1));
+    assert!(row_of(&frame, "deepseek").contains("(actual)"), "{frame}");
+
+    // From agy back to auto: a second change is a second audited row.
+    let (_dir, db, panel) = key_chat(&Arc::new(FakeStore::default()));
+    let mut events = pick_row(4);
+    events.extend(std::iter::repeat_with(|| press(KeyCode::Char('k'))).take(4));
+    events.push(press(KeyCode::Enter));
+    let frame = run_chat(panel, events);
+    assert_eq!(engine_rows(&db), ("auto".into(), 2));
+    assert!(row_of(&frame, "auto").contains("(actual)") && !row_of(&frame, "agy").contains("(actual)"), "{frame}");
+}
+
+#[test]
+fn enter_on_claude_or_openai_writes_nothing_and_says_the_fixed_reason() {
+    for down in [1, 2] {
+        let (_dir, db, panel) = key_chat(&Arc::new(FakeStore::default()));
+        let frame = run_chat(panel, pick_row(down));
+        assert_eq!(engine_rows(&db), ("auto".into(), 0), "row {down}");
+        assert!(row_of(&frame, "auto").contains("(actual)"), "{frame}");
+        let reason = "Proveedor deshabilitado: aislamiento no verificado.";
+        assert!(frame.matches(reason).count() >= 3, "two rows and the answer\n{frame}");
+        assert!(!frame.contains("Proveedor: "), "never shown as applied\n{frame}");
+    }
+}
+
+#[test]
+fn without_a_chat_the_modal_keeps_the_unchecked_picker_and_enter_only_shows_the_footer() {
+    let text = last_screen(80, 24, vec![press(KeyCode::Char('m')), press(KeyCode::Enter), ctrl_c()]);
+    assert!(text.contains("Selección actual: no disponible en la terminal") && text.contains(provider::CHOOSE_LATER), "{text}");
+    assert!(!text.contains("(actual)") && !text.contains("Sin clave"), "{text}");
 }

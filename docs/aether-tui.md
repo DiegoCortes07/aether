@@ -2,7 +2,7 @@
 
 The first sections are the shared groundwork (T5a/T5b engine, T6 observation extraction and ownership, the observer
 service and its protocol). The later ones describe the standalone `aether-tui` client built on it (T7–T8): a
-**read-only observer client** with a HUD, radar, detail (with the agent's last message), an AETHER chat panel (T16c) and a read-only provider modal. Its chat is wired through `tui/chat`
+**read-only observer client** with a HUD, radar, detail (with the agent's last message), an AETHER chat panel (T16c) and a provider modal. Its chat is wired through `tui/chat`
 (T9b, T16c) and changes no setting, login or key (T10). See "What the TUI shows today" at the end.
 
 ## Preparatory observation seam
@@ -1440,25 +1440,34 @@ when the token differs from the one the board holds; the token is read before th
 never skips one. The board rebuilds when the token or coverage moved, a selection key was applied, or the 10 s age bucket
 turned (ages are shown by the minute, so at most 10 s stale), and the loop redraws only if the resulting text changed.
 
-## Read-only provider modal (T8d; S10)
+## Provider modal (T8d, T21a; S10, S28)
 
-`m` (navigation focus), `/provider` + Enter or the alias `:provider` + Enter (exactly that word; `/provider openai`, `/model …` and the rest wait for
-T10) opens a centred, bordered list inside the body area. One line per engine, in the order of
+`m` (navigation focus), `/provider` + Enter or the alias `:provider` + Enter (exactly that word; `/provider openai`, `/model …` and the rest are
+answered by the chat panel's note) opens a centred, bordered list inside the body area. One line per engine, in the order of
 `assistant::engine::capabilities` (the fixed table `Assistant::engine_capabilities` also serves, now a `pub(crate)` function
 that the method calls with `Some(deepseek_ready)`; desktop JSON is unchanged and pinned by a test):
 `auto`, `claude`, `openai`, `deepseek`, `agy`.
 
-- Claude and OpenAI show the fixed «Proveedor deshabilitado: aislamiento no verificado.».
-- The terminal builds no providers, so DeepSeek's readiness is unchecked: `auto`, `deepseek` and `agy` read
-  «Disponibilidad no comprobada.». It never says «Sin clave.» because it never looked for a key.
-- The terminal opens no Memory (that could create or migrate the database or race the observer), so the saved selection is
-  unknown: the modal says «Selección actual: no disponible en la terminal» and never prints «(actual)».
-- `j`/`k`/arrows move the cursor (clamped); Enter only shows «Cambiar llega con /provider (T10)» on the bottom border;
-  Esc or `q` closes it; Ctrl+C still quits. Reopening starts at the first row without the footer.
+**With a chat (T21a).** Each time the modal opens, and after each applied change, the picker is rebuilt from `Panel::provider_state`
+(`engine_capabilities()` plus `engine_settings().engine`). It is a local read only: DeepSeek's readiness is one credential-store read
+(no network, no CLI spawn), AGY is never probed and nothing is written.
 
-It never changes a setting, calls a provider, reads a key or touches Memory: choosing a provider, `/model`, `/login` and
-`/key` are T10. It is drawn inside the area between the HUD and the input row, so it fits 80×24 and 40×12 (rows are
-clipped with «…», the selection copy wraps).
+- `deepseek` reads «Disponible» when a key is stored, else the fixed «Sin clave.»; `auto` reads «Disponible» when DeepSeek is ready,
+  else «Disponibilidad no comprobada.» (it still resolves, to AGY); `agy` reads «Disponibilidad no comprobada.» and is selectable.
+- Claude and OpenAI show the fixed «Proveedor deshabilitado: aislamiento no verificado.» and are not selectable.
+- The saved engine row carries «(actual)».
+- Enter applies the row under the cursor through `Panel::set_provider` (the audited `set_engine` path of T10: one `engine_settings`
+  audit row per change). The rows are rebuilt in the same redraw, so «(actual)» moves, and the panel's note («Proveedor: … · responde: …»,
+  or the fixed refusal for claude/openai) is also written inside the modal under the rows. The modal stays open (Esc or `q` closes it);
+  the bottom border shows «Enter elige · /provider <deepseek|auto|agy>». A refused or failed change writes nothing and is never shown as applied.
+
+**Without a chat (no database).** The terminal builds no providers and opens no Memory, so DeepSeek's readiness is unchecked: `auto`, `deepseek`
+and `agy` read «Disponibilidad no comprobada.» and the modal says «Selección actual: no disponible en la terminal» (never «(actual)»).
+Enter only shows the footer; nothing is saved.
+
+`j`/`k`/arrows move the cursor (clamped); Ctrl+C still quits. Reopening starts at the first row without the footer or the notice. `/model`, `/login` and
+`/key` are not in the modal. It is drawn inside the area between the HUD and the input row, so it fits 80×24 and 40×12 (rows are
+clipped with «…», the selection copy and the notice wrap).
 
 ## Commands and visual identity (T11; S19, S10 updated)
 
@@ -1466,9 +1475,9 @@ clipped with «…», the selection copy wraps).
 command mode with input focus and the prefix shown in front of the input. In input focus every character is typed
 literally (S14, so `a/b` is text); the one routing rule is on Enter: a submitted line whose FIRST character is `/`
 (`/provider`) is a command (`Action::Command` without the slash), never a chat message. `hola /provider` and ` /provider`
-stay messages; a bare `/` sends nothing. `/provider` opens the read-only modal exactly like `:provider` and `m`.
+stay messages; a bare `/` sends nothing. `/provider` opens the modal exactly like `:provider` and `m`.
 
-**Command list (S10).** `/provider` (modal) · `/provider <deepseek|auto>` (audited, reported in the AETHER panel's note) ·
+**Command list (S10).** `/provider` (modal) · `/provider <deepseek|auto|agy>` (audited, reported in the AETHER panel's note) ·
 `/key deepseek` (below) · `/login openai` answers that OpenAI is not available yet (T4 is deferred) and starts nothing; `/model` answers a fixed «llega más adelante» note until it has its own storage (T10d); any unknown command is answered with the list of commands (T10c). Any other `/key <name>`, and a bare `/key`, answers
 the fixed note «Solo se puede guardar la clave de DeepSeek: /key deepseek» and changes nothing.
 
@@ -1682,7 +1691,7 @@ local usage producers); what is absent reads «sin lectura».
 | Radar | live sessions grouped under their project (collapsible tree, S20), each with its state word, sub-agents under their parent, «datos posiblemente incompletos…» when the mirror is not live | `assistant::session_rows` over mirrored events |
 | Detalle | agent, project, model, times, state, open tools, observation and reason, then the last message of the selected agent or sub-agent (S22) | mirrored events |
 | ✦ AETHER | an empty bordered panel, «sin lectura» (T16c fills it) | nothing |
-| Modal (`m`, `/provider`) | engines and fixed availability words, read-only | `assistant::engine::capabilities` |
+| Modal (`m`, `/provider`) | engines, real capabilities and saved engine; Enter applies the row (T21a) | `assistant::engine::capabilities` |
 
 The input row hints at keys only (`/ comando · i escribir · m proveedor · q salir`, the four keys in Cyan); the modal's Enter shows how to change provider later and changes nothing.
 

@@ -63,6 +63,7 @@ impl Balance {
 
     /// Reads with `read` on a thread of its own, now and then every `every`, until this value is dropped. If the thread
     /// cannot be started the balance is simply never read.
+    #[cfg(test)]
     pub(super) fn start(every: Duration, read: impl Fn(u64) -> Report + Send + 'static) -> Self {
         Self::start_forced(every, move |now, _| read(now))
     }
@@ -88,6 +89,7 @@ impl Balance {
     }
 
     /// Asks for a reading right now with the cache bypassed (after `/key deepseek` saved a key).
+    #[cfg(test)]
     pub(super) fn refresh(&self) {
         let _ = self.wake.send(Wake::Refresh);
     }

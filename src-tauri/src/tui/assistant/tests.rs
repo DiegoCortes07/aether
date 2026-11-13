@@ -353,6 +353,9 @@ fn a_provider_chosen_in_the_chat_is_saved_audited_and_reported_and_a_refusal_cha
     assert!(panel.note().unwrap().contains("aislamiento no verificado"), "a deferred provider keeps its fixed reason");
     panel.set_provider("AUTO");
     assert_eq!(db.engine_settings().engine, "auto");
+    panel.set_provider("agy");
+    assert_eq!(db.engine_settings().engine, "agy", "agy is a valid choice now");
+    assert_eq!(audited(&db), 3, "deepseek, auto and agy: one audit row each");
 }
 
 // ---- T10b: `/key deepseek` through the panel ----------------------------------------------------

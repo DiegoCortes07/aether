@@ -514,15 +514,26 @@ where
             Some(Event::Resize(..)) => Action::Redraw,
             Some(_) => Action::None,
         };
-        // The provider modal is read-only: moving and Enter touch only the picker, never a setting (choosing is T10).
+        // The provider modal: moving touches only the picker; Enter applies the row through `Panel::set_provider` (T21a).
         match &action {
-            Action::OpenProviderModal => picker.reset(),
+            Action::OpenProviderModal => open_picker(&mut picker, panel.as_ref()),
             Action::ModalMove(dir) => picker.step(*dir),
-            Action::ModalChoose => picker.choose(),
+            // The row under the cursor goes through the audited `/provider` path and the rows are rebuilt for this same
+            // redraw; without a chat there is nothing to apply and Enter only shows the footer.
+            Action::ModalChoose => match (panel.as_mut(), picker.cursor_label()) {
+                (Some(panel), Some(label)) if panel.provider_state().is_some() => {
+                    panel.set_provider(label);
+                    if let Some((caps, saved)) = panel.provider_state() {
+                        picker.refresh(&caps, &saved);
+                    }
+                    picker.answered(panel.note());
+                }
+                _ => picker.choose(),
+            },
             // `/provider` (or `:provider`) without arguments opens the same modal; any other command waits for T10.
             Action::Command(text) if text.trim() == "provider" => {
                 state.modal = Some(Modal::Provider);
-                picker.reset();
+                open_picker(&mut picker, panel.as_ref());
             }
             // `/key deepseek` (T10b): refused up front when nothing can store the key (no chat, no database), so it is never typed.
             Action::SecretStart if !panel.as_ref().is_some_and(Panel::can_set_key) => {
@@ -582,6 +593,15 @@ where
             }
         }
     }
+}
+
+/// The picker as the modal opens: at the first row, with the real capabilities and the saved engine when there is a chat
+/// (T21a), else the unchecked rows.
+fn open_picker(picker: &mut Picker, panel: Option<&Panel>) {
+    *picker = match panel.and_then(Panel::provider_state) {
+        Some((caps, saved)) => Picker::new(&caps, Some(&saved)),
+        None => Picker::default(),
+    };
 }
 
 const SIN_LECTURA: &str = "sin lectura";
@@ -800,7 +820,7 @@ fn legend(items: &[(&'static str, &'static str)]) -> Line<'static> {
 }
 
 const NORMAL_KEYS: [(&str, &str); 6] = [("/", " comando  "), ("i", " escribir  "), ("m", " proveedor  "), ("j k", " mover  "), ("Tab", " plegar  "), ("q", " salir")];
-const MODAL_KEYS: [(&str, &str); 3] = [("j k", " mover  "), ("Enter", " ver cómo cambiar  "), ("Esc", " cerrar")];
+const MODAL_KEYS: [(&str, &str); 3] = [("j k", " mover  "), ("Enter", " elegir  "), ("Esc", " cerrar")];
 /// Shown in the empty input while it has the focus.
 const PLACEHOLDER: &str = "escribe a AETHER · Enter envía · / comando · Esc vuelve";
 const PROMPT: &str = "❯ ";
