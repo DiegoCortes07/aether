@@ -91,3 +91,12 @@ Branch `feat/aether-full-visibility` from `fix/tui-agent-visibility` (bd71b88). 
 
 ### L2 — Context at start
 The previous decision L6 of odd/tasks/aether-tui.md deferred Claude/OpenAI ("aislamiento no verificado"); this request (S12, S13) explicitly asks to implement and enable them under an isolation contract, which supersedes that deferral. T10d (`/model`) moves here (S10). `aether-tui.exe` (PID 30920) and an observer are running: `cargo build --bin aether-tui` in the workspace target will fail with os error 5 while the TUI is open.
+
+### L3 — Maps and decisions (2026-11-13)
+T1 done (c85d373). Explorers mwfbe0nz-f-ga8w (providers) and mwfbe0o4-g-uqkr (projects, agents, feed). Local CLI help, read only: Claude Code 2.1.323 has `-p`, `--tools ""` ("Use "" to disable all tools"), `--restricted`, `--bare` (skip hooks/plugins), `--strict-mcp-config`, `--disable-slash-commands`, `--no-session-persistence`, `--permission-mode`, `--output-format`, `--model`: an answer-only invocation is proven by the CLI's own help. Codex CLI 0.167.0: `exec`, `-s/--sandbox`, `--ephemeral`, `--ignore-user-config`, `--ignore-rules`, `-c key=value`, `--json`, `-m`; `codex features list` shows browser_use, computer_use, apps, image_generation on; no flag disables shell/tool execution: read-only sandbox blocks writes, not reads or read commands. AGY `readiness()` writes `.agents/agents/radar-summarizer.md` in Radar's workspace (why `capabilities` never calls it); `find_agy()` is a passive stat.
+Diego's answers (ask_user_question):
+1. Codex: "Habilitarlo en solo lectura asumiendo el riesgo" (`codex exec --sandbox read-only --ephemeral --ignore-user-config` and the known features turned off; it can read files and run read commands during the turn).
+2. Projects: "Raíces + vistos, lista dorada estricta (recomendado)" — scan and card under saved roots; projects seen in sessions or memory: card only; `.claude`, `.gemini`, `appdata` rejected anywhere in the path.
+3. Feed in the TUI: "Enviarla por el canal del observador (recomendado)" — new optional field in the mirror protocol.
+4. Sub-agent prompts: "Respetar la captura (recomendado)" — with capture off AETHER says a brief existed, not its content; with capture on, redacted.
+Parent design choices (not asked): `/model` validates against a fixed per-provider list (exact names unverified for Claude/Codex aliases are taken from each CLI's help/docs at implementation time); a model change applies from the next turn (the turn snapshot is frozen); run order T2 ‖ T5, then T3, T4, T6, T7.
