@@ -13,7 +13,7 @@ fn the_table_is_well_formed() {
         assert!(!seen.contains(&c.name), "duplicate {}", c.name);
         seen.push(c.name);
     }
-    assert_eq!(seen, ["provider", "key", "login", "model"], "the commands that exist today");
+    assert_eq!(seen, ["provider", "key", "login", "model", "effort"], "the commands that exist today");
 }
 
 #[test]
@@ -70,7 +70,7 @@ fn drawn(w: u16, h: u16, area: Rect, preview: &Preview) -> Vec<String> {
 
 #[test]
 fn the_list_draws_every_command_with_the_cursor_on_the_chosen_one_and_the_usage_draws_one_row() {
-    let rows = drawn(60, 8, Rect::new(0, 1, 60, 6), &Preview::for_line("", 1).unwrap());
+    let rows = drawn(60, 9, Rect::new(0, 1, 60, 7), &Preview::for_line("", 1).unwrap());
     assert!(rows[1].contains("Comandos"), "{rows:?}");
     for (i, c) in COMMANDS.iter().enumerate() {
         assert!(rows[2 + i].contains(&format!("/{}", c.name)) && rows[2 + i].contains(c.about), "{}", rows[2 + i]);
@@ -148,4 +148,33 @@ fn a_narrow_model_hint_cuts_with_an_ellipsis_inside_its_area() {
     for row in &rows {
         assert!(row.chars().take(2).all(|c| c == ' ') && row.chars().skip(26).all(|c| c == ' '), "outside the area: {row:?}");
     }
+}
+
+// ---- T4 (S2): /effort and the hint row with the levels of the active model --------------------------------------
+
+#[test]
+fn effort_takes_a_level_and_says_so_in_the_table() {
+    let effort = find("effort").unwrap();
+    assert_eq!((effort.usage, effort.takes_args), ("/effort <nivel>", true));
+    assert_eq!(effort.about, "elige el esfuerzo de pensamiento del modelo");
+    assert!(matches!(Preview::for_line("effort ", 0), Some(Preview::Usage(c)) if c == effort), "no levels known: the plain usage row");
+    assert!(unknown_note().contains("/effort <nivel>"), "the help lists it");
+}
+
+#[test]
+fn after_effort_and_a_space_the_hint_row_lists_the_levels_of_the_active_model() {
+    let levels = ["low", "medium", "high", "default"];
+    let effort = find("effort").unwrap();
+    for line in ["effort ", "effort hi", "effort  x"] {
+        let preview = Preview::for_line_with_hints(line, 0, &[], &levels).unwrap();
+        assert!(matches!(&preview, Preview::Models(c, n) if *c == effort && n == &levels), "{line}");
+        assert_eq!(preview.rows(), 1);
+    }
+    assert!(matches!(Preview::for_line_with_hints("provider ", 0, &[], &levels), Some(Preview::Usage(_))), "only /effort lists levels");
+    assert!(matches!(Preview::for_line_with_hints("model ", 0, &["deepseek-flash"], &levels), Some(Preview::Models(c, n)) if c.name == "model" && n == ["deepseek-flash"]), "/model still lists models");
+    assert!(matches!(Preview::for_line_with_hints("effort ", 0, &["deepseek-flash"], &[]), Some(Preview::Usage(_))), "a model without levels: the usage");
+    assert!(matches!(Preview::for_line_with_hints("ef", 0, &[], &levels), Some(Preview::List { .. })), "while the word is typed it is the command list");
+    let rows = drawn(80, 5, Rect::new(0, 1, 80, 3), &Preview::for_line_with_hints("effort ", 0, &[], &levels).unwrap());
+    assert!(rows[2].contains("/effort <nivel>") && rows[2].contains("low · medium · high · default"), "{rows:?}");
+    assert!(!rows[2].contains('❯'), "a hint, not a suggestion");
 }

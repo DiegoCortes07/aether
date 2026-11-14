@@ -800,7 +800,7 @@ fn model_sets_the_model_of_the_active_provider_audited_and_says_which_engine_got
     let (models, audits) = stored(&db);
     assert_eq!(models.get("deepseek").map(String::as_str), Some("deepseek-v4-pro"));
     assert_eq!(audits, before + 1, "one audit row per change");
-    assert_eq!(panel.engine_label().as_deref(), Some("deepseek · deepseek-v4-pro"), "the header reads it on the very next redraw");
+    assert_eq!(panel.engine_label().as_deref(), Some("deepseek · deepseek-v4-pro · none"), "the header reads it on the very next redraw");
 }
 
 #[test]
@@ -826,7 +826,7 @@ fn an_unknown_model_writes_nothing_lists_the_valid_ones_and_never_echoes_the_tex
         assert!(!note.contains("gpt-9") && !note.contains("--evil") && !note.contains("extra") && !note.contains("aplicado"), "{typed}: {note}");
         assert_eq!(stored(&db), before, "{typed}");
     }
-    assert_eq!(panel.engine_label().as_deref(), Some("deepseek · deepseek-flash"), "still the old model on screen");
+    assert_eq!(panel.engine_label().as_deref(), Some("deepseek · deepseek-flash · none"), "still the old model on screen");
 }
 
 #[test]
@@ -849,7 +849,7 @@ fn a_model_of_claude_is_saved_like_any_other_and_the_note_says_when_it_applies()
     let note = panel.note().unwrap().to_owned();
     assert!(note.contains("claude") && note.contains("opus") && note.contains("próximo turno") && !note.contains("deshabilitado"), "{note}");
     assert_eq!(stored(&db).0.get("claude").map(String::as_str), Some("opus"));
-    assert_eq!(panel.engine_label().as_deref(), Some("claude · claude-opus-5-5"), "the header shows the full name of the stored alias");
+    assert_eq!(panel.engine_label().as_deref(), Some("claude · claude-opus-5-5 · medium"), "the header shows the full name of the stored alias");
     panel.run_command("model gpt-9");
     assert!(panel.note().unwrap().contains("sonnet"), "{:?}", panel.note());
 }
@@ -877,7 +877,7 @@ fn model_default_clears_the_saved_model_of_the_active_provider_and_the_header_fo
     let (_dir, db, mut panel) = real_panel();
     panel.run_command("provider deepseek");
     panel.run_command("model deepseek-v4-pro");
-    assert_eq!(panel.engine_label().as_deref(), Some("deepseek · deepseek-v4-pro"));
+    assert_eq!(panel.engine_label().as_deref(), Some("deepseek · deepseek-v4-pro · none"));
     let audits = stored(&db).1;
     for word in ["default", "-"] {
         panel.run_command("model deepseek-v4-pro");
@@ -885,7 +885,7 @@ fn model_default_clears_the_saved_model_of_the_active_provider_and_the_header_fo
         let note = panel.note().unwrap().to_owned();
         assert!(note.contains("deepseek") && note.contains("deepseek-flash") && note.contains("predeterminado"), "{word}: {note}");
         assert!(stored(&db).0.is_empty(), "{word}");
-        assert_eq!(panel.engine_label().as_deref(), Some("deepseek · deepseek-flash"));
+        assert_eq!(panel.engine_label().as_deref(), Some("deepseek · deepseek-flash · none"));
     }
     assert!(stored(&db).1 > audits);
     let before = stored(&db);
@@ -900,8 +900,8 @@ fn the_cached_label_and_choices_are_refreshed_by_a_slow_interval_too() {
     panel._backend.as_ref().unwrap().assistant.set_engine("deepseek", true, 1).unwrap();
     assert_eq!(panel.engine_label().as_deref(), Some("auto→agy · canned"), "a change made behind the panel's back waits for the interval");
     panel.refresh_after(std::time::Duration::from_secs(6));
-    assert!(panel.poll() || panel.engine_label().as_deref() == Some("deepseek · deepseek-flash"));
-    assert_eq!(panel.engine_label().as_deref(), Some("deepseek · deepseek-flash"));
+    assert!(panel.poll() || panel.engine_label().as_deref() == Some("deepseek · deepseek-flash · none"));
+    assert_eq!(panel.engine_label().as_deref(), Some("deepseek · deepseek-flash · none"));
     assert_eq!(panel.model_choices(), ["deepseek-flash", "deepseek-v4-pro"]);
 }
 
@@ -918,7 +918,7 @@ fn a_provider_and_its_model_are_saved_in_one_audited_change_and_the_header_and_n
     assert!(panel.set_provider_model("claude", "claude-opus-5-5"));
     let note = panel.note().unwrap().to_owned();
     assert!(note.contains("claude") && note.contains("claude-opus-5-5") && note.contains("próximo turno"), "{note}");
-    assert_eq!(panel.engine_label().as_deref(), Some("claude · claude-opus-5-5"), "the header reads it on the very next redraw");
+    assert_eq!(panel.engine_label().as_deref(), Some("claude · claude-opus-5-5 · medium"), "the header reads it on the very next redraw");
     assert_eq!(audits(&db), before + 1, "one change, one audit row");
     let memory = Memory::open(&db).unwrap();
     assert_eq!(memory.engine_settings().engine, "claude");
@@ -974,14 +974,173 @@ fn the_saved_model_of_a_provider_is_the_stored_one_or_the_active_providers_own()
 
 #[test]
 fn a_stored_claude_alias_is_shown_by_its_full_name_and_opening_never_rewrites_the_row() {
-    for (alias, full) in [("sonnet", "claude-sonnet-5-5"), ("opus", "claude-opus-5-5"), ("fable", "claude-fable-5-1")] {
+    for (alias, full, effort) in [("sonnet", "claude-sonnet-5-5", "high"), ("opus", "claude-opus-5-5", "medium"), ("fable", "claude-fable-5-2", "high")] {
         let (_dir, db, mut panel) = real_panel();
         panel._backend.as_ref().unwrap().assistant.set_engine("claude", true, 1).unwrap();
         panel.run_command(&format!("model {alias}"));
         assert_eq!(stored(&db).0.get("claude").map(String::as_str), Some(alias), "the text form stores what was typed");
         let before = stored(&db);
-        assert_eq!(panel.engine_label().as_deref(), Some(format!("claude · {full}").as_str()), "{alias}");
+        assert_eq!(panel.engine_label().as_deref(), Some(format!("claude · {full} · {effort}").as_str()), "{alias}");
         assert_eq!(panel.saved_model("claude").as_deref(), Some(full), "{alias}");
         assert_eq!(stored(&db), before, "reading it for display writes nothing");
+    }
+}
+
+// ---------- /effort (T4, S2, S3) over the real engine and a temporary database ----------
+
+fn efforts_stored(db: &std::path::Path) -> (std::collections::BTreeMap<String, String>, std::collections::BTreeMap<String, String>, usize) {
+    let m = Memory::open(db).unwrap();
+    (m.engine_models(), m.engine_efforts(), m.audit_list(100).iter().filter(|e| e.action_kind == "engine_settings").count())
+}
+
+fn claude_panel() -> (Dir, std::path::PathBuf, Panel) {
+    let (dir, db, mut panel) = real_panel();
+    panel._backend.as_ref().unwrap().assistant.set_engine("claude", true, 1).unwrap();
+    panel.run_command("effort");
+    (dir, db, panel)
+}
+
+#[test]
+fn effort_alone_says_the_model_its_current_effort_the_default_and_the_levels_and_writes_nothing() {
+    let (_dir, db, mut panel) = claude_panel();
+    let before = efforts_stored(&db);
+    assert_eq!(
+        panel.note(),
+        Some("Esfuerzo de claude · Claude Sonnet 5.5: low, medium, high (predeterminado) (actual), xhigh, max · uso: /effort <nivel> (o /effort default)")
+    );
+    panel.run_command("effort xhigh");
+    panel.run_command("effort");
+    assert_eq!(
+        panel.note(),
+        Some("Esfuerzo de claude · Claude Sonnet 5.5: low, medium, high (predeterminado), xhigh (actual), max · uso: /effort <nivel> (o /effort default)")
+    );
+    let after = efforts_stored(&db);
+    panel.run_command("effort");
+    assert_eq!(efforts_stored(&db), after, "asking writes nothing");
+    assert_eq!(before.2 + 1, after.2, "only the set before it was audited");
+}
+
+#[test]
+fn effort_with_a_level_saves_it_audited_says_when_it_applies_and_the_header_follows() {
+    let (_dir, db, mut panel) = claude_panel();
+    let before = efforts_stored(&db);
+    panel.run_command("effort XHigh");
+    assert_eq!(panel.note(), Some("Esfuerzo de claude: xhigh (desde el próximo turno)"));
+    let (models, efforts, audits) = efforts_stored(&db);
+    assert_eq!(efforts.get("claude").map(String::as_str), Some("xhigh"), "the table's spelling");
+    assert_eq!((models, audits), (before.0, before.2 + 1), "one audit row, no model change");
+    assert_eq!(panel.engine_label().as_deref(), Some("claude · claude-sonnet-5-5 · xhigh"));
+}
+
+#[test]
+fn effort_on_agy_switches_the_model_id_and_the_answer_names_it() {
+    let (_dir, db, mut panel) = real_panel();
+    panel.run_command("provider agy");
+    panel.run_command("model gemini-4-hydrogen-medium");
+    panel.run_command("effort high");
+    assert_eq!(panel.note(), Some("Esfuerzo de agy: high · modelo: gemini-4-hydrogen-high (desde el próximo turno)"));
+    let (models, efforts, _) = efforts_stored(&db);
+    assert_eq!(models.get("agy").map(String::as_str), Some("gemini-4-hydrogen-high"));
+    assert!(efforts.is_empty(), "AGY keeps no separate effort");
+    assert_eq!(panel.engine_label().as_deref(), Some("agy · gemini-4-hydrogen-high"), "the id already says it: nothing extra");
+    panel.run_command("effort");
+    assert_eq!(
+        panel.note(),
+        Some("Esfuerzo de agy · Gemini 4 Hydrogen (High): low, medium, high (actual), xhigh · uso: /effort <nivel> (o /effort default)")
+    );
+}
+
+#[test]
+fn effort_under_auto_acts_on_the_engine_that_answers_and_says_so() {
+    let (_dir, db, mut panel) = real_panel();
+    panel.run_command("provider auto");
+    panel.run_command("model gemini-4-hydrogen-low");
+    panel.run_command("effort medium");
+    let note = panel.note().unwrap().to_owned();
+    assert!(note.contains("auto") && note.contains("agy") && note.contains("gemini-4-hydrogen-medium"), "{note}");
+    assert_eq!(efforts_stored(&db).0.get("agy").map(String::as_str), Some("gemini-4-hydrogen-medium"));
+}
+
+#[test]
+fn effort_default_forgets_the_saved_level_and_agy_refuses_it_changing_nothing() {
+    let (_dir, db, mut panel) = claude_panel();
+    panel.run_command("effort max");
+    assert_eq!(efforts_stored(&db).1.get("claude").map(String::as_str), Some("max"));
+    let audits = efforts_stored(&db).2;
+    panel.run_command("effort default");
+    assert_eq!(panel.note(), Some("Esfuerzo de claude: high (predeterminado, desde el próximo turno)"));
+    assert!(efforts_stored(&db).1.is_empty());
+    assert_eq!(efforts_stored(&db).2, audits + 1);
+    assert_eq!(panel.engine_label().as_deref(), Some("claude · claude-sonnet-5-5 · high"));
+
+    panel.run_command("provider agy");
+    panel.run_command("model gemini-4-hydrogen-high");
+    let before = efforts_stored(&db);
+    panel.run_command("effort default");
+    assert_eq!(panel.note(), Some("Antigravity lleva el esfuerzo en el modelo: elige otro nivel con /effort"));
+    assert_eq!(efforts_stored(&db), before);
+}
+
+#[test]
+fn an_unknown_or_unsupported_level_lists_the_valid_ones_and_changes_nothing() {
+    let (_dir, db, mut panel) = claude_panel();
+    let before = efforts_stored(&db);
+    for typed in ["effort ultra", "effort --evil", "effort high extra", "effort 9"] {
+        panel.run_command(typed);
+        assert_eq!(
+            panel.note(),
+            Some("Esfuerzo desconocido para Claude Sonnet 5.5; válidos: low, medium, high, xhigh, max, default. Uso: /effort <nivel> (o /effort default)"),
+            "{typed}"
+        );
+        assert_eq!(efforts_stored(&db), before, "{typed}");
+    }
+    panel.run_command("model claude-opus-4-6");
+    let before = efforts_stored(&db);
+    panel.run_command("effort xhigh");
+    let note = panel.note().unwrap();
+    assert!(note.contains("válidos: low, medium, high, max, default") && !note.contains("aplicado"), "{note}");
+    assert_eq!(efforts_stored(&db), before, "Opus 4.6 has no xhigh");
+}
+
+#[test]
+fn a_model_without_efforts_says_so_and_refuses_any_level() {
+    let (_dir, db, mut panel) = real_panel();
+    panel.run_command("provider agy");
+    panel.run_command("model gemini-pro-orchestrator-g1-pro");
+    let before = efforts_stored(&db);
+    panel.run_command("effort");
+    assert_eq!(panel.note(), Some("Esfuerzo de agy · Orchestrator (Argon): este modelo no tiene niveles de esfuerzo."));
+    panel.run_command("effort high");
+    assert_eq!(panel.note(), Some("Esfuerzo de agy · Orchestrator (Argon): este modelo no tiene niveles de esfuerzo; no se cambió nada."));
+    assert_eq!(efforts_stored(&db), before);
+    assert_eq!(panel.engine_label().as_deref(), Some("agy · gemini-pro-orchestrator-g1-pro"), "no effort in the header");
+    assert!(panel.effort_choices().is_empty());
+}
+
+#[test]
+fn the_effort_hint_choices_are_the_levels_of_the_active_model_plus_default() {
+    let (_dir, _db, mut panel) = claude_panel();
+    assert_eq!(panel.effort_choices(), ["low", "medium", "high", "xhigh", "max", "default"]);
+    panel.run_command("model claude-opus-4-6");
+    assert_eq!(panel.effort_choices(), ["low", "medium", "high", "max", "default"]);
+    let (_, _, bare) = fixture(vec![], false);
+    assert!(bare.effort_choices().is_empty());
+}
+
+#[test]
+fn the_header_shows_the_effort_that_applies_and_deepseeks_default_is_none() {
+    let (_dir, _db, mut panel) = real_panel();
+    panel.run_command("provider deepseek");
+    assert_eq!(panel.engine_label().as_deref(), Some("deepseek · deepseek-flash · none"));
+    panel.run_command("effort high");
+    assert_eq!(panel.engine_label().as_deref(), Some("deepseek · deepseek-flash · high"));
+}
+
+#[test]
+fn effort_without_a_chat_changes_nothing_and_says_what_model_says() {
+    let (_, _, mut panel) = fixture(vec![], false);
+    for line in ["effort", "effort high", "effort default"] {
+        panel.run_command(line);
+        assert_eq!(panel.note(), Some("Sin chat no hay modelo que cambiar."), "{line}");
     }
 }

@@ -1960,7 +1960,7 @@ fn typed_screen(w: u16, h: u16, line: &str) -> String {
     last_screen(w, h, events)
 }
 
-const ABOUTS: [&str; 4] = ["abre el selector de proveedor", "guarda la clave de DeepSeek", "inicia sesión con OpenAI", "elige la mente de AETHER: proveedor y modelo"];
+const ABOUTS: [&str; 5] = ["abre el selector de proveedor", "guarda la clave de DeepSeek", "inicia sesión con OpenAI", "elige la mente de AETHER: proveedor y modelo", "elige el esfuerzo de pensamiento del modelo"];
 
 #[test]
 fn a_bare_slash_draws_every_command_just_above_the_input_bar_at_80x24() {
@@ -2695,7 +2695,7 @@ fn the_input_row_legend_says_volver_in_the_model_step_and_cerrar_in_the_provider
 
 #[test]
 fn a_stored_claude_alias_starts_step_two_on_its_full_name_marked_actual_and_the_header_shows_it() {
-    for (alias, full) in [("sonnet", "claude-sonnet-5-5"), ("opus", "claude-opus-5-5"), ("fable", "claude-fable-5-1")] {
+    for (alias, full) in [("sonnet", "claude-sonnet-5-5"), ("opus", "claude-opus-5-5"), ("fable", "claude-fable-5-2")] {
         let (_d, db, panel) = key_chat(&Arc::new(FakeStore::default()));
         let mut events = command("provider claude");
         events.extend(command(&format!("model {alias}")));
@@ -2707,4 +2707,19 @@ fn a_stored_claude_alias_starts_step_two_on_its_full_name_marked_actual_and_the_
         assert!(header_row(&frame).contains(&format!("claude · {full}")), "{frame}");
         assert_eq!(stored_pair(&db).1.get("claude").map(String::as_str), Some(alias), "opening the picker keeps the stored row");
     }
+}
+
+#[test]
+fn effort_answers_in_the_chat_and_never_opens_the_picker() {
+    for line in ["effort", "effort high"] {
+        let text = bare_chat_screen(command(line));
+        assert!(text.contains("Sin chat no hay modelo que cambiar."), "{line}: with no engine it says what /model says\n{text}");
+        assert!(!text.contains("Selección actual") && !text.contains("Enter guarda"), "{line}: no modal\n{text}");
+    }
+}
+
+#[test]
+fn the_help_note_lists_effort_next_to_model() {
+    let text = bare_chat_screen(command("zzz"));
+    assert!(text.contains("/model <nombre>") && text.contains("/effort <nivel>"), "{text}");
 }

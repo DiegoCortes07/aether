@@ -83,6 +83,13 @@ cwd = the same empty workspace; the prompt is on stdin (`-`). `-m` is omitted fo
 
 **Refreshing the model tables (T9).** The catalogues are static (`assistant/models.rs`, read 2026-11-13) so opening the picker never spawns a CLI. To refresh: `agy models` (AGY), `codex debug models` (OpenAI; keep visibility `list`, skip hidden entries), `claude --help` (full names), DeepSeek's pricing page; edit the arrays and `assistant/models/tests.rs`.
 
+**The efforts are captured by the same refresh (T1–T4; S2–S4), last done 2026-11-14.** Each model records its reasoning levels (lowest first) and its default:
+- OpenAI: `codex debug models` → `supported_reasoning_levels` and the default level of each `list` model (low … max, plus `ultra` on gpt-6.1-sol, gpt-6-astra, gpt-6.1-terra, gpt-6-sol, gpt-5.6-sol, gpt-5.6-terra). The hidden entries (`gpt-reserve`, `codex-auto-review`) are not listed: they are not offered by Codex itself. The `default` model (no `-m`) lists the levels every listed model has. Passed as `-c model_reasoning_effort=<level>`.
+- Anthropic: `claude --help` (2.1.325) `--effort low|medium|high|xhigh|max`, and the Anthropic effort page for which model takes which level (`xhigh` is not supported by Opus 4.6 and Sonnet 4.6; default `high`, `medium` on Opus 5.5 and Haiku 5.5). The Mythos models are NOT listed: they are limited availability, not selectable by every account. Passed as `--effort <level>`.
+- DeepSeek: the `thinking_mode` page. `reasoning_effort` is `low|high|max` and only counts with `thinking` enabled; AETHER's own level `none` is thinking off (what it always sent) and stays the default. With any level other than `none` the fixed `max_tokens` cap (4096) is not sent: the API default is 64K in thinking mode (128K with `max`) and the reasoning counts toward it, so the cap would cut the answer.
+- AGY: there is no separate field; `agy models` ids end in `-low|-medium|-high|-xhigh` and the levels of a family are those ids. `/effort high` saves the sibling id (`gemini-4-hydrogen-medium` → `gemini-4-hydrogen-high`).
+Models gained by the 2026-11-14 refresh: `claude-fable-5-2` (now the third Claude row; the `fable` alias resolves to it) and the previous generations (13 Claude rows in all).
+
 | Flag | Source | Why |
 | --- | --- | --- |
 | `exec` | `codex exec --help`: «Run Codex non-interactively» | |

@@ -410,3 +410,99 @@ fn the_model_step_shows_the_answer_of_a_refused_save_inside_the_modal() {
     assert!(p.back());
     assert!(!drawn(80, 24, &p).0.join("\n").contains("no se cambió nada"), "going back clears the answer");
 }
+
+// ---- T4 (S1): hidden rows and efforts in the bottom border of step 2 ------------------------------------------------
+
+/// The bottom border of the modal drawn in `rows`.
+fn border(rows: &[String], area: Rect) -> String {
+    rows[usize::from(area.bottom()) - 1].clone()
+}
+
+/// The indices of the `engine` models whose id is on screen inside the modal, which are contiguous.
+fn shown(rows: &[String], area: Rect, engine: &str) -> Vec<usize> {
+    let inside = rows[usize::from(area.y) + 1..usize::from(area.bottom()) - 1].join("\n");
+    (0..models::models_for(engine).len()).filter(|i| inside.contains(models::models_for(engine)[*i].name)).collect()
+}
+
+#[test]
+fn a_list_longer_than_the_window_counts_the_hidden_rows_above_and_below_while_scrolling() {
+    let mut p = models_step("agy", None);
+    for step in 0..18 {
+        let (rows, _, area) = drawn(100, 12, &p);
+        let on = shown(&rows, area, "agy");
+        let (first, last) = (on[0], *on.last().unwrap());
+        assert!(on.len() < 18 && on.len() == last - first + 1, "step {step}: only some rows fit\n{}", rows.join("\n"));
+        let bottom = border(&rows, area);
+        assert_eq!(bottom.contains('▲'), first > 0, "step {step}: {bottom}");
+        assert_eq!(bottom.contains('▼'), last < 17, "step {step}: {bottom}");
+        if first > 0 {
+            assert!(bottom.contains(&format!("▲ {first} más")), "step {step}: {bottom}");
+        }
+        if last < 17 {
+            assert!(bottom.contains(&format!("▼ {} más", 17 - last)), "step {step}: {bottom}");
+        }
+        assert!(bottom.contains("Enter guarda · Esc vuelve"), "the hint stays: {bottom}");
+        p.step(Dir::Down);
+    }
+}
+
+#[test]
+fn the_indicator_shows_the_first_window_and_the_last_one_exactly() {
+    let p = models_step("agy", None);
+    let (rows, _, area) = drawn(100, 12, &p);
+    let fit = shown(&rows, area, "agy").len();
+    let bottom = border(&rows, area);
+    assert!(bottom.contains(&format!("▼ {} más · Enter guarda · Esc vuelve", 18 - fit)) && !bottom.contains('▲'), "{bottom}");
+    let p = models_step("agy", Some("gpt-oss-120b-medium"));
+    let (rows, _, area) = drawn(100, 12, &p);
+    let bottom = border(&rows, area);
+    assert!(bottom.contains(&format!("▲ {} más · Enter guarda · Esc vuelve", 18 - fit)) && !bottom.contains('▼'), "{bottom}");
+}
+
+#[test]
+fn nothing_is_counted_when_every_row_fits() {
+    let mut p = models_step("agy", None);
+    for _ in 0..18 {
+        let (rows, _, area) = drawn(100, 40, &p);
+        assert_eq!(shown(&rows, area, "agy").len(), 18);
+        let bottom = border(&rows, area);
+        assert!(!bottom.contains('▲') && !bottom.contains('▼') && !bottom.contains("más"), "{bottom}");
+        assert!(bottom.contains("Enter guarda · Esc vuelve"), "{bottom}");
+        p.step(Dir::Down);
+    }
+}
+
+#[test]
+fn the_border_lists_the_efforts_of_the_model_under_the_cursor_and_agy_adds_nothing() {
+    let mut p = models_step("claude", None);
+    let (rows, _, area) = drawn(100, 30, &p);
+    assert!(border(&rows, area).contains("Enter guarda · Esc vuelve · esfuerzos low · medium · high · xhigh · max"), "{}", border(&rows, area));
+    for _ in 0..10 {
+        p.step(Dir::Down);
+    }
+    assert_eq!(p.cursor_model(), Some(("claude", "claude-opus-4-6")));
+    let (rows, _, area) = drawn(100, 30, &p);
+    let bottom = border(&rows, area);
+    assert!(bottom.contains("esfuerzos low · medium · high · max") && !bottom.contains("xhigh"), "{bottom}");
+    let (rows, _, area) = drawn(100, 30, &models_step("deepseek", None));
+    assert!(border(&rows, area).contains("esfuerzos none · low · high · max"), "{}", border(&rows, area));
+    let (rows, _, area) = drawn(100, 30, &models_step("agy", None));
+    assert!(!border(&rows, area).contains("esfuerzos"), "each AGY id already carries its level: {}", border(&rows, area));
+}
+
+#[test]
+fn a_narrow_modal_clips_the_border_and_keeps_the_geometry_of_the_rows() {
+    for (w, h) in [(40u16, 12u16), (60, 9)] {
+        let mut p = models_step("agy", None);
+        for _ in 0..18 {
+            let (rows, body, area) = drawn(w, h, &p);
+            assert!(area.right() <= body.right() && area.bottom() <= body.bottom());
+            assert_only_inside(&rows, area);
+            p.step(Dir::Down);
+        }
+    }
+    let (rows, body, area) = drawn(44, 30, &models_step("claude", None));
+    assert!(area.right() <= body.right());
+    assert_only_inside(&rows, area);
+    assert!(border(&rows, area).contains('…') || border(&rows, area).contains("esfuerzos"), "{}", border(&rows, area));
+}

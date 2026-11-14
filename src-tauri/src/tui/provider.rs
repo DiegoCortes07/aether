@@ -26,7 +26,7 @@ mod tests;
 pub(super) const SELECTION_UNKNOWN: &str = "Selección actual: no disponible en la terminal";
 pub(super) const CHOOSE_LATER: &str = "Enter elige · /provider <deepseek|auto|agy|claude|openai>";
 pub(super) const TITLE: &str = "Proveedor";
-/// The bottom border of step 2.
+/// The keys of step 2, in its bottom border.
 pub(super) const MODELS_HINT: &str = "Enter guarda · Esc vuelve";
 const AVAILABLE: &str = "Disponible";
 const UNAVAILABLE: &str = "No disponible";
@@ -286,12 +286,48 @@ fn wrap(text: &str, width: usize) -> Vec<String> {
 /// Where the modal sits inside `body`: centred, `BASE_WIDTH` wide (up to `MAX_WIDTH` when a row needs it and the two shadow columns still fit), and as tall as its text needs (never taller than `body`).
 pub(super) fn modal_area(body: Rect, picker: &Picker) -> Rect {
     let longest = (0..picker.len()).map(|i| picker.row_text(i).chars().count() + 2).max().unwrap_or(0);
+    // The border text of step 2 (hint and efforts, a space on each side, the two corners) fits too, up to `MAX_WIDTH`.
+    let longest = longest.max(picker.models.as_ref().map_or(0, |m| widest_border(m) + 4));
     let base = body.width.min(BASE_WIDTH);
     let room = body.width.saturating_sub(4).max(base);
     let width = u16::try_from(longest).unwrap_or(MAX_WIDTH).clamp(base, MAX_WIDTH).min(room);
     let inner = usize::from(width.saturating_sub(2));
     let height = u16::try_from(2 + picker.len() + picker.extra_lines(inner)).unwrap_or(u16::MAX).min(body.height);
     Rect::new(body.x + (body.width - width) / 2, body.y + (body.height - height) / 2, width, height)
+}
+
+/// The efforts of `name` as the border lists them: `esfuerzos low · medium`. Empty for AGY (each id already carries its level) and for a
+/// model without any.
+fn efforts_text(engine: &str, name: &str) -> String {
+    let levels = models::efforts_for(engine, name);
+    if models::effort_is_in_model(engine) || levels.is_empty() { String::new() } else { format!("esfuerzos {}", levels.join(" · ")) }
+}
+
+/// The text of step 2's bottom border: the rows hidden above and below the window (only the parts that apply), the keys and the
+/// efforts of the model under the cursor. The efforts come last: a narrow modal clips them first.
+fn models_border(step: &ModelStep, top: usize, shown: usize) -> String {
+    let (above, below) = (top, step.rows.len().saturating_sub(top + shown));
+    let mut parts: Vec<String> = Vec::new();
+    if above > 0 {
+        parts.push(format!("▲ {above} más"));
+    }
+    if below > 0 {
+        parts.push(format!("▼ {below} más"));
+    }
+    parts.push(MODELS_HINT.to_owned());
+    if let Some(row) = step.rows.get(step.cursor) {
+        let efforts = efforts_text(step.engine, row.name);
+        if !efforts.is_empty() {
+            parts.push(efforts);
+        }
+    }
+    parts.join(" · ")
+}
+
+/// The widest the border of step 2 gets for any cursor and window, so the modal does not change width while the cursor moves.
+fn widest_border(step: &ModelStep) -> usize {
+    let efforts = step.rows.iter().map(|r| efforts_text(step.engine, r.name).chars().count()).max().unwrap_or(0);
+    MODELS_HINT.chars().count() + if efforts > 0 { 3 + efforts } else { 0 }
 }
 
 /// The title of the modal's frame: the step 1 word, or the name of the provider whose models step 2 lists.
@@ -417,10 +453,13 @@ fn cast_shadow(buf: &mut Buffer, body: Rect, area: Rect) {
 pub(super) fn render(frame: &mut Frame, body: Rect, picker: &Picker) {
     let area = modal_area(body, picker);
     let inner = usize::from(area.width.saturating_sub(2));
+    let mut border = None;
     let mut lines: Vec<Line> = match &picker.models {
         Some(step) => {
             let top = window_top(step, capacity(picker, area));
-            (top..step.rows.len()).take(capacity(picker, area)).map(|i| model_line(picker, step, i, inner)).collect()
+            let lines: Vec<Line> = (top..step.rows.len()).take(capacity(picker, area)).map(|i| model_line(picker, step, i, inner)).collect();
+            border = Some(models_border(step, top, lines.len()));
+            lines
         }
         None => {
             let mut lines: Vec<Line> = (0..picker.rows.len()).map(|i| row_line(picker, i, inner)).collect();
@@ -430,8 +469,8 @@ pub(super) fn render(frame: &mut Frame, body: Rect, picker: &Picker) {
     };
     lines.extend(picker.notice_lines(inner).into_iter().map(|l| Line::styled(l, Style::new().fg(theme::AMBER))));
     let mut block = theme::panel(title(picker), theme::Halo::Lavender);
-    if picker.in_models() {
-        block = block.title_bottom(Span::styled(format!(" {MODELS_HINT} "), Style::new().fg(theme::AMBER)));
+    if let Some(text) = border {
+        block = block.title_bottom(Span::styled(format!(" {} ", clip(&text, inner.saturating_sub(2))), Style::new().fg(theme::AMBER)));
     } else if picker.chose {
         block = block.title_bottom(Span::styled(format!(" {CHOOSE_LATER} "), Style::new().fg(theme::AMBER)));
     }

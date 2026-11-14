@@ -713,6 +713,7 @@ fn aether_block(halo: theme::Halo, label: &str, width: u16) -> Block<'static> {
 fn sync_model_names(state: &mut State, panel: Option<&Panel>) {
     if state.wants_model_names() {
         state.set_model_names(panel.map(Panel::model_choices).unwrap_or_default());
+        state.set_effort_names(panel.map(Panel::effort_choices).unwrap_or_default());
     }
 }
 

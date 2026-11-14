@@ -42,6 +42,8 @@ const ENGINE_VIEW_EVERY: Duration = Duration::from_secs(5);
 struct EngineView {
     label: Option<String>,
     choices: Vec<&'static str>,
+    /// The levels the hint row of `/effort ` lists: the active model's, then `default`; empty when it has none.
+    efforts: Vec<&'static str>,
     at: Instant,
 }
 
@@ -57,6 +59,8 @@ const LOGIN_USAGE: &str = "Uso: /login openai (te dice cómo iniciar sesión en 
 /// `/login openai`: Radar never starts a login; OpenAI answers with the user's own Codex session.
 const LOGIN_OPENAI: &str = "OpenAI usa tu sesión de Codex: inicia sesión con `codex login` en otra terminal. Radar no inicia sesiones.";
 const NO_MODEL_CHAT: &str = "Sin chat no hay modelo que cambiar.";
+const EFFORT_USAGE: &str = "uso: /effort <nivel> (o /effort default)";
+const EFFORT_NOT_SAVED: &str = "No se pudo guardar el esfuerzo; no se cambió nada.";
 const MODEL_NOT_SAVED: &str = "No se pudo guardar el modelo; no se cambió nada.";
 const PROVIDER_USAGE: &str = "Uso: /provider <deepseek|auto|agy|claude|openai>";
 const PROVIDER_NOT_SAVED: &str = "No se pudo guardar el proveedor; no se cambió nada.";
@@ -161,7 +165,7 @@ pub(in crate::tui) struct Panel {
 }
 
 impl EngineView {
-    fn empty() -> Self { Self { label: None, choices: Vec::new(), at: Instant::now() } }
+    fn empty() -> Self { Self { label: None, choices: Vec::new(), efforts: Vec::new(), at: Instant::now() } }
 }
 
 impl Panel {
@@ -230,6 +234,7 @@ impl Panel {
                 self.note = Some(if arg.trim().eq_ignore_ascii_case("openai") { LOGIN_OPENAI } else { LOGIN_USAGE }.to_owned());
             }
             "model" => self.note = Some(self.model_command(arg)),
+            "effort" => self.note = Some(self.effort_command(arg)),
             _ => self.note = Some(commands::unknown_note()),
         }
         self.refresh_engine_view();
@@ -263,6 +268,61 @@ impl Panel {
         }
     }
 
+    /// `/effort [level]` (T4, S2, S3): acts on the ACTIVE provider and its model (what `auto` resolves to). Without a level it says
+    /// the model, its current effort, the default and the levels; `default` forgets the saved level; a level the model accepts is
+    /// saved through the assistant (one audited, atomic write) and read back. An unknown level, one the model lacks, or more than one
+    /// word is refused with the valid ones before anything is written, and what was typed is never echoed. Never opens a modal.
+    fn effort_command(&self, arg: &str) -> String {
+        let Some(backend) = self._backend.as_ref() else { return NO_MODEL_CHAT.to_owned() };
+        let assistant = &backend.assistant;
+        let info = assistant.engine_info();
+        let engine = info.effective;
+        let model = assistant.engine_model(engine);
+        let model = models::canonical(engine, &model);
+        let name = models::display_name(engine, model).unwrap_or(model);
+        let levels = models::efforts_for(engine, model);
+        let target = if info.engine == "auto" { format!("{engine} (auto)") } else { engine.to_owned() };
+        let arg = arg.trim();
+        if levels.is_empty() {
+            let tail = if arg.is_empty() { "." } else { "; no se cambió nada." };
+            return format!("Esfuerzo de {engine} · {name}: este modelo no tiene niveles de esfuerzo{tail}");
+        }
+        let current = assistant.engine_effort(engine);
+        if arg.is_empty() {
+            // AGY's default is just the level its id carries: nothing to mark.
+            let default = models::default_effort(engine, model).filter(|_| !models::effort_is_in_model(engine));
+            let marked: Vec<String> = levels
+                .iter()
+                .map(|l| {
+                    let default = if default == Some(*l) { " (predeterminado)" } else { "" };
+                    let actual = if current.as_deref() == Some(*l) { " (actual)" } else { "" };
+                    format!("{l}{default}{actual}")
+                })
+                .collect();
+            return format!("Esfuerzo de {engine} · {name}: {} · {EFFORT_USAGE}", marked.join(", "));
+        }
+        if arg.eq_ignore_ascii_case("default") {
+            return match assistant.clear_effort(engine, crate::collector::now_ms()) {
+                Ok(()) => match models::default_effort(engine, model) {
+                    Some(default) => format!("Esfuerzo de {target}: {default} (predeterminado, desde el próximo turno)"),
+                    None => format!("Esfuerzo de {target}: el predeterminado del modelo (desde el próximo turno)"),
+                },
+                Err(refusal) => refusal,
+            };
+        }
+        let Some(level) = models::find_effort(engine, model, arg) else {
+            let valid: Vec<&str> = levels.iter().copied().chain(["default"]).collect();
+            return format!("Esfuerzo desconocido para {name}; válidos: {}. Uso: /effort <nivel> (o /effort default)", valid.join(", "));
+        };
+        match assistant.set_effort(engine, level, crate::collector::now_ms()) {
+            Ok((level, saved)) if models::effort_is_in_model(engine) => {
+                if assistant.engine_model(engine) == saved { format!("Esfuerzo de {target}: {level} · modelo: {saved} (desde el próximo turno)") } else { EFFORT_NOT_SAVED.to_owned() }
+            }
+            Ok((level, _)) if assistant.engine_effort(engine).as_deref() == Some(level.as_str()) => format!("Esfuerzo de {target}: {level} (desde el próximo turno)"),
+            Ok(_) | Err(_) => EFFORT_NOT_SAVED.to_owned(),
+        }
+    }
+
     /// What the AETHER header adds to its title (T3, S11): `<engine> · <model>`, with `auto→<effective>` for `auto`. `None`
     /// without a chat (the header is then the plain title). The cached value: it costs nothing per redraw, and every change made
     /// through this panel (`/provider`, the picker, `/model`, `/key`) refreshes it before the redraw that shows it.
@@ -275,6 +335,11 @@ impl Panel {
         self.view_cache.choices.clone()
     }
 
+    /// The levels of the active model plus `default` (the hint row of `/effort `); empty without a chat or for a model with none.
+    pub(in crate::tui) fn effort_choices(&self) -> Vec<&'static str> {
+        self.view_cache.efforts.clone()
+    }
+
     /// Reads the engine, its model and the models it accepts again (one `engine_info`: one credential-store read) and keeps them.
     /// Called where they can change: the commands, the picker, a stored key, a finished turn and, for a change made by another
     /// process (the desktop app shares the settings), every `ENGINE_VIEW_EVERY`. True when what is on screen changed.
@@ -285,11 +350,21 @@ impl Panel {
                 let model = backend.assistant.engine_model(info.effective);
                 let model = models::canonical(info.effective, &model);
                 let engine = if info.engine == "auto" { format!("auto→{}", info.effective) } else { info.engine };
-                EngineView { label: Some(format!("{engine} · {model}")), choices: models::names(info.effective), at: Instant::now() }
+                let mut efforts = models::efforts_for(info.effective, model);
+                // AGY's level is the end of its id, which the label already shows.
+                let applied = if models::effort_is_in_model(info.effective) { None } else { backend.assistant.engine_effort(info.effective).filter(|_| !efforts.is_empty()) };
+                if !efforts.is_empty() {
+                    efforts.push("default");
+                }
+                let label = match applied {
+                    Some(effort) => format!("{engine} · {model} · {effort}"),
+                    None => format!("{engine} · {model}"),
+                };
+                EngineView { label: Some(label), choices: models::names(info.effective), efforts, at: Instant::now() }
             }
             None => EngineView::empty(),
         };
-        let changed = fresh.label != self.view_cache.label || fresh.choices != self.view_cache.choices;
+        let changed = fresh.label != self.view_cache.label || fresh.choices != self.view_cache.choices || fresh.efforts != self.view_cache.efforts;
         self.view_cache = fresh;
         changed
     }

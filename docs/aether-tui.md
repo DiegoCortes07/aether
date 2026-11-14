@@ -453,13 +453,24 @@ the model `default` passes no `-m`). A client that did not wire the engine in an
 cliente.» and the model is still stored. (Tested: `a_model_of_claude_is_saved_like_any_other_and_the_note_says_when_it_applies`,
 `an_unwired_provider_may_store_a_model_preference_and_still_never_runs`, `a_sticky_cli_engine_stays_first_and_the_saved_model_reaches_it_from_the_next_turn`.)
 
+**`/effort` (T4; S2, S3).** The reasoning effort of the ACTIVE provider's model (what `auto` resolves to), kept next to the model in the engine row (audited, from the next turn, like `/model`). It never opens a modal; the answers are fixed Spanish lines and what was typed is never echoed:
+
+| Typed | Answer (example) | Writes |
+| --- | --- | --- |
+| `/effort` | `Esfuerzo de claude · Claude Sonnet 5.5: low, medium, high (predeterminado) (actual), xhigh, max · uso: /effort <nivel> (o /effort default)`; a model with none says `este modelo no tiene niveles de esfuerzo` | nothing |
+| `/effort xhigh` (any case, the table's spelling is stored) | `Esfuerzo de claude: xhigh (desde el próximo turno)`; for AGY the effort is part of the model id, so it also names it: `Esfuerzo de agy: high · modelo: gemini-4-hydrogen-high (desde el próximo turno)` | one audit row (AGY: the model) |
+| `/effort default` | `Esfuerzo de claude: high (predeterminado, desde el próximo turno)`; AGY answers `Antigravity lleva el esfuerzo en el modelo: elige otro nivel con /effort` | one audit row (AGY: nothing) |
+| an unknown level, one the model lacks (`xhigh` on Opus 4.6), more than one word | `Esfuerzo desconocido para <modelo>; válidos: low, medium, high, xhigh, max, default. Uso: …` | nothing |
+
+Without a chat the note is the one of `/model`: «Sin chat no hay modelo que cambiar.». After `/effort ` the `/` hint row lists the levels of the active model plus `default` (one row, like the model names after `/model `). The header shows the effort that applies: `✦ AETHER · claude · claude-sonnet-5-5 · high` (cut with «…» like the rest); nothing extra for a model without efforts and for AGY, whose id already ends in its level. DeepSeek's default is `none` (thinking off, what AETHER always sent). Tests: `effort_*` in `tui/chat/panel/tests.rs`, `commands/tests.rs`, `keys/tests.rs`, `tui/tests.rs`.
+
 **Where the models live.** One static table, `assistant/models.rs`: `models_for(engine)` (what the picker lists), default first, each with a display name, `verified` and a `source` with its date. Opening the picker spawns no CLI (S9); the table was refreshed from the real catalogues on 2026-11-13. To refresh it, run `agy models` and `codex debug models` (visibility `list` only; hidden entries are not offered), check `claude --help` for the full names and DeepSeek's pricing page, then edit the arrays and the tests in `assistant/models/tests.rs`:
 
 | Engine | Models (default first) | Provenance |
 | --- | --- | --- |
 | `deepseek` | `deepseek-flash` ✔, `deepseek-v4-pro` ✔ | flash: `assistant_deepseek::MODEL`, what every request has sent; v4-pro: https://api-docs.deepseek.com/quick_start/pricing, checked 2026-11-13 (DeepSeek-V4-Pro-0813, dearer than flash: peak per 1M tokens cache-hit $0.044, miss $1.32, output $3.96, against flash $0.006 / $0.30 / $1.20; off-peak is half). The desktop's `≤ $…` AETHER spend prices each call with its own model's peak rates |
 | `agy` | 18: `gemini-3.8-flash-low` (default), `-medium`, `-high`; `gemini-4-argon-low/medium/high`; `gemini-4-hydrogen-low/medium/high/xhigh`; `gemini-pro-orchestrator-g1-pro` («Orchestrator (Argon)»); `claude-opus-5-5-low/medium/high`; `claude-sonnet-5-5-low/medium/high`; `gpt-oss-120b-medium` ✔ | `agy models`, read 2026-11-13 (the default stays `assistant_agy::DEFAULT_MODEL`) |
-| `claude` | `claude-sonnet-5-5` (default), `claude-opus-5-5`, `claude-fable-5-1`, `claude-haiku-5-5` ✔ | `claude --help` (2.1.323): `--model` takes an alias or a full name; the current family's full names, 2026-11-13. The old aliases `sonnet`, `opus`, `fable` are NOT listed in the picker but stay accepted: a stored row that holds one keeps loading and `/model sonnet` still works (T3 compatibility) |
+| `claude` | `claude-sonnet-5-5` (default), `claude-opus-5-5`, `claude-fable-5-2`, `claude-haiku-5-5`, then the previous generations (13 rows, refreshed 2026-11-14) ✔ | `claude --help` (2.1.323): `--model` takes an alias or a full name; the current family's full names, 2026-11-13. The old aliases `sonnet`, `opus`, `fable` are NOT listed in the picker but stay accepted: a stored row that holds one keeps loading and `/model sonnet` still works (T3 compatibility) |
 | `openai` | `default` (no `-m`: Codex picks), `gpt-6.1-sol` «GPT-6.1-Sol», `gpt-6-astra` «GPT-6-Astra», `gpt-6.1-terra` «GPT-6.1 Terra», `gpt-6-sol` «GPT-6-Sol», `gpt-6-luna` «GPT-6-Luna», `gpt-5.6-sol` «GPT-5.6-Sol», `gpt-5.6-terra` «GPT-5.6-Terra», `gpt-5.6-luna` «GPT-5.6-Luna» ✔ | `codex debug models` (Codex 0.167.0, visibility `list`), 2026-11-13. `o3` (unverified) was dropped; a stored `o3` is discarded by the per-entry validation, like any name that left the table |
 
 **Storage (item 1: additive field).** The existing `jarvis_settings` row `engine` gains an optional `models` object
@@ -1581,7 +1592,9 @@ and `agy` read «Disponibilidad no comprobada.» (nothing is probed without a ch
 Enter only shows the footer; nothing is saved and no model step opens (there is nothing to save it into).
 
 `j`/`k`/arrows move the cursor (clamped); Ctrl+C still quits. Reopening starts at the first row without the footer or the notice. `/model`, `/login` and
-`/key` are not in the modal (`/model <name>` and `/provider <name>` stay text commands). It is drawn inside the area between the HUD and the input row, so it fits 80×24 and 40×12 (rows are
+`/key` are not in the modal (`/model <name>` and `/provider <name>` stay text commands; `/effort` never opens it).
+
+**Hidden rows and efforts in step 2 (T4; S1).** When the model list is longer than the window, the bottom border says how many rows are hidden, only the parts that apply: `▲ 3 más · ▼ 12 más · Enter guarda · Esc vuelve`; nothing is counted when every row fits. The border also lists the efforts of the model under the cursor after the keys (`… · esfuerzos low · medium · high · xhigh · max`; AGY adds nothing, each id already carries its level). The border is clipped with «…» on a narrow modal (the keys come before the efforts, so the efforts are cut first); the modal widens up to its maximum to fit it, and the height rules are unchanged. Tests: `tui/provider/tests.rs`. It is drawn inside the area between the HUD and the input row, so it fits 80×24 and 40×12 (rows are
 clipped with «…», the selection copy and the notice wrap).
 
 ## Commands and visual identity (T11; S19, S10 updated)
@@ -1593,7 +1606,7 @@ literally (S14, so `a/b` is text); the one routing rule is on Enter: a submitted
 stay messages; a bare `/` sends nothing. `/provider` opens the modal exactly like `:provider` and `m`.
 
 **Command list (S10).** `/provider` or `/model` (the two-step picker) · `/provider <deepseek|auto|agy|claude|openai>` (audited, reported in the AETHER panel's note) ·
-`/key deepseek` (below) · `/login openai` answers how to sign in to Codex (`codex login` in another terminal) and starts nothing; `/model [name]` shows or sets the model of the active provider (below, T3); any unknown command is answered with the list of commands (T10c), built from the command table (`tui/commands.rs`).
+`/key deepseek` (below) · `/login openai` answers how to sign in to Codex (`codex login` in another terminal) and starts nothing; `/model [name]` shows or sets the model of the active provider (below, T3); `/effort [level]` shows or sets its reasoning effort (below, T4); any unknown command is answered with the list of commands (T10c), built from the command table (`tui/commands.rs`).
 
 **Command preview (T21b; S28).** The user asked for «una vista previa de los comandos disponibles, al poner / deberia aparecer
 recomendaciones de los comandos que existen». `tui/commands.rs` holds the one table (`COMMANDS`: name, usage, one-line Spanish
@@ -1606,6 +1619,7 @@ walks the table through the loop and fails when a listed command is answered by 
 | `key` | `/key deepseek` | guarda la clave de DeepSeek (secret entry) |
 | `login` | `/login openai` | inicia sesión con OpenAI (Codex): only says how, Radar never logs in |
 | `model` | `/model <nombre>` | elige la mente de AETHER: proveedor y modelo (alone: opens the two-step picker; with a name: sets the active provider's model) |
+| `effort` | `/effort <nivel>` | elige el esfuerzo de pensamiento del modelo (alone: answers the levels in the chat; with a level: sets it; `default`: forgets it) |
 
 - **When.** The line is a command (plain input whose first character is `/`, or command mode opened with `/` or `:`), the
   input has the focus and neither the provider modal nor the secret entry is open. A bare `/` lists every command; otherwise

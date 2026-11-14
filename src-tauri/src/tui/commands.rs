@@ -33,11 +33,12 @@ pub(crate) struct Command {
 /// The word of the one command that never travels as an `Action::Command` (`keys::State::command`).
 pub(crate) const KEY: &str = "key";
 
-pub(crate) const COMMANDS: [Command; 4] = [
+pub(crate) const COMMANDS: [Command; 5] = [
     Command { name: "provider", usage: "/provider <deepseek|auto|agy|claude|openai>", about: "abre el selector de proveedor", takes_args: true },
     Command { name: KEY, usage: "/key deepseek", about: "guarda la clave de DeepSeek", takes_args: true },
     Command { name: "login", usage: "/login openai", about: "inicia sesión con OpenAI (Codex)", takes_args: true },
     Command { name: "model", usage: "/model <nombre>", about: "elige la mente de AETHER: proveedor y modelo", takes_args: true },
+    Command { name: "effort", usage: "/effort <nivel>", about: "elige el esfuerzo de pensamiento del modelo", takes_args: true },
 ];
 
 /// The command named `word` (case-insensitive).
@@ -64,7 +65,8 @@ pub(crate) enum Preview {
     List { items: Vec<&'static Command>, cursor: usize },
     /// The first word is a complete command that takes arguments: its usage, as one row.
     Usage(&'static Command),
-    /// `/model ` and what follows: its usage and, as the hint, the models the active provider accepts (one row).
+    /// `/model ` or `/effort ` and what follows: its usage and, as the hint, the models the active provider accepts or the levels
+    /// the active model accepts (one row).
     Models(&'static Command, Vec<&'static str>),
 }
 
@@ -78,6 +80,11 @@ impl Preview {
 
     /// `for_line` that knows the models of the active provider (`models`, empty when unknown): after `model ` the hint row lists them.
     pub(crate) fn for_line_with(line: &str, choice: usize, models: &[&'static str]) -> Option<Preview> {
+        Self::for_line_with_hints(line, choice, models, &[])
+    }
+
+    /// `for_line_with` that also knows the levels of the active model (`efforts`, empty when it has none): after `effort ` the hint row lists them.
+    pub(crate) fn for_line_with_hints(line: &str, choice: usize, models: &[&'static str], efforts: &[&'static str]) -> Option<Preview> {
         match line.find(char::is_whitespace) {
             None => {
                 let items = matching(line);
@@ -86,7 +93,12 @@ impl Preview {
             }
             Some(end) => {
                 let command = find(&line[..end]).filter(|c| c.takes_args)?;
-                Some(if command.name == "model" && !models.is_empty() { Preview::Models(command, models.to_vec()) } else { Preview::Usage(command) })
+                let hint = match command.name {
+                    "model" => models,
+                    "effort" => efforts,
+                    _ => &[],
+                };
+                Some(if hint.is_empty() { Preview::Usage(command) } else { Preview::Models(command, hint.to_vec()) })
             }
         }
     }

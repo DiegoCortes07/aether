@@ -183,6 +183,8 @@ pub(crate) struct State {
     preview_off: bool,
     /// The models the active provider accepts, for the hint row of `/model ` (T3); the loop refreshes it, empty when unknown.
     model_names: Vec<&'static str>,
+    /// The levels of the active model plus `default`, for the hint row of `/effort `; the loop refreshes it, empty when unknown.
+    effort_names: Vec<&'static str>,
     /// A window of the detail panel is on screen (rule 9). The loop sets it from the board before every key: the key
     /// machine cannot know by itself whether a session is selected or a project header suspended the window.
     pub(crate) window: bool,
@@ -208,7 +210,7 @@ impl State {
             return None;
         }
         let line = if self.command_mode { self.input.strip_prefix('/').unwrap_or(&self.input) } else { self.input.strip_prefix('/')? };
-        Preview::for_line_with(line, self.choice, &self.model_names)
+        Preview::for_line_with_hints(line, self.choice, &self.model_names, &self.effort_names)
     }
 
     /// The valid models of the active provider, listed by the hint row after `/model `.
@@ -216,9 +218,15 @@ impl State {
         self.model_names = names;
     }
 
-    /// Whether the line is on its way to a `/model` hint, so the loop only reads the active provider's models then.
+    /// The levels of the active model, listed by the hint row after `/effort `.
+    pub(crate) fn set_effort_names(&mut self, names: Vec<&'static str>) {
+        self.effort_names = names;
+    }
+
+    /// Whether the line is on its way to a `/model` or `/effort` hint, so the loop only reads the active provider's models and levels then.
     pub(crate) fn wants_model_names(&self) -> bool {
-        self.input.trim_start_matches(['/', ':']).starts_with("model")
+        let line = self.input.trim_start_matches(['/', ':']);
+        line.starts_with("model") || line.starts_with("effort")
     }
 
     /// Puts suggestion `i` of the preview into the input (Tab, or a click): its name, a space after it when it takes
