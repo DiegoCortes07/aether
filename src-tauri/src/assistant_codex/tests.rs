@@ -52,8 +52,31 @@ fn failures_become_short_fixed_sentences_never_the_raw_text() {
     assert!(parse_stream(&failed("Not logged in: please sign in"), "default").unwrap_err().message.contains("sesión iniciada"));
     let other = parse_stream(&failed("stack trace C:\\Users\\alice\\secret.txt"), "default").unwrap_err();
     assert_eq!((other.code, other.message.as_str()), ("provider", "Codex informó un error"));
-    let error_item = stream(&[started(), item("error", serde_json::json!({"message":"private text"})), message("answer"), done()]);
-    assert_eq!(parse_stream(&error_item, "default").unwrap_err().message, "Codex informó un error");
+}
+
+/// Codex 0.169 reports warnings (for example that the user's global instructions exceed project_doc_max_bytes) as an `error` item
+/// BEFORE the turn. That is not a failed turn: the model answered and `turn.completed` came. Found with gpt-6.1-terra and gpt-6.1-sol, which
+/// AETHER dropped in favour of DeepSeek (odd/tasks/aether-effort-models.md S7, L9).
+#[test]
+fn a_non_fatal_error_item_does_not_discard_a_completed_turn_with_an_answer() {
+    let warning = item("error", serde_json::json!({"message":"Combined user instructions use 105856 bytes, above the 32768-byte `project_doc_max_bytes` setting."}));
+    let ok = stream(&[line(serde_json::json!({"type":"thread.started","thread_id":"t"})), warning.clone(), started(), message("OK"), done()]);
+    let reply = parse_stream(&ok, "gpt-6.1-terra").unwrap();
+    assert_eq!((reply.response.as_str(), reply.model.as_str()), ("OK", "gpt-6.1-terra"));
+}
+
+#[test]
+fn an_error_item_still_fails_a_turn_that_did_not_complete_or_gave_no_answer_and_never_echoes_its_text() {
+    let private = || item("error", serde_json::json!({"message":"private text"}));
+    let not_completed = parse_stream(&stream(&[started(), private(), message("answer")]), "default").unwrap_err();
+    assert_eq!((not_completed.code, not_completed.message.as_str()), ("provider", "Codex informó un error"));
+    let no_answer = parse_stream(&stream(&[started(), private(), done()]), "default").unwrap_err();
+    assert!(!no_answer.message.contains("private text"), "{}", no_answer.message);
+    assert_eq!(no_answer.code, "provider", "an error and no answer is still the error, not an empty reply");
+    let failed = stream(&[started(), private(), message("answer"), line(serde_json::json!({"type":"turn.failed","error":{"message":"x"}}))]);
+    assert!(parse_stream(&failed, "default").is_err(), "a failed turn is never accepted");
+    let tool = stream(&[started(), private(), item("command_execution", serde_json::json!({"command":"ls"})), message("answer"), done()]);
+    assert_eq!(parse_stream(&tool, "default").unwrap_err().code, "tool_use", "tool use is still refused");
 }
 
 // --- process behaviour through a fake `codex` ---------------------------------------------------
