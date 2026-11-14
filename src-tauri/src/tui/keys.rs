@@ -51,6 +51,20 @@ pub(crate) enum Focus {
     Input,
 }
 
+/// A numbered window of the detail panel (detail windows, S1), in the order of its number.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Pane {
+    Subagents,
+    Activity,
+    Files,
+    Message,
+}
+
+impl Pane {
+    /// The four windows of the overview: `1`, `2`, `3`, `4`.
+    pub(crate) const WINDOWS: [Pane; 4] = [Pane::Subagents, Pane::Activity, Pane::Files, Pane::Message];
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Modal {
     /// The `/model` picker (`m`, `/provider` or `/model`): its two steps, their content and the choice handling live in `tui::provider` and the loop (T9).

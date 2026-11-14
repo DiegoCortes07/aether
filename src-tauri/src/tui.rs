@@ -5,7 +5,7 @@
 //! chat view: `universe` (night sky and figure), `chat` (the conversation, the turn thread, cancel and quit rules).
 //! Without a chat (`run_loop_with`, the tests of the other panels) it stays the empty «sin lectura» shell.
 //!
-//! Text of the agents (S22): the detail shows the last message the selected session said (`last`), the only place `text` is
+//! Text of the agents (S22): the detail shows the last message the selected session said (`last`, in the Mensaje window of `detail`), the only place `text` is
 //! drawn. It comes from the events already mirrored (no read, no request), is found for the selected row alone inside
 //! `Board::rebuild`, and is stripped of escape sequences and control characters before it reaches the terminal.
 //! `detail` (never prompt text, model.rs) is what every other line carries; a prompt's text is never shown.
@@ -235,17 +235,12 @@ struct Content {
     header: Option<String>,
     radar: Vec<String>,
     selected: Option<usize>,
+    /// The facts of the selected line as text (`radar::detail` for a session, the project summary for a header).
     detail: Vec<String>,
-    /// The last message of the selected session, under the detail facts (S22); `None` while a project header is selected.
-    last: Option<last::Shown>,
-    /// The files the selected session modified, newest first (T20e, S27); empty while a project header is selected.
-    files: Vec<String>,
-    /// What the render layer styles (S19, S20): the radar tree lines (same order as `radar`) and the identity of the
-    /// selected session for the detail.
+    /// What the render layer styles (S19, S20): the radar tree lines (same order as `radar`).
     tree: Vec<tree::TreeLine>,
-    detail_who: Option<theme::Identity>,
-    /// What the detail panel shows of the selected session (detail windows): its header, its sub-agents, its activity
-    /// and its files; `None` while a project header is selected, or nothing is.
+    /// What the detail panel shows of the selected session (detail windows): its header, its sub-agents, its activity,
+    /// its files and the last thing it said (S22); `None` while a project header is selected, or nothing is.
     session: Option<detail::Model>,
 }
 
@@ -258,9 +253,6 @@ impl Content {
             && self.radar == other.radar
             && self.selected == other.selected
             && self.detail == other.detail
-            && self.last == other.last
-            && self.files == other.files
-            && self.detail_who == other.detail_who
             && self.session == other.session
             && identity(self) == identity(other)
     }
@@ -366,7 +358,6 @@ impl Board {
         let tree = tree::tree(&radar.rows, &self.collapsed);
         self.ids = tree.iter().map(|l| l.id().to_owned()).collect();
         self.selection.reconcile(&self.ids);
-        let who = |id: Option<&str>| id.and_then(|id| rows.iter().find(|r| r.id == id)).map(|r| theme::identity_of(&r.agent, r.source.as_deref()));
         // A project header selected shows the project summary; a session its own facts.
         let selected_line = self.selection.index().and_then(|i| tree.get(i));
         let detail = match selected_line {
@@ -374,22 +365,10 @@ impl Board {
             Some(line) => radar::detail(&rows, line.id(), now, coverage, self.offset_min).unwrap_or_default(),
             None => Vec::new(),
         };
-        // The last message is looked up for the selected session alone, here where the board already rebuilds on change.
-        let last = self.selection.selected().filter(|_| !self.selection.selected_is_header()).map(|id| last::shown(last::find(&self.events, id).as_ref(), now));
-        let files = self.selection.selected().filter(|_| !self.selection.selected_is_header()).map(|id| last::files(&self.events, id)).unwrap_or_default();
-        // The session model of the detail windows, for the selected session alone (the engine's reading of its sub-agents included).
-        let session = self.selection.selected().filter(|_| !self.selection.selected_is_header()).and_then(|id| detail::Model::build(&self.events, &rows, id, now, coverage, self.offset_min));
-        let content = Content {
-            header: radar.header(),
-            radar: tree.iter().map(tree::TreeLine::line).collect(),
-            selected: self.selection.index(),
-            detail,
-            last,
-            files,
-            detail_who: if self.selection.selected_is_header() { None } else { who(self.selection.selected()) },
-            session,
-            tree,
-        };
+        // The session model of the detail windows, for the selected session alone (its last message and the engine's
+        // reading of its sub-agents included), here where the board already rebuilds on change.
+        let session = self.selected_session().and_then(|id| detail::Model::build(&self.events, &rows, id, now, coverage, self.offset_min));
+        let content = Content { header: radar.header(), radar: tree.iter().map(tree::TreeLine::line).collect(), selected: self.selection.index(), detail, session, tree };
         self.bucket = now / AGE_BUCKET_MS;
         let changed = !self.content.as_ref().is_some_and(|old| old.same_screen(&content));
         self.content = Some(content);
@@ -740,6 +719,13 @@ fn render_board_chat(frame: &mut Frame, state: &State, hud: Option<&HudModel>, c
                     chat::render(frame, inner, panel);
                     continue;
                 }
+                // A selected session: its header and its four windows (`detail`), inside the same rectangle a click is
+                // tested against. A project header keeps the summary rows.
+                if let ("Detalle", Some(session)) = (title, &content.session) {
+                    frame.render_widget(block, area);
+                    detail::render(frame, detail::inner(area), session);
+                    continue;
+                }
                 let rows = panel_rows(title, content, usize::from(inner.width), usize::from(inner.height));
                 let paragraph = if rows.is_empty() {
                     Paragraph::new(SIN_LECTURA).style(Style::new().fg(theme::MUTED))
@@ -816,9 +802,9 @@ fn radar_view(content: &Content, width: usize, height: usize) -> RadarView {
 
 /// The visible rows of one panel for `height` rows: radar rows scroll to keep the selection in view (with the
 /// incomplete-data header on top and a `> ` gutter on the selected row), the radar draws each expanded project as a card
-/// with its mascot (T15b, S21), the detail shows the session facts and, under them, the end of the last message (S22) and
-/// AETHER has nothing yet (T16c). Empty means «sin lectura». The text is the models' (`TreeLine::line`, `radar::detail`,
-/// `last`); only the spans carry the style (S19).
+/// with its mascot (T15b, S21), the detail shows the facts of the selected line (the project summary; a selected session
+/// is drawn by `detail::render` instead) and AETHER has nothing yet (T16c). Empty means «sin lectura». The text is the
+/// models' (`TreeLine::line`, `Content::detail`); only the spans carry the style (S19).
 fn panel_rows(title: &str, content: &Content, width: usize, height: usize) -> Vec<Line<'static>> {
     match title {
         "Radar" => {
@@ -834,72 +820,20 @@ fn panel_rows(title: &str, content: &Content, width: usize, height: usize) -> Ve
             rows
         }
         AETHER_TITLE => Vec::new(),
-        _ => detail_rows(content, width, height),
+        _ => content.detail.iter().take(height).map(|text| detail_line(text)).collect(),
     }
 }
 
-/// Rows the last message keeps at least, so it is not pushed out of a short panel by the facts above it.
-const MIN_MESSAGE_ROWS: usize = 3;
-
-/// The detail panel: the facts first, then one brief row with the files the session modified (T20e), the separator row
-/// (in the agent's brand colour) and the message wrapped to `width`; when it does not fit, its last lines are shown (the
-/// end of what was said). The facts give way (their tail is cut) so that the files row, the separator and up to
-/// `MIN_MESSAGE_ROWS` message rows stay visible.
-fn detail_rows(content: &Content, width: usize, height: usize) -> Vec<Line<'static>> {
-    let Some(last) = &content.last else {
-        return content.detail.iter().take(height).map(|text| detail_line(text, content.detail_who)).collect();
-    };
-    let body = message_rows(last, width);
-    let files = last::files_row(&content.files, width);
-    let kept = 1 + usize::from(files.is_some()) + body.len().min(MIN_MESSAGE_ROWS);
-    let facts = content.detail.len().min(height.saturating_sub(kept));
-    let mut rows: Vec<Line<'static>> = content.detail[..facts].iter().map(|text| detail_line(text, content.detail_who)).collect();
-    if let Some(files) = files.filter(|_| rows.len() + 1 < height) {
-        rows.push(files_line(&files));
-    }
-    let who = content.detail_who.unwrap_or_else(|| theme::identity(""));
-    if rows.len() < height {
-        rows.push(Line::styled(last.head.clone(), Style::new().fg(who.color)));
-    }
-    let room = height.saturating_sub(rows.len());
-    rows.extend(body[body.len().saturating_sub(room)..].iter().cloned());
-    rows
-}
-
-/// The last message as rows of `width` cells (S5): the Markdown look of AETHER's answers (`chat::markdown`: headings and
-/// bullets by level, gold bold, cyan code chips, code slots) drawn flush on the panel's own canvas, so an agent's words
-/// are read the way AETHER's are. A placeholder (no message yet, text not captured) is one muted sentence.
-fn message_rows(last: &last::Shown, width: usize) -> Vec<Line<'static>> {
-    if last.placeholder {
-        return last::wrap(&last.body, width).into_iter().map(|row| Line::styled(row, Style::new().fg(theme::MUTED))).collect();
-    }
-    chat::markdown(&last.body, width, chat::Paper::flush(theme::CANVAS))
-}
-
-/// A detail row `label: value`: the label muted, the value in the text colour; the agent's name wears its brand colour
-/// (bold) and the observation reads emerald while it is live, amber when it is not.
-fn detail_line(text: &str, who: Option<theme::Identity>) -> Line<'static> {
-    let plain = Style::new().fg(theme::TEXT);
+/// A fact row `label: value`: the label muted, the value in the text colour; the observation reads emerald while it is
+/// live, amber when it is not. A row without a label (the hint of the project summary) is muted.
+fn detail_line(text: &str) -> Line<'static> {
     let Some((label, value)) = text.split_once(": ") else { return Line::styled(text.to_owned(), Style::new().fg(theme::MUTED)) };
-    let style = match (label, who) {
-        ("agente", Some(who)) => Style::new().fg(who.color).add_modifier(Modifier::BOLD),
-        ("observación", _) => Style::new().fg(if value == "en vivo" { theme::EMERALD } else { theme::AMBER }),
-        _ => plain,
+    let colour = match label {
+        "observación" if value == "en vivo" => theme::EMERALD,
+        "observación" => theme::AMBER,
+        _ => theme::TEXT,
     };
-    Line::from(vec![Span::styled(format!("{label}: "), Style::new().fg(theme::MUTED)), Span::styled(value.to_owned(), style)])
-}
-
-/// The files row: its label muted, the names in the text colour and the `+N` of the ones that did not fit muted.
-fn files_line(row: &str) -> Line<'static> {
-    let muted = Style::new().fg(theme::MUTED);
-    let (label, names) = row.split_once(": ").unwrap_or(("", row));
-    let (names, more) = match names.rsplit_once(" +") {
-        Some((names, n)) if !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()) => (names, Some(n)),
-        _ => (names, None),
-    };
-    let mut spans = vec![Span::styled(format!("{label}: "), muted), Span::styled(names.to_owned(), Style::new().fg(theme::TEXT))];
-    spans.extend(more.map(|n| Span::styled(format!(" +{n}"), muted)));
-    Line::from(spans)
+    Line::from(vec![Span::styled(format!("{label}: "), Style::new().fg(theme::MUTED)), Span::styled(value.to_owned(), Style::new().fg(colour))])
 }
 
 /// A shortcut legend: each key in its cap, then what it does.

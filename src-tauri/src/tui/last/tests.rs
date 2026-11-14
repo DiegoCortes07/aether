@@ -92,24 +92,25 @@ fn the_found_text_is_already_sanitized() {
 // ---------- what the panel shows ----------
 
 #[test]
-fn the_separator_uses_the_radar_age_words_and_the_placeholders_are_fixed() {
+fn the_head_is_the_age_in_the_radar_words_and_the_placeholders_are_fixed() {
     let last = Last { ts: 1_000_000, actor: None, text: Some("hola".into()) };
     let s = shown(Some(&last), 1_000_000 + 3 * 60_000);
-    assert_eq!((s.head.as_str(), s.body.as_str(), s.placeholder), ("── último mensaje · hace 3 min ──", "hola", false));
-    assert_eq!(shown(Some(&last), 1_000_000 + 10_000).head, "── último mensaje · hace <1 min ──");
-    assert_eq!(shown(Some(&last), 1_000_000 + 135 * 60_000).head, "── último mensaje · hace 2 h 15 min ──");
-    assert_eq!(shown(Some(&last), 5).head, "── último mensaje · hace <1 min ──", "a clock behind the event never underflows");
+    assert_eq!((s.head.as_str(), s.body.as_str(), s.placeholder), ("hace 3 min", "hola", false));
+    assert_eq!(shown(Some(&last), 1_000_000 + 10_000).head, "hace <1 min");
+    assert_eq!(shown(Some(&last), 1_000_000 + 135 * 60_000).head, "hace 2 h 15 min");
+    assert_eq!(shown(Some(&last), 5).head, "hace <1 min", "a clock behind the event never underflows");
+    // No message has no age either; a message whose text was not captured still has one.
     let none = shown(None, 1);
-    assert_eq!((none.body.as_str(), none.placeholder), ("sin mensajes del agente todavía", true));
+    assert_eq!((none.head.as_str(), none.body.as_str(), none.placeholder), ("", "sin mensajes del agente todavía", true));
     let off = Last { ts: 1_000_000, actor: None, text: None };
     let s = shown(Some(&off), 1_000_000 + 60_000);
-    assert_eq!((s.head.as_str(), s.body.as_str(), s.placeholder), ("── último mensaje · hace 1 min ──", "el texto no se capturó", true));
+    assert_eq!((s.head.as_str(), s.body.as_str(), s.placeholder), ("hace 1 min", "el texto no se capturó", true));
 }
 
 #[test]
-fn a_sub_agent_actor_is_named_in_the_separator() {
+fn a_sub_agent_actor_is_named_before_the_age() {
     let last = Last { ts: 0, actor: Some("Explore".into()), text: Some("x".into()) };
-    assert_eq!(shown(Some(&last), 0).head, "── último mensaje · Explore · hace <1 min ──");
+    assert_eq!(shown(Some(&last), 0).head, "Explore · hace <1 min");
 }
 
 // ---------- wrapping ----------
@@ -217,21 +218,4 @@ fn a_modified_file_keeps_the_lines_of_its_newest_event_and_nothing_when_none_was
     assert_eq!(named("src/tui/theme.rs (+40/-12)"), file("theme.rs", Some(40), Some(12)));
     assert_eq!(named("C:\\work\\\u{1b}[31mred.rs (-3)"), file("red.rs", None, Some(3)));
     assert_eq!(named("Tool request: Edit"), file("Tool request: Edit", None, None));
-}
-
-#[test]
-fn the_files_row_is_brief_it_shows_the_newest_that_fit_and_counts_the_rest() {
-    let names: Vec<String> = ["theme.rs", "quota.rs", "chat.rs", "tree.rs", "card.rs"].iter().map(|s| s.to_string()).collect();
-    assert_eq!(files_row(&[], 80), None, "a session that modified nothing has no row");
-    assert_eq!(files_row(&names[..1], 80).as_deref(), Some("archivos: theme.rs"));
-    assert_eq!(files_row(&names, 80).as_deref(), Some("archivos: theme.rs, quota.rs, chat.rs, tree.rs, card.rs"));
-    assert_eq!(files_row(&names, 40).as_deref(), Some("archivos: theme.rs, quota.rs, chat.rs +2"));
-    assert_eq!(files_row(&names, 31).as_deref(), Some("archivos: theme.rs, quota.rs +3"));
-    assert_eq!(files_row(&names, 30).as_deref(), Some("archivos: theme.rs +4"), "one cell short for the second name");
-    // Too narrow for a second name: the newest one and the count.
-    assert_eq!(files_row(&names, 12).as_deref(), Some("archivos: theme.rs +4"));
-    for width in 22..100 {
-        let row = files_row(&names, width).unwrap();
-        assert!(Line::from(row.as_str()).width() <= width, "{width}: {row}");
-    }
 }

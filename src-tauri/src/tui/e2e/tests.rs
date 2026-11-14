@@ -128,15 +128,22 @@ fn the_terminal_shows_a_live_observer_then_says_so_when_it_goes_away() {
                 assert!(text.contains(line), "{line}\n{text}");
             }
             assert!(!text.contains("datos posiblemente incompletos"), "{text}");
-            // The selected session's last message (S22) under the facts, cleaned of the escape sequence it carried; no thread.
-            for line in ["── último mensaje · hace <1 min ──", "Las pruebas pasan todas."] {
+            // The detail panel of the selected session: its header, its sub-agent counted, the command it ran and its last
+            // message (S22), cleaned of the escape sequence it carried; no thread. The wide layout draws the four windows
+            // (the message wraps inside its own); the stacked 80-column one (9 inner rows) draws one row per window.
+            let windows: &[&str] = if w >= 100 {
+                &["1  Subagentes", "● 1 corriendo", "2  Actividad", "ninguna abierta ahora", "3  Archivos", "sin archivos", "4  Mensaje", "hace <1 min", "Las pruebas pasan", "todas."]
+            } else {
+                &[" 1  Subagentes  ● 1 corriendo", " 2  Actividad   ○ cargo test", " 3  Archivos    sin archivos", " 4  Mensaje     hace <1 min · Las pruebas pasan todas."]
+            };
+            for line in ["✻ claude · claude-sonnet-4", "○ en reposo · hace <1 min · ● vivo"].iter().chain(windows) {
                 assert!(text.contains(line), "{line}\n{text}");
             }
-            // Its detail facts. The mascot takes the first 4 rows of the panel (T12b), so the stacked 80-column layout
-            // (10 inner rows) shows 6 of them and the first 4 are checked there.
+            // The facts are still the model's, for the «Sesión» sheet.
             let facts = ["agente: claude", "proyecto: alpha", "modelo: claude-sonnet-4", "estado: en reposo", "terminada: no", "herramientas abiertas: 0", "observación: en vivo", "motivo: turno completado"];
-            for line in facts.iter().take(if w >= 100 { facts.len() } else { 4 }) {
-                assert!(text.contains(line), "{line}\n{text}");
+            let detail = &board.content().unwrap().detail;
+            for fact in facts {
+                assert!(detail.iter().any(|line| line.starts_with(fact)), "{fact}\n{detail:?}");
             }
         }
 
@@ -146,8 +153,8 @@ fn the_terminal_shows_a_live_observer_then_says_so_when_it_goes_away() {
         board.act(&Action::Move(keys::Dir::Down), crate::collector::now_ms());
         let text = draw(&session, &mut board, 120, 40);
         assert!(text.contains("❯   └─ ✻ subagente · ● trabaj"), "{text}");
-        assert!(text.contains("estado: trabajando") && !text.contains("Las pruebas pasan"), "{text}");
-        assert!(text.contains("sin mensajes del agente todavía") && !text.contains("Hilo"), "{text}");
+        assert!(text.contains("● trabajando · hace <1 min · ● vivo") && !text.contains("Las pruebas pasan"), "{text}");
+        assert!(text.contains("sin mensajes del") && text.contains("agente todavía") && !text.contains("Hilo"), "{text}");
         board.act(&Action::Move(keys::Dir::Up), crate::collector::now_ms());
 
         // The observer goes away: the terminal says so honestly and keeps what it had, flagged as possibly incomplete.

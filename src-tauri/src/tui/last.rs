@@ -36,7 +36,7 @@ pub(super) struct Last {
     pub(super) text: Option<String>,
 }
 
-/// What the detail draws under the facts: the separator row, the body, and whether the body is a placeholder (dim).
+/// What the Mensaje window draws: the age of the message (its head), the body, and whether the body is a placeholder (dim).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Shown {
     pub(super) head: String,
@@ -112,21 +112,22 @@ pub(super) fn sanitize_bounded(text: &str, max_chars: usize) -> String {
     kept.trim().to_owned()
 }
 
-/// The separator and the body: `── último mensaje · hace N min ──` (the radar's age words; with a sub-agent's actor before
-/// the age), then the text, or a fixed sentence when there is no message or its text was not captured.
+/// The head and the body: `hace N min` (the radar's age words; with a sub-agent's actor before the age), then the text,
+/// or a fixed sentence when there is no message (no age either: the head is empty) or its text was not captured.
 pub(super) fn shown(last: Option<&Last>, now: u64) -> Shown {
     let Some(last) = last else {
-        return Shown { head: "── último mensaje ──".into(), body: NOTHING_YET.into(), placeholder: true };
+        return Shown { head: String::new(), body: NOTHING_YET.into(), placeholder: true };
     };
     let actor = last.actor.as_deref().map(|a| super::radar::clean(a, 40)).filter(|a| !a.is_empty()).map(|a| format!("{a} · ")).unwrap_or_default();
-    let head = format!("── último mensaje · {actor}hace {} ──", age_text(now.saturating_sub(last.ts)));
+    let head = format!("{actor}hace {}", age_text(now.saturating_sub(last.ts)));
     match &last.text {
         Some(text) => Shown { head, body: text.clone(), placeholder: false },
         None => Shown { head, body: NOT_CAPTURED.into(), placeholder: true },
     }
 }
 
-fn cells(c: char) -> usize {
+/// The display cells of one character.
+pub(super) fn cells(c: char) -> usize {
     Line::from(c.to_string()).width()
 }
 
@@ -216,6 +217,7 @@ pub(super) fn named(detail: &str) -> Modified {
 }
 
 /// `modified` as names alone.
+#[cfg(test)] // the panel draws `modified`; the tests of the name rules keep this form
 pub(super) fn files(events: &[AgentEvent], session: &str) -> Vec<String> {
     modified(events, session).into_iter().map(|file| file.name).collect()
 }
@@ -261,28 +263,4 @@ pub(super) fn modified(events: &[AgentEvent], session: &str) -> Vec<Modified> {
             file(folder.map_or(own.clone(), |f| format!("{}/{own}", super::radar::clean(f, 20))))
         })
         .collect()
-}
-
-/// The files row of the detail panel for `width` cells: `archivos: a.rs, b.rs +3`, the newest names that fit and how
-/// many more there are; `None` when the session modified none.
-pub(super) fn files_row(files: &[String], width: usize) -> Option<String> {
-    const LABEL: &str = "archivos: ";
-    let first = files.first()?;
-    let cells = |s: &str| Line::from(s).width();
-    let mut row = format!("{LABEL}{first}");
-    let mut shown = 1;
-    for name in &files[1..] {
-        let rest = files.len() - shown - 1;
-        let tail = if rest > 0 { format!(" +{rest}") } else { String::new() };
-        if cells(&row) + 2 + cells(name) + cells(&tail) > width {
-            break;
-        }
-        row.push_str(", ");
-        row.push_str(name);
-        shown += 1;
-    }
-    if files.len() > shown {
-        row.push_str(&format!(" +{}", files.len() - shown));
-    }
-    Some(row)
 }

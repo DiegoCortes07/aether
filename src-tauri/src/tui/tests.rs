@@ -456,7 +456,8 @@ mod board_tests {
         assert!(text.contains("▼ one (1 activo)") && text.contains("▼ two (1 activo)"), "{text}");
         assert!(text.contains("❯   ✻ claude · ⚙ ejecutando herramienta"), "{text}");
         assert!(text.contains("✻ claude · ● trabajando · 1 min"), "{text}");
-        assert!(text.contains("proyecto: one"), "{text}");
+        // The detail panel: the header of the selected session and its windows.
+        assert!(text.contains("⚙ ejecutando herramienta · hace <1 min · ● vivo") && text.contains("⚙ Bash cargo test") && text.contains("1 abierta ahora"), "{text}");
         assert!(!text.contains("datos posiblemente incompletos"), "{text}");
     }
 
@@ -479,7 +480,8 @@ mod board_tests {
         board.sync(Some(feed(two_sessions(), 3, Coverage::Incomplete)), NOW);
         let text = drawn_board(&board, 260, 30);
         assert!(text.contains("datos posiblemente incompletos: el observador no está en vivo"), "{text}");
-        assert!(text.contains("motivo: observación perdida"), "{text}");
+        assert!(text.contains("hace <1 min · no en vivo"), "the header of the detail says it too\n{text}");
+        assert!(board.content().unwrap().detail.iter().any(|l| l.starts_with("motivo: observación perdida")), "and the «Sesión» facts say why");
         // Even with nothing to list the warning is not lost, and no row is invented.
         let mut empty = Board::default();
         empty.sync(Some(feed(vec![], 0, Coverage::Incomplete)), NOW);
@@ -517,7 +519,7 @@ mod board_tests {
     }
 
     #[test]
-    fn the_detail_ends_with_the_last_message_of_the_selected_session_under_its_separator() {
+    fn the_message_window_shows_the_last_message_of_the_selected_session_under_its_age() {
         let mut events = two_sessions();
         events.push(said("alpha", NOW - 180_000, Some("viejo")));
         events.push(said("alpha", NOW - 125_000, Some("Listo: las pruebas pasan.")));
@@ -525,18 +527,18 @@ mod board_tests {
         let mut board = Board::default();
         board.sync(Some(feed(events, 6, Coverage::Live)), NOW);
         let c = board.content().unwrap();
-        let last = c.last.as_ref().expect("a session is selected");
-        assert_eq!((last.head.as_str(), last.body.as_str(), last.placeholder), ("── último mensaje · hace 2 min ──", "Listo: las pruebas pasan.", false));
+        let last = &c.session.as_ref().expect("a session is selected").message;
+        assert_eq!((last.head.as_str(), last.body.as_str(), last.placeholder), ("hace 2 min", "Listo: las pruebas pasan.", false));
         let text = drawn_board(&board, 260, 40);
-        let (facts, sep, msg) = (text.find("motivo:").unwrap(), text.find("── último mensaje · hace 2 min ──").unwrap(), text.find("Listo: las pruebas pasan.").unwrap());
-        assert!(facts < sep && sep < msg, "facts, then the separator, then the message\n{text}");
+        let (window, age, msg) = (text.find("4  Mensaje").unwrap(), text.find("hace 2 min").unwrap(), text.find("Listo: las pruebas pasan.").unwrap());
+        assert!(window < age && age < msg, "the window, then the age, then the message\n{text}");
         assert!(!text.contains("viejo") && !text.contains("mensaje de beta"), "only the newest of the selected session\n{text}");
     }
 
     #[test]
     fn the_detail_says_so_when_there_is_no_message_or_its_text_was_not_captured() {
         let board = two_projects();
-        assert_eq!(board.content().unwrap().last.as_ref().unwrap().body, "sin mensajes del agente todavía");
+        assert_eq!(board.content().unwrap().session.as_ref().unwrap().message.body, "sin mensajes del agente todavía");
         assert!(drawn_board(&board, 260, 40).contains("sin mensajes del agente todavía"));
         let mut events = two_sessions();
         events.push(said("alpha", NOW - 10_000, None));
@@ -572,10 +574,10 @@ mod board_tests {
         let text = drawn_board(&board, 120, 30);
         assert!(text.contains("w299"), "the end of what was said\n{text}");
         assert!(!text.contains("w000"), "the beginning was cut\n{text}");
-        assert!(text.contains("── último mensaje"), "the separator stays\n{text}");
-        // Even a short panel keeps the separator and a few message rows (the facts give way).
+        assert!(text.contains("4  Mensaje") && text.contains("hace <1 min"), "its window and its age stay\n{text}");
+        // Even a panel too short for the windows keeps the age and the end of the message on its Mensaje row.
         let text = drawn_board(&board, 80, 40);
-        assert!(text.contains("── último mensaje") && text.contains("w299"), "{text}");
+        assert!(text.contains("4  Mensaje     hace <1 min · ") && text.contains("w299") && !text.contains("w000"), "{text}");
     }
 
     #[test]
@@ -685,8 +687,7 @@ mod board_tests {
         board.act(&Action::Move(keys::Dir::Up), NOW);
         let c = board.content().unwrap();
         assert_eq!(c.detail, vec!["proyecto: one", "sesiones: 1", "activos: 1", "selecciona una sesión para ver su detalle"]);
-        assert_eq!(c.last, None, "a project has no last message of its own");
-        assert_eq!(c.detail_who, None);
+        assert_eq!(c.session, None, "a project has no session panel and no last message of its own");
     }
 
     #[test]
@@ -776,7 +777,7 @@ mod board_tests {
         let (draws, text) = run_with(script, mirrors, &mut seen);
         assert_eq!(draws, 4);
         assert!(text.contains("❯   ✻ claude · ● trabajando"), "j j moved past the header of two to its session\n{text}");
-        assert!(text.contains("proyecto: two"), "{text}");
+        assert!(text.contains("● trabajando · hace 1 min · ● vivo"), "the detail shows the session of two\n{text}");
         assert_eq!(seen[0], None, "the first ask carries no token");
     }
 
@@ -851,7 +852,7 @@ mod board_tests {
         let mut seen = Vec::new();
         // The second `✻ claude` row is project two's session.
         let (_, text) = run_with(vec![left_click(spot("✻ claude", 1)), Some(ctrl_c())], one_board(), &mut seen);
-        assert!(text.contains("proyecto: two"), "the detail follows the clicked session\n{text}");
+        assert!(text.contains("● trabajando · hace 1 min · ● vivo"), "the detail follows the clicked session\n{text}");
         assert!(text.contains("▼ one (1 activo)") && text.contains("▼ two (1 activo)"), "nothing folded\n{text}");
     }
 
@@ -897,7 +898,7 @@ mod board_tests {
         let script = vec![mouse_event(MouseEventKind::ScrollDown, (3, 5)), mouse_event(MouseEventKind::ScrollDown, (3, 5)), Some(ctrl_c())];
         let (draws, text) = run_with(script, one_board(), &mut seen);
         assert_eq!(draws, 3);
-        assert!(text.contains("proyecto: two"), "alpha, then header two, then beta: one line per notch\n{text}");
+        assert!(text.contains("● trabajando · hace 1 min · ● vivo"), "alpha, then header two, then beta: one line per notch\n{text}");
     }
 
     #[test]
@@ -1191,14 +1192,15 @@ mod visual {
     }
 
     #[test]
-    fn the_separator_wears_the_agent_colour_and_the_message_stays_plain() {
+    fn the_header_wears_the_agent_colour_and_a_plain_message_stays_plain() {
         let mut said = session(Agent::Codex, None, "x", Kind::Message, 20_000, "p");
         said.text = Some("todo listo".into());
         let board = board_of(vec![session(Agent::Codex, None, "x", Kind::Prompt, 30_000, "p"), said]);
         let p = panels(260, 30);
         let buf = buffer(260, 30, &State::default(), &board, &Picker::default());
-        let separator = cells(&buf, p.detail, "── último mensaje · hace <1 min ──");
-        assert_fg(&separator, Color::Rgb(66, 214, 166), "separator");
+        let name = cells(&buf, p.detail, "⬡ codex");
+        assert_fg(&name, Color::Rgb(66, 214, 166), "the mascot and the name of the header");
+        assert_bold(&name, "the name of the header");
         let message = cells(&buf, p.detail, "todo listo");
         assert_fg(&message, theme::TEXT, "message");
         assert!(message.iter().all(|c| c.modifier.is_empty()), "plain: no bold, no dim");
@@ -1221,10 +1223,12 @@ mod visual {
         assert_bold(&strong, "what the agent stressed");
         let chip = cells(&buf, p.detail, "cargo test");
         assert!(chip.iter().all(|c| c.fg == Color::Rgb(137, 221, 255) && c.bg == Color::Rgb(28, 33, 62)), "inline code is a cyan chip");
-        // The marks are drawn, never shown raw, and nothing but the chip leaves the panel's own background.
-        let i = inner(p.detail);
-        let text: String = (0..i.height).map(|row| row_text(&buf, p.detail, row)).collect::<Vec<_>>().join("\n");
+        // The marks are drawn, never shown raw, and inside the Mensaje window nothing but the chip leaves the panel's own background.
+        let text: String = (0..inner(p.detail).height).map(|row| row_text(&buf, p.detail, row)).collect::<Vec<_>>().join("\n");
         assert!(!text.contains('#') && !text.contains("**") && !text.contains('`'), "{text}");
+        let window = detail::plan(detail::inner(p.detail)).windows[3];
+        let i = Rect::new(window.x + 1, window.y + 1, window.width - 2, window.height - 2);
+        assert_fg(&cells(&buf, i, "Hecho"), theme::LAVENDER, "the message is the one inside the Mensaje window");
         for y in i.y..i.y + i.height {
             for x in i.x..i.x + i.width {
                 assert!([theme::CANVAS, Color::Rgb(28, 33, 62)].contains(&buf[(x, y)].bg), "({x},{y}) {:?} sits on {:?}", buf[(x, y)].symbol(), buf[(x, y)].bg);
@@ -1427,7 +1431,7 @@ mod visual {
         let board = board_of(vec![session(Agent::Claude, None, "c", Kind::Prompt, 1_000, "proj")]);
         let buf = buffer(120, 40, &State::default(), &board, &Picker::default());
         let area = panels(120, 40).detail;
-        assert!(row_text(&buf, area, 0).starts_with("agente: claude"), "{:?}", row_text(&buf, area, 0));
+        assert!(row_text(&buf, area, 0).starts_with("✻ claude · modelo sin lectura"), "{:?}", row_text(&buf, area, 0));
         let i = inner(area);
         assert!((i.y..i.y + i.height).all(|y| (i.x..i.x + i.width).all(|x| !matches!(buf[(x, y)].symbol(), "▀" | "▄"))));
     }
@@ -1595,7 +1599,7 @@ fn other_arguments_are_not_a_helper() {
 // ---------- T20e (S27): the detail shows the files the selected session modified, briefly ----------
 
 #[test]
-fn the_detail_lists_the_files_of_the_selected_session_above_its_last_message() {
+fn the_detail_lists_the_files_of_the_selected_session_in_its_files_window() {
     use crate::model::{Agent, AgentEvent, Kind};
     const NOW: u64 = 10_000_000_000;
     let event = |kind: Kind, age: u64| {
@@ -1614,18 +1618,25 @@ fn the_detail_lists_the_files_of_the_selected_session_above_its_last_message() {
     let events = vec![event(Kind::Prompt, 9_000), edit(8_000, "src/theme.rs (+4/-2)"), edit(7_000, "src/quota.rs"), said];
     let mut board = Board::default();
     board.sync(Some(Mirror { key: [1, 0, 0], coverage: Coverage::Live, offset_min: 0, events: Some(events) }), NOW);
-    assert_eq!(board.content().unwrap().files, ["quota.rs", "theme.rs"]);
-    let rows: Vec<String> = panel_rows("Detalle", board.content().unwrap(), 60, 30).iter().map(|l| l.to_string()).collect();
-    let files = rows.iter().position(|r| r == "archivos: quota.rs, theme.rs").unwrap_or_else(|| panic!("{rows:#?}"));
-    assert!(rows[files + 1].starts_with("── último mensaje"), "right above the separator: {rows:#?}");
-    assert_eq!(rows[files + 2], "listo");
-    // A short panel cuts the facts, never the files row, the separator or the message.
-    let short: Vec<String> = panel_rows("Detalle", board.content().unwrap(), 60, 4).iter().map(|l| l.to_string()).collect();
-    assert_eq!(short[1..], ["archivos: quota.rs, theme.rs".to_string(), rows[files + 1].clone(), "listo".to_string()], "{short:#?}");
-    // A project header has no files of its own; a session that modified nothing has no row.
+    let names = |board: &Board| board.content().unwrap().session.as_ref().map(|s| s.files.iter().map(|f| f.name.clone()).collect::<Vec<_>>());
+    assert_eq!(names(&board).unwrap(), ["quota.rs", "theme.rs"]);
+    let drawn = |board: &Board, w: u16, h: u16| {
+        let mut terminal = Terminal::new(TestBackend::new(w, h)).unwrap();
+        terminal.draw(|f| render_board(f, &State::default(), None, board.content())).unwrap();
+        screen(&terminal)
+    };
+    let text = drawn(&board, 120, 40);
+    // From its title down (the open edits are named in the Actividad window above it too).
+    let window = &text[text.find("3  Archivos").unwrap()..];
+    let (count, newest, older) = (window.find("2 modificados").unwrap(), window.find("quota.rs").unwrap(), window.find("theme.rs").unwrap());
+    assert!(count < newest && newest < older, "how many, then the newest first\n{text}");
+    assert!(window.contains("+4 −2"), "the lines the event carried\n{text}");
+    // A panel too short for the windows keeps the files on one row.
+    assert!(drawn(&board, 80, 24).contains(" 3  Archivos    2 modificados · quota.rs, theme.rs"));
+    // A project header has no files of its own.
     board.act(&Action::Move(keys::Dir::Up), NOW);
-    assert!(board.content().unwrap().files.is_empty());
-    assert!(!panel_rows("Detalle", board.content().unwrap(), 60, 30).iter().any(|l| l.to_string().starts_with("archivos")));
+    assert_eq!(names(&board), None);
+    assert!(!drawn(&board, 120, 40).contains("Archivos"));
 }
 
 // ---- T10b: `/key deepseek` in the loop ----------------------------------------------------------
