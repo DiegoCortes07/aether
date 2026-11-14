@@ -1,4 +1,6 @@
 use super::*;
+#[path = "projects_tests.rs"]
+mod projects_tests;
 use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::sync::{Arc, Mutex};
@@ -108,6 +110,28 @@ fn foreign_project_rows_are_dropped_and_counted() {
     let g = ok(&foreign);
     let one = client(&g).observation("alpha", "8").unwrap();
     assert!(one.items.is_empty() && one.omitted == 1);
+}
+
+#[test]
+fn observation_preserves_full_content_beyond_the_search_cap() {
+    let content = format!("{}END-OF-OBSERVATION", "é".repeat(3_000));
+    let mut body: Value = serde_json::from_str(ROW).unwrap();
+    body["content"] = serde_json::json!(content);
+    let f = ok(&body.to_string());
+    let page = client(&f).observation("alpha", "7").unwrap();
+    assert_eq!((page.omitted, page.malformed), (0, 0));
+    assert_eq!(page.items.len(), 1);
+    assert_eq!(page.items[0].content, content);
+    assert_eq!(f.seen.lock().unwrap().as_slice(), &["GET /observations/7?project=alpha HTTP/1.1"]);
+}
+
+#[test]
+fn observation_zero_id_is_rejected_before_transport() {
+    // Offline is deliberate: a transport attempt would return Offline, not InvalidId.
+    let e = Engram::with_base("http://127.0.0.1:1", true).unwrap();
+    for id in ["0", "00", "000"] {
+        assert_eq!(e.observation("alpha", id), Err(Failure::InvalidId), "{id}");
+    }
 }
 
 #[test]

@@ -1,10 +1,14 @@
-//! `memory_search` / `memory_context`: Engram's recollections for ONE explicit project, read-only.
+//! `memory_search` / `memory_context` / `memory_observation`: Engram's recollections for ONE explicit project, read-only.
 //!
 //! A memory is a recollection, never an observed fact (`kind: "memory"`): it can be stale or contradict what AETHER observed
 //! (`agent_status`, World), and the contract is to report the contradiction, not to resolve it by age. Everything the adapter
 //! returns is untrusted data: redacted and bounded here, escaped by `block()` when the prompt is built, and never interpreted.
 //! The project is never inferred (not from the radar selection, not from the conversation): a missing or invalid one is a
 //! refusal and Engram is not asked. Rows whose own project differs from the requested one are dropped and counted.
+mod projects;
+mod save;
+pub(crate) mod status;
+
 use super::{Aether, AetherEvent, Call, ToolOutcome};
 use crate::assistant::redact;
 use crate::engram::{self, MemoryClient};
@@ -17,6 +21,9 @@ const NO_CLIENT: &str = "Engram no está conectado en este proceso.";
 const BAD_PROJECT: &str = "indica un proyecto explícito y válido en args.project; Aether no lo deduce";
 const BAD_QUERY: &str = "memory_search necesita args.query con texto";
 const BAD_ARGS: &str = "argumentos no admitidos: solo project, query y limit (1..10)";
+const BAD_OBSERVATION_ARGS: &str = "memory_observation solo admite project e id";
+const BAD_ID: &str = "memory_observation necesita args.id entero positivo";
+const OBSERVATION_BYTES: usize = 64 * 1024;
 const DEFAULT_LIMIT: usize = 5;
 const MAX_LIMIT: usize = 10;
 const FIELD_CHARS: usize = 200;
@@ -25,7 +32,7 @@ const CONTEXT_CHARS: usize = 6_000;
 
 pub(super) type Client = Arc<dyn MemoryClient>;
 
-struct Query { project: String, query: String, limit: usize }
+struct Query { project: String, query: String, limit: usize, id: Option<u64> }
 
 fn envelope(state: &str) -> Value { json!({"origin": ORIGIN, "kind": "memory", "state": state, "note": NOTE}) }
 
@@ -43,10 +50,15 @@ fn bounded(s: &str, max: usize, multiline: bool) -> (String, bool) {
 
 fn parse(call: &Call, search: bool) -> Result<Query, &'static str> {
     let Some(args) = call.args.as_object() else { return Err(BAD_PROJECT) };
-    let allowed: &[&str] = if search { &["project", "query", "limit"] } else { &["project"] };
-    if args.keys().any(|k| !allowed.contains(&k.as_str())) { return Err(BAD_ARGS); }
+    let observation = call.tool == "memory_observation";
+    let allowed: &[&str] = if observation { &["project", "id"] } else if search { &["project", "query", "limit"] } else { &["project"] };
+    if args.keys().any(|k| !allowed.contains(&k.as_str())) { return Err(if observation { BAD_OBSERVATION_ARGS } else { BAD_ARGS }); }
     let project = args.get("project").and_then(Value::as_str).map(str::trim).and_then(|p| engram::validate_project(p).ok()).ok_or(BAD_PROJECT)?;
-    if !search { return Ok(Query { project, query: String::new(), limit: 0 }); }
+    if observation {
+        let id = args.get("id").and_then(Value::as_u64).filter(|id| *id > 0).ok_or(BAD_ID)?;
+        return Ok(Query { project, query: String::new(), limit: 1, id: Some(id) });
+    }
+    if !search { return Ok(Query { project, query: String::new(), limit: 0, id: None }); }
     let query = args.get("query").and_then(Value::as_str).map(str::trim).filter(|q| !q.is_empty()).ok_or(BAD_QUERY)?.to_owned();
     let limit = match args.get("limit") {
         None | Some(Value::Null) => DEFAULT_LIMIT,
@@ -56,13 +68,19 @@ fn parse(call: &Call, search: bool) -> Result<Query, &'static str> {
             _ => return Err(BAD_ARGS),
         },
     };
-    Ok(Query { project, query, limit })
+    Ok(Query { project, query, limit, id: None })
 }
 
 impl Aether {
     /// The Engram client the memory tools read through. Production sets the real one in `Backend::new`; without one the
     /// tools answer `unavailable` and nothing is opened.
-    pub fn set_memory_client(&self, client: Client) { *self.memory_client.lock().unwrap() = Some(client); }
+    pub fn set_memory_client(&self, client: Client) {
+        {
+            let mut clients = self.memory_client.lock().unwrap();
+            *clients = Some(client);
+            *self.memory_status.lock().unwrap() = Arc::new(std::sync::Mutex::new(status::Status::default()));
+        }
+    }
 
     pub(super) fn memory_tool(&self, call: &Call, budget: usize) -> ToolOutcome {
         self.state("investigando");
@@ -83,8 +101,12 @@ fn answer(client: &dyn MemoryClient, q: &Query, search: bool, budget: usize) -> 
     let mut v = envelope("available");
     v["project"] = json!(redact(&q.project));
     let (mut partial, mut cut) = (false, false);
-    if search {
-        let page = match client.search(&q.project, &q.query, q.limit) {
+    if search || q.id.is_some() {
+        let result = match q.id {
+            Some(id) => client.observation(&q.project, &id.to_string()),
+            None => client.search(&q.project, &q.query, q.limit),
+        };
+        let page = match result {
             Ok(page) => page,
             Err(f) => return (unavailable(f.message()), false, "memoria no disponible"),
         };
@@ -93,11 +115,16 @@ fn answer(client: &dyn MemoryClient, q: &Query, search: bool, budget: usize) -> 
         let mut rows = Vec::new();
         for o in page.items.iter().take(q.limit) {
             if o.project != q.project { omitted += 1; continue; }
+            if q.id.is_some_and(|id| o.id != id) { omitted += 1; continue; }
+            // Custom clients are untrusted too: an oversized full record is refused, never silently clipped.
+            if q.id.is_some() && [&o.title, &o.kind, &o.topic_key, &o.created_at, &o.content].iter().map(|s| s.len()).sum::<usize>() > OBSERVATION_BYTES {
+                return (unavailable(engram::Failure::TooLarge.message()), false, "memoria no disponible");
+            }
             let (title, a) = bounded(&o.title, FIELD_CHARS, false);
             let (kind, b) = bounded(&o.kind, FIELD_CHARS, false);
             let (topic, c) = bounded(&o.topic_key, FIELD_CHARS, false);
             let (at, d) = bounded(&o.created_at, FIELD_CHARS, false);
-            let (content, e) = bounded(&o.content, CONTENT_CHARS, true);
+            let (content, e) = bounded(&o.content, if q.id.is_some() { usize::MAX } else { CONTENT_CHARS }, true);
             cut |= a || b || c || d || e;
             rows.push(json!({"id": o.id, "title": title, "type": kind, "topic_key": topic, "created_at": at, "content": content}));
         }

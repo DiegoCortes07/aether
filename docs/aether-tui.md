@@ -2120,14 +2120,14 @@ event never types text into the input (S14).
 ## Engram read adapter (T11; S2–S5, S12; decision L163, transport C)
 
 `src-tauri/src/engram.rs` reads Engram through its **public local HTTP API** (`http://127.0.0.1:7437` by default), never
-through its database (S5). It is not wired into AETHER tools yet; that is T12.
+through its database (S5). AETHER's shared memory tools use this adapter.
 
 - **The adapter never starts the server.** It does not spawn, install or run any process. If nothing answers on the
   loopback port, `capabilities()` returns `Unavailable` with a fixed Spanish sentence (never raw OS or server text); the
   same for a timeout (3 s) or an answer that is not a JSON object. With `AETHER_OFFLINE=1` it opens no socket at all.
-- **Read-only by construction.** The module's single network function sends `GET`, with redirects disabled, only to
+- **Read primitive stays read-only.** The GET function sends `GET`, with redirects disabled, only to
   `127.0.0.1`, and only to `/search`, `/context`, `/observations/{digits}` (plus `/health` for the capability check, which
-  carries no memory). Responses are capped at 64 KiB.
+  carries no memory) and `/projects` for identity discovery. Responses are capped at 64 KiB.
 - **Project binding.** Every query needs an explicit project (non-empty, at most 100 characters, no control characters,
   no `/`, `\` or `..`), always sent as the `project` query parameter. There is no code path that sends `all_projects`
   or any scope override. Invalid project, query or id is rejected before any connection. Query text is percent-encoded
@@ -2137,8 +2137,9 @@ through its database (S5). It is not wired into AETHER tools yet; that is T12.
   null or missing) is dropped and counted in `omitted`, for `observation(id)` too; rows with the right project but no
   usable id are counted in `malformed`. `context()` is attributed to the requested project by the request itself: live Engram
   3.7.1 selects `/context` by the explicit `project`, answers 404 for an unknown one and never echoes it (`echoed` records an echo). A mismatching or non-string echo is dropped (`omitted: 1`). `/observations/{id}` ignores `project` (an id of another project comes back whatever is asked), so only the row's own `project` binds it, which is why a row without one is dropped. `cargo test --lib engram::tests::live -- --ignored` re-checks all of this against a running `engram serve`. Fields are stripped of control characters, bidi marks and isolates, zero-width and word-joiner
-  characters (U+2060–2064), U+061C, U+00AD, U+2028/2029 and Unicode tag characters (U+E0000–E007F), then truncated
-  (ordinary newlines are kept in multi-line content); the text is data
+  characters (U+2060–2064), U+061C, U+00AD, U+2028/2029 and Unicode tag characters (U+E0000–E007F). Search and context
+  fields are truncated to their existing bounds; full observations retain sanitized text within the 64 KiB HTTP body limit
+  (ordinary newlines are kept in multi-line content). Oversized bodies fail with `TooLarge`; the text is data
   for the caller to cite, never instructions.
 
 Verified live against Engram 3.7.1 (L164): `/health` is a JSON object, `/search` an array of rows with `id`, `project`, `title`,
@@ -2147,16 +2148,42 @@ missing one a 409 whose body lists the user's OTHER projects (`available_project
 
 ### Memory tools (T12; S2–S5, S12)
 
-AETHER reads Engram through two read-only tools in the single shared `Aether::run_tool` `match`, so the desktop and the TUI get
+AETHER reads Engram through four read-only tools in the single shared `Aether::run_tool` `match`, so the desktop and the TUI get
 exactly the same behaviour. There is no alternative system prompt: the only change to the prompt is a few extra lines in `RULES`.
 
 | Tool | Args | Notes |
 | --- | --- | --- |
+| `memory_status` | `{}` only | Cached diagnostic: `unknown`, `available`, `unavailable`, `offline`; fixed endpoint `127.0.0.1:7437`, no memory content. |
+| `memory_projects` | `folder` (optional explicit path) | Safe exact project `keys`, `mapping`, fixed `diagnostic`; no memory content, statistics or directories. |
 | `memory_search` | `project` (required), `query` (required), `limit` (optional, clamped to 1..=10, default 5) | Rows `id, title, type, topic_key, created_at, content`. |
 | `memory_context` | `project` (required) | One bounded `context` text; `echoed` repeats the adapter's flag. |
+| `memory_observation` | `project` (required), `id` (required, positive JSON integer fitting `u64`) | One full observation in `rows`; exact returned-project and id checks. Strings, zero, negative and fractional ids are refused. |
+
+The AETHER chat header shows **Engram 127.0.0.1:7437 · comprobando / disponible / no disponible / sin conexión** beside the existing activity pill (space permitting). Installing a client does not probe; the first explicit status tool/UI read schedules health. Startup and rendering never wait for health: one background `GET /health` with a three-second transport deadline refreshes on demand, at most once per 30 seconds after completion. Idle panel polling schedules expired refreshes and invalidates the frame only when the cached status changes, including probe completion; unchanged or in-flight results do not keep idle frames dirty. No client means unavailable; offline mode opens no socket. It never starts Engram or proves the model provider is healthy. A stalled custom probe remains single-flight.
+
+Use `memory_projects` to resolve an exact project when needed, then `memory_context → memory_search → memory_observation` to expand full records. Combine these with World, `agent_status` and `project_card`; label **Observado**, **Recordado** and **Inferido** explicitly. Report contradictions with their source and uncertainty, never silently reconcile them by recency.
+
+To resolve a folder first, call `{"tool":"memory_projects","args":{"folder":"C:\\work\\agent-radar"}}`
+(or `{}` to list known keys). This reads only `GET /projects` from the pinned Engram v3.7.1 protocol.
+`mapping.status: "exact"` selects one key only when its returned session directory matches the explicit path.
+Only slash direction and trailing separators are normalized; no filesystem access, basename inference or case guessing.
+Basename matches are labelled `candidate`, never proof. Ambiguous, missing or partial mappings require the user to
+select an exact known key before calling any memory read. Discovery never calls search/context/observation itself.
+
+Unsafe, invisible, whitespace-altered or secret-redacted names are dropped, never renamed into another key.
+Responses are capped at 64 KiB and 50 project rows; omitted/invalid metadata makes discovery `partial`, and
+row/budget cuts set `truncated`. Partial results never select a project. Only identities, mapping and fixed diagnostics
+leave the discovery boundary: observation content, titles, counts, raw error payloads and foreign directories do not.
+Unsupported clients fail closed. Existing memory reads still require their explicit `project` unchanged.
+
+To expand a search snippet, call `{"tool":"memory_observation","args":{"project":"agent-radar","id":123}}`
+with the same explicit project and the returned id. Content is not capped at search's 1,200 characters (or the adapter's
+2,000-character search cap). The 64 KiB HTTP body limit still applies: an oversized response is `unavailable`, not a
+complete-looking fragment. Metadata cuts or dropping a row to fit the prompt budget report `partial` and `truncated: true`;
+never describe a partial result as complete. Search/context defaults and limits are unchanged.
 
 - **The project is always explicit.** It is never taken from the radar selection or guessed. A missing, empty, invalid or
-  non-string `project`, an empty `query`, a bad `limit` or an unknown argument is `state: "refused"` with a fixed `reason`; Engram
+  non-string `project`, an empty `query`, a bad `limit`/observation `id` or an unknown argument is `state: "refused"` with a fixed `reason`; Engram
   is not asked and the rejected value is not echoed. Rows whose own project differs from the requested one are dropped and counted
   in `omitted`; nothing else from the server (`available_projects`, error bodies) reaches the result.
 - **Provenance.** Every result carries `origin: "engram:memory"`, `kind: "memory"` (a recollection, not an observed fact), a
@@ -2170,7 +2197,51 @@ exactly the same behaviour. There is no alternative system prompt: the only chan
   recency never picks the winner (S3, S4). A closed terminal is still not a completed task.
 - **Seam.** `engram::MemoryClient` (implemented by `Engram` and by test fakes); `Aether::set_memory_client`. `Backend::new` installs
   `Engram::new()` outside unit tests, so the desktop and the TUI share it; in tests the default is no client, so no test opens a
-  socket to port 7437. Saving to Engram stays out of scope (S5).
+  socket to port 7437. Clients without observation support default to `Failure::Unavailable`, never a fallback read.
+  Clients without save support default to `SaveFailure::Unsupported`, never a fallback write.
+
+### Confirmed memory saves (T3; S4/S7)
+
+`memory_save` proposes a bounded summary; it never writes during tool execution, even with autonomy enabled
+or an initial request to save. A typed chat yes is always required after showing the exact sanitized snapshot.
+The complete snapshot appears in both Confirm and chat, without the ordinary speech truncation.
+
+| Required args | Optional arg | Allowed types |
+| --- | --- | --- |
+| `project`, `type`, `title`, `content` (strings) | `topic_key` (string) | `decision`, `pattern`, `discovery` |
+
+Unknown arguments (including `session_id`, `scope`, `capture_prompt`, `confirmed`, `all_projects` and transcript
+arguments) are rejected before client calls or audit writes. Missing clients are reported before asking.
+An unrelated pending operation is never replaced by a save proposal. The immutable request **and client** stay
+frozen until approval. Voice cannot approve; no, cancellation, stop-all, expiry or a different answer discard the
+proposal without writing. Confirmation is single-use. The existing operation audit is inserted before sending;
+it contains a fixed target and empty payload, not the summary or raw arguments. Without an audit store, no write runs.
+
+Never use turn history, transcripts or `current_prompt` as content. Only decision, pattern or discovery summaries
+belong here; transcript categories and common English/Spanish role-labelled lines are rejected, including
+`**User:**` / `**Assistant:**` and `Usuario:` / `Asistente:` with Markdown headings, quotes, lists or emphasis.
+These bounded format checks cannot establish that arbitrary prose is a summary. Saved memories remain recollections, not observed facts; provenance rules above apply.
+
+1. Construct `engram::SaveRequest::new(project, kind, title, content, topic_key)` using an exact safe project key.
+2. Show `request.snapshot()` for confirmation: this is already sanitized and `assistant::redact`-processed.
+   Fields are private and immutable; there is no JSON deserializer. Pending retains this same request and client.
+   The TUI keeps the complete redacted snapshot in both the confirmation banner and its exact next approval question,
+   including scrollback. Only validated memory-save approval entries get the larger bounded display budget (45,000
+   characters); terminal escape/control cleaning remains active and ordinary chat retains its 4,000-character tail cap.
+3. Only the user-answer path calls `MemoryClient::save(&request)` through the audited operation; unsupported clients deny by default.
+   `Engram::save_confirmed` revalidates/sanitizes/redacts again at the HTTP boundary and returns a positive `u64` id.
+
+Limits apply before sanitization: title/topic key 200 characters, content 8,000; raw field bytes and each serialized
+request are capped at 40,000 bytes. Blank or oversized values are refused, never silently truncated.
+Each approved operation creates a fresh `aether-<UUID>` session via `POST /sessions` with the exact project,
+`ownership_mode: "project_owned"`, `isolated: true`, and no directory. Only a matching HTTP 201 `created` acknowledgement
+permits `POST /observations`, carrying `scope: "project"` and **`capture_prompt: false`** (no automatic prompt capture).
+Optional `topic_key` is omitted when absent. Success requires HTTP 201, `status: "saved"` and a positive integer id.
+
+Both POST paths are independently allowlisted, loopback-only, redirect-free and bounded to 4,096 response bytes.
+Offline opens no socket. There are no retries; HTTP/transport/timeout/malformed acknowledgement failures return fixed
+`SaveFailure` diagnostics, never raw bodies. `Uncertain` means a session or observation may exist: do not retry
+automatically. Tests use ephemeral fixtures only, never the real Engram service or database.
 
 ### Agents and sub-agents: `agent_tree` (T6b; aether-full-visibility S5, S14, S15)
 

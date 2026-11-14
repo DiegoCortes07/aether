@@ -1,8 +1,10 @@
-//! Read-only, project-bound adapter over Engram's LOCAL HTTP API (transport C, decision L163).
+//! Project-bound adapter over Engram's LOCAL HTTP API (transport C, decision L163).
 //!
 //! Safety by construction:
-//! - The only HTTP verb used is GET, only against `127.0.0.1`, only on the allow-listed paths below.
+//! - Reads use GET against `127.0.0.1` on the allow-listed paths below.
+//! - Explicit-save transport is isolated in `save`; it has no automatic caller or exposed tool.
 //! - Every memory query needs an explicit, validated `project`, always sent as the `project` query parameter.
+//!   `/projects` is a metadata-only exception for exact key discovery; it never returns memory content.
 //!   There is no way to ask for another scope (no `all_projects`, no `scope`, no `--all`).
 //! - Whatever the server answers is UNTRUSTED text: control, bidi, tag and other invisible characters are stripped, lengths
 //!   are bounded, a row whose own `project` is not a string equal to the requested one (missing and null included) is
@@ -15,6 +17,12 @@
 //!
 //! AETHER reaches it only through `MemoryClient` (`aether/memory.rs`); the rest of the adapter is not used yet, hence the module-wide `dead_code` allowance.
 #![allow(dead_code)]
+
+mod save;
+pub use save::{SaveFailure, SaveRequest};
+mod projects;
+pub use projects::{ProjectIdentity, Projects, MAX_PROJECTS};
+pub(crate) use projects::safe_key;
 
 use serde_json::Value;
 use std::io::Read;
@@ -167,17 +175,24 @@ impl Engram {
     /// One observation by numeric id, still bound to `project`.
     pub fn observation(&self, project: &str, id: &str) -> Result<Page, Failure> {
         let project = validate_project(project)?;
-        if id.is_empty() || id.len() > 18 || !id.bytes().all(|b| b.is_ascii_digit()) {
+        let numeric_id = id.parse::<u64>().ok().filter(|n| *n > 0);
+        if numeric_id.is_none() || !id.bytes().all(|b| b.is_ascii_digit()) {
             return Err(Failure::InvalidId);
         }
         let v = self.get(&format!("/observations/{id}"), &[("project", &project)])?;
         if !v.is_object() {
             return Err(Failure::Malformed);
         }
-        Ok(bind(std::slice::from_ref(&v), &project, 1))
+        // The HTTP body is already bounded by MAX_BODY. Do not apply search's snippet cap to a full read.
+        let mut page = bind_with_content(std::slice::from_ref(&v), &project, 1, usize::MAX);
+        if page.items.first().is_some_and(|o| Some(o.id) != numeric_id) {
+            page.items.clear();
+            page.malformed += 1;
+        }
+        Ok(page)
     }
 
-    /// The single network primitive of the module: GET, no redirects, capped body, allow-listed path.
+    /// Read primitive: GET, no redirects, capped body, allow-listed path.
     fn get(&self, path: &str, params: &[(&str, &str)]) -> Result<Value, Failure> {
         if self.offline {
             return Err(Failure::Offline);
@@ -216,15 +231,32 @@ impl Engram {
     }
 }
 
-/// The two reads AETHER's memory tools need, so tests inject a fake and never open a socket.
+/// Project-bound memory for AETHER. Fakes inject data without opening a socket.
 pub trait MemoryClient: Send + Sync {
+    /// Diagnostic only. Unsupported clients never fall back to network or memory reads.
+    fn health(&self) -> Result<(), Failure> { Err(Failure::Unavailable) }
+    /// Writes are opt-in for implementations; callers must obtain confirmation first.
+    fn save(&self, _request: &SaveRequest) -> Result<u64, SaveFailure> { Err(SaveFailure::Unsupported) }
+    /// Discovery never falls back to a memory read on clients without support.
+    fn projects(&self) -> Result<Projects, Failure> { Err(Failure::Unavailable) }
     fn search(&self, project: &str, query: &str, limit: usize) -> Result<Page, Failure>;
     fn context(&self, project: &str) -> Result<Context, Failure>;
+    /// Unsupported clients fail closed; no fallback search or implicit network access.
+    fn observation(&self, _project: &str, _id: &str) -> Result<Page, Failure> { Err(Failure::Unavailable) }
 }
 
 impl MemoryClient for Engram {
+    fn health(&self) -> Result<(), Failure> {
+        match self.get("/health", &[])? {
+            Value::Object(_) => Ok(()),
+            _ => Err(Failure::Malformed),
+        }
+    }
+    fn save(&self, request: &SaveRequest) -> Result<u64, SaveFailure> { self.save_confirmed(request) }
+    fn projects(&self) -> Result<Projects, Failure> { Engram::projects(self) }
     fn search(&self, project: &str, query: &str, limit: usize) -> Result<Page, Failure> { Engram::search(self, project, query, limit) }
     fn context(&self, project: &str) -> Result<Context, Failure> { Engram::context(self, project) }
+    fn observation(&self, project: &str, id: &str) -> Result<Page, Failure> { Engram::observation(self, project, id) }
 }
 
 impl Default for Engram {
@@ -242,7 +274,7 @@ fn loopback(base: &str) -> bool {
 fn path_allowed(path: &str) -> bool {
     match path {
         // `/health` carries no memory content; it only tells whether a server is there.
-        "/health" | "/search" | "/context" => true,
+        "/health" | "/search" | "/context" | "/projects" => true,
         _ => path.strip_prefix("/observations/").is_some_and(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit())),
     }
 }
@@ -297,6 +329,10 @@ fn row_id(row: &Value) -> Option<u64> {
 
 /// Project binding: a row whose own `project` is not a string equal to the requested one (including a missing or null one) is dropped and counted.
 fn bind(rows: &[Value], project: &str, limit: usize) -> Page {
+    bind_with_content(rows, project, limit, MAX_CONTENT)
+}
+
+fn bind_with_content(rows: &[Value], project: &str, limit: usize, content_chars: usize) -> Page {
     let mut page = Page::default();
     for row in rows {
         if row.get("project").and_then(Value::as_str) != Some(project) {
@@ -310,14 +346,15 @@ fn bind(rows: &[Value], project: &str, limit: usize) -> Page {
         if page.items.len() >= limit {
             continue;
         }
+        let field_limit = |max| if content_chars == usize::MAX { usize::MAX } else { max };
         page.items.push(Observation {
             id,
-            title: text(row, "title", MAX_FIELD),
-            kind: text(row, "type", 40),
+            title: text(row, "title", field_limit(MAX_FIELD)),
+            kind: text(row, "type", field_limit(40)),
             project: project.to_owned(),
-            topic_key: text(row, "topic_key", MAX_FIELD),
-            content: row.get("content").and_then(Value::as_str).map(|s| sanitize(s, MAX_CONTENT, true)).unwrap_or_default(),
-            created_at: text(row, "created_at", 40),
+            topic_key: text(row, "topic_key", field_limit(MAX_FIELD)),
+            content: row.get("content").and_then(Value::as_str).map(|s| sanitize(s, content_chars, true)).unwrap_or_default(),
+            created_at: text(row, "created_at", field_limit(40)),
         });
     }
     page

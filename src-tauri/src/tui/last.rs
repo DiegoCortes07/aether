@@ -71,7 +71,12 @@ pub(super) fn find(events: &[AgentEvent], session: &str) -> Option<Last> {
 /// Escape sequences dropped (CSI `ESC [ … final`, string sequences `ESC ] … BEL|ESC \` and the like, other `ESC` pairs), then
 /// every control character except `\n` dropped (a tab becomes a space), at most `MAX_CHARS` characters kept (the end).
 pub(super) fn sanitize(text: &str) -> String {
-    let mut out = String::with_capacity(text.len().min(MAX_CHARS * 4));
+    sanitize_bounded(text, MAX_CHARS)
+}
+
+/// Same terminal cleaning, with an explicit bound for validated memory-save approval entries only.
+pub(super) fn sanitize_bounded(text: &str, max_chars: usize) -> String {
+    let mut out = String::with_capacity(text.len().min(max_chars * 4));
     let mut chars = text.chars().peekable();
     while let Some(c) = chars.next() {
         match c {
@@ -103,7 +108,7 @@ pub(super) fn sanitize(text: &str) -> String {
         }
     }
     let total = out.chars().count();
-    let kept = if total > MAX_CHARS { out.chars().skip(total - MAX_CHARS).collect() } else { out };
+    let kept = if total > max_chars { out.chars().skip(total - max_chars).collect() } else { out };
     kept.trim().to_owned()
 }
 

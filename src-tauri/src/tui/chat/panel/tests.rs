@@ -346,6 +346,77 @@ impl Provider for Canned {
     }
 }
 
+struct HealthGate {
+    available: AtomicBool,
+    calls: std::sync::atomic::AtomicUsize,
+    entered: Sender<()>,
+    release: Mutex<Receiver<()>>,
+}
+impl crate::engram::MemoryClient for HealthGate {
+    fn health(&self) -> Result<(), crate::engram::Failure> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        self.entered.send(()).unwrap();
+        self.release.lock().unwrap().recv_timeout(Duration::from_secs(2)).unwrap();
+        if self.available.load(Ordering::SeqCst) { Ok(()) } else { Err(crate::engram::Failure::Unavailable) }
+    }
+    fn search(&self, _: &str, _: &str, _: usize) -> Result<crate::engram::Page, crate::engram::Failure> {
+        panic!("status must not retrieve memories")
+    }
+    fn context(&self, _: &str) -> Result<crate::engram::Context, crate::engram::Failure> {
+        panic!("status must not retrieve memories")
+    }
+}
+
+#[test]
+fn idle_memory_health_completion_and_expiry_invalidate_panel_once() {
+    let dir = Dir(std::env::temp_dir().join(format!("agent-radar-health-{}", uuid::Uuid::new_v4())));
+    std::fs::create_dir_all(&dir.0).unwrap();
+    let db = dir.0.join(crate::persistence::DB_FILE);
+    drop(Memory::open(&db).unwrap());
+    let chat = open_chat(&db);
+    let aether = chat.backend.aether.clone();
+    let (entered, ready) = channel();
+    let (release, wait) = channel();
+    let fake = Arc::new(HealthGate { available: AtomicBool::new(true), calls: std::sync::atomic::AtomicUsize::new(0), entered, release: Mutex::new(wait) });
+    aether.set_memory_client(fake.clone());
+    let mut panel = Panel::open(chat);
+    assert_eq!(aether.memory_status(), "unknown");
+    ready.recv_timeout(Duration::from_secs(1)).unwrap();
+    panel.poll(); // establish the first displayed snapshot
+    let (terminal, _) = drawn(200, 60, &panel);
+    let frame: String = terminal.backend().buffer().content.iter().map(|cell| cell.symbol()).collect();
+    assert!(frame.contains("comprobando"));
+    assert!(!panel.poll(), "an unchanged in-flight status must not dirty idle frames");
+    release.send(()).unwrap();
+    aether.finish_memory_probe();
+    assert!(panel.poll(), "health completion must invalidate an otherwise idle panel");
+    let (terminal, _) = drawn(200, 60, &panel);
+    let frame: String = terminal.backend().buffer().content.iter().map(|cell| cell.symbol()).collect();
+    assert!(frame.contains("disponible"));
+    assert!(!panel.poll());
+    fake.available.store(false, Ordering::SeqCst);
+    aether.expire_memory_status();
+    assert!(!panel.poll(), "TTL schedules refresh without changing the cached label");
+    ready.recv_timeout(Duration::from_secs(1)).unwrap();
+    for _ in 0..10 { assert!(!panel.poll()); }
+    assert_eq!(fake.calls.load(Ordering::SeqCst), 2, "expired polling must stay single-flight");
+    release.send(()).unwrap();
+    aether.finish_memory_probe();
+    assert!(panel.poll(), "a TTL refresh result must invalidate idle frames too");
+    assert!(panel.memory_status_label().ends_with("no disponible"));
+    assert!(!panel.poll());
+    aether.expire_memory_status();
+    assert!(!panel.poll());
+    ready.recv_timeout(Duration::from_secs(1)).unwrap();
+    release.send(()).unwrap();
+    aether.finish_memory_probe();
+    assert!(!panel.poll(), "same health result must not force a redraw");
+    assert_eq!(fake.calls.load(Ordering::SeqCst), 3);
+    assert_eq!(panel.state_word(), "reposo");
+    assert!(panel.note().is_none());
+    assert_eq!(panel.log().entries().count(), 0);
+}
+
 struct Dir(std::path::PathBuf);
 impl Drop for Dir {
     fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); }
