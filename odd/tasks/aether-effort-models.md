@@ -1,0 +1,23 @@
+# AETHER `/model` full catalogue and `/effort`
+Complete the model lists of every provider, record which models have which reasoning efforts, and add the `/effort` command.
+Branch `feat/aether-effort-models` from `feat/aether-integrated` (6121914), worktree `.tmp/aether-effort`. Prior work: odd/tasks/aether-full-visibility.md (T3, T9), odd/tasks/aether-tui.md.
+
+## Specs
+- S1 — "cuando le doy a /model, me aparecen los proveedores (todo okey), pero al ver los modelos de esos provedores, no me aparecen todos los modelos disponibles de ese proveedor."
+- S2 — "quisiera que existiera un comando llamado /effort, para poder cambiar el esfuerzo de pensamiento de ese modelo."
+- S3 — "Necesito que funcione para openai, anthropic, antigravity, deepseek."
+- S4 — "necesito que te asegures de poder utilizar TODOS LOS MODELOS DE TODOS LOS PROVEEDORES, CAPTANDO CUALES DE ellos tienen EFFORTS distintos."
+- S5 — "Trabaja en un worktree aparte, y cuando termines, realiza el commit."
+
+## Tasks
+- T1 | S1,S3,S4 | Catalogue: every model per provider with its effort levels and default (captured from `codex debug models`, `agy models`, Anthropic and DeepSeek docs); AGY efforts derived from its `-low/-medium/-high/-xhigh` ids; helpers `efforts_for`, `default_effort`, `find_effort`, `with_effort` | bounded worker (context backstop) | status: done (RED: 51 compile errors; GREEN: models 20 passed, assistant:: 227 passed) | commit: see git log `feat(models)`
+- T2 | S2,S3 | Persistence and turn freeze: `efforts` map in the engine row (audited, validated per model), `Engine::set_effort`/`clear_effort`/`engine_effort`, snapshot applies it from the next turn | inline | status: pending | commit: —
+- T3 | S3,S4 | Providers apply the effort: Codex `-c model_reasoning_effort`, Claude `--effort`, DeepSeek `reasoning_effort` + `thinking`, AGY through the model id | inline | status: pending | commit: —
+- T4 | S1,S2 | TUI: `/effort` command (suggestions, picker or `/effort <level>`), header label, effort levels in the model rows, scroll indicator when the model list is longer than the window | inline | status: pending | commit: —
+- T5 | S1-S5 | Docs (`docs/aether-providers.md`, `docs/aether-tui.md`), full Cargo and Node checks, commit | parent | status: pending | commit: —
+
+## Log
+- L1: Original request (verbatim): "quiero arreglar la sección del chat de aether, ahora mismo cuando le doy a /model, me aparecen los proveedores (todo okey), pero al ver los modelos de esos provedores, no me aparecen todos los modelos disponibles de ese proveedor. ademas, quisiera que existiera un comando llamado /effort, para poder cambiar el esfuerzo de pensamiento de ese modelo. Necesito que funcione para openai, anthropic, antigravity, deepseek. necesito que te asegures de poder utilizar TODOS LOS MODELOS DE TODOS LOS PROVEEDORES, CAPTANDO CUALES DE ellos tienen EFFORTS distintos. Trabaja en un worktree aparte,  y cuando termines, realiza el commit."
+- L2: Exploration evidence. The `/model` step 2 lists `models::models_for(engine)` with no filter (`tui/provider.rs:131-151`); the table is static (`assistant/models.rs`). Real catalogues checked 2026-11-14: `agy models` = the 18 listed (complete); `codex debug models` (0.169.0) = the 8 `list` models listed plus hidden `gpt-reserve` and `codex-auto-review`; Anthropic docs: current ids `claude-fable-5-2`, `claude-opus-5-5`, `claude-sonnet-5-5`, `claude-haiku-5-5` (the table still has `claude-fable-5-1` and lacks `-5-2`); DeepSeek docs: `deepseek-flash` and `deepseek-v4-pro`. The model step has no scroll indicator, so a window shorter than the list hides rows silently. The desktop chat has no `/model`; scope is the TUI chat.
+- L3: Effort facts. Codex: `supported_reasoning_levels` per model from `codex debug models` (low..max, and `ultra` on gpt-6.1-sol, gpt-6-astra, gpt-6.1-terra, gpt-6-sol, gpt-5.6-sol, gpt-5.6-terra; defaults low or medium). Claude CLI 2.1.325: `--effort <level>` takes low, medium, high, xhigh, max; Anthropic docs: `xhigh` is not supported by Opus 4.6, Sonnet 4.6 and Mythos Preview, default `high` except `medium` on Opus 5.5 and Haiku 5.5. DeepSeek: `reasoning_effort` low|high|max (xhigh→high, ultra→max), only with `thinking` enabled; AETHER sends `thinking: disabled` today, so the existing behaviour is effort `none`, kept as the default. AGY: effort is part of the model id.
+- L4: Design decision recorded by the parent (no product ambiguity left): the table stays static (opening the picker never spawns a CLI, aether-full-visibility S9); efforts live next to each model; AGY effort changes the stored model id; DeepSeek default stays non-thinking.
