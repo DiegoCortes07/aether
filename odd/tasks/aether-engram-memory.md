@@ -12,14 +12,14 @@ Implementation stays in `C:/Users/diego/agent-radar-worktrees/aether-engram-memo
 - S7: "Trabaja con ODD / test-first (RED → GREEN) usando mocks/stubs de MemoryClient o servidores HTTP locales efímeros en tests (que ningún test unitario abra sockets reales al puerto" "7437 por defecto)." "Verifica si engram HTTP está activo en 127.0.0.1:7437 solo para pruebas --ignored si aplica, sin modificar la base de datos real de Engram durante los tests."
 - S8: "Al terminar, ejecuta cargo test --lib (en el worktree) y cargo check --bins" "entrégame un resumen exacto de los commits en feat/aether-engram-memory, archivos modificados y" "resultados de las pruebas."
 
-- S9: "sip" — acceptance of the bounded watcher/helper continuation quoted in L22.
+- S9: "sip" — acceptance of the bounded watcher/helper continuation recorded in L22.
 
 ## Tasks
 - T1 [done] S1,S2,S7 — Full project-bound observation tool; route: bounded worker (context backstop), parent commit; commit: 7a5d27e.
 - T2 [done] S1,S3,S7 — Safe project discovery and exact key resolution; route: bounded worker (context backstop), parent commit; commit: bc399d9.
 - T3 [done] S1,S4,S7 — Redacted bounded saves through Pending/Confirm; route: bounded worker (context backstop), parent commit; commits: a713f1d,42658f4,82dfa6b.
 - T4 [done] S1,S5,S6,S7 — Nonblocking connection indicator and provenance guidance; route: bounded worker (context backstop), parent commit; commit: bc09baa.
-- T5 [in_progress] S1-S9 — Independent security verification, final library tests/binary checks and exact delivery ledger; route: verifier + parent; commit: pending.
+- T5 [blocked: awaiting authorization to execute prepared independent probes/differential] S1-S9 — Independent security verification, final library tests/binary checks and exact delivery ledger; route: verifier + parent; evidence commits: 50274e0 plus documentation ledger; final proof pending.
 
 ## Log
 ### L1 — Original request (verbatim)
@@ -143,10 +143,20 @@ T5 is not done: full suite has a failure; verifier ran135passed/1ignored but its
 ### L22 — Watcher/helper bounded continuation approval (verbatim)
 sip
 
-Accepted proposal (verbatim): ¿Autorizas una continuación acotada con un subagente —máximo una corrección— para resolver el fallo de Antigravity y reparar el script, seguida de un nuevo intento independiente y la suite completa?
+Accepted scope (contextual summary, not a verbatim quotation): one bounded worker correction for the Antigravity watcher failure and verifier helper, followed by a new independent verification attempt and the full suite.
 
 Scope: one worker correction pass for the narrow watcher-test failure and robust verifier-helper preparation, followed by one new independent attempt and full library/binary checks. Preserve all prior failures and exhausted cycles. Existing external scratch grant remains the only exception to worktree confinement. No principal checkout changes, dependencies, publishing or real Engram. Resumption: every previous child/job completed; HEAD eff2cb9 clean; about24.7GB free. Helper syntax/payload validation must precede the new verifier launch, avoiding nested JS-template heredocs.
 
 ### L23 — Authorized watcher/helper correction verified
 Worker mwfs3a4k-j-0exc consumed the single approved correction pass. Initial targeted watcher run10/10passed; injecting creation=start−1 deterministically reproduced events3vs8 (9passed/1failed). Fixed test fixture uses explicit creation/start boundary, production unchanged; added before/equal/after no-replay/live-append/privacy regression. GREEN11/11,exit0. Historical clock skew remains a hypothesis, not retrospectively proven. src-tauri/src/agy_watcher.rs diff38add/1delete, original assertions preserved.
 Ignored helper .tmp/engram-verify-helpers/prepare.cjs now accepts plain independently authored.rs snippet files, preflights paths and payload before append, preserves originals/hashes, rejects duplicate/outside/traversal/symlink input. node --check and disposable helper selfchecks passed. Logs .tmp/engram-verify-helpers/logs/{red,red-boundary,green,node-check,helper-selfcheck}.{stdout,stderr,exit}.log. Helper is preparation infrastructure, not independent proof; no nested JS-template heredoc remains. Next: commit test slice, prepare fresh external candidate/base with helper, then new verifier and fullsuite. T5 still incomplete.
+
+### L24 — Fourth verifier execution; plain-snippet authoring failure
+Test-only watcher correction committed50274e0 (52add/2delete including tracking). Fresh outside-workspace run-nOdrJ6aK prepared with candidate50274e0/basee5e1148 and the validated file-based helper; nested manifests and24.5GB capacity checked before launch.
+Verifier mwfsghtb-k-s6p2 executed146passed/1ignored,all exits0: engram31/1ignored,memory46,chat25,panel33,watcher11. Its single multi-snippet shell authoring command truncated a literal heredoc at line118; Bash exit0 but incomplete save-candidate.rs was correctly treated as preparation failure. Helper dryrun/apply never ran; custom probes0,differential0. No retry or original-source edit; no product defect reproduced. Logs external run/logs/focused-* and independent-preparation-failure.txt. Complete common/chat draft snippets preserved; truncated original retained.
+Parent preserved the verifier's COMPLETE standalone save probe from its handoff directly as external run/snippets/save-candidate-complete.rs using file-write tooling, with no shell heredoc, injection, compilation or probe execution. This is an unexecuted prepared payload, not a new verification attempt or passing proof.
+Parent job-7 runs the already-authorized final cargo test --lib and cargo check --bins, jobs3/threads3/direct externaltemp, preserving results in .tmp/em-final-fixed/*.log. T5 remains incomplete while those checks run and the differential is unexecuted. No extra writer correction or verifier retry is inferred.
+
+### L25 — Final Cargo checks pass; bounded stop for missing independent comparison
+Job-7 exit0: cargo test --lib2581passed/0failed/10ignored,127.62seconds; cargo check --bins exit0. Parent read both exit files and actual totals from .tmp/em-final-fixed/. Five independent focused exit files/totals also confirmed146passed/1ignored,all0. No source changed after50274e0; final documentation records exactly25 changed paths againste5e1148. Prior failures remain historical evidence.
+T5 is blocked only on explicit authorization to execute the complete independent probe payloads and baseline/candidate differential; neither was executed by the failed preparation. Fullsuite/bins are no longer blockers. No new application correction or test retry is inferred. Watcher production remains unchanged; latest tested code candidate50274e0, productionbehaviorbc09baa. No active child/background job, no principalcheckout mutation, push orPR. User 'sip' inL22 is verbatim; its accepted scope is explicitly labeled contextual summary rather than an invented verbatim proposal.

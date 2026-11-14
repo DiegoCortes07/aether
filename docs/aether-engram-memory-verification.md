@@ -1,7 +1,7 @@
 # AETHER Engram memory: implementation and verification ledger
 
 Implementation is committed on `feat/aether-engram-memory`, based on user-approved `e5e1148`.
-**Not delivery-ready:** the latest full library suite has one failure in the Antigravity watcher test, and the independent verifier's additional probes/differential remain unexecuted after its helper preparation failed. No push or pull request was made.
+**Full suite and binary check pass.** The independent verifier's additional probes/differential remain unexecuted after snippet preparation failed, so the feature is not yet marked delivery-ready. No push or pull request was made.
 
 ## Worktree, authorization and commits
 
@@ -18,8 +18,10 @@ The human explicitly authorized disposable verification copies and tests only un
 | `82dfa6b` | Complete TUI approval display and Markdown/Spanish transcript rejection |
 | `bc09baa` | Lazy nonblocking health probe, cached status, idle redraw and provenance guidance |
 | `91ff84a` | First complete verification ledger and scratch-authorization blocker |
+| `eff2cb9` | External verification evidence and remaining blockers |
+| `50274e0` | Deterministic watcher-test birth-time boundary and preservation regression |
 
-The latest documentation-only evidence commit is reported separately in the conversation. Source code remains identical to `bc09baad5093d78b1f08428a303f3997bd8d5019`; no code or test assertion was changed during these final verification attempts.
+The latest documentation-only evidence commit is reported separately in the conversation. Production behavior remains as in `bc09baad5093d78b1f08428a303f3997bd8d5019`. Tested candidate `50274e0ee864c356ffabc9bc6169efc63ee1e328` additionally stabilizes a watcher test fixture and adds boundary coverage; production watcher filtering and original assertions are unchanged.
 
 ## Final commands actually executed
 
@@ -31,6 +33,8 @@ All parent runs used the worktree's `src-tauri`, jobs3 and `RUST_TEST_THREADS=3`
 | job-4 / same source | `cargo check --bins` | `0` | Passed; compiler warnings emitted |
 | job-5 / authorized external `run-N0phIsBz/temp/parent-suite` | `cargo test --lib` | `101` | 2579 passed, 1 failed, 10 ignored; 129.09s |
 | job-6 / authorized external root directly | `cargo test --lib` | `101` | 2579 passed, 1 failed, 10 ignored; 122.71s |
+| job-7 / authorized external root, corrected fixture | `cargo test --lib` | `0` | **2581 passed, 0 failed, 10 ignored; 127.62s** |
+| job-7 / same candidate | `cargo check --bins` | `0` | **Passed**; compiler warnings remain |
 
 Exact stdout, stderr and exits are retained in:
 
@@ -38,14 +42,16 @@ Exact stdout, stderr and exits are retained in:
 - `.tmp/em-final/cargo-check-bins.{stdout,stderr,exit}.log`
 - `.tmp/em-final-external/cargo-test-lib.{stdout,stderr,exit}.log`
 - `.tmp/em-final-short/cargo-test-lib.{stdout,stderr,exit}.log`
+- `.tmp/em-final-fixed/cargo-test-lib.{stdout,stderr,exit}.log`
+- `.tmp/em-final-fixed/cargo-check-bins.{stdout,stderr,exit}.log`
 
-### Current failure
+### Resolved watcher fixture failure
 
 `agy_watcher::tests::agy_watcher_sink_no_replay_discovery_partial_privacy_errors`
 
-At `src-tauri/src/agy_watcher.rs:603`, the sink held **3 events**, but the test expected **8**. This file has no diff against `e5e1148`. The test passed in earlier full runs, but that does not establish a cause or rule out an interaction.
+Before the authorized correction, `src-tauri/src/agy_watcher.rs:603` held **3 events**, but the test expected **8**. At that point this file had no feature diff against `e5e1148`; the earlier varying full-run outcomes alone did not establish the cause.
 
-Read-only exploration found that the expected additional five events come from a newly discovered transcript. Discovery classifies a new file as live only if its filesystem creation time is at least the watcher's start time; otherwise it seeds existing bytes without replaying them. Creation-time precision/availability is a hypothesis, not a reproduced cause. No watcher fix, test weakening or blind rerun was performed after this failure.
+Discovery treats a newly found transcript as live only when its creation time is at least the watcher's start time. The authorized worker reproduced the exact 3-versus-8 failure by injecting creation=start−1 (9 passed/1 failed), then pinned the fixture's logical clock boundary explicitly. A new before/equal/after regression checks no replay, live appends exactly once, and privacy. All 11 watcher tests passed, followed by the full 2581-test passing run. Original assertions and production filtering were preserved; historical filesystem clock skew remains unproven. The single authorized correction pass was consumed.
 
 ### Earlier failures, preserved rather than erased
 
@@ -94,6 +100,14 @@ The verifier's subsequent single independent-probe preparation failed with an un
 
 The verifier did not issue a completed verification verdict. Missing custom probes/differential cannot be silently counted as passed.
 
+### Latest independent attempt after watcher correction
+
+Verifier `mwfsghtb-k-s6p2`, candidate `50274e0`, ran five suites in fresh authorized external scratch `run-nOdrJ6aK`: Engram 31 passed/1 ignored, memory 46 passed, chat 25 passed, panel 33 passed, watcher 11 passed. **146 passed, 1 ignored; every command exited 0.** These counts supersede rather than add to the earlier overlapping 135-test run.
+
+Raw logs are `<external root>/run-nOdrJ6aK/logs/focused-*.{stdout,stderr,exit}`. The generic `helpers/prepare.cjs` had already passed syntax and preparation selfchecks, but the verifier's multi-snippet shell command ended inside a heredoc before invoking that helper. Bash exit 0 did not establish success: the final `.rs` file was visibly incomplete. The verifier stopped without injection, custom probes or differential. Failure evidence is `logs/independent-preparation-failure.txt`.
+
+Complete independent drafts `snippets/chat-common.rs`, `aether-common.rs` and `chat-candidate-extra.rs` are preserved. The parent preserved the verifier's full save probe directly as `snippets/save-candidate-complete.rs`, without a shell heredoc, injection or execution. The truncated `save-candidate.rs` remains as failure evidence and must not be applied. Prepared files are not passing proof. A new execution requires explicit authorization; no automatic verifier retry occurred.
+
 ## Focused RED/GREEN evidence
 
 `odd/tasks/aether-engram-memory.md` records expected REDs, intermediate failures and explicitly authorized correction budgets. Relevant final focused results include:
@@ -121,6 +135,7 @@ src-tauri/src/aether/memory/save_tests.rs
 src-tauri/src/aether/memory/status.rs
 src-tauri/src/aether/memory/status_tests.rs
 src-tauri/src/aether/memory/tests.rs
+src-tauri/src/agy_watcher.rs
 src-tauri/src/engram.rs
 src-tauri/src/engram/projects.rs
 src-tauri/src/engram/projects_tests.rs
@@ -137,6 +152,6 @@ src-tauri/src/tui/last.rs
 
 ## Next decision
 
-The existing external path grant remains valid. Completion still needs a bounded continuation to resolve the watcher failure without weakening unrelated behavior and repair/run the verifier's missing independent probes/differential. No new application corrections or verifier retries were performed under the completed attempt.
+The external path grant remains valid. The watcher failure is resolved and both required final Cargo commands pass. Completion still needs explicit authorization to execute the prepared independent probes and baseline/candidate shared-behavior differential. No further application change or full-suite retry is needed for the current source; the missing comparison cannot be counted as passed.
 
 Risk: item 2 (project boundaries, redaction, write authorization), item 3 (shared confirmation/sanitization preservation), item 4 (health concurrency). This evidence ledger is not a delivery authorization.
