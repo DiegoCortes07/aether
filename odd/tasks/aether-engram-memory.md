@@ -15,9 +15,9 @@ All work stays in `C:/Users/diego/agent-radar-worktrees/aether-engram-memory`; n
 ## Tasks
 - T1 [done] S1,S2,S7 — Full project-bound observation tool; route: bounded worker (context backstop), parent commit; commit: 7a5d27e.
 - T2 [done] S1,S3,S7 — Safe project discovery and exact key resolution; route: bounded worker (context backstop), parent commit; commit: bc399d9.
-- T3 [done] S1,S4,S7 — Redacted bounded saves through Pending/Confirm; route: bounded worker (context backstop), parent commit; commits: a713f1d,42658f4.
-- T4 [in_progress: authorized bounded status correction] S1,S5,S6,S7 — Nonblocking connection indicator and provenance guidance; route: bounded worker (context backstop), parent commit; commit: pending.
-- T5 [pending] S1-S8 — Independent security verification, final library tests/binary checks and exact delivery ledger; route: verifier + parent; commit: pending.
+- T3 [done] S1,S4,S7 — Redacted bounded saves through Pending/Confirm; route: bounded worker (context backstop), parent commit; commits: a713f1d,42658f4,82dfa6b.
+- T4 [done] S1,S5,S6,S7 — Nonblocking connection indicator and provenance guidance; route: bounded worker (context backstop), parent commit; commit: pending.
+- T5 [in_progress] S1-S8 — Independent security verification, final library tests/binary checks and exact delivery ledger; route: verifier + parent; commit: pending.
 
 ## Log
 ### L1 — Original request (verbatim)
@@ -108,3 +108,6 @@ Accepted proposal: sequential worker execution to reproduce/correct save and sta
 
 ### L14 — Authorized SAVE correction complete
 Both verifier candidates reproduced RED: approval test1passed/1failed; Markdown/Spanish transcript0passed/1failed. One correction pass consumed. GREEN: approval2/2, save transport10/10, memory_save8/8, pure chat25/25; all exit0, totals overlap by filter. Logs .tmp/em-t3/{red-tui,red-transcript,green-tui,green-save,green-memory-save,green-chat}.{stdout,stderr,exit}.log. Exact validated approval gets larger bounded display; ordinary sanitizer budget preserved. Transcript rejection remains structural, not perfect semantic classification. T4 hunks untouched. Risk:item2,item3; isolated independent proof still T5.
+
+### L15 — Authorized STATUS correction complete
+One pass consumed. RED memory43pass/1fail, lazy0/1, idle0/1; a frame-test preparation error is retained separately in logs. GREEN status7/7, idle1/1, memory46/46, adapter31pass/1live ignored, chat25/25, panel-events1/1; all exit0. Logs .tmp/em-t4/{red-memory,red-lazy,red-idle,red-idle-frame,green-status,green-idle,green-memory,green-engram,green-chat,green-panel-events}.{stdout,stderr,exit}.log. Lazy client install; idle poll compares cached status and schedules single-flight refresh; stale completions stay in old cache. T4 diff354 changed lines before ledger. SAVE slice42658f4..82dfa6b187 lines including ledger. Risk:item2,item4. No children active; next isolated verifier preparation has621 tracked files/15.7MiB payload and~30GB free, no oversized copies or retry of old failed setup.

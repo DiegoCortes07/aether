@@ -152,6 +152,7 @@ pub struct Aether {
     conversation: std::sync::OnceLock<String>,
     /// Engram access; writes require a frozen client and typed Pending approval. None opens no socket.
     memory_client: Mutex<Option<memory::Client>>,
+    memory_status: Mutex<Arc<Mutex<memory::status::Status>>>,
     #[cfg(test)]
     transcript_roots: Mutex<Option<Vec<PathBuf>>>,
     #[cfg(test)]
@@ -192,6 +193,8 @@ Tools:
 {\"tool\":\"agent_status\",\"args\":{\"source\":\"claude|codex|pi|opencode|agy (opcional)\",\"sessionId\":\"opcional\",\"actorId\":\"opcional, subagentes de Claude\",\"limit\":20}}   (evidencia derivada y enmascarada del propio AETHER, no la máquina; cada fila es un puntero, no la página original)
 {\"tool\":\"last_failure\",\"args\":{\"source\":\"claude|codex|pi (opcional)\",\"sessionId\":\"opcional\",\"limit\":10}}   (los mismos filtros, solo fallos: salida distinta de 0 o error registrado)
 {\"tool\":\"verification_status\",\"args\":{\"sessionId\":\"opcional\",\"project\":\"opcional\",\"limit\":5}}   (recibos de verificación guardados, más recientes primero; no es la máquina)
+{\"tool\":\"memory_status\",\"args\":{}}   (diagnóstico cacheado de 127.0.0.1:7437; unknown/available/unavailable/offline, sin recuerdos; no prueba que el proveedor del modelo funcione)
+- Para recordar: memory_projects resuelve la clave exacta cuando haga falta; después memory_context → memory_search → memory_observation para expandir el registro completo. Combina con World, agent_status y project_card. Distingue explícitamente Observado (evidencia en vivo), Recordado (Engram) e Inferido (deducción). Reporta contradicciones con fuente e incertidumbre; nunca las reconcilies en silencio ni por recencia.
 {\"tool\":\"memory_projects\",\"args\":{\"folder\":\"ruta explícita opcional\"}}   (solo claves de proyecto; GET /projects, nunca recuerdos ni all_projects)
 - Descubre la clave exacta antes de leer recuerdos si solo conoces una carpeta. Solo mapping.status=exact prueba el directorio explícito; los candidatos por basename no son prueba. Si hay ambigüedad, respuesta partial o ninguna correspondencia, pide al usuario seleccionar una clave exacta conocida. Nunca elijas otro proyecto en silencio ni consultes memoria implícitamente.
 {\"tool\":\"memory_search\",\"args\":{\"project\":\"nombre exacto del proyecto en Engram\",\"query\":\"texto\",\"limit\":5}}   (recuerdos de Engram, solo lectura; no es la máquina)
@@ -318,7 +321,7 @@ impl Aether {
     }
 
     pub fn with(assistant: Arc<Assistant>, monitor: Arc<Monitor>, sink: EventSink, runner: Arc<dyn Runner>, task_wait: Duration) -> Arc<Self> {
-        Arc::new(Self { projects: Arc::new(projects::State::default()), feed_coverage: Mutex::new(None), assistant, monitor, sink, runner, task_wait, stop: Arc::new(AtomicBool::new(false)), epoch: Arc::new(AtomicU64::new(0)), creates: Mutex::new(vec![]), turn: Mutex::new(()), pending: Mutex::new(None), last_engine: Mutex::new(None), quota: Mutex::new(None), conversation: std::sync::OnceLock::new(), memory_client: Mutex::new(None), #[cfg(test)] transcript_roots: Mutex::new(None), #[cfg(test)] retained_get: Mutex::new(None) })
+        Arc::new(Self { projects: Arc::new(projects::State::default()), feed_coverage: Mutex::new(None), assistant, monitor, sink, runner, task_wait, stop: Arc::new(AtomicBool::new(false)), epoch: Arc::new(AtomicU64::new(0)), creates: Mutex::new(vec![]), turn: Mutex::new(()), pending: Mutex::new(None), last_engine: Mutex::new(None), quota: Mutex::new(None), conversation: std::sync::OnceLock::new(), memory_client: Mutex::new(None), memory_status: Mutex::new(Arc::new(Mutex::new(memory::status::Status::default()))), #[cfg(test)] transcript_roots: Mutex::new(None), #[cfg(test)] retained_get: Mutex::new(None) })
     }
 
     /// Provider for the quota section: bounded text with source, window and confidence.
@@ -823,6 +826,7 @@ impl Aether {
             "agent_status" | "last_failure" => self.agent_evidence(call, budget),
             "verification_status" => self.verification_status(call, budget),
             "memory_save" => self.memory_save_tool(call),
+            "memory_status" => self.memory_status_tool(call),
             "memory_projects" => self.memory_projects_tool(call, budget),
             "memory_search" | "memory_context" | "memory_observation" => self.memory_tool(call, budget),
             "message_agent" => self.act(RawProposal {

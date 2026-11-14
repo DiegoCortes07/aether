@@ -2,6 +2,17 @@ use super::*;
 use crate::persistence::AetherTurn;
 
 #[test]
+fn engram_diagnostic_is_visible_without_changing_idle_state() {
+    let panel = Panel::unavailable("sin backend");
+    let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, 32)).unwrap();
+    terminal.draw(|frame| render(frame, frame.area(), &panel)).unwrap();
+    let screen: String = terminal.backend().buffer().content.iter().map(|c| c.symbol()).collect();
+    assert!(screen.contains("Engram 127.0.0.1:7437 · no disponible"));
+    assert!(screen.contains("reposo"));
+    assert_eq!(panel.state_word(), "reposo");
+}
+
+#[test]
 fn memory_save_approval_preserves_exact_long_snapshot_in_both_entries_and_scroll() {
     let content = format!("APPROVED_HEAD {} token=private-save-secret APPROVED_TAIL", "summary ".repeat(850));
     let snapshot = crate::engram::SaveRequest::new("alpha", "decision", "Bounded summary", &content, None).unwrap().snapshot();

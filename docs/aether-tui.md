@@ -2004,10 +2004,15 @@ exactly the same behaviour. There is no alternative system prompt: the only chan
 
 | Tool | Args | Notes |
 | --- | --- | --- |
+| `memory_status` | `{}` only | Cached diagnostic: `unknown`, `available`, `unavailable`, `offline`; fixed endpoint `127.0.0.1:7437`, no memory content. |
 | `memory_projects` | `folder` (optional explicit path) | Safe exact project `keys`, `mapping`, fixed `diagnostic`; no memory content, statistics or directories. |
 | `memory_search` | `project` (required), `query` (required), `limit` (optional, clamped to 1..=10, default 5) | Rows `id, title, type, topic_key, created_at, content`. |
 | `memory_context` | `project` (required) | One bounded `context` text; `echoed` repeats the adapter's flag. |
 | `memory_observation` | `project` (required), `id` (required, positive JSON integer fitting `u64`) | One full observation in `rows`; exact returned-project and id checks. Strings, zero, negative and fractional ids are refused. |
+
+The AETHER chat header shows **Engram 127.0.0.1:7437 · comprobando / disponible / no disponible / sin conexión** beside the existing activity pill (space permitting). Installing a client does not probe; the first explicit status tool/UI read schedules health. Startup and rendering never wait for health: one background `GET /health` with a three-second transport deadline refreshes on demand, at most once per 30 seconds after completion. Idle panel polling schedules expired refreshes and invalidates the frame only when the cached status changes, including probe completion; unchanged or in-flight results do not keep idle frames dirty. No client means unavailable; offline mode opens no socket. It never starts Engram or proves the model provider is healthy. A stalled custom probe remains single-flight.
+
+Use `memory_projects` to resolve an exact project when needed, then `memory_context → memory_search → memory_observation` to expand full records. Combine these with World, `agent_status` and `project_card`; label **Observado**, **Recordado** and **Inferido** explicitly. Report contradictions with their source and uncertainty, never silently reconcile them by recency.
 
 To resolve a folder first, call `{"tool":"memory_projects","args":{"folder":"C:\\work\\agent-radar"}}`
 (or `{}` to list known keys). This reads only `GET /projects` from the pinned Engram v3.7.1 protocol.

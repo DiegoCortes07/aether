@@ -233,6 +233,8 @@ impl Engram {
 
 /// Project-bound memory for AETHER. Fakes inject data without opening a socket.
 pub trait MemoryClient: Send + Sync {
+    /// Diagnostic only. Unsupported clients never fall back to network or memory reads.
+    fn health(&self) -> Result<(), Failure> { Err(Failure::Unavailable) }
     /// Writes are opt-in for implementations; callers must obtain confirmation first.
     fn save(&self, _request: &SaveRequest) -> Result<u64, SaveFailure> { Err(SaveFailure::Unsupported) }
     /// Discovery never falls back to a memory read on clients without support.
@@ -244,6 +246,12 @@ pub trait MemoryClient: Send + Sync {
 }
 
 impl MemoryClient for Engram {
+    fn health(&self) -> Result<(), Failure> {
+        match self.get("/health", &[])? {
+            Value::Object(_) => Ok(()),
+            _ => Err(Failure::Malformed),
+        }
+    }
     fn save(&self, request: &SaveRequest) -> Result<u64, SaveFailure> { self.save_confirmed(request) }
     fn projects(&self) -> Result<Projects, Failure> { Engram::projects(self) }
     fn search(&self, project: &str, query: &str, limit: usize) -> Result<Page, Failure> { Engram::search(self, project, query, limit) }

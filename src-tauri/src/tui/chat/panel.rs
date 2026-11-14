@@ -105,6 +105,7 @@ pub(in crate::tui) struct Panel {
     events: Option<Receiver<AetherEvent>>,
     turn: Option<Turn>,
     state: &'static str,
+    memory_state: &'static str,
     note: Option<String>,
     /// A confirmation was shown and no message has answered it since.
     asking: bool,
@@ -125,7 +126,7 @@ impl Panel {
     /// them to the model as context, but they are not drawn again; only what is said from now on is.
     pub(in crate::tui) fn new(engine: Arc<dyn Engine>, events: Receiver<AetherEvent>) -> Self {
         let log = Log::default();
-        Self { log, engine: Some(engine), events: Some(events), turn: None, state: STATE_IDLE, note: None, asking: false, scroll: Cell::new(0), view: Cell::new(DEFAULT_VIEW), mark: 0, keys: None, _backend: None }
+        Self { log, engine: Some(engine), events: Some(events), turn: None, state: STATE_IDLE, memory_state: "unavailable", note: None, asking: false, scroll: Cell::new(0), view: Cell::new(DEFAULT_VIEW), mark: 0, keys: None, _backend: None }
     }
 
     /// `/provider <name>` (T10, S10, S11): saves the choice through the assistant (one audited, atomic write), reads it back, and
@@ -239,7 +240,7 @@ impl Panel {
     pub(in crate::tui) fn unavailable(reason: &str) -> Self {
         let mut log = Log::default();
         log.push(Entry::Notice(reason.to_owned()));
-        Self { log, engine: None, events: None, turn: None, state: STATE_IDLE, note: None, asking: false, scroll: Cell::new(0), view: Cell::new(DEFAULT_VIEW), mark: 0, keys: None, _backend: None }
+        Self { log, engine: None, events: None, turn: None, state: STATE_IDLE, memory_state: "unavailable", note: None, asking: false, scroll: Cell::new(0), view: Cell::new(DEFAULT_VIEW), mark: 0, keys: None, _backend: None }
     }
 
     /// For a session that has nothing to build the chat from.
@@ -265,6 +266,11 @@ impl Panel {
     }
 
     /// What AETHER is doing: its last announced state while a turn runs or a question waits, else `reposo`.
+    pub(in crate::tui) fn memory_status_label(&self) -> String {
+        self._backend.as_ref().map(|b| b.aether.memory_status_label())
+            .unwrap_or_else(|| "Engram 127.0.0.1:7437 · no disponible".into())
+    }
+
     pub(in crate::tui) fn state_word(&self) -> String {
         if self.busy() || self.asking { format!("{}…", self.state) } else { STATE_IDLE.to_owned() }
     }
@@ -370,7 +376,12 @@ impl Panel {
     /// is scrolled up keeps its rows still while the new ones arrive below it.
     pub(in crate::tui) fn poll(&mut self) -> bool {
         let (pushed, rows) = (self.log.pushed(), (self.scroll.get() > 0).then(|| chat_rows(&self.log, self.view.get().0)));
-        let changed = self.poll_events();
+        // A cheap cached read also schedules a single-flight refresh after TTL expiry.
+        // Only label transitions dirty the frame, never an in-flight or unchanged result.
+        let memory_state = self._backend.as_ref().map(|b| b.aether.memory_status()).unwrap_or("unavailable");
+        let memory_changed = memory_state != self.memory_state;
+        self.memory_state = memory_state;
+        let changed = self.poll_events() || memory_changed;
         if let Some(rows) = rows.filter(|_| self.log.pushed() > pushed) {
             let grown = chat_rows(&self.log, self.view.get().0).saturating_sub(rows);
             self.scroll.set(self.scroll.get() + grown);

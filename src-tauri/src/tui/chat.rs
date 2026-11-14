@@ -535,7 +535,7 @@ fn state_pill(panel: &Panel) -> Span<'static> {
     } else {
         ("○", theme::NEUTRAL)
     };
-    theme::pill(format!("{glyph} {}", panel.state_word()), accent)
+    theme::pill(format!("{glyph} {} · {}", panel.state_word(), panel.memory_status_label()), accent)
 }
 
 /// The scroll thumb in the margin column at the right of `body`: where the view is in the whole conversation. Nothing is

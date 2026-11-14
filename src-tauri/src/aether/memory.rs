@@ -7,6 +7,7 @@
 //! refusal and Engram is not asked. Rows whose own project differs from the requested one are dropped and counted.
 mod projects;
 mod save;
+pub(crate) mod status;
 
 use super::{Aether, AetherEvent, Call, ToolOutcome};
 use crate::assistant::redact;
@@ -73,7 +74,13 @@ fn parse(call: &Call, search: bool) -> Result<Query, &'static str> {
 impl Aether {
     /// The Engram client the memory tools read through. Production sets the real one in `Backend::new`; without one the
     /// tools answer `unavailable` and nothing is opened.
-    pub fn set_memory_client(&self, client: Client) { *self.memory_client.lock().unwrap() = Some(client); }
+    pub fn set_memory_client(&self, client: Client) {
+        {
+            let mut clients = self.memory_client.lock().unwrap();
+            *clients = Some(client);
+            *self.memory_status.lock().unwrap() = Arc::new(std::sync::Mutex::new(status::Status::default()));
+        }
+    }
 
     pub(super) fn memory_tool(&self, call: &Call, budget: usize) -> ToolOutcome {
         self.state("investigando");
