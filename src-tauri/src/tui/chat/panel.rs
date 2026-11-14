@@ -18,6 +18,7 @@ use crate::tui::commands;
 use crate::assistant::models;
 use super::{total_rows as chat_rows, Entry, Log};
 use crate::tui::keys::Scroll;
+use crate::tui::provider::Picker;
 use crate::tui::secret::Secret;
 use crate::deepseek_balance::{self, KeyStore};
 use crate::persistence::AuditEntry;
@@ -271,7 +272,8 @@ impl Panel {
     /// `/effort [level]` (T4, S2, S3): acts on the ACTIVE provider and its model (what `auto` resolves to). Without a level it says
     /// the model, its current effort, the default and the levels; `default` forgets the saved level; a level the model accepts is
     /// saved through the assistant (one audited, atomic write) and read back. An unknown level, one the model lacks, or more than one
-    /// word is refused with the valid ones before anything is written, and what was typed is never echoed. Never opens a modal.
+    /// word is refused with the valid ones before anything is written, and what was typed is never echoed. It only answers in the
+    /// note: the bare command opens the effort modal in the loop (`effort_picker`) and only falls back to this answer when there is none.
     fn effort_command(&self, arg: &str) -> String {
         let Some(backend) = self._backend.as_ref() else { return NO_MODEL_CHAT.to_owned() };
         let assistant = &backend.assistant;
@@ -333,6 +335,25 @@ impl Panel {
     /// The models the active provider accepts (the hint row of `/model `); empty without a chat. Cached like the label.
     pub(in crate::tui) fn model_choices(&self) -> Vec<&'static str> {
         self.view_cache.choices.clone()
+    }
+
+    /// The modal of a bare `/effort` (T6, S6): the levels of the ACTIVE engine's model (what `effort_command` acts on), with the table
+    /// default and the effort in use marked and the cursor on the one in use. `None` without a chat or for a model with no levels:
+    /// the command then answers in the note, as before. Reads only; nothing is written.
+    pub(in crate::tui) fn effort_picker(&self) -> Option<Picker> {
+        let assistant = &self._backend.as_ref()?.assistant;
+        let engine = assistant.engine_info().effective;
+        let model = assistant.engine_model(engine);
+        let model = models::canonical(engine, &model);
+        let name = models::display_name(engine, model).unwrap_or(model);
+        let levels = models::efforts_for(engine, model);
+        Picker::for_efforts(engine, format!("Esfuerzo · {engine} · {name}"), &levels, models::default_effort(engine, model), assistant.engine_effort(engine).as_deref())
+    }
+
+    /// Enter in the effort modal: the chosen level (or `default`) goes through the very path of the typed `/effort <level>`, so the
+    /// stored value, the audit row, the answer in the note and every refusal are the same.
+    pub(in crate::tui) fn apply_effort(&mut self, level: &str) {
+        self.run_command(&format!("effort {level}"));
     }
 
     /// The levels of the active model plus `default` (the hint row of `/effort `); empty without a chat or for a model with none.

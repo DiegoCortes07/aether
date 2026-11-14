@@ -1144,3 +1144,42 @@ fn effort_without_a_chat_changes_nothing_and_says_what_model_says() {
         assert_eq!(panel.note(), Some("Sin chat no hay modelo que cambiar."), "{line}");
     }
 }
+
+// ---------- the effort picker the panel builds for a bare `/effort` (T6, S6) ----------
+
+#[test]
+fn the_panel_builds_the_effort_picker_from_the_active_model_and_writes_nothing() {
+    let (_dir, db, mut panel) = claude_panel();
+    let before = efforts_stored(&db);
+    let mut picker = panel.effort_picker().expect("claude Sonnet has levels");
+    assert_eq!(picker.len(), 6, "five levels and default");
+    assert_eq!(picker.cursor_effort(), Some("high"), "the table default is the current effort");
+    panel.run_command("effort max");
+    picker = panel.effort_picker().unwrap();
+    assert_eq!(picker.cursor_effort(), Some("max"), "the saved effort");
+    let after = efforts_stored(&db);
+    let _ = panel.effort_picker();
+    assert_eq!(efforts_stored(&db), after, "building it writes nothing");
+    assert_ne!(after, before, "only the typed form wrote");
+}
+
+#[test]
+fn the_panel_builds_no_effort_picker_without_levels_or_without_a_chat() {
+    let (_dir, _db, mut panel) = real_panel();
+    panel.run_command("provider agy");
+    panel.run_command("model gemini-pro-orchestrator-g1-pro");
+    assert!(panel.effort_picker().is_none(), "a model without efforts");
+    let (_, _, bare) = fixture(vec![], false);
+    assert!(bare.effort_picker().is_none(), "no chat");
+}
+
+#[test]
+fn the_panel_applies_a_picked_level_through_the_text_form() {
+    let (_dir, db, mut panel) = claude_panel();
+    panel.apply_effort("xhigh");
+    assert_eq!(panel.note(), Some("Esfuerzo de claude: xhigh (desde el próximo turno)"));
+    assert_eq!(efforts_stored(&db).1.get("claude").map(String::as_str), Some("xhigh"));
+    panel.apply_effort("default");
+    assert_eq!(panel.note(), Some("Esfuerzo de claude: high (predeterminado, desde el próximo turno)"));
+    assert!(efforts_stored(&db).1.is_empty());
+}

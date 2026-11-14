@@ -506,3 +506,74 @@ fn a_narrow_modal_clips_the_border_and_keeps_the_geometry_of_the_rows() {
     assert_only_inside(&rows, area);
     assert!(border(&rows, area).contains('…') || border(&rows, area).contains("esfuerzos"), "{}", border(&rows, area));
 }
+
+// ---- T6 (S6): the effort modal, a third mode of the picker ------------------------------------------------------------
+
+fn efforts_picker(engine: &'static str, levels: &[&'static str], default: Option<&str>, current: Option<&str>) -> Picker {
+    Picker::for_efforts(engine, "Esfuerzo · claude · Claude Sonnet 5.5".to_owned(), levels, default, current).expect("levels")
+}
+
+const CLAUDE: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
+
+#[test]
+fn the_effort_rows_are_the_levels_then_default_with_the_marks_and_the_cursor_on_the_current_one() {
+    let p = efforts_picker("claude", &CLAUDE, Some("high"), Some("xhigh"));
+    let rows: Vec<String> = (0..p.len()).map(|i| text(&p, i)).collect();
+    assert_eq!(
+        rows,
+        ["  low", "  medium", "  high (predeterminado)", "❯ xhigh (actual)", "  max", "  default (vuelve al predeterminado del modelo)"]
+    );
+    assert_eq!(p.cursor_effort(), Some("xhigh"));
+    assert_eq!(efforts_picker("claude", &CLAUDE, Some("high"), None).cursor_effort(), Some("high"), "no current: the default");
+    assert_eq!(efforts_picker("claude", &CLAUDE, None, None).cursor_effort(), Some("low"), "neither: the first row");
+    assert_eq!(efforts_picker("claude", &CLAUDE, Some("high"), Some("bogus")).cursor_effort(), Some("high"), "an unknown current is ignored");
+}
+
+#[test]
+fn agy_rows_are_only_the_levels_and_the_default_mark_is_not_drawn() {
+    let p = efforts_picker("agy", &["low", "medium", "high", "xhigh"], None, Some("medium"));
+    let rows: Vec<String> = (0..p.len()).map(|i| text(&p, i)).collect();
+    assert_eq!(rows, ["  low", "❯ medium (actual)", "  high", "  xhigh"]);
+}
+
+#[test]
+fn no_levels_no_picker() {
+    assert!(Picker::for_efforts("agy", "Esfuerzo".to_owned(), &[], None, None).is_none());
+}
+
+#[test]
+fn the_effort_mode_is_not_the_model_step_enter_chooses_a_level_and_esc_has_no_step_back() {
+    let mut p = efforts_picker("claude", &CLAUDE, Some("high"), None);
+    assert!(!p.in_models(), "the legend says «cerrar», not «volver»");
+    assert_eq!(p.cursor_model(), None, "a level is never a model to save");
+    assert_eq!(p.cursor_label(), None);
+    assert!(!p.back(), "the caller closes");
+    p.step(Dir::Down);
+    assert_eq!(p.cursor_effort(), Some("xhigh"));
+    assert!(p.pick(5) && p.cursor_effort() == Some("default"));
+    assert!(!p.pick(6) && !p.pick(5), "past the end or on the cursor changes nothing");
+    p.step(Dir::Down);
+    assert_eq!(p.cursor_effort(), Some("default"), "clamps at the last row");
+    for _ in 0..9 {
+        p.step(Dir::Up);
+    }
+    assert_eq!(p.cursor_effort(), Some("low"), "clamps at the first row");
+    assert_eq!(models_step("claude", None).cursor_effort(), None, "the model step has no effort row");
+}
+
+#[test]
+fn the_effort_modal_has_its_own_title_and_keys_and_counts_the_hidden_rows() {
+    let mut p = efforts_picker("claude", &CLAUDE, Some("high"), Some("low"));
+    let (rows, _, area) = drawn(80, 40, &p);
+    assert!(rows[usize::from(area.y)].contains("Esfuerzo · claude · Claude Sonnet 5.5"), "{}", rows.join("\n"));
+    let bottom = border(&rows, area);
+    assert!(bottom.contains("Enter guarda · Esc cierra") && !bottom.contains("vuelve") && !bottom.contains("esfuerzos") && !bottom.contains("más"), "{bottom}");
+    let (rows, _, area) = drawn(80, 7, &p);
+    assert!(border(&rows, area).contains("▼ ") && !border(&rows, area).contains('▲'), "{}", rows.join("\n"));
+    for _ in 0..5 {
+        p.step(Dir::Down);
+    }
+    let (rows, _, area) = drawn(80, 7, &p);
+    let inside = rows[usize::from(area.y) + 1..usize::from(area.bottom()) - 1].join("\n");
+    assert!(inside.contains("❯ default") && border(&rows, area).contains('▲') && !border(&rows, area).contains('▼'), "{}", rows.join("\n"));
+}

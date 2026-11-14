@@ -104,6 +104,8 @@ pub(crate) enum Win {
 pub(crate) enum Modal {
     /// The `/model` picker (`m`, `/provider` or `/model`): its two steps, their content and the choice handling live in `tui::provider` and the loop (T9).
     Provider,
+    /// The effort modal (a bare `/effort`, T6): the levels of the active model, drawn by the same `tui::provider` picker; the loop applies the row.
+    Effort,
 }
 
 /// What the caller must do after a key. Payloads are consumed from T8 on.

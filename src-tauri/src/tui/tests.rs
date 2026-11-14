@@ -2710,7 +2710,7 @@ fn a_stored_claude_alias_starts_step_two_on_its_full_name_marked_actual_and_the_
 }
 
 #[test]
-fn effort_answers_in_the_chat_and_never_opens_the_picker() {
+fn without_a_chat_effort_answers_in_the_chat_and_opens_no_picker() {
     for line in ["effort", "effort high"] {
         let text = bare_chat_screen(command(line));
         assert!(text.contains("Sin chat no hay modelo que cambiar."), "{line}: with no engine it says what /model says\n{text}");
@@ -2722,4 +2722,208 @@ fn effort_answers_in_the_chat_and_never_opens_the_picker() {
 fn the_help_note_lists_effort_next_to_model() {
     let text = bare_chat_screen(command("zzz"));
     assert!(text.contains("/model <nombre>") && text.contains("/effort <nivel>"), "{text}");
+}
+
+// ---- T6 (S2, S6): bare `/effort` opens a picker modal, the text forms stay -----------------------------------------
+
+/// What a chat holds after `events`: the last frame, the stored efforts and models, and the audit rows beyond the ones `setup` itself
+/// writes (a run of `setup` alone is the baseline).
+struct EffortRun {
+    frame: String,
+    efforts: std::collections::BTreeMap<String, String>,
+    models: std::collections::BTreeMap<String, String>,
+    audits: usize,
+}
+
+fn effort_run(setup: &[&str], events: Vec<Event>) -> EffortRun {
+    let stored = |db: &std::path::Path| {
+        let memory = crate::persistence::Memory::open(db).unwrap();
+        (memory.engine_efforts(), memory.engine_models(), memory.audit_list(100).iter().filter(|e| e.action_kind == "engine_settings").count())
+    };
+    let start = |setup: &[&str]| {
+        let (dir, db, panel) = key_chat(&Arc::new(FakeStore::default()));
+        let mut events = Vec::new();
+        for line in setup {
+            events.extend(command(line));
+        }
+        (dir, db, panel, events)
+    };
+    let baseline = {
+        let (_d, db, panel, events) = start(setup);
+        run_chat(panel, events);
+        stored(&db).2
+    };
+    let (_d, db, panel, mut all) = start(setup);
+    all.extend(events);
+    let frame = run_chat(panel, all);
+    let (efforts, models, audits) = stored(&db);
+    EffortRun { frame, efforts, models, audits: audits - baseline }
+}
+
+/// The line of the modal that holds `text` right after its left border (`│`), so the radar and the chat beside it never match.
+fn modal_row<'a>(frame: &'a str, text: &str) -> &'a str {
+    frame.lines().find(|l| l.contains(&format!("│{text}"))).unwrap_or_else(|| panic!("no modal row «{text}» in\n{frame}"))
+}
+
+fn the_modal_is_closed(frame: &str) {
+    assert!(!frame.contains("Esfuerzo ·") && !frame.contains("Enter guarda"), "no effort modal:\n{frame}");
+}
+
+fn downs(n: usize) -> Vec<Event> {
+    vec![press(KeyCode::Down); n]
+}
+
+#[test]
+fn bare_effort_opens_a_picker_with_the_levels_marks_and_the_cursor_on_the_current_effort_saving_nothing() {
+    let run = effort_run(&["provider claude"], command("effort"));
+    assert!(run.frame.contains("Esfuerzo · claude · Claude Sonnet 5.5"), "{}", run.frame);
+    let rows: Vec<usize> = ["  low", "  medium", "❯ high (predeterminado) (actual)", "  xhigh", "  max", "  default"]
+        .iter()
+        .map(|text| run.frame.lines().position(|l| l.contains(&format!("│{text}"))).unwrap_or_else(|| panic!("no row «{text}»\n{}", run.frame)))
+        .collect();
+    assert!(rows.windows(2).all(|w| w[1] == w[0] + 1), "the levels in table order, then default, one per line: {rows:?}\n{}", run.frame);
+    assert_eq!(run.frame.matches("(actual)").count(), 1, "{}", run.frame);
+    assert!(modal_row(&run.frame, "  default").contains("predeterminado del modelo"), "{}", run.frame);
+    assert!(run.frame.contains("Enter guarda · Esc cierra"), "the keys of the modal:\n{}", run.frame);
+    assert!(!run.frame.contains("Esfuerzo de claude") && !run.frame.contains("Selección actual"), "the levels are rows, not a chat line:\n{}", run.frame);
+    assert!(run.efforts.is_empty() && run.audits == 0, "opening saves nothing");
+}
+
+#[test]
+fn the_picker_starts_on_the_saved_effort_and_the_default_mark_stays_on_the_table_default() {
+    let run = effort_run(&["provider claude", "effort max"], command("effort"));
+    modal_row(&run.frame, "❯ max (actual)");
+    modal_row(&run.frame, "  high (predeterminado)");
+    assert_eq!(run.frame.matches("(actual)").count(), 1, "{}", run.frame);
+}
+
+#[test]
+fn enter_on_a_level_saves_it_like_the_text_form_closes_the_picker_and_the_chat_answers() {
+    let run = effort_run(&["provider claude"], [command("effort"), downs(1), vec![press(KeyCode::Enter)]].concat());
+    the_modal_is_closed(&run.frame);
+    assert_eq!(run.efforts.get("claude").map(String::as_str), Some("xhigh"));
+    assert_eq!(run.audits, 1, "one audited change");
+    assert!(run.frame.contains("Esfuerzo de claude: xhigh (desde el") && run.frame.contains("próximo turno)"), "the answer is the text form's:\n{}", run.frame);
+    assert!(header_row(&run.frame).contains("claude · claude-sonnet-5-5 · xhigh"), "{}", run.frame);
+    let typed = effort_run(&["provider claude"], command("effort xhigh"));
+    assert_eq!((typed.efforts, typed.audits), (run.efforts, run.audits), "same stored value and audit as the typed form");
+}
+
+#[test]
+fn enter_on_the_default_row_forgets_the_saved_level_like_effort_default() {
+    // The cursor starts on max (saved); default is the row right below it.
+    let run = effort_run(&["provider claude", "effort max"], [command("effort"), downs(1), vec![press(KeyCode::Enter)]].concat());
+    the_modal_is_closed(&run.frame);
+    assert!(run.efforts.is_empty(), "{:?}", run.efforts);
+    assert_eq!(run.audits, 1, "the default is one more audited change");
+    assert!(run.frame.contains("Esfuerzo de claude: high (predeterminado,") && run.frame.contains("desde el próximo turno)"), "{}", run.frame);
+}
+
+#[test]
+fn esc_closes_the_effort_picker_saving_nothing_and_never_returns_to_the_providers() {
+    let run = effort_run(&["provider claude"], [command("effort"), downs(1), vec![press(KeyCode::Esc)]].concat());
+    the_modal_is_closed(&run.frame);
+    assert!(!run.frame.contains("Selección actual"), "Esc is a close here, not a step back:\n{}", run.frame);
+    assert!(run.efforts.is_empty() && run.audits == 0);
+    assert!(!run.frame.contains("Esfuerzo de claude"), "{}", run.frame);
+}
+
+#[test]
+fn a_model_without_efforts_and_a_chat_that_does_not_exist_open_no_picker_and_answer_in_the_chat() {
+    let run = effort_run(&["provider agy", "model gemini-pro-orchestrator-g1-pro"], command("effort"));
+    the_modal_is_closed(&run.frame);
+    assert!(run.frame.contains("este modelo no tiene niveles de esfuerzo.") && run.frame.contains("Orchestrator (Argon)"), "{}", run.frame);
+    assert!(run.efforts.is_empty());
+    let text = bare_chat_screen(command("effort"));
+    the_modal_is_closed(&text);
+    assert!(text.contains("Sin chat no hay modelo que cambiar."), "{text}");
+}
+
+#[test]
+fn on_agy_the_rows_are_the_levels_without_a_default_row_and_enter_switches_the_model() {
+    let setup = ["provider agy", "model gemini-4-hydrogen-medium"];
+    let run = effort_run(&setup, command("effort"));
+    assert!(run.frame.contains("Esfuerzo · agy · Gemini 4 Hydrogen (Medium)"), "{}", run.frame);
+    for text in ["  low", "❯ medium (actual)", "  high", "  xhigh"] {
+        modal_row(&run.frame, text);
+    }
+    assert!(!run.frame.contains("predeterminado") && !run.frame.lines().any(|l| l.contains("│  default")), "AGY has no default row:\n{}", run.frame);
+    let run = effort_run(&setup, [command("effort"), downs(1), vec![press(KeyCode::Enter)]].concat());
+    the_modal_is_closed(&run.frame);
+    assert_eq!(run.models.get("agy").map(String::as_str), Some("gemini-4-hydrogen-high"));
+    assert!(run.efforts.is_empty(), "AGY keeps no separate effort");
+    assert!(run.frame.contains("Esfuerzo de agy: high") && run.frame.contains("gemini-4-hydrogen-high"), "the text form's answer
+{}", run.frame);
+}
+
+#[test]
+fn up_down_j_k_the_wheel_and_a_click_move_the_effort_cursor_and_nothing_is_saved() {
+    use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+    let moved = |keys: Vec<Event>| effort_run(&["provider claude"], [command("effort"), keys].concat());
+    let cursor = |run: &EffortRun| modal_row(&run.frame, "❯ ").split("│❯ ").nth(1).unwrap().split_whitespace().next().unwrap().to_owned();
+    assert_eq!(cursor(&moved(vec![])), "high");
+    assert_eq!(cursor(&moved(vec![press(KeyCode::Up)])), "medium");
+    assert_eq!(cursor(&moved(vec![press(KeyCode::Char('k')), press(KeyCode::Char('k')), press(KeyCode::Up)])), "low", "it clamps at the first row");
+    assert_eq!(cursor(&moved(vec![press(KeyCode::Char('j')), press(KeyCode::Down)])), "max");
+    assert_eq!(cursor(&moved(downs(9))), "default", "it clamps at the last row");
+    let first = moved(vec![]).frame;
+    let at = |needle: &str, kind: MouseEventKind| {
+        let (y, row) = first.lines().enumerate().find(|(_, l)| l.contains(&format!("│{needle}"))).unwrap();
+        let column = row[..row.find(&format!("│{needle}")).unwrap()].chars().count() as u16 + 2;
+        Event::Mouse(MouseEvent { kind, column, row: y as u16, modifiers: KeyModifiers::NONE })
+    };
+    let clicked = moved(vec![at("  max", MouseEventKind::Down(MouseButton::Left))]);
+    assert_eq!(cursor(&clicked), "max", "a click moves the cursor without choosing");
+    assert!(clicked.efforts.is_empty() && clicked.audits == 0);
+    assert_eq!(cursor(&moved(vec![at("❯ high", MouseEventKind::ScrollDown)])), "xhigh", "a wheel notch is one row");
+    assert_eq!(cursor(&moved(vec![at("❯ high", MouseEventKind::ScrollUp)])), "medium");
+    let outside = moved(vec![Event::Mouse(MouseEvent { kind: MouseEventKind::Down(MouseButton::Left), column: 0, row: 0, modifiers: KeyModifiers::NONE })]);
+    the_modal_is_closed(&outside.frame);
+}
+
+#[test]
+fn the_effort_picker_in_a_short_terminal_clips_keeps_the_cursor_and_says_what_is_hidden() {
+    let (_d, _db, panel) = key_chat(&Arc::new(FakeStore::default()));
+    let mut events = command("provider claude");
+    events.extend(command("effort"));
+    events.extend(downs(3)); // xhigh, max, default
+    events.push(ctrl_c());
+    let mut terminal = Terminal::new(TestBackend::new(50, 8)).unwrap();
+    let mut queue: std::collections::VecDeque<_> = events.into();
+    run_loop_chat(&mut terminal, || Ok(queue.pop_front()), || None, |_| None, Some(panel), || {}, || {}).unwrap();
+    let frame = screen(&terminal);
+    assert!(frame.lines().any(|l| l.contains("❯ default")), "the cursor on the last row stays visible\n{frame}");
+    assert!(frame.contains("▲ ") && frame.contains(" más"), "the rows above are announced\n{frame}");
+    assert!(!frame.contains('▼'), "nothing is hidden below the last row\n{frame}");
+    assert!(frame.lines().all(|l| l.chars().count() <= 50), "{frame}");
+}
+
+#[test]
+fn effort_opens_from_the_popup_and_from_a_trailing_space_and_the_text_forms_still_answer_in_the_chat() {
+    // `/` + four Downs picks «effort» (the last command of the table); Enter completes it, the next Enter runs it.
+    let mut events = vec![press(KeyCode::Char('/'))];
+    events.extend(downs(4));
+    events.extend([press(KeyCode::Enter), press(KeyCode::Enter)]);
+    let run = effort_run(&["provider claude"], events);
+    assert!(run.frame.contains("Esfuerzo · claude · Claude Sonnet 5.5") && run.frame.contains("Enter guarda"), "from the popup:\n{}", run.frame);
+    let run = effort_run(&["provider claude"], command("effort "));
+    assert!(run.frame.contains("Enter guarda"), "with a trailing space:\n{}", run.frame);
+    for line in ["effort high", "effort default"] {
+        let run = effort_run(&["provider claude"], command(line));
+        the_modal_is_closed(&run.frame);
+        assert!(run.frame.contains("Esfuerzo de claude:"), "{line}: the answer is a chat line\n{}", run.frame);
+    }
+    let run = effort_run(&["provider claude"], command("effort max"));
+    assert_eq!((run.efforts.get("claude").map(String::as_str), run.audits), (Some("max"), 1), "the typed level is saved as before");
+}
+
+#[test]
+fn the_provider_and_model_pickers_behave_as_before_around_the_effort_picker() {
+    let run = effort_run(&["provider claude"], [command("effort"), vec![press(KeyCode::Esc)], command("model")].concat());
+    assert!(run.frame.contains("Proveedor") && run.frame.contains("Selección actual") && !run.frame.contains("Esfuerzo ·"), "{}", run.frame);
+    let mut events = open_models_of("claude");
+    events.push(press(KeyCode::Esc));
+    let run = effort_run(&[], events);
+    assert!(run.frame.contains("Proveedor") && run.frame.contains("Selección actual"), "Esc in the model step still goes back to the providers\n{}", run.frame);
+    assert!(run.efforts.is_empty());
 }
