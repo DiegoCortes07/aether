@@ -303,6 +303,54 @@ fn fit(spans: Vec<Span<'static>>, width: usize) -> Line<'static> {
     Line::from(out)
 }
 
+/// Cells a message is drawn in to get its last line whole, for the one-row summary (prose is never laid out wider).
+const LINE_CELLS: usize = 100;
+
+/// `spans` as a run of at most `width` cells that keeps its end: the blanks at its end go (a code row is padded to its
+/// slot), and what does not fit is cut from the start, which then reads «…» before a word.
+fn fit_tail(mut spans: Vec<Span<'static>>, width: usize) -> Vec<Span<'static>> {
+    while let Some(last) = spans.last_mut() {
+        let kept = last.content.trim_end().to_owned();
+        if !kept.is_empty() {
+            last.content = kept.into();
+            break;
+        }
+        spans.pop();
+    }
+    if spans.iter().map(Span::width).sum::<usize>() <= width {
+        return spans;
+    }
+    let room = width.saturating_sub(1);
+    let (mut tail, mut used) = (Vec::new(), 0);
+    for span in spans.into_iter().rev() {
+        if used + span.width() <= room {
+            used += span.width();
+            tail.push(span);
+            continue;
+        }
+        let mut kept: Vec<char> = Vec::new();
+        for c in span.content.chars().rev() {
+            if used + last::cells(c) > room {
+                break;
+            }
+            used += last::cells(c);
+            kept.push(c);
+        }
+        if !kept.is_empty() {
+            tail.push(Span::styled(kept.into_iter().rev().collect::<String>(), span.style));
+        }
+        break;
+    }
+    tail.reverse();
+    if let Some(first) = tail.first_mut() {
+        first.content = first.content.trim_start().to_owned().into();
+    }
+    if width > 0 {
+        tail.insert(0, muted("…"));
+    }
+    tail
+}
+
 /// `left` and, against the right edge, `right`: the left part is cut to leave the right one whole, with a blank between.
 /// When the right part alone does not fit, only the left one is drawn.
 fn spread(left: Vec<Span<'static>>, right: Vec<Span<'static>>, width: usize) -> Line<'static> {
@@ -317,24 +365,34 @@ fn spread(left: Vec<Span<'static>>, right: Vec<Span<'static>>, width: usize) -> 
     line
 }
 
+/// The first of `rows` that fits `width` cells, else the last one cut to it: a row gives up its least important part
+/// before any of it is cut.
+fn widest(rows: Vec<Vec<Span<'static>>>, width: usize) -> Line<'static> {
+    let fits = |row: &Vec<Span<'static>>| row.iter().map(Span::width).sum::<usize>() <= width;
+    let at = rows.iter().position(fits).unwrap_or(rows.len().saturating_sub(1));
+    fit(rows.into_iter().nth(at).unwrap_or_default(), width)
+}
+
 /// The two header rows: the agent with its mascot in its brand colour, its model and its effort when reported; then its
 /// state (glyph and colour of `theme::state_glyph`), the age of its last activity and whether the observation is live.
+/// A narrow panel drops the effort from the first row, and from the second the word «hace», then the age: who it is,
+/// its state and the live flag stay whole.
 fn header(model: &Model, width: usize) -> Vec<Line<'static>> {
     let mut who = vec![Span::styled(format!("{} {}", model.who.icon, model.name), Style::new().fg(model.who.color).add_modifier(Modifier::BOLD)), dot()];
     who.push(match &model.model {
         Some(name) => text(name.clone()),
         None => muted(format!("modelo {NO_READING}")),
     });
-    if let Some(effort) = &model.effort {
-        who.extend([dot(), muted(format!("esfuerzo {effort}"))]);
-    }
+    let with_effort = model.effort.as_ref().map(|effort| who.iter().cloned().chain([dot(), muted(format!("esfuerzo {effort}"))]).collect::<Vec<_>>());
     let (glyph, colour) = theme::state_glyph(model.state);
     let live = if model.live { Span::styled("● vivo", Style::new().fg(theme::EMERALD)) } else { Span::styled("no en vivo", Style::new().fg(theme::AMBER)) };
-    let state = |age: String| vec![Span::styled(format!("{glyph} {}", radar::state_word(model.state)), Style::new().fg(colour)), dot(), muted(age), dot(), live.clone()];
-    // A row too wide for the panel drops the word «hace» before it loses the live flag at its end.
-    let full = state(format!("hace {}", model.age));
-    let state = if full.iter().map(Span::width).sum::<usize>() > width { state(model.age.clone()) } else { full };
-    vec![fit(who, width), fit(state, width)]
+    let state = |age: Option<String>| {
+        let mut row = vec![Span::styled(format!("{glyph} {}", radar::state_word(model.state)), Style::new().fg(colour)), dot()];
+        row.extend(age.into_iter().flat_map(|age| [muted(age), dot()]));
+        row.push(live.clone());
+        row
+    };
+    vec![widest(with_effort.into_iter().chain([who]).collect(), width), widest(vec![state(Some(format!("hace {}", model.age))), state(Some(model.age.clone())), state(None)], width)]
 }
 
 /// How a window looks from outside: the accent of what is live in it, and whether it has nothing to show.
@@ -562,7 +620,9 @@ fn brief(model: &Model, pane: Pane, width: usize) -> Vec<Span<'static>> {
         Pane::Message => {
             let mut spans = vec![muted(model.message.head.clone()), dot()];
             let room = width.saturating_sub(spans.iter().map(Span::width).sum()).max(1);
-            spans.extend(message_rows(&model.message, room).into_iter().rev().find(|row| row.width() > 0).map(|row| row.spans).unwrap_or_default());
+            // Its last line as one row (drawn wide, so it is the whole line), then its end when it does not fit.
+            let last = message_rows(&model.message, LINE_CELLS).into_iter().rev().map(|row| row.spans).find(|row| row.iter().any(|span| !span.content.trim().is_empty()));
+            spans.extend(fit_tail(last.unwrap_or_default(), room));
             spans
         }
     }

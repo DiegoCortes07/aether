@@ -208,6 +208,27 @@ fn the_header_names_the_agent_its_model_and_effort_then_its_state_its_age_and_wh
     // A panel too narrow for the whole state row drops the word «hace», never the live flag at its end.
     let (buf, panel) = drawn(&board_of(fleet()), 100, 32, &State::default());
     assert_eq!((panel.width, rows(&buf, panel)[1].as_str()), (43, "⚙ ejecutando herramienta · <1 min · ● vivo"));
+    // Narrower still (the chat layout): the age goes, then the effort; the state, the live flag and the model stay whole.
+    let mut typing = State::default();
+    typing.focus = Focus::Input;
+    let (buf, panel) = drawn(&board_of(fleet()), 100, 32, &typing);
+    assert_eq!((panel.width, rows(&buf, panel)[..2].to_vec()), (40, vec!["✻ claude · claude-opus-5-5".to_owned(), "⚙ ejecutando herramienta · ● vivo".to_owned()]));
+}
+
+#[test]
+fn the_one_row_summary_of_the_message_keeps_the_end_of_its_last_line() {
+    let last = "y termina con una frase bastante larga que no cabe en la fila compacta del panel: se ve su final.";
+    let mut events = fleet();
+    let mut said = ev("orch", Kind::Message, 4_000);
+    said.text = Some(format!("primera línea\n\n{last}"));
+    events.push(said);
+    let (buf, panel) = drawn(&board_of(events), 80, 24, &State::default());
+    // The row has 78 cells: the cap and the name take 16, the age and its dot 14, the «…» one; the rest is the tail,
+    // which starts on a word.
+    let tail: String = last.chars().skip(last.chars().count() - 47).collect();
+    let tail = tail.trim_start();
+    assert_eq!(rows(&buf, panel)[4], format!(" 4  Mensaje     hace <1 min · …{tail}"));
+    assert!(all_fg(&cells(&buf, panel, "…"), theme::MUTED));
 }
 
 #[test]
