@@ -976,6 +976,11 @@ pub trait Provider: Send + Sync {
     /// when it has a single fixed model or the name is not a safe argument. Models are validated by `models` before this.
     fn with_model(&self, _model: &str) -> Option<Arc<dyn Provider>> { None }
     fn run(&self, prompt: &str, stop: &AtomicBool, limits: &Limits) -> Result<ProviderReply, AssistantError>;
+    /// Runs the turn while forwarding live text chunks as they arrive. Providers without streaming
+    /// fall back to `run` and emit nothing until completion.
+    fn run_streaming(&self, prompt: &str, stop: &AtomicBool, limits: &Limits, _on_delta: &mut dyn FnMut(&str)) -> Result<ProviderReply, AssistantError> {
+        self.run(prompt, stop, limits)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]

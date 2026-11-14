@@ -482,3 +482,20 @@ fn the_markdown_look_is_drawn_flush_on_another_ground_and_only_code_keeps_its_ow
     assert!(lines[0].spans.iter().all(|s| s.style.fg == Some(LAVENDER) && s.style.add_modifier.contains(Modifier::BOLD)));
     assert!(spans().any(|s| s.content == "uno" && s.style.fg == Some(STRONG)));
 }
+
+#[test]
+fn say_delta_streams_into_one_draft_and_finalizes_on_say() {
+    let mut log = Log::default();
+    assert!(log.apply(&AetherEvent::SayDelta { text: "Ho".into() }));
+    assert!(log.apply(&AetherEvent::SayDelta { text: "la".into() }));
+    let entries: Vec<_> = log.entries().collect();
+    assert_eq!(entries, [&Entry::Aether { text: "Hola".into(), is_final: false }]);
+
+    assert!(log.apply(&AetherEvent::Say { text: "Hola!".into(), is_final: true }));
+    let entries: Vec<_> = log.entries().collect();
+    assert_eq!(entries, [&Entry::Aether { text: "Hola!".into(), is_final: true }]);
+
+    assert!(log.apply(&AetherEvent::SayDelta { text: "parcial".into() }));
+    assert!(log.apply(&AetherEvent::State { state: "parado" }));
+    assert_eq!(log.entries().count(), 1, "cancelled draft is dropped on parado");
+}

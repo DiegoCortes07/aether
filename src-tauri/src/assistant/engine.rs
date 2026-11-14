@@ -276,6 +276,17 @@ impl EngineSnapshot {
 
     /// One model call with the chosen engine and, if it fails, the single hop to the other.
     pub(crate) fn complete(&self, prompt: &str, stop: &AtomicBool, sticky: Option<&'static str>) -> (Result<ProviderReply, AssistantError>, EngineUse) {
+        self.complete_streaming(prompt, stop, sticky, &mut |_| {})
+    }
+
+    /// Like `complete`, forwarding live text chunks from streaming providers.
+    pub(crate) fn complete_streaming(
+        &self,
+        prompt: &str,
+        stop: &AtomicBool,
+        sticky: Option<&'static str>,
+        on_delta: &mut dyn FnMut(&str),
+    ) -> (Result<ProviderReply, AssistantError>, EngineUse) {
         let order = self.order(sticky);
         let mut failed: Option<(&'static str, AssistantError)> = None;
         let mut last: Option<(Result<ProviderReply, AssistantError>, EngineUse)> = None;
@@ -283,7 +294,7 @@ impl EngineSnapshot {
             let limits = self.limits_for(engine);
             if i > 0 && prompt.len() > limits.input_bytes { break; } // the other engine would only say "too big"
             let result = match self.provider_for(engine) {
-                Some(provider) => provider.run(prompt, stop, &limits),
+                Some(provider) => provider.run_streaming(prompt, stop, &limits, on_delta),
                 None => Err(match engine {
                     "deepseek" => AssistantError::new("no_key", "No hay una clave de DeepSeek guardada"),
                     "claude" | "openai" if stop.load(Ordering::SeqCst) => AssistantError::new("cancelled", "Cancelado"),
