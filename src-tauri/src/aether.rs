@@ -47,6 +47,8 @@ pub enum AetherEvent {
     /// reposo | escuchando | pensando | investigando | hablando | actuando | esperando | peligro | parado
     State { state: &'static str },
     Say { text: String, #[serde(rename = "final")] is_final: bool },
+    /// Live incremental text chunk from a streaming provider while AETHER is generating `Say`.
+    SayDelta { text: String },
     Tool { tool: String, ok: bool, summary: String },
     /// Files actually read outside known projects during this lookup (delta, not a tool count).
     OutsideRead { count: u64 },
@@ -552,12 +554,22 @@ impl Aether {
             let base = build_prompt(&world, history, user, notice, true).len();
             let per_result = limit.saturating_sub(base).saturating_sub(256) / MAX_CALLS_PER_STEP;
             let per_result = per_result.min(12_000);
-            let (mut attempt, mut used) = engine.complete(&prompt, &self.stop, sticky);
+            let mut extractor = protocol::SayStreamExtractor::new();
+            let (mut attempt, mut used) = engine.complete_streaming(&prompt, &self.stop, sticky, &mut |chunk| {
+                extractor.push(chunk, &mut |text| {
+                    self.emit(AetherEvent::SayDelta { text: text.to_owned() });
+                });
+            });
             if matches!(&attempt, Err(e) if e.code == "tool_use") && !self.stop.load(Ordering::SeqCst) {
                 // The model reached for a function of its own, which makes the provider drop the whole answer. It is
                 // chance more than a trend: say plainly, once, that it has none, and ask again.
                 let again = if prompt.len() + NO_NATIVE_TOOLS.len() <= limit { format!("{prompt}{NO_NATIVE_TOOLS}") } else { prompt.clone() };
-                (attempt, used) = engine.complete(&again, &self.stop, Some(used.engine));
+                let mut retry_extractor = protocol::SayStreamExtractor::new();
+                (attempt, used) = engine.complete_streaming(&again, &self.stop, Some(used.engine), &mut |chunk| {
+                    retry_extractor.push(chunk, &mut |text| {
+                        self.emit(AetherEvent::SayDelta { text: text.to_owned() });
+                    });
+                });
             }
             self.note_engine(&used);
             if attempt.is_ok() { sticky = Some(used.engine); }

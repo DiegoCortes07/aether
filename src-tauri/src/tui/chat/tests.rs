@@ -460,3 +460,20 @@ fn a_long_word_wraps_inside_the_width() {
     let text = plain(&rows(&log, 20, 20));
     assert!(text.iter().all(|l| Line::from(l.as_str()).width() <= 20) && text.len() >= 5, "{text:?}");
 }
+
+#[test]
+fn say_delta_streams_into_one_draft_and_finalizes_on_say() {
+    let mut log = Log::default();
+    assert!(log.apply(&AetherEvent::SayDelta { text: "Ho".into() }));
+    assert!(log.apply(&AetherEvent::SayDelta { text: "la".into() }));
+    let entries: Vec<_> = log.entries().collect();
+    assert_eq!(entries, [&Entry::Aether { text: "Hola".into(), is_final: false }]);
+
+    assert!(log.apply(&AetherEvent::Say { text: "Hola!".into(), is_final: true }));
+    let entries: Vec<_> = log.entries().collect();
+    assert_eq!(entries, [&Entry::Aether { text: "Hola!".into(), is_final: true }]);
+
+    assert!(log.apply(&AetherEvent::SayDelta { text: "parcial".into() }));
+    assert!(log.apply(&AetherEvent::State { state: "parado" }));
+    assert_eq!(log.entries().count(), 1, "cancelled draft is dropped on parado");
+}

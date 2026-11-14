@@ -132,6 +132,8 @@ pub(super) struct Log {
     entries: VecDeque<Entry>,
     /// Entries ever pushed (not reduced when the oldest are dropped): the panel counts what is new with it.
     pushed: usize,
+    /// True while the last entry is an in-progress `SayDelta` draft awaiting `Say`.
+    draft: bool,
 }
 
 impl Log {
@@ -177,23 +179,52 @@ impl Log {
         }
     }
 
+    fn drop_draft(&mut self) -> bool {
+        if !self.draft { return false; }
+        self.draft = false;
+        if matches!(self.entries.back(), Some(Entry::Aether { is_final: false, .. })) {
+            self.entries.pop_back();
+            self.pushed = self.pushed.saturating_sub(1);
+        }
+        true
+    }
+
     /// Applies one engine event; true when the log changed. `State` is not conversation.
     pub(super) fn apply(&mut self, event: &AetherEvent) -> bool {
         match event {
+            AetherEvent::SayDelta { text } => {
+                if text.is_empty() { return false; }
+                if self.draft {
+                    if let Some(Entry::Aether { text: cur, is_final: false }) = self.entries.back_mut() {
+                        let next = format!("{cur}{text}");
+                        *cur = last::sanitize_bounded(&next, last::MAX_CHARS);
+                        return true;
+                    }
+                    self.draft = false;
+                }
+                self.push(Entry::Aether { text: text.clone(), is_final: false });
+                self.draft = true;
+            }
             AetherEvent::Say { text, is_final } => {
+                self.drop_draft();
                 let entry = Entry::Aether { text: text.clone(), is_final: *is_final };
                 if memory_confirmation::question(self.entries.back(), text, *is_final) {
                     self.push_bounded(entry, memory_confirmation::MAX_CHARS);
                 } else { self.push(entry); }
             },
-            AetherEvent::Tool { tool, ok, .. } => self.push(Entry::Tool { tool: tool.clone(), ok: *ok }),
+            AetherEvent::Tool { tool, ok, .. } => {
+                self.drop_draft();
+                self.push(Entry::Tool { tool: tool.clone(), ok: *ok });
+            }
             AetherEvent::Confirm { title, what, danger, .. } => {
+                self.drop_draft();
                 let entry = Entry::Confirm { title: title.clone(), what: what.clone(), danger: danger.clone() };
                 if memory_confirmation::approval(title, what, danger) {
                     self.push_bounded(entry, memory_confirmation::MAX_CHARS);
                 } else { self.push(entry); }
             },
             AetherEvent::Cleared => {
+                self.draft = false;
                 self.entries.clear();
                 self.push(Entry::Notice("conversación borrada".into()));
             }
@@ -201,6 +232,7 @@ impl Log {
                 let why = reason.as_deref().map(|r| format!(": {r}")).unwrap_or_default();
                 self.push(Entry::Notice(format!("respondió {engine}; {from} falló{why}")));
             }
+            AetherEvent::State { state } if *state == "reposo" || *state == "parado" => return self.drop_draft(),
             AetherEvent::State { .. } | AetherEvent::OutsideRead { .. } | AetherEvent::Engine { .. } => return false,
         }
         true

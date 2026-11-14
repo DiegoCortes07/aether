@@ -43,6 +43,170 @@ pub enum Answer {
     Other,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SayState {
+    /// Leading whitespace or optional ```json fence before the first real token.
+    Start,
+    /// Scanning `{ ... "say" : "` before the string value begins.
+    SeekKey,
+    /// Inside the `"say"` JSON string value; emits unescaped text until closing `"`.
+    InSay,
+    /// Model replied in plain text instead of JSON; passes chunks straight through.
+    PlainText,
+    /// Finished extracting `"say"` (or saw a non-`"say"` key first); ignores remaining bytes.
+    Done,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Esc {
+    Slash,
+    Unicode(String),
+}
+
+/// Incrementally extracts the user-facing `"say"` text from streamed model chunks, hiding
+/// the `{"say":"…","calls":[…]}` JSON envelope while falling back cleanly to plain text.
+pub struct SayStreamExtractor {
+    state: SayState,
+    buf: String,
+    esc: Option<Esc>,
+}
+
+impl Default for SayStreamExtractor {
+    fn default() -> Self { Self::new() }
+}
+
+impl SayStreamExtractor {
+    pub fn new() -> Self {
+        Self { state: SayState::Start, buf: String::new(), esc: None }
+    }
+
+    pub fn push(&mut self, chunk: &str, emit: &mut dyn FnMut(&str)) {
+        if chunk.is_empty() || self.state == SayState::Done { return; }
+        if self.state == SayState::PlainText { emit(chunk); return; }
+        self.buf.push_str(chunk);
+        loop {
+            match self.state {
+                SayState::Start => {
+                    let trimmed = self.buf.trim_start();
+                    if trimmed.is_empty() { return; }
+                    if trimmed.starts_with("```") {
+                        if let Some(nl) = trimmed.find('\n') {
+                            self.buf = trimmed[nl + 1..].to_owned();
+                            continue;
+                        }
+                        if trimmed.len() < 12 { return; } // wait for end of ```json\n fence
+                    }
+                    if trimmed.starts_with('{') {
+                        self.buf = trimmed[1..].to_owned();
+                        self.state = SayState::SeekKey;
+                    } else {
+                        let out = std::mem::take(&mut self.buf);
+                        self.state = SayState::PlainText;
+                        if !out.trim_start().is_empty() { emit(&out); }
+                        return;
+                    }
+                }
+                SayState::SeekKey => {
+                    let rest = self.buf.trim_start();
+                    if rest.is_empty() { return; }
+                    if !rest.starts_with('"') { self.state = SayState::Done; self.buf.clear(); return; }
+                    let after_key = &rest[1..];
+                    if after_key.len() < 4 { return; } // need at least `say"`
+                    if !after_key.starts_with("say\"") {
+                        self.state = SayState::Done;
+                        self.buf.clear();
+                        return;
+                    }
+                    let after_quote = after_key[4..].trim_start();
+                    if after_quote.is_empty() { return; }
+                    if !after_quote.starts_with(':') { self.state = SayState::Done; self.buf.clear(); return; }
+                    let after_colon = after_quote[1..].trim_start();
+                    if after_colon.is_empty() { return; }
+                    if !after_colon.starts_with('"') { self.state = SayState::Done; self.buf.clear(); return; }
+                    self.buf = after_colon[1..].to_owned();
+                    self.state = SayState::InSay;
+                }
+                SayState::InSay => {
+                    let src = std::mem::take(&mut self.buf);
+                    let mut out = String::with_capacity(src.len());
+                    let mut chars = src.char_indices();
+                    while let Some((i, ch)) = chars.next() {
+                        if let Some(esc) = self.esc.take() {
+                            match esc {
+                                Esc::Slash => match ch {
+                                    '"' => out.push('"'),
+                                    '\\' => out.push('\\'),
+                                    '/' => out.push('/'),
+                                    'n' => out.push('\n'),
+                                    'r' => out.push('\r'),
+                                    't' => out.push('\t'),
+                                    'b' => out.push('\u{0008}'),
+                                    'f' => out.push('\u{000C}'),
+                                    'u' => { self.esc = Some(Esc::Unicode(String::with_capacity(4))); }
+                                    other => out.push(other),
+                                },
+                                Esc::Unicode(mut hex) => {
+                                    hex.push(ch);
+                                    if hex.len() == 4 {
+                                        if let Ok(code) = u16::from_str_radix(&hex, 16) {
+                                            if let Some(decoded) = char::from_u32(code as u32) {
+                                                out.push(decoded);
+                                            }
+                                        }
+                                    } else {
+                                        self.esc = Some(Esc::Unicode(hex));
+                                    }
+                                }
+                            }
+                            continue;
+                        }
+                        match ch {
+                            '\\' => self.esc = Some(Esc::Slash),
+                            '"' => {
+                                self.state = SayState::Done;
+                                let _ = i;
+                                break;
+                            }
+                            other => out.push(other),
+                        }
+                    }
+                    if !out.is_empty() { emit(&out); }
+                    return;
+                }
+                SayState::PlainText | SayState::Done => return,
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn collect(chunks: &[&str]) -> String {
+        let mut ex = SayStreamExtractor::new();
+        let mut out = String::new();
+        for c in chunks { ex.push(c, &mut |d| out.push_str(d)); }
+        out
+    }
+
+    #[test]
+    fn streams_json_say_across_chunk_and_escape_boundaries_without_leaking_calls() {
+        let chunks = ["```json\n", "{\"sa", "y\": \"Ho", "la\\nmundo\\u0021 \\\"ok\\\"\"", ", \"calls\":[{\"tool\":\"x\"}]}"];
+        assert_eq!(collect(&chunks), "Hola\nmundo! \"ok\"");
+    }
+
+    #[test]
+    fn streams_plain_text_when_model_skips_json_envelope() {
+        assert_eq!(collect(&["  Hola ", "mundo"]), "  Hola mundo");
+    }
+
+    #[test]
+    fn ignores_stream_when_calls_comes_before_say() {
+        assert_eq!(collect(&["{\"calls\":[],\"say\":\"hola\"}"]), "");
+    }
+}
+
 /// Decided by Rust from the user's own words, never by the model: the model must not be able to
 /// "hear a yes" that the user did not say.
 pub fn parse_answer(text: &str) -> Answer {

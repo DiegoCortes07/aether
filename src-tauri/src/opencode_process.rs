@@ -33,6 +33,21 @@ pub fn run_with_input(command: Command, input: &[u8], stop: &AtomicBool, timeout
 }
 
 #[cfg(windows)]
+pub use windows::PersistentChild;
+
+#[cfg(not(windows))]
+pub struct PersistentChild;
+#[cfg(not(windows))]
+impl PersistentChild {
+    pub fn spawn(_command: Command) -> Result<Self, Failure> { Err(Failure::Unsupported) }
+    pub fn write_line(&mut self, _line: &[u8]) -> Result<(), Failure> { Err(Failure::Unsupported) }
+    pub fn recv_line(&self, _timeout: Duration) -> Result<Vec<u8>, std::sync::mpsc::RecvTimeoutError> {
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected)
+    }
+    pub fn is_alive(&mut self) -> bool { false }
+}
+
+#[cfg(windows)]
 mod windows {
     use super::*;
     use std::{ffi::c_void, io::Read, os::windows::{io::AsRawHandle, process::CommandExt}, process::Stdio, sync::atomic::Ordering, time::Instant};
@@ -59,6 +74,7 @@ mod windows {
     #[link(name = "ntdll")]
     extern "system" { fn NtResumeProcess(process: Handle) -> i32; }
     struct Job(Handle);
+    unsafe impl Send for Job {}
     impl Job {
         fn new() -> Result<Self, Failure> {
             // Every handle is private to this invocation. Fail closed before spawning.
@@ -67,6 +83,9 @@ mod windows {
             let mut limits = Limits::default(); limits.basic.flags = 0x2000; // KILL_ON_JOB_CLOSE
             if unsafe { SetInformationJobObject(job.0, 9, &limits as *const _ as _, std::mem::size_of::<Limits>() as u32) } == 0 { return Err(Failure::Io); }
             Ok(job)
+        }
+        fn terminate(&self) {
+            if !self.0.is_null() { unsafe { TerminateJobObject(self.0, 1); } }
         }
     }
     impl Drop for Job {
@@ -128,6 +147,75 @@ mod windows {
             std::thread::sleep(Duration::from_millis(5));
         }
         result
+    }
+
+    pub struct PersistentChild {
+        _job: Job,
+        child: std::process::Child,
+        stdin: std::process::ChildStdin,
+        lines: std::sync::mpsc::Receiver<Result<Vec<u8>, ()>>,
+    }
+
+    impl PersistentChild {
+        pub fn spawn(mut command: Command) -> Result<Self, Failure> {
+            use std::io::{BufRead, BufReader};
+            let job = Job::new()?;
+            command.creation_flags(0x00000004 | 0x08000000)
+                .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+            let mut child = command.spawn().map_err(|_| Failure::Io)?;
+            let assigned = unsafe { AssignProcessToJobObject(job.0, child.as_raw_handle()) } != 0;
+            let resumed = assigned && unsafe { NtResumeProcess(child.as_raw_handle()) } >= 0;
+            if !resumed {
+                if !assigned { let _ = child.kill(); }
+                return Err(Failure::Io);
+            }
+            let stdin = child.stdin.take().ok_or(Failure::Io)?;
+            let stdout = child.stdout.take().ok_or(Failure::Io)?;
+            let mut stderr = child.stderr.take().ok_or(Failure::Io)?;
+            std::thread::spawn(move || { let _ = std::io::copy(&mut stderr, &mut std::io::sink()); });
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let mut reader = BufReader::new(stdout);
+                loop {
+                    let mut buf = Vec::new();
+                    match reader.read_until(b'\n', &mut buf) {
+                        Ok(0) => { let _ = tx.send(Err(())); break; }
+                        Ok(_) => { if tx.send(Ok(buf)).is_err() { break; } }
+                        Err(_) => { let _ = tx.send(Err(())); break; }
+                    }
+                }
+            });
+            Ok(Self { _job: job, child, stdin, lines: rx })
+        }
+
+        pub fn write_line(&mut self, line: &[u8]) -> Result<(), Failure> {
+            use std::io::Write;
+            self.stdin.write_all(line).map_err(|_| Failure::Io)?;
+            self.stdin.write_all(b"\n").map_err(|_| Failure::Io)?;
+            self.stdin.flush().map_err(|_| Failure::Io)
+        }
+
+        pub fn recv_line(&self, timeout: Duration) -> Result<Vec<u8>, std::sync::mpsc::RecvTimeoutError> {
+            match self.lines.recv_timeout(timeout) {
+                Ok(Ok(line)) => Ok(line),
+                Ok(Err(())) => Err(std::sync::mpsc::RecvTimeoutError::Disconnected),
+                Err(e) => Err(e),
+            }
+        }
+
+        pub fn is_alive(&mut self) -> bool {
+            matches!(self.child.try_wait(), Ok(None))
+        }
+    }
+
+    impl Drop for PersistentChild {
+        fn drop(&mut self) {
+            self._job.terminate();
+            let until = Instant::now() + Duration::from_millis(500);
+            while matches!(self.child.try_wait(), Ok(None)) && Instant::now() < until {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
     }
 }
 

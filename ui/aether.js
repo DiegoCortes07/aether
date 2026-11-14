@@ -307,8 +307,26 @@
       if (e.type === 'state') {
         setEntity(String(e.state || ''));
         if (['pensando', 'investigando', 'actuando', 'parado'].includes(String(e.state))) endConfirm();
+        if (['reposo', 'parado'].includes(String(e.state)) && s.thread.at(-1)?.draft) {
+          s.thread.pop();
+          renderThread(false);
+        }
+      }
+      else if (e.type === 'sayDelta') {
+        const delta = String(e.text || '');
+        if (!delta) return;
+        const last = s.thread.at(-1);
+        if (last && last.draft) {
+          last.text += delta;
+          renderThread(false);
+        } else {
+          s.thread.push({ id: ++s.seq, role: 'aether', text: delta, kind: 'note', draft: true, reply: false, at: now() });
+          while (s.thread.length > 80) s.thread.shift();
+          renderThread(false);
+        }
       }
       else if (e.type === 'say') {
+        if (s.thread.at(-1)?.draft) s.thread.pop();
         const text = String(e.text || '');
         if (!text) return;
         // Only the final text is the answer; anything said on the way is a step, folded, never drawn as the reply.
