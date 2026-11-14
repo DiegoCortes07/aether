@@ -136,6 +136,39 @@ impl Assistant {
         memory.clear_engine_model(engine, now)
     }
 
+    /// Saves the reasoning effort of one engine (`/effort`, T2): audited with the engine settings, one atomic write. Applies from
+    /// the next turn (a turn's snapshot is frozen). The effort must be one of the engine's current model's. Returns the table's
+    /// spelling of the effort and the model now saved. AGY carries its effort in its model id, so there the sibling id is saved as
+    /// the model. An effort the model lacks, or an engine without models (`auto` included), changes nothing.
+    pub fn set_effort(&self, engine: &str, effort: &str, now: u64) -> Result<(String, String), String> {
+        let memory = self.memory.lock().unwrap().clone().ok_or_else(|| "La memoria local no está disponible".to_owned())?;
+        if models::models_for(engine).is_empty() { return Err("Motor desconocido".into()); }
+        let model = self.engine_model(engine);
+        let level = models::find_effort(engine, &model, effort).ok_or_else(|| "Esfuerzo desconocido".to_owned())?;
+        if models::effort_is_in_model(engine) {
+            let sibling = models::with_effort(engine, &model, level).ok_or_else(|| "Esfuerzo desconocido".to_owned())?;
+            memory.set_engine_model(engine, sibling, now)?;
+            return Ok((level.to_owned(), sibling.to_owned()));
+        }
+        memory.set_engine_effort(engine, level, now)?;
+        Ok((level.to_owned(), model))
+    }
+
+    /// Forgets the effort saved for `engine` (`/effort default`): audited, from the next turn the model's own default applies
+    /// again. AGY has none to forget (its effort is its model id), so it refuses and changes nothing.
+    pub fn clear_effort(&self, engine: &str, now: u64) -> Result<(), String> {
+        let memory = self.memory.lock().unwrap().clone().ok_or_else(|| "La memoria local no está disponible".to_owned())?;
+        if models::models_for(engine).is_empty() { return Err("Motor desconocido".into()); }
+        if models::effort_is_in_model(engine) { return Err("Antigravity lleva el esfuerzo en el modelo: elige otro nivel con /effort".into()); }
+        memory.clear_engine_effort(engine, now)
+    }
+
+    /// The effort `engine` uses on its next turn: the saved one, else its model's default (for AGY, the suffix of the model id).
+    pub fn engine_effort(&self, engine: &str) -> Option<String> {
+        if let Some(saved) = self.memory.lock().unwrap().as_ref().and_then(|m| m.engine_efforts().remove(engine)) { return Some(saved); }
+        models::default_effort(engine, &self.engine_model(engine)).map(str::to_owned)
+    }
+
     /// The model `engine` answers with on its next turn: the saved one, else the one its provider has (AGY's own default,
     /// `AGENT_RADAR_ASSISTANT_MODEL` included), else the table's default.
     pub fn engine_model(&self, engine: &str) -> String {
@@ -178,12 +211,20 @@ impl Assistant {
     /// Freeze selection/readiness, not secrets. Provider runs still use the live KeyStore.
     /// Providers have immutable models: the snapshot holds the providers already configured with the model saved when the
     /// turn started (`Provider::with_model`), so a `/model` during the turn is for the next one and never mixes two models in it.
+    /// The saved effort is applied the same way (`Provider::with_effort`), after the model, so a `/effort` is also for the next turn.
     pub(crate) fn engine_snapshot(&self) -> EngineSnapshot {
         let settings = self.engine_settings();
         let saved = self.memory.lock().unwrap().as_ref().map(|m| m.engine_models()).unwrap_or_default();
-        let configured = |engine: &str, provider: Arc<dyn Provider>| match saved.get(engine) {
-            Some(model) if *model != provider.model() => provider.with_model(model).unwrap_or(provider),
-            _ => provider,
+        let efforts = self.memory.lock().unwrap().as_ref().map(|m| m.engine_efforts()).unwrap_or_default();
+        let configured = |engine: &str, provider: Arc<dyn Provider>| {
+            let provider = match saved.get(engine) {
+                Some(model) if *model != provider.model() => provider.with_model(model).unwrap_or(provider),
+                _ => provider,
+            };
+            match efforts.get(engine) {
+                Some(level) if Some(level) != provider.effort().as_ref() => provider.with_effort(level).unwrap_or(provider),
+                _ => provider,
+            }
         };
         let deepseek = self.deepseek.lock().unwrap().clone().map(|p| configured("deepseek", p));
         let deepseek_ready = deepseek.as_ref().is_some_and(|p| p.readiness().is_ok());
@@ -976,5 +1017,152 @@ mod tests {
         a.clear_model("deepseek", 6).unwrap();
         assert_eq!(audit(&a), before + 1, "nothing saved: nothing written");
         assert_eq!(a.clear_model("auto", 7).unwrap_err(), "Motor desconocido");
+    }
+
+    // ---- efforts (T2, S2, S3) -----------------------------------------------------------------------------------
+    /// A provider that can be rebuilt for another effort, and says which model and effort each run used.
+    struct Leveled { name: &'static str, model: String, effort: Option<String>, used: Arc<Mutex<Vec<(String, Option<String>)>>> }
+    impl Leveled {
+        fn new(name: &'static str, model: &str) -> (Arc<Self>, Arc<Mutex<Vec<(String, Option<String>)>>>) {
+            let used = Arc::new(Mutex::new(vec![]));
+            (Arc::new(Self { name, model: model.into(), effort: None, used: used.clone() }), used)
+        }
+    }
+    impl Provider for Leveled {
+        fn name(&self) -> &'static str { self.name }
+        fn model(&self) -> String { self.model.clone() }
+        fn readiness(&self) -> Result<(), String> { Ok(()) }
+        fn with_model(&self, model: &str) -> Option<Arc<dyn Provider>> {
+            Some(Arc::new(Self { name: self.name, model: model.into(), effort: None, used: self.used.clone() }))
+        }
+        fn effort(&self) -> Option<String> { self.effort.clone() }
+        fn with_effort(&self, effort: &str) -> Option<Arc<dyn Provider>> {
+            let effort = models::find_effort(self.name, &self.model, effort)?;
+            Some(Arc::new(Self { name: self.name, model: self.model.clone(), effort: Some(effort.into()), used: self.used.clone() }))
+        }
+        fn run(&self, _: &str, _: &AtomicBool, _: &Limits) -> Result<ProviderReply, AssistantError> {
+            self.used.lock().unwrap().push((self.model.clone(), self.effort.clone()));
+            Ok(ProviderReply { response: OK.into(), model: self.model.clone() })
+        }
+    }
+    type Used = Arc<Mutex<Vec<(String, Option<String>)>>>;
+    fn level_rig(engine: &str) -> (Assistant, Used, Used) {
+        let (agy, agy_used) = Leveled::new("agy", "gemini-4-hydrogen-high");
+        let (claude, claude_used) = Leveled::new("claude", "claude-opus-5-5");
+        let a = Assistant::new(Arc::new(EventStore::new(10)), agy as Arc<dyn Provider>, None, Limits::default());
+        let memory = Arc::new(Memory::open_in_memory().unwrap());
+        memory.set_engine_settings(&EngineSettings { engine: engine.into(), fallback: false }, 1).unwrap();
+        a.set_memory(memory);
+        a.set_claude(claude as Arc<dyn Provider>);
+        (a, agy_used, claude_used)
+    }
+    fn audits(a: &Assistant) -> usize { a.memory.lock().unwrap().as_ref().unwrap().audit_list(100).len() }
+
+    #[test]
+    fn a_saved_effort_reaches_the_provider_from_the_next_turn_and_never_mixes_inside_a_turn() {
+        let (a, _, claude_used) = level_rig("claude");
+        let turn = a.engine_snapshot();
+        assert_eq!(a.set_effort("claude", "XHigh", 9).unwrap(), ("xhigh".to_owned(), "claude-opus-5-5".to_owned()));
+        for _ in 0..2 {
+            turn.complete("prompt", &AtomicBool::new(false), Some("claude")).0.unwrap();
+        }
+        a.engine_snapshot().complete("prompt", &AtomicBool::new(false), None).0.unwrap();
+        assert_eq!(*claude_used.lock().unwrap(), [("claude-opus-5-5".to_owned(), None), ("claude-opus-5-5".to_owned(), None), ("claude-opus-5-5".to_owned(), Some("xhigh".to_owned()))]);
+    }
+
+    #[test]
+    fn the_effort_is_applied_after_the_model_in_the_same_snapshot() {
+        let (a, _, claude_used) = level_rig("claude");
+        a.set_model("claude", "claude-sonnet-4-6", 2).unwrap();
+        a.set_effort("claude", "max", 3).unwrap();
+        a.engine_snapshot().complete("prompt", &AtomicBool::new(false), None).0.unwrap();
+        assert_eq!(*claude_used.lock().unwrap(), [("claude-sonnet-4-6".to_owned(), Some("max".to_owned()))]);
+    }
+
+    #[test]
+    fn a_provider_without_a_separate_effort_keeps_running_unchanged() {
+        let (a, _, ds_used) = swap_rig("deepseek");
+        a.set_effort("deepseek", "high", 3).unwrap();
+        assert_eq!(a.engine_effort("deepseek"), Some("high".to_owned()), "saved even if the provider ignores it");
+        let (reply, _) = a.engine_snapshot().complete("prompt", &AtomicBool::new(false), None);
+        assert_eq!(reply.unwrap().model, "deepseek-flash");
+        assert_eq!(*ds_used.lock().unwrap(), ["deepseek-flash"]);
+    }
+
+    #[test]
+    fn choosing_an_effort_is_audited_once_and_returns_the_table_spelling_and_the_current_model() {
+        let (a, _, _) = level_rig("claude");
+        let before = audits(&a);
+        assert_eq!(a.set_effort("claude", "HIGH", 5).unwrap(), ("high".to_owned(), "claude-opus-5-5".to_owned()));
+        assert_eq!(audits(&a), before + 1);
+        assert_eq!(a.engine_effort("claude"), Some("high".to_owned()));
+        assert_eq!(a.engine_model("claude"), "claude-opus-5-5", "the model is untouched");
+        assert_eq!(a.memory.lock().unwrap().as_ref().unwrap().engine_models().len(), 0);
+        assert_eq!(a.set_effort("claude", "high", 6).unwrap().0, "high");
+        assert_eq!(audits(&a), before + 1, "the same effort again writes nothing");
+    }
+
+    #[test]
+    fn an_agy_effort_is_a_model_change_to_the_sibling_id() {
+        let (a, agy_used, _) = level_rig("agy");
+        assert_eq!(a.set_effort("agy", "xhigh", 4).unwrap(), ("xhigh".to_owned(), "gemini-4-hydrogen-xhigh".to_owned()));
+        assert_eq!(a.engine_model("agy"), "gemini-4-hydrogen-xhigh");
+        assert_eq!(a.engine_effort("agy"), Some("xhigh".to_owned()));
+        assert!(a.memory.lock().unwrap().as_ref().unwrap().engine_efforts().is_empty(), "AGY never has a separate effort");
+        // the saved model id is what the provider is rebuilt with next turn
+        let (reply, _) = go(&a, None);
+        assert_eq!(reply.unwrap().model, "gemini-4-hydrogen-xhigh");
+        assert_eq!(agy_used.lock().unwrap().last().unwrap(), &("gemini-4-hydrogen-xhigh".to_owned(), None));
+    }
+
+    #[test]
+    fn an_effort_refusal_changes_nothing() {
+        let (a, _, _) = level_rig("claude");
+        a.set_effort("claude", "high", 3).unwrap();
+        let snapshot = |a: &Assistant| (audits(a), a.engine_effort("claude"), a.engine_effort("agy"), a.engine_model("agy"), a.engine_settings());
+        let before = snapshot(&a);
+        for (engine, effort, why) in [("claude", "ultra", "Esfuerzo desconocido"), ("claude", "", "Esfuerzo desconocido"), ("agy", "max", "Esfuerzo desconocido"), ("auto", "high", "Motor desconocido"), ("gpt", "high", "Motor desconocido")] {
+            assert_eq!(a.set_effort(engine, effort, 9).unwrap_err(), why, "{engine}/{effort}");
+            assert_eq!(snapshot(&a), before, "{engine}/{effort}");
+        }
+        let bare = Assistant::new(Arc::new(EventStore::new(10)), Swappable::new("agy", "m").0 as Arc<dyn Provider>, None, Limits::default());
+        assert!(bare.set_effort("claude", "high", 1).unwrap_err().contains("memoria"));
+        assert!(bare.clear_effort("claude", 1).unwrap_err().contains("memoria"));
+    }
+
+    #[test]
+    fn clearing_an_effort_is_one_audited_write_and_agy_refuses() {
+        let (a, _, _) = level_rig("claude");
+        a.set_effort("claude", "xhigh", 3).unwrap();
+        let before = audits(&a);
+        a.clear_effort("claude", 4).unwrap();
+        assert_eq!((audits(&a), a.engine_effort("claude")), (before + 1, Some("medium".to_owned())), "the model's own default applies again");
+        a.clear_effort("claude", 5).unwrap();
+        assert_eq!(audits(&a), before + 1, "nothing saved: nothing written");
+        assert_eq!(a.clear_effort("agy", 6).unwrap_err(), "Antigravity lleva el esfuerzo en el modelo: elige otro nivel con /effort");
+        assert_eq!(a.clear_effort("auto", 6).unwrap_err(), "Motor desconocido");
+        assert_eq!((audits(&a), a.engine_model("agy")), (before + 1, "gemini-4-hydrogen-high".to_owned()));
+    }
+
+    #[test]
+    fn the_effort_used_next_is_the_saved_one_else_the_models_default() {
+        let (a, _, _) = level_rig("claude");
+        assert_eq!(a.engine_effort("claude"), Some("medium".to_owned()), "claude-opus-5-5 defaults to medium");
+        assert_eq!(a.engine_effort("agy"), Some("high".to_owned()), "the suffix of the AGY model id");
+        assert_eq!(a.engine_effort("deepseek"), Some("none".to_owned()), "what DeepSeek has always been sent");
+        assert_eq!(a.engine_effort("openai"), None, "the default Codex model passes no effort");
+        assert_eq!(a.engine_effort("auto"), None);
+        a.set_effort("claude", "low", 3).unwrap();
+        assert_eq!(a.engine_effort("claude"), Some("low".to_owned()));
+    }
+
+    #[test]
+    fn a_model_change_drops_the_effort_the_new_model_lacks_and_the_engine_falls_back_to_its_default() {
+        let (a, _, claude_used) = level_rig("claude");
+        a.set_effort("claude", "xhigh", 3).unwrap();
+        a.set_model("claude", "claude-opus-4-6", 4).unwrap();
+        assert_eq!(a.engine_effort("claude"), Some("high".to_owned()));
+        a.engine_snapshot().complete("prompt", &AtomicBool::new(false), None).0.unwrap();
+        assert_eq!(*claude_used.lock().unwrap(), [("claude-opus-4-6".to_owned(), None)]);
     }
 }
