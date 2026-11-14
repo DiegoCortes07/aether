@@ -50,9 +50,18 @@ fn transcript(text: &str) -> bool {
     lower.contains("<|im_start|>") || lower.contains("<|start_header_id|>") || lower.contains("[inst]")
         || lower.contains("\"role\"") || lower.contains("'role'")
         || lower.lines().any(|line| {
-            let line = line.trim_start().trim_start_matches('#').trim_start();
-            ["user", "assistant", "system", "developer", "human", "tool"].iter().any(|role| {
-                line == *role || line.strip_prefix(role).is_some_and(|rest| rest.starts_with([':', '=', '：']))
+            // Common Markdown headings, quotes, bullets, emphasis and code labels, not arbitrary prose.
+            let line = line.trim_start_matches(|c: char| c.is_whitespace() || matches!(c, '#' | '>' | '-' | '+' | '*' | '_' | '`'));
+            let digits = line.bytes().take_while(u8::is_ascii_digit).count();
+            let line = if digits > 0 && line[digits..].starts_with(['.', ')']) {
+                line[digits + 1..].trim_start()
+            } else { line };
+            let line = line.trim_start_matches(['*', '_', '`']);
+            ["user", "assistant", "system", "developer", "human", "tool", "usuario", "asistente", "sistema", "desarrollador", "humano", "herramienta"].iter().any(|role| {
+                line.strip_prefix(role).is_some_and(|rest| {
+                    let rest = rest.trim_start_matches(['*', '_', '`']).trim_start();
+                    rest.is_empty() || rest.starts_with([':', '=', '：'])
+                })
             })
         })
 }

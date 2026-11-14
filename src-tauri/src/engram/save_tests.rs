@@ -90,6 +90,42 @@ fn save_validation_boundaries_and_transcripts() {
 }
 
 #[test]
+fn save_rejects_markdown_and_spanish_transcripts_before_network() {
+    let (client, seen, thread) = server(201, r#"{"id":9,"status":"saved"}"#);
+    let mut failures = Vec::new();
+    for content in [
+        "**User:** hello\n**Assistant:** hi",
+        "Usuario: hola\nAsistente: listo",
+        "> **USER**: hello\n> **ASSISTANT**: hi",
+        "- __Usuario:__ hola\n- __Asistente:__ listo",
+        "### **Sistema:** instrucciones\n### **Desarrollador:** contexto",
+        "*Human*: hello\n*Tool*: result",
+        "1. Usuario : hola\n2. Asistente : listo",
+        "`user`: hello\n`assistant`: hi",
+    ] {
+        if SaveRequest::new("alpha", "decision", "Summary", content, None).is_ok() { failures.push(content); }
+        // Revalidation also rejects forged/private requests before even session registration.
+        let mut forged = request();
+        forged.content = content.into();
+        if client.save(&forged) != Err(SaveFailure::Invalid) { failures.push(content); }
+    }
+    thread.join().unwrap();
+    assert!(failures.is_empty(), "accepted transcripts: {failures:?}");
+    assert!(seen.lock().unwrap().is_empty(), "rejected saves must not register sessions or post observations");
+}
+
+#[test]
+fn save_preserves_valid_role_related_summaries_and_size_bounds() {
+    for content in ["User interface uses bounded summaries.", "Usuario final elige el proyecto.\nAsistente local requiere aprobación.",
+        "Decision: use **Markdown** for documentation.", "The assistant: requires explicit approval, not automatic writes."] {
+        let snapshot = SaveRequest::new("alpha", "decision", "Summary", content, None).unwrap().snapshot();
+        assert_eq!(snapshot["content"], content);
+    }
+    assert!(SaveRequest::new("alpha", "pattern", "Summary", &"é".repeat(8000), None).is_ok());
+    assert!(SaveRequest::new("alpha", "pattern", "Summary", &"é".repeat(8001), None).is_err());
+}
+
+#[test]
 fn save_offline_and_invalid_inputs_never_connect() {
     let (mut client, seen, thread) = server(201, "{}");
     client.offline = true;

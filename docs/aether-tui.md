@@ -2064,12 +2064,16 @@ proposal without writing. Confirmation is single-use. The existing operation aud
 it contains a fixed target and empty payload, not the summary or raw arguments. Without an audit store, no write runs.
 
 Never use turn history, transcripts or `current_prompt` as content. Only decision, pattern or discovery summaries
-belong here; role-labelled transcripts and transcript categories are rejected, but format checks cannot establish
-that arbitrary prose is a summary. Saved memories remain recollections, not observed facts; provenance rules above apply.
+belong here; transcript categories and common English/Spanish role-labelled lines are rejected, including
+`**User:**` / `**Assistant:**` and `Usuario:` / `Asistente:` with Markdown headings, quotes, lists or emphasis.
+These bounded format checks cannot establish that arbitrary prose is a summary. Saved memories remain recollections, not observed facts; provenance rules above apply.
 
 1. Construct `engram::SaveRequest::new(project, kind, title, content, topic_key)` using an exact safe project key.
 2. Show `request.snapshot()` for confirmation: this is already sanitized and `assistant::redact`-processed.
    Fields are private and immutable; there is no JSON deserializer. Pending retains this same request and client.
+   The TUI keeps the complete redacted snapshot in both the confirmation banner and its exact next approval question,
+   including scrollback. Only validated memory-save approval entries get the larger bounded display budget (45,000
+   characters); terminal escape/control cleaning remains active and ordinary chat retains its 4,000-character tail cap.
 3. Only the user-answer path calls `MemoryClient::save(&request)` through the audited operation; unsupported clients deny by default.
    `Engram::save_confirmed` revalidates/sanitizes/redacts again at the HTTP boundary and returns a positive `u64` id.
 

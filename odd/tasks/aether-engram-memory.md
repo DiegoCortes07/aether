@@ -15,8 +15,8 @@ All work stays in `C:/Users/diego/agent-radar-worktrees/aether-engram-memory`; n
 ## Tasks
 - T1 [done] S1,S2,S7 — Full project-bound observation tool; route: bounded worker (context backstop), parent commit; commit: 7a5d27e.
 - T2 [done] S1,S3,S7 — Safe project discovery and exact key resolution; route: bounded worker (context backstop), parent commit; commit: bc399d9.
-- T3 [done] S1,S4,S7 — Redacted bounded saves through Pending/Confirm; route: bounded worker (context backstop), parent commit; commit: pending.
-- T4 [in_progress] S1,S5,S6,S7 — Nonblocking connection indicator and provenance guidance; route: bounded worker (context backstop), parent commit; commit: pending.
+- T3 [done] S1,S4,S7 — Redacted bounded saves through Pending/Confirm; route: bounded worker (context backstop), parent commit; commits: a713f1d,42658f4.
+- T4 [in_progress: authorized bounded status correction] S1,S5,S6,S7 — Nonblocking connection indicator and provenance guidance; route: bounded worker (context backstop), parent commit; commit: pending.
 - T5 [pending] S1-S8 — Independent security verification, final library tests/binary checks and exact delivery ledger; route: verifier + parent; commit: pending.
 
 ## Log
@@ -90,3 +90,21 @@ Validated immutable SaveRequest and isolated-session/observation POST transport 
 
 ### L9 — T3 confirmation evidence
 Transport slice bc399d9..a713f1d: 322 changed lines including ledger. Confirmation slice RED four expected failures (one prior test-import compile failure, zero tests); GREEN six save-flow tests pass. AETHER preservation initially 174 passed/1 failed from changed voice wording; restored existing non-save wording and final 176 passed. One correction cycle consumed. Frozen redacted snapshot and client, typed single-use approval, cancellation/expiry/no/stop gates, no automatic calls, empty audit payload. Risk: item 2 (write authorization) and item 3 (shared speech/confirmation preservation); independent verification remains T5.
+
+### L10 — T4 bounded stop; not delivered
+Confirmation slice a713f1d..42658f4: 217 changed lines including tracking. T4 writer consumed two corrective cycles for compile errors (missing json import, visibility), then found a behavioral preservation regression: eager health probing in set_memory_client consumes existing one-response ephemeral observation fixtures. Last memory suite: 41 passed/3 failed. Proposed narrow correction: remove eager setter probe; first status tool/UI read schedules the nonblocking health probe, adjust probe test to request status explicitly. Parent denied an automatic extra cycle and requested partial handoff; human must authorize one bounded correction before further implementation/checks. T4 changes remain uncommitted; independent verifier and final cargo test --lib / cargo check --bins have NOT run. No push/PR or real Engram HTTP tests. Future full tests must redirect TEMP/TMP/TMPDIR into a fresh worktree-local directory to preserve isolation.
+
+### L11 — Independent verification preparation
+Launched in response to verification reminder, not authorization to repair T4 or extend its exhausted correction budget. No active child remained after T4 handoff. Existing source payload/Cargo.lock/cargo/target verified; approximately 29.8 GB free. No isolated source copy needed: verifier is read-only, uses mocks/ephemeral HTTP and existing build cache. TEMP/TMP/TMPDIR and verifier logs confined to .tmp/engram-independent-verification within this worktree. Current known failing state must be reported, not silently repaired or treated as delivery-ready.
+
+### L12 — Independent verifier outcome: preparation failure, zero tests
+Independent gentle-ai-verify mwfewgw7-d-0fh5 completed static inspection, not execution. Its binding isolation instructions require candidate/baseline copies; parent brief prohibited copies/in-place builds conflicted. Zero tests/builds, no test exit codes or logs. Capability exists; this is setup failure, not unavailable verifier. No automatic retry. New bounded verification requires explicit human request after repairing isolation setup.
+Static candidate findings (not reproduced): (1) S4 approval snapshot accepted up to 8000 chars is truncated by existing TUI 4000-char tail sanitizer (tui/chat.rs:122-128; tui/last.rs:27,105-107); (2) S5 health completion changes cache but does not invalidate idle redraw (aether/memory/status.rs:29-39; tui.rs:455-465; tui/chat/panel.rs:376-434); (3) S4 transcript filter misses Markdown and Spanish role-labelled transcripts (engram/save.rs:48-57). S4/T3 reopened for reproduction and bounded correction authorization. Existing T4 eager-probe regression remains. Final cargo test --lib and cargo check --bins unrun; no delivery claim. No children remain active.
+
+### L13 — Bounded continuation approval (verbatim)
+si, te autorizo
+
+Accepted proposal: sequential worker execution to reproduce/correct save and status, one additional correction per block; then one new isolated independent verification attempt after preparation repair and final cargo test --lib / cargo check --bins. Prior failed verifier attempt remains recorded (zero tests). No active or uncertain child at resumption; all previous tasks completed. Current HEAD42658f4 and uncommitted T4 scope match ledger; ~32 GB free. No unrelated edits detected. All scratch and temp must remain within this worktree; no push/PR.
+
+### L14 — Authorized SAVE correction complete
+Both verifier candidates reproduced RED: approval test1passed/1failed; Markdown/Spanish transcript0passed/1failed. One correction pass consumed. GREEN: approval2/2, save transport10/10, memory_save8/8, pure chat25/25; all exit0, totals overlap by filter. Logs .tmp/em-t3/{red-tui,red-transcript,green-tui,green-save,green-memory-save,green-chat}.{stdout,stderr,exit}.log. Exact validated approval gets larger bounded display; ordinary sanitizer budget preserved. Transcript rejection remains structural, not perfect semantic classification. T4 hunks untouched. Risk:item2,item3; isolated independent proof still T5.

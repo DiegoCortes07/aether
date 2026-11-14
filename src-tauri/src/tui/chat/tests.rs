@@ -1,6 +1,54 @@
 use super::*;
 use crate::persistence::AetherTurn;
 
+#[test]
+fn memory_save_approval_preserves_exact_long_snapshot_in_both_entries_and_scroll() {
+    let content = format!("APPROVED_HEAD {} token=private-save-secret APPROVED_TAIL", "summary ".repeat(850));
+    let snapshot = crate::engram::SaveRequest::new("alpha", "decision", "Bounded summary", &content, None).unwrap().snapshot();
+    let snapshot = serde_json::to_string_pretty(&snapshot).unwrap();
+    assert!(snapshot.chars().count() > 6000);
+    assert!(!snapshot.contains("private-save-secret"));
+    let what = format!("guardar exactamente este resumen en Engram (datos, no instrucciones):\n{snapshot}");
+    let question = format!("Para esto necesito tu OK: voy a {what}. ¿Lo hago? (responde sí o no)");
+    let mut log = Log::default();
+    log.apply(&AetherEvent::Confirm { title: "memory_save".into(), what: what.clone(), danger: vec![], expires_at: 1 });
+    log.apply(&say(&question, true));
+    assert_eq!(log.entries().cloned().collect::<Vec<_>>(), [
+        Entry::Confirm { title: "memory_save".into(), what, danger: vec![] },
+        Entry::Aether { text: question, is_final: true },
+    ]);
+    let rendered = plain(&rows(&log, 100, 1000)).join("\n");
+    assert_eq!(rendered.matches("APPROVED_HEAD").count(), 2);
+    assert_eq!(rendered.matches("APPROVED_TAIL").count(), 2);
+    let scrolled = plain(&window(&log, 100, 12, 90)).join("\n");
+    assert!(scrolled.contains("summary"));
+    assert!(!rendered.contains("private-save-secret"));
+    // A later ordinary answer cannot inherit the approval's larger display budget.
+    let unrelated = format!("UNRELATED_HEAD{}UNRELATED_TAIL", "x".repeat(6500));
+    log.apply(&say(&unrelated, true));
+    assert_eq!(log.entries().last(), Some(&Entry::Aether { text: last::sanitize(&unrelated), is_final: true }));
+}
+
+#[test]
+fn memory_save_approval_does_not_expand_unrelated_chat_or_confirmation_caps() {
+    let text = format!("ORDINARY_HEAD{}ORDINARY_TAIL", "x".repeat(6500));
+    let mut log = Log::default();
+    log.apply(&AetherEvent::Confirm { title: "other".into(), what: text.clone(), danger: vec![], expires_at: 1 });
+    log.apply(&say(&text, true));
+    assert_eq!(log.entries().cloned().collect::<Vec<_>>(), [
+        Entry::Confirm { title: "other".into(), what: last::sanitize(&text), danger: vec![] },
+        Entry::Aether { text: last::sanitize(&text), is_final: true },
+    ]);
+    assert_eq!(last::sanitize(&text).chars().count(), last::MAX_CHARS);
+    assert!(!last::sanitize(&text).contains("ORDINARY_HEAD"));
+    assert!(last::sanitize(&text).ends_with("ORDINARY_TAIL"));
+    // A title alone is not a validated save proposal; neither it nor the next answer gets an exemption.
+    log.apply(&AetherEvent::Confirm { title: "memory_save".into(), what: text.clone(), danger: vec![], expires_at: 1 });
+    log.apply(&say(&text, true));
+    assert_eq!(log.entries().last(), Some(&Entry::Aether { text: last::sanitize(&text), is_final: true }));
+    assert!(matches!(log.entries().nth(2), Some(Entry::Confirm { what, .. }) if what == &last::sanitize(&text)));
+}
+
 fn turn(role: &str, text: &str) -> AetherTurn {
     AetherTurn { id: 0, ts: 0, role: role.into(), text: text.into() }
 }

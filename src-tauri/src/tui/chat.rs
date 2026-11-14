@@ -26,7 +26,9 @@
 //! is needed: `i`, the words, Enter. The question lasts 60 s in AETHER's memory.
 //!
 //! Text is sanitized by `last::sanitize` before it enters the log, wherever it comes from (history, events, errors): no
-//! escape sequences or control characters reach the terminal. The log keeps the last `MAX_ENTRIES` entries.
+//! escape sequences or control characters reach the terminal. Validated memory-save approvals and their exact next
+//! question use the same cleaner with a larger bounded budget, so their snapshots stay complete when scrolling.
+//! The log keeps the last `MAX_ENTRIES` entries.
 use super::last;
 use super::theme;
 use super::universe::{self, NIGHT};
@@ -43,6 +45,7 @@ use ratatui::Frame;
 use std::collections::VecDeque;
 
 mod panel;
+mod memory_confirmation;
 #[cfg(test)]
 mod tests;
 
@@ -120,7 +123,11 @@ impl Log {
 
     /// Appends `entry` with its text sanitized, dropping the oldest beyond `MAX_ENTRIES`.
     pub(super) fn push(&mut self, entry: Entry) {
-        let clean = |s: String| last::sanitize(&s);
+        self.push_bounded(entry, last::MAX_CHARS);
+    }
+
+    fn push_bounded(&mut self, entry: Entry, max_chars: usize) {
+        let clean = |s: String| last::sanitize_bounded(&s, max_chars);
         let entry = match entry {
             Entry::User(t) => Entry::User(clean(t)),
             Entry::Aether { text, is_final } => Entry::Aether { text: clean(say_text(&text)), is_final },
@@ -139,9 +146,19 @@ impl Log {
     /// Applies one engine event; true when the log changed. `State` is not conversation.
     pub(super) fn apply(&mut self, event: &AetherEvent) -> bool {
         match event {
-            AetherEvent::Say { text, is_final } => self.push(Entry::Aether { text: text.clone(), is_final: *is_final }),
+            AetherEvent::Say { text, is_final } => {
+                let entry = Entry::Aether { text: text.clone(), is_final: *is_final };
+                if memory_confirmation::question(self.entries.back(), text, *is_final) {
+                    self.push_bounded(entry, memory_confirmation::MAX_CHARS);
+                } else { self.push(entry); }
+            },
             AetherEvent::Tool { tool, ok, .. } => self.push(Entry::Tool { tool: tool.clone(), ok: *ok }),
-            AetherEvent::Confirm { title, what, danger, .. } => self.push(Entry::Confirm { title: title.clone(), what: what.clone(), danger: danger.clone() }),
+            AetherEvent::Confirm { title, what, danger, .. } => {
+                let entry = Entry::Confirm { title: title.clone(), what: what.clone(), danger: danger.clone() };
+                if memory_confirmation::approval(title, what, danger) {
+                    self.push_bounded(entry, memory_confirmation::MAX_CHARS);
+                } else { self.push(entry); }
+            },
             AetherEvent::Cleared => {
                 self.entries.clear();
                 self.push(Entry::Notice("conversación borrada".into()));
