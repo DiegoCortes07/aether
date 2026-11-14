@@ -1272,6 +1272,9 @@ navigation and in the modal, and for characters, Backspace, Delete, Left and Rig
 | navigation | `i` | `FocusInput` |
 | navigation | `:` | `FocusInput` in command mode, input empty |
 | navigation | `m` | `OpenProviderModal` (modal state set; the modal itself is T10) |
+| navigation | `1` `2` `3` `4`, `0` | `Window(Open(..))`: the Subagentes, Actividad, Archivos and Mensaje windows of the detail panel, and its «Sesión» sheet (detail windows, S4) |
+| navigation, a detail window open | Esc | `Window(Back)`: one level back (sheet, list, overview) and nothing else: the chat is not told, so a running turn keeps running |
+| navigation, a detail window open | `j` / Down, `k` / Up, PageDown / PageUp, Enter | `Window(Step(..))`, `Window(Page(..))`, `Window(Enter)`: they act on the window, not on the radar or the chat |
 | input | any printable char (`q j k m :`, `ñ`, `é`, Shift+letter → uppercase) | typed, `Redraw` |
 | input | Backspace, Delete, Left, Right, Home, End | edit / move cursor, `Redraw` |
 | input | Enter | `Submit(text)`, or `Command(text)` in command mode (text without `:`) |
@@ -1469,13 +1472,18 @@ detail always follows the selection. Only `Move`/`Select` act, and the key machi
 focus alone (`j`/`k`/Enter typed in the input are text); the loop also checks `focus == Navigation` and no modal before
 applying them. Tests drive the real key machine through the loop and the selection.
 
-**Detail.** agente, proyecto, modelo (+ esfuerzo; «sin lectura» when not reported), inicio, última actividad (+ age), estado,
-terminada sí/no, herramientas abiertas (count and up to 3 names), observación, motivo (`radar::detail`, text unchanged).
-Below the facts (S22, T16b) comes the agent's **last message**, replacing the old Hilo panel:
+**Detail.** The facts of a session are still `radar::detail`'s, text unchanged: agente, proyecto, modelo (+ esfuerzo; «sin
+lectura» when not reported), inicio, última actividad (+ age), estado, terminada sí/no, herramientas abiertas (count and up to
+3 names), observación, motivo. They are no longer listed one under another: the panel of a selected session is a header and
+four windows, and the facts sit in the «Sesión» sheet behind the header (see «Detail windows» below). The agent's **last
+message** (S22, T16b), which replaced the old Hilo panel, is its Mensaje window:
 
 ```
-── último mensaje · hace 3 min ──        separator, in the agent's brand colour (theme::identity_of)
-Listo: las pruebas pasan.                 the message wrapped to the panel width, plain text
+╭ 4  Mensaje ──────────╮
+│ hace 3 min           │     its age, muted
+│ Listo: las pruebas   │     the end of the message, wrapped to the window, with the Markdown look of the chat
+│ pasan.               │
+╰──────────────────────╯
 ```
 
 * *Which message (`tui/last.rs`).* The newest `Kind::Message` with non-empty `text` of the **selected row**, scanning the
@@ -1483,23 +1491,25 @@ Listo: las pruebas pasan.                 the message wrapped to the panel width
   id (`assistant::session_rows`, `assistant.rs:632`). Claude sub-agents share their parent's session id and carry
   `actor`/`actor_id`; they have no row, so the root row keeps only events with no actor and never shows what its
   sub-agents said. Gentle Shell and Antigravity children have their own session id and row (`hasChildSessions`,
-  `ui/app.js:282`): their row matches by that id alone, and the parent never sees the child's messages. The separator names
-  the actor when the message has one (`── último mensaje · subagent · hace 3 min ──`).
+  `ui/app.js:282`): their row matches by that id alone, and the parent never sees the child's messages. The age row names
+  the actor when the message has one (`subagent · hace 3 min`).
 * *Cost.* No file read, no observer request, no model call: it uses the events the board already holds, only for the
   selected row and only inside `Board::rebuild` (which runs when the mirror, the selection or the 10 s age bucket changed).
   A new message is a change of text, so it redraws; a quiet mirror redraws nothing.
 * *Age.* The radar's words (`<1 min`, `N min`, `H h MM min`), from the message's own timestamp.
 * *Fit.* The message is wrapped by display cells (spaces break, longer words split, newlines and blank lines kept). When it
-  does not fit, its **last** lines show (the end of what was said). The facts give way (their tail is cut) so that the
-  separator and up to 3 message rows stay visible in a short panel.
+  does not fit its window, its **last** rows show (the end of what was said); a panel too small for the windows keeps one
+  row for it, the age and the end of its last line. The open Mensaje window holds all of it and scrolls.
 * *Sanitizing (`last::sanitize`).* Before anything else sees the text: ANSI escape sequences are dropped (CSI `ESC [ …`,
   string sequences `ESC ] …` ended by BEL or `ESC \`, other `ESC` pairs), then every control character except newline
   (a tab becomes a space; CR and C1 controls are dropped), then at most 4000 characters are kept, **the end** (the newest
   words), and surrounding whitespace is trimmed.
 * *Empty states.* No message: `sin mensajes del agente todavía`. A message whose text is absent because capture is off:
   `el texto no se capturó`. Both are dim. A project header selected keeps the project summary and shows no message.
-* *Text rule.* This is the only place the terminal draws `text`; prompts' text is still never shown, and every other line
-  carries `detail` (never prompt text: `model.rs`).
+* *Text rule.* The detail panel is the only place the terminal draws `text`, and it draws two things: this message, and
+  the task of a sub-agent in the Subagentes window (the brief its parent gave it, which for a child session is its first
+  prompt; redacted and capped by the engine, see «Detail windows»). What the user typed to a session of their own is still
+  never shown, and every other line carries `detail` (never prompt text: `model.rs`).
 
 The radar keeps its S13 classification, text and cards unchanged; `tui/thread.rs` (the S4 thread) was removed with the panel
 and with it the Enter pin on `Selection`.
@@ -1774,14 +1784,15 @@ cursor), the S13 classification, the key rules (S14) and the mouse geometry are 
   permission and an error all keep it, and any new event brings it back. Root sessions never leave this way. It is the
   radar's own view: `session_rows` is untouched and AETHER still sees every session. The desktop has no timed rule (its
   «Quitar» is manual and persisted); Claude's actor sub-agents have no row in either.
-- **Files in the detail (T20e).** One row above the last-message separator, `archivos: quota.rs, theme.rs +3`: the files
-  the selected session modified, newest first, each once, as base names (with the folder when two share a name), the
-  newest that fit the panel and a count of the rest. `last::files` reads them from the events the board already holds
-  (no file read, no request): an event of a file-writing tool (`assistant::classify_file_tool`) whose `detail` is a path
-  (`assistant::split_detail_path`), not marked as failed; the events of the session's Claude sub-agents count too. What
-  each adapter reports decides what can be shown: Claude and Gentle Shell give the path of every edit, Codex the first
-  file of an `apply_patch`, Antigravity the file it asked to write, OpenCode none; with text capture off no adapter
-  gives a path, and the row is then absent rather than guessed.
+- **Files in the detail (T20e).** The files the selected session modified, newest first, each once, as base names (with
+  the folder when two share a name). They were one row, `archivos: quota.rs, theme.rs +3`; they are now the Archivos window
+  of the detail panel, each with the `+/−` its newest event carried (see «Detail windows»). `last::modified` reads them
+  from the events the board already holds (no file read, no request): an event of a file-writing tool
+  (`assistant::classify_file_tool`) whose `detail` is a path (`assistant::split_detail_path`), not marked as failed; the
+  events of the session's Claude sub-agents count too. What each adapter reports decides what can be shown: Claude and
+  Gentle Shell give the path of every edit, Codex the first file of an `apply_patch`, Antigravity the file it asked to
+  write, OpenCode none; with text capture off no adapter gives a path, and the window then says «sin archivos» rather than
+  guess one.
 - **What is left in DeepSeek (T20f).** The quota panel lists DeepSeek after the quota providers with one row,
   `Saldo $12.34`, in the desktop's words (`ui/app.js` `money`, `balanceText`, `WHY`): dollars with two decimals (four
   under a cent), another currency after its amount, «sin saldo» when the account has nothing available, and one of the
@@ -1836,6 +1847,124 @@ unchanged `radar::detail()` text. The model text never carries the sprite. Sub-a
   fails when any entry differs from the Rust constants (or when the desktop adds one the TUI does not port); the `ROSE`
   palette, the eye colour and the shading factors are pinned the same way.
 
+## Detail windows (tui-detail-windows T1–T5; S1–S5)
+
+The «Detalle» panel of a selected session (`tui/detail.rs`) is a two-row header and four small windows instead of ten
+`label: value` lines and the message. A window opens over the whole panel on a click or on its number. A project header
+selected in the radar keeps its summary: no header, no windows.
+
+```
+╭ Detalle ───────────────────────────────────────────╮      ╭ Detalle › Subagentes ───────────────── Esc  volver ╮
+│✻ claude · claude-opus-5-5 · esfuerzo high          │      │● 1 corriendo   ✓ 1 terminado   ✕ 0 fallidos        │
+│⚙ ejecutando herramienta · hace <1 min · ● vivo     │      │                                                    │
+│╭ 1  Subagentes ────────╮ ╭ 2  Actividad ──────────╮│      │❯ ● Explore · claude-haiku-5-5               <1 min │
+││ ● 1 corriendo         │ │ ⚙ Bash cargo test --l… ││      │    tarea: mapear cómo se dibuja el HUD             │
+││ ✓ 1 terminado         │ │ ⚙ Edit quota.rs        ││      │    ahora: ejecutando Grep · fn hud                 │
+││ Explore · review-risk │ │ 2 abiertas ahora       ││      │  ✓ review-risk · terminó hace <1 min               │
+│╰───────────────────────╯ ╰────────────────────────╯│      │    tarea no capturada                              │
+│╭ 3  Archivos ──────────╮ ╭ 4  Mensaje ────────────╮│      │                                                    │
+││ 2 modificados         │ │ hace <1 min            ││      │ ↑↓  mover ·  Enter  abrir · clic en una fila       │
+││ quota.rs     +120 −80 │ │ • corre cargo test     ││      ╰────────────────────────────────────────────────────╯
+│╰───────────────────────╯ ╰────────────────────────╯│
+╰────────────────────────────────────────────────────╯
+```
+
+**Header.** Row 1: the agent with its mascot in its brand colour (bold), its model («modelo sin lectura» when none was
+reported) and its effort when reported. Row 2: the state (glyph and colour of `theme::state_glyph`, word of
+`radar::state_word`), the age of its last activity and whether the mirror is live (`● vivo` emerald, `no en vivo` amber). A
+panel too narrow for a row drops its least important part before anything is cut: the effort from the first row; the word
+«hace», then the age, from the second. It is on top of the overview and of the «Sesión» sheet; every other open window
+takes the whole panel.
+
+**The four windows.** Each wears its number as a key cap and shows a summary that grows with the panel.
+
+| Window | Summary | Live border | Empty |
+|---|---|---|---|
+| `1` Subagentes | one row per state that has someone (`● 2 corriendo`, `✓ 1 terminado`, `✕ 1 fallido`, `○ 1 sin resultado`, `◌ 1 perdido`), then the roles; when the counts would push the roles out they share one row | ruby when one failed, else cyan while one runs | «sin subagentes» |
+| `2` Actividad | the tools the session has open (newest first; a file by its base name), then its latest finished commands (`✓`, `✕`, `○`), then how many are open | cyan while a tool is open | «sin actividad» |
+| `3` Archivos | how many were modified, then the newest with the `+/−` of their newest edit when the event carried it | none | «sin archivos» |
+| `4` Mensaje | its age, then the last rows of the message with the Markdown look of the chat | none | the placeholder (`sin mensajes del agente todavía`, `el texto no se capturó`) |
+
+An empty window is dimmed: a fainter border, its name and its text muted, its number cap without the cyan.
+
+**Layout (`detail::plan`).** The 2×2 grid needs an inner width of **40** and an inner height of **10** (the two header rows,
+and two rows of windows of a border pair and two summary rows each); the two rows of windows share what is left (the lower
+one takes the odd row) with one blank cell between the columns. A smaller panel is compact: one row per window, its number
+as a key cap, its name and a one-row summary (` 1  Subagentes  ● 2 corriendo · ✓ 1`), still clickable and still opened by its
+number; the header keeps the rows that are left over (two from six inner rows, one at five, none below). In practice,
+from 100 columns the everyday layout has the grid from 23 terminal rows and the chat layout from 36 (100×32 while typing
+is compact); a stacked terminal needs about 41 rows (84×44 has the grid, 80×40 and 80×24 the compact rows). The
+thresholds are pinned by `tui/detail/tests.rs`.
+
+**Opening a window (S2).** The title of the panel becomes `Detalle › <ventana>` (and `› <rol>` in the sheet of a sub-agent),
+cut with «…» before it reaches the way back, ` Esc  volver `, drawn at the end of the top border from 30 columns of panel.
+
+| Open window | Shows |
+|---|---|
+| Sesión (the header, or `0`) | the header, then the facts the panel used to list: proyecto, inicio, última actividad, estado, terminada, herramientas abiertas, observación, motivo (`radar::detail`, wrapped) |
+| Subagentes | the counts (running, ended and failed always; the other two states when someone is in them), then every sub-agent: `❯ ● <rol> · <modelo>` with the time it has been running against the right edge, or `✓ <rol> · terminó hace N`, `✕ … falló hace N`, `○ … sin resultado · hace N`, `◌ … sin eventos hace N`; under it `tarea: …` or «tarea no capturada»; and, for a running one, `ahora: ejecutando <herramienta> · <detalle>` or `ahora: sin herramienta abierta`. The one under the cursor sits on the selection tint |
+| Subagentes › `<rol>` (Enter, or a click on any of its rows) | role and model, state and since when, what it does now, inicio and fin, the whole task wrapped, its commands with what the tool reported, the files it modified, its own sub-agents |
+| Actividad | the tools open now with their whole detail (wrapped), then the latest commands, newest first, with `✓ ok`, `✕ falló` or `○ sin resultado observado` against the right edge |
+| Archivos | every modified file, newest first, with its `+/−` against the right edge |
+| Mensaje | the agent's mark in its brand colour and the age of the message, then the whole message, pinned to its end |
+
+A window that does not fit scrolls, and a thumb in its right margin (one cell the body always keeps free) shows where the
+view is. Mensaje counts its scroll up from its end; the others down from their top; the Subagentes list has no scroll of
+its own, it follows its cursor.
+
+**Sub-agents come from the engine (S3).** `aether::agents::observed(events, rows, session, now)` is the typed twin of the
+`agent_status` tool (see «Agents and sub-agents: `agent_tree`»): the same events, the same helpers (`act`, `state`,
+`linked_brief`, and `executing`, `verdict`, `span`, `own_events`, `actor_ids`, `actor_act`, `Ctx::index`, pulled out of the
+JSON path by extraction; its answer is byte for byte what it was). So the terminal and AETHER never disagree about who is a
+sub-agent, in which of the five states it is, what its task is, or which tool it has open. Both shapes are listed: child
+sessions (`parent_session_id`: Gentle Shell, Antigravity, OpenCode) and the ones that live inside the session (`actor_id`
+and the `SubagentStart`/`SubagentEnd` marks: Claude). The terminal words the facts itself («ahora: ejecutando Grep · fn hud»
+is the open tool the engine's `doing` sentence names) and never reads the digest store, so:
+
+- a role nobody reported reads «subagente», a brief whose text was not captured (or not linked to its sub-agent) «tarea no
+  capturada», a start nobody saw «sin lectura». Nothing is filled in.
+- a command shows what its tool reported and **no exit code**: exit codes live in the desktop's digest store, which only
+  the engine reads.
+- no tokens and no cost per sub-agent are shown.
+- a task is one line of at most 300 characters with credentials redacted (`assistant::clean`); every other text goes
+  through `radar::clean` and paths through `last::sanitize`, so no control character reaches the terminal.
+
+**The message with format (S5).** The body of the last message is drawn by the renderer of AETHER's answers
+(`chat::markdown`): headings and bullets in the colour of their level, numbered items, quotes behind a bar, rules, bold in
+gold, inline code as a cyan chip, fenced code as a slot with its colours. The renderer takes a `Paper` (the ground and
+the blank cells before a row): the chat draws on the night sky behind its margin and AETHER's mark exactly as before, the
+detail flush on its own canvas; only code slots and chips keep a background of their own. A placeholder stays one muted
+sentence.
+
+**Keys and mouse (S4).** In navigation focus `1`–`4` open the windows and `0` the «Sesión» sheet. While a window is on
+screen Esc goes back one level (the sheet of a sub-agent, its list, the overview) and does nothing else (it does not reach
+the chat, so a running turn is not cancelled); Up/Down and `j`/`k` move the cursor of the Subagentes list or scroll any
+other window by a row, PageUp/PageDown by a page, and Enter opens the sheet of the sub-agent under the cursor. Every
+other key keeps its meaning (`q`, Space, Tab, `i`, `m`, `/`, Home/End, the Ctrl chords), and input focus, the provider
+modal, the command preview and the secret entry keep every key they had: there a digit is text. The key machine cannot
+know whether a session is selected, so the loop tells it before every key (`State::window`). The clicks and the wheel
+are in the «Mouse» table. While a window is open in navigation focus the detail panel wears the cyan halo and the radar
+rests: the halo is where the keys go.
+
+**State and redraws.** Where the user is (`detail::Nav`: the open window, the cursor of the list, the open sub-agent, the
+scroll) lives in the `Board` and a copy travels in `Content`, which `same_screen` compares: a key or a click redraws only
+when it changed something, and an idle tick only when what the panel shows changed. The window stays open when another
+session is selected and its cursor and scroll start again; a project header suspends it (nothing of it is drawn, its keys
+go back to the radar) and the next session selected shows it again; a sub-agent that leaves the mirror closes its sheet.
+The frame, the scroll limits and the hit-tests all read the same geometry (`detail::plan` for the overview, one `Open` value
+and `hint_area` for an open window), so a click lands on what the last frame drew.
+
+**Known limits.** The header's model and the «herramientas abiertas» fact are `session_rows`' own, which reads every event
+of the session id: a sub-agent that lives inside the session can lend the header its model for a moment, and its open tool
+is counted in that fact while the Actividad window (the engine's view) lists only the session's own tools. The sheet of a
+sub-agent lists its own sub-agents but does not open them. The engine keeps at most 8 commands and 8 files per stream for
+this view, and the panel 50 files per session.
+
+**Preview scenes.** `AETHER_TUI_PREVIEW` writes five scenes for these windows after the earlier ten, on a sample fleet with
+both shapes of sub-agent: «140×44 · detalle · resumen (subagentes dentro de la sesión, uno fallido)», «140×44 · detalle ·
+Subagentes (sesiones hijas)», «140×44 · detalle · ficha de un subagente», «140×44 · detalle · Mensaje con formato» and
+«100×32 · detalle · compacto (escribiendo a AETHER)».
+
 ## What the TUI shows today (T8e)
 
 Everything on screen comes from the observer's protocol (the terminal captures nothing, opens no Memory and runs no
@@ -1846,7 +1975,7 @@ local usage producers); what is absent reads «sin lectura».
 | HUD (one row) | `AETHER — <observer word>` (Observador conectado, Conexión perdida, …) | mirror status, same words as the desktop badge |
 | ⚡ Cuotas | one box, one battery per window («58% restante», reset countdown) for Claude, Codex, Antigravity; «sin lectura» when absent (T17a) | observer usage store (no local producers) |
 | Radar | live sessions grouped under their project (collapsible tree, S20), each with its state word, sub-agents under their parent, «datos posiblemente incompletos…» when the mirror is not live | `assistant::session_rows` over mirrored events |
-| Detalle | agent, project, model, times, state, open tools, observation and reason, then the last message of the selected agent or sub-agent (S22) | mirrored events |
+| Detalle | for the selected session: a header (agent, model, effort; state, age, live or not) and four windows that open on a click or on `1`–`4`: its sub-agents, its activity, the files it modified and its last message (S22); the old fact lines are the «Sesión» sheet behind the header. A project header keeps its summary | mirrored events; sub-agents through `aether::agents::observed`, the engine's own reading |
 | ✦ AETHER | an empty bordered panel, «sin lectura» (T16c fills it) | nothing |
 | Modal (`m`, `/provider`, `/model`) | step 1: engines, real capabilities and saved engine; step 2: every model of the chosen provider; Enter on a model saves both (T21a, T9) | `assistant::engine::capabilities`, `assistant::models` |
 
@@ -2128,7 +2257,10 @@ event never types text into the input (S14).
 | Radar, a card's border or mascot | selects that card's header, no fold | idem |
 | AETHER panel | focuses the input (like `i`) | scrolls the chat 3 rows per notch (positive = older) |
 | Input row | focuses the input | nothing |
-| Detail, Cuotas, HUD | nothing | nothing |
+| Detail, overview of a session | on a window: opens it (like `1`–`4`); on the header: opens the «Sesión» sheet (like `0`) | nothing |
+| Detail, a window open | on the `Esc volver` hint of the top border: one level back (like Esc); on any row of a sub-agent of the Subagentes list: its sheet | moves the open window: the cursor of the list one sub-agent, the text of the others 3 rows |
+| Detail, a project header's summary | nothing | nothing |
+| Cuotas, HUD | nothing | nothing |
 | Provider modal open (either step) | on a row (a model row through the scroll window): moves the cursor there; outside the modal: closes it (like Esc, the whole picker); on its frame: nothing | moves the cursor |
 
 **Selecting text.** With mouse capture on, the terminal no longer selects text by plain drag: hold `Shift` while dragging
