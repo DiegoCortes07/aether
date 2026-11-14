@@ -343,3 +343,370 @@ fn text_from_the_events_is_cleaned_and_a_secret_in_a_task_is_redacted() {
     assert_eq!(m.subs[1].model.as_deref(), Some("mo del"), "a line break in a one-line field is a space");
     assert!(m.subs[0].task.as_deref().is_some_and(|t| t.starts_with("lee ") && t.ends_with("y resume")), "{:?}", m.subs[0].task);
 }
+
+// ---------- T3: opening a window (Subagentes and its sheet, Actividad, Archivos, Sesión, Mensaje) ----------
+
+/// The inside of the detail panel of a `w`×`h` terminal in the everyday layout, as the loop hands it to the board.
+fn size(w: u16, h: u16) -> (usize, usize) {
+    crate::tui::detail_size(Rect::new(0, 0, w, h), false)
+}
+
+/// `board` after `wins`, each applied as a key or a click of a 120×40 terminal would.
+fn after(mut board: Board, wins: &[Win]) -> Board {
+    for win in wins {
+        board.window(*win, size(120, 40));
+    }
+    board
+}
+
+/// The top border of the panel: its title and what its right end says.
+fn top_border(buf: &Buffer, panel: Rect) -> String {
+    rows(buf, Rect::new(panel.x - 1, panel.y - 1, panel.width + 2, 1)).remove(0)
+}
+
+fn nav(board: &Board) -> &Nav {
+    &board.content().unwrap().nav
+}
+
+#[test]
+fn a_window_opens_over_the_whole_panel_with_its_path_in_the_title_and_the_way_back_on_the_border() {
+    let mut board = board_of(fleet());
+    assert!(board.window(Win::Open(Pane::Files), size(120, 40)), "opening is a change on screen");
+    assert_eq!(nav(&board).pane, Some(Pane::Files));
+    assert!(!board.window(Win::Open(Pane::Files), size(120, 40)), "the same window again changes nothing");
+    let (buf, panel) = drawn(&board, 120, 40, &State::default());
+    let border = top_border(&buf, panel);
+    assert!(border.starts_with("╭ Detalle › Archivos ─") && border.ends_with("─ Esc  volver ╮"), "{border}");
+    let esc = cells(&buf, Rect::new(panel.x, panel.y - 1, panel.width, 1), " Esc ");
+    assert!(esc.iter().all(|c| c.fg == theme::CYAN && c.bg == theme::PILL_BG), "the way back is a key cap");
+    // The whole inside is the window: no header, no other window.
+    let text = rows(&buf, panel);
+    // Every file, newest first, its `+/−` against the right edge (one cell of margin is kept for the scroll thumb).
+    assert_eq!(text[..4], ["2 modificados".to_owned(), String::new(), format!("{:<43}+120 −80", "quota.rs"), format!("{:<44}+40 −12", "theme.rs")]);
+    assert!(!text.join("\n").contains("claude-opus") && !text.join("\n").contains("Actividad") && !text.join("\n").contains('╭'), "{text:?}");
+    // Another number goes straight to another window; back returns to the overview, and there is nothing behind it.
+    assert!(board.window(Win::Open(Pane::Activity), size(120, 40)));
+    assert!(top_border(&drawn(&board, 120, 40, &State::default()).0, panel).starts_with("╭ Detalle › Actividad ─"));
+    assert!(board.window(Win::Back, size(120, 40)));
+    let (buf, panel) = drawn(&board, 120, 40, &State::default());
+    assert!(top_border(&buf, panel).starts_with("╭ Detalle ─") && !top_border(&buf, panel).contains("Esc"), "{}", top_border(&buf, panel));
+    assert!(rows(&buf, panel)[2].starts_with("╭ 1  Subagentes"), "the overview is back");
+    assert!(!board.window(Win::Back, size(120, 40)), "with no window open there is nothing to go back from");
+}
+
+#[test]
+fn the_subagents_window_lists_every_subagent_with_its_role_its_task_its_state_and_what_it_does_now() {
+    let board = after(board_of(fleet()), &[Win::Open(Pane::Subagents)]);
+    let (buf, panel) = drawn(&board, 120, 40, &State::default());
+    assert!(top_border(&buf, panel).starts_with("╭ Detalle › Subagentes ─"));
+    let text = rows(&buf, panel);
+    assert_eq!(
+        text[..7],
+        [
+            "● 1 corriendo   ✓ 1 terminado   ✕ 0 fallidos".to_owned(),
+            String::new(),
+            // How long it has been running, against the right edge.
+            format!("{:<45}<1 min", "❯ ● Explore · claude-haiku-5-5"),
+            "    tarea: mapear cómo se dibuja el HUD".to_owned(),
+            "    ahora: ejecutando Grep · fn hud".to_owned(),
+            "  ✓ review-risk · terminó hace <1 min".to_owned(),
+            "    tarea no capturada".to_owned(),
+        ]
+    );
+    assert_eq!(text[panel.height as usize - 1], " ↑↓  mover ·  Enter  abrir · clic en una fila");
+    // The cursor, the glyph of each state, and the quiet text of what was not observed.
+    assert!(all_fg(&cells(&buf, panel, "❯"), theme::CYAN) && all_fg(&cells(&buf, panel, "● Explore")[..1], theme::EMERALD));
+    assert!(cells(&buf, panel, "Explore").iter().all(|c| c.fg == theme::TEXT && c.modifier.contains(Modifier::BOLD)), "the role is what is read first");
+    assert!(all_fg(&cells(&buf, panel, "✓ review-risk")[..1], theme::EMERALD) && all_fg(&cells(&buf, panel, "tarea no capturada"), theme::MUTED));
+    // The sub-agent under the cursor sits on the selection tint, all its rows, where the quiet words are the readable grey.
+    assert!(all_fg(&cells(&buf, panel, "tarea:"), theme::NEUTRAL) && all_fg(&cells(&buf, panel, "mapear"), theme::TEXT) && all_fg(&cells(&buf, panel, "<1 min"), theme::NEUTRAL));
+    for (row, tinted) in [(2, true), (3, true), (4, true), (5, false), (6, false)] {
+        assert_eq!(buf[(panel.x + 10, panel.y + row)].bg == theme::SELECTED_BG, tinted, "row {row}");
+    }
+    // A running one with no tool open says so; the other states say what was observed, never more.
+    let mut events = fleet();
+    let mark = |kind: Kind, age: u64, id: &str, status: Option<Status>| {
+        let mut e = tool("orch", kind, age, "general-purpose", None, id);
+        e.status = status;
+        e
+    };
+    events.extend([
+        mark(Kind::SubagentStart, 9_000, "idle", None),
+        mark(Kind::SubagentStart, 9_000, "bad", None),
+        mark(Kind::SubagentEnd, 8_000, "bad", Some(Status::Error)),
+        mark(Kind::SubagentStart, 9_000, "mute", None),
+        mark(Kind::SubagentEnd, 8_000, "mute", None),
+    ]);
+    let mut lost = ev("gone", Kind::Prompt, 3 * 3_600_000);
+    lost.parent_session_id = Some("orch".into());
+    events.insert(0, lost);
+    let board = after(board_of(events), &[Win::Open(Pane::Subagents)]);
+    let (buf, panel) = drawn(&board, 120, 44, &State::default());
+    let text = rows(&buf, panel);
+    // Every state that has someone is counted; what does not fit the first row goes to the next one.
+    assert_eq!(text[..3], ["● 2 corriendo   ✓ 1 terminado   ✕ 1 fallido", "○ 1 sin resultado   ◌ 1 perdido", ""]);
+    let text = text.join("\n");
+    for row in ["    ahora: sin herramienta abierta", "✕ general-purpose · falló hace <1 min", "○ general-purpose · sin resultado · hace <1 min", "◌ subagente · sin eventos hace 3 h 00 min"] {
+        assert!(text.contains(row), "{row}\n{text}");
+    }
+    assert!(all_fg(&cells(&buf, panel, "✕ general-purpose")[..1], theme::RUBY) && all_fg(&cells(&buf, panel, "◌ subagente")[..1], theme::AMBER));
+    // No sub-agent at all: the window says so and offers no keys.
+    let board = after(board_of(quiet()), &[Win::Open(Pane::Subagents)]);
+    let (buf, panel) = drawn(&board, 120, 40, &State::default());
+    let text: Vec<String> = rows(&buf, panel).into_iter().filter(|row| !row.is_empty()).collect();
+    assert_eq!(text, ["● 0 corriendo   ✓ 0 terminados   ✕ 0 fallidos", "sin subagentes"]);
+}
+
+#[test]
+fn the_cursor_moves_in_the_list_and_enter_opens_the_sheet_of_a_subagent() {
+    let mut events = fleet();
+    // The Explore ran a command of its own, and the child session launched a child of its own.
+    let mut ran = by(tool("orch", Kind::ToolStart, 26_000, "Bash", Some("rg hud src"), "b9"), "Explore", "ag1");
+    ran.model = Some("claude-haiku-5-5".into());
+    let mut ran_end = by(tool("orch", Kind::ToolEnd, 25_000, "Bash", None, "b9"), "Explore", "ag1");
+    ran_end.status = Some(Status::Ok);
+    let mut grandkid = by(ev("grandkid", Kind::Prompt, 35_000), "scout", "grandkid");
+    grandkid.parent_session_id = Some("kid".into());
+    grandkid.text = Some("busca los tests".into());
+    events.splice(4..4, [ran, ran_end, grandkid]);
+    let mut board = after(board_of(events), &[Win::Open(Pane::Subagents)]);
+    // Down moves the cursor (clamped at both ends); it never leaves the list.
+    assert!(!board.window(Win::Step(Dir::Up), size(120, 40)), "already on the first");
+    assert!(board.window(Win::Step(Dir::Down), size(120, 40)));
+    assert!(!board.window(Win::Step(Dir::Down), size(120, 40)), "already on the last");
+    assert!(!board.window(Win::Page(Dir::Down), size(120, 40)));
+    let (buf, panel) = drawn(&board, 120, 40, &State::default());
+    assert!(rows(&buf, panel)[5].starts_with("❯ ✓ review-risk") && rows(&buf, panel)[2].starts_with("  ● Explore"), "{:?}", rows(&buf, panel));
+    // Enter: the sheet of the one under the cursor, with what was and was not observed of it.
+    assert!(board.window(Win::Enter, size(120, 40)));
+    assert_eq!(nav(&board).sub.as_deref(), Some("kid"));
+    let (buf, panel) = drawn(&board, 120, 40, &State::default());
+    assert!(top_border(&buf, panel).starts_with("╭ Detalle › Subagentes › review-risk ─") && top_border(&buf, panel).ends_with("─ Esc  volver ╮"), "{}", top_border(&buf, panel));
+    let started = format!("inicio: {}", radar::local(NOW - 40_000, 0));
+    let ended = format!("fin: {}", radar::local(NOW - 30_000, 0));
+    assert_eq!(
+        rows(&buf, panel)[..16],
+        [
+            "✓ review-risk · modelo sin lectura",
+            "terminado · hace <1 min",
+            started.as_str(),
+            ended.as_str(),
+            "",
+            "tarea",
+            "  tarea no capturada",
+            "",
+            "comandos",
+            "  sin comandos",
+            "",
+            "archivos",
+            "  sin archivos",
+            "",
+            "subagentes",
+            "  ● scout · corriendo · <1 min",
+        ]
+    );
+    // Esc goes back to the list, with the cursor where it was; the first sub-agent's sheet has its task, tool and command.
+    assert!(board.window(Win::Back, size(120, 40)));
+    assert_eq!((nav(&board).pane, nav(&board).sub.clone(), nav(&board).cursor), (Some(Pane::Subagents), None, 1));
+    assert!(board.window(Win::Page(Dir::Up), size(120, 40)) && board.window(Win::Enter, size(120, 40)));
+    let (buf, panel) = drawn(&board, 120, 40, &State::default());
+    assert!(top_border(&buf, panel).starts_with("╭ Detalle › Subagentes › Explore ─"));
+    let text = rows(&buf, panel);
+    assert_eq!(text[..3], ["● Explore · claude-haiku-5-5", "corriendo · <1 min", "ahora: ejecutando Grep · fn hud"]);
+    assert_eq!(text[5..7], ["tarea", "  mapear cómo se dibuja el HUD"]);
+    assert_eq!(text[8..10], ["comandos".to_owned(), format!("  {:<45}✓ ok", "rg hud src")]);
+    assert!(all_fg(&cells(&buf, panel, "✓ ok"), theme::EMERALD) && all_fg(&cells(&buf, panel, "comandos"), theme::NEUTRAL));
+    // Enter inside a sheet does nothing; Esc twice returns to the overview.
+    assert!(!board.window(Win::Enter, size(120, 40)));
+    assert!(board.window(Win::Back, size(120, 40)) && board.window(Win::Back, size(120, 40)));
+    assert_eq!(nav(&board), &Nav::default());
+}
+
+#[test]
+fn the_activity_window_lists_the_open_tools_with_their_detail_and_the_commands_with_what_the_tool_reported() {
+    let mut events = fleet();
+    // A command whose end was seen without a verdict.
+    events.splice(4..4, [tool("orch", Kind::ToolStart, 49_000, "Bash", Some("git status"), "c0"), tool("orch", Kind::ToolEnd, 48_500, "Bash", None, "c0")]);
+    let board = after(board_of(events), &[Win::Open(Pane::Activity)]);
+    let (buf, panel) = drawn(&board, 120, 40, &State::default());
+    assert_eq!(
+        rows(&buf, panel)[..9],
+        [
+            "abiertas ahora".to_owned(),
+            "  ⚙ Bash cargo test --lib".to_owned(),
+            "  ⚙ Edit C:\\work\\one\\src\\quota.rs (+120/-80)".to_owned(),
+            String::new(),
+            "últimos comandos".to_owned(),
+            // Newest first, what the tool reported against the right edge.
+            format!("  {:<42}✕ falló", "cargo fmt --check"),
+            format!("  {:<45}✓ ok", "cargo build"),
+            format!("  {:<24}○ sin resultado observado", "git status"),
+            String::new(),
+        ]
+    );
+    assert!(all_fg(&cells(&buf, panel, "✕ falló"), theme::RUBY) && all_fg(&cells(&buf, panel, "✓ ok"), theme::EMERALD) && all_fg(&cells(&buf, panel, "○ sin resultado observado"), theme::MUTED));
+    assert!(all_fg(&cells(&buf, panel, "⚙"), theme::CYAN));
+    let text = rows(&buf, panel).join("\n");
+    assert!(!text.contains("código de salida"), "the terminal has no exit codes, so it shows none\n{text}");
+    // Nothing open and nothing run.
+    let board = after(board_of(quiet()), &[Win::Open(Pane::Activity)]);
+    let (buf, panel) = drawn(&board, 120, 40, &State::default());
+    assert_eq!(rows(&buf, panel)[0], "sin actividad");
+}
+
+#[test]
+fn the_header_opens_the_session_sheet_with_the_facts_the_panel_listed() {
+    let board = after(board_of(fleet()), &[Win::Open(Pane::Session)]);
+    let (buf, panel) = drawn(&board, 120, 40, &State::default());
+    assert!(top_border(&buf, panel).starts_with("╭ Detalle › Sesión ─"));
+    let text = rows(&buf, panel);
+    assert_eq!(text[..3], ["✻ claude · claude-opus-5-5 · esfuerzo high", "⚙ ejecutando herramienta · hace <1 min · ● vivo", ""], "the header stays on top of its own sheet");
+    let labels: Vec<&str> = text[3..].iter().filter(|row| !row.starts_with(' ') && !row.is_empty()).map(|row| row.split(": ").next().unwrap()).collect();
+    assert_eq!(labels, ["proyecto", "inicio", "última actividad", "estado", "terminada", "herramientas abiertas", "observación", "motivo"]);
+    assert!(text.contains(&"proyecto: one".to_owned()) && text.contains(&"observación: en vivo".to_owned()) && text.contains(&"motivo: en curso".to_owned()), "{text:?}");
+    assert!(all_fg(&cells(&buf, panel, "proyecto:"), theme::MUTED) && all_fg(&cells(&buf, panel, "one"), theme::TEXT) && all_fg(&cells(&buf, panel, "en vivo"), theme::EMERALD));
+}
+
+/// A message of forty numbered paragraphs under a heading: far more rows than the panel has.
+fn long_message() -> Vec<AgentEvent> {
+    let mut events = fleet();
+    let mut said = ev("orch", Kind::Message, 4_000);
+    said.text = Some(std::iter::once("# Informe".to_owned()).chain((1..=40).map(|i| format!("párrafo {i:02} con **énfasis**"))).collect::<Vec<_>>().join("\n\n"));
+    events.push(said);
+    events
+}
+
+#[test]
+fn the_message_window_has_the_agents_mark_and_the_age_and_is_pinned_to_the_end_and_scrolls() {
+    let mut board = after(board_of(long_message()), &[Win::Open(Pane::Message)]);
+    let (buf, panel) = drawn(&board, 120, 40, &State::default());
+    assert!(top_border(&buf, panel).starts_with("╭ Detalle › Mensaje ─"));
+    // The text of the window without its right margin (the cell of the scroll thumb).
+    let words = Rect { width: panel.width - 1, ..panel };
+    let text = rows(&buf, words);
+    assert_eq!(text[..2], ["✻ claude · hace <1 min", ""]);
+    let mark = cells(&buf, panel, "✻ claude");
+    assert!(all_fg(&mark, theme::identity("claude").color) && mark.iter().all(|c| c.modifier.contains(Modifier::BOLD)), "the agent's mark in its brand colour");
+    // Pinned to its end, with the format of the chat: the last paragraph is on the last row, the heading is far above.
+    assert_eq!(text[panel.height as usize - 1], "párrafo 40 con énfasis");
+    assert!(all_fg(&cells(&buf, panel, "énfasis"), Color::Rgb(255, 214, 140)) && !text.join("\n").contains("Informe") && !text.join("\n").contains("**"));
+    // It does not fit, so the right margin shows where the view is: the thumb sits at the bottom.
+    let margin = |buf: &Buffer| -> String { (panel.y + 2..panel.y + panel.height).map(|y| buf[(panel.x + panel.width - 1, y)].symbol().to_owned()).collect() };
+    assert!(margin(&buf).ends_with('┃') && margin(&buf).starts_with('│'), "{}", margin(&buf));
+    // Up scrolls towards the older rows, a page at a time too, and stops at the first row.
+    assert!(!board.window(Win::Step(Dir::Down), size(120, 40)), "already at the end");
+    assert!(board.window(Win::Step(Dir::Up), size(120, 40)));
+    assert_eq!(nav(&board).scroll, 1);
+    let (buf, _) = drawn(&board, 120, 40, &State::default());
+    let last_two = rows(&buf, words)[panel.height as usize - 2..].to_vec();
+    assert_eq!(last_two, ["párrafo 39 con énfasis", ""], "one row up: the last paragraph left, the blank row above it is now the last");
+    assert!(board.window(Win::Wheel(Dir::Up), size(120, 40)));
+    assert_eq!(nav(&board).scroll, 4, "a wheel notch is three rows");
+    for _ in 0..20 {
+        board.window(Win::Page(Dir::Up), size(120, 40));
+    }
+    assert!(!board.window(Win::Page(Dir::Up), size(120, 40)) && !board.window(Win::Step(Dir::Up), size(120, 40)), "clamped at the top");
+    let (buf, _) = drawn(&board, 120, 40, &State::default());
+    assert_eq!(rows(&buf, words)[..3], ["✻ claude · hace <1 min", "", "Informe"], "the head stays, the body starts at its first row");
+    assert!(margin(&buf).starts_with('┃') && margin(&buf).ends_with('│'));
+    assert!(board.window(Win::Page(Dir::Down), size(120, 40)), "and back down");
+    // A message that fits has no thumb; no message is the muted placeholder under the mark alone.
+    let board = after(board_of(fleet()), &[Win::Open(Pane::Message)]);
+    let (buf, panel) = drawn(&board, 120, 40, &State::default());
+    assert!(!rows(&buf, panel).join("\n").contains('┃') && rows(&buf, panel).contains(&"• corre cargo test".to_owned()));
+    let board = after(board_of(quiet()), &[Win::Open(Pane::Message)]);
+    let (buf, panel) = drawn(&board, 120, 40, &State::default());
+    assert_eq!(rows(&buf, panel)[..3], ["✻ claude", "", "sin mensajes del agente todavía"]);
+    assert!(all_fg(&cells(&buf, panel, "sin mensajes del agente todavía"), theme::MUTED));
+}
+
+#[test]
+fn the_window_stays_open_for_another_session_and_starts_again_and_a_project_header_suspends_it() {
+    // Two sessions in two projects; the first one has sub-agents and a long message.
+    let mut events = long_message();
+    let mut other = ev("solo", Kind::Prompt, 90_000);
+    other.project = Some("C:\\work\\two".into());
+    events.insert(0, other);
+    let mut board = after(board_of(events), &[Win::Open(Pane::Message), Win::Step(Dir::Up), Win::Step(Dir::Up)]);
+    assert_eq!((nav(&board).pane, nav(&board).scroll), (Some(Pane::Message), 2));
+    assert!(board.window_open());
+    // A project header: the summary is drawn, the keys go back to the radar, and the window is only suspended.
+    board.act(&Action::Move(Dir::Down), NOW);
+    assert!(!board.window_open(), "nothing to show a window for");
+    let (buf, panel) = drawn(&board, 120, 40, &State::default());
+    assert_eq!(rows(&buf, panel)[0], "proyecto: two");
+    assert!(top_border(&buf, panel).starts_with("╭ Detalle ─") && !top_border(&buf, panel).contains("Esc"), "{}", top_border(&buf, panel));
+    assert!(!board.window(Win::Step(Dir::Up), size(120, 40)) && !board.window(Win::Open(Pane::Files), size(120, 40)), "no window acts while a header is selected");
+    // The next session: the same window, shown again, from its start.
+    board.act(&Action::Move(Dir::Down), NOW);
+    assert!(board.window_open());
+    assert_eq!((nav(&board).pane, nav(&board).scroll), (Some(Pane::Message), 0));
+    let (buf, panel) = drawn(&board, 120, 40, &State::default());
+    assert!(top_border(&buf, panel).starts_with("╭ Detalle › Mensaje ─"));
+    assert_eq!(rows(&buf, panel)[2], "sin mensajes del agente todavía", "the other session's own message");
+    // The cursor and the sheet of the sub-agent list start again too.
+    let mut board = after(board, &[Win::Open(Pane::Subagents)]);
+    board.act(&Action::Move(Dir::Up), NOW);
+    board.act(&Action::Move(Dir::Up), NOW);
+    let mut board = after(board, &[Win::Step(Dir::Down), Win::Enter]);
+    assert_eq!((nav(&board).cursor, nav(&board).sub.as_deref()), (1, Some("kid")));
+    board.act(&Action::Move(Dir::Down), NOW);
+    board.act(&Action::Move(Dir::Down), NOW);
+    assert_eq!((nav(&board).pane, nav(&board).cursor, nav(&board).sub.clone()), (Some(Pane::Subagents), 0, None));
+}
+
+#[test]
+fn a_subagent_that_leaves_closes_its_sheet_and_the_cursor_stays_on_one_that_exists() {
+    let mut board = after(board_of(fleet()), &[Win::Open(Pane::Subagents), Win::Step(Dir::Down), Win::Enter]);
+    assert_eq!(nav(&board).sub.as_deref(), Some("kid"));
+    // The mirror now holds the orchestrator's own events only (the child session fell out of it).
+    let events: Vec<AgentEvent> = fleet().into_iter().filter(|e| e.session_id == "orch").collect();
+    assert!(board.sync(Some(Mirror { key: [2, 0, 0], coverage: Coverage::Live, offset_min: 0, events: Some(events) }), NOW));
+    assert_eq!((nav(&board).pane, nav(&board).sub.clone(), nav(&board).cursor), (Some(Pane::Subagents), None, 0));
+}
+
+#[test]
+fn the_detail_wears_the_cyan_halo_and_the_radar_rests_while_a_window_is_open_in_navigation_focus() {
+    let corner = |buf: &Buffer, area: Rect| buf[(area.x, area.y)].fg;
+    let panels = |state: &State| match layout_for(Rect::new(0, 0, 120, 40), chatting(state)) {
+        Screen::Panels(p) => p,
+        Screen::TooSmall(_) => panic!("too small"),
+    };
+    let open = after(board_of(fleet()), &[Win::Open(Pane::Subagents)]);
+    let p = panels(&State::default());
+    let (buf, _) = drawn(&open, 120, 40, &State::default());
+    assert_eq!((corner(&buf, p.detail), corner(&buf, p.radar)), (theme::CYAN, theme::BORDER), "the keys go to the window");
+    assert!(all_fg(&cells(&buf, p.detail, "Detalle › Subagentes"), theme::CYAN));
+    // No window open: the radar has the keys, as before.
+    let (buf, _) = drawn(&board_of(fleet()), 120, 40, &State::default());
+    assert_eq!((corner(&buf, p.detail), corner(&buf, p.radar)), (theme::BORDER, theme::CYAN));
+    // Typing to AETHER: the window is still drawn, but the keys are the input's, so it rests.
+    let mut typing = State::default();
+    typing.focus = Focus::Input;
+    let (buf, _) = drawn(&open, 120, 40, &typing);
+    let p = panels(&typing);
+    assert_eq!((corner(&buf, p.detail), corner(&buf, p.radar), corner(&buf, p.aether)), (theme::BORDER, theme::BORDER, theme::FOCUS));
+    assert!(all_fg(&cells(&buf, p.detail, "Detalle › Subagentes"), theme::NEUTRAL));
+}
+
+#[test]
+fn no_size_of_the_panel_breaks_any_window() {
+    // Every window, the sheet of a sub-agent included, drawn and scrolled in terminals from the smallest that has panels up.
+    let wins = [vec![], vec![Win::Open(Pane::Session)], vec![Win::Open(Pane::Subagents)], vec![Win::Open(Pane::Subagents), Win::Enter], vec![Win::Open(Pane::Activity)], vec![Win::Open(Pane::Files)], vec![Win::Open(Pane::Message)]];
+    for (w, h) in [(20, 6), (21, 7), (24, 9), (33, 12), (40, 14), (61, 20), (80, 24), (100, 32), (200, 60)] {
+        for open in &wins {
+            for events in [long_message(), quiet()] {
+                let mut board = board_of(events);
+                for win in open.iter().chain(&[Win::Step(Dir::Up), Win::Page(Dir::Up), Win::Wheel(Dir::Down), Win::Page(Dir::Down), Win::Step(Dir::Down)]) {
+                    board.window(*win, size(w, h));
+                    for focus in [Focus::Navigation, Focus::Input] {
+                        let mut state = State::default();
+                        state.focus = focus;
+                        let (buf, panel) = drawn(&board, w, h, &state);
+                        assert!(rows(&buf, panel).iter().all(|row| ratatui::text::Line::from(row.as_str()).width() <= usize::from(panel.width)), "{w}x{h} {open:?}");
+                    }
+                }
+            }
+        }
+    }
+}

@@ -196,17 +196,118 @@ fn the_wheel_over_the_radar_moves_the_selection_one_line() {
 }
 
 #[test]
-fn detail_quota_and_hud_ignore_clicks_and_the_wheel() {
+fn quota_and_hud_ignore_clicks_and_the_wheel_and_the_detail_ignores_the_wheel_with_no_window_open() {
     let b = board(0);
     for (w, h) in [(120, 30), (80, 30)] {
         let p = panels(w, h);
-        for rect in [p.detail, p.quota, p.hud] {
+        for rect in [p.quota, p.hud] {
             let (x, y) = (rect.x + rect.width / 2, rect.y + rect.height / 2);
             for kind in [MouseEventKind::Down(MouseButton::Left), MouseEventKind::ScrollUp, MouseEventKind::ScrollDown] {
                 assert_eq!(act_on(&b, w, h, false, mouse(kind, x, y)), Action::None, "{w}x{h} {rect:?} {kind:?}");
             }
         }
+        // The overview has nothing to scroll, and the border of the panel is not a window.
+        let (x, y) = (p.detail.x + p.detail.width / 2, p.detail.y + p.detail.height / 2);
+        for kind in [MouseEventKind::ScrollUp, MouseEventKind::ScrollDown] {
+            assert_eq!(act_on(&b, w, h, false, mouse(kind, x, y)), Action::None, "{w}x{h} {kind:?}");
+        }
+        assert_eq!(act_on(&b, w, h, false, click(p.detail.x, p.detail.y)), Action::None, "{w}x{h} the corner of the panel");
     }
+}
+
+// ---------- the windows of the detail panel (detail windows, S2–S4) ----------
+
+use crate::tui::detail::tests::{board_of, fleet};
+use crate::tui::keys::{Pane, Win};
+
+fn opened(wins: &[Win], w: u16, h: u16) -> Board {
+    let mut board = board_of(fleet());
+    for win in wins {
+        board.window(*win, crate::tui::detail_size(area(w, h), false));
+    }
+    board
+}
+
+#[test]
+fn a_click_on_a_window_of_the_overview_opens_it_and_a_click_on_the_header_opens_the_session_sheet() {
+    let b = board_of(fleet());
+    for (w, h) in [(120, 40), (80, 24)] {
+        let rows = frame(&b, w, h, false);
+        for (needle, pane) in [("Subagentes", Pane::Subagents), ("Actividad", Pane::Activity), ("Archivos", Pane::Files), ("Mensaje", Pane::Message)] {
+            let (x, y) = find(&rows, needle);
+            assert_eq!(act_on(&b, w, h, false, click(x, y)), Action::Window(Win::Open(pane)), "{w}x{h} the title of {needle}");
+        }
+        // Anywhere inside a window, its summary included; the grid and the one-row layout alike.
+        for (needle, pane) in [("● 1 corriendo", Pane::Subagents), ("2 modificados", Pane::Files), ("corre cargo", Pane::Message)] {
+            let (x, y) = find(&rows, needle);
+            assert_eq!(act_on(&b, w, h, false, click(x + 2, y)), Action::Window(Win::Open(pane)), "{w}x{h} {needle}");
+        }
+        let (x, y) = find(&rows, "✻ claude · claude-opus-5-5");
+        assert_eq!(act_on(&b, w, h, false, click(x + 30, y)), Action::Window(Win::Open(Pane::Session)), "{w}x{h} the header");
+    }
+    // The second header row opens it too; the blank cell between the two columns of windows opens nothing.
+    let rows = frame(&b, 120, 40, false);
+    let (x, y) = find(&rows, "⚙ ejecutando herramienta · hace");
+    assert_eq!(act_on(&b, 120, 40, false, click(x, y)), Action::Window(Win::Open(Pane::Session)));
+    let (x, y) = find(&rows, "╮ ╭ 2  Actividad");
+    assert_eq!(act_on(&b, 120, 40, false, click(x + 1, y + 1)), Action::None, "between the windows");
+    // A project header selected: the summary is not clickable.
+    let mut on_header = board_of(fleet());
+    on_header.act(&Action::Move(Dir::Up), NOW);
+    let p = panels(120, 40);
+    assert_eq!(act_on(&on_header, 120, 40, false, click(p.detail.x + 3, p.detail.y + 1)), Action::None);
+}
+
+#[test]
+fn with_a_window_open_a_click_on_the_hint_goes_back_and_the_wheel_scrolls_it() {
+    let b = opened(&[Win::Open(Pane::Message)], 120, 40);
+    let rows = frame(&b, 120, 40, false);
+    let (x, y) = find(&rows, " Esc  volver ");
+    for dx in [1, 6, 11] {
+        assert_eq!(act_on(&b, 120, 40, false, click(x + dx, y)), Action::Window(Win::Back), "the hint, cell {dx}");
+    }
+    assert_eq!(act_on(&b, 120, 40, false, click(x - 2, y)), Action::None, "the border beside the hint");
+    let (tx, ty) = find(&rows, "Detalle › Mensaje");
+    assert_eq!(act_on(&b, 120, 40, false, click(tx, ty)), Action::None, "the title is not a button");
+    // The wheel anywhere over the panel scrolls the open window; a click inside the text does nothing.
+    let p = panels(120, 40);
+    let (cx, cy) = (p.detail.x + p.detail.width / 2, p.detail.y + p.detail.height / 2);
+    assert_eq!(act_on(&b, 120, 40, false, mouse(MouseEventKind::ScrollUp, cx, cy)), Action::Window(Win::Wheel(Dir::Up)));
+    assert_eq!(act_on(&b, 120, 40, false, mouse(MouseEventKind::ScrollDown, cx, cy)), Action::Window(Win::Wheel(Dir::Down)));
+    assert_eq!(act_on(&b, 120, 40, false, click(cx, cy)), Action::None);
+    // The radar keeps its clicks and its wheel while a window is open.
+    let (x, y) = find(&rows, "▼ one");
+    assert_eq!(act_on(&b, 120, 40, false, click(x, y)), Action::Pick { line: line_of(&b, "one"), fold: true });
+    assert_eq!(act_on(&b, 120, 40, false, mouse(MouseEventKind::ScrollDown, x, y)), Action::Move(Dir::Down));
+}
+
+#[test]
+fn a_click_on_any_row_of_a_subagent_opens_its_sheet() {
+    let b = opened(&[Win::Open(Pane::Subagents)], 120, 40);
+    let rows = frame(&b, 120, 40, false);
+    // Its own row, its task and what it does now: all three are the first sub-agent.
+    for needle in ["● Explore", "tarea: mapear", "ahora: ejecutando Grep"] {
+        let (x, y) = find(&rows, needle);
+        assert_eq!(act_on(&b, 120, 40, false, click(x, y)), Action::Window(Win::Sub(0)), "{needle}");
+    }
+    for needle in ["✓ review-risk", "tarea no capturada"] {
+        let (x, y) = find(&rows, needle);
+        assert_eq!(act_on(&b, 120, 40, false, click(x, y)), Action::Window(Win::Sub(1)), "{needle}");
+    }
+    // The counts above the list, the blank rows and the legend under it are not sub-agents.
+    for needle in ["● 1 corriendo", "clic en una fila"] {
+        let (x, y) = find(&rows, needle);
+        assert_eq!(act_on(&b, 120, 40, false, click(x, y)), Action::None, "{needle}");
+    }
+    let (x, y) = find(&rows, "tarea no capturada");
+    assert_eq!(act_on(&b, 120, 40, false, click(x, y + 2)), Action::None, "under the last sub-agent");
+    // Inside a sheet a click on its rows opens nothing; the hint still goes back.
+    let sheet = opened(&[Win::Open(Pane::Subagents), Win::Enter], 120, 40);
+    let rows = frame(&sheet, 120, 40, false);
+    let (x, y) = find(&rows, "tarea");
+    assert_eq!(act_on(&sheet, 120, 40, false, click(x, y)), Action::None);
+    let (x, y) = find(&rows, " Esc  volver ");
+    assert_eq!(act_on(&sheet, 120, 40, false, click(x + 2, y)), Action::Window(Win::Back));
 }
 
 #[test]

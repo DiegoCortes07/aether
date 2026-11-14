@@ -5,10 +5,14 @@
 //! chat view: `universe` (night sky and figure), `chat` (the conversation, the turn thread, cancel and quit rules).
 //! Without a chat (`run_loop_with`, the tests of the other panels) it stays the empty «sin lectura» shell.
 //!
-//! Text of the agents (S22): the detail shows the last message the selected session said (`last`, in the Mensaje window of `detail`), the only place `text` is
-//! drawn. It comes from the events already mirrored (no read, no request), is found for the selected row alone inside
-//! `Board::rebuild`, and is stripped of escape sequences and control characters before it reaches the terminal.
-//! `detail` (never prompt text, model.rs) is what every other line carries; a prompt's text is never shown.
+//! Text of the agents (S22): the detail panel (`detail`: a header and four windows over the selected session) is the only
+//! place `text` is drawn, and it draws two things. The last message the session said (`last`, its Mensaje window): from
+//! the events already mirrored (no read, no request), found for the selected row alone inside `Board::rebuild`, stripped
+//! of escape sequences and control characters before it reaches the terminal. And the task of a sub-agent (its
+//! Subagentes window): the brief its parent gave it, exactly what AETHER's `agent_status` reports as its objective
+//! (`aether::agents::observed`), one line, capped and with credentials redacted by the engine. For a child session that
+//! brief is its first prompt; what the user typed to a session of their own is never shown. `detail` (never prompt
+//! text, model.rs) is what every other line carries.
 
 mod assistant;
 #[cfg(windows)]
@@ -242,9 +246,17 @@ struct Content {
     /// What the detail panel shows of the selected session (detail windows): its header, its sub-agents, its activity,
     /// its files and the last thing it said (S22); `None` while a project header is selected, or nothing is.
     session: Option<detail::Model>,
+    /// Where the user is inside the detail panel: the open window, its cursor and its scroll. Kept while a project
+    /// header is selected (the window is suspended, not closed), although nothing of it is drawn then.
+    nav: detail::Nav,
 }
 
 impl Content {
+    /// Whether a window of the detail panel is on screen: one is open and there is a session to show it for.
+    fn window_open(&self) -> bool {
+        self.session.is_some() && self.nav.pane.is_some()
+    }
+
     /// Whether `other` draws the same screen. `tree` also carries the raw ages, which move without the text
     /// moving («<1 min» stays «<1 min»), so they are compared through the text and the identity instead.
     fn same_screen(&self, other: &Content) -> bool {
@@ -254,6 +266,7 @@ impl Content {
             && self.selected == other.selected
             && self.detail == other.detail
             && self.session == other.session
+            && self.nav == other.nav
             && identity(self) == identity(other)
     }
 }
@@ -275,6 +288,10 @@ struct Board {
     collapsed: HashSet<String>,
     /// The id of every displayed tree line, in order.
     ids: Vec<String>,
+    /// The windows of the detail panel (S2): which one is open and where the user is in it.
+    nav: detail::Nav,
+    /// The session `nav`'s cursor and scroll belong to: another one selected makes them start again.
+    nav_of: Option<String>,
     content: Option<Content>,
 }
 
@@ -290,6 +307,24 @@ impl Board {
 
     fn content(&self) -> Option<&Content> {
         self.content.as_ref()
+    }
+
+    /// Whether a window of the detail panel is on screen, so the navigation keys go to it instead of the radar.
+    fn window_open(&self) -> bool {
+        self.content.as_ref().is_some_and(Content::window_open)
+    }
+
+    /// A key or a click for the windows of the detail panel (S2–S4), `size` being the inside of the panel as the last
+    /// frame drew it (`detail_size`): opens one, goes back, moves its cursor or scrolls it. True when the screen
+    /// changed. Nothing opens while a project header is selected: there is no session to show.
+    fn window(&mut self, win: keys::Win, (width, height): (usize, usize)) -> bool {
+        let Some(content) = self.content.as_mut() else { return false };
+        let Some(session) = content.session.as_ref() else { return false };
+        if !self.nav.apply(win, session, width, height) {
+            return false;
+        }
+        content.nav = self.nav.clone();
+        true
     }
 
     /// Takes what the mirror offered; true when what is on screen changed.
@@ -368,7 +403,16 @@ impl Board {
         // The session model of the detail windows, for the selected session alone (its last message and the engine's
         // reading of its sub-agents included), here where the board already rebuilds on change.
         let session = self.selected_session().and_then(|id| detail::Model::build(&self.events, &rows, id, now, coverage, self.offset_min));
-        let content = Content { header: radar.header(), radar: tree.iter().map(tree::TreeLine::line).collect(), selected: self.selection.index(), detail, session, tree };
+        // The open window stays open across sessions; its cursor and its scroll belong to one and start again with another.
+        if let Some(model) = &session {
+            let id = self.selection.selected().map(str::to_owned);
+            if self.nav_of != id {
+                self.nav.restart();
+                self.nav_of = id;
+            }
+            self.nav.reconcile(model);
+        }
+        let content = Content { header: radar.header(), radar: tree.iter().map(tree::TreeLine::line).collect(), selected: self.selection.index(), detail, session, nav: self.nav.clone(), tree };
         self.bucket = now / AGE_BUCKET_MS;
         let changed = !self.content.as_ref().is_some_and(|old| old.same_screen(&content));
         self.content = Some(content);
@@ -461,15 +505,27 @@ where
                 continue;
             }
             Some(Event::Key(key)) => {
+                // The key machine is told whether a detail window is on screen: its keys then go to the window (keys rule 9).
+                state.window = board.window_open();
                 // Esc reaches the chat before the key machine: it cancels whatever AETHER is doing, then does its usual job.
                 let mut cancelled = false;
-                // While the command preview is shown, Esc hides it first and cancels nothing (T21b).
-                if key.code == KeyCode::Esc && key.kind == KeyEventKind::Press && state.modal.is_none() && state.secret.is_none() && state.preview().is_none() {
+                // While the command preview is shown, Esc hides it first and cancels nothing (T21b). With a detail window
+                // open in navigation focus Esc only goes back one level: a running turn keeps running (S4).
+                let closes_window = state.window && state.focus == Focus::Navigation;
+                if key.code == KeyCode::Esc && key.kind == KeyEventKind::Press && state.modal.is_none() && state.secret.is_none() && state.preview().is_none() && !closes_window {
                     if let Some(panel) = panel.as_mut() {
                         cancelled = panel.escape();
                     }
                 }
                 let action = state.handle(key);
+                // A key for the detail windows redraws only when it changed something in them.
+                let action = match action {
+                    Action::Window(win) => {
+                        let size = terminal.size().map_err(io::Error::other)?;
+                        if board.window(win, detail_size(Rect::new(0, 0, size.width, size.height), chatting(&state))) { action } else { Action::None }
+                    }
+                    other => other,
+                };
                 // Esc (or `q`) in the model step goes back to the providers instead of closing: the key machine closed the modal, so it is reopened.
                 let action = if action == Action::ModalClose && picker.back() {
                     state.modal = Some(Modal::Provider);
@@ -499,6 +555,8 @@ where
                     }
                     // Redraw only when the radar changed.
                     action @ (Action::Pick { .. } | Action::Move(_)) => if board.act(&action, now) { action } else { Action::None },
+                    // A click or a wheel notch on the detail panel: redraw only when its windows changed.
+                    Action::Window(win) => if board.window(win, detail_size(view.area, view.chat)) { Action::Window(win) } else { Action::None },
                     Action::ChatWheel(lines) => match panel.as_mut() {
                         Some(panel) => {
                             let before = panel.scroll_offset();
@@ -703,10 +761,19 @@ fn render_board_chat(frame: &mut Frame, state: &State, hud: Option<&HudModel>, c
             };
             // The cached label, taken once per frame: drawing reads no credential and no database.
             let label = panel.and_then(Panel::engine_label);
+            // A detail window on screen takes the navigation keys, so it takes the radar's halo too.
+            let window = content.window_open();
             for (title, area) in [("Radar", p.radar), (quota::TITLE, p.quota), ("Detalle", p.detail), (AETHER_TITLE, p.aether)] {
+                let halo = halo(title, state, window);
+                // A selected session: its header and its four windows, or the open one (`detail`), in the same rectangle
+                // a click is tested against. A project header keeps the summary rows below.
+                if let ("Detalle", Some(session)) = (title, &content.session) {
+                    detail::render(frame, area, session, &content.nav, halo);
+                    continue;
+                }
                 let block = match (title, label.as_deref()) {
-                    (AETHER_TITLE, Some(label)) => aether_block(halo(title, state), label, area.width),
-                    _ => theme::panel(title, halo(title, state)),
+                    (AETHER_TITLE, Some(label)) => aether_block(halo, label, area.width),
+                    _ => theme::panel(title, halo),
                 };
                 let inner = block.inner(area);
                 if title == quota::TITLE {
@@ -717,13 +784,6 @@ fn render_board_chat(frame: &mut Frame, state: &State, hud: Option<&HudModel>, c
                 if let (AETHER_TITLE, Some(panel)) = (title, panel) {
                     frame.render_widget(block, area);
                     chat::render(frame, inner, panel);
-                    continue;
-                }
-                // A selected session: its header and its four windows (`detail`), inside the same rectangle a click is
-                // tested against. A project header keeps the summary rows.
-                if let ("Detalle", Some(session)) = (title, &content.session) {
-                    frame.render_widget(block, area);
-                    detail::render(frame, detail::inner(area), session);
                     continue;
                 }
                 let rows = panel_rows(title, content, usize::from(inner.width), usize::from(inner.height));
@@ -755,14 +815,28 @@ fn chatting(state: &State) -> bool {
     state.focus == Focus::Input && !state.command_mode
 }
 
-/// The halo of a panel (S26): the radar wears the cyan one while the keys move in it (navigation), AETHER the lavender one
-/// while it takes the text (input focus). Under the provider modal every panel rests: the modal has the halo.
-fn halo(title: &str, state: &State) -> theme::Halo {
+/// The halo of a panel (S26): the cyan one is where the navigation keys go, the radar or, while a detail `window` is on
+/// screen, the detail panel (the radar then rests); AETHER wears the lavender one while it takes the text (input focus).
+/// Under the provider modal every panel rests: the modal has the halo.
+fn halo(title: &str, state: &State, window: bool) -> theme::Halo {
     match (title, state.focus) {
         _ if state.modal.is_some() => theme::Halo::Idle,
-        ("Radar", Focus::Navigation) => theme::Halo::Cyan,
+        ("Radar", Focus::Navigation) if !window => theme::Halo::Cyan,
+        ("Detalle", Focus::Navigation) if window => theme::Halo::Cyan,
         (AETHER_TITLE, Focus::Input) => theme::Halo::Lavender,
         _ => theme::Halo::Idle,
+    }
+}
+
+/// The inside of the detail panel (columns, rows) in a terminal of `area`, by the layout the frame is drawn with: what
+/// the scroll of an open window is clamped against. Nothing when the terminal is too small for panels.
+fn detail_size(area: Rect, chat: bool) -> (usize, usize) {
+    match layout_for(area, chat) {
+        Screen::Panels(p) => {
+            let inner = detail::inner(p.detail);
+            (usize::from(inner.width), usize::from(inner.height))
+        }
+        Screen::TooSmall(_) => (0, 0),
     }
 }
 
@@ -824,16 +898,11 @@ fn panel_rows(title: &str, content: &Content, width: usize, height: usize) -> Ve
     }
 }
 
-/// A fact row `label: value`: the label muted, the value in the text colour; the observation reads emerald while it is
-/// live, amber when it is not. A row without a label (the hint of the project summary) is muted.
+/// A row of the project summary, `label: value`: the label muted, the value in the text colour. A row without a label
+/// (its hint) is muted. The facts of a session are drawn by its «Sesión» sheet (`detail`).
 fn detail_line(text: &str) -> Line<'static> {
     let Some((label, value)) = text.split_once(": ") else { return Line::styled(text.to_owned(), Style::new().fg(theme::MUTED)) };
-    let colour = match label {
-        "observación" if value == "en vivo" => theme::EMERALD,
-        "observación" => theme::AMBER,
-        _ => theme::TEXT,
-    };
-    Line::from(vec![Span::styled(format!("{label}: "), Style::new().fg(theme::MUTED)), Span::styled(value.to_owned(), Style::new().fg(colour))])
+    Line::from(vec![Span::styled(format!("{label}: "), Style::new().fg(theme::MUTED)), Span::styled(value.to_owned(), Style::new().fg(theme::TEXT))])
 }
 
 /// A shortcut legend: each key in its cap, then what it does.

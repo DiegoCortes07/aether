@@ -9,21 +9,24 @@
 //! and its redaction in the engine, `last::sanitize` for paths), and every age is kept as its words, so two models are
 //! equal exactly when they draw the same panel.
 use super::chat;
-use super::keys::Pane;
+use super::commands;
+use super::keys::{Dir, Pane, Win};
 use super::last::{self, Modified};
 use super::radar::{self, Coverage};
 use super::theme;
 use crate::aether::agents;
 use crate::assistant::SessionRow;
 use crate::model::AgentEvent;
-use ratatui::layout::Rect;
+use ratatui::buffer::Buffer;
+use ratatui::layout::{Position, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Padding, Paragraph};
 use ratatui::Frame;
+use std::ops::Range;
 
 #[cfg(test)]
-mod tests;
+pub(in crate::tui) mod tests; // its sample fleet is shared with the mouse and loop tests
 
 /// Longest one-line field kept (a name, a model, a role).
 const FIELD: usize = 40;
@@ -232,6 +235,7 @@ pub(super) fn inner(panel: Rect) -> Rect {
 
 fn title(pane: Pane) -> &'static str {
     match pane {
+        Pane::Session => "Sesión",
         Pane::Subagents => "Subagentes",
         Pane::Activity => "Actividad",
         Pane::Files => "Archivos",
@@ -242,6 +246,7 @@ fn title(pane: Pane) -> &'static str {
 /// The key that opens a window, drawn on it.
 fn number(pane: Pane) -> &'static str {
     match pane {
+        Pane::Session => "0",
         Pane::Subagents => "1",
         Pane::Activity => "2",
         Pane::Files => "3",
@@ -347,6 +352,8 @@ fn look(model: &Model, pane: Pane) -> Look {
         Pane::Activity => Look { accent: (!model.open.is_empty()).then_some(theme::CYAN), empty: model.open.is_empty() && finished(model).next().is_none() },
         Pane::Files => Look { accent: None, empty: model.files.is_empty() },
         Pane::Message => Look { accent: None, empty: model.message.placeholder },
+        // The sheet behind the header is not a window of the overview.
+        Pane::Session => Look { accent: None, empty: false },
     }
 }
 
@@ -520,6 +527,7 @@ fn summary(model: &Model, pane: Pane, width: usize, height: usize) -> Vec<Line<'
         Pane::Files if model.files.is_empty() => vec![Line::from(muted("sin archivos"))],
         Pane::Files => std::iter::once(Line::from(quiet(modified_count(model.files.len())))).chain(model.files.iter().map(|file| file_line(file, width))).collect(),
         // Its age, then the end of the message.
+        Pane::Session => Vec::new(),
         Pane::Message if model.message.placeholder => message_rows(&model.message, width),
         Pane::Message => {
             let body = message_rows(&model.message, width);
@@ -549,6 +557,7 @@ fn brief(model: &Model, pane: Pane, width: usize) -> Vec<Span<'static>> {
         Pane::Files if model.files.is_empty() => vec![muted("sin archivos")],
         Pane::Files => vec![quiet(modified_count(model.files.len())), dot(), text(model.files.iter().map(|f| f.name.as_str()).collect::<Vec<_>>().join(", "))],
         // Its age, then its last row with the format it has.
+        Pane::Session => Vec::new(),
         Pane::Message if model.message.placeholder => vec![muted(model.message.body.clone())],
         Pane::Message => {
             let mut spans = vec![muted(model.message.head.clone()), dot()];
@@ -570,9 +579,463 @@ fn compact_row(model: &Model, pane: Pane, look: Look, width: usize) -> Line<'sta
     fit(spans, width)
 }
 
-/// Draws the panel of a selected session into `inner` (the inside of the «Detalle» block): the header rows and the four
-/// windows, where `plan` puts them.
-pub(super) fn render(frame: &mut Frame, inner: Rect, model: &Model) {
+/// Where the user is inside the panel (S2–S4): which window is open, and where in it. Panel-local state: the board
+/// keeps it and hands a copy to every frame, so a change of it is a change on screen.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) struct Nav {
+    /// The open window; `None` is the overview.
+    pub(super) pane: Option<Pane>,
+    /// Subagentes: the sub-agent the cursor is on.
+    pub(super) cursor: usize,
+    /// Subagentes: the id of the sub-agent whose sheet is open.
+    pub(super) sub: Option<String>,
+    /// Rows scrolled: down from the top, except in Mensaje, which counts up from its end (0 is pinned to the newest words).
+    pub(super) scroll: usize,
+}
+
+/// Rows a wheel notch scrolls in a window of text (the chat's own step).
+const WHEEL_ROWS: usize = 3;
+
+impl Nav {
+    /// The Subagentes list itself is on screen (not the sheet of one of them): the keys move its cursor.
+    fn in_list(&self) -> bool {
+        self.pane == Some(Pane::Subagents) && self.sub.is_none()
+    }
+
+    /// Applies `win` to the windows of `model`, drawn in `width`×`height` cells (the inside of the panel); true when what
+    /// is drawn changed. Opening a window starts it from its beginning; going back leaves the sheet of a sub-agent for
+    /// its list (the cursor where it was) and any other window for the overview.
+    pub(super) fn apply(&mut self, win: Win, model: &Model, width: usize, height: usize) -> bool {
+        let before = self.clone();
+        match win {
+            Win::Open(pane) => {
+                if self.pane != Some(pane) || self.sub.is_some() {
+                    *self = Nav { pane: Some(pane), ..Nav::default() };
+                }
+            }
+            Win::Back => {
+                if self.sub.take().is_none() {
+                    (self.pane, self.cursor) = (None, 0);
+                }
+                self.scroll = 0;
+            }
+            Win::Step(dir) => self.travel(dir, 1, model, width, height),
+            Win::Wheel(dir) => self.travel(dir, if self.in_list() { 1 } else { WHEEL_ROWS }, model, width, height),
+            Win::Page(dir) => {
+                let room = usize::from(self.view(model, width, height).body.height);
+                // A sub-agent takes two or three rows of the list; a page of text keeps one row of context.
+                self.travel(dir, if self.in_list() { (room / 3).max(1) } else { room.saturating_sub(1).max(1) }, model, width, height);
+            }
+            Win::Enter => self.open_sub(self.cursor, model),
+            Win::Sub(i) => self.open_sub(i, model),
+        }
+        *self != before
+    }
+
+    /// The sheet of sub-agent `i` of the list; nothing outside the list or for one that is not there.
+    fn open_sub(&mut self, i: usize, model: &Model) {
+        if let (true, Some(sub)) = (self.in_list(), model.subs.get(i)) {
+            (self.cursor, self.sub, self.scroll) = (i, Some(sub.id.clone()), 0);
+        }
+    }
+
+    /// Moves `rows` towards `dir`, clamped: the cursor of the list, or the scroll of any other window.
+    fn travel(&mut self, dir: Dir, rows: usize, model: &Model, width: usize, height: usize) {
+        if self.pane.is_none() {
+            return;
+        }
+        if self.in_list() {
+            let last = model.subs.len().saturating_sub(1);
+            self.cursor = match dir {
+                Dir::Up => self.cursor.saturating_sub(rows),
+                Dir::Down => (self.cursor + rows).min(last),
+            };
+            return;
+        }
+        let view = self.view(model, width, height);
+        let max = view.max_scroll();
+        // Mensaje counts up from its end, so there «up» is the way the count grows.
+        let grows = (dir == Dir::Down) != view.sheet.from_end;
+        let at = self.scroll.min(max);
+        self.scroll = if grows { (at + rows).min(max) } else { at.saturating_sub(rows) };
+    }
+
+    fn view(&self, model: &Model, width: usize, height: usize) -> Open {
+        Open::of(model, self, Rect::new(0, 0, u16::try_from(width).unwrap_or(u16::MAX), u16::try_from(height).unwrap_or(u16::MAX)))
+    }
+
+    /// Another session was selected: the window stays open, its cursor and its scroll start again.
+    pub(super) fn restart(&mut self) {
+        (self.cursor, self.sub, self.scroll) = (0, None, 0);
+    }
+
+    /// Keeps the state inside what `model` has now: the cursor on a sub-agent that exists, no sheet of one that left.
+    pub(super) fn reconcile(&mut self, model: &Model) {
+        self.cursor = self.cursor.min(model.subs.len().saturating_sub(1));
+        if self.sub.as_ref().is_some_and(|id| !model.subs.iter().any(|s| &s.id == id)) {
+            (self.sub, self.scroll) = (None, 0);
+        }
+    }
+}
+
+/// The title of a section inside an open window.
+fn section(title: &'static str) -> Line<'static> {
+    Line::from(Span::styled(title, Style::new().fg(theme::NEUTRAL).add_modifier(Modifier::BOLD)))
+}
+
+/// `spans` two cells in: a row under a section title.
+fn indented(mut line: Line<'static>) -> Line<'static> {
+    line.spans.insert(0, Span::raw("  "));
+    line
+}
+
+/// A fact of the «Sesión» sheet, `label: value`, wrapped to `width`: the label muted, the value in the text colour (the
+/// observation emerald while it is live, amber when it is not), its next rows two cells in.
+fn fact_rows(fact: &str, width: usize) -> Vec<Line<'static>> {
+    let Some((label, value)) = fact.split_once(": ") else { return last::wrap(fact, width).into_iter().map(|row| Line::from(muted(row))).collect() };
+    let colour = match label {
+        "observación" if value == "en vivo" => theme::EMERALD,
+        "observación" => theme::AMBER,
+        _ => theme::TEXT,
+    };
+    let value_span = |words: &str| Span::styled(words.to_owned(), Style::new().fg(colour));
+    let Some(first) = last::wrap(fact, width).into_iter().next() else { return Vec::new() };
+    let head = format!("{label}: ");
+    let mut rows = vec![match first.strip_prefix(&head) {
+        Some(words) => Line::from(vec![muted(head), value_span(words)]),
+        None => Line::from(muted(first.clone())),
+    }];
+    // The first row is the start of the fact (a wrapped row drops nothing but a glyph wider than the panel).
+    let rest = fact.get(first.len()..).unwrap_or("").trim_start();
+    rows.extend(last::wrap(rest, width.saturating_sub(2).max(1)).into_iter().map(|row| indented(Line::from(value_span(&row)))));
+    rows
+}
+
+/// The states of the list on top of it: running, done and failed are always said (a zero is a fact too), the other two
+/// only when someone is in them. What does not fit a row of `width` goes to the next one.
+fn counts_rows(subs: &[Sub], width: usize) -> Vec<Line<'static>> {
+    let mut rows: Vec<Vec<Span<'static>>> = vec![Vec::new()];
+    for state in STATES {
+        let n = count(subs, state);
+        if n == 0 && matches!(state, SubState::Unobserved | SubState::Lost) {
+            continue;
+        }
+        let chunk = counted(state, n, true);
+        let (used, more): (usize, usize) = (rows.last().map_or(0, |row| row.iter().map(Span::width).sum()), chunk.iter().map(Span::width).sum());
+        if used > 0 && used + 3 + more > width {
+            rows.push(Vec::new());
+        } else if used > 0 {
+            rows.last_mut().expect("never empty").push(Span::raw("   "));
+        }
+        rows.last_mut().expect("never empty").extend(chunk);
+    }
+    rows.into_iter().map(|row| fit(row, width)).collect()
+}
+
+/// The detail of an open tool: a file by its base name when `short`, else the detail as it is.
+fn tool_detail(tool: &Tool, short: bool) -> String {
+    if short && crate::assistant::classify_file_tool(&tool.name).is_some() { last::named(&tool.detail).name } else { tool.detail.clone() }
+}
+
+/// What a running sub-agent does now, the engine's fact worded for a narrow panel: `ahora: ejecutando <herramienta> ·
+/// <detalle>` while it has a tool open, `ahora: sin herramienta abierta` otherwise. `quiet` is the colour of the
+/// secondary words (the cursor row of the list is tinted, where the muted grey is too dim).
+fn now_spans(sub: &Sub, short: bool, quiet: Color) -> Vec<Span<'static>> {
+    let mut spans = vec![Span::styled("ahora: ", Style::new().fg(quiet))];
+    match &sub.tool {
+        Some(tool) => {
+            spans.push(text(format!("ejecutando {}", tool.name)));
+            let detail = tool_detail(tool, short);
+            if !detail.is_empty() {
+                spans.extend([Span::styled(" · ", Style::new().fg(quiet)), text(detail)]);
+            }
+        }
+        None => spans.push(Span::styled("sin herramienta abierta", Style::new().fg(quiet))),
+    }
+    spans
+}
+
+/// The rows of one sub-agent in the list, `width` cells wide: who it is and how long (a running one's time against the
+/// right edge, an ended one's fate beside its role), then its task, then, for a running one, what it does now. The one
+/// under the cursor wears the `❯` and the selection tint on all its rows.
+fn sub_rows(sub: &Sub, selected: bool, width: usize) -> Vec<Line<'static>> {
+    let quiet = if selected { theme::NEUTRAL } else { theme::MUTED };
+    let soft = |words: String| Span::styled(words, Style::new().fg(quiet));
+    let (glyph, colour) = sub_glyph(sub.state);
+    let gutter = if selected { Span::styled("❯ ", Style::new().fg(theme::CYAN).add_modifier(Modifier::BOLD)) } else { Span::raw("  ") };
+    let mut left = vec![gutter, Span::styled(format!("{glyph} "), Style::new().fg(colour)), Span::styled(sub.role.clone(), Style::new().fg(theme::TEXT).add_modifier(Modifier::BOLD))];
+    let mut right = Vec::new();
+    let fate = match sub.state {
+        SubState::Running => {
+            right.push(soft(sub.age.clone()));
+            sub.model.clone()
+        }
+        SubState::Done => Some(format!("terminó hace {}", sub.age)),
+        SubState::Failed => Some(format!("falló hace {}", sub.age)),
+        SubState::Unobserved => Some(format!("sin resultado · hace {}", sub.age)),
+        SubState::Lost => Some(format!("sin eventos hace {}", sub.age)),
+    };
+    if let Some(words) = fate {
+        left.extend([soft(" · ".to_owned()), soft(words)]);
+    }
+    let task = match &sub.task {
+        Some(task) => vec![Span::raw("    "), soft("tarea: ".to_owned()), text(task.clone())],
+        None => vec![Span::raw("    "), soft("tarea no capturada".to_owned())],
+    };
+    let mut rows = vec![spread(left, right, width), fit(task, width)];
+    if sub.state == SubState::Running {
+        rows.push(fit(std::iter::once(Span::raw("    ")).chain(now_spans(sub, true, quiet)).collect(), width));
+    }
+    if selected {
+        rows = rows.into_iter().map(|row| row.style(Style::new().bg(theme::SELECTED_BG))).collect();
+    }
+    rows
+}
+
+/// The state of a sub-agent in words, for its sheet: its colour, the state, and since when.
+fn state_phrase(sub: &Sub) -> Vec<Span<'static>> {
+    let (_, colour) = sub_glyph(sub.state);
+    let (word, since) = match sub.state {
+        SubState::Running => ("corriendo", sub.age.clone()),
+        SubState::Done => ("terminado", format!("hace {}", sub.age)),
+        SubState::Failed => ("fallido", format!("hace {}", sub.age)),
+        SubState::Unobserved => ("terminó sin resultado observado", format!("hace {}", sub.age)),
+        SubState::Lost => ("observación perdida", format!("sin eventos hace {}", sub.age)),
+    };
+    vec![Span::styled(word, Style::new().fg(colour)), dot(), muted(since)]
+}
+
+/// A finished command with what its tool reported against the right edge: `cargo build … ✓ ok`.
+fn command_line(command: &Command, width: usize) -> Line<'static> {
+    let (glyph, colour, word) = verdict(command.ok);
+    spread(vec![command_text(command)], vec![Span::styled(format!("{glyph} {word}"), Style::new().fg(colour))], width)
+}
+
+/// The commands of a stream that ended, newest first, under their section; a fixed quiet row when there is none.
+fn command_rows<'a>(commands: impl Iterator<Item = &'a Command>, width: usize) -> Vec<Line<'static>> {
+    let rows: Vec<Line<'static>> = commands.map(|command| indented(command_line(command, width.saturating_sub(2)))).collect();
+    if rows.is_empty() { vec![indented(Line::from(muted("sin comandos")))] } else { rows }
+}
+
+fn file_rows(files: &[Modified], width: usize) -> Vec<Line<'static>> {
+    if files.is_empty() {
+        return vec![indented(Line::from(muted("sin archivos")))];
+    }
+    files.iter().map(|file| indented(file_line(file, width.saturating_sub(2)))).collect()
+}
+
+/// The sheet of one sub-agent: role and model, state, what it does now, start and end, the whole task, its commands
+/// with their result, the files it modified and its own sub-agents. What was not observed is said, quietly.
+fn sub_sheet(sub: &Sub, width: usize) -> Vec<Line<'static>> {
+    let (glyph, colour) = sub_glyph(sub.state);
+    let model = match &sub.model {
+        Some(name) => text(name.clone()),
+        None => muted(format!("modelo {NO_READING}")),
+    };
+    let mut rows = vec![
+        fit(vec![Span::styled(format!("{glyph} "), Style::new().fg(colour)), Span::styled(sub.role.clone(), Style::new().fg(theme::TEXT).add_modifier(Modifier::BOLD)), dot(), model], width),
+        fit(state_phrase(sub), width),
+    ];
+    if sub.state == SubState::Running {
+        rows.push(fit(now_spans(sub, false, theme::MUTED), width));
+    }
+    let clock = |label: &str, at: Option<&String>| {
+        let value = at.map_or_else(|| muted(NO_READING), |at| text(at.clone()));
+        fit(vec![muted(format!("{label}: ")), value], width)
+    };
+    rows.push(clock("inicio", sub.started.as_ref()));
+    if sub.ended.is_some() {
+        rows.push(clock("fin", sub.ended.as_ref()));
+    }
+    rows.extend([Line::default(), section("tarea")]);
+    match &sub.task {
+        Some(task) => rows.extend(last::wrap(task, width.saturating_sub(2).max(1)).into_iter().map(|row| indented(Line::from(text(row))))),
+        None => rows.push(indented(Line::from(muted("tarea no capturada")))),
+    }
+    rows.extend([Line::default(), section("comandos")]);
+    rows.extend(command_rows(sub.commands.iter().rev().filter(|c| !c.running), width));
+    rows.extend([Line::default(), section("archivos")]);
+    rows.extend(file_rows(&sub.files, width));
+    rows.extend([Line::default(), section("subagentes")]);
+    if sub.subs.is_empty() {
+        rows.push(indented(Line::from(muted("sin subagentes"))));
+    }
+    for nested in &sub.subs {
+        let (glyph, colour) = sub_glyph(nested.state);
+        let mut spans = vec![Span::styled(format!("{glyph} "), Style::new().fg(colour)), text(nested.role.clone()), dot()];
+        spans.extend(state_phrase(nested));
+        rows.push(indented(fit(spans, width.saturating_sub(2))));
+    }
+    rows
+}
+
+/// An open tool with its whole detail, wrapped under its glyph: nothing of a long command or path is lost.
+fn tool_rows(tool: &Tool, width: usize) -> Vec<Line<'static>> {
+    let words = format!("{} {}", tool.name, tool.detail);
+    last::wrap(words.trim_end(), width.saturating_sub(2).max(1))
+        .into_iter()
+        .enumerate()
+        .map(|(i, row)| {
+            let head = if i == 0 { Span::styled("⚙ ", Style::new().fg(theme::CYAN)) } else { Span::raw("  ") };
+            // The first row starts with the tool's name; the rest of it, and every next row, is its detail.
+            match row.strip_prefix(tool.name.as_str()).filter(|_| i == 0) {
+                Some(detail) => Line::from(vec![head, text(tool.name.clone()), quiet(detail.to_owned())]),
+                None => Line::from(vec![head, quiet(row)]),
+            }
+        })
+        .collect()
+}
+
+/// Actividad, open: the tools open now with their detail (newest first), then the latest commands with what the tool
+/// reported. No exit code is shown: the terminal has none.
+fn activity_rows(model: &Model, width: usize) -> Vec<Line<'static>> {
+    if model.open.is_empty() && finished(model).next().is_none() {
+        return vec![Line::from(muted("sin actividad"))];
+    }
+    let mut rows = vec![section("abiertas ahora")];
+    if model.open.is_empty() {
+        rows.push(indented(Line::from(muted("sin herramientas abiertas"))));
+    }
+    rows.extend(model.open.iter().rev().flat_map(|tool| tool_rows(tool, width.saturating_sub(2))).map(indented));
+    rows.extend([Line::default(), section("últimos comandos")]);
+    rows.extend(command_rows(finished(model), width));
+    rows
+}
+
+/// The content of an open window before it is placed: the rows that stay on top, the rows that scroll and the row at the
+/// bottom.
+struct Sheet {
+    head: Vec<Line<'static>>,
+    body: Vec<Line<'static>>,
+    /// The Subagentes list: for each body row, the sub-agent it belongs to.
+    owners: Vec<usize>,
+    foot: Option<Line<'static>>,
+    /// The body is read from its end (Mensaje): the view is pinned there and the scroll counts up from it.
+    from_end: bool,
+}
+
+/// The sheet of what `nav` has open, for a panel `width` cells wide. The body is one cell narrower: its right cell is
+/// the margin of the scroll thumb.
+fn sheet(model: &Model, nav: &Nav, width: usize) -> Sheet {
+    let room = width.saturating_sub(1).max(1);
+    let plain = |head: Vec<Line<'static>>, body: Vec<Line<'static>>| Sheet { head, body, owners: Vec::new(), foot: None, from_end: false };
+    let sub = nav.sub.as_ref().and_then(|id| model.subs.iter().find(|s| &s.id == id));
+    match (nav.pane, sub) {
+        (None, _) => plain(Vec::new(), Vec::new()),
+        // The header stays on top of its own sheet, then the facts the panel used to list.
+        (Some(Pane::Session), _) => plain(header(model, width).into_iter().chain([Line::default()]).collect(), model.facts.iter().flat_map(|fact| fact_rows(fact, room)).collect()),
+        (Some(Pane::Subagents), Some(sub)) => plain(Vec::new(), sub_sheet(sub, room)),
+        (Some(Pane::Subagents), None) => {
+            let head: Vec<Line<'static>> = counts_rows(&model.subs, width).into_iter().chain([Line::default()]).collect();
+            if model.subs.is_empty() {
+                return plain(head, vec![Line::from(muted("sin subagentes"))]);
+            }
+            let (mut body, mut owners) = (Vec::new(), Vec::new());
+            for (i, sub) in model.subs.iter().enumerate() {
+                let rows = sub_rows(sub, i == nav.cursor, room);
+                owners.extend(std::iter::repeat_n(i, rows.len()));
+                body.extend(rows);
+            }
+            let foot = fit(vec![theme::key("↑↓"), theme::hint(" mover · "), theme::key("Enter"), theme::hint(" abrir · clic en una fila")], width);
+            Sheet { head, body, owners, foot: Some(foot), from_end: false }
+        }
+        (Some(Pane::Activity), _) => plain(Vec::new(), activity_rows(model, room)),
+        (Some(Pane::Files), _) if model.files.is_empty() => plain(Vec::new(), vec![Line::from(muted("sin archivos"))]),
+        (Some(Pane::Files), _) => plain(vec![Line::from(quiet(modified_count(model.files.len()))), Line::default()], model.files.iter().map(|file| file_line(file, room)).collect()),
+        // The agent's mark in its brand colour and the age of the message, then the whole message, read from its end.
+        (Some(Pane::Message), _) => {
+            let mut mark = vec![Span::styled(format!("{} {}", model.who.icon, model.name), Style::new().fg(model.who.color).add_modifier(Modifier::BOLD))];
+            if !model.message.head.is_empty() {
+                mark.extend([dot(), muted(model.message.head.clone())]);
+            }
+            Sheet { head: vec![fit(mark, width), Line::default()], body: message_rows(&model.message, room), owners: Vec::new(), foot: None, from_end: true }
+        }
+    }
+}
+
+/// An open window as it sits inside the panel: where its head, its body and its foot go, and which rows of the body
+/// are in view. Drawn, scrolled and hit-tested through this one value.
+struct Open {
+    sheet: Sheet,
+    head: Rect,
+    body: Rect,
+    foot: Option<Rect>,
+    span: Range<usize>,
+}
+
+impl Open {
+    fn of(model: &Model, nav: &Nav, inner: Rect) -> Open {
+        let sheet = sheet(model, nav, usize::from(inner.width));
+        let head_rows = u16::try_from(sheet.head.len()).unwrap_or(u16::MAX).min(inner.height);
+        let rest = inner.height - head_rows;
+        // The foot takes the last row, under a blank one, only while the body keeps two rows of its own.
+        let foot = (sheet.foot.is_some() && rest >= 4).then(|| Rect::new(inner.x, inner.y + inner.height - 1, inner.width, 1));
+        let body = Rect::new(inner.x, inner.y + head_rows, inner.width, rest - if foot.is_some() { 2 } else { 0 });
+        let (room, total) = (usize::from(body.height), sheet.body.len());
+        let max = total.saturating_sub(room);
+        let start = if nav.in_list() {
+            // The list follows its cursor: just far enough down to keep the whole sub-agent under it in view.
+            let first = sheet.owners.iter().position(|owner| *owner == nav.cursor).unwrap_or(0);
+            let end = sheet.owners.iter().rposition(|owner| *owner == nav.cursor).map_or(0, |last| last + 1);
+            end.saturating_sub(room).min(first).min(max)
+        } else if sheet.from_end {
+            max - nav.scroll.min(max)
+        } else {
+            nav.scroll.min(max)
+        };
+        Open { head: Rect { height: head_rows, ..inner }, body, foot, span: start..(start + room).min(total), sheet }
+    }
+
+    /// How far the body can scroll: the rows that do not fit.
+    fn max_scroll(&self) -> usize {
+        self.sheet.body.len().saturating_sub(usize::from(self.body.height))
+    }
+}
+
+/// Where the user is, for the title of the panel: `Detalle › Subagentes › Explore`. `None` in the overview.
+fn crumbs(model: &Model, nav: &Nav) -> Option<String> {
+    let mut path = format!("Detalle › {}", title(nav.pane?));
+    if let Some(sub) = nav.sub.as_ref().and_then(|id| model.subs.iter().find(|s| &s.id == id)) {
+        path.push_str(&format!(" › {}", sub.role));
+    }
+    Some(path)
+}
+
+/// Cells of the way back on the top border: the `Esc` key cap and ` volver `.
+const HINT_CELLS: u16 = 13;
+/// Narrowest panel that shows the hint beside a title; a narrower one keeps the title alone (Esc still goes back).
+const HINT_FROM: u16 = 30;
+
+/// Where the «Esc volver» hint of an open window sits on the top border of the panel at `panel`: right before its
+/// corner. Drawn and hit-tested through this one function.
+fn hint_area(panel: Rect) -> Option<Rect> {
+    (panel.height > 0 && panel.width >= HINT_FROM).then(|| Rect::new(panel.x + panel.width - 1 - HINT_CELLS, panel.y, HINT_CELLS, 1))
+}
+
+/// What a click at `at` asks of the panel that sits at `panel`, by the same geometry the frame drew it with. Overview: a
+/// window opens it, the header opens the «Sesión» sheet. A window open: the hint on the border goes back, and any row of
+/// a sub-agent of the list opens its sheet.
+pub(super) fn click(model: &Model, nav: &Nav, panel: Rect, at: Position) -> Option<Win> {
+    if nav.pane.is_some() {
+        if hint_area(panel).is_some_and(|hint| hint.contains(at)) {
+            return Some(Win::Back);
+        }
+        let view = Open::of(model, nav, inner(panel));
+        if !nav.in_list() || !view.body.contains(at) {
+            return None;
+        }
+        let row = view.span.start + usize::from(at.y - view.body.y);
+        return view.sheet.owners.get(row).filter(|_| row < view.span.end).map(|owner| Win::Sub(*owner));
+    }
+    let plan = plan(inner(panel));
+    if plan.header.contains(at) {
+        return Some(Win::Open(Pane::Session));
+    }
+    Pane::WINDOWS.into_iter().zip(plan.windows).find(|(_, area)| area.contains(at)).map(|(pane, _)| Win::Open(pane))
+}
+
+/// The overview inside `inner`: the header rows and the four windows, where `plan` puts them.
+fn overview(frame: &mut Frame, inner: Rect, model: &Model) {
     let plan = plan(inner);
     let head: Vec<Line<'static>> = header(model, usize::from(inner.width)).into_iter().take(usize::from(plan.header.height)).collect();
     frame.render_widget(Paragraph::new(head), plan.header);
@@ -590,4 +1053,52 @@ pub(super) fn render(frame: &mut Frame, inner: Rect, model: &Model) {
             frame.render_widget(Paragraph::new(compact_row(model, pane, look, usize::from(area.width))), area);
         }
     }
+}
+
+/// The scroll thumb of an open window that does not fit, in the right margin of its body: where the view is in the
+/// whole. Nothing is drawn while everything fits.
+fn thumb(buf: &mut Buffer, view: &Open) {
+    let (room, total) = (usize::from(view.body.height), view.sheet.body.len());
+    if total <= room || room < 2 || view.body.width < 2 {
+        return;
+    }
+    let size = (room * room / total).clamp(1, room - 1);
+    let top = view.span.start * (room - size) / (total - room);
+    let x = view.body.x + view.body.width - 1;
+    for row in 0..room {
+        let lit = (top..top + size).contains(&row);
+        if let Some(cell) = buf.cell_mut((x, view.body.y + row as u16)) {
+            cell.set_symbol(if lit { "┃" } else { "│" }).set_style(Style::new().fg(if lit { theme::NEUTRAL } else { theme::BORDER }));
+        }
+    }
+}
+
+/// Draws the «Detalle» panel of a selected session at `panel`, wearing `halo`: the overview (header and four windows)
+/// or, when `nav` has a window open, that window over the whole inside, with where the user is in the title
+/// (`Detalle › Subagentes › Explore`) and the way back (`Esc volver`) at the end of the top border.
+pub(super) fn render(frame: &mut Frame, panel: Rect, model: &Model, nav: &Nav, halo: theme::Halo) {
+    let inner = inner(panel);
+    let Some(path) = crumbs(model, nav) else {
+        frame.render_widget(theme::panel("Detalle", halo), panel);
+        return overview(frame, inner, model);
+    };
+    // The title is cut so it never runs into the hint or the corner (two border cells, its own two blanks).
+    let hint = hint_area(panel);
+    let room = usize::from(panel.width).saturating_sub(4 + hint.map_or(0, |area| usize::from(area.width) + 1));
+    let title_colour = if halo == theme::Halo::Idle { theme::NEUTRAL } else { halo.color() };
+    let block = Block::bordered()
+        .border_type(BorderType::Rounded)
+        .border_style(Style::new().fg(halo.color()))
+        .title(Span::styled(format!(" {} ", commands::clip(&path, room)), Style::new().fg(title_colour).add_modifier(Modifier::BOLD)));
+    frame.render_widget(block, panel);
+    if let Some(area) = hint {
+        frame.render_widget(Paragraph::new(Line::from(vec![theme::key("Esc"), theme::hint(" volver ")])), area);
+    }
+    let view = Open::of(model, nav, inner);
+    frame.render_widget(Paragraph::new(view.sheet.head.clone()), view.head);
+    frame.render_widget(Paragraph::new(view.sheet.body[view.span.clone()].to_vec()), view.body);
+    if let (Some(area), Some(foot)) = (view.foot, &view.sheet.foot) {
+        frame.render_widget(Paragraph::new(foot.clone()), area);
+    }
+    thumb(frame.buffer_mut(), &view);
 }

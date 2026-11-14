@@ -882,7 +882,8 @@ mod board_tests {
             mouse_event(MouseEventKind::Up(MouseButton::Left), (200, 20)),
             mouse_event(MouseEventKind::Down(MouseButton::Right), (200, 20)),
             left_click((0, 0)),                                           // the HUD row
-            left_click((50, 20)),                                         // the detail panel
+            left_click((50, 28)),                                         // the border of the detail panel
+            mouse_event(MouseEventKind::ScrollDown, (50, 20)),            // the detail panel, no window open
             mouse_event(MouseEventKind::ScrollDown, (200, 5)),            // the quota panel
             mouse_event(MouseEventKind::ScrollDown, (200, 20)),           // the AETHER panel, no chat
             Some(ctrl_c()),
@@ -2131,6 +2132,127 @@ fn esc_hides_the_popup_before_it_cancels_a_running_turn() {
     assert!(once.lines().last().unwrap().contains("/pr"), "the input is kept:\n{once}");
     let twice = run(&[KeyCode::Esc, KeyCode::Esc]);
     assert!(twice.contains("cancelando"), "with no popup Esc cancels the turn as before:\n{twice}");
+}
+
+// ---- detail windows in the loop (S2, S4): the number keys, Esc and the clicks ----
+
+/// The loop over `events` with the sample fleet of the detail tests mirrored (its orchestrator is the selected session),
+/// at 120×40: how many frames were drawn and the last one.
+fn run_with_fleet(events: Vec<Event>) -> (usize, String) {
+    use crate::tui::detail::tests::{fleet, NOW};
+    let mut terminal = Terminal::new(TestBackend::new(120, 40)).unwrap();
+    let mut queue: std::collections::VecDeque<Event> = events.into();
+    // The sample events sit at a fixed clock; the loop reads the real one, so they are moved to now.
+    let shift = crate::collector::now_ms() - NOW;
+    let events: Vec<crate::model::AgentEvent> = fleet().into_iter().map(|mut e| { e.ts += shift; e }).collect();
+    let mut offered = Some(events);
+    let mut draws = 0;
+    run_loop_with(
+        &mut terminal,
+        || Ok(Some(queue.pop_front().unwrap_or_else(ctrl_c))),
+        || None,
+        |_| Some(Mirror { key: [1, 0, 0], coverage: Coverage::Live, offset_min: 0, events: offered.take() }),
+        || draws += 1,
+    )
+    .unwrap();
+    (draws, screen(&terminal))
+}
+
+#[test]
+fn the_number_keys_open_the_detail_windows_and_esc_goes_back_one_level_through_the_loop() {
+    let (draws, text) = run_with_fleet(vec![press(KeyCode::Char('1'))]);
+    assert_eq!(draws, 2, "the first frame and the one of the key");
+    assert!(text.contains("╭ Detalle › Subagentes ─") && text.contains("❯ ● Explore · claude-haiku-5-5"), "{text}");
+    for (digit, title) in [('2', "Detalle › Actividad"), ('3', "Detalle › Archivos"), ('4', "Detalle › Mensaje"), ('0', "Detalle › Sesión")] {
+        let (_, text) = run_with_fleet(vec![press(KeyCode::Char(digit))]);
+        assert!(text.contains(title), "{digit}\n{text}");
+    }
+    // In the list the arrows move its cursor, not the radar's; Enter opens the sheet; Esc goes back level by level.
+    let keys = |codes: &[KeyCode]| run_with_fleet(codes.iter().map(|c| press(*c)).collect());
+    let (draws, text) = keys(&[KeyCode::Char('1'), KeyCode::Down, KeyCode::Char('j'), KeyCode::Enter]);
+    assert_eq!(draws, 4, "the second down is clamped: a key that changes nothing draws nothing");
+    assert!(text.contains("╭ Detalle › Subagentes › review-risk ─"), "{text}");
+    assert!(text.contains("❯   ✻ claude · ⚙ ejecutando herramienta"), "the radar's selection never moved\n{text}");
+    let (_, text) = keys(&[KeyCode::Char('1'), KeyCode::Down, KeyCode::Enter, KeyCode::Esc]);
+    assert!(text.contains("╭ Detalle › Subagentes ─") && text.contains("❯ ✓ review-risk"), "back in the list, the cursor where it was\n{text}");
+    let (draws, text) = keys(&[KeyCode::Char('1'), KeyCode::Down, KeyCode::Enter, KeyCode::Esc, KeyCode::Esc, KeyCode::Esc]);
+    assert!(text.contains("╭ Detalle ─") && text.contains("1  Subagentes"), "the overview again\n{text}");
+    assert_eq!(draws, 6, "the third Esc has nothing to go back from and, with no turn running, draws nothing");
+    // With no window open the same keys are the radar's, as before: up moves the selection onto the project header.
+    let (_, text) = keys(&[KeyCode::Up]);
+    assert!(text.contains("proyecto: one") && text.contains("╭ Detalle ─"), "{text}");
+    // Typing: a digit is text and opens nothing.
+    let (_, text) = keys(&[KeyCode::Char('i'), KeyCode::Char('1')]);
+    assert!(text.contains("╭ Detalle ─") && text.lines().last().unwrap().contains("❯ 1"), "{text}");
+}
+
+#[test]
+fn a_click_on_a_window_opens_it_a_click_on_the_hint_goes_back_and_the_radar_still_selects_through_the_loop() {
+    use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+    let click = |text: &str, needle: &str| {
+        let (y, row) = text.lines().enumerate().find(|(_, l)| l.contains(needle)).unwrap_or_else(|| panic!("{needle}\n{text}"));
+        let x = row[..row.find(needle).unwrap()].chars().count() as u16;
+        Event::Mouse(MouseEvent { kind: MouseEventKind::Down(MouseButton::Left), column: x, row: y as u16, modifiers: KeyModifiers::NONE })
+    };
+    let (_, overview) = run_with_fleet(vec![]);
+    let (draws, open) = run_with_fleet(vec![click(&overview, "Archivos")]);
+    assert_eq!(draws, 2);
+    assert!(open.contains("╭ Detalle › Archivos ─") && open.contains("2 modificados"), "{open}");
+    let (_, back) = run_with_fleet(vec![click(&overview, "Archivos"), click(&open, "Esc  volver")]);
+    assert!(back.contains("╭ Detalle ─") && back.contains("3  Archivos"), "{back}");
+    // The header opens the «Sesión» sheet; the wheel scrolls nothing in a window that fits, so it draws nothing.
+    let (_, sheet) = run_with_fleet(vec![click(&overview, "claude-opus-5-5")]);
+    assert!(sheet.contains("╭ Detalle › Sesión ─") && sheet.contains("proyecto: one"), "{sheet}");
+    let wheel = |text: &str| match click(text, "2 modificados") {
+        Event::Mouse(m) => Event::Mouse(MouseEvent { kind: MouseEventKind::ScrollDown, ..m }),
+        other => other,
+    };
+    let (draws, _) = run_with_fleet(vec![click(&overview, "Archivos"), wheel(&open)]);
+    assert_eq!(draws, 2, "nothing to scroll");
+    // A click on a radar row still selects it with a window open: the window stays, for the project header's summary.
+    let (_, text) = run_with_fleet(vec![click(&overview, "Archivos"), click(&open, "▼ one")]);
+    assert!(text.contains("▶ one") && text.contains("proyecto: one") && text.contains("╭ Detalle ─"), "the header was selected and folded\n{text}");
+}
+
+/// A running turn that Esc did not cancel yet, in navigation focus: the turn starts from the input and the secret entry
+/// is left with Esc, the one way out of the input that cancels nothing. Then `after`, with the sample fleet mirrored.
+fn frame_with_a_running_turn_and_the_fleet_after(after: &[KeyCode]) -> String {
+    use crate::tui::detail::tests::{fleet, NOW};
+    let release = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (_d, _db, panel) = key_chat_with(&Arc::new(FakeStore::default()), Arc::new(Held(release.clone())));
+    let mut events = vec![press(KeyCode::Char('i'))];
+    events.extend(chars("hola"));
+    events.push(press(KeyCode::Enter)); // the turn starts and keeps running
+    events.extend(chars("/key deepseek"));
+    events.push(press(KeyCode::Enter)); // secret entry
+    events.push(press(KeyCode::Esc)); // out of it, into navigation focus: the turn is still running
+    events.extend(after.iter().map(|c| press(*c)));
+    let shift = crate::collector::now_ms() - NOW;
+    let mut offered = Some(fleet().into_iter().map(|mut e| { e.ts += shift; e }).collect::<Vec<_>>());
+    let mut terminal = Terminal::new(TestBackend::new(120, 40)).unwrap();
+    let mut queue: std::collections::VecDeque<_> = events.into();
+    run_loop_chat(&mut terminal, || {
+        Ok(Some(queue.pop_front().unwrap_or_else(|| {
+            release.store(true, std::sync::atomic::Ordering::SeqCst); // everything was drawn: let the turn end
+            ctrl_c()
+        })))
+    }, || None, |_| Some(Mirror { key: [1, 0, 0], coverage: Coverage::Live, offset_min: 0, events: offered.take() }), Some(panel), || {}, || {}).unwrap();
+    screen(&terminal)
+}
+
+#[test]
+fn esc_with_a_detail_window_open_goes_back_and_never_cancels_the_running_turn() {
+    let open = frame_with_a_running_turn_and_the_fleet_after(&[KeyCode::Char('1')]);
+    assert!(open.contains("╭ Detalle › Subagentes ─") && !open.contains("cancelando"), "the window is open and the turn runs:\n{open}");
+    // Esc: one level back, and nothing else.
+    let back = frame_with_a_running_turn_and_the_fleet_after(&[KeyCode::Char('1'), KeyCode::Enter, KeyCode::Esc, KeyCode::Esc]);
+    assert!(back.contains("╭ Detalle ─") && back.contains("1  Subagentes"), "sheet, list, overview:\n{back}");
+    assert!(!back.contains("cancelando"), "the turn was not cancelled:\n{back}");
+    // With no window open Esc does what it did: it cancels the turn.
+    let cancelled = frame_with_a_running_turn_and_the_fleet_after(&[KeyCode::Char('1'), KeyCode::Esc, KeyCode::Esc]);
+    assert!(cancelled.contains("cancelando"), "the second Esc had no window to close:\n{cancelled}");
+    let plain = frame_with_a_running_turn_and_the_fleet_after(&[KeyCode::Esc]);
+    assert!(plain.contains("cancelando"), "{plain}");
 }
 
 #[test]

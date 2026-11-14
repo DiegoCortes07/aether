@@ -27,6 +27,12 @@
 //!    (`/provider`, `/model`, `/key deepseek`) or with the popup hidden it runs what was typed, so a no-argument command takes
 //!    Tab or Enter, then Enter. Every character is still text (S14).
 //!
+//! 9. Detail windows (S4), in navigation focus only: `1`, `2`, `3`, `4` open Subagentes, Actividad, Archivos and Mensaje, and
+//!    `0` the «Sesión» sheet (`Action::Window`). While a window is on screen (`State::window`) Esc goes back one level
+//!    and does nothing else, and Up/Down, `j`/`k`, PageUp/PageDown and Enter act on the window instead of the radar and
+//!    the chat. Input focus, the modal, the command preview and the secret entry keep every key they had: there a digit
+//!    is text, or nothing.
+//!
 //! Alt/Ctrl combinations other than Ctrl+C do nothing and never insert text. The one exception is
 //! Ctrl+Alt on a character: Windows reports AltGr (needed for `@` on Spanish layouts) that way, so
 //! in input focus it types the character.
@@ -51,9 +57,11 @@ pub(crate) enum Focus {
     Input,
 }
 
-/// A numbered window of the detail panel (detail windows, S1), in the order of its number.
+/// A window of the detail panel (detail windows, S1, S2): the four numbered ones and the «Sesión» sheet behind the header.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Pane {
+    /// The facts of the session: a click on the header, or `0`.
+    Session,
     Subagents,
     Activity,
     Files,
@@ -63,6 +71,33 @@ pub(crate) enum Pane {
 impl Pane {
     /// The four windows of the overview: `1`, `2`, `3`, `4`.
     pub(crate) const WINDOWS: [Pane; 4] = [Pane::Subagents, Pane::Activity, Pane::Files, Pane::Message];
+
+    /// The window a digit key opens.
+    fn of_key(digit: char) -> Option<Pane> {
+        match digit {
+            '0' => Some(Pane::Session),
+            '1'..='4' => Some(Pane::WINDOWS[digit as usize - '1' as usize]),
+            _ => None,
+        }
+    }
+}
+
+/// What a key or the mouse asks of the windows of the detail panel (detail windows, S2–S4). The board applies it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Win {
+    Open(Pane),
+    /// One level back: the sheet of a sub-agent, then its list, then the overview.
+    Back,
+    /// One row: the cursor of the Subagentes list, the scroll of every other window.
+    Step(Dir),
+    /// One page of the same.
+    Page(Dir),
+    /// Enter: the sheet of the sub-agent under the cursor.
+    Enter,
+    /// Mouse: a wheel notch over the panel (one row of the list, a few rows of text).
+    Wheel(Dir),
+    /// Mouse: a click on any row of sub-agent `i` of the list opens its sheet.
+    Sub(usize),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -120,6 +155,8 @@ pub(crate) enum Action {
     ModalPick(usize),
     /// Mouse (T21b, S28): a click on suggestion `i` of the command preview; it fills the input like Tab.
     PreviewPick(usize),
+    /// A key or a click for the windows of the detail panel (rule 9).
+    Window(Win),
     /// State changed in a way that only needs a redraw (typing, cursor, resize).
     Redraw,
     None,
@@ -146,6 +183,9 @@ pub(crate) struct State {
     preview_off: bool,
     /// The models the active provider accepts, for the hint row of `/model ` (T3); the loop refreshes it, empty when unknown.
     model_names: Vec<&'static str>,
+    /// A window of the detail panel is on screen (rule 9). The loop sets it from the board before every key: the key
+    /// machine cannot know by itself whether a session is selected or a project header suspended the window.
+    pub(crate) window: bool,
 }
 
 /// Modifiers that leave the key meaning "the plain key": Shift only changes the character.
@@ -233,6 +273,12 @@ impl State {
         if self.modal.is_some() {
             return self.modal_key(key);
         }
+        // A detail window on screen takes its keys before the chat scroll and the radar do (rule 9).
+        if self.window && self.focus == Focus::Navigation && self.secret.is_none() {
+            if let Some(win) = Self::window_key(key) {
+                return Action::Window(win);
+            }
+        }
         if let Some(scroll) = self.scroll_key(key) {
             return Action::ChatScroll(scroll);
         }
@@ -268,6 +314,22 @@ impl State {
     #[allow(dead_code)]
     pub(crate) fn close_modal(&mut self) {
         self.modal = None;
+    }
+
+    /// The keys an open detail window takes (rule 9): Esc, the arrows and `j`/`k`, the page keys and Enter, unmodified.
+    fn window_key(key: KeyEvent) -> Option<Win> {
+        if !plain(key.modifiers) {
+            return None;
+        }
+        match key.code {
+            KeyCode::Esc => Some(Win::Back),
+            KeyCode::Down | KeyCode::Char('j') => Some(Win::Step(Dir::Down)),
+            KeyCode::Up | KeyCode::Char('k') => Some(Win::Step(Dir::Up)),
+            KeyCode::PageDown => Some(Win::Page(Dir::Down)),
+            KeyCode::PageUp => Some(Win::Page(Dir::Up)),
+            KeyCode::Enter => Some(Win::Enter),
+            _ => None,
+        }
     }
 
     /// The chat scroll keys of rule 6.
@@ -362,6 +424,8 @@ impl State {
             KeyCode::Char('k') | KeyCode::Up => Action::Move(Dir::Up),
             KeyCode::Enter => Action::Select,
             KeyCode::Char(' ') | KeyCode::Tab => Action::ToggleGroup,
+            // `1`–`4` and `0`: the windows of the detail panel (rule 9).
+            KeyCode::Char(digit @ '0'..='4') => Pane::of_key(digit).map_or(Action::None, |pane| Action::Window(Win::Open(pane))),
             KeyCode::Char('i') => {
                 self.focus = Focus::Input;
                 Action::FocusInput

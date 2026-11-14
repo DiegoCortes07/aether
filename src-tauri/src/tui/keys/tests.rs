@@ -1003,3 +1003,117 @@ fn the_list_is_not_acted_on_by_enter_during_secret_entry_or_under_the_modal() {
     let mut s = with_modal();
     assert_eq!(s.handle(key(K::Enter)), Action::ModalChoose);
 }
+
+// ---------- rule 9: the windows of the detail panel (detail windows, S4) ----------
+
+/// Navigation focus with a detail window on screen (the loop sets the flag from the board).
+fn with_window() -> State {
+    State { window: true, ..State::default() }
+}
+
+#[test]
+fn the_digits_open_the_detail_windows_in_navigation_focus() {
+    for (digit, pane) in [('1', Pane::Subagents), ('2', Pane::Activity), ('3', Pane::Files), ('4', Pane::Message), ('0', Pane::Session)] {
+        assert_eq!(State::default().handle(ch(digit)), Action::Window(Win::Open(pane)), "{digit}");
+        assert_eq!(with_window().handle(ch(digit)), Action::Window(Win::Open(pane)), "{digit} goes straight to another window when one is open");
+    }
+    assert_eq!(State::default().handle(ch('5')), Action::None, "there is no fifth window");
+    assert_eq!(State::default().handle(ev(K::Char('1'), M::CONTROL, Kind::Press)), Action::None, "a chord is not the key");
+    assert_eq!(State::default().handle(ev(K::Char('1'), M::NONE, Kind::Repeat)), Action::None, "holding a digit does not open twice");
+}
+
+#[test]
+fn with_a_window_open_esc_the_arrows_the_page_keys_and_enter_act_on_the_window() {
+    let rows = [
+        (key(K::Esc), Win::Back),
+        (key(K::Down), Win::Step(Dir::Down)),
+        (ch('j'), Win::Step(Dir::Down)),
+        (key(K::Up), Win::Step(Dir::Up)),
+        (ch('k'), Win::Step(Dir::Up)),
+        (key(K::PageDown), Win::Page(Dir::Down)),
+        (key(K::PageUp), Win::Page(Dir::Up)),
+        (key(K::Enter), Win::Enter),
+    ];
+    for (k, want) in rows {
+        assert_eq!(with_window().handle(k), Action::Window(want), "{k:?}");
+    }
+    // Holding an arrow or a page key repeats, like in the radar and the chat; holding Esc or Enter does not.
+    assert_eq!(with_window().handle(ev(K::Down, M::NONE, Kind::Repeat)), Action::Window(Win::Step(Dir::Down)));
+    assert_eq!(with_window().handle(ev(K::PageUp, M::NONE, Kind::Repeat)), Action::Window(Win::Page(Dir::Up)));
+    assert_eq!(with_window().handle(ev(K::Esc, M::NONE, Kind::Repeat)), Action::None);
+    assert_eq!(with_window().handle(ev(K::Enter, M::NONE, Kind::Repeat)), Action::None);
+    // Every other navigation key keeps its meaning with a window open.
+    let kept = [
+        (ch('q'), Action::Quit),
+        (ctrl_c(), Action::Quit),
+        (ch(' '), Action::ToggleGroup),
+        (key(K::Tab), Action::ToggleGroup),
+        (ch('i'), Action::FocusInput),
+        (ch('m'), Action::OpenProviderModal),
+        (ch('/'), Action::FocusInput),
+        (ch('x'), Action::None),
+        (key(K::Home), Action::ChatScroll(Scroll::Top)),
+        (key(K::End), Action::ChatScroll(Scroll::Bottom)),
+        (ev(K::Up, M::CONTROL, Kind::Press), Action::ChatScroll(Scroll::LineUp)),
+    ];
+    for (k, want) in kept {
+        assert_eq!(with_window().handle(k), want, "{k:?}");
+    }
+}
+
+#[test]
+fn with_no_window_open_the_same_keys_do_what_they_did() {
+    let rows = [
+        (key(K::Esc), Action::None),
+        (key(K::Down), Action::Move(Dir::Down)),
+        (ch('j'), Action::Move(Dir::Down)),
+        (key(K::Up), Action::Move(Dir::Up)),
+        (ch('k'), Action::Move(Dir::Up)),
+        (key(K::PageDown), Action::ChatScroll(Scroll::PageDown)),
+        (key(K::PageUp), Action::ChatScroll(Scroll::PageUp)),
+        (key(K::Enter), Action::Select),
+    ];
+    for (k, want) in rows {
+        assert_eq!(State::default().handle(k), want, "{k:?}");
+    }
+}
+
+#[test]
+fn input_focus_the_modal_the_command_preview_and_the_secret_entry_keep_every_key_with_a_window_open() {
+    // Input focus: digits and letters are text, the page keys scroll the chat, Enter submits, Esc leaves.
+    let mut s = typing();
+    s.window = true;
+    type_str(&mut s, "j1k0");
+    assert_eq!(s.input, "j1k0");
+    assert_eq!(s.handle(key(K::PageUp)), Action::ChatScroll(Scroll::PageUp));
+    assert_eq!(s.handle(key(K::Up)), Action::None, "the arrows do not reach the window from the input");
+    assert_eq!(s.handle(key(K::Enter)), Action::Submit("j1k0".into()));
+    assert_eq!(s.handle(key(K::Esc)), Action::LeaveInput);
+    // Command mode: a digit is part of the command.
+    let mut s = commanding();
+    s.window = true;
+    type_str(&mut s, "model 4");
+    assert_eq!(s.handle(key(K::Enter)), Action::Command("model 4".into()));
+    // The modal swallows the keys as before.
+    let mut s = with_modal();
+    s.window = true;
+    assert_eq!(s.handle(ch('1')), Action::None);
+    assert_eq!(s.handle(key(K::Down)), Action::ModalMove(Dir::Down));
+    assert_eq!(s.handle(key(K::Enter)), Action::ModalChoose);
+    assert_eq!(s.handle(key(K::Esc)), Action::ModalClose);
+    // The command preview takes Up/Down and Esc first.
+    let mut s = slashing("/");
+    s.window = true;
+    assert_eq!(s.handle(key(K::Down)), Action::Redraw);
+    assert_eq!(chosen(&s), Some(1));
+    assert_eq!(s.handle(key(K::Esc)), Action::Redraw, "Esc hides the popup");
+    assert_eq!(s.preview(), None);
+    // Secret entry: a digit is one more hidden character, Enter submits, Esc cancels the entry.
+    let mut s = slashing("/key deepseek");
+    assert_eq!(s.handle(key(K::Enter)), Action::SecretStart);
+    s.window = true;
+    assert_eq!(s.handle(ch('1')), Action::Redraw);
+    assert_eq!(s.secret.as_ref().map(|secret| secret.bullets().chars().count()), Some(1));
+    assert_eq!(s.handle(key(K::Enter)), Action::SecretSubmit);
+    assert_eq!(s.handle(key(K::Esc)), Action::LeaveInput);
+}
