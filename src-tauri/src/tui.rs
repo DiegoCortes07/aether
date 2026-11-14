@@ -16,6 +16,7 @@ mod balance;
 mod card;
 mod chat;
 mod commands;
+mod detail;
 mod guard;
 mod hud;
 mod keys;
@@ -243,6 +244,9 @@ struct Content {
     /// selected session for the detail.
     tree: Vec<tree::TreeLine>,
     detail_who: Option<theme::Identity>,
+    /// What the detail panel shows of the selected session (detail windows): its header, its sub-agents, its activity
+    /// and its files; `None` while a project header is selected, or nothing is.
+    session: Option<detail::Model>,
 }
 
 impl Content {
@@ -257,6 +261,7 @@ impl Content {
             && self.last == other.last
             && self.files == other.files
             && self.detail_who == other.detail_who
+            && self.session == other.session
             && identity(self) == identity(other)
     }
 }
@@ -372,6 +377,8 @@ impl Board {
         // The last message is looked up for the selected session alone, here where the board already rebuilds on change.
         let last = self.selection.selected().filter(|_| !self.selection.selected_is_header()).map(|id| last::shown(last::find(&self.events, id).as_ref(), now));
         let files = self.selection.selected().filter(|_| !self.selection.selected_is_header()).map(|id| last::files(&self.events, id)).unwrap_or_default();
+        // The session model of the detail windows, for the selected session alone (the engine's reading of its sub-agents included).
+        let session = self.selection.selected().filter(|_| !self.selection.selected_is_header()).and_then(|id| detail::Model::build(&self.events, &rows, id, now, coverage, self.offset_min));
         let content = Content {
             header: radar.header(),
             radar: tree.iter().map(tree::TreeLine::line).collect(),
@@ -380,6 +387,7 @@ impl Board {
             last,
             files,
             detail_who: if self.selection.selected_is_header() { None } else { who(self.selection.selected()) },
+            session,
             tree,
         };
         self.bucket = now / AGE_BUCKET_MS;

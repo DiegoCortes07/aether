@@ -34,6 +34,14 @@ enum Brief { Text(String), NotCaptured }
 
 struct Cmd { call: Option<String>, command: Option<String>, status: Option<Status> }
 
+/// A tool call that started and has not ended: its call id, the tool and its detail, both already cleaned.
+struct Open { call: Option<String>, tool: String, detail: String }
+
+impl Open {
+    /// `<tool> <detail>`, the way the sentence of `doing` names it.
+    fn what(&self) -> String { format!("{} {}", self.tool, self.detail).trim().to_owned() }
+}
+
 #[derive(Default)]
 struct Act {
     first_ts: u64,
@@ -41,7 +49,7 @@ struct Act {
     /// `Some(status)` once an end event closed the stream; a later prompt or tool start reopens it.
     ended: Option<Option<Status>>,
     errored: bool,
-    open: Vec<(Option<String>, String)>,
+    open: Vec<Open>,
     brief: Option<Brief>,
     model: Option<String>,
     label: Option<String>,
@@ -93,7 +101,7 @@ fn act(events: &[&AgentEvent]) -> Act {
                 a.ended = None;
                 a.errored = false;
                 let detail = e.detail.as_deref().unwrap_or("");
-                a.open.push((e.call_id.clone(), format!("{} {}", clean(tool, 40), clean(detail, 120)).trim().to_owned()));
+                a.open.push(Open { call: e.call_id.clone(), tool: clean(tool, 40), detail: clean(detail, 120) });
                 if is_shell(tool) {
                     a.cmds.push(Cmd { call: e.call_id.clone(), command: e.detail.as_deref().map(|d| clean(d, 160)).filter(|d| !d.is_empty()), status: None });
                 } else if is_edit(tool) && !detail.is_empty() {
@@ -102,7 +110,7 @@ fn act(events: &[&AgentEvent]) -> Act {
                 }
             }
             Kind::ToolEnd => {
-                match e.call_id.as_ref().and_then(|c| a.open.iter().rposition(|(id, _)| id.as_ref() == Some(c))) {
+                match e.call_id.as_ref().and_then(|c| a.open.iter().rposition(|o| o.call.as_ref() == Some(c))) {
                     Some(i) => { a.open.remove(i); }
                     None => { a.open.pop(); }
                 }
@@ -128,28 +136,47 @@ fn state(a: &Act, now: u64) -> &'static str {
     }
 }
 
+/// The tool a working stream is executing right now: the fact behind «ejecutando …», for the sentence and for the terminal.
+fn executing<'a>(a: &'a Act, state: &str) -> Option<&'a Open> {
+    if state == "working" { a.open.last() } else { None }
+}
+
 fn doing(a: &Act, state: &str, now: u64) -> String {
     if a.last_ts == 0 { return "sin datos de actividad".into(); }
     let ago = now.saturating_sub(a.last_ts) / 1000;
-    match (state, a.open.last()) {
-        ("working", Some((_, what))) => format!("ejecutando {what}"),
+    match (state, executing(a, state)) {
+        ("working", Some(open)) => format!("ejecutando {}", open.what()),
         ("working", None) => format!("activo, sin herramienta abierta; última actividad hace {ago}s"),
         ("observation_lost", _) => format!("observación perdida: sin eventos desde hace {ago}s; no se sabe si terminó"),
         _ => format!("terminado hace {ago}s"),
     }
 }
 
+/// What the tool itself reported for a call: ok, failed, or nothing either way (pending, or no end event seen).
+fn verdict(status: Option<Status>) -> Option<bool> {
+    match status {
+        Some(Status::Ok) => Some(true),
+        Some(Status::Error) => Some(false),
+        _ => None,
+    }
+}
+
+/// The newest `keep` shell commands of a stream, oldest first.
+fn latest(a: &Act, keep: usize) -> impl Iterator<Item = &Cmd> {
+    a.cmds.iter().rev().take(keep).rev()
+}
+
 fn commands(a: &Act, rows: &[&AgentDigestRow], keep: usize) -> Vec<Value> {
     let result = |call: Option<&String>, status: Option<Status>| -> (Option<i64>, String) {
         let code = call.and_then(|c| rows.iter().find(|r| r.pointer.call_id.as_ref() == Some(c))).and_then(|r| r.exit_code);
-        match (code, status) {
+        match (code, verdict(status)) {
             (Some(n), _) => (Some(n), format!("código de salida {n}")),
-            (None, Some(Status::Ok)) => (None, "ok según la herramienta (sin código de salida observado)".into()),
-            (None, Some(Status::Error)) => (None, "falló según la herramienta (sin código de salida observado)".into()),
+            (None, Some(true)) => (None, "ok según la herramienta (sin código de salida observado)".into()),
+            (None, Some(false)) => (None, "falló según la herramienta (sin código de salida observado)".into()),
             _ => (None, NO_RESULT.into()),
         }
     };
-    let from_events: Vec<Value> = a.cmds.iter().rev().take(keep).rev().map(|c| {
+    let from_events: Vec<Value> = latest(a, keep).map(|c| {
         let (code, text) = result(c.call.as_ref(), c.status);
         json!({"command": c.command.clone().unwrap_or_else(|| "(no capturado)".into()), "exitCode": code, "result": text})
     }).collect();
@@ -232,18 +259,70 @@ fn ident(id: &str) -> String {
 /// A zero timestamp means "never seen", not 1970.
 fn when(ms: u64) -> Value { if ms == 0 { Value::Null } else { json!(fmt_utc(ms)) } }
 
-fn timing(a: &Act, state: &str) -> (Value, Value) {
+/// When a stream started and, once it has ended, when: epoch ms, zero meaning «never seen».
+fn span(a: &Act, state: &str) -> (u64, Option<u64>) {
     let ended = matches!(state, "ended_ok" | "ended_failed" | "ended_result_unobserved");
-    (when(a.first_ts), if ended { when(a.last_ts) } else { Value::Null })
+    (a.first_ts, ended.then_some(a.last_ts))
 }
 
-impl Ctx<'_> {
+fn timing(a: &Act, state: &str) -> (Value, Value) {
+    let (started, ended) = span(a, state);
+    (when(started), ended.map_or(Value::Null, when))
+}
+
+/// The events of a session that are its own: all of them for a child, the ones no sub-agent produced for anything else.
+fn own_events<'a>(is_child: bool, evs: &[&'a AgentEvent]) -> Vec<&'a AgentEvent> {
+    if is_child { evs.to_vec() } else { evs.iter().copied().filter(|e| e.actor_id.is_none()).collect() }
+}
+
+/// The ids of the sub-agents that live inside a session, in the order they first appear.
+fn actor_ids(evs: &[&AgentEvent]) -> Vec<String> {
+    let mut ids: Vec<String> = Vec::new();
+    for e in evs {
+        let id = match (e.actor_id.as_deref(), e.kind) {
+            (Some(id), _) => Some(normalize_agent_id(id)),
+            (None, Kind::SubagentStart | Kind::SubagentEnd) => e.call_id.as_deref().map(normalize_agent_id),
+            _ => None,
+        };
+        if let Some(id) = id.filter(|i| !ids.contains(i)) { ids.push(id); }
+    }
+    ids
+}
+
+/// What one in-session sub-agent did: its own events, plus the start and end marks its parent's stream carries for it.
+fn actor_act(evs: &[&AgentEvent], parent: &[&AgentEvent], id: &str) -> Act {
+    let own: Vec<&AgentEvent> = evs.iter().copied().filter(|e| e.actor_id.as_deref().map(normalize_agent_id).as_deref() == Some(id)).collect();
+    let marks: Vec<&&AgentEvent> = parent.iter().filter(|e| matches!(e.kind, Kind::SubagentStart | Kind::SubagentEnd) && e.call_id.as_deref().map(normalize_agent_id).as_deref() == Some(id)).collect();
+    let mut a = act(&own);
+    for m in &marks {
+        if m.kind == Kind::SubagentStart { a.first_ts = if a.first_ts == 0 { m.ts } else { a.first_ts.min(m.ts) }; if a.label.is_none() { a.label = m.tool.clone(); } }
+        if m.kind == Kind::SubagentEnd { a.ended = Some(m.status); a.last_ts = a.last_ts.max(m.ts); }
+        a.last_ts = a.last_ts.max(m.ts);
+    }
+    a
+}
+
+impl<'a> Ctx<'a> {
+    /// The events of every session in time order, the rows by id and who is whose child.
+    fn index(events: &'a [AgentEvent], rows: &'a [assistant::SessionRow], store: &'a dyn Fn(&str) -> Vec<AgentDigestRow>, now: u64) -> Self {
+        let mut by_session: HashMap<&str, Vec<&AgentEvent>> = HashMap::new();
+        for e in events { by_session.entry(e.session_id.as_str()).or_default().push(e); }
+        for v in by_session.values_mut() { v.sort_by_key(|e| e.ts); }
+        let row_map: HashMap<&str, &assistant::SessionRow> = rows.iter().map(|r| (r.id.as_str(), r)).collect();
+        let mut children: HashMap<&str, Vec<&str>> = HashMap::new();
+        for r in rows {
+            // A cycle never reaches a root, so its members are simply not listed as children of each other.
+            if let Some(p) = r.parent.as_deref().filter(|p| row_map.contains_key(p) && *p != r.id) { children.entry(p).or_default().push(r.id.as_str()); }
+        }
+        Ctx { by_session, rows: row_map, children, store, now }
+    }
+
     fn session_view(&self, id: &str, depth: usize) -> Value {
         let row = self.rows[id];
         let evs = self.by_session.get(id).cloned().unwrap_or_default();
         // A session that names a parent is a child even when that parent fell out of the window: it has no sub-agents of itself.
         let is_child = row.parent.is_some();
-        let own: Vec<&AgentEvent> = if is_child { evs.clone() } else { evs.iter().copied().filter(|e| e.actor_id.is_none()).collect() };
+        let own = own_events(is_child, &evs);
         let mut a = act(&own);
         // Activity of its sub-agents is activity of the session: an orchestrator that only waits on them is not idle.
         a.last_ts = a.last_ts.max(row.last_ts);
@@ -295,24 +374,8 @@ impl Ctx<'_> {
     /// Sub-agents that live inside their orchestrator's session (Claude hooks and transcripts).
     fn actors(&self, evs: &[&AgentEvent], stored: &[AgentDigestRow]) -> Vec<Value> {
         let parent: Vec<&AgentEvent> = evs.iter().copied().filter(|e| e.actor_id.is_none()).collect();
-        let mut ids: Vec<String> = Vec::new();
-        for e in evs {
-            let id = match (e.actor_id.as_deref(), e.kind) {
-                (Some(id), _) => Some(normalize_agent_id(id)),
-                (None, Kind::SubagentStart | Kind::SubagentEnd) => e.call_id.as_deref().map(normalize_agent_id),
-                _ => None,
-            };
-            if let Some(id) = id.filter(|i| !ids.contains(i)) { ids.push(id); }
-        }
-        ids.iter().map(|id| {
-            let own: Vec<&AgentEvent> = evs.iter().copied().filter(|e| e.actor_id.as_deref().map(normalize_agent_id).as_deref() == Some(id.as_str())).collect();
-            let marks: Vec<&&AgentEvent> = parent.iter().filter(|e| matches!(e.kind, Kind::SubagentStart | Kind::SubagentEnd) && e.call_id.as_deref().map(normalize_agent_id).as_deref() == Some(id.as_str())).collect();
-            let mut a = act(&own);
-            for m in &marks {
-                if m.kind == Kind::SubagentStart { a.first_ts = if a.first_ts == 0 { m.ts } else { a.first_ts.min(m.ts) }; if a.label.is_none() { a.label = m.tool.clone(); } }
-                if m.kind == Kind::SubagentEnd { a.ended = Some(m.status); a.last_ts = a.last_ts.max(m.ts); }
-                a.last_ts = a.last_ts.max(m.ts);
-            }
+        actor_ids(evs).iter().map(|id| {
+            let a = actor_act(evs, &parent, id);
             let (linked, _) = linked_brief(&parent, id);
             let (objective, status) = match &linked { Some(b) => brief_fields(Some(b), NO_LINK), None => (Value::Null, NO_LINK) };
             let mine: Vec<&AgentDigestRow> = stored.iter().filter(|r| r.pointer.actor_id.as_deref().map(normalize_agent_id).as_deref() == Some(id.as_str())).collect();
@@ -328,19 +391,146 @@ impl Ctx<'_> {
     }
 }
 
+/// Most shell commands the terminal keeps per stream (it scrolls; `agent_status` keeps fewer to fit its budget).
+const SEEN_COMMANDS: usize = 8;
+
+/// A tool call as the terminal names it: the tool and its detail, cleaned like everything `agent_status` reports.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Tool {
+    pub(crate) name: String,
+    pub(crate) detail: String,
+}
+
+/// A shell command of a stream. It carries no exit code: those live in the digest store, which this view never reads.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Command {
+    /// `None` when capture kept no text for it.
+    pub(crate) command: Option<String>,
+    /// What the tool itself reported (`verdict`): ok, failed, or nothing either way.
+    pub(crate) ok: Option<bool>,
+    /// Its call has not ended.
+    pub(crate) running: bool,
+}
+
+/// One sub-agent, with the fields `agent_status` reports for it and decided by the same helpers (`act`, `state`,
+/// `executing`, `linked_brief`), so the terminal and AETHER never disagree about it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct SubAgent {
+    pub(crate) id: String,
+    /// What it was launched as (`Explore`, `general-purpose`, …); `None` when nothing named it.
+    pub(crate) role: Option<String>,
+    pub(crate) model: Option<String>,
+    /// `working`, `ended_ok`, `ended_failed`, `ended_result_unobserved` or `observation_lost` (`state`).
+    pub(crate) state: &'static str,
+    /// The tool it is executing now; `None` when it is not working or has none open.
+    pub(crate) open: Option<Tool>,
+    /// What its parent asked of it, when capture kept the text.
+    pub(crate) task: Option<String>,
+    /// Epoch ms; `None` when never seen.
+    pub(crate) started_ms: Option<u64>,
+    /// Epoch ms, once it has ended.
+    pub(crate) ended_ms: Option<u64>,
+    /// Its last event, epoch ms (zero: none seen).
+    pub(crate) last_ms: u64,
+    pub(crate) files: Vec<String>,
+    pub(crate) commands: Vec<Command>,
+    pub(crate) subagents: Vec<SubAgent>,
+}
+
+/// One session the way `agent_status` sees it, typed for the terminal: what it has open, the commands it ran and its
+/// sub-agents of both shapes (child sessions, and the ones that live inside it).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Observed {
+    /// The tools the session itself has open, oldest first.
+    pub(crate) open: Vec<Tool>,
+    /// Its newest shell commands, oldest first.
+    pub(crate) commands: Vec<Command>,
+    pub(crate) subagents: Vec<SubAgent>,
+}
+
+/// `session` as `tree` would report it, from the same events and `rows` (`assistant::session_rows` of them), without the
+/// digest store: the terminal has none, so it gets no exit codes and no files beyond the ones the events name. `None`
+/// when the session is not in `rows`. Every sub-agent is listed (the terminal scrolls), nested ones down to `MAX_DEPTH`.
+pub(crate) fn observed(events: &[AgentEvent], rows: &[assistant::SessionRow], session: &str, now: u64) -> Option<Observed> {
+    let no_store = |_: &str| Vec::new();
+    let ctx = Ctx::index(events, rows, &no_store, now);
+    ctx.rows.contains_key(session).then(|| ctx.observed(session))
+}
+
+impl Open {
+    fn tool(&self) -> Tool {
+        Tool { name: self.tool.clone(), detail: self.detail.clone() }
+    }
+}
+
+/// The text of a brief, when capture kept it.
+fn captured(brief: Option<&Brief>) -> Option<String> {
+    match brief {
+        Some(Brief::Text(text)) => Some(text.clone()),
+        _ => None,
+    }
+}
+
+fn seen_commands(a: &Act) -> Vec<Command> {
+    latest(a, SEEN_COMMANDS)
+        .map(|c| Command { command: c.command.clone(), ok: verdict(c.status), running: c.call.is_some() && a.open.iter().any(|o| o.call == c.call) })
+        .collect()
+}
+
+/// A sub-agent from what it did, with the same cleaning and the same caps `child_view` and `actors` apply.
+fn seen(id: String, a: &Act, model: Option<&str>, task: Option<String>, now: u64, subagents: Vec<SubAgent>) -> SubAgent {
+    let st = state(a, now);
+    let (started, ended) = span(a, st);
+    SubAgent {
+        id,
+        role: a.label.as_deref().map(|l| clean(l, 30)),
+        model: model.map(|m| clean(m, 40)),
+        state: st,
+        open: executing(a, st).map(Open::tool),
+        task,
+        started_ms: Some(started).filter(|ms| *ms != 0),
+        ended_ms: ended.filter(|ms| *ms != 0),
+        last_ms: a.last_ts,
+        files: files(a, &[]),
+        commands: seen_commands(a),
+        subagents,
+    }
+}
+
+impl Ctx<'_> {
+    /// `session_view`, typed and without the store.
+    fn observed(&self, id: &str) -> Observed {
+        let evs = self.by_session.get(id).cloned().unwrap_or_default();
+        let is_child = self.rows[id].parent.is_some();
+        let a = act(&own_events(is_child, &evs));
+        let mut subagents = if is_child { Vec::new() } else { self.actors_seen(&evs) };
+        subagents.extend(self.children.get(id).into_iter().flatten().map(|child| self.child_seen(child, 1)));
+        Observed { open: a.open.iter().map(Open::tool).collect(), commands: seen_commands(&a), subagents }
+    }
+
+    /// `child_view`, typed.
+    fn child_seen(&self, id: &str, depth: usize) -> SubAgent {
+        let evs = self.by_session.get(id).cloned().unwrap_or_default();
+        let a = act(&evs);
+        let nested = self.children.get(id).into_iter().flatten().filter(|_| depth < MAX_DEPTH).map(|c| self.child_seen(c, depth + 1)).collect();
+        seen(ident(id), &a, a.model.as_deref().or(self.rows[id].model.as_deref()), captured(a.brief.as_ref()), self.now, nested)
+    }
+
+    /// `actors`, typed.
+    fn actors_seen(&self, evs: &[&AgentEvent]) -> Vec<SubAgent> {
+        let parent = own_events(false, evs);
+        actor_ids(evs).iter().map(|id| {
+            let a = actor_act(evs, &parent, id);
+            let (linked, _) = linked_brief(&parent, id);
+            seen(clean(id, 80), &a, a.model.as_deref(), captured(linked.as_ref()), self.now, Vec::new())
+        }).collect()
+    }
+}
+
 /// The answer for the orchestrators in `events`, shrunk to `q.budget` by dropping the oldest orchestrators last-first.
 pub(super) fn tree(events: &[AgentEvent], store: &dyn Fn(&str) -> Vec<AgentDigestRow>, now: u64, q: &Query) -> Value {
     let rows = assistant::session_rows(events);
-    let mut by_session: HashMap<&str, Vec<&AgentEvent>> = HashMap::new();
-    for e in events { by_session.entry(e.session_id.as_str()).or_default().push(e); }
-    for v in by_session.values_mut() { v.sort_by_key(|e| e.ts); }
-    let row_map: HashMap<&str, &assistant::SessionRow> = rows.iter().map(|r| (r.id.as_str(), r)).collect();
-    let mut children: HashMap<&str, Vec<&str>> = HashMap::new();
-    for r in &rows {
-        // A cycle never reaches a root, so its members are simply not listed as children of each other.
-        if let Some(p) = r.parent.as_deref().filter(|p| row_map.contains_key(p) && *p != r.id) { children.entry(p).or_default().push(r.id.as_str()); }
-    }
-    let ctx = Ctx { by_session, rows: row_map, children, store, now };
+    let ctx = Ctx::index(events, &rows, store, now);
     let child_ids: HashSet<&str> = ctx.children.values().flatten().copied().collect();
     // A child id asks for its orchestrator's subtree; an id nobody observed says so instead of an empty "all clear".
     let mut asked = q.session;

@@ -30,7 +30,7 @@ mod push_safety;
 pub mod quota;
 pub mod workspace;
 pub mod world;
-mod agents;
+pub(crate) mod agents;
 
 pub const MAX_STEPS: usize = 6;
 const MAX_CALLS_PER_STEP: usize = 3;

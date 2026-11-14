@@ -337,3 +337,161 @@ fn an_agy_child_whose_parent_is_outside_the_window_is_not_its_own_subagent() {
     let o = orchestrator(&v, "agy:kid");
     assert_eq!(o["subagents"].as_array().unwrap().len(), 0, "{o}");
 }
+
+// ---------- the typed twin the terminal draws (detail windows, S3) ----------
+
+/// Events of every shape `agent_status` handles, each with the clock it is read at.
+fn fleets() -> Vec<(&'static str, Vec<AgentEvent>, u64)> {
+    let p = Agent::Claude;
+    let g = |mut e: AgentEvent| { e.source = Some("gentle-shell".into()); e };
+    let mut end = g(child_of(ev(p, "pi:kid2", 2_400, Kind::SessionEnd), "pi:orch"));
+    end.status = Some(Status::Ok);
+    let pi = vec![
+        g(prompt(p, "pi:orch", 1_000, Some("coordina"))),
+        g(tool_start(p, "pi:orch", 2_000, "subagent_run", Some("scout"), None, "s1")),
+        g(child_of(prompt(p, "pi:kid1", 2_100, Some("busca tests token=ghp_abcdefghijklmnopqrstuvwxyz0123456789")), "pi:orch")),
+        g(child_of(tool_start(p, "pi:kid1", 2_200, "read", Some("src/lib.rs"), None, "k1"), "pi:orch")),
+        g(child_of(prompt(p, "pi:kid2", 2_300, None), "pi:orch")),
+        end,
+        g(child_of(tool_start(p, "pi:kid1", 590_000, "grep", Some("fn main"), None, "k2"), "pi:orch")),
+        g(child_of(prompt(p, "pi:grandkid", 2_500, Some("nieto")), "pi:kid1")),
+    ];
+    let mut a = child_of(actor(prompt(Agent::Agy, "agy:kid", 2_000, Some("Find files")), "Codebase Researcher", "kid"), "agy:orch");
+    a.model = Some("flash".into());
+    let agy = vec![prompt(Agent::Agy, "agy:orch", 1_000, Some("planifica")), a, child_of(prompt(Agent::Opencode, "opencode:c", 2_000, Some("revisa")), "opencode:p"), prompt(Agent::Opencode, "opencode:p", 1_000, Some("orquesta"))];
+    let late = T0 + 1_100 + crate::assistant::LIVE_WINDOW_MS + 5_000;
+    vec![
+        ("claude, capture on", claude_events(true), NOW),
+        ("claude, capture off", claude_events(false), NOW),
+        ("claude, long quiet", claude_events(true), late),
+        ("pi children", pi.clone(), NOW),
+        ("pi children, long quiet", pi, late),
+        ("agy and opencode children", agy, NOW),
+        ("commands", shell_events(), NOW),
+        ("two tasks linked", two_tasks(r#"{"agentId":"ag1","status":"completed"}"#, r#"{"agentId":"ag2"}"#), NOW),
+        ("two tasks unlinked", two_tasks(r#"{"agentId":"ag9","content":"ag1 is also working on this"}"#, r#"{"agentId":"ag8"}"#), NOW),
+        ("live pi frames", live_events(true), T0 + 2_000),
+    ]
+}
+
+/// An orchestrator that ran three commands (ok, failed, still running) and has an edit open.
+fn shell_events() -> Vec<AgentEvent> {
+    let c = Agent::Claude;
+    vec![
+        prompt(c, "orch", 1_000, None),
+        tool_start(c, "orch", 2_000, "Bash", Some("cargo build"), None, "c1"),
+        tool_end(c, "orch", 2_500, "Bash", "c1", Status::Ok, None),
+        tool_start(c, "orch", 3_000, "Bash", Some("cargo test"), None, "c2"),
+        tool_end(c, "orch", 3_500, "Bash", "c2", Status::Error, None),
+        tool_start(c, "orch", 4_000, "Edit", Some("src/x.rs (+1/-2)"), None, "c4"),
+        tool_start(c, "orch", 4_100, "Bash", Some("git status token=ghp_abcdefghijklmnopqrstuvwxyz0123456789"), None, "c3"),
+    ]
+}
+
+fn seen(events: &[AgentEvent], session: &str, now: u64) -> Observed {
+    observed(events, &assistant::session_rows(events), session, now).unwrap_or_else(|| panic!("{session} is not observed"))
+}
+
+/// What the terminal reads of a sub-agent is what `agent_status` says of it, field by field and all the way down.
+fn assert_agrees(said: &Value, typed: &SubAgent, at: &str) {
+    assert_eq!(said["id"], typed.id, "{at}");
+    assert_eq!(said["label"], typed.role.as_deref().unwrap_or("subagent"), "{at}");
+    assert_eq!(said["model"], json!(typed.model), "{at}");
+    assert_eq!(said["state"], typed.state, "{at}");
+    assert_eq!(said["objective"], json!(typed.task), "{at}");
+    assert_eq!(said["startedAt"], json!(typed.started_ms.map(fmt_utc)), "{at}");
+    assert_eq!(said["endedAt"], json!(typed.ended_ms.map(fmt_utc)), "{at}");
+    assert_eq!(said["filesModified"], json!(typed.files), "{at}");
+    let now = said["now"].as_str().unwrap();
+    match &typed.open {
+        Some(tool) => assert_eq!(now, format!("ejecutando {}", format!("{} {}", tool.name, tool.detail).trim()), "{at}"),
+        None => assert!(!now.starts_with("ejecutando"), "{at}: {now}"),
+    }
+    // `agent_status` keeps the newest two commands of a sub-agent; the terminal keeps more of the same list.
+    let commands = said["commands"].as_array().unwrap();
+    let newest = &typed.commands[typed.commands.len() - commands.len()..];
+    for (said, typed) in commands.iter().zip(newest) {
+        assert_eq!(said["command"], typed.command.as_deref().unwrap_or("(no capturado)"), "{at}");
+        let reported = match typed.ok {
+            Some(true) => "ok según",
+            Some(false) => "falló según",
+            None => "resultado no observado",
+        };
+        assert!(said["result"].as_str().unwrap().starts_with(reported), "{at}: {said}");
+    }
+    let nested = said["subagents"].as_array().unwrap();
+    assert_eq!(nested.len(), typed.subagents.len(), "{at}");
+    for (said, typed) in nested.iter().zip(&typed.subagents) {
+        assert_agrees(said, typed, at);
+    }
+}
+
+#[test]
+fn the_terminal_reads_of_every_subagent_exactly_what_agent_status_reports() {
+    let mut compared = 0;
+    for (name, events, now) in fleets() {
+        let answer = tree(&events, &no_store, now, &Query { session: None, limit: 12, budget: 200_000 });
+        for orchestrator in answer["orchestrators"].as_array().unwrap() {
+            let id = orchestrator["sessionId"].as_str().unwrap();
+            let typed = seen(&events, id, now);
+            let said = orchestrator["subagents"].as_array().unwrap();
+            assert_eq!(said.len(), typed.subagents.len(), "{name}: {id}");
+            for (said, typed) in said.iter().zip(&typed.subagents) {
+                assert_agrees(said, typed, &format!("{name}: {id}"));
+                compared += 1;
+            }
+        }
+    }
+    assert!(compared >= 12, "both shapes were compared: {compared}");
+}
+
+#[test]
+fn both_shapes_of_subagent_are_listed_with_role_task_state_and_the_tool_open_now() {
+    // Inside the session (Claude): the failed one keeps its linked task, redacted; the working one names its tool.
+    let o = seen(&claude_events(true), "orch", NOW);
+    let by = |id: &str| o.subagents.iter().find(|s| s.id == id).unwrap_or_else(|| panic!("{id} in {o:?}")).clone();
+    let failed = by("ag1");
+    assert_eq!((failed.role.as_deref(), failed.state, failed.open.clone()), (Some("Explore"), "ended_failed", None));
+    let task = failed.task.clone().expect("the Task response named ag1, so its brief is linked");
+    assert!(task.contains("lee src/") && !task.contains("sk-secret1234567890"), "{task}");
+    assert_eq!((failed.started_ms, failed.ended_ms), (Some(T0 + 2_100), Some(T0 + 2_800)));
+    assert_eq!(failed.commands, [Command { command: Some("cargo test --lib".into()), ok: Some(false), running: false }]);
+    let working = by("ag2");
+    assert_eq!((working.role.as_deref(), working.state, working.task.clone(), working.ended_ms), (Some("general-purpose"), "working", None, None));
+    assert_eq!(working.open, Some(Tool { name: "Edit".into(), detail: "src/lib.rs".into() }));
+    assert_eq!(working.files, ["src/lib.rs"]);
+    // Child sessions (Gentle Shell): their own brief, their own state, and their own children under them.
+    let (_, pi, now) = fleets().into_iter().find(|(name, ..)| *name == "pi children").unwrap();
+    let o = seen(&pi, "pi:orch", now);
+    let ids: Vec<&str> = o.subagents.iter().map(|s| s.id.as_str()).collect();
+    assert!(ids.contains(&"pi:kid1") && ids.contains(&"pi:kid2") && !ids.contains(&"pi:grandkid"), "{ids:?}");
+    let kid1 = o.subagents.iter().find(|s| s.id == "pi:kid1").unwrap();
+    assert_eq!((kid1.state, kid1.role.as_deref()), ("working", None), "nothing named what it was launched as");
+    assert!(kid1.task.as_deref().is_some_and(|t| t.contains("busca tests") && !t.contains("ghp_")), "{kid1:?}");
+    assert_eq!(kid1.open, Some(Tool { name: "grep".into(), detail: "fn main".into() }));
+    assert_eq!(kid1.subagents.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(), ["pi:grandkid"]);
+    let kid2 = o.subagents.iter().find(|s| s.id == "pi:kid2").unwrap();
+    assert_eq!((kid2.state, kid2.task.clone(), kid2.open.clone()), ("ended_ok", None, None), "a brief was given but its text was not captured");
+    // A child selected by itself lists its own children, never itself or its siblings.
+    assert_eq!(seen(&pi, "pi:kid1", now).subagents.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(), ["pi:grandkid"]);
+}
+
+#[test]
+fn a_session_lists_its_own_open_tools_and_its_commands_with_what_the_tool_reported() {
+    let o = seen(&shell_events(), "orch", NOW);
+    assert_eq!(o.open.iter().map(|t| t.name.as_str()).collect::<Vec<_>>(), ["Edit", "Bash"], "oldest first");
+    assert_eq!(o.open[0].detail, "src/x.rs (+1/-2)");
+    assert!(!o.open[1].detail.contains("ghp_"), "redacted like everything agent_status reports: {:?}", o.open[1]);
+    let commands: Vec<(Option<&str>, Option<bool>, bool)> = o.commands.iter().map(|c| (c.command.as_deref(), c.ok, c.running)).collect();
+    assert_eq!(commands[..2], [(Some("cargo build"), Some(true), false), (Some("cargo test"), Some(false), false)]);
+    assert!(commands[2].0.is_some_and(|c| c.starts_with("git status")) && commands[2].1.is_none() && commands[2].2, "still running, no verdict yet: {commands:?}");
+    assert!(o.subagents.is_empty());
+    // The tools a sub-agent has open are its own, not its orchestrator's.
+    assert!(seen(&claude_events(true), "orch", NOW).open.iter().all(|t| t.name == "Task"), "the Edit belongs to ag2");
+}
+
+#[test]
+fn a_session_nobody_observed_is_none_not_an_empty_answer() {
+    let events = claude_events(true);
+    assert_eq!(observed(&events, &assistant::session_rows(&events), "nope", NOW), None);
+}

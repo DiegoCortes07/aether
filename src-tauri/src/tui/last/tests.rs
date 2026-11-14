@@ -202,6 +202,24 @@ fn at_most_fifty_files_are_remembered() {
 }
 
 #[test]
+fn a_modified_file_keeps_the_lines_of_its_newest_event_and_nothing_when_none_was_carried() {
+    let events = vec![
+        tool("s", 1_000, Kind::ToolStart, "Edit", Some("C:\\work\\app\\src\\main.rs (+3/-1)")),
+        tool("s", 2_000, Kind::ToolStart, "Write", Some("C:\\work\\app\\README.md (+12)")),
+        // The start and the end of one call repeat the path and its delta: it is one edit, never added up.
+        tool("s", 2_100, Kind::ToolEnd, "Write", Some("C:\\work\\app\\README.md (+12)")),
+        tool("s", 3_000, Kind::ToolStart, "apply_patch", Some("src/lib.rs")),
+        tool("s", 4_000, Kind::ToolStart, "MultiEdit", Some("c:/work/app/src/MAIN.rs (+7/-2)")),
+    ];
+    let file = |name: &str, added, removed| Modified { name: name.into(), added, removed };
+    assert_eq!(modified(&events, "s"), [file("MAIN.rs", Some(7), Some(2)), file("lib.rs", None, None), file("README.md", Some(12), None)]);
+    // One file from a detail alone (what the engine lists for a sub-agent); text that is not a path stays text.
+    assert_eq!(named("src/tui/theme.rs (+40/-12)"), file("theme.rs", Some(40), Some(12)));
+    assert_eq!(named("C:\\work\\\u{1b}[31mred.rs (-3)"), file("red.rs", None, Some(3)));
+    assert_eq!(named("Tool request: Edit"), file("Tool request: Edit", None, None));
+}
+
+#[test]
 fn the_files_row_is_brief_it_shows_the_newest_that_fit_and_counts_the_rest() {
     let names: Vec<String> = ["theme.rs", "quota.rs", "chat.rs", "tree.rs", "card.rs"].iter().map(|s| s.to_string()).collect();
     assert_eq!(files_row(&[], 80), None, "a session that modified nothing has no row");
