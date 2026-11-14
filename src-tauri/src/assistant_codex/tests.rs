@@ -234,3 +234,71 @@ fn codex_answers_a_synthetic_prompt_without_any_tool() {
     println!("model = {}, took {:?}, answer = {:?}", reply.model, started.elapsed(), reply.response);
     assert!(reply.response.contains("LISTO"), "{:?}", reply.response);
 }
+
+// --- reasoning effort (T3; S3, S4) -------------------------------------------------------------
+
+fn argv_of(p: &dyn Provider) -> (Vec<String>, String) {
+    let seen: Value = serde_json::from_str(&p.run("hola", &AtomicBool::new(false), &limits()).unwrap().response).unwrap();
+    let argv: Vec<String> = seen["argv"].as_array().unwrap().iter().map(|v| v.as_str().unwrap().to_owned()).collect();
+    let workspace = argv[argv.iter().position(|a| a == "-C").unwrap() + 1].clone();
+    (argv, workspace)
+}
+
+#[test]
+fn a_chosen_effort_is_a_toml_string_in_one_c_argument_after_web_search_and_before_the_model() {
+    let (p, dir) = fake("reply(JSON.stringify({argv}));");
+    let chosen = p.with_model("gpt-6-sol").unwrap().with_effort("ULTRA").expect("gpt-6-sol accepts ultra");
+    assert_eq!((chosen.name(), chosen.model(), chosen.effort()), ("openai", "gpt-6-sol".to_owned(), Some("ultra".to_owned())), "the table's spelling");
+    let (argv, workspace) = argv_of(&*chosen);
+    let mut expected = expected_argv(&workspace, Some("gpt-6-sol"));
+    let at = expected.iter().position(|a| a == "web_search=disabled").unwrap() + 1;
+    expected.insert(at, "model_reasoning_effort=\"ultra\"".into());
+    expected.insert(at, "-c".into());
+    assert_eq!(argv, expected);
+    assert_eq!(p.effort(), None, "the original provider keeps none");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn the_default_model_takes_an_effort_too_and_without_one_the_command_line_is_unchanged() {
+    let (p, dir) = fake("reply(JSON.stringify({argv}));");
+    let chosen = p.with_effort("max").expect("the default Codex model accepts max");
+    let (argv, workspace) = argv_of(&*chosen);
+    let mut expected = expected_argv(&workspace, None);
+    let at = expected.iter().position(|a| a == "web_search=disabled").unwrap() + 1;
+    expected.splice(at..at, ["-c".to_owned(), "model_reasoning_effort=\"max\"".to_owned()]);
+    assert_eq!(argv, expected, "still no -m");
+    let (plain, workspace) = argv_of(&p);
+    assert_eq!(plain, expected_argv(&workspace, None), "no effort chosen: byte-identical to before");
+    assert!(!plain.iter().any(|a| a.contains("model_reasoning_effort")));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn an_effort_the_model_lacks_or_a_non_token_is_refused_and_a_model_change_keeps_only_a_valid_one() {
+    let (p, dir) = fake("reply(JSON.stringify({argv}));");
+    for bad in ["ultra", "", "--evil", "high\"", "none", " high"] {
+        assert!(p.with_effort(bad).is_none(), "{bad:?}: the default Codex model has no ultra and no other spelling");
+    }
+    assert!(p.with_model("gpt-6-luna").unwrap().with_effort("ultra").is_none(), "gpt-6-luna has no ultra");
+    assert!(p.with_model("o3").unwrap().with_effort("high").is_none(), "an unlisted model has no efforts");
+    let sol = p.with_model("gpt-6-sol").unwrap().with_effort("ultra").unwrap();
+    assert_eq!(sol.with_model("gpt-6-astra").unwrap().effort(), Some("ultra".to_owned()), "gpt-6-astra still accepts it");
+    assert_eq!(sol.with_model("gpt-6-luna").unwrap().effort(), None, "gpt-6-luna does not: the effort is dropped, never passed");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[cfg(windows)]
+#[test]
+fn the_quoted_effort_value_survives_a_cmd_shim() {
+    let dir = scratch("shim");
+    let js = dir.join("fake.js");
+    std::fs::write(&js, "let i='';process.stdin.on('data',d=>i+=d);process.stdin.on('end',()=>{const o=x=>console.log(JSON.stringify(x));o({type:'item.completed',item:{id:'i',type:'agent_message',text:JSON.stringify(process.argv.slice(2))}});o({type:'turn.completed',usage:{}});});").unwrap();
+    let cmd = dir.join("codex.cmd");
+    std::fs::write(&cmd, format!("@node \"{}\" %*\r\n", js.display())).unwrap();
+    let p = OpenAiProvider::with(cmd.to_str().unwrap(), &[], &dir.join("w"), "gpt-6-sol").with_effort("high").unwrap();
+    let seen: Vec<String> = serde_json::from_str(&p.run("hola", &AtomicBool::new(false), &limits()).unwrap().response).unwrap();
+    let at = seen.iter().position(|a| a.starts_with("model_reasoning_effort")).unwrap();
+    assert_eq!((seen[at - 1].as_str(), seen[at].as_str()), ("-c", "model_reasoning_effort=\"high\""), "the double quotes of the TOML string reach Codex");
+    std::fs::remove_dir_all(&dir).unwrap();
+}

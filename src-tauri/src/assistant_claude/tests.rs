@@ -247,3 +247,47 @@ fn claude_answers_a_synthetic_prompt_without_any_tool() {
     println!("model = {}, took {:?}, answer = {:?}", reply.model, started.elapsed(), reply.response);
     assert!(reply.response.contains("LISTO"), "{:?}", reply.response);
 }
+
+// --- reasoning effort (T3; S3, S4) -------------------------------------------------------------
+
+#[test]
+fn a_chosen_effort_is_one_effort_argument_next_to_the_model_and_the_original_keeps_none() {
+    let (p, dir) = fake("ok(JSON.stringify({argv}));");
+    let chosen = p.with_model("claude-opus-5-5").unwrap().with_effort("XHigh").expect("opus 5.5 accepts xhigh");
+    assert_eq!((chosen.name(), chosen.model(), chosen.effort()), ("claude", "claude-opus-5-5".to_owned(), Some("xhigh".to_owned())), "the table's spelling");
+    assert_eq!(p.effort(), None);
+    let seen: Value = serde_json::from_str(&chosen.run("hola", &AtomicBool::new(false), &limits()).unwrap().response).unwrap();
+    let argv: Vec<&str> = seen["argv"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
+    let mut expected: Vec<&str> = EXPECTED_ARGV[..15].to_vec();
+    expected.extend(["--model", "claude-opus-5-5", "--effort", "xhigh"]);
+    assert_eq!(argv, expected);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn without_an_effort_the_command_line_is_byte_identical_to_before() {
+    let (p, dir) = fake("ok(JSON.stringify({argv}));");
+    let seen: Value = serde_json::from_str(&p.run("hola", &AtomicBool::new(false), &limits()).unwrap().response).unwrap();
+    let argv: Vec<&str> = seen["argv"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
+    assert_eq!(argv, EXPECTED_ARGV);
+    let model_only = p.with_model("claude-opus-5-5").unwrap();
+    let seen: Value = serde_json::from_str(&model_only.run("hola", &AtomicBool::new(false), &limits()).unwrap().response).unwrap();
+    assert!(!seen["argv"].to_string().contains("--effort"));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn an_effort_the_model_lacks_or_a_non_token_is_refused_and_a_model_change_keeps_only_a_valid_one() {
+    let (p, dir) = fake("ok(JSON.stringify({argv}));");
+    assert!(p.with_effort("high").is_none(), "test-model is not in the table: no efforts");
+    let opus46 = p.with_model("claude-opus-4-6").unwrap();
+    for bad in ["xhigh", "ultra", "", "--evil", "none", " high", "high\n"] {
+        assert!(opus46.with_effort(bad).is_none(), "{bad:?}");
+    }
+    assert_eq!(opus46.with_effort("max").unwrap().effort(), Some("max".to_owned()));
+    let opus55 = p.with_model("claude-opus-5-5").unwrap().with_effort("xhigh").unwrap();
+    assert_eq!(opus55.with_model("claude-opus-4-6").unwrap().effort(), None, "Opus 4.6 has no xhigh: dropped, never passed");
+    assert_eq!(opus55.with_model("claude-fable-5-2").unwrap().effort(), Some("xhigh".to_owned()));
+    assert_eq!(p.with_model("opus").unwrap().with_effort("high").unwrap().model(), "opus", "an old alias still resolves its efforts");
+    std::fs::remove_dir_all(&dir).unwrap();
+}

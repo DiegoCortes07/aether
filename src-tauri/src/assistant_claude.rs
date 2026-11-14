@@ -34,6 +34,8 @@ pub struct ClaudeProvider {
     prefix: Vec<OsString>,
     workspace: PathBuf,
     model: String,
+    /// The reasoning effort asked for (`/effort`); `None` passes none, so the command line is the one before efforts existed.
+    effort: Option<String>,
 }
 
 impl ClaudeProvider {
@@ -43,12 +45,12 @@ impl ClaudeProvider {
     /// `detect` over an explicit host (the live tests pass the real environment; unit tests' `Host::current()` is empty).
     pub(crate) fn detect_with(host: &crate::assistant::availability::Host) -> Self {
         let program = crate::assistant::availability::locate("claude", host).unwrap_or_else(|| PathBuf::from("claude"));
-        Self { program, prefix: vec![], workspace: provider_workspace("claude"), model: DEFAULT_MODEL.into() }
+        Self { program, prefix: vec![], workspace: provider_workspace("claude"), model: DEFAULT_MODEL.into(), effort: None }
     }
 
     #[cfg(test)]
     fn with(program: &str, prefix: &[&std::path::Path], workspace: &std::path::Path, model: &str) -> Self {
-        Self { program: program.into(), prefix: prefix.iter().map(|p| p.as_os_str().to_owned()).collect(), workspace: workspace.to_path_buf(), model: model.into() }
+        Self { program: program.into(), prefix: prefix.iter().map(|p| p.as_os_str().to_owned()).collect(), workspace: workspace.to_path_buf(), model: model.into(), effort: None }
     }
 }
 
@@ -106,7 +108,17 @@ impl Provider for ClaudeProvider {
 
     fn with_model(&self, model: &str) -> Option<Arc<dyn Provider>> {
         if !valid_model(model) { return None; }
-        Some(Arc::new(Self { program: self.program.clone(), prefix: self.prefix.clone(), workspace: self.workspace.clone(), model: model.to_owned() }))
+        // The effort stays only while the new model accepts it: an unvalidated token never reaches the command line.
+        let effort = self.effort.as_deref().and_then(|e| crate::assistant::models::find_effort("claude", model, e)).map(str::to_owned);
+        Some(Arc::new(Self { program: self.program.clone(), prefix: self.prefix.clone(), workspace: self.workspace.clone(), model: model.to_owned(), effort }))
+    }
+
+    fn effort(&self) -> Option<String> { self.effort.clone() }
+
+    /// `None` when `effort` is not one of this model's (the table's spelling is what is kept and passed).
+    fn with_effort(&self, effort: &str) -> Option<Arc<dyn Provider>> {
+        let effort = crate::assistant::models::find_effort("claude", &self.model, effort)?;
+        Some(Arc::new(Self { program: self.program.clone(), prefix: self.prefix.clone(), workspace: self.workspace.clone(), model: self.model.clone(), effort: Some(effort.to_owned()) }))
     }
 
     /// Passive (T2): the CLI is found and a session file exists. Nothing is spawned or written.
@@ -121,7 +133,9 @@ impl Provider for ClaudeProvider {
         if prompt.len() > limits.input_bytes { return Err(AssistantError::new("oversize", "El contexto supera el límite de entrada configurado")); }
         std::fs::create_dir_all(&self.workspace).map_err(|_| AssistantError::new("provider", "Radar no pudo preparar su carpeta del asistente para Claude Code"))?;
         let mut cmd = Command::new(&self.program);
-        cmd.args(&self.prefix).args(ARGS).args(["--model", &self.model]).current_dir(&self.workspace);
+        cmd.args(&self.prefix).args(ARGS).args(["--model", &self.model]);
+        if let Some(effort) = &self.effort { cmd.args(["--effort", effort]); }
+        cmd.current_dir(&self.workspace);
         for var in SCRUBBED_ENV { cmd.env_remove(var); }
         match opencode_process::run_with_input(cmd, prompt.as_bytes(), stop, limits.timeout, limits.output_bytes) {
             Ok(out) => parse_output(&out.bytes, &self.model).map_err(|e| {
