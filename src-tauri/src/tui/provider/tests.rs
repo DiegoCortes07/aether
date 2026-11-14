@@ -256,3 +256,157 @@ fn the_cursor_row_is_active_across_the_whole_row_with_a_bright_chevron() {
         assert_eq!(buf[(x, y + 1)].bg, theme::SURFACE, "column {x} of the next row");
     }
 }
+
+// ---- T9 (S17): the model step of the two-step `/model` picker ---------------------------------------------------------
+
+fn models_step(engine: &'static str, saved: Option<&str>) -> Picker {
+    let mut p = Picker::new(&capabilities(None), Some("auto"));
+    p.cursor = p.rows().iter().position(|r| r.label == engine).unwrap();
+    assert!(p.open_models(engine, saved), "{engine} has models");
+    p
+}
+
+#[test]
+fn the_model_step_lists_every_model_of_the_provider_with_its_name_and_id() {
+    for engine in ["deepseek", "agy", "claude", "openai"] {
+        let p = models_step(engine, None);
+        assert!(p.in_models());
+        assert_eq!(p.len(), crate::assistant::models::models_for(engine).len(), "{engine}");
+        for (i, m) in crate::assistant::models::models_for(engine).iter().enumerate() {
+            let t = text(&p, i);
+            assert!(t.contains(m.display) && t.contains(m.name), "{engine}: {t}");
+        }
+    }
+    assert_eq!(models_step("agy", None).len(), 18);
+}
+
+#[test]
+fn the_default_is_marked_and_the_saved_model_is_actual_with_the_cursor_on_it() {
+    let p = models_step("claude", Some("claude-opus-5-5"));
+    assert_eq!(p.cursor_model(), Some(("claude", "claude-opus-5-5")));
+    assert!(text(&p, 1).contains("(actual)") && !text(&p, 1).contains("predeterminado"), "{}", text(&p, 1));
+    assert!(text(&p, 0).contains("(predeterminado)") && !text(&p, 0).contains("(actual)"), "{}", text(&p, 0));
+    let fresh = models_step("claude", None);
+    assert_eq!(fresh.cursor_model(), Some(("claude", "claude-sonnet-5-5")), "no saved model: the cursor starts on the default");
+    assert!((0..fresh.len()).all(|i| !text(&fresh, i).contains("(actual)")));
+    let alias = models_step("claude", Some("opus"));
+    assert_eq!(alias.cursor_model(), Some(("claude", "claude-sonnet-5-5")), "a stored alias is not listed: the cursor starts on the default");
+}
+
+#[test]
+fn auto_has_no_model_step() {
+    let mut p = Picker::new(&capabilities(None), None);
+    assert!(!p.open_models("auto", None));
+    assert!(!p.in_models());
+    assert_eq!(p.cursor_label(), Some("auto"));
+}
+
+#[test]
+fn going_back_returns_to_the_providers_on_the_one_that_was_opened_and_closes_nothing_else() {
+    let mut p = models_step("deepseek", None);
+    let from = p.cursor;
+    p.step(Dir::Down);
+    assert_eq!(p.cursor_model(), Some(("deepseek", "deepseek-v4-pro")));
+    assert!(p.back());
+    assert!(!p.in_models());
+    assert_eq!((p.cursor, p.cursor_label()), (from, Some("deepseek")));
+    assert_eq!(p.cursor_model(), None);
+    assert!(!p.back(), "Esc in the provider step is not a step back: the caller closes the modal");
+}
+
+#[test]
+fn the_model_cursor_clamps_and_a_click_moves_it_in_range_only() {
+    let mut p = models_step("agy", None);
+    p.step(Dir::Up);
+    assert_eq!(p.cursor_model().unwrap().1, "gemini-3.8-flash-low");
+    for _ in 0..40 {
+        p.step(Dir::Down);
+    }
+    assert_eq!(p.cursor_model().unwrap().1, "gpt-oss-120b-medium");
+    assert!(p.pick(3) && p.cursor_model().unwrap().1 == "gemini-4-argon-low");
+    assert!(!p.pick(3) && !p.pick(18), "same row and past the end change nothing");
+    assert_eq!(p.cursor_model().unwrap().1, "gemini-4-argon-low");
+}
+
+#[test]
+fn the_step_is_titled_with_the_provider_and_the_providers_keep_their_title() {
+    let (rows, _, _) = drawn(80, 24, &models_step("claude", None));
+    assert!(rows.iter().any(|r| r.contains("╭ claude ") || r.contains("claude ─")), "{}", rows.join("\n"));
+    assert!(rows.join("\n").contains("Claude Sonnet 5.5") && rows.join("\n").contains("claude-haiku-5-5"));
+    let (rows, _, _) = drawn(80, 24, &Picker::default());
+    assert!(rows.join("\n").contains(TITLE));
+}
+
+#[test]
+fn a_long_list_scrolls_and_the_cursor_row_is_always_drawn() {
+    for (w, h) in [(80u16, 12u16), (60, 9), (40, 12)] {
+        let mut p = models_step("agy", None);
+        for step in 0..18 {
+            let (rows, body, area) = drawn(w, h, &p);
+            let screen = rows.join("\n");
+            assert!(rows.iter().any(|r| r.contains('❯')), "{w}x{h} step {step}: the cursor must be visible\n{screen}");
+            assert!(area.bottom() <= body.bottom() && area.right() <= body.right());
+            assert_only_inside(&rows, area);
+            p.step(Dir::Down);
+        }
+        let (rows, ..) = drawn(w, h, &p);
+        let screen = rows.join("\n");
+        assert!(screen.contains("gpt-oss") || screen.contains("GPT-OSS"), "{w}x{h} the last model is reachable\n{screen}");
+        assert!(!screen.contains("Gemini 3.8 Flash (Low)"), "{w}x{h} the first one scrolled out\n{screen}");
+    }
+}
+
+#[test]
+fn moving_up_keeps_the_window_still_until_the_cursor_leaves_it() {
+    let mut p = models_step("agy", None);
+    let (w, h) = (80, 12);
+    for _ in 0..17 {
+        p.step(Dir::Down);
+    }
+    drawn(w, h, &p);
+    let before = drawn(w, h, &p).0.join("\n");
+    p.step(Dir::Up);
+    let after = drawn(w, h, &p).0.join("\n");
+    assert!(after.contains("Claude Sonnet 5.5 (High)") && before.contains("Claude Sonnet 5.5 (High)"), "one step up keeps the rows in place\n{after}");
+}
+
+#[test]
+fn a_click_row_maps_through_the_scroll_offset() {
+    let mut p = models_step("agy", None);
+    for _ in 0..17 {
+        p.step(Dir::Down);
+    }
+    let (_, body, area) = drawn(80, 12, &p);
+    let inner = theme::block("Proveedor").inner(area);
+    let last_visual = inner.height - 1;
+    assert_eq!(row_at(&p, area, ratatui::layout::Position::new(inner.x, inner.y + last_visual)), Some(17), "the bottom row is the last model");
+    assert_eq!(row_at(&p, area, ratatui::layout::Position::new(inner.x, inner.y)), Some(18 - usize::from(inner.height)));
+    assert_eq!(row_at(&p, area, ratatui::layout::Position::new(area.x, area.y)), None, "the border is not a row");
+    let _ = body;
+}
+
+#[test]
+fn narrow_terminals_cut_rows_with_an_ellipsis_and_never_overflow() {
+    for w in [20u16, 30, 44, 60] {
+        let p = models_step("agy", Some("gemini-4-hydrogen-xhigh"));
+        let (rows, _, area) = drawn(w, 24, &p);
+        assert_only_inside(&rows, area);
+        let screen = rows.join("\n");
+        if w <= 44 {
+            assert!(screen.contains('…'), "{w}: cut, not silently dropped\n{screen}");
+        }
+        assert!(rows.iter().all(|r| r.chars().count() == usize::from(w)));
+    }
+}
+
+#[test]
+fn the_model_step_shows_the_answer_of_a_refused_save_inside_the_modal() {
+    let mut p = models_step("deepseek", None);
+    p.answered(Some("Falló el guardado."));
+    assert!(p.in_models(), "a refused save keeps the step open");
+    let (rows, _, area) = drawn(80, 24, &p);
+    assert_only_inside(&rows, area);
+    assert!(rows.join("\n").contains("Falló el guardado"));
+    assert!(p.back());
+    assert!(!drawn(80, 24, &p).0.join("\n").contains("no se cambió nada"), "going back clears the answer");
+}

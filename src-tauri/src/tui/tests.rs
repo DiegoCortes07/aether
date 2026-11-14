@@ -1850,38 +1850,46 @@ fn the_slash_provider_command_opens_the_same_real_modal() {
 }
 
 #[test]
-fn enter_on_agy_auto_and_deepseek_saves_one_audited_row_each_and_the_mark_follows_in_the_same_redraw() {
+fn enter_on_agy_then_its_default_model_and_on_deepseek_saves_one_audited_row_each_and_auto_saves_at_once() {
+    // T9: Enter on a provider only opens its model step; the second Enter (on the default model) saves provider and model together.
     let (_dir, db, panel) = key_chat(&Arc::new(FakeStore::default()));
     assert_eq!(engine_rows(&db), ("auto".into(), 0));
     let frame = run_chat(panel, pick_row(4));
-    assert_eq!(engine_rows(&db), ("agy".into(), 1));
-    assert!(row_of(&frame, "agy").contains("(actual)") && !row_of(&frame, "auto").contains("(actual)"), "{frame}");
-    assert!(frame.contains("Proveedor: agy"), "the result is on screen in that redraw\n{frame}");
-
-    let (_dir, db, panel) = key_chat(&Arc::new(FakeStore::default()));
-    let frame = run_chat(panel, pick_row(3));
-    assert_eq!(engine_rows(&db), ("deepseek".into(), 1));
-    assert!(row_of(&frame, "deepseek").contains("(actual)"), "{frame}");
-
-    // From agy back to auto: a second change is a second audited row.
-    let (_dir, db, panel) = key_chat(&Arc::new(FakeStore::default()));
+    assert_eq!(engine_rows(&db), ("auto".into(), 0), "step 1 saves nothing\n{frame}");
     let mut events = pick_row(4);
-    events.extend(std::iter::repeat_with(|| press(KeyCode::Char('k'))).take(4));
+    events.push(press(KeyCode::Enter));
+    let (_dir, db, panel) = key_chat(&Arc::new(FakeStore::default()));
+    let frame = run_chat(panel, events);
+    assert_eq!(engine_rows(&db), ("agy".into(), 1));
+    assert!(frame.contains("Proveedor: agy") && header_row(&frame).contains("agy · gemini-3.8-flash-low"), "the result is on screen in that redraw\n{frame}");
+
+    let (_dir, db, panel) = key_chat(&Arc::new(FakeStore::default()));
+    let mut events = pick_row(3);
     events.push(press(KeyCode::Enter));
     let frame = run_chat(panel, events);
+    assert_eq!(engine_rows(&db), ("deepseek".into(), 1));
+    assert!(header_row(&frame).contains("deepseek · deepseek-flash"), "{frame}");
+
+    // From agy back to auto: a second change is a second audited row, and auto closes the picker at once.
+    let (_dir, db, panel) = key_chat(&Arc::new(FakeStore::default()));
+    let mut events = pick_row(4);
+    events.push(press(KeyCode::Enter));
+    events.extend([press(KeyCode::Char('m')), press(KeyCode::Enter)]);
+    let frame = run_chat(panel, events);
     assert_eq!(engine_rows(&db), ("auto".into(), 2));
-    assert!(row_of(&frame, "auto").contains("(actual)") && !row_of(&frame, "agy").contains("(actual)"), "{frame}");
+    assert!(frame.contains("Proveedor: auto") && !frame.contains("Selección actual"), "{frame}");
 }
 
 #[test]
-fn enter_on_claude_or_openai_saves_one_audited_row_and_the_mark_follows_in_the_same_redraw() {
-    for (down, engine) in [(1, "claude"), (2, "openai")] {
+fn enter_on_claude_or_openai_then_a_model_saves_one_audited_row_and_the_header_follows_in_the_same_redraw() {
+    for (down, engine, default) in [(1, "claude", "claude-sonnet-5-5"), (2, "openai", "default")] {
         let (_dir, db, panel) = key_chat(&Arc::new(FakeStore::default()));
-        let frame = run_chat(panel, pick_row(down));
+        let mut events = pick_row(down);
+        events.push(press(KeyCode::Enter));
+        let frame = run_chat(panel, events);
         assert_eq!(engine_rows(&db), (engine.into(), 1), "row {down}");
-        assert!(row_of(&frame, engine).contains("(actual)") && !row_of(&frame, "auto").contains("(actual)"), "{frame}");
         assert!(frame.contains(&format!("Proveedor: {engine}")), "the result is on screen in that redraw\n{frame}");
-        assert!(row_of(&frame, engine).contains("CLI no encontrada."), "the row keeps its passive reason\n{frame}");
+        assert!(header_row(&frame).contains(&format!("{engine} · {default}")), "{frame}");
     }
 }
 
@@ -1902,7 +1910,7 @@ fn typed_screen(w: u16, h: u16, line: &str) -> String {
     last_screen(w, h, events)
 }
 
-const ABOUTS: [&str; 4] = ["abre el selector de proveedor", "guarda la clave de DeepSeek", "inicia sesión con OpenAI", "elige el modelo del proveedor activo"];
+const ABOUTS: [&str; 4] = ["abre el selector de proveedor", "guarda la clave de DeepSeek", "inicia sesión con OpenAI", "elige la mente de AETHER: proveedor y modelo"];
 
 #[test]
 fn a_bare_slash_draws_every_command_just_above_the_input_bar_at_80x24() {
@@ -2140,10 +2148,11 @@ fn a_partial_provider_is_completed_by_enter_and_then_opens_the_modal() {
 fn model_is_completed_by_tab_and_the_following_enter_runs_it() {
     let text = flow("/model", &[KeyCode::Tab]);
     assert!(text.lines().last().unwrap().contains("/model") && !text.contains("Sin chat"), "completed, not run:\n{text}");
+    // T9: a bare `/model` opens the two-step picker (here without a chat: the unchecked one).
     let text = flow("/mo", &[KeyCode::Tab, KeyCode::Enter]);
-    assert!(text.contains("Sin chat no hay modelo que cambiar."), "{text}");
+    assert!(text.contains("Selección actual: no disponible en la terminal"), "{text}");
     let text = flow("/mo", &[KeyCode::Enter, KeyCode::Enter]);
-    assert!(text.contains("Sin chat no hay modelo que cambiar."), "Enter completes, Enter runs:\n{text}");
+    assert!(text.contains("Selección actual: no disponible en la terminal"), "Enter completes, Enter runs:\n{text}");
 }
 
 #[test]
@@ -2152,7 +2161,7 @@ fn enter_on_a_complete_word_runs_it_and_the_loop_keeps_answering_afterwards() {
     assert!(text.contains("Selección actual"), "{text}");
     // After a completion the popup keeps working: a second round on the same line.
     let mut events = vec![press(KeyCode::Char('i'))];
-    events.extend(chars("/mo"));
+    events.extend(chars("/lo"));
     events.extend([press(KeyCode::Tab), press(KeyCode::Enter)]);
     events.extend(chars("/"));
     events.extend([press(KeyCode::Down), press(KeyCode::Tab)]);
@@ -2224,7 +2233,7 @@ fn opening_the_provider_modal_never_calls_the_primary_providers_readiness() {
         let (_dir, _db, panel) = key_chat_with(&Arc::new(FakeStore::default()), Arc::new(CountingReadiness(calls.clone())));
         let before = calls.load(std::sync::atomic::Ordering::SeqCst);
         let frame = run_chat(panel, events);
-        assert!(frame.contains("Proveedor"), "{frame}");
+        assert!(frame.contains("Proveedor") || frame.contains("Enter guarda"), "the provider step, or the model step the last sequence reaches\n{frame}");
         assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), before, "the modal must not call readiness()");
     }
 }
@@ -2286,7 +2295,7 @@ fn the_provider_picker_changes_the_header_in_the_same_redraw() {
     let (_d, _db, panel) = key_chat(&Arc::new(FakeStore::default()));
     let mut events = command("provider");
     events.extend(std::iter::repeat_with(|| press(KeyCode::Down)).take(3));
-    events.push(press(KeyCode::Enter));
+    events.extend([press(KeyCode::Enter), press(KeyCode::Enter)]); // the provider, then its default model (T9)
     let frame = run_chat(panel, events);
     assert!(header_row(&frame).contains("✦ AETHER · deepseek · deepseek-flash"), "{frame}");
 }
@@ -2347,4 +2356,184 @@ fn the_cached_header_follows_the_key_being_stored_in_the_same_redraw() {
     events.extend(command("provider auto"));
     let frame = run_chat(panel, events);
     assert!(header_row(&frame).contains("auto→"), "{frame}");
+}
+
+// ---- T9 (S17): `/model` opens a two-step picker: providers, then every model of the one chosen --------------------------
+
+fn stored_pair(db: &std::path::Path) -> (String, std::collections::BTreeMap<String, String>, usize) {
+    let memory = crate::persistence::Memory::open(db).unwrap();
+    (memory.engine_settings().engine, memory.engine_models(), memory.audit_list(50).iter().filter(|e| e.action_kind == "engine_settings").count())
+}
+
+/// Keys that put the step-1 cursor on `engine` (the order of the rows: auto, claude, openai, deepseek, agy).
+fn down_to(engine: &str) -> Vec<Event> {
+    let rows = ["auto", "claude", "openai", "deepseek", "agy"];
+    vec![press(KeyCode::Char('j')); rows.iter().position(|r| *r == engine).unwrap()]
+}
+
+/// `/model`, the cursor on `engine`, Enter: step 2 of that provider is open.
+fn open_models_of(engine: &str) -> Vec<Event> {
+    let mut events = command("model");
+    events.extend(down_to(engine));
+    events.push(press(KeyCode::Enter));
+    events
+}
+
+#[test]
+fn model_m_and_provider_without_arguments_open_the_same_provider_step() {
+    for events in [command("model"), vec![press(KeyCode::Char('m'))], command("provider")] {
+        let (_d, db, panel) = key_chat(&Arc::new(FakeStore::default()));
+        let frame = run_chat(panel, events);
+        for engine in ["auto", "claude", "openai", "deepseek", "agy"] {
+            row_of(&frame, engine);
+        }
+        assert!(row_of(&frame, "auto").contains("(actual)") && row_of(&frame, "deepseek").contains("Sin clave."), "real availability in step 1\n{frame}");
+        assert!(!frame.contains("Comando desconocido") && !frame.contains("Modelo de "), "{frame}");
+        assert_eq!(stored_pair(&db).2, 0, "opening saves nothing");
+    }
+}
+
+#[test]
+fn enter_on_a_provider_closes_step_one_and_opens_that_providers_models_saving_nothing() {
+    for (engine, first, last) in [("agy", "Gemini 3.8 Flash (Low)", "gpt-oss-120b-medium"), ("claude", "Claude Sonnet 5.5", "claude-haiku-5-5"), ("openai", "Predeterminado de Codex", "gpt-5.6-luna"), ("deepseek", "DeepSeek V4.1 Flash", "deepseek-v4-pro")] {
+        let (_d, db, panel) = key_chat(&Arc::new(FakeStore::default()));
+        let frame = run_chat(panel, open_models_of(engine));
+        assert!(frame.contains(first) && frame.contains(last), "{engine}: every model is listed\n{frame}");
+        assert!(!frame.contains("Selección actual") && !frame.contains("Sin clave."), "{engine}: step 1 is closed\n{frame}");
+        assert!(frame.contains("predeterminado") && frame.contains("Enter guarda"), "{engine}\n{frame}");
+        assert_eq!(stored_pair(&db), ("auto".into(), Default::default(), 0), "{engine}: nothing is saved until a model is chosen");
+    }
+}
+
+#[test]
+fn enter_in_the_model_step_saves_provider_and_model_together_closes_and_shows_both_in_that_redraw() {
+    let (_d, db, panel) = key_chat(&Arc::new(FakeStore::default()));
+    let mut events = open_models_of("agy");
+    events.extend([press(KeyCode::Char('j')), press(KeyCode::Char('j')), press(KeyCode::Enter)]);
+    let frame = run_chat(panel, events);
+    let (engine, models, audits) = stored_pair(&db);
+    assert_eq!((engine.as_str(), models.get("agy").map(String::as_str), audits), ("agy", Some("gemini-3.8-flash-high"), 1), "one audited change");
+    assert!(!frame.contains("Enter guarda") && !frame.contains("Selección actual"), "the picker closed\n{frame}");
+    assert!(header_row(&frame).contains("✦ AETHER · agy · gemini-3.8-flash-high"), "{frame}");
+    assert!(frame.contains("Proveedor: agy") && frame.contains("próximo turno"), "the note and the header agree in the same redraw\n{frame}");
+}
+
+#[test]
+fn the_model_step_starts_on_the_saved_model_and_marks_it_actual() {
+    let (_d, _db, panel) = key_chat(&Arc::new(FakeStore::default()));
+    let mut events = command("provider deepseek");
+    events.extend(command("model deepseek-v4-pro"));
+    events.extend(open_models_of("deepseek"));
+    let frame = run_chat(panel, events);
+    let cursor = frame.lines().find(|l| l.contains('❯') && l.contains("deepseek-v4-pro")).unwrap_or_else(|| panic!("the cursor starts on the saved model\n{frame}"));
+    assert!(cursor.contains("(actual)"), "{cursor}");
+    assert!(frame.lines().any(|l| l.contains("deepseek-flash") && l.contains("(predeterminado)") && !l.contains("(actual)")), "{frame}");
+}
+
+#[test]
+fn esc_in_the_model_step_goes_back_to_the_providers_on_the_one_opened_and_a_second_esc_closes() {
+    let (_d, db, panel) = key_chat(&Arc::new(FakeStore::default()));
+    let mut events = open_models_of("deepseek");
+    events.push(press(KeyCode::Esc));
+    let back = run_chat(panel, events.clone());
+    assert!(back.lines().any(|l| l.contains('❯') && l.contains("deepseek:")), "step 1 again, cursor on deepseek\n{back}");
+    assert!(!back.contains("Enter guarda"), "{back}");
+    assert_eq!(stored_pair(&db).2, 0, "backing out saves nothing");
+    let (_d, db, panel) = key_chat(&Arc::new(FakeStore::default()));
+    events.push(press(KeyCode::Esc));
+    let closed = run_chat(panel, events);
+    assert!(!closed.contains("Enter guarda") && !closed.contains("Selección actual") && !closed.contains("deepseek:"), "Esc in step 1 closes\n{closed}");
+    assert_eq!(stored_pair(&db).2, 0);
+}
+
+#[test]
+fn choosing_auto_saves_at_once_and_closes_without_a_model_step() {
+    let (_d, db, panel) = key_chat(&Arc::new(FakeStore::default()));
+    let mut events = command("provider deepseek");
+    events.extend(command("model"));
+    events.extend(down_to("auto")); // the cursor starts on the saved engine (deepseek, row 3): go back up to auto
+    events.extend(vec![press(KeyCode::Char('k')); 3]);
+    events.push(press(KeyCode::Enter));
+    let frame = run_chat(panel, events);
+    assert_eq!(stored_pair(&db).0, "auto");
+    assert!(frame.contains("Proveedor: auto") && !frame.contains("Enter guarda") && !frame.contains("Selección actual"), "{frame}");
+    assert!(header_row(&frame).contains("auto→"), "{frame}");
+}
+
+#[test]
+fn the_unavailable_providers_can_still_be_chosen_and_step_one_shows_why() {
+    let (_d, db, panel) = key_chat(&Arc::new(FakeStore::default()));
+    let mut events = open_models_of("claude");
+    events.push(press(KeyCode::Enter));
+    let frame = run_chat(panel, events);
+    assert_eq!(stored_pair(&db).0, "claude", "no CLI found: still chosen, its turn fails with its fixed reason");
+    assert!(header_row(&frame).contains("claude · claude-sonnet-5-5"), "{frame}");
+    let (_d, _db, panel) = key_chat(&Arc::new(FakeStore::default()));
+    let step_one = run_chat(panel, command("model"));
+    assert!(row_of(&step_one, "claude").contains("CLI no encontrada.") && row_of(&step_one, "deepseek").contains("Sin clave."), "{step_one}");
+}
+
+#[test]
+fn the_text_forms_keep_working() {
+    let (_d, db, panel) = key_chat(&Arc::new(FakeStore::default()));
+    let mut events = command("provider claude");
+    events.extend(command("model opus"));
+    let frame = run_chat(panel, events);
+    assert!(header_row(&frame).contains("claude · claude-opus-5-5"), "an alias typed by the user is still accepted, shown by its full name\n{frame}");
+    assert_eq!(stored_pair(&db).1.get("claude").map(String::as_str), Some("opus"));
+    let (_d, _db, panel) = key_chat(&Arc::new(FakeStore::default()));
+    let mut events = command("provider deepseek");
+    events.extend(command("model default"));
+    assert!(header_row(&run_chat(panel, events)).contains("deepseek · deepseek-flash"));
+}
+
+#[test]
+fn without_a_chat_model_opens_the_unchecked_picker_and_enter_only_shows_the_footer() {
+    let text = bare_chat_screen(command("model"));
+    assert!(text.contains("Selección actual: no disponible en la terminal"), "{text}");
+    let mut events = command("model");
+    events.push(press(KeyCode::Enter));
+    let text = bare_chat_screen(events);
+    assert!(text.contains(provider::CHOOSE_LATER) && !text.contains("Enter guarda"), "no chat, no model step: nothing can be saved\n{text}");
+}
+
+#[test]
+fn the_model_step_fits_a_narrow_terminal_with_a_long_list() {
+    let (_d, _db, panel) = key_chat(&Arc::new(FakeStore::default()));
+    let mut events = open_models_of("agy");
+    events.extend(vec![press(KeyCode::Char('j')); 17]);
+    events.push(ctrl_c());
+    let mut terminal = Terminal::new(TestBackend::new(50, 14)).unwrap();
+    let mut queue: std::collections::VecDeque<_> = events.into();
+    run_loop_chat(&mut terminal, || Ok(queue.pop_front()), || None, |_| None, Some(panel), || {}, || {}).unwrap();
+    let frame = screen(&terminal);
+    assert!(frame.lines().any(|l| l.contains('❯') && (l.contains("gpt-oss") || l.contains('…'))), "the cursor on the last model stays visible\n{frame}");
+    assert!(frame.lines().all(|l| l.chars().count() <= 50), "{frame}");
+}
+
+#[test]
+fn the_input_row_legend_says_volver_in_the_model_step_and_cerrar_in_the_provider_step() {
+    let last = |frame: String| words(frame.lines().last().unwrap());
+    let (_d, _db, panel) = key_chat(&Arc::new(FakeStore::default()));
+    let step1 = last(run_chat(panel, command("model")));
+    assert!(step1.contains("Esc cerrar") && !step1.contains("volver"), "{step1}");
+    let (_d, _db, panel) = key_chat(&Arc::new(FakeStore::default()));
+    let step2 = last(run_chat(panel, open_models_of("claude")));
+    assert!(step2.contains("Esc volver") && !step2.contains("cerrar"), "{step2}");
+}
+
+#[test]
+fn a_stored_claude_alias_starts_step_two_on_its_full_name_marked_actual_and_the_header_shows_it() {
+    for (alias, full) in [("sonnet", "claude-sonnet-5-5"), ("opus", "claude-opus-5-5"), ("fable", "claude-fable-5-1")] {
+        let (_d, db, panel) = key_chat(&Arc::new(FakeStore::default()));
+        let mut events = command("provider claude");
+        events.extend(command(&format!("model {alias}")));
+        events.extend(open_models_of("claude"));
+        let frame = run_chat(panel, events);
+        let cursor = frame.lines().find(|l| l.contains('❯') && l.contains(full)).unwrap_or_else(|| panic!("{alias}: cursor on {full}\n{frame}"));
+        assert!(cursor.contains("(actual)"), "{cursor}");
+        assert_eq!(frame.matches("(actual)").count(), 1, "{frame}");
+        assert!(header_row(&frame).contains(&format!("claude · {full}")), "{frame}");
+        assert_eq!(stored_pair(&db).1.get("claude").map(String::as_str), Some(alias), "opening the picker keeps the stored row");
+    }
 }

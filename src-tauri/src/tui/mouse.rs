@@ -3,7 +3,7 @@
 //!
 //! Rules, in priority order:
 //! 1. Only a left press and the vertical wheel count; moves, drags, releases and other buttons are `Action::None`.
-//! 2. With the provider modal open it takes every event: a click on an engine row picks it (`ModalPick`), a click outside it
+//! 2. With the picker modal open (step 1, the providers, or step 2, the models of one, which scrolls) it takes every event: a click on a row picks it (`ModalPick`), a click outside it
 //!    closes it (like Esc), a click on its frame does nothing, the wheel moves the cursor.
 //! 3. The command preview (T21b, S28) is drawn over the lower part of the panels, so it takes the events inside it first: a
 //!    click on a suggestion fills the input like Tab (`PreviewPick`); its frame and its usage hint do nothing; the wheel
@@ -56,7 +56,7 @@ pub(super) fn act(view: &View, event: MouseEvent) -> Action {
         return match wheel {
             Some(dir) => Action::ModalMove(dir),
             None if !modal.contains(at) => Action::ModalClose,
-            None => modal_row(modal, at, view.picker.rows().len()).map_or(Action::None, Action::ModalPick),
+            None => provider::row_at(view.picker, modal, at).map_or(Action::None, Action::ModalPick),
         };
     }
     if let Some(preview) = view.preview {
@@ -75,12 +75,6 @@ pub(super) fn act(view: &View, event: MouseEvent) -> Action {
         None if p.radar.contains(at) => view.content.and_then(|c| radar_click(c, p.radar, at)).unwrap_or(Action::None),
         None => Action::None,
     }
-}
-
-/// The engine row under `at`: the rows start under the modal's top border and stop above its footer.
-fn modal_row(modal: Rect, at: Position, rows: usize) -> Option<usize> {
-    let inner = theme::block("Proveedor").inner(modal);
-    (inner.contains(at) && usize::from(at.y - inner.y) < rows).then(|| usize::from(at.y - inner.y))
 }
 
 fn radar_click(content: &Content, radar: Rect, at: Position) -> Option<Action> {

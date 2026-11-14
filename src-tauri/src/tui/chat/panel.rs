@@ -60,6 +60,7 @@ const NO_MODEL_CHAT: &str = "Sin chat no hay modelo que cambiar.";
 const MODEL_NOT_SAVED: &str = "No se pudo guardar el modelo; no se cambió nada.";
 const PROVIDER_USAGE: &str = "Uso: /provider <deepseek|auto|agy|claude|openai>";
 const PROVIDER_NOT_SAVED: &str = "No se pudo guardar el proveedor; no se cambió nada.";
+const PAIR_NOT_SAVED: &str = "No se pudo guardar el proveedor y el modelo; no se cambió nada.";
 const NO_PROVIDER_CHAT: &str = "Sin chat no hay ajustes que cambiar.";
 const KEY_USAGE: &str = "Solo se puede guardar la clave de DeepSeek: /key deepseek";
 const KEY_SAVED: &str = "Clave de DeepSeek guardada.";
@@ -152,9 +153,47 @@ impl Panel {
     /// `/provider <name>` (T10, S10, S11): saves the choice through the assistant (one audited, atomic write), reads it back, and
     /// reports the saved state in the note in the same tick. An unknown name is refused
     /// before anything is written, so a failed change is never shown as applied.
-    pub(in crate::tui) fn set_provider(&mut self, name: &str) {
-        self.note = Some(self.choose_provider(name).unwrap_or_else(|refusal| refusal));
+    /// True when the choice was saved and read back.
+    pub(in crate::tui) fn set_provider(&mut self, name: &str) -> bool {
+        let (note, saved) = match self.choose_provider(name) {
+            Ok(note) => (note, true),
+            Err(refusal) => (refusal, false),
+        };
+        self.note = Some(note);
         self.refresh_engine_view();
+        saved
+    }
+
+    /// The `/model` picker's Enter on a model (T9, S17): saves the provider AND its model through the assistant in one audited, atomic
+    /// write, reads both back, and reports them in the note on the same redraw (the header cache is refreshed before it). A refusal
+    /// (no chat, a model that is not the provider's, a write that failed or did not read back) saves nothing and says so; what was
+    /// refused is never echoed. True when it was saved.
+    pub(in crate::tui) fn set_provider_model(&mut self, engine: &str, model: &str) -> bool {
+        let (note, saved) = match self.choose_provider_model(engine, model) {
+            Ok(note) => (note, true),
+            Err(refusal) => (refusal, false),
+        };
+        self.note = Some(note);
+        self.refresh_engine_view();
+        saved
+    }
+
+    fn choose_provider_model(&self, engine: &str, model: &str) -> Result<String, String> {
+        let backend = self._backend.as_ref().ok_or_else(|| NO_PROVIDER_CHAT.to_owned())?;
+        let (info, saved) = backend.assistant.set_engine_and_model(engine, model, crate::collector::now_ms()).map_err(|_| PAIR_NOT_SAVED.to_owned())?;
+        if info.engine != engine || backend.assistant.engine_model(engine) != saved {
+            return Err(PAIR_NOT_SAVED.to_owned());
+        }
+        let key = if engine == "deepseek" && !info.deepseek_ready { " (sin clave: usa /key deepseek)" } else { "" };
+        Ok(format!("Proveedor: {} · modelo: {saved} · responde: {} (desde el próximo turno){key}", info.engine, info.effective))
+    }
+
+    /// The model step's «(actual)» (T9): the model saved for `engine`, or, when `engine` is the saved provider and none is saved, the
+    /// model it answers with. `None` for any other provider and without a chat. Reads only the local database.
+    pub(in crate::tui) fn saved_model(&self, engine: &str) -> Option<String> {
+        let assistant = &self._backend.as_ref()?.assistant;
+        let stored = assistant.memory().and_then(|m| m.engine_models().remove(engine));
+        stored.or_else(|| (assistant.engine_settings().engine == engine).then(|| assistant.engine_model(engine))).map(|m| models::canonical(engine, &m).to_owned())
     }
 
     /// A command line of the input bar (prefix stripped) that the chat panel answers in its note on the same redraw (T10):
@@ -164,7 +203,7 @@ impl Panel {
         let text = text.trim();
         let (word, arg) = text.split_once(char::is_whitespace).unwrap_or((text, ""));
         match word {
-            "provider" if !arg.is_empty() => self.set_provider(arg),
+            "provider" if !arg.is_empty() => drop(self.set_provider(arg)),
             "login" => {
                 self.note = Some(if arg.trim().eq_ignore_ascii_case("openai") { LOGIN_OPENAI } else { LOGIN_USAGE }.to_owned());
             }
@@ -222,6 +261,7 @@ impl Panel {
             Some(backend) => {
                 let info = backend.assistant.engine_info();
                 let model = backend.assistant.engine_model(info.effective);
+                let model = models::canonical(info.effective, &model);
                 let engine = if info.engine == "auto" { format!("auto→{}", info.effective) } else { info.engine };
                 EngineView { label: Some(format!("{engine} · {model}")), choices: models::names(info.effective), at: Instant::now() }
             }

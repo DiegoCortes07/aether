@@ -120,6 +120,16 @@ impl Assistant {
         Ok(model.to_owned())
     }
 
+    /// Saves the engine and its model together (the `/model` picker, T9): one audited, atomic write; returns what the engine now
+    /// resolves to and the table's spelling of the model. A model that is not one of the engine's, or `auto`, changes nothing.
+    pub fn set_engine_and_model(&self, engine: &str, model: &str, now: u64) -> Result<(EngineInfo, String), String> {
+        let memory = self.memory.lock().unwrap().clone().ok_or_else(|| "La memoria local no está disponible".to_owned())?;
+        if models::models_for(engine).is_empty() { return Err("Motor desconocido".into()); }
+        let model = models::find(engine, model).ok_or_else(|| "Modelo desconocido".to_owned())?;
+        memory.set_engine_and_model(engine, model, now)?;
+        Ok((self.engine_info(), model.to_owned()))
+    }
+
     /// Forgets the model saved for `engine` (`/model default`): audited, from the next turn the provider's own model applies again.
     pub fn clear_model(&self, engine: &str, now: u64) -> Result<(), String> {
         let memory = self.memory.lock().unwrap().clone().ok_or_else(|| "La memoria local no está disponible".to_owned())?;
@@ -863,7 +873,7 @@ mod tests {
         let (a, _, _) = swap_rig("deepseek");
         assert_eq!(a.engine_model("deepseek"), "deepseek-flash");
         assert_eq!(a.engine_model("agy"), "gemini-3.8-flash-low");
-        assert_eq!(a.engine_model("claude"), "sonnet", "a provider that is not wired falls back to the table's default");
+        assert_eq!(a.engine_model("claude"), "claude-sonnet-5-5", "a provider that is not wired falls back to the table's default");
         assert_eq!(go(&a, None).0.unwrap().model, "deepseek-flash");
         a.set_model("deepseek", "deepseek-v4-pro", 3).unwrap();
         assert_eq!(a.engine_model("deepseek"), "deepseek-v4-pro");
@@ -905,6 +915,20 @@ mod tests {
         assert_eq!(result.unwrap_err().code, "unsupported");
         assert_eq!(used.engine, "claude");
         assert_eq!((agy_used.lock().unwrap().len(), ds_used.lock().unwrap().len()), (0, 0));
+    }
+
+    #[test]
+    fn the_engine_and_its_model_are_saved_together_and_a_refusal_changes_neither() {
+        let (a, _, _) = swap_rig("auto");
+        let (info, model) = a.set_engine_and_model("deepseek", "deepseek-v4-pro", 3).unwrap();
+        assert_eq!((info.engine.as_str(), info.effective, model.as_str()), ("deepseek", "deepseek", "deepseek-v4-pro"));
+        assert_eq!((a.engine_settings().engine, a.engine_model("deepseek")), ("deepseek".to_owned(), "deepseek-v4-pro".to_owned()));
+        for (engine, model, why) in [("agy", "deepseek-flash", "Modelo desconocido"), ("auto", "x", "Motor desconocido"), ("gpt", "x", "Motor desconocido")] {
+            assert_eq!(a.set_engine_and_model(engine, model, 9).unwrap_err(), why, "{engine}/{model}");
+            assert_eq!((a.engine_settings().engine, a.engine_model("deepseek")), ("deepseek".to_owned(), "deepseek-v4-pro".to_owned()));
+        }
+        let bare = Assistant::new(Arc::new(EventStore::new(10)), Swappable::new("agy", "m").0 as Arc<dyn Provider>, None, Limits::default());
+        assert!(bare.set_engine_and_model("agy", "gemini-3.8-flash-low", 1).unwrap_err().contains("memoria"));
     }
 
     #[test]

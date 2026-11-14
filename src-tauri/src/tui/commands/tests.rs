@@ -118,7 +118,7 @@ fn every_name_in_the_table_is_found_and_a_proper_prefix_is_not() {
 fn model_takes_a_name_and_says_so_in_the_table() {
     let model = find("model").unwrap();
     assert_eq!((model.usage, model.takes_args), ("/model <nombre>", true));
-    assert_eq!(model.about, "elige el modelo del proveedor activo");
+    assert_eq!(model.about, "elige la mente de AETHER: proveedor y modelo");
     assert!(matches!(Preview::for_line("model ", 0), Some(Preview::Usage(c)) if c == model), "no models known: the plain usage row");
 }
 

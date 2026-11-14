@@ -711,7 +711,7 @@ fn a_model_of_claude_is_saved_like_any_other_and_the_note_says_when_it_applies()
     let note = panel.note().unwrap().to_owned();
     assert!(note.contains("claude") && note.contains("opus") && note.contains("próximo turno") && !note.contains("deshabilitado"), "{note}");
     assert_eq!(stored(&db).0.get("claude").map(String::as_str), Some("opus"));
-    assert_eq!(panel.engine_label().as_deref(), Some("claude · opus"));
+    assert_eq!(panel.engine_label().as_deref(), Some("claude · claude-opus-5-5"), "the header shows the full name of the stored alias");
     panel.run_command("model gpt-9");
     assert!(panel.note().unwrap().contains("sonnet"), "{:?}", panel.note());
 }
@@ -765,4 +765,85 @@ fn the_cached_label_and_choices_are_refreshed_by_a_slow_interval_too() {
     assert!(panel.poll() || panel.engine_label().as_deref() == Some("deepseek · deepseek-flash"));
     assert_eq!(panel.engine_label().as_deref(), Some("deepseek · deepseek-flash"));
     assert_eq!(panel.model_choices(), ["deepseek-flash", "deepseek-v4-pro"]);
+}
+
+// ---------- the two-step `/model` picker over the panel (T9, S17) ----------
+
+fn audits(db: &std::path::Path) -> usize {
+    stored(db).1
+}
+
+#[test]
+fn a_provider_and_its_model_are_saved_in_one_audited_change_and_the_header_and_note_agree() {
+    let (_dir, db, mut panel) = real_panel();
+    let before = audits(&db);
+    assert!(panel.set_provider_model("claude", "claude-opus-5-5"));
+    let note = panel.note().unwrap().to_owned();
+    assert!(note.contains("claude") && note.contains("claude-opus-5-5") && note.contains("próximo turno"), "{note}");
+    assert_eq!(panel.engine_label().as_deref(), Some("claude · claude-opus-5-5"), "the header reads it on the very next redraw");
+    assert_eq!(audits(&db), before + 1, "one change, one audit row");
+    let memory = Memory::open(&db).unwrap();
+    assert_eq!(memory.engine_settings().engine, "claude");
+    assert_eq!(memory.engine_models().get("claude").map(String::as_str), Some("claude-opus-5-5"));
+}
+
+#[test]
+fn a_refused_provider_and_model_writes_nothing_and_never_shows_as_applied() {
+    let (_dir, db, mut panel) = real_panel();
+    panel.run_command("provider deepseek");
+    let (before, label) = (stored(&db), panel.engine_label());
+    for (engine, model) in [("claude", "gpt-9"), ("deepseek", "sonnet"), ("auto", "deepseek-flash"), ("gpt", "x")] {
+        assert!(!panel.set_provider_model(engine, model), "{engine}/{model}");
+        let note = panel.note().unwrap();
+        assert!(note.contains("no se cambió nada") && !note.contains("próximo turno") && !note.contains(model), "{engine}/{model}: {note}");
+        assert_eq!(stored(&db), before, "{engine}/{model}");
+        assert_eq!(panel.engine_label(), label);
+    }
+    assert_eq!(Memory::open(&db).unwrap().engine_settings().engine, "deepseek");
+}
+
+#[test]
+fn a_provider_and_model_without_a_chat_change_nothing_and_say_so() {
+    let (_, _, mut panel) = fixture(vec![], false);
+    assert!(!panel.set_provider_model("deepseek", "deepseek-flash"));
+    assert_eq!(panel.note(), Some("Sin chat no hay ajustes que cambiar."));
+}
+
+#[test]
+fn set_provider_reports_whether_it_saved() {
+    let (_dir, _db, mut panel) = real_panel();
+    assert!(panel.set_provider("auto"));
+    assert!(panel.set_provider("deepseek"));
+    assert!(!panel.set_provider("gpt"));
+    assert!(panel.note().unwrap().contains("Uso: /provider"));
+    let (_, _, mut bare) = fixture(vec![], false);
+    assert!(!bare.set_provider("auto"));
+}
+
+#[test]
+fn the_saved_model_of_a_provider_is_the_stored_one_or_the_active_providers_own() {
+    let (_dir, _db, mut panel) = real_panel();
+    assert_eq!(panel.saved_model("claude"), None, "nothing saved and not the active provider");
+    panel.run_command("provider deepseek");
+    assert_eq!(panel.saved_model("deepseek").as_deref(), Some("deepseek-flash"), "the active provider answers with its own model");
+    assert_eq!(panel.saved_model("agy"), None);
+    panel.run_command("model deepseek-v4-pro");
+    panel.run_command("provider agy");
+    assert_eq!(panel.saved_model("deepseek").as_deref(), Some("deepseek-v4-pro"), "a stored model survives the engine change");
+    let (_, _, bare) = fixture(vec![], false);
+    assert_eq!(bare.saved_model("deepseek"), None);
+}
+
+#[test]
+fn a_stored_claude_alias_is_shown_by_its_full_name_and_opening_never_rewrites_the_row() {
+    for (alias, full) in [("sonnet", "claude-sonnet-5-5"), ("opus", "claude-opus-5-5"), ("fable", "claude-fable-5-1")] {
+        let (_dir, db, mut panel) = real_panel();
+        panel._backend.as_ref().unwrap().assistant.set_engine("claude", true, 1).unwrap();
+        panel.run_command(&format!("model {alias}"));
+        assert_eq!(stored(&db).0.get("claude").map(String::as_str), Some(alias), "the text form stores what was typed");
+        let before = stored(&db);
+        assert_eq!(panel.engine_label().as_deref(), Some(format!("claude · {full}").as_str()), "{alias}");
+        assert_eq!(panel.saved_model("claude").as_deref(), Some(full), "{alias}");
+        assert_eq!(stored(&db), before, "reading it for display writes nothing");
+    }
 }

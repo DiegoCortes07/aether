@@ -479,6 +479,13 @@ where
                     }
                 }
                 let action = state.handle(key);
+                // Esc (or `q`) in the model step goes back to the providers instead of closing: the key machine closed the modal, so it is reopened.
+                let action = if action == Action::ModalClose && picker.back() {
+                    state.modal = Some(Modal::Provider);
+                    Action::Redraw
+                } else {
+                    action
+                };
                 // A cancel from navigation focus changes no key state, but its note must be drawn now.
                 let action = if cancelled && action == Action::None { Action::Redraw } else { action };
                 // The machine emits Move/Select in navigation focus only (S14); the focus check is a second guard.
@@ -523,24 +530,15 @@ where
             Some(Event::Resize(..)) => Action::Redraw,
             Some(_) => Action::None,
         };
-        // The provider modal: moving touches only the picker; Enter applies the row through `Panel::set_provider` (T21a).
+        // The picker modal: moving touches only the picker; Enter goes through `choose_in_picker` (T9: provider step, then model step; `Panel` saves).
         match &action {
             Action::OpenProviderModal => open_picker(&mut picker, panel.as_ref()),
             Action::ModalMove(dir) => picker.step(*dir),
             // The row under the cursor goes through the audited `/provider` path and the rows are rebuilt for this same
             // redraw; without a chat there is nothing to apply and Enter only shows the footer.
-            Action::ModalChoose => match (panel.as_mut(), picker.cursor_label()) {
-                (Some(panel), Some(label)) if panel.has_provider_state() => {
-                    panel.set_provider(label);
-                    if let Some((caps, saved)) = panel.provider_state() {
-                        picker.refresh(&caps, &saved);
-                    }
-                    picker.answered(panel.note());
-                }
-                _ => picker.choose(),
-            },
-            // `/provider` (or `:provider`) without arguments opens the same modal; any other command waits for T10.
-            Action::Command(text) if text.trim() == "provider" => {
+            Action::ModalChoose => choose_in_picker(&mut picker, &mut state, panel.as_mut()),
+            // `/provider` and `/model` without arguments (or after `:`) open the same two-step picker; with arguments the panel answers.
+            Action::Command(text) if matches!(text.trim(), "provider" | "model") => {
                 state.modal = Some(Modal::Provider);
                 open_picker(&mut picker, panel.as_ref());
             }
@@ -602,6 +600,38 @@ where
                 after_draw();
             }
         }
+    }
+}
+
+/// Enter in the picker (T9, S17). Step 2: saves the provider AND the model together (one audited change), closes the picker and
+/// leaves the panel's note and the refreshed header for this same redraw; a refused save keeps the step open with the panel's answer.
+/// Step 1: `auto` is saved at once (it has no models) and closes; any other provider closes step 1 and opens its model step, with
+/// the cursor on its saved model. Nothing is saved before a model (or `auto`) is chosen. Without a chat there is nothing to apply:
+/// Enter only shows the footer and no model step opens.
+fn choose_in_picker(picker: &mut Picker, state: &mut State, panel: Option<&mut Panel>) {
+    let Some(panel) = panel.filter(|p| p.has_provider_state()) else { return picker.choose() };
+    if let Some((engine, model)) = picker.cursor_model() {
+        if panel.set_provider_model(engine, model) {
+            state.close_modal();
+        } else {
+            picker.answered(panel.note());
+        }
+        return;
+    }
+    let Some(label) = picker.cursor_label() else { return picker.choose() };
+    if label != "auto" {
+        let saved = panel.saved_model(label);
+        if picker.open_models(label, saved.as_deref()) {
+            return;
+        }
+    }
+    if panel.set_provider(label) {
+        state.close_modal();
+    } else {
+        if let Some((caps, saved)) = panel.provider_state() {
+            picker.refresh(&caps, &saved);
+        }
+        picker.answered(panel.note());
     }
 }
 
@@ -704,7 +734,7 @@ fn render_board_chat(frame: &mut Frame, state: &State, hud: Option<&HudModel>, c
                 };
                 frame.render_widget(paragraph.block(block), area);
             }
-            render_input(frame, state, p.input);
+            render_input(frame, state, p.input, picker.in_models());
             // The command preview floats over the lower part of the panels, right above the input bar (T21b).
             if let Some(preview) = state.preview() {
                 if let Some(area) = layout::preview_area(modal_body(&p), preview.rows()) {
@@ -860,6 +890,8 @@ fn legend(items: &[(&'static str, &'static str)]) -> Line<'static> {
 }
 
 const NORMAL_KEYS: [(&str, &str); 6] = [("/", " comando  "), ("i", " escribir  "), ("m", " proveedor  "), ("j k", " mover  "), ("Tab", " plegar  "), ("q", " salir")];
+/// The legend of the model step: Esc goes back to the providers there (T9).
+const MODAL_MODEL_KEYS: [(&str, &str); 3] = [("j k", " mover  "), ("Enter", " elegir  "), ("Esc", " volver")];
 const MODAL_KEYS: [(&str, &str); 3] = [("j k", " mover  "), ("Enter", " elegir  "), ("Esc", " cerrar")];
 /// Shown in the empty input while it has the focus.
 const PLACEHOLDER: &str = "escribe a AETHER · Enter envía · / comando · Esc vuelve";
@@ -886,14 +918,14 @@ fn mode(state: &State) -> Span<'static> {
 /// Input row: the mode badge, then the shortcut legend (navigation with nothing typed, or the provider modal) or the
 /// prompt. The prompt is `❯ ` while typing and the command prefix (`/`, or the `:` alias) in command mode. The terminal
 /// cursor is shown only while the input has focus, and the line scrolls so it stays visible.
-fn render_input(frame: &mut Frame, state: &State, area: Rect) {
+fn render_input(frame: &mut Frame, state: &State, area: Rect, models_step: bool) {
     frame.render_widget(Block::new().style(Style::new().fg(theme::TEXT).bg(theme::SURFACE)), area);
     let badge = mode(state);
     let badge_width = u16::try_from(badge.width() + 1).unwrap_or(u16::MAX).min(area.width);
     frame.render_widget(Paragraph::new(Line::from(badge)), Rect::new(area.x, area.y, badge_width, area.height));
     let area = Rect::new(area.x + badge_width, area.y, area.width - badge_width, area.height);
     if state.modal.is_some() {
-        frame.render_widget(Paragraph::new(legend(&MODAL_KEYS)), area);
+        frame.render_widget(Paragraph::new(legend(if models_step { &MODAL_MODEL_KEYS } else { &MODAL_KEYS })), area);
         return;
     }
     if state.focus == Focus::Navigation && state.input.is_empty() {

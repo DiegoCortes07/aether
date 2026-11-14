@@ -37,7 +37,7 @@ pub(crate) const COMMANDS: [Command; 4] = [
     Command { name: "provider", usage: "/provider <deepseek|auto|agy|claude|openai>", about: "abre el selector de proveedor", takes_args: true },
     Command { name: KEY, usage: "/key deepseek", about: "guarda la clave de DeepSeek", takes_args: true },
     Command { name: "login", usage: "/login openai", about: "inicia sesión con OpenAI (Codex)", takes_args: true },
-    Command { name: "model", usage: "/model <nombre>", about: "elige el modelo del proveedor activo", takes_args: true },
+    Command { name: "model", usage: "/model <nombre>", about: "elige la mente de AETHER: proveedor y modelo", takes_args: true },
 ];
 
 /// The command named `word` (case-insensitive).

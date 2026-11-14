@@ -560,6 +560,22 @@ impl Memory {
         tx.commit().map_err(|e| e.to_string())
     }
 
+    /// Saves the engine AND that engine's model in one write (the `/model` picker, T9): one IMMEDIATE transaction, one audit row
+    /// with the whole stored row, the fallback and the other engines' models kept. The engine must have models (`auto` does not: it
+    /// is saved with `set_engine_settings`) and the model must be one of its own. A refusal changes nothing. Unlike
+    /// `set_engine_model`, choosing the values already saved still writes (and audits) the choice of provider.
+    pub fn set_engine_and_model(&self, engine: &str, model: &str, now: u64) -> Result<(), String> {
+        if crate::assistant::models::models_for(engine).is_empty() { return Err("Motor desconocido".into()); }
+        if !crate::assistant::models::is_valid(engine, model) { return Err("Modelo desconocido".into()); }
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(|e| e.to_string())?;
+        let (mut settings, mut models) = parse_engine_row(stored_engine_row(&tx).as_deref());
+        settings.engine = engine.to_owned();
+        models.insert(engine.to_owned(), model.to_owned());
+        write_engine_row(&tx, &settings, &models, now)?;
+        tx.commit().map_err(|e| e.to_string())
+    }
+
     /// Forgets the model saved for one engine (`/model default`), so the provider's own default applies again: audited like
     /// `set_engine_model`, one atomic write, engine and fallback kept. Nothing saved for it writes nothing.
     pub fn clear_engine_model(&self, engine: &str, now: u64) -> Result<(), String> {

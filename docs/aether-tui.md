@@ -437,11 +437,13 @@ tests exercise shared settings/history, live quota/feed handles, callback delive
 and independent optional terminal wiring without credentials or tool execution.
 This does not deliver persistent observation, authenticated IPC, a daemon or a TUI.
 
-## `/model` and the provider · model on the header (T3; S10, S11)
+## `/model` and the provider · model on the header (T3, T9; S10, S11, S17)
+
+**The picker (T9, S17).** `/model` with no argument (like `m` and a bare `/provider`) opens a two-step picker, see "Provider modal" below: step 1 lists the providers, Enter on one closes it and opens step 2 with EVERY model of that provider, and Enter on a model saves provider and model together. The text forms below keep working.
 
 **Command.** `/model <name>` sets the model of the ACTIVE provider: the engine the AETHER panel would use now, which for `auto`
 is what it resolves to (ready DeepSeek, else AGY), and the note says so (`Modelo de agy (auto): … (desde el próximo turno)`).
-`/model` alone shows the current model and the valid names, and writes nothing. `/model default` (or `/model -`) forgets the saved model of the active provider, so its own default (for AGY, `AGENT_RADAR_ASSISTANT_MODEL` or the built-in one) applies again: one audited write, and nothing is written when nothing was saved. A name that is not one of that provider's models
+`/model` alone opens the picker (before T9 it only showed the current model; `Panel::run_command("model")` still answers that note when called directly, but the loop never sends a bare `/model` there). `/model default` (or `/model -`) forgets the saved model of the active provider, so its own default (for AGY, `AGENT_RADAR_ASSISTANT_MODEL` or the built-in one) applies again: one audited write, and nothing is written when nothing was saved. A name that is not one of that provider's models
 (or more than one word) writes nothing: the note lists the valid names and `Uso: /model <nombre>`; the typed text is never echoed
 and a refused change is never shown as applied. Without a chat the note is «Sin chat no hay modelo que cambiar.».
 
@@ -451,15 +453,14 @@ the model `default` passes no `-m`). A client that did not wire the engine in an
 cliente.» and the model is still stored. (Tested: `a_model_of_claude_is_saved_like_any_other_and_the_note_says_when_it_applies`,
 `an_unwired_provider_may_store_a_model_preference_and_still_never_runs`, `a_sticky_cli_engine_stays_first_and_the_saved_model_reaches_it_from_the_next_turn`.)
 
-**Where the models live.** One table, `assistant/models.rs`: `models_for(engine)`, default first. `verified` and `source` say where
-each name comes from (never from running a turn):
+**Where the models live.** One static table, `assistant/models.rs`: `models_for(engine)` (what the picker lists), default first, each with a display name, `verified` and a `source` with its date. Opening the picker spawns no CLI (S9); the table was refreshed from the real catalogues on 2026-11-13. To refresh it, run `agy models` and `codex debug models` (visibility `list` only; hidden entries are not offered), check `claude --help` for the full names and DeepSeek's pricing page, then edit the arrays and the tests in `assistant/models/tests.rs`:
 
 | Engine | Models (default first) | Provenance |
 | --- | --- | --- |
 | `deepseek` | `deepseek-flash` ✔, `deepseek-v4-pro` ✔ | flash: `assistant_deepseek::MODEL`, what every request has sent; v4-pro: https://api-docs.deepseek.com/quick_start/pricing, checked 2026-11-13 (DeepSeek-V4-Pro-0813, dearer than flash: peak per 1M tokens cache-hit $0.044, miss $1.32, output $3.96, against flash $0.006 / $0.30 / $1.20; off-peak is half). The desktop's `≤ $…` AETHER spend prices each call with its own model's peak rates |
-| `agy` | `gemini-3.8-flash-low` ✔ | `assistant_agy::DEFAULT_MODEL` and docs/assistant.md; the repo documents no other AGY model id (`agy models` lists the account's own; `agy` was not run) |
-| `claude` | `sonnet` ✔, `opus` ✔, `fable` ✔ | `claude --help` (2.1.323), the `--model` line: aliases 'fable', 'opus', 'sonnet'. `haiku` is not in that help text, so it is not listed |
-| `openai` | `default` ✔, `o3` ✘ | `default` = no `-m` (Codex picks); `o3` only as the example `-c model="o3"` in `codex exec --help` (0.167.0) |
+| `agy` | 18: `gemini-3.8-flash-low` (default), `-medium`, `-high`; `gemini-4-argon-low/medium/high`; `gemini-4-hydrogen-low/medium/high/xhigh`; `gemini-pro-orchestrator-g1-pro` («Orchestrator (Argon)»); `claude-opus-5-5-low/medium/high`; `claude-sonnet-5-5-low/medium/high`; `gpt-oss-120b-medium` ✔ | `agy models`, read 2026-11-13 (the default stays `assistant_agy::DEFAULT_MODEL`) |
+| `claude` | `claude-sonnet-5-5` (default), `claude-opus-5-5`, `claude-fable-5-1`, `claude-haiku-5-5` ✔ | `claude --help` (2.1.323): `--model` takes an alias or a full name; the current family's full names, 2026-11-13. The old aliases `sonnet`, `opus`, `fable` are NOT listed in the picker but stay accepted: a stored row that holds one keeps loading and `/model sonnet` still works (T3 compatibility) |
+| `openai` | `default` (no `-m`: Codex picks), `gpt-6.1-sol` «GPT-6.1-Sol», `gpt-6-astra` «GPT-6-Astra», `gpt-6.1-terra` «GPT-6.1 Terra», `gpt-6-sol` «GPT-6-Sol», `gpt-6-luna` «GPT-6-Luna», `gpt-5.6-sol` «GPT-5.6-Sol», `gpt-5.6-terra` «GPT-5.6-Terra», `gpt-5.6-luna` «GPT-5.6-Luna» ✔ | `codex debug models` (Codex 0.167.0, visibility `list`), 2026-11-13. `o3` (unverified) was dropped; a stored `o3` is discarded by the per-entry validation, like any name that left the table |
 
 **Storage (item 1: additive field).** The existing `jarvis_settings` row `engine` gains an optional `models` object
 (`{"engine":"deepseek","fallback":true,"models":{"deepseek":"deepseek-v4-pro"}}`), omitted while empty, so an unchanged setup still
@@ -467,7 +468,7 @@ writes exactly the old row. `EngineSettings` (engine, fallback) did not change: 
 `Memory::engine_models`, one entry at a time against the table — an entry that is not a valid model of its engine (garbage type,
 a name that left the table, `auto`) is dropped alone and the engine and the fallback are never reset by it; an old row without
 `models` loads as before. `Memory::set_engine_model` (and `clear_engine_model`, `set_engine_settings`) writes engine + fallback + models in one immediate transaction (a second process waits on the busy timeout) with one
-`engine_settings` audit row; choosing the model already saved writes nothing. `set_engine_settings` (the desktop's
+`engine_settings` audit row; choosing the model already saved writes nothing. `Memory::set_engine_and_model` (T9) saves the engine AND its model in one immediate transaction with one audit row (same row format and merge rules: fallback and the other engines' models kept; `auto` and a model that is not the engine's change nothing; unlike `set_engine_model` it writes even when the values are already saved, because choosing the provider is the change). `set_engine_settings` (the desktop's
 `aether_engine_set`, `/provider`) keeps the stored models.
 
 **When it applies.** From the next turn: `Assistant::engine_snapshot` reads the saved models once per turn and holds the providers
@@ -1512,10 +1513,12 @@ when the token differs from the one the board holds; the token is read before th
 never skips one. The board rebuilds when the token or coverage moved, a selection key was applied, or the 10 s age bucket
 turned (ages are shown by the minute, so at most 10 s stale), and the loop redraws only if the resulting text changed.
 
-## Provider modal (T8d, T21a; S10, S28)
+## Provider modal (T8d, T21a, T9; S10, S17, S28)
 
-`m` (navigation focus), `/provider` + Enter or the alias `:provider` + Enter (exactly that word; `/provider openai`, `/model …` and the rest are
-answered by the chat panel's note) opens a centred, bordered list inside the body area. One line per engine, in the order of
+`m` (navigation focus), `/model` + Enter, `/provider` + Enter or the aliases `:model` / `:provider` + Enter (exactly those words; `/provider openai`, `/model <name>` and the rest are
+answered by the chat panel's note) open the same two-step picker, a centred, bordered list inside the body area.
+
+**Step 1: the provider.** One line per engine, in the order of
 `assistant::engine::capabilities` (the fixed table `Assistant::engine_capabilities` also serves, now a `pub(crate)` function
 that the method calls with `Some(deepseek_ready)`; desktop JSON is unchanged and pinned by a test):
 `auto`, `claude`, `openai`, `deepseek`, `agy`.
@@ -1551,13 +1554,24 @@ that the method calls with `Some(deepseek_ready)`; desktop JSON is unchanged and
   audit row per change). The rows are rebuilt in the same redraw, so «(actual)» moves, and the panel's note («Proveedor: … · responde: …»,
   or the fixed refusal of an unknown name) is also written inside the modal under the rows. The modal stays open (Esc or `q` closes it);
   the bottom border shows «Enter elige · /provider <deepseek|auto|agy|claude|openai>». Enter on `claude` or `openai` saves it like the others (T4). A refused or failed change writes nothing and is never shown as applied.
+  *(T9: this one-step apply now only happens for `auto`; see below.)*
+- Enter on `auto` saves it at once (`Panel::set_provider`, one audited row) and closes the picker: it has no models of its own. Enter on any other provider saves NOTHING: it closes step 1 and opens step 2.
+- Unavailable providers can still be chosen (their turn fails with its fixed reason); step 1 shows the reason in the row.
+
+**Step 2: the model (T9, S17).** A second picker titled with the provider's name (`claude`, `agy`, …) lists every model of that provider from the static table, one row each: `<display name> · <id>`, «(predeterminado)» on the table's default, «(actual)» on the provider's saved model (`Panel::saved_model`: the stored one, or, for the saved provider with nothing stored, the model it answers with). The cursor starts on the saved model, else on the default (a stored alias such as `opus`, which is not listed, is mapped to its full name, `claude-opus-5-5`, for display only: the cursor starts there, it carries «(actual)» and the header shows the full name; opening the picker never rewrites the stored row — `models::canonical`). The list scrolls when it is taller than the modal (AGY has 18 models): the window moves only when the cursor leaves it, so the cursor row is always drawn; rows are cut with «…» on narrow terminals and the modal never overflows. The bottom border reads «Enter guarda · Esc vuelve».
+
+- Enter saves provider + model with ONE audited write (`Panel::set_provider_model` → `Assistant::set_engine_and_model` → `Memory::set_engine_and_model`: one immediate transaction, one `engine_settings` audit row), reads both back, closes the picker, and the AETHER header (`✦ AETHER · <provider> · <model>`) and the note (`Proveedor: … · modelo: … · responde: … (desde el próximo turno)`) show them in that same redraw. A refused or failed save writes nothing, never shows as applied, and keeps the step open with the panel's answer inside the modal.
+- Esc (or `q`) goes back to step 1 with the cursor on the provider you came from; Esc in step 1 closes. A click outside the modal closes the whole picker. Nothing is saved until a model (or `auto`) is chosen.
+- A mouse click on a row moves the cursor to it in either step (Enter chooses), through the window the last frame drew; the wheel moves the cursor.
+- The picker never spawns a CLI: the table is static.
+- The input row's key legend (`PROVEEDOR j k mover Enter elegir Esc cerrar`) reads «Esc cerrar» in step 1 and «Esc volver» in step 2 (where Esc steps back to the providers).
 
 **Without a chat (no database).** The terminal builds no providers and opens no Memory, so DeepSeek's readiness is unchecked: `auto`, `deepseek`
 and `agy` read «Disponibilidad no comprobada.» (nothing is probed without a chat) and the modal says «Selección actual: no disponible en la terminal» (never «(actual)»).
-Enter only shows the footer; nothing is saved.
+Enter only shows the footer; nothing is saved and no model step opens (there is nothing to save it into).
 
 `j`/`k`/arrows move the cursor (clamped); Ctrl+C still quits. Reopening starts at the first row without the footer or the notice. `/model`, `/login` and
-`/key` are not in the modal. (`/model` is not either: it has its own command, below.) It is drawn inside the area between the HUD and the input row, so it fits 80×24 and 40×12 (rows are
+`/key` are not in the modal (`/model <name>` and `/provider <name>` stay text commands). It is drawn inside the area between the HUD and the input row, so it fits 80×24 and 40×12 (rows are
 clipped with «…», the selection copy and the notice wrap).
 
 ## Commands and visual identity (T11; S19, S10 updated)
@@ -1568,7 +1582,7 @@ literally (S14, so `a/b` is text); the one routing rule is on Enter: a submitted
 (`/provider`) is a command (`Action::Command` without the slash), never a chat message. `hola /provider` and ` /provider`
 stay messages; a bare `/` sends nothing. `/provider` opens the modal exactly like `:provider` and `m`.
 
-**Command list (S10).** `/provider` (modal) · `/provider <deepseek|auto|agy|claude|openai>` (audited, reported in the AETHER panel's note) ·
+**Command list (S10).** `/provider` or `/model` (the two-step picker) · `/provider <deepseek|auto|agy|claude|openai>` (audited, reported in the AETHER panel's note) ·
 `/key deepseek` (below) · `/login openai` answers how to sign in to Codex (`codex login` in another terminal) and starts nothing; `/model [name]` shows or sets the model of the active provider (below, T3); any unknown command is answered with the list of commands (T10c), built from the command table (`tui/commands.rs`).
 
 **Command preview (T21b; S28).** The user asked for «una vista previa de los comandos disponibles, al poner / deberia aparecer
@@ -1581,7 +1595,7 @@ walks the table through the loop and fails when a listed command is answered by 
 | `provider` | `/provider <deepseek\|auto\|agy\|claude\|openai>` | abre el selector de proveedor (alone) or saves the choice |
 | `key` | `/key deepseek` | guarda la clave de DeepSeek (secret entry) |
 | `login` | `/login openai` | inicia sesión con OpenAI (Codex): only says how, Radar never logs in |
-| `model` | `/model <nombre>` | elige el modelo del proveedor activo (alone: shows the current one and the valid names) |
+| `model` | `/model <nombre>` | elige la mente de AETHER: proveedor y modelo (alone: opens the two-step picker; with a name: sets the active provider's model) |
 
 - **When.** The line is a command (plain input whose first character is `/`, or command mode opened with `/` or `:`), the
   input has the focus and neither the provider modal nor the secret entry is open. A bare `/` lists every command; otherwise
@@ -1596,7 +1610,7 @@ walks the table through the loop and fails when a listed command is answered by 
   Enter gives `/provider ` and its hint row; `/` + Down + Down + Enter gives `/login `; a bare `/` no longer swallows the line); once
   the word is a command (`/provider`, `/model`, `/key deepseek`, any case) or the popup is hidden, Enter runs the typed line.
   `/model` is completed by Tab or Enter as `/model ` (with the space, waiting for the name) and the next Enter runs it bare, which
-  shows the current model; the choice is deliberate: a completion never runs by itself, so Enter always shows before it does. Every character stays text (S14): `q`, `i`, `j`, `m` typed after `/` go
+  opens the two-step picker (T9; before it showed the current model); the choice is deliberate: a completion never runs by itself, so Enter always shows before it does. Every character stays text (S14): `q`, `i`, `j`, `m` typed after `/` go
   into the input. A click on a suggestion fills the input like Tab and runs nothing.
 - **Look.** A bordered list titled «Comandos» (lavender halo, `SURFACE` background, `❯` cursor and the selection tint on the chosen
   row, like the other lists) drawn by `commands::render` at `layout::preview_area`: bottom-left of the area between the HUD and the
@@ -1817,7 +1831,7 @@ local usage producers); what is absent reads «sin lectura».
 | Radar | live sessions grouped under their project (collapsible tree, S20), each with its state word, sub-agents under their parent, «datos posiblemente incompletos…» when the mirror is not live | `assistant::session_rows` over mirrored events |
 | Detalle | agent, project, model, times, state, open tools, observation and reason, then the last message of the selected agent or sub-agent (S22) | mirrored events |
 | ✦ AETHER | an empty bordered panel, «sin lectura» (T16c fills it) | nothing |
-| Modal (`m`, `/provider`) | engines, real capabilities and saved engine; Enter applies the row (T21a) | `assistant::engine::capabilities` |
+| Modal (`m`, `/provider`, `/model`) | step 1: engines, real capabilities and saved engine; step 2: every model of the chosen provider; Enter on a model saves both (T21a, T9) | `assistant::engine::capabilities`, `assistant::models` |
 
 The input row hints at keys only (`/ comando · i escribir · m proveedor · q salir`, the four keys in Cyan); the modal's Enter shows how to change provider later and changes nothing.
 
@@ -1826,7 +1840,7 @@ The input row hints at keys only (`/ comando · i escribir · m proveedor · q s
 `AlreadyRunning`), and checks the whole screen at 120×40 and 80×40, then the honest «Conexión perdida» state after the
 server stops, then that the session stops before the terminal is restored.
 
-**Still to come.** The actual choice of model in the provider modal (a picker; `/model <name>` and the hint row exist, T3).
+**Done (T9).** The model picker (step 2 of the modal) and the `/model <name>` text form with its hint row.
 
 **Manual checks still pending (not automated).** A real console (Windows Terminal and PowerShell): resize across 100
 columns, typing `q`, `ñ`, `:` and `/` in the input, the look of the panels (colours, rounded borders, wide icons). A real launch of the observer from a built
@@ -2098,7 +2112,7 @@ event never types text into the input (S14).
 | AETHER panel | focuses the input (like `i`) | scrolls the chat 3 rows per notch (positive = older) |
 | Input row | focuses the input | nothing |
 | Detail, Cuotas, HUD | nothing | nothing |
-| Provider modal open | on an engine row: moves the cursor there; outside the modal: closes it (like Esc); on its frame: nothing | moves the cursor |
+| Provider modal open (either step) | on a row (a model row through the scroll window): moves the cursor there; outside the modal: closes it (like Esc, the whole picker); on its frame: nothing | moves the cursor |
 
 **Selecting text.** With mouse capture on, the terminal no longer selects text by plain drag: hold `Shift` while dragging
 (Windows Terminal; most other terminals use the same key) to select and copy as usual.

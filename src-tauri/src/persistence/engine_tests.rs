@@ -167,3 +167,48 @@ fn two_connections_writing_engine_models_both_land() {
     assert_eq!(a.engine_models(), models(&[("claude", "opus"), ("deepseek", "deepseek-v4-pro")]));
     drop(anchor);
 }
+
+// ---- T9 (S17): the provider and its model in one audited write -------------------------------------------------------
+
+#[test]
+fn engine_and_model_are_saved_together_in_one_audit_row_keeping_the_fallback_and_the_other_models() {
+    let m = Memory::open_in_memory().unwrap();
+    m.set_engine_settings(&EngineSettings { engine: "auto".into(), fallback: false }, 1).unwrap();
+    m.set_engine_model("deepseek", "deepseek-v4-pro", 2).unwrap();
+    let audits = m.audit_list(100).len();
+    m.set_engine_and_model("claude", "claude-opus-5-5", 3).unwrap();
+    assert_eq!(m.engine_settings(), EngineSettings { engine: "claude".into(), fallback: false });
+    assert_eq!(m.engine_models(), models(&[("claude", "claude-opus-5-5"), ("deepseek", "deepseek-v4-pro")]));
+    let audit = m.audit_list(100);
+    assert_eq!(audit.len(), audits + 1, "one change, one audit row");
+    assert!(audit.iter().any(|e| e.action_kind == "engine_settings" && e.payload.contains("claude-opus-5-5") && e.payload.contains(r#""engine":"claude""#)));
+    assert_eq!(serde_json::from_str::<serde_json::Value>(&stored_raw(&m)).unwrap()["engine"], "claude", "the stored row keeps its format");
+}
+
+#[test]
+fn engine_and_model_refuse_unknown_engines_models_and_auto_without_touching_anything() {
+    let m = Memory::open_in_memory().unwrap();
+    m.set_engine_settings(&EngineSettings { engine: "agy".into(), fallback: true }, 1).unwrap();
+    m.set_engine_model("deepseek", "deepseek-v4-pro", 2).unwrap();
+    let before = (m.audit_list(100), stored_raw(&m), m.engine_models(), m.engine_settings());
+    for (engine, model, why) in [("claude", "gpt-9", "Modelo desconocido"), ("claude", "", "Modelo desconocido"), ("claude", "o3", "Modelo desconocido"), ("auto", "deepseek-flash", "Motor desconocido"), ("gpt", "x", "Motor desconocido"), ("openai", "claude-opus-5-5", "Modelo desconocido")] {
+        assert_eq!(m.set_engine_and_model(engine, model, 9).unwrap_err(), why, "{engine}/{model}");
+        assert_eq!((m.audit_list(100), stored_raw(&m), m.engine_models(), m.engine_settings()), before, "{engine}/{model}");
+    }
+}
+
+#[test]
+fn engine_and_model_with_the_same_values_still_audit_the_choice_of_provider() {
+    let m = Memory::open_in_memory().unwrap();
+    m.set_engine_and_model("agy", "gemini-4-argon-high", 1).unwrap();
+    m.set_engine_and_model("agy", "gemini-4-argon-high", 2).unwrap();
+    assert_eq!(m.audit_list(100).len(), 2);
+}
+
+#[test]
+fn a_stored_o3_is_dropped_alone_and_a_stored_claude_alias_keeps_loading() {
+    let m = Memory::open_in_memory().unwrap();
+    store_raw(&m, r#"{"engine":"openai","fallback":true,"models":{"openai":"o3","claude":"sonnet","deepseek":"deepseek-v4-pro"}}"#);
+    assert_eq!(m.engine_settings(), EngineSettings { engine: "openai".into(), fallback: true });
+    assert_eq!(m.engine_models(), models(&[("claude", "sonnet"), ("deepseek", "deepseek-v4-pro")]));
+}

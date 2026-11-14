@@ -11,7 +11,7 @@ use crate::opencode_process;
 use serde_json::Value;
 use std::{ffi::OsString, path::PathBuf, process::Command, sync::{atomic::AtomicBool, Arc}};
 
-pub const DEFAULT_MODEL: &str = "sonnet";
+pub const DEFAULT_MODEL: &str = "claude-sonnet-5-5";
 pub const TOOL_USE: &str = "Claude Code intentó usar herramientas; respuesta descartada.";
 
 /// Every flag but `--model`, in order. Sources are the `claude --help` lines quoted in docs/aether-providers.md.

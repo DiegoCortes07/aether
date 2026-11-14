@@ -315,7 +315,7 @@ fn a_click_on_a_suggestion_picks_it_and_a_click_on_its_frame_does_nothing() {
     for (w, h) in [(120, 30), (80, 24)] {
         let state = typed("/");
         let rows = preview_frame(&state, w, h);
-        for (i, about) in ["abre el selector", "guarda la clave", "inicia sesión", "elige el modelo del proveedor activo"].iter().enumerate() {
+        for (i, about) in ["abre el selector", "guarda la clave", "inicia sesión", "elige la mente de AETHER"].iter().enumerate() {
             let (x, y) = find(&rows, about);
             assert_eq!(act_over(&state, w, h, click(x, y)), Action::PreviewPick(i), "{w}x{h} {about}");
         }
@@ -352,4 +352,57 @@ fn without_a_popup_nothing_changes() {
     let plain = typed("hola");
     assert!(plain.preview().is_none());
     assert_eq!(act_over(&plain, 80, 24, click(2, 20)), Action::FocusInput);
+}
+
+// ---- T9 (S17): the model step takes the clicks like the provider step, through its scroll window ----
+
+fn models_picker(engine: &'static str, down: usize) -> Picker {
+    let mut picker = Picker::new(&crate::assistant::engine::capabilities(None), None);
+    assert!(picker.open_models(engine, None));
+    for _ in 0..down {
+        picker.step(Dir::Down);
+    }
+    picker
+}
+
+/// The frame the loop would draw with the model step open, one string per row (this also lets the picker place its window).
+fn models_frame(picker: &Picker, w: u16, h: u16) -> Vec<String> {
+    let mut terminal = Terminal::new(TestBackend::new(w, h)).unwrap();
+    let mut state = State::default();
+    state.modal = Some(Modal::Provider);
+    terminal.draw(|f| render_board_chat(f, &state, None, None, picker, None)).unwrap();
+    let buf = terminal.backend().buffer();
+    (0..h).map(|y| (0..w).map(|x| buf[(x, y)].symbol()).collect::<String>()).collect()
+}
+
+fn act_models(picker: &Picker, w: u16, h: u16, ev: MouseEvent) -> Action {
+    act(&View { area: area(w, h), content: None, modal: true, chat: true, picker, preview: None }, ev)
+}
+
+#[test]
+fn in_the_model_step_a_click_on_a_row_picks_that_model_and_the_frame_and_the_outside_keep_their_meaning() {
+    let picker = models_picker("claude", 0);
+    let rows = models_frame(&picker, 120, 30);
+    for (i, id) in ["claude-sonnet-5-5", "claude-opus-5-5", "claude-fable-5-1", "claude-haiku-5-5"].iter().enumerate() {
+        let (x, y) = find(&rows, id);
+        assert_eq!(act_models(&picker, 120, 30, click(x, y)), Action::ModalPick(i), "{id}");
+    }
+    let (x, y) = find(&rows, "claude-sonnet-5-5");
+    assert_eq!(act_models(&picker, 120, 30, mouse(MouseEventKind::ScrollDown, x, y)), Action::ModalMove(Dir::Down));
+    let (bx, by) = find(&rows, "╭ claude");
+    assert_eq!(act_models(&picker, 120, 30, click(bx, by)), Action::None, "the frame");
+    assert_eq!(act_models(&picker, 120, 30, click(0, 29)), Action::ModalClose, "outside closes the whole picker");
+}
+
+#[test]
+fn in_a_scrolled_model_step_a_click_lands_on_the_model_that_was_drawn_there() {
+    let mut picker = models_picker("agy", 17);
+    let (w, h) = (120, 16);
+    let rows = models_frame(&picker, w, h);
+    assert!(!rows.join("\n").contains("Gemini 3.8 Flash (Low)"), "the first rows scrolled out\n{}", rows.join("\n"));
+    let (x, y) = find(&rows, "gpt-oss-120b-medium");
+    assert_eq!(act_models(&picker, w, h, click(x, y)), Action::ModalPick(17));
+    let (x, y) = find(&rows, "claude-sonnet-5-5-high");
+    assert_eq!(act_models(&picker, w, h, click(x, y)), Action::ModalPick(16));
+    assert!(picker.pick(16) && picker.cursor_model().unwrap().1 == "claude-sonnet-5-5-high");
 }

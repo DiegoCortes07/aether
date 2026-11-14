@@ -30,7 +30,7 @@ starts a login and never calls an API of its own for them.
 claude -p --output-format json --tools "" --restricted --safe-mode --strict-mcp-config --disable-slash-commands
        --no-session-persistence --no-chrome --permission-mode dontAsk --permission-prompts none --model <m>
 ```
-cwd = the empty workspace; the prompt is on stdin. `<m>` is `sonnet` (default), `opus` or `fable` (`/model`).
+cwd = the empty workspace; the prompt is on stdin. `<m>` is `claude-sonnet-5-5` (default), `claude-opus-5-5`, `claude-fable-5-1` or `claude-haiku-5-5` (the `/model` picker, T9); the old aliases `sonnet`, `opus`, `fable` are still accepted from a stored row or `/model <name>` but are no longer listed.
 
 | Flag | Source (`claude --help`) | Why |
 | --- | --- | --- |
@@ -79,8 +79,9 @@ codex exec --sandbox read-only --ephemeral --ignore-user-config --ignore-rules -
       --disable multi_agent --disable hooks --disable plugins --disable view_image --disable skill_search --disable tool_suggest
       -c web_search=disabled  [-m <m>]  -
 ```
-cwd = the same empty workspace; the prompt is on stdin (`-`). `-m` is omitted for the model `default` (Codex picks); `/model o3`
-adds `-m o3`.
+cwd = the same empty workspace; the prompt is on stdin (`-`). `-m` is omitted for the model `default` (Codex picks); a listed Codex model (`codex debug models`, visibility `list`: `gpt-6.1-sol`, `gpt-6-astra`, `gpt-6.1-terra`, `gpt-6-sol`, `gpt-6-luna`, `gpt-5.6-sol`, `gpt-5.6-terra`, `gpt-5.6-luna`) adds `-m <model>`. `o3` was dropped from the table (unverified).
+
+**Refreshing the model tables (T9).** The catalogues are static (`assistant/models.rs`, read 2026-11-13) so opening the picker never spawns a CLI. To refresh: `agy models` (AGY), `codex debug models` (OpenAI; keep visibility `list`, skip hidden entries), `claude --help` (full names), DeepSeek's pricing page; edit the arrays and `assistant/models/tests.rs`.
 
 | Flag | Source | Why |
 | --- | --- | --- |
