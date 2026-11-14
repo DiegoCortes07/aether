@@ -584,7 +584,7 @@ mod tests {
         let copy = events.clone();
         let sink: Sink = Arc::new(move |e| copy.lock().unwrap().push(e));
         let capture = Arc::new(AtomicBool::new(false));
-        let w = AgyWatcher::new(sink, capture.clone(), vec![root.clone()]);
+        let mut w = AgyWatcher::new(sink, capture.clone(), vec![root.clone()]);
         w.scan(); w.follow_once();
         assert!(events.lock().unwrap().is_empty());
         let mut file = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
@@ -598,6 +598,12 @@ mod tests {
         let new = root.join("new/.system_generated/logs/transcript.jsonl");
         std::fs::create_dir_all(new.parent().unwrap()).unwrap();
         std::fs::write(&new, format!("{user}\n{response}\n{{\"step_index\":2,\"status\":\"ERROR\",\"type\":\"GENERIC\",\"source\":\"SYSTEM\",\"content\":\"secret\"}}\n")).unwrap();
+        let created_ms = std::fs::metadata(&new).unwrap().created().unwrap()
+            .duration_since(UNIX_EPOCH).unwrap().as_millis() as u64;
+        // This fixture tests live discovery, not filesystem/wall-clock agreement.
+        // Pin its logical startup boundary to birth time (inclusive); startup EOF
+        // and partial/privacy assertions above still run through the real watcher.
+        Arc::get_mut(&mut w).unwrap().started_ms = created_ms;
         w.scan(); w.follow_once();
         let seen = events.lock().unwrap();
         assert_eq!(seen.len(), 8);
@@ -608,6 +614,37 @@ mod tests {
         assert!(seen.iter().all(|e| !serde_json::to_string(e).unwrap().contains("secret")));
         w.stop();
         assert!(w.spawn().join().is_ok());
+    }
+
+    #[test]
+    fn agy_watcher_discovery_creation_boundary_preserves_no_replay_and_live_appends() {
+        for start_delta in [-1_i64, 0, 1] {
+            let root = std::env::temp_dir().join(format!("agy-boundary-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir_all(&root).unwrap();
+            let events = Arc::new(Mutex::new(Vec::<AgentEvent>::new()));
+            let copy = events.clone();
+            let mut watcher = AgyWatcher::new(Arc::new(move |e| copy.lock().unwrap().push(e)),
+                Arc::new(AtomicBool::new(false)), vec![root.clone()]);
+            let path = root.join("discovered/.system_generated/logs/transcript.jsonl");
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            let user = r#"{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","content":"synthetic private prompt"}"#;
+            std::fs::write(&path, format!("{user}\n")).unwrap();
+            let created_ms = std::fs::metadata(&path).unwrap().created().unwrap()
+                .duration_since(UNIX_EPOCH).unwrap().as_millis() as u64;
+            Arc::get_mut(&mut watcher).unwrap().started_ms = created_ms.checked_add_signed(start_delta).unwrap();
+            watcher.scan(); watcher.follow_once(); watcher.scan(); watcher.follow_once();
+            let expected = usize::from(start_delta <= 0);
+            assert_eq!(events.lock().unwrap().len(), expected,
+                "birth before startup is seeded silently; equal/after startup is live: {start_delta}");
+            writeln!(std::fs::OpenOptions::new().append(true).open(&path).unwrap(), "{}",
+                user.replace("\"step_index\":0", "\"step_index\":1")).unwrap();
+            watcher.follow_once(); watcher.scan(); watcher.follow_once();
+            let seen = events.lock().unwrap();
+            assert_eq!(seen.len(), expected + 1, "append is live exactly once: {start_delta}");
+            assert!(seen.iter().all(|e| e.kind == Kind::Prompt
+                && e.session_id == "agy:discovered" && e.text.is_none()));
+            assert!(!serde_json::to_string(&*seen).unwrap().contains("synthetic private prompt"));
+        }
     }
 
     #[test]

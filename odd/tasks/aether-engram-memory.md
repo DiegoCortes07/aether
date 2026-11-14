@@ -12,12 +12,14 @@ Implementation stays in `C:/Users/diego/agent-radar-worktrees/aether-engram-memo
 - S7: "Trabaja con ODD / test-first (RED → GREEN) usando mocks/stubs de MemoryClient o servidores HTTP locales efímeros en tests (que ningún test unitario abra sockets reales al puerto" "7437 por defecto)." "Verifica si engram HTTP está activo en 127.0.0.1:7437 solo para pruebas --ignored si aplica, sin modificar la base de datos real de Engram durante los tests."
 - S8: "Al terminar, ejecuta cargo test --lib (en el worktree) y cargo check --bins" "entrégame un resumen exacto de los commits en feat/aether-engram-memory, archivos modificados y" "resultados de las pruebas."
 
+- S9: "sip" — acceptance of the bounded watcher/helper continuation quoted in L22.
+
 ## Tasks
 - T1 [done] S1,S2,S7 — Full project-bound observation tool; route: bounded worker (context backstop), parent commit; commit: 7a5d27e.
 - T2 [done] S1,S3,S7 — Safe project discovery and exact key resolution; route: bounded worker (context backstop), parent commit; commit: bc399d9.
 - T3 [done] S1,S4,S7 — Redacted bounded saves through Pending/Confirm; route: bounded worker (context backstop), parent commit; commits: a713f1d,42658f4,82dfa6b.
 - T4 [done] S1,S5,S6,S7 — Nonblocking connection indicator and provenance guidance; route: bounded worker (context backstop), parent commit; commit: bc09baa.
-- T5 [blocked: awaiting bounded continuation for watcher failure and verifier helper] S1-S8 — Independent security verification, final library tests/binary checks and exact delivery ledger; route: verifier + parent; commit: pending.
+- T5 [in_progress] S1-S9 — Independent security verification, final library tests/binary checks and exact delivery ledger; route: verifier + parent; commit: pending.
 
 ## Log
 ### L1 — Original request (verbatim)
@@ -137,3 +139,14 @@ Parent shortened TEMP/TMP/TMPDIR to the ALREADY authorized external root C:/User
 ### L21 — Latest full-suite result; bounded stop
 Job-6 exit101:2579passed/1failed/10ignored,122.71seconds. Only failure agy_watcher::tests::agy_watcher_sink_no_replay_discovery_partial_privacy_errors at src-tauri/src/agy_watcher.rs603, events3 vs expected8. Earlier Git/AppData and long-label tests passed. git diff against e5e1148 confirms watcher source/module unchanged by this feature. Read-only explorer mwfqvkkk-i-hzuf identified new-file live classification depending on creation-time>=started_ms as a hypothesis; no reproduced cause, code change or blind further rerun. No child/job active.
 T5 is not done: full suite has a failure; verifier ran135passed/1ignored but its additional independent probes/differential remain missing due helper SyntaxError. Existing external scratch authorization remains valid, but no extra source correction or verifier retry is inferred. docs/aether-engram-memory-verification.md now contains all attempts, logs, seven existing commits and exact24-file list. Next human-controlled bounded continuation must name resolving the watcher failure and repairing/completing the missing verifier probes/differential. Prior cargo check --bins exit0 remains valid on unchanged source.
+
+### L22 — Watcher/helper bounded continuation approval (verbatim)
+sip
+
+Accepted proposal (verbatim): ¿Autorizas una continuación acotada con un subagente —máximo una corrección— para resolver el fallo de Antigravity y reparar el script, seguida de un nuevo intento independiente y la suite completa?
+
+Scope: one worker correction pass for the narrow watcher-test failure and robust verifier-helper preparation, followed by one new independent attempt and full library/binary checks. Preserve all prior failures and exhausted cycles. Existing external scratch grant remains the only exception to worktree confinement. No principal checkout changes, dependencies, publishing or real Engram. Resumption: every previous child/job completed; HEAD eff2cb9 clean; about24.7GB free. Helper syntax/payload validation must precede the new verifier launch, avoiding nested JS-template heredocs.
+
+### L23 — Authorized watcher/helper correction verified
+Worker mwfs3a4k-j-0exc consumed the single approved correction pass. Initial targeted watcher run10/10passed; injecting creation=start−1 deterministically reproduced events3vs8 (9passed/1failed). Fixed test fixture uses explicit creation/start boundary, production unchanged; added before/equal/after no-replay/live-append/privacy regression. GREEN11/11,exit0. Historical clock skew remains a hypothesis, not retrospectively proven. src-tauri/src/agy_watcher.rs diff38add/1delete, original assertions preserved.
+Ignored helper .tmp/engram-verify-helpers/prepare.cjs now accepts plain independently authored.rs snippet files, preflights paths and payload before append, preserves originals/hashes, rejects duplicate/outside/traversal/symlink input. node --check and disposable helper selfchecks passed. Logs .tmp/engram-verify-helpers/logs/{red,red-boundary,green,node-check,helper-selfcheck}.{stdout,stderr,exit}.log. Helper is preparation infrastructure, not independent proof; no nested JS-template heredoc remains. Next: commit test slice, prepare fresh external candidate/base with helper, then new verifier and fullsuite. T5 still incomplete.
