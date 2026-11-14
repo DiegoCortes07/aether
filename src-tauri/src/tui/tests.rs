@@ -55,7 +55,7 @@ fn wide_frame_shows_hud_four_titled_panels_and_sin_lectura_in_each() {
     let text = screen(&drawn(120, 30, &State::default()));
     // The telemetry bar (S26): the brand, a neutral pill and «sin lectura», never a state nobody reported.
     let hud = text.lines().next().unwrap();
-    assert!(hud.starts_with(" ✦ AETHER │  ○ SIN SEÑAL  sin lectura") && !hud.contains("LIVE"), "{text}");
+    assert!(hud.starts_with(" ✦ AETHER │  Observador  ○ sin señal  sin lectura") && !hud.contains("conectado"), "{text}");
     assert!(hud.trim_end().ends_with(concat!("v", env!("CARGO_PKG_VERSION"))), "the version sits at the right edge: {hud:?}");
     // The radar and the quota panel are a band on top; the detail and the AETHER panel share the row under it (T15b, T17a, S21-S23).
     let title_row = |at: usize| text.lines().nth(at).unwrap();
@@ -285,7 +285,7 @@ fn the_hud_shows_the_observer_word_and_the_quota_panel_the_providers_without_rea
     terminal.draw(|f| render(f, &State::default(), Some(&model))).unwrap();
     let text = screen(&terminal);
     let rows: Vec<&str> = text.lines().collect();
-    assert!(rows[0].starts_with(" ✦ AETHER │  ● LIVE  Observador conectado"), "{text}");
+    assert!(rows[0].starts_with(" ✦ AETHER │  Observador  ● conectado"), "{text}");
     assert!(!rows[0].contains("Claude"), "the usage strip left the HUD\n{text}");
     assert!(!rows[0].contains("activo") && !rows[0].contains("reposo"), "no counters without sessions\n{text}");
     assert!(rows[1].contains("Radar") && rows[1].contains("Cuotas"), "the HUD takes exactly one row\n{text}");
@@ -343,7 +343,7 @@ fn an_idle_tick_redraws_only_when_the_hud_text_changed() {
     )
     .unwrap();
     assert_eq!(draws, 1 + 1, "only the tick whose text differs from the one on screen redraws");
-    assert!(screen(&terminal).lines().next().unwrap().starts_with(" ✦ AETHER │  ● LIVE  Observador conectado"));
+    assert!(screen(&terminal).lines().next().unwrap().starts_with(" ✦ AETHER │  Observador  ● conectado"));
 }
 
 mod shutdown_tests {
@@ -1453,7 +1453,7 @@ mod visual {
         assert_fg(&warning, theme::AMBER, "the restart hint");
         assert_bold(&warning, "the restart hint");
         // The observer is still connected: its pill stays, the warning is beside it.
-        assert_fg(&cells(&old, hud_row, "● LIVE"), theme::EMERALD, "pill");
+        assert_fg(&cells(&old, hud_row, "● conectado"), theme::EMERALD, "chip");
         let own = drawn("own");
         let row: String = (0..160).map(|x| own[(x, 0)].symbol()).collect();
         assert!(!row.contains("otra versión") && !row.contains('⚠'), "{row:?}");
@@ -1463,6 +1463,7 @@ mod visual {
     fn the_telemetry_bar_has_the_brand_a_status_pill_the_radar_counters_and_the_version() {
         // S26: «barra de telemetría estilo cabina aeroespacial», «`[ ● LIVE ]` con glifo nítido, indicador de
         // latencia/versión y un divisor sutil (`│` o `·`)». No latency is measured anywhere, so the version is shown.
+        // The pill is now the reading half of a status chip (` Observador ` + ` ● conectado `), which says what is live.
         let hud = hud::hud_model("Observador conectado", &[], None, NOW);
         let board = board_of(fleet());
         let mut terminal = Terminal::new(TestBackend::new(140, 40)).unwrap();
@@ -1470,16 +1471,18 @@ mod visual {
         let buf = terminal.backend().buffer();
         let bar = Rect::new(0, 0, 140, 1);
         let row: String = (0..140).map(|x| buf[(x, 0)].symbol()).collect();
-        assert_eq!(words(&row), format!("✦ AETHER │ ● LIVE Observador conectado │ ● 5 activos ○ 1 en reposo v{}", env!("CARGO_PKG_VERSION")));
+        assert_eq!(words(&row), format!("✦ AETHER │ Observador ● conectado │ ● 5 activos ○ 1 en reposo v{}", env!("CARGO_PKG_VERSION")));
         assert_fg(&cells(buf, bar, "✦ AETHER"), theme::LAVENDER, "brand");
-        let pill = cells(buf, bar, " ● LIVE ");
+        let pill = cells(buf, bar, " ● conectado ");
         assert!(pill.iter().all(|c| c.fg == theme::EMERALD && c.bg == theme::tint(theme::EMERALD)), "the pill is emerald on its own tint");
         assert_fg(&cells(buf, bar, "│"), theme::FAINT, "divider");
         assert_fg(&cells(buf, bar, "● 5 activos"), theme::EMERALD, "active");
         assert_fg(&cells(buf, bar, "○ 1 en reposo"), theme::MUTED, "resting");
         // The version ends at the right edge, one cell in.
         assert_eq!(row.trim_end().chars().count(), 139, "{row:?}");
-        assert!(buf.content()[..140].iter().all(|c| c.bg == theme::SURFACE || c.bg == theme::tint(theme::EMERALD)), "one bar");
+        let label = cells(buf, bar, " Observador ");
+        assert!(label.iter().all(|c| c.fg == theme::NEUTRAL && c.bg == theme::PILL_BG), "the chip names what it reads on the neutral pill colour");
+        assert!(buf.content()[..140].iter().all(|c| [theme::SURFACE, theme::PILL_BG, theme::tint(theme::EMERALD)].contains(&c.bg)), "one bar");
     }
 
     #[test]

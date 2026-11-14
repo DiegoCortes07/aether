@@ -460,7 +460,11 @@ where
             None => {
                 let now = hud();
                 let panels = board.sync(mirror(board.key()), crate::collector::now_ms());
-                let chat = panel.as_mut().is_some_and(Panel::poll);
+                // A running turn also moves its live row (spinner, seconds): that alone is worth a frame.
+                let chat = panel.as_mut().is_some_and(|panel| {
+                    let polled = panel.poll();
+                    panel.animate() || polled
+                });
                 if now != shown || panels || chat {
                     shown = now;
                     sync_model_names(&mut state, panel.as_ref());
@@ -594,6 +598,7 @@ where
                 board.sync(mirror(board.key()), crate::collector::now_ms());
                 if let Some(panel) = panel.as_mut() {
                     panel.poll();
+                    panel.animate();
                 }
                 sync_model_names(&mut state, panel.as_ref());
                 draw(terminal, &state, shown.as_ref(), &board, &picker, panel.as_ref())?;
@@ -697,7 +702,8 @@ fn render_board_chat(frame: &mut Frame, state: &State, hud: Option<&HudModel>, c
             let empty = Content::default();
             let content = content.unwrap_or(&empty);
             // The telemetry bar: a stale observer (another build) adds its restart hint in amber, so it is noticed.
-            let bar = hud::bar(hud, stats(content), usize::from(p.hud.width));
+            // Engram's chip is the chat's cached reading: no chat, no chip.
+            let bar = hud::bar(hud, stats(content), panel.map(Panel::memory_state), usize::from(p.hud.width));
             frame.render_widget(Paragraph::new(bar).style(Style::new().fg(theme::TEXT).bg(theme::SURFACE)), p.hud);
             // Without an observer connection every provider reads «sin lectura» (S13), never an invented bar.
             let no_quota;

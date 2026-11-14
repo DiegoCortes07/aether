@@ -24,8 +24,8 @@ use ratatui::buffer::Buffer;
 use ratatui::style::{Color, Modifier};
 use ratatui::Terminal;
 use std::fmt::Write as _;
-use std::sync::mpsc::channel;
-use std::sync::Arc;
+use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::{Arc, Mutex};
 
 const NOW: u64 = 10_000_000_000;
 const MIN: u64 = 60_000;
@@ -47,11 +47,46 @@ fn turns() -> Vec<AetherTurn> {
             turn("user", "¿qué está haciendo el subagente de agent-radar?"),
             turn(
                 "aether",
-                "Está **ejecutando los tests** del TUI. El último comando fue `cargo test --lib tui::`:\n\n```rust\nfn main() {\n    println!(\"388 passed\");\n}\n```\n\n- 388 tests en verde\n- sin regresiones en el radar",
+                "# Estado del subagente\nEstá **ejecutando los tests** del TUI. El último comando fue `cargo test --lib tui::`:\n\n```rust\n// el resultado del último run\nfn main() {\n    let passed = 388;\n    println!(\"{passed} passed\");\n}\n```\n\n## Qué hizo\n1. Leyó `chat.rs` y `hud.rs`\n2. Cambió **3 archivos**\n   - `theme.rs`\n   - `quota.rs`\n\n### Pendiente\n- 388 tests en verde\n- sin regresiones en el radar\n\n> No ha pedido ningún permiso todavía.",
             ),
             turn("user", "borra la rama vieja"),
         ]
     }
+}
+
+/// An engine whose turn stays open until it is cancelled: the «trabajando» scene needs a running turn.
+struct Held {
+    gate: Mutex<Receiver<()>>,
+    open: Sender<()>,
+}
+
+impl super::chat::Engine for Held {
+    fn say(&self, _: &str, _: Option<&str>) -> Result<(), String> {
+        let _ = self.gate.lock().unwrap().recv();
+        Ok(())
+    }
+    fn cancel(&self) {
+        let _ = self.open.send(());
+    }
+}
+
+/// A chat in the middle of a turn: the question, the tools that already answered and the live row, 12 s in.
+fn working(state: &'static str) -> Panel {
+    let (open, gate) = channel();
+    let (tx, rx) = channel();
+    let mut panel = Panel::new(Arc::new(Held { gate: Mutex::new(gate), open }), rx).seeded(&turns()[..2]);
+    panel.submit("¿y qué hacen ahora los demás agentes?");
+    for event in [
+        AetherEvent::Tool { tool: "agent_status".into(), ok: true, summary: String::new() },
+        AetherEvent::Tool { tool: "session_read".into(), ok: true, summary: String::new() },
+        AetherEvent::State { state },
+    ] {
+        tx.send(event).unwrap();
+    }
+    panel.poll();
+    panel.set_frame(49);
+    std::mem::forget(tx);
+    panel.with_memory_state("available")
 }
 
 fn session(agent: Agent, source: Option<&str>, id: &str, kind: Kind, age_ms: u64, project: &str) -> AgentEvent {
@@ -115,7 +150,7 @@ fn chat() -> Panel {
     }
     panel.poll();
     std::mem::forget(tx);
-    panel
+    panel.with_memory_state("available")
 }
 
 fn rgb(color: Color, default: &str) -> String {
@@ -160,13 +195,16 @@ fn html(buf: &Buffer) -> String {
 }
 
 fn scene(w: u16, h: u16, state: &State, with_data: bool) -> String {
+    scene_with(w, h, state, with_data, chat())
+}
+
+fn scene_with(w: u16, h: u16, state: &State, with_data: bool, panel: Panel) -> String {
     let mut board = Board::default();
     let balance = crate::deepseek_balance::Report::Ok { available: true, currency: "USD".into(), total: 8.42, granted: 0.0, topped_up: 8.42, updated_ms: NOW };
     let hud = with_data.then(|| hud_model("Observador conectado", &usage(), None, NOW).with_balance(Some(&balance)));
     if with_data {
         board.sync(Some(Mirror { key: [1, 0, 0], coverage: Coverage::Live, offset_min: -180, events: Some(fleet()) }), NOW);
     }
-    let panel = chat();
     let mut terminal = Terminal::new(TestBackend::new(w, h)).unwrap();
     terminal.draw(|f| render_board_chat(f, state, hud.as_ref(), board.content(), &Picker::default(), with_data.then_some(&panel))).unwrap();
     html(terminal.backend().buffer())
@@ -196,6 +234,8 @@ fn write_the_preview_page() {
         ("84×44 · apilado", scene(84, 44, &State::default(), true)),
         ("120×30 · sin lectura", scene(120, 30, &State::default(), false)),
         ("140×70 · conversación", scene(140, 70, &typing, true)),
+        ("140×44 · AETHER buscando información", scene_with(140, 44, &typing, true, working("investigando"))),
+        ("100×32 · AETHER pensando", scene_with(100, 32, &State::default(), true, working("pensando"))),
     ];
     let mut page = String::from(
         "<!doctype html><meta charset=\"utf-8\"><title>AETHER TUI</title><style>body{background:#05060b;color:#99a;font:13px system-ui;margin:24px}\

@@ -325,6 +325,73 @@ fn a_busy_panel_shows_the_state_and_the_refusal_note() {
 }
 
 #[test]
+fn a_running_turn_says_what_it_is_doing_under_the_conversation_until_it_ends() {
+    let (fake, tx, mut panel) = fixture(vec![], false);
+    panel.submit("¿qué hacen mis agentes?");
+    // At once, before the engine has said anything: the user is heard.
+    assert!(all_text(120, 40, &panel).contains("✧ ◐ Escuchando…"), "{}", all_text(120, 40, &panel));
+    for (state, words) in [("pensando", "Pensando…"), ("investigando", "Buscando información…"), ("actuando", "Ejecutando la acción…"), ("hablando", "Escribiendo la respuesta…")] {
+        tx.send(AetherEvent::State { state }).unwrap();
+        panel.poll();
+        let all = all_text(120, 40, &panel);
+        assert!(all.contains(&format!("✧ ◐ {words}")) && all.contains("Esc para cancelar"), "{state}\n{all}");
+    }
+    // The row is the last one above the footer, a blank row under the conversation.
+    let (rows, _) = screen(120, 40, &panel);
+    let text: Vec<String> = rows.iter().map(|r| text_of(r)).collect();
+    let last = text.len() - 2;
+    assert!(text[last].contains("Escribiendo la respuesta…"), "{text:#?}");
+    assert!(text[last - 1].trim().is_empty() && text[last - 2].contains("¿qué hacen mis agentes?"), "{text:#?}");
+    // The phase is bold in its own colour (cells are one column each here, so a char offset is a column).
+    let at = text[last].chars().collect::<Vec<_>>().windows(11).position(|w| w.iter().collect::<String>() == "Escribiendo").expect("the phase");
+    assert!(rows[last][at..at + 11].iter().all(|c| c.modifier.contains(Modifier::BOLD) && c.fg == crate::tui::theme::LAVENDER), "{:?}", &rows[last][at..at + 11]);
+    // Its clock is the panel's own: a frame is a quarter of a second, the spinner turns with it and the seconds follow.
+    assert!(text[last].contains("  0 s  ·  Esc para cancelar"), "{text:#?}");
+    panel.set_frame(261);
+    let later = all_text(120, 40, &panel);
+    assert!(later.contains("✧ ◓ Escribiendo la respuesta…  1 min 05 s"), "{later}");
+    assert!(all_text(200, 40, &panel).contains("…  1 min 05 s  ·  Esc para cancelar"), "with room, the hint stays beside the longer clock");
+    assert!(later.contains("◓ escribiendo la respuesta…"), "the state pill turns with it\n{later}");
+    fake.release.send(Ok(())).unwrap();
+    wait_idle(&mut panel);
+    let all = all_text(120, 40, &panel);
+    assert!(!all.contains("Escribiendo") && !all.contains("Esc para cancelar") && all.contains("○ en reposo"), "{all}");
+}
+
+#[test]
+fn only_a_running_turn_animates_and_a_frame_is_reported_once() {
+    let (fake, _, mut panel) = fixture(vec![], false);
+    assert!(!panel.animate() && panel.activity().is_none(), "a panel at rest never asks for a frame");
+    panel.submit("x");
+    assert_eq!(panel.activity(), Some(Activity { state: "escuchando", frame: 0, secs: 0, cancelling: false }));
+    // The clock, not a call count, moves the frame: within one frame nothing is reported, a later frame is reported once.
+    panel.set_frame(usize::MAX);
+    assert!(panel.animate(), "the frame the clock is at replaces the one on screen");
+    let frame = panel.activity().unwrap().frame;
+    assert!(frame < 40, "about ten seconds at most have passed: {frame}");
+    std::thread::sleep(FRAME + Duration::from_millis(30));
+    assert!(panel.animate() && panel.activity().unwrap().frame > frame);
+    fake.release.send(Ok(())).unwrap();
+    wait_idle(&mut panel);
+    assert!(!panel.animate() && panel.activity().is_none(), "the row goes with the turn");
+}
+
+#[test]
+fn esc_turns_the_live_row_into_cancelando_and_a_narrow_panel_keeps_the_phase() {
+    let (fake, tx, mut panel) = fixture(vec![], false);
+    panel.submit("largo");
+    tx.send(AetherEvent::State { state: "investigando" }).unwrap();
+    panel.poll();
+    // Too narrow for the whole row: the hint goes first, the phase stays.
+    let narrow = all_text(44, 40, &panel);
+    assert!(narrow.contains("Buscando información…") && !narrow.contains("Esc para cancelar"), "{narrow}");
+    assert!(panel.escape());
+    let all = all_text(120, 40, &panel);
+    assert!(all.contains("✧ ◐ Cancelando…") && !all.contains("Esc para cancelar") && !all.contains("Buscando"), "{all}");
+    let _ = fake.release.send(Ok(()));
+}
+
+#[test]
 fn an_unavailable_panel_draws_its_fixed_reason() {
     let (terminal, area) = drawn(120, 40, &Panel::unavailable(assistant::UNREADABLE));
     let buf = terminal.backend().buffer();
@@ -403,7 +470,7 @@ fn idle_memory_health_completion_and_expiry_invalidate_panel_once() {
     release.send(()).unwrap();
     aether.finish_memory_probe();
     assert!(panel.poll(), "a TTL refresh result must invalidate idle frames too");
-    assert!(panel.memory_status_label().ends_with("no disponible"));
+    assert_eq!(panel.memory_state(), "unavailable");
     assert!(!panel.poll());
     aether.expire_memory_status();
     assert!(!panel.poll());

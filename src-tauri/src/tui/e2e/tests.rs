@@ -113,7 +113,7 @@ fn the_terminal_shows_a_live_observer_then_says_so_when_it_goes_away() {
         for (w, h) in [(120, 40), (80, 40)] {
             let text = draw(&session, &mut board, w, h);
             let rows: Vec<&str> = text.lines().collect();
-            assert!(rows[0].starts_with(" ✦ AETHER │  ● LIVE  Observador conectado"), "{text}");
+            assert!(rows[0].starts_with(" ✦ AETHER │  Observador  ● conectado"), "{text}");
             // The quota panel (S23): Claude's two windows are batteries with what is left (42 % and 17 % used); Codex and
             // Antigravity have no reading and say so. With the empty AETHER panel that is three «sin lectura» on screen.
             assert!(text.contains("Cuotas") && text.contains("✻ Claude") && text.contains("✦ AETHER") && !text.contains("Hilo"), "{text}");
@@ -162,7 +162,7 @@ fn the_terminal_shows_a_live_observer_then_says_so_when_it_goes_away() {
         for (w, h) in [(120, 40), (80, 40)] {
             let text = draw(&session, &mut board, w, h);
             let rows: Vec<&str> = text.lines().collect();
-            assert!(rows[0].starts_with(" ✦ AETHER │  ✕ OFFLINE  Conexión perdida"), "{text}");
+            assert!(rows[0].starts_with(" ✦ AETHER │  Observador  ✕ desconectado  Conexión perdida"), "{text}");
             assert!(rows[2].contains("datos posiblemente incompletos"), "{text}");
             // The stacked 80-column radar (9 inner rows beside the quota band) shows the first project only; beta is a scroll away.
             let kept: &[&str] = if w >= 100 { &["✻ claude · ○ en reposo", "✻ claude · ✕ con error", "▼ beta (1 activo)"] } else { &["✻ claude · ○ en reposo", "▼ alpha (1 activo · 1 en reposo)"] };

@@ -73,6 +73,10 @@ const KEY_ACTION: &str = "deepseek_key";
 const NO_SESSION: &str = "Chat no disponible: esta sesión no tiene datos de Radar con los que armarlo.";
 const DIED: &str = "AETHER se detuvo de forma inesperada";
 const STATE_IDLE: &str = "reposo";
+/// The state a turn starts in, before the engine reports one: the message was taken.
+const STATE_HEARD: &str = "escuchando";
+/// How long one frame of the live row of a running turn lasts. The loop ticks every 250 ms too, so no frame is skipped.
+const FRAME: Duration = Duration::from_millis(250);
 
 /// What the panel needs from AETHER; `aether::Aether` is the real one.
 pub(in crate::tui) trait Engine: Send + Sync + 'static {
@@ -108,8 +112,21 @@ pub(in crate::tui) enum Submit {
     Empty,
 }
 
+/// What a running turn shows on its live row (`chat::render`): the last state the engine announced, the animation frame
+/// and the seconds since Enter. All of it is measured here; none of it comes from the model.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::tui) struct Activity {
+    pub(in crate::tui) state: &'static str,
+    pub(in crate::tui) frame: usize,
+    pub(in crate::tui) secs: u64,
+    /// Esc was pressed and the turn has not ended yet.
+    pub(in crate::tui) cancelling: bool,
+}
+
 struct Turn {
     handle: JoinHandle<()>,
+    /// When Enter started it: the clock of the live row.
+    started: Instant,
     done: Receiver<Result<(), String>>,
     /// The result once read (`Some(None)`: the thread died without one); read before the events are drained.
     result: Option<Option<Result<(), String>>>,
@@ -123,6 +140,10 @@ pub(in crate::tui) struct Panel {
     state: &'static str,
     memory_state: &'static str,
     note: Option<String>,
+    /// The frame of the live row the next draw shows (`animate`); 0 when a turn starts.
+    frame: usize,
+    /// Esc cancelled the running turn and it has not ended yet.
+    cancelling: bool,
     /// A confirmation was shown and no message has answered it since.
     asking: bool,
     /// Rows between the view and the newest row (0: pinned to the bottom). Clamped when drawn, so a `Cell`.
@@ -148,7 +169,7 @@ impl Panel {
     /// them to the model as context, but they are not drawn again; only what is said from now on is.
     pub(in crate::tui) fn new(engine: Arc<dyn Engine>, events: Receiver<AetherEvent>) -> Self {
         let log = Log::default();
-        Self { log, engine: Some(engine), events: Some(events), turn: None, state: STATE_IDLE, memory_state: "unavailable", note: None, asking: false, scroll: Cell::new(0), view: Cell::new(DEFAULT_VIEW), mark: 0, keys: None, _backend: None, view_cache: EngineView::empty() }
+        Self { log, engine: Some(engine), events: Some(events), turn: None, state: STATE_IDLE, memory_state: "unavailable", note: None, frame: 0, cancelling: false, asking: false, scroll: Cell::new(0), view: Cell::new(DEFAULT_VIEW), mark: 0, keys: None, _backend: None, view_cache: EngineView::empty() }
     }
 
     /// `/provider <name>` (T10, S10, S11): saves the choice through the assistant (one audited, atomic write), reads it back, and
@@ -322,6 +343,8 @@ impl Panel {
     pub(in crate::tui) fn open_with_keys(chat: assistant::Chat, store: Box<dyn KeyStore>) -> Self {
         let assistant::Chat { backend, events } = chat;
         let mut panel = Self::new(backend.aether.clone(), events);
+        // The first frame already says «comprobando» instead of a «no disponible» nobody measured (this starts the probe).
+        panel.memory_state = backend.aether.memory_status();
         panel._backend = Some(backend);
         panel.refresh_engine_view();
         panel.keys = Some(deepseek_balance::Service::new(store, deepseek_balance::BASE));
@@ -380,7 +403,7 @@ impl Panel {
     pub(in crate::tui) fn unavailable(reason: &str) -> Self {
         let mut log = Log::default();
         log.push(Entry::Notice(reason.to_owned()));
-        Self { log, engine: None, events: None, turn: None, state: STATE_IDLE, memory_state: "unavailable", note: None, asking: false, scroll: Cell::new(0), view: Cell::new(DEFAULT_VIEW), mark: 0, keys: None, _backend: None, view_cache: EngineView::empty() }
+        Self { log, engine: None, events: None, turn: None, state: STATE_IDLE, memory_state: "unavailable", note: None, frame: 0, cancelling: false, asking: false, scroll: Cell::new(0), view: Cell::new(DEFAULT_VIEW), mark: 0, keys: None, _backend: None, view_cache: EngineView::empty() }
     }
 
     /// For a session that has nothing to build the chat from.
@@ -405,14 +428,44 @@ impl Panel {
         self.note.as_deref()
     }
 
-    /// What AETHER is doing: its last announced state while a turn runs or a question waits, else `reposo`.
-    pub(in crate::tui) fn memory_status_label(&self) -> String {
-        self._backend.as_ref().map(|b| b.aether.memory_status_label())
-            .unwrap_or_else(|| "Engram 127.0.0.1:7437 · no disponible".into())
+    /// Engram's state as of the last `poll` (`Aether::memory_status`: available | offline | unknown | unavailable); the
+    /// telemetry bar draws it as a chip. A cached word: drawing never probes anything.
+    pub(in crate::tui) fn memory_state(&self) -> &'static str {
+        self.memory_state
     }
 
+    /// What AETHER is doing: its last announced state while a turn runs or a question waits, else `reposo`.
+    #[cfg(test)]
     pub(in crate::tui) fn state_word(&self) -> String {
         if self.busy() || self.asking { format!("{}…", self.state) } else { STATE_IDLE.to_owned() }
+    }
+
+    /// The running turn, as its live row shows it; `None` at rest.
+    pub(in crate::tui) fn activity(&self) -> Option<Activity> {
+        self.turn.as_ref()?;
+        let secs = (self.frame as u64).saturating_mul(FRAME.as_millis() as u64) / 1000;
+        Some(Activity { state: self.state, frame: self.frame, secs, cancelling: self.cancelling })
+    }
+
+    /// Moves the live row of a running turn to the frame the clock is at. True when that frame is not the one last shown,
+    /// so a turn repaints four times a second and a panel at rest never does. Separate from `poll`, which reports events only.
+    pub(in crate::tui) fn animate(&mut self) -> bool {
+        let Some(turn) = &self.turn else { return false };
+        let frame = (turn.started.elapsed().as_millis() / FRAME.as_millis()) as usize;
+        std::mem::replace(&mut self.frame, frame) != frame
+    }
+
+    /// Puts the live row at `frame` without waiting for the clock.
+    #[cfg(test)]
+    pub(in crate::tui) fn set_frame(&mut self, frame: usize) {
+        self.frame = frame;
+    }
+
+    /// The Engram state the bar shows, for the preview scenes (a real panel reads it in `poll`).
+    #[cfg(test)]
+    pub(in crate::tui) fn with_memory_state(mut self, state: &'static str) -> Self {
+        self.memory_state = state;
+        self
     }
 
     /// Rows the view is above the newest one (0: pinned to the bottom).
@@ -492,10 +545,11 @@ impl Panel {
         };
         self.note = None;
         self.asking = false;
-        self.state = "escuchando";
+        self.state = STATE_HEARD;
+        (self.frame, self.cancelling) = (0, false);
         self.log.push(Entry::User(text.to_owned()));
         self.scroll.set(0);
-        self.turn = Some(Turn { handle, done, result: None });
+        self.turn = Some(Turn { handle, started: Instant::now(), done, result: None });
         Submit::Sent
     }
 
@@ -506,6 +560,7 @@ impl Panel {
             return false;
         }
         let note = if self.turn.is_some() { CANCELLING_NOTE } else { QUESTION_CANCELLED_NOTE };
+        self.cancelling = self.turn.is_some();
         engine.cancel();
         self.asking = false;
         self.note = Some(note.to_owned());
@@ -581,6 +636,7 @@ impl Panel {
             let _ = turn.handle.join();
         }
         self.note = None;
+        self.cancelling = false;
         self.refresh_engine_view();
         match result {
             Some(Ok(())) => {}

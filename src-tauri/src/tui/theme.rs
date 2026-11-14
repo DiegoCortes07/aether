@@ -149,6 +149,12 @@ pub(super) fn pill(text: impl Into<String>, accent: Color) -> Span<'static> {
     Span::styled(format!(" {} ", text.into()), Style::new().fg(accent).bg(tint(accent)).add_modifier(Modifier::BOLD))
 }
 
+/// A status chip, two joined halves: what is being read (` Observador `) in quiet text on the neutral pill colour, and its
+/// reading (` ● conectado `) as a pill in its accent. Every service the bar reports uses it, so they read as one family.
+pub(super) fn chip(label: &'static str, reading: &str, accent: Color) -> [Span<'static>; 2] {
+    [Span::styled(format!(" {label} "), Style::new().fg(NEUTRAL).bg(PILL_BG)), pill(reading, accent)]
+}
+
 /// A mode badge: ` TEXT ` in the canvas colour on solid `accent`.
 pub(super) fn badge(text: &'static str, accent: Color) -> Span<'static> {
     Span::styled(format!(" {text} "), Style::new().fg(CANVAS).bg(accent).add_modifier(Modifier::BOLD))

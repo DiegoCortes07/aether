@@ -1346,7 +1346,7 @@ mirrors' own: one poll or query in flight (≤ 3 × 500 ms) plus one 50 ms slice
 
 **HUD line.** The observer status word, with the fixed words of the desktop badge
 (`observerBadge`, `ui/app.js:2597-2655`), ported over the serialized `ObserverView`; after a failed launch
-` · Motivo: <reason>` is appended. Since T19a it is drawn inside the telemetry bar, beside a status pill (see
+` · Motivo: <reason>` is appended. Since T19a it is drawn inside the telemetry bar, as a status chip and, when it says more than the chip, beside it (see
 «Celestial Obsidian look»); as plain text it is still `AETHER — <word>` (`HudModel::line`). Panels still say «sin
 lectura» (data rendering is T8b/T8c). The loop wakes every 250 ms and redraws only if the HUD text changed.
 
@@ -1704,13 +1704,18 @@ cursor), the S13 classification, the key rules (S14) and the mouse geometry are 
   blue is about 4.5:1).
 - **Halo (T19a).** The radar wears the cyan halo while the keys move in it (navigation); AETHER the lavender one while it
   takes the text (input focus). Under the provider modal every panel rests and the modal has the halo.
-- **Telemetry bar (T19a).** ` ✦ AETHER │ ● LIVE Observador conectado │ ● 3 activos ○ 2 en reposo … v0.1.0`: the brand, a
-  status pill, the observer's own word, the stale-build hint in bold amber, the radar counters (the sum of the project
-  headers) and this build's version at the right edge. The pill comes from the word's fixed head only: `● LIVE` for
-  «Observador conectado», `◐ PARCIAL` / `◐ OCUPADO`, `◌ CONECTANDO`, `◆ LOCAL`, `✕ OFFLINE` for the lost or stopped
-  states, `◇ ESTADO` for any word outside the tables and `○ SIN SEÑAL` with no observer connection, so nothing unknown is
-  ever painted as live. No latency is measured anywhere, so none is shown. What does not fit goes version first, then the
-  counters.
+- **Telemetry bar (T19a; status chips).** ` ✦ AETHER │ Observador ● conectado │ Engram ● disponible 127.0.0.1:7437 │
+  ● 3 activos ○ 2 en reposo … v0.1.0`: the brand, one status chip per service, the stale-build hint in bold amber, the
+  radar counters (the sum of the project headers) and this build's version at the right edge. A chip (`theme::chip`) is
+  two joined halves: what is read, in quiet text on the neutral pill colour, and its reading as a pill in its accent, so
+  the observer and Engram read as one family. The observer's reading comes from its word's fixed head only: `● conectado`
+  for «Observador conectado», `◐ parcial` / `◐ ocupado`, `◌ conectando`, `◆ local`, `✕ desconectado` for the lost or
+  stopped states, `◇ estado` for any word outside the tables and `○ sin señal` with no observer connection, so nothing
+  unknown is ever painted as live. The observer's own word follows the chip only when it says more than the chip does (a
+  detail such as ` · Motivo: …`, a lost or partial state); «Observador conectado» alone is not written twice. Engram's
+  chip is the chat's cached `Aether::memory_status` (`● disponible`, `◌ comprobando`, `✕ sin conexión`, `○ no
+  disponible`); without a chat there is no chip. No latency is measured anywhere, so none is shown. What does not fit
+  goes in this order: the version, Engram's address, the counters, Engram's chip; the observer's chip always stays.
 - **Input row (T19a).** A mode badge: `NORMAL` (cyan), `INPUT` (lavender), `CMD` (amber; command mode or a line that
   starts with `/`), `PROVEEDOR` (the modal). Then the shortcuts as key caps (`/` comando, `i` escribir, `m` proveedor,
   `j k` mover, `Tab` plegar, `q` salir) or the prompt: `❯ ` while typing, the command prefix in command mode. An empty
@@ -1723,12 +1728,24 @@ cursor), the S13 classification, the key rules (S14) and the mouse geometry are 
   lavender `✧` and its body is indented to it. S26's brief names a `✧ AETHER` label per answer; the name stays in the
   panel title alone because S25 asked that it never appear twice. The usual Markdown of an answer is drawn, not shown
   raw: a fenced block is a darker slot behind a bar, with its language on the first row and its lines never re-flowed;
-  `#` headings are bold lavender; `-`, `*`, `+` items get a `•` and a hanging indent; `**bold**` and `` `code` `` are
-  styled inline, and a lone mark is left as text. A tool is a pill and its outcome, `⚙ git diff · OK` or `· ERROR` (the
+  `#` headings are bold in the colour of their level (lavender, cyan, emerald); `-`, `*`, `+` items get a `•` in the
+  colour of their depth and a hanging indent, and `1.` / `1)` items keep their number in bold cyan; `> ` is a quote,
+  italic behind a bar, and a line of `---` a faint rule; `**bold**` is bold gold and `` `code` `` a cyan chip, inline,
+  and a lone mark is left as text. Inside a fenced block strings, numbers and comments are coloured, and keywords too
+  when the fence names a language (a light pass over common keywords, not a parser). Colour never changes the text. A tool is a pill and its outcome, `⚙ git diff · OK` or `· ERROR` (the
   event carries no duration, so none is shown). A confirmation is a banner behind a `▌` bar: amber for an ordinary one,
   ruby between two hazard rules for a dangerous one, with the exact phrase as a badge. The state is a pill beside the
-  figure (neutral at rest, lavender while a turn runs, amber while a question waits), the footer keys are caps, and a
-  thumb in the right margin shows where the view is when the conversation does not fit.
+  figure (`○ en reposo` neutral, the phase of the running turn in its colour, `◆ esperando tu respuesta` amber while a
+  question waits), the footer keys are caps, and a thumb in the right margin shows where the view is when the
+  conversation does not fit.
+- **Live row (a running turn).** From Enter until the turn ends, the last row of the conversation says what AETHER is
+  doing: `✧ ◐ Buscando información…  12 s  ·  Esc para cancelar`. The words are the engine's own state
+  (`AetherEvent::State`): escuchando → «Escuchando» (shown at once, before any event), pensando → «Pensando»,
+  investigando → «Buscando información», actuando → «Ejecutando la acción», hablando → «Escribiendo la respuesta»; Esc
+  turns the row into «Cancelando…». The spinner and the seconds are the panel's own clock (`Panel::animate`, one frame
+  per 250 ms tick), so the row moves even when the engine is silent, and only a running turn repaints. The row stays in
+  view while the conversation is scrolled; on a narrow panel the hint goes first, then the seconds, never the phase. The
+  tools of the turn still land above it as pills when each one ends (the engine reports a tool only once it finished).
 - **Provider modal (T19e).** A floating window: the backdrop keeps its text and loses most of its colour, the window casts
   a shadow to the right and below, wears the lavender halo and sits on the surface colour; the cursor row has a bright
   `❯` and the active background across the whole row. Outside the window only colours change, never a symbol.
@@ -2020,7 +2037,7 @@ ringed planet as 12 × 4. Transparent pixels show the night colour. It sits top 
 **Conversation.** Loaded once from `Aether::history()` (conversation `tui`, last 50 turns), then appended from the
 `AetherEvent`s drained on each loop tick and after each key (`try_recv`, at most 64 per poll). The log keeps the last 500
 entries. Rendering (T18a, S25): the name AETHER appears once, in the block title; the panel inside shows the state
-(`reposo`, `pensando…`) top-left beside the figure (a note, e.g. a refusal, under it in yellow) and one dim hint line at
+(`○ en reposo`, `◐ pensando…`) top-left beside the figure (a note, e.g. a refusal, under it in yellow) and one dim hint line at
 the bottom right (`i escribir · Esc cancelar · PgUp/PgDn desplazar`). The messages use the full width below the figure with
 a one-cell left margin (never under the figure), newest at the bottom, a blank row between turns and long words broken:
 
@@ -2159,7 +2176,7 @@ exactly the same behaviour. There is no alternative system prompt: the only chan
 | `memory_context` | `project` (required) | One bounded `context` text; `echoed` repeats the adapter's flag. |
 | `memory_observation` | `project` (required), `id` (required, positive JSON integer fitting `u64`) | One full observation in `rows`; exact returned-project and id checks. Strings, zero, negative and fractional ids are refused. |
 
-The AETHER chat header shows **Engram 127.0.0.1:7437 · comprobando / disponible / no disponible / sin conexión** beside the existing activity pill (space permitting). Installing a client does not probe; the first explicit status tool/UI read schedules health. Startup and rendering never wait for health: one background `GET /health` with a three-second transport deadline refreshes on demand, at most once per 30 seconds after completion. Idle panel polling schedules expired refreshes and invalidates the frame only when the cached status changes, including probe completion; unchanged or in-flight results do not keep idle frames dirty. No client means unavailable; offline mode opens no socket. It never starts Engram or proves the model provider is healthy. A stalled custom probe remains single-flight.
+The telemetry bar shows it as a status chip, ` Engram ` + ` ● disponible ` / ` ◌ comprobando ` / ` ○ no disponible ` / ` ✕ sin conexión `, with the address `127.0.0.1:7437` as a quiet detail beside it (see «Telemetry bar»; until this change it was text inside the chat's activity pill). Installing a client does not probe; the first explicit status tool/UI read schedules health. Startup and rendering never wait for health: one background `GET /health` with a three-second transport deadline refreshes on demand, at most once per 30 seconds after completion. Idle panel polling schedules expired refreshes and invalidates the frame only when the cached status changes, including probe completion; unchanged or in-flight results do not keep idle frames dirty. No client means unavailable; offline mode opens no socket. It never starts Engram or proves the model provider is healthy. A stalled custom probe remains single-flight.
 
 Use `memory_projects` to resolve an exact project when needed, then `memory_context → memory_search → memory_observation` to expand full records. Combine these with World, `agent_status` and `project_card`; label **Observado**, **Recordado** and **Inferido** explicitly. Report contradictions with their source and uncertainty, never silently reconcile them by recency.
 

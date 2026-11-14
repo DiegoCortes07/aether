@@ -2,14 +2,17 @@ use super::*;
 use crate::persistence::AetherTurn;
 
 #[test]
-fn engram_diagnostic_is_visible_without_changing_idle_state() {
+fn the_chat_header_says_the_state_alone_and_the_engram_reading_sits_in_the_telemetry_bar() {
     let panel = Panel::unavailable("sin backend");
     let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, 32)).unwrap();
     terminal.draw(|frame| render(frame, frame.area(), &panel)).unwrap();
     let screen: String = terminal.backend().buffer().content.iter().map(|c| c.symbol()).collect();
-    assert!(screen.contains("Engram 127.0.0.1:7437 · no disponible"));
-    assert!(screen.contains("reposo"));
+    assert!(screen.contains("○ en reposo") && !screen.contains("Engram") && !screen.contains("7437"), "{screen}");
     assert_eq!(panel.state_word(), "reposo");
+    // The Engram reading is one of the bar's status chips (engram-memory S5: «para el HUD/estado de AETHER»).
+    terminal.draw(|frame| crate::tui::render_board_chat(frame, &crate::tui::keys::State::default(), None, None, &Default::default(), Some(&panel))).unwrap();
+    let hud: String = (0..120).map(|x| terminal.backend().buffer()[(x, 0)].symbol().to_owned()).collect();
+    assert!(hud.contains(" Engram  ○ no disponible  127.0.0.1:7437"), "{hud}");
 }
 
 #[test]
@@ -323,9 +326,10 @@ fn inline_bold_and_code_lose_their_marks_and_a_lone_mark_is_left_alone() {
     let lines = answer("usa **negrita** y `codigo` aquí", 60);
     assert_eq!(plain(&lines)[0], " ✧ usa negrita y codigo aquí");
     let span = |needle: &str| lines[0].spans.iter().find(|s| s.content == needle).unwrap_or_else(|| panic!("{needle} in {:?}", lines[0])).style;
-    assert!(span("negrita").add_modifier.contains(Modifier::BOLD));
-    assert_eq!((span("codigo").fg, span("codigo").bg), (Some(CODE), Some(CHIP_BG)));
-    assert!(!span(" y ").add_modifier.contains(Modifier::BOLD));
+    // What the model stresses is bold gold; code is a cyan chip; the prose around them keeps the plain text colour.
+    assert!(span("negrita").add_modifier.contains(Modifier::BOLD) && span("negrita").fg == Some(STRONG));
+    assert_eq!((span("codigo").fg, span("codigo").bg), (Some(INLINE_CODE), Some(CHIP_BG)));
+    assert!(!span(" y ").add_modifier.contains(Modifier::BOLD) && span(" y ").fg == Some(TEXT));
     // A lone mark is text: it never restyles the rest of the answer.
     let lone = answer("2 ** 3 son 8 y un ` suelto", 60);
     assert_eq!(plain(&lone)[0], " ✧ 2 ** 3 son 8 y un ` suelto");
@@ -346,16 +350,79 @@ fn bold_that_wraps_stays_bold_on_the_next_row() {
 
 #[test]
 fn list_items_get_a_bullet_with_a_hanging_indent_and_headings_are_bold_lavender() {
-    let lines = answer("## Resumen\n- uno bastante largo para que envuelva en dos filas\n  - anidado\n* dos", 34);
+    let lines = answer("# Resumen **de hoy**\n- uno bastante largo para que envuelva en dos filas\n  - anidado\n* dos", 34);
     let text = plain(&lines);
-    assert_eq!(text[0], " ✧ Resumen");
-    let heading = lines[0].spans.last().unwrap().style;
-    assert!(heading.fg == Some(LAVENDER) && heading.add_modifier.contains(Modifier::BOLD));
+    assert_eq!(text[0], " ✧ Resumen de hoy", "the bold marks of a heading go, its words stay");
+    assert!(lines[0].spans.iter().skip(2).all(|s| s.style.fg == Some(LAVENDER) && s.style.add_modifier.contains(Modifier::BOLD)), "one colour for the whole heading: {:?}", lines[0]);
     assert!(text[1].starts_with("   • uno bastante"), "{text:?}");
     assert!(text[2].starts_with("     ") && !text[2].contains('•'), "the wrapped row hangs under the words: {text:?}");
     assert!(text.iter().any(|l| l.starts_with("     • anidado")), "a nested item is indented: {text:?}");
     assert_eq!(text.last().unwrap(), "   • dos");
     assert!(!text.iter().any(|l| l.contains('#') || l.contains("- ")), "{text:?}");
+}
+
+// ---------- colour in the answers ----------
+
+#[test]
+fn headings_wear_one_colour_per_level() {
+    let lines = answer("# Uno\n## Dos\n### Tres\n#### Cuatro", 40);
+    assert_eq!(plain(&lines), [" ✧ Uno", "   Dos", "   Tres", "   Cuatro"]);
+    let style = |row: usize| lines[row].spans.last().unwrap().style;
+    assert_eq!([0, 1, 2, 3].map(|row| style(row).fg), [Some(LAVENDER), Some(theme::CYAN), Some(theme::EMERALD), Some(theme::EMERALD)]);
+    assert!((0..4).all(|row| style(row).add_modifier.contains(Modifier::BOLD)));
+}
+
+#[test]
+fn bullets_change_colour_with_their_depth() {
+    let lines = answer("- a\n  - b\n    - c\n      - d", 40);
+    let bullet = |row: usize| lines[row].spans.iter().find(|s| s.content.contains('•')).unwrap().style.fg;
+    assert_eq!([0, 1, 2, 3].map(bullet), [Some(LAVENDER), Some(theme::CYAN), Some(theme::EMERALD), Some(theme::EMERALD)]);
+}
+
+#[test]
+fn a_numbered_item_keeps_its_number_in_cyan_and_hangs_under_its_words() {
+    let lines = answer("1. uno bastante largo para que envuelva en dos filas\n2. dos\n10) diez", 34);
+    let text = plain(&lines);
+    assert!(text[0].starts_with(" ✧ 1. uno bastante"), "{text:?}");
+    assert!(text[1].starts_with("      ") && !text[1].starts_with("       "), "the wrapped row hangs under the words: {text:?}");
+    assert_eq!(text[text.len() - 2..], ["   2. dos", "   10) diez"]);
+    let number = lines[0].spans.iter().find(|s| s.content == "1. ").expect("the number is its own span").style;
+    assert!(number.fg == Some(theme::CYAN) && number.add_modifier.contains(Modifier::BOLD));
+    // A year or a decimal that starts a sentence is prose, not a list.
+    assert_eq!(plain(&answer("2026 fue un buen año\n3.5 de media", 40)), [" ✧ 2026 fue un buen año", "   3.5 de media"]);
+}
+
+#[test]
+fn a_quote_sits_behind_a_bar_in_italics_and_a_rule_is_a_faint_line() {
+    let lines = answer("> una cita\n---\nfin", 30);
+    let text = plain(&lines);
+    assert_eq!(text[0], " ✧ ▎ una cita");
+    let quoted = lines[0].spans.iter().find(|s| s.content == "una cita").unwrap().style;
+    assert!(quoted.add_modifier.contains(Modifier::ITALIC) && quoted.fg == Some(theme::NEUTRAL));
+    assert_eq!(text[1], format!("   {}", "─".repeat(26)), "the rule spans the reading width");
+    assert_eq!(lines[1].spans.last().unwrap().style.fg, Some(theme::FAINT));
+    assert_eq!(text[2], "   fin");
+    assert!(!text.iter().any(|l| l.contains('>') || l.contains("---")), "{text:?}");
+}
+
+#[test]
+fn code_in_a_named_language_gets_keywords_strings_numbers_and_comments_in_colour() {
+    let source = "let x = \"hola\"; // nota 7";
+    let lines = answer(&format!("antes\n```rust\n{source}\nlet n = 42;\nlet url = \"https://a.b//c\";\n```"), 60);
+    let fg = |row: usize, needle: &str| lines[row].spans.iter().find(|s| s.content == needle).unwrap_or_else(|| panic!("{needle} in {:?}", lines[row])).style.fg;
+    assert_eq!(plain(&lines)[2].trim_end(), format!("   ▎ {source}"), "colour never changes the text");
+    assert_eq!(fg(2, "let"), Some(LAVENDER));
+    assert_eq!(fg(2, "// nota 7"), Some(MUTED), "the comment runs to the end of the line");
+    assert!(fg(2, "\"hola\"").is_some_and(|c| c != CODE && c != MUTED), "a string has its own colour");
+    assert!(fg(3, "42").is_some_and(|c| c != CODE && c != fg(2, "\"hola\"").unwrap()), "a number has its own colour");
+    assert_eq!(fg(4, "\"https://a.b//c\""), fg(2, "\"hola\""), "a `//` inside a string is not a comment");
+    for row in 2..5 {
+        assert!(lines[row].spans.iter().skip(2).all(|s| s.style.bg == Some(CODE_BG)), "every colour stays inside the slot: {:?}", lines[row]);
+        assert_eq!(lines[row].width(), 59);
+    }
+    // Without a language the block may be plain output: its words are never painted as keywords.
+    let output = answer("antes\n```\nif x in y for 3\n```", 60);
+    assert!(output[1].spans.iter().all(|s| s.style.fg != Some(LAVENDER)), "{:?}", output[1]);
 }
 
 #[test]
