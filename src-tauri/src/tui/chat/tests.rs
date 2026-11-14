@@ -460,3 +460,25 @@ fn a_long_word_wraps_inside_the_width() {
     let text = plain(&rows(&log, 20, 20));
     assert!(text.iter().all(|l| Line::from(l.as_str()).width() <= 20) && text.len() >= 5, "{text:?}");
 }
+
+// ---------- the same look on another panel's background (detail windows, S5) ----------
+
+#[test]
+fn the_markdown_look_is_drawn_flush_on_another_ground_and_only_code_keeps_its_own_colour() {
+    let ground = theme::CANVAS;
+    let lines = markdown("# Título\n- **uno** con `código`\n\n```rust\nlet x = 1;\n```\n> cita", 30, Paper::flush(ground));
+    let text = plain(&lines);
+    assert_eq!(text[0], "Título", "no margin and no indent: {text:?}");
+    assert_eq!(text[1], "• uno con código");
+    assert_eq!(text[2], "", "a blank line stays a blank row");
+    assert_eq!((text[3].trim_end(), text[4].trim_end()), ("▎ rust", "▎ let x = 1;"), "the slot starts at the first column");
+    assert_eq!(text[5], "▎ cita");
+    assert!(lines[3].width() == 30 && lines[4].width() == 30, "the slot spans the width it was given: {text:?}");
+    assert!(lines.iter().all(|l| l.width() <= 30), "{text:?}");
+    let spans = || lines.iter().flat_map(|l| l.spans.iter());
+    assert!(spans().all(|s| [Some(ground), Some(CODE_BG), Some(CHIP_BG)].contains(&s.style.bg)), "ground, slot or chip, nothing else");
+    assert!(spans().any(|s| s.content == "código" && s.style.bg == Some(CHIP_BG)) && spans().any(|s| s.style.bg == Some(CODE_BG)));
+    // The colours are the chat's: the heading of level one, the bold and the bullet.
+    assert!(lines[0].spans.iter().all(|s| s.style.fg == Some(LAVENDER) && s.style.add_modifier.contains(Modifier::BOLD)));
+    assert!(spans().any(|s| s.content == "uno" && s.style.fg == Some(STRONG)));
+}

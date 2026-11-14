@@ -841,7 +841,7 @@ fn detail_rows(content: &Content, width: usize, height: usize) -> Vec<Line<'stat
     let Some(last) = &content.last else {
         return content.detail.iter().take(height).map(|text| detail_line(text, content.detail_who)).collect();
     };
-    let body = last::wrap(&last.body, width);
+    let body = message_rows(last, width);
     let files = last::files_row(&content.files, width);
     let kept = 1 + usize::from(files.is_some()) + body.len().min(MIN_MESSAGE_ROWS);
     let facts = content.detail.len().min(height.saturating_sub(kept));
@@ -854,9 +854,18 @@ fn detail_rows(content: &Content, width: usize, height: usize) -> Vec<Line<'stat
         rows.push(Line::styled(last.head.clone(), Style::new().fg(who.color)));
     }
     let room = height.saturating_sub(rows.len());
-    let style = Style::new().fg(if last.placeholder { theme::MUTED } else { theme::TEXT });
-    rows.extend(body[body.len().saturating_sub(room)..].iter().map(|line| Line::styled(line.clone(), style)));
+    rows.extend(body[body.len().saturating_sub(room)..].iter().cloned());
     rows
+}
+
+/// The last message as rows of `width` cells (S5): the Markdown look of AETHER's answers (`chat::markdown`: headings and
+/// bullets by level, gold bold, cyan code chips, code slots) drawn flush on the panel's own canvas, so an agent's words
+/// are read the way AETHER's are. A placeholder (no message yet, text not captured) is one muted sentence.
+fn message_rows(last: &last::Shown, width: usize) -> Vec<Line<'static>> {
+    if last.placeholder {
+        return last::wrap(&last.body, width).into_iter().map(|row| Line::styled(row, Style::new().fg(theme::MUTED))).collect();
+    }
+    chat::markdown(&last.body, width, chat::Paper::flush(theme::CANVAS))
 }
 
 /// A detail row `label: value`: the label muted, the value in the text colour; the agent's name wears its brand colour

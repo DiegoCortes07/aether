@@ -1205,6 +1205,41 @@ mod visual {
     }
 
     #[test]
+    fn the_last_message_is_drawn_with_the_markdown_colours_on_the_panels_own_background() {
+        // S5: «quiero que el ultimo mensaje del agente se vea bonito, ahora mismo solo se ve en blanco, sin formato, diseño ni colores».
+        let mut said = session(Agent::Codex, None, "x", Kind::Message, 20_000, "p");
+        said.text = Some("# Hecho\n- cambié **tres** archivos\n- corre `cargo test`".into());
+        let board = board_of(vec![session(Agent::Codex, None, "x", Kind::Prompt, 30_000, "p"), said]);
+        let p = panels(260, 30);
+        let buf = buffer(260, 30, &State::default(), &board, &Picker::default());
+        let heading = cells(&buf, p.detail, "Hecho");
+        assert_fg(&heading, theme::LAVENDER, "a heading wears the colour of its level");
+        assert_bold(&heading, "heading");
+        assert_fg(&cells(&buf, p.detail, "•"), theme::LAVENDER, "a bullet wears the colour of its depth");
+        let strong = cells(&buf, p.detail, "tres");
+        assert_fg(&strong, Color::Rgb(255, 214, 140), "bold is gold");
+        assert_bold(&strong, "what the agent stressed");
+        let chip = cells(&buf, p.detail, "cargo test");
+        assert!(chip.iter().all(|c| c.fg == Color::Rgb(137, 221, 255) && c.bg == Color::Rgb(28, 33, 62)), "inline code is a cyan chip");
+        // The marks are drawn, never shown raw, and nothing but the chip leaves the panel's own background.
+        let i = inner(p.detail);
+        let text: String = (0..i.height).map(|row| row_text(&buf, p.detail, row)).collect::<Vec<_>>().join("\n");
+        assert!(!text.contains('#') && !text.contains("**") && !text.contains('`'), "{text}");
+        for y in i.y..i.y + i.height {
+            for x in i.x..i.x + i.width {
+                assert!([theme::CANVAS, Color::Rgb(28, 33, 62)].contains(&buf[(x, y)].bg), "({x},{y}) {:?} sits on {:?}", buf[(x, y)].symbol(), buf[(x, y)].bg);
+            }
+        }
+    }
+
+    #[test]
+    fn a_placeholder_in_place_of_the_message_stays_muted() {
+        let board = board_of(vec![session(Agent::Codex, None, "x", Kind::Prompt, 30_000, "p")]);
+        let buf = buffer(260, 30, &State::default(), &board, &Picker::default());
+        assert_fg(&cells(&buf, panels(260, 30).detail, "sin mensajes del agente"), theme::MUTED, "placeholder");
+    }
+
+    #[test]
     fn every_block_is_rounded_and_the_panel_in_use_wears_the_halo() {
         // S26: «Bordes sutiles en reposo (`Rgb(48, 54, 74)` …), pero con halo de foco activo (… lavanda etéreo … o cian
         // brillante …)». Navigation moves in the radar (cyan); the input writes to AETHER (lavender); under the modal

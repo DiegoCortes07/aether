@@ -265,7 +265,41 @@ fn lenient_say(t: &str) -> Option<String> {
 
 /// Text on the night sky, never the terminal's own colour.
 fn base() -> Style {
-    Style::new().fg(TEXT).bg(NIGHT)
+    Paper::CHAT.base()
+}
+
+/// Where the Markdown of a message is drawn: the colour under it and the blank cells before every row. The chat is
+/// `Paper::CHAT` (the night sky, its margin and the indent AETHER's mark takes); another panel draws the same look flush on
+/// its own background (`Paper::flush`). Only code slots and chips keep a colour of their own.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Paper {
+    ground: Color,
+    margin: usize,
+    indent: usize,
+}
+
+impl Paper {
+    const CHAT: Paper = Paper { ground: NIGHT, margin: MARGIN, indent: INDENT };
+
+    /// No margin and no indent, on `ground`.
+    pub(super) const fn flush(ground: Color) -> Paper {
+        Paper { ground, margin: 0, indent: 0 }
+    }
+
+    fn base(self) -> Style {
+        Style::new().fg(TEXT).bg(self.ground)
+    }
+
+    /// The margin cell(s) at the left of a row; nothing on a flush paper.
+    fn margin(self) -> Option<Span<'static>> {
+        (self.margin > 0).then(|| Span::styled(" ".repeat(self.margin), self.base()))
+    }
+
+    /// What every row starts with: the margin, then the indent (the span the chat replaces with AETHER's mark).
+    fn lead(self) -> Vec<Span<'static>> {
+        let indent = (self.indent > 0).then(|| Span::styled(" ".repeat(self.indent), self.base()));
+        self.margin().into_iter().chain(indent).collect()
+    }
 }
 
 /// The margin cell(s) at the left of a row.
@@ -400,8 +434,8 @@ fn code_colours(line: &str, plain: Style, keywords: bool) -> Vec<Style> {
 
 /// The rows of one code line: cut every `room` cells (never re-flowed, its indentation kept), each behind the block's
 /// bar and padded to the block's width in `plain`. `colours` is one style per character (`code_colours`).
-fn code_rows(line: &str, colours: &[Style], room: usize, plain: Style, out: &mut Vec<Line<'static>>) {
-    let bar = Span::styled("▎", Style::new().fg(theme::mix(NIGHT, LAVENDER, 0.5)).bg(CODE_BG));
+fn code_rows(line: &str, colours: &[Style], room: usize, plain: Style, paper: Paper, out: &mut Vec<Line<'static>>) {
+    let bar = Span::styled("▎", Style::new().fg(theme::mix(paper.ground, LAVENDER, 0.5)).bg(CODE_BG));
     // Each row is its runs of one colour, so a string or a comment cut by the edge keeps its colour on the next row.
     let mut rows: Vec<Vec<(String, Style)>> = vec![Vec::new()];
     let mut used = 0;
@@ -420,7 +454,8 @@ fn code_rows(line: &str, colours: &[Style], room: usize, plain: Style, out: &mut
     }
     for row in rows {
         let pad = room.saturating_sub(row.iter().map(|(text, _)| cells(text)).sum());
-        let mut spans = vec![margin(), Span::styled(" ".repeat(INDENT), base()), bar.clone(), Span::styled(" ", plain)];
+        let mut spans = paper.lead();
+        spans.extend([bar.clone(), Span::styled(" ", plain)]);
         spans.extend(row.into_iter().map(|(text, style)| Span::styled(text, style)));
         spans.push(Span::styled(" ".repeat(pad + 1), plain));
         out.push(Line::from(spans));
@@ -446,10 +481,16 @@ fn numbered(body: &str) -> Option<(&str, &str)> {
 /// - `> ` is a quote: italic behind a bar. A line of only `---`, `***` or `___` is a faint rule.
 /// - `**bold**` is bold gold and `` `code` `` a cyan chip, inline. Anything else is plain text.
 fn answer_body(text: &str, inner: usize) -> Vec<Line<'static>> {
-    let room = inner.saturating_sub(INDENT).clamp(1, READ_MAX);
-    let code_room = inner.saturating_sub(INDENT + 3).max(1);
+    markdown(text, inner, Paper::CHAT)
+}
+
+/// `answer_body` on any `paper`: the same Markdown look for `inner` columns, on the paper's ground and behind its lead.
+/// The detail panel draws an agent's last message with it (`Paper::flush`), so an agent's words and AETHER's read alike.
+pub(super) fn markdown(text: &str, inner: usize, paper: Paper) -> Vec<Line<'static>> {
+    let room = inner.saturating_sub(paper.indent).clamp(1, READ_MAX);
+    let code_room = inner.saturating_sub(paper.indent + 3).max(1);
     let code = Style::new().fg(CODE).bg(CODE_BG);
-    let indent = || Span::styled(" ".repeat(INDENT), base());
+    let base = || paper.base();
     let pairs_of = |words: &str| Marks { bold: words.matches("**").count() % 2 == 0, code: words.matches('`').count() % 2 == 0 };
     let mut out = Vec::new();
     // `Some(keywords)` inside a fenced block.
@@ -463,12 +504,12 @@ fn answer_body(text: &str, inner: usize) -> Vec<Line<'static>> {
             };
             if fenced.is_some() && !language.is_empty() {
                 let label = code.fg(theme::mix(CODE_BG, LAVENDER, 0.75)).add_modifier(Modifier::BOLD);
-                code_rows(language, &vec![label; language.chars().count()], code_room, code, &mut out);
+                code_rows(language, &vec![label; language.chars().count()], code_room, code, paper, &mut out);
             }
             continue;
         }
         if let Some(keywords) = fenced {
-            code_rows(line, &code_colours(line, code, keywords), code_room, code, &mut out);
+            code_rows(line, &code_colours(line, code, keywords), code_room, code, paper, &mut out);
             continue;
         }
         let body = line.trim_start();
@@ -479,14 +520,16 @@ fn answer_body(text: &str, inner: usize) -> Vec<Line<'static>> {
             let style = base().fg(level_colour(level - 1)).add_modifier(Modifier::BOLD);
             let (pairs, mut open) = (pairs_of(heading), Marks::default());
             for row in last::wrap(heading.trim(), room) {
-                let mut spans = vec![margin(), indent()];
+                let mut spans = paper.lead();
                 spans.extend(inline(&row, style, style, pairs, &mut open));
                 out.push(Line::from(spans));
             }
             continue;
         }
         if body.len() >= 3 && ['-', '*', '_'].iter().any(|mark| body.trim_end().chars().all(|c| c == *mark)) {
-            out.push(Line::from(vec![margin(), indent(), Span::styled("─".repeat(room), base().fg(theme::FAINT))]));
+            let mut spans = paper.lead();
+            spans.push(Span::styled("─".repeat(room), base().fg(theme::FAINT)));
+            out.push(Line::from(spans));
             continue;
         }
         // What heads the first row of the paragraph (a bullet, a number, the bar of a quote), and the words after it.
@@ -495,7 +538,7 @@ fn answer_body(text: &str, inner: usize) -> Vec<Line<'static>> {
         let (head, words, style) = match (bullet, numbered(body), quote) {
             (Some(words), _, _) => (Some(Span::styled("• ", base().fg(level_colour(depth / 2)))), words, base()),
             (None, Some((number, words)), _) => (Some(Span::styled(format!("{number} "), base().fg(theme::CYAN).add_modifier(Modifier::BOLD))), words, base()),
-            (None, None, Some(words)) => (Some(Span::styled("▎ ", base().fg(theme::mix(NIGHT, LAVENDER, 0.6)))), words, base().fg(theme::NEUTRAL).add_modifier(Modifier::ITALIC)),
+            (None, None, Some(words)) => (Some(Span::styled("▎ ", base().fg(theme::mix(paper.ground, LAVENDER, 0.6)))), words, base().fg(theme::NEUTRAL).add_modifier(Modifier::ITALIC)),
             (None, None, None) => (None, body, base()),
         };
         // A quote keeps its bar on every row; a list item hangs its next rows under its words.
@@ -503,10 +546,10 @@ fn answer_body(text: &str, inner: usize) -> Vec<Line<'static>> {
         let (pairs, mut open) = (pairs_of(words), Marks::default());
         let rows = last::wrap(words, room.saturating_sub(lead).max(1));
         if rows.is_empty() {
-            out.push(Line::from(vec![margin()]));
+            out.push(Line::from(paper.margin().into_iter().collect::<Vec<_>>()));
         }
         for (i, row) in rows.into_iter().enumerate() {
-            let mut spans = vec![margin(), indent()];
+            let mut spans = paper.lead();
             if let Some(head) = &head {
                 if i == 0 || quote.is_some() {
                     if depth > 0 {
