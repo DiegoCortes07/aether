@@ -513,7 +513,54 @@ fn numbered(body: &str) -> Option<(&str, &str)> {
 /// - `> ` is a quote: italic behind a bar. A line of only `---`, `***` or `___` is a faint rule.
 /// - `**bold**` is bold gold and `` `code` `` a cyan chip, inline. Anything else is plain text.
 fn answer_body(text: &str, inner: usize) -> Vec<Line<'static>> {
-    markdown(text, inner, Paper::CHAT)
+    let mut lines = markdown(text, inner, Paper::CHAT);
+    // Decoration belongs only to final prose, never to the shared detail/approval renderer.
+    if text.chars().count() >= 180 && !text.starts_with("Para esto necesito tu OK:") {
+        accent_prose(&mut lines);
+    }
+    lines
+}
+
+/// A few stable, single-letter star notes, not rainbow words. Work on existing spans, so Markdown,
+/// stored text and copy stay unchanged. Only wholly ASCII prose tokens are split: combining marks,
+/// emoji and wide graphemes remain in their original spans and are measured by ratatui as before.
+const PROSE_ACCENTS: [Color; 3] = [Color::Rgb(194, 177, 236), Color::Rgb(153, 203, 219), Color::Rgb(225, 189, 163)];
+fn accent_prose(lines: &mut [Line<'static>]) {
+    let (mut words, mut painted) = (0, 0);
+    for line in lines {
+        let plain: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
+        if plain.trim().to_ascii_lowercase().starts_with("fuentes consultadas") { break; }
+        // Conservatively leave technical rows alone, including wrapped URLs and identifiers.
+        if plain.contains("://") || plain.contains(['/', '_', '=', '@', '{', '}']) { continue; }
+        let mut out = Vec::new();
+        for span in std::mem::take(&mut line.spans) {
+            if span.style != base() || painted >= 4 {
+                out.push(span);
+                continue;
+            }
+            let mut start = 0;
+            let text = span.content.as_ref();
+            for (at, token) in text.split_inclusive(char::is_whitespace).scan(0, |at, token| {
+                let next = (*at, token);
+                *at += token.len();
+                Some(next)
+            }) {
+                let word = token.trim_end();
+                // Require whitespace on both sides, avoiding pieces split at wraps or style boundaries.
+                if at == 0 || word.len() == token.len() || word.len() < 6 || !word.bytes().all(|c| c.is_ascii_alphabetic()) { continue; }
+                words += 1;
+                if words % 28 != 12 || painted >= 4 { continue; }
+                let letter = at + word.len() / 2;
+                out.push(Span::styled(text[start..letter].to_owned(), span.style));
+                let colour = if painted < 2 { PROSE_ACCENTS[0] } else { PROSE_ACCENTS[1 + painted % 2] };
+                out.push(Span::styled(text[letter..letter + 1].to_owned(), span.style.fg(colour)));
+                start = letter + 1;
+                painted += 1;
+            }
+            out.push(Span::styled(text[start..].to_owned(), span.style));
+        }
+        line.spans = out;
+    }
 }
 
 /// `answer_body` on any `paper`: the same Markdown look for `inner` columns, on the paper's ground and behind its lead.
@@ -683,8 +730,19 @@ pub(super) fn window(log: &Log, width: usize, height: usize, offset: usize) -> V
     let need = height.saturating_add(offset);
     let mut out: Vec<Line<'static>> = Vec::new();
     let mut newer: Option<&Entry> = None;
-    for entry in log.entries.iter().rev() {
+    for (index, entry) in log.entries.iter().enumerate().rev() {
         let mut lines = entry_lines(entry, width);
+        let previous = index.checked_sub(1).and_then(|i| log.entries.get(i));
+        if width >= 13 && matches!(entry, Entry::Aether { is_final: true, .. })
+            && matches!(previous, Some(Entry::Tool { .. } | Entry::Aether { is_final: false, .. }))
+        {
+            // Separate the synthesis from its activity trail without dropping any intermediate evidence.
+            if let Some(first) = lines.first_mut().filter(|l| l.spans.len() > 1) {
+                first.spans[1] = Span::styled(" ".repeat(INDENT), base());
+            }
+            let label = Line::from(vec![margin(), Span::styled("✧ Respuesta", base().fg(LAVENDER).add_modifier(Modifier::BOLD))]);
+            lines.splice(0..0, [label, Line::default()]);
+        }
         if newer.is_some_and(|n| !matches!(n, Entry::Tool { .. })) {
             lines.push(Line::default());
         }

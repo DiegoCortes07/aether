@@ -227,7 +227,7 @@ fn rgb(color: Color, default: &str) -> String {
     }
 }
 
-fn html(buf: &Buffer) -> String {
+pub(super) fn html(buf: &Buffer) -> String {
     let mut out = String::from("<pre>");
     for y in 0..buf.area.height {
         let mut skip = false;

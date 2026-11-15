@@ -590,11 +590,12 @@ fn key_hints_are_one_line_of_key_caps_at_the_bottom_right() {
 }
 
 #[test]
-fn the_text_area_has_no_stars_and_every_letter_has_an_explicit_colour() {
+fn the_text_area_has_only_deliberate_sparse_accents_and_explicit_colours() {
     for (w, h) in [(120, 40), (80, 30)] {
-        let (rows, inner) = screen(w, h, &long_chat());
+        let (rows, inner) = screen(w, h, &context_conversation());
         let figure_rows = universe::layout(inner).figure.map_or(0, |f| usize::from(f.height));
         let mut checked = 0;
+        let mut accented = 0;
         for (y, row) in rows.iter().enumerate() {
             if !row.iter().any(|c| c.symbol().chars().any(char::is_alphabetic)) {
                 continue;
@@ -604,12 +605,17 @@ fn the_text_area_has_no_stars_and_every_letter_has_an_explicit_colour() {
                     continue; // beside the figure only the letters of the status are text; the rest is sky
                 }
                 assert!(!matches!(c.symbol(), "✦" | "⋆"), "{w}x{h} star glyph in a text row at ({x},{y})");
+                if super::super::tests::PROSE_ACCENTS.contains(&c.fg) {
+                    accented += 1;
+                    assert!(c.symbol().len() == 1 && c.symbol().chars().all(|c| c.is_ascii_alphabetic()), "only single prose letters are decorated");
+                }
                 assert!(c.fg != universe::BRIGHT_STAR && !universe::STAR_COLORS.contains(&c.fg), "{w}x{h} star colour at ({x},{y}) {:?}", c.fg);
                 assert!(c.fg != ratatui::style::Color::Reset, "{w}x{h} no explicit fg at ({x},{y}) {:?}", c.symbol());
                 assert!(c.bg != ratatui::style::Color::Reset, "{w}x{h} no bg at ({x},{y})");
                 checked += 1;
             }
         }
+        assert!(accented <= 4, "rare accents, not a rainbow: {accented}");
         assert!(checked > 20, "enough text rows were checked: {checked} in {}x{}", inner.width, inner.height);
     }
 }
@@ -984,4 +990,61 @@ fn a_stored_claude_alias_is_shown_by_its_full_name_and_opening_never_rewrites_th
         assert_eq!(panel.saved_model("claude").as_deref(), Some(full), "{alias}");
         assert_eq!(stored(&db), before, "reading it for display writes nothing");
     }
+}
+
+
+/// Synthetic readings only: this fixture claims no access to real project files or memory.
+fn context_conversation() -> Panel {
+    let (_, tx, mut panel) = fixture(vec![turn("user", "Contrasta la memoria con el contexto disponible y explica los límites.")], false);
+    for event in [
+        AetherEvent::Say { text: "Voy a contrastar la memoria con las lecturas de esta sesión.".into(), is_final: false },
+        AetherEvent::Tool { tool: "memory_search".into(), ok: true, summary: "fixture".into() },
+        AetherEvent::Tool { tool: "memory_observation".into(), ok: true, summary: "fixture".into() },
+        AetherEvent::Tool { tool: "session_list".into(), ok: true, summary: "fixture".into() },
+        AetherEvent::Say { text: "## Resultado\nLa memoria aporta decisiones anteriores; el radar muestra actividad reciente. Son evidencias complementarias, no equivalentes: una lectura de actividad no demuestra por sí sola que alguien haya inspeccionado el contenido actual del proyecto.\n\n## Evidencia y límites\n- Engram: recuperé la observación completa, no solo el resultado abreviado de una búsqueda.\n- Radar: consulté sesiones y estados registrados para contrastar el trabajo anunciado.\n- Proyecto: no leí archivos en este turno. No puedo afirmar que el código coincida con lo recordado.\n\n## Siguiente paso\nContrastar los archivos relevantes antes de recomendar cambios concretos.\n\n### Fuentes consultadas (este turno)\n- Engram · memory_search, memory_observation · observation_481\n- Aether · session_list · session_demo".into(), is_final: true },
+    ] { tx.send(event).unwrap(); }
+    panel.poll();
+    panel
+}
+
+#[test]
+fn grounded_synthesis_fixture_survives_full_and_narrow_terminal_layouts() {
+    for (w, h) in [(120, 52), (60, 64)] {
+        let panel = context_conversation();
+        let terminal = context_drawn(w, h, &panel);
+        let text: String = terminal.backend().buffer().content.iter().map(|c| c.symbol()).collect();
+        for expected in ["Respuesta", "Resultado", "Fuentes consultadas", "observation_481", "memory_search", "memory_observation", "session_list"] {
+            assert!(text.contains(expected), "{w}x{h} missing {expected}: {text}");
+        }
+        let first = context_drawn(w, h, &panel);
+        let second = context_drawn(w, h, &panel);
+        assert_eq!(first.backend().buffer(), second.backend().buffer(), "stable redraw");
+    }
+}
+
+#[test]
+#[ignore = "design preview: AETHER_TUI_PREVIEW selects the HTML output file"]
+fn write_grounded_chat_preview() {
+    let Some(path) = std::env::var_os("AETHER_TUI_PREVIEW") else { return };
+    let mut page = String::from("<!doctype html><meta charset=\"utf-8\"><title>Aether grounded chat</title><style>body{background:#0c0e20;color:#ddd;font:14px system-ui;padding:24px}pre{font:15px/1.3 Consolas,monospace}pre span{display:inline-block;height:1.3em;vertical-align:top}h2{font-weight:500}</style>");
+    for (w, h) in [(120, 52), (60, 64)] {
+        let panel = context_conversation();
+        let terminal = context_drawn(w, h, &panel);
+        page.push_str(&format!("<h2>{w} × {h} · contexto contrastado (datos de ejemplo)</h2>"));
+        page.push_str(&crate::tui::preview::html(terminal.backend().buffer()));
+    }
+    std::fs::write(path, page).unwrap();
+}
+
+
+fn context_drawn(w: u16, h: u16, panel: &Panel) -> Terminal<TestBackend> {
+    let mut terminal = Terminal::new(TestBackend::new(w, h)).unwrap();
+    terminal.draw(|frame| {
+        let area = frame.area();
+        let block = crate::tui::theme::block(crate::tui::AETHER_TITLE);
+        let inner = block.inner(area);
+        frame.render_widget(block, area);
+        crate::tui::chat::render(frame, inner, panel);
+    }).unwrap();
+    terminal
 }
