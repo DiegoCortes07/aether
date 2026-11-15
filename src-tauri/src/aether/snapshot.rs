@@ -15,6 +15,9 @@ pub(super) struct Data {
     pub terminals: Vec<SessionInfo>,
     pub programs: Vec<ProgramInfo>,
     pub links: Vec<(String, String)>,
+    pub digests: Vec<AgentDigestRow>,
+    pub digests_observed: Option<(u64, Instant)>,
+    pub digests_failed: bool,
     pub host_observed: Option<(u64, Instant)>,
     pub links_observed: Option<(u64, Instant)>,
     pub host_failed: bool,
@@ -32,9 +35,10 @@ impl Data {
         }
     }
     pub fn label(&self) -> String {
-        format!("## Background discovery (not live; missing is not absence)\n{}\n{}\n\n",
+        format!("## Background discovery (not live; missing is not absence)\n{}\n{}\n{}\n\n",
             Self::describe("Host", self.host_observed, self.host_failed),
-            Self::describe("Session links", self.links_observed, self.links_failed))
+            Self::describe("Session links", self.links_observed, self.links_failed),
+            Self::describe("Derived evidence", self.digests_observed, self.digests_failed))
     }
 }
 
@@ -87,6 +91,16 @@ impl Snapshot {
                     match links {
                         Ok(links) => { data.links = links; data.links_observed = Some((crate::collector::now_ms(), Instant::now())); data.links_failed = false; }
                         Err(_) => data.links_failed = true,
+                    }
+                }
+                let digests = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    assistant.memory().ok_or_else(|| "unavailable".to_owned())?.agent_digest_status(DigestFilter { source: None, session_id: None, actor_id: None }, 100)
+                })).unwrap_or_else(|_| Err("unavailable".into()));
+                {
+                    let mut data = state.data.lock().unwrap_or_else(|e| e.into_inner());
+                    match digests {
+                        Ok(rows) => { data.digests = rows; data.digests_observed = Some((crate::collector::now_ms(), Instant::now())); data.digests_failed = false; }
+                        Err(_) => data.digests_failed = true,
                     }
                 }
                 let control = state.control.lock().unwrap_or_else(|e| e.into_inner());

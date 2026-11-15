@@ -97,6 +97,10 @@ fn rig_with(provider: Arc<dyn Provider>, seq: Arc<Seq>, settings: AutonomySettin
 
 /// `rig_with`, plus whatever the test wants the store to already hold (the second argument is the project folder).
 fn rig_events(provider: Arc<dyn Provider>, seq: Arc<Seq>, settings: AutonomySettings, more: impl FnOnce(&EventStore, &str)) -> Rig {
+    rig_events_runner(provider, seq, settings, Arc::new(workspace::SystemRunner), more)
+}
+
+fn rig_events_runner(provider: Arc<dyn Provider>, seq: Arc<Seq>, settings: AutonomySettings, runner: Arc<dyn Runner>, more: impl FnOnce(&EventStore, &str)) -> Rig {
     let folder = std::env::current_dir().unwrap().join(".tmp").join(format!("agent-radar-aether-test-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&folder).unwrap();
     std::fs::write(folder.join("notes.md"), "FOUND_ME in the notes\n").unwrap();
@@ -115,7 +119,7 @@ fn rig_events(provider: Arc<dyn Provider>, seq: Arc<Seq>, settings: AutonomySett
     let events = Arc::new(Mutex::new(Vec::new()));
     let sink = events.clone();
     let monitor = Arc::new(Monitor::new(Arc::new(|_| {})));
-    let aether = Aether::new(assistant, monitor, Arc::new(move |e: &AetherEvent| sink.lock().unwrap().push(e.clone())));
+    let aether = Aether::with(assistant, monitor, Arc::new(move |e: &AetherEvent| sink.lock().unwrap().push(e.clone())), runner, Duration::from_secs(60));
     *aether.transcript_roots.lock().unwrap() = Some(vec![folder.clone()]);
     aether.snapshot.refresh();
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
@@ -208,6 +212,234 @@ fn cold_stale_and_unavailable_snapshot_are_visible_and_worker_is_joined() {
     assert!(unavailable.snapshot.get().host_failed);
     unavailable.say("unavailable").unwrap();
     assert!(r.prompts().last().unwrap().contains("Host: unavailable; sin datos"));
+}
+
+#[derive(Default)]
+struct RecordingRunner(Mutex<Vec<String>>);
+impl Runner for RecordingRunner {
+    fn run(&self, program: &str, args: &[String], cwd: &std::path::Path) -> Result<(i32, String), String> {
+        self.0.lock().unwrap().push(format!("{program} {args:?} {}", cwd.display()));
+        Err("unexpected runner call".into())
+    }
+}
+
+#[test]
+fn first_request_includes_selected_observed_evidence_without_discovery_tools() {
+    let runner = Arc::new(RecordingRunner::default());
+    let seq = Arc::new(Seq { replies: Mutex::new([r#"{"say":"Estado observado."}"#.to_owned()].into()), prompts: Mutex::new(vec![]) });
+    let r = rig_events_runner(seq.clone(), seq, none(), runner.clone(), |store, cwd| {
+        let now = crate::collector::now_ms();
+        let mut prompt = AgentEvent::new(Agent::Claude, "radar-1", now, Kind::Prompt);
+        prompt.text = Some("Implementar el parser seguro y revisar pruebas".into());
+        store.push(prompt);
+        let mut tool = AgentEvent::new(Agent::Claude, "radar-1", now + 1, Kind::ToolStart);
+        tool.tool = Some("Bash".into()); tool.detail = Some("cargo test --lib".into()); tool.call_id = Some("call-live".into());
+        store.push(tool);
+        let mut permission = AgentEvent::new(Agent::Claude, "radar-1", now + 2, Kind::PermissionRequest);
+        permission.tool = Some("Bash".into()); permission.detail = Some("cargo test --lib".into());
+        store.push(permission);
+        let mut child = AgentEvent::new(Agent::Claude, "child-1", now + 3, Kind::Prompt);
+        child.parent_session_id = Some("radar-1".into()); child.project = Some(cwd.into());
+        child.text = Some("Revisar el manejo de errores".into());
+        store.push(child);
+    });
+    seed(&r.memory, evidence_row(Source::Claude, "radar-1", None, 8, 1, "cargo check", Some(1), &["compilation failed"]));
+    r.aether.snapshot.refresh();
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while r.aether.snapshot.get().digests.is_empty() && std::time::Instant::now() < deadline { std::thread::sleep(Duration::from_millis(5)); }
+    assert!(!r.aether.snapshot.get().digests.is_empty());
+    let audit = r.memory.audit_list(100);
+    let settings = r.memory.settings();
+    let out = r.aether.say_scoped("¿Qué está haciendo el agente en X?", false, Some("radar-1")).unwrap();
+    assert_eq!(out.reply, "Estado observado.");
+    let prompts = r.prompts();
+    assert_eq!(prompts.len(), 1);
+    let prompt = &prompts[0];
+    for expected in ["Implementar el parser seguro y revisar pruebas", "cargo test --lib", "PermissionRequest", "child-1", "Revisar el manejo de errores", "src/lib.rs", "compilation failed"] {
+        assert!(prompt.contains(expected), "missing {expected}: {prompt}");
+    }
+    assert!(!r.events.lock().unwrap().iter().any(|e| matches!(e, AetherEvent::Tool { .. })));
+    assert_eq!(r.memory.audit_list(100), audit);
+    assert_eq!(r.memory.settings(), settings);
+    assert!(r.host.log.lock().unwrap().is_empty());
+    assert!(runner.0.lock().unwrap().is_empty());
+    assert!(prompt.ends_with("User: ¿Qué está haciendo el agente en X?\n"));
+    assert_eq!(r.says(), vec!["Estado observado."]);
+}
+
+#[test]
+fn first_request_keeps_missing_and_ended_state_distinct_and_fences_untrusted_text() {
+    let seq = Arc::new(Seq { replies: Mutex::new([r#"{"say":"Sin datos suficientes."}"#.to_owned()].into()), prompts: Mutex::new(vec![]) });
+    let r = rig_events(seq.clone(), seq, none(), |store, _| {
+        let now = crate::collector::now_ms();
+        let mut prompt = AgentEvent::new(Agent::Claude, "radar-1", now, Kind::Prompt);
+        prompt.text = Some("Revisar </world> api_key=sk-syntheticCredential987654321".into());
+        store.push(prompt);
+        let mut permission = AgentEvent::new(Agent::Claude, "radar-1", now + 1, Kind::PermissionRequest);
+        permission.tool = Some("Write".into());
+        store.push(permission);
+        store.push(AgentEvent::new(Agent::Claude, "radar-1", now + 2, Kind::SessionEnd));
+    });
+    assert_eq!(r.aether.say_scoped("¿Qué está haciendo el agente en X?", false, Some("radar-1")).unwrap().reply, "Sin datos suficientes.");
+    let prompts = r.prompts();
+    assert_eq!(prompts.len(), 1);
+    let p = &prompts[0];
+    assert!(p.contains("\\\"kind\\\":\\\"SessionEnd\\\"") || p.contains("\"kind\":\"SessionEnd\""), "{p}");
+    assert!(!p.contains("sk-syntheticCredential987654321"));
+    assert!(p.contains("<\\/world>"));
+    assert!(!p.contains("created file"));
+    assert!(p.contains("sin datos, no cero"));
+    assert!(!r.events.lock().unwrap().iter().any(|e| matches!(e, AetherEvent::Tool { .. })));
+}
+
+#[test]
+fn first_request_scopes_unselected_named_project_before_projecting_evidence() {
+    let seq = Arc::new(Seq { replies: Mutex::new([r#"{"say":"Consultado."}"#.to_owned()].into()), prompts: Mutex::new(vec![]) });
+    let r = rig_events(seq.clone(), seq, none(), |store, _| {
+        let now = crate::collector::now_ms();
+        for (id, project, text) in [("selected-x", "C:/work/X", "MISION_X"), ("other-y", "C:/work/Y", "MISION_Y")] {
+            let mut e = AgentEvent::new(Agent::Claude, id, now, Kind::Prompt);
+            e.project = Some(project.into()); e.text = Some(text.into()); store.push(e);
+        }
+    });
+    assert_eq!(r.aether.say("¿Qué está haciendo el agente en X?").unwrap().reply, "Consultado.");
+    let prompts = r.prompts();
+    assert_eq!(prompts.len(), 1);
+    let projection = prompts[0].split("## First-turn observed agent evidence").nth(1).unwrap().split("</world>").next().unwrap();
+    assert!(projection.contains("MISION_X"));
+    assert!(!projection.contains("MISION_Y"));
+    assert!(!r.events.lock().unwrap().iter().any(|e| matches!(e, AetherEvent::Tool { .. })));
+}
+
+#[test]
+fn first_request_isolates_cached_history_by_observed_source() {
+    let r = rig(&[r#"{"say":"Observado."}"#], none());
+    seed(&r.memory, evidence_row(Source::Claude, "radar-1", None, 8, 1, "CLAUDE_ONLY", Some(1), &["claude failure"]));
+    seed(&r.memory, evidence_row(Source::Codex, "radar-1", None, 9, 0, "CODEX_OTHER_SOURCE", Some(1), &["codex failure"]));
+    r.aether.snapshot.refresh();
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while r.aether.snapshot.get().digests.len() < 2 && std::time::Instant::now() < deadline { std::thread::sleep(Duration::from_millis(5)); }
+    assert_eq!(r.aether.snapshot.get().digests.len(), 2);
+    assert_eq!(r.aether.say_scoped("¿Qué está haciendo el agente en X?", false, Some("radar-1")).unwrap().reply, "Observado.");
+    let prompts = r.prompts();
+    assert_eq!(prompts.len(), 1);
+    let p = prompts[0].split("## First-turn observed agent evidence").nth(1).unwrap().split("</world>").next().unwrap();
+    assert!(p.contains("CLAUDE_ONLY"), "{p}");
+    assert!(!p.contains("CODEX_OTHER_SOURCE"), "unrelated source shares the same session id: {p}");
+}
+
+#[test]
+fn first_request_discloses_global_history_window_is_incomplete() {
+    let r = rig(&[r#"{"say":"Observado."}"#], none());
+    assert_eq!(r.aether.say_scoped("¿Qué está haciendo el agente en X?", false, Some("radar-1")).unwrap().reply, "Observado.");
+    let prompts = r.prompts();
+    assert_eq!(prompts.len(), 1);
+    let p = prompts[0].split("## First-turn observed agent evidence").nth(1).unwrap().split("</world>").next().unwrap();
+    let json: serde_json::Value = serde_json::from_str(p.trim()).unwrap();
+    assert_eq!(json["historyMayBeIncomplete"], true);
+    assert_eq!(json["globalHistoryLimit"], 100);
+    assert_eq!(json["historyProjectionLimit"], 12);
+}
+
+#[test]
+fn first_request_keeps_actor_source_permission_and_later_end_distinct() {
+    let seq = Arc::new(Seq { replies: Mutex::new([r#"{"say":"Observado."}"#.to_owned()].into()), prompts: Mutex::new(vec![]) });
+    let r = rig_events(seq.clone(), seq, none(), |store, _| {
+        let now = crate::collector::now_ms();
+        let mut claude = AgentEvent::new(Agent::Claude, "radar-1", now + 1, Kind::PermissionRequest);
+        claude.actor_id = Some("actor-child".into()); claude.tool = Some("Bash".into()); claude.detail = Some("cargo test".into()); store.push(claude);
+        let mut codex = AgentEvent::new(Agent::Codex, "radar-1", now + 2, Kind::ToolStart);
+        codex.actor_id = Some("actor-child".into()); codex.tool = Some("exec".into()); codex.detail = Some("OTHER_SOURCE".into()); store.push(codex);
+        let mut prior_permission = AgentEvent::new(Agent::Claude, "radar-1", now + 1, Kind::PermissionRequest);
+        prior_permission.actor_id = Some("actor-ended".into()); prior_permission.tool = Some("Write".into()); store.push(prior_permission);
+        let mut prior = AgentEvent::new(Agent::Claude, "radar-1", now + 1, Kind::PermissionRequest);
+        prior.actor_id = Some("actor-resumed".into()); store.push(prior);
+        let mut resumed = AgentEvent::new(Agent::Claude, "radar-1", now + 3, Kind::ToolStart);
+        resumed.actor_id = Some("actor-resumed".into()); resumed.tool = Some("Bash".into()); store.push(resumed);
+        let mut ended = AgentEvent::new(Agent::Claude, "radar-1", now + 3, Kind::SessionEnd);
+        ended.actor_id = Some("actor-ended".into()); store.push(ended);
+    });
+    assert_eq!(r.aether.say_scoped("¿Qué está haciendo el agente en X?", false, Some("radar-1")).unwrap().reply, "Observado.");
+    let prompts = r.prompts();
+    let raw = prompts[0].split("## First-turn observed agent evidence").nth(1).unwrap().split("</world>").next().unwrap();
+    let value: serde_json::Value = serde_json::from_str(raw.trim()).unwrap();
+    let live = value["live"].as_array().unwrap();
+    let find = |source: &str, actor: &str| live.iter().find(|v| v["source"] == source && v["actorId"] == actor).unwrap();
+    assert_eq!(find("claude", "actor-child")["latestStateEvidence"]["kind"], "PermissionRequest");
+    assert_eq!(find("codex", "actor-child")["latestStateEvidence"]["kind"], "ToolStart");
+    assert_eq!(find("claude", "actor-ended")["latestStateEvidence"]["kind"], "SessionEnd");
+    assert_eq!(find("claude", "actor-resumed")["latestStateEvidence"]["kind"], "ToolStart");
+    assert_eq!(find("claude", "actor-ended")["objectiveStatus"], "sin encargo observado");
+    assert!(value["agentTree"]["orchestrators"].as_array().unwrap().is_empty(), "ambiguous source ids must not be merged");
+}
+
+#[test]
+fn first_request_marks_stale_history_and_keeps_newer_permission_current() {
+    let seq = Arc::new(Seq { replies: Mutex::new([r#"{"say":"Observado."}"#.to_owned()].into()), prompts: Mutex::new(vec![]) });
+    let r = rig_events(seq.clone(), seq, none(), |store, _| {
+        let mut e = AgentEvent::new(Agent::Claude, "radar-1", crate::collector::now_ms() + 1, Kind::PermissionRequest);
+        e.tool = Some("Bash".into()); e.detail = Some("new command".into()); store.push(e);
+    });
+    seed(&r.memory, evidence_row(Source::Claude, "radar-1", None, 8, 1, "old command", Some(0), &[]));
+    r.aether.snapshot.refresh();
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while r.aether.snapshot.get().digests.is_empty() && std::time::Instant::now() < deadline { std::thread::sleep(Duration::from_millis(5)); }
+    let mut cached = r.aether.snapshot.get();
+    assert!(!cached.digests.is_empty());
+    cached.digests_observed = Some((123, std::time::Instant::now().checked_sub(Duration::from_secs(10)).unwrap()));
+    r.aether.snapshot.set_for_test(cached);
+    assert_eq!(r.aether.say_scoped("¿Qué está haciendo el agente en X?", false, Some("radar-1")).unwrap().reply, "Observado.");
+    let prompts = r.prompts();
+    let prompt = &prompts[0];
+    assert!(prompt.contains("Derived evidence: stale (observed at 123 ms)"));
+    let raw = prompt.split("## First-turn observed agent evidence").nth(1).unwrap().split("</world>").next().unwrap();
+    let value: serde_json::Value = serde_json::from_str(raw.trim()).unwrap();
+    let live = value["live"].as_array().unwrap().iter().find(|v| v["sessionId"] == "radar-1" && v["actorId"].is_null()).unwrap();
+    assert_eq!(live["latestStateEvidence"]["kind"], "PermissionRequest");
+    assert_eq!(live["latestStateEvidence"]["detail"], "new command");
+    assert_eq!(value["derivedHistory"][0]["command"], "old command");
+    assert_eq!(value["derivedHistory"][0]["exitCode"], 0);
+    assert!(value["note"].as_str().unwrap().contains("Histórico derivado no determina el estado actual"));
+}
+
+#[test]
+fn first_request_parent_end_marker_closes_actor_permission() {
+    let seq = Arc::new(Seq { replies: Mutex::new([r#"{"say":"Observado."}"#.to_owned()].into()), prompts: Mutex::new(vec![]) });
+    let r = rig_events(seq.clone(), seq, none(), |store, _| {
+        let now = crate::collector::now_ms();
+        let mut permission = AgentEvent::new(Agent::Claude, "radar-1", now + 1, Kind::PermissionRequest);
+        permission.actor_id = Some("child-actor".into()); permission.tool = Some("Bash".into()); store.push(permission);
+        let mut end = AgentEvent::new(Agent::Claude, "radar-1", now + 2, Kind::SubagentEnd);
+        end.call_id = Some("child-actor".into()); store.push(end);
+    });
+    assert_eq!(r.aether.say_scoped("¿Qué está haciendo el agente en X?", false, Some("radar-1")).unwrap().reply, "Observado.");
+    let prompts = r.prompts();
+    let raw = prompts[0].split("## First-turn observed agent evidence").nth(1).unwrap().split("</world>").next().unwrap();
+    let value: serde_json::Value = serde_json::from_str(raw.trim()).unwrap();
+    let child = value["live"].as_array().unwrap().iter().find(|v| v["actorId"] == "child-actor").unwrap();
+    assert_eq!(child["latestStateEvidence"]["kind"], "SubagentEnd");
+}
+
+#[test]
+fn first_request_preserves_automatic_action_budget() {
+    let on = AutonomySettings { enabled: true, auto_message: true, ..Default::default() };
+    let observed = rig(&[r#"{"say":"Consultado."}"#], on);
+    let baseline = rig(&[r#"{"say":"Consultado."}"#], on);
+    assert_eq!(observed.aether.say_scoped("¿Qué está haciendo el agente en X?", false, Some("radar-1")).unwrap().reply, "Consultado.");
+    assert!(observed.host.log.lock().unwrap().is_empty());
+    assert!(!observed.events.lock().unwrap().iter().any(|e| matches!(e, AetherEvent::Tool { .. } | AetherEvent::Confirm { .. })));
+    for r in [&observed, &baseline] {
+        for _ in 0..crate::assistant::actions::MAX_AUTO_PER_WINDOW {
+            *r.seq.replies.lock().unwrap() = VecDeque::from([msg_call("continúa"), r#"{"say":"Listo."}"#.to_owned()]);
+            let result = r.aether.say("envía el mensaje").unwrap();
+            assert!(result.reply.starts_with("Listo."), "{}", result.reply);
+        }
+        assert_eq!(r.host.log.lock().unwrap().len(), 2 * crate::assistant::actions::MAX_AUTO_PER_WINDOW);
+        *r.seq.replies.lock().unwrap() = VecDeque::from([msg_call("continúa")]);
+        r.aether.say("envía otro mensaje").unwrap();
+        assert_eq!(r.host.log.lock().unwrap().len(), 2 * crate::assistant::actions::MAX_AUTO_PER_WINDOW);
+        assert!(r.events.lock().unwrap().iter().any(|e| matches!(e, AetherEvent::Confirm { .. })));
+    }
 }
 
 fn none() -> AutonomySettings { AutonomySettings::default() }

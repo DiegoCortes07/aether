@@ -132,6 +132,7 @@ mod memory;
 mod response;
 mod projects;
 mod snapshot;
+mod context;
 
 pub struct Aether {
     snapshot: snapshot::Snapshot,
@@ -543,7 +544,8 @@ impl Aether {
         // The engine that answered this turn so far: after a hop it stays, so a failing one is not asked again every step.
         let mut sticky: Option<&'static str> = None;
         let snapshot = self.snapshot.get();
-        let world = format!("{}{}", self.world_with(&snapshot), self.selected_session(session_id, &snapshot));
+        let events = self.assistant.events();
+        let world = format!("{}{}{}", self.world_with(&snapshot), self.selected_session(session_id, &snapshot), context::evidence(&events, &snapshot, session_id, user, crate::collector::now_ms()));
         for step in 1..=MAX_STEPS {
             if self.stop.load(Ordering::SeqCst) { return Ok(self.finish("Me detuve.")); }
             self.state("pensando");
