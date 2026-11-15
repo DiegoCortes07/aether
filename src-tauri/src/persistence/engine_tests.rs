@@ -212,3 +212,155 @@ fn a_stored_o3_is_dropped_alone_and_a_stored_claude_alias_keeps_loading() {
     assert_eq!(m.engine_settings(), EngineSettings { engine: "openai".into(), fallback: true });
     assert_eq!(m.engine_models(), models(&[("claude", "sonnet"), ("deepseek", "deepseek-v4-pro")]));
 }
+
+// ---- T2 (S2, S3): the reasoning effort of each engine -----------------------------------------------------------------
+
+#[test]
+fn an_old_row_without_efforts_has_none() {
+    let m = Memory::open_in_memory().unwrap();
+    store_raw(&m, r#"{"engine":"claude","fallback":false,"models":{"claude":"opus"}}"#);
+    assert!(m.engine_efforts().is_empty());
+    assert_eq!(m.engine_models(), models(&[("claude", "opus")]));
+}
+
+#[test]
+fn choosing_an_effort_is_audited_once_atomic_and_keeps_the_rest_of_the_row() {
+    let m = Memory::open_in_memory().unwrap();
+    m.set_engine_settings(&EngineSettings { engine: "claude".into(), fallback: false }, 1).unwrap();
+    m.set_engine_model("claude", "claude-opus-5-5", 2).unwrap();
+    m.set_engine_effort("claude", "XHigh", 3).unwrap();
+    assert_eq!(m.engine_efforts(), models(&[("claude", "xhigh")]), "the table's spelling is stored");
+    assert_eq!(m.engine_settings(), EngineSettings { engine: "claude".into(), fallback: false });
+    assert_eq!(m.engine_models(), models(&[("claude", "claude-opus-5-5")]));
+    let audit = m.audit_list(100);
+    assert_eq!(audit.len(), 3, "one row per change");
+    assert!(audit.iter().all(|e| e.action_kind == "engine_settings"));
+    assert!(audit.iter().any(|e| e.payload.contains(r#""efforts":{"claude":"xhigh"}"#) && e.payload.contains("claude-opus-5-5") && e.payload.contains(r#""fallback":false"#)));
+    assert_eq!(stored_raw(&m), r#"{"engine":"claude","fallback":false,"models":{"claude":"claude-opus-5-5"},"efforts":{"claude":"xhigh"}}"#);
+}
+
+#[test]
+fn an_effort_is_checked_against_the_stored_model_else_the_default_one() {
+    let m = Memory::open_in_memory().unwrap();
+    m.set_engine_effort("openai", "max", 1).unwrap();
+    assert_eq!(m.engine_efforts(), models(&[("openai", "max")]), "the default model has max");
+    assert_eq!(m.set_engine_effort("openai", "ultra", 2).unwrap_err(), "Esfuerzo desconocido", "the default model has no ultra");
+    m.set_engine_model("claude", "claude-opus-4-6", 3).unwrap();
+    let before = (m.audit_list(100), stored_raw(&m));
+    assert_eq!(m.set_engine_effort("claude", "xhigh", 4).unwrap_err(), "Esfuerzo desconocido");
+    assert_eq!((m.audit_list(100), stored_raw(&m)), before);
+    m.set_engine_effort("claude", "max", 5).unwrap();
+    assert_eq!(m.engine_efforts(), models(&[("claude", "max"), ("openai", "max")]));
+}
+
+#[test]
+fn an_effort_refusal_changes_nothing() {
+    let m = Memory::open_in_memory().unwrap();
+    m.set_engine_effort("deepseek", "high", 1).unwrap();
+    let before = (m.audit_list(100), stored_raw(&m), m.engine_efforts());
+    for (engine, effort, why) in [
+        ("deepseek", "ultra", "Esfuerzo desconocido"), ("deepseek", "", "Esfuerzo desconocido"), ("deepseek", " high", "Esfuerzo desconocido"),
+        ("auto", "high", "Motor desconocido"), ("gpt", "high", "Motor desconocido"),
+        ("agy", "high", "El esfuerzo de ese proveedor va en el modelo"),
+    ] {
+        assert_eq!(m.set_engine_effort(engine, effort, 9).unwrap_err(), why, "{engine}/{effort}");
+        assert_eq!((m.audit_list(100), stored_raw(&m), m.engine_efforts()), before, "{engine}/{effort}");
+    }
+}
+
+#[test]
+fn choosing_the_same_effort_again_writes_nothing() {
+    let m = Memory::open_in_memory().unwrap();
+    m.set_engine_effort("claude", "high", 1).unwrap();
+    let before = (m.audit_list(100), stored_raw(&m));
+    m.set_engine_effort("claude", "HIGH", 2).unwrap();
+    assert_eq!((m.audit_list(100), stored_raw(&m)), before);
+}
+
+#[test]
+fn clearing_an_effort_is_one_audited_write_and_nothing_saved_writes_nothing() {
+    let m = Memory::open_in_memory().unwrap();
+    m.set_engine_effort("claude", "high", 1).unwrap();
+    m.set_engine_effort("openai", "low", 2).unwrap();
+    m.clear_engine_effort("claude", 3).unwrap();
+    assert_eq!(m.engine_efforts(), models(&[("openai", "low")]));
+    assert_eq!(m.audit_list(100).len(), 3);
+    m.clear_engine_effort("claude", 4).unwrap();
+    assert_eq!(m.audit_list(100).len(), 3, "nothing to clear: nothing written");
+    assert_eq!(m.clear_engine_effort("gpt", 5).unwrap_err(), "Motor desconocido");
+    assert_eq!(m.audit_list(100).len(), 3);
+    m.clear_engine_effort("openai", 6).unwrap();
+    assert_eq!(stored_raw(&m), r#"{"engine":"auto","fallback":true}"#, "an empty map is omitted again");
+}
+
+#[test]
+fn invalid_effort_entries_are_dropped_one_by_one_and_never_reset_the_row() {
+    let m = Memory::open_in_memory().unwrap();
+    store_raw(&m, r#"{"engine":"claude","fallback":false,"models":{"claude":"claude-opus-4-6"},"efforts":{"claude":"xhigh","openai":"MAX","deepseek":"high","agy":"high","auto":"low","gpt":"low"}}"#);
+    assert_eq!(m.engine_settings(), EngineSettings { engine: "claude".into(), fallback: false });
+    assert_eq!(m.engine_models(), models(&[("claude", "claude-opus-4-6")]));
+    assert_eq!(m.engine_efforts(), models(&[("deepseek", "high"), ("openai", "max")]), "xhigh is not Opus 4.6's; agy, auto and gpt never have one; the spelling is the table's");
+    for garbage in [r#""x""#, "[1]", "7", "null", r#"{"claude":5}"#, r#"{"claude":null}"#] {
+        store_raw(&m, &format!(r#"{{"engine":"agy","fallback":false,"efforts":{garbage}}}"#));
+        assert_eq!(m.engine_settings(), EngineSettings { engine: "agy".into(), fallback: false }, "{garbage}");
+        assert!(m.engine_efforts().is_empty(), "{garbage}");
+    }
+}
+
+#[test]
+fn the_existing_writers_keep_the_efforts_of_the_row() {
+    let m = Memory::open_in_memory().unwrap();
+    m.set_engine_effort("claude", "high", 1).unwrap();
+    m.set_engine_effort("deepseek", "max", 2).unwrap();
+    m.set_engine_settings(&EngineSettings { engine: "openai".into(), fallback: false }, 3).unwrap();
+    assert_eq!(m.engine_efforts(), models(&[("claude", "high"), ("deepseek", "max")]));
+    m.set_engine_model("openai", "gpt-6-luna", 4).unwrap();
+    m.set_engine_and_model("agy", "gemini-4-argon-high", 5).unwrap();
+    m.clear_engine_model("openai", 6).unwrap();
+    assert_eq!(m.engine_efforts(), models(&[("claude", "high"), ("deepseek", "max")]));
+    assert_eq!(m.engine_settings(), EngineSettings { engine: "agy".into(), fallback: false });
+}
+
+#[test]
+fn changing_the_model_drops_an_effort_the_new_model_lacks_in_the_same_write() {
+    let m = Memory::open_in_memory().unwrap();
+    m.set_engine_model("claude", "claude-opus-5-5", 1).unwrap();
+    m.set_engine_effort("claude", "xhigh", 2).unwrap();
+    m.set_engine_model("openai", "gpt-6-sol", 3).unwrap();
+    m.set_engine_effort("openai", "ultra", 4).unwrap();
+    let audits = m.audit_list(100).len();
+    m.set_engine_model("claude", "claude-opus-4-6", 5).unwrap();
+    assert_eq!(m.engine_efforts(), models(&[("openai", "ultra")]));
+    assert_eq!(m.audit_list(100).len(), audits + 1, "model and effort in one audit row");
+    let last = m.audit_list(100).into_iter().find(|e| e.payload.contains("claude-opus-4-6")).unwrap();
+    assert!(!last.payload.contains("xhigh"));
+    // still valid for the new model: kept
+    m.set_engine_effort("claude", "max", 6).unwrap();
+    m.set_engine_model("claude", "claude-sonnet-4-6", 7).unwrap();
+    assert_eq!(m.engine_efforts(), models(&[("claude", "max"), ("openai", "ultra")]));
+    // the picker's write does the same
+    m.set_engine_and_model("openai", "gpt-6-luna", 8).unwrap();
+    assert_eq!(m.engine_efforts(), models(&[("claude", "max")]), "gpt-6-luna has no ultra");
+}
+
+#[test]
+fn clearing_a_model_revalidates_the_effort_against_the_default_model() {
+    let m = Memory::open_in_memory().unwrap();
+    m.set_engine_model("claude", "claude-opus-5-5", 1).unwrap();
+    m.set_engine_effort("claude", "xhigh", 2).unwrap();
+    m.set_engine_model("openai", "gpt-6-luna", 3).unwrap();
+    m.set_engine_effort("openai", "max", 4).unwrap();
+    m.clear_engine_model("claude", 5).unwrap();
+    m.clear_engine_model("openai", 6).unwrap();
+    assert_eq!(m.engine_efforts(), models(&[("claude", "xhigh"), ("openai", "max")]), "claude-sonnet-5-5 and the default Codex model accept them");
+}
+
+#[test]
+fn clearing_a_model_drops_an_effort_the_default_model_lacks() {
+    let m = Memory::open_in_memory().unwrap();
+    m.set_engine_model("openai", "gpt-6-sol", 1).unwrap();
+    m.set_engine_effort("openai", "ultra", 2).unwrap();
+    m.clear_engine_model("openai", 3).unwrap();
+    assert!(m.engine_efforts().is_empty(), "the default Codex model has no ultra");
+    assert_eq!(m.audit_list(100).len(), 3, "the model and its effort leave in one audit row");
+}

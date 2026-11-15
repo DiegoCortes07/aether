@@ -75,12 +75,12 @@ impl SpendLog {
     }
 }
 
-pub struct DeepseekProvider { base: String, key: KeySource, spend: Arc<SpendLog>, model: String }
+pub struct DeepseekProvider { base: String, key: KeySource, spend: Arc<SpendLog>, model: String, effort: Option<String> }
 
 impl DeepseekProvider {
-    pub fn new(key: KeySource, spend: Arc<SpendLog>) -> Self { Self { base: crate::deepseek_balance::BASE.to_owned(), key, spend, model: MODEL.to_owned() } }
+    pub fn new(key: KeySource, spend: Arc<SpendLog>) -> Self { Self { base: crate::deepseek_balance::BASE.to_owned(), key, spend, model: MODEL.to_owned(), effort: None } }
     #[cfg(test)]
-    fn with_base(base: &str, key: KeySource, spend: Arc<SpendLog>) -> Self { Self { base: base.to_owned(), key, spend, model: MODEL.to_owned() } }
+    fn with_base(base: &str, key: KeySource, spend: Arc<SpendLog>) -> Self { Self { base: base.to_owned(), key, spend, model: MODEL.to_owned(), effort: None } }
     fn stored_key(&self) -> Option<String> { (self.key)().map(|k| k.trim().to_owned()).filter(|k| !k.is_empty()) }
 }
 
@@ -92,7 +92,13 @@ fn invalid() -> AssistantError { fail("invalid", "DeepSeek devolvió una respues
 pub fn request_body(prompt: &str) -> Value { request_body_for(MODEL, prompt) }
 
 /// `request_body` for the chosen `model`.
-pub fn request_body_for(model: &str, prompt: &str) -> Value {
+pub fn request_body_for(model: &str, prompt: &str) -> Value { request_body_with(model, None, prompt) }
+
+/// `request_body_for` with the reasoning `effort` chosen with `/effort`. No effort, or `none`, is the body above: thinking off and no
+/// `reasoning_effort`. `low`, `high` and `max` turn thinking on and send the level (the API takes only `reasoning_effort` with it).
+/// The reasoning counts toward `max_tokens`, so with thinking on the cap is left out and the API default applies (64K, 128K for `max`,
+/// https://api-docs.deepseek.com/api/create-chat-completion, read 2026-11-14): AETHER's own 4096 would cut the answer off.
+pub fn request_body_with(model: &str, effort: Option<&str>, prompt: &str) -> Value {
     let mut body = json!({
         "model": model,
         "messages": [{ "role": "user", "content": prompt }],
@@ -100,6 +106,11 @@ pub fn request_body_for(model: &str, prompt: &str) -> Value {
         "thinking": { "type": "disabled" },
         "max_tokens": MAX_TOKENS,
     });
+    if let Some(level) = effort.filter(|e| *e != "none") {
+        body["thinking"] = json!({ "type": "enabled" });
+        body["reasoning_effort"] = json!(level);
+        body.as_object_mut().expect("the body is an object").remove("max_tokens");
+    }
     if prompt.to_ascii_lowercase().contains("json") {
         body["response_format"] = json!({ "type": "json_object" });
     }
@@ -171,7 +182,17 @@ impl Provider for DeepseekProvider {
 
     fn with_model(&self, model: &str) -> Option<Arc<dyn Provider>> {
         if !valid_model(model) { return None; }
-        Some(Arc::new(Self { base: self.base.clone(), key: self.key.clone(), spend: self.spend.clone(), model: model.to_owned() }))
+        // The effort stays only while the new model accepts it: an unvalidated token never reaches the request.
+        let effort = self.effort.as_deref().and_then(|e| crate::assistant::models::find_effort("deepseek", model, e)).map(str::to_owned);
+        Some(Arc::new(Self { base: self.base.clone(), key: self.key.clone(), spend: self.spend.clone(), model: model.to_owned(), effort }))
+    }
+
+    fn effort(&self) -> Option<String> { self.effort.clone() }
+
+    /// `None` when `effort` is not one of this model's (the table's spelling is what is kept and sent).
+    fn with_effort(&self, effort: &str) -> Option<Arc<dyn Provider>> {
+        let effort = crate::assistant::models::find_effort("deepseek", &self.model, effort)?;
+        Some(Arc::new(Self { base: self.base.clone(), key: self.key.clone(), spend: self.spend.clone(), model: self.model.clone(), effort: Some(effort.to_owned()) }))
     }
 
     fn readiness(&self) -> Result<(), String> {
@@ -186,7 +207,7 @@ impl Provider for DeepseekProvider {
         if !crate::deepseek_balance::allowed(&self.base) { return Err(invalid()); }
 
         let url = format!("{}/chat/completions", self.base.trim_end_matches('/'));
-        let body = request_body_for(&self.model, prompt).to_string();
+        let body = request_body_with(&self.model, self.effort.as_deref(), prompt).to_string();
         let (timeout, cap) = (limits.timeout, limits.output_bytes as u64);
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || { let _ = tx.send(post(&url, &key, &body, timeout, cap)); });
@@ -489,6 +510,77 @@ mod tests {
         let seen = s.seen.lock().unwrap();
         assert_eq!(seen[0].1.as_deref(), Some("Bearer sk-first-0123456789"));
         assert_eq!(seen[1].1.as_deref(), Some("Bearer sk-second-9876543210"));
+    }
+
+    // ---- the reasoning effort (T3; S3, S4) ---------------------------------------------------------------------
+    #[test]
+    fn no_effort_or_none_is_the_body_deepseek_has_always_got_and_the_old_helpers_do_not_change() {
+        let plain = request_body_for("deepseek-flash", PROMPT);
+        assert_eq!(plain["thinking"], json!({"type": "disabled"}));
+        assert!(plain.get("reasoning_effort").is_none());
+        assert_eq!(request_body_with("deepseek-flash", None, PROMPT), plain);
+        assert_eq!(request_body_with("deepseek-flash", Some("none"), PROMPT), plain, "none is no thinking, not a value for the API");
+        assert_eq!(request_body(PROMPT), request_body_for(MODEL, PROMPT));
+        assert_eq!(plain["stream"], false);
+    }
+
+    #[test]
+    fn low_high_and_max_turn_thinking_on_and_send_the_level_and_nothing_else_changes() {
+        let plain = request_body_for("deepseek-v4-pro", PROMPT);
+        for level in ["low", "high", "max"] {
+            let body = request_body_with("deepseek-v4-pro", Some(level), PROMPT);
+            assert_eq!(body["thinking"], json!({"type": "enabled"}), "{level}");
+            assert_eq!(body["reasoning_effort"], level);
+            assert!(body.get("max_tokens").is_none(), "{level}: the reasoning counts toward max_tokens, so the API default (64K, 128K for max) applies");
+            let mut rest = body.clone();
+            rest["thinking"] = plain["thinking"].clone();
+            rest.as_object_mut().unwrap().remove("reasoning_effort");
+            rest["max_tokens"] = plain["max_tokens"].clone();
+            assert_eq!(rest, plain, "{level}: model, messages, stream and JSON mode are untouched");
+        }
+    }
+
+    #[test]
+    fn a_chosen_effort_is_sent_and_the_answer_is_the_content_never_the_reasoning() {
+        let s = serve(200, vec![], answer(r#"{"say":"hola"}"#), 0);
+        let (p, _) = provider(&s);
+        let high = p.with_effort("HIGH").expect("deepseek-flash accepts high");
+        assert_eq!((high.name(), high.model(), high.effort()), ("deepseek", "deepseek-flash".to_owned(), Some("high".to_owned())), "the table's spelling");
+        assert_eq!(p.effort(), None, "the provider a turn already holds is never changed");
+        let reply = high.run(PROMPT, &AtomicBool::new(false), &limits()).unwrap();
+        assert_eq!(reply.response, r#"{"say":"hola"}"#, "reasoning_content is present in the response and ignored");
+        assert!(!reply.response.contains("SECRETO"));
+        let sent: Value = serde_json::from_str(&s.seen.lock().unwrap()[0].3).unwrap();
+        assert_eq!((sent["thinking"].clone(), sent["reasoning_effort"].clone()), (json!({"type": "enabled"}), json!("high")));
+        // the provider with no effort still sends today's body
+        run(&p, PROMPT).unwrap();
+        let plain = &s.seen.lock().unwrap()[1].3;
+        assert!(!plain.contains("reasoning_effort"));
+        assert_eq!(serde_json::from_str::<Value>(plain).unwrap()["thinking"], json!({"type": "disabled"}));
+    }
+
+    #[test]
+    fn the_none_effort_is_kept_and_sends_the_old_body() {
+        let s = serve(200, vec![], answer(r#"{"say":"hola"}"#), 0);
+        let (p, _) = provider(&s);
+        let none = p.with_effort("none").expect("none is one of DeepSeek's levels");
+        assert_eq!(none.effort(), Some("none".to_owned()));
+        none.run(PROMPT, &AtomicBool::new(false), &limits()).unwrap();
+        let sent = &s.seen.lock().unwrap()[0].3;
+        assert!(!sent.contains("reasoning_effort"));
+        assert_eq!(serde_json::from_str::<Value>(sent).unwrap()["thinking"], json!({"type": "disabled"}));
+    }
+
+    #[test]
+    fn an_unknown_effort_is_refused_and_a_model_change_keeps_only_a_valid_one() {
+        let (p, _) = provider(&serve(200, vec![], answer("x"), 0));
+        for bad in ["xhigh", "ultra", "medium", "", " high", "--evil", "high\""] {
+            assert!(p.with_effort(bad).is_none(), "{bad:?}");
+        }
+        let high = p.with_effort("high").unwrap();
+        assert_eq!(high.with_model("deepseek-v4-pro").unwrap().effort(), Some("high".to_owned()), "v4-pro accepts it too");
+        assert_eq!(high.with_model("not-in-the-table").unwrap().effort(), None, "a model without a table entry has no efforts: dropped, never sent");
+        assert_eq!(high.with_model("deepseek-v4-pro").unwrap().model(), "deepseek-v4-pro");
     }
 }
 

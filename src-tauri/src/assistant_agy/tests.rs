@@ -280,3 +280,34 @@ fn run_streaming_emits_chunks_in_order() {
     drop(p);
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+// --- reasoning effort (T3; S3, S4): AGY carries it in the model id ----------------------------------
+
+#[test]
+fn an_agy_effort_is_part_of_the_model_id_that_reaches_set_model_unchanged_and_there_is_no_separate_setting() {
+    let (p, dir) = fake_acp(r#"
+      send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: sid, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: JSON.stringify({ model, argv }) } } } });
+      send({ jsonrpc: '2.0', id: msg.id, result: { stopReason: 'end_turn' } });
+    "#);
+    assert!(p.with_effort("xhigh").is_none(), "no separate effort setting: the engine saves the sibling model id instead");
+    assert_eq!(p.effort(), None);
+    for id in ["gemini-4-hydrogen-xhigh", "gemini-4-hydrogen-low", "claude-opus-5-5-high"] {
+        let chosen = p.with_model(id).expect("every table id is a safe model name");
+        assert_eq!(chosen.effort(), None);
+        let reply = chosen.run("hola", &AtomicBool::new(false), &limits()).unwrap();
+        let seen: Value = serde_json::from_str(&reply.response).unwrap();
+        assert_eq!(seen["model"], id, "the id with its effort suffix is what session/set_model receives");
+        assert_eq!(reply.model, id);
+        let argv: Vec<&str> = seen["argv"].as_array().unwrap().iter().map(|v| v.as_str().unwrap()).collect();
+        assert_eq!(argv, ["acp", "--agent", AGENT_NAME, "--include-default-customizations=false"], "no effort flag on the command line");
+    }
+    drop(p);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn the_agy_session_parser_reads_xhigh_and_leaves_a_dashed_model_id_alone() {
+    use crate::agy_session::split_model_and_effort;
+    assert_eq!(split_model_and_effort("Gemini 4 Hydrogen (XHigh)"), Some(("Gemini 4 Hydrogen".to_owned(), Some("xhigh".to_owned()))));
+    assert_eq!(split_model_and_effort("gemini-4-hydrogen-xhigh"), Some(("gemini-4-hydrogen-xhigh".to_owned(), None)), "a model id is returned whole");
+}

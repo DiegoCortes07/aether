@@ -591,6 +591,19 @@ where
                 state.modal = Some(Modal::Provider);
                 open_picker(&mut picker, panel.as_ref());
             }
+            // A bare `/effort` (T6, S6) opens the effort modal over the active model's levels; a model with none, or no chat, answers in the
+            // note as the text form does. `/effort <level>` and `/effort default` never come here: the panel answers them below.
+            Action::Command(text) if text.trim() == "effort" => match panel.as_ref().and_then(Panel::effort_picker) {
+                Some(effort) => {
+                    picker = effort;
+                    state.modal = Some(Modal::Effort);
+                }
+                None => {
+                    if let Some(panel) = panel.as_mut() {
+                        panel.run_command(text);
+                    }
+                }
+            },
             // `/key deepseek` (T10b): refused up front when nothing can store the key (no chat, no database), so it is never typed.
             Action::SecretStart if !panel.as_ref().is_some_and(Panel::can_set_key) => {
                 state.cancel_secret();
@@ -660,6 +673,12 @@ where
 /// Enter only shows the footer and no model step opens.
 fn choose_in_picker(picker: &mut Picker, state: &mut State, panel: Option<&mut Panel>) {
     let Some(panel) = panel.filter(|p| p.has_provider_state()) else { return picker.choose() };
+    // The effort modal: the row goes through the typed `/effort <level>` path, the answer is the panel's note, the modal closes.
+    if let Some(level) = picker.cursor_effort() {
+        panel.apply_effort(level);
+        state.close_modal();
+        return;
+    }
     if let Some((engine, model)) = picker.cursor_model() {
         if panel.set_provider_model(engine, model) {
             state.close_modal();
@@ -713,6 +732,7 @@ fn aether_block(halo: theme::Halo, label: &str, width: u16) -> Block<'static> {
 fn sync_model_names(state: &mut State, panel: Option<&Panel>) {
     if state.wants_model_names() {
         state.set_model_names(panel.map(Panel::model_choices).unwrap_or_default());
+        state.set_effort_names(panel.map(Panel::effort_choices).unwrap_or_default());
     }
 }
 

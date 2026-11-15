@@ -244,3 +244,64 @@ fn malformed_private_and_compressed_records_do_not_create_activity() {
     assert_eq!(seen.lock().unwrap().iter().map(|e| e.kind).collect::<Vec<_>>(), [Kind::Prompt, Kind::ModelCall]);
     w.stop(); w.spawn().join().unwrap();
 }
+
+fn meta_with(id: &str, extra: serde_json::Value) -> String {
+    let mut payload = serde_json::json!({"id": id, "cwd": "project-dir", "session_id": "root-thread"});
+    for (k, v) in extra.as_object().unwrap() { payload[k] = v.clone(); }
+    format!("{}\n", serde_json::json!({"timestamp": "2026-11-03T11:00:00Z", "type": "session_meta", "payload": payload}))
+}
+fn spawn_source(parent: &str) -> serde_json::Value {
+    serde_json::json!({"subagent": {"thread_spawn": {"parent_thread_id": parent, "depth": 1, "agent_path": "/root/worker", "agent_nickname": "Kant"}}})
+}
+fn parents_of(meta: String, name: &str) -> Vec<Option<String>> {
+    let root = Fixture::new(); let (w, seen) = watcher(&root);
+    append(&root.path(name), &format!("{meta}{CONTEXT}{USER}"));
+    w.scan(); w.follow_once(); w.follow_once();
+    let events = seen.lock().unwrap();
+    assert_eq!(events[0].kind, Kind::SessionStart);
+    events.iter().map(|e| e.parent_session_id.clone()).collect()
+}
+
+#[test]
+fn a_spawned_subagent_links_every_event_to_its_direct_parent() {
+    let meta = meta_with("child", serde_json::json!({"parent_thread_id": "direct-parent", "source": spawn_source("direct-parent"), "thread_source": "subagent"}));
+    let parents = parents_of(meta, "rollout-child.jsonl");
+    assert!(parents.len() >= 3);
+    assert!(parents.iter().all(|p| p.as_deref() == Some("direct-parent")));
+}
+
+#[test]
+fn a_nested_subagent_links_to_its_direct_parent_not_the_root_thread() {
+    let meta = meta_with("grandchild", serde_json::json!({"source": spawn_source("middle"), "parent_thread_id": "middle"}));
+    assert!(parents_of(meta, "rollout-nested.jsonl").iter().all(|p| p.as_deref() == Some("middle")));
+}
+
+#[test]
+fn the_top_level_parent_thread_id_is_used_when_the_spawn_source_is_absent() {
+    let meta = meta_with("child", serde_json::json!({"parent_thread_id": "top-parent"}));
+    assert!(parents_of(meta, "rollout-top.jsonl").iter().all(|p| p.as_deref() == Some("top-parent")));
+}
+
+#[test]
+fn roots_forks_and_unusable_parent_values_stay_unlinked() {
+    for (name, extra) in [
+        ("root", serde_json::json!({})),
+        ("fork", serde_json::json!({"forked_from_id": "origin"})),
+        ("empty", serde_json::json!({"parent_thread_id": "", "source": spawn_source("")})),
+        ("number", serde_json::json!({"parent_thread_id": 7, "source": {"subagent": {"thread_spawn": {"parent_thread_id": ["x"]}}}})),
+    ] {
+        let parents = parents_of(meta_with(name, extra), &format!("rollout-{name}.jsonl"));
+        assert!(parents.iter().all(Option::is_none), "{name}");
+    }
+}
+
+#[test]
+fn a_subagent_already_running_at_startup_is_linked_on_its_first_emitted_event() {
+    let root = Fixture::new(); let path = root.path("rollout-running.jsonl");
+    append(&path, &format!("{}{CONTEXT}", meta_with("child", serde_json::json!({"source": spawn_source("direct-parent")}))));
+    let (w, seen) = watcher(&root); w.follow_once();
+    append(&path, USER); w.follow_once(); w.follow_once();
+    let events = seen.lock().unwrap();
+    assert!(!events.is_empty());
+    assert!(events.iter().all(|e| e.parent_session_id.as_deref() == Some("direct-parent")));
+}

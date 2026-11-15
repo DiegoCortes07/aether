@@ -52,8 +52,31 @@ fn failures_become_short_fixed_sentences_never_the_raw_text() {
     assert!(parse_stream(&failed("Not logged in: please sign in"), "default").unwrap_err().message.contains("sesión iniciada"));
     let other = parse_stream(&failed("stack trace C:\\Users\\alice\\secret.txt"), "default").unwrap_err();
     assert_eq!((other.code, other.message.as_str()), ("provider", "Codex informó un error"));
-    let error_item = stream(&[started(), item("error", serde_json::json!({"message":"private text"})), message("answer"), done()]);
-    assert_eq!(parse_stream(&error_item, "default").unwrap_err().message, "Codex informó un error");
+}
+
+/// Codex 0.169 reports warnings (for example that the user's global instructions exceed project_doc_max_bytes) as an `error` item
+/// BEFORE the turn. That is not a failed turn: the model answered and `turn.completed` came. Found with gpt-6.1-terra and gpt-6.1-sol, which
+/// AETHER dropped in favour of DeepSeek (odd/tasks/aether-effort-models.md S7, L9).
+#[test]
+fn a_non_fatal_error_item_does_not_discard_a_completed_turn_with_an_answer() {
+    let warning = item("error", serde_json::json!({"message":"Combined user instructions use 105856 bytes, above the 32768-byte `project_doc_max_bytes` setting."}));
+    let ok = stream(&[line(serde_json::json!({"type":"thread.started","thread_id":"t"})), warning.clone(), started(), message("OK"), done()]);
+    let reply = parse_stream(&ok, "gpt-6.1-terra").unwrap();
+    assert_eq!((reply.response.as_str(), reply.model.as_str()), ("OK", "gpt-6.1-terra"));
+}
+
+#[test]
+fn an_error_item_still_fails_a_turn_that_did_not_complete_or_gave_no_answer_and_never_echoes_its_text() {
+    let private = || item("error", serde_json::json!({"message":"private text"}));
+    let not_completed = parse_stream(&stream(&[started(), private(), message("answer")]), "default").unwrap_err();
+    assert_eq!((not_completed.code, not_completed.message.as_str()), ("provider", "Codex informó un error"));
+    let no_answer = parse_stream(&stream(&[started(), private(), done()]), "default").unwrap_err();
+    assert!(!no_answer.message.contains("private text"), "{}", no_answer.message);
+    assert_eq!(no_answer.code, "provider", "an error and no answer is still the error, not an empty reply");
+    let failed = stream(&[started(), private(), message("answer"), line(serde_json::json!({"type":"turn.failed","error":{"message":"x"}}))]);
+    assert!(parse_stream(&failed, "default").is_err(), "a failed turn is never accepted");
+    let tool = stream(&[started(), private(), item("command_execution", serde_json::json!({"command":"ls"})), message("answer"), done()]);
+    assert_eq!(parse_stream(&tool, "default").unwrap_err().code, "tool_use", "tool use is still refused");
 }
 
 // --- process behaviour through a fake `codex` ---------------------------------------------------
@@ -233,4 +256,72 @@ fn codex_answers_a_synthetic_prompt_without_any_tool() {
     let reply = provider.run("Responde únicamente con la palabra LISTO.", &AtomicBool::new(false), &Limits::default()).expect("one tool-less turn");
     println!("model = {}, took {:?}, answer = {:?}", reply.model, started.elapsed(), reply.response);
     assert!(reply.response.contains("LISTO"), "{:?}", reply.response);
+}
+
+// --- reasoning effort (T3; S3, S4) -------------------------------------------------------------
+
+fn argv_of(p: &dyn Provider) -> (Vec<String>, String) {
+    let seen: Value = serde_json::from_str(&p.run("hola", &AtomicBool::new(false), &limits()).unwrap().response).unwrap();
+    let argv: Vec<String> = seen["argv"].as_array().unwrap().iter().map(|v| v.as_str().unwrap().to_owned()).collect();
+    let workspace = argv[argv.iter().position(|a| a == "-C").unwrap() + 1].clone();
+    (argv, workspace)
+}
+
+#[test]
+fn a_chosen_effort_is_a_toml_string_in_one_c_argument_after_web_search_and_before_the_model() {
+    let (p, dir) = fake("reply(JSON.stringify({argv}));");
+    let chosen = p.with_model("gpt-6-sol").unwrap().with_effort("ULTRA").expect("gpt-6-sol accepts ultra");
+    assert_eq!((chosen.name(), chosen.model(), chosen.effort()), ("openai", "gpt-6-sol".to_owned(), Some("ultra".to_owned())), "the table's spelling");
+    let (argv, workspace) = argv_of(&*chosen);
+    let mut expected = expected_argv(&workspace, Some("gpt-6-sol"));
+    let at = expected.iter().position(|a| a == "web_search=disabled").unwrap() + 1;
+    expected.insert(at, "model_reasoning_effort=\"ultra\"".into());
+    expected.insert(at, "-c".into());
+    assert_eq!(argv, expected);
+    assert_eq!(p.effort(), None, "the original provider keeps none");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn the_default_model_takes_an_effort_too_and_without_one_the_command_line_is_unchanged() {
+    let (p, dir) = fake("reply(JSON.stringify({argv}));");
+    let chosen = p.with_effort("max").expect("the default Codex model accepts max");
+    let (argv, workspace) = argv_of(&*chosen);
+    let mut expected = expected_argv(&workspace, None);
+    let at = expected.iter().position(|a| a == "web_search=disabled").unwrap() + 1;
+    expected.splice(at..at, ["-c".to_owned(), "model_reasoning_effort=\"max\"".to_owned()]);
+    assert_eq!(argv, expected, "still no -m");
+    let (plain, workspace) = argv_of(&p);
+    assert_eq!(plain, expected_argv(&workspace, None), "no effort chosen: byte-identical to before");
+    assert!(!plain.iter().any(|a| a.contains("model_reasoning_effort")));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn an_effort_the_model_lacks_or_a_non_token_is_refused_and_a_model_change_keeps_only_a_valid_one() {
+    let (p, dir) = fake("reply(JSON.stringify({argv}));");
+    for bad in ["ultra", "", "--evil", "high\"", "none", " high"] {
+        assert!(p.with_effort(bad).is_none(), "{bad:?}: the default Codex model has no ultra and no other spelling");
+    }
+    assert!(p.with_model("gpt-6-luna").unwrap().with_effort("ultra").is_none(), "gpt-6-luna has no ultra");
+    assert!(p.with_model("o3").unwrap().with_effort("high").is_none(), "an unlisted model has no efforts");
+    let sol = p.with_model("gpt-6-sol").unwrap().with_effort("ultra").unwrap();
+    assert_eq!(sol.with_model("gpt-6-astra").unwrap().effort(), Some("ultra".to_owned()), "gpt-6-astra still accepts it");
+    assert_eq!(sol.with_model("gpt-6-luna").unwrap().effort(), None, "gpt-6-luna does not: the effort is dropped, never passed");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[cfg(windows)]
+#[test]
+fn the_quoted_effort_value_survives_a_cmd_shim() {
+    let dir = scratch("shim");
+    let js = dir.join("fake.js");
+    std::fs::write(&js, "let i='';process.stdin.on('data',d=>i+=d);process.stdin.on('end',()=>{const o=x=>console.log(JSON.stringify(x));o({type:'item.completed',item:{id:'i',type:'agent_message',text:JSON.stringify(process.argv.slice(2))}});o({type:'turn.completed',usage:{}});});").unwrap();
+    let cmd = dir.join("codex.cmd");
+    std::fs::write(&cmd, format!("@node \"{}\" %*\r\n", js.display())).unwrap();
+    let p = OpenAiProvider::with(cmd.to_str().unwrap(), &[], &dir.join("w"), "gpt-6-sol").with_effort("high").unwrap();
+    let seen: Vec<String> = serde_json::from_str(&p.run("hola", &AtomicBool::new(false), &limits()).unwrap().response).unwrap();
+    let at = seen.iter().position(|a| a.starts_with("model_reasoning_effort")).unwrap();
+    assert_eq!((seen[at - 1].as_str(), seen[at].as_str()), ("-c", "model_reasoning_effort=\"high\""), "the double quotes of the TOML string reach Codex");
+    std::fs::remove_dir_all(&dir).unwrap();
 }

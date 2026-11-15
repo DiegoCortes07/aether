@@ -769,7 +769,7 @@ fn tab_completes_the_one_that_is_chosen_not_the_first() {
         s.handle(key(K::Down));
     }
     s.handle(key(K::Tab));
-    assert_eq!(s.input, "/model ");
+    assert_eq!(s.input, "/effort ", "T4: the last command of the table");
 }
 
 #[test]
@@ -979,8 +979,9 @@ fn the_flow_never_sticks_after_a_completion() {
     assert_eq!((s.input.as_str(), chosen(&s)), ("", None));
     type_str(&mut s, "/");
     assert_eq!((listed(&s), chosen(&s)), (all_names(), Some(0)));
-    assert_eq!(press_all(&mut s, &[K::Down, K::Down, K::Down, K::Down]), Action::None, "clamped at the last one");
-    assert_eq!(chosen(&s), Some(3));
+    assert_eq!(press_all(&mut s, &[K::Down; 5]), Action::None, "clamped at the last one");
+    assert_eq!(chosen(&s), Some(4));
+    assert_eq!(s.handle(key(K::Up)), Action::Redraw);
     assert_eq!(s.handle(key(K::Up)), Action::Redraw);
     assert_eq!(press_all(&mut s, &[K::Tab]), Action::Redraw);
     assert_eq!(s.handle(key(K::Tab)), Action::None, "a second Tab on a completed line (the hint row) is harmless");
@@ -1116,4 +1117,26 @@ fn input_focus_the_modal_the_command_preview_and_the_secret_entry_keep_every_key
     assert_eq!(s.secret.as_ref().map(|secret| secret.bullets().chars().count()), Some(1));
     assert_eq!(s.handle(key(K::Enter)), Action::SecretSubmit);
     assert_eq!(s.handle(key(K::Esc)), Action::LeaveInput);
+}
+
+// ---- T4 (S2): /effort in the key machine ------------------------------------------------------------------------
+
+#[test]
+fn tab_completes_effort_with_a_space_and_the_hint_lists_the_levels_once_they_are_known() {
+    let mut s = slashing("/ef");
+    assert_eq!(s.handle(key(K::Tab)), Action::Redraw);
+    assert_eq!((s.input.as_str(), s.cursor), ("/effort ", 8));
+    assert!(matches!(s.preview(), Some(Preview::Usage(c)) if c.name == "effort"), "the usage takes over");
+    assert!(s.wants_model_names(), "the loop must read the levels for this line");
+    s.set_effort_names(vec!["low", "high", "default"]);
+    assert!(matches!(s.preview(), Some(Preview::Models(c, ref names)) if c.name == "effort" && names == &["low", "high", "default"]), "the hint lists the levels");
+    let mut s = slashing("/model ");
+    s.set_effort_names(vec!["low"]);
+    assert!(matches!(s.preview(), Some(Preview::Usage(c)) if c.name == "model"), "/model is not given the levels");
+}
+
+#[test]
+fn enter_on_effort_runs_it_as_a_command() {
+    let mut s = slashing("/effort high");
+    assert_eq!(s.handle(key(K::Enter)), Action::Command("effort high".into()));
 }

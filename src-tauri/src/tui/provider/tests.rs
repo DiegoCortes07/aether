@@ -410,3 +410,170 @@ fn the_model_step_shows_the_answer_of_a_refused_save_inside_the_modal() {
     assert!(p.back());
     assert!(!drawn(80, 24, &p).0.join("\n").contains("no se cambió nada"), "going back clears the answer");
 }
+
+// ---- T4 (S1): hidden rows and efforts in the bottom border of step 2 ------------------------------------------------
+
+/// The bottom border of the modal drawn in `rows`.
+fn border(rows: &[String], area: Rect) -> String {
+    rows[usize::from(area.bottom()) - 1].clone()
+}
+
+/// The indices of the `engine` models whose id is on screen inside the modal, which are contiguous.
+fn shown(rows: &[String], area: Rect, engine: &str) -> Vec<usize> {
+    let inside = rows[usize::from(area.y) + 1..usize::from(area.bottom()) - 1].join("\n");
+    (0..models::models_for(engine).len()).filter(|i| inside.contains(models::models_for(engine)[*i].name)).collect()
+}
+
+#[test]
+fn a_list_longer_than_the_window_counts_the_hidden_rows_above_and_below_while_scrolling() {
+    let mut p = models_step("agy", None);
+    for step in 0..18 {
+        let (rows, _, area) = drawn(100, 12, &p);
+        let on = shown(&rows, area, "agy");
+        let (first, last) = (on[0], *on.last().unwrap());
+        assert!(on.len() < 18 && on.len() == last - first + 1, "step {step}: only some rows fit\n{}", rows.join("\n"));
+        let bottom = border(&rows, area);
+        assert_eq!(bottom.contains('▲'), first > 0, "step {step}: {bottom}");
+        assert_eq!(bottom.contains('▼'), last < 17, "step {step}: {bottom}");
+        if first > 0 {
+            assert!(bottom.contains(&format!("▲ {first} más")), "step {step}: {bottom}");
+        }
+        if last < 17 {
+            assert!(bottom.contains(&format!("▼ {} más", 17 - last)), "step {step}: {bottom}");
+        }
+        assert!(bottom.contains("Enter guarda · Esc vuelve"), "the hint stays: {bottom}");
+        p.step(Dir::Down);
+    }
+}
+
+#[test]
+fn the_indicator_shows_the_first_window_and_the_last_one_exactly() {
+    let p = models_step("agy", None);
+    let (rows, _, area) = drawn(100, 12, &p);
+    let fit = shown(&rows, area, "agy").len();
+    let bottom = border(&rows, area);
+    assert!(bottom.contains(&format!("▼ {} más · Enter guarda · Esc vuelve", 18 - fit)) && !bottom.contains('▲'), "{bottom}");
+    let p = models_step("agy", Some("gpt-oss-120b-medium"));
+    let (rows, _, area) = drawn(100, 12, &p);
+    let bottom = border(&rows, area);
+    assert!(bottom.contains(&format!("▲ {} más · Enter guarda · Esc vuelve", 18 - fit)) && !bottom.contains('▼'), "{bottom}");
+}
+
+#[test]
+fn nothing_is_counted_when_every_row_fits() {
+    let mut p = models_step("agy", None);
+    for _ in 0..18 {
+        let (rows, _, area) = drawn(100, 40, &p);
+        assert_eq!(shown(&rows, area, "agy").len(), 18);
+        let bottom = border(&rows, area);
+        assert!(!bottom.contains('▲') && !bottom.contains('▼') && !bottom.contains("más"), "{bottom}");
+        assert!(bottom.contains("Enter guarda · Esc vuelve"), "{bottom}");
+        p.step(Dir::Down);
+    }
+}
+
+#[test]
+fn the_border_lists_the_efforts_of_the_model_under_the_cursor_and_agy_adds_nothing() {
+    let mut p = models_step("claude", None);
+    let (rows, _, area) = drawn(100, 30, &p);
+    assert!(border(&rows, area).contains("Enter guarda · Esc vuelve · esfuerzos low · medium · high · xhigh · max"), "{}", border(&rows, area));
+    for _ in 0..10 {
+        p.step(Dir::Down);
+    }
+    assert_eq!(p.cursor_model(), Some(("claude", "claude-opus-4-6")));
+    let (rows, _, area) = drawn(100, 30, &p);
+    let bottom = border(&rows, area);
+    assert!(bottom.contains("esfuerzos low · medium · high · max") && !bottom.contains("xhigh"), "{bottom}");
+    let (rows, _, area) = drawn(100, 30, &models_step("deepseek", None));
+    assert!(border(&rows, area).contains("esfuerzos none · low · high · max"), "{}", border(&rows, area));
+    let (rows, _, area) = drawn(100, 30, &models_step("agy", None));
+    assert!(!border(&rows, area).contains("esfuerzos"), "each AGY id already carries its level: {}", border(&rows, area));
+}
+
+#[test]
+fn a_narrow_modal_clips_the_border_and_keeps_the_geometry_of_the_rows() {
+    for (w, h) in [(40u16, 12u16), (60, 9)] {
+        let mut p = models_step("agy", None);
+        for _ in 0..18 {
+            let (rows, body, area) = drawn(w, h, &p);
+            assert!(area.right() <= body.right() && area.bottom() <= body.bottom());
+            assert_only_inside(&rows, area);
+            p.step(Dir::Down);
+        }
+    }
+    let (rows, body, area) = drawn(44, 30, &models_step("claude", None));
+    assert!(area.right() <= body.right());
+    assert_only_inside(&rows, area);
+    assert!(border(&rows, area).contains('…') || border(&rows, area).contains("esfuerzos"), "{}", border(&rows, area));
+}
+
+// ---- T6 (S6): the effort modal, a third mode of the picker ------------------------------------------------------------
+
+fn efforts_picker(engine: &'static str, levels: &[&'static str], default: Option<&str>, current: Option<&str>) -> Picker {
+    Picker::for_efforts(engine, "Esfuerzo · claude · Claude Sonnet 5.5".to_owned(), levels, default, current).expect("levels")
+}
+
+const CLAUDE: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
+
+#[test]
+fn the_effort_rows_are_the_levels_then_default_with_the_marks_and_the_cursor_on_the_current_one() {
+    let p = efforts_picker("claude", &CLAUDE, Some("high"), Some("xhigh"));
+    let rows: Vec<String> = (0..p.len()).map(|i| text(&p, i)).collect();
+    assert_eq!(
+        rows,
+        ["  low", "  medium", "  high (predeterminado)", "❯ xhigh (actual)", "  max", "  default (vuelve al predeterminado del modelo)"]
+    );
+    assert_eq!(p.cursor_effort(), Some("xhigh"));
+    assert_eq!(efforts_picker("claude", &CLAUDE, Some("high"), None).cursor_effort(), Some("high"), "no current: the default");
+    assert_eq!(efforts_picker("claude", &CLAUDE, None, None).cursor_effort(), Some("low"), "neither: the first row");
+    assert_eq!(efforts_picker("claude", &CLAUDE, Some("high"), Some("bogus")).cursor_effort(), Some("high"), "an unknown current is ignored");
+}
+
+#[test]
+fn agy_rows_are_only_the_levels_and_the_default_mark_is_not_drawn() {
+    let p = efforts_picker("agy", &["low", "medium", "high", "xhigh"], None, Some("medium"));
+    let rows: Vec<String> = (0..p.len()).map(|i| text(&p, i)).collect();
+    assert_eq!(rows, ["  low", "❯ medium (actual)", "  high", "  xhigh"]);
+}
+
+#[test]
+fn no_levels_no_picker() {
+    assert!(Picker::for_efforts("agy", "Esfuerzo".to_owned(), &[], None, None).is_none());
+}
+
+#[test]
+fn the_effort_mode_is_not_the_model_step_enter_chooses_a_level_and_esc_has_no_step_back() {
+    let mut p = efforts_picker("claude", &CLAUDE, Some("high"), None);
+    assert!(!p.in_models(), "the legend says «cerrar», not «volver»");
+    assert_eq!(p.cursor_model(), None, "a level is never a model to save");
+    assert_eq!(p.cursor_label(), None);
+    assert!(!p.back(), "the caller closes");
+    p.step(Dir::Down);
+    assert_eq!(p.cursor_effort(), Some("xhigh"));
+    assert!(p.pick(5) && p.cursor_effort() == Some("default"));
+    assert!(!p.pick(6) && !p.pick(5), "past the end or on the cursor changes nothing");
+    p.step(Dir::Down);
+    assert_eq!(p.cursor_effort(), Some("default"), "clamps at the last row");
+    for _ in 0..9 {
+        p.step(Dir::Up);
+    }
+    assert_eq!(p.cursor_effort(), Some("low"), "clamps at the first row");
+    assert_eq!(models_step("claude", None).cursor_effort(), None, "the model step has no effort row");
+}
+
+#[test]
+fn the_effort_modal_has_its_own_title_and_keys_and_counts_the_hidden_rows() {
+    let mut p = efforts_picker("claude", &CLAUDE, Some("high"), Some("low"));
+    let (rows, _, area) = drawn(80, 40, &p);
+    assert!(rows[usize::from(area.y)].contains("Esfuerzo · claude · Claude Sonnet 5.5"), "{}", rows.join("\n"));
+    let bottom = border(&rows, area);
+    assert!(bottom.contains("Enter guarda · Esc cierra") && !bottom.contains("vuelve") && !bottom.contains("esfuerzos") && !bottom.contains("más"), "{bottom}");
+    let (rows, _, area) = drawn(80, 7, &p);
+    assert!(border(&rows, area).contains("▼ ") && !border(&rows, area).contains('▲'), "{}", rows.join("\n"));
+    for _ in 0..5 {
+        p.step(Dir::Down);
+    }
+    let (rows, _, area) = drawn(80, 7, &p);
+    let inside = rows[usize::from(area.y) + 1..usize::from(area.bottom()) - 1].join("\n");
+    assert!(inside.contains("❯ default") && border(&rows, area).contains('▲') && !border(&rows, area).contains('▼'), "{}", rows.join("\n"));
+}

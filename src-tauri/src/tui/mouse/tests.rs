@@ -484,7 +484,7 @@ fn act_models(picker: &Picker, w: u16, h: u16, ev: MouseEvent) -> Action {
 fn in_the_model_step_a_click_on_a_row_picks_that_model_and_the_frame_and_the_outside_keep_their_meaning() {
     let picker = models_picker("claude", 0);
     let rows = models_frame(&picker, 120, 30);
-    for (i, id) in ["claude-sonnet-5-5", "claude-opus-5-5", "claude-fable-5-1", "claude-haiku-5-5"].iter().enumerate() {
+    for (i, id) in ["claude-sonnet-5-5", "claude-opus-5-5", "claude-fable-5-2", "claude-haiku-5-5"].iter().enumerate() {
         let (x, y) = find(&rows, id);
         assert_eq!(act_models(&picker, 120, 30, click(x, y)), Action::ModalPick(i), "{id}");
     }

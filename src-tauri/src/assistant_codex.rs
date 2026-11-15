@@ -29,6 +29,8 @@ pub struct OpenAiProvider {
     prefix: Vec<OsString>,
     workspace: PathBuf,
     model: String,
+    /// The reasoning effort asked for (`/effort`); `None` passes none, so the command line is the one before efforts existed.
+    effort: Option<String>,
 }
 
 impl OpenAiProvider {
@@ -38,12 +40,12 @@ impl OpenAiProvider {
     /// `detect` over an explicit host (the live tests pass the real environment; unit tests' `Host::current()` is empty).
     pub(crate) fn detect_with(host: &crate::assistant::availability::Host) -> Self {
         let program = crate::assistant::availability::locate("codex", host).unwrap_or_else(|| PathBuf::from("codex"));
-        Self { program, prefix: vec![], workspace: provider_workspace("codex"), model: DEFAULT_MODEL.into() }
+        Self { program, prefix: vec![], workspace: provider_workspace("codex"), model: DEFAULT_MODEL.into(), effort: None }
     }
 
     #[cfg(test)]
     fn with(program: &str, prefix: &[&std::path::Path], workspace: &std::path::Path, model: &str) -> Self {
-        Self { program: program.into(), prefix: prefix.iter().map(|p| p.as_os_str().to_owned()).collect(), workspace: workspace.to_path_buf(), model: model.into() }
+        Self { program: program.into(), prefix: prefix.iter().map(|p| p.as_os_str().to_owned()).collect(), workspace: workspace.to_path_buf(), model: model.into(), effort: None }
     }
 }
 
@@ -91,9 +93,11 @@ pub fn parse_stream(bytes: &[u8], model: &str) -> Result<ProviderReply, Assistan
     }
     if !any { return Err(AssistantError::new("unsupported", "Codex no devolvió eventos que se puedan verificar, así que no se aceptó la respuesta")); }
     if let Some(raw) = failed { return Err(provider_error(&raw)); }
-    if errored { return Err(AssistantError::new("provider", "Codex informó un error")); }
-    if !completed { return Err(AssistantError::new("provider", "Codex terminó sin completar el turno")); }
+    if !completed { return Err(AssistantError::new("provider", if errored { "Codex informó un error" } else { "Codex terminó sin completar el turno" })); }
     let response = answer.unwrap_or_default().trim().to_owned();
+    // Codex reports warnings (the user's global instructions over `project_doc_max_bytes`, say) as an `error` item before the turn. A turn
+    // that completed with an answer is not a failed turn; an error item with no answer is still the error, never an empty reply.
+    if errored && response.is_empty() { return Err(AssistantError::new("provider", "Codex informó un error")); }
     if response.is_empty() { return Err(AssistantError::new("invalid_response", "Codex terminó sin dar una respuesta")); }
     Ok(ProviderReply { response, model: model.to_owned() })
 }
@@ -104,7 +108,17 @@ impl Provider for OpenAiProvider {
 
     fn with_model(&self, model: &str) -> Option<Arc<dyn Provider>> {
         if !valid_model(model) { return None; }
-        Some(Arc::new(Self { program: self.program.clone(), prefix: self.prefix.clone(), workspace: self.workspace.clone(), model: model.to_owned() }))
+        // The effort stays only while the new model accepts it: an unvalidated token never reaches the command line.
+        let effort = self.effort.as_deref().and_then(|e| crate::assistant::models::find_effort("openai", model, e)).map(str::to_owned);
+        Some(Arc::new(Self { program: self.program.clone(), prefix: self.prefix.clone(), workspace: self.workspace.clone(), model: model.to_owned(), effort }))
+    }
+
+    fn effort(&self) -> Option<String> { self.effort.clone() }
+
+    /// `None` when `effort` is not one of this model's (the table's spelling is what is kept and passed).
+    fn with_effort(&self, effort: &str) -> Option<Arc<dyn Provider>> {
+        let effort = crate::assistant::models::find_effort("openai", &self.model, effort)?;
+        Some(Arc::new(Self { program: self.program.clone(), prefix: self.prefix.clone(), workspace: self.workspace.clone(), model: self.model.clone(), effort: Some(effort.to_owned()) }))
     }
 
     /// Passive (T2): the CLI is found and `auth.json` exists. Nothing is spawned or written.
@@ -125,6 +139,8 @@ impl Provider for OpenAiProvider {
             .arg("--json");
         for feature in DISABLED_FEATURES { cmd.args(["--disable", feature]); }
         cmd.args(["-c", "web_search=disabled"]);
+        // A TOML string, so the value keeps its double quotes inside the one argument. `effort` was validated against the model's table.
+        if let Some(effort) = &self.effort { cmd.arg("-c").arg(format!("model_reasoning_effort=\"{effort}\"")); }
         if self.model != DEFAULT_MODEL { cmd.args(["-m", &self.model]); }
         cmd.arg("-").current_dir(&self.workspace);
         for var in SCRUBBED_ENV { cmd.env_remove(var); }

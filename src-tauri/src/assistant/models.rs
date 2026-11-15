@@ -2,8 +2,12 @@
 //! stored choice (`persistence::Memory::engine_models`), by the `/` hint row, by the model step of the `/model` picker and by the
 //! AETHER header.
 //!
-//! The table is STATIC: opening the picker never spawns a CLI (S9). It was refreshed on 2026-11-13 from the real catalogues
-//! (`agy models`, `codex debug models` with visibility "list", `claude --help`, DeepSeek's pricing page); to refresh it again run those
+//! Each model also records its reasoning efforts (lowest first) and the default one (T1; S3, S4). AGY has no such field: its effort is
+//! part of the model id, so its levels are derived from the `-low|-medium|-high|-xhigh` suffixes of its ids.
+//!
+//! The table is STATIC: opening the picker never spawns a CLI (S9). It was refreshed on 2026-11-14 (AGY re-verified, the rest updated) from
+//! the real catalogues (`agy models`, `codex debug models` with visibility "list", `claude --help`, the Anthropic models-overview and
+//! effort pages, DeepSeek's pricing and thinking_mode pages); to refresh it again run those
 //! commands and edit the arrays below (docs/aether-providers.md says how). `verified` says the name came from such a catalogue;
 //! `source` says which, with the date. A wrong name still fails that provider's turn with the provider's own fixed error, never silently.
 //! `auto` has no models: it resolves to an engine first.
@@ -22,17 +26,33 @@ pub struct Model {
     pub verified: bool,
     /// Where the name comes from, with the date it was read.
     pub source: &'static str,
+    /// The reasoning efforts the model accepts, lowest first. Empty for AGY, whose efforts are derived from its ids (see
+    /// `efforts_for`), and for a model without any.
+    pub efforts: &'static [&'static str],
+    /// The effort the provider uses when none is chosen; `None` when no effort is passed by default.
+    pub default_effort: Option<&'static str>,
 }
 
-const fn model(name: &'static str, display: &'static str, source: &'static str) -> Model { Model { name, display, verified: true, source } }
+const fn model(name: &'static str, display: &'static str, source: &'static str) -> Model { Model { name, display, verified: true, source, efforts: &[], default_effort: None } }
 
-const AGY_SRC: &str = "`agy models`, read 2026-11-13";
-const CODEX_SRC: &str = "`codex debug models` (Codex 0.167.0, visibility \"list\"), read 2026-11-13";
-const CLAUDE_SRC: &str = "`claude --help` (2.1.323): --model takes a full name; current family full names, read 2026-11-13";
+/// `m` with its efforts and the default one.
+const fn efforts(m: Model, efforts: &'static [&'static str], default: Option<&'static str>) -> Model { Model { efforts, default_effort: default, ..m } }
+
+const LOW_TO_MAX: &[&str] = &["low", "medium", "high", "xhigh", "max"];
+const LOW_TO_ULTRA: &[&str] = &["low", "medium", "high", "xhigh", "max", "ultra"];
+const NO_XHIGH: &[&str] = &["low", "medium", "high", "max"];
+const LOW_TO_HIGH: &[&str] = &["low", "medium", "high"];
+/// `none` is no thinking at all, what AETHER has always sent to DeepSeek.
+const DEEPSEEK_EFFORTS: &[&str] = &["none", "low", "high", "max"];
+
+const AGY_SRC: &str = "`agy models`, read 2026-11-13 (re-verified 2026-11-14: still exactly these 18)";
+const CODEX_SRC: &str = "`codex debug models` (Codex 0.169.0, visibility \"list\", supported_reasoning_levels), read 2026-11-14";
+const CLAUDE_SRC: &str = "`claude --help` (2.1.325): --model takes a full name, --effort low|medium|high|xhigh|max; Anthropic models-overview and effort pages, read 2026-11-14";
+const DEEPSEEK_SRC: &str = "https://api-docs.deepseek.com/quick_start/pricing and the thinking_mode page, read 2026-11-14; also assistant_deepseek::MODEL, the model every DeepSeek request has used so far";
 
 const DEEPSEEK: [Model; 2] = [
-    model("deepseek-flash", "DeepSeek V4.1 Flash", "https://api-docs.deepseek.com/quick_start/pricing, read 2026-11-13; also assistant_deepseek::MODEL, the model every DeepSeek request has used so far"),
-    model("deepseek-v4-pro", "DeepSeek V4 Pro", "https://api-docs.deepseek.com/quick_start/pricing, read 2026-11-13: DeepSeek-V4-Pro-0813, dearer than flash"),
+    efforts(model("deepseek-flash", "DeepSeek V4.1 Flash", DEEPSEEK_SRC), DEEPSEEK_EFFORTS, Some("none")),
+    efforts(model("deepseek-v4-pro", "DeepSeek V4 Pro", DEEPSEEK_SRC), DEEPSEEK_EFFORTS, Some("none")),
 ];
 const AGY: [Model; 18] = [
     model("gemini-3.8-flash-low", "Gemini 3.8 Flash (Low)", AGY_SRC),
@@ -54,27 +74,37 @@ const AGY: [Model; 18] = [
     model("claude-sonnet-5-5-high", "Claude Sonnet 5.5 (High)", AGY_SRC),
     model("gpt-oss-120b-medium", "GPT-OSS 120B (Medium)", AGY_SRC),
 ];
-const CLAUDE: [Model; 4] = [
-    model("claude-sonnet-5-5", "Claude Sonnet 5.5", CLAUDE_SRC),
-    model("claude-opus-5-5", "Claude Opus 5.5", CLAUDE_SRC),
-    model("claude-fable-5-1", "Claude Fable 5.1", CLAUDE_SRC),
-    model("claude-haiku-5-5", "Claude Haiku 5.5", CLAUDE_SRC),
+/// Claude's table leaves out the Mythos models on purpose: they are limited-availability, not something every account can select.
+const CLAUDE: [Model; 13] = [
+    efforts(model("claude-sonnet-5-5", "Claude Sonnet 5.5", CLAUDE_SRC), LOW_TO_MAX, Some("high")),
+    efforts(model("claude-opus-5-5", "Claude Opus 5.5", CLAUDE_SRC), LOW_TO_MAX, Some("medium")),
+    efforts(model("claude-fable-5-2", "Claude Fable 5.2", CLAUDE_SRC), LOW_TO_MAX, Some("high")),
+    efforts(model("claude-haiku-5-5", "Claude Haiku 5.5", CLAUDE_SRC), LOW_TO_MAX, Some("medium")),
+    efforts(model("claude-fable-5-1", "Claude Fable 5.1", CLAUDE_SRC), LOW_TO_MAX, Some("high")),
+    efforts(model("claude-fable-5", "Claude Fable 5", CLAUDE_SRC), LOW_TO_MAX, Some("high")),
+    efforts(model("claude-opus-5", "Claude Opus 5", CLAUDE_SRC), LOW_TO_MAX, Some("high")),
+    efforts(model("claude-sonnet-5", "Claude Sonnet 5", CLAUDE_SRC), LOW_TO_MAX, Some("high")),
+    efforts(model("claude-opus-4-8", "Claude Opus 4.8", CLAUDE_SRC), LOW_TO_MAX, Some("high")),
+    efforts(model("claude-opus-4-7", "Claude Opus 4.7", CLAUDE_SRC), LOW_TO_MAX, Some("high")),
+    efforts(model("claude-opus-4-6", "Claude Opus 4.6", CLAUDE_SRC), NO_XHIGH, Some("high")),
+    efforts(model("claude-sonnet-4-6", "Claude Sonnet 4.6", CLAUDE_SRC), NO_XHIGH, Some("high")),
+    efforts(model("claude-opus-4-5-20251101", "Claude Opus 4.5", CLAUDE_SRC), LOW_TO_HIGH, Some("high")),
 ];
 const OPENAI: [Model; 9] = [
-    model("default", "Predeterminado de Codex", "no `-m`: the model Codex itself picks (`codex exec --help` 0.167.0 has `-m, --model <MODEL>` as optional), read 2026-11-13"),
-    model("gpt-6.1-sol", "GPT-6.1-Sol", CODEX_SRC),
-    model("gpt-6-astra", "GPT-6-Astra", CODEX_SRC),
-    model("gpt-6.1-terra", "GPT-6.1 Terra", CODEX_SRC),
-    model("gpt-6-sol", "GPT-6-Sol", CODEX_SRC),
-    model("gpt-6-luna", "GPT-6-Luna", CODEX_SRC),
-    model("gpt-5.6-sol", "GPT-5.6-Sol", CODEX_SRC),
-    model("gpt-5.6-terra", "GPT-5.6-Terra", CODEX_SRC),
-    model("gpt-5.6-luna", "GPT-5.6-Luna", CODEX_SRC),
+    efforts(model("default", "Predeterminado de Codex", "no `-m`: the model Codex itself picks (`codex exec --help` has `-m, --model <MODEL>` as optional), read 2026-11-14; efforts: the levels every listed model has"), LOW_TO_MAX, None),
+    efforts(model("gpt-6.1-sol", "GPT-6.1-Sol", CODEX_SRC), LOW_TO_ULTRA, Some("low")),
+    efforts(model("gpt-6-astra", "GPT-6-Astra", CODEX_SRC), LOW_TO_ULTRA, Some("medium")),
+    efforts(model("gpt-6.1-terra", "GPT-6.1 Terra", CODEX_SRC), LOW_TO_ULTRA, Some("low")),
+    efforts(model("gpt-6-sol", "GPT-6-Sol", CODEX_SRC), LOW_TO_ULTRA, Some("medium")),
+    efforts(model("gpt-6-luna", "GPT-6-Luna", CODEX_SRC), LOW_TO_MAX, Some("medium")),
+    efforts(model("gpt-5.6-sol", "GPT-5.6-Sol", CODEX_SRC), LOW_TO_ULTRA, Some("low")),
+    efforts(model("gpt-5.6-terra", "GPT-5.6-Terra", CODEX_SRC), LOW_TO_ULTRA, Some("medium")),
+    efforts(model("gpt-5.6-luna", "GPT-5.6-Luna", CODEX_SRC), LOW_TO_MAX, Some("medium")),
 ];
 
 /// Names accepted besides the listed ones (typed, or read from a stored row) but never offered: Claude Code's `--model` aliases
 /// that T3 stored before the full names were listed.
-const ALIASES: [(&str, &str, &str); 3] = [("claude", "sonnet", "claude-sonnet-5-5"), ("claude", "opus", "claude-opus-5-5"), ("claude", "fable", "claude-fable-5-1")];
+const ALIASES: [(&str, &str, &str); 3] = [("claude", "sonnet", "claude-sonnet-5-5"), ("claude", "opus", "claude-opus-5-5"), ("claude", "fable", "claude-fable-5-2")];
 
 /// The models of `engine` as the picker lists them, the default first. Empty for `auto` and for anything unknown.
 pub fn models_for(engine: &str) -> &'static [Model] {
@@ -126,6 +156,57 @@ pub fn is_valid(engine: &str, model: &str) -> bool {
 /// The valid names of `engine` for a note: `a, b` (the listed ones; aliases still work but are not advertised).
 pub fn listing(engine: &str) -> String {
     names(engine).join(", ")
+}
+
+/// The listed model `model` of `engine`, an alias resolved first.
+fn lookup(engine: &str, model: &str) -> Option<&'static Model> {
+    let model = canonical(engine, model);
+    models_for(engine).iter().find(|m| m.name == model)
+}
+
+/// An AGY id split into its family and level, when it ends in `-low|-medium|-high|-xhigh`.
+fn agy_split(id: &str) -> Option<(&str, &'static str)> {
+    ["low", "medium", "high", "xhigh"].into_iter().find_map(|level| id.strip_suffix(level)?.strip_suffix('-').map(|family| (family, level)))
+}
+
+/// Whether the effort of `engine` is part of the model id (AGY) rather than a separate setting.
+pub fn effort_is_in_model(engine: &str) -> bool {
+    engine == "agy"
+}
+
+/// The efforts `model` accepts, lowest first. Empty for `auto`, unknown engines and models, and models without any.
+pub fn efforts_for(engine: &str, model: &str) -> Vec<&'static str> {
+    let Some(m) = lookup(engine, model) else { return Vec::new() };
+    if !effort_is_in_model(engine) {
+        return m.efforts.to_vec();
+    }
+    let Some((family, _)) = agy_split(m.name) else { return Vec::new() };
+    ["low", "medium", "high", "xhigh"].into_iter().filter(|level| AGY.iter().any(|o| agy_split(o.name) == Some((family, *level)))).collect()
+}
+
+/// The effort `model` uses when none is chosen (for AGY, the one its id carries).
+pub fn default_effort(engine: &str, model: &str) -> Option<&'static str> {
+    let m = lookup(engine, model)?;
+    if effort_is_in_model(engine) { agy_split(m.name).map(|(_, level)| level) } else { m.default_effort }
+}
+
+/// The table's own spelling of `typed` among the efforts of `model` (ASCII case-insensitive, no trimming).
+pub fn find_effort(engine: &str, model: &str, typed: &str) -> Option<&'static str> {
+    efforts_for(engine, model).into_iter().find(|e| e.eq_ignore_ascii_case(typed))
+}
+
+/// The model id to use for `model` at `effort`: for AGY the id of the same family ending in that effort, for every other engine the
+/// same model name (as spelled in the table or as the alias given) when it accepts the effort. `None` when it does not.
+pub fn with_effort(engine: &str, model: &str, effort: &str) -> Option<&'static str> {
+    let m = lookup(engine, model)?;
+    if !efforts_for(engine, model).contains(&effort) {
+        return None;
+    }
+    if effort_is_in_model(engine) {
+        let (family, _) = agy_split(m.name)?;
+        return AGY.iter().map(|o| o.name).find(|id| agy_split(id) == Some((family, effort)));
+    }
+    accepted(engine).find(|name| *name == model)
 }
 
 #[cfg(test)]

@@ -182,12 +182,12 @@ impl Halo {
 }
 
 /// A rounded panel at rest: subtle border, quiet bold title.
-pub(super) fn block(title: &'static str) -> Block<'static> {
+pub(super) fn block(title: &str) -> Block<'static> {
     panel(title, Halo::Idle)
 }
 
 /// A rounded panel: its border and its title wear the halo's colour (the title is always bold, padded by one cell).
-pub(super) fn panel(title: &'static str, halo: Halo) -> Block<'static> {
+pub(super) fn panel(title: &str, halo: Halo) -> Block<'static> {
     let title_color = if halo == Halo::Idle { NEUTRAL } else { halo.color() };
     Block::bordered()
         .border_type(BorderType::Rounded)
