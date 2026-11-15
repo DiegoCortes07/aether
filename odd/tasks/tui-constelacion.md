@@ -25,11 +25,11 @@ The HUD row.
  ✦ AETHER │ 6 sesiones · 3 trabajando   2 avisos                         ● en línea  v0.1.0
 ```
 
-- Left: the brand, then one sentence: how many sessions are on the radar and how many of them work («trabajando» counts `working` and `running-tool`). With no session the sentence is not drawn.
-- One amber pill, «N avisos» («1 aviso»), counts the sessions waiting for a permission or with an error. It is not drawn when the count is zero.
+- Left: the brand, then one sentence: how many sessions are on the radar and how many of them work («trabajando» counts `working` and `running-tool`; a sub-agent is part of its session and is not counted). With no session the sentence is not drawn, and with none at work it is the count alone.
+- One amber pill, «N avisos» («1 aviso»), counts what needs the user: a permission wait at any depth, and a session that ended in an error (a failed sub-agent is marked in the sky but is not an alert of its own). It is not drawn when the count is zero.
 - Right: `● en línea` (one emerald dot, quiet text) while the observer is connected and Engram is available or absent, then the version.
-- A service that is not well is named: the observer's chip (its signal and, when it says more, its word) and Engram's chip come back exactly as they are today, in place of «en línea», Engram's address next to its chip only when Engram is the one that fails. The stale-build warning stays as it is.
-- What does not fit gives way in this order: the version, the sentence, the «en línea» reading; the avisos pill and a failing service's chip stay.
+- A service that is not well is named right after the brand, before the sentence: the observer's chip (its signal and, when it says more, its word) and Engram's chip with its address come back exactly as they were, in place of «en línea». An observer of another build is named too, with the stale-build warning as it was.
+- What does not fit gives way in this order: the version, Engram's address, the sentence, the «en línea» reading; the avisos pill and a named service stay.
 
 ### S3 — "me gusta la idea 1" («Constelación — el radar es el cielo»), "dale, me gusta tu version de la constenlacion V2"
 
@@ -94,8 +94,8 @@ The two-cell emoji leave the screen: Gentle Shell is `❀`, DeepSeek `◈`, Open
 ## Tasks
 
 - [x] T1 — one-cell glyphs (S7). Route: inline. Commit: `9a57d76`. RED: 17 tests failed on the new glyphs before `theme.rs` changed; GREEN: `cargo test --lib tui::` 719 passed.
-- [x] T2 — quota panel: the bar is what remains, quiet when healthy, one line for the providers without a reading (S4). Route: inline. Commit: the one after `9a57d76` («feat(tui): fill the quota bars with what is left»). RED: the quota tests did not compile without `theme::CALM` and the row expectations failed; GREEN: 719 passed.
-- [ ] T3 — HUD: sentence, avisos pill, «en línea», chips only for a failing service (S2). Route: inline. Commit: —
+- [x] T2 — quota panel: the bar is what remains, quiet when healthy, one line for the providers without a reading (S4). Route: inline. Commit: `342e447`. RED: the quota tests did not compile without `theme::CALM` and the row expectations failed; GREEN: 719 passed.
+- [x] T3 — HUD: sentence, avisos pill, «en línea», chips only for a failing service (S2). Route: inline. Commit: the one after `342e447` («feat(tui): keep the telemetry bar quiet»). RED: the new bar tests did not compile against the old `Stats`; GREEN: 721 passed.
 - [ ] T4 — the sky radar: layout model, drawing over the night sky, scroll, mouse, bottom border (S1, S3). Route: inline. Commit: —
 - [ ] T5 — detail panel: mascot header, one state word, titled sections (S5). Route: inline. Commit: —
 - [ ] T6 — AETHER's panel: small planet header, quiet tool chips, slimmer danger block (S6). Route: inline. Commit: —

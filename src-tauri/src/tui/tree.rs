@@ -60,6 +60,18 @@ pub(super) fn is_active(state: &str) -> bool {
     state != "idle"
 }
 
+/// Whether a `session_rows` state is work in progress: `working` or `running-tool`.
+pub(super) fn is_working(state: &str) -> bool {
+    matches!(state, "working" | "running-tool")
+}
+
+/// Whether a radar row needs the user (tui-constelacion S1, S2): it waits for a permission, at any depth (nothing moves
+/// until it is answered), or it is a session that ended in an error. A failed sub-agent is its parent's business: the
+/// sky marks it, but it is not an alert of its own.
+pub(super) fn needs_user(row: &RadarRow) -> bool {
+    row.state == "waiting-permission" || (row.state == "error" && row.depth == 0)
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum TreeLine {
     Header { id: String, name: String, collapsed: bool, active: usize, resting: usize },

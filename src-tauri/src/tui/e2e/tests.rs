@@ -113,7 +113,8 @@ fn the_terminal_shows_a_live_observer_then_says_so_when_it_goes_away() {
         for (w, h) in [(120, 40), (80, 40)] {
             let text = draw(&session, &mut board, w, h);
             let rows: Vec<&str> = text.lines().collect();
-            assert!(rows[0].starts_with(" ✦ AETHER │  Observador  ● conectado"), "{text}");
+            // A live observer is not named: the bar counts the two sessions, flags the one with an error and reads «en línea».
+            assert!(rows[0].starts_with(" ✦ AETHER │ 2 sesiones   1 aviso ") && rows[0].contains("● en línea") && !rows[0].contains("Observador"), "{text}");
             // The quota panel (S23): Claude's two windows are batteries with what is left (42 % and 17 % used); Codex and
             // Antigravity have no reading and say so on one shared row. With the empty AETHER panel that is two «sin lectura» on screen.
             assert!(text.contains("Cuotas") && text.contains("✻ Claude") && text.contains("✦ AETHER") && !text.contains("Hilo"), "{text}");

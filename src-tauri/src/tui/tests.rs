@@ -285,9 +285,9 @@ fn the_hud_shows_the_observer_word_and_the_quota_panel_the_providers_without_rea
     terminal.draw(|f| render(f, &State::default(), Some(&model))).unwrap();
     let text = screen(&terminal);
     let rows: Vec<&str> = text.lines().collect();
-    assert!(rows[0].starts_with(" ✦ AETHER │  Observador  ● conectado"), "{text}");
+    assert!(rows[0].starts_with(" ✦ AETHER ") && rows[0].contains("● en línea") && !rows[0].contains("Observador"), "a connected observer is not named\n{text}");
     assert!(!rows[0].contains("Claude"), "the usage strip left the HUD\n{text}");
-    assert!(!rows[0].contains("activo") && !rows[0].contains("reposo"), "no counters without sessions\n{text}");
+    assert!(!rows[0].contains("sesi") && !rows[0].contains("aviso"), "no sentence without sessions\n{text}");
     assert!(rows[1].contains("Radar") && rows[1].contains("Cuotas"), "the HUD takes exactly one row\n{text}");
     // The quota panel: its own box on the right of the radar, Claude with its reason (S13, S23) and the providers with
     // nothing to add on one shared row (tui-constelacion S4).
@@ -344,7 +344,8 @@ fn an_idle_tick_redraws_only_when_the_hud_text_changed() {
     )
     .unwrap();
     assert_eq!(draws, 1 + 1, "only the tick whose text differs from the one on screen redraws");
-    assert!(screen(&terminal).lines().next().unwrap().starts_with(" ✦ AETHER │  Observador  ● conectado"));
+    let bar = screen(&terminal).lines().next().unwrap().to_owned();
+    assert!(bar.starts_with(" ✦ AETHER ") && bar.contains("● en línea") && !bar.contains("Observador"), "{bar}");
 }
 
 mod shutdown_tests {
@@ -1498,18 +1499,29 @@ mod visual {
         let buf = terminal.backend().buffer();
         let bar = Rect::new(0, 0, 140, 1);
         let row: String = (0..140).map(|x| buf[(x, 0)].symbol()).collect();
-        assert_eq!(words(&row), format!("✦ AETHER │ Observador ● conectado │ ● 5 activos ○ 1 en reposo v{}", env!("CARGO_PKG_VERSION")));
+        // tui-constelacion S2: the fleet is six sessions, three of them at work (Gentle Shell, Claude with a tool open,
+        // OpenCode) and two that need the user (Codex waits for a permission, Antigravity ended in an error). A connected
+        // observer is not named: the bar reads «en línea».
+        assert_eq!(words(&row), format!("✦ AETHER │ 6 sesiones · 3 trabajando 2 avisos ● en línea v{}", env!("CARGO_PKG_VERSION")));
         assert_fg(&cells(buf, bar, "✦ AETHER"), theme::LAVENDER, "brand");
-        let pill = cells(buf, bar, " ● conectado ");
-        assert!(pill.iter().all(|c| c.fg == theme::EMERALD && c.bg == theme::tint(theme::EMERALD)), "the pill is emerald on its own tint");
         assert_fg(&cells(buf, bar, "│"), theme::FAINT, "divider");
-        assert_fg(&cells(buf, bar, "● 5 activos"), theme::EMERALD, "active");
-        assert_fg(&cells(buf, bar, "○ 1 en reposo"), theme::MUTED, "resting");
+        assert_fg(&cells(buf, bar, "6 sesiones"), theme::NEUTRAL, "the sessions");
+        assert_fg(&cells(buf, bar, "· 3 trabajando"), theme::MUTED, "the ones at work");
+        let pill = cells(buf, bar, " 2 avisos ");
+        assert!(pill.iter().all(|c| c.fg == theme::AMBER && c.bg == theme::tint(theme::AMBER)), "what needs the user is amber on its own tint");
+        assert_fg(&cells(buf, bar, "●"), theme::EMERALD, "the one emerald dot");
+        assert_fg(&cells(buf, bar, "en línea"), theme::MUTED, "the reading is quiet");
         // The version ends at the right edge, one cell in.
         assert_eq!(row.trim_end().chars().count(), 139, "{row:?}");
-        let label = cells(buf, bar, " Observador ");
-        assert!(label.iter().all(|c| c.fg == theme::NEUTRAL && c.bg == theme::PILL_BG), "the chip names what it reads on the neutral pill colour");
-        assert!(buf.content()[..140].iter().all(|c| [theme::SURFACE, theme::PILL_BG, theme::tint(theme::EMERALD)].contains(&c.bg)), "one bar");
+        assert!(buf.content()[..140].iter().all(|c| [theme::SURFACE, theme::tint(theme::AMBER)].contains(&c.bg)), "one bar, and the pill is all that is tinted");
+        // A folded project still counts what it hides.
+        let mut folded = board_of(fleet());
+        let ids = folded.ids.clone();
+        for id in ids.iter().filter(|id| tree::is_header_id(id)) {
+            folded.collapsed.insert(id.clone());
+        }
+        folded.rebuild(NOW);
+        assert_eq!(folded.content().unwrap().stats, hud::Stats { sessions: 6, working: 3, alerts: 2 });
     }
 
     #[test]

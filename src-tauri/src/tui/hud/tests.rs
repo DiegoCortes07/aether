@@ -121,17 +121,74 @@ fn only_the_known_connected_word_is_live_and_an_unknown_word_is_never_painted_as
     assert_eq!(Signal::None.reading(), ("○ sin señal", theme::NEUTRAL));
 }
 
+const VERSION: &str = concat!("v", env!("CARGO_PKG_VERSION"));
+
+fn well() -> HudModel {
+    hud_model(WORD, &[], None, NOW)
+}
+
+/// Six sessions, three of them working, two that need the user.
+fn fleet() -> Stats {
+    Stats { sessions: 6, working: 3, alerts: 2 }
+}
+
+/// The row with every run of spaces as one.
+fn words(line: &Line) -> String {
+    text(line).split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+const ACCENTS: [Color; 4] = [theme::EMERALD, theme::AMBER, theme::RUBY, theme::CYAN];
+
 #[test]
-fn the_observer_is_a_status_chip_and_its_own_word_follows_only_when_it_says_more() {
-    // Connected: the chip says it all, so «Observador conectado» is not written a second time beside it.
-    let live = bar(Some(&hud_model(WORD, &[], None, NOW)), Stats::default(), None, 200);
-    assert_eq!(text(&live).trim_end().strip_suffix(concat!("v", env!("CARGO_PKG_VERSION"))).unwrap().trim_end(), " ✦ AETHER │  Observador  ● conectado");
-    let [label, reading] = [2, 3].map(|at| &live.spans[at]);
-    assert_eq!((label.content.as_ref(), label.style), (" Observador ", Style::new().fg(theme::NEUTRAL).bg(theme::PILL_BG)));
-    assert_eq!((reading.content.as_ref(), reading.style), (" ● conectado ", Style::new().fg(theme::EMERALD).bg(theme::tint(theme::EMERALD)).add_modifier(Modifier::BOLD)));
+fn a_bar_with_nothing_wrong_is_the_brand_one_sentence_and_en_linea() {
+    // tui-constelacion S2: seven pieces of state became one sentence and one reading.
+    let line = bar(Some(&well()), Stats { sessions: 6, working: 3, alerts: 0 }, Some("available"), 120);
+    assert_eq!(words(&line), format!("✦ AETHER │ 6 sesiones · 3 trabajando ● en línea {VERSION}"));
+    assert_eq!(line.width(), 120, "the reading and the version end at the right edge");
+    assert!(text(&line).ends_with(&format!("● en línea  {VERSION} ")), "{:?}", text(&line));
+    // No service is named while it is well, and nothing is a chip or a pill.
+    assert!(!text(&line).contains("Observador") && !text(&line).contains("Engram") && !text(&line).contains("7437"), "{:?}", text(&line));
+    assert!(line.spans.iter().all(|s| s.style.bg.is_none()), "{line:?}");
+    // The only accent on the row is the emerald dot.
+    let accents: Vec<&str> = line.spans.iter().filter(|s| s.style.fg.is_some_and(|fg| ACCENTS.contains(&fg))).map(|s| s.content.as_ref()).collect();
+    assert_eq!(accents, ["●"]);
+    assert_eq!(line.spans.iter().find(|s| s.content == "●").unwrap().style.fg, Some(theme::EMERALD));
+    let style = |part: &str| line.spans.iter().find(|s| s.content.contains(part)).unwrap_or_else(|| panic!("{part}")).style.fg;
+    assert_eq!([style("6 sesiones"), style("trabajando"), style("en línea"), style(VERSION)], [Some(theme::NEUTRAL), Some(theme::MUTED), Some(theme::MUTED), Some(theme::MUTED)]);
+    // Without a chat there is no Engram reading: the observer alone decides.
+    assert!(text(&bar(Some(&well()), Stats::default(), None, 120)).contains("● en línea"));
+}
+
+#[test]
+fn the_sentence_counts_the_sessions_and_the_ones_that_work() {
+    let sentence = |stats: Stats| words(&bar(Some(&well()), stats, None, 200));
+    assert_eq!(sentence(Stats { sessions: 1, working: 1, alerts: 0 }), format!("✦ AETHER │ 1 sesión · 1 trabajando ● en línea {VERSION}"));
+    // Nothing works: the count alone, no «0 trabajando».
+    assert_eq!(sentence(Stats { sessions: 4, working: 0, alerts: 0 }), format!("✦ AETHER │ 4 sesiones ● en línea {VERSION}"));
+    // No session on the radar: no sentence and no divider waiting for one.
+    assert_eq!(sentence(Stats::default()), format!("✦ AETHER ● en línea {VERSION}"));
+}
+
+#[test]
+fn what_needs_the_user_is_one_amber_pill_and_it_is_absent_at_zero() {
+    let line = bar(Some(&well()), fleet(), None, 200);
+    assert_eq!(words(&line), format!("✦ AETHER │ 6 sesiones · 3 trabajando 2 avisos ● en línea {VERSION}"));
+    let pill = line.spans.iter().find(|s| s.content.contains("avisos")).unwrap();
+    assert_eq!((pill.content.as_ref(), pill.style), (" 2 avisos ", theme::pill("x", theme::AMBER).style));
+    let one = bar(Some(&well()), Stats { sessions: 2, working: 0, alerts: 1 }, None, 200);
+    assert!(text(&one).contains("2 sesiones   1 aviso "), "{:?}", text(&one));
+    assert!(!text(&bar(Some(&well()), Stats { sessions: 2, working: 1, alerts: 0 }, None, 200)).contains("aviso"));
+    // The pill is the only thing on the row with a background, and the only amber.
+    let tinted: Vec<&str> = line.spans.iter().filter(|s| s.style.bg.is_some()).map(|s| s.content.as_ref()).collect();
+    assert_eq!(tinted, [" 2 avisos "]);
+}
+
+#[test]
+fn an_observer_that_is_not_well_is_named_with_its_chip_in_place_of_en_linea() {
+    // Its chip and its word are the ones the bar always had; they only stay out of the way while it is connected.
     for (word, chip) in [("Observador ocupado", "◐ ocupado"), ("Conectando…", "◌ conectando")] {
         let line = text(&bar(Some(&hud_model(word, &[], None, NOW)), Stats::default(), None, 200));
-        assert!(line.starts_with(&format!(" ✦ AETHER │  Observador  {chip}  ")) && !line.contains(word), "{line:?}");
+        assert!(line.starts_with(&format!(" ✦ AETHER │  Observador  {chip}  ")) && !line.contains(word) && !line.contains("en línea"), "{line:?}");
     }
     // A detail, or a state the chip only classifies, is the observer's own word: always shown, never rewritten.
     for (word, chip) in [
@@ -142,15 +199,22 @@ fn the_observer_is_a_status_chip_and_its_own_word_follows_only_when_it_says_more
         ("Estado desconocido", "◇ estado"),
     ] {
         let line = text(&bar(Some(&hud_model(word, &[], None, NOW)), Stats::default(), None, 200));
-        assert!(line.starts_with(&format!(" ✦ AETHER │  Observador  {chip}  {word}")), "{line:?}");
+        assert!(line.starts_with(&format!(" ✦ AETHER │  Observador  {chip}  {word}")) && !line.contains("en línea"), "{line:?}");
     }
     let none = bar(None, Stats::default(), None, 200);
-    assert!(text(&none).starts_with(" ✦ AETHER │  Observador  ○ sin señal  sin lectura"), "{:?}", text(&none));
+    assert!(text(&none).starts_with(" ✦ AETHER │  Observador  ○ sin señal  sin lectura") && !text(&none).contains("en línea"), "{:?}", text(&none));
+    // The chip is the family's: a quiet label joined to its reading as a pill.
+    let lost = bar(Some(&hud_model("Conexión perdida", &[], None, NOW)), Stats::default(), None, 200);
+    let [label, reading] = [2, 3].map(|at| &lost.spans[at]);
+    assert_eq!((label.content.as_ref(), label.style), (" Observador ", Style::new().fg(theme::NEUTRAL).bg(theme::PILL_BG)));
+    assert_eq!((reading.content.as_ref(), reading.style), (" ✕ desconectado ", Style::new().fg(theme::RUBY).bg(theme::tint(theme::RUBY)).add_modifier(Modifier::BOLD)));
+    // The sessions follow the service that fails, so what is wrong is read first.
+    let with_fleet = words(&bar(Some(&hud_model("Conexión perdida", &[], None, NOW)), fleet(), None, 200));
+    assert_eq!(with_fleet, format!("✦ AETHER │ Observador ✕ desconectado Conexión perdida │ 6 sesiones · 3 trabajando 2 avisos {VERSION}"));
 }
 
 #[test]
-fn engram_is_a_second_chip_of_the_same_family_with_its_address_beside_it() {
-    let model = hud_model(WORD, &[], None, NOW);
+fn engram_is_named_with_its_chip_and_its_address_only_while_it_is_not_available() {
     let table = [
         ("available", "● disponible", theme::EMERALD),
         ("offline", "✕ sin conexión", theme::RUBY),
@@ -160,85 +224,76 @@ fn engram_is_a_second_chip_of_the_same_family_with_its_address_beside_it() {
     ];
     for (state, reading, accent) in table {
         assert_eq!(memory_reading(state), (reading, accent), "{state}");
-        let line = bar(Some(&model), Stats::default(), Some(state), 200);
-        assert!(text(&line).starts_with(&format!(" ✦ AETHER │  Observador  ● conectado  │  Engram  {reading}  127.0.0.1:7437")), "{:?}", text(&line));
+        let line = bar(Some(&well()), Stats::default(), Some(state), 200);
+        if state == "available" {
+            assert!(text(&line).contains("● en línea") && !text(&line).contains("Engram") && !text(&line).contains("7437"), "{:?}", text(&line));
+            continue;
+        }
+        // The observer is well and is not named; Engram is, with where it listens.
+        assert!(text(&line).starts_with(&format!(" ✦ AETHER │  Engram  {reading}  127.0.0.1:7437")), "{:?}", text(&line));
+        assert!(!text(&line).contains("Observador") && !text(&line).contains("en línea"), "{:?}", text(&line));
         let at = line.spans.iter().position(|s| s.content == " Engram ").expect("the label");
-        assert_eq!(line.spans[at].style, line.spans[2].style, "both labels look alike");
+        assert_eq!(line.spans[at].style, Style::new().fg(theme::NEUTRAL).bg(theme::PILL_BG));
         assert_eq!(line.spans[at + 1].style, Style::new().fg(accent).bg(theme::tint(accent)).add_modifier(Modifier::BOLD));
         assert_eq!(line.spans[at + 2].style.fg, Some(theme::MUTED), "the address is a quiet detail");
     }
-    // Without a chat there is no Engram reading, so no chip is invented.
-    assert!(!text(&bar(Some(&model), Stats::default(), None, 200)).contains("Engram"));
+    // Both fail: the observer first, then Engram.
+    let both = text(&bar(Some(&hud_model("Conexión perdida", &[], None, NOW)), Stats::default(), Some("offline"), 200));
+    assert!(both.starts_with(" ✦ AETHER │  Observador  ✕ desconectado  Conexión perdida │  Engram  ✕ sin conexión  127.0.0.1:7437"), "{both:?}");
 }
 
 #[test]
-fn what_does_not_fit_gives_way_in_order_version_address_counters_engram() {
-    let model = hud_model(WORD, &[], None, NOW);
-    let stats = Stats { active: 3, resting: 2 };
-    let version = concat!("v", env!("CARGO_PKG_VERSION"));
-    let at = |width: usize| text(&bar(Some(&model), stats, Some("available"), width));
-    let full = at(200).split("   ").next().unwrap().chars().count();
-    let has = |line: &str| [version, "127.0.0.1:7437", "3 activos", "Engram"].map(|part| line.contains(part));
-    assert_eq!(has(&at(full + 3 + version.len())), [true, true, true, true]);
-    assert_eq!(has(&at(full)), [false, true, true, true]);
-    assert_eq!(has(&at(full - 1)), [false, false, true, true]);
-    let no_address = full - " 127.0.0.1:7437".len();
-    assert_eq!(has(&at(no_address)), [false, false, true, true]);
-    assert_eq!(has(&at(no_address - 1)), [false, false, false, true]);
-    assert_eq!(has(&at(40)), [false, false, false, false]);
+fn what_does_not_fit_gives_way_in_order_version_sentence_en_linea_and_the_pill_stays() {
+    let at = |width: usize| text(&bar(Some(&well()), fleet(), Some("available"), width));
+    let has = |line: &str| [VERSION, "6 sesiones", "en línea", "2 avisos"].map(|part| line.contains(part));
+    // ` ✦ AETHER` 9, ` │ ` 3, the sentence 25, two spaces and the pill 12; then two spaces before the right part.
+    let left = 9 + 3 + 25 + 12;
+    let all = left + 2 + "● en línea".chars().count() + 2 + VERSION.len() + 1;
+    assert_eq!(has(&at(all)), [true, true, true, true]);
+    assert_eq!(has(&at(all - 1)), [false, true, true, true]);
+    let no_version = left + 2 + "● en línea ".chars().count();
+    assert_eq!(has(&at(no_version)), [false, true, true, true]);
+    assert_eq!(has(&at(no_version - 1)), [false, false, true, true]);
+    let no_sentence = 9 + 3 + 10 + 2 + "● en línea ".chars().count();
+    assert_eq!(has(&at(no_sentence)), [false, false, true, true]);
+    assert_eq!(has(&at(no_sentence - 1)), [false, false, false, true]);
+    assert_eq!(has(&at(0)), [false, false, false, true], "the pill is never dropped (the terminal cuts what does not fit)");
     for width in 0..220 {
-        let line = bar(Some(&model), stats, Some("available"), width);
-        assert!(text(&line).contains("● conectado"), "the observer's chip always stays: {width}");
-        assert!(width < 37 || line.width() <= width, "nothing optional overflows the row: {width}");
+        let line = bar(Some(&well()), fleet(), Some("available"), width);
+        assert!(width < 22 || line.width() <= width, "nothing optional overflows the row: {width}");
     }
 }
 
 #[test]
-fn the_counters_are_the_radars_and_are_absent_without_sessions() {
-    let model = hud_model(WORD, &[], None, NOW);
-    let none = text(&bar(Some(&model), Stats::default(), None, 200));
-    assert!(!none.contains("activo") && !none.contains("reposo"), "{none:?}");
-    let one = text(&bar(Some(&model), Stats { active: 1, resting: 0 }, None, 200));
-    assert!(one.contains("● 1 activo  ○ 0 en reposo"), "{one:?}");
-    let many = bar(Some(&model), Stats { active: 3, resting: 2 }, None, 200);
-    assert!(text(&many).contains("● 3 activos  ○ 2 en reposo"), "{:?}", text(&many));
-    let active = many.spans.iter().find(|s| s.content.contains("activos")).unwrap();
-    assert_eq!(active.style.fg, Some(theme::EMERALD));
-    // Nothing active: the counter is quiet, not emerald.
-    let idle = bar(Some(&model), Stats { active: 0, resting: 2 }, None, 200);
-    assert_eq!(idle.spans.iter().find(|s| s.content.contains("activos")).unwrap().style.fg, Some(theme::MUTED));
-}
-
-#[test]
-fn the_version_sits_at_the_right_edge_and_what_does_not_fit_goes_version_first_then_the_counters() {
-    let model = hud_model(WORD, &[], None, NOW);
-    let stats = Stats { active: 3, resting: 2 };
-    let version = concat!("v", env!("CARGO_PKG_VERSION"));
-    let full = bar(Some(&model), stats, None, 120);
-    assert_eq!(full.width(), 120, "the version is pushed to the right edge");
-    assert!(text(&full).ends_with(&format!("{version} ")), "{:?}", text(&full));
-    // The left part alone, with the counters: no room for the version beside it.
-    let left = text(&bar(Some(&model), stats, None, 200)).split("   ").next().unwrap().chars().count();
-    let tight = text(&bar(Some(&model), stats, None, left + 3));
-    assert!(tight.contains("3 activos") && !tight.contains(version), "{tight:?}");
-    // Narrower still: the counters go, the status stays.
-    let narrow = text(&bar(Some(&model), stats, None, 50));
-    assert!(narrow.contains("Observador  ● conectado") && !narrow.contains("activos"), "{narrow:?}");
-    // Any width is safe; the status itself is never dropped (the terminal cuts what does not fit).
-    for width in 0..160 {
-        assert!(text(&bar(Some(&model), stats, None, width)).contains("● conectado"), "{width}");
+fn a_failing_service_keeps_its_chip_while_the_version_the_address_and_the_sentence_give_way() {
+    let at = |width: usize| text(&bar(Some(&well()), fleet(), Some("offline"), width));
+    let has = |line: &str| [VERSION, "127.0.0.1:7437", "6 sesiones", "Engram", "2 avisos"].map(|part| line.contains(part));
+    // The brand 9, a divider 3, the chip 24 and its address 15, a divider 3, the sentence 25, two spaces and the pill 12.
+    let full = 9 + 3 + 24 + 15 + 3 + 25 + 12;
+    assert_eq!(has(&at(full + 2 + VERSION.len() + 1)), [true, true, true, true, true]);
+    assert_eq!(has(&at(full)), [false, true, true, true, true]);
+    assert_eq!(has(&at(full - 1)), [false, false, true, true, true]);
+    assert_eq!(has(&at(full - 15)), [false, false, true, true, true]);
+    assert_eq!(has(&at(full - 16)), [false, false, false, true, true]);
+    assert_eq!(has(&at(20)), [false, false, false, true, true]);
+    for width in 0..220 {
+        let line = bar(Some(&well()), fleet(), Some("offline"), width);
+        assert!(text(&line).contains("✕ sin conexión"), "the failing chip always stays: {width}");
+        assert!(width < 49 || line.width() <= width, "nothing optional overflows the row: {width}");
     }
 }
 
 #[test]
-fn a_stale_build_adds_its_restart_hint_in_bold_amber_after_the_word() {
+fn a_stale_build_names_the_observer_and_adds_its_restart_hint_in_bold_amber() {
     let stale = hud_model(WORD, &[], None, NOW).with_build(Some(&facts(Some("old"))), "own");
     let line = bar(Some(&stale), Stats::default(), None, 200);
     let hint = line.spans.iter().find(|s| s.content.contains(STALE_BUILD)).expect("the hint");
     assert_eq!(hint.style, Style::new().fg(theme::AMBER).add_modifier(Modifier::BOLD));
-    assert!(text(&line).contains(&format!("● conectado  │ ⚠ {STALE_BUILD}")), "{:?}", text(&line));
+    assert!(text(&line).starts_with(&format!(" ✦ AETHER │  Observador  ● conectado  │ ⚠ {STALE_BUILD}")), "{:?}", text(&line));
+    assert!(!text(&line).contains("en línea"), "an observer of another build is not «en línea»");
     let same = hud_model(WORD, &[], None, NOW).with_build(Some(&facts(Some("own"))), "own");
-    assert!(!text(&bar(Some(&same), Stats::default(), None, 200)).contains('⚠'));
+    let line = text(&bar(Some(&same), Stats::default(), None, 200));
+    assert!(!line.contains('⚠') && line.contains("● en línea"), "{line:?}");
 }
 
 // ---------- T20f (S27): what is left in DeepSeek is part of the model the tick compares ----------

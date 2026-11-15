@@ -459,7 +459,8 @@ fn idle_memory_health_completion_and_expiry_invalidate_panel_once() {
     assert!(panel.poll(), "health completion must invalidate an otherwise idle panel");
     let (terminal, _) = drawn(200, 60, &panel);
     let frame: String = terminal.backend().buffer().content.iter().map(|cell| cell.symbol()).collect();
-    assert!(frame.contains("disponible"));
+    // An available Engram is no longer named on the bar (tui-constelacion S2): its chip goes away.
+    assert!(!frame.contains("comprobando") && !frame.contains("Engram"));
     assert!(!panel.poll());
     fake.available.store(false, Ordering::SeqCst);
     aether.expire_memory_status();

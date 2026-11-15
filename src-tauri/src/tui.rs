@@ -249,6 +249,8 @@ struct Content {
     /// Where the user is inside the detail panel: the open window, its cursor and its scroll. Kept while a project
     /// header is selected (the window is suspended, not closed), although nothing of it is drawn then.
     nav: detail::Nav,
+    /// What the telemetry bar says about the radar: every listed row counts, a folded project included.
+    stats: hud::Stats,
 }
 
 impl Content {
@@ -267,6 +269,7 @@ impl Content {
             && self.detail == other.detail
             && self.session == other.session
             && self.nav == other.nav
+            && self.stats == other.stats
             && identity(self) == identity(other)
     }
 }
@@ -412,7 +415,14 @@ impl Board {
             }
             self.nav.reconcile(model);
         }
-        let content = Content { header: radar.header(), radar: tree.iter().map(tree::TreeLine::line).collect(), selected: self.selection.index(), detail, session, nav: self.nav.clone(), tree };
+        // A sub-agent is part of its session: the bar counts sessions, and what needs the user wherever it is.
+        let sessions = || radar.rows.iter().filter(|r| r.depth == 0);
+        let stats = hud::Stats {
+            sessions: sessions().count(),
+            working: sessions().filter(|r| tree::is_working(r.state)).count(),
+            alerts: radar.rows.iter().filter(|r| tree::needs_user(r)).count(),
+        };
+        let content = Content { header: radar.header(), radar: tree.iter().map(tree::TreeLine::line).collect(), selected: self.selection.index(), detail, session, nav: self.nav.clone(), stats, tree };
         self.bucket = now / AGE_BUCKET_MS;
         let changed = !self.content.as_ref().is_some_and(|old| old.same_screen(&content));
         self.content = Some(content);
@@ -768,7 +778,7 @@ fn render_board_chat(frame: &mut Frame, state: &State, hud: Option<&HudModel>, c
             let content = content.unwrap_or(&empty);
             // The telemetry bar: a stale observer (another build) adds its restart hint in amber, so it is noticed.
             // Engram's chip is the chat's cached reading: no chat, no chip.
-            let bar = hud::bar(hud, stats(content), panel.map(Panel::memory_state), usize::from(p.hud.width));
+            let bar = hud::bar(hud, content.stats, panel.map(Panel::memory_state), usize::from(p.hud.width));
             frame.render_widget(Paragraph::new(bar).style(Style::new().fg(theme::TEXT).bg(theme::SURFACE)), p.hud);
             // Without an observer connection every provider reads «sin lectura» (S13), never an invented bar.
             let no_quota;
@@ -858,17 +868,6 @@ fn detail_size(area: Rect, chat: bool) -> (usize, usize) {
         }
         Screen::TooSmall(_) => (0, 0),
     }
-}
-
-/// The radar counters of the telemetry bar: the sum of the project headers (a folded project counts what it hides).
-fn stats(content: &Content) -> hud::Stats {
-    content.tree.iter().fold(hud::Stats::default(), |mut total, line| {
-        if let tree::TreeLine::Header { active, resting, .. } = line {
-            total.active += active;
-            total.resting += resting;
-        }
-        total
-    })
 }
 
 /// The area between the HUD and the input row, where the provider modal is centred (drawn and hit-tested alike).
