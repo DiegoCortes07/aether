@@ -3,17 +3,21 @@
 //!
 //! The semantics are the desktop's `usageRow` (`ui/app.js:1278-1305`) over the quota agents Claude, Codex and Antigravity
 //! (`QUOTA_AGENTS`, `ui/app.js:13`; OpenCode and DeepSeek are not quota agents):
-//! - the bar fills with what is USED, clamped to 0–100 (`:1280-1286`), and the text says what is left, `100 − round(used)`
-//!   (`:1287`, `:1295` «N% restante»);
-//! - a window whose reset time has passed reads «reiniciado» with an empty bar (`:1279-1280`, `:1295`);
+//! - the used share is clamped to 0–100 (`:1280-1286`) and the text says what is left, `100 − round(used)` (`:1287`,
+//!   `:1295` «N% restante»). The bar fills with that same share, what is LEFT (tui-constelacion S4): the desktop's bar
+//!   fills with what is used, which here read as a full red bar beside «3% restante»;
+//! - a window whose reset time has passed reads «reiniciado» with a full bar: nothing of it is used (`:1279-1280`, `:1295`);
 //! - the reset countdown is `reinicia en <fmtIn>` while it lies in the future (`:1292`, `fmtIn` `:1176-1182`);
 //! - a provider without windows reads «sin lectura»; Claude adds why, in the desktop's words (`usageCards`, `:1427-1433`,
 //!   `claudeOauthHint`, `:1385-1401`). A window without a finite percent reads «sin lectura» too. Never a bar without a number (S13).
 //!
 //! The look is S26's. The bar is drawn with eighth blocks (`▏▎▍▌▋▊▉█`) over a track, so a 10-cell bar has 80 steps. Its
-//! hue follows what is LEFT: emerald above 30 %, amber from 30 % down to 10 %, ruby below 10 % (the desktop's 70/90 %
-//! used, except that exactly 10 % left is still amber), and it deepens towards the start of the bar. The percent is
-//! right-aligned in its column and the reset time sits flush with the panel's right edge.
+//! hue follows what is LEFT: quiet (`theme::CALM`, the percent in plain text) above 30 %, amber from 30 % down to 10 %,
+//! ruby below 10 % (the desktop's 70/90 % used, except that exactly 10 % left is still amber), and it deepens towards
+//! the start of the bar. The percent is right-aligned in its column and the reset time sits flush with the panel's
+//! right edge. Only a window that runs low takes a state colour (S1). The providers with no reading and nothing to
+//! add share one quiet row, their names at the left and «sin lectura» at the right edge; one that says why (Claude)
+//! keeps its own block.
 //!
 //! The model (`Quota`) is plain data, width independent and compared by the tick to decide whether to redraw; `Quota::lines`
 //! fits it to a panel. Every battery is exactly one row and all of them share one set of columns (`Columns`), so labels,
@@ -114,10 +118,10 @@ impl Balance {
         }
     }
 
-    /// Emerald for money left, ruby for none, amber for a reading that failed.
+    /// Plain text for money left (it is a number, not a state), ruby for none, amber for a reading that failed.
     fn style(&self) -> Style {
         let accent = match self {
-            Balance::Left(_) => theme::EMERALD,
+            Balance::Left(_) => theme::TEXT,
             Balance::Empty => theme::RUBY,
             Balance::Unreadable(_) => theme::AMBER,
         };
@@ -233,7 +237,11 @@ impl Quota {
     /// providers when they fit) when it fits `height`, otherwise one compact row per provider (three rows).
     pub(super) fn lines(&self, width: usize, height: usize) -> Vec<Line<'static>> {
         let columns = self.columns(width.saturating_sub(1));
-        let full: Vec<Vec<Line<'static>>> = self.entries.iter().map(|e| e.full(width, columns)).collect();
+        // The providers with nothing to say share the last row; the others keep their block, in the panel's order.
+        let (quiet, loud): (Vec<&Entry>, Vec<&Entry>) = self.entries.iter().partition(|e| e.body == Body::Missing { reason: None });
+        let mut quiet = (!quiet.is_empty()).then(|| quiet_row(&quiet.iter().map(|e| e.name).collect::<Vec<_>>(), width));
+        let mut full: Vec<Vec<Line<'static>>> = loud.iter().map(|e| e.full(width, columns)).collect();
+        full.extend(quiet.clone().map(|row| vec![row]));
         let rows: usize = full.iter().map(Vec::len).sum();
         let gaps = full.len().saturating_sub(1);
         if rows + gaps <= height || rows <= height {
@@ -247,18 +255,22 @@ impl Quota {
             }
             return out;
         }
-        // One row per provider. With DeepSeek listed there is one provider more than the band was sized for: a band too
-        // short for all of them then keeps the ones with a reading, and the «sin lectura» rows give way first, from the
-        // last one. Without DeepSeek the rows are exactly the three providers, as they always were.
-        let mut rows: Vec<&Entry> = self.entries.iter().collect();
+        // One row per provider, then the shared «sin lectura» row. With DeepSeek listed there is one row more than the
+        // band was sized for: a band too short for all of them then keeps the providers with a reading; the shared row
+        // gives way first, then a provider that only says why it has none, from the last one. Without DeepSeek every
+        // row is kept, as it always was.
+        let mut rows = loud;
         let listed_balance = rows.iter().any(|e| matches!(e.body, Body::Balance(_)));
+        if listed_balance && rows.len() + usize::from(quiet.is_some()) > height.max(1) {
+            quiet = None;
+        }
         while listed_balance && rows.len() > height.max(1) {
             match rows.iter().rposition(|e| matches!(e.body, Body::Missing { .. })) {
                 Some(at) => drop(rows.remove(at)),
                 None => break,
             }
         }
-        rows.into_iter().map(|e| e.compact(width)).collect()
+        rows.into_iter().map(|e| e.compact(width)).chain(quiet).collect()
     }
 }
 
@@ -353,14 +365,15 @@ impl Battery {
         }
     }
 
-    /// Eighths of a `cells`-wide bar that are filled (any use shows at least one); `None` when the window has no number
-    /// to draw a bar from.
+    /// Eighths of a `cells`-wide bar that are filled: the share that is left (anything left shows at least one, and a
+    /// window that has reset is full); `None` when the window has no number to draw a bar from.
     fn filled(&self, cells: usize) -> Option<usize> {
-        match &self.reading {
-            Reading::Used { used, .. } => Some(((usize::from(*used) * cells * 8 + 50) / 100).max(usize::from(*used > 0))),
-            Reading::Expired => Some(0),
-            Reading::Unreadable => None,
-        }
+        let left = match &self.reading {
+            Reading::Used { used, .. } => 100 - usize::from(*used),
+            Reading::Expired => 100,
+            Reading::Unreadable => return None,
+        };
+        Some(((left * cells * 8 + 50) / 100).max(usize::from(left > 0)))
     }
 
     /// This battery as one row of at most `width` cells, laid out in the panel's `columns`. Without a bar column the
@@ -546,18 +559,28 @@ impl Entry {
 }
 
 impl Level {
-    /// Emerald while more than 30 % is left, amber down to 10 %, ruby below.
+    /// The fill of a bar: quiet while more than 30 % is left, amber down to 10 %, ruby below.
     pub(super) fn color(self) -> Color {
         match self {
-            Level::Ok => theme::EMERALD,
+            Level::Ok => theme::CALM,
             Level::Mid => theme::AMBER,
             Level::High => theme::RUBY,
         }
     }
 }
 
+/// The percent beside a bar: plain bold text while the window is healthy (`theme::CALM` is not a colour for words),
+/// the bar's own hue once it runs low.
 fn level_style(level: Level) -> Style {
-    Style::new().fg(level.color()).add_modifier(Modifier::BOLD)
+    Style::new().fg(if level == Level::Ok { theme::TEXT } else { level.color() }).add_modifier(Modifier::BOLD)
+}
+
+/// The providers that have no reading and nothing to add, on one quiet row of `width` cells: their names, then
+/// «sin lectura» at the right edge. Too narrow for a gap between them, the reading follows the names and the row is cut.
+fn quiet_row(names: &[&str], width: usize) -> Line<'static> {
+    let names = names.join(" · ");
+    let gap = width.saturating_sub(cells(&names) + cells(SIN_LECTURA)).max(1);
+    clip_line(vec![Span::styled(names, Style::new().fg(theme::NEUTRAL)), Span::raw(" ".repeat(gap)), Span::styled(SIN_LECTURA, Style::new().fg(theme::MUTED))], width)
 }
 
 /// A bar of `cells` cells with `eighths` eighths filled, over the track: full blocks, then one partial block. The fill

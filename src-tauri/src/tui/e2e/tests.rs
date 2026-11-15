@@ -115,14 +115,14 @@ fn the_terminal_shows_a_live_observer_then_says_so_when_it_goes_away() {
             let rows: Vec<&str> = text.lines().collect();
             assert!(rows[0].starts_with(" ✦ AETHER │  Observador  ● conectado"), "{text}");
             // The quota panel (S23): Claude's two windows are batteries with what is left (42 % and 17 % used); Codex and
-            // Antigravity have no reading and say so. With the empty AETHER panel that is three «sin lectura» on screen.
+            // Antigravity have no reading and say so on one shared row. With the empty AETHER panel that is two «sin lectura» on screen.
             assert!(text.contains("Cuotas") && text.contains("✻ Claude") && text.contains("✦ AETHER") && !text.contains("Hilo"), "{text}");
             assert!(text.contains("5h") && text.contains("58%") && text.contains("Sem") && text.contains("83%"), "{text}");
             if w >= 100 {
                 assert!(text.contains("58% restante") && text.contains("83% restante"), "the wide panel has a row per window\n{text}");
             }
             assert!(text.contains('█'), "{text}");
-            assert_eq!(text.matches(SIN_LECTURA).count(), 3, "{text}");
+            assert_eq!(text.matches(SIN_LECTURA).count(), 2, "{text}");
             // Radar: projects newest-activity first, each with its sessions, the sub-agent under its parent, states from session_rows.
             for line in ["▼ alpha (1 activo · 1 en reposo)", "❯   ✻ claude · ○ en reposo", "  └─ ✻ subagente · ● trabaj", "▼ beta (1 activo)", "    ✻ claude · ✕ con error"] {
                 assert!(text.contains(line), "{line}\n{text}");

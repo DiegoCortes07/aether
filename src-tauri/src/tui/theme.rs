@@ -74,6 +74,9 @@ pub(super) const TRACK: Color = Color::Rgb(28, 33, 54);
 pub(super) const SHADOW: Color = Color::Rgb(3, 4, 9);
 /// Quiet but fully readable text: resting titles, labels, secondary text on a tinted row, the provider `auto` (no brand).
 pub(super) const NEUTRAL: Color = Color::Rgb(176, 184, 210);
+/// A fill that says nothing is wrong (tui-constelacion S1): the dim violet of the night sky's stars. For bars and
+/// marks only, never for words.
+pub(super) const CALM: Color = Color::Rgb(124, 106, 178);
 
 const GENTLE_SHELL: &str = "gentle-shell";
 

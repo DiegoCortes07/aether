@@ -64,9 +64,9 @@ The radar panel is a night sky (the same night and stars as AETHER's panel) and 
 
 ### S4 — quota panel («Cuotas»), from the approved board
 
-- The filled part of a bar is what remains, and the number beside it is the same percentage; the bottom border says «la barra es lo que queda» when the panel has a bar.
-- A healthy window is quiet (a dim violet bar, the number in the text colour); a low one is amber and a nearly spent one ruby, at the thresholds the panel already uses.
-- Providers without a reading share one quiet line instead of one line each.
+- The filled part of a bar is what remains, the same share the «N% restante» beside it names; a window that has reset is full.
+- A healthy window is quiet (a dim violet bar, the number in the text colour); a low one is amber and a nearly spent one ruby, at the thresholds the panel already uses. Money left in DeepSeek is plain text.
+- Providers without a reading and with nothing to add share one quiet line (their names, «sin lectura» at the right edge) instead of a block each; a provider that says why it has no reading (Claude) keeps its block.
 
 ### S5 — detail panel («Detalle»), from the approved board
 
@@ -93,8 +93,8 @@ The two-cell emoji leave the screen: Gentle Shell is `❀`, DeepSeek `◈`, Open
 
 ## Tasks
 
-- [ ] T1 — one-cell glyphs (S7). Route: inline. Commit: —
-- [ ] T2 — quota panel: the bar is what remains, quiet when healthy, one line for the providers without a reading (S4). Route: inline. Commit: —
+- [x] T1 — one-cell glyphs (S7). Route: inline. Commit: `9a57d76`. RED: 17 tests failed on the new glyphs before `theme.rs` changed; GREEN: `cargo test --lib tui::` 719 passed.
+- [x] T2 — quota panel: the bar is what remains, quiet when healthy, one line for the providers without a reading (S4). Route: inline. Commit: the one after `9a57d76` («feat(tui): fill the quota bars with what is left»). RED: the quota tests did not compile without `theme::CALM` and the row expectations failed; GREEN: 719 passed.
 - [ ] T3 — HUD: sentence, avisos pill, «en línea», chips only for a failing service (S2). Route: inline. Commit: —
 - [ ] T4 — the sky radar: layout model, drawing over the night sky, scroll, mouse, bottom border (S1, S3). Route: inline. Commit: —
 - [ ] T5 — detail panel: mascot header, one state word, titled sections (S5). Route: inline. Commit: —
@@ -111,4 +111,5 @@ Route evidence: every task is written inline. The tasks share `theme.rs`, `tui.r
 - L3 (2026-11-15, user, verbatim): "dale, me gusta tu version de la constenlacion V2. solo intenta no llenar todo con estados, hay una sobresaturacion de "● trabajando ⚙ herramienta ◆ permiso ✕ error ○ reposo ∗ subagente" al igual que en la parte de arriba " AETHER │ Observador ● conectado │ Engram ● disponible 127.0.0.1:7437 │ ● 3 activos ◆ 1 espera permiso ✕ 1 error ○ 1 en reposo " cambia el diseño con eso, intenta que se siga viendo bonito, pero no saturado."
 - L4 (2026-11-15): worktree `C:\Users\diego\Aether-tui` created with `git worktree add ../Aether-tui -b feat/tui-constelacion main`; its own CodeGraph index initialized. Receipt-driven development reads off for this clone (`gentle-ai review mode status`: decided by clone_local), so no native review is started.
 - L5 (2026-11-15): findings on the current screen that the specs answer, from the real preview at 140×44: only two of four projects fit in the radar (a 12×4 mascot per root session); the quota bar's length is what was used while its label says «% restante»; several bright borders at once; four nested rounded windows in the detail; the large planet leaves the chat header empty; two-cell emoji ignore the palette.
+- L7 (2026-11-15): S4 as built. The bottom-border note «la barra es lo que queda» of the board is not drawn: the row already reads «N% restante» beside a bar of that share, so the note would only add words. The brand colour of DeepSeek is not lifted (S7): it measures 4.5:1 on the canvas and the brand colours are the desktop's.
 - L6 (2026-11-15): keys of the prototype that are not taken: `h j k l` «saltar de estrella» and `Tab` «siguiente constelación». `j k` keep moving through the lines in order and `Tab` keeps folding, so every existing key and click rule holds; a spatial move can be asked for later.

@@ -65,7 +65,7 @@ fn wide_frame_shows_hud_four_titled_panels_and_sin_lectura_in_each() {
     for title in ["Detalle", "✦ AETHER"] {
         assert!(title_row(13).contains(title), "{}", title_row(13));
     }
-    assert_eq!(text.matches(SIN_LECTURA).count(), 7, "HUD, one per panel and one per provider of the quota panel\n{text}");
+    assert_eq!(text.matches(SIN_LECTURA).count(), 6, "HUD, one per panel, Claude's own and the row the other providers share\n{text}");
     let last = text.lines().last().unwrap();
     assert!(last.starts_with(" NORMAL ") && last.contains(" q  salir"), "{text}");
 }
@@ -289,12 +289,13 @@ fn the_hud_shows_the_observer_word_and_the_quota_panel_the_providers_without_rea
     assert!(!rows[0].contains("Claude"), "the usage strip left the HUD\n{text}");
     assert!(!rows[0].contains("activo") && !rows[0].contains("reposo"), "no counters without sessions\n{text}");
     assert!(rows[1].contains("Radar") && rows[1].contains("Cuotas"), "the HUD takes exactly one row\n{text}");
-    // The quota panel: its own box on the right of the radar, one block per provider, Claude with its reason (S13, S23).
+    // The quota panel: its own box on the right of the radar, Claude with its reason (S13, S23) and the providers with
+    // nothing to add on one shared row (tui-constelacion S4).
     let panel = text.lines().skip(2).map(|l| l.chars().skip(82).collect::<String>()).collect::<Vec<_>>().join("\n");
-    for line in ["✻ Claude", "(Esperando la línea de estado)", "⬡ Codex", "✦ Antigravity"] {
+    for line in ["✻ Claude", "(Esperando la línea de estado)", "Codex · Antigravity"] {
         assert!(panel.contains(line), "{line}\n{text}");
     }
-    assert_eq!(panel.matches(SIN_LECTURA).count(), 3, "one per provider\n{text}");
+    assert_eq!(panel.matches(SIN_LECTURA).count(), 2, "Claude's and the shared row\n{text}");
 }
 
 #[test]
@@ -314,12 +315,12 @@ fn the_quota_panel_draws_batteries_that_never_wrap_in_a_narrow_box() {
     let row = |y: u16| (68..100).map(|x| buf[(x, y)].symbol()).collect::<String>();
     assert!(row(1).starts_with("╭ Cuotas") && row(1).ends_with("╮"), "{}", row(1));
     assert_eq!(row(2), "│✻ Claude                      │");
-    assert_eq!(row(3), "│ 5h  ████▋       58%  ↻ 2h 05m│");
-    assert_eq!(row(4), "│ Sem ██████████▌  5%  ↻ 3d 11h│");
+    assert_eq!(row(3), "│ 5h  ██████▍     58%  ↻ 2h 05m│");
+    assert_eq!(row(4), "│ Sem ▌            5%  ↻ 3d 11h│");
     assert!(!text.contains("reinicia en"), "no room for the words of the reset time in 30 cells\n{text}");
-    // The tip of each fill wears the hue of what is left: emerald for the healthy 5h, ruby for the 5 % of the week.
+    // The fill is what is left and its tip wears its hue: quiet for the healthy 5h, ruby for the 5 % of the week.
     let tip = |y: u16, glyph: &str| (68..100).map(|x| &buf[(x, y)]).find(|c| c.symbol() == glyph).unwrap();
-    assert_eq!((tip(3, "▋").fg, tip(3, "▋").bg), (theme::EMERALD, theme::TRACK));
+    assert_eq!((tip(3, "▍").fg, tip(3, "▍").bg), (theme::CALM, theme::TRACK));
     assert_eq!(tip(4, "▌").fg, theme::RUBY);
     // The bar is 11 cells of track in both rows, from the same column.
     for y in [3, 4] {
@@ -465,13 +466,13 @@ mod board_tests {
     fn without_data_every_panel_reads_sin_lectura() {
         let board = Board::default();
         let text = drawn_board(&board, 120, 30);
-        // Radar, detail and AETHER, plus the three providers of the quota panel.
+        // Radar, detail and AETHER, plus Claude's block and the shared row of the quota panel.
         let below_hud: String = text.lines().skip(1).collect::<Vec<_>>().join("\n");
-        assert_eq!(below_hud.matches(SIN_LECTURA).count(), 6, "{text}");
+        assert_eq!(below_hud.matches(SIN_LECTURA).count(), 5, "{text}");
         let mut empty = Board::default();
         empty.sync(Some(feed(vec![], 0, Coverage::Live)), NOW);
         let below_hud: String = drawn_board(&empty, 120, 30).lines().skip(1).collect::<Vec<_>>().join("\n");
-        assert_eq!(below_hud.matches(SIN_LECTURA).count(), 6);
+        assert_eq!(below_hud.matches(SIN_LECTURA).count(), 5);
     }
 
     #[test]
