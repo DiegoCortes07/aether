@@ -171,7 +171,7 @@ fn a_memory_tool_in_a_real_turn_cannot_break_the_prompt_or_trigger_actions() {
         r#"{"say":"Hallé un recuerdo."}"#,
     ], none());
     r.aether.set_memory_client(fake);
-    assert_eq!(r.aether.say("¿qué recuerdas?").unwrap().reply, "Hallé un recuerdo.");
+    assert_eq!(synthesis(&r.aether.say("¿qué recuerdas?").unwrap().reply), "Hallé un recuerdo.");
     let second = &r.prompts()[1];
     assert_eq!(second.matches("</tool_results>").count(), 1, "{second}");
     assert!(r.host.log.lock().unwrap().is_empty(), "memory text triggers no action");
@@ -233,7 +233,7 @@ fn every_engram_failure_is_unavailable_with_its_own_fixed_message_and_the_turn_g
         r#"{"say":"Engram no responde."}"#,
     ], none());
     r.aether.set_memory_client(fake);
-    assert_eq!(r.aether.say("¿recuerdas?").unwrap().reply, "Engram no responde.");
+    assert_eq!(synthesis(&r.aether.say("¿recuerdas?").unwrap().reply), "Engram no responde.");
     assert!(r.prompts()[1].contains("unavailable"));
 }
 

@@ -88,7 +88,7 @@ fn events_are_applied_in_arrival_order() {
     let events = [
         AetherEvent::State { state: "pensando" },
         say("miro el radar", false),
-        AetherEvent::Tool { tool: "list_sessions".into(), ok: true, summary: "x".into() },
+        AetherEvent::Tool { tool: "session_list".into(), ok: true, summary: "x".into() },
         AetherEvent::Tool { tool: "read_file".into(), ok: false, summary: "y".into() },
         AetherEvent::OutsideRead { count: 2 },
         say("listo", true),
@@ -100,7 +100,7 @@ fn events_are_applied_in_arrival_order() {
         log.entries().cloned().collect::<Vec<_>>(),
         [
             Entry::Aether { text: "miro el radar".into(), is_final: false },
-            Entry::Tool { tool: "list_sessions".into(), ok: true },
+            Entry::Tool { tool: "session_list".into(), ok: true },
             Entry::Tool { tool: "read_file".into(), ok: false },
             Entry::Aether { text: "listo".into(), is_final: true },
         ]
@@ -166,7 +166,7 @@ fn labels_are_coloured_and_text_wraps_inside_the_width() {
 fn intermediate_steps_are_dim_and_tools_are_one_compact_line() {
     let mut log = Log::default();
     log.apply(&say("pensando en voz alta", false));
-    log.apply(&AetherEvent::Tool { tool: "list_sessions".into(), ok: true, summary: "largo".into() });
+    log.apply(&AetherEvent::Tool { tool: "session_list".into(), ok: true, summary: "largo".into() });
     log.apply(&AetherEvent::Tool { tool: "read_file".into(), ok: false, summary: "largo".into() });
     let lines = rows(&log, 60, 10);
     // A step on the way is quiet: a lavender mark without the speaker label, its words muted.
@@ -175,9 +175,9 @@ fn intermediate_steps_are_dim_and_tools_are_one_compact_line() {
     assert_eq!(words.style.fg, Some(MUTED));
     // S26: a tool is a compact pill, then how it went. No duration exists in the event, so none is shown.
     let text: Vec<String> = plain(&lines).iter().map(|l| l.trim().to_owned()).collect();
-    assert_eq!(text[1..], ["⚙ list_sessions  · OK", "⚙ read_file  · ERROR"], "tools hug the entry before them");
+    assert_eq!(text[1..], ["⚙ session_list  · OK", "⚙ read_file  · ERROR"], "tools hug the entry before them");
     let pill = lines[1].spans.iter().find(|s| s.content.contains('⚙')).unwrap();
-    assert_eq!((pill.content.as_ref(), pill.style.fg, pill.style.bg), (" ⚙ list_sessions ", Some(theme::CYAN), Some(CHIP_BG)));
+    assert_eq!((pill.content.as_ref(), pill.style.fg, pill.style.bg), (" ⚙ session_list ", Some(theme::CYAN), Some(CHIP_BG)));
     let outcome = |row: usize, word: &str| lines[row].spans.iter().find(|s| s.content == word).unwrap().style;
     assert_eq!(outcome(1, "OK").fg, Some(theme::EMERALD));
     assert_eq!(outcome(2, "ERROR").fg, Some(theme::RUBY));
@@ -498,4 +498,57 @@ fn say_delta_streams_into_one_draft_and_finalizes_on_say() {
     assert!(log.apply(&AetherEvent::SayDelta { text: "parcial".into() }));
     assert!(log.apply(&AetherEvent::State { state: "parado" }));
     assert_eq!(log.entries().count(), 1, "cancelled draft is dropped on parado");
+}
+
+
+// Grounded final synthesis: terminal styling never becomes conversation data.
+pub(super) const PROSE_ACCENTS: [Color; 3] = [Color::Rgb(194, 177, 236), Color::Rgb(153, 203, 219), Color::Rgb(225, 189, 163)];
+fn accent_count(lines: &[Line]) -> usize {
+    lines.iter().flat_map(|l| &l.spans).filter(|s| s.style.fg.is_some_and(|c| PROSE_ACCENTS.contains(&c))).map(|s| s.content.chars().count()).sum()
+}
+
+#[test]
+fn long_final_prose_has_sparse_stable_letter_accents_without_changing_text() {
+    let text = format!("{}\n\n### Fuentes consultadas (este turno)\n- Engram: memory_observation / observation_481\n- Radar: session_scope", "El contexto permite explicar avances concretos mientras conserva evidencia verificable para responder con claridad. ".repeat(14));
+    for width in [100, 42] {
+        let styled = answer(&text, width);
+        assert!((1..=4).contains(&accent_count(&styled)), "a few letters, not whole words: {}", accent_count(&styled));
+        assert_eq!(styled, answer(&text, width), "redrawing does not sparkle randomly");
+        let original = markdown(&text, width - 2, Paper::CHAT);
+        let mut unmarked = styled.clone();
+        unmarked[0].spans[1] = Span::styled("  ", base());
+        assert_eq!(plain(&unmarked), plain(&original));
+        assert!(styled.iter().all(|l| l.width() <= width));
+        let footer = styled.iter().position(|l| plain(&[l.clone()])[0].contains("Fuentes consultadas")).unwrap();
+        assert_eq!(accent_count(&styled[footer..]), 0, "source identifiers stay literal");
+    }
+}
+
+#[test]
+fn decorative_accents_leave_shared_markdown_code_urls_unicode_and_approvals_alone() {
+    let sensitive = "Cafe\u{301} \u{1f469}\u{200d}\u{1f4bb} \u{754c} https://example.com/context/identifier observation_481 `literal`";
+    let text = format!("{}\n```text\n{}\n```", sensitive.repeat(8), sensitive);
+    assert_eq!(accent_count(&answer(&text, 44)), 0);
+    let prose = "contexto evidencia resultado concreto permite explicar claramente ".repeat(40);
+    assert_eq!(accent_count(&markdown(&prose, 80, Paper::flush(USER_BG))), 0, "detail views are not decorated");
+    assert_eq!(accent_count(&answer(&format!("Para esto necesito tu OK: {prose}"), 80)), 0);
+    assert_eq!(accent_count(&answer("Una respuesta breve.", 80)), 0);
+}
+
+#[test]
+fn completed_answer_after_tool_activity_has_a_clear_synthesis_boundary() {
+    let mut log = Log::default();
+    log.apply(&say("Voy a contrastar el contexto disponible.", false));
+    log.apply(&AetherEvent::Tool { tool: "memory_search".into(), ok: true, summary: String::new() });
+    log.apply(&AetherEvent::Tool { tool: "memory_observation".into(), ok: true, summary: String::new() });
+    log.apply(&say("## Resultado\n- Memoria contrastada.\n\n### Fuentes consultadas (este turno)\n- Engram: observation_481", true));
+    for width in [100, 42] {
+        let lines = rows(&log, width, 60);
+        let text = plain(&lines).join("\n");
+        assert!(text.contains("Respuesta"), "{text}");
+        assert!(text.contains("memory_search") && text.contains("memory_observation") && text.contains("Fuentes consultadas"));
+        let label = lines.iter().flat_map(|l| &l.spans).find(|s| s.content.contains("Respuesta")).unwrap();
+        assert!(label.style.add_modifier.contains(Modifier::BOLD));
+        assert!(lines.iter().all(|l| l.width() <= width));
+    }
 }
