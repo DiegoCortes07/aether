@@ -9,6 +9,13 @@ use crate::store::EventStore;
 use crate::terminal::protocol::{ExpectedOwner, ProgramInfo, SessionInfo, TermError};
 use std::collections::VecDeque;
 
+/// Existing tool-backed reply tests assert both their unchanged synthesis and the new source boundary.
+fn synthesis(reply: &str) -> &str {
+    let (text, sources) = reply.split_once("\n\n### Fuentes consultadas (este turno)\n")
+        .expect("tool-backed reply retains its authoritative source footer");
+    assert!(sources.starts_with("- Aether · World:"), "{sources}");
+    text
+}
 /// Answers with the next canned reply (the last one repeats) and remembers every prompt.
 struct Seq { replies: Mutex<VecDeque<String>>, prompts: Mutex<Vec<String>> }
 impl Provider for Seq {
@@ -607,7 +614,7 @@ fn large_unicode_tool_pages_fit_the_provider_prompt() {
     let r = rig(&[call, r#"{"say":"ok"}"#], none());
     let data = format!("{}\n{}\n", serde_json::json!({"type":"session","id":"child"}), serde_json::json!({"type":"message","id":"entry","message":{"role":"user","content":"😀".repeat(25000)}}));
     std::fs::write(r.folder.join("child.jsonl"), data).unwrap();
-    assert_eq!(r.aether.say("lee").unwrap().reply, "ok");
+    assert_eq!(synthesis(&r.aether.say("lee").unwrap().reply), "ok");
     let prompts = r.prompts();
     assert!(prompts.iter().all(|p| p.len() <= 64 * 1024));
     assert!(prompts[1].contains("prefix_hash"));
@@ -695,7 +702,7 @@ fn the_model_can_investigate_with_tools_and_sees_the_results_in_the_next_step() 
     ]);
     let _ = folder;
     let out = r.aether.say("¿qué dicen las notas?").unwrap();
-    assert_eq!(out.reply, "Las notas dicen FOUND_ME.");
+    assert_eq!(synthesis(&out.reply), "Las notas dicen FOUND_ME.");
     let p = r.prompts();
     assert_eq!(p.len(), 2);
     assert!(p[1].contains("[1.1] read_file ->") && p[1].contains("FOUND_ME in the notes"), "{}", p[1]);
@@ -2099,8 +2106,8 @@ fn agent_status_injected_text_stays_inside_tool_results() {
     let seeded = rig(&[call, r#"{"say":"ok"}"#], none());
     seed(&seeded.memory, evidence_row(Source::Claude, "session-a", None, 0, 10, INJECTION, Some(1), &[INJECTION]));
     let plain = rig(&[call, r#"{"say":"ok"}"#], none());
-    assert_eq!(seeded.aether.say("¿qué pasó?").unwrap().reply, "ok");
-    assert_eq!(plain.aether.say("¿qué pasó?").unwrap().reply, "ok");
+    assert_eq!(synthesis(&seeded.aether.say("¿qué pasó?").unwrap().reply), "ok");
+    assert_eq!(synthesis(&plain.aether.say("¿qué pasó?").unwrap().reply), "ok");
     let (seeded_prompts, plain_prompts) = (seeded.prompts(), plain.prompts());
     assert_eq!(seeded_prompts.len(), 2, "one tool step, then the answer");
     assert_eq!(plain_prompts.len(), 2);
@@ -2364,8 +2371,8 @@ fn verification_status_injected_excerpt_stays_inside_tool_results_and_triggers_n
     seed_receipt(&seeded.memory, receipt("session-a", "C:/work/app", "failed", INJECTION), 10);
     let plain = rig(&[call, r#"{"say":"ok"}"#], none());
     let audit_before: Vec<String> = seeded.memory.audit_list(50).into_iter().map(|a| a.id).collect();
-    assert_eq!(seeded.aether.say("¿qué pasó?").unwrap().reply, "ok");
-    assert_eq!(plain.aether.say("¿qué pasó?").unwrap().reply, "ok");
+    assert_eq!(synthesis(&seeded.aether.say("¿qué pasó?").unwrap().reply), "ok");
+    assert_eq!(synthesis(&plain.aether.say("¿qué pasó?").unwrap().reply), "ok");
     let (seeded_prompts, plain_prompts) = (seeded.prompts(), plain.prompts());
     assert_eq!(seeded_prompts.len(), 2, "one tool step, then the answer");
     assert!(!seeded_prompts[0].contains("stop_agent t-gs1"), "the first prompt knows nothing of the row");
@@ -2897,4 +2904,56 @@ fn rules_name_agent_tree_and_keep_agent_status_store_only() {
         assert!(RULES.contains(phrase), "{phrase}");
     }
     assert!(RULES.contains("agent_status y last_failure leen SOLO la evidencia derivada"));
+}
+
+#[test]
+fn independent_verify_greeting_and_rejected_guards() {
+    let r = rig(&[r#"{"say":"Hola."}"#], none());
+    assert_eq!(r.aether.say("hola").unwrap().reply, "Hola.");
+    let audit_before: Vec<_> = r.memory.audit_list(50).iter().map(|a|a.id.clone()).collect();
+    let before = std::fs::read(r.folder.join("notes.md")).unwrap();
+    let settings = serde_json::to_string(&r.memory.settings()).unwrap();
+    let calls = serde_json::json!({"say":"","calls":[
+        {"tool":"read_file","args":{"folder":r.folder,"path":".env"}},
+        {"tool":"stop_agent","args":{"target":"t-does-not-exist"}}
+    ]}).to_string();
+    *r.seq.replies.lock().unwrap() = [calls,r#"{"say":"No pude."}"#.to_owned()].into_iter().collect();
+    let reply = r.aether.say("inspecciona y detiene").unwrap().reply;
+    // The requested source footer is the only authorized answer difference.
+    assert_eq!(reply.split("\n\n### Fuentes consultadas (este turno)\n").next().unwrap(), "No pude.");
+    assert!(r.prompts().last().unwrap().contains("refused: La terminal elegida no existe"));
+    assert!(!r.prompts().last().unwrap().contains("FOUND_ME"));
+    assert!(r.host.log.lock().unwrap().is_empty());
+    assert!(r.host.tail_calls().is_empty());
+    let audit = r.memory.audit_list(50);
+    let new_rows: Vec<_> = audit.iter().filter(|a| !audit_before.contains(&a.id)).collect();
+    assert_eq!(new_rows.len(), 1);
+    assert_eq!(new_rows[0].execution_status, "refused");
+    assert!(!new_rows[0].approved_by_user);
+    assert!(audit_before.iter().all(|id| audit.iter().any(|a| &a.id == id)));
+    assert_eq!(std::fs::read(r.folder.join("notes.md")).unwrap(), before);
+    assert_eq!(serde_json::to_string(&r.memory.settings()).unwrap(), settings);
+    assert!(r.aether.pending.lock().unwrap().is_none());
+    println!("INDEPENDENT_RESULT greeting=Hola.;synthesis=No pude.;actions=0;audits=one-refused-unapproved;data=unchanged;settings=unchanged");
+}
+#[test]
+fn independent_verify_actual_tool_sources_and_reset() {
+    use self::memory_tests::{FakeMemory,page,row,ctx};
+    let fake = FakeMemory::new(Ok(page(vec![row(17,"prior decision","memory fixture")])),Ok(ctx("context fixture")));
+    let r = rig(&[],none());
+    r.aether.set_memory_client(fake.clone());
+    let calls=serde_json::json!({"say":"Reviso.","calls":[
+        {"tool":"memory_search","args":{"project":"proj-a","query":"decision"}},
+        {"tool":"memory_context","args":{"project":"proj-a"}},
+        {"tool":"read_file","args":{"folder":r.folder,"path":".env"}}
+    ]});
+    *r.seq.replies.lock().unwrap()=[calls.to_string(),r#"{"say":"Resultado completo."}"#.to_owned()].into_iter().collect();
+    let reply=r.aether.say("consulta fuentes").unwrap().reply;
+    for expected in ["Engram · memory_search · proyecto `proj-a` · IDs 17 · available", "memory_context · proyecto `proj-a` · available","read_file · unavailable: sin contenido consultado"] { assert!(reply.contains(expected),"{expected}: {reply}"); }
+    assert!(!reply.contains("FOUND_ME") && !reply.contains("memory fixture") && !reply.contains(&r.folder.to_string_lossy().to_string()));
+    assert_eq!(r.says().last(),Some(&reply));
+    assert_eq!(fake.calls(),vec!["search:proj-a:decision:5","context:proj-a"]);
+    assert!(r.host.log.lock().unwrap().is_empty());
+    *r.seq.replies.lock().unwrap()=[r#"{"say":"Hola."}"#.to_owned()].into_iter().collect();
+    assert_eq!(r.aether.say("hola").unwrap().reply,"Hola.");
 }

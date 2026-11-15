@@ -43,7 +43,7 @@ fn one_turn_combines_a_labelled_memory_with_the_current_project_state() {
     let fake = FakeMemory::new(Ok(page(vec![row(9, "Decisión de rama", "trabajamos en la rama vieja-x")])), Ok(ctx("c")));
     let r = rig_for("afv-real", fake.clone());
     script(&r, SEARCH, "Memoria y estado leídos.");
-    assert_eq!(r.aether.say("¿en qué rama estamos y qué decidimos?").unwrap().reply, "Memoria y estado leídos.");
+    assert_eq!(r.aether.say("¿en qué rama estamos y qué decidimos?").unwrap().reply.split("\n\n### Fuentes").next().unwrap(), "Memoria y estado leídos.");
     let prompts = r.prompts();
     assert_eq!(prompts.len(), 2, "one model call per step");
     let second = &prompts[1];
@@ -58,7 +58,7 @@ fn one_turn_combines_a_labelled_memory_with_the_current_project_state() {
     assert!(!results.contains("local:project\",\"kind\":\"memory"), "the card is not labelled as memory");
     assert!(second.contains("Un recuerdo no es un hecho observado"));
     // Delivered, and Engram was only read.
-    assert_eq!(r.says().last().map(String::as_str), Some("Memoria y estado leídos."));
+    assert_eq!(r.says().last().map(|s|s.split("\n\n### Fuentes").next().unwrap()), Some("Memoria y estado leídos."));
     assert_eq!(fake.calls(), vec!["search:proj-a:rama:5".to_string()], "only reads, exactly the requested one");
     assert!(r.host.log.lock().unwrap().is_empty(), "no action ran");
     assert!(tool_names(&r).contains(&"memory_search".to_string()), "the screen sees the memory tool (project_card is local evidence and emits no tool event)");
@@ -83,7 +83,7 @@ fn when_engram_is_down_the_turn_still_answers_with_the_card_and_an_unavailable_m
     let fake = FakeMemory::new(Err(MemFailure::Unavailable), Err(MemFailure::Unavailable));
     let r = rig_for("afv-real", fake);
     script(&r, SEARCH, "Solo el estado actual.");
-    assert_eq!(r.aether.say("¿rama?").unwrap().reply, "Solo el estado actual.");
+    assert_eq!(r.aether.say("¿rama?").unwrap().reply.split("\n\n### Fuentes").next().unwrap(), "Solo el estado actual.");
     let results = results_of(&r);
     assert!(results.contains(r#""origin":"engram:memory""#) && results.contains(r#""state":"unavailable""#), "{results}");
     assert!(!results.contains("\"rows\""), "an unavailable memory carries no rows");
@@ -110,7 +110,7 @@ fn live_turn_reads_real_engram_memory_next_to_the_project_card() {
     let live = r#"{"tool":"memory_search","args":{"project":"agent-radar","query":"aether"}}"#;
     let r = rig_for("afv-real", Arc::new(crate::engram::Engram::new()));
     script(&r, live, "Leído en vivo.");
-    assert_eq!(r.aether.say("¿qué recuerdas de aether?").unwrap().reply, "Leído en vivo.");
+    assert_eq!(r.aether.say("¿qué recuerdas de aether?").unwrap().reply.split("\n\n### Fuentes").next().unwrap(), "Leído en vivo.");
     let results = results_of(&r);
     let line = results.lines().find(|l| l.contains(r#""origin":"engram:memory""#)).unwrap_or_else(|| panic!("{results}"));
     let v: serde_json::Value = serde_json::from_str(line.trim().split_once(" -> ").map_or(line.trim(), |(_, j)| j)).unwrap_or_else(|e| panic!("{e}: {line}"));
@@ -118,4 +118,49 @@ fn live_turn_reads_real_engram_memory_next_to_the_project_card() {
     assert_eq!(v["project"], "agent-radar");
     assert!(!v["rows"].as_array().unwrap().is_empty(), "{v}");
     assert!(results.contains("branch afv-real"), "the card sits next to the memory");
+}
+
+#[test]
+fn final_sources_are_engine_observations_not_the_models_claims() {
+    let fake = FakeMemory::new(Ok(page(vec![row(9, "Rama", "recuerdo")])), Ok(ctx("c")));
+    let r = rig_for("actual", fake);
+    script(&r, SEARCH, "## Resultado\\nMemoria y estado separados.");
+    let reply = r.aether.say("Contrasta memoria y proyecto").unwrap().reply;
+    assert!(reply.starts_with("## Resultado\nMemoria y estado separados."));
+    assert!(reply.contains("### Fuentes consultadas (este turno)"), "{reply}");
+    assert!(reply.contains("memory_search · proyecto `proj-a` · IDs 9 · available"), "{reply}");
+    assert!(reply.contains("project_card · available: metadatos; no lectura del código"), "{reply}");
+    assert!(!reply.contains(&r.folder.to_string_lossy().to_string()), "no raw path in provenance");
+    let last = r.says().last().unwrap().clone();
+    assert_eq!(last, reply, "the authoritative final event matches the returned answer");
+    assert!(r.prompts()[0].contains("small, relevant Markdown headings"));
+    assert!(!r.prompts()[0].contains("no headings"));
+}
+
+#[test]
+fn unavailable_memory_is_not_reported_as_no_memories_and_sources_reset_next_turn() {
+    let fake = FakeMemory::new(Err(MemFailure::Unavailable), Err(MemFailure::Unavailable));
+    let r = rig_for("actual", fake);
+    script(&r, SEARCH, "Solo observaciones locales.");
+    let reply = r.aether.say("Contrasta").unwrap().reply;
+    assert!(reply.contains("memory_search · proyecto `proj-a` · unavailable"), "{reply}");
+    assert!(reply.contains("cobertura incompleta, no ausencia de recuerdos"), "{reply}");
+    *r.seq.replies.lock().unwrap() = [r#"{"say":"Hola."}"#.to_owned()].into_iter().collect();
+    assert_eq!(r.aether.say("hola").unwrap().reply, "Hola.", "no stale sources or noisy casual footer");
+}
+
+#[test]
+fn a_successful_file_read_differs_from_a_card_and_a_refused_read() {
+    let r = rig(&[], none());
+    let call = |path: &str| serde_json::json!({"tool":"read_file","args":{"folder":r.folder,"path":path}});
+    *r.seq.replies.lock().unwrap() = [
+        serde_json::json!({"say":"Voy a leer las notas.","calls":[call("notes.md"),call("missing.md")]}).to_string(),
+        r#"{"say":"Las notas dicen FOUND_ME."}"#.to_owned(),
+    ].into_iter().collect();
+    let reply = r.aether.say("Lee las notas").unwrap().reply;
+    assert!(reply.contains("read_file · available: contenido leído (acotado)"), "{reply}");
+    assert!(reply.contains("read_file · unavailable: sin contenido consultado"), "{reply}");
+    assert!(!reply.contains("project_card"));
+    assert!(r.events.lock().unwrap().iter().any(|e| matches!(e, AetherEvent::Say { text, is_final: false } if text == "Voy a leer las notas.")));
+    assert!(r.host.tail_calls().is_empty());
 }

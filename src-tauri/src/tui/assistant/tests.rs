@@ -272,7 +272,10 @@ fn aether_reads_what_an_agent_did_and_the_files_it_modified_from_the_digest() {
     f.create_db();
     seed_digest(&f.db(), "s1", "cargo test --lib tui", 0, &[], "src/tui/quota.rs");
     let chat = assemble(&f.db(), parts(), || f.providers(&[r#"{"say":"miro lo que hizo","calls":[{"tool":"agent_status","args":{}}]}"#, r#"{"say":"corrió los tests y tocó quota.rs"}"#])).ok().expect("builds");
-    assert_eq!(chat.backend.aether.say("¿qué hizo claude?").unwrap().reply, "corrió los tests y tocó quota.rs");
+    let reply = chat.backend.aether.say("¿qué hizo claude?").unwrap().reply;
+    let (body, sources) = reply.split_once("\n\n### Fuentes consultadas (este turno)\n").expect("shared engine evidence footer");
+    assert_eq!(body, "corrió los tests y tocó quota.rs");
+    assert!(sources.contains("agent_status · available: evidencia derivada local"));
     assert_eq!(tools(&chat), [("agent_status".to_owned(), true)]);
     let prompts = f.prompts.lock().unwrap();
     assert_eq!(prompts.len(), 2, "the question, then the tool's answer");
@@ -508,7 +511,10 @@ fn the_memory_tool_reaches_the_tui_through_the_shared_engine() {
     let found = crate::engram::Page { items: vec![crate::engram::Observation { id: 3, title: "Puerto".into(), kind: "decision".into(), project: "alpha".into(), topic_key: "k".into(), content: "usar 7437".into(), created_at: "2026-11-01".into() }], omitted: 0, malformed: 0 };
     let chat = assemble(&f.db(), parts(), || f.providers(&[r#"{"say":"","calls":[{"tool":"memory_search","args":{"project":"alpha","query":"puerto"}}]}"#, r#"{"say":"Recuerdo algo."}"#])).ok().expect("builds");
     chat.backend.aether.set_memory_client(Arc::new(FakeMemory(Ok(found))));
-    assert_eq!(chat.backend.aether.say("¿qué recuerdas?").unwrap().reply, "Recuerdo algo.");
+    let reply = chat.backend.aether.say("¿qué recuerdas?").unwrap().reply;
+    let (body, sources) = reply.split_once("\n\n### Fuentes consultadas (este turno)\n").expect("shared engine evidence footer");
+    assert_eq!(body, "Recuerdo algo.");
+    assert!(sources.contains("Engram · memory_search · proyecto `alpha` · IDs 3 · available"));
     assert_eq!(tools(&chat), [("memory_search".to_owned(), true)]);
     let answer = f.prompts.lock().unwrap()[1].clone();
     assert!(answer.contains("engram:memory") && answer.contains("usar 7437") && answer.contains("\"kind\":\"memory\""), "{answer}");
@@ -519,7 +525,10 @@ fn without_an_engram_client_the_tui_tool_is_unavailable_and_the_turn_continues()
     let f = fixture("memory-none");
     f.create_db();
     let chat = assemble(&f.db(), parts(), || f.providers(&[r#"{"say":"","calls":[{"tool":"memory_context","args":{"project":"alpha"}}]}"#, r#"{"say":"Sin memoria."}"#])).ok().expect("builds");
-    assert_eq!(chat.backend.aether.say("¿recuerdas?").unwrap().reply, "Sin memoria.");
+    let reply = chat.backend.aether.say("¿recuerdas?").unwrap().reply;
+    let (body, sources) = reply.split_once("\n\n### Fuentes consultadas (este turno)\n").expect("shared engine evidence footer");
+    assert_eq!(body, "Sin memoria.");
+    assert!(sources.contains("memory_context · proyecto `alpha` · unavailable"));
     assert_eq!(tools(&chat), [("memory_context".to_owned(), false)]);
     assert!(f.prompts.lock().unwrap()[1].contains("\"state\":\"unavailable\""));
 }
