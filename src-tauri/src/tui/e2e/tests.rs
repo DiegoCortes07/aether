@@ -124,8 +124,9 @@ fn the_terminal_shows_a_live_observer_then_says_so_when_it_goes_away() {
             }
             assert!(text.contains('█'), "{text}");
             assert_eq!(text.matches(SIN_LECTURA).count(), 2, "{text}");
-            // Radar: projects newest-activity first, each with its sessions, the sub-agent under its parent, states from session_rows.
-            for line in ["▼ alpha (1 activo · 1 en reposo)", "❯   ✻ claude · ○ en reposo", "  └─ ✻ subagente · ● trabaj", "▼ beta (1 activo)", "    ✻ claude · ✕ con error"] {
+            // Radar: the sky. Both projects by name; the selected star of alpha rests and lists its sub-agent under it; the
+            // star of beta ended in an error and says so on the line under it. States are still session_rows'.
+            for line in ["alpha", "❯ ✻ claude ", "∗ subagente", "beta", "  ✻ claude", "error · "] {
                 assert!(text.contains(line), "{line}\n{text}");
             }
             assert!(!text.contains("datos posiblemente incompletos"), "{text}");
@@ -153,7 +154,7 @@ fn the_terminal_shows_a_live_observer_then_says_so_when_it_goes_away() {
         board.act(&Action::Move(keys::Dir::Up), crate::collector::now_ms());
         board.act(&Action::Move(keys::Dir::Down), crate::collector::now_ms());
         let text = draw(&session, &mut board, 120, 40);
-        assert!(text.contains("❯   └─ ✻ subagente · ● trabaj"), "{text}");
+        assert!(text.contains("❯ ∗ subagente ") && text.contains("  ✻ claude <1 min"), "its constellation stays open and the star gives up the cursor\n{text}");
         assert!(text.contains("● trabajando · hace <1 min · ● vivo") && !text.contains("Las pruebas pasan"), "{text}");
         assert!(text.contains("sin mensajes del") && text.contains("agente todavía") && !text.contains("Hilo"), "{text}");
         board.act(&Action::Move(keys::Dir::Up), crate::collector::now_ms());
@@ -172,8 +173,8 @@ fn the_terminal_shows_a_live_observer_then_says_so_when_it_goes_away() {
             let rows: Vec<&str> = text.lines().collect();
             assert!(rows[0].starts_with(" ✦ AETHER │  Observador  ✕ desconectado  Conexión perdida"), "{text}");
             assert!(rows[2].contains("datos posiblemente incompletos"), "{text}");
-            // The stacked 80-column radar (9 inner rows beside the quota band) shows the first project only; beta is a scroll away.
-            let kept: &[&str] = if w >= 100 { &["✻ claude · ○ en reposo", "✻ claude · ✕ con error", "▼ beta (1 activo)"] } else { &["✻ claude · ○ en reposo", "▼ alpha (1 activo · 1 en reposo)"] };
+            // Both constellations fit the stacked 80-column radar too.
+            let kept: &[&str] = &["alpha", "❯ ✻ claude", "beta", "error · "];
             assert!(kept.iter().all(|line| text.contains(line)), "the last known rows stay\n{text}");
             assert!(text.contains("Cuotas") && text.contains("58%"), "the last quota stays\n{text}");
         }

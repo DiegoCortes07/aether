@@ -455,9 +455,11 @@ mod board_tests {
         let mut board = Board::default();
         assert!(board.sync(Some(feed(two_sessions(), 3, Coverage::Live)), NOW));
         let text = drawn_board(&board, 260, 30);
-        assert!(text.contains("▼ one (1 activo)") && text.contains("▼ two (1 activo)"), "{text}");
-        assert!(text.contains("❯   ✻ claude · ⚙ ejecutando herramienta"), "{text}");
-        assert!(text.contains("✻ claude · ● trabajando · 1 min"), "{text}");
+        // The sky: both projects by name, the selected star with the cursor and the other one without it. The tree text
+        // (`Content::radar`) is still the model the board compares; the screen no longer spells it out.
+        assert!(text.contains("  one ") && text.contains("  two "), "{text}");
+        assert!(text.contains("❯ ✻ claude ") && text.contains("  ✻ claude "), "{text}");
+        assert_eq!(lines_of(&board)[1], "  ✻ claude · ⚙ ejecutando herramienta · <1 min · 1 herramienta abierta");
         // The detail panel: the header of the selected session and its windows.
         assert!(text.contains("⚙ ejecutando herramienta · hace <1 min · ● vivo") && text.contains("⚙ Bash cargo test") && text.contains("1 abierta ahora"), "{text}");
         assert!(!text.contains("datos posiblemente incompletos"), "{text}");
@@ -501,7 +503,7 @@ mod board_tests {
         // 10 s later the ages are rebuilt from the cached events; only a changed text counts as a change.
         assert!(!board.sync(Some(quiet(3, Coverage::Live)), NOW + 10_000), "<1 min stays <1 min");
         assert!(board.sync(Some(quiet(3, Coverage::Live)), NOW + 60_000), "the radar row now reads 1 min");
-        assert!(drawn_board(&board, 260, 30).contains("✻ claude · ⚙ ejecutando herramienta · 1 min"));
+        assert!(drawn_board(&board, 260, 30).contains("⚙ ejecutando herramienta · hace 1 min"));
     }
 
     #[test]
@@ -602,7 +604,7 @@ mod board_tests {
             board.act(&Action::Move(keys::Dir::Down), NOW);
         }
         let text = drawn_board(&board, 260, 14);
-        let selected: Vec<&str> = text.lines().filter(|l| l.contains("❯   ✻ claude")).collect();
+        let selected: Vec<&str> = text.lines().filter(|l| l.contains("❯ ✻ claude")).collect();
         assert_eq!(selected.len(), 1, "{text}");
     }
 
@@ -737,7 +739,7 @@ mod board_tests {
             let mut mirrors: VecDeque<Option<Mirror>> = VecDeque::new();
             mirrors.push_back(Some(feed(sessions_at(crate::collector::now_ms()), 3, Coverage::Live)));
             let (_, text) = run_with(vec![Some(press(fold)), Some(ctrl_c())], mirrors, &mut seen);
-            assert!(text.contains("▶ one (1 activo)") && !text.contains("⚙ ejecutando herramienta"), "{fold:?}\n{text}");
+            assert!(text.contains("❯ one · 1 sesión") && !text.contains("⚙ ejecutando herramienta"), "{fold:?}\n{text}");
         }
     }
 
@@ -748,7 +750,7 @@ mod board_tests {
         mirrors.push_back(Some(feed(sessions_at(crate::collector::now_ms()), 3, Coverage::Live)));
         let script = vec![Some(press(KeyCode::Char('i'))), Some(press(KeyCode::Char(' '))), Some(press(KeyCode::Tab)), Some(press(KeyCode::Char('x'))), Some(ctrl_c())];
         let (_, text) = run_with(script, mirrors, &mut seen);
-        assert!(text.contains("▼ one (1 activo)") && text.contains("⚙ ejecutando herramienta"), "nothing folded\n{text}");
+        assert!(text.contains("  one ") && !text.contains("1 sesión") && text.contains("⚙ ejecutando herramienta"), "nothing folded\n{text}");
         assert!(text.contains("❯  x"), "Space was typed, Tab ignored, and the input kept the focus\n{text}");
     }
 
@@ -778,7 +780,7 @@ mod board_tests {
         let script = vec![Some(press(KeyCode::Char('j'))), Some(press(KeyCode::Char('j'))), Some(press(KeyCode::Enter)), Some(ctrl_c())];
         let (draws, text) = run_with(script, mirrors, &mut seen);
         assert_eq!(draws, 4);
-        assert!(text.contains("❯   ✻ claude · ● trabajando"), "j j moved past the header of two to its session\n{text}");
+        assert!(text.contains("❯ ✻ claude ") && text.contains("  one ") && text.contains("  two "), "j j moved past the name of two to its star\n{text}");
         assert!(text.contains("● trabajando · hace 1 min · ● vivo"), "the detail shows the session of two\n{text}");
         assert_eq!(seen[0], None, "the first ask carries no token");
     }
@@ -805,7 +807,7 @@ mod board_tests {
         script.push(Some(press(KeyCode::Down)));
         script.push(Some(ctrl_c()));
         let (_, text) = run_with(script, mirrors, &mut seen);
-        assert!(text.contains("❯   ✻ claude · ⚙ ejecutando herramienta"), "the first session is still selected\n{text}");
+        assert!(text.contains("❯ ✻ claude ") && text.contains("⚙ ejecutando herramienta"), "the first session is still selected\n{text}");
         assert!(text.contains("❯ jjkk"), "the keys were typed\n{text}");
     }
 
@@ -840,13 +842,14 @@ mod board_tests {
     #[test]
     fn a_click_on_a_project_header_selects_and_folds_it_through_the_loop() {
         let mut seen = Vec::new();
-        let (draws, text) = run_with(vec![left_click(spot("▼ one", 0)), Some(ctrl_c())], one_board(), &mut seen);
+        // The two cells before a name are its gutter, part of what a click picks (`sesiones` in the bar also holds «one»).
+        let (draws, text) = run_with(vec![left_click(spot("  one", 0)), Some(ctrl_c())], one_board(), &mut seen);
         assert_eq!(draws, 2);
-        assert!(text.contains("▶ one (1 activo)") && text.contains("▼ two (1 activo)"), "{text}");
+        assert!(text.contains("❯ one · 1 sesión") && text.contains("  two ") && !text.contains("two ·"), "{text}");
         assert!(!text.contains("⚙ ejecutando herramienta"), "the folded session is gone\n{text}");
-        // The folded project is now one plain line on the first radar row: a click anywhere on it unfolds it again.
-        let (_, text) = run_with(vec![left_click(spot("▼ one", 0)), left_click((4, 2)), Some(ctrl_c())], one_board(), &mut seen);
-        assert!(text.contains("▼ one (1 activo)") && text.contains("⚙ ejecutando herramienta"), "{text}");
+        // The folded project is its name on the first row of the sky: a click on it unfolds it again and its star is back.
+        let (_, text) = run_with(vec![left_click(spot("  one", 0)), left_click((4, 2)), Some(ctrl_c())], one_board(), &mut seen);
+        assert!(text.contains("❯ one ") && !text.contains("1 sesión") && text.matches("✻ claude").count() == 2, "{text}");
     }
 
     #[test]
@@ -855,7 +858,7 @@ mod board_tests {
         // The second `✻ claude` row is project two's session.
         let (_, text) = run_with(vec![left_click(spot("✻ claude", 1)), Some(ctrl_c())], one_board(), &mut seen);
         assert!(text.contains("● trabajando · hace 1 min · ● vivo"), "the detail follows the clicked session\n{text}");
-        assert!(text.contains("▼ one (1 activo)") && text.contains("▼ two (1 activo)"), "nothing folded\n{text}");
+        assert!(text.contains("  one ") && text.contains("  two ") && !text.contains("1 sesión"), "nothing folded\n{text}");
     }
 
     #[test]
@@ -864,7 +867,7 @@ mod board_tests {
         let script = vec![left_click((200, 20)), Some(press(KeyCode::Char('q'))), Some(press(KeyCode::Char('j'))), Some(ctrl_c())];
         let (_, text) = run_with(script, one_board(), &mut seen);
         assert!(text.contains("❯ qj"), "the click focused the input; nothing was injected by it\n{text}");
-        assert!(text.contains("❯   ✻ claude · ⚙ ejecutando herramienta"), "j was typed, the selection stayed\n{text}");
+        assert!(text.contains("❯ ✻ claude ") && text.contains("⚙ ejecutando herramienta"), "j was typed, the selection stayed\n{text}");
     }
 
     #[test]
@@ -1098,74 +1101,53 @@ mod visual {
     }
 
     #[test]
-    fn radar_names_are_bold_in_the_brand_colour_with_their_icon() {
+    fn stars_at_work_are_bold_in_the_brand_colour_with_their_icon_and_a_resting_one_is_dim() {
         let p = panels(260, 100);
         let buf = buffer(260, 100, &State::default(), &board_of(fleet()), &Picker::default());
+        // The icon sits right before the name, in the same colour. A star that is not idle is bright, whatever it does:
+        // working, a tool open, waiting for a permission or ended in an error (tui-constelacion S1).
         let brand = [
-            ("gentle-shell", ROSE),
-            ("claude", TERRACOTTA),
-            ("codex", Color::Rgb(66, 214, 166)),
-            ("agy", Color::Rgb(188, 150, 255)),
-            ("deepseek", Color::Rgb(77, 107, 254)),
-            ("opencode", Color::Rgb(122, 166, 255)),
+            ("❀ gentle-shell", ROSE),
+            ("✻ claude", TERRACOTTA),
+            ("⬡ codex", Color::Rgb(66, 214, 166)),
+            ("✦ agy", Color::Rgb(188, 150, 255)),
+            ("ϟ opencode", Color::Rgb(122, 166, 255)),
         ];
-        for (name, color) in brand {
-            let name_cells = cells(&buf, p.radar, name);
-            assert_fg(&name_cells, color, name);
-            assert_bold(&name_cells, name);
+        for (star, color) in brand {
+            let star_cells = cells(&buf, p.radar, star);
+            assert_fg(&star_cells, color, star);
+            assert_bold(&star_cells, star);
         }
-        // The icon sits right before the name, in the same colour.
-        let rose = cells(&buf, p.radar, "❀");
-        assert_eq!(rose[0].fg, ROSE);
-        let star = cells(&buf, p.radar, "✻");
-        assert_eq!(star[0].fg, TERRACOTTA);
+        // DeepSeek ended its turn: its star rests, muted and not bold, and says for how long.
+        let resting = cells(&buf, p.radar, "◈ deepseek <1 min");
+        assert_fg(&resting, theme::MUTED, "the resting star");
+        assert!(resting.iter().all(|c| !c.modifier.contains(Modifier::BOLD)), "the resting star is not bold");
     }
 
     #[test]
-    fn every_state_word_and_glyph_has_its_semantic_colour() {
-        let p = panels(260, 100);
-        let buf = buffer(260, 100, &State::default(), &board_of(fleet()), &Picker::default());
-        // S26: «`● trabajando` con glifo esmeralda, `⚙ herramienta` en cian brillante»; ruby fails, rest is muted.
-        let states = [
-            ("● trabajando", theme::EMERALD),
-            ("⚙ ejecutando herramienta", theme::CYAN),
-            ("✕ con error", theme::RUBY),
-            ("○ en reposo", theme::MUTED),
-        ];
-        for (text, color) in states {
-            assert_fg(&cells(&buf, p.radar, text), color, text);
-        }
-        // The glyph and the word are checked apart.
-        assert_fg(&cells(&buf, p.radar, "◆"), theme::AMBER, "◆");
-        assert_fg(&cells(&buf, p.radar, "esperando permiso"), theme::AMBER, "esperando permiso");
-    }
-
-    #[test]
-    fn the_selected_row_has_a_cyan_marker_and_a_tint_from_the_mascot_to_the_card_edge_and_nothing_is_reversed() {
+    fn the_selected_star_has_a_cyan_cursor_and_a_band_over_its_own_text_and_nothing_is_reversed() {
         let p = panels(260, 100);
         let buf = buffer(260, 100, &State::default(), &board_of(fleet()), &Picker::default());
         let marker = cells(&buf, p.radar, "❯ ");
-        assert_eq!(marker[0].fg, theme::CYAN);
-        assert_eq!(marker[0].bg, SELECTED);
-        // The row sits inside its card (`│ `, the mascot, a gap). S26: «un fondo tintado suave … que cubra la fila completa
-        // sin cortes»: the tint runs from the gap after the mascot to the padding cell before the card's `│`.
+        assert_eq!((marker[0].fg, marker[0].bg), (theme::CYAN, SELECTED));
+        // S26 asked for a soft tint with no cuts; in the sky it covers the selected line itself, from its cursor to one
+        // cell past its name, and stops there: the sky around it stays night.
         let at = |x: u16, y: u16| buf[(x, y)].symbol().to_owned();
         let right = p.radar.x + p.radar.width - 1;
         let (mx, y) = (p.radar.y..p.radar.y + p.radar.height)
             .find_map(|y| (p.radar.x..right).find(|&x| at(x, y) == "❯" && at(x + 1, y) == " " && buf[(x, y)].fg == theme::CYAN).map(|x| (x, y)))
             .unwrap();
-        assert_eq!(at(p.radar.x, y), "│", "the row is inside a card");
-        assert_eq!(at(right - 1, y), "│", "the card's right edge");
-        for x in mx - 2..right - 1 {
-            // The cell after a two-cell glyph is its other half: the terminal paints it with the glyph's background.
-            if Line::from(buf[(x - 1, y)].symbol()).width() == 2 {
-                continue;
+        let band: Vec<u16> = (p.radar.x + 1..right).filter(|&x| buf[(x, y)].bg == SELECTED).collect();
+        let text: String = band.iter().map(|&x| at(x, y)).collect();
+        assert_eq!(band.first(), Some(&mx), "the band starts at the cursor");
+        assert!(band.windows(2).all(|pair| pair[1] == pair[0] + 1), "the band has no cuts: {band:?}");
+        assert!(text.starts_with("❯ ") && text.ends_with(' ') && text.trim_end().chars().count() + 1 == band.len(), "one cell past the name: {text:?}");
+        // Every other cell inside the radar keeps the night.
+        for row in p.radar.y + 1..p.radar.y + p.radar.height - 1 {
+            for x in p.radar.x + 1..right {
+                assert!(buf[(x, row)].bg == universe::NIGHT || (row == y && band.contains(&x)), "({x}, {row}) {:?}", buf[(x, row)].bg);
             }
-            assert_eq!(buf[(x, y)].bg, SELECTED, "the whole row at x={x}");
         }
-        // The card's own edge and the other rows keep the canvas.
-        assert_eq!(buf[(right - 1, y)].bg, theme::CANVAS);
-        assert_eq!(buf[(mx, y + 1)].bg, theme::CANVAS);
         assert!(buf.content().iter().all(|c| !c.modifier.contains(Modifier::REVERSED)), "no REVERSED anywhere");
     }
 
@@ -1186,7 +1168,7 @@ mod visual {
         }
         let p = panels(120, 40);
         let buf = buffer(120, 40, &State::default(), &board_of(vec![]), &Picker::default());
-        assert_eq!(buf[(p.radar.x + 1, p.radar.y + 2)].bg, theme::CANVAS);
+        assert_eq!(buf[(p.radar.x + 1, p.radar.y + 2)].bg, universe::NIGHT, "the radar is the night sky, with or without sessions");
         assert_eq!(buf[(p.radar.x + 2, p.radar.y + 1)].fg, theme::MUTED, "«sin lectura» is quiet");
         for bar in [p.hud, p.input] {
             // Past the last pill of the bar there is only the surface.
@@ -1379,16 +1361,10 @@ mod visual {
         }
     }
 
-    // ---- T15b (S21): the mascot lives in its project's card in the radar, not in the Detail panel ----
+    // ---- tui-constelacion S3: the radar is a night sky and every project a constellation (the cards and their mascots are gone) ----
 
     fn inner(area: Rect) -> Rect {
         Rect::new(area.x + 1, area.y + 1, area.width - 2, area.height - 2)
-    }
-
-    /// `(symbol, fg, bg)` of the 4 mascot rows × 12 columns of the first card in the radar (inside `│ `).
-    fn sprite_cells(buf: &Buffer, area: Rect) -> Vec<Vec<(String, Color, Color)>> {
-        let i = inner(area);
-        (1..5).map(|r| (2..14).map(|c| { let cell = &buf[(i.x + c, i.y + r)]; (cell.symbol().to_owned(), cell.fg, cell.bg) }).collect()).collect()
     }
 
     fn row_text(buf: &Buffer, area: Rect, row: u16) -> String {
@@ -1396,23 +1372,34 @@ mod visual {
         (i.x..i.x + i.width).map(|x| buf[(x, i.y + row)].symbol()).collect()
     }
 
-    /// What the sprite module says the cells must be (a colour the sprite leaves out reads back as the canvas's own:
-    /// a transparent pixel shows the obsidian background).
-    fn expected(agent: &str, source: Option<&str>) -> Vec<Vec<(String, Color, Color)>> {
-        sprite::mascot(agent, source).iter().map(|l| l.spans.iter().map(|s| (s.content.to_string(), s.style.fg.unwrap_or(theme::TEXT), s.style.bg.unwrap_or(theme::CANVAS))).collect()).collect()
+    /// The bottom border of a panel, corner to corner.
+    fn bottom_border(buf: &Buffer, area: Rect) -> String {
+        (area.x..area.x + area.width).map(|x| buf[(x, area.y + area.height - 1)].symbol()).collect()
     }
 
     #[test]
-    fn a_claude_session_draws_its_mascot_inside_its_project_card() {
+    fn the_radar_is_the_night_sky_and_a_session_is_a_star_in_its_brand_colour() {
         let board = board_of(vec![session(Agent::Claude, None, "c", Kind::Prompt, 1_000, "proj")]);
         let buf = buffer(120, 40, &State::default(), &board, &Picker::default());
         let area = panels(120, 40).radar;
-        assert!(row_text(&buf, area, 0).starts_with('╭'), "{:?}", row_text(&buf, area, 0));
-        assert_eq!(sprite_cells(&buf, area), expected("claude", None));
-        assert_eq!(sprite_cells(&buf, area)[1][2].1, TERRACOTTA, "the body wears the S19 claude colour");
-        assert!(row_text(&buf, area, 1).contains("▼ proj"), "the project header sits beside the mascot");
-        assert!(row_text(&buf, area, 5).starts_with('╰'));
-        assert_eq!(buf[(inner(area).x, inner(area).y)].fg, TERRACOTTA, "the focused card border wears the mascot colour");
+        let i = inner(area);
+        // The same night as AETHER's panel on every cell; only the band of the selected line is another background.
+        assert!((i.y..i.y + i.height).all(|y| (i.x..i.x + i.width).all(|x| [universe::NIGHT, theme::SELECTED_BG].contains(&buf[(x, y)].bg))));
+        // The project name, then its star: the cursor, the brand glyph and the name, bold in the brand colour.
+        assert!(row_text(&buf, area, 0).starts_with("   proj "), "{:?}", row_text(&buf, area, 0));
+        assert!(row_text(&buf, area, 1).starts_with("  ❯ ✻ claude "), "{:?}", row_text(&buf, area, 1));
+        let star = cells(&buf, area, "✻ claude");
+        assert_fg(&star, TERRACOTTA, "the star");
+        assert_bold(&star, "the star");
+        // No card and no mascot: nothing of a frame or of a sprite inside the panel.
+        assert!((i.y..i.y + i.height).all(|y| (i.x..i.x + i.width).all(|x| !matches!(buf[(x, y)].symbol(), "╭" | "╰" | "│" | "▀" | "▄" | "█"))));
+        // No state glyph and no state word on the star's row (S1).
+        for word in ["●", "trabajando", "min"] {
+            assert!(!row_text(&buf, area, 1).contains(word), "{word}: {:?}", row_text(&buf, area, 1));
+        }
+        // The bottom border counts what is on the radar; the sky fits, so nothing says there is more.
+        assert!(bottom_border(&buf, area).starts_with("╰ 1 proyecto · 1 sesión ─"), "{:?}", bottom_border(&buf, area));
+        assert!(!bottom_border(&buf, area).contains("más"));
     }
 
     #[test]
@@ -1426,42 +1413,85 @@ mod visual {
     }
 
     #[test]
-    fn a_gentle_shell_project_wears_the_rose() {
+    fn a_gentle_shell_session_is_a_rose_star() {
         let board = board_of(vec![session(Agent::Claude, Some("gentle-shell"), "g", Kind::Prompt, 1_000, "proj")]);
         let buf = buffer(120, 40, &State::default(), &board, &Picker::default());
         let area = panels(120, 40).radar;
-        assert_eq!(sprite_cells(&buf, area), expected("claude", Some("gentle-shell")));
-        assert_ne!(sprite_cells(&buf, area), expected("claude", None), "the rose is not the claude sprite");
+        assert!(row_text(&buf, area, 1).starts_with("  ❯ ❀ gentle-shell "), "{:?}", row_text(&buf, area, 1));
+        assert_fg(&cells(&buf, area, "❀ gentle-shell"), ROSE, "the rose");
+        // Its provider and model are read in the detail panel, not in the sky.
+        assert!(!row_text(&buf, area, 1).contains("claude"), "{:?}", row_text(&buf, area, 1));
     }
 
     #[test]
-    fn every_agent_wears_its_own_mascot_in_its_card() {
+    fn every_agent_is_a_star_with_its_own_glyph_and_colour() {
         for (agent, name) in [(Agent::Codex, "codex"), (Agent::Agy, "agy"), (Agent::Deepseek, "deepseek"), (Agent::Opencode, "opencode")] {
             let board = board_of(vec![session(agent, None, "s", Kind::Prompt, 1_000, "proj")]);
             let buf = buffer(120, 40, &State::default(), &board, &Picker::default());
-            assert_eq!(sprite_cells(&buf, panels(120, 40).radar), expected(name, None), "{name}");
+            let who = theme::identity(name);
+            let star = format!("{} {name}", who.icon);
+            assert_fg(&cells(&buf, panels(120, 40).radar, &star), who.color, name);
         }
     }
 
     #[test]
-    fn stacked_80_columns_keeps_the_cards_and_a_narrow_radar_keeps_the_plain_tree() {
-        let board = board_of(vec![session(Agent::Claude, None, "c", Kind::Prompt, 1_000, "proj")]);
-        let buf = buffer(80, 40, &State::default(), &board, &Picker::default());
-        assert_eq!(sprite_cells(&buf, panels(80, 40).radar), expected("claude", None));
-        let content = board.content().unwrap();
-        let rows = panel_rows("Radar", content, card::MIN_WIDTH - 1, 10).iter().map(|l| l.to_string()).collect::<Vec<_>>();
-        assert_eq!(rows.iter().map(|r| r.trim_end().to_owned()).collect::<Vec<_>>(), vec![format!("  {}", content.radar[0]), format!("❯ {}", content.radar[1])]);
+    fn the_whole_fleet_is_in_view_at_140_by_44_and_only_what_needs_the_user_is_coloured() {
+        // S3: «Every project is in view at 140×44», where the cards showed two of four. The fleet: six projects, one
+        // session each (the preview's own fleet, with its sub-agents, is drawn by `preview.rs`).
+        let board = board_of(fleet());
+        let buf = buffer(140, 44, &State::default(), &board, &Picker::default());
+        let area = panels(140, 44).radar;
+        let sky: String = (0..inner(area).height).map(|row| row_text(&buf, area, row)).collect::<Vec<_>>().join("\n");
+        for project in ["p-rose", "p-c", "p-x", "p-a", "p-deep", "p-open"] {
+            assert!(sky.contains(project), "{project}\n{sky}");
+        }
+        for star in ["❀ gentle-shell", "✻ claude", "⬡ codex", "✦ agy", "◈ deepseek", "ϟ opencode"] {
+            assert!(sky.contains(star), "{star}\n{sky}");
+        }
+        assert!(bottom_border(&buf, area).starts_with("╰ 6 proyectos · 6 sesiones ─") && !bottom_border(&buf, area).contains("más"), "{:?}", bottom_border(&buf, area));
+        // One amber line and one ruby line: Codex waits for a permission, Antigravity ended in an error.
+        assert_fg(&cells(&buf, area, "espera permiso · <1 min"), theme::AMBER, "the wait");
+        assert_fg(&cells(&buf, area, "error · <1 min"), theme::RUBY, "the error");
+        let i = inner(area);
+        let accents = |colour: Color| (i.y..i.y + i.height).flat_map(|y| (i.x..i.x + i.width).map(move |x| (x, y))).filter(|&(x, y)| buf[(x, y)].fg == colour && buf[(x, y)].symbol() != " ").count();
+        assert_eq!(accents(theme::AMBER), "esperapermiso·<1min".chars().count());
+        assert_eq!(accents(theme::RUBY), "error·<1min".chars().count());
+        assert_eq!(accents(theme::EMERALD), 0, "nothing in the sky says «trabajando» in emerald");
+        // The star that rests is dim and says for how long.
+        assert_fg(&cells(&buf, area, "◈ deepseek <1 min"), theme::MUTED, "the resting star");
     }
 
     #[test]
-    fn the_radar_scrolls_its_cards_to_keep_the_selection_visible() {
+    fn stacked_80_columns_and_a_narrow_radar_keep_the_sky() {
+        let board = board_of(vec![session(Agent::Claude, None, "c", Kind::Prompt, 1_000, "proj")]);
+        for (w, h) in [(80, 40), (60, 24)] {
+            let buf = buffer(w, h, &State::default(), &board, &Picker::default());
+            let area = panels(w, h).radar;
+            assert!(row_text(&buf, area, 0).starts_with("   proj "), "{w}x{h}: {:?}", row_text(&buf, area, 0));
+            assert!(row_text(&buf, area, 1).starts_with("  ❯ ✻ claude "), "{w}x{h}: {:?}", row_text(&buf, area, 1));
+        }
+    }
+
+    #[test]
+    fn the_radar_scrolls_its_sky_to_keep_the_selection_visible_and_says_there_is_more() {
         let events = (0..6).map(|n| session(Agent::Claude, None, &format!("s{n}"), Kind::Prompt, 1_000 + n * 1_000, &format!("p{n}"))).collect();
         let mut board = board_of(events);
-        for _ in 0..20 { board.act(&Action::Move(keys::Dir::Down), NOW); }
-        let content = board.content().unwrap();
-        let rows = panel_rows("Radar", content, 60, 8).iter().map(|l| l.to_string()).collect::<Vec<_>>();
-        assert_eq!(rows.len(), 8);
-        assert!(rows.iter().any(|r| r.contains("❯ ")), "the selected row is on screen: {rows:#?}");
+        // 40 columns: one constellation per shelf, so six of them are taller than the panel.
+        let area = panels(40, 30).radar;
+        let on_screen = |board: &Board| {
+            let buf = buffer(40, 30, &State::default(), board, &Picker::default());
+            let rows: Vec<String> = (0..inner(area).height).map(|row| row_text(&buf, area, row)).collect();
+            (rows, bottom_border(&buf, area))
+        };
+        let (rows, border) = on_screen(&board);
+        assert!(rows.iter().any(|r| r.contains("❯ ")) && border.contains("↓ más") && !border.contains('↑'), "{rows:#?}\n{border}");
+        for _ in 0..20 {
+            board.act(&Action::Move(keys::Dir::Down), NOW);
+        }
+        let (rows, border) = on_screen(&board);
+        assert!(rows.iter().any(|r| r.contains("❯ ")), "the selected star is on screen: {rows:#?}");
+        assert!(border.contains("↑ más") && !border.contains('↓'), "{border}");
+        assert!(border.starts_with("╰ 6 proyectos · 6 sesiones ─"), "{border}");
     }
 
     /// T16a (S22), T19a (S26): a stale observer adds its restart hint to the telemetry bar in bold amber; the matching
@@ -1537,7 +1567,7 @@ mod visual {
         let board = board_of(vec![session(Agent::Claude, None, "c", Kind::Prompt, 1_000, "proj")]);
         let c = board.content().unwrap();
         assert!(c.detail.iter().all(|l| !l.contains('▀') && !l.contains('▄')), "the model text carries no sprite");
-        let plain = panel_rows("Detalle", &Content { detail: c.detail.clone(), ..Content::default() }, 30, 20);
+        let plain = panel_rows("Detalle", &Content { detail: c.detail.clone(), ..Content::default() }, 20);
         assert_eq!(plain.iter().map(|l| l.to_string()).collect::<Vec<_>>(), c.detail, "the detail rows are the model's text");
     }
 }
@@ -2171,7 +2201,7 @@ fn the_number_keys_open_the_detail_windows_and_esc_goes_back_one_level_through_t
     let (draws, text) = keys(&[KeyCode::Char('1'), KeyCode::Down, KeyCode::Char('j'), KeyCode::Enter]);
     assert_eq!(draws, 4, "the second down is clamped: a key that changes nothing draws nothing");
     assert!(text.contains("╭ Detalle › Subagentes › review-risk ─"), "{text}");
-    assert!(text.contains("❯   ✻ claude · ⚙ ejecutando herramienta"), "the radar's selection never moved\n{text}");
+    assert!(text.contains("❯ ✻ claude "), "the radar's selection never moved\n{text}");
     let (_, text) = keys(&[KeyCode::Char('1'), KeyCode::Down, KeyCode::Enter, KeyCode::Esc]);
     assert!(text.contains("╭ Detalle › Subagentes ─") && text.contains("❯ ✓ review-risk"), "back in the list, the cursor where it was\n{text}");
     let (draws, text) = keys(&[KeyCode::Char('1'), KeyCode::Down, KeyCode::Enter, KeyCode::Esc, KeyCode::Esc, KeyCode::Esc]);
@@ -2209,8 +2239,8 @@ fn a_click_on_a_window_opens_it_a_click_on_the_hint_goes_back_and_the_radar_stil
     let (draws, _) = run_with_fleet(vec![click(&overview, "Archivos"), wheel(&open)]);
     assert_eq!(draws, 2, "nothing to scroll");
     // A click on a radar row still selects it with a window open: the window stays, for the project header's summary.
-    let (_, text) = run_with_fleet(vec![click(&overview, "Archivos"), click(&open, "▼ one")]);
-    assert!(text.contains("▶ one") && text.contains("proyecto: one") && text.contains("╭ Detalle ─"), "the header was selected and folded\n{text}");
+    let (_, text) = run_with_fleet(vec![click(&overview, "Archivos"), click(&open, "  one")]);
+    assert!(text.contains("❯ one · 1 sesión") && text.contains("proyecto: one") && text.contains("╭ Detalle ─"), "the project was selected and folded\n{text}");
 }
 
 /// A running turn that Esc did not cancel yet, in navigation focus: the turn starts from the input and the secret entry

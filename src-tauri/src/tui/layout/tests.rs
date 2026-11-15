@@ -1,5 +1,8 @@
 use super::*;
 
+/// Inner cells the radar keeps at every wide size: room for a constellation with its alert line.
+const RADAR_ROOM: usize = 40;
+
 fn area(w: u16, h: u16) -> Rect {
     Rect::new(0, 0, w, h)
 }
@@ -64,7 +67,7 @@ fn the_wide_radar_keeps_room_for_its_cards_at_every_wide_width() {
     // The card needs MIN_WIDTH cells inside the border (card.rs); the quota takes 32 %, so 100 columns leave 66.
     for w in 100..=300u16 {
         let p = panels(w, 40);
-        assert!(usize::from(p.radar.width - 2) >= crate::tui::card::MIN_WIDTH, "{w}: radar {:?}", p.radar);
+        assert!(usize::from(p.radar.width - 2) >= RADAR_ROOM, "{w}: radar {:?}", p.radar);
         assert_eq!(p.quota.width, w * 32 / 100, "{w}");
     }
 }
@@ -161,7 +164,7 @@ fn chat_mode_stacked_gives_aether_half_of_what_the_quota_band_leaves() {
 fn the_radar_keeps_room_for_its_cards_beside_the_chat_at_every_wide_width() {
     for w in 100..=300u16 {
         let p = chat_panels(w, 40);
-        assert!(usize::from(p.radar.width - 2) >= crate::tui::card::MIN_WIDTH, "{w}: radar {:?}", p.radar);
+        assert!(usize::from(p.radar.width - 2) >= RADAR_ROOM, "{w}: radar {:?}", p.radar);
     }
 }
 

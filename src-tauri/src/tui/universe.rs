@@ -88,8 +88,8 @@ fn star(x: u16, y: u16) -> Option<(&'static str, Color)> {
 }
 
 /// Night on every cell of `area` and the stars over it. Cells are identified by their offset in `area`, so the sky does not
-/// shift when the panel is resized.
-fn paint_sky(buf: &mut Buffer, area: Rect) {
+/// shift when the panel is resized. The radar draws its constellations over this same sky (tui-constelacion S3).
+pub(super) fn paint_sky(buf: &mut Buffer, area: Rect) {
     let area = area.intersection(buf.area);
     for y in area.y..area.y + area.height {
         for x in area.x..area.x + area.width {

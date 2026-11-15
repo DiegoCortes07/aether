@@ -17,7 +17,6 @@
 mod assistant;
 #[cfg(windows)]
 mod balance;
-mod card;
 mod chat;
 mod commands;
 mod detail;
@@ -31,6 +30,8 @@ mod provider;
 mod secret;
 mod quota;
 mod radar;
+mod sky;
+#[cfg_attr(not(test), allow(dead_code))] // the cards that drew the mascots are gone (tui-constelacion T4); the detail header draws them from T5 on
 mod sprite;
 mod theme;
 mod tree;
@@ -262,7 +263,7 @@ impl Content {
     /// Whether `other` draws the same screen. `tree` also carries the raw ages, which move without the text
     /// moving («<1 min» stays «<1 min»), so they are compared through the text and the identity instead.
     fn same_screen(&self, other: &Content) -> bool {
-        let identity = |c: &Content| c.tree.iter().map(|l| match l { tree::TreeLine::Session { row, .. } => (row.source.clone(), row.depth), tree::TreeLine::Header { .. } => (None, 0) }).collect::<Vec<_>>();
+        let identity = |c: &Content| c.tree.iter().map(|l| match l { tree::TreeLine::Session { row, .. } => (row.source.clone(), row.depth, row.role.clone()), tree::TreeLine::Header { .. } => (None, 0, None) }).collect::<Vec<_>>();
         self.header == other.header
             && self.radar == other.radar
             && self.selected == other.selected
@@ -389,11 +390,54 @@ impl Board {
         true
     }
 
+    /// Gives the sub-agents of the open constellation (the selected star's, or the one the selected sub-agent belongs to)
+    /// the role they were launched as, for the sky to list them by (tui-constelacion S3). The roles are the engine's own
+    /// reading (`aether::agents::observed`), the one the detail panel shows: taken from `session` when the star itself is
+    /// selected, read once for the star otherwise. Nothing is read for a star without sub-agents or a project header.
+    fn name_satellites(&self, tree: &mut [tree::TreeLine], rows: &[crate::assistant::SessionRow], session: Option<&detail::Model>, now: u64) {
+        fn collect(subs: &[detail::Sub], roles: &mut std::collections::HashMap<String, String>) {
+            for sub in subs {
+                roles.insert(sub.id.clone(), sub.role.clone());
+                collect(&sub.subs, roles);
+            }
+        }
+        let Some(at) = self.selection.index().filter(|at| *at < tree.len()) else { return };
+        let depth = |line: &tree::TreeLine| match line {
+            tree::TreeLine::Session { row, .. } => Some(row.depth),
+            tree::TreeLine::Header { .. } => None,
+        };
+        // The star above the selection; a project header in between means the selection is that header.
+        let Some(star) = (0..=at).rev().take_while(|&i| depth(&tree[i]).is_some()).find(|&i| depth(&tree[i]) == Some(0)) else { return };
+        if !tree.get(star + 1).is_some_and(|next| depth(next).is_some_and(|d| d > 0)) {
+            return;
+        }
+        let id = tree[star].id().to_owned();
+        let read;
+        let model = match session.filter(|_| self.selection.selected() == Some(id.as_str())) {
+            Some(model) => model,
+            None => match detail::Model::build(&self.events, rows, &id, now, self.coverage.unwrap_or(Coverage::Incomplete), self.offset_min) {
+                Some(model) => {
+                    read = model;
+                    &read
+                }
+                None => return,
+            },
+        };
+        let mut roles = std::collections::HashMap::new();
+        collect(&model.subs, &mut roles);
+        for line in &mut tree[star + 1..] {
+            match line {
+                tree::TreeLine::Session { row, .. } if row.depth > 0 => row.role = roles.get(&row.id).cloned(),
+                _ => break,
+            }
+        }
+    }
+
     fn rebuild(&mut self, now: u64) -> bool {
         let Some(coverage) = self.coverage else { return false };
         let rows = crate::assistant::session_rows(&self.events);
         let radar = radar::radar_rows(&rows, now, coverage);
-        let tree = tree::tree(&radar.rows, &self.collapsed);
+        let mut tree = tree::tree(&radar.rows, &self.collapsed);
         self.ids = tree.iter().map(|l| l.id().to_owned()).collect();
         self.selection.reconcile(&self.ids);
         // A project header selected shows the project summary; a session its own facts.
@@ -415,6 +459,7 @@ impl Board {
             }
             self.nav.reconcile(model);
         }
+        self.name_satellites(&mut tree, &rows, session.as_ref(), now);
         // A sub-agent is part of its session: the bar counts sessions, and what needs the user wherever it is.
         let sessions = || radar.rows.iter().filter(|r| r.depth == 0);
         let stats = hud::Stats {
@@ -795,6 +840,10 @@ fn render_board_chat(frame: &mut Frame, state: &State, hud: Option<&HudModel>, c
             let window = content.window_open();
             for (title, area) in [("Radar", p.radar), (quota::TITLE, p.quota), ("Detalle", p.detail), (AETHER_TITLE, p.aether)] {
                 let halo = halo(title, state, window);
+                if title == "Radar" {
+                    render_radar(frame, area, content, halo);
+                    continue;
+                }
                 // A selected session: its header and its four windows, or the open one (`detail`), in the same rectangle
                 // a click is tested against. A project header keeps the summary rows below.
                 if let ("Detalle", Some(session)) = (title, &content.session) {
@@ -816,7 +865,7 @@ fn render_board_chat(frame: &mut Frame, state: &State, hud: Option<&HudModel>, c
                     chat::render(frame, inner, panel);
                     continue;
                 }
-                let rows = panel_rows(title, content, usize::from(inner.width), usize::from(inner.height));
+                let rows = panel_rows(title, content, usize::from(inner.height));
                 let paragraph = if rows.is_empty() {
                     Paragraph::new(SIN_LECTURA).style(Style::new().fg(theme::MUTED))
                 } else {
@@ -876,42 +925,86 @@ fn modal_body(p: &layout::Panels) -> Rect {
     Rect::new(p.hud.x, top, p.hud.width, p.input.y - top)
 }
 
-/// What the radar shows in an inner `width`×`height`: `header_rows` of the incomplete-data notice, then the `span` of the
-/// card rows that fits and keeps the selection in view. Drawn and hit-tested through this one function, so a click lands on
-/// what the last frame showed.
+/// What the radar shows in an inner `width`×`height`: `header_rows` of the incomplete-data notice, then `room` rows of the
+/// sky (`sky.rs`), from row `scroll` on so the selection stays in view. Drawn and hit-tested through this one function, so
+/// a click lands on what the last frame showed.
 struct RadarView {
     header_rows: usize,
-    cards: card::Rows,
-    span: std::ops::Range<usize>,
+    sky: sky::Sky,
+    scroll: usize,
+    room: usize,
 }
 
 fn radar_view(content: &Content, width: usize, height: usize) -> RadarView {
     let header_rows = usize::from(content.header.is_some());
     let room = height.saturating_sub(header_rows);
-    let cards = card::rows(&content.tree, content.selected, width);
-    let span = radar::window(cards.lines.len(), cards.selected, room);
-    RadarView { header_rows, cards, span }
+    let sky = sky::sky(&content.tree, content.selected, width);
+    let scroll = sky::scroll(&sky, room);
+    RadarView { header_rows, sky, scroll, room }
 }
 
-/// The visible rows of one panel for `height` rows: radar rows scroll to keep the selection in view (with the
-/// incomplete-data header on top and a `> ` gutter on the selected row), the radar draws each expanded project as a card
-/// with its mascot (T15b, S21), the detail shows the facts of the selected line (the project summary; a selected session
-/// is drawn by `detail::render` instead) and AETHER has nothing yet (T16c). Empty means «sin lectura». The text is the
-/// models' (`TreeLine::line`, `Content::detail`); only the spans carry the style (S19).
-fn panel_rows(title: &str, content: &Content, width: usize, height: usize) -> Vec<Line<'static>> {
-    match title {
-        "Radar" => {
-            let mut rows = Vec::new();
-            if let Some(header) = &content.header {
-                rows.push(Line::styled(header.clone(), Style::new().fg(theme::AMBER).add_modifier(Modifier::BOLD)));
-            }
-            let view = radar_view(content, width, height);
-            rows.extend(view.cards.lines[view.span].iter().cloned());
-            if content.radar.is_empty() && content.header.is_some() {
-                rows.push(Line::styled(SIN_LECTURA, Style::new().fg(theme::MUTED)));
-            }
-            rows
+/// What the bottom border of the radar counts: the projects and the sessions on it (a sub-agent is part of its session).
+fn radar_count(content: &Content) -> Option<String> {
+    let projects = content.tree.iter().filter(|line| line.is_header()).count();
+    let plural = |n: usize, one: &str, many: &str| format!("{n} {}", if n == 1 { one } else { many });
+    (projects > 0).then(|| format!("{} · {}", plural(projects, "proyecto", "proyectos"), plural(content.stats.sessions, "sesión", "sesiones")))
+}
+
+/// The radar panel (tui-constelacion S3): the night sky of AETHER's panel on every cell, the incomplete-data notice on
+/// its first row when the mirror is not live, then the constellations of `sky.rs`. The bottom border counts what is on
+/// the radar and, when the sky is taller than the panel, says that there is more above or below. With nothing to show
+/// it reads «sin lectura», quietly.
+fn render_radar(frame: &mut Frame, area: Rect, content: &Content, halo: theme::Halo) {
+    let mut block = theme::panel("Radar", halo);
+    let inner = block.inner(area);
+    let view = radar_view(content, usize::from(inner.width), usize::from(inner.height));
+    let quiet = Style::new().fg(theme::MUTED);
+    if let Some(count) = radar_count(content) {
+        block = block.title_bottom(Line::from(Span::styled(format!(" {count} "), quiet)));
+    }
+    let more = match (view.scroll > 0, view.sky.height > view.scroll + view.room) {
+        (true, true) => Some("↑ ↓ más"),
+        (true, false) => Some("↑ más"),
+        (false, true) => Some("↓ más"),
+        (false, false) => None,
+    };
+    if let Some(more) = more {
+        block = block.title_bottom(Line::from(Span::styled(format!(" {more} "), quiet)).right_aligned());
+    }
+    frame.render_widget(block, area);
+    let buf = frame.buffer_mut();
+    universe::paint_sky(buf, inner);
+    if let Some(header) = &content.header {
+        buf.set_line(inner.x, inner.y, &Line::styled(header.clone(), Style::new().fg(theme::AMBER).add_modifier(Modifier::BOLD)), inner.width);
+    }
+    let top = inner.y + u16::try_from(view.header_rows).unwrap_or(u16::MAX);
+    if content.tree.is_empty() {
+        if top < inner.y + inner.height {
+            buf.set_line(inner.x, top, &Line::styled(SIN_LECTURA, quiet), inner.width);
         }
+        return;
+    }
+    for mark in &view.sky.marks {
+        let (Some(row), Ok(x)) = (mark.y.checked_sub(view.scroll).filter(|row| *row < view.room), u16::try_from(mark.x)) else { continue };
+        if x >= inner.width {
+            continue;
+        }
+        let y = top + row as u16;
+        // No star of the background touches a mark: the cell before it and the cell after it are plain night, so a
+        // name never reads as «claude·».
+        let after = u16::try_from(mark.x + mark.width()).ok().filter(|after| *after < inner.width);
+        for clear in x.checked_sub(1).into_iter().chain(after) {
+            buf[(inner.x + clear, y)].set_symbol(" ");
+        }
+        buf.set_line(inner.x + x, y, &Line::from(mark.spans.clone()), inner.width - x);
+    }
+}
+
+/// The visible rows of one panel for `height` rows: the detail shows the facts of the selected line (the project summary;
+/// a selected session is drawn by `detail::render` instead) and AETHER has nothing yet (T16c). Empty means «sin lectura».
+/// The radar is not rows: it is drawn by `render_radar`.
+fn panel_rows(title: &str, content: &Content, height: usize) -> Vec<Line<'static>> {
+    match title {
         AETHER_TITLE => Vec::new(),
         _ => content.detail.iter().take(height).map(|text| detail_line(text)).collect(),
     }
