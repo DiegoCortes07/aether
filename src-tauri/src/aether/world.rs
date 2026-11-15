@@ -236,7 +236,7 @@ pub fn world_text(w: &WorldInput) -> String {
     out.push('\n');
     out.push_str("## Programs you can start\n");
     let progs: Vec<String> = w.programs.iter().filter(|p| p.available && p.id != "shell" && p.id != "test-shell").map(|p| format!("{} ({})", line(&p.id, 30), line(&p.label, 30))).collect();
-    out.push_str(&if progs.is_empty() { "(none available)\n\n".to_owned() } else { format!("{}\n\n", progs.join(", ")) });
+    out.push_str(&if progs.is_empty() { "sin datos de programas disponibles en esta instantánea.\n\n".to_owned() } else { format!("{}\n\n", progs.join(", ")) });
     out.push_str("## Observation limits\nWorld/Hilo summarize the captured observation window, not lifetime history. Missing observations mean sin datos, not zero activity. Use source_coverage for capabilities and session_list/session_read for retained evidence; external terminal buffers are not attached.\n\n");
     out.push_str(w.quota);
     out.push('\n');

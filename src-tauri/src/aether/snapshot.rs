@@ -1,0 +1,139 @@
+//! Owned background discovery. The turn only clones the last bounded publication.
+use super::*;
+use crate::terminal::protocol::{ProgramInfo, SessionInfo};
+use std::sync::Condvar;
+use std::thread::JoinHandle;
+use std::time::Instant;
+
+const REFRESH: Duration = Duration::from_secs(2);
+const STALE: Duration = Duration::from_secs(6);
+const MAX_HOST: usize = 64;
+const MAX_LINKS: usize = 512;
+
+#[derive(Clone, Default)]
+pub(super) struct Data {
+    pub terminals: Vec<SessionInfo>,
+    pub programs: Vec<ProgramInfo>,
+    pub links: Vec<(String, String)>,
+    pub host_observed: Option<(u64, Instant)>,
+    pub links_observed: Option<(u64, Instant)>,
+    pub host_failed: bool,
+    pub links_failed: bool,
+}
+
+impl Data {
+    fn describe(name: &str, observed: Option<(u64, Instant)>, failed: bool) -> String {
+        match observed {
+            None if failed => format!("{name}: unavailable; sin datos"),
+            None => format!("{name}: warming; sin datos"),
+            Some((at, age)) => format!("{name}: {} (observed at {at} ms{})",
+                if failed || age.elapsed() > STALE { "stale" } else { "fresh" },
+                if failed { "; refresh unavailable" } else { "" }),
+        }
+    }
+    pub fn label(&self) -> String {
+        format!("## Background discovery (not live; missing is not absence)\n{}\n{}\n\n",
+            Self::describe("Host", self.host_observed, self.host_failed),
+            Self::describe("Session links", self.links_observed, self.links_failed))
+    }
+}
+
+fn bound_host(terminals: &mut Vec<SessionInfo>, programs: &mut Vec<ProgramInfo>) {
+    terminals.truncate(MAX_HOST);
+    programs.truncate(MAX_HOST);
+    // Reject oversized fields instead of truncating target IDs or paths into different targets.
+    terminals.retain(|t| t.id.len() <= 200 && t.program.len() <= 200 && t.title.len() <= 1024 && t.cwd.len() <= 2048 && t.linked_session_id.as_ref().map_or(true, |s| s.len() <= 200));
+    for t in terminals {
+        t.agents.truncate(24);
+        t.agents.retain(|a| a.agent.len() <= 200 && a.cwd.len() <= 2048 && a.run_id.as_ref().map_or(true, |s| s.len() <= 200) && a.session_id.as_ref().map_or(true, |s| s.len() <= 200));
+    }
+    programs.retain(|p| p.id.len() <= 200 && p.label.len() <= 1024);
+}
+
+struct Shared { data: Mutex<Data>, control: Mutex<(bool, u64)>, wake: Condvar }
+pub(super) struct Snapshot { shared: Arc<Shared>, thread: Option<JoinHandle<()>> }
+
+impl Snapshot {
+    pub fn new(assistant: Arc<Assistant>, roots: Arc<Mutex<Option<Vec<PathBuf>>>>) -> Self {
+        let shared = Arc::new(Shared { data: Mutex::new(Data::default()), control: Mutex::new((false, 0)), wake: Condvar::new() });
+        let state = shared.clone();
+        let thread = std::thread::spawn(move || {
+            loop {
+                let generation = state.control.lock().unwrap_or_else(|e| e.into_inner()).1;
+                // Host calls and disk traversal never hold either shared lock.
+                let host = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let term = assistant.terminals().ok_or(())?;
+                    let mut terminals = term.list().map_err(|_| ())?;
+                    let mut programs = term.programs().map_err(|_| ())?;
+                    bound_host(&mut terminals, &mut programs);
+                    Ok::<_, ()>((terminals, programs))
+                })).unwrap_or(Err(()));
+                {
+                    let mut data = state.data.lock().unwrap_or_else(|e| e.into_inner());
+                    match host {
+                        Ok((terminals, programs)) => { data.terminals = terminals; data.programs = programs; data.host_observed = Some((crate::collector::now_ms(), Instant::now())); data.host_failed = false; }
+                        Err(()) => data.host_failed = true,
+                    }
+                }
+                let links = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let roots = roots.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                    let store = match roots { Some(r) => crate::pi_transcript::TranscriptStore::new(r), None => crate::pi_transcript::TranscriptStore::default_roots() };
+                    store.list().map(|sessions| sessions.into_iter().filter_map(|s| s.parent_session_id.map(|p| (s.id, p)))
+                        .filter(|(id, parent)| id.len() <= 160 && parent.len() <= 160 && !id.chars().any(char::is_control) && !parent.chars().any(char::is_control))
+                        .take(MAX_LINKS).collect::<Vec<_>>())
+                })).unwrap_or_else(|_| Err("discovery failed".into()));
+                {
+                    let mut data = state.data.lock().unwrap_or_else(|e| e.into_inner());
+                    match links {
+                        Ok(links) => { data.links = links; data.links_observed = Some((crate::collector::now_ms(), Instant::now())); data.links_failed = false; }
+                        Err(_) => data.links_failed = true,
+                    }
+                }
+                let control = state.control.lock().unwrap_or_else(|e| e.into_inner());
+                if control.0 { break; }
+                if control.1 == generation {
+                    let (control, _) = state.wake.wait_timeout_while(control, REFRESH, |c| !c.0 && c.1 == generation).unwrap_or_else(|e| e.into_inner());
+                    if control.0 { break; }
+                }
+            }
+        });
+        Self { shared, thread: Some(thread) }
+    }
+    pub fn get(&self) -> Data { self.shared.data.lock().unwrap_or_else(|e| e.into_inner()).clone() }
+    #[cfg(test)]
+    pub fn set_for_test(&self, data: Data) { *self.shared.data.lock().unwrap_or_else(|e| e.into_inner()) = data; }
+    #[cfg(test)]
+    pub fn refresh(&self) {
+        let mut control = self.shared.control.lock().unwrap_or_else(|e| e.into_inner());
+        control.1 += 1;
+        self.shared.wake.notify_all();
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn host_data_has_count_and_field_bounds_without_rewriting_targets() {
+        let terminal = SessionInfo { id: "valid".into(), program: "shell".into(), title: String::new(), cwd: "C:/work".into(), linked_session_id: None, started_ms: 1, alive: true, exit_code: None, idle_ms: None, agents: vec![] };
+        let program = ProgramInfo { id: "ok".into(), label: "ok".into(), available: true, can_resume: true };
+        let mut terminals = vec![terminal; MAX_HOST + 20];
+        terminals[0].id = "x".repeat(201);
+        let mut programs = vec![program; MAX_HOST + 20];
+        programs[0].label = "x".repeat(1025);
+        bound_host(&mut terminals, &mut programs);
+        assert_eq!(terminals.len(), MAX_HOST - 1);
+        assert!(terminals.iter().all(|t| t.id == "valid"));
+        assert_eq!(programs.len(), MAX_HOST - 1);
+        assert!(programs.iter().all(|p| p.label == "ok"));
+    }
+}
+
+impl Drop for Snapshot {
+    fn drop(&mut self) {
+        let mut control = self.shared.control.lock().unwrap_or_else(|e| e.into_inner());
+        control.0 = true;
+        self.shared.wake.notify_all();
+        drop(control);
+        if let Some(thread) = self.thread.take() { let _ = thread.join(); }
+    }
+}

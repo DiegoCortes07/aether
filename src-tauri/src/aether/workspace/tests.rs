@@ -229,7 +229,7 @@ fn real_git_history_is_scanned_even_after_a_secret_is_deleted() {
 #[cfg(any(unix, windows))]
 #[test]
 fn project_refuses_an_approved_root_replaced_by_a_symlink() {
-    let base = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target").join(format!("ws-drift-{}", uuid::Uuid::new_v4()));
+    let base = std::env::temp_dir().join(format!("ws-drift-{}", uuid::Uuid::new_v4()));
     // Removed even when an assertion fails; remove_dir_all deletes the junction itself, never its target.
     struct Cleanup(PathBuf);
     impl Drop for Cleanup { fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); } }
@@ -286,11 +286,11 @@ fn a_working_root_must_be_absolute_local_and_not_the_system_or_the_whole_home() 
     }
     assert!(root_is_acceptable(&home.to_string_lossy()).is_err(), "the whole home is too broad");
     assert!(root_is_acceptable(&home.join("AppData").join("x").to_string_lossy()).is_err());
-    // Not the temp folder: it lives under AppData, which is refused on purpose.
-    let base = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target").join(format!("ws-root-test-{}", uuid::Uuid::new_v4()));
+    // The redirected temporary directory is inside the project, not AppData.
+    let base = std::env::temp_dir().join(format!("ws-root-test-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&base).unwrap();
     assert!(root_is_acceptable(&base.to_string_lossy()).is_ok());
-    assert!(root_is_acceptable(&scratch().to_string_lossy()).is_err(), "the temp folder is inside AppData");
+    assert!(root_is_acceptable(&home.join("AppData").to_string_lossy()).is_err(), "AppData remains forbidden");
     assert!(root_is_acceptable(&base.join("not-yet").join("deeper").to_string_lossy()).is_ok(), "a root that does not exist yet is fine");
     let _ = std::fs::remove_dir_all(base);
 }

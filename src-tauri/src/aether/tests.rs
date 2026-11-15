@@ -117,7 +117,97 @@ fn rig_events(provider: Arc<dyn Provider>, seq: Arc<Seq>, settings: AutonomySett
     let monitor = Arc::new(Monitor::new(Arc::new(|_| {})));
     let aether = Aether::new(assistant, monitor, Arc::new(move |e: &AetherEvent| sink.lock().unwrap().push(e.clone())));
     *aether.transcript_roots.lock().unwrap() = Some(vec![folder.clone()]);
+    aether.snapshot.refresh();
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while aether.snapshot.get().host_observed.is_none() && std::time::Instant::now() < deadline { std::thread::sleep(Duration::from_millis(5)); }
+    assert!(aether.snapshot.get().host_observed.is_some(), "test host did not warm");
     Rig { aether, seq, host, memory, events, folder }
+}
+
+/// Blocks host discovery until explicitly released, without leaving a blocked thread on failure.
+struct SlowHost {
+    inner: Arc<Host>,
+    entered: std::sync::mpsc::Sender<()>,
+    gate: Arc<(Mutex<bool>, std::sync::Condvar)>,
+    fail: bool,
+}
+impl Terminals for SlowHost {
+    fn list(&self) -> Result<Vec<SessionInfo>, TermError> {
+        let _ = self.entered.send(());
+        let (lock, wake) = &*self.gate;
+        let mut released = lock.lock().unwrap();
+        while !*released { released = wake.wait(released).unwrap(); }
+        if self.fail { Err(TermError::unavailable()) } else { self.inner.list() }
+    }
+    fn programs(&self) -> Result<Vec<ProgramInfo>, TermError> { self.inner.programs() }
+    fn write_guarded(&self, id: &str, bytes: &[u8], owner: &ExpectedOwner) -> Result<(), TermError> { self.inner.write_guarded(id, bytes, owner) }
+    fn kill(&self, id: &str) -> Result<(), TermError> { self.inner.kill(id) }
+    fn tail(&self, id: &str, n: usize) -> Result<Vec<String>, TermError> { self.inner.tail(id, n) }
+    fn spawn(&self, program: &str, cwd: &str, task: &str) -> Result<String, TermError> { self.inner.spawn(program, cwd, task) }
+}
+
+#[test]
+fn first_provider_request_does_not_wait_for_host_discovery() {
+    let r = rig(&[r#"{"say":"ok"}"#], none());
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+    let gate = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+    r.aether.assistant.set_terminals(Arc::new(SlowHost { inner: r.host.clone(), entered: entered_tx, gate: gate.clone(), fail: false }));
+    let aether = r.aether.clone();
+    let turn = std::thread::spawn(move || aether.say("status"));
+    let entered = entered_rx.recv_timeout(Duration::from_secs(5)).is_ok();
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    while r.prompts().is_empty() && std::time::Instant::now() < deadline { std::thread::sleep(Duration::from_millis(5)); }
+    let reached_provider = !r.prompts().is_empty();
+    *gate.0.lock().unwrap() = true;
+    gate.1.notify_all();
+    let result = turn.join().unwrap();
+    assert!(entered, "host discovery did not start");
+    assert!(reached_provider, "provider waited for blocked host discovery");
+    assert!(result.is_ok());
+}
+
+#[test]
+fn cold_stale_and_unavailable_snapshot_are_visible_and_worker_is_joined() {
+    struct Release(Arc<(Mutex<bool>, std::sync::Condvar)>);
+    impl Drop for Release { fn drop(&mut self) { *self.0.0.lock().unwrap() = true; self.0.1.notify_all(); } }
+    let r = rig(&[r#"{"say":"ok"}"#], none());
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+    let gate = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+    let release = Release(gate.clone());
+    let store = Arc::new(EventStore::new(10));
+    store.push(AgentEvent::new(Agent::Claude, "live-event", crate::collector::now_ms(), Kind::Prompt));
+    let assistant = Arc::new(Assistant::new(store, r.seq.clone(), None, Limits::default()));
+    assistant.set_terminals(Arc::new(SlowHost { inner: r.host.clone(), entered: entered_tx, gate, fail: false }));
+    let aether = Aether::new(assistant, Arc::new(Monitor::new(Arc::new(|_| {}))), Arc::new(|_| {}));
+    entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    aether.say("cold").unwrap();
+    let prompt = r.prompts().last().unwrap().clone();
+    assert!(prompt.contains("Host: warming") && prompt.contains("Session links: warming"), "{prompt}");
+    assert!(prompt.contains("live-event"));
+    assert!(!prompt.contains("(none available)"));
+    let stale = std::time::Instant::now().checked_sub(Duration::from_secs(10)).unwrap();
+    aether.snapshot.set_for_test(snapshot::Data { host_observed: Some((123, stale)), host_failed: true, links_failed: true, ..Default::default() });
+    aether.say("stale").unwrap();
+    let prompt = r.prompts().last().unwrap().clone();
+    assert!(prompt.contains("Host: stale (observed at 123 ms; refresh unavailable)"), "{prompt}");
+    assert!(prompt.contains("Session links: unavailable; sin datos"), "{prompt}");
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    let join = std::thread::spawn(move || { drop(aether); let _ = done_tx.send(()); });
+    let joined_early = done_rx.recv_timeout(Duration::from_millis(100)).is_ok();
+    drop(release);
+    assert!(done_rx.recv_timeout(Duration::from_secs(10)).is_ok());
+    join.join().unwrap();
+    assert!(!joined_early, "dropping Aether must join its blocked worker");
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+    let assistant = Arc::new(Assistant::new(Arc::new(EventStore::new(10)), r.seq.clone(), None, Limits::default()));
+    assistant.set_terminals(Arc::new(SlowHost { inner: r.host.clone(), entered: entered_tx, gate: Arc::new((Mutex::new(true), std::sync::Condvar::new())), fail: true }));
+    let unavailable = Aether::new(assistant, Arc::new(Monitor::new(Arc::new(|_| {}))), Arc::new(|_| {}));
+    entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while !unavailable.snapshot.get().host_failed && std::time::Instant::now() < deadline { std::thread::sleep(Duration::from_millis(5)); }
+    assert!(unavailable.snapshot.get().host_failed);
+    unavailable.say("unavailable").unwrap();
+    assert!(r.prompts().last().unwrap().contains("Host: unavailable; sin datos"));
 }
 
 fn none() -> AutonomySettings { AutonomySettings::default() }
@@ -651,6 +741,10 @@ fn selected_session_is_context_data_with_known_descendants_and_raw_confirmation(
     let r = rig(&[r#"{"say":"Contexto consultable."}"#], none());
     std::fs::write(r.folder.join("root.jsonl"), "{\"type\":\"session\",\"id\":\"scope-root\"}\n").unwrap();
     std::fs::write(r.folder.join("child.jsonl"), "{\"type\":\"session\",\"id\":\"scope-child\",\"parentSession\":\"root.jsonl\"}\n").unwrap();
+    r.aether.snapshot.refresh();
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while !r.aether.snapshot.get().links.iter().any(|(child, _)| child == "scope-child") && std::time::Instant::now() < deadline { std::thread::sleep(Duration::from_millis(5)); }
+    assert!(r.aether.snapshot.get().links.iter().any(|(child, _)| child == "scope-child"));
     r.aether.say_scoped("¿Qué hizo?", false, Some("scope-root")).unwrap();
     let prompt = &r.prompts()[0];
     assert!(prompt.contains("## Selected session"));
@@ -1770,6 +1864,19 @@ fn native_tool_retry_uses_the_turn_provider_and_budget_after_a_saved_change() {
 #[test]
 fn saved_selection_and_replaced_provider_apply_only_to_the_next_turn() {
     use std::sync::{atomic::AtomicUsize, mpsc};
+    struct PausedProvider { inner: Arc<Seq>, entered: mpsc::Sender<()>, release: Mutex<mpsc::Receiver<()>>, calls: AtomicUsize, pause_at: usize }
+    impl Provider for PausedProvider {
+        fn name(&self) -> &'static str { self.inner.name() }
+        fn model(&self) -> String { self.inner.model() }
+        fn readiness(&self) -> Result<(), String> { self.inner.readiness() }
+        fn run(&self, prompt: &str, stop: &AtomicBool, limits: &Limits) -> Result<ProviderReply, AssistantError> {
+            if self.calls.fetch_add(1, Ordering::SeqCst) == self.pause_at {
+                self.entered.send(()).unwrap();
+                self.release.lock().unwrap().recv().unwrap();
+            }
+            self.inner.run(prompt, stop, limits)
+        }
+    }
     for pause_at in [0, 1] {
         let r = rig(&[r#"{"say":"saved AGY"}"#], none());
         let old = Arc::new(Seq {
@@ -1780,19 +1887,10 @@ fn saved_selection_and_replaced_provider_apply_only_to_the_next_turn() {
             replies: Mutex::new([r#"{"say":"new model"}"#.into()].into()),
             prompts: Mutex::new(vec![]),
         });
-        r.aether.assistant.set_deepseek(old.clone());
-        r.aether.assistant.set_engine("auto", true, 1).unwrap();
         let (entered_tx, entered_rx) = mpsc::channel();
         let (release_tx, release_rx) = mpsc::channel();
-        let release_rx = Mutex::new(release_rx);
-        let worlds = AtomicUsize::new(0);
-        r.aether.set_quota_source(Arc::new(move || {
-            if worlds.fetch_add(1, Ordering::SeqCst) == pause_at {
-                entered_tx.send(()).unwrap();
-                release_rx.lock().unwrap().recv().unwrap();
-            }
-            "## Quota\nsin datos".into()
-        }));
+        r.aether.assistant.set_deepseek(Arc::new(PausedProvider { inner: old.clone(), entered: entered_tx, release: Mutex::new(release_rx), calls: AtomicUsize::new(0), pause_at }));
+        r.aether.assistant.set_engine("auto", true, 1).unwrap();
         let running = r.aether.clone();
         let turn = std::thread::spawn(move || running.say("mira los espacios").unwrap().reply);
         entered_rx.recv().unwrap();
@@ -2613,6 +2711,11 @@ fn the_prompt_is_byte_identical_for_the_same_world_and_history_whatever_the_conv
         r.memory.conversation_add_turn("tui", role, text, 1).unwrap();
     }
     let tui = bound_twin(&r, "tui");
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while (r.aether.snapshot.get().links_observed.is_none() || tui.snapshot.get().links_observed.is_none()) && std::time::Instant::now() < deadline { std::thread::sleep(Duration::from_millis(5)); }
+    assert!(tui.snapshot.get().links_observed.is_some());
+    // Identical input includes the observed timestamps of the background snapshot.
+    tui.snapshot.set_for_test(r.aether.snapshot.get());
     r.aether.say("pregunta").unwrap();
     tui.say("pregunta").unwrap();
     let prompts = r.prompts();

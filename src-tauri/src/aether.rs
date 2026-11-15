@@ -131,8 +131,10 @@ mod coverage;
 mod memory;
 mod response;
 mod projects;
+mod snapshot;
 
 pub struct Aether {
+    snapshot: snapshot::Snapshot,
     projects: Arc<projects::State>,
     feed_coverage: Mutex<Option<crate::agent_feed::worker::CoverageSnapshot>>,
     assistant: Arc<Assistant>,
@@ -158,7 +160,7 @@ pub struct Aether {
     memory_client: Mutex<Option<memory::Client>>,
     memory_status: Mutex<Arc<Mutex<memory::status::Status>>>,
     #[cfg(test)]
-    transcript_roots: Mutex<Option<Vec<PathBuf>>>,
+    transcript_roots: Arc<Mutex<Option<Vec<PathBuf>>>>,
     #[cfg(test)]
     retained_get: Mutex<Option<RetainedGetter>>,
 }
@@ -328,7 +330,9 @@ impl Aether {
     }
 
     pub fn with(assistant: Arc<Assistant>, monitor: Arc<Monitor>, sink: EventSink, runner: Arc<dyn Runner>, task_wait: Duration) -> Arc<Self> {
-        Arc::new(Self { projects: Arc::new(projects::State::default()), feed_coverage: Mutex::new(None), assistant, monitor, sink, runner, task_wait, stop: Arc::new(AtomicBool::new(false)), epoch: Arc::new(AtomicU64::new(0)), creates: Mutex::new(vec![]), turn: Mutex::new(()), pending: Mutex::new(None), last_engine: Mutex::new(None), quota: Mutex::new(None), conversation: std::sync::OnceLock::new(), memory_client: Mutex::new(None), memory_status: Mutex::new(Arc::new(Mutex::new(memory::status::Status::default()))), #[cfg(test)] transcript_roots: Mutex::new(None), #[cfg(test)] retained_get: Mutex::new(None) })
+        let roots = Arc::new(Mutex::new(None));
+        let snapshot = snapshot::Snapshot::new(assistant.clone(), roots.clone());
+        Arc::new(Self { snapshot, projects: Arc::new(projects::State::default()), feed_coverage: Mutex::new(None), assistant, monitor, sink, runner, task_wait, stop: Arc::new(AtomicBool::new(false)), epoch: Arc::new(AtomicU64::new(0)), creates: Mutex::new(vec![]), turn: Mutex::new(()), pending: Mutex::new(None), last_engine: Mutex::new(None), quota: Mutex::new(None), conversation: std::sync::OnceLock::new(), memory_client: Mutex::new(None), memory_status: Mutex::new(Arc::new(Mutex::new(memory::status::Status::default()))), #[cfg(test)] transcript_roots: roots, #[cfg(test)] retained_get: Mutex::new(None) })
     }
 
     /// Provider for the quota section: bounded text with source, window and confidence.
@@ -516,12 +520,10 @@ impl Aether {
         }
     }
 
-    fn selected_session(&self, id: Option<&str>) -> String {
+    fn selected_session(&self, id: Option<&str>, snapshot: &snapshot::Data) -> String {
         let Some(id) = id.filter(|s| !s.is_empty() && s.len() <= 160 && !s.chars().any(char::is_control)) else { return String::new() };
         let mut links: Vec<(String, String)> = self.assistant.events().into_iter().filter_map(|e| e.parent_session_id.map(|p| (e.session_id, p))).collect();
-        if let Ok(sessions) = self.transcript_store().list() {
-            links.extend(sessions.into_iter().filter_map(|s| s.parent_session_id.map(|p| (s.id, p))));
-        }
+        links.extend(snapshot.links.iter().cloned());
         let mut family = vec![id.to_owned()];
         loop {
             let before = family.len();
@@ -540,10 +542,11 @@ impl Aether {
         let mut last_say = String::new();
         // The engine that answered this turn so far: after a hop it stays, so a failing one is not asked again every step.
         let mut sticky: Option<&'static str> = None;
+        let snapshot = self.snapshot.get();
+        let world = format!("{}{}", self.world_with(&snapshot), self.selected_session(session_id, &snapshot));
         for step in 1..=MAX_STEPS {
             if self.stop.load(Ordering::SeqCst) { return Ok(self.finish("Me detuve.")); }
             self.state("pensando");
-            let world = format!("{}{}", self.world(), self.selected_session(session_id));
             let last = step == MAX_STEPS;
             let limit = engine.input_limit(sticky);
             let notice = "[tool results omitted due to context limit]\n";
@@ -622,11 +625,12 @@ impl Aether {
         text.to_owned()
     }
 
-    fn world(&self) -> String {
+    #[cfg(test)]
+    fn world(&self) -> String { self.world_with(&self.snapshot.get()) }
+
+    fn world_with(&self, snapshot: &snapshot::Data) -> String {
         let now = crate::collector::now_ms();
         let memory = self.assistant.memory();
-        let term = self.assistant.terminals();
-        let (list, programs) = world::host_snapshot(term.as_deref());
         let events = self.assistant.events();
         let alerts = self.monitor.open_alerts();
         let roots = self.roots();
@@ -634,7 +638,7 @@ impl Aether {
         let mem = memory.as_ref().map(|m| m.top_projects(3)).unwrap_or_default();
         let settings = memory.as_ref().map(|m| m.settings()).unwrap_or_default();
         let quota = self.quota_text();
-        world::world_text(&world::WorldInput { events: &events, terminals: &list, programs: &programs, alerts: &alerts, settings, roots: &roots, audit: &audit, memory: &mem, quota: &quota, now })
+        format!("{}{}", snapshot.label(), world::world_text(&world::WorldInput { events: &events, terminals: &snapshot.terminals, programs: &snapshot.programs, alerts: &alerts, settings, roots: &roots, audit: &audit, memory: &mem, quota: &quota, now }))
     }
 
     pub fn roots(&self) -> Vec<String> { self.assistant.roots() }
