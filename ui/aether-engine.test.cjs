@@ -77,10 +77,10 @@ test('opening the drawer reads the engine and shows the choice, the fallback and
   assert.match(t.s.node.textContent, /Motor de AETHER/);
 });
 
-test('the selector offers exactly auto, DeepSeek and AGY, and says where project content goes', async () => {
+test('the selector offers auto, DeepSeek, AGY, Claude and OpenAI, and says where project content goes', async () => {
   const t = settings();
   await t.open();
-  assert.deepEqual(t.pick().children.map((o) => o.value), ['auto', 'deepseek', 'agy']);
+  assert.deepEqual(t.pick().children.map((o) => o.value), ['auto', 'deepseek', 'agy', 'claude', 'openai']);
   assert.match(t.s.node.textContent, /se envía al motor que elijas/);
 });
 
@@ -154,6 +154,11 @@ test('the engine name and the hop notice are plain sentences', () => {
   assert.equal(Settings.hopNotice({ engine: 'agy', fellBackFrom: 'deepseek' }), 'DeepSeek no respondió. Respondió AGY.');
   assert.equal(Settings.hopNotice({ engine: 'deepseek' }), '', 'no hop, no notice');
   assert.equal(Settings.hopNotice({ engine: 'agy', fellBackFrom: 'x' }), '', 'an unknown engine says nothing');
+  assert.equal(Settings.engineName('claude'), 'Claude Code');
+  assert.equal(Settings.engineName('openai'), 'OpenAI (Codex)');
+  assert.equal(Settings.hopNotice({ engine: 'deepseek', fellBackFrom: 'claude', reason: 'Claude Code informó un error' }), 'Claude Code no respondió (Claude Code informó un error). Respondió DeepSeek.');
+  assert.equal(Settings.hopNotice({ engine: 'agy', fellBackFrom: 'openai' }), 'OpenAI (Codex) no respondió. Respondió AGY.');
+  assert.equal(Settings.engineLine({ engine: 'claude', effective: 'claude', fallback: true }), 'Ahora responde: Claude Code.');
 });
 
 // ---- the view -------------------------------------------------------------------------------------------------

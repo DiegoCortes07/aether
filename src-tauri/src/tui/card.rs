@@ -1,5 +1,5 @@
-//! Project cards of the radar (T15b; S21): an expanded project is a rounded card with the mascot of its newest
-//! orchestrator on the left and its header and sessions on the right; a collapsed project stays one line.
+//! Project cards of the radar (T15b; S21, S2 of tui-agent-visibility): an expanded project is a rounded card; each root agent
+//! wears its own full-size mascot on the left, beside its lines and sub-agents; a collapsed project stays one line.
 //!
 //! ```text
 //! ╭──────────────────────────────────────────────╮
@@ -54,10 +54,10 @@ pub(super) fn rows(tree: &[TreeLine], selected: Option<usize>, width: usize) -> 
     let mut i = 0;
     while i < tree.len() {
         let end = (i + 1..tree.len()).find(|&j| tree[j].is_header()).unwrap_or(tree.len());
-        let mascot = (width >= MIN_WIDTH && tree[i].is_header() && end > i + 1).then(|| orchestrator(&tree[i + 1..end])).flatten();
-        match mascot {
-            Some((agent, source)) => card(&mut out, tree, i..end, selected, width, &agent, source.as_deref()),
-            None => {
+        let roots = if width >= MIN_WIDTH && tree[i].is_header() { groups(tree, i..end) } else { Vec::new() };
+        match !roots.is_empty() {
+            true => card(&mut out, tree, i..end, selected, width, &roots),
+            false => {
                 for at in i..end {
                     if selected == Some(at) {
                         out.selected = Some(out.lines.len());
@@ -81,43 +81,62 @@ fn plain(line: &TreeLine, selected: bool, width: usize) -> Line<'static> {
     line
 }
 
-/// The agent and source whose mascot a project wears: its newest root session (the first one, radar order).
-fn orchestrator(sessions: &[TreeLine]) -> Option<(String, Option<String>)> {
-    sessions.iter().find_map(|l| match l {
-        TreeLine::Session { row, .. } if row.depth == 0 => Some((row.agent.clone(), row.source.clone())),
-        _ => None,
-    })
+/// One root session of a project with the lines under it (its sub-agents); the first group also holds the project header.
+struct Group {
+    lines: std::ops::Range<usize>,
+    agent: String,
+    source: Option<String>,
 }
 
-fn card(out: &mut Rows, tree: &[TreeLine], span: std::ops::Range<usize>, selected: Option<usize>, width: usize, agent: &str, source: Option<&str>) {
-    let focused = selected.is_some_and(|s| span.contains(&s));
-    let border = Style::new().fg(if focused { theme::identity_of(agent, source).color } else { theme::BORDER });
-    let sprite = sprite::mascot(agent, source);
+/// The root sessions of the project drawn by `span` (header first), each with its own mascot (radar order). Empty when the
+/// project has no root session, which keeps the plain tree.
+fn groups(tree: &[TreeLine], span: std::ops::Range<usize>) -> Vec<Group> {
+    let roots: Vec<usize> = span.clone().filter(|&at| matches!(&tree[at], TreeLine::Session { row, .. } if row.depth == 0)).collect();
+    roots.iter().enumerate().filter_map(|(n, &at)| match &tree[at] {
+        TreeLine::Session { row, .. } => {
+            let start = if n == 0 { span.start } else { at };
+            let end = roots.get(n + 1).copied().unwrap_or(span.end);
+            Some(Group { lines: start..end, agent: row.agent.clone(), source: row.source.clone() })
+        }
+        _ => None,
+    }).collect()
+}
+
+fn card(out: &mut Rows, tree: &[TreeLine], span: std::ops::Range<usize>, selected: Option<usize>, width: usize, groups: &[Group]) {
+    let focus = groups.iter().find(|g| selected.is_some_and(|s| g.lines.contains(&s))).or(groups.first());
+    let border = Style::new().fg(match focus.filter(|_| selected.is_some_and(|s| span.contains(&s))) {
+        Some(g) => theme::identity_of(&g.agent, g.source.as_deref()).color,
+        None => theme::BORDER,
+    });
     let text = width - FRAME;
-    let height = span.len().max(sprite.len());
     let own = |line: usize, text: std::ops::Range<usize>| Owner { line, header: span.start, text };
     out.owners.push(own(span.start, 0..0));
     out.lines.push(Line::from(Span::styled(format!("╭{}╮", "─".repeat(width - 2)), border)));
-    for k in 0..height {
-        let at = span.start + k;
-        // The selected row is tinted from the mascot to the border, padding included, so the band has no cuts (S26).
-        let band = if at < span.end && selected == Some(at) { Style::new().bg(theme::SELECTED_BG) } else { Style::new() };
-        let mut spans = vec![Span::styled("│ ", border)];
-        spans.extend(sprite.get(k).map_or_else(|| vec![Span::raw(" ".repeat(sprite::COLS))], |l| l.spans.clone()));
-        spans.push(Span::styled(" ".repeat(GAP), band));
-        // Only the text cells carry the line; the frame and the mascot belong to the card.
-        out.owners.push(if at < span.end { own(at, TEXT_FROM..TEXT_FROM + text) } else { own(span.start, 0..0) });
-        if at < span.end {
-            if selected == Some(at) {
-                out.selected = Some(out.lines.len());
+    // Every root gets the same 12×4 mascot beside its own lines; a short group is padded to the mascot's height, a long one grows.
+    for group in groups {
+        let sprite = sprite::mascot(&group.agent, group.source.as_deref());
+        let height = group.lines.len().max(sprite.len());
+        for k in 0..height {
+            let at = group.lines.start + k;
+            // The selected row is tinted from the mascot to the border, padding included, so the band has no cuts (S26).
+            let band = if at < group.lines.end && selected == Some(at) { Style::new().bg(theme::SELECTED_BG) } else { Style::new() };
+            let mut spans = vec![Span::styled("│ ", border)];
+            spans.extend(sprite.get(k).map_or_else(|| vec![Span::raw(" ".repeat(sprite::COLS))], |l| l.spans.clone()));
+            spans.push(Span::styled(" ".repeat(GAP), band));
+            // Only the text cells carry the line; the frame and the mascot belong to the card.
+            out.owners.push(if at < group.lines.end { own(at, TEXT_FROM..TEXT_FROM + text) } else { own(span.start, 0..0) });
+            if at < group.lines.end {
+                if selected == Some(at) {
+                    out.selected = Some(out.lines.len());
+                }
+                spans.extend(fit(tree[at].spans(selected == Some(at)), text));
+            } else {
+                spans.push(Span::raw(" ".repeat(text)));
             }
-            spans.extend(fit(tree[at].spans(selected == Some(at)), text));
-        } else {
-            spans.push(Span::raw(" ".repeat(text)));
+            spans.push(Span::styled(" ", band));
+            spans.push(Span::styled("│", border));
+            out.lines.push(Line::from(spans));
         }
-        spans.push(Span::styled(" ", band));
-        spans.push(Span::styled("│", border));
-        out.lines.push(Line::from(spans));
     }
     out.owners.push(own(span.start, 0..0));
     out.lines.push(Line::from(Span::styled(format!("╰{}╯", "─".repeat(width - 2)), border)));

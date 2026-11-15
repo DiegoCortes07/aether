@@ -69,7 +69,7 @@ fn click(column: u16, row: u16) -> MouseEvent {
 
 fn act_on(board: &Board, w: u16, h: u16, modal: bool, ev: MouseEvent) -> Action {
     let picker = Picker::default();
-    act(&View { area: area(w, h), content: board.content(), modal, chat: false, picker: &picker }, ev)
+    act(&View { area: area(w, h), content: board.content(), modal, chat: false, picker: &picker, preview: None }, ev)
 }
 
 fn line_of(board: &Board, text: &str) -> usize {
@@ -196,17 +196,118 @@ fn the_wheel_over_the_radar_moves_the_selection_one_line() {
 }
 
 #[test]
-fn detail_quota_and_hud_ignore_clicks_and_the_wheel() {
+fn quota_and_hud_ignore_clicks_and_the_wheel_and_the_detail_ignores_the_wheel_with_no_window_open() {
     let b = board(0);
     for (w, h) in [(120, 30), (80, 30)] {
         let p = panels(w, h);
-        for rect in [p.detail, p.quota, p.hud] {
+        for rect in [p.quota, p.hud] {
             let (x, y) = (rect.x + rect.width / 2, rect.y + rect.height / 2);
             for kind in [MouseEventKind::Down(MouseButton::Left), MouseEventKind::ScrollUp, MouseEventKind::ScrollDown] {
                 assert_eq!(act_on(&b, w, h, false, mouse(kind, x, y)), Action::None, "{w}x{h} {rect:?} {kind:?}");
             }
         }
+        // The overview has nothing to scroll, and the border of the panel is not a window.
+        let (x, y) = (p.detail.x + p.detail.width / 2, p.detail.y + p.detail.height / 2);
+        for kind in [MouseEventKind::ScrollUp, MouseEventKind::ScrollDown] {
+            assert_eq!(act_on(&b, w, h, false, mouse(kind, x, y)), Action::None, "{w}x{h} {kind:?}");
+        }
+        assert_eq!(act_on(&b, w, h, false, click(p.detail.x, p.detail.y)), Action::None, "{w}x{h} the corner of the panel");
     }
+}
+
+// ---------- the windows of the detail panel (detail windows, S2–S4) ----------
+
+use crate::tui::detail::tests::{board_of, fleet};
+use crate::tui::keys::{Pane, Win};
+
+fn opened(wins: &[Win], w: u16, h: u16) -> Board {
+    let mut board = board_of(fleet());
+    for win in wins {
+        board.window(*win, crate::tui::detail_size(area(w, h), false));
+    }
+    board
+}
+
+#[test]
+fn a_click_on_a_window_of_the_overview_opens_it_and_a_click_on_the_header_opens_the_session_sheet() {
+    let b = board_of(fleet());
+    for (w, h) in [(120, 40), (80, 24)] {
+        let rows = frame(&b, w, h, false);
+        for (needle, pane) in [("Subagentes", Pane::Subagents), ("Actividad", Pane::Activity), ("Archivos", Pane::Files), ("Mensaje", Pane::Message)] {
+            let (x, y) = find(&rows, needle);
+            assert_eq!(act_on(&b, w, h, false, click(x, y)), Action::Window(Win::Open(pane)), "{w}x{h} the title of {needle}");
+        }
+        // Anywhere inside a window, its summary included; the grid and the one-row layout alike.
+        for (needle, pane) in [("● 1 corriendo", Pane::Subagents), ("2 modificados", Pane::Files), ("corre cargo", Pane::Message)] {
+            let (x, y) = find(&rows, needle);
+            assert_eq!(act_on(&b, w, h, false, click(x + 2, y)), Action::Window(Win::Open(pane)), "{w}x{h} {needle}");
+        }
+        let (x, y) = find(&rows, "✻ claude · claude-opus-5-5");
+        assert_eq!(act_on(&b, w, h, false, click(x + 30, y)), Action::Window(Win::Open(Pane::Session)), "{w}x{h} the header");
+    }
+    // The second header row opens it too; the blank cell between the two columns of windows opens nothing.
+    let rows = frame(&b, 120, 40, false);
+    let (x, y) = find(&rows, "⚙ ejecutando herramienta · hace");
+    assert_eq!(act_on(&b, 120, 40, false, click(x, y)), Action::Window(Win::Open(Pane::Session)));
+    let (x, y) = find(&rows, "╮ ╭ 2  Actividad");
+    assert_eq!(act_on(&b, 120, 40, false, click(x + 1, y + 1)), Action::None, "between the windows");
+    // A project header selected: the summary is not clickable.
+    let mut on_header = board_of(fleet());
+    on_header.act(&Action::Move(Dir::Up), NOW);
+    let p = panels(120, 40);
+    assert_eq!(act_on(&on_header, 120, 40, false, click(p.detail.x + 3, p.detail.y + 1)), Action::None);
+}
+
+#[test]
+fn with_a_window_open_a_click_on_the_hint_goes_back_and_the_wheel_scrolls_it() {
+    let b = opened(&[Win::Open(Pane::Message)], 120, 40);
+    let rows = frame(&b, 120, 40, false);
+    let (x, y) = find(&rows, " Esc  volver ");
+    for dx in [1, 6, 11] {
+        assert_eq!(act_on(&b, 120, 40, false, click(x + dx, y)), Action::Window(Win::Back), "the hint, cell {dx}");
+    }
+    assert_eq!(act_on(&b, 120, 40, false, click(x - 2, y)), Action::None, "the border beside the hint");
+    let (tx, ty) = find(&rows, "Detalle › Mensaje");
+    assert_eq!(act_on(&b, 120, 40, false, click(tx, ty)), Action::None, "the title is not a button");
+    // The wheel anywhere over the panel scrolls the open window; a click inside the text does nothing.
+    let p = panels(120, 40);
+    let (cx, cy) = (p.detail.x + p.detail.width / 2, p.detail.y + p.detail.height / 2);
+    assert_eq!(act_on(&b, 120, 40, false, mouse(MouseEventKind::ScrollUp, cx, cy)), Action::Window(Win::Wheel(Dir::Up)));
+    assert_eq!(act_on(&b, 120, 40, false, mouse(MouseEventKind::ScrollDown, cx, cy)), Action::Window(Win::Wheel(Dir::Down)));
+    assert_eq!(act_on(&b, 120, 40, false, click(cx, cy)), Action::None);
+    // The radar keeps its clicks and its wheel while a window is open.
+    let (x, y) = find(&rows, "▼ one");
+    assert_eq!(act_on(&b, 120, 40, false, click(x, y)), Action::Pick { line: line_of(&b, "one"), fold: true });
+    assert_eq!(act_on(&b, 120, 40, false, mouse(MouseEventKind::ScrollDown, x, y)), Action::Move(Dir::Down));
+}
+
+#[test]
+fn a_click_on_any_row_of_a_subagent_opens_its_sheet() {
+    let b = opened(&[Win::Open(Pane::Subagents)], 120, 40);
+    let rows = frame(&b, 120, 40, false);
+    // Its own row, its task and what it does now: all three are the first sub-agent.
+    for needle in ["● Explore", "tarea: mapear", "ahora: ejecutando Grep"] {
+        let (x, y) = find(&rows, needle);
+        assert_eq!(act_on(&b, 120, 40, false, click(x, y)), Action::Window(Win::Sub(0)), "{needle}");
+    }
+    for needle in ["✓ review-risk", "tarea no capturada"] {
+        let (x, y) = find(&rows, needle);
+        assert_eq!(act_on(&b, 120, 40, false, click(x, y)), Action::Window(Win::Sub(1)), "{needle}");
+    }
+    // The counts above the list, the blank rows and the legend under it are not sub-agents.
+    for needle in ["● 1 corriendo", "clic en una fila"] {
+        let (x, y) = find(&rows, needle);
+        assert_eq!(act_on(&b, 120, 40, false, click(x, y)), Action::None, "{needle}");
+    }
+    let (x, y) = find(&rows, "tarea no capturada");
+    assert_eq!(act_on(&b, 120, 40, false, click(x, y + 2)), Action::None, "under the last sub-agent");
+    // Inside a sheet a click on its rows opens nothing; the hint still goes back.
+    let sheet = opened(&[Win::Open(Pane::Subagents), Win::Enter], 120, 40);
+    let rows = frame(&sheet, 120, 40, false);
+    let (x, y) = find(&rows, "tarea");
+    assert_eq!(act_on(&sheet, 120, 40, false, click(x, y)), Action::None);
+    let (x, y) = find(&rows, " Esc  volver ");
+    assert_eq!(act_on(&sheet, 120, 40, false, click(x + 2, y)), Action::Window(Win::Back));
 }
 
 #[test]
@@ -278,7 +379,7 @@ fn clicks_follow_the_chat_layout_while_it_is_on_screen() {
     // column of the whole body, so the same cell focuses the input, and the wheel there scrolls the chat.
     let board = board(0);
     let picker = Picker::default();
-    let view = |chat: bool| View { area: area(120, 40), content: board.content(), modal: false, chat, picker: &picker };
+    let view = |chat: bool| View { area: area(120, 40), content: board.content(), modal: false, chat, picker: &picker, preview: None };
     assert_eq!(act(&view(false), click(100, 5)), Action::None);
     assert_eq!(act(&view(true), click(100, 5)), Action::FocusInput);
     assert_eq!(act(&view(true), mouse(MouseEventKind::ScrollUp, 100, 5)), Action::ChatWheel(3));
@@ -287,4 +388,122 @@ fn clicks_follow_the_chat_layout_while_it_is_on_screen() {
     // What was the radar's right half in the everyday layout belongs to AETHER now.
     assert_eq!(act(&view(false), mouse(MouseEventKind::ScrollDown, 70, 5)), Action::Move(Dir::Down));
     assert_eq!(act(&view(true), mouse(MouseEventKind::ScrollDown, 70, 5)), Action::ChatWheel(-3));
+}
+
+// ---- T21b: the command preview takes the clicks it covers ----
+
+fn typed(line: &str) -> State {
+    let mut state = State::default();
+    (state.focus, state.input, state.cursor) = (crate::tui::keys::Focus::Input, line.to_owned(), line.len());
+    state
+}
+
+fn preview_frame(state: &State, w: u16, h: u16) -> Vec<String> {
+    let mut terminal = Terminal::new(TestBackend::new(w, h)).unwrap();
+    terminal.draw(|f| render_board_chat(f, state, None, None, &Picker::default(), None)).unwrap();
+    let buf = terminal.backend().buffer();
+    (0..h).map(|y| (0..w).map(|x| buf[(x, y)].symbol()).collect::<String>()).collect()
+}
+
+/// What the loop would give `act` for `state`: the preview it draws and the layout it hit-tests.
+fn act_over(state: &State, w: u16, h: u16, ev: MouseEvent) -> Action {
+    let (picker, preview) = (Picker::default(), state.preview());
+    act(&View { area: area(w, h), content: None, modal: state.modal.is_some(), chat: crate::tui::chatting(state), picker: &picker, preview: preview.as_ref() }, ev)
+}
+
+#[test]
+fn a_click_on_a_suggestion_picks_it_and_a_click_on_its_frame_does_nothing() {
+    for (w, h) in [(120, 30), (80, 24)] {
+        let state = typed("/");
+        let rows = preview_frame(&state, w, h);
+        for (i, about) in ["abre el selector", "guarda la clave", "inicia sesión", "elige la mente de AETHER"].iter().enumerate() {
+            let (x, y) = find(&rows, about);
+            assert_eq!(act_over(&state, w, h, click(x, y)), Action::PreviewPick(i), "{w}x{h} {about}");
+        }
+        let (x, y) = find(&rows, "Comandos");
+        assert_eq!(act_over(&state, w, h, click(x, y)), Action::None, "{w}x{h}: its border does not fall through to the panel below");
+    }
+}
+
+#[test]
+fn the_popup_has_hit_test_priority_over_the_panels_it_covers_and_the_wheel_does_not_scroll_the_chat() {
+    let state = typed("/");
+    let rows = preview_frame(&state, 80, 24);
+    let (x, y) = find(&rows, "guarda la clave");
+    // Without the popup the same cell is inside AETHER: a click focuses the input and the wheel scrolls the chat.
+    let bare = |ev| act(&View { area: area(80, 24), content: None, modal: false, chat: true, picker: &Picker::default(), preview: None }, ev);
+    assert_eq!(bare(mouse(MouseEventKind::ScrollUp, x, y)), Action::ChatWheel(3), "the cell is over the chat");
+    assert_eq!(act_over(&state, 80, 24, mouse(MouseEventKind::ScrollUp, x, y)), Action::None);
+    assert_eq!(act_over(&state, 80, 24, mouse(MouseEventKind::ScrollDown, x, y)), Action::None);
+}
+
+#[test]
+fn outside_the_popup_the_clicks_keep_their_meaning_and_a_usage_hint_is_not_clickable() {
+    let state = typed("/");
+    assert_eq!(act_over(&state, 80, 24, click(2, 23)), Action::FocusInput, "the input row is below the popup");
+    let hint = typed("/provider ");
+    let rows = preview_frame(&hint, 80, 24);
+    let (x, y) = find(&rows, "/provider <deepseek|auto|agy|claude|openai>");
+    assert_eq!(act_over(&hint, 80, 24, click(x, y)), Action::None);
+    assert!(hint.preview().is_some());
+}
+
+#[test]
+fn without_a_popup_nothing_changes() {
+    let plain = typed("hola");
+    assert!(plain.preview().is_none());
+    assert_eq!(act_over(&plain, 80, 24, click(2, 20)), Action::FocusInput);
+}
+
+// ---- T9 (S17): the model step takes the clicks like the provider step, through its scroll window ----
+
+fn models_picker(engine: &'static str, down: usize) -> Picker {
+    let mut picker = Picker::new(&crate::assistant::engine::capabilities(None), None);
+    assert!(picker.open_models(engine, None));
+    for _ in 0..down {
+        picker.step(Dir::Down);
+    }
+    picker
+}
+
+/// The frame the loop would draw with the model step open, one string per row (this also lets the picker place its window).
+fn models_frame(picker: &Picker, w: u16, h: u16) -> Vec<String> {
+    let mut terminal = Terminal::new(TestBackend::new(w, h)).unwrap();
+    let mut state = State::default();
+    state.modal = Some(Modal::Provider);
+    terminal.draw(|f| render_board_chat(f, &state, None, None, picker, None)).unwrap();
+    let buf = terminal.backend().buffer();
+    (0..h).map(|y| (0..w).map(|x| buf[(x, y)].symbol()).collect::<String>()).collect()
+}
+
+fn act_models(picker: &Picker, w: u16, h: u16, ev: MouseEvent) -> Action {
+    act(&View { area: area(w, h), content: None, modal: true, chat: true, picker, preview: None }, ev)
+}
+
+#[test]
+fn in_the_model_step_a_click_on_a_row_picks_that_model_and_the_frame_and_the_outside_keep_their_meaning() {
+    let picker = models_picker("claude", 0);
+    let rows = models_frame(&picker, 120, 30);
+    for (i, id) in ["claude-sonnet-5-5", "claude-opus-5-5", "claude-fable-5-2", "claude-haiku-5-5"].iter().enumerate() {
+        let (x, y) = find(&rows, id);
+        assert_eq!(act_models(&picker, 120, 30, click(x, y)), Action::ModalPick(i), "{id}");
+    }
+    let (x, y) = find(&rows, "claude-sonnet-5-5");
+    assert_eq!(act_models(&picker, 120, 30, mouse(MouseEventKind::ScrollDown, x, y)), Action::ModalMove(Dir::Down));
+    let (bx, by) = find(&rows, "╭ claude");
+    assert_eq!(act_models(&picker, 120, 30, click(bx, by)), Action::None, "the frame");
+    assert_eq!(act_models(&picker, 120, 30, click(0, 29)), Action::ModalClose, "outside closes the whole picker");
+}
+
+#[test]
+fn in_a_scrolled_model_step_a_click_lands_on_the_model_that_was_drawn_there() {
+    let mut picker = models_picker("agy", 17);
+    let (w, h) = (120, 16);
+    let rows = models_frame(&picker, w, h);
+    assert!(!rows.join("\n").contains("Gemini 3.8 Flash (Low)"), "the first rows scrolled out\n{}", rows.join("\n"));
+    let (x, y) = find(&rows, "gpt-oss-120b-medium");
+    assert_eq!(act_models(&picker, w, h, click(x, y)), Action::ModalPick(17));
+    let (x, y) = find(&rows, "claude-sonnet-5-5-high");
+    assert_eq!(act_models(&picker, w, h, click(x, y)), Action::ModalPick(16));
+    assert!(picker.pick(16) && picker.cursor_model().unwrap().1 == "claude-sonnet-5-5-high");
 }

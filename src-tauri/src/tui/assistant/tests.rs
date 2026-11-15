@@ -272,7 +272,10 @@ fn aether_reads_what_an_agent_did_and_the_files_it_modified_from_the_digest() {
     f.create_db();
     seed_digest(&f.db(), "s1", "cargo test --lib tui", 0, &[], "src/tui/quota.rs");
     let chat = assemble(&f.db(), parts(), || f.providers(&[r#"{"say":"miro lo que hizo","calls":[{"tool":"agent_status","args":{}}]}"#, r#"{"say":"corrió los tests y tocó quota.rs"}"#])).ok().expect("builds");
-    assert_eq!(chat.backend.aether.say("¿qué hizo claude?").unwrap().reply, "corrió los tests y tocó quota.rs");
+    let reply = chat.backend.aether.say("¿qué hizo claude?").unwrap().reply;
+    let (body, sources) = reply.split_once("\n\n### Fuentes consultadas (este turno)\n").expect("shared engine evidence footer");
+    assert_eq!(body, "corrió los tests y tocó quota.rs");
+    assert!(sources.contains("agent_status · available: evidencia derivada local"));
     assert_eq!(tools(&chat), [("agent_status".to_owned(), true)]);
     let prompts = f.prompts.lock().unwrap();
     assert_eq!(prompts.len(), 2, "the question, then the tool's answer");
@@ -304,7 +307,8 @@ fn with_no_digest_yet_the_tool_says_so_instead_of_inventing_activity() {
     chat.backend.aether.say("¿qué hizo claude?").unwrap();
     assert_eq!(tools(&chat), [("agent_status".to_owned(), true)]);
     let prompts = f.prompts.lock().unwrap();
-    assert!(!prompts[1].contains("cargo"), "{}", prompts[1]);
+    assert!(!prompts[1].contains("cargo test") && !prompts[1].contains("cargo build") && !prompts[1].contains("\"exitCode\":0"), "no invented command or exit code row:
+{}", prompts[1]);
     assert!(prompts[1].contains("\"rows\":[]") || prompts[1].contains("rows"), "an empty page, stated:\n{}", prompts[1]);
 }
 
@@ -322,4 +326,239 @@ fn start_agent_is_refused_when_proposed_with_the_real_reason_instead_of_failing_
     assert!(tools.iter().any(|(ok, why)| !ok && why.contains("no aloja agentes")), "{tools:?}");
     assert!(!out.reply.contains("¿Lo hago?"), "no question is asked about something that cannot run: {}", out.reply);
     assert!(f.prompts.lock().unwrap().iter().skip(1).any(|p| p.contains("no aloja agentes")), "the model is told why, to say it to the user");
+}
+
+/// T10 (S10, S11): `/provider <name>` saves the choice through the assistant, audited in the same step, says so in the panel's
+/// note, and a refused or unknown name changes neither the setting nor the audit log.
+#[test]
+fn a_provider_chosen_in_the_chat_is_saved_audited_and_reported_and_a_refusal_changes_nothing() {
+    let f = fixture("provider");
+    f.create_db();
+    let chat = assemble(&f.db(), parts(), || f.providers(&["ok"])).unwrap();
+    let mut panel = crate::tui::chat::Panel::open(chat);
+    let db = Memory::open(&f.db()).unwrap();
+    let audited = |db: &Memory| db.audit_list(50).iter().filter(|e| e.action_kind == "engine_settings").count();
+    assert_eq!(db.engine_settings().engine, "auto");
+
+    panel.set_provider("deepseek");
+    assert_eq!(db.engine_settings().engine, "deepseek");
+    assert_eq!(audited(&db), 1, "one audit row, written with the setting");
+    let note = panel.note().unwrap().to_owned();
+    assert!(note.contains("deepseek"), "the note reports the saved choice: {note}");
+
+    for refused in ["nope", "", "gpt"] {
+        panel.set_provider(refused);
+        assert_eq!(db.engine_settings().engine, "deepseek", "{refused:?} changes nothing");
+        assert_eq!(audited(&db), 1, "{refused:?} writes no audit row");
+        assert!(panel.note().is_some_and(|n| n != note), "{refused:?} is answered, never shown as applied");
+    }
+    assert!(panel.note().unwrap().contains("deepseek|auto|agy|claude|openai"), "usage names every valid choice");
+    for chosen in ["openai", "CLAUDE"] {
+        let before = audited(&db);
+        panel.set_provider(chosen);
+        assert_eq!(db.engine_settings().engine, chosen.to_ascii_lowercase(), "claude and openai are valid choices now");
+        assert_eq!(audited(&db), before + 1, "one audit row each");
+    }
+    panel.set_provider("AUTO");
+    assert_eq!(db.engine_settings().engine, "auto");
+    panel.set_provider("agy");
+    assert_eq!(db.engine_settings().engine, "agy", "agy is a valid choice now");
+    assert_eq!(audited(&db), 5, "deepseek, openai, claude, auto and agy: one audit row each");
+}
+
+// ---- T10b: `/key deepseek` through the panel ----------------------------------------------------
+
+use crate::tui::secret::tests::{FakeStore, MARKER};
+use crate::tui::secret::Secret;
+
+fn secret_of(text: &str) -> Secret {
+    let mut secret = Secret::default();
+    secret.push_str(text);
+    secret
+}
+
+/// A panel over a fresh database whose credential store is the fake one.
+fn key_panel(f: &Fixture, store: &Arc<FakeStore>) -> crate::tui::chat::Panel {
+    f.create_db();
+    let chat = assemble(&f.db(), parts(), || f.providers(&["ok"])).unwrap();
+    crate::tui::chat::Panel::open_with_keys(chat, Box::new(store.clone()))
+}
+
+fn key_rows(db: &Memory) -> Vec<crate::persistence::AuditEntry> {
+    db.audit_list(50).into_iter().filter(|e| e.action_kind == "deepseek_key").collect()
+}
+
+fn assert_key_free(panel: &crate::tui::chat::Panel, db: &Memory) {
+    let everything = format!("{:?} {:?} {:?}", panel.note(), db.audit_list(50), panel.log());
+    assert!(!everything.contains(MARKER) && !everything.contains("syntheticMarker"), "the key leaked: {everything}");
+}
+
+#[test]
+fn a_valid_key_is_stored_audited_without_the_key_and_reported_in_the_note() {
+    let f = fixture("key-ok");
+    let store = Arc::new(FakeStore::default());
+    let mut panel = key_panel(&f, &store);
+    let db = Memory::open(&f.db()).unwrap();
+    assert!(panel.can_set_key());
+
+    panel.set_deepseek_key(secret_of(MARKER));
+
+    assert_eq!(store.saved().as_deref(), Some(MARKER), "written through the injected store");
+    let rows = key_rows(&db);
+    assert_eq!(rows.len(), 1);
+    assert_eq!((rows[0].payload.as_str(), rows[0].execution_status.as_str()), ("set", "ok"));
+    assert!(panel.note().unwrap().contains("guardada"), "{:?}", panel.note());
+    assert_key_free(&panel, &db);
+}
+
+#[test]
+fn a_rejected_key_stores_nothing_audits_the_error_and_never_shows_success() {
+    for bad in ["short", "sk-conÑandú-123456789", ""] {
+        let f = fixture("key-bad");
+        let store = Arc::new(FakeStore::default());
+        let mut panel = key_panel(&f, &store);
+        let db = Memory::open(&f.db()).unwrap();
+
+        panel.set_deepseek_key(secret_of(bad));
+
+        assert_eq!(store.saved(), None, "{bad:?}: the store is unchanged");
+        let rows = key_rows(&db);
+        assert_eq!(rows.len(), 1, "{bad:?}: one audit row");
+        assert_eq!((rows[0].payload.as_str(), rows[0].execution_status.as_str()), ("set", "error"));
+        let note = panel.note().unwrap();
+        assert!(note.contains("no se guardó") && !note.contains("guardada"), "{note}");
+        assert_key_free(&panel, &db);
+    }
+}
+
+#[test]
+fn a_failed_write_audits_the_error_and_never_shows_success() {
+    let f = fixture("key-fail");
+    let store = FakeStore::failing();
+    let mut panel = key_panel(&f, &store);
+    let db = Memory::open(&f.db()).unwrap();
+
+    panel.set_deepseek_key(secret_of(MARKER));
+
+    assert_eq!(store.saved(), None);
+    let rows = key_rows(&db);
+    assert_eq!((rows.len(), rows[0].execution_status.as_str()), (1, "error"));
+    let note = panel.note().unwrap();
+    assert!(note.contains("no se guardó") && !note.contains("guardada"), "{note}");
+    assert_key_free(&panel, &db);
+}
+
+#[test]
+fn without_a_chat_the_key_is_refused_and_nothing_is_written() {
+    let mut panel = crate::tui::chat::Panel::no_session();
+    assert!(!panel.can_set_key());
+    panel.set_deepseek_key(secret_of(MARKER));
+    assert!(panel.note().is_some_and(|n| n.contains("Sin chat") && !n.contains(MARKER)), "{:?}", panel.note());
+}
+
+#[test]
+fn other_key_names_get_a_fixed_refusal_and_change_nothing() {
+    let f = fixture("key-refused");
+    let store = Arc::new(FakeStore::default());
+    let mut panel = key_panel(&f, &store);
+    let db = Memory::open(&f.db()).unwrap();
+    panel.key_refused();
+    assert!(panel.note().unwrap().contains("/key deepseek"));
+    assert!(store.saved().is_none() && key_rows(&db).is_empty());
+}
+
+/// A store whose write succeeds and then removes the audit table through another connection, so the row cannot be closed.
+struct Sabotage { inner: Arc<FakeStore>, db: std::path::PathBuf }
+impl crate::deepseek_balance::KeyStore for Sabotage {
+    fn get(&self) -> Result<Option<String>, String> { Ok(self.inner.saved()) }
+    fn set(&self, key: &str) -> Result<(), String> {
+        *self.inner.value.lock().unwrap() = Some(key.to_owned());
+        rusqlite::Connection::open(&self.db).unwrap().execute("DELETE FROM action_audit_log", []).unwrap();
+        Ok(())
+    }
+    fn clear(&self) -> Result<(), String> { Ok(()) }
+}
+
+#[test]
+fn a_saved_key_whose_audit_row_cannot_be_closed_says_so_and_still_leaks_nothing() {
+    let f = fixture("key-audit");
+    f.create_db();
+    let inner = Arc::new(FakeStore::default());
+    let chat = assemble(&f.db(), parts(), || f.providers(&["ok"])).unwrap();
+    let mut panel = crate::tui::chat::Panel::open_with_keys(chat, Box::new(Sabotage { inner: inner.clone(), db: f.db() }));
+    let db = Memory::open(&f.db()).unwrap();
+
+    assert!(panel.set_deepseek_key(secret_of(MARKER)), "the key is stored, so the balance is worth re-reading");
+
+    assert_eq!(inner.saved().as_deref(), Some(MARKER));
+    let note = panel.note().unwrap();
+    assert!(note.contains("guardada, pero"), "{note}");
+    assert_key_free(&panel, &db);
+}
+
+/// A canned Engram: the TUI test never opens a socket.
+struct FakeMemory(Result<crate::engram::Page, crate::engram::Failure>);
+impl crate::engram::MemoryClient for FakeMemory {
+    fn search(&self, _: &str, _: &str, _: usize) -> Result<crate::engram::Page, crate::engram::Failure> { self.0.clone() }
+    fn context(&self, _: &str) -> Result<crate::engram::Context, crate::engram::Failure> { Err(crate::engram::Failure::Unavailable) }
+}
+
+#[test]
+fn the_memory_tool_reaches_the_tui_through_the_shared_engine() {
+    // Same `Aether::run_tool` as the desktop: a recollection comes back labelled as memory, and no memory is stored.
+    let f = fixture("memory");
+    f.create_db();
+    let found = crate::engram::Page { items: vec![crate::engram::Observation { id: 3, title: "Puerto".into(), kind: "decision".into(), project: "alpha".into(), topic_key: "k".into(), content: "usar 7437".into(), created_at: "2026-11-01".into() }], omitted: 0, malformed: 0 };
+    let chat = assemble(&f.db(), parts(), || f.providers(&[r#"{"say":"","calls":[{"tool":"memory_search","args":{"project":"alpha","query":"puerto"}}]}"#, r#"{"say":"Recuerdo algo."}"#])).ok().expect("builds");
+    chat.backend.aether.set_memory_client(Arc::new(FakeMemory(Ok(found))));
+    let reply = chat.backend.aether.say("¿qué recuerdas?").unwrap().reply;
+    let (body, sources) = reply.split_once("\n\n### Fuentes consultadas (este turno)\n").expect("shared engine evidence footer");
+    assert_eq!(body, "Recuerdo algo.");
+    assert!(sources.contains("Engram · memory_search · proyecto `alpha` · IDs 3 · available"));
+    assert_eq!(tools(&chat), [("memory_search".to_owned(), true)]);
+    let answer = f.prompts.lock().unwrap()[1].clone();
+    assert!(answer.contains("engram:memory") && answer.contains("usar 7437") && answer.contains("\"kind\":\"memory\""), "{answer}");
+}
+
+#[test]
+fn without_an_engram_client_the_tui_tool_is_unavailable_and_the_turn_continues() {
+    let f = fixture("memory-none");
+    f.create_db();
+    let chat = assemble(&f.db(), parts(), || f.providers(&[r#"{"say":"","calls":[{"tool":"memory_context","args":{"project":"alpha"}}]}"#, r#"{"say":"Sin memoria."}"#])).ok().expect("builds");
+    let reply = chat.backend.aether.say("¿recuerdas?").unwrap().reply;
+    let (body, sources) = reply.split_once("\n\n### Fuentes consultadas (este turno)\n").expect("shared engine evidence footer");
+    assert_eq!(body, "Sin memoria.");
+    assert!(sources.contains("memory_context · proyecto `alpha` · unavailable"));
+    assert_eq!(tools(&chat), [("memory_context".to_owned(), false)]);
+    assert!(f.prompts.lock().unwrap()[1].contains("\"state\":\"unavailable\""));
+}
+
+fn coverage_prompt(feed: Option<crate::agent_feed::worker::CoverageSnapshot>) -> String {
+    let f = fixture("feed-coverage");
+    f.create_db();
+    let chat = assemble_feed(&f.db(), parts(), || f.providers(&[r#"{"say":"miro","calls":[{"tool":"agent_status","args":{}}]}"#, r#"{"say":"listo"}"#]), Arc::new(PathTerminals::with_env(|_| None)), feed).ok().expect("builds");
+    chat.backend.aether.say("¿cómo va la cobertura?").unwrap();
+    assert_eq!(tools(&chat), [("agent_status".to_owned(), true)]);
+    let prompt = f.prompts.lock().unwrap()[1].clone();
+    prompt
+}
+
+#[test]
+fn the_mirrored_feed_coverage_is_what_aether_reports_in_the_terminal() {
+    use crate::agent_feed::{schedule::{Source, StreamKey}, Coverage};
+    let feed: crate::agent_feed::worker::CoverageSnapshot = Arc::new(Mutex::new(vec![
+        (StreamKey { source: Source::Claude, session_id: "s1".into(), actor_id: None }, Coverage::Complete),
+        (StreamKey { source: Source::Claude, session_id: "s2".into(), actor_id: None }, Coverage::Stalled),
+    ]));
+    let prompt = coverage_prompt(Some(feed.clone()));
+    assert!(prompt.contains(r#""observedStreams":2,"source":"claude","status":"stalled""#), "the worst of the observed claude streams:\n{prompt}");
+    assert!(prompt.contains(r#""observedStreams":0,"source":"codex","status":null"#), "what was not observed stays unknown:\n{prompt}");
+}
+
+#[test]
+fn without_a_mirrored_feed_coverage_reads_unknown_never_zero() {
+    for prompt in [coverage_prompt(None), coverage_prompt(Some(Arc::default()))] {
+        assert!(prompt.contains(r#""source":"claude","status":null"#), "{prompt}");
+        assert!(!prompt.contains(r#""status":"complete""#), "{prompt}");
+    }
 }

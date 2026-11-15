@@ -1,17 +1,22 @@
 //! Which engine answers AETHER's turns, and its single fallback hop.
 //!
-//! Choices are `auto`, `claude`, `openai`, `deepseek` and `agy`, with fallback on or off. Claude/OpenAI remain
-//! disabled pending isolation proof. `auto` still means ready DeepSeek, otherwise AGY. A failing engine hands
+//! The model of each engine is chosen apart (`models`, `/model`) and frozen with the snapshot of the turn.
+//!
+//! Choices are `auto`, `claude`, `openai`, `deepseek` and `agy`, with fallback on or off. Claude and OpenAI (the
+//! Claude Code and Codex CLIs, T4) answer with the user's own session under the answer-only contract of their providers.
+//! `auto` still means ready DeepSeek, otherwise AGY, never one of them. A failing engine hands
 //! the same prompt to the legacy fallback target at most once
 //! per call, never on a cancel, and the caller keeps the engine that worked for the rest of the turn so a flaky
 //! engine is not asked again after every step. Nothing changes silently: every call says which engine answered and
 //! why it was not the first choice.
 
 use super::*;
+use crate::assistant::models;
 
 /// DeepSeek's prompt budget (the model takes far more; AGY's own 64 KiB stays as it is).
 pub(crate) const DEEPSEEK_INPUT_BYTES: usize = 256 * 1024;
-const ISOLATION_UNVERIFIED: &str = "Proveedor deshabilitado: aislamiento no verificado.";
+/// What a turn says when the chosen CLI engine was not wired into this client (the desktop and the terminal wire both).
+pub(crate) const NOT_WIRED: &str = "Proveedor no disponible en este cliente.";
 const READINESS_UNCHECKED: &str = "Disponibilidad no comprobada.";
 
 /// Who answered one call.
@@ -41,34 +46,60 @@ pub struct EngineCapability {
     pub reason: Option<&'static str>,
 }
 
-/// The fixed capability table. `deepseek` is DeepSeek's readiness when a caller knows it; `None` means unchecked
-/// (a client without providers), never a missing key.
+/// The capability table with nothing probed: AGY, Claude and OpenAI show no real state. `deepseek` is DeepSeek's
+/// readiness when a caller knows it; `None` means unchecked (a client without providers), never a missing key.
 pub(crate) fn capabilities(deepseek: Option<bool>) -> Vec<EngineCapability> {
+    table(deepseek, None)
+}
+
+/// The same table with the passive availability of `host` (T2): `agy` is ready when its CLI is found, `auto` shows what
+/// it resolves to (ready DeepSeek, otherwise AGY), and `claude`/`openai` are supported and say whether their CLI and
+/// session exist. The shape (rows, fields) never changes. Only stats files: no spawn, no write, no secret read.
+pub(crate) fn capabilities_for(deepseek: Option<bool>, host: &availability::Host) -> Vec<EngineCapability> {
+    table(deepseek, Some(host))
+}
+
+/// Ready, or the passive reason (T2), of a CLI engine; `None` host means nothing was probed.
+fn cli_state(state: Option<availability::Availability>) -> (Option<bool>, Option<&'static str>) {
+    match state {
+        None => (None, Some(READINESS_UNCHECKED)),
+        Some(availability::Availability::Ready) => (Some(true), None),
+        Some(availability::Availability::Missing(why)) => (Some(false), Some(why)),
+    }
+}
+
+fn table(deepseek: Option<bool>, host: Option<&availability::Host>) -> Vec<EngineCapability> {
+    let (agy_ready, agy_reason) = cli_state(host.map(availability::agy));
+    let (claude_ready, claude_reason) = cli_state(host.map(availability::claude));
+    let (openai_ready, openai_reason) = cli_state(host.map(availability::openai));
     let (auto, ds) = match deepseek {
         Some(true) => ((Some(true), None), (Some(true), None)),
-        Some(false) => ((None, Some(READINESS_UNCHECKED)), (Some(false), Some("Sin clave."))),
+        Some(false) => ((agy_ready, agy_reason), (Some(false), Some("Sin clave."))),
         None => ((None, Some(READINESS_UNCHECKED)), (None, Some(READINESS_UNCHECKED))),
     };
     vec![
         EngineCapability { engine: "auto", supported: true, ready: auto.0, reason: auto.1 },
-        EngineCapability { engine: "claude", supported: false, ready: Some(false), reason: Some(ISOLATION_UNVERIFIED) },
-        EngineCapability { engine: "openai", supported: false, ready: Some(false), reason: Some(ISOLATION_UNVERIFIED) },
+        EngineCapability { engine: "claude", supported: true, ready: claude_ready, reason: claude_reason },
+        EngineCapability { engine: "openai", supported: true, ready: openai_ready, reason: openai_reason },
         EngineCapability { engine: "deepseek", supported: true, ready: ds.0, reason: ds.1 },
-        EngineCapability { engine: "agy", supported: true, ready: None, reason: Some(READINESS_UNCHECKED) },
+        EngineCapability { engine: "agy", supported: true, ready: agy_ready, reason: agy_reason },
     ]
 }
 
 impl Assistant {
-    /// Does not probe AGY (its readiness prepares files), spawn CLIs, or attempt login.
+    /// Passive: never calls AGY's `readiness()` (it prepares files), never spawns a CLI or attempts a login; the CLIs and
+    /// session files are only stat-ed (see `availability`).
     /// DeepSeek uses its existing readiness contract; all displayed reasons are fixed.
     pub fn engine_capabilities(&self) -> Vec<EngineCapability> {
-        capabilities(Some(self.deepseek_ready()))
+        capabilities_for(Some(self.deepseek_ready()), &availability::Host::current())
     }
 
     /// The current choice and what it resolves to (not a readiness guarantee).
     pub fn engine_info(&self) -> EngineInfo {
-        let s = self.engine_settings();
-        EngineInfo { engine: s.engine, fallback: s.fallback, effective: self.engine_order(None).first().copied().unwrap_or("agy"), deepseek_ready: self.deepseek_ready() }
+        // One snapshot: DeepSeek's key (a credential-store read) is looked at once, not once per field.
+        let snapshot = self.engine_snapshot();
+        let effective = snapshot.order(None).first().copied().unwrap_or("agy");
+        EngineInfo { engine: snapshot.settings.engine.clone(), fallback: snapshot.settings.fallback, effective, deepseek_ready: snapshot.deepseek_ready }
     }
 
     /// Saves a new choice (audited) and returns what it resolves to. An unknown engine changes nothing.
@@ -78,8 +109,94 @@ impl Assistant {
         Ok(self.engine_info())
     }
 
+    /// Saves the model of one engine (`/model`, T3): audited with the engine settings, one atomic write, engine and fallback
+    /// kept. Applies from the next turn (a turn's snapshot is frozen). Returns the table's spelling of the model. A model that
+    /// is not one of that engine's, or an engine without a model list (`auto` included), changes nothing.
+    pub fn set_model(&self, engine: &str, model: &str, now: u64) -> Result<String, String> {
+        let memory = self.memory.lock().unwrap().clone().ok_or_else(|| "La memoria local no está disponible".to_owned())?;
+        if models::models_for(engine).is_empty() { return Err("Motor desconocido".into()); }
+        let model = models::find(engine, model).ok_or_else(|| "Modelo desconocido".to_owned())?;
+        memory.set_engine_model(engine, model, now)?;
+        Ok(model.to_owned())
+    }
+
+    /// Saves the engine and its model together (the `/model` picker, T9): one audited, atomic write; returns what the engine now
+    /// resolves to and the table's spelling of the model. A model that is not one of the engine's, or `auto`, changes nothing.
+    pub fn set_engine_and_model(&self, engine: &str, model: &str, now: u64) -> Result<(EngineInfo, String), String> {
+        let memory = self.memory.lock().unwrap().clone().ok_or_else(|| "La memoria local no está disponible".to_owned())?;
+        if models::models_for(engine).is_empty() { return Err("Motor desconocido".into()); }
+        let model = models::find(engine, model).ok_or_else(|| "Modelo desconocido".to_owned())?;
+        memory.set_engine_and_model(engine, model, now)?;
+        Ok((self.engine_info(), model.to_owned()))
+    }
+
+    /// Forgets the model saved for `engine` (`/model default`): audited, from the next turn the provider's own model applies again.
+    pub fn clear_model(&self, engine: &str, now: u64) -> Result<(), String> {
+        let memory = self.memory.lock().unwrap().clone().ok_or_else(|| "La memoria local no está disponible".to_owned())?;
+        memory.clear_engine_model(engine, now)
+    }
+
+    /// Saves the reasoning effort of one engine (`/effort`, T2): audited with the engine settings, one atomic write. Applies from
+    /// the next turn (a turn's snapshot is frozen). The effort must be one of the engine's current model's. Returns the table's
+    /// spelling of the effort and the model now saved. AGY carries its effort in its model id, so there the sibling id is saved as
+    /// the model. An effort the model lacks, or an engine without models (`auto` included), changes nothing.
+    pub fn set_effort(&self, engine: &str, effort: &str, now: u64) -> Result<(String, String), String> {
+        let memory = self.memory.lock().unwrap().clone().ok_or_else(|| "La memoria local no está disponible".to_owned())?;
+        if models::models_for(engine).is_empty() { return Err("Motor desconocido".into()); }
+        let model = self.engine_model(engine);
+        let level = models::find_effort(engine, &model, effort).ok_or_else(|| "Esfuerzo desconocido".to_owned())?;
+        if models::effort_is_in_model(engine) {
+            let sibling = models::with_effort(engine, &model, level).ok_or_else(|| "Esfuerzo desconocido".to_owned())?;
+            memory.set_engine_model(engine, sibling, now)?;
+            return Ok((level.to_owned(), sibling.to_owned()));
+        }
+        memory.set_engine_effort(engine, level, now)?;
+        Ok((level.to_owned(), model))
+    }
+
+    /// Forgets the effort saved for `engine` (`/effort default`): audited, from the next turn the model's own default applies
+    /// again. AGY has none to forget (its effort is its model id), so it refuses and changes nothing.
+    pub fn clear_effort(&self, engine: &str, now: u64) -> Result<(), String> {
+        let memory = self.memory.lock().unwrap().clone().ok_or_else(|| "La memoria local no está disponible".to_owned())?;
+        if models::models_for(engine).is_empty() { return Err("Motor desconocido".into()); }
+        if models::effort_is_in_model(engine) { return Err("Antigravity lleva el esfuerzo en el modelo: elige otro nivel con /effort".into()); }
+        memory.clear_engine_effort(engine, now)
+    }
+
+    /// The effort `engine` uses on its next turn: the saved one, else its model's default (for AGY, the suffix of the model id).
+    pub fn engine_effort(&self, engine: &str) -> Option<String> {
+        if let Some(saved) = self.memory.lock().unwrap().as_ref().and_then(|m| m.engine_efforts().remove(engine)) { return Some(saved); }
+        models::default_effort(engine, &self.engine_model(engine)).map(str::to_owned)
+    }
+
+    /// The model `engine` answers with on its next turn: the saved one, else the one its provider has (AGY's own default,
+    /// `AGENT_RADAR_ASSISTANT_MODEL` included), else the table's default.
+    pub fn engine_model(&self, engine: &str) -> String {
+        if let Some(saved) = self.memory.lock().unwrap().as_ref().and_then(|m| m.engine_models().remove(engine)) { return saved; }
+        let provider = match engine {
+            "deepseek" => self.deepseek.lock().unwrap().clone(),
+            "agy" => Some(self.primary.clone()),
+            "claude" => self.claude.lock().unwrap().clone(),
+            "openai" => self.openai.lock().unwrap().clone(),
+            _ => None,
+        };
+        provider.map(|p| p.model()).or_else(|| models::default_model(engine).map(str::to_owned)).unwrap_or_default()
+    }
+
+    /// The engine that answers next (what `auto` resolves to) and its model: what the header of the panel shows.
+    pub fn active_model(&self) -> (&'static str, String) {
+        let engine = self.engine_info().effective;
+        (engine, self.engine_model(engine))
+    }
+
     /// Wires the DeepSeek provider in. Without it only AGY exists.
     pub fn set_deepseek(&self, provider: Arc<dyn Provider>) { *self.deepseek.lock().unwrap() = Some(provider); }
+
+    /// Wires the Claude Code provider in (T4). A client without it answers a chosen `claude` with a fixed "not available here".
+    pub fn set_claude(&self, provider: Arc<dyn Provider>) { *self.claude.lock().unwrap() = Some(provider); }
+
+    /// Wires the Codex provider in (T4), like `set_claude`.
+    pub fn set_openai(&self, provider: Arc<dyn Provider>) { *self.openai.lock().unwrap() = Some(provider); }
 
     /// The saved engine choice (the default until the user picks one).
     pub fn engine_settings(&self) -> crate::persistence::EngineSettings {
@@ -92,12 +209,28 @@ impl Assistant {
     }
 
     /// Freeze selection/readiness, not secrets. Provider runs still use the live KeyStore.
-    /// Production providers have immutable models: retaining their Arc also retains the model.
+    /// Providers have immutable models: the snapshot holds the providers already configured with the model saved when the
+    /// turn started (`Provider::with_model`), so a `/model` during the turn is for the next one and never mixes two models in it.
+    /// The saved effort is applied the same way (`Provider::with_effort`), after the model, so a `/effort` is also for the next turn.
     pub(crate) fn engine_snapshot(&self) -> EngineSnapshot {
         let settings = self.engine_settings();
-        let deepseek = self.deepseek.lock().unwrap().clone();
+        let saved = self.memory.lock().unwrap().as_ref().map(|m| m.engine_models()).unwrap_or_default();
+        let efforts = self.memory.lock().unwrap().as_ref().map(|m| m.engine_efforts()).unwrap_or_default();
+        let configured = |engine: &str, provider: Arc<dyn Provider>| {
+            let provider = match saved.get(engine) {
+                Some(model) if *model != provider.model() => provider.with_model(model).unwrap_or(provider),
+                _ => provider,
+            };
+            match efforts.get(engine) {
+                Some(level) if Some(level) != provider.effort().as_ref() => provider.with_effort(level).unwrap_or(provider),
+                _ => provider,
+            }
+        };
+        let deepseek = self.deepseek.lock().unwrap().clone().map(|p| configured("deepseek", p));
         let deepseek_ready = deepseek.as_ref().is_some_and(|p| p.readiness().is_ok());
-        EngineSnapshot { settings, deepseek, deepseek_ready, primary: self.primary.clone(), limits: self.limits.clone() }
+        let claude = self.claude.lock().unwrap().clone().map(|p| configured("claude", p));
+        let openai = self.openai.lock().unwrap().clone().map(|p| configured("openai", p));
+        EngineSnapshot { settings, deepseek, deepseek_ready, claude, openai, primary: configured("agy", self.primary.clone()), limits: self.limits.clone() }
     }
 
     /// The engines to try for the next call, in order: the first choice (or the one the turn already settled on)
@@ -124,6 +257,8 @@ pub(crate) struct EngineSnapshot {
     primary: Arc<dyn Provider>,
     deepseek: Option<Arc<dyn Provider>>,
     deepseek_ready: bool,
+    claude: Option<Arc<dyn Provider>>,
+    openai: Option<Arc<dyn Provider>>,
     limits: Limits,
 }
 
@@ -132,6 +267,8 @@ impl EngineSnapshot {
         match engine {
             "deepseek" => self.deepseek.clone(),
             "agy" => Some(self.primary.clone()),
+            "claude" => self.claude.clone(),
+            "openai" => self.openai.clone(),
             _ => None,
         }
     }
@@ -164,7 +301,7 @@ impl EngineSnapshot {
             "claude" | "openai" => "agy",
             _ => return vec![first], // unknown names never reach any provider
         };
-        // Disabled choices get only the legacy auto target, never that target's fallback.
+        // The CLI engines hop only to the legacy auto target (ready DeepSeek, otherwise AGY), never to each other or back.
         // AGY can be tried; DeepSeek is a fallback only when ready.
         let usable = other == "agy" || deepseek;
         let mut order = vec![first];
@@ -180,6 +317,17 @@ impl EngineSnapshot {
 
     /// One model call with the chosen engine and, if it fails, the single hop to the other.
     pub(crate) fn complete(&self, prompt: &str, stop: &AtomicBool, sticky: Option<&'static str>) -> (Result<ProviderReply, AssistantError>, EngineUse) {
+        self.complete_streaming(prompt, stop, sticky, &mut |_| {})
+    }
+
+    /// Like `complete`, forwarding live text chunks from streaming providers.
+    pub(crate) fn complete_streaming(
+        &self,
+        prompt: &str,
+        stop: &AtomicBool,
+        sticky: Option<&'static str>,
+        on_delta: &mut dyn FnMut(&str),
+    ) -> (Result<ProviderReply, AssistantError>, EngineUse) {
         let order = self.order(sticky);
         let mut failed: Option<(&'static str, AssistantError)> = None;
         let mut last: Option<(Result<ProviderReply, AssistantError>, EngineUse)> = None;
@@ -187,12 +335,12 @@ impl EngineSnapshot {
             let limits = self.limits_for(engine);
             if i > 0 && prompt.len() > limits.input_bytes { break; } // the other engine would only say "too big"
             let result = match self.provider_for(engine) {
-                Some(provider) => provider.run(prompt, stop, &limits),
+                Some(provider) => provider.run_streaming(prompt, stop, &limits, on_delta),
                 None => Err(match engine {
                     "deepseek" => AssistantError::new("no_key", "No hay una clave de DeepSeek guardada"),
                     "claude" | "openai" if stop.load(Ordering::SeqCst) => AssistantError::new("cancelled", "Cancelado"),
                     "claude" | "openai" if prompt.len() > limits.input_bytes => AssistantError::new("oversize", "El contexto supera el límite de entrada configurado"),
-                    "claude" | "openai" => AssistantError::new("unsupported", ISOLATION_UNVERIFIED),
+                    "claude" | "openai" => AssistantError::new("unsupported", NOT_WIRED),
                     _ => AssistantError::new("unsupported", "Motor desconocido"),
                 }),
             };
@@ -293,13 +441,13 @@ mod tests {
         a.set_deepseek(ds.clone());
         let stop = AtomicBool::new(false);
         let (result, used) = off.complete("prompt", &stop, None);
-        assert_eq!(result.unwrap_err(), AssistantError::new("unsupported", ISOLATION_UNVERIFIED));
+        assert_eq!(result.unwrap_err(), AssistantError::new("unsupported", NOT_WIRED));
         assert_eq!(used, EngineUse { engine: "claude", fell_back_from: None, reason: None });
         let (result, used) = unavailable.complete("prompt", &stop, None);
         assert_eq!(result.unwrap().model, "agy");
         assert_eq!(used.engine, "agy");
         assert_eq!(used.fell_back_from, Some("claude"));
-        assert_eq!(used.reason.as_deref(), Some(ISOLATION_UNVERIFIED));
+        assert_eq!(used.reason.as_deref(), Some(NOT_WIRED));
         assert_eq!(ds.runs(), 0);
         assert_eq!(go(&a, None).0.unwrap().model, "deepseek");
     }
@@ -316,7 +464,7 @@ mod tests {
     fn go(a: &Assistant, sticky: Option<&'static str>) -> (Result<ProviderReply, AssistantError>, EngineUse) { a.complete_engine("prompt", &AtomicBool::new(false), sticky) }
 
     #[test]
-    fn disabled_choices_are_saved_but_never_run_as_agy() {
+    fn a_cli_engine_the_client_did_not_wire_is_saved_but_never_runs_as_agy() {
         for name in ["claude", "openai"] {
             let (agy, ds) = (Fake::new("agy", vec![]), Fake::new("deepseek", vec![]));
             let a = rig(&agy, Some(&ds), "auto", true);
@@ -324,7 +472,7 @@ mod tests {
             assert_eq!((info.engine.as_str(), info.effective, info.fallback), (name, name, false));
             assert_eq!(a.engine_settings(), EngineSettings { engine: name.into(), fallback: false });
             let (result, used) = go(&a, None);
-            assert_eq!(result.unwrap_err(), AssistantError::new("unsupported", "Proveedor deshabilitado: aislamiento no verificado."));
+            assert_eq!(result.unwrap_err(), AssistantError::new("unsupported", "Proveedor no disponible en este cliente."));
             assert_eq!(used, EngineUse { engine: name, fell_back_from: None, reason: None });
             assert_eq!((agy.runs(), ds.runs()), (0, 0));
             let audit = a.memory.lock().unwrap().as_ref().unwrap().audit_list(10);
@@ -333,7 +481,7 @@ mod tests {
     }
 
     #[test]
-    fn disabled_choice_can_hop_only_once_to_the_legacy_auto_target() {
+    fn an_unwired_cli_choice_can_hop_only_once_to_the_legacy_auto_target() {
         for name in ["claude", "openai"] {
             for ready in [false, true] {
                 for succeeds in [false, true] {
@@ -346,7 +494,7 @@ mod tests {
                     let (result, used) = go(&a, None);
                     if succeeds { assert_eq!(result.unwrap().response, OK); }
                     else { assert_eq!(result.unwrap_err(), AssistantError::new("network", "sin red")); }
-                    assert_eq!(used, EngineUse { engine: target, fell_back_from: Some(name), reason: Some("Proveedor deshabilitado: aislamiento no verificado.".into()) });
+                    assert_eq!(used, EngineUse { engine: target, fell_back_from: Some(name), reason: Some("Proveedor no disponible en este cliente.".into()) });
                     assert_eq!((agy.runs(), ds.runs()), if ready { (0, 1) } else { (1, 0) });
                 }
             }
@@ -390,15 +538,14 @@ mod tests {
             let capabilities = a.engine_capabilities();
             assert_eq!(capabilities.iter().map(|c| c.engine).collect::<Vec<_>>(), ["auto", "claude", "openai", "deepseek", "agy"]);
             for c in &capabilities[1..3] {
-                assert!(!c.supported);
-                assert_eq!(c.ready, Some(false));
-                assert_eq!(c.reason, Some("Proveedor deshabilitado: aislamiento no verificado."));
+                assert!(c.supported, "claude and openai are enabled (T4)");
+                assert_eq!((c.ready, c.reason), (Some(false), Some("CLI no encontrada.")));
             }
-            assert!(capabilities[0].supported && capabilities[3].supported && capabilities[4].supported);
-            assert_eq!(capabilities[0].ready, if ready { Some(true) } else { None });
+            assert!(capabilities.iter().all(|c| c.supported));
+            assert_eq!((capabilities[0].ready, capabilities[0].reason), if ready { (Some(true), None) } else { (Some(false), Some("CLI no encontrada.")) });
             assert_eq!(capabilities[3].ready, Some(ready));
             assert_eq!(capabilities[3].reason, if ready { None } else { Some("Sin clave.") });
-            assert_eq!((capabilities[4].ready, capabilities[4].reason), (None, Some("Disponibilidad no comprobada.")));
+            assert_eq!((capabilities[4].ready, capabilities[4].reason), (Some(false), Some("CLI no encontrada.")));
             assert_eq!(agy.readiness_checks.load(Ordering::SeqCst), 0);
             assert_eq!((agy.runs(), ds.runs()), (0, 0));
             assert_eq!(a.engine_settings(), before);
@@ -406,20 +553,42 @@ mod tests {
         }
     }
 
+
+    #[test]
+    fn capabilities_report_the_real_passive_state_of_each_cli() {
+        use super::availability::{tests::Tmp, tests_host, Host};
+        let d = Tmp::new();
+        let touch = |rel: &str| { let p = d.0.join(rel); std::fs::create_dir_all(p.parent().unwrap()).unwrap(); std::fs::write(p, "x").unwrap(); };
+        let exe = |n: &str| if cfg!(windows) { format!("{n}.exe") } else { n.to_owned() };
+        tests_host::set(Host { path: vec![d.0.join("bin")], home: Some(d.0.join("home")), local_app_data: Some(d.0.join("local")), app_data: Some(d.0.join("roaming")), ..Host::default() });
+        touch(&format!("bin/{}", exe("agy")));
+        touch(&format!("home/.local/bin/{}", exe("claude")));
+        touch("home/.claude/.credentials.json");
+        touch(&format!("bin/{}", if cfg!(windows) { "codex.cmd" } else { "codex" }));
+        let agy = Fake::new("agy", vec![]);
+        let a = rig(&agy, Some(&Fake::not_ready("deepseek")), "auto", true);
+        let caps = a.engine_capabilities();
+        assert_eq!((caps[4].ready, caps[4].reason), (Some(true), None), "agy found");
+        assert_eq!((caps[0].ready, caps[0].reason), (Some(true), None), "auto resolves to agy");
+        assert_eq!((caps[1].supported, caps[1].ready, caps[1].reason), (true, Some(true), None), "claude: CLI and session");
+        assert_eq!((caps[2].supported, caps[2].ready, caps[2].reason), (true, Some(false), Some("Sin sesión.")), "openai: CLI without a session");
+        assert_eq!((caps[0].ready, caps[0].reason), (Some(true), None), "auto still resolves only to deepseek or agy");
+        assert_eq!(agy.readiness_checks.load(Ordering::SeqCst), 0, "AGY readiness writes files and is never called");
+    }
     #[test]
     fn capabilities_table_matches_the_method_and_the_serialized_desktop_output() {
-        // Literals captured from the code before `capabilities` was extracted.
-        const NOT_READY: &str = r#"[{"engine":"auto","supported":true,"ready":null,"reason":"Disponibilidad no comprobada."},{"engine":"claude","supported":false,"ready":false,"reason":"Proveedor deshabilitado: aislamiento no verificado."},{"engine":"openai","supported":false,"ready":false,"reason":"Proveedor deshabilitado: aislamiento no verificado."},{"engine":"deepseek","supported":true,"ready":false,"reason":"Sin clave."},{"engine":"agy","supported":true,"ready":null,"reason":"Disponibilidad no comprobada."}]"#;
-        const READY: &str = r#"[{"engine":"auto","supported":true,"ready":true,"reason":null},{"engine":"claude","supported":false,"ready":false,"reason":"Proveedor deshabilitado: aislamiento no verificado."},{"engine":"openai","supported":false,"ready":false,"reason":"Proveedor deshabilitado: aislamiento no verificado."},{"engine":"deepseek","supported":true,"ready":true,"reason":null},{"engine":"agy","supported":true,"ready":null,"reason":"Disponibilidad no comprobada."}]"#;
+        // Same shape as before; claude and openai are supported (T4) with their real passive readiness (empty host: nothing installed).
+        const NOT_READY: &str = r#"[{"engine":"auto","supported":true,"ready":false,"reason":"CLI no encontrada."},{"engine":"claude","supported":true,"ready":false,"reason":"CLI no encontrada."},{"engine":"openai","supported":true,"ready":false,"reason":"CLI no encontrada."},{"engine":"deepseek","supported":true,"ready":false,"reason":"Sin clave."},{"engine":"agy","supported":true,"ready":false,"reason":"CLI no encontrada."}]"#;
+        const READY: &str = r#"[{"engine":"auto","supported":true,"ready":true,"reason":null},{"engine":"claude","supported":true,"ready":false,"reason":"CLI no encontrada."},{"engine":"openai","supported":true,"ready":false,"reason":"CLI no encontrada."},{"engine":"deepseek","supported":true,"ready":true,"reason":null},{"engine":"agy","supported":true,"ready":false,"reason":"CLI no encontrada."}]"#;
         for (ready, literal) in [(false, NOT_READY), (true, READY)] {
             let agy = Fake::new("agy", vec![]);
             let ds = if ready { Fake::new("deepseek", vec![]) } else { Fake::not_ready("deepseek") };
             let a = rig(&agy, Some(&ds), "auto", true);
-            assert_eq!(a.engine_capabilities(), capabilities(Some(ready)));
+            assert_eq!(a.engine_capabilities(), capabilities_for(Some(ready), &availability::Host::current()));
             assert_eq!(serde_json::to_string(&a.engine_capabilities()).unwrap(), literal);
         }
         let unchecked = capabilities(None);
-        for i in [0, 3] {
+        for i in [0, 1, 2, 3] {
             assert_eq!((unchecked[i].ready, unchecked[i].reason), (None, Some("Disponibilidad no comprobada.")));
         }
     }
@@ -438,6 +607,62 @@ mod tests {
             assert_eq!(used, EngineUse { engine: name, fell_back_from: None, reason: None });
             assert_eq!((agy.runs(), ds.runs()), (0, 0));
         }
+    }
+
+    // ---- Claude Code and Codex enabled (T4, S13) --------------------------------------------------------------
+    fn cli_rig(engine: &str, fallback: bool, claude: Arc<dyn Provider>, openai: Arc<dyn Provider>) -> (Assistant, Arc<Fake>, Arc<Fake>) {
+        let (agy, ds) = (Fake::new("agy", vec![]), Fake::new("deepseek", vec![]));
+        let a = rig(&agy, Some(&ds), engine, fallback);
+        a.set_claude(claude);
+        a.set_openai(openai);
+        (a, agy, ds)
+    }
+
+    #[test]
+    fn a_wired_cli_engine_answers_when_chosen_and_never_when_auto_decides() {
+        for name in ["claude", "openai"] {
+            let (claude, openai) = (Fake::new("claude", vec![]), Fake::new("openai", vec![]));
+            let (a, agy, ds) = cli_rig(name, true, claude.clone(), openai.clone());
+            let (reply, used) = go(&a, None);
+            assert_eq!((reply.unwrap().model.as_str(), used), (name, EngineUse { engine: name, fell_back_from: None, reason: None }));
+            assert_eq!((claude.runs(), openai.runs(), agy.runs(), ds.runs()), if name == "claude" { (1, 0, 0, 0) } else { (0, 1, 0, 0) });
+            a.set_engine("auto", true, 9).unwrap();
+            assert_eq!(a.engine_order(None), ["deepseek", "agy"], "auto keeps its contract: never a CLI engine");
+            assert_eq!(go(&a, None).1.engine, "deepseek");
+            assert_eq!(a.engine_input_limit(None), DEEPSEEK_INPUT_BYTES);
+            a.set_engine(name, true, 10).unwrap();
+            assert_eq!(a.engine_input_limit(None), Limits::default().input_bytes);
+        }
+    }
+
+    #[test]
+    fn a_failing_cli_engine_hops_once_to_the_legacy_target_and_a_tool_use_discard_is_a_failure_like_any_other() {
+        for name in ["claude", "openai"] {
+            let bad = |n: &'static str| Fake::new(n, vec![Err(("tool_use", "intentó usar herramientas; respuesta descartada."))]);
+            let (a, agy, ds) = cli_rig(name, true, bad("claude"), bad("openai"));
+            assert_eq!(a.engine_order(None), [name, "deepseek"]);
+            let (reply, used) = go(&a, None);
+            assert_eq!(reply.unwrap().model, "deepseek");
+            assert_eq!(used, EngineUse { engine: "deepseek", fell_back_from: Some(name), reason: Some("intentó usar herramientas; respuesta descartada.".into()) });
+            assert_eq!((agy.runs(), ds.runs()), (0, 1), "exactly one hop");
+            let (a, ..) = cli_rig(name, false, bad("claude"), bad("openai"));
+            assert_eq!(go(&a, None).0.unwrap_err().code, "tool_use", "fallback off: the failure stands");
+        }
+    }
+
+    #[test]
+    fn a_sticky_cli_engine_stays_first_and_the_saved_model_reaches_it_from_the_next_turn() {
+        let (claude, used) = Swappable::new("claude", "sonnet");
+        let (openai, _) = Swappable::new("openai", "default");
+        let (a, ..) = cli_rig("auto", true, claude, openai);
+        assert_eq!(a.engine_order(Some("claude")), ["claude", "deepseek"]);
+        let turn = a.engine_snapshot();
+        assert_eq!(a.set_model("claude", "opus", 3).unwrap(), "opus");
+        assert_eq!(turn.complete("p", &AtomicBool::new(false), Some("claude")).0.unwrap().model, "sonnet", "the turn keeps the model it started with");
+        assert_eq!(go(&a, Some("claude")).0.unwrap().model, "opus");
+        assert_eq!(*used.lock().unwrap(), ["sonnet", "opus"]);
+        assert_eq!(a.engine_model("claude"), "opus");
+        assert_eq!(a.engine_model("openai"), "default");
     }
 
     // ---- who is first -----------------------------------------------------------------------------------------
@@ -637,5 +862,307 @@ mod tests {
         a.set_deepseek(ds.clone() as Arc<dyn Provider>);
         assert_eq!(a.engine_settings(), EngineSettings::default());
         assert_eq!(a.engine_order(None), ["deepseek", "agy"], "no memory wired: still sensible");
+    }
+
+    // ---- models (T3, S10) ---------------------------------------------------------------------------------------
+    /// A provider that can be rebuilt for another model, and says which model each run used.
+    struct Swappable { name: &'static str, model: String, used: Arc<Mutex<Vec<String>>> }
+    impl Swappable {
+        fn new(name: &'static str, model: &str) -> (Arc<Self>, Arc<Mutex<Vec<String>>>) {
+            let used = Arc::new(Mutex::new(vec![]));
+            (Arc::new(Self { name, model: model.into(), used: used.clone() }), used)
+        }
+    }
+    impl Provider for Swappable {
+        fn name(&self) -> &'static str { self.name }
+        fn model(&self) -> String { self.model.clone() }
+        fn readiness(&self) -> Result<(), String> { Ok(()) }
+        fn with_model(&self, model: &str) -> Option<Arc<dyn Provider>> {
+            Some(Arc::new(Self { name: self.name, model: model.into(), used: self.used.clone() }))
+        }
+        fn run(&self, _: &str, _: &AtomicBool, _: &Limits) -> Result<ProviderReply, AssistantError> {
+            self.used.lock().unwrap().push(self.model.clone());
+            Ok(ProviderReply { response: OK.into(), model: self.model.clone() })
+        }
+    }
+    fn swap_rig(engine: &str) -> (Assistant, Arc<Mutex<Vec<String>>>, Arc<Mutex<Vec<String>>>) {
+        let (agy, agy_used) = Swappable::new("agy", "gemini-3.8-flash-low");
+        let (ds, ds_used) = Swappable::new("deepseek", "deepseek-flash");
+        let a = Assistant::new(Arc::new(EventStore::new(10)), agy as Arc<dyn Provider>, None, Limits::default());
+        let memory = Arc::new(Memory::open_in_memory().unwrap());
+        memory.set_engine_settings(&EngineSettings { engine: engine.into(), fallback: false }, 1).unwrap();
+        a.set_memory(memory);
+        a.set_deepseek(ds as Arc<dyn Provider>);
+        (a, agy_used, ds_used)
+    }
+
+    #[test]
+    fn a_saved_model_reaches_the_provider_from_the_next_turn_and_never_mixes_inside_a_turn() {
+        let (a, _, ds_used) = swap_rig("deepseek");
+        let turn = a.engine_snapshot();
+        assert_eq!(a.set_model("deepseek", "deepseek-v4-pro", 9).unwrap(), "deepseek-v4-pro");
+        for _ in 0..2 {
+            let (reply, _) = turn.complete("prompt", &AtomicBool::new(false), Some("deepseek"));
+            assert_eq!(reply.unwrap().model, "deepseek-flash", "the turn that started before the change keeps its model");
+        }
+        let (reply, used) = a.engine_snapshot().complete("prompt", &AtomicBool::new(false), None);
+        assert_eq!((reply.unwrap().model.as_str(), used.engine), ("deepseek-v4-pro", "deepseek"));
+        assert_eq!(*ds_used.lock().unwrap(), ["deepseek-flash", "deepseek-flash", "deepseek-v4-pro"]);
+    }
+
+    #[test]
+    fn the_agy_model_is_chosen_the_same_way_and_the_other_engine_is_untouched() {
+        let (a, agy_used, ds_used) = swap_rig("agy");
+        a.set_model("agy", "gemini-3.8-flash-low", 5).unwrap();
+        a.set_model("deepseek", "deepseek-v4-pro", 6).unwrap();
+        let (reply, used) = go(&a, None);
+        assert_eq!((reply.unwrap().model.as_str(), used.engine), ("gemini-3.8-flash-low", "agy"));
+        assert_eq!((agy_used.lock().unwrap().len(), ds_used.lock().unwrap().len()), (1, 0));
+    }
+
+    #[test]
+    fn without_a_saved_model_the_provider_keeps_its_own() {
+        let (a, _, _) = swap_rig("deepseek");
+        assert_eq!(a.engine_model("deepseek"), "deepseek-flash");
+        assert_eq!(a.engine_model("agy"), "gemini-3.8-flash-low");
+        assert_eq!(a.engine_model("claude"), "claude-sonnet-5-5", "a provider that is not wired falls back to the table's default");
+        assert_eq!(go(&a, None).0.unwrap().model, "deepseek-flash");
+        a.set_model("deepseek", "deepseek-v4-pro", 3).unwrap();
+        assert_eq!(a.engine_model("deepseek"), "deepseek-v4-pro");
+    }
+
+    #[test]
+    fn an_unknown_model_or_engine_is_an_error_that_writes_nothing() {
+        let (a, _, _) = swap_rig("deepseek");
+        a.set_model("deepseek", "deepseek-v4-pro", 3).unwrap();
+        let audit = |a: &Assistant| a.memory.lock().unwrap().as_ref().unwrap().audit_list(100);
+        let before = (audit(&a), a.engine_model("deepseek"), a.engine_settings());
+        for (engine, model) in [("deepseek", "gpt-9"), ("deepseek", "sonnet"), ("auto", "deepseek-flash"), ("gpt", "x"), ("deepseek", "")] {
+            assert!(a.set_model(engine, model, 9).is_err(), "{engine}/{model}");
+            assert_eq!((audit(&a), a.engine_model("deepseek"), a.engine_settings()), before);
+        }
+        assert_eq!(a.set_model("deepseek", "nope", 9).unwrap_err(), "Modelo desconocido");
+        assert_eq!(a.set_model("gpt", "nope", 9).unwrap_err(), "Motor desconocido");
+        let bare = Assistant::new(Arc::new(EventStore::new(10)), Fake::new("agy", vec![]) as Arc<dyn Provider>, None, Limits::default());
+        assert!(bare.set_model("agy", "gemini-3.8-flash-low", 1).unwrap_err().contains("memoria"));
+    }
+
+    #[test]
+    fn the_desktop_save_keeps_the_models_and_the_engine_info_shape_does_not_change() {
+        let (a, _, _) = swap_rig("deepseek");
+        a.set_model("deepseek", "deepseek-v4-pro", 3).unwrap();
+        a.set_model("claude", "opus", 4).unwrap();
+        let info = a.set_engine("agy", true, 5).unwrap();
+        assert_eq!(serde_json::to_value(&info).unwrap().as_object().unwrap().keys().cloned().collect::<Vec<_>>(), ["deepseekReady", "effective", "engine", "fallback"]);
+        assert_eq!(a.engine_model("deepseek"), "deepseek-v4-pro");
+        assert_eq!(a.engine_model("claude"), "opus");
+    }
+
+    #[test]
+    fn an_unwired_provider_may_store_a_model_preference_and_still_never_runs() {
+        let (a, agy_used, ds_used) = swap_rig("claude");
+        assert_eq!(a.set_model("claude", "opus", 3).unwrap(), "opus");
+        assert_eq!(a.engine_model("claude"), "opus");
+        let (result, used) = go(&a, None);
+        assert_eq!(result.unwrap_err().code, "unsupported");
+        assert_eq!(used.engine, "claude");
+        assert_eq!((agy_used.lock().unwrap().len(), ds_used.lock().unwrap().len()), (0, 0));
+    }
+
+    #[test]
+    fn the_engine_and_its_model_are_saved_together_and_a_refusal_changes_neither() {
+        let (a, _, _) = swap_rig("auto");
+        let (info, model) = a.set_engine_and_model("deepseek", "deepseek-v4-pro", 3).unwrap();
+        assert_eq!((info.engine.as_str(), info.effective, model.as_str()), ("deepseek", "deepseek", "deepseek-v4-pro"));
+        assert_eq!((a.engine_settings().engine, a.engine_model("deepseek")), ("deepseek".to_owned(), "deepseek-v4-pro".to_owned()));
+        for (engine, model, why) in [("agy", "deepseek-flash", "Modelo desconocido"), ("auto", "x", "Motor desconocido"), ("gpt", "x", "Motor desconocido")] {
+            assert_eq!(a.set_engine_and_model(engine, model, 9).unwrap_err(), why, "{engine}/{model}");
+            assert_eq!((a.engine_settings().engine, a.engine_model("deepseek")), ("deepseek".to_owned(), "deepseek-v4-pro".to_owned()));
+        }
+        let bare = Assistant::new(Arc::new(EventStore::new(10)), Swappable::new("agy", "m").0 as Arc<dyn Provider>, None, Limits::default());
+        assert!(bare.set_engine_and_model("agy", "gemini-3.8-flash-low", 1).unwrap_err().contains("memoria"));
+    }
+
+    #[test]
+    fn the_active_engine_and_model_follow_what_auto_resolves_to() {
+        let (a, _, _) = swap_rig("auto");
+        assert_eq!(a.active_model(), ("deepseek", "deepseek-flash".to_owned()));
+        a.set_model("deepseek", "deepseek-v4-pro", 3).unwrap();
+        assert_eq!(a.active_model(), ("deepseek", "deepseek-v4-pro".to_owned()));
+        a.set_engine("agy", true, 4).unwrap();
+        assert_eq!(a.active_model(), ("agy", "gemini-3.8-flash-low".to_owned()));
+    }
+
+    #[test]
+    fn engine_info_reads_the_deepseek_key_once() {
+        let (agy, ds) = (Fake::new("agy", vec![]), Fake::new("deepseek", vec![]));
+        let a = rig(&agy, Some(&ds), "auto", true);
+        let before = ds.readiness_checks.load(Ordering::SeqCst);
+        let info = a.engine_info();
+        assert_eq!((info.effective, info.deepseek_ready), ("deepseek", true));
+        assert_eq!(ds.readiness_checks.load(Ordering::SeqCst) - before, 1, "one credential read per call");
+    }
+
+    #[test]
+    fn model_default_clears_the_saved_model_with_one_audited_write() {
+        let (a, _, _) = swap_rig("deepseek");
+        a.set_model("deepseek", "deepseek-v4-pro", 3).unwrap();
+        a.set_model("claude", "opus", 4).unwrap();
+        let audit = |a: &Assistant| a.memory.lock().unwrap().as_ref().unwrap().audit_list(100).len();
+        let before = audit(&a);
+        a.clear_model("deepseek", 5).unwrap();
+        assert_eq!(audit(&a), before + 1);
+        assert_eq!(a.engine_model("deepseek"), "deepseek-flash", "the provider's own model applies again");
+        assert_eq!(a.engine_model("claude"), "opus", "other engines keep theirs");
+        a.clear_model("deepseek", 6).unwrap();
+        assert_eq!(audit(&a), before + 1, "nothing saved: nothing written");
+        assert_eq!(a.clear_model("auto", 7).unwrap_err(), "Motor desconocido");
+    }
+
+    // ---- efforts (T2, S2, S3) -----------------------------------------------------------------------------------
+    /// A provider that can be rebuilt for another effort, and says which model and effort each run used.
+    struct Leveled { name: &'static str, model: String, effort: Option<String>, used: Arc<Mutex<Vec<(String, Option<String>)>>> }
+    impl Leveled {
+        fn new(name: &'static str, model: &str) -> (Arc<Self>, Arc<Mutex<Vec<(String, Option<String>)>>>) {
+            let used = Arc::new(Mutex::new(vec![]));
+            (Arc::new(Self { name, model: model.into(), effort: None, used: used.clone() }), used)
+        }
+    }
+    impl Provider for Leveled {
+        fn name(&self) -> &'static str { self.name }
+        fn model(&self) -> String { self.model.clone() }
+        fn readiness(&self) -> Result<(), String> { Ok(()) }
+        fn with_model(&self, model: &str) -> Option<Arc<dyn Provider>> {
+            Some(Arc::new(Self { name: self.name, model: model.into(), effort: None, used: self.used.clone() }))
+        }
+        fn effort(&self) -> Option<String> { self.effort.clone() }
+        fn with_effort(&self, effort: &str) -> Option<Arc<dyn Provider>> {
+            let effort = models::find_effort(self.name, &self.model, effort)?;
+            Some(Arc::new(Self { name: self.name, model: self.model.clone(), effort: Some(effort.into()), used: self.used.clone() }))
+        }
+        fn run(&self, _: &str, _: &AtomicBool, _: &Limits) -> Result<ProviderReply, AssistantError> {
+            self.used.lock().unwrap().push((self.model.clone(), self.effort.clone()));
+            Ok(ProviderReply { response: OK.into(), model: self.model.clone() })
+        }
+    }
+    type Used = Arc<Mutex<Vec<(String, Option<String>)>>>;
+    fn level_rig(engine: &str) -> (Assistant, Used, Used) {
+        let (agy, agy_used) = Leveled::new("agy", "gemini-4-hydrogen-high");
+        let (claude, claude_used) = Leveled::new("claude", "claude-opus-5-5");
+        let a = Assistant::new(Arc::new(EventStore::new(10)), agy as Arc<dyn Provider>, None, Limits::default());
+        let memory = Arc::new(Memory::open_in_memory().unwrap());
+        memory.set_engine_settings(&EngineSettings { engine: engine.into(), fallback: false }, 1).unwrap();
+        a.set_memory(memory);
+        a.set_claude(claude as Arc<dyn Provider>);
+        (a, agy_used, claude_used)
+    }
+    fn audits(a: &Assistant) -> usize { a.memory.lock().unwrap().as_ref().unwrap().audit_list(100).len() }
+
+    #[test]
+    fn a_saved_effort_reaches_the_provider_from_the_next_turn_and_never_mixes_inside_a_turn() {
+        let (a, _, claude_used) = level_rig("claude");
+        let turn = a.engine_snapshot();
+        assert_eq!(a.set_effort("claude", "XHigh", 9).unwrap(), ("xhigh".to_owned(), "claude-opus-5-5".to_owned()));
+        for _ in 0..2 {
+            turn.complete("prompt", &AtomicBool::new(false), Some("claude")).0.unwrap();
+        }
+        a.engine_snapshot().complete("prompt", &AtomicBool::new(false), None).0.unwrap();
+        assert_eq!(*claude_used.lock().unwrap(), [("claude-opus-5-5".to_owned(), None), ("claude-opus-5-5".to_owned(), None), ("claude-opus-5-5".to_owned(), Some("xhigh".to_owned()))]);
+    }
+
+    #[test]
+    fn the_effort_is_applied_after_the_model_in_the_same_snapshot() {
+        let (a, _, claude_used) = level_rig("claude");
+        a.set_model("claude", "claude-sonnet-4-6", 2).unwrap();
+        a.set_effort("claude", "max", 3).unwrap();
+        a.engine_snapshot().complete("prompt", &AtomicBool::new(false), None).0.unwrap();
+        assert_eq!(*claude_used.lock().unwrap(), [("claude-sonnet-4-6".to_owned(), Some("max".to_owned()))]);
+    }
+
+    #[test]
+    fn a_provider_without_a_separate_effort_keeps_running_unchanged() {
+        let (a, _, ds_used) = swap_rig("deepseek");
+        a.set_effort("deepseek", "high", 3).unwrap();
+        assert_eq!(a.engine_effort("deepseek"), Some("high".to_owned()), "saved even if the provider ignores it");
+        let (reply, _) = a.engine_snapshot().complete("prompt", &AtomicBool::new(false), None);
+        assert_eq!(reply.unwrap().model, "deepseek-flash");
+        assert_eq!(*ds_used.lock().unwrap(), ["deepseek-flash"]);
+    }
+
+    #[test]
+    fn choosing_an_effort_is_audited_once_and_returns_the_table_spelling_and_the_current_model() {
+        let (a, _, _) = level_rig("claude");
+        let before = audits(&a);
+        assert_eq!(a.set_effort("claude", "HIGH", 5).unwrap(), ("high".to_owned(), "claude-opus-5-5".to_owned()));
+        assert_eq!(audits(&a), before + 1);
+        assert_eq!(a.engine_effort("claude"), Some("high".to_owned()));
+        assert_eq!(a.engine_model("claude"), "claude-opus-5-5", "the model is untouched");
+        assert_eq!(a.memory.lock().unwrap().as_ref().unwrap().engine_models().len(), 0);
+        assert_eq!(a.set_effort("claude", "high", 6).unwrap().0, "high");
+        assert_eq!(audits(&a), before + 1, "the same effort again writes nothing");
+    }
+
+    #[test]
+    fn an_agy_effort_is_a_model_change_to_the_sibling_id() {
+        let (a, agy_used, _) = level_rig("agy");
+        assert_eq!(a.set_effort("agy", "xhigh", 4).unwrap(), ("xhigh".to_owned(), "gemini-4-hydrogen-xhigh".to_owned()));
+        assert_eq!(a.engine_model("agy"), "gemini-4-hydrogen-xhigh");
+        assert_eq!(a.engine_effort("agy"), Some("xhigh".to_owned()));
+        assert!(a.memory.lock().unwrap().as_ref().unwrap().engine_efforts().is_empty(), "AGY never has a separate effort");
+        // the saved model id is what the provider is rebuilt with next turn
+        let (reply, _) = go(&a, None);
+        assert_eq!(reply.unwrap().model, "gemini-4-hydrogen-xhigh");
+        assert_eq!(agy_used.lock().unwrap().last().unwrap(), &("gemini-4-hydrogen-xhigh".to_owned(), None));
+    }
+
+    #[test]
+    fn an_effort_refusal_changes_nothing() {
+        let (a, _, _) = level_rig("claude");
+        a.set_effort("claude", "high", 3).unwrap();
+        let snapshot = |a: &Assistant| (audits(a), a.engine_effort("claude"), a.engine_effort("agy"), a.engine_model("agy"), a.engine_settings());
+        let before = snapshot(&a);
+        for (engine, effort, why) in [("claude", "ultra", "Esfuerzo desconocido"), ("claude", "", "Esfuerzo desconocido"), ("agy", "max", "Esfuerzo desconocido"), ("auto", "high", "Motor desconocido"), ("gpt", "high", "Motor desconocido")] {
+            assert_eq!(a.set_effort(engine, effort, 9).unwrap_err(), why, "{engine}/{effort}");
+            assert_eq!(snapshot(&a), before, "{engine}/{effort}");
+        }
+        let bare = Assistant::new(Arc::new(EventStore::new(10)), Swappable::new("agy", "m").0 as Arc<dyn Provider>, None, Limits::default());
+        assert!(bare.set_effort("claude", "high", 1).unwrap_err().contains("memoria"));
+        assert!(bare.clear_effort("claude", 1).unwrap_err().contains("memoria"));
+    }
+
+    #[test]
+    fn clearing_an_effort_is_one_audited_write_and_agy_refuses() {
+        let (a, _, _) = level_rig("claude");
+        a.set_effort("claude", "xhigh", 3).unwrap();
+        let before = audits(&a);
+        a.clear_effort("claude", 4).unwrap();
+        assert_eq!((audits(&a), a.engine_effort("claude")), (before + 1, Some("medium".to_owned())), "the model's own default applies again");
+        a.clear_effort("claude", 5).unwrap();
+        assert_eq!(audits(&a), before + 1, "nothing saved: nothing written");
+        assert_eq!(a.clear_effort("agy", 6).unwrap_err(), "Antigravity lleva el esfuerzo en el modelo: elige otro nivel con /effort");
+        assert_eq!(a.clear_effort("auto", 6).unwrap_err(), "Motor desconocido");
+        assert_eq!((audits(&a), a.engine_model("agy")), (before + 1, "gemini-4-hydrogen-high".to_owned()));
+    }
+
+    #[test]
+    fn the_effort_used_next_is_the_saved_one_else_the_models_default() {
+        let (a, _, _) = level_rig("claude");
+        assert_eq!(a.engine_effort("claude"), Some("medium".to_owned()), "claude-opus-5-5 defaults to medium");
+        assert_eq!(a.engine_effort("agy"), Some("high".to_owned()), "the suffix of the AGY model id");
+        assert_eq!(a.engine_effort("deepseek"), Some("none".to_owned()), "what DeepSeek has always been sent");
+        assert_eq!(a.engine_effort("openai"), None, "the default Codex model passes no effort");
+        assert_eq!(a.engine_effort("auto"), None);
+        a.set_effort("claude", "low", 3).unwrap();
+        assert_eq!(a.engine_effort("claude"), Some("low".to_owned()));
+    }
+
+    #[test]
+    fn a_model_change_drops_the_effort_the_new_model_lacks_and_the_engine_falls_back_to_its_default() {
+        let (a, _, claude_used) = level_rig("claude");
+        a.set_effort("claude", "xhigh", 3).unwrap();
+        a.set_model("claude", "claude-opus-4-6", 4).unwrap();
+        assert_eq!(a.engine_effort("claude"), Some("high".to_owned()));
+        a.engine_snapshot().complete("prompt", &AtomicBool::new(false), None).0.unwrap();
+        assert_eq!(*claude_used.lock().unwrap(), [("claude-opus-4-6".to_owned(), None)]);
     }
 }

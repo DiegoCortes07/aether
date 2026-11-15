@@ -1,0 +1,180 @@
+use super::*;
+use ratatui::backend::TestBackend;
+use ratatui::layout::Position;
+use ratatui::Terminal;
+
+#[test]
+fn the_table_is_well_formed() {
+    let mut seen = Vec::new();
+    for c in &COMMANDS {
+        assert!(!c.name.is_empty() && c.name == c.name.to_lowercase() && !c.name.contains(char::is_whitespace), "{c:?}");
+        assert!(c.usage.starts_with(&format!("/{}", c.name)), "the usage starts with the slash and the name: {c:?}");
+        assert!(!c.about.is_empty(), "{c:?}");
+        assert!(!seen.contains(&c.name), "duplicate {}", c.name);
+        seen.push(c.name);
+    }
+    assert_eq!(seen, ["provider", "key", "login", "model", "effort"], "the commands that exist today");
+}
+
+#[test]
+fn find_and_matching_ignore_case_and_match_by_prefix() {
+    assert_eq!(find("PROVIDER").map(|c| c.name), Some("provider"));
+    assert!(find("pro").is_none() && find("").is_none());
+    assert_eq!(matching("").len(), COMMANDS.len());
+    assert_eq!(matching("P").iter().map(|c| c.name).collect::<Vec<_>>(), ["provider"]);
+    assert!(matching("zzz").is_empty());
+}
+
+#[test]
+fn the_unknown_note_lists_every_command_of_the_table() {
+    let note = unknown_note();
+    assert!(note.starts_with("Comando desconocido. Disponibles: "), "{note}");
+    for c in &COMMANDS {
+        assert!(note.contains(c.usage), "{} missing from {note}", c.usage);
+    }
+}
+
+#[test]
+fn the_preview_clamps_a_choice_past_the_end_and_has_none_without_a_match() {
+    assert!(matches!(Preview::for_line("", 99), Some(Preview::List { cursor, .. }) if cursor == COMMANDS.len() - 1));
+    assert!(Preview::for_line("zzz", 0).is_none());
+    assert_eq!(Preview::for_line("provider x", 0).map(|p| p.rows()), Some(1));
+    assert_eq!(Preview::for_line("", 0).map(|p| p.rows()), Some(COMMANDS.len()));
+}
+
+#[test]
+fn a_click_maps_to_the_suggestion_drawn_under_it_following_the_window() {
+    let all = Preview::for_line("", 0).unwrap();
+    let area = Rect::new(0, 0, 40, 6); // four rows inside the border
+    for row in 0..4u16 {
+        assert_eq!(suggestion_at(area, &all, Position::new(5, row + 1)), Some(usize::from(row)));
+    }
+    assert_eq!(suggestion_at(area, &all, Position::new(5, 0)), None, "the top border");
+    assert_eq!(suggestion_at(area, &all, Position::new(5, 5)), None, "the bottom border");
+    assert_eq!(suggestion_at(area, &all, Position::new(0, 2)), None, "the side border");
+    // Two rows fit and the cursor is on the last suggestion: the window shows the last two.
+    let last = Preview::for_line("", 3).unwrap();
+    let small = Rect::new(0, 0, 40, 4);
+    assert_eq!(suggestion_at(small, &last, Position::new(5, 1)), Some(2));
+    assert_eq!(suggestion_at(small, &last, Position::new(5, 2)), Some(3));
+    let usage = Preview::for_line("provider ", 0).unwrap();
+    assert_eq!(suggestion_at(Rect::new(0, 0, 40, 3), &usage, Position::new(5, 1)), None, "a hint is not clickable");
+}
+
+fn drawn(w: u16, h: u16, area: Rect, preview: &Preview) -> Vec<String> {
+    let mut terminal = Terminal::new(TestBackend::new(w, h)).unwrap();
+    terminal.draw(|f| render(f, area, preview)).unwrap();
+    let buf = terminal.backend().buffer();
+    (0..h).map(|y| (0..w).map(|x| buf[(x, y)].symbol()).collect::<String>()).collect()
+}
+
+#[test]
+fn the_list_draws_every_command_with_the_cursor_on_the_chosen_one_and_the_usage_draws_one_row() {
+    let rows = drawn(60, 9, Rect::new(0, 1, 60, 7), &Preview::for_line("", 1).unwrap());
+    assert!(rows[1].contains("Comandos"), "{rows:?}");
+    for (i, c) in COMMANDS.iter().enumerate() {
+        assert!(rows[2 + i].contains(&format!("/{}", c.name)) && rows[2 + i].contains(c.about), "{}", rows[2 + i]);
+        assert_eq!(rows[2 + i].contains('❯'), i == 1, "only the chosen row has the cursor: {}", rows[2 + i]);
+    }
+    let rows = drawn(60, 5, Rect::new(0, 1, 60, 3), &Preview::for_line("provider a", 0).unwrap());
+    assert!(rows[2].contains("/provider <deepseek|auto|agy|claude|openai>"), "{rows:?}");
+    assert!(!rows[2].contains('❯'));
+}
+
+#[test]
+fn a_narrow_popup_cuts_with_an_ellipsis_and_never_leaves_its_area() {
+    let rows = drawn(24, 8, Rect::new(2, 1, 20, 6), &Preview::for_line("", 0).unwrap());
+    assert!(rows[2].contains('…'), "{rows:?}");
+    for row in &rows {
+        assert!(row.chars().take(2).all(|c| c == ' ') && row.chars().skip(22).all(|c| c == ' '), "outside the area: {row:?}");
+    }
+}
+
+#[test]
+fn the_preview_after_a_completion_is_the_hint_row_or_the_one_matching_name() {
+    // T1 (S7): what `State::complete` leaves in the input maps to the hint row (arguments) or the single matching name.
+    for c in COMMANDS.iter().filter(|c| c.takes_args) {
+        assert!(matches!(Preview::for_line(&format!("{} ", c.name), 0), Some(Preview::Usage(u)) if u == c), "{}", c.name);
+    }
+    for c in COMMANDS.iter().filter(|c| !c.takes_args) {
+        assert!(matches!(Preview::for_line(c.name, 0), Some(Preview::List { ref items, cursor: 0 }) if items == &[c]), "{}", c.name);
+        assert!(Preview::for_line(&format!("{} ", c.name), 0).is_none(), "{} takes no arguments: nothing after the space", c.name);
+    }
+}
+
+#[test]
+fn every_name_in_the_table_is_found_and_a_proper_prefix_is_not() {
+    // The key machine runs Enter on a word `find` knows and completes any other one `matching` lists.
+    for c in &COMMANDS {
+        assert_eq!(find(c.name), Some(c));
+        assert!(find(&c.name[..c.name.len() - 1]).is_none(), "{}", c.name);
+        assert!(matching(&c.name[..c.name.len() - 1]).contains(&c), "{}", c.name);
+    }
+}
+
+// ---- T3 (S10): /model <nombre> and the hint row with the valid models ---------------------------------------------
+
+#[test]
+fn model_takes_a_name_and_says_so_in_the_table() {
+    let model = find("model").unwrap();
+    assert_eq!((model.usage, model.takes_args), ("/model <nombre>", true));
+    assert_eq!(model.about, "elige la mente de AETHER: proveedor y modelo");
+    assert!(matches!(Preview::for_line("model ", 0), Some(Preview::Usage(c)) if c == model), "no models known: the plain usage row");
+}
+
+#[test]
+fn after_model_and_a_space_the_hint_row_lists_the_models_of_the_active_provider() {
+    let names = ["deepseek-flash", "deepseek-v4-pro"];
+    let model = find("model").unwrap();
+    for line in ["model ", "model deep", "model  x"] {
+        let preview = Preview::for_line_with(line, 0, &names).unwrap();
+        assert!(matches!(&preview, Preview::Models(c, n) if *c == model && n == &names), "{line}");
+        assert_eq!(preview.rows(), 1);
+    }
+    assert!(matches!(Preview::for_line_with("provider ", 0, &names), Some(Preview::Usage(_))), "only /model lists models");
+    assert!(matches!(Preview::for_line_with("mod", 0, &names), Some(Preview::List { .. })), "while the word is typed it is the command list");
+    assert!(matches!(Preview::for_line_with("model ", 0, &[]), Some(Preview::Usage(_))), "nothing to list");
+    let rows = drawn(80, 5, Rect::new(0, 1, 80, 3), &Preview::for_line_with("model ", 0, &names).unwrap());
+    assert!(rows[2].contains("/model <nombre>") && rows[2].contains("deepseek-flash · deepseek-v4-pro"), "{rows:?}");
+    assert!(!rows[2].contains('❯'), "a hint, not a suggestion");
+    assert_eq!(suggestion_at(Rect::new(0, 0, 80, 3), &Preview::for_line_with("model ", 0, &names).unwrap(), Position::new(5, 1)), None);
+}
+
+#[test]
+fn a_narrow_model_hint_cuts_with_an_ellipsis_inside_its_area() {
+    let preview = Preview::for_line_with("model ", 0, &["deepseek-flash", "deepseek-v4-pro"]).unwrap();
+    let rows = drawn(30, 5, Rect::new(2, 1, 24, 3), &preview);
+    assert!(rows[2].contains('…'), "{rows:?}");
+    for row in &rows {
+        assert!(row.chars().take(2).all(|c| c == ' ') && row.chars().skip(26).all(|c| c == ' '), "outside the area: {row:?}");
+    }
+}
+
+// ---- T4 (S2): /effort and the hint row with the levels of the active model --------------------------------------
+
+#[test]
+fn effort_takes_a_level_and_says_so_in_the_table() {
+    let effort = find("effort").unwrap();
+    assert_eq!((effort.usage, effort.takes_args), ("/effort <nivel>", true));
+    assert_eq!(effort.about, "elige el esfuerzo de pensamiento del modelo");
+    assert!(matches!(Preview::for_line("effort ", 0), Some(Preview::Usage(c)) if c == effort), "no levels known: the plain usage row");
+    assert!(unknown_note().contains("/effort <nivel>"), "the help lists it");
+}
+
+#[test]
+fn after_effort_and_a_space_the_hint_row_lists_the_levels_of_the_active_model() {
+    let levels = ["low", "medium", "high", "default"];
+    let effort = find("effort").unwrap();
+    for line in ["effort ", "effort hi", "effort  x"] {
+        let preview = Preview::for_line_with_hints(line, 0, &[], &levels).unwrap();
+        assert!(matches!(&preview, Preview::Models(c, n) if *c == effort && n == &levels), "{line}");
+        assert_eq!(preview.rows(), 1);
+    }
+    assert!(matches!(Preview::for_line_with_hints("provider ", 0, &[], &levels), Some(Preview::Usage(_))), "only /effort lists levels");
+    assert!(matches!(Preview::for_line_with_hints("model ", 0, &["deepseek-flash"], &levels), Some(Preview::Models(c, n)) if c.name == "model" && n == ["deepseek-flash"]), "/model still lists models");
+    assert!(matches!(Preview::for_line_with_hints("effort ", 0, &["deepseek-flash"], &[]), Some(Preview::Usage(_))), "a model without levels: the usage");
+    assert!(matches!(Preview::for_line_with_hints("ef", 0, &[], &levels), Some(Preview::List { .. })), "while the word is typed it is the command list");
+    let rows = drawn(80, 5, Rect::new(0, 1, 80, 3), &Preview::for_line_with_hints("effort ", 0, &[], &levels).unwrap());
+    assert!(rows[2].contains("/effort <nivel>") && rows[2].contains("low · medium · high · default"), "{rows:?}");
+    assert!(!rows[2].contains('❯'), "a hint, not a suggestion");
+}

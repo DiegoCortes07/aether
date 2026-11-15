@@ -11,12 +11,13 @@
 //! own foreground, background and weight; a two-cell glyph gets a two-cell box so the columns stay aligned.
 use super::chat::Panel;
 use super::hud::hud_model;
-use super::keys::{Focus, Modal, State};
+use super::keys::{Action, Focus, Modal, Pane, State, Win};
 use super::provider::Picker;
 use super::radar::Coverage;
-use super::{render_board_chat, Board, Mirror};
+use super::{chatting, detail_size, render_board_chat, Board, Mirror};
 use crate::aether::AetherEvent;
-use crate::model::{Agent, AgentEvent, Kind};
+use crate::model::{Agent, AgentEvent, Kind, Status};
+use ratatui::layout::Rect;
 use crate::persistence::AetherTurn;
 use crate::usage::{PlanUsage, UsageWindow};
 use ratatui::backend::TestBackend;
@@ -24,8 +25,8 @@ use ratatui::buffer::Buffer;
 use ratatui::style::{Color, Modifier};
 use ratatui::Terminal;
 use std::fmt::Write as _;
-use std::sync::mpsc::channel;
-use std::sync::Arc;
+use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::{Arc, Mutex};
 
 const NOW: u64 = 10_000_000_000;
 const MIN: u64 = 60_000;
@@ -47,11 +48,46 @@ fn turns() -> Vec<AetherTurn> {
             turn("user", "¿qué está haciendo el subagente de agent-radar?"),
             turn(
                 "aether",
-                "Está **ejecutando los tests** del TUI. El último comando fue `cargo test --lib tui::`:\n\n```rust\nfn main() {\n    println!(\"388 passed\");\n}\n```\n\n- 388 tests en verde\n- sin regresiones en el radar",
+                "# Estado del subagente\nEstá **ejecutando los tests** del TUI. El último comando fue `cargo test --lib tui::`:\n\n```rust\n// el resultado del último run\nfn main() {\n    let passed = 388;\n    println!(\"{passed} passed\");\n}\n```\n\n## Qué hizo\n1. Leyó `chat.rs` y `hud.rs`\n2. Cambió **3 archivos**\n   - `theme.rs`\n   - `quota.rs`\n\n### Pendiente\n- 388 tests en verde\n- sin regresiones en el radar\n\n> No ha pedido ningún permiso todavía.",
             ),
             turn("user", "borra la rama vieja"),
         ]
     }
+}
+
+/// An engine whose turn stays open until it is cancelled: the «trabajando» scene needs a running turn.
+struct Held {
+    gate: Mutex<Receiver<()>>,
+    open: Sender<()>,
+}
+
+impl super::chat::Engine for Held {
+    fn say(&self, _: &str, _: Option<&str>) -> Result<(), String> {
+        let _ = self.gate.lock().unwrap().recv();
+        Ok(())
+    }
+    fn cancel(&self) {
+        let _ = self.open.send(());
+    }
+}
+
+/// A chat in the middle of a turn: the question, the tools that already answered and the live row, 12 s in.
+fn working(state: &'static str) -> Panel {
+    let (open, gate) = channel();
+    let (tx, rx) = channel();
+    let mut panel = Panel::new(Arc::new(Held { gate: Mutex::new(gate), open }), rx).seeded(&turns()[..2]);
+    panel.submit("¿y qué hacen ahora los demás agentes?");
+    for event in [
+        AetherEvent::Tool { tool: "agent_status".into(), ok: true, summary: String::new() },
+        AetherEvent::Tool { tool: "session_read".into(), ok: true, summary: String::new() },
+        AetherEvent::State { state },
+    ] {
+        tx.send(event).unwrap();
+    }
+    panel.poll();
+    panel.set_frame(49);
+    std::mem::forget(tx);
+    panel.with_memory_state("available")
 }
 
 fn session(agent: Agent, source: Option<&str>, id: &str, kind: Kind, age_ms: u64, project: &str) -> AgentEvent {
@@ -61,38 +97,97 @@ fn session(agent: Agent, source: Option<&str>, id: &str, kind: Kind, age_ms: u64
     e
 }
 
+/// The sample fleet. The rose session (`g`, the one selected first) coordinates child sessions, the Gentle Shell shape
+/// of a sub-agent: a scout that is searching, a reviewer between two tools and a writer that ended. The Claude session
+/// (`c`) has the other shape, sub-agents that live inside it: an Explore launched by a `Task` whose answer names it, so
+/// its brief is linked to it, and a general-purpose one that failed.
 fn fleet() -> Vec<AgentEvent> {
-    let mut tool = session(Agent::Claude, None, "c", Kind::ToolStart, 2 * MIN, "C:/work/hackamine2026");
-    tool.tool = Some("Bash".into());
-    tool.call_id = Some("t".into());
-    let mut rose = session(Agent::Claude, Some("gentle-shell"), "g", Kind::Prompt, 20_000, "C:/work/agent-radar");
-    rose.model = Some("claude-opus-5-5".into());
-    let mut said = session(Agent::Claude, Some("gentle-shell"), "g", Kind::Message, 10_000, "C:/work/agent-radar");
-    said.text = Some("Rediseñé las baterías de cuota con sub-bloques de un octavo y un degradado por nivel. Los tests del panel siguen en verde.".into());
-    let mut sub = session(Agent::Claude, Some("gentle-shell"), "s1", Kind::Prompt, 30_000, "C:/work/agent-radar");
-    sub.parent_session_id = Some("g".into());
-    let mut sub2 = session(Agent::Codex, Some("gentle-shell"), "s2", Kind::TurnEnd, 90_000, "C:/work/agent-radar");
-    sub2.parent_session_id = Some("g".into());
-    let edit = |age: u64, path: &str| {
-        let mut e = session(Agent::Claude, Some("gentle-shell"), "g", Kind::ToolStart, age, "C:/work/agent-radar");
-        e.tool = Some("Edit".into());
-        e.detail = Some(path.into());
+    let radar = "C:/work/agent-radar";
+    let hack = "C:/work/hackamine2026";
+    let with = |mut e: AgentEvent, tool: &str, detail: Option<&str>, call: &str| {
+        (e.tool, e.detail, e.call_id) = (Some(tool.into()), detail.map(str::to_owned), Some(call.into()));
         e
     };
-    vec![
-        rose,
-        edit(18_000, "C:/work/agent-radar/src-tauri/src/tui/theme.rs (+40/-12)"),
-        edit(16_000, "C:/work/agent-radar/src-tauri/src/tui/chat.rs (+9/-2)"),
-        edit(14_000, "C:/work/agent-radar/src-tauri/src/tui/quota.rs (+120/-80)"),
+    let ended = |mut e: AgentEvent, status: Status| {
+        e.status = Some(status);
+        e
+    };
+    // Gentle Shell: `g` and its child sessions.
+    let rose = |id: &str, kind: Kind, age: u64| session(Agent::Claude, Some("gentle-shell"), id, kind, age, radar);
+    let child = |mut e: AgentEvent, role: &str| {
+        e.parent_session_id = Some("g".into());
+        e.actor = Some(role.into());
+        e
+    };
+    // A tool call of `g` that started and ended.
+    let ran = |from: u64, to: u64, tool: &str, detail: &str, call: &str| [with(rose("g", Kind::ToolStart, from), tool, Some(detail), call), ended(with(rose("g", Kind::ToolEnd, to), tool, None, call), Status::Ok)];
+    let mut first = rose("g", Kind::Prompt, 12 * MIN);
+    first.model = Some("claude-opus-5-5".into());
+    first.effort = Some("high".into());
+    let mut said = rose("g", Kind::Message, 10_000);
+    said.model = Some("claude-opus-5-5".into());
+    said.text = Some(
+        "## Baterías de cuota\nRediseñé las baterías con **sub-bloques de un octavo** y un degradado por nivel.\n\n- `quota.rs`: el dibujo de la batería\n- `theme.rs`: la paleta del degradado\n\n```rust\nlet nivel = restante * 8 / 100;\n```\n\n> Los tests del panel siguen en verde."
+            .into(),
+    );
+    let mut scout = child(rose("s1", Kind::Prompt, 2 * MIN + 30_000), "scout");
+    scout.model = Some("claude-haiku-5-5".into());
+    scout.text = Some("mapear cómo se dibuja el HUD y qué lee de la sesión".into());
+    let mut reviewer = child(session(Agent::Codex, Some("gentle-shell"), "s2", Kind::Prompt, 4 * MIN, radar), "review-risk");
+    reviewer.model = Some("gpt-5.5".into());
+    let mut writer = child(rose("s3", Kind::Prompt, 9 * MIN), "general-purpose");
+    writer.text = Some("escribir los tests del panel de cuotas".into());
+    // Claude: `c` and the sub-agents that live inside it.
+    let claude = |kind: Kind, age: u64| session(Agent::Claude, None, "c", kind, age, hack);
+    let by = |mut e: AgentEvent, role: &str, id: &str| {
+        (e.actor, e.actor_id) = (Some(role.into()), Some(id.into()));
+        e
+    };
+    let mut launch = with(claude(Kind::ToolStart, 8 * MIN), "Task", None, "t1");
+    launch.text = Some(r#"{"description":"puntaje","prompt":"buscar dónde se calcula el puntaje del equipo y qué tests lo cubren"}"#.into());
+    let mut launched = ended(with(claude(Kind::ToolEnd, 8 * MIN - 2_000), "Task", None, "t1"), Status::Ok);
+    launched.text = Some(r#"{"agentId":"ag1"}"#.into());
+    let mut reading = by(with(claude(Kind::ToolStart, 3 * MIN), "Read", Some("C:/work/hackamine2026/src/score.rs"), "r1"), "Explore", "ag1");
+    reading.model = Some("claude-haiku-5-5".into());
+    let mut reported = claude(Kind::Message, 2 * MIN + 20_000);
+    reported.text = Some("Lancé dos subagentes: uno busca el **cálculo del puntaje** y el otro lo corrige. El segundo falló al editar; lo reviso.".into());
+    let mut testing = with(claude(Kind::ToolStart, 2 * MIN), "Bash", Some("cargo test --lib score"), "t");
+    testing.model = Some("claude-opus-5-5".into());
+    let mut events = vec![first];
+    events.extend(ran(9 * MIN, 9 * MIN - 20_000, "Bash", "cargo build", "b1"));
+    events.extend([
+        writer,
+        ended(child(rose("s3", Kind::SessionEnd, 3 * MIN), "general-purpose"), Status::Ok),
+        reviewer,
+        child(session(Agent::Codex, Some("gentle-shell"), "s2", Kind::TurnEnd, 90_000, radar), "review-risk"),
+        scout,
+        child(with(rose("s1", Kind::ToolStart, 30_000), "Grep", Some("fn bar"), "g1"), "scout"),
+    ]);
+    events.extend(ran(40_000, 22_000, "Bash", "cargo test --lib tui::", "b2"));
+    events.extend(ran(20_000, 19_000, "Edit", "C:/work/agent-radar/src-tauri/src/tui/theme.rs (+40/-12)", "e1"));
+    events.extend(ran(18_000, 17_000, "Edit", "C:/work/agent-radar/src-tauri/src/tui/chat.rs (+9/-2)", "e2"));
+    events.extend([
+        with(rose("g", Kind::ToolStart, 14_000), "Edit", Some("C:/work/agent-radar/src-tauri/src/tui/quota.rs (+120/-80)"), "e3"),
         said,
-        sub,
-        sub2,
-        tool,
-        session(Agent::Codex, None, "x", Kind::PermissionRequest, 3 * MIN, "C:/work/hackamine2026"),
+        claude(Kind::Prompt, 9 * MIN),
+        launch,
+        with(claude(Kind::SubagentStart, 8 * MIN - 1_000), "Explore", None, "ag1"),
+        launched,
+        with(claude(Kind::SubagentStart, 7 * MIN), "general-purpose", None, "ag2"),
+        by(with(claude(Kind::ToolStart, 6 * MIN + 30_000), "Edit", Some("C:/work/hackamine2026/src/score.rs (+18/-4)"), "x1"), "general-purpose", "ag2"),
+        by(ended(with(claude(Kind::ToolEnd, 6 * MIN + 20_000), "Edit", None, "x1"), Status::Error), "general-purpose", "ag2"),
+        by(with(claude(Kind::ToolStart, 6 * MIN), "Bash", Some("rg puntaje src"), "r0"), "Explore", "ag1"),
+        by(ended(with(claude(Kind::ToolEnd, 6 * MIN - 5_000), "Bash", None, "r0"), Status::Ok), "Explore", "ag1"),
+        ended(with(claude(Kind::SubagentEnd, 5 * MIN), "general-purpose", None, "ag2"), Status::Error),
+        reading,
+        reported,
+        testing,
+        session(Agent::Codex, None, "x", Kind::PermissionRequest, 3 * MIN, hack),
         session(Agent::Agy, None, "a", Kind::Error, 4 * MIN, "C:/work/voybus"),
         session(Agent::Deepseek, None, "d", Kind::TurnEnd, 50 * MIN, "C:/work/voybus"),
         session(Agent::Opencode, None, "o", Kind::Prompt, 6 * MIN, "C:/work/notes"),
-    ]
+    ]);
+    events
 }
 
 fn usage() -> Vec<PlanUsage> {
@@ -115,7 +210,7 @@ fn chat() -> Panel {
     }
     panel.poll();
     std::mem::forget(tx);
-    panel
+    panel.with_memory_state("available")
 }
 
 fn rgb(color: Color, default: &str) -> String {
@@ -132,7 +227,7 @@ fn rgb(color: Color, default: &str) -> String {
     }
 }
 
-fn html(buf: &Buffer) -> String {
+pub(super) fn html(buf: &Buffer) -> String {
     let mut out = String::from("<pre>");
     for y in 0..buf.area.height {
         let mut skip = false;
@@ -160,13 +255,34 @@ fn html(buf: &Buffer) -> String {
 }
 
 fn scene(w: u16, h: u16, state: &State, with_data: bool) -> String {
+    scene_with(w, h, state, with_data, chat())
+}
+
+fn scene_with(w: u16, h: u16, state: &State, with_data: bool, panel: Panel) -> String {
+    scene_of(w, h, state, with_data, panel, |_| {})
+}
+
+/// A scene of the detail windows: session `select` of the sample fleet selected in the radar, then `wins` applied the
+/// way the keys or a click would, at the size the frame is drawn with.
+fn detail_scene(w: u16, h: u16, state: &State, select: &str, wins: &[Win]) -> String {
+    scene_of(w, h, state, true, chat(), |board| {
+        if let Some(line) = board.ids.iter().position(|id| id == select) {
+            board.act(&Action::Pick { line, fold: false }, NOW);
+        }
+        for win in wins {
+            board.window(*win, detail_size(Rect::new(0, 0, w, h), chatting(state)));
+        }
+    })
+}
+
+fn scene_of(w: u16, h: u16, state: &State, with_data: bool, panel: Panel, prepare: impl FnOnce(&mut Board)) -> String {
     let mut board = Board::default();
     let balance = crate::deepseek_balance::Report::Ok { available: true, currency: "USD".into(), total: 8.42, granted: 0.0, topped_up: 8.42, updated_ms: NOW };
     let hud = with_data.then(|| hud_model("Observador conectado", &usage(), None, NOW).with_balance(Some(&balance)));
     if with_data {
         board.sync(Some(Mirror { key: [1, 0, 0], coverage: Coverage::Live, offset_min: -180, events: Some(fleet()) }), NOW);
     }
-    let panel = chat();
+    prepare(&mut board);
     let mut terminal = Terminal::new(TestBackend::new(w, h)).unwrap();
     terminal.draw(|f| render_board_chat(f, state, hud.as_ref(), board.content(), &Picker::default(), with_data.then_some(&panel))).unwrap();
     html(terminal.backend().buffer())
@@ -185,15 +301,25 @@ fn write_the_preview_page() {
     };
     let typing = state(Focus::Input, "y ahora el modal", false, false);
     let command = state(Focus::Input, "provider", true, false);
+    let slash = state(Focus::Input, "/", false, false);
     let modal = state(Focus::Navigation, "", false, true);
     let scenes = [
         ("140×44 · navegación", scene(140, 44, &State::default(), true)),
         ("140×44 · escribiendo", scene(140, 44, &typing, true)),
         ("140×44 · proveedor", scene(140, 44, &modal, true)),
         ("100×32 · comando", scene(100, 32, &command, true)),
+        ("100×32 · vista previa de comandos (/)", scene(100, 32, &slash, true)),
         ("84×44 · apilado", scene(84, 44, &State::default(), true)),
         ("120×30 · sin lectura", scene(120, 30, &State::default(), false)),
         ("140×70 · conversación", scene(140, 70, &typing, true)),
+        ("140×44 · AETHER buscando información", scene_with(140, 44, &typing, true, working("investigando"))),
+        ("100×32 · AETHER pensando", scene_with(100, 32, &State::default(), true, working("pensando"))),
+        // The detail windows: the overview, a window open, the sheet of a sub-agent, the message, the one-row layout.
+        ("140×44 · detalle · resumen (subagentes dentro de la sesión, uno fallido)", detail_scene(140, 44, &State::default(), "c", &[])),
+        ("140×44 · detalle · Subagentes (sesiones hijas)", detail_scene(140, 44, &State::default(), "g", &[Win::Open(Pane::Subagents)])),
+        ("140×44 · detalle · ficha de un subagente", detail_scene(140, 44, &State::default(), "c", &[Win::Open(Pane::Subagents), Win::Enter])),
+        ("140×44 · detalle · Mensaje con formato", detail_scene(140, 44, &State::default(), "g", &[Win::Open(Pane::Message)])),
+        ("100×32 · detalle · compacto (escribiendo a AETHER)", detail_scene(100, 32, &typing, "g", &[])),
     ];
     let mut page = String::from(
         "<!doctype html><meta charset=\"utf-8\"><title>AETHER TUI</title><style>body{background:#05060b;color:#99a;font:13px system-ui;margin:24px}\

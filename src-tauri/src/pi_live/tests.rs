@@ -67,3 +67,34 @@ fn rejects_oversized_body_and_snapshot() {
     assert!(parse(&" ".repeat(1024 * 1024 + 1)).is_err());
     assert!(parse(&valid().replace("hola", &"x".repeat(65537))).is_err());
 }
+
+fn frame(session: &str, parent: Option<&str>, kind: Kind, phase: Phase, tool: Option<(&str, &str)>, text: &str) -> Frame {
+    Frame {
+        schema: "aether.pi-live/v1".into(), observer_id: "obs".into(), session_id: session.into(), parent_session_id: parent.map(str::to_owned),
+        cwd: "/work/radar".into(), stream_id: "stream".into(), sequence: 1, kind, phase, text: text.into(),
+        tool_name: tool.map(|t| t.0.to_owned()), tool_call_id: tool.map(|t| t.1.to_owned()), truncated: false,
+    }
+}
+
+#[test]
+fn live_frames_become_lifecycle_events_only_with_the_parent_and_no_invented_outcome() {
+    use crate::model::{Agent, Kind as EventKind};
+    let start = to_event(&frame("kid", Some("orch"), Kind::Session, Phase::Start, None, ""), Agent::Codex, 5).expect("start");
+    assert_eq!((start.kind, start.session_id.as_str(), start.parent_session_id.as_deref(), start.ts, start.agent), (EventKind::SessionStart, "kid", Some("orch"), 5, Agent::Codex));
+    assert_eq!(start.source.as_deref(), Some(crate::pi_session::SOURCE));
+    let end = to_event(&frame("kid", Some("orch"), Kind::Session, Phase::Shutdown, None, ""), Agent::Codex, 6).expect("shutdown");
+    assert_eq!(end.kind, EventKind::SessionEnd);
+    assert!(end.status.is_none(), "a closed child says nothing about success");
+    for (k, p) in [(Kind::Message, Phase::Update), (Kind::Session, Phase::Update), (Kind::Tool, Phase::Update), (Kind::Tool, Phase::Start), (Kind::Tool, Phase::End)] {
+        let label = format!("{k:?} {p:?}");
+        let tool = (k == Kind::Tool).then_some(("bash", "c1"));
+        assert!(to_event(&frame("kid", None, k, p, tool, "cargo test"), Agent::Codex, 9).is_none(), "{label} is not a store event");
+    }
+}
+
+#[test]
+fn live_lifecycle_events_carry_no_text_at_all() {
+    use crate::model::Agent;
+    let e = to_event(&frame("kid", None, Kind::Session, Phase::Start, None, "secret text"), Agent::Codex, 1).unwrap();
+    assert!(e.text.is_none() && e.detail.is_none() && e.tool.is_none() && e.call_id.is_none());
+}

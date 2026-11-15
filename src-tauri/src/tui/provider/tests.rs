@@ -21,10 +21,11 @@ fn the_list_and_its_order_come_from_the_assistant_table() {
 }
 
 #[test]
-fn claude_and_openai_show_the_exact_isolation_reason() {
+fn claude_and_openai_are_unchecked_like_agy_until_a_chat_probes_them() {
     let p = Picker::default();
     for i in [1, 2] {
-        assert!(text(&p, i).ends_with("Proveedor deshabilitado: aislamiento no verificado."), "{}", text(&p, i));
+        assert!(text(&p, i).ends_with("Disponibilidad no comprobada."), "{}", text(&p, i));
+        assert!(!text(&p, i).contains("deshabilitado"), "{}", text(&p, i));
     }
 }
 
@@ -254,4 +255,325 @@ fn the_cursor_row_is_active_across_the_whole_row_with_a_bright_chevron() {
         assert_eq!(buf[(x, y)].bg, theme::SELECTED_BG, "column {x} of the cursor row");
         assert_eq!(buf[(x, y + 1)].bg, theme::SURFACE, "column {x} of the next row");
     }
+}
+
+// ---- T9 (S17): the model step of the two-step `/model` picker ---------------------------------------------------------
+
+fn models_step(engine: &'static str, saved: Option<&str>) -> Picker {
+    let mut p = Picker::new(&capabilities(None), Some("auto"));
+    p.cursor = p.rows().iter().position(|r| r.label == engine).unwrap();
+    assert!(p.open_models(engine, saved), "{engine} has models");
+    p
+}
+
+#[test]
+fn the_model_step_lists_every_model_of_the_provider_with_its_name_and_id() {
+    for engine in ["deepseek", "agy", "claude", "openai"] {
+        let p = models_step(engine, None);
+        assert!(p.in_models());
+        assert_eq!(p.len(), crate::assistant::models::models_for(engine).len(), "{engine}");
+        for (i, m) in crate::assistant::models::models_for(engine).iter().enumerate() {
+            let t = text(&p, i);
+            assert!(t.contains(m.display) && t.contains(m.name), "{engine}: {t}");
+        }
+    }
+    assert_eq!(models_step("agy", None).len(), 18);
+}
+
+#[test]
+fn the_default_is_marked_and_the_saved_model_is_actual_with_the_cursor_on_it() {
+    let p = models_step("claude", Some("claude-opus-5-5"));
+    assert_eq!(p.cursor_model(), Some(("claude", "claude-opus-5-5")));
+    assert!(text(&p, 1).contains("(actual)") && !text(&p, 1).contains("predeterminado"), "{}", text(&p, 1));
+    assert!(text(&p, 0).contains("(predeterminado)") && !text(&p, 0).contains("(actual)"), "{}", text(&p, 0));
+    let fresh = models_step("claude", None);
+    assert_eq!(fresh.cursor_model(), Some(("claude", "claude-sonnet-5-5")), "no saved model: the cursor starts on the default");
+    assert!((0..fresh.len()).all(|i| !text(&fresh, i).contains("(actual)")));
+    let alias = models_step("claude", Some("opus"));
+    assert_eq!(alias.cursor_model(), Some(("claude", "claude-sonnet-5-5")), "a stored alias is not listed: the cursor starts on the default");
+}
+
+#[test]
+fn auto_has_no_model_step() {
+    let mut p = Picker::new(&capabilities(None), None);
+    assert!(!p.open_models("auto", None));
+    assert!(!p.in_models());
+    assert_eq!(p.cursor_label(), Some("auto"));
+}
+
+#[test]
+fn going_back_returns_to_the_providers_on_the_one_that_was_opened_and_closes_nothing_else() {
+    let mut p = models_step("deepseek", None);
+    let from = p.cursor;
+    p.step(Dir::Down);
+    assert_eq!(p.cursor_model(), Some(("deepseek", "deepseek-v4-pro")));
+    assert!(p.back());
+    assert!(!p.in_models());
+    assert_eq!((p.cursor, p.cursor_label()), (from, Some("deepseek")));
+    assert_eq!(p.cursor_model(), None);
+    assert!(!p.back(), "Esc in the provider step is not a step back: the caller closes the modal");
+}
+
+#[test]
+fn the_model_cursor_clamps_and_a_click_moves_it_in_range_only() {
+    let mut p = models_step("agy", None);
+    p.step(Dir::Up);
+    assert_eq!(p.cursor_model().unwrap().1, "gemini-3.8-flash-low");
+    for _ in 0..40 {
+        p.step(Dir::Down);
+    }
+    assert_eq!(p.cursor_model().unwrap().1, "gpt-oss-120b-medium");
+    assert!(p.pick(3) && p.cursor_model().unwrap().1 == "gemini-4-argon-low");
+    assert!(!p.pick(3) && !p.pick(18), "same row and past the end change nothing");
+    assert_eq!(p.cursor_model().unwrap().1, "gemini-4-argon-low");
+}
+
+#[test]
+fn the_step_is_titled_with_the_provider_and_the_providers_keep_their_title() {
+    let (rows, _, _) = drawn(80, 24, &models_step("claude", None));
+    assert!(rows.iter().any(|r| r.contains("╭ claude ") || r.contains("claude ─")), "{}", rows.join("\n"));
+    assert!(rows.join("\n").contains("Claude Sonnet 5.5") && rows.join("\n").contains("claude-haiku-5-5"));
+    let (rows, _, _) = drawn(80, 24, &Picker::default());
+    assert!(rows.join("\n").contains(TITLE));
+}
+
+#[test]
+fn a_long_list_scrolls_and_the_cursor_row_is_always_drawn() {
+    for (w, h) in [(80u16, 12u16), (60, 9), (40, 12)] {
+        let mut p = models_step("agy", None);
+        for step in 0..18 {
+            let (rows, body, area) = drawn(w, h, &p);
+            let screen = rows.join("\n");
+            assert!(rows.iter().any(|r| r.contains('❯')), "{w}x{h} step {step}: the cursor must be visible\n{screen}");
+            assert!(area.bottom() <= body.bottom() && area.right() <= body.right());
+            assert_only_inside(&rows, area);
+            p.step(Dir::Down);
+        }
+        let (rows, ..) = drawn(w, h, &p);
+        let screen = rows.join("\n");
+        assert!(screen.contains("gpt-oss") || screen.contains("GPT-OSS"), "{w}x{h} the last model is reachable\n{screen}");
+        assert!(!screen.contains("Gemini 3.8 Flash (Low)"), "{w}x{h} the first one scrolled out\n{screen}");
+    }
+}
+
+#[test]
+fn moving_up_keeps_the_window_still_until_the_cursor_leaves_it() {
+    let mut p = models_step("agy", None);
+    let (w, h) = (80, 12);
+    for _ in 0..17 {
+        p.step(Dir::Down);
+    }
+    drawn(w, h, &p);
+    let before = drawn(w, h, &p).0.join("\n");
+    p.step(Dir::Up);
+    let after = drawn(w, h, &p).0.join("\n");
+    assert!(after.contains("Claude Sonnet 5.5 (High)") && before.contains("Claude Sonnet 5.5 (High)"), "one step up keeps the rows in place\n{after}");
+}
+
+#[test]
+fn a_click_row_maps_through_the_scroll_offset() {
+    let mut p = models_step("agy", None);
+    for _ in 0..17 {
+        p.step(Dir::Down);
+    }
+    let (_, body, area) = drawn(80, 12, &p);
+    let inner = theme::block("Proveedor").inner(area);
+    let last_visual = inner.height - 1;
+    assert_eq!(row_at(&p, area, ratatui::layout::Position::new(inner.x, inner.y + last_visual)), Some(17), "the bottom row is the last model");
+    assert_eq!(row_at(&p, area, ratatui::layout::Position::new(inner.x, inner.y)), Some(18 - usize::from(inner.height)));
+    assert_eq!(row_at(&p, area, ratatui::layout::Position::new(area.x, area.y)), None, "the border is not a row");
+    let _ = body;
+}
+
+#[test]
+fn narrow_terminals_cut_rows_with_an_ellipsis_and_never_overflow() {
+    for w in [20u16, 30, 44, 60] {
+        let p = models_step("agy", Some("gemini-4-hydrogen-xhigh"));
+        let (rows, _, area) = drawn(w, 24, &p);
+        assert_only_inside(&rows, area);
+        let screen = rows.join("\n");
+        if w <= 44 {
+            assert!(screen.contains('…'), "{w}: cut, not silently dropped\n{screen}");
+        }
+        assert!(rows.iter().all(|r| r.chars().count() == usize::from(w)));
+    }
+}
+
+#[test]
+fn the_model_step_shows_the_answer_of_a_refused_save_inside_the_modal() {
+    let mut p = models_step("deepseek", None);
+    p.answered(Some("Falló el guardado."));
+    assert!(p.in_models(), "a refused save keeps the step open");
+    let (rows, _, area) = drawn(80, 24, &p);
+    assert_only_inside(&rows, area);
+    assert!(rows.join("\n").contains("Falló el guardado"));
+    assert!(p.back());
+    assert!(!drawn(80, 24, &p).0.join("\n").contains("no se cambió nada"), "going back clears the answer");
+}
+
+// ---- T4 (S1): hidden rows and efforts in the bottom border of step 2 ------------------------------------------------
+
+/// The bottom border of the modal drawn in `rows`.
+fn border(rows: &[String], area: Rect) -> String {
+    rows[usize::from(area.bottom()) - 1].clone()
+}
+
+/// The indices of the `engine` models whose id is on screen inside the modal, which are contiguous.
+fn shown(rows: &[String], area: Rect, engine: &str) -> Vec<usize> {
+    let inside = rows[usize::from(area.y) + 1..usize::from(area.bottom()) - 1].join("\n");
+    (0..models::models_for(engine).len()).filter(|i| inside.contains(models::models_for(engine)[*i].name)).collect()
+}
+
+#[test]
+fn a_list_longer_than_the_window_counts_the_hidden_rows_above_and_below_while_scrolling() {
+    let mut p = models_step("agy", None);
+    for step in 0..18 {
+        let (rows, _, area) = drawn(100, 12, &p);
+        let on = shown(&rows, area, "agy");
+        let (first, last) = (on[0], *on.last().unwrap());
+        assert!(on.len() < 18 && on.len() == last - first + 1, "step {step}: only some rows fit\n{}", rows.join("\n"));
+        let bottom = border(&rows, area);
+        assert_eq!(bottom.contains('▲'), first > 0, "step {step}: {bottom}");
+        assert_eq!(bottom.contains('▼'), last < 17, "step {step}: {bottom}");
+        if first > 0 {
+            assert!(bottom.contains(&format!("▲ {first} más")), "step {step}: {bottom}");
+        }
+        if last < 17 {
+            assert!(bottom.contains(&format!("▼ {} más", 17 - last)), "step {step}: {bottom}");
+        }
+        assert!(bottom.contains("Enter guarda · Esc vuelve"), "the hint stays: {bottom}");
+        p.step(Dir::Down);
+    }
+}
+
+#[test]
+fn the_indicator_shows_the_first_window_and_the_last_one_exactly() {
+    let p = models_step("agy", None);
+    let (rows, _, area) = drawn(100, 12, &p);
+    let fit = shown(&rows, area, "agy").len();
+    let bottom = border(&rows, area);
+    assert!(bottom.contains(&format!("▼ {} más · Enter guarda · Esc vuelve", 18 - fit)) && !bottom.contains('▲'), "{bottom}");
+    let p = models_step("agy", Some("gpt-oss-120b-medium"));
+    let (rows, _, area) = drawn(100, 12, &p);
+    let bottom = border(&rows, area);
+    assert!(bottom.contains(&format!("▲ {} más · Enter guarda · Esc vuelve", 18 - fit)) && !bottom.contains('▼'), "{bottom}");
+}
+
+#[test]
+fn nothing_is_counted_when_every_row_fits() {
+    let mut p = models_step("agy", None);
+    for _ in 0..18 {
+        let (rows, _, area) = drawn(100, 40, &p);
+        assert_eq!(shown(&rows, area, "agy").len(), 18);
+        let bottom = border(&rows, area);
+        assert!(!bottom.contains('▲') && !bottom.contains('▼') && !bottom.contains("más"), "{bottom}");
+        assert!(bottom.contains("Enter guarda · Esc vuelve"), "{bottom}");
+        p.step(Dir::Down);
+    }
+}
+
+#[test]
+fn the_border_lists_the_efforts_of_the_model_under_the_cursor_and_agy_adds_nothing() {
+    let mut p = models_step("claude", None);
+    let (rows, _, area) = drawn(100, 30, &p);
+    assert!(border(&rows, area).contains("Enter guarda · Esc vuelve · esfuerzos low · medium · high · xhigh · max"), "{}", border(&rows, area));
+    for _ in 0..10 {
+        p.step(Dir::Down);
+    }
+    assert_eq!(p.cursor_model(), Some(("claude", "claude-opus-4-6")));
+    let (rows, _, area) = drawn(100, 30, &p);
+    let bottom = border(&rows, area);
+    assert!(bottom.contains("esfuerzos low · medium · high · max") && !bottom.contains("xhigh"), "{bottom}");
+    let (rows, _, area) = drawn(100, 30, &models_step("deepseek", None));
+    assert!(border(&rows, area).contains("esfuerzos none · low · high · max"), "{}", border(&rows, area));
+    let (rows, _, area) = drawn(100, 30, &models_step("agy", None));
+    assert!(!border(&rows, area).contains("esfuerzos"), "each AGY id already carries its level: {}", border(&rows, area));
+}
+
+#[test]
+fn a_narrow_modal_clips_the_border_and_keeps_the_geometry_of_the_rows() {
+    for (w, h) in [(40u16, 12u16), (60, 9)] {
+        let mut p = models_step("agy", None);
+        for _ in 0..18 {
+            let (rows, body, area) = drawn(w, h, &p);
+            assert!(area.right() <= body.right() && area.bottom() <= body.bottom());
+            assert_only_inside(&rows, area);
+            p.step(Dir::Down);
+        }
+    }
+    let (rows, body, area) = drawn(44, 30, &models_step("claude", None));
+    assert!(area.right() <= body.right());
+    assert_only_inside(&rows, area);
+    assert!(border(&rows, area).contains('…') || border(&rows, area).contains("esfuerzos"), "{}", border(&rows, area));
+}
+
+// ---- T6 (S6): the effort modal, a third mode of the picker ------------------------------------------------------------
+
+fn efforts_picker(engine: &'static str, levels: &[&'static str], default: Option<&str>, current: Option<&str>) -> Picker {
+    Picker::for_efforts(engine, "Esfuerzo · claude · Claude Sonnet 5.5".to_owned(), levels, default, current).expect("levels")
+}
+
+const CLAUDE: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
+
+#[test]
+fn the_effort_rows_are_the_levels_then_default_with_the_marks_and_the_cursor_on_the_current_one() {
+    let p = efforts_picker("claude", &CLAUDE, Some("high"), Some("xhigh"));
+    let rows: Vec<String> = (0..p.len()).map(|i| text(&p, i)).collect();
+    assert_eq!(
+        rows,
+        ["  low", "  medium", "  high (predeterminado)", "❯ xhigh (actual)", "  max", "  default (vuelve al predeterminado del modelo)"]
+    );
+    assert_eq!(p.cursor_effort(), Some("xhigh"));
+    assert_eq!(efforts_picker("claude", &CLAUDE, Some("high"), None).cursor_effort(), Some("high"), "no current: the default");
+    assert_eq!(efforts_picker("claude", &CLAUDE, None, None).cursor_effort(), Some("low"), "neither: the first row");
+    assert_eq!(efforts_picker("claude", &CLAUDE, Some("high"), Some("bogus")).cursor_effort(), Some("high"), "an unknown current is ignored");
+}
+
+#[test]
+fn agy_rows_are_only_the_levels_and_the_default_mark_is_not_drawn() {
+    let p = efforts_picker("agy", &["low", "medium", "high", "xhigh"], None, Some("medium"));
+    let rows: Vec<String> = (0..p.len()).map(|i| text(&p, i)).collect();
+    assert_eq!(rows, ["  low", "❯ medium (actual)", "  high", "  xhigh"]);
+}
+
+#[test]
+fn no_levels_no_picker() {
+    assert!(Picker::for_efforts("agy", "Esfuerzo".to_owned(), &[], None, None).is_none());
+}
+
+#[test]
+fn the_effort_mode_is_not_the_model_step_enter_chooses_a_level_and_esc_has_no_step_back() {
+    let mut p = efforts_picker("claude", &CLAUDE, Some("high"), None);
+    assert!(!p.in_models(), "the legend says «cerrar», not «volver»");
+    assert_eq!(p.cursor_model(), None, "a level is never a model to save");
+    assert_eq!(p.cursor_label(), None);
+    assert!(!p.back(), "the caller closes");
+    p.step(Dir::Down);
+    assert_eq!(p.cursor_effort(), Some("xhigh"));
+    assert!(p.pick(5) && p.cursor_effort() == Some("default"));
+    assert!(!p.pick(6) && !p.pick(5), "past the end or on the cursor changes nothing");
+    p.step(Dir::Down);
+    assert_eq!(p.cursor_effort(), Some("default"), "clamps at the last row");
+    for _ in 0..9 {
+        p.step(Dir::Up);
+    }
+    assert_eq!(p.cursor_effort(), Some("low"), "clamps at the first row");
+    assert_eq!(models_step("claude", None).cursor_effort(), None, "the model step has no effort row");
+}
+
+#[test]
+fn the_effort_modal_has_its_own_title_and_keys_and_counts_the_hidden_rows() {
+    let mut p = efforts_picker("claude", &CLAUDE, Some("high"), Some("low"));
+    let (rows, _, area) = drawn(80, 40, &p);
+    assert!(rows[usize::from(area.y)].contains("Esfuerzo · claude · Claude Sonnet 5.5"), "{}", rows.join("\n"));
+    let bottom = border(&rows, area);
+    assert!(bottom.contains("Enter guarda · Esc cierra") && !bottom.contains("vuelve") && !bottom.contains("esfuerzos") && !bottom.contains("más"), "{bottom}");
+    let (rows, _, area) = drawn(80, 7, &p);
+    assert!(border(&rows, area).contains("▼ ") && !border(&rows, area).contains('▲'), "{}", rows.join("\n"));
+    for _ in 0..5 {
+        p.step(Dir::Down);
+    }
+    let (rows, _, area) = drawn(80, 7, &p);
+    let inside = rows[usize::from(area.y) + 1..usize::from(area.bottom()) - 1].join("\n");
+    assert!(inside.contains("❯ default") && border(&rows, area).contains('▲') && !border(&rows, area).contains('▼'), "{}", rows.join("\n"));
 }

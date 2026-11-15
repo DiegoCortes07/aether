@@ -1,0 +1,195 @@
+//! The slash commands of the input bar (T21b; S10, S28): the one table every other part reads. The command preview
+//! (the popup that appears when the line starts with `/`), the «Comando desconocido» note of the chat panel and the
+//! `key` special case of the key machine all take their words from `COMMANDS`, so a command is added in one place.
+//!
+//! The table only describes. What a command does stays where it already lived: `keys::State::command` (`key`),
+//! the loop (`provider` alone opens the modal) and `chat::Panel::run_command` (the rest); a test walks the table
+//! and fails when a listed command is answered by none of them.
+
+use super::theme;
+use super::tree::CURSOR;
+use ratatui::layout::Rect;
+use ratatui::style::{Modifier, Style};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{Block, Clear, Paragraph};
+use ratatui::Frame;
+
+#[cfg(test)]
+mod tests;
+
+/// One command of the input bar.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Command {
+    /// The word after the prefix.
+    pub(crate) name: &'static str,
+    /// How it is typed, prefix included.
+    pub(crate) usage: &'static str,
+    /// One line, in Spanish, of what it does.
+    pub(crate) about: &'static str,
+    /// Whether something is typed after the word (Tab then leaves a space for it).
+    pub(crate) takes_args: bool,
+}
+
+/// The word of the one command that never travels as an `Action::Command` (`keys::State::command`).
+pub(crate) const KEY: &str = "key";
+
+pub(crate) const COMMANDS: [Command; 5] = [
+    Command { name: "provider", usage: "/provider <deepseek|auto|agy|claude|openai>", about: "abre el selector de proveedor", takes_args: true },
+    Command { name: KEY, usage: "/key deepseek", about: "guarda la clave de DeepSeek", takes_args: true },
+    Command { name: "login", usage: "/login openai", about: "inicia sesión con OpenAI (Codex)", takes_args: true },
+    Command { name: "model", usage: "/model <nombre>", about: "elige la mente de AETHER: proveedor y modelo", takes_args: true },
+    Command { name: "effort", usage: "/effort <nivel>", about: "elige el esfuerzo de pensamiento del modelo", takes_args: true },
+];
+
+/// The command named `word` (case-insensitive).
+pub(crate) fn find(word: &str) -> Option<&'static Command> {
+    COMMANDS.iter().find(|c| c.name.eq_ignore_ascii_case(word))
+}
+
+/// The commands whose name starts with `prefix` (case-insensitive); all of them for an empty one.
+pub(crate) fn matching(prefix: &str) -> Vec<&'static Command> {
+    let prefix = prefix.to_lowercase();
+    COMMANDS.iter().filter(|c| c.name.starts_with(&prefix)).collect()
+}
+
+/// The note for a command that does not exist: what does, built from the table.
+pub(crate) fn unknown_note() -> String {
+    let usages: Vec<&str> = COMMANDS.iter().map(|c| c.usage).collect();
+    format!("Comando desconocido. Disponibles: {}.", usages.join(", "))
+}
+
+/// What the popup shows for the line typed after the command prefix.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Preview {
+    /// The first word is still being typed: the commands that match it, and the chosen one.
+    List { items: Vec<&'static Command>, cursor: usize },
+    /// The first word is a complete command that takes arguments: its usage, as one row.
+    Usage(&'static Command),
+    /// `/model ` or `/effort ` and what follows: its usage and, as the hint, the models the active provider accepts or the levels
+    /// the active model accepts (one row).
+    Models(&'static Command, Vec<&'static str>),
+}
+
+impl Preview {
+    /// `line` is the command line without its prefix; `choice` the suggestion the user moved to (clamped). Without the models of
+    /// the active provider (the loop uses `for_line_with`).
+    #[cfg(test)]
+    pub(crate) fn for_line(line: &str, choice: usize) -> Option<Preview> {
+        Self::for_line_with(line, choice, &[])
+    }
+
+    /// `for_line` that knows the models of the active provider (`models`, empty when unknown): after `model ` the hint row lists them.
+    pub(crate) fn for_line_with(line: &str, choice: usize, models: &[&'static str]) -> Option<Preview> {
+        Self::for_line_with_hints(line, choice, models, &[])
+    }
+
+    /// `for_line_with` that also knows the levels of the active model (`efforts`, empty when it has none): after `effort ` the hint row lists them.
+    pub(crate) fn for_line_with_hints(line: &str, choice: usize, models: &[&'static str], efforts: &[&'static str]) -> Option<Preview> {
+        match line.find(char::is_whitespace) {
+            None => {
+                let items = matching(line);
+                let cursor = choice.min(items.len().checked_sub(1)?);
+                Some(Preview::List { items, cursor })
+            }
+            Some(end) => {
+                let command = find(&line[..end]).filter(|c| c.takes_args)?;
+                let hint = match command.name {
+                    "model" => models,
+                    "effort" => efforts,
+                    _ => &[],
+                };
+                Some(if hint.is_empty() { Preview::Usage(command) } else { Preview::Models(command, hint.to_vec()) })
+            }
+        }
+    }
+
+    pub(crate) fn rows(&self) -> usize {
+        match self {
+            Preview::List { items, .. } => items.len(),
+            Preview::Usage(_) | Preview::Models(..) => 1,
+        }
+    }
+
+    fn cursor(&self) -> Option<usize> {
+        match self {
+            Preview::List { cursor, .. } => Some(*cursor),
+            Preview::Usage(_) | Preview::Models(..) => None,
+        }
+    }
+}
+
+const TITLE: &str = "Comandos";
+const KEYS_HINT: &str = " ↑↓ elige · Tab completa · Esc oculta ";
+
+/// The rows inside the popup's border.
+fn inner(area: Rect) -> Rect {
+    Block::bordered().inner(area)
+}
+
+/// First suggestion drawn when only `visible` rows fit: the window follows the cursor.
+fn window_start(cursor: usize, visible: usize) -> usize {
+    (cursor + 1).saturating_sub(visible)
+}
+
+/// The suggestion drawn under `at` (a click), if any. A usage hint is not a suggestion.
+pub(crate) fn suggestion_at(area: Rect, preview: &Preview, at: ratatui::layout::Position) -> Option<usize> {
+    let inner = inner(area);
+    let cursor = preview.cursor()?;
+    if !inner.contains(at) {
+        return None;
+    }
+    let index = window_start(cursor, usize::from(inner.height)) + usize::from(at.y - inner.y);
+    (index < preview.rows()).then_some(index)
+}
+
+/// `text` cut to `width` characters, ending in «…» when something was dropped.
+pub(super) fn clip(text: &str, width: usize) -> String {
+    if text.chars().count() <= width {
+        return text.to_owned();
+    }
+    text.chars().take(width.saturating_sub(1)).chain(std::iter::once('…').filter(|_| width > 0)).collect()
+}
+
+/// One row: gutter (`❯ ` on the chosen one), the label in lavender, the rest muted. Clipped to `width`, and a chosen row
+/// sits on the selection tint across the whole row (like the lists of the radar and the provider modal).
+fn row_line(label: &str, rest: &str, selected: bool, width: usize) -> Line<'static> {
+    let gutter = if selected { CURSOR } else { "  " };
+    let text: Vec<char> = clip(&format!("{gutter}{label}{rest}"), width).chars().collect();
+    let (gut, tail) = text.split_at(2.min(text.len()));
+    let (name, tail) = tail.split_at(label.chars().count().min(tail.len()));
+    let weight = if selected { Modifier::BOLD } else { Modifier::empty() };
+    let line = Line::from(vec![
+        Span::styled(gut.iter().collect::<String>(), Style::new().fg(theme::CYAN).add_modifier(Modifier::BOLD)),
+        Span::styled(name.iter().collect::<String>(), Style::new().fg(theme::LAVENDER).add_modifier(weight)),
+        Span::styled(tail.iter().collect::<String>(), Style::new().fg(if selected { theme::NEUTRAL } else { theme::MUTED })),
+        Span::raw(" ".repeat(width.saturating_sub(text.len()))),
+    ]);
+    if selected { line.style(Style::new().bg(theme::SELECTED_BG)) } else { line }
+}
+
+/// Draws the popup in `area` (`layout::preview_area`): a small floating list above the input bar.
+pub(super) fn render(frame: &mut Frame, area: Rect, preview: &Preview) {
+    let inside = inner(area);
+    let width = usize::from(inside.width);
+    let lines: Vec<Line> = match preview {
+        Preview::List { items, cursor } => {
+            let label = items.iter().map(|c| c.name.chars().count()).max().unwrap_or(0) + 1;
+            let start = window_start(*cursor, usize::from(inside.height));
+            items
+                .iter()
+                .enumerate()
+                .skip(start)
+                .take(usize::from(inside.height))
+                .map(|(i, c)| row_line(&format!("/{:<w$}", c.name, w = label - 1), &format!("  {}", c.about), i == *cursor, width))
+                .collect()
+        }
+        Preview::Usage(c) => vec![row_line(c.usage, &format!("  {}", c.about), false, width)],
+        Preview::Models(c, names) => vec![row_line(c.usage, &format!("  {}", names.join(" · ")), false, width)],
+    };
+    let mut block = theme::panel(TITLE, theme::Halo::Lavender);
+    if matches!(preview, Preview::List { .. }) {
+        block = block.title_bottom(Span::styled(KEYS_HINT, Style::new().fg(theme::MUTED)));
+    }
+    frame.render_widget(Clear, area);
+    frame.render_widget(Paragraph::new(lines).block(block).style(Style::new().fg(theme::TEXT).bg(theme::SURFACE)), area);
+}

@@ -171,3 +171,34 @@ fn without_chat_the_layout_is_the_everyday_one() {
         assert_eq!(layout_for(area(w, h), false), layout(area(w, h)), "{w}x{h}");
     }
 }
+
+// ---- T21b: the command preview sits just above the input bar ----
+
+#[test]
+fn the_preview_hugs_the_bottom_left_of_the_body_with_a_border_row_on_each_side() {
+    let body = Rect::new(0, 1, 120, 28);
+    assert_eq!(preview_area(body, 4), Some(Rect::new(0, 23, 64, 6)), "four rows, borders, bounded width, bottom of the body");
+    assert_eq!(preview_area(body, 1), Some(Rect::new(0, 26, 64, 3)));
+    assert_eq!(preview_area(body, 40), Some(Rect::new(0, 21, 64, 8)), "at most six rows");
+    assert_eq!(preview_area(Rect::new(0, 1, 40, 10), 2), Some(Rect::new(0, 7, 40, 4)), "never wider than the body");
+}
+
+#[test]
+fn a_short_or_narrow_body_gets_fewer_rows_or_none_and_never_leaves_the_body() {
+    let body = Rect::new(0, 1, 30, 4);
+    assert_eq!(preview_area(body, 4), Some(Rect::new(0, 1, 30, 4)), "two rows inside the borders");
+    assert_eq!(preview_area(Rect::new(0, 1, 30, 3), 4), Some(Rect::new(0, 1, 30, 3)), "one row");
+    assert_eq!(preview_area(Rect::new(0, 1, 30, 2), 4), None, "no room for a border and a row");
+    assert_eq!(preview_area(Rect::new(0, 1, 12, 20), 4), None, "too narrow");
+    assert_eq!(preview_area(Rect::new(0, 1, 80, 20), 0), None, "nothing to show");
+    for (w, h) in [(20, 6), (21, 7), (39, 12), (80, 24), (200, 60)] {
+        let Screen::Panels(p) = layout_for(area(w, h), true) else { panic!("{w}x{h}") };
+        let body = Rect::new(p.hud.x, p.hud.y + p.hud.height, p.hud.width, p.input.y - p.hud.y - p.hud.height);
+        for rows in 0..9 {
+            if let Some(a) = preview_area(body, rows) {
+                assert_eq!(a, a.intersection(body), "{w}x{h} rows {rows}");
+                assert_eq!(a.y + a.height, p.input.y, "{w}x{h}: it ends right above the input row");
+            }
+        }
+    }
+}

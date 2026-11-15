@@ -94,7 +94,7 @@ fn the_terminal_shows_a_live_observer_then_says_so_when_it_goes_away() {
     });
     let claude = ClaudeUsageStatus { state: ClaudeUsageState::Available, last_received_ms: Some(now), oauth: None };
     std::thread::scope(|s| {
-        let server = s.spawn(|| serve(&label(&root), Duration::from_secs(3), &remote, &usage, || HostFacts { status: HostStatus { capture_enabled: true }, claude: Some(claude.clone()), write_failures: None }, &stop));
+        let server = s.spawn(|| serve(&label(&root), Duration::from_secs(3), &remote, &usage, || HostFacts { status: HostStatus { capture_enabled: true }, claude: Some(claude.clone()), write_failures: None, feed: None }, &stop));
         let _guard = StopOnDrop(&stop);
         // The first usage query is immediate and the next is 10 s away: start the session only once the server listens.
         let slot: std::sync::Arc<std::sync::Mutex<Option<crate::observer::mirror::Report>>> = Default::default();
@@ -113,7 +113,7 @@ fn the_terminal_shows_a_live_observer_then_says_so_when_it_goes_away() {
         for (w, h) in [(120, 40), (80, 40)] {
             let text = draw(&session, &mut board, w, h);
             let rows: Vec<&str> = text.lines().collect();
-            assert!(rows[0].starts_with(" ✦ AETHER │  ● LIVE  Observador conectado"), "{text}");
+            assert!(rows[0].starts_with(" ✦ AETHER │  Observador  ● conectado"), "{text}");
             // The quota panel (S23): Claude's two windows are batteries with what is left (42 % and 17 % used); Codex and
             // Antigravity have no reading and say so. With the empty AETHER panel that is three «sin lectura» on screen.
             assert!(text.contains("Cuotas") && text.contains("✻ Claude") && text.contains("✦ AETHER") && !text.contains("Hilo"), "{text}");
@@ -128,15 +128,22 @@ fn the_terminal_shows_a_live_observer_then_says_so_when_it_goes_away() {
                 assert!(text.contains(line), "{line}\n{text}");
             }
             assert!(!text.contains("datos posiblemente incompletos"), "{text}");
-            // The selected session's last message (S22) under the facts, cleaned of the escape sequence it carried; no thread.
-            for line in ["── último mensaje · hace <1 min ──", "Las pruebas pasan todas."] {
+            // The detail panel of the selected session: its header, its sub-agent counted, the command it ran and its last
+            // message (S22), cleaned of the escape sequence it carried; no thread. The wide layout draws the four windows
+            // (the message wraps inside its own); the stacked 80-column one (9 inner rows) draws one row per window.
+            let windows: &[&str] = if w >= 100 {
+                &["1  Subagentes", "● 1 corriendo", "2  Actividad", "ninguna abierta ahora", "3  Archivos", "sin archivos", "4  Mensaje", "hace <1 min", "Las pruebas pasan", "todas."]
+            } else {
+                &[" 1  Subagentes  ● 1 corriendo", " 2  Actividad   ○ cargo test", " 3  Archivos    sin archivos", " 4  Mensaje     hace <1 min · Las pruebas pasan todas."]
+            };
+            for line in ["✻ claude · claude-sonnet-4", "○ en reposo · hace <1 min · ● vivo"].iter().chain(windows) {
                 assert!(text.contains(line), "{line}\n{text}");
             }
-            // Its detail facts. The mascot takes the first 4 rows of the panel (T12b), so the stacked 80-column layout
-            // (10 inner rows) shows 6 of them and the first 4 are checked there.
+            // The facts are still the model's, for the «Sesión» sheet.
             let facts = ["agente: claude", "proyecto: alpha", "modelo: claude-sonnet-4", "estado: en reposo", "terminada: no", "herramientas abiertas: 0", "observación: en vivo", "motivo: turno completado"];
-            for line in facts.iter().take(if w >= 100 { facts.len() } else { 4 }) {
-                assert!(text.contains(line), "{line}\n{text}");
+            let detail = &board.content().unwrap().detail;
+            for fact in facts {
+                assert!(detail.iter().any(|line| line.starts_with(fact)), "{fact}\n{detail:?}");
             }
         }
 
@@ -146,8 +153,8 @@ fn the_terminal_shows_a_live_observer_then_says_so_when_it_goes_away() {
         board.act(&Action::Move(keys::Dir::Down), crate::collector::now_ms());
         let text = draw(&session, &mut board, 120, 40);
         assert!(text.contains("❯   └─ ✻ subagente · ● trabaj"), "{text}");
-        assert!(text.contains("estado: trabajando") && !text.contains("Las pruebas pasan"), "{text}");
-        assert!(text.contains("sin mensajes del agente todavía") && !text.contains("Hilo"), "{text}");
+        assert!(text.contains("● trabajando · hace <1 min · ● vivo") && !text.contains("Las pruebas pasan"), "{text}");
+        assert!(text.contains("sin mensajes del") && text.contains("agente todavía") && !text.contains("Hilo"), "{text}");
         board.act(&Action::Move(keys::Dir::Up), crate::collector::now_ms());
 
         // The observer goes away: the terminal says so honestly and keeps what it had, flagged as possibly incomplete.
@@ -162,7 +169,7 @@ fn the_terminal_shows_a_live_observer_then_says_so_when_it_goes_away() {
         for (w, h) in [(120, 40), (80, 40)] {
             let text = draw(&session, &mut board, w, h);
             let rows: Vec<&str> = text.lines().collect();
-            assert!(rows[0].starts_with(" ✦ AETHER │  ✕ OFFLINE  Conexión perdida"), "{text}");
+            assert!(rows[0].starts_with(" ✦ AETHER │  Observador  ✕ desconectado  Conexión perdida"), "{text}");
             assert!(rows[2].contains("datos posiblemente incompletos"), "{text}");
             // The stacked 80-column radar (9 inner rows beside the quota band) shows the first project only; beta is a scroll away.
             let kept: &[&str] = if w >= 100 { &["✻ claude · ○ en reposo", "✻ claude · ✕ con error", "▼ beta (1 activo)"] } else { &["✻ claude · ○ en reposo", "▼ alpha (1 activo · 1 en reposo)"] };
@@ -183,6 +190,41 @@ fn the_terminal_shows_a_live_observer_then_says_so_when_it_goes_away() {
     assert!(!root.memory_path().exists(), "the terminal never opens Memory");
     assert!(!root.as_path().join("observer.lock").exists(), "the terminal never takes the observer lock");
     drop(temp);
+}
+
+#[test]
+fn agy_recent_transcript_reaches_the_rendered_tui() {
+    use crate::observer::headless::{Config, Headless};
+    let temp = Temp(std::env::temp_dir().join(format!("aether-agy-e2e-{}", uuid::Uuid::new_v4())));
+    std::fs::create_dir_all(&temp.0).unwrap();
+    let root = DataRoot::new(temp.0.clone()).unwrap();
+    let config: Config = crate::observer::headless::tests::config(&temp.0, true);
+    let agy = &config.roots.agy[0];
+    std::fs::write(agy.join("history.jsonl"), "{\"conversationId\":\"recent\",\"workspace\":\"C:\\\\synthetic\\\\alpha\"}\n").unwrap();
+    let ts = (crate::collector::now_ms() - 30_000) / 1000 * 1000;
+    let created = crate::assistant::fmt_utc(ts).replace(' ', "T");
+    let transcript = agy.join("recent/.system_generated/logs/transcript.jsonl");
+    std::fs::create_dir_all(transcript.parent().unwrap()).unwrap();
+    std::fs::write(transcript, format!("{}\n", serde_json::json!({"step_index":0,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":created,"content":"synthetic response"}))).unwrap();
+    let headless = Headless::start(&root, config).unwrap();
+    let captured = headless.events().snapshot();
+    assert_eq!(captured.len(), 3);
+    assert!(captured.iter().all(|e| e.session_id == "agy:recent" && e.ts == ts));
+    let stop = AtomicBool::new(false);
+    std::thread::scope(|s| {
+        let server = s.spawn(|| serve(&label(&root), Duration::from_secs(3), headless.events(), headless.usage(),
+            || headless.status(), &stop));
+        let _guard = StopOnDrop(&stop);
+        let mut session = start(&root, |_| LaunchResult::AlreadyRunning);
+        let mut board = Board::default();
+        wait_until("captured AGY event to reach the terminal", || draw(&session, &mut board, 120, 40).contains("✦ agy"));
+        let text = draw(&session, &mut board, 120, 40);
+        assert!(text.contains("alpha") && text.contains("en reposo") && text.contains("synthetic response"), "{text}");
+        assert!(session.stop());
+        stop.store(true, Ordering::SeqCst);
+        assert!(server.join().unwrap().is_ok());
+    });
+    headless.stop();
 }
 
 type Log = Arc<std::sync::Mutex<Vec<String>>>;

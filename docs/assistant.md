@@ -89,13 +89,22 @@ Una solicitud a la vez (`busy` en otro caso), cancelable. Valores por defecto: p
 
 | Variable | Significado |
 |---|---|
-| `AGENT_RADAR_ASSISTANT_MODEL` | Id del modelo de AGY; por defecto `gemini-3.8-flash-low` (consulta `agy models`). |
+| `AGENT_RADAR_ASSISTANT_MODEL` | Id del modelo de AGY; por defecto `gemini-3.8-flash-low` (consulta `agy models`). Un modelo guardado con `/model` en AETHER tiene prioridad sobre esta variable. |
 | `AGENT_RADAR_ASSISTANT_INPUT_KB`, `_OUTPUT_KB`, `_TIMEOUT_SECS` | Límites (4-512, 16-4096, 10-600). |
 | `AGENT_RADAR_ASSISTANT_DIR` | Carpeta de trabajo de AGY propiedad de Radar. |
 
 La carpeta de AGY debe ser de confianza para `agy` (cuenta una carpeta superior, como tu carpeta personal); si no, el agente
 no se encuentra y el asistente se detiene con esa explicación. Cada ejecución crea una conversación en tu historial de AGY
 y gasta un poco de la cuota de tu plan.
+
+## Motor y modelo de AETHER (`/model`)
+
+El motor (`auto`, `claude`, `openai`, `deepseek`, `agy`) y el respaldo se guardan en la fila `engine` de `jarvis_settings`, con un
+registro de auditoría por cambio. Esa fila puede llevar además `models`, un objeto opcional y aditivo `{motor: modelo}` que
+`/model` escribe en la terminal; una fila antigua sin `models` se carga igual, y un valor de `models` que no sirva solo pierde
+esa entrada, nunca reinicia el motor ni el respaldo. La ventana de escritorio (`aether_engine_set`) guarda motor y respaldo y
+**conserva** los modelos guardados; `/model default` borra el modelo guardado del motor activo (vuelve el predeterminado). En la terminal, `/model` sin argumento (igual que `m` y `/provider` sin argumento) abre un selector de dos pasos: primero los proveedores con su disponibilidad real y, al elegir uno, otra ventana con TODOS sus modelos; Enter en un modelo guarda proveedor y modelo juntos en un único cambio auditado (`Memory::set_engine_and_model`), y `auto` se guarda al instante porque no tiene modelos propios. Los modelos válidos están en una sola tabla estática (`assistant/models.rs`, refrescada el 2026-11-13; abrir el selector nunca lanza una CLI): `deepseek-flash` (por defecto) y `deepseek-v4-pro` (verificado en la página de precios de DeepSeek; más caro que flash, y el gasto `≤ $…` de AETHER usa la tarifa pico de cada modelo); para AGY los 18 de `agy models` (`gemini-3.8-flash-low` por defecto, `gemini-3.8-flash-medium/high`, `gemini-4-argon-*`, `gemini-4-hydrogen-*`, `gemini-pro-orchestrator-g1-pro`, `claude-opus-5-5-*`, `claude-sonnet-5-5-*`, `gpt-oss-120b-medium`); para Claude `claude-sonnet-5-5` (por defecto), `claude-opus-5-5`, `claude-fable-5-1` y `claude-haiku-5-5` (los alias antiguos `sonnet`, `opus` y `fable` ya no se listan, pero se siguen aceptando al leer una fila guardada y con `/model <nombre>`); para OpenAI `default` (sin `-m`: elige Codex) y los de `codex debug models` con visibilidad `list` (`gpt-6.1-sol`, `gpt-6-astra`, `gpt-6.1-terra`, `gpt-6-sol`, `gpt-6-luna`, `gpt-5.6-sol`, `gpt-5.6-terra`, `gpt-5.6-luna`); `o3` (sin verificar) se quitó y un `o3` guardado se descarta. Para refrescar la tabla: `agy models`, `codex debug models` y `claude --help`, y editar `assistant/models.rs` con sus pruebas. El modelo elegido se usa desde el siguiente turno; un turno en curso
+conserva el suyo. Claude (CLI de Claude Code) y OpenAI (CLI de Codex) están habilitados como motores de AETHER y su modelo se elige igual que el de los demás. Cada turno corre en modo «solo respuesta» con tu propia sesión y se descarta si muestra cualquier uso de herramientas; las invocaciones exactas, la fuente de cada flag y el riesgo residual están en [aether-providers.md](aether-providers.md). `auto` nunca los elige.
 
 ## Respaldo con OpenCode (opcional)
 
@@ -131,3 +140,30 @@ node --test ui/assistant.test.cjs
 ## Qué ve AETHER de las sesiones (World)
 
 World incluye un árbol de sesiones: cada sesión viva con su último prompt (enmascarado y acotado), la herramienta en curso, los subagentes que lanzó y su actividad reciente, con los subagentes anidados bajo quien los llamó. El detalle completo está en `aether-retained-sources.md` (“What World carries about sessions”). El interruptor «Investigar por su cuenta» solo controla la búsqueda local y las colas de terminal, no `session_read`/`session_list`.
+
+## Proyectos: `project_card`, `scan_projects` y `list_projects` (T5 de aether-full-visibility)
+
+Herramientas de solo lectura y a demanda; no hay indexador ni proceso periódico. Todas devuelven datos locales no confiables (`origin: local:project`).
+
+| Herramienta | Qué acepta |
+|---|---|
+| `list_projects` | Sin argumentos. Raíces guardadas + proyectos vistos en sesiones + proyectos de la memoria. No toca el disco. |
+| `project_card(path)` | Cualquier carpeta **dentro de una raíz de trabajo guardada** (aunque no tenga sesión activa) o un proyecto **ya visto** en sesiones o memoria. |
+| `scan_projects(base)` | Solo una base **dentro de una raíz guardada**. Una ruta que solo fue «vista» se rechaza con la nota fija «scan_projects solo recorre dentro de las raíces de trabajo guardadas». |
+
+- **Lista dorada estricta.** Se rechaza cualquier ruta en la que **algún componente** (sin distinguir mayúsculas) sea `.claude`, `.gemini`, `appdata`, `.codex`, `.gentle-shell`, `.ssh`, `.git`, `.config` u otro directorio de secretos, (coincidencia exacta del nombre del componente, sin subcadenas: `token-service` o `history-app` son proyectos normales). Se aplica a la ruta escrita, a la ruta canónica y a la raíz que la autoriza, no solo a lo que queda por debajo de la raíz. `..`, enlaces simbólicos y junctions se rechazan; la carpeta personal y la raíz de un disco siguen siendo demasiado amplias. `lookups::resolve` no cambia para `list_dir`/`read_file`/`search`.
+- **Contenido de la ficha** (enmascarado y acotado; la ficha entera cabe en 6000 caracteres y se recorta por líneas, README primero): stack, dependencias (40), comandos, rama actual y ramas locales (15, la actual primero con `* `), últimos 5 commits con autor y fecha (`abc1234 2026-11-10 Ana · asunto`), cambios de `git status --porcelain` (20 del total), archivos recientes, y la arquitectura: entradas del primer nivel (30; carpetas primero; sin `node_modules`, `target`, secretos ni enlaces), miembros de workspace (Cargo `[workspace] members`, `workspaces` de package.json, `src-tauri`) y carpetas de código principales con sus hijos directos. No hay recorrido profundo.
+- **Sin raíz guardada.** Si no hay ninguna raíz guardada, la raíz por defecto (`~/Documents/GitHub`, `roots()` en `assistant.rs`) cuenta como guardada.
+- **Presupuesto.** Cinco procesos `git` por consulta fallida de caché (`rev-parse`, `symbolic-ref`, `log` único con `--name-only`, `status`, `branch`) dentro del límite de 2 s; si se agota la consulta responde `partial` («sin datos»). La caché (16 fichas) se invalida por ruta, HEAD y marcas de manifiestos, de la carpeta, de `.git/HEAD`, `.git/index`, `.git/packed-refs` y `.git/refs/heads`.
+
+## Memoria + estado del proyecto, de extremo a extremo (T7 de aether-full-visibility)
+
+En un mismo turno AETHER puede llamar `memory_search`/`memory_context` (recuerdos de Engram, `origin:"engram:memory"`, `kind:"memory"`, solo lectura) y `project_card` (estado actual, `origin:"local:project"`). Ambos resultados llegan juntos al siguiente paso del modelo: el recuerdo lleva su propia nota («recuerdos de Engram, no hechos observados… una contradicción se informa al usuario») y la tarjeta es evidencia observada. Si se contradicen, el contrato (RULES) pide informar ambas fuentes sin elegir ganador por antigüedad; el comportamiento del modelo no es comprobable de forma determinista, solo que el texto de la regla viaja en el prompt. Si Engram no responde, el turno sigue con la tarjeta y un resultado de memoria `unavailable`; con `AETHER_OFFLINE=1` no se abre ningún socket.
+
+Pruebas deterministas: `cargo test --lib aether::tests::e2e_memory_tests` (cliente falso, repositorio git temporal). Comprobación en vivo, solo GET contra `engram serve` en `127.0.0.1:7437`:
+
+```
+cd src-tauri
+cargo test --lib engram::tests::live -- --ignored
+cargo test --lib e2e_memory_tests -- --ignored
+```

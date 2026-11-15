@@ -16,9 +16,14 @@ The loop exits after its current bounded poll and at most 500 ms sleep.
 Default base: `~/.gemini/antigravity-cli`. Set `AGENT_RADAR_AGY_DIR` to override
 that base (not the brain directory). Only
 `brain/<conversation>/.system_generated/logs/transcript.jsonl` is discovered;
-records cannot supply paths. Existing transcripts begin at EOF, without reading
-history. Files discovered later begin at the top only when creation metadata
-identifies them as new since startup; otherwise they begin at EOF.
+records cannot supply paths. The desktop follows existing transcripts from EOF;
+its hosted-session replay remains explicit. Headless startup additionally replays
+complete records with valid original timestamps within the two-hour visibility
+window, not future or undated records. It excludes evidence at or before a known
+session end and fails closed if the session lookup fails; when memory is unavailable
+it does not replay. This is recent evidence, not proof of a live process. Files
+discovered later begin at the top only when creation metadata identifies them as
+new since startup; otherwise they begin at EOF.
 
 ## What appears
 
@@ -43,9 +48,12 @@ El indicador compartido de captura se comprueba al parsear y de nuevo antes de e
 
 El Hilo es un resumen en memoria, no el historial retenido completo: la lectura común de fuentes retenidas sigue pendiente de T6. La correlación de GENERIC con una herramienta es desconocida, incluso si los pasos son adyacentes; no se crean ToolEnd, call_id ni una respuesta del asistente a partir de GENERIC. No se infieren tokens, éxito de herramienta, cambios de archivos ni fin de proceso. La evidencia real agregada de 56 transcripts está en `docs/adapters.md`; la emisión, el control de captura y la UI se verifican aquí solo con fixtures sintéticos, no con un turno nuevo real. Este canal no controla terminales externas.
 
-Discovery inspects at most 4,096 entries per root and follows at most 150 files
-per watcher lifetime. Each file poll uses the shared bounded linefeed reader
-(4 MiB read, 8 MiB partial buffer); parser lines over 1 MiB are rejected and at
+Discovery inspects at most 4,096 entries per root and retains at most 4,096
+discovered paths. It follows up to 150 most recently modified files and parks up to
+150 displaced followers so they can resume at their saved cursor when active again.
+A forgotten displaced file can re-enter at EOF; its triggering append may be missed.
+Each file poll is bounded (4 MiB read, 8 MiB partial buffer), and startup snapshot
+reads never cross their initial byte boundary; parser lines over 1 MiB are rejected and at
 most 100 tool requests are emitted per record. Truncation resets to EOF to avoid
 history replay. Same-size replacement is not detectable by the shared cursor;
 this adapter targets append-only native transcripts. Creation-time support is

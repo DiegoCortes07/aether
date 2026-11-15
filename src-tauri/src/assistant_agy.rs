@@ -1,17 +1,22 @@
 //! AGY provider for the project assistant.
 //!
-//! The installed `agy` CLI runs one turn through a custom agent that has no tools at all
+//! Runs a persistent `agy acp` stdio server through a custom agent that has no tools at all
 //! (`tools: []`, `excludeDefaultComponents`), so "no tools" is enforced by the CLI, not by a prompt.
-//! Radar never touches credentials: `agy` answers with the user's own session. The prompt travels
-//! on stdin as one NDJSON message; no shell, and the arguments are fixed.
+//! Radar never touches credentials: `agy` answers with the user's own session.
 //!
-//! Success needs more than exit code 0: the stream must confirm the restricted agent, contain no
-//! real tool step, and end with a SUCCESS result carrying a non-empty answer. The `tools` list in
-//! the init event is only the CLI's catalogue and is deliberately ignored.
+//! Each turn creates a fresh isolated ACP session (`session/new` -> `session/set_model` ->
+//! `session/prompt` -> `session/close`) on the warm process, avoiding the ~3-4s cold start of
+//! spawning `agy.exe` on every message while preventing cross-turn context accumulation.
 use crate::assistant::{valid_model, AssistantError, Limits, Provider, ProviderReply};
-use crate::opencode_process::{self, Failure};
+use crate::opencode_process::{Failure, PersistentChild};
 use serde_json::Value;
-use std::{ffi::OsString, path::{Path, PathBuf}, process::Command, sync::atomic::AtomicBool};
+use std::{
+    ffi::OsString,
+    path::{Path, PathBuf},
+    process::Command,
+    sync::{atomic::{AtomicBool, Ordering}, mpsc::RecvTimeoutError, Arc, Mutex},
+    time::{Duration, Instant},
+};
 
 pub const AGENT_NAME: &str = "radar-summarizer";
 pub const DEFAULT_MODEL: &str = "gemini-3.8-flash-low";
@@ -35,18 +40,32 @@ pub struct AgyProvider {
     prefix: Vec<OsString>,
     workspace: PathBuf,
     model: String,
+    worker: Arc<Mutex<Option<AcpWorker>>>,
 }
 
 impl AgyProvider {
-    /// The installed CLI, the Radar-owned workspace and the model (AGENT_RADAR_ASSISTANT_MODEL if valid).
+    /// The installed CLI, the Radar-owned workspace and the default model (AGENT_RADAR_ASSISTANT_MODEL if valid). A model
+    /// the user saved with `/model` replaces it for the next turns (`with_model`); the variable only sets what is used until then.
     pub fn detect() -> Self {
         let model = std::env::var("AGENT_RADAR_ASSISTANT_MODEL").ok().map(|m| m.trim().to_owned()).filter(|m| valid_model(m)).unwrap_or_else(|| DEFAULT_MODEL.into());
-        Self { program: find_agy().unwrap_or_else(|| PathBuf::from("agy")), prefix: vec![], workspace: default_workspace(), model }
+        Self {
+            program: find_agy().unwrap_or_else(|| PathBuf::from("agy")),
+            prefix: vec![],
+            workspace: default_workspace(),
+            model,
+            worker: Arc::new(Mutex::new(None)),
+        }
     }
 
     #[cfg(test)]
     fn with(program: &str, prefix: &[&Path], workspace: &Path, model: &str) -> Self {
-        Self { program: program.into(), prefix: prefix.iter().map(|p| p.as_os_str().to_owned()).collect(), workspace: workspace.to_path_buf(), model: model.into() }
+        Self {
+            program: program.into(),
+            prefix: prefix.iter().map(|p| p.as_os_str().to_owned()).collect(),
+            workspace: workspace.to_path_buf(),
+            model: model.into(),
+            worker: Arc::new(Mutex::new(None)),
+        }
     }
 }
 
@@ -126,9 +145,184 @@ pub fn parse_stream(bytes: &[u8]) -> Result<ProviderReply, AssistantError> {
     Ok(ProviderReply { response, model })
 }
 
+struct AcpWorker {
+    child: PersistentChild,
+    next_id: u64,
+}
+
+impl AcpWorker {
+    fn spawn(program: &Path, prefix: &[OsString], workspace: &Path, stop: &AtomicBool, limits: &Limits) -> Result<Self, AssistantError> {
+        let mut cmd = Command::new(program);
+        cmd.args(prefix)
+            .args(["acp", "--agent", AGENT_NAME, "--include-default-customizations=false"])
+            .current_dir(workspace)
+            // Keep the user's own AGY session: a stray API key must not silently switch the billing.
+            .env_remove("GEMINI_API_KEY").env_remove("GOOGLE_API_KEY").env_remove("AGY_ADC_AUTH");
+        let child = PersistentChild::spawn(cmd).map_err(|e| match e {
+            Failure::Unsupported => AssistantError::new("unsupported", "El asistente necesita compatibilidad con objetos de trabajo de Windows, que no está disponible aquí"),
+            _ => AssistantError::new("provider", "No se pudo iniciar AGY"),
+        })?;
+        let mut worker = Self { child, next_id: 1 };
+        let start = Instant::now();
+        let mut used = 0usize;
+        let id = worker.send("initialize", serde_json::json!({"protocolVersion": 1, "clientCapabilities": {}}))
+            .map_err(|(e, _)| e)?;
+        let resp = worker.wait_response(id, None, None, None, stop, limits, start, &mut used).map_err(|(e, _)| e)?;
+        if let Some(err) = resp.get("error") {
+            return Err(provider_error(err["message"].as_str().unwrap_or("")));
+        }
+        if resp.get("result").is_none() {
+            return Err(AssistantError::new("provider", "AGY terminó sin confirmar la inicialización"));
+        }
+        Ok(worker)
+    }
+
+    fn send(&mut self, method: &str, params: Value) -> Result<u64, (AssistantError, bool)> {
+        let id = self.next_id;
+        self.next_id += 1;
+        let payload = serde_json::to_vec(&serde_json::json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}))
+            .map_err(|_| (AssistantError::new("provider", "No se pudo codificar la solicitud"), true))?;
+        self.child.write_line(&payload).map_err(|_| (AssistantError::new("provider", "AGY terminó con un error"), false))?;
+        Ok(id)
+    }
+
+    fn send_notify(&mut self, method: &str, params: Value) {
+        if let Ok(payload) = serde_json::to_vec(&serde_json::json!({"jsonrpc": "2.0", "method": method, "params": params})) {
+            let _ = self.child.write_line(&payload);
+        }
+    }
+
+    fn wait_response(
+        &mut self,
+        target_id: u64,
+        session_id: Option<&str>,
+        mut response_buf: Option<&mut String>,
+        mut on_delta: Option<&mut dyn FnMut(&str)>,
+        stop: &AtomicBool,
+        limits: &Limits,
+        start: Instant,
+        used: &mut usize,
+    ) -> Result<Value, (AssistantError, bool)> {
+        loop {
+            if stop.load(Ordering::SeqCst) {
+                if let Some(sid) = session_id {
+                    self.send_notify("session/cancel", serde_json::json!({"sessionId": sid}));
+                }
+                return Err((AssistantError::new("cancelled", "Cancelado"), false));
+            }
+            if start.elapsed() >= limits.timeout {
+                return Err((AssistantError::new("timeout", "AGY no respondió dentro del límite de tiempo"), false));
+            }
+            let line = match self.child.recv_line(Duration::from_millis(25)) {
+                Ok(line) => line,
+                Err(RecvTimeoutError::Timeout) => continue,
+                Err(RecvTimeoutError::Disconnected) => return Err((AssistantError::new("provider", "AGY terminó con un error"), false)),
+            };
+            *used += line.len();
+            if *used > limits.output_bytes {
+                return Err((AssistantError::new("oversize", "AGY produjo más salida que el límite configurado"), false));
+            }
+            let Ok(v) = serde_json::from_slice::<Value>(&line) else { continue };
+            // Any server-to-client request (e.g. fs/*, terminal/*, permission) means tool/capability use.
+            if v.get("method").is_some() && v.get("id").is_some() {
+                return Err((AssistantError::new("tool_use", "AGY ejecutó una herramienta aunque el asistente no tiene ninguna; se descartó la respuesta"), false));
+            }
+            if v["method"].as_str() == Some("session/update") {
+                let update = &v["params"]["update"];
+                match update["sessionUpdate"].as_str() {
+                    Some("tool_call") | Some("tool_call_update") => {
+                        return Err((AssistantError::new("tool_use", "AGY ejecutó una herramienta aunque el asistente no tiene ninguna; se descartó la respuesta"), false));
+                    }
+                    Some("agent_message_chunk") => {
+                        if update["content"]["type"].as_str() == Some("text") {
+                            if let (Some(buf), Some(text)) = (response_buf.as_deref_mut(), update["content"]["text"].as_str()) {
+                                buf.push_str(text);
+                                if let Some(cb) = on_delta.as_deref_mut() { cb(text); }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+                continue;
+            }
+            if v["id"].as_u64() == Some(target_id) {
+                return Ok(v);
+            }
+        }
+    }
+
+    fn ask(
+        &mut self,
+        workspace: &Path,
+        model: &str,
+        prompt: &str,
+        stop: &AtomicBool,
+        limits: &Limits,
+        on_delta: &mut dyn FnMut(&str),
+    ) -> Result<ProviderReply, (AssistantError, bool)> {
+        let start = Instant::now();
+        let mut used = 0usize;
+        let new_id = self.send("session/new", serde_json::json!({"cwd": workspace.to_string_lossy(), "mcpServers": []}))?;
+        let new_resp = self.wait_response(new_id, None, None, None, stop, limits, start, &mut used)?;
+        if let Some(err) = new_resp.get("error") {
+            return Err((provider_error(err["message"].as_str().unwrap_or("")), true));
+        }
+        let Some(sid) = new_resp["result"]["sessionId"].as_str().map(str::to_owned) else {
+            return Err((AssistantError::new("provider", "AGY no devolvió una sesión válida"), false));
+        };
+
+        let model_id = self.send("session/set_model", serde_json::json!({"sessionId": sid, "modelId": model}))?;
+        let model_resp = self.wait_response(model_id, Some(&sid), None, None, stop, limits, start, &mut used)?;
+        if let Some(err) = model_resp.get("error") {
+            let _ = self.close_session(&sid, stop, limits, &mut used);
+            return Err((provider_error(err["message"].as_str().unwrap_or("")), true));
+        }
+
+        let mut text = String::new();
+        let prompt_id = self.send("session/prompt", serde_json::json!({"sessionId": sid, "prompt": [{"type": "text", "text": prompt}]}))?;
+        let prompt_resp = self.wait_response(prompt_id, Some(&sid), Some(&mut text), Some(on_delta), stop, limits, start, &mut used)?;
+        let close_ok = self.close_session(&sid, stop, limits, &mut used);
+
+        if let Some(err) = prompt_resp.get("error") {
+            return Err((provider_error(err["message"].as_str().unwrap_or("")), close_ok));
+        }
+        if let Some(reason) = prompt_resp["result"]["stopReason"].as_str() {
+            if reason != "end_turn" {
+                let clean: String = reason.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '_').take(24).collect();
+                return Err((AssistantError::new("provider", format!("AGY se detuvo antes de tiempo ({clean})")), close_ok));
+            }
+        }
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            return Err((AssistantError::new("invalid_response", "AGY terminó sin dar una respuesta"), close_ok));
+        }
+        if !close_ok {
+            return Err((AssistantError::new("provider", "AGY terminó con un error"), false));
+        }
+        Ok(ProviderReply { response: trimmed.to_owned(), model: model.to_owned() })
+    }
+
+    fn close_session(&mut self, sid: &str, stop: &AtomicBool, limits: &Limits, used: &mut usize) -> bool {
+        let Ok(close_id) = self.send("session/close", serde_json::json!({"sessionId": sid})) else { return false };
+        let close_limits = Limits { timeout: Duration::from_secs(2), ..limits.clone() };
+        self.wait_response(close_id, None, None, None, stop, &close_limits, Instant::now(), used).is_ok()
+    }
+}
+
 impl Provider for AgyProvider {
     fn name(&self) -> &'static str { "agy" }
     fn model(&self) -> String { self.model.clone() }
+
+    fn with_model(&self, model: &str) -> Option<Arc<dyn Provider>> {
+        if !valid_model(model) { return None; }
+        Some(Arc::new(Self {
+            program: self.program.clone(),
+            prefix: self.prefix.clone(),
+            workspace: self.workspace.clone(),
+            model: model.to_owned(),
+            worker: Arc::clone(&self.worker),
+        }))
+    }
 
     fn readiness(&self) -> Result<(), String> {
         let located = if self.program.parent().is_some_and(|p| !p.as_os_str().is_empty()) { self.program.is_file() } else { find_agy().is_some() };
@@ -137,27 +331,26 @@ impl Provider for AgyProvider {
     }
 
     fn run(&self, prompt: &str, stop: &AtomicBool, limits: &Limits) -> Result<ProviderReply, AssistantError> {
+        self.run_streaming(prompt, stop, limits, &mut |_| {})
+    }
+
+    fn run_streaming(&self, prompt: &str, stop: &AtomicBool, limits: &Limits, on_delta: &mut dyn FnMut(&str)) -> Result<ProviderReply, AssistantError> {
         if prompt.len() > limits.input_bytes { return Err(AssistantError::new("oversize", "El contexto supera el límite de entrada configurado")); }
+        if stop.load(Ordering::SeqCst) { return Err(AssistantError::new("cancelled", "Cancelado")); }
         ensure_agent_file(&self.workspace)?;
-        let mut cmd = Command::new(&self.program);
-        cmd.args(&self.prefix)
-            .args(["--agent", AGENT_NAME, "--model", &self.model, "--input-format", "stream-json", "--output-format", "stream-json"])
-            .current_dir(&self.workspace)
-            // Keep the user's own AGY session: a stray API key must not silently switch the billing.
-            .env_remove("GEMINI_API_KEY").env_remove("GOOGLE_API_KEY").env_remove("AGY_ADC_AUTH");
-        let mut input = serde_json::to_vec(&serde_json::json!({"event": "user", "message": {"content": prompt}}))
-            .map_err(|_| AssistantError::new("provider", "No se pudo codificar la solicitud"))?;
-        input.push(b'\n');
-        match opencode_process::run_with_input(cmd, &input, stop, limits.timeout, limits.output_bytes) {
-            Ok(out) => parse_stream(&out.bytes).map_err(|e| {
-                // A failing exit with no usable envelope still needs a plain explanation.
-                if !out.success && e.code == "unsupported" && !out.bytes.iter().any(|b| *b == b'{') { AssistantError::new("provider", "AGY terminó con un error") } else { e }
-            }),
-            Err(Failure::Stopped) => Err(AssistantError::new("cancelled", "Cancelado")),
-            Err(Failure::Timeout) => Err(AssistantError::new("timeout", "AGY no respondió dentro del límite de tiempo")),
-            Err(Failure::Oversize) => Err(AssistantError::new("oversize", "AGY produjo más salida que el límite configurado")),
-            Err(Failure::Unsupported) => Err(AssistantError::new("unsupported", "El asistente necesita compatibilidad con objetos de trabajo de Windows, que no está disponible aquí")),
-            Err(_) => Err(AssistantError::new("provider", "No se pudo iniciar AGY")),
+        let mut guard = self.worker.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.as_mut().is_some_and(|w| !w.child.is_alive()) {
+            *guard = None;
+        }
+        if guard.is_none() {
+            *guard = Some(AcpWorker::spawn(&self.program, &self.prefix, &self.workspace, stop, limits)?);
+        }
+        match guard.as_mut().expect("worker spawned").ask(&self.workspace, &self.model, prompt, stop, limits, on_delta) {
+            Ok(reply) => Ok(reply),
+            Err((err, keep_worker)) => {
+                if !keep_worker { *guard = None; }
+                Err(err)
+            }
         }
     }
 }

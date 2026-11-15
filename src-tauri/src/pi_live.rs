@@ -58,3 +58,23 @@ pub fn parse(input: &str) -> Result<Frame, String> {
 
 #[cfg(test)]
 mod tests;
+
+/// What AETHER may learn from a live frame: only that a Pi session started or shut down. Tool activity is NOT taken from live
+/// frames: the tailed session file carries the richer record (status, duration, files), so a live copy would only shadow it.
+/// A live event must never decide a session's agent, so the caller passes the agent already known from tailed events and
+/// emits nothing when there is none. The frame has no outcome, so an end carries no status; no text travels at all.
+pub fn to_event(frame: &Frame, agent: crate::model::Agent, now: u64) -> Option<crate::model::AgentEvent> {
+    use crate::model::{AgentEvent, Kind as EventKind};
+    let kind = match (&frame.kind, &frame.phase) {
+        (Kind::Session, Phase::Start) => EventKind::SessionStart,
+        (Kind::Session, Phase::End | Phase::Shutdown) => EventKind::SessionEnd,
+        _ => return None,
+    };
+    let mut e = AgentEvent::new(agent, &frame.session_id, now, kind);
+    // Unique per observer, session, stream and sequence: sequences restart at 1 in every session.
+    e.id = format!("pi-live:{}:{}:{}:{}", frame.observer_id, frame.session_id, frame.stream_id, frame.sequence);
+    e.source = Some(crate::pi_session::SOURCE.to_owned());
+    e.parent_session_id = frame.parent_session_id.clone();
+    e.project = Some(frame.cwd.clone());
+    Some(e)
+}

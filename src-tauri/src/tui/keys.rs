@@ -5,7 +5,7 @@
 //!    key is natural: Up/Down in navigation and in the modal, and Char/Backspace/Delete/Left/Right
 //!    while typing. A repeated `q`, `Enter`, `Esc`... never fires an action twice.
 //! 2. Ctrl+C is `Quit` in every focus and mode.
-//! 3. A modal swallows keys: j/k/Up/Down move, Enter chooses, Esc or `q` closes (it does not quit).
+//! 3. A modal swallows keys: j/k/Up/Down move, Enter chooses, Esc or `q` closes (it does not quit); in the model step of the `/model` picker (T9) the loop turns that close into a step back to the providers.
 //! 4. Navigation focus owns the shortcuts (`q`, `j`/`k`, `m`, `i`, Space and Tab to fold a project group (S20), `/` and
 //!    its alias `:` ...). Tab no longer focuses the input there: `i` does.
 //! 5. Input focus never interprets a printable character as a shortcut (S14); every one is typed. The one routing
@@ -17,10 +17,28 @@
 //!    jump too. None of these is a character, so typed text (S14) and radar `j`/`k`/Up/Down are untouched; in input
 //!    focus plain Home/End keep moving the cursor.
 //!
+//! 7. Secret entry (T10b): `/key deepseek` + Enter makes every character and paste go to a private `Secret` buffer (`State::secret`),
+//!    never to `input`; Enter is `SecretSubmit`, Esc cancels and wipes. No `Action` ever carries the text.
+//!
+//! 8. Command preview (T21b, S28): while the line is a command (plain input starting with `/`, or command mode) and no modal or secret
+//!    entry is open, `State::preview` lists the matching commands (`commands`). Up/Down choose (clamped), Tab completes the chosen
+//!    one, Esc hides the popup for this line (a second Esc leaves as before); Enter (T1, S7) on a word that is not a command yet
+//!    completes the chosen one exactly like Tab (`/pr` -> `/provider `, `/mo` -> `/model`) and runs nothing; on a complete word
+//!    (`/provider`, `/model`, `/key deepseek`) or with the popup hidden it runs what was typed, so a no-argument command takes
+//!    Tab or Enter, then Enter. Every character is still text (S14).
+//!
+//! 9. Detail windows (S4), in navigation focus only: `1`, `2`, `3`, `4` open Subagentes, Actividad, Archivos and Mensaje, and
+//!    `0` the «Sesión» sheet (`Action::Window`). While a window is on screen (`State::window`) Esc goes back one level
+//!    and does nothing else, and Up/Down, `j`/`k`, PageUp/PageDown and Enter act on the window instead of the radar and
+//!    the chat. Input focus, the modal, the command preview and the secret entry keep every key they had: there a digit
+//!    is text, or nothing.
+//!
 //! Alt/Ctrl combinations other than Ctrl+C do nothing and never insert text. The one exception is
 //! Ctrl+Alt on a character: Windows reports AltGr (needed for `@` on Spanish layouts) that way, so
 //! in input focus it types the character.
 
+use super::commands::{self, Preview};
+use super::secret::Secret;
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
 #[cfg(test)]
@@ -39,10 +57,55 @@ pub(crate) enum Focus {
     Input,
 }
 
+/// A window of the detail panel (detail windows, S1, S2): the four numbered ones and the «Sesión» sheet behind the header.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Pane {
+    /// The facts of the session: a click on the header, or `0`.
+    Session,
+    Subagents,
+    Activity,
+    Files,
+    Message,
+}
+
+impl Pane {
+    /// The four windows of the overview: `1`, `2`, `3`, `4`.
+    pub(crate) const WINDOWS: [Pane; 4] = [Pane::Subagents, Pane::Activity, Pane::Files, Pane::Message];
+
+    /// The window a digit key opens.
+    fn of_key(digit: char) -> Option<Pane> {
+        match digit {
+            '0' => Some(Pane::Session),
+            '1'..='4' => Some(Pane::WINDOWS[digit as usize - '1' as usize]),
+            _ => None,
+        }
+    }
+}
+
+/// What a key or the mouse asks of the windows of the detail panel (detail windows, S2–S4). The board applies it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Win {
+    Open(Pane),
+    /// One level back: the sheet of a sub-agent, then its list, then the overview.
+    Back,
+    /// One row: the cursor of the Subagentes list, the scroll of every other window.
+    Step(Dir),
+    /// One page of the same.
+    Page(Dir),
+    /// Enter: the sheet of the sub-agent under the cursor.
+    Enter,
+    /// Mouse: a wheel notch over the panel (one row of the list, a few rows of text).
+    Wheel(Dir),
+    /// Mouse: a click on any row of sub-agent `i` of the list opens its sheet.
+    Sub(usize),
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Modal {
-    /// Provider picker (`m` or `/provider`); its content and choice handling are T10.
+    /// The `/model` picker (`m`, `/provider` or `/model`): its two steps, their content and the choice handling live in `tui::provider` and the loop (T9).
     Provider,
+    /// The effort modal (a bare `/effort`, T6): the levels of the active model, drawn by the same `tui::provider` picker; the loop applies the row.
+    Effort,
 }
 
 /// What the caller must do after a key. Payloads are consumed from T8 on.
@@ -73,6 +136,12 @@ pub(crate) enum Action {
     Submit(String),
     /// Enter in command mode, or on a plain line starting with `/`: the command text without its prefix.
     Command(String),
+    /// `/key deepseek` (T10b): the input bar now takes a secret. Carries nothing: the text is in `State::secret`.
+    SecretStart,
+    /// Enter in secret entry: the owner takes the buffer with `State::take_secret`. Carries nothing either.
+    SecretSubmit,
+    /// `/key` with anything but exactly `deepseek`: refused. The typed text is dropped, never carried.
+    KeyRefused,
     OpenProviderModal,
     ModalMove(Dir),
     ModalChoose,
@@ -86,6 +155,10 @@ pub(crate) enum Action {
     ChatWheel(isize),
     /// Mouse: a click on provider row `i` of the open modal moves the cursor there (nothing is chosen).
     ModalPick(usize),
+    /// Mouse (T21b, S28): a click on suggestion `i` of the command preview; it fills the input like Tab.
+    PreviewPick(usize),
+    /// A key or a click for the windows of the detail panel (rule 9).
+    Window(Win),
     /// State changed in a way that only needs a redraw (typing, cursor, resize).
     Redraw,
     None,
@@ -101,8 +174,22 @@ pub(crate) struct State {
     /// The key that opened command mode (`/` or `:`), shown in front of the input.
     pub(crate) command_prefix: char,
     pub(crate) modal: Option<Modal>,
+    /// The secret entry of `/key deepseek` (T10b): while it is `Some`, typed characters and pastes go here and
+    /// nowhere else. Its `Debug` is redacted.
+    pub(crate) secret: Option<Secret>,
     /// The plain-input draft parked while a `:` command is typed; restored when command mode ends.
     stash: String,
+    /// The suggestion of the command preview Up/Down moved to (T21b); starts over on every edit.
+    choice: usize,
+    /// Esc hid the command preview for the line being typed.
+    preview_off: bool,
+    /// The models the active provider accepts, for the hint row of `/model ` (T3); the loop refreshes it, empty when unknown.
+    model_names: Vec<&'static str>,
+    /// The levels of the active model plus `default`, for the hint row of `/effort `; the loop refreshes it, empty when unknown.
+    effort_names: Vec<&'static str>,
+    /// A window of the detail panel is on screen (rule 9). The loop sets it from the board before every key: the key
+    /// machine cannot know by itself whether a session is selected or a project header suspended the window.
+    pub(crate) window: bool,
 }
 
 /// Modifiers that leave the key meaning "the plain key": Shift only changes the character.
@@ -118,6 +205,68 @@ fn types_text(mods: KeyModifiers) -> bool {
 }
 
 impl State {
+    /// The command preview (T21b, S28), when the input shows one: the line is a command (plain input starting with `/`, or
+    /// command mode) and no modal, secret entry or Esc has hidden it. It only reads the line; it never changes it.
+    pub(crate) fn preview(&self) -> Option<Preview> {
+        if self.modal.is_some() || self.secret.is_some() || self.focus != Focus::Input || self.preview_off {
+            return None;
+        }
+        let line = if self.command_mode { self.input.strip_prefix('/').unwrap_or(&self.input) } else { self.input.strip_prefix('/')? };
+        Preview::for_line_with_hints(line, self.choice, &self.model_names, &self.effort_names)
+    }
+
+    /// The valid models of the active provider, listed by the hint row after `/model `.
+    pub(crate) fn set_model_names(&mut self, names: Vec<&'static str>) {
+        self.model_names = names;
+    }
+
+    /// The levels of the active model, listed by the hint row after `/effort `.
+    pub(crate) fn set_effort_names(&mut self, names: Vec<&'static str>) {
+        self.effort_names = names;
+    }
+
+    /// Whether the line is on its way to a `/model` or `/effort` hint, so the loop only reads the active provider's models and levels then.
+    pub(crate) fn wants_model_names(&self) -> bool {
+        let line = self.input.trim_start_matches(['/', ':']);
+        line.starts_with("model") || line.starts_with("effort")
+    }
+
+    /// Puts suggestion `i` of the preview into the input (Tab, or a click): its name, a space after it when it takes
+    /// arguments, and the cursor at the end. A slash already typed stays. False when there is no such suggestion.
+    pub(crate) fn complete(&mut self, i: usize) -> bool {
+        let Some(Preview::List { items, .. }) = self.preview() else { return false };
+        let Some(command) = items.get(i) else { return false };
+        let slash = if self.input.starts_with('/') { "/" } else { "" };
+        self.input = format!("{slash}{}{}", command.name, if command.takes_args { " " } else { "" });
+        self.cursor = self.input.len();
+        self.choice = 0;
+        true
+    }
+
+    /// Whether the word being typed (after the optional slash) already names a command, so Enter runs it.
+    fn word_is_command(&self) -> bool {
+        commands::find(self.input.strip_prefix('/').unwrap_or(&self.input)).is_some()
+    }
+
+    /// Up/Down over the suggestions; true when the choice moved (it clamps at both ends, like the provider picker).
+    fn choose(&mut self, dir: Dir) -> bool {
+        let Some(Preview::List { items, cursor }) = self.preview() else { return false };
+        let next = match dir {
+            Dir::Up => cursor.saturating_sub(1),
+            Dir::Down => (cursor + 1).min(items.len() - 1),
+        };
+        self.choice = next;
+        next != cursor
+    }
+
+    /// The line changed: the choice starts over, and an emptied line is a new one for the popup Esc hid.
+    fn edited(&mut self) {
+        self.choice = 0;
+        if self.input.is_empty() {
+            self.preview_off = false;
+        }
+    }
+
     pub(crate) fn handle(&mut self, key: KeyEvent) -> Action {
         if key.kind == KeyEventKind::Release {
             return Action::None;
@@ -134,8 +283,17 @@ impl State {
         if self.modal.is_some() {
             return self.modal_key(key);
         }
+        // A detail window on screen takes its keys before the chat scroll and the radar do (rule 9).
+        if self.window && self.focus == Focus::Navigation && self.secret.is_none() {
+            if let Some(win) = Self::window_key(key) {
+                return Action::Window(win);
+            }
+        }
         if let Some(scroll) = self.scroll_key(key) {
             return Action::ChatScroll(scroll);
+        }
+        if self.secret.is_some() {
+            return self.secret_key(key);
         }
         match self.focus {
             Focus::Navigation => self.navigation_key(key),
@@ -149,6 +307,11 @@ impl State {
         if self.modal.is_some() || self.focus != Focus::Input {
             return Action::None;
         }
+        if let Some(secret) = self.secret.as_mut() {
+            let before = secret.bullets().len();
+            secret.push_str(text);
+            return if secret.bullets().len() != before { Action::Redraw } else { Action::None };
+        }
         let mut any = false;
         for c in text.chars().filter(|c| !c.is_control()) {
             self.insert(c);
@@ -161,6 +324,22 @@ impl State {
     #[allow(dead_code)]
     pub(crate) fn close_modal(&mut self) {
         self.modal = None;
+    }
+
+    /// The keys an open detail window takes (rule 9): Esc, the arrows and `j`/`k`, the page keys and Enter, unmodified.
+    fn window_key(key: KeyEvent) -> Option<Win> {
+        if !plain(key.modifiers) {
+            return None;
+        }
+        match key.code {
+            KeyCode::Esc => Some(Win::Back),
+            KeyCode::Down | KeyCode::Char('j') => Some(Win::Step(Dir::Down)),
+            KeyCode::Up | KeyCode::Char('k') => Some(Win::Step(Dir::Up)),
+            KeyCode::PageDown => Some(Win::Page(Dir::Down)),
+            KeyCode::PageUp => Some(Win::Page(Dir::Up)),
+            KeyCode::Enter => Some(Win::Enter),
+            _ => None,
+        }
     }
 
     /// The chat scroll keys of rule 6.
@@ -206,6 +385,45 @@ impl State {
         }
     }
 
+    /// Secret entry (T10b): every character is typed into the private buffer, none is a shortcut. Enter submits (the owner
+    /// takes the buffer), Esc cancels and wipes; anything else does nothing.
+    fn secret_key(&mut self, key: KeyEvent) -> Action {
+        let Some(secret) = self.secret.as_mut() else { return Action::None };
+        if let KeyCode::Char(c) = key.code {
+            if !types_text(key.modifiers) {
+                return Action::None;
+            }
+            secret.push(c);
+            return Action::Redraw;
+        }
+        if !plain(key.modifiers) {
+            return Action::None;
+        }
+        match key.code {
+            KeyCode::Enter => Action::SecretSubmit,
+            KeyCode::Backspace if !secret.is_empty() => {
+                secret.pop();
+                Action::Redraw
+            }
+            KeyCode::Esc => {
+                self.secret = None; // dropping it wipes it
+                self.focus = Focus::Navigation;
+                Action::LeaveInput
+            }
+            _ => Action::None,
+        }
+    }
+
+    /// Hands the secret buffer over and ends the entry (the buffer is the caller's to wipe; dropping it does).
+    pub(crate) fn take_secret(&mut self) -> Option<Secret> {
+        self.secret.take()
+    }
+
+    /// Leaves the secret entry without a submit, wiping the buffer.
+    pub(crate) fn cancel_secret(&mut self) {
+        self.secret = None;
+    }
+
     fn navigation_key(&mut self, key: KeyEvent) -> Action {
         if !plain(key.modifiers) {
             return Action::None;
@@ -216,6 +434,8 @@ impl State {
             KeyCode::Char('k') | KeyCode::Up => Action::Move(Dir::Up),
             KeyCode::Enter => Action::Select,
             KeyCode::Char(' ') | KeyCode::Tab => Action::ToggleGroup,
+            // `1`–`4` and `0`: the windows of the detail panel (rule 9).
+            KeyCode::Char(digit @ '0'..='4') => Pane::of_key(digit).map_or(Action::None, |pane| Action::Window(Win::Open(pane))),
             KeyCode::Char('i') => {
                 self.focus = Focus::Input;
                 Action::FocusInput
@@ -227,6 +447,7 @@ impl State {
             KeyCode::Char(prefix @ ('/' | ':')) => {
                 self.stash = std::mem::take(&mut self.input);
                 self.cursor = 0;
+                self.edited();
                 self.command_mode = true;
                 self.command_prefix = prefix;
                 self.focus = Focus::Input;
@@ -247,10 +468,37 @@ impl State {
         if !plain(key.modifiers) {
             return Action::None;
         }
+        // The command preview (T21b) takes Up/Down/Tab/Esc while it is shown; every other key keeps its meaning.
+        if let Some(preview) = self.preview() {
+            let list = matches!(preview, Preview::List { .. });
+            match key.code {
+                KeyCode::Up | KeyCode::Down if list => {
+                    let moved = self.choose(if key.code == KeyCode::Up { Dir::Up } else { Dir::Down });
+                    return if moved { Action::Redraw } else { Action::None };
+                }
+                KeyCode::Tab if list => {
+                    let at = self.choice;
+                    return if self.complete(at) { Action::Redraw } else { Action::None };
+                }
+                // Enter on a word that is not a command yet completes the chosen suggestion, like Tab; on a complete word
+                // (or with no list) it falls through and runs the line.
+                KeyCode::Enter if list && !self.word_is_command() => {
+                    let at = self.choice;
+                    return if self.complete(at) { Action::Redraw } else { Action::None };
+                }
+                KeyCode::Esc => {
+                    self.preview_off = true;
+                    return Action::Redraw;
+                }
+                _ => {}
+            }
+        }
         match key.code {
             KeyCode::Esc => {
                 // A plain draft is kept for the next time; a half-typed command is dropped.
                 self.end_command_mode();
+                self.edited();
+                self.preview_off = false;
                 self.focus = Focus::Navigation;
                 Action::LeaveInput
             }
@@ -259,6 +507,7 @@ impl State {
                 Some(at) => {
                     self.input.drain(at..self.cursor);
                     self.cursor = at;
+                    self.edited();
                     Action::Redraw
                 }
                 None => Action::None,
@@ -266,6 +515,7 @@ impl State {
             KeyCode::Delete => match self.next_boundary() {
                 Some(to) => {
                     self.input.drain(self.cursor..to);
+                    self.edited();
                     Action::Redraw
                 }
                 None => Action::None,
@@ -284,18 +534,35 @@ impl State {
     fn submit(&mut self) -> Action {
         let text = std::mem::take(&mut self.input);
         self.cursor = 0;
+        self.edited();
         if self.command_mode {
             self.end_command_mode();
             // `/` then `/provider` is still `provider`.
             let command = text.strip_prefix('/').unwrap_or(&text);
-            return if command.trim().is_empty() { Action::None } else { Action::Command(command.to_owned()) };
+            return if command.trim().is_empty() { Action::None } else { self.command(command) };
         }
         match text.strip_prefix('/') {
             Some(command) if command.trim().is_empty() => Action::None,
-            Some(command) => Action::Command(command.to_owned()),
+            Some(command) => self.command(command),
             None if text.trim().is_empty() => Action::None,
             None => Action::Submit(text),
         }
+    }
+
+    /// A command line. `key` (T10b) never becomes an `Action::Command`: `key deepseek` starts the secret entry and any
+    /// other `key ...` is refused, so a key typed after the command is dropped here instead of travelling.
+    fn command(&mut self, command: &str) -> Action {
+        let mut words = command.split_whitespace();
+        if words.next().is_some_and(|w| w.eq_ignore_ascii_case(commands::KEY)) {
+            let name = words.next();
+            return if name.is_some_and(|n| n.eq_ignore_ascii_case("deepseek")) && words.next().is_none() {
+                self.secret = Some(Secret::default());
+                Action::SecretStart
+            } else {
+                Action::KeyRefused
+            };
+        }
+        Action::Command(command.to_owned())
     }
 
     fn end_command_mode(&mut self) {
@@ -309,6 +576,7 @@ impl State {
     fn insert(&mut self, c: char) {
         self.input.insert(self.cursor, c);
         self.cursor += c.len_utf8();
+        self.choice = 0;
     }
 
     fn prev_boundary(&self) -> Option<usize> {

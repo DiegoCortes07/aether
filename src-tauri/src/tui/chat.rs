@@ -15,6 +15,16 @@
 //! no conversation (`State`, `OutsideRead`, plain `Engine`) change nothing here; `State` is the panel's. Every span
 //! carries an explicit colour on the night background and the text area is cleared of stars before it is drawn.
 //!
+//! Colour in an answer. Headings and bullets take the colour of their level (lavender, cyan, emerald), a numbered item
+//! keeps its number in cyan, `**bold**` is gold, `` `code` `` a cyan chip, a quote italic behind a bar, and a fenced block
+//! colours its strings, numbers, comments and (in a named language) keywords. Colour never changes the text of a row.
+//!
+//! A running turn. The user sees that AETHER heard and what it is doing: the last row of the conversation is a live row,
+//! `✧ ◐ Buscando información…  12 s  ·  Esc para cancelar`, from Enter until the turn ends. Its words are the engine's
+//! state (`phase`: escuchando, pensando, investigando, actuando, hablando), its spinner and seconds are the panel's own
+//! clock (`Panel::animate`, four frames a second), and Esc turns it into «Cancelando…». The state pill beside the figure
+//! says the same phase. Nothing here is asked of the model: no state, no row.
+//!
 //! Scroll. The view is an offset in rows above the newest one (`Panel::scroll_by`, `Panel::scroll`); 0 is pinned to the
 //! bottom, where new content follows. Scrolled up, the view holds still as content arrives and the footer says `↓ N nuevos`.
 //! The provider's `{"say":…}` envelope never shows: `say_text` takes the text out of it.
@@ -26,7 +36,9 @@
 //! is needed: `i`, the words, Enter. The question lasts 60 s in AETHER's memory.
 //!
 //! Text is sanitized by `last::sanitize` before it enters the log, wherever it comes from (history, events, errors): no
-//! escape sequences or control characters reach the terminal. The log keeps the last `MAX_ENTRIES` entries.
+//! escape sequences or control characters reach the terminal. Validated memory-save approvals and their exact next
+//! question use the same cleaner with a larger bounded budget, so their snapshots stay complete when scrolling.
+//! The log keeps the last `MAX_ENTRIES` entries.
 use super::last;
 use super::theme;
 use super::universe::{self, NIGHT};
@@ -43,10 +55,12 @@ use ratatui::Frame;
 use std::collections::VecDeque;
 
 mod panel;
+mod memory_confirmation;
 #[cfg(test)]
 mod tests;
 
 pub(super) use panel::{Panel, Submit, QUIT_WAIT};
+use panel::Activity;
 #[cfg(test)]
 pub(super) use panel::Engine;
 #[cfg(test)]
@@ -64,6 +78,29 @@ pub(super) const CODE_BG: Color = Color::Rgb(5, 6, 15);
 const CODE: Color = Color::Rgb(186, 222, 255);
 /// The background of inline code and of the tool pill.
 const CHIP_BG: Color = Color::Rgb(28, 33, 62);
+/// `**bold**` in an answer: a warm gold, so what the model stresses stands out from the prose (paler than the amber of a warning).
+const STRONG: Color = Color::Rgb(255, 214, 140);
+/// Inline code: a brighter cyan than a fenced block's text, on its chip.
+const INLINE_CODE: Color = Color::Rgb(137, 221, 255);
+/// A string and a number inside a fenced block.
+const CODE_STRING: Color = Color::Rgb(158, 230, 180);
+const CODE_NUMBER: Color = Color::Rgb(255, 196, 128);
+/// The colour of a heading, a bullet or any other mark at nesting `level` (0 is the outermost): lavender, cyan, then emerald.
+fn level_colour(level: usize) -> Color {
+    [LAVENDER, theme::CYAN, theme::EMERALD][level.min(2)]
+}
+/// The frames of the live row's spinner: a quarter turn each, one cell wide (`◐` is the HUD's own glyph).
+const SPINNER: [&str; 4] = ["◐", "◓", "◑", "◒"];
+/// Words a fenced block in a named language paints as keywords: the common ones of the languages an answer about agents
+/// quotes (Rust, TypeScript, Python, Go, shell). A light pass, not a parser: a word is a keyword wherever it stands.
+const KEYWORDS: [&str; 62] = [
+    "as", "async", "await", "break", "case", "catch", "class", "const", "continue", "def", "default", "do", "done", "elif", "else", "enum", "export",
+    "false", "False", "fi", "finally", "fn", "for", "from", "func", "function", "if", "impl", "import", "in", "interface", "let", "loop", "match",
+    "mod", "mut", "new", "nil", "None", "null", "package", "pub", "return", "self", "static", "struct", "switch", "then", "this", "throw", "trait",
+    "true", "True", "try", "type", "use", "var", "void", "where", "while", "with", "yield",
+];
+/// Language names of a fence that mean «not code»: such a block gets no keywords.
+const NOT_CODE: [&str; 7] = ["text", "txt", "plain", "plaintext", "output", "log", "console"];
 /// Plain text and dim text, both explicit so no star colour is ever inherited.
 const TEXT: Color = theme::TEXT;
 const MUTED: Color = theme::MUTED;
@@ -95,6 +132,8 @@ pub(super) struct Log {
     entries: VecDeque<Entry>,
     /// Entries ever pushed (not reduced when the oldest are dropped): the panel counts what is new with it.
     pushed: usize,
+    /// True while the last entry is an in-progress `SayDelta` draft awaiting `Say`.
+    draft: bool,
 }
 
 impl Log {
@@ -120,7 +159,11 @@ impl Log {
 
     /// Appends `entry` with its text sanitized, dropping the oldest beyond `MAX_ENTRIES`.
     pub(super) fn push(&mut self, entry: Entry) {
-        let clean = |s: String| last::sanitize(&s);
+        self.push_bounded(entry, last::MAX_CHARS);
+    }
+
+    fn push_bounded(&mut self, entry: Entry, max_chars: usize) {
+        let clean = |s: String| last::sanitize_bounded(&s, max_chars);
         let entry = match entry {
             Entry::User(t) => Entry::User(clean(t)),
             Entry::Aether { text, is_final } => Entry::Aether { text: clean(say_text(&text)), is_final },
@@ -136,13 +179,52 @@ impl Log {
         }
     }
 
+    fn drop_draft(&mut self) -> bool {
+        if !self.draft { return false; }
+        self.draft = false;
+        if matches!(self.entries.back(), Some(Entry::Aether { is_final: false, .. })) {
+            self.entries.pop_back();
+            self.pushed = self.pushed.saturating_sub(1);
+        }
+        true
+    }
+
     /// Applies one engine event; true when the log changed. `State` is not conversation.
     pub(super) fn apply(&mut self, event: &AetherEvent) -> bool {
         match event {
-            AetherEvent::Say { text, is_final } => self.push(Entry::Aether { text: text.clone(), is_final: *is_final }),
-            AetherEvent::Tool { tool, ok, .. } => self.push(Entry::Tool { tool: tool.clone(), ok: *ok }),
-            AetherEvent::Confirm { title, what, danger, .. } => self.push(Entry::Confirm { title: title.clone(), what: what.clone(), danger: danger.clone() }),
+            AetherEvent::SayDelta { text } => {
+                if text.is_empty() { return false; }
+                if self.draft {
+                    if let Some(Entry::Aether { text: cur, is_final: false }) = self.entries.back_mut() {
+                        let next = format!("{cur}{text}");
+                        *cur = last::sanitize_bounded(&next, last::MAX_CHARS);
+                        return true;
+                    }
+                    self.draft = false;
+                }
+                self.push(Entry::Aether { text: text.clone(), is_final: false });
+                self.draft = true;
+            }
+            AetherEvent::Say { text, is_final } => {
+                self.drop_draft();
+                let entry = Entry::Aether { text: text.clone(), is_final: *is_final };
+                if memory_confirmation::question(self.entries.back(), text, *is_final) {
+                    self.push_bounded(entry, memory_confirmation::MAX_CHARS);
+                } else { self.push(entry); }
+            },
+            AetherEvent::Tool { tool, ok, .. } => {
+                self.drop_draft();
+                self.push(Entry::Tool { tool: tool.clone(), ok: *ok });
+            }
+            AetherEvent::Confirm { title, what, danger, .. } => {
+                self.drop_draft();
+                let entry = Entry::Confirm { title: title.clone(), what: what.clone(), danger: danger.clone() };
+                if memory_confirmation::approval(title, what, danger) {
+                    self.push_bounded(entry, memory_confirmation::MAX_CHARS);
+                } else { self.push(entry); }
+            },
             AetherEvent::Cleared => {
+                self.draft = false;
                 self.entries.clear();
                 self.push(Entry::Notice("conversación borrada".into()));
             }
@@ -150,6 +232,7 @@ impl Log {
                 let why = reason.as_deref().map(|r| format!(": {r}")).unwrap_or_default();
                 self.push(Entry::Notice(format!("respondió {engine}; {from} falló{why}")));
             }
+            AetherEvent::State { state } if *state == "reposo" || *state == "parado" => return self.drop_draft(),
             AetherEvent::State { .. } | AetherEvent::OutsideRead { .. } | AetherEvent::Engine { .. } => return false,
         }
         true
@@ -214,7 +297,41 @@ fn lenient_say(t: &str) -> Option<String> {
 
 /// Text on the night sky, never the terminal's own colour.
 fn base() -> Style {
-    Style::new().fg(TEXT).bg(NIGHT)
+    Paper::CHAT.base()
+}
+
+/// Where the Markdown of a message is drawn: the colour under it and the blank cells before every row. The chat is
+/// `Paper::CHAT` (the night sky, its margin and the indent AETHER's mark takes); another panel draws the same look flush on
+/// its own background (`Paper::flush`). Only code slots and chips keep a colour of their own.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Paper {
+    ground: Color,
+    margin: usize,
+    indent: usize,
+}
+
+impl Paper {
+    const CHAT: Paper = Paper { ground: NIGHT, margin: MARGIN, indent: INDENT };
+
+    /// No margin and no indent, on `ground`.
+    pub(super) const fn flush(ground: Color) -> Paper {
+        Paper { ground, margin: 0, indent: 0 }
+    }
+
+    fn base(self) -> Style {
+        Style::new().fg(TEXT).bg(self.ground)
+    }
+
+    /// The margin cell(s) at the left of a row; nothing on a flush paper.
+    fn margin(self) -> Option<Span<'static>> {
+        (self.margin > 0).then(|| Span::styled(" ".repeat(self.margin), self.base()))
+    }
+
+    /// What every row starts with: the margin, then the indent (the span the chat replaces with AETHER's mark).
+    fn lead(self) -> Vec<Span<'static>> {
+        let indent = (self.indent > 0).then(|| Span::styled(" ".repeat(self.indent), self.base()));
+        self.margin().into_iter().chain(indent).collect()
+    }
 }
 
 /// The margin cell(s) at the left of a row.
@@ -265,13 +382,14 @@ struct Marks {
     code: bool,
 }
 
-/// One wrapped row of prose as spans: `**bold**` is bold and `` `code` `` wears the code colour on its chip, both without
-/// their marks. A kind of mark is read only when `pairs` says the paragraph holds an even number of it, so a lone `*` or
-/// backtick is drawn as it is and never restyles the rest of the answer.
-fn inline(row: &str, style: Style, pairs: Marks, open: &mut Marks) -> Vec<Span<'static>> {
+/// One wrapped row of prose as spans: `**bold**` wears `strong` (bold gold in prose; a heading passes its own style, so
+/// the marks go and its colour stays) and `` `code` `` the code colour on its chip, both without their marks. A kind of
+/// mark is read only when `pairs` says the paragraph holds an even number of it, so a lone `*` or backtick is drawn as
+/// it is and never restyles the rest of the answer.
+fn inline(row: &str, style: Style, strong: Style, pairs: Marks, open: &mut Marks) -> Vec<Span<'static>> {
     let look = |m: &Marks| match (m.code, m.bold) {
-        (true, _) => style.fg(CODE).bg(CHIP_BG),
-        (false, true) => style.add_modifier(Modifier::BOLD),
+        (true, _) => style.fg(INLINE_CODE).bg(CHIP_BG),
+        (false, true) => strong,
         (false, false) => style,
     };
     let mut spans = Vec::new();
@@ -302,76 +420,226 @@ fn inline(row: &str, style: Style, pairs: Marks, open: &mut Marks) -> Vec<Span<'
     spans
 }
 
+/// The colour of every character of one code line, on `plain`: a quoted string (only when its quote closes on the line),
+/// a number, a comment to the end of the line (`//` or `# ` at the start of the line or after a space, so a URL is not
+/// one) and, when `keywords` says the block is in a named language, the words of `KEYWORDS` in lavender.
+fn code_colours(line: &str, plain: Style, keywords: bool) -> Vec<Style> {
+    let chars: Vec<char> = line.chars().collect();
+    let mut styles = vec![plain; chars.len()];
+    let word = |c: char| c.is_alphanumeric() || c == '_';
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        let after_space = i == 0 || chars[i - 1].is_whitespace();
+        let comment = after_space && ((c == '/' && chars.get(i + 1) == Some(&'/')) || (c == '#' && chars.get(i + 1).is_none_or(|n| *n == ' ' || *n == '!')));
+        if comment {
+            styles[i..].fill(plain.fg(MUTED));
+            break;
+        }
+        if matches!(c, '"' | '\'' | '`') {
+            // The closing quote, skipping escaped ones; without it this is an apostrophe or a lifetime, not a string.
+            let mut end = i + 1;
+            while end < chars.len() && chars[end] != c {
+                end += if chars[end] == '\\' { 2 } else { 1 };
+            }
+            if end < chars.len() {
+                styles[i..=end].fill(plain.fg(CODE_STRING));
+                i = end + 1;
+                continue;
+            }
+        }
+        if word(c) && (i == 0 || !word(chars[i - 1])) {
+            let end = (i..chars.len()).find(|at| !word(chars[*at]) && !(c.is_ascii_digit() && chars[*at] == '.')).unwrap_or(chars.len());
+            let text: String = chars[i..end].iter().collect();
+            if c.is_ascii_digit() {
+                styles[i..end].fill(plain.fg(CODE_NUMBER));
+            } else if keywords && KEYWORDS.contains(&text.as_str()) {
+                styles[i..end].fill(plain.fg(LAVENDER));
+            }
+            i = end;
+            continue;
+        }
+        i += 1;
+    }
+    styles
+}
+
 /// The rows of one code line: cut every `room` cells (never re-flowed, its indentation kept), each behind the block's
-/// bar and padded to the block's width.
-fn code_rows(line: &str, room: usize, style: Style, out: &mut Vec<Line<'static>>) {
-    let bar = Span::styled("▎", Style::new().fg(theme::mix(NIGHT, LAVENDER, 0.5)).bg(CODE_BG));
-    let mut chunks: Vec<String> = vec![String::new()];
+/// bar and padded to the block's width in `plain`. `colours` is one style per character (`code_colours`).
+fn code_rows(line: &str, colours: &[Style], room: usize, plain: Style, paper: Paper, out: &mut Vec<Line<'static>>) {
+    let bar = Span::styled("▎", Style::new().fg(theme::mix(paper.ground, LAVENDER, 0.5)).bg(CODE_BG));
+    // Each row is its runs of one colour, so a string or a comment cut by the edge keeps its colour on the next row.
+    let mut rows: Vec<Vec<(String, Style)>> = vec![Vec::new()];
     let mut used = 0;
-    for c in line.chars() {
+    for (c, style) in line.chars().zip(colours) {
         let w = cells(c.encode_utf8(&mut [0; 4]));
         if used + w > room && used > 0 {
-            chunks.push(String::new());
+            rows.push(Vec::new());
             used = 0;
         }
-        chunks.last_mut().expect("never empty").push(c);
+        let row = rows.last_mut().expect("never empty");
+        match row.last_mut() {
+            Some((text, last)) if last == style => text.push(c),
+            _ => row.push((c.to_string(), *style)),
+        }
         used += w;
     }
-    for chunk in chunks {
-        let pad = room.saturating_sub(cells(&chunk));
-        out.push(Line::from(vec![margin(), Span::styled(" ".repeat(INDENT), base()), bar.clone(), Span::styled(format!(" {chunk}{} ", " ".repeat(pad)), style)]));
+    for row in rows {
+        let pad = room.saturating_sub(row.iter().map(|(text, _)| cells(text)).sum());
+        let mut spans = paper.lead();
+        spans.extend([bar.clone(), Span::styled(" ", plain)]);
+        spans.extend(row.into_iter().map(|(text, style)| Span::styled(text, style)));
+        spans.push(Span::styled(" ".repeat(pad + 1), plain));
+        out.push(Line::from(spans));
     }
 }
 
-/// The body of a final answer (S26): prose wrapped to a readable width and indented, with the common
-/// Markdown of a model's answer drawn instead of shown raw. A fenced block (```) is a darker slot with a bar, its
-/// language on the first row and its lines never re-flowed; `#` headings are bold lavender; `-`, `*` and `+` items get
-/// a `•` and a hanging indent; `**bold**` and `` `code` `` are styled inline. Anything else is plain text.
+/// `1. ` or `12) ` at the start of `body`: the marker of a numbered item (up to three digits, then `.` or `)`, then a
+/// space) and the words after it. A year or a decimal that starts a sentence is not one.
+fn numbered(body: &str) -> Option<(&str, &str)> {
+    let digits = body.bytes().take_while(u8::is_ascii_digit).count();
+    let rest = &body[digits..];
+    ((1..=3).contains(&digits) && (rest.starts_with(". ") || rest.starts_with(") "))).then(|| (&body[..digits + 1], &rest[2..]))
+}
+
+/// The body of a final answer (S26): prose wrapped to a readable width and indented, with the common Markdown of a
+/// model's answer drawn in colour instead of shown raw.
+///
+/// - A fenced block (```) is a darker slot with a bar, its language on the first row and its lines never re-flowed;
+///   strings, numbers and comments are coloured, and keywords too when the fence names a language (`code_colours`).
+/// - `#` headings are bold in the colour of their level (`level_colour`: lavender, cyan, emerald).
+/// - `-`, `*` and `+` items get a `•` in the colour of their depth and a hanging indent; `1.` / `1)` items keep their
+///   number, in bold cyan.
+/// - `> ` is a quote: italic behind a bar. A line of only `---`, `***` or `___` is a faint rule.
+/// - `**bold**` is bold gold and `` `code` `` a cyan chip, inline. Anything else is plain text.
 fn answer_body(text: &str, inner: usize) -> Vec<Line<'static>> {
-    let room = inner.saturating_sub(INDENT).clamp(1, READ_MAX);
-    let code_room = inner.saturating_sub(INDENT + 3).max(1);
+    let mut lines = markdown(text, inner, Paper::CHAT);
+    // Decoration belongs only to final prose, never to the shared detail/approval renderer.
+    if text.chars().count() >= 180 && !text.starts_with("Para esto necesito tu OK:") {
+        accent_prose(&mut lines);
+    }
+    lines
+}
+
+/// A few stable, single-letter star notes, not rainbow words. Work on existing spans, so Markdown,
+/// stored text and copy stay unchanged. Only wholly ASCII prose tokens are split: combining marks,
+/// emoji and wide graphemes remain in their original spans and are measured by ratatui as before.
+const PROSE_ACCENTS: [Color; 3] = [Color::Rgb(194, 177, 236), Color::Rgb(153, 203, 219), Color::Rgb(225, 189, 163)];
+fn accent_prose(lines: &mut [Line<'static>]) {
+    let (mut words, mut painted) = (0, 0);
+    for line in lines {
+        let plain: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
+        if plain.trim().to_ascii_lowercase().starts_with("fuentes consultadas") { break; }
+        // Conservatively leave technical rows alone, including wrapped URLs and identifiers.
+        if plain.contains("://") || plain.contains(['/', '_', '=', '@', '{', '}']) { continue; }
+        let mut out = Vec::new();
+        for span in std::mem::take(&mut line.spans) {
+            if span.style != base() || painted >= 4 {
+                out.push(span);
+                continue;
+            }
+            let mut start = 0;
+            let text = span.content.as_ref();
+            for (at, token) in text.split_inclusive(char::is_whitespace).scan(0, |at, token| {
+                let next = (*at, token);
+                *at += token.len();
+                Some(next)
+            }) {
+                let word = token.trim_end();
+                // Require whitespace on both sides, avoiding pieces split at wraps or style boundaries.
+                if at == 0 || word.len() == token.len() || word.len() < 6 || !word.bytes().all(|c| c.is_ascii_alphabetic()) { continue; }
+                words += 1;
+                if words % 28 != 12 || painted >= 4 { continue; }
+                let letter = at + word.len() / 2;
+                out.push(Span::styled(text[start..letter].to_owned(), span.style));
+                let colour = if painted < 2 { PROSE_ACCENTS[0] } else { PROSE_ACCENTS[1 + painted % 2] };
+                out.push(Span::styled(text[letter..letter + 1].to_owned(), span.style.fg(colour)));
+                start = letter + 1;
+                painted += 1;
+            }
+            out.push(Span::styled(text[start..].to_owned(), span.style));
+        }
+        line.spans = out;
+    }
+}
+
+/// `answer_body` on any `paper`: the same Markdown look for `inner` columns, on the paper's ground and behind its lead.
+/// The detail panel draws an agent's last message with it (`Paper::flush`), so an agent's words and AETHER's read alike.
+pub(super) fn markdown(text: &str, inner: usize, paper: Paper) -> Vec<Line<'static>> {
+    let room = inner.saturating_sub(paper.indent).clamp(1, READ_MAX);
+    let code_room = inner.saturating_sub(paper.indent + 3).max(1);
     let code = Style::new().fg(CODE).bg(CODE_BG);
-    let indent = || Span::styled(" ".repeat(INDENT), base());
+    let base = || paper.base();
+    let pairs_of = |words: &str| Marks { bold: words.matches("**").count() % 2 == 0, code: words.matches('`').count() % 2 == 0 };
     let mut out = Vec::new();
-    let mut fenced = false;
+    // `Some(keywords)` inside a fenced block.
+    let mut fenced: Option<bool> = None;
     for line in text.split('\n') {
         if let Some(language) = line.trim_start().strip_prefix("```") {
-            fenced = !fenced;
-            if fenced && !language.trim().is_empty() {
-                code_rows(language.trim(), code_room, code.fg(MUTED), &mut out);
+            let language = language.trim();
+            fenced = match fenced {
+                Some(_) => None,
+                None => Some(!language.is_empty() && !NOT_CODE.contains(&language.to_ascii_lowercase().as_str())),
+            };
+            if fenced.is_some() && !language.is_empty() {
+                let label = code.fg(theme::mix(CODE_BG, LAVENDER, 0.75)).add_modifier(Modifier::BOLD);
+                code_rows(language, &vec![label; language.chars().count()], code_room, code, paper, &mut out);
             }
             continue;
         }
-        if fenced {
-            code_rows(line, code_room, code, &mut out);
+        if let Some(keywords) = fenced {
+            code_rows(line, &code_colours(line, code, keywords), code_room, code, paper, &mut out);
             continue;
         }
         let body = line.trim_start();
         let depth = (cells(line) - cells(body)).min(6);
         let heading = body.trim_start_matches('#');
-        if body.starts_with('#') && heading.starts_with(' ') && body.len() - heading.len() <= 6 {
-            let style = base().fg(LAVENDER).add_modifier(Modifier::BOLD);
-            out.extend(last::wrap(heading.trim(), room).into_iter().map(|row| Line::from(vec![margin(), indent(), Span::styled(row, style)])));
+        let level = body.len() - heading.len();
+        if (1..=6).contains(&level) && heading.starts_with(' ') {
+            let style = base().fg(level_colour(level - 1)).add_modifier(Modifier::BOLD);
+            let (pairs, mut open) = (pairs_of(heading), Marks::default());
+            for row in last::wrap(heading.trim(), room) {
+                let mut spans = paper.lead();
+                spans.extend(inline(&row, style, style, pairs, &mut open));
+                out.push(Line::from(spans));
+            }
             continue;
         }
-        let item = ["- ", "* ", "+ "].iter().find_map(|mark| body.strip_prefix(mark));
-        let (lead, words) = match item {
-            Some(words) => (depth + 2, words),
-            None => (0, body),
+        if body.len() >= 3 && ['-', '*', '_'].iter().any(|mark| body.trim_end().chars().all(|c| c == *mark)) {
+            let mut spans = paper.lead();
+            spans.push(Span::styled("─".repeat(room), base().fg(theme::FAINT)));
+            out.push(Line::from(spans));
+            continue;
+        }
+        // What heads the first row of the paragraph (a bullet, a number, the bar of a quote), and the words after it.
+        let bullet = ["- ", "* ", "+ "].iter().find_map(|mark| body.strip_prefix(mark));
+        let quote = body.strip_prefix("> ").or_else(|| (body == ">").then_some(""));
+        let (head, words, style) = match (bullet, numbered(body), quote) {
+            (Some(words), _, _) => (Some(Span::styled("• ", base().fg(level_colour(depth / 2)))), words, base()),
+            (None, Some((number, words)), _) => (Some(Span::styled(format!("{number} "), base().fg(theme::CYAN).add_modifier(Modifier::BOLD))), words, base()),
+            (None, None, Some(words)) => (Some(Span::styled("▎ ", base().fg(theme::mix(paper.ground, LAVENDER, 0.6)))), words, base().fg(theme::NEUTRAL).add_modifier(Modifier::ITALIC)),
+            (None, None, None) => (None, body, base()),
         };
-        let pairs = Marks { bold: words.matches("**").count() % 2 == 0, code: words.matches('`').count() % 2 == 0 };
-        let mut open = Marks::default();
+        // A quote keeps its bar on every row; a list item hangs its next rows under its words.
+        let lead = head.as_ref().map_or(0, |h| depth + h.width());
+        let (pairs, mut open) = (pairs_of(words), Marks::default());
         let rows = last::wrap(words, room.saturating_sub(lead).max(1));
         if rows.is_empty() {
-            out.push(Line::from(vec![margin()]));
+            out.push(Line::from(paper.margin().into_iter().collect::<Vec<_>>()));
         }
         for (i, row) in rows.into_iter().enumerate() {
-            let mut spans = vec![margin(), indent()];
-            if item.is_some() {
-                let bullet = if i == 0 { format!("{}• ", " ".repeat(depth)) } else { " ".repeat(lead) };
-                spans.push(Span::styled(bullet, base().fg(LAVENDER)));
+            let mut spans = paper.lead();
+            if let Some(head) = &head {
+                if i == 0 || quote.is_some() {
+                    if depth > 0 {
+                        spans.push(Span::styled(" ".repeat(depth), base()));
+                    }
+                    spans.push(head.clone());
+                } else {
+                    spans.push(Span::styled(" ".repeat(lead), base()));
+                }
             }
-            spans.extend(inline(&row, base(), pairs, &mut open));
+            spans.extend(inline(&row, style, style.fg(STRONG).add_modifier(Modifier::BOLD), pairs, &mut open));
             out.push(Line::from(spans));
         }
     }
@@ -462,8 +730,19 @@ pub(super) fn window(log: &Log, width: usize, height: usize, offset: usize) -> V
     let need = height.saturating_add(offset);
     let mut out: Vec<Line<'static>> = Vec::new();
     let mut newer: Option<&Entry> = None;
-    for entry in log.entries.iter().rev() {
+    for (index, entry) in log.entries.iter().enumerate().rev() {
         let mut lines = entry_lines(entry, width);
+        let previous = index.checked_sub(1).and_then(|i| log.entries.get(i));
+        if width >= 13 && matches!(entry, Entry::Aether { is_final: true, .. })
+            && matches!(previous, Some(Entry::Tool { .. } | Entry::Aether { is_final: false, .. }))
+        {
+            // Separate the synthesis from its activity trail without dropping any intermediate evidence.
+            if let Some(first) = lines.first_mut().filter(|l| l.spans.len() > 1) {
+                first.spans[1] = Span::styled(" ".repeat(INDENT), base());
+            }
+            let label = Line::from(vec![margin(), Span::styled("✧ Respuesta", base().fg(LAVENDER).add_modifier(Modifier::BOLD))]);
+            lines.splice(0..0, [label, Line::default()]);
+        }
         if newer.is_some_and(|n| !matches!(n, Entry::Tool { .. })) {
             lines.push(Line::default());
         }
@@ -509,16 +788,76 @@ fn hints() -> (Vec<Span<'static>>, usize) {
     (spans, width)
 }
 
-/// AETHER's state as a pill: neutral at rest, lavender while a turn runs, amber while a question waits for its answer.
+/// What a running turn is doing, in the user's words, and the colour it is said in. The engine's states are a closed
+/// list (`AetherEvent::State`); a state outside it still says that work is going on, never that nothing is.
+fn phase(state: &str) -> (&'static str, Color) {
+    match state {
+        "escuchando" => ("Escuchando", theme::EMERALD),
+        "pensando" => ("Pensando", LAVENDER),
+        "investigando" => ("Buscando información", theme::CYAN),
+        "actuando" => ("Ejecutando la acción", theme::AMBER),
+        "hablando" => ("Escribiendo la respuesta", LAVENDER),
+        "esperando" | "peligro" => ("Esperando tu respuesta", theme::AMBER),
+        "parado" => ("Deteniendo", theme::AMBER),
+        "reposo" => ("Terminando", theme::EMERALD),
+        _ => ("Trabajando", LAVENDER),
+    }
+}
+
+/// The words and the colour of a running turn: its phase, or «Cancelando» once Esc was pressed.
+fn doing(activity: &Activity) -> (&'static str, Color) {
+    if activity.cancelling { ("Cancelando", theme::AMBER) } else { phase(activity.state) }
+}
+
+fn spinner(frame: usize) -> &'static str {
+    SPINNER[frame % SPINNER.len()]
+}
+
+/// `7 s`, `1 min 05 s`: how long the turn has been running.
+fn elapsed(secs: u64) -> String {
+    if secs < 60 { format!("{secs} s") } else { format!("{} min {:02} s", secs / 60, secs % 60) }
+}
+
+/// The live row of a running turn, where its answer will land: AETHER's mark, a spinner and the phase in its colour,
+/// then, while they fit, the seconds it has been running and how to cancel it. The phase itself is never dropped.
+fn activity_line(activity: &Activity, width: usize) -> Line<'static> {
+    let (words, accent) = doing(activity);
+    let lit = base().fg(accent).add_modifier(Modifier::BOLD);
+    let quiet = Style::new().fg(MUTED).bg(NIGHT);
+    let mut spans = vec![
+        margin(),
+        Span::styled(AETHER_MARK, base().fg(LAVENDER).add_modifier(Modifier::BOLD)),
+        Span::styled(format!("{} ", spinner(activity.frame)), lit),
+        Span::styled(format!("{words}…"), lit),
+    ];
+    let mut extras = vec![Span::styled(format!("  {}", elapsed(activity.secs)), quiet)];
+    if !activity.cancelling {
+        extras.push(Span::styled("  ·  Esc para cancelar", quiet));
+    }
+    let mut used: usize = spans.iter().map(Span::width).sum();
+    for extra in extras {
+        if used + extra.width() + MARGIN > width {
+            break;
+        }
+        used += extra.width();
+        spans.push(extra);
+    }
+    Line::from(spans)
+}
+
+/// AETHER's state as a pill: neutral at rest, the phase of the running turn in its colour (with the live row's spinner),
+/// amber while a question waits for its answer.
 fn state_pill(panel: &Panel) -> Span<'static> {
-    let (glyph, accent) = if panel.asking() {
-        ("◆", theme::AMBER)
-    } else if panel.busy() {
-        ("◉", LAVENDER)
-    } else {
-        ("○", theme::NEUTRAL)
-    };
-    theme::pill(format!("{glyph} {}", panel.state_word()), accent)
+    if panel.asking() {
+        return theme::pill("◆ esperando tu respuesta", theme::AMBER);
+    }
+    match panel.activity() {
+        Some(activity) => {
+            let (words, accent) = doing(&activity);
+            theme::pill(format!("{} {}…", spinner(activity.frame), words.to_lowercase()), accent)
+        }
+        None => theme::pill("○ en reposo", theme::NEUTRAL),
+    }
 }
 
 /// The scroll thumb in the margin column at the right of `body`: where the view is in the whole conversation. Nothing is
@@ -577,23 +916,35 @@ pub(super) fn render(frame: &mut Frame, inner: Rect, panel: &Panel) {
     frame.render_widget(Paragraph::new(head).style(base()), head_area);
 
     // Conversation: newest at the bottom (or `scroll` rows above it); a short one sits on the last rows, sky above it.
+    // A running turn keeps the last row of the body for its live row, and the row above it blank when there is room, so
+    // what AETHER is doing stays in view wherever the conversation is scrolled.
     let (width, height) = (usize::from(body.width), usize::from(body.height));
-    panel.set_view(width, height);
-    let lines = window(panel.log(), width, height, panel.scroll_offset());
-    // Nothing said yet in this session: one quiet line where the conversation will start, so the panel is not a void.
-    let lines = if lines.is_empty() && width > 2 * MARGIN {
+    let live = panel.activity().filter(|_| height > 0 && width > 2 * MARGIN).map(|activity| activity_line(&activity, width));
+    let reserved = match (&live, height) {
+        (None, _) => 0,
+        (Some(_), 4..) => 2,
+        (Some(_), _) => 1,
+    };
+    let talk = height - reserved;
+    panel.set_view(width, talk);
+    let mut lines = window(panel.log(), width, talk, panel.scroll_offset());
+    if let Some(live) = live {
+        if reserved == 2 && !lines.is_empty() {
+            lines.push(Line::default());
+        }
+        lines.push(live);
+    } else if lines.is_empty() && width > 2 * MARGIN {
+        // Nothing said yet in this session: one quiet line where the conversation will start, so the panel is not a void.
         let room = width - 2 * MARGIN;
         let mut spans = vec![margin(), Span::styled(AETHER_MARK, base().fg(LAVENDER).add_modifier(Modifier::BOLD))];
         spans.extend(last::wrap(EMPTY_HINT, room.saturating_sub(INDENT).max(1)).into_iter().take(1).map(|l| Span::styled(l, Style::new().fg(MUTED).bg(NIGHT))));
-        vec![Line::from(spans)]
-    } else {
-        lines
-    };
+        lines.push(Line::from(spans));
+    }
     let top = body.height.saturating_sub(lines.len() as u16);
     let text_area = Rect::new(body.x, body.y + top, body.width, body.height - top);
     clear(frame.buffer_mut(), text_area);
     frame.render_widget(Paragraph::new(lines).style(base()), text_area);
-    scroll_thumb(frame.buffer_mut(), body, panel);
+    scroll_thumb(frame.buffer_mut(), Rect { height: talk as u16, ..body }, panel);
 
     if let Some(footer) = footer {
         clear(frame.buffer_mut(), footer);

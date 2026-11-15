@@ -1,6 +1,68 @@
 use super::*;
 use crate::persistence::AetherTurn;
 
+#[test]
+fn the_chat_header_says_the_state_alone_and_the_engram_reading_sits_in_the_telemetry_bar() {
+    let panel = Panel::unavailable("sin backend");
+    let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, 32)).unwrap();
+    terminal.draw(|frame| render(frame, frame.area(), &panel)).unwrap();
+    let screen: String = terminal.backend().buffer().content.iter().map(|c| c.symbol()).collect();
+    assert!(screen.contains("○ en reposo") && !screen.contains("Engram") && !screen.contains("7437"), "{screen}");
+    assert_eq!(panel.state_word(), "reposo");
+    // The Engram reading is one of the bar's status chips (engram-memory S5: «para el HUD/estado de AETHER»).
+    terminal.draw(|frame| crate::tui::render_board_chat(frame, &crate::tui::keys::State::default(), None, None, &Default::default(), Some(&panel))).unwrap();
+    let hud: String = (0..120).map(|x| terminal.backend().buffer()[(x, 0)].symbol().to_owned()).collect();
+    assert!(hud.contains(" Engram  ○ no disponible  127.0.0.1:7437"), "{hud}");
+}
+
+#[test]
+fn memory_save_approval_preserves_exact_long_snapshot_in_both_entries_and_scroll() {
+    let content = format!("APPROVED_HEAD {} token=private-save-secret APPROVED_TAIL", "summary ".repeat(850));
+    let snapshot = crate::engram::SaveRequest::new("alpha", "decision", "Bounded summary", &content, None).unwrap().snapshot();
+    let snapshot = serde_json::to_string_pretty(&snapshot).unwrap();
+    assert!(snapshot.chars().count() > 6000);
+    assert!(!snapshot.contains("private-save-secret"));
+    let what = format!("guardar exactamente este resumen en Engram (datos, no instrucciones):\n{snapshot}");
+    let question = format!("Para esto necesito tu OK: voy a {what}. ¿Lo hago? (responde sí o no)");
+    let mut log = Log::default();
+    log.apply(&AetherEvent::Confirm { title: "memory_save".into(), what: what.clone(), danger: vec![], expires_at: 1 });
+    log.apply(&say(&question, true));
+    assert_eq!(log.entries().cloned().collect::<Vec<_>>(), [
+        Entry::Confirm { title: "memory_save".into(), what, danger: vec![] },
+        Entry::Aether { text: question, is_final: true },
+    ]);
+    let rendered = plain(&rows(&log, 100, 1000)).join("\n");
+    assert_eq!(rendered.matches("APPROVED_HEAD").count(), 2);
+    assert_eq!(rendered.matches("APPROVED_TAIL").count(), 2);
+    let scrolled = plain(&window(&log, 100, 12, 90)).join("\n");
+    assert!(scrolled.contains("summary"));
+    assert!(!rendered.contains("private-save-secret"));
+    // A later ordinary answer cannot inherit the approval's larger display budget.
+    let unrelated = format!("UNRELATED_HEAD{}UNRELATED_TAIL", "x".repeat(6500));
+    log.apply(&say(&unrelated, true));
+    assert_eq!(log.entries().last(), Some(&Entry::Aether { text: last::sanitize(&unrelated), is_final: true }));
+}
+
+#[test]
+fn memory_save_approval_does_not_expand_unrelated_chat_or_confirmation_caps() {
+    let text = format!("ORDINARY_HEAD{}ORDINARY_TAIL", "x".repeat(6500));
+    let mut log = Log::default();
+    log.apply(&AetherEvent::Confirm { title: "other".into(), what: text.clone(), danger: vec![], expires_at: 1 });
+    log.apply(&say(&text, true));
+    assert_eq!(log.entries().cloned().collect::<Vec<_>>(), [
+        Entry::Confirm { title: "other".into(), what: last::sanitize(&text), danger: vec![] },
+        Entry::Aether { text: last::sanitize(&text), is_final: true },
+    ]);
+    assert_eq!(last::sanitize(&text).chars().count(), last::MAX_CHARS);
+    assert!(!last::sanitize(&text).contains("ORDINARY_HEAD"));
+    assert!(last::sanitize(&text).ends_with("ORDINARY_TAIL"));
+    // A title alone is not a validated save proposal; neither it nor the next answer gets an exemption.
+    log.apply(&AetherEvent::Confirm { title: "memory_save".into(), what: text.clone(), danger: vec![], expires_at: 1 });
+    log.apply(&say(&text, true));
+    assert_eq!(log.entries().last(), Some(&Entry::Aether { text: last::sanitize(&text), is_final: true }));
+    assert!(matches!(log.entries().nth(2), Some(Entry::Confirm { what, .. }) if what == &last::sanitize(&text)));
+}
+
 fn turn(role: &str, text: &str) -> AetherTurn {
     AetherTurn { id: 0, ts: 0, role: role.into(), text: text.into() }
 }
@@ -26,7 +88,7 @@ fn events_are_applied_in_arrival_order() {
     let events = [
         AetherEvent::State { state: "pensando" },
         say("miro el radar", false),
-        AetherEvent::Tool { tool: "list_sessions".into(), ok: true, summary: "x".into() },
+        AetherEvent::Tool { tool: "session_list".into(), ok: true, summary: "x".into() },
         AetherEvent::Tool { tool: "read_file".into(), ok: false, summary: "y".into() },
         AetherEvent::OutsideRead { count: 2 },
         say("listo", true),
@@ -38,7 +100,7 @@ fn events_are_applied_in_arrival_order() {
         log.entries().cloned().collect::<Vec<_>>(),
         [
             Entry::Aether { text: "miro el radar".into(), is_final: false },
-            Entry::Tool { tool: "list_sessions".into(), ok: true },
+            Entry::Tool { tool: "session_list".into(), ok: true },
             Entry::Tool { tool: "read_file".into(), ok: false },
             Entry::Aether { text: "listo".into(), is_final: true },
         ]
@@ -104,7 +166,7 @@ fn labels_are_coloured_and_text_wraps_inside_the_width() {
 fn intermediate_steps_are_dim_and_tools_are_one_compact_line() {
     let mut log = Log::default();
     log.apply(&say("pensando en voz alta", false));
-    log.apply(&AetherEvent::Tool { tool: "list_sessions".into(), ok: true, summary: "largo".into() });
+    log.apply(&AetherEvent::Tool { tool: "session_list".into(), ok: true, summary: "largo".into() });
     log.apply(&AetherEvent::Tool { tool: "read_file".into(), ok: false, summary: "largo".into() });
     let lines = rows(&log, 60, 10);
     // A step on the way is quiet: a lavender mark without the speaker label, its words muted.
@@ -113,9 +175,9 @@ fn intermediate_steps_are_dim_and_tools_are_one_compact_line() {
     assert_eq!(words.style.fg, Some(MUTED));
     // S26: a tool is a compact pill, then how it went. No duration exists in the event, so none is shown.
     let text: Vec<String> = plain(&lines).iter().map(|l| l.trim().to_owned()).collect();
-    assert_eq!(text[1..], ["⚙ list_sessions  · OK", "⚙ read_file  · ERROR"], "tools hug the entry before them");
+    assert_eq!(text[1..], ["⚙ session_list  · OK", "⚙ read_file  · ERROR"], "tools hug the entry before them");
     let pill = lines[1].spans.iter().find(|s| s.content.contains('⚙')).unwrap();
-    assert_eq!((pill.content.as_ref(), pill.style.fg, pill.style.bg), (" ⚙ list_sessions ", Some(theme::CYAN), Some(CHIP_BG)));
+    assert_eq!((pill.content.as_ref(), pill.style.fg, pill.style.bg), (" ⚙ session_list ", Some(theme::CYAN), Some(CHIP_BG)));
     let outcome = |row: usize, word: &str| lines[row].spans.iter().find(|s| s.content == word).unwrap().style;
     assert_eq!(outcome(1, "OK").fg, Some(theme::EMERALD));
     assert_eq!(outcome(2, "ERROR").fg, Some(theme::RUBY));
@@ -264,9 +326,10 @@ fn inline_bold_and_code_lose_their_marks_and_a_lone_mark_is_left_alone() {
     let lines = answer("usa **negrita** y `codigo` aquí", 60);
     assert_eq!(plain(&lines)[0], " ✧ usa negrita y codigo aquí");
     let span = |needle: &str| lines[0].spans.iter().find(|s| s.content == needle).unwrap_or_else(|| panic!("{needle} in {:?}", lines[0])).style;
-    assert!(span("negrita").add_modifier.contains(Modifier::BOLD));
-    assert_eq!((span("codigo").fg, span("codigo").bg), (Some(CODE), Some(CHIP_BG)));
-    assert!(!span(" y ").add_modifier.contains(Modifier::BOLD));
+    // What the model stresses is bold gold; code is a cyan chip; the prose around them keeps the plain text colour.
+    assert!(span("negrita").add_modifier.contains(Modifier::BOLD) && span("negrita").fg == Some(STRONG));
+    assert_eq!((span("codigo").fg, span("codigo").bg), (Some(INLINE_CODE), Some(CHIP_BG)));
+    assert!(!span(" y ").add_modifier.contains(Modifier::BOLD) && span(" y ").fg == Some(TEXT));
     // A lone mark is text: it never restyles the rest of the answer.
     let lone = answer("2 ** 3 son 8 y un ` suelto", 60);
     assert_eq!(plain(&lone)[0], " ✧ 2 ** 3 son 8 y un ` suelto");
@@ -287,16 +350,79 @@ fn bold_that_wraps_stays_bold_on_the_next_row() {
 
 #[test]
 fn list_items_get_a_bullet_with_a_hanging_indent_and_headings_are_bold_lavender() {
-    let lines = answer("## Resumen\n- uno bastante largo para que envuelva en dos filas\n  - anidado\n* dos", 34);
+    let lines = answer("# Resumen **de hoy**\n- uno bastante largo para que envuelva en dos filas\n  - anidado\n* dos", 34);
     let text = plain(&lines);
-    assert_eq!(text[0], " ✧ Resumen");
-    let heading = lines[0].spans.last().unwrap().style;
-    assert!(heading.fg == Some(LAVENDER) && heading.add_modifier.contains(Modifier::BOLD));
+    assert_eq!(text[0], " ✧ Resumen de hoy", "the bold marks of a heading go, its words stay");
+    assert!(lines[0].spans.iter().skip(2).all(|s| s.style.fg == Some(LAVENDER) && s.style.add_modifier.contains(Modifier::BOLD)), "one colour for the whole heading: {:?}", lines[0]);
     assert!(text[1].starts_with("   • uno bastante"), "{text:?}");
     assert!(text[2].starts_with("     ") && !text[2].contains('•'), "the wrapped row hangs under the words: {text:?}");
     assert!(text.iter().any(|l| l.starts_with("     • anidado")), "a nested item is indented: {text:?}");
     assert_eq!(text.last().unwrap(), "   • dos");
     assert!(!text.iter().any(|l| l.contains('#') || l.contains("- ")), "{text:?}");
+}
+
+// ---------- colour in the answers ----------
+
+#[test]
+fn headings_wear_one_colour_per_level() {
+    let lines = answer("# Uno\n## Dos\n### Tres\n#### Cuatro", 40);
+    assert_eq!(plain(&lines), [" ✧ Uno", "   Dos", "   Tres", "   Cuatro"]);
+    let style = |row: usize| lines[row].spans.last().unwrap().style;
+    assert_eq!([0, 1, 2, 3].map(|row| style(row).fg), [Some(LAVENDER), Some(theme::CYAN), Some(theme::EMERALD), Some(theme::EMERALD)]);
+    assert!((0..4).all(|row| style(row).add_modifier.contains(Modifier::BOLD)));
+}
+
+#[test]
+fn bullets_change_colour_with_their_depth() {
+    let lines = answer("- a\n  - b\n    - c\n      - d", 40);
+    let bullet = |row: usize| lines[row].spans.iter().find(|s| s.content.contains('•')).unwrap().style.fg;
+    assert_eq!([0, 1, 2, 3].map(bullet), [Some(LAVENDER), Some(theme::CYAN), Some(theme::EMERALD), Some(theme::EMERALD)]);
+}
+
+#[test]
+fn a_numbered_item_keeps_its_number_in_cyan_and_hangs_under_its_words() {
+    let lines = answer("1. uno bastante largo para que envuelva en dos filas\n2. dos\n10) diez", 34);
+    let text = plain(&lines);
+    assert!(text[0].starts_with(" ✧ 1. uno bastante"), "{text:?}");
+    assert!(text[1].starts_with("      ") && !text[1].starts_with("       "), "the wrapped row hangs under the words: {text:?}");
+    assert_eq!(text[text.len() - 2..], ["   2. dos", "   10) diez"]);
+    let number = lines[0].spans.iter().find(|s| s.content == "1. ").expect("the number is its own span").style;
+    assert!(number.fg == Some(theme::CYAN) && number.add_modifier.contains(Modifier::BOLD));
+    // A year or a decimal that starts a sentence is prose, not a list.
+    assert_eq!(plain(&answer("2026 fue un buen año\n3.5 de media", 40)), [" ✧ 2026 fue un buen año", "   3.5 de media"]);
+}
+
+#[test]
+fn a_quote_sits_behind_a_bar_in_italics_and_a_rule_is_a_faint_line() {
+    let lines = answer("> una cita\n---\nfin", 30);
+    let text = plain(&lines);
+    assert_eq!(text[0], " ✧ ▎ una cita");
+    let quoted = lines[0].spans.iter().find(|s| s.content == "una cita").unwrap().style;
+    assert!(quoted.add_modifier.contains(Modifier::ITALIC) && quoted.fg == Some(theme::NEUTRAL));
+    assert_eq!(text[1], format!("   {}", "─".repeat(26)), "the rule spans the reading width");
+    assert_eq!(lines[1].spans.last().unwrap().style.fg, Some(theme::FAINT));
+    assert_eq!(text[2], "   fin");
+    assert!(!text.iter().any(|l| l.contains('>') || l.contains("---")), "{text:?}");
+}
+
+#[test]
+fn code_in_a_named_language_gets_keywords_strings_numbers_and_comments_in_colour() {
+    let source = "let x = \"hola\"; // nota 7";
+    let lines = answer(&format!("antes\n```rust\n{source}\nlet n = 42;\nlet url = \"https://a.b//c\";\n```"), 60);
+    let fg = |row: usize, needle: &str| lines[row].spans.iter().find(|s| s.content == needle).unwrap_or_else(|| panic!("{needle} in {:?}", lines[row])).style.fg;
+    assert_eq!(plain(&lines)[2].trim_end(), format!("   ▎ {source}"), "colour never changes the text");
+    assert_eq!(fg(2, "let"), Some(LAVENDER));
+    assert_eq!(fg(2, "// nota 7"), Some(MUTED), "the comment runs to the end of the line");
+    assert!(fg(2, "\"hola\"").is_some_and(|c| c != CODE && c != MUTED), "a string has its own colour");
+    assert!(fg(3, "42").is_some_and(|c| c != CODE && c != fg(2, "\"hola\"").unwrap()), "a number has its own colour");
+    assert_eq!(fg(4, "\"https://a.b//c\""), fg(2, "\"hola\""), "a `//` inside a string is not a comment");
+    for row in 2..5 {
+        assert!(lines[row].spans.iter().skip(2).all(|s| s.style.bg == Some(CODE_BG)), "every colour stays inside the slot: {:?}", lines[row]);
+        assert_eq!(lines[row].width(), 59);
+    }
+    // Without a language the block may be plain output: its words are never painted as keywords.
+    let output = answer("antes\n```\nif x in y for 3\n```", 60);
+    assert!(output[1].spans.iter().all(|s| s.style.fg != Some(LAVENDER)), "{:?}", output[1]);
 }
 
 #[test]
@@ -333,4 +459,96 @@ fn a_long_word_wraps_inside_the_width() {
     let log = Log::from_history(&[turn("aether", &"x".repeat(100))]);
     let text = plain(&rows(&log, 20, 20));
     assert!(text.iter().all(|l| Line::from(l.as_str()).width() <= 20) && text.len() >= 5, "{text:?}");
+}
+
+// ---------- the same look on another panel's background (detail windows, S5) ----------
+
+#[test]
+fn the_markdown_look_is_drawn_flush_on_another_ground_and_only_code_keeps_its_own_colour() {
+    let ground = theme::CANVAS;
+    let lines = markdown("# Título\n- **uno** con `código`\n\n```rust\nlet x = 1;\n```\n> cita", 30, Paper::flush(ground));
+    let text = plain(&lines);
+    assert_eq!(text[0], "Título", "no margin and no indent: {text:?}");
+    assert_eq!(text[1], "• uno con código");
+    assert_eq!(text[2], "", "a blank line stays a blank row");
+    assert_eq!((text[3].trim_end(), text[4].trim_end()), ("▎ rust", "▎ let x = 1;"), "the slot starts at the first column");
+    assert_eq!(text[5], "▎ cita");
+    assert!(lines[3].width() == 30 && lines[4].width() == 30, "the slot spans the width it was given: {text:?}");
+    assert!(lines.iter().all(|l| l.width() <= 30), "{text:?}");
+    let spans = || lines.iter().flat_map(|l| l.spans.iter());
+    assert!(spans().all(|s| [Some(ground), Some(CODE_BG), Some(CHIP_BG)].contains(&s.style.bg)), "ground, slot or chip, nothing else");
+    assert!(spans().any(|s| s.content == "código" && s.style.bg == Some(CHIP_BG)) && spans().any(|s| s.style.bg == Some(CODE_BG)));
+    // The colours are the chat's: the heading of level one, the bold and the bullet.
+    assert!(lines[0].spans.iter().all(|s| s.style.fg == Some(LAVENDER) && s.style.add_modifier.contains(Modifier::BOLD)));
+    assert!(spans().any(|s| s.content == "uno" && s.style.fg == Some(STRONG)));
+}
+
+#[test]
+fn say_delta_streams_into_one_draft_and_finalizes_on_say() {
+    let mut log = Log::default();
+    assert!(log.apply(&AetherEvent::SayDelta { text: "Ho".into() }));
+    assert!(log.apply(&AetherEvent::SayDelta { text: "la".into() }));
+    let entries: Vec<_> = log.entries().collect();
+    assert_eq!(entries, [&Entry::Aether { text: "Hola".into(), is_final: false }]);
+
+    assert!(log.apply(&AetherEvent::Say { text: "Hola!".into(), is_final: true }));
+    let entries: Vec<_> = log.entries().collect();
+    assert_eq!(entries, [&Entry::Aether { text: "Hola!".into(), is_final: true }]);
+
+    assert!(log.apply(&AetherEvent::SayDelta { text: "parcial".into() }));
+    assert!(log.apply(&AetherEvent::State { state: "parado" }));
+    assert_eq!(log.entries().count(), 1, "cancelled draft is dropped on parado");
+}
+
+
+// Grounded final synthesis: terminal styling never becomes conversation data.
+pub(super) const PROSE_ACCENTS: [Color; 3] = [Color::Rgb(194, 177, 236), Color::Rgb(153, 203, 219), Color::Rgb(225, 189, 163)];
+fn accent_count(lines: &[Line]) -> usize {
+    lines.iter().flat_map(|l| &l.spans).filter(|s| s.style.fg.is_some_and(|c| PROSE_ACCENTS.contains(&c))).map(|s| s.content.chars().count()).sum()
+}
+
+#[test]
+fn long_final_prose_has_sparse_stable_letter_accents_without_changing_text() {
+    let text = format!("{}\n\n### Fuentes consultadas (este turno)\n- Engram: memory_observation / observation_481\n- Radar: session_scope", "El contexto permite explicar avances concretos mientras conserva evidencia verificable para responder con claridad. ".repeat(14));
+    for width in [100, 42] {
+        let styled = answer(&text, width);
+        assert!((1..=4).contains(&accent_count(&styled)), "a few letters, not whole words: {}", accent_count(&styled));
+        assert_eq!(styled, answer(&text, width), "redrawing does not sparkle randomly");
+        let original = markdown(&text, width - 2, Paper::CHAT);
+        let mut unmarked = styled.clone();
+        unmarked[0].spans[1] = Span::styled("  ", base());
+        assert_eq!(plain(&unmarked), plain(&original));
+        assert!(styled.iter().all(|l| l.width() <= width));
+        let footer = styled.iter().position(|l| plain(&[l.clone()])[0].contains("Fuentes consultadas")).unwrap();
+        assert_eq!(accent_count(&styled[footer..]), 0, "source identifiers stay literal");
+    }
+}
+
+#[test]
+fn decorative_accents_leave_shared_markdown_code_urls_unicode_and_approvals_alone() {
+    let sensitive = "Cafe\u{301} \u{1f469}\u{200d}\u{1f4bb} \u{754c} https://example.com/context/identifier observation_481 `literal`";
+    let text = format!("{}\n```text\n{}\n```", sensitive.repeat(8), sensitive);
+    assert_eq!(accent_count(&answer(&text, 44)), 0);
+    let prose = "contexto evidencia resultado concreto permite explicar claramente ".repeat(40);
+    assert_eq!(accent_count(&markdown(&prose, 80, Paper::flush(USER_BG))), 0, "detail views are not decorated");
+    assert_eq!(accent_count(&answer(&format!("Para esto necesito tu OK: {prose}"), 80)), 0);
+    assert_eq!(accent_count(&answer("Una respuesta breve.", 80)), 0);
+}
+
+#[test]
+fn completed_answer_after_tool_activity_has_a_clear_synthesis_boundary() {
+    let mut log = Log::default();
+    log.apply(&say("Voy a contrastar el contexto disponible.", false));
+    log.apply(&AetherEvent::Tool { tool: "memory_search".into(), ok: true, summary: String::new() });
+    log.apply(&AetherEvent::Tool { tool: "memory_observation".into(), ok: true, summary: String::new() });
+    log.apply(&say("## Resultado\n- Memoria contrastada.\n\n### Fuentes consultadas (este turno)\n- Engram: observation_481", true));
+    for width in [100, 42] {
+        let lines = rows(&log, width, 60);
+        let text = plain(&lines).join("\n");
+        assert!(text.contains("Respuesta"), "{text}");
+        assert!(text.contains("memory_search") && text.contains("memory_observation") && text.contains("Fuentes consultadas"));
+        let label = lines.iter().flat_map(|l| &l.spans).find(|s| s.content.contains("Respuesta")).unwrap();
+        assert!(label.style.add_modifier.contains(Modifier::BOLD));
+        assert!(lines.iter().all(|l| l.width() <= width));
+    }
 }

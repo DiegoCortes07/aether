@@ -2,7 +2,7 @@
 
 The first sections are the shared groundwork (T5a/T5b engine, T6 observation extraction and ownership, the observer
 service and its protocol). The later ones describe the standalone `aether-tui` client built on it (T7–T8): a
-**read-only observer client** with a HUD, radar, detail (with the agent's last message), an AETHER chat panel (T16c) and a read-only provider modal. Its chat is wired through `tui/chat`
+**read-only observer client** with a HUD, radar, detail (with the agent's last message), an AETHER chat panel (T16c) and a provider modal. Its chat is wired through `tui/chat`
 (T9b, T16c) and changes no setting, login or key (T10). See "What the TUI shows today" at the end.
 
 ## Preparatory observation seam
@@ -437,6 +437,64 @@ tests exercise shared settings/history, live quota/feed handles, callback delive
 and independent optional terminal wiring without credentials or tool execution.
 This does not deliver persistent observation, authenticated IPC, a daemon or a TUI.
 
+## `/model` and the provider · model on the header (T3, T9; S10, S11, S17)
+
+**The picker (T9, S17).** `/model` with no argument (like `m` and a bare `/provider`) opens a two-step picker, see "Provider modal" below: step 1 lists the providers, Enter on one closes it and opens step 2 with EVERY model of that provider, and Enter on a model saves provider and model together. The text forms below keep working.
+
+**Command.** `/model <name>` sets the model of the ACTIVE provider: the engine the AETHER panel would use now, which for `auto`
+is what it resolves to (ready DeepSeek, else AGY), and the note says so (`Modelo de agy (auto): … (desde el próximo turno)`).
+`/model` alone opens the picker (before T9 it only showed the current model; `Panel::run_command("model")` still answers that note when called directly, but the loop never sends a bare `/model` there). `/model default` (or `/model -`) forgets the saved model of the active provider, so its own default (for AGY, `AGENT_RADAR_ASSISTANT_MODEL` or the built-in one) applies again: one audited write, and nothing is written when nothing was saved. A name that is not one of that provider's models
+(or more than one word) writes nothing: the note lists the valid names and `Uso: /model <nombre>`; the typed text is never echoed
+and a refused change is never shown as applied. Without a chat the note is «Sin chat no hay modelo que cambiar.».
+
+**Claude and OpenAI (T4).** Both engines are enabled, so their models are chosen like any other: the note is
+`Modelo de claude: opus (desde el próximo turno)` and the next turn's snapshot passes it to the CLI (`--model opus`; for `openai`
+the model `default` passes no `-m`). A client that did not wire the engine in answers a turn with «Proveedor no disponible en este
+cliente.» and the model is still stored. (Tested: `a_model_of_claude_is_saved_like_any_other_and_the_note_says_when_it_applies`,
+`an_unwired_provider_may_store_a_model_preference_and_still_never_runs`, `a_sticky_cli_engine_stays_first_and_the_saved_model_reaches_it_from_the_next_turn`.)
+
+**`/effort` (T4; S2, S3).** The reasoning effort of the ACTIVE provider's model (what `auto` resolves to), kept next to the model in the engine row (audited, from the next turn, like `/model`). Alone it opens the effort modal (T6; S6, below); with a level it never opens one. The answers are fixed Spanish lines and what was typed is never echoed:
+
+| Typed | Answer (example) | Writes |
+| --- | --- | --- |
+| `/effort` (alone; also picked from the `/` popup) | opens the effort modal (below), nothing is written until Enter. A model with no levels (the AGY Orchestrator) or no chat opens no modal: the chat says `Esfuerzo de agy · Orchestrator (Argon): este modelo no tiene niveles de esfuerzo.` (the note the panel also gives when asked directly, `Panel::run_command("effort")`: `Esfuerzo de claude · Claude Sonnet 5.5: low, medium, high (predeterminado) (actual), xhigh, max · uso: /effort <nivel> (o /effort default)`) | nothing |
+| `/effort xhigh` (any case, the table's spelling is stored) | `Esfuerzo de claude: xhigh (desde el próximo turno)`; for AGY the effort is part of the model id, so it also names it: `Esfuerzo de agy: high · modelo: gemini-4-hydrogen-high (desde el próximo turno)` | one audit row (AGY: the model) |
+| `/effort default` | `Esfuerzo de claude: high (predeterminado, desde el próximo turno)`; AGY answers `Antigravity lleva el esfuerzo en el modelo: elige otro nivel con /effort` | one audit row (AGY: nothing) |
+| an unknown level, one the model lacks (`xhigh` on Opus 4.6), more than one word | `Esfuerzo desconocido para <modelo>; válidos: low, medium, high, xhigh, max, default. Uso: …` | nothing |
+
+Without a chat the note is the one of `/model`: «Sin chat no hay modelo que cambiar.».
+
+**The effort modal (T6; S2, S6).** A bare `/effort` (typed, after `:`, or picked from the `/` popup) opens a floating modal in the style of the `/model` picker's model step (`tui/provider.rs`: the same frame, halo, shadow, cursor row, scrolling window and `▲ N más · ▼ N más` indicator, the same keys and mouse). It is a third mode of that picker, not a copy: its title is `Esfuerzo · <engine> · <model display name>` (for `auto`, the engine that answers), its rows are the levels of the ACTIVE engine's model in table order (`models::efforts_for`), `(predeterminado)` on the table default (not for AGY, whose level is the end of its id) and `(actual)` on the one in use (`engine_effort`); for every engine but AGY a last row `default` (`vuelve al predeterminado del modelo`) forgets the saved level. The cursor starts on the effort in use, else on the default, else on the first row. `j`/`k`/Up/Down, a click and the wheel move it (clamped); Enter applies the row through EXACTLY the typed path (`Panel::apply_effort` runs `/effort <level>` or `/effort default`: same stored value, audit row, answer in the chat and refusals), then closes the modal and the answer is in the chat; Esc (or `q`, or a click outside) closes it saving nothing, and, unlike the model step, there is no step to go back to. The bottom border says `Enter guarda · Esc cierra` (plus the hidden-rows counts) and the input row's legend says `Esc cerrar`. Tests: `tui/tests.rs` (`bare_effort_*`, `enter_on_*`, `esc_closes_the_effort_picker_*`, `up_down_j_k_*`, `the_effort_picker_in_a_short_terminal_*`), `tui/provider/tests.rs` and `tui/chat/panel/tests.rs` (`the_panel_*effort*`).
+
+After `/effort ` the `/` hint row lists the levels of the active model plus `default` (one row, like the model names after `/model `). The header shows the effort that applies: `✦ AETHER · claude · claude-sonnet-5-5 · high` (cut with «…» like the rest); nothing extra for a model without efforts and for AGY, whose id already ends in its level. DeepSeek's default is `none` (thinking off, what AETHER always sent). Tests: `effort_*` in `tui/chat/panel/tests.rs`, `commands/tests.rs`, `keys/tests.rs`, `tui/tests.rs`.
+
+**Where the models live.** One static table, `assistant/models.rs`: `models_for(engine)` (what the picker lists), default first, each with a display name, `verified` and a `source` with its date. Opening the picker spawns no CLI (S9); the table was refreshed from the real catalogues on 2026-11-13. To refresh it, run `agy models` and `codex debug models` (visibility `list` only; hidden entries are not offered), check `claude --help` for the full names and DeepSeek's pricing page, then edit the arrays and the tests in `assistant/models/tests.rs`:
+
+| Engine | Models (default first) | Provenance |
+| --- | --- | --- |
+| `deepseek` | `deepseek-flash` ✔, `deepseek-v4-pro` ✔ | flash: `assistant_deepseek::MODEL`, what every request has sent; v4-pro: https://api-docs.deepseek.com/quick_start/pricing, checked 2026-11-13 (DeepSeek-V4-Pro-0813, dearer than flash: peak per 1M tokens cache-hit $0.044, miss $1.32, output $3.96, against flash $0.006 / $0.30 / $1.20; off-peak is half). The desktop's `≤ $…` AETHER spend prices each call with its own model's peak rates |
+| `agy` | 18: `gemini-3.8-flash-low` (default), `-medium`, `-high`; `gemini-4-argon-low/medium/high`; `gemini-4-hydrogen-low/medium/high/xhigh`; `gemini-pro-orchestrator-g1-pro` («Orchestrator (Argon)»); `claude-opus-5-5-low/medium/high`; `claude-sonnet-5-5-low/medium/high`; `gpt-oss-120b-medium` ✔ | `agy models`, read 2026-11-13 (the default stays `assistant_agy::DEFAULT_MODEL`) |
+| `claude` | `claude-sonnet-5-5` (default), `claude-opus-5-5`, `claude-fable-5-2`, `claude-haiku-5-5`, then the previous generations (13 rows, refreshed 2026-11-14) ✔ | `claude --help` (2.1.323): `--model` takes an alias or a full name; the current family's full names, 2026-11-13. The old aliases `sonnet`, `opus`, `fable` are NOT listed in the picker but stay accepted: a stored row that holds one keeps loading and `/model sonnet` still works (T3 compatibility) |
+| `openai` | `default` (no `-m`: Codex picks), `gpt-6.1-sol` «GPT-6.1-Sol», `gpt-6-astra` «GPT-6-Astra», `gpt-6.1-terra` «GPT-6.1 Terra», `gpt-6-sol` «GPT-6-Sol», `gpt-6-luna` «GPT-6-Luna», `gpt-5.6-sol` «GPT-5.6-Sol», `gpt-5.6-terra` «GPT-5.6-Terra», `gpt-5.6-luna` «GPT-5.6-Luna» ✔ | `codex debug models` (Codex 0.167.0, visibility `list`), 2026-11-13. `o3` (unverified) was dropped; a stored `o3` is discarded by the per-entry validation, like any name that left the table |
+
+**Storage (item 1: additive field).** The existing `jarvis_settings` row `engine` gains an optional `models` object
+(`{"engine":"deepseek","fallback":true,"models":{"deepseek":"deepseek-v4-pro"}}`), omitted while empty, so an unchanged setup still
+writes exactly the old row. `EngineSettings` (engine, fallback) did not change: the models are read apart by
+`Memory::engine_models`, one entry at a time against the table — an entry that is not a valid model of its engine (garbage type,
+a name that left the table, `auto`) is dropped alone and the engine and the fallback are never reset by it; an old row without
+`models` loads as before. `Memory::set_engine_model` (and `clear_engine_model`, `set_engine_settings`) writes engine + fallback + models in one immediate transaction (a second process waits on the busy timeout) with one
+`engine_settings` audit row; choosing the model already saved writes nothing. `Memory::set_engine_and_model` (T9) saves the engine AND its model in one immediate transaction with one audit row (same row format and merge rules: fallback and the other engines' models kept; `auto` and a model that is not the engine's change nothing; unlike `set_engine_model` it writes even when the values are already saved, because choosing the provider is the change). `set_engine_settings` (the desktop's
+`aether_engine_set`, `/provider`) keeps the stored models.
+
+**When it applies.** From the next turn: `Assistant::engine_snapshot` reads the saved models once per turn and holds the providers
+already configured (`Provider::with_model`: DeepSeek sends it in the request, AGY passes `--model`), so a `/model` during a turn
+never mixes two models inside it. `ProviderReply.model` and the turn records carry the model actually used. For AGY the
+`AGENT_RADAR_ASSISTANT_MODEL` variable still sets the default; a model saved with `/model` wins over it.
+
+**On screen (S11).** The AETHER panel title is drawn `✦ AETHER · <engine> · <model>` (`auto→<effective> · <model>` for `auto`),
+cached on the Panel (`Panel::engine_label`, one `engine_info` read: one credential-store read) and refreshed where it can change: `/provider`, the picker, `/model`, `/key`, a finished turn and every 5 s (a change made by the desktop app), so a change shows in the same redraw as its note and a redraw itself reads no credential and no database. Without a chat the title stays plain `✦ AETHER`. `AETHER_TITLE` stays the constant every
+match arm uses; only `aether_block` adds the label, cut with «…» when the panel is narrow (the corner is kept). The HUD row is unchanged.
+
 ## Saved selection versus availability
 
 The shared `Assistant::set_engine(engine, fallback, now)` accepts exactly
@@ -445,31 +503,35 @@ The shared `Assistant::set_engine(engine, fallback, now)` accepts exactly
 `Motor desconocido` without changing settings, selection or audit entries.
 Persistence failures do not report an applied selection.
 
-Claude and OpenAI can be saved, but neither can execute. They report
-`unsupported`: `Proveedor deshabilitado: aislamiento no verificado.` No CLI
-is probed, no login is launched, and no binary/authentication status is guessed.
-Functional Claude and Codex CLI providers remain deferred until pre-execution
-isolation is proven; there is no substitute API integration.
+Claude and OpenAI are enabled (T4): `ClaudeProvider` (Claude Code CLI) and `OpenAiProvider` (Codex CLI) answer with the user's own
+session under an answer-only contract, and a turn that shows any tool use is discarded. The exact invocations, the flag-by-flag
+sources and the residual risk of each are in [aether-providers.md](aether-providers.md). The desktop and the terminal wire both through
+`observer::backend::Backend::new` (`Assistant::set_claude` / `set_openai`); unit tests never wire them, so a test cannot find a real
+CLI, and an unwired choice answers «Proveedor no disponible en este cliente.» No login is ever launched; there is no substitute API integration.
 
 `Assistant::engine_capabilities()` is an additive passive interface, separate
 from the unchanged serialized `EngineInfo` fields. `supported` describes the
-implemented adapter; `ready: null` means unknown, not ready. AGY is not probed
-because its existing readiness check can prepare files. It reports
-`Disponibilidad no comprobada.` DeepSeek uses its existing readiness check and
-reports `Sin clave.` when unavailable. Auto reports known readiness only when
-DeepSeek is ready; otherwise AGY availability remains unchecked.
+implemented adapter; `ready: null` means unknown, not ready. The method fills
+`auto`, `claude`, `openai` and `agy` from `assistant::availability` (see the
+provider modal section): AGY is ready when its CLI is found (its `readiness()`
+is never called because it prepares files) and `Some(false)` + «CLI no
+encontrada.» otherwise; `auto` follows ready DeepSeek, else AGY. `claude` and
+`openai` are `supported: true` and carry the same passive state: ready, «CLI no encontrada.» or «Sin sesión.» (the T2 reasons, no
+isolation sentence any more). DeepSeek uses its existing
+readiness check and reports `Sin clave.` when unavailable. The free function
+`capabilities(None|Some)` keeps the unprobed table for clients without a host.
 
 ## Routing compatibility
 
 - Auto still selects ready DeepSeek, otherwise AGY. It never selects Claude/OpenAI.
 - Explicit DeepSeek/AGY preserve their existing one-step fallback to each other,
   provider input budgets and cancellation/oversize no-hop behavior.
-- A disabled explicit choice with fallback off returns its fixed error without
-  dispatching AGY. With fallback on, it permits only one attempt at the legacy
+- An explicit `claude`/`openai` choice with fallback off returns its own error (a tool-use discard included) without
+  dispatching anything else. With fallback on, a failure permits only one attempt at the legacy
   auto target: ready DeepSeek, otherwise AGY. That attempt cannot recursively
-  fall back. `EngineUse.fell_back_from` identifies the disabled choice and
-  `reason` carries the fixed isolation message, including when the target fails.
-- Cancellation or an oversized prompt does not cause a disabled choice to hop.
+  fall back. `EngineUse.fell_back_from` identifies the CLI engine and
+  `reason` carries its fixed sentence, including when the target fails. (Tested: `a_failing_cli_engine_hops_once_to_the_legacy_target_and_a_tool_use_discard_is_a_failure_like_any_other`, `a_wired_cli_engine_answers_when_chosen_and_never_when_auto_decides`.)
+- Cancellation or an oversized prompt does not cause a CLI engine to hop.
 - Saving a choice updates the next-turn selection; an existing sticky provider
   remains first for the current turn. `EngineInfo.effective` is routing selection,
   not proof that the provider is available or currently running.
@@ -531,7 +593,8 @@ struct. It starts no pipe, thread or server and never mutates a store. Requests
 
 - `status` returns `epoch` and `highwater` (the event store's `highwater` cursor from
   `read_page`) and `capture_enabled` (supplied by the host; the stores do not hold it).
-  No last-event time is reported because the store does not track one.
+  No last-event time is reported because the store does not track one. It also carries, when the observer runs a feed
+  worker, the optional `feed` (T6a / S4): the last feed coverage, see "Feed coverage in the TUI" below.
 - `events_after` returns the store's `EventPage` unchanged. Events are exactly as
   retained, so text is absent when capture was off; the dispatcher never adds or
   reconstructs it. Continue from `next`, never `highwater`; gaps are reported as the
@@ -969,6 +1032,30 @@ inside the existing usage merge round (every 10 s, only after the usage query wa
 the stop bound is unchanged; the latest value sits in a poison-safe slot. Every slot in this surface is read and written
 with `unwrap_or_else(PoisonError::into_inner)`.
 
+### Feed coverage in the TUI (T6a; S4, decision 3 "enviarla por el canal del observador")
+
+The feed worker lives only in the observer process (`capture::start_with_feed`, when Memory opened), so the terminal
+could not see its coverage (`Inputs.feed` was `None`). The coverage now rides the same channel as everything else:
+
+- **Wire.** `Response::Status` gained optional `feed: [{source, session, actor?, status}]` (serde default, skipped
+  when `None`; `Response` does not deny unknown fields, so an older client ignores it, and a frame without it decodes as
+  absent). `source` is `claude|codex|pi|opencode|agy`, `status` is `complete|partial|limited|stalled|unavailable`; the
+  failure text of an `unavailable` stream never crosses the wire. `None` = the observer has no feed worker or predates
+  the field; `Some([])` = the worker has not finished a pass.
+- **Bounds.** At most 256 streams (`feed_wire::MAX_STREAMS`, applied by the observer and again by the client), session
+  and actor ids stripped of control characters and cut at 128 characters, unknown sources/statuses skipped. A `Status`
+  that still exceeded `RESPONSE_BUDGET_BYTES` would be sent without `feed` (the bound makes that unreachable).
+- **Locks.** The host hands `dispatch_with` the `CoverageSnapshot` handle (`HostFacts.feed`); the lock is held only to
+  copy the vector, before the frame is serialized or written. The client decodes first and then replaces its own
+  snapshot under a brief lock (`UsageMirror::start_with_feed`, `FeedSink`); no lock is held across IPC.
+- **Cadence.** None added: it is read in the usage merge round's existing `Status` query (every 10 s). A reply without
+  `feed` leaves the last received coverage untouched.
+- **Client.** `tui::observer::Session::chat_feed()` is the snapshot the chat passes to `Backend` as `Inputs.feed`
+  (`assistant::open_with_feed`), so `digestCoverage` and `agent_status` coverage in `aether-tui` is built by the very same
+  `aether/coverage.rs` as in the desktop. Empty or never received reads `status: null`, `observedStreams: 0` («sin datos»),
+  never zero failures. The terminal starts no feed worker and writes no feed cursor. Digest rows were already readable
+  through the shared database; only live coverage was missing.
+
 **Pi live frames have no client-mode source (D7).** `pi-live-event` frames are produced only by the process that owns the
 collector, and the protocol has no frame for them, so a client-mode desktop shows completed events only. This is an
 accepted gap, not a bug; T6c4e5b states it in the live panel.
@@ -1200,10 +1287,14 @@ navigation and in the modal, and for characters, Backspace, Delete, Left and Rig
 | navigation | `i` | `FocusInput` |
 | navigation | `:` | `FocusInput` in command mode, input empty |
 | navigation | `m` | `OpenProviderModal` (modal state set; the modal itself is T10) |
+| navigation | `1` `2` `3` `4`, `0` | `Window(Open(..))`: the Subagentes, Actividad, Archivos and Mensaje windows of the detail panel, and its «Sesión» sheet (detail windows, S4) |
+| navigation, a detail window open | Esc | `Window(Back)`: one level back (sheet, list, overview) and nothing else: the chat is not told, so a running turn keeps running |
+| navigation, a detail window open | `j` / Down, `k` / Up, PageDown / PageUp, Enter | `Window(Step(..))`, `Window(Page(..))`, `Window(Enter)`: they act on the window, not on the radar or the chat |
 | input | any printable char (`q j k m :`, `ñ`, `é`, Shift+letter → uppercase) | typed, `Redraw` |
 | input | Backspace, Delete, Left, Right, Home, End | edit / move cursor, `Redraw` |
 | input | Enter | `Submit(text)`, or `Command(text)` in command mode (text without `:`) |
-| input | Esc | `LeaveInput` |
+| input | Esc | `LeaveInput` (with the command preview shown: it hides the preview first, `Redraw`; a second Esc leaves) |
+| input, preview shown | Up / Down, Tab | choose the previous / next suggestion (clamped); Tab completes the chosen command into the input. Enter does the same while the word is not a command yet (T1, S7), and runs the line otherwise. `Redraw`; any other key keeps its meaning (T21b, S28) |
 | modal | `j` / Down, `k` / Up | `ModalMove(Down)` / `ModalMove(Up)` |
 | modal | Enter | `ModalChoose` (modal stays open until its owner calls `close_modal`, T10) |
 | modal | Esc or `q` | `ModalClose` (`q` closes the modal, it does not quit) |
@@ -1273,7 +1364,7 @@ mirrors' own: one poll or query in flight (≤ 3 × 500 ms) plus one 50 ms slice
 
 **HUD line.** The observer status word, with the fixed words of the desktop badge
 (`observerBadge`, `ui/app.js:2597-2655`), ported over the serialized `ObserverView`; after a failed launch
-` · Motivo: <reason>` is appended. Since T19a it is drawn inside the telemetry bar, beside a status pill (see
+` · Motivo: <reason>` is appended. Since T19a it is drawn inside the telemetry bar, as a status chip and, when it says more than the chip, beside it (see
 «Celestial Obsidian look»); as plain text it is still `AETHER — <word>` (`HudModel::line`). Panels still say «sin
 lectura» (data rendering is T8b/T8c). The loop wakes every 250 ms and redraws only if the HUD text changed.
 
@@ -1396,13 +1487,18 @@ detail always follows the selection. Only `Move`/`Select` act, and the key machi
 focus alone (`j`/`k`/Enter typed in the input are text); the loop also checks `focus == Navigation` and no modal before
 applying them. Tests drive the real key machine through the loop and the selection.
 
-**Detail.** agente, proyecto, modelo (+ esfuerzo; «sin lectura» when not reported), inicio, última actividad (+ age), estado,
-terminada sí/no, herramientas abiertas (count and up to 3 names), observación, motivo (`radar::detail`, text unchanged).
-Below the facts (S22, T16b) comes the agent's **last message**, replacing the old Hilo panel:
+**Detail.** The facts of a session are still `radar::detail`'s, text unchanged: agente, proyecto, modelo (+ esfuerzo; «sin
+lectura» when not reported), inicio, última actividad (+ age), estado, terminada sí/no, herramientas abiertas (count and up to
+3 names), observación, motivo. They are no longer listed one under another: the panel of a selected session is a header and
+four windows, and the facts sit in the «Sesión» sheet behind the header (see «Detail windows» below). The agent's **last
+message** (S22, T16b), which replaced the old Hilo panel, is its Mensaje window:
 
 ```
-── último mensaje · hace 3 min ──        separator, in the agent's brand colour (theme::identity_of)
-Listo: las pruebas pasan.                 the message wrapped to the panel width, plain text
+╭ 4  Mensaje ──────────╮
+│ hace 3 min           │     its age, muted
+│ Listo: las pruebas   │     the end of the message, wrapped to the window, with the Markdown look of the chat
+│ pasan.               │
+╰──────────────────────╯
 ```
 
 * *Which message (`tui/last.rs`).* The newest `Kind::Message` with non-empty `text` of the **selected row**, scanning the
@@ -1410,23 +1506,25 @@ Listo: las pruebas pasan.                 the message wrapped to the panel width
   id (`assistant::session_rows`, `assistant.rs:632`). Claude sub-agents share their parent's session id and carry
   `actor`/`actor_id`; they have no row, so the root row keeps only events with no actor and never shows what its
   sub-agents said. Gentle Shell and Antigravity children have their own session id and row (`hasChildSessions`,
-  `ui/app.js:282`): their row matches by that id alone, and the parent never sees the child's messages. The separator names
-  the actor when the message has one (`── último mensaje · subagent · hace 3 min ──`).
+  `ui/app.js:282`): their row matches by that id alone, and the parent never sees the child's messages. The age row names
+  the actor when the message has one (`subagent · hace 3 min`).
 * *Cost.* No file read, no observer request, no model call: it uses the events the board already holds, only for the
   selected row and only inside `Board::rebuild` (which runs when the mirror, the selection or the 10 s age bucket changed).
   A new message is a change of text, so it redraws; a quiet mirror redraws nothing.
 * *Age.* The radar's words (`<1 min`, `N min`, `H h MM min`), from the message's own timestamp.
 * *Fit.* The message is wrapped by display cells (spaces break, longer words split, newlines and blank lines kept). When it
-  does not fit, its **last** lines show (the end of what was said). The facts give way (their tail is cut) so that the
-  separator and up to 3 message rows stay visible in a short panel.
+  does not fit its window, its **last** rows show (the end of what was said); a panel too small for the windows keeps one
+  row for it, the age and the end of its last line. The open Mensaje window holds all of it and scrolls.
 * *Sanitizing (`last::sanitize`).* Before anything else sees the text: ANSI escape sequences are dropped (CSI `ESC [ …`,
   string sequences `ESC ] …` ended by BEL or `ESC \`, other `ESC` pairs), then every control character except newline
   (a tab becomes a space; CR and C1 controls are dropped), then at most 4000 characters are kept, **the end** (the newest
   words), and surrounding whitespace is trimmed.
 * *Empty states.* No message: `sin mensajes del agente todavía`. A message whose text is absent because capture is off:
   `el texto no se capturó`. Both are dim. A project header selected keeps the project summary and shows no message.
-* *Text rule.* This is the only place the terminal draws `text`; prompts' text is still never shown, and every other line
-  carries `detail` (never prompt text: `model.rs`).
+* *Text rule.* The detail panel is the only place the terminal draws `text`, and it draws two things: this message, and
+  the task of a sub-agent in the Subagentes window (the brief its parent gave it, which for a child session is its first
+  prompt; redacted and capped by the engine, see «Detail windows»). What the user typed to a session of their own is still
+  never shown, and every other line carries `detail` (never prompt text: `model.rs`).
 
 The radar keeps its S13 classification, text and cards unchanged; `tui/thread.rs` (the S4 thread) was removed with the panel
 and with it the Enter pin on `Selection`.
@@ -1440,25 +1538,68 @@ when the token differs from the one the board holds; the token is read before th
 never skips one. The board rebuilds when the token or coverage moved, a selection key was applied, or the 10 s age bucket
 turned (ages are shown by the minute, so at most 10 s stale), and the loop redraws only if the resulting text changed.
 
-## Read-only provider modal (T8d; S10)
+## Provider modal (T8d, T21a, T9; S10, S17, S28)
 
-`m` (navigation focus), `/provider` + Enter or the alias `:provider` + Enter (exactly that word; `/provider openai`, `/model …` and the rest wait for
-T10) opens a centred, bordered list inside the body area. One line per engine, in the order of
+`m` (navigation focus), `/model` + Enter, `/provider` + Enter or the aliases `:model` / `:provider` + Enter (exactly those words; `/provider openai`, `/model <name>` and the rest are
+answered by the chat panel's note) open the same two-step picker, a centred, bordered list inside the body area.
+
+**Step 1: the provider.** One line per engine, in the order of
 `assistant::engine::capabilities` (the fixed table `Assistant::engine_capabilities` also serves, now a `pub(crate)` function
 that the method calls with `Some(deepseek_ready)`; desktop JSON is unchanged and pinned by a test):
 `auto`, `claude`, `openai`, `deepseek`, `agy`.
 
-- Claude and OpenAI show the fixed «Proveedor deshabilitado: aislamiento no verificado.».
-- The terminal builds no providers, so DeepSeek's readiness is unchecked: `auto`, `deepseek` and `agy` read
-  «Disponibilidad no comprobada.». It never says «Sin clave.» because it never looked for a key.
-- The terminal opens no Memory (that could create or migrate the database or race the observer), so the saved selection is
-  unknown: the modal says «Selección actual: no disponible en la terminal» and never prints «(actual)».
-- `j`/`k`/arrows move the cursor (clamped); Enter only shows «Cambiar llega con /provider (T10)» on the bottom border;
-  Esc or `q` closes it; Ctrl+C still quits. Reopening starts at the first row without the footer.
+**With a chat (T21a).** Each time the modal opens, and after each applied change, the picker is rebuilt from `Panel::provider_state`
+(`engine_capabilities()` plus `engine_settings().engine`). It is a local read only: DeepSeek's readiness is one credential-store read
+(no network, no CLI spawn), AGY's `readiness()` is never called and nothing is written.
 
-It never changes a setting, calls a provider, reads a key or touches Memory: choosing a provider, `/model`, `/login` and
-`/key` are T10. It is drawn inside the area between the HUD and the input row, so it fits 80×24 and 40×12 (rows are
-clipped with «…», the selection copy wraps).
+- Availability is detected passively (T2; S8, S9) by `assistant::availability`: files are only stat-ed (`is_file`), never opened, and
+  nothing is spawned, written or logged in. Opening the modal creates no file (a test opens it over a temp profile and compares the tree).
+
+  | Row | Detected by | «Disponible» when | Otherwise |
+  |---|---|---|---|
+  | `deepseek` | the credential-store read the assistant already uses (no network) | a key is stored | «Sin clave.» |
+  | `agy` | the executable `agy` on `PATH` or in `%LOCALAPPDATA%\agy\bin` | it is found. No passive session check exists for AGY, so CLI presence is all that is known; a missing login only shows up in the turn | «CLI no encontrada.» |
+  | `auto` | what it resolves to: ready DeepSeek, else AGY | that engine is available | AGY's reason |
+  | `claude` | `claude` on `PATH`, `~/.local/bin` or `%APPDATA%\npm`; then `$CLAUDE_CONFIG_DIR` or `~/.claude` `.credentials.json` | never selectable (T4 enables it) | «Proveedor deshabilitado: aislamiento no verificado.» + «CLI no encontrada.» / «CLI encontrada, sin sesión.» / «CLI encontrada, con sesión.» |
+  | `openai` | `codex` on `PATH`, `%APPDATA%\npm` or `~/.local/bin`; then `$CODEX_HOME` or `~/.codex` `auth.json` | never selectable (T4 enables it) | the same sentences as `claude` |
+
+  The modal never shows «Sin sesión.» alone: claude and openai rows read «… CLI encontrada, sin sesión.» when the CLI is installed but
+  its credential/session file is missing («Sin sesión.» is the probe's internal reason; `agy` and DeepSeek have no session check).
+  Only executables a provider can run count as «CLI encontrada» (`availability::executables`): `agy.exe` on Windows (exactly what
+  the AGY provider spawns; an `agy.cmd` shim or extensionless file does not count), `claude.exe`/`claude.cmd`, `codex.cmd`/`codex.exe`;
+  elsewhere the bare name. The AGY readiness check that writes `.agents/agents/radar-summarizer.md` is never called by the modal, and
+  Enter probes once per row refresh, not twice.
+
+  Advisory (false «sin sesión»): the probe only sees files. Claude on macOS keeps its login in the keychain, and Codex can be
+  configured to keep its login in the OS keyring instead of `auth.json`; both read «sin sesión» although a session exists. The
+  keychain/keyring are not queried.
+- A disabled row is longer than the others: the modal widens from 64 up to 92 columns when the terminal leaves room for the shadow, else the row is clipped with «…».
+- The saved engine row carries «(actual)».
+- Enter applies the row under the cursor through `Panel::set_provider` (the audited `set_engine` path of T10: one `engine_settings`
+  audit row per change). The rows are rebuilt in the same redraw, so «(actual)» moves, and the panel's note («Proveedor: … · responde: …»,
+  or the fixed refusal of an unknown name) is also written inside the modal under the rows. The modal stays open (Esc or `q` closes it);
+  the bottom border shows «Enter elige · /provider <deepseek|auto|agy|claude|openai>». Enter on `claude` or `openai` saves it like the others (T4). A refused or failed change writes nothing and is never shown as applied.
+  *(T9: this one-step apply now only happens for `auto`; see below.)*
+- Enter on `auto` saves it at once (`Panel::set_provider`, one audited row) and closes the picker: it has no models of its own. Enter on any other provider saves NOTHING: it closes step 1 and opens step 2.
+- Unavailable providers can still be chosen (their turn fails with its fixed reason); step 1 shows the reason in the row.
+
+**Step 2: the model (T9, S17).** A second picker titled with the provider's name (`claude`, `agy`, …) lists every model of that provider from the static table, one row each: `<display name> · <id>`, «(predeterminado)» on the table's default, «(actual)» on the provider's saved model (`Panel::saved_model`: the stored one, or, for the saved provider with nothing stored, the model it answers with). The cursor starts on the saved model, else on the default (a stored alias such as `opus`, which is not listed, is mapped to its full name, `claude-opus-5-5`, for display only: the cursor starts there, it carries «(actual)» and the header shows the full name; opening the picker never rewrites the stored row — `models::canonical`). The list scrolls when it is taller than the modal (AGY has 18 models): the window moves only when the cursor leaves it, so the cursor row is always drawn; rows are cut with «…» on narrow terminals and the modal never overflows. The bottom border reads «Enter guarda · Esc vuelve».
+
+- Enter saves provider + model with ONE audited write (`Panel::set_provider_model` → `Assistant::set_engine_and_model` → `Memory::set_engine_and_model`: one immediate transaction, one `engine_settings` audit row), reads both back, closes the picker, and the AETHER header (`✦ AETHER · <provider> · <model>`) and the note (`Proveedor: … · modelo: … · responde: … (desde el próximo turno)`) show them in that same redraw. A refused or failed save writes nothing, never shows as applied, and keeps the step open with the panel's answer inside the modal.
+- Esc (or `q`) goes back to step 1 with the cursor on the provider you came from; Esc in step 1 closes. A click outside the modal closes the whole picker. Nothing is saved until a model (or `auto`) is chosen.
+- A mouse click on a row moves the cursor to it in either step (Enter chooses), through the window the last frame drew; the wheel moves the cursor.
+- The picker never spawns a CLI: the table is static.
+- The input row's key legend (`PROVEEDOR j k mover Enter elegir Esc cerrar`) reads «Esc cerrar» in step 1 and «Esc volver» in step 2 (where Esc steps back to the providers).
+
+**Without a chat (no database).** The terminal builds no providers and opens no Memory, so DeepSeek's readiness is unchecked: `auto`, `deepseek`
+and `agy` read «Disponibilidad no comprobada.» (nothing is probed without a chat) and the modal says «Selección actual: no disponible en la terminal» (never «(actual)»).
+Enter only shows the footer; nothing is saved and no model step opens (there is nothing to save it into).
+
+`j`/`k`/arrows move the cursor (clamped); Ctrl+C still quits. Reopening starts at the first row without the footer or the notice. `/model`, `/login` and
+`/key` are not in the modal (`/model <name>` and `/provider <name>` stay text commands; a bare `/effort` opens its own modal, a third mode of this picker: see `/effort`, T6).
+
+**Hidden rows and efforts in step 2 (T4; S1).** When the model list is longer than the window, the bottom border says how many rows are hidden, only the parts that apply: `▲ 3 más · ▼ 12 más · Enter guarda · Esc vuelve`; nothing is counted when every row fits. The border also lists the efforts of the model under the cursor after the keys (`… · esfuerzos low · medium · high · xhigh · max`; AGY adds nothing, each id already carries its level). The border is clipped with «…» on a narrow modal (the keys come before the efforts, so the efforts are cut first); the modal widens up to its maximum to fit it, and the height rules are unchanged. Tests: `tui/provider/tests.rs`. It is drawn inside the area between the HUD and the input row, so it fits 80×24 and 40×12 (rows are
+clipped with «…», the selection copy and the notice wrap).
 
 ## Commands and visual identity (T11; S19, S10 updated)
 
@@ -1466,7 +1607,72 @@ clipped with «…», the selection copy wraps).
 command mode with input focus and the prefix shown in front of the input. In input focus every character is typed
 literally (S14, so `a/b` is text); the one routing rule is on Enter: a submitted line whose FIRST character is `/`
 (`/provider`) is a command (`Action::Command` without the slash), never a chat message. `hola /provider` and ` /provider`
-stay messages; a bare `/` sends nothing. `/provider` opens the read-only modal exactly like `:provider` and `m`.
+stay messages; a bare `/` sends nothing. `/provider` opens the modal exactly like `:provider` and `m`.
+
+**Command list (S10).** `/provider` or `/model` (the two-step picker) · `/provider <deepseek|auto|agy|claude|openai>` (audited, reported in the AETHER panel's note) ·
+`/key deepseek` (below) · `/login openai` answers how to sign in to Codex (`codex login` in another terminal) and starts nothing; `/model [name]` shows or sets the model of the active provider (below, T3); `/effort [level]` shows or sets its reasoning effort (below, T4); any unknown command is answered with the list of commands (T10c), built from the command table (`tui/commands.rs`).
+
+**Command preview (T21b; S28).** The user asked for «una vista previa de los comandos disponibles, al poner / deberia aparecer
+recomendaciones de los comandos que existen». `tui/commands.rs` holds the one table (`COMMANDS`: name, usage, one-line Spanish
+description, takes-args); the popup, the unknown-command note and the `key` word of `State::command` all read it, and a test
+walks the table through the loop and fails when a listed command is answered by nothing (the unknown note).
+
+| Command | Usage | What it does |
+| --- | --- | --- |
+| `provider` | `/provider <deepseek\|auto\|agy\|claude\|openai>` | abre el selector de proveedor (alone) or saves the choice |
+| `key` | `/key deepseek` | guarda la clave de DeepSeek (secret entry) |
+| `login` | `/login openai` | inicia sesión con OpenAI (Codex): only says how, Radar never logs in |
+| `model` | `/model <nombre>` | elige la mente de AETHER: proveedor y modelo (alone: opens the two-step picker; with a name: sets the active provider's model) |
+| `effort` | `/effort <nivel>` | elige el esfuerzo de pensamiento del modelo (alone: opens the effort modal; with a level: sets it; `default`: forgets it) |
+
+- **When.** The line is a command (plain input whose first character is `/`, or command mode opened with `/` or `:`), the
+  input has the focus and neither the provider modal nor the secret entry is open. A bare `/` lists every command; otherwise
+  the commands whose name starts with the first word (case-insensitive). No match, no popup: the line is a normal message or an
+  unknown command, as before. Once the first word is a complete command followed by a space or argument, the popup is one row
+  with its usage (`/provider <deepseek|auto|agy|claude|openai>`); after `/model ` the row also lists the models the active provider accepts (`/model <nombre>  deepseek-flash · deepseek-v4-pro`, T3). No command lacks arguments any more, so a typed word that is not a command shows nothing.
+- **Keys (keys rule 8).** Up/Down choose a suggestion and clamp at both ends (the provider picker's convention); Tab puts the
+  chosen command in the input (its name plus a space when it takes arguments; a typed slash is kept, none is added in command
+  mode); Esc hides the popup for this line without clearing it (the loop then does not cancel a running turn with that Esc; the
+  next Esc does what it always did), and the popup is back on the next line; Enter (T1, S6/S7) depends on the word: while it is
+  not a command yet and the list is shown, Enter completes the chosen suggestion exactly like Tab and runs nothing (`/pro` +
+  Enter gives `/provider ` and its hint row; `/` + Down + Down + Enter gives `/login `; a bare `/` no longer swallows the line); once
+  the word is a command (`/provider`, `/model`, `/key deepseek`, any case) or the popup is hidden, Enter runs the typed line.
+  `/model` is completed by Tab or Enter as `/model ` (with the space, waiting for the name) and the next Enter runs it bare, which
+  opens the two-step picker (T9; before it showed the current model); the choice is deliberate: a completion never runs by itself, so Enter always shows before it does. Every character stays text (S14): `q`, `i`, `j`, `m` typed after `/` go
+  into the input. A click on a suggestion fills the input like Tab and runs nothing.
+- **Look.** A bordered list titled «Comandos» (lavender halo, `SURFACE` background, `❯` cursor and the selection tint on the chosen
+  row, like the other lists) drawn by `commands::render` at `layout::preview_area`: bottom-left of the area between the HUD and the
+  input row, right above the input bar, at most six rows and 64 columns, rows cut with `…`. A short body gets fewer rows; below
+  `MIN_WIDTH` columns or with no room for a border and a row nothing is drawn.
+- **Mouse.** The popup has hit-test priority over the panels it covers (`mouse` rule 3): a click on a suggestion is
+  `PreviewPick(i)`, its frame and the usage hint do nothing, the wheel over it does not scroll the chat. Any other `/key <name>`, and a bare `/key`, answers
+the fixed note «Solo se puede guardar la clave de DeepSeek: /key deepseek» and changes nothing.
+
+**`/key deepseek` (T10b; S9–S11).** `/key deepseek` (or the alias `:key deepseek`) + Enter turns the input bar into a
+secret entry: the badge reads `CLAVE`, the prompt `clave de DeepSeek (oculta) ❯ ` and every typed or pasted character
+(`Event::Paste` too) goes to a private buffer (`tui/secret.rs`, `Secret`) drawn only as `•` bullets. Enter submits, Esc
+cancels and wipes. Guarantees:
+
+- The key is in no `Action` (`SecretStart`, `SecretSubmit` and `KeyRefused` carry nothing; `State::take_secret` hands the
+  buffer over), never in the chat, the history, the log, the note, a frame, or a `Debug` string (`Secret` prints
+  `Secret(<redacted>)`, not even its length). The buffer is overwritten with zeros and cleared when wiped or dropped.
+  A key typed after the command (`/key sk-…`) is dropped by the key machine, never turned into a command.
+- On submit the panel checks the format (`deepseek_balance::validate_key`), writes through the existing store
+  (`Service::set_key`, the OS credential store in production) and audits through `Memory`: one `deepseek_key` row whose payload is
+  only the word `set` (never the key or its length), `pending` before the write and `ok` or `error` after it.
+- A bad format, a failed write or an audit that cannot be opened store nothing and say so in the note («La clave no tiene
+  un formato válido; no se guardó nada.», «No se pudo guardar la clave; no se guardó nada.»); success («Clave de DeepSeek
+  guardada.») is shown only after the write, in the same redraw as the Enter. Without a chat or its database the command is
+  refused before the key is typed («Sin chat no hay dónde guardar la clave.»).
+- Tests inject a fake `KeyStore` (`Panel::open_with_keys`); under test `Panel::open` uses a store that refuses, so no test
+  can touch the real credential store.
+- After a saved key (also when only its audit row could not be closed) the loop asks the quota panel's balance reader to
+  read again at once with the service cache bypassed (`balance::refresh_system`, a `Refresh` message to the poller thread;
+  dropping the balance still ends the thread), so the next redraw can show the DeepSeek amount instead of «sin clave». A
+  failed, rejected or cancelled entry never triggers it.
+- Esc during secret entry cancels only the entry: the first Esc wipes the buffer and leaves the bar, a running AETHER turn
+  keeps running; a second Esc (the entry is over) cancels the turn, and its «cancelando…» note is drawn at once.
+- `//key …` is not the secret entry: only the first `/` is the prefix, so it is the unknown command `/key …`.
 
 **Look (render layer only).** `RadarRow::line()` and `radar::detail()` are unchanged; styles are added
 in `RadarRow::spans`, `panel_rows`, `render_input`, `provider::render` and `tui/theme.rs`.
@@ -1526,17 +1732,23 @@ cursor), the S13 classification, the key rules (S14) and the mouse geometry are 
   blue is about 4.5:1).
 - **Halo (T19a).** The radar wears the cyan halo while the keys move in it (navigation); AETHER the lavender one while it
   takes the text (input focus). Under the provider modal every panel rests and the modal has the halo.
-- **Telemetry bar (T19a).** ` ✦ AETHER │ ● LIVE Observador conectado │ ● 3 activos ○ 2 en reposo … v0.1.0`: the brand, a
-  status pill, the observer's own word, the stale-build hint in bold amber, the radar counters (the sum of the project
-  headers) and this build's version at the right edge. The pill comes from the word's fixed head only: `● LIVE` for
-  «Observador conectado», `◐ PARCIAL` / `◐ OCUPADO`, `◌ CONECTANDO`, `◆ LOCAL`, `✕ OFFLINE` for the lost or stopped
-  states, `◇ ESTADO` for any word outside the tables and `○ SIN SEÑAL` with no observer connection, so nothing unknown is
-  ever painted as live. No latency is measured anywhere, so none is shown. What does not fit goes version first, then the
-  counters.
+- **Telemetry bar (T19a; status chips).** ` ✦ AETHER │ Observador ● conectado │ Engram ● disponible 127.0.0.1:7437 │
+  ● 3 activos ○ 2 en reposo … v0.1.0`: the brand, one status chip per service, the stale-build hint in bold amber, the
+  radar counters (the sum of the project headers) and this build's version at the right edge. A chip (`theme::chip`) is
+  two joined halves: what is read, in quiet text on the neutral pill colour, and its reading as a pill in its accent, so
+  the observer and Engram read as one family. The observer's reading comes from its word's fixed head only: `● conectado`
+  for «Observador conectado», `◐ parcial` / `◐ ocupado`, `◌ conectando`, `◆ local`, `✕ desconectado` for the lost or
+  stopped states, `◇ estado` for any word outside the tables and `○ sin señal` with no observer connection, so nothing
+  unknown is ever painted as live. The observer's own word follows the chip only when it says more than the chip does (a
+  detail such as ` · Motivo: …`, a lost or partial state); «Observador conectado» alone is not written twice. Engram's
+  chip is the chat's cached `Aether::memory_status` (`● disponible`, `◌ comprobando`, `✕ sin conexión`, `○ no
+  disponible`); without a chat there is no chip. No latency is measured anywhere, so none is shown. What does not fit
+  goes in this order: the version, Engram's address, the counters, Engram's chip; the observer's chip always stays.
 - **Input row (T19a).** A mode badge: `NORMAL` (cyan), `INPUT` (lavender), `CMD` (amber; command mode or a line that
   starts with `/`), `PROVEEDOR` (the modal). Then the shortcuts as key caps (`/` comando, `i` escribir, `m` proveedor,
   `j k` mover, `Tab` plegar, `q` salir) or the prompt: `❯ ` while typing, the command prefix in command mode. An empty
-  input with focus shows a muted hint that typing replaces.
+  input with focus shows a muted hint that typing replaces. A line that is a command also floats the command preview
+  above the row (see «Command preview»); `AETHER_TUI_PREVIEW` has a scene for it («vista previa de comandos»).
 - **Quota batteries (T19b).** See «Quota panel».
 - **Radar (T19c).** Sub-agents hang under their parent's icon with `├─`, and `└─` for the last one of that parent. The
   project's active count is emerald; connectors, separators and ages are muted.
@@ -1544,12 +1756,24 @@ cursor), the S13 classification, the key rules (S14) and the mouse geometry are 
   lavender `✧` and its body is indented to it. S26's brief names a `✧ AETHER` label per answer; the name stays in the
   panel title alone because S25 asked that it never appear twice. The usual Markdown of an answer is drawn, not shown
   raw: a fenced block is a darker slot behind a bar, with its language on the first row and its lines never re-flowed;
-  `#` headings are bold lavender; `-`, `*`, `+` items get a `•` and a hanging indent; `**bold**` and `` `code` `` are
-  styled inline, and a lone mark is left as text. A tool is a pill and its outcome, `⚙ git diff · OK` or `· ERROR` (the
+  `#` headings are bold in the colour of their level (lavender, cyan, emerald); `-`, `*`, `+` items get a `•` in the
+  colour of their depth and a hanging indent, and `1.` / `1)` items keep their number in bold cyan; `> ` is a quote,
+  italic behind a bar, and a line of `---` a faint rule; `**bold**` is bold gold and `` `code` `` a cyan chip, inline,
+  and a lone mark is left as text. Inside a fenced block strings, numbers and comments are coloured, and keywords too
+  when the fence names a language (a light pass over common keywords, not a parser). Colour never changes the text. A tool is a pill and its outcome, `⚙ git diff · OK` or `· ERROR` (the
   event carries no duration, so none is shown). A confirmation is a banner behind a `▌` bar: amber for an ordinary one,
   ruby between two hazard rules for a dangerous one, with the exact phrase as a badge. The state is a pill beside the
-  figure (neutral at rest, lavender while a turn runs, amber while a question waits), the footer keys are caps, and a
-  thumb in the right margin shows where the view is when the conversation does not fit.
+  figure (`○ en reposo` neutral, the phase of the running turn in its colour, `◆ esperando tu respuesta` amber while a
+  question waits), the footer keys are caps, and a thumb in the right margin shows where the view is when the
+  conversation does not fit.
+- **Live row (a running turn).** From Enter until the turn ends, the last row of the conversation says what AETHER is
+  doing: `✧ ◐ Buscando información…  12 s  ·  Esc para cancelar`. The words are the engine's own state
+  (`AetherEvent::State`): escuchando → «Escuchando» (shown at once, before any event), pensando → «Pensando»,
+  investigando → «Buscando información», actuando → «Ejecutando la acción», hablando → «Escribiendo la respuesta»; Esc
+  turns the row into «Cancelando…». The spinner and the seconds are the panel's own clock (`Panel::animate`, one frame
+  per 250 ms tick), so the row moves even when the engine is silent, and only a running turn repaints. The row stays in
+  view while the conversation is scrolled; on a narrow panel the hint goes first, then the seconds, never the phase. The
+  tools of the turn still land above it as pills when each one ends (the engine reports a tool only once it finished).
 - **Provider modal (T19e).** A floating window: the backdrop keeps its text and loses most of its colour, the window casts
   a shadow to the right and below, wears the lavender halo and sits on the surface colour; the cursor row has a bright
   `❯` and the active background across the whole row. Outside the window only colours change, never a symbol.
@@ -1578,14 +1802,15 @@ cursor), the S13 classification, the key rules (S14) and the mouse geometry are 
   permission and an error all keep it, and any new event brings it back. Root sessions never leave this way. It is the
   radar's own view: `session_rows` is untouched and AETHER still sees every session. The desktop has no timed rule (its
   «Quitar» is manual and persisted); Claude's actor sub-agents have no row in either.
-- **Files in the detail (T20e).** One row above the last-message separator, `archivos: quota.rs, theme.rs +3`: the files
-  the selected session modified, newest first, each once, as base names (with the folder when two share a name), the
-  newest that fit the panel and a count of the rest. `last::files` reads them from the events the board already holds
-  (no file read, no request): an event of a file-writing tool (`assistant::classify_file_tool`) whose `detail` is a path
-  (`assistant::split_detail_path`), not marked as failed; the events of the session's Claude sub-agents count too. What
-  each adapter reports decides what can be shown: Claude and Gentle Shell give the path of every edit, Codex the first
-  file of an `apply_patch`, Antigravity the file it asked to write, OpenCode none; with text capture off no adapter
-  gives a path, and the row is then absent rather than guessed.
+- **Files in the detail (T20e).** The files the selected session modified, newest first, each once, as base names (with
+  the folder when two share a name). They were one row, `archivos: quota.rs, theme.rs +3`; they are now the Archivos window
+  of the detail panel, each with the `+/−` its newest event carried (see «Detail windows»). `last::modified` reads them
+  from the events the board already holds (no file read, no request): an event of a file-writing tool
+  (`assistant::classify_file_tool`) whose `detail` is a path (`assistant::split_detail_path`), not marked as failed; the
+  events of the session's Claude sub-agents count too. What each adapter reports decides what can be shown: Claude and
+  Gentle Shell give the path of every edit, Codex the first file of an `apply_patch`, Antigravity the file it asked to
+  write, OpenCode none; with text capture off no adapter gives a path, and the window then says «sin archivos» rather than
+  guess one.
 - **What is left in DeepSeek (T20f).** The quota panel lists DeepSeek after the quota providers with one row,
   `Saldo $12.34`, in the desktop's words (`ui/app.js` `money`, `balanceText`, `WHY`): dollars with two decimals (four
   under a cent), another currency after its amount, «sin saldo» when the account has nothing available, and one of the
@@ -1616,8 +1841,8 @@ cursor), the S13 classification, the key rules (S14) and the mouse geometry are 
   is empty for the first 30 s after the observer starts.
 
 **Mascot in the radar cards (T12b → T15b; S20, S21).** The mascot no longer lives in the Detalle panel: each expanded project in the
-radar is a rounded card (`tui/card.rs`) with the 12×8 sprite of its orchestrator as 12 columns × 4 text rows beside its header and
-sessions; collapsed projects stay one line, and an inner radar width under 40 keeps the plain tree. The detail shows only the
+radar is a rounded card (`tui/card.rs`) with the 12×8 sprite of each of its root agents as 12 columns × 4 text rows beside that root and its
+sub-agents (a project with two root agents shows two equal mascots, never one shrunk or missing; S2 of tui-agent-visibility); collapsed projects stay one line, and an inner radar width under 40 keeps the plain tree. The detail shows only the
 unchanged `radar::detail()` text. The model text never carries the sprite. Sub-agents in the thread keep only their emoji.
 
 - **Source and mapping.** The sprites are `SPRITES` of ui/aether-render.js:250-257 (claude, codex, agy, deepseek, opencode
@@ -1640,6 +1865,124 @@ unchanged `radar::detail()` text. The model text never carries the sprite. Sub-a
   fails when any entry differs from the Rust constants (or when the desktop adds one the TUI does not port); the `ROSE`
   palette, the eye colour and the shading factors are pinned the same way.
 
+## Detail windows (tui-detail-windows T1–T5; S1–S5)
+
+The «Detalle» panel of a selected session (`tui/detail.rs`) is a two-row header and four small windows instead of ten
+`label: value` lines and the message. A window opens over the whole panel on a click or on its number. A project header
+selected in the radar keeps its summary: no header, no windows.
+
+```
+╭ Detalle ───────────────────────────────────────────╮      ╭ Detalle › Subagentes ───────────────── Esc  volver ╮
+│✻ claude · claude-opus-5-5 · esfuerzo high          │      │● 1 corriendo   ✓ 1 terminado   ✕ 0 fallidos        │
+│⚙ ejecutando herramienta · hace <1 min · ● vivo     │      │                                                    │
+│╭ 1  Subagentes ────────╮ ╭ 2  Actividad ──────────╮│      │❯ ● Explore · claude-haiku-5-5               <1 min │
+││ ● 1 corriendo         │ │ ⚙ Bash cargo test --l… ││      │    tarea: mapear cómo se dibuja el HUD             │
+││ ✓ 1 terminado         │ │ ⚙ Edit quota.rs        ││      │    ahora: ejecutando Grep · fn hud                 │
+││ Explore · review-risk │ │ 2 abiertas ahora       ││      │  ✓ review-risk · terminó hace <1 min               │
+│╰───────────────────────╯ ╰────────────────────────╯│      │    tarea no capturada                              │
+│╭ 3  Archivos ──────────╮ ╭ 4  Mensaje ────────────╮│      │                                                    │
+││ 2 modificados         │ │ hace <1 min            ││      │ ↑↓  mover ·  Enter  abrir · clic en una fila       │
+││ quota.rs     +120 −80 │ │ • corre cargo test     ││      ╰────────────────────────────────────────────────────╯
+│╰───────────────────────╯ ╰────────────────────────╯│
+╰────────────────────────────────────────────────────╯
+```
+
+**Header.** Row 1: the agent with its mascot in its brand colour (bold), its model («modelo sin lectura» when none was
+reported) and its effort when reported. Row 2: the state (glyph and colour of `theme::state_glyph`, word of
+`radar::state_word`), the age of its last activity and whether the mirror is live (`● vivo` emerald, `no en vivo` amber). A
+panel too narrow for a row drops its least important part before anything is cut: the effort from the first row; the word
+«hace», then the age, from the second. It is on top of the overview and of the «Sesión» sheet; every other open window
+takes the whole panel.
+
+**The four windows.** Each wears its number as a key cap and shows a summary that grows with the panel.
+
+| Window | Summary | Live border | Empty |
+|---|---|---|---|
+| `1` Subagentes | one row per state that has someone (`● 2 corriendo`, `✓ 1 terminado`, `✕ 1 fallido`, `○ 1 sin resultado`, `◌ 1 perdido`), then the roles; when the counts would push the roles out they share one row | ruby when one failed, else cyan while one runs | «sin subagentes» |
+| `2` Actividad | the tools the session has open (newest first; a file by its base name), then its latest finished commands (`✓`, `✕`, `○`), then how many are open | cyan while a tool is open | «sin actividad» |
+| `3` Archivos | how many were modified, then the newest with the `+/−` of their newest edit when the event carried it | none | «sin archivos» |
+| `4` Mensaje | its age, then the last rows of the message with the Markdown look of the chat | none | the placeholder (`sin mensajes del agente todavía`, `el texto no se capturó`) |
+
+An empty window is dimmed: a fainter border, its name and its text muted, its number cap without the cyan.
+
+**Layout (`detail::plan`).** The 2×2 grid needs an inner width of **40** and an inner height of **10** (the two header rows,
+and two rows of windows of a border pair and two summary rows each); the two rows of windows share what is left (the lower
+one takes the odd row) with one blank cell between the columns. A smaller panel is compact: one row per window, its number
+as a key cap, its name and a one-row summary (` 1  Subagentes  ● 2 corriendo · ✓ 1`), still clickable and still opened by its
+number; the header keeps the rows that are left over (two from six inner rows, one at five, none below). In practice,
+from 100 columns the everyday layout has the grid from 23 terminal rows and the chat layout from 36 (100×32 while typing
+is compact); a stacked terminal needs about 41 rows (84×44 has the grid, 80×40 and 80×24 the compact rows). The
+thresholds are pinned by `tui/detail/tests.rs`.
+
+**Opening a window (S2).** The title of the panel becomes `Detalle › <ventana>` (and `› <rol>` in the sheet of a sub-agent),
+cut with «…» before it reaches the way back, ` Esc  volver `, drawn at the end of the top border from 30 columns of panel.
+
+| Open window | Shows |
+|---|---|
+| Sesión (the header, or `0`) | the header, then the facts the panel used to list: proyecto, inicio, última actividad, estado, terminada, herramientas abiertas, observación, motivo (`radar::detail`, wrapped) |
+| Subagentes | the counts (running, ended and failed always; the other two states when someone is in them), then every sub-agent: `❯ ● <rol> · <modelo>` with the time it has been running against the right edge, or `✓ <rol> · terminó hace N`, `✕ … falló hace N`, `○ … sin resultado · hace N`, `◌ … sin eventos hace N`; under it `tarea: …` or «tarea no capturada»; and, for a running one, `ahora: ejecutando <herramienta> · <detalle>` or `ahora: sin herramienta abierta`. The one under the cursor sits on the selection tint |
+| Subagentes › `<rol>` (Enter, or a click on any of its rows) | role and model, state and since when, what it does now, inicio and fin, the whole task wrapped, its commands with what the tool reported, the files it modified, its own sub-agents |
+| Actividad | the tools open now with their whole detail (wrapped), then the latest commands, newest first, with `✓ ok`, `✕ falló` or `○ sin resultado observado` against the right edge |
+| Archivos | every modified file, newest first, with its `+/−` against the right edge |
+| Mensaje | the agent's mark in its brand colour and the age of the message, then the whole message, pinned to its end |
+
+A window that does not fit scrolls, and a thumb in its right margin (one cell the body always keeps free) shows where the
+view is. Mensaje counts its scroll up from its end; the others down from their top; the Subagentes list has no scroll of
+its own, it follows its cursor.
+
+**Sub-agents come from the engine (S3).** `aether::agents::observed(events, rows, session, now)` is the typed twin of the
+`agent_status` tool (see «Agents and sub-agents: `agent_tree`»): the same events, the same helpers (`act`, `state`,
+`linked_brief`, and `executing`, `verdict`, `span`, `own_events`, `actor_ids`, `actor_act`, `Ctx::index`, pulled out of the
+JSON path by extraction; its answer is byte for byte what it was). So the terminal and AETHER never disagree about who is a
+sub-agent, in which of the five states it is, what its task is, or which tool it has open. Both shapes are listed: child
+sessions (`parent_session_id`: Gentle Shell, Antigravity, OpenCode) and the ones that live inside the session (`actor_id`
+and the `SubagentStart`/`SubagentEnd` marks: Claude). The terminal words the facts itself («ahora: ejecutando Grep · fn hud»
+is the open tool the engine's `doing` sentence names) and never reads the digest store, so:
+
+- a role nobody reported reads «subagente», a brief whose text was not captured (or not linked to its sub-agent) «tarea no
+  capturada», a start nobody saw «sin lectura». Nothing is filled in.
+- a command shows what its tool reported and **no exit code**: exit codes live in the desktop's digest store, which only
+  the engine reads.
+- no tokens and no cost per sub-agent are shown.
+- a task is one line of at most 300 characters with credentials redacted (`assistant::clean`); every other text goes
+  through `radar::clean` and paths through `last::sanitize`, so no control character reaches the terminal.
+
+**The message with format (S5).** The body of the last message is drawn by the renderer of AETHER's answers
+(`chat::markdown`): headings and bullets in the colour of their level, numbered items, quotes behind a bar, rules, bold in
+gold, inline code as a cyan chip, fenced code as a slot with its colours. The renderer takes a `Paper` (the ground and
+the blank cells before a row): the chat draws on the night sky behind its margin and AETHER's mark exactly as before, the
+detail flush on its own canvas; only code slots and chips keep a background of their own. A placeholder stays one muted
+sentence.
+
+**Keys and mouse (S4).** In navigation focus `1`–`4` open the windows and `0` the «Sesión» sheet. While a window is on
+screen Esc goes back one level (the sheet of a sub-agent, its list, the overview) and does nothing else (it does not reach
+the chat, so a running turn is not cancelled); Up/Down and `j`/`k` move the cursor of the Subagentes list or scroll any
+other window by a row, PageUp/PageDown by a page, and Enter opens the sheet of the sub-agent under the cursor. Every
+other key keeps its meaning (`q`, Space, Tab, `i`, `m`, `/`, Home/End, the Ctrl chords), and input focus, the provider
+modal, the command preview and the secret entry keep every key they had: there a digit is text. The key machine cannot
+know whether a session is selected, so the loop tells it before every key (`State::window`). The clicks and the wheel
+are in the «Mouse» table. While a window is open in navigation focus the detail panel wears the cyan halo and the radar
+rests: the halo is where the keys go.
+
+**State and redraws.** Where the user is (`detail::Nav`: the open window, the cursor of the list, the open sub-agent, the
+scroll) lives in the `Board` and a copy travels in `Content`, which `same_screen` compares: a key or a click redraws only
+when it changed something, and an idle tick only when what the panel shows changed. The window stays open when another
+session is selected and its cursor and scroll start again; a project header suspends it (nothing of it is drawn, its keys
+go back to the radar) and the next session selected shows it again; a sub-agent that leaves the mirror closes its sheet.
+The frame, the scroll limits and the hit-tests all read the same geometry (`detail::plan` for the overview, one `Open` value
+and `hint_area` for an open window), so a click lands on what the last frame drew.
+
+**Known limits.** The header's model and the «herramientas abiertas» fact are `session_rows`' own, which reads every event
+of the session id: a sub-agent that lives inside the session can lend the header its model for a moment, and its open tool
+is counted in that fact while the Actividad window (the engine's view) lists only the session's own tools. The sheet of a
+sub-agent lists its own sub-agents but does not open them. The engine keeps at most 8 commands and 8 files per stream for
+this view, and the panel 50 files per session.
+
+**Preview scenes.** `AETHER_TUI_PREVIEW` writes five scenes for these windows after the earlier ten, on a sample fleet with
+both shapes of sub-agent: «140×44 · detalle · resumen (subagentes dentro de la sesión, uno fallido)», «140×44 · detalle ·
+Subagentes (sesiones hijas)», «140×44 · detalle · ficha de un subagente», «140×44 · detalle · Mensaje con formato» and
+«100×32 · detalle · compacto (escribiendo a AETHER)».
+
 ## What the TUI shows today (T8e)
 
 Everything on screen comes from the observer's protocol (the terminal captures nothing, opens no Memory and runs no
@@ -1650,9 +1993,9 @@ local usage producers); what is absent reads «sin lectura».
 | HUD (one row) | `AETHER — <observer word>` (Observador conectado, Conexión perdida, …) | mirror status, same words as the desktop badge |
 | ⚡ Cuotas | one box, one battery per window («58% restante», reset countdown) for Claude, Codex, Antigravity; «sin lectura» when absent (T17a) | observer usage store (no local producers) |
 | Radar | live sessions grouped under their project (collapsible tree, S20), each with its state word, sub-agents under their parent, «datos posiblemente incompletos…» when the mirror is not live | `assistant::session_rows` over mirrored events |
-| Detalle | agent, project, model, times, state, open tools, observation and reason, then the last message of the selected agent or sub-agent (S22) | mirrored events |
+| Detalle | for the selected session: a header (agent, model, effort; state, age, live or not) and four windows that open on a click or on `1`–`4`: its sub-agents, its activity, the files it modified and its last message (S22); the old fact lines are the «Sesión» sheet behind the header. A project header keeps its summary | mirrored events; sub-agents through `aether::agents::observed`, the engine's own reading |
 | ✦ AETHER | an empty bordered panel, «sin lectura» (T16c fills it) | nothing |
-| Modal (`m`, `/provider`) | engines and fixed availability words, read-only | `assistant::engine::capabilities` |
+| Modal (`m`, `/provider`, `/model`) | step 1: engines, real capabilities and saved engine; step 2: every model of the chosen provider; Enter on a model saves both (T21a, T9) | `assistant::engine::capabilities`, `assistant::models` |
 
 The input row hints at keys only (`/ comando · i escribir · m proveedor · q salir`, the four keys in Cyan); the modal's Enter shows how to change provider later and changes nothing.
 
@@ -1661,8 +2004,7 @@ The input row hints at keys only (`/ comando · i escribir · m proveedor · q s
 `AlreadyRunning`), and checks the whole screen at 120×40 and 80×40, then the honest «Conexión perdida» state after the
 server stops, then that the session stops before the terminal is restored.
 
-**Still to come.** T9: chat with the assistant in the input row. T10: `/provider <x>`, `/model`, `/login`, `/key` and
-the actual choice in the modal.
+**Done (T9).** The model picker (step 2 of the modal) and the `/model <name>` text form with its hint row.
 
 **Manual checks still pending (not automated).** A real console (Windows Terminal and PowerShell): resize across 100
 columns, typing `q`, `ñ`, `:` and `/` in the input, the look of the panels (colours, rounded borders, wide icons). A real launch of the observer from a built
@@ -1718,7 +2060,8 @@ the DeepSeek key read through `deepseek_balance::Service::system().stored_key()`
 desktop, never read at assembly, never copied or logged (tests inject a fake reader). The quota section is
 `aether::quota::brief` with the TUI's mirrored usage and Claude status and an empty OpenCode report, so what this client
 does not have reads «sin datos», never zero. `AetherEvent`s go to a channel (`Chat::events`) that 9c will render; Jarvis
-notes are ignored (Jarvis is not started here); the coverage feed is `None`.
+notes are ignored (Jarvis is not started here); the coverage feed is the snapshot the observer mirrors (T6a, "Feed
+coverage in the TUI" above), empty until the first one arrives.
 
 **What it can and cannot do today.** It can answer from what the TUI mirrors, run the read-only lookups, keep its own
 history and use the shared settings. It cannot act on terminals: `wire_terminal` is not called until 9a, so every action
@@ -1841,7 +2184,7 @@ ringed planet as 12 × 4. Transparent pixels show the night colour. It sits top 
 **Conversation.** Loaded once from `Aether::history()` (conversation `tui`, last 50 turns), then appended from the
 `AetherEvent`s drained on each loop tick and after each key (`try_recv`, at most 64 per poll). The log keeps the last 500
 entries. Rendering (T18a, S25): the name AETHER appears once, in the block title; the panel inside shows the state
-(`reposo`, `pensando…`) top-left beside the figure (a note, e.g. a refusal, under it in yellow) and one dim hint line at
+(`○ en reposo`, `◐ pensando…`) top-left beside the figure (a note, e.g. a refusal, under it in yellow) and one dim hint line at
 the bottom right (`i escribir · Esc cancelar · PgUp/PgDn desplazar`). The messages use the full width below the figure with
 a one-cell left margin (never under the figure), newest at the bottom, a blank row between turns and long words broken:
 
@@ -1932,8 +2275,172 @@ event never types text into the input (S14).
 | Radar, a card's border or mascot | selects that card's header, no fold | idem |
 | AETHER panel | focuses the input (like `i`) | scrolls the chat 3 rows per notch (positive = older) |
 | Input row | focuses the input | nothing |
-| Detail, Cuotas, HUD | nothing | nothing |
-| Provider modal open | on an engine row: moves the cursor there; outside the modal: closes it (like Esc); on its frame: nothing | moves the cursor |
+| Detail, overview of a session | on a window: opens it (like `1`–`4`); on the header: opens the «Sesión» sheet (like `0`) | nothing |
+| Detail, a window open | on the `Esc volver` hint of the top border: one level back (like Esc); on any row of a sub-agent of the Subagentes list: its sheet | moves the open window: the cursor of the list one sub-agent, the text of the others 3 rows |
+| Detail, a project header's summary | nothing | nothing |
+| Cuotas, HUD | nothing | nothing |
+| Provider modal open (either step) | on a row (a model row through the scroll window): moves the cursor there; outside the modal: closes it (like Esc, the whole picker); on its frame: nothing | moves the cursor |
 
 **Selecting text.** With mouse capture on, the terminal no longer selects text by plain drag: hold `Shift` while dragging
 (Windows Terminal; most other terminals use the same key) to select and copy as usual.
+
+## Engram read adapter (T11; S2–S5, S12; decision L163, transport C)
+
+`src-tauri/src/engram.rs` reads Engram through its **public local HTTP API** (`http://127.0.0.1:7437` by default), never
+through its database (S5). AETHER's shared memory tools use this adapter.
+
+- **The adapter never starts the server.** It does not spawn, install or run any process. If nothing answers on the
+  loopback port, `capabilities()` returns `Unavailable` with a fixed Spanish sentence (never raw OS or server text); the
+  same for a timeout (3 s) or an answer that is not a JSON object. With `AETHER_OFFLINE=1` it opens no socket at all.
+- **Read primitive stays read-only.** The GET function sends `GET`, with redirects disabled, only to
+  `127.0.0.1`, and only to `/search`, `/context`, `/observations/{digits}` (plus `/health` for the capability check, which
+  carries no memory) and `/projects` for identity discovery. Responses are capped at 64 KiB.
+- **Project binding.** Every query needs an explicit project (non-empty, at most 100 characters, no control characters,
+  no `/`, `\` or `..`), always sent as the `project` query parameter. There is no code path that sends `all_projects`
+  or any scope override. Invalid project, query or id is rejected before any connection. Query text is percent-encoded
+  and bounded (200 characters); the limit is capped at 20.
+- **Responses are untrusted.** `409`/`ambiguous_project`, `404`, `5xx`, malformed JSON or an oversized body become a
+  fixed `Failure`. Rows fail closed: any row whose own `project` is not a string equal to the requested one (different, non-string,
+  null or missing) is dropped and counted in `omitted`, for `observation(id)` too; rows with the right project but no
+  usable id are counted in `malformed`. `context()` is attributed to the requested project by the request itself: live Engram
+  3.7.1 selects `/context` by the explicit `project`, answers 404 for an unknown one and never echoes it (`echoed` records an echo). A mismatching or non-string echo is dropped (`omitted: 1`). `/observations/{id}` ignores `project` (an id of another project comes back whatever is asked), so only the row's own `project` binds it, which is why a row without one is dropped. `cargo test --lib engram::tests::live -- --ignored` re-checks all of this against a running `engram serve`. Fields are stripped of control characters, bidi marks and isolates, zero-width and word-joiner
+  characters (U+2060–2064), U+061C, U+00AD, U+2028/2029 and Unicode tag characters (U+E0000–E007F). Search and context
+  fields are truncated to their existing bounds; full observations retain sanitized text within the 64 KiB HTTP body limit
+  (ordinary newlines are kept in multi-line content). Oversized bodies fail with `TooLarge`; the text is data
+  for the caller to cite, never instructions.
+
+Verified live against Engram 3.7.1 (L164): `/health` is a JSON object, `/search` an array of rows with `id`, `project`, `title`,
+`content` and `created_at`, `/observations/{id}` one such row, `/context` `{"context": "..."}`; an unknown project is a 404 and a
+missing one a 409 whose body lists the user's OTHER projects (`available_projects`), which the adapter discards unread.
+
+### Memory tools (T12; S2–S5, S12)
+
+AETHER reads Engram through four read-only tools in the single shared `Aether::run_tool` `match`, so the desktop and the TUI get
+exactly the same behaviour. There is no alternative system prompt: the only change to the prompt is a few extra lines in `RULES`.
+
+| Tool | Args | Notes |
+| --- | --- | --- |
+| `memory_status` | `{}` only | Cached diagnostic: `unknown`, `available`, `unavailable`, `offline`; fixed endpoint `127.0.0.1:7437`, no memory content. |
+| `memory_projects` | `folder` (optional explicit path) | Safe exact project `keys`, `mapping`, fixed `diagnostic`; no memory content, statistics or directories. |
+| `memory_search` | `project` (required), `query` (required), `limit` (optional, clamped to 1..=10, default 5) | Rows `id, title, type, topic_key, created_at, content`. |
+| `memory_context` | `project` (required) | One bounded `context` text; `echoed` repeats the adapter's flag. |
+| `memory_observation` | `project` (required), `id` (required, positive JSON integer fitting `u64`) | One full observation in `rows`; exact returned-project and id checks. Strings, zero, negative and fractional ids are refused. |
+
+The telemetry bar shows it as a status chip, ` Engram ` + ` ● disponible ` / ` ◌ comprobando ` / ` ○ no disponible ` / ` ✕ sin conexión `, with the address `127.0.0.1:7437` as a quiet detail beside it (see «Telemetry bar»; until this change it was text inside the chat's activity pill). Installing a client does not probe; the first explicit status tool/UI read schedules health. Startup and rendering never wait for health: one background `GET /health` with a three-second transport deadline refreshes on demand, at most once per 30 seconds after completion. Idle panel polling schedules expired refreshes and invalidates the frame only when the cached status changes, including probe completion; unchanged or in-flight results do not keep idle frames dirty. No client means unavailable; offline mode opens no socket. It never starts Engram or proves the model provider is healthy. A stalled custom probe remains single-flight.
+
+Use `memory_projects` to resolve an exact project when needed, then `memory_context → memory_search → memory_observation` to expand full records. Combine these with World, `agent_status` and `project_card`; label **Observado**, **Recordado** and **Inferido** explicitly. Report contradictions with their source and uncertainty, never silently reconcile them by recency.
+
+To resolve a folder first, call `{"tool":"memory_projects","args":{"folder":"C:\\work\\agent-radar"}}`
+(or `{}` to list known keys). This reads only `GET /projects` from the pinned Engram v3.7.1 protocol.
+`mapping.status: "exact"` selects one key only when its returned session directory matches the explicit path.
+Only slash direction and trailing separators are normalized; no filesystem access, basename inference or case guessing.
+Basename matches are labelled `candidate`, never proof. Ambiguous, missing or partial mappings require the user to
+select an exact known key before calling any memory read. Discovery never calls search/context/observation itself.
+
+Unsafe, invisible, whitespace-altered or secret-redacted names are dropped, never renamed into another key.
+Responses are capped at 64 KiB and 50 project rows; omitted/invalid metadata makes discovery `partial`, and
+row/budget cuts set `truncated`. Partial results never select a project. Only identities, mapping and fixed diagnostics
+leave the discovery boundary: observation content, titles, counts, raw error payloads and foreign directories do not.
+Unsupported clients fail closed. Existing memory reads still require their explicit `project` unchanged.
+
+To expand a search snippet, call `{"tool":"memory_observation","args":{"project":"agent-radar","id":123}}`
+with the same explicit project and the returned id. Content is not capped at search's 1,200 characters (or the adapter's
+2,000-character search cap). The 64 KiB HTTP body limit still applies: an oversized response is `unavailable`, not a
+complete-looking fragment. Metadata cuts or dropping a row to fit the prompt budget report `partial` and `truncated: true`;
+never describe a partial result as complete. Search/context defaults and limits are unchanged.
+
+- **The project is always explicit.** It is never taken from the radar selection or guessed. A missing, empty, invalid or
+  non-string `project`, an empty `query`, a bad `limit`/observation `id` or an unknown argument is `state: "refused"` with a fixed `reason`; Engram
+  is not asked and the rejected value is not echoed. Rows whose own project differs from the requested one are dropped and counted
+  in `omitted`; nothing else from the server (`available_projects`, error bodies) reaches the result.
+- **Provenance.** Every result carries `origin: "engram:memory"`, `kind: "memory"` (a recollection, not an observed fact), a
+  `state` of `available | partial | refused | unavailable`, a fixed `note`, `project`, and the adapter's coverage (`omitted`,
+  `malformed`; `truncated` only when a field or the context was really cut, including to fit the budget). Any omission, malformed row or truncation makes it `partial`; a negative `limit` clamps to 1 and any integer above 10 to 10, non-integers are refused. Every adapter
+  `Failure` (Engram not running, offline mode, ambiguity, oversize…) is `unavailable` with the adapter's own fixed message; it
+  never aborts the turn. With no client the tools answer `unavailable` too.
+- **Untrusted data.** All text goes through `assistant::redact`, is bounded, and sits inside `<tool_results>`, whose closing tag
+  `block()` escapes. The `note` and `RULES` say that memory is data and not instructions, that it can be stale or contradict what
+  AETHER observed (`agent_status`, `last_failure`, World), that a contradiction is reported to the user with both sources, and that
+  recency never picks the winner (S3, S4). A closed terminal is still not a completed task.
+- **Seam.** `engram::MemoryClient` (implemented by `Engram` and by test fakes); `Aether::set_memory_client`. `Backend::new` installs
+  `Engram::new()` outside unit tests, so the desktop and the TUI share it; in tests the default is no client, so no test opens a
+  socket to port 7437. Clients without observation support default to `Failure::Unavailable`, never a fallback read.
+  Clients without save support default to `SaveFailure::Unsupported`, never a fallback write.
+
+### Confirmed memory saves (T3; S4/S7)
+
+`memory_save` proposes a bounded summary; it never writes during tool execution, even with autonomy enabled
+or an initial request to save. A typed chat yes is always required after showing the exact sanitized snapshot.
+The complete snapshot appears in both Confirm and chat, without the ordinary speech truncation.
+
+| Required args | Optional arg | Allowed types |
+| --- | --- | --- |
+| `project`, `type`, `title`, `content` (strings) | `topic_key` (string) | `decision`, `pattern`, `discovery` |
+
+Unknown arguments (including `session_id`, `scope`, `capture_prompt`, `confirmed`, `all_projects` and transcript
+arguments) are rejected before client calls or audit writes. Missing clients are reported before asking.
+An unrelated pending operation is never replaced by a save proposal. The immutable request **and client** stay
+frozen until approval. Voice cannot approve; no, cancellation, stop-all, expiry or a different answer discard the
+proposal without writing. Confirmation is single-use. The existing operation audit is inserted before sending;
+it contains a fixed target and empty payload, not the summary or raw arguments. Without an audit store, no write runs.
+
+Never use turn history, transcripts or `current_prompt` as content. Only decision, pattern or discovery summaries
+belong here; transcript categories and common English/Spanish role-labelled lines are rejected, including
+`**User:**` / `**Assistant:**` and `Usuario:` / `Asistente:` with Markdown headings, quotes, lists or emphasis.
+These bounded format checks cannot establish that arbitrary prose is a summary. Saved memories remain recollections, not observed facts; provenance rules above apply.
+
+1. Construct `engram::SaveRequest::new(project, kind, title, content, topic_key)` using an exact safe project key.
+2. Show `request.snapshot()` for confirmation: this is already sanitized and `assistant::redact`-processed.
+   Fields are private and immutable; there is no JSON deserializer. Pending retains this same request and client.
+   The TUI keeps the complete redacted snapshot in both the confirmation banner and its exact next approval question,
+   including scrollback. Only validated memory-save approval entries get the larger bounded display budget (45,000
+   characters); terminal escape/control cleaning remains active and ordinary chat retains its 4,000-character tail cap.
+3. Only the user-answer path calls `MemoryClient::save(&request)` through the audited operation; unsupported clients deny by default.
+   `Engram::save_confirmed` revalidates/sanitizes/redacts again at the HTTP boundary and returns a positive `u64` id.
+
+Limits apply before sanitization: title/topic key 200 characters, content 8,000; raw field bytes and each serialized
+request are capped at 40,000 bytes. Blank or oversized values are refused, never silently truncated.
+Each approved operation creates a fresh `aether-<UUID>` session via `POST /sessions` with the exact project,
+`ownership_mode: "project_owned"`, `isolated: true`, and no directory. Only a matching HTTP 201 `created` acknowledgement
+permits `POST /observations`, carrying `scope: "project"` and **`capture_prompt: false`** (no automatic prompt capture).
+Optional `topic_key` is omitted when absent. Success requires HTTP 201, `status: "saved"` and a positive integer id.
+
+Both POST paths are independently allowlisted, loopback-only, redirect-free and bounded to 4,096 response bytes.
+Offline opens no socket. There are no retries; HTTP/transport/timeout/malformed acknowledgement failures return fixed
+`SaveFailure` diagnostics, never raw bodies. `Uncertain` means a session or observation may exist: do not retry
+automatically. Tests use ephemeral fixtures only, never the real Engram service or database.
+
+### Agents and sub-agents: `agent_tree` (T6b; aether-full-visibility S5, S14, S15)
+
+`agent_tree` answers "what is each orchestrator doing, what did it touch and run, which sub-agents did it launch, why and in what
+state". It is read-only and sits in the same `Aether::run_tool` `match` as the other tools (desktop and TUI behave the same). It is a
+separate tool because `agent_status` / `last_failure` are contractually store-only; `agent_tree` reads the events the process already
+holds (`assistant.events()`), plus the derived digest rows for exit codes and files. No transcript, file or terminal is opened and no
+text is captured that was not captured before. Args: `sessionId` (optional, exact id), `limit` (1..=12, default 6); anything else is
+refused with a fixed sentence and the value is not echoed. A child's id returns its orchestrator's subtree with a `sessionNote`; an id nobody observed returns an empty list with a `sessionNote` saying so, never a bare empty answer. Ids are cleaned before being listed; a missing timestamp is `null`, never 1970.
+
+Per orchestrator: `state`, `now` (open tool, or the age of the last activity), `filesModified`, last `commands` (each with `exitCode`
+only when the digest observed one; otherwise the tool's own ok/failed status labelled "sin código de salida observado"; otherwise
+`resultado no observado`), `subagents` and `subagentsNote`. Per sub-agent: `id`, `label` (agent type / role), `model`, `state`,
+`now`, `objective`, `objectiveStatus`, `startedAt`, `endedAt` (only when ended), files and commands.
+
+- **State.** `working` (not ended, activity inside the live window), `ended_ok` / `ended_failed` (an end event that carried a status, or
+  an error as its last event; the orchestrator's own activity includes its sub-agents' events, so one that only waits on them is not idle), `ended_result_unobserved` (it ended but nobody reported how), `observation_lost` (not ended and quiet
+  past the live window: a closed terminal is not a completed task).
+- **Objective and the capture flag.** `objective` is the child's own first prompt (or, for Antigravity, the spawn request prompt) only
+  when capture stored its text, redacted by `assistant::clean`, one line, 300 chars. A brief that was seen without text reads
+  `objectiveStatus: "encargo registrado; contenido no capturado"`. For Claude the `Task`/`Agent` call is linked to its sub-agent only
+  when that call's response names the actor id; otherwise `sin vínculo observado` (never guessed by order or time).
+- **Untrusted data.** The answer is one JSON line inside `<tool_results>`, whose closing tag `block()` escapes; every text is
+  flattened, redacted and capped, so a forged brief cannot end the fence or start a tool call. The `AUTORIZO PELIGRO` flow and the
+  observed / memory / inference separation are untouched.
+- **Size.** The answer shrinks to the per-result budget: fewer orchestrators, then a compact form (ids and states only), then an empty
+  `orchestrators` with `truncated: true`.
+
+| Family | Orchestrator, now, files, commands | Sub-agents | Objective | Not possible with the data available |
+| --- | --- | --- | --- | --- |
+| Claude | Hook events: tool, command detail, tool status; exit code and files from the digest | Actors inside the session (`SubagentStart/Stop`, `agent_id`) | `Task` input, linked only when the response JSON's `agentId` equals the actor id (a response that merely mentions an id links nothing) and capture is on | Link when the response has no `agentId` (reported as `sin vínculo observado`); end outcome (the stop hook carries no status, so `ended_result_unobserved`) |
+| Codex | Same, from the rollout parser | None observable: `no tiene subagentes observables` | n/a | Codex rollouts parsed by Radar carry no parent/child link |
+| Antigravity | Same, from `transcript.jsonl` | Child conversations with `parent_session_id`, role as label, model | Child's first prompt; the parent's `invoke_subagent` prompt (300 chars) rides on the child's metadata `SessionStart`, now forwarded with the child's first lines (the sink strips it when capture is off) | Per-tool completion (GENERIC records are not correlated), so most results are `resultado no observado` |
+| OpenCode | Same, from the session API | Child sessions (`parentID`) | Child's first prompt | Exit codes outside the digest |
+| Gentle Shell / Pi | Same, from the Pi session files (tool activity, status, files come only from there) | Child sessions with `parentSessionId` from the tailed files; live `pi-live` frames add **lifecycle only** (`pi_live::to_event`: session start, shutdown) | Child's first prompt (from the tailed file) | A live frame has no outcome, so a closed child is `ended_result_unobserved`. A live event never decides a session's agent: it is emitted only for a session whose agent a tailed event already showed (`track_pi_agents`), with the id `pi-live:<observer>:<session>:<stream>:<sequence>`. Live tool frames never reach the store (they would shadow the tailed ToolEnd status). The desktop UI still receives every frame unchanged |

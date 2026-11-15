@@ -55,7 +55,7 @@ fn wide_frame_shows_hud_four_titled_panels_and_sin_lectura_in_each() {
     let text = screen(&drawn(120, 30, &State::default()));
     // The telemetry bar (S26): the brand, a neutral pill and «sin lectura», never a state nobody reported.
     let hud = text.lines().next().unwrap();
-    assert!(hud.starts_with(" ✦ AETHER │  ○ SIN SEÑAL  sin lectura") && !hud.contains("LIVE"), "{text}");
+    assert!(hud.starts_with(" ✦ AETHER │  Observador  ○ sin señal  sin lectura") && !hud.contains("conectado"), "{text}");
     assert!(hud.trim_end().ends_with(concat!("v", env!("CARGO_PKG_VERSION"))), "the version sits at the right edge: {hud:?}");
     // The radar and the quota panel are a band on top; the detail and the AETHER panel share the row under it (T15b, T17a, S21-S23).
     let title_row = |at: usize| text.lines().nth(at).unwrap();
@@ -174,8 +174,7 @@ fn open_modal_shows_its_keys_on_the_input_line() {
     let mut state = State::default();
     state.handle(KeyEvent::from(KeyCode::Char('m')));
     let hint = screen(&drawn(120, 30, &state)).lines().last().unwrap().trim_end().to_owned();
-    assert_eq!(words(&hint), "PROVEEDOR j k mover Enter ver cómo cambiar Esc cerrar");
-    assert!(!hint.contains("elegir"), "Enter chooses nothing yet");
+    assert_eq!(words(&hint), "PROVEEDOR j k mover Enter elegir Esc cerrar");
 }
 
 #[test]
@@ -286,7 +285,7 @@ fn the_hud_shows_the_observer_word_and_the_quota_panel_the_providers_without_rea
     terminal.draw(|f| render(f, &State::default(), Some(&model))).unwrap();
     let text = screen(&terminal);
     let rows: Vec<&str> = text.lines().collect();
-    assert!(rows[0].starts_with(" ✦ AETHER │  ● LIVE  Observador conectado"), "{text}");
+    assert!(rows[0].starts_with(" ✦ AETHER │  Observador  ● conectado"), "{text}");
     assert!(!rows[0].contains("Claude"), "the usage strip left the HUD\n{text}");
     assert!(!rows[0].contains("activo") && !rows[0].contains("reposo"), "no counters without sessions\n{text}");
     assert!(rows[1].contains("Radar") && rows[1].contains("Cuotas"), "the HUD takes exactly one row\n{text}");
@@ -344,7 +343,7 @@ fn an_idle_tick_redraws_only_when_the_hud_text_changed() {
     )
     .unwrap();
     assert_eq!(draws, 1 + 1, "only the tick whose text differs from the one on screen redraws");
-    assert!(screen(&terminal).lines().next().unwrap().starts_with(" ✦ AETHER │  ● LIVE  Observador conectado"));
+    assert!(screen(&terminal).lines().next().unwrap().starts_with(" ✦ AETHER │  Observador  ● conectado"));
 }
 
 mod shutdown_tests {
@@ -457,7 +456,8 @@ mod board_tests {
         assert!(text.contains("▼ one (1 activo)") && text.contains("▼ two (1 activo)"), "{text}");
         assert!(text.contains("❯   ✻ claude · ⚙ ejecutando herramienta"), "{text}");
         assert!(text.contains("✻ claude · ● trabajando · 1 min"), "{text}");
-        assert!(text.contains("proyecto: one"), "{text}");
+        // The detail panel: the header of the selected session and its windows.
+        assert!(text.contains("⚙ ejecutando herramienta · hace <1 min · ● vivo") && text.contains("⚙ Bash cargo test") && text.contains("1 abierta ahora"), "{text}");
         assert!(!text.contains("datos posiblemente incompletos"), "{text}");
     }
 
@@ -480,7 +480,8 @@ mod board_tests {
         board.sync(Some(feed(two_sessions(), 3, Coverage::Incomplete)), NOW);
         let text = drawn_board(&board, 260, 30);
         assert!(text.contains("datos posiblemente incompletos: el observador no está en vivo"), "{text}");
-        assert!(text.contains("motivo: observación perdida"), "{text}");
+        assert!(text.contains("hace <1 min · no en vivo"), "the header of the detail says it too\n{text}");
+        assert!(board.content().unwrap().detail.iter().any(|l| l.starts_with("motivo: observación perdida")), "and the «Sesión» facts say why");
         // Even with nothing to list the warning is not lost, and no row is invented.
         let mut empty = Board::default();
         empty.sync(Some(feed(vec![], 0, Coverage::Incomplete)), NOW);
@@ -518,7 +519,7 @@ mod board_tests {
     }
 
     #[test]
-    fn the_detail_ends_with_the_last_message_of_the_selected_session_under_its_separator() {
+    fn the_message_window_shows_the_last_message_of_the_selected_session_under_its_age() {
         let mut events = two_sessions();
         events.push(said("alpha", NOW - 180_000, Some("viejo")));
         events.push(said("alpha", NOW - 125_000, Some("Listo: las pruebas pasan.")));
@@ -526,18 +527,18 @@ mod board_tests {
         let mut board = Board::default();
         board.sync(Some(feed(events, 6, Coverage::Live)), NOW);
         let c = board.content().unwrap();
-        let last = c.last.as_ref().expect("a session is selected");
-        assert_eq!((last.head.as_str(), last.body.as_str(), last.placeholder), ("── último mensaje · hace 2 min ──", "Listo: las pruebas pasan.", false));
+        let last = &c.session.as_ref().expect("a session is selected").message;
+        assert_eq!((last.head.as_str(), last.body.as_str(), last.placeholder), ("hace 2 min", "Listo: las pruebas pasan.", false));
         let text = drawn_board(&board, 260, 40);
-        let (facts, sep, msg) = (text.find("motivo:").unwrap(), text.find("── último mensaje · hace 2 min ──").unwrap(), text.find("Listo: las pruebas pasan.").unwrap());
-        assert!(facts < sep && sep < msg, "facts, then the separator, then the message\n{text}");
+        let (window, age, msg) = (text.find("4  Mensaje").unwrap(), text.find("hace 2 min").unwrap(), text.find("Listo: las pruebas pasan.").unwrap());
+        assert!(window < age && age < msg, "the window, then the age, then the message\n{text}");
         assert!(!text.contains("viejo") && !text.contains("mensaje de beta"), "only the newest of the selected session\n{text}");
     }
 
     #[test]
     fn the_detail_says_so_when_there_is_no_message_or_its_text_was_not_captured() {
         let board = two_projects();
-        assert_eq!(board.content().unwrap().last.as_ref().unwrap().body, "sin mensajes del agente todavía");
+        assert_eq!(board.content().unwrap().session.as_ref().unwrap().message.body, "sin mensajes del agente todavía");
         assert!(drawn_board(&board, 260, 40).contains("sin mensajes del agente todavía"));
         let mut events = two_sessions();
         events.push(said("alpha", NOW - 10_000, None));
@@ -573,10 +574,10 @@ mod board_tests {
         let text = drawn_board(&board, 120, 30);
         assert!(text.contains("w299"), "the end of what was said\n{text}");
         assert!(!text.contains("w000"), "the beginning was cut\n{text}");
-        assert!(text.contains("── último mensaje"), "the separator stays\n{text}");
-        // Even a short panel keeps the separator and a few message rows (the facts give way).
+        assert!(text.contains("4  Mensaje") && text.contains("hace <1 min"), "its window and its age stay\n{text}");
+        // Even a panel too short for the windows keeps the age and the end of the message on its Mensaje row.
         let text = drawn_board(&board, 80, 40);
-        assert!(text.contains("── último mensaje") && text.contains("w299"), "{text}");
+        assert!(text.contains("4  Mensaje     hace <1 min · ") && text.contains("w299") && !text.contains("w000"), "{text}");
     }
 
     #[test]
@@ -686,8 +687,7 @@ mod board_tests {
         board.act(&Action::Move(keys::Dir::Up), NOW);
         let c = board.content().unwrap();
         assert_eq!(c.detail, vec!["proyecto: one", "sesiones: 1", "activos: 1", "selecciona una sesión para ver su detalle"]);
-        assert_eq!(c.last, None, "a project has no last message of its own");
-        assert_eq!(c.detail_who, None);
+        assert_eq!(c.session, None, "a project has no session panel and no last message of its own");
     }
 
     #[test]
@@ -777,7 +777,7 @@ mod board_tests {
         let (draws, text) = run_with(script, mirrors, &mut seen);
         assert_eq!(draws, 4);
         assert!(text.contains("❯   ✻ claude · ● trabajando"), "j j moved past the header of two to its session\n{text}");
-        assert!(text.contains("proyecto: two"), "{text}");
+        assert!(text.contains("● trabajando · hace 1 min · ● vivo"), "the detail shows the session of two\n{text}");
         assert_eq!(seen[0], None, "the first ask carries no token");
     }
 
@@ -852,7 +852,7 @@ mod board_tests {
         let mut seen = Vec::new();
         // The second `✻ claude` row is project two's session.
         let (_, text) = run_with(vec![left_click(spot("✻ claude", 1)), Some(ctrl_c())], one_board(), &mut seen);
-        assert!(text.contains("proyecto: two"), "the detail follows the clicked session\n{text}");
+        assert!(text.contains("● trabajando · hace 1 min · ● vivo"), "the detail follows the clicked session\n{text}");
         assert!(text.contains("▼ one (1 activo)") && text.contains("▼ two (1 activo)"), "nothing folded\n{text}");
     }
 
@@ -882,7 +882,8 @@ mod board_tests {
             mouse_event(MouseEventKind::Up(MouseButton::Left), (200, 20)),
             mouse_event(MouseEventKind::Down(MouseButton::Right), (200, 20)),
             left_click((0, 0)),                                           // the HUD row
-            left_click((50, 20)),                                         // the detail panel
+            left_click((50, 28)),                                         // the border of the detail panel
+            mouse_event(MouseEventKind::ScrollDown, (50, 20)),            // the detail panel, no window open
             mouse_event(MouseEventKind::ScrollDown, (200, 5)),            // the quota panel
             mouse_event(MouseEventKind::ScrollDown, (200, 20)),           // the AETHER panel, no chat
             Some(ctrl_c()),
@@ -898,7 +899,7 @@ mod board_tests {
         let script = vec![mouse_event(MouseEventKind::ScrollDown, (3, 5)), mouse_event(MouseEventKind::ScrollDown, (3, 5)), Some(ctrl_c())];
         let (draws, text) = run_with(script, one_board(), &mut seen);
         assert_eq!(draws, 3);
-        assert!(text.contains("proyecto: two"), "alpha, then header two, then beta: one line per notch\n{text}");
+        assert!(text.contains("● trabajando · hace 1 min · ● vivo"), "alpha, then header two, then beta: one line per notch\n{text}");
     }
 
     #[test]
@@ -943,7 +944,7 @@ fn m_opens_the_provider_modal_with_every_engine() {
     for engine in ["auto", "claude", "openai", "deepseek", "agy"] {
         assert!(text.contains(engine), "{text}");
     }
-    assert!(text.contains("Proveedor deshabilitado: aislamiento no verificado."), "{text}");
+    assert!(text.contains("Disponibilidad no comprobada.") && !text.contains("deshabilitado"), "{text}");
     assert!(text.contains("Selección actual: no disponible en la terminal"), "{text}");
     assert!(!text.contains("Sin clave"), "{text}");
 }
@@ -1192,17 +1193,55 @@ mod visual {
     }
 
     #[test]
-    fn the_separator_wears_the_agent_colour_and_the_message_stays_plain() {
+    fn the_header_wears_the_agent_colour_and_a_plain_message_stays_plain() {
         let mut said = session(Agent::Codex, None, "x", Kind::Message, 20_000, "p");
         said.text = Some("todo listo".into());
         let board = board_of(vec![session(Agent::Codex, None, "x", Kind::Prompt, 30_000, "p"), said]);
         let p = panels(260, 30);
         let buf = buffer(260, 30, &State::default(), &board, &Picker::default());
-        let separator = cells(&buf, p.detail, "── último mensaje · hace <1 min ──");
-        assert_fg(&separator, Color::Rgb(66, 214, 166), "separator");
+        let name = cells(&buf, p.detail, "⬡ codex");
+        assert_fg(&name, Color::Rgb(66, 214, 166), "the mascot and the name of the header");
+        assert_bold(&name, "the name of the header");
         let message = cells(&buf, p.detail, "todo listo");
         assert_fg(&message, theme::TEXT, "message");
         assert!(message.iter().all(|c| c.modifier.is_empty()), "plain: no bold, no dim");
+    }
+
+    #[test]
+    fn the_last_message_is_drawn_with_the_markdown_colours_on_the_panels_own_background() {
+        // S5: «quiero que el ultimo mensaje del agente se vea bonito, ahora mismo solo se ve en blanco, sin formato, diseño ni colores».
+        let mut said = session(Agent::Codex, None, "x", Kind::Message, 20_000, "p");
+        said.text = Some("# Hecho\n- cambié **tres** archivos\n- corre `cargo test`".into());
+        let board = board_of(vec![session(Agent::Codex, None, "x", Kind::Prompt, 30_000, "p"), said]);
+        let p = panels(260, 30);
+        let buf = buffer(260, 30, &State::default(), &board, &Picker::default());
+        let heading = cells(&buf, p.detail, "Hecho");
+        assert_fg(&heading, theme::LAVENDER, "a heading wears the colour of its level");
+        assert_bold(&heading, "heading");
+        assert_fg(&cells(&buf, p.detail, "•"), theme::LAVENDER, "a bullet wears the colour of its depth");
+        let strong = cells(&buf, p.detail, "tres");
+        assert_fg(&strong, Color::Rgb(255, 214, 140), "bold is gold");
+        assert_bold(&strong, "what the agent stressed");
+        let chip = cells(&buf, p.detail, "cargo test");
+        assert!(chip.iter().all(|c| c.fg == Color::Rgb(137, 221, 255) && c.bg == Color::Rgb(28, 33, 62)), "inline code is a cyan chip");
+        // The marks are drawn, never shown raw, and inside the Mensaje window nothing but the chip leaves the panel's own background.
+        let text: String = (0..inner(p.detail).height).map(|row| row_text(&buf, p.detail, row)).collect::<Vec<_>>().join("\n");
+        assert!(!text.contains('#') && !text.contains("**") && !text.contains('`'), "{text}");
+        let window = detail::plan(detail::inner(p.detail)).windows[3];
+        let i = Rect::new(window.x + 1, window.y + 1, window.width - 2, window.height - 2);
+        assert_fg(&cells(&buf, i, "Hecho"), theme::LAVENDER, "the message is the one inside the Mensaje window");
+        for y in i.y..i.y + i.height {
+            for x in i.x..i.x + i.width {
+                assert!([theme::CANVAS, Color::Rgb(28, 33, 62)].contains(&buf[(x, y)].bg), "({x},{y}) {:?} sits on {:?}", buf[(x, y)].symbol(), buf[(x, y)].bg);
+            }
+        }
+    }
+
+    #[test]
+    fn a_placeholder_in_place_of_the_message_stays_muted() {
+        let board = board_of(vec![session(Agent::Codex, None, "x", Kind::Prompt, 30_000, "p")]);
+        let buf = buffer(260, 30, &State::default(), &board, &Picker::default());
+        assert_fg(&cells(&buf, panels(260, 30).detail, "sin mensajes del agente"), theme::MUTED, "placeholder");
     }
 
     #[test]
@@ -1393,7 +1432,7 @@ mod visual {
         let board = board_of(vec![session(Agent::Claude, None, "c", Kind::Prompt, 1_000, "proj")]);
         let buf = buffer(120, 40, &State::default(), &board, &Picker::default());
         let area = panels(120, 40).detail;
-        assert!(row_text(&buf, area, 0).starts_with("agente: claude"), "{:?}", row_text(&buf, area, 0));
+        assert!(row_text(&buf, area, 0).starts_with("✻ claude · modelo sin lectura"), "{:?}", row_text(&buf, area, 0));
         let i = inner(area);
         assert!((i.y..i.y + i.height).all(|y| (i.x..i.x + i.width).all(|x| !matches!(buf[(x, y)].symbol(), "▀" | "▄"))));
     }
@@ -1454,7 +1493,7 @@ mod visual {
         assert_fg(&warning, theme::AMBER, "the restart hint");
         assert_bold(&warning, "the restart hint");
         // The observer is still connected: its pill stays, the warning is beside it.
-        assert_fg(&cells(&old, hud_row, "● LIVE"), theme::EMERALD, "pill");
+        assert_fg(&cells(&old, hud_row, "● conectado"), theme::EMERALD, "chip");
         let own = drawn("own");
         let row: String = (0..160).map(|x| own[(x, 0)].symbol()).collect();
         assert!(!row.contains("otra versión") && !row.contains('⚠'), "{row:?}");
@@ -1464,6 +1503,7 @@ mod visual {
     fn the_telemetry_bar_has_the_brand_a_status_pill_the_radar_counters_and_the_version() {
         // S26: «barra de telemetría estilo cabina aeroespacial», «`[ ● LIVE ]` con glifo nítido, indicador de
         // latencia/versión y un divisor sutil (`│` o `·`)». No latency is measured anywhere, so the version is shown.
+        // The pill is now the reading half of a status chip (` Observador ` + ` ● conectado `), which says what is live.
         let hud = hud::hud_model("Observador conectado", &[], None, NOW);
         let board = board_of(fleet());
         let mut terminal = Terminal::new(TestBackend::new(140, 40)).unwrap();
@@ -1471,16 +1511,18 @@ mod visual {
         let buf = terminal.backend().buffer();
         let bar = Rect::new(0, 0, 140, 1);
         let row: String = (0..140).map(|x| buf[(x, 0)].symbol()).collect();
-        assert_eq!(words(&row), format!("✦ AETHER │ ● LIVE Observador conectado │ ● 5 activos ○ 1 en reposo v{}", env!("CARGO_PKG_VERSION")));
+        assert_eq!(words(&row), format!("✦ AETHER │ Observador ● conectado │ ● 5 activos ○ 1 en reposo v{}", env!("CARGO_PKG_VERSION")));
         assert_fg(&cells(buf, bar, "✦ AETHER"), theme::LAVENDER, "brand");
-        let pill = cells(buf, bar, " ● LIVE ");
+        let pill = cells(buf, bar, " ● conectado ");
         assert!(pill.iter().all(|c| c.fg == theme::EMERALD && c.bg == theme::tint(theme::EMERALD)), "the pill is emerald on its own tint");
         assert_fg(&cells(buf, bar, "│"), theme::FAINT, "divider");
         assert_fg(&cells(buf, bar, "● 5 activos"), theme::EMERALD, "active");
         assert_fg(&cells(buf, bar, "○ 1 en reposo"), theme::MUTED, "resting");
         // The version ends at the right edge, one cell in.
         assert_eq!(row.trim_end().chars().count(), 139, "{row:?}");
-        assert!(buf.content()[..140].iter().all(|c| c.bg == theme::SURFACE || c.bg == theme::tint(theme::EMERALD)), "one bar");
+        let label = cells(buf, bar, " Observador ");
+        assert!(label.iter().all(|c| c.fg == theme::NEUTRAL && c.bg == theme::PILL_BG), "the chip names what it reads on the neutral pill colour");
+        assert!(buf.content()[..140].iter().all(|c| [theme::SURFACE, theme::PILL_BG, theme::tint(theme::EMERALD)].contains(&c.bg)), "one bar");
     }
 
     #[test]
@@ -1558,7 +1600,7 @@ fn other_arguments_are_not_a_helper() {
 // ---------- T20e (S27): the detail shows the files the selected session modified, briefly ----------
 
 #[test]
-fn the_detail_lists_the_files_of_the_selected_session_above_its_last_message() {
+fn the_detail_lists_the_files_of_the_selected_session_in_its_files_window() {
     use crate::model::{Agent, AgentEvent, Kind};
     const NOW: u64 = 10_000_000_000;
     let event = |kind: Kind, age: u64| {
@@ -1577,16 +1619,1311 @@ fn the_detail_lists_the_files_of_the_selected_session_above_its_last_message() {
     let events = vec![event(Kind::Prompt, 9_000), edit(8_000, "src/theme.rs (+4/-2)"), edit(7_000, "src/quota.rs"), said];
     let mut board = Board::default();
     board.sync(Some(Mirror { key: [1, 0, 0], coverage: Coverage::Live, offset_min: 0, events: Some(events) }), NOW);
-    assert_eq!(board.content().unwrap().files, ["quota.rs", "theme.rs"]);
-    let rows: Vec<String> = panel_rows("Detalle", board.content().unwrap(), 60, 30).iter().map(|l| l.to_string()).collect();
-    let files = rows.iter().position(|r| r == "archivos: quota.rs, theme.rs").unwrap_or_else(|| panic!("{rows:#?}"));
-    assert!(rows[files + 1].starts_with("── último mensaje"), "right above the separator: {rows:#?}");
-    assert_eq!(rows[files + 2], "listo");
-    // A short panel cuts the facts, never the files row, the separator or the message.
-    let short: Vec<String> = panel_rows("Detalle", board.content().unwrap(), 60, 4).iter().map(|l| l.to_string()).collect();
-    assert_eq!(short[1..], ["archivos: quota.rs, theme.rs".to_string(), rows[files + 1].clone(), "listo".to_string()], "{short:#?}");
-    // A project header has no files of its own; a session that modified nothing has no row.
+    let names = |board: &Board| board.content().unwrap().session.as_ref().map(|s| s.files.iter().map(|f| f.name.clone()).collect::<Vec<_>>());
+    assert_eq!(names(&board).unwrap(), ["quota.rs", "theme.rs"]);
+    let drawn = |board: &Board, w: u16, h: u16| {
+        let mut terminal = Terminal::new(TestBackend::new(w, h)).unwrap();
+        terminal.draw(|f| render_board(f, &State::default(), None, board.content())).unwrap();
+        screen(&terminal)
+    };
+    let text = drawn(&board, 120, 40);
+    // From its title down (the open edits are named in the Actividad window above it too).
+    let window = &text[text.find("3  Archivos").unwrap()..];
+    let (count, newest, older) = (window.find("2 modificados").unwrap(), window.find("quota.rs").unwrap(), window.find("theme.rs").unwrap());
+    assert!(count < newest && newest < older, "how many, then the newest first\n{text}");
+    assert!(window.contains("+4 −2"), "the lines the event carried\n{text}");
+    // A panel too short for the windows keeps the files on one row.
+    assert!(drawn(&board, 80, 24).contains(" 3  Archivos    2 modificados · quota.rs, theme.rs"));
+    // A project header has no files of its own.
     board.act(&Action::Move(keys::Dir::Up), NOW);
-    assert!(board.content().unwrap().files.is_empty());
-    assert!(!panel_rows("Detalle", board.content().unwrap(), 60, 30).iter().any(|l| l.to_string().starts_with("archivos")));
+    assert_eq!(names(&board), None);
+    assert!(!drawn(&board, 120, 40).contains("Archivos"));
+}
+
+// ---- T10b: `/key deepseek` in the loop ----------------------------------------------------------
+
+use crate::tui::secret::tests::{FakeStore, MARKER};
+use std::sync::Arc;
+
+struct KeyDir(std::path::PathBuf);
+impl Drop for KeyDir {
+    fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); }
+}
+
+struct Silent;
+impl crate::assistant::Provider for Silent {
+    fn name(&self) -> &'static str { "agy" }
+    fn model(&self) -> String { "silent".into() }
+    fn readiness(&self) -> Result<(), String> { Ok(()) }
+    fn run(&self, _: &str, _: &std::sync::atomic::AtomicBool, _: &crate::assistant::Limits) -> Result<crate::assistant::ProviderReply, crate::assistant::AssistantError> {
+        Ok(crate::assistant::ProviderReply { response: r#"{"say":"ok"}"#.into(), model: "silent".into() })
+    }
+}
+
+/// A panel over a fresh database with the fake credential store; the directory lives as long as the guard.
+fn key_chat(store: &Arc<FakeStore>) -> (KeyDir, std::path::PathBuf, Panel) {
+    key_chat_with(store, Arc::new(Silent))
+}
+
+fn key_chat_with(store: &Arc<FakeStore>, primary: Arc<dyn crate::assistant::Provider>) -> (KeyDir, std::path::PathBuf, Panel) {
+    key_chat_keyed(store, primary, false)
+}
+
+/// `key_chat_with`, where DeepSeek's stored key is there (`keyed`) or not.
+fn key_chat_keyed(store: &Arc<FakeStore>, primary: Arc<dyn crate::assistant::Provider>, keyed: bool) -> (KeyDir, std::path::PathBuf, Panel) {
+    key_chat_reader(store, primary, Arc::new(move || keyed.then(|| "sk-synthetic".to_owned())))
+}
+
+/// `key_chat_keyed` with any DeepSeek key reader (a counting one, for the tests that watch the credential store).
+fn key_chat_reader(store: &Arc<FakeStore>, primary: Arc<dyn crate::assistant::Provider>, key_reader: crate::assistant_deepseek::KeySource) -> (KeyDir, std::path::PathBuf, Panel) {
+    use crate::model::{Agent, AgentEvent, Kind};
+    let dir = KeyDir(std::env::temp_dir().join(format!("agent-radar-tui-key-{}", uuid::Uuid::new_v4())));
+    std::fs::create_dir_all(&dir.0).unwrap();
+    let db = dir.0.join(crate::persistence::DB_FILE);
+    drop(crate::persistence::Memory::open(&db).unwrap());
+    let events = Arc::new(crate::store::EventStore::new(8));
+    events.push(AgentEvent::new(Agent::Claude, "s1", crate::collector::now_ms(), Kind::Prompt));
+    let parts = assistant::Parts { store: events, usage: Arc::new(Vec::new), claude: Arc::new(crate::usage::ClaudeUsageStatus::default) };
+    let chat = assistant::assemble(&db, parts, || assistant::Providers {
+        primary,
+        fallback: None,
+        limits: crate::assistant::Limits::default(),
+        key_reader,
+    })
+    .ok()
+    .expect("assembles");
+    (dir, db, Panel::open_with_keys(chat, Box::new(store.clone())))
+}
+
+/// Runs the loop over `events` with `panel`, then quits; returns the last frame drawn.
+fn run_chat(panel: Panel, mut events: Vec<Event>) -> String {
+    events.push(ctrl_c());
+    let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
+    let mut queue: std::collections::VecDeque<_> = events.into();
+    run_loop_chat(&mut terminal, || Ok(queue.pop_front()), || None, |_| None, Some(panel), || {}, || {}).unwrap();
+    screen(&terminal)
+}
+
+fn command(line: &str) -> Vec<Event> {
+    let mut events = vec![press(KeyCode::Char('/'))];
+    events.extend(chars(line));
+    events.push(press(KeyCode::Enter));
+    events
+}
+
+#[test]
+fn key_deepseek_in_the_loop_stores_the_key_and_reports_it_without_ever_drawing_it() {
+    let store = Arc::new(FakeStore::default());
+    let (_dir, db, panel) = key_chat(&store);
+    let mut events = command("key deepseek");
+    events.push(Event::Paste(MARKER.to_owned()));
+    events.push(press(KeyCode::Enter));
+    let frame = run_chat(panel, events);
+    assert!(frame.contains("Clave de DeepSeek guardada"), "the note is in the redraw of the Enter:\n{frame}");
+    assert!(!frame.contains(MARKER), "{frame}");
+    assert_eq!(store.saved().as_deref(), Some(MARKER));
+    let audit = crate::persistence::Memory::open(&db).unwrap().audit_list(50);
+    assert!(audit.iter().any(|e| e.action_kind == "deepseek_key" && e.payload == "set" && e.execution_status == "ok"));
+    assert!(!format!("{audit:?}").contains(MARKER));
+}
+
+#[test]
+fn escaping_the_secret_entry_in_the_loop_stores_nothing() {
+    let store = Arc::new(FakeStore::default());
+    let (_dir, db, panel) = key_chat(&store);
+    let mut events = command("key deepseek");
+    events.extend(chars(MARKER));
+    events.push(press(KeyCode::Esc));
+    let frame = run_chat(panel, events);
+    assert!(!frame.contains(MARKER) && !frame.contains("guardada"), "{frame}");
+    assert_eq!(store.saved(), None);
+    assert!(crate::persistence::Memory::open(&db).unwrap().audit_list(50).iter().all(|e| e.action_kind != "deepseek_key"));
+}
+
+#[test]
+fn key_with_another_name_is_refused_in_the_note() {
+    let store = Arc::new(FakeStore::default());
+    let (_dir, _db, panel) = key_chat(&store);
+    let frame = run_chat(panel, command("key openai"));
+    assert!(frame.contains("/key deepseek"), "{frame}");
+    assert_eq!(store.saved(), None);
+}
+
+#[test]
+fn the_secret_bar_shows_the_prompt_and_bullets_never_the_characters() {
+    let mut state = State::default();
+    state.handle(key(KeyCode::Char('i'), KeyModifiers::NONE, KeyEventKind::Press));
+    for c in "/key deepseek".chars() {
+        state.handle(key(KeyCode::Char(c), KeyModifiers::NONE, KeyEventKind::Press));
+    }
+    assert_eq!(state.handle(key(KeyCode::Enter, KeyModifiers::NONE, KeyEventKind::Press)), Action::SecretStart);
+    for c in MARKER.chars() {
+        state.handle(key(KeyCode::Char(c), KeyModifiers::NONE, KeyEventKind::Press));
+        let text = screen(&drawn(120, 30, &state));
+        assert!(!text.contains("sk-") && !text.contains("Marker"), "{text}");
+    }
+    let text = screen(&drawn(120, 30, &state));
+    assert!(text.contains("DeepSeek") && text.contains(&"•".repeat(MARKER.len())), "{text}");
+    assert_eq!(state.handle(key(KeyCode::Esc, KeyModifiers::NONE, KeyEventKind::Press)), Action::LeaveInput);
+    assert!(!screen(&drawn(120, 30, &state)).contains('•'));
+}
+
+#[test]
+fn a_provider_command_in_the_loop_still_reports_in_the_note() {
+    let store = Arc::new(FakeStore::default());
+    let (_dir, _db, panel) = key_chat(&store);
+    let frame = run_chat(panel, command("provider auto"));
+    assert!(frame.contains("Proveedor: auto"), "{frame}");
+    assert_eq!(store.saved(), None);
+}
+
+/// Like `run_chat`, counting how many times the loop asked for the DeepSeek balance to be re-read.
+fn run_counting_refreshes(panel: Panel, mut events: Vec<Event>) -> usize {
+    events.push(ctrl_c());
+    let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
+    let mut queue: std::collections::VecDeque<_> = events.into();
+    let mut refreshes = 0;
+    run_loop_chat(&mut terminal, || Ok(queue.pop_front()), || None, |_| None, Some(panel), || refreshes += 1, || {}).unwrap();
+    refreshes
+}
+
+#[test]
+fn a_saved_key_refreshes_the_balance_once_and_a_failed_or_cancelled_one_never_does() {
+    let submit = |key: &str| {
+        let mut events = command("key deepseek");
+        events.push(Event::Paste(key.to_owned()));
+        events.push(press(KeyCode::Enter));
+        events
+    };
+    let store = Arc::new(FakeStore::default());
+    let (_d, _db, panel) = key_chat(&store);
+    assert_eq!(run_counting_refreshes(panel, submit(MARKER)), 1, "saved");
+    let (_d, _db, panel) = key_chat(&Arc::new(FakeStore::default()));
+    assert_eq!(run_counting_refreshes(panel, submit("short")), 0, "rejected format");
+    let (_d, _db, panel) = key_chat(&FakeStore::failing());
+    assert_eq!(run_counting_refreshes(panel, submit(MARKER)), 0, "failed write");
+    let (_d, _db, panel) = key_chat(&Arc::new(FakeStore::default()));
+    let mut cancelled = command("key deepseek");
+    cancelled.extend(chars(MARKER));
+    cancelled.push(press(KeyCode::Esc));
+    assert_eq!(run_counting_refreshes(panel, cancelled), 0, "cancelled");
+}
+
+/// A provider whose turn lasts until `release` is set (it ignores the stop flag), so a turn is running while keys are sent.
+struct Held(Arc<std::sync::atomic::AtomicBool>);
+impl crate::assistant::Provider for Held {
+    fn name(&self) -> &'static str { "agy" }
+    fn model(&self) -> String { "held".into() }
+    fn readiness(&self) -> Result<(), String> { Ok(()) }
+    fn run(&self, _: &str, _: &std::sync::atomic::AtomicBool, _: &crate::assistant::Limits) -> Result<crate::assistant::ProviderReply, crate::assistant::AssistantError> {
+        let start = std::time::Instant::now();
+        while !self.0.load(std::sync::atomic::Ordering::SeqCst) && start.elapsed() < std::time::Duration::from_secs(10) {
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        Ok(crate::assistant::ProviderReply { response: r#"{"say":"ok"}"#.into(), model: "held".into() })
+    }
+}
+
+/// Starts a turn that stays running, opens the secret entry, sends `after`, and returns the last frame drawn before quitting.
+fn frame_with_a_running_turn_after(after: &[KeyCode]) -> String {
+    let release = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (_d, _db, panel) = key_chat_with(&Arc::new(FakeStore::default()), Arc::new(Held(release.clone())));
+    let mut events = vec![press(KeyCode::Char('i'))];
+    events.extend(chars("hola"));
+    events.push(press(KeyCode::Enter)); // the turn starts and keeps running
+    events.extend(chars("/key deepseek"));
+    events.push(press(KeyCode::Enter)); // secret entry
+    events.extend(after.iter().map(|c| press(*c)));
+    let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
+    let mut queue: std::collections::VecDeque<_> = events.into();
+    run_loop_chat(&mut terminal, || {
+        Ok(Some(queue.pop_front().unwrap_or_else(|| {
+            release.store(true, std::sync::atomic::Ordering::SeqCst); // everything was drawn: let the turn end
+            ctrl_c()
+        })))
+    }, || None, |_| None, Some(panel), || {}, || {}).unwrap();
+    screen(&terminal)
+}
+
+#[test]
+fn the_first_esc_in_secret_entry_cancels_only_the_entry_and_the_second_cancels_the_turn() {
+    let once = frame_with_a_running_turn_after(&[KeyCode::Esc]);
+    assert!(!once.contains('•') && !once.contains("cancelando"), "the entry ended and the turn was not cancelled:\n{once}");
+    assert!(once.contains("hola"), "the turn was sent (the second Esc below proves it still ran):\n{once}");
+    let twice = frame_with_a_running_turn_after(&[KeyCode::Esc, KeyCode::Esc]);
+    assert!(twice.contains("cancelando"), "the second Esc cancels the turn:\n{twice}");
+}
+
+// ---- T21a: the provider modal shows the real capabilities and Enter applies the row (S10, S11, S28) ----
+
+fn engine_rows(db: &std::path::Path) -> (String, usize) {
+    let memory = crate::persistence::Memory::open(db).unwrap();
+    (memory.engine_settings().engine, memory.audit_list(50).iter().filter(|e| e.action_kind == "engine_settings").count())
+}
+
+fn row_of<'a>(frame: &'a str, label: &str) -> &'a str {
+    frame.lines().find(|l| l.contains(&format!("{label}:")) || l.contains(&format!("{label} (actual):"))).unwrap_or_else(|| panic!("no {label} row in\n{frame}"))
+}
+
+/// `m`, then `down` presses of `j`, then Enter.
+fn pick_row(down: usize) -> Vec<Event> {
+    let mut events = vec![press(KeyCode::Char('m'))];
+    events.extend(std::iter::repeat_with(|| press(KeyCode::Char('j'))).take(down));
+    events.push(press(KeyCode::Enter));
+    events
+}
+
+#[test]
+fn the_modal_shows_the_real_capabilities_and_the_saved_engine_when_there_is_a_chat() {
+    let (_dir, _db, panel) = key_chat(&Arc::new(FakeStore::default()));
+    let frame = run_chat(panel, vec![press(KeyCode::Char('m'))]);
+    assert!(row_of(&frame, "auto").contains("(actual)"), "{frame}");
+    assert!(row_of(&frame, "deepseek").contains("Sin clave."), "{frame}");
+    assert!(row_of(&frame, "agy").contains("CLI no encontrada."), "{frame}");
+    for engine in ["claude", "openai"] {
+        assert!(row_of(&frame, engine).contains("CLI no encontrada.") && !frame.contains("deshabilitado"), "{frame}");
+    }
+    assert!(!frame.contains("Selección actual: no disponible"), "the selection is known here\n{frame}");
+
+    let (_dir, _db, panel) = key_chat_keyed(&Arc::new(FakeStore::default()), Arc::new(Silent), true);
+    let frame = run_chat(panel, vec![press(KeyCode::Char('m'))]);
+    assert!(row_of(&frame, "deepseek").contains("Disponible"), "{frame}");
+    assert!(row_of(&frame, "auto").contains("Disponible"), "{frame}");
+}
+
+#[test]
+fn the_slash_provider_command_opens_the_same_real_modal() {
+    let (_dir, _db, panel) = key_chat(&Arc::new(FakeStore::default()));
+    let frame = run_chat(panel, command("provider"));
+    assert!(row_of(&frame, "deepseek").contains("Sin clave."), "{frame}");
+    assert!(row_of(&frame, "auto").contains("(actual)"), "{frame}");
+}
+
+#[test]
+fn enter_on_agy_then_its_default_model_and_on_deepseek_saves_one_audited_row_each_and_auto_saves_at_once() {
+    // T9: Enter on a provider only opens its model step; the second Enter (on the default model) saves provider and model together.
+    let (_dir, db, panel) = key_chat(&Arc::new(FakeStore::default()));
+    assert_eq!(engine_rows(&db), ("auto".into(), 0));
+    let frame = run_chat(panel, pick_row(4));
+    assert_eq!(engine_rows(&db), ("auto".into(), 0), "step 1 saves nothing\n{frame}");
+    let mut events = pick_row(4);
+    events.push(press(KeyCode::Enter));
+    let (_dir, db, panel) = key_chat(&Arc::new(FakeStore::default()));
+    let frame = run_chat(panel, events);
+    assert_eq!(engine_rows(&db), ("agy".into(), 1));
+    assert!(frame.contains("Proveedor: agy") && header_row(&frame).contains("agy · gemini-3.8-flash-low"), "the result is on screen in that redraw\n{frame}");
+
+    let (_dir, db, panel) = key_chat(&Arc::new(FakeStore::default()));
+    let mut events = pick_row(3);
+    events.push(press(KeyCode::Enter));
+    let frame = run_chat(panel, events);
+    assert_eq!(engine_rows(&db), ("deepseek".into(), 1));
+    assert!(header_row(&frame).contains("deepseek · deepseek-flash"), "{frame}");
+
+    // From agy back to auto: a second change is a second audited row, and auto closes the picker at once.
+    let (_dir, db, panel) = key_chat(&Arc::new(FakeStore::default()));
+    let mut events = pick_row(4);
+    events.push(press(KeyCode::Enter));
+    events.extend([press(KeyCode::Char('m')), press(KeyCode::Enter)]);
+    let frame = run_chat(panel, events);
+    assert_eq!(engine_rows(&db), ("auto".into(), 2));
+    assert!(frame.contains("Proveedor: auto") && !frame.contains("Selección actual"), "{frame}");
+}
+
+#[test]
+fn enter_on_claude_or_openai_then_a_model_saves_one_audited_row_and_the_header_follows_in_the_same_redraw() {
+    for (down, engine, default) in [(1, "claude", "claude-sonnet-5-5"), (2, "openai", "default")] {
+        let (_dir, db, panel) = key_chat(&Arc::new(FakeStore::default()));
+        let mut events = pick_row(down);
+        events.push(press(KeyCode::Enter));
+        let frame = run_chat(panel, events);
+        assert_eq!(engine_rows(&db), (engine.into(), 1), "row {down}");
+        assert!(frame.contains(&format!("Proveedor: {engine}")), "the result is on screen in that redraw\n{frame}");
+        assert!(header_row(&frame).contains(&format!("{engine} · {default}")), "{frame}");
+    }
+}
+
+#[test]
+fn without_a_chat_the_modal_keeps_the_unchecked_picker_and_enter_only_shows_the_footer() {
+    let text = last_screen(80, 24, vec![press(KeyCode::Char('m')), press(KeyCode::Enter), ctrl_c()]);
+    assert!(text.contains("Selección actual: no disponible en la terminal") && text.contains(provider::CHOOSE_LATER), "{text}");
+    assert!(!text.contains("(actual)") && !text.contains("Sin clave"), "{text}");
+}
+
+// ---- T21b: the command preview (S28) -----------------------------------------------------------------------------
+
+/// The screen after typing `line` in the input of the chat layout (`i`, then the text), at `w`×`h`.
+fn typed_screen(w: u16, h: u16, line: &str) -> String {
+    let mut events = vec![press(KeyCode::Char('i'))];
+    events.extend(chars(line));
+    events.push(ctrl_c());
+    last_screen(w, h, events)
+}
+
+const ABOUTS: [&str; 5] = ["abre el selector de proveedor", "guarda la clave de DeepSeek", "inicia sesión con OpenAI", "elige la mente de AETHER: proveedor y modelo", "elige el esfuerzo de pensamiento del modelo"];
+
+#[test]
+fn a_bare_slash_draws_every_command_just_above_the_input_bar_at_80x24() {
+    let text = typed_screen(80, 24, "/");
+    let rows: Vec<&str> = text.lines().collect();
+    assert_eq!(rows.len(), 24);
+    for about in ABOUTS {
+        assert!(text.contains(about), "{about}\n{text}");
+    }
+    let top = rows.iter().position(|r| r.contains("Comandos")).expect(&text);
+    assert!(rows[top].contains('╭') && rows[23 - 1].contains('╰'), "framed, bottom border right above the input row:\n{text}");
+    assert!(rows[top + 1..23 - 1].iter().all(|r| r.contains('│')) && 23 - 1 - top - 1 == ABOUTS.len(), "one row per command:\n{text}");
+    assert!(rows[top + 1].contains('❯') && rows[top + 1].contains("/provider"), "the first one is chosen:\n{text}");
+    assert!(rows[23].starts_with(" CMD ") && !rows[23].contains("Comandos"), "{}", rows[23]);
+}
+
+#[test]
+fn the_same_popup_opens_in_command_mode_and_follows_the_typed_word() {
+    let mut events = vec![press(KeyCode::Char('/'))];
+    events.extend(chars("pr"));
+    events.push(ctrl_c());
+    let text = last_screen(80, 24, events);
+    assert!(text.contains("/provider") && text.contains(ABOUTS[0]), "{text}");
+    for about in &ABOUTS[1..] {
+        assert!(!text.contains(about), "only provider matches /pr: {about}\n{text}");
+    }
+    assert!(text.lines().last().unwrap().contains("/pr"), "{text}");
+}
+
+#[test]
+fn an_unknown_word_draws_no_popup_and_the_line_stays_a_normal_one() {
+    for line in ["/zzz", "hola /pr", "plain text"] {
+        let text = typed_screen(80, 24, line);
+        assert!(!text.contains("Comandos"), "{line}\n{text}");
+    }
+}
+
+#[test]
+fn a_complete_word_shows_its_usage_in_one_row_and_a_command_without_arguments_shows_nothing() {
+    let text = typed_screen(80, 24, "/provider ");
+    assert!(text.contains("Comandos") && text.contains("/provider <deepseek|auto|agy|claude|openai>"), "{text}");
+    assert!(!text.contains(ABOUTS[1]), "one row only:\n{text}");
+    assert!(typed_screen(80, 24, "/model ").contains("/model <nombre>"), "T3: /model takes a name now");
+}
+
+#[test]
+fn the_popup_is_not_drawn_during_secret_entry_nor_under_the_modal() {
+    // Without a chat the secret entry is refused up front, so the state is built by hand for the drawn frame.
+    let mut state = State::default();
+    (state.focus, state.input, state.cursor) = (Focus::Input, "/pr".into(), 3);
+    state.secret = Some(crate::tui::secret::Secret::default());
+    state.secret.as_mut().unwrap().push('/');
+    assert!(!screen(&drawn(80, 24, &state)).contains("Comandos"));
+    let mut state = State::default();
+    (state.focus, state.input, state.cursor) = (Focus::Input, "/pr".into(), 3);
+    assert!(screen(&drawn(80, 24, &state)).contains("Comandos"), "control: it is there without the modal");
+    state.modal = Some(Modal::Provider);
+    let text = screen(&drawn(80, 24, &state));
+    assert!(!text.contains("Comandos") && text.contains("Proveedor"), "{text}");
+}
+
+#[test]
+fn narrow_and_short_terminals_draw_fewer_rows_or_none_and_never_panic() {
+    for (w, h) in [(20, 6), (24, 6), (28, 8), (39, 10), (40, 7), (60, 12), (200, 60)] {
+        let text = typed_screen(w, h, "/");
+        assert_eq!(text.lines().count(), usize::from(h), "{w}x{h}");
+        assert!(text.lines().all(|r| r.chars().count() <= usize::from(w) + 1), "{w}x{h}\n{text}");
+        if w >= 24 && h >= 8 {
+            assert!(text.contains("Comandos"), "{w}x{h} has room for a frame and a row:\n{text}");
+        }
+    }
+    let small = typed_screen(28, 8, "/");
+    assert!(small.contains('…'), "rows are cut with an ellipsis:\n{small}");
+    assert!(small.lines().last().unwrap().starts_with(" CMD "), "{small}");
+}
+
+#[test]
+fn up_down_and_tab_in_the_loop_move_the_cursor_and_complete_the_line() {
+    let mut events = vec![press(KeyCode::Char('i'))];
+    events.extend(chars("/"));
+    events.extend([press(KeyCode::Down), press(KeyCode::Down), ctrl_c()]);
+    let text = last_screen(80, 24, events);
+    let chosen: Vec<&str> = text.lines().filter(|l| l.contains("│❯ /")).collect();
+    assert!(chosen.len() == 1 && chosen[0].contains("/login"), "{text}");
+    let mut events = vec![press(KeyCode::Char('i'))];
+    events.extend(chars("/pr"));
+    events.extend([press(KeyCode::Tab), ctrl_c()]);
+    let text = last_screen(80, 24, events);
+    assert!(text.lines().last().unwrap().contains("/provider "), "{text}");
+    assert!(text.contains("/provider <deepseek|auto|agy|claude|openai>"), "the usage takes the list's place:\n{text}");
+}
+
+#[test]
+fn shortcut_letters_are_text_with_the_popup_open() {
+    let mut events = vec![press(KeyCode::Char('i'))];
+    events.extend(chars("/qjkim"));
+    events.push(ctrl_c());
+    let text = last_screen(80, 24, events);
+    assert!(text.lines().last().unwrap().contains("/qjkim"), "nothing quit, nothing moved:\n{text}");
+}
+
+#[test]
+fn enter_on_a_partial_word_completes_it_in_the_loop_and_runs_nothing() {
+    // T1 (S7): `/pro` + Enter used to answer «Comando desconocido»; now it completes the chosen suggestion and runs nothing.
+    let mut events = vec![press(KeyCode::Char('i'))];
+    events.extend(chars("/pro"));
+    events.push(press(KeyCode::Enter));
+    let text = bare_chat_screen(events);
+    assert!(!text.contains("Comando desconocido") && !text.contains("Selección actual"), "nothing ran:
+{text}");
+    assert!(text.lines().last().unwrap().contains("/provider "), "the line was completed:
+{text}");
+    assert!(text.contains("/provider <deepseek|auto|agy|claude|openai>"), "and the hint row follows:
+{text}");
+}
+
+/// The last frame after `events` with a panel that has no chat (notes are still answered and drawn).
+fn bare_chat_screen(mut events: Vec<Event>) -> String {
+    events.push(ctrl_c());
+    let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
+    let mut queue: std::collections::VecDeque<_> = events.into();
+    run_loop_chat(&mut terminal, || Ok(queue.pop_front()), || None, |_| None, Some(Panel::no_session()), || {}, || {}).unwrap();
+    screen(&terminal)
+}
+
+#[test]
+fn every_command_of_the_table_is_answered_by_something_other_than_the_unknown_note() {
+    let control = bare_chat_screen(command("zzz"));
+    assert!(control.contains("Comando desconocido"), "the note is drawn, so its absence below means something:\n{control}");
+    for c in &crate::tui::commands::COMMANDS {
+        let text = bare_chat_screen(command(c.name));
+        assert!(!text.contains("Comando desconocido"), "/{} is in the table but nothing answers it:\n{text}", c.name);
+        let text = bare_chat_screen(command(&format!("{} deepseek", c.name)));
+        assert!(!text.contains("Comando desconocido"), "/{} with an argument:\n{text}", c.name);
+    }
+}
+
+#[test]
+fn tab_then_enter_runs_the_completed_command() {
+    let mut events = vec![press(KeyCode::Char('i'))];
+    events.extend(chars("/pr"));
+    events.extend([press(KeyCode::Tab), press(KeyCode::Enter)]);
+    let text = bare_chat_screen(events);
+    assert!(text.contains("Selección actual"), "the completed `/provider ` opens the picker:\n{text}");
+}
+
+#[test]
+fn esc_hides_the_popup_before_it_cancels_a_running_turn() {
+    let run = |after: &[KeyCode]| {
+        let release = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (_d, _db, panel) = key_chat_with(&Arc::new(FakeStore::default()), Arc::new(Held(release.clone())));
+        let mut events = vec![press(KeyCode::Char('i'))];
+        events.extend(chars("hola"));
+        events.push(press(KeyCode::Enter)); // the turn starts and keeps running
+        events.extend(chars("/pr"));
+        events.extend(after.iter().map(|c| press(*c)));
+        let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
+        let mut queue: std::collections::VecDeque<_> = events.into();
+        run_loop_chat(&mut terminal, || {
+            Ok(Some(queue.pop_front().unwrap_or_else(|| {
+                release.store(true, std::sync::atomic::Ordering::SeqCst);
+                ctrl_c()
+            })))
+        }, || None, |_| None, Some(panel), || {}, || {}).unwrap();
+        screen(&terminal)
+    };
+    let once = run(&[KeyCode::Esc]);
+    assert!(!once.contains("Comandos") && !once.contains("cancelando"), "the popup went, the turn was not cancelled:\n{once}");
+    assert!(once.lines().last().unwrap().contains("/pr"), "the input is kept:\n{once}");
+    let twice = run(&[KeyCode::Esc, KeyCode::Esc]);
+    assert!(twice.contains("cancelando"), "with no popup Esc cancels the turn as before:\n{twice}");
+}
+
+// ---- detail windows in the loop (S2, S4): the number keys, Esc and the clicks ----
+
+/// The loop over `events` with the sample fleet of the detail tests mirrored (its orchestrator is the selected session),
+/// at 120×40: how many frames were drawn and the last one.
+fn run_with_fleet(events: Vec<Event>) -> (usize, String) {
+    use crate::tui::detail::tests::{fleet, NOW};
+    let mut terminal = Terminal::new(TestBackend::new(120, 40)).unwrap();
+    let mut queue: std::collections::VecDeque<Event> = events.into();
+    // The sample events sit at a fixed clock; the loop reads the real one, so they are moved to now.
+    let shift = crate::collector::now_ms() - NOW;
+    let events: Vec<crate::model::AgentEvent> = fleet().into_iter().map(|mut e| { e.ts += shift; e }).collect();
+    let mut offered = Some(events);
+    let mut draws = 0;
+    run_loop_with(
+        &mut terminal,
+        || Ok(Some(queue.pop_front().unwrap_or_else(ctrl_c))),
+        || None,
+        |_| Some(Mirror { key: [1, 0, 0], coverage: Coverage::Live, offset_min: 0, events: offered.take() }),
+        || draws += 1,
+    )
+    .unwrap();
+    (draws, screen(&terminal))
+}
+
+#[test]
+fn the_number_keys_open_the_detail_windows_and_esc_goes_back_one_level_through_the_loop() {
+    let (draws, text) = run_with_fleet(vec![press(KeyCode::Char('1'))]);
+    assert_eq!(draws, 2, "the first frame and the one of the key");
+    assert!(text.contains("╭ Detalle › Subagentes ─") && text.contains("❯ ● Explore · claude-haiku-5-5"), "{text}");
+    for (digit, title) in [('2', "Detalle › Actividad"), ('3', "Detalle › Archivos"), ('4', "Detalle › Mensaje"), ('0', "Detalle › Sesión")] {
+        let (_, text) = run_with_fleet(vec![press(KeyCode::Char(digit))]);
+        assert!(text.contains(title), "{digit}\n{text}");
+    }
+    // In the list the arrows move its cursor, not the radar's; Enter opens the sheet; Esc goes back level by level.
+    let keys = |codes: &[KeyCode]| run_with_fleet(codes.iter().map(|c| press(*c)).collect());
+    let (draws, text) = keys(&[KeyCode::Char('1'), KeyCode::Down, KeyCode::Char('j'), KeyCode::Enter]);
+    assert_eq!(draws, 4, "the second down is clamped: a key that changes nothing draws nothing");
+    assert!(text.contains("╭ Detalle › Subagentes › review-risk ─"), "{text}");
+    assert!(text.contains("❯   ✻ claude · ⚙ ejecutando herramienta"), "the radar's selection never moved\n{text}");
+    let (_, text) = keys(&[KeyCode::Char('1'), KeyCode::Down, KeyCode::Enter, KeyCode::Esc]);
+    assert!(text.contains("╭ Detalle › Subagentes ─") && text.contains("❯ ✓ review-risk"), "back in the list, the cursor where it was\n{text}");
+    let (draws, text) = keys(&[KeyCode::Char('1'), KeyCode::Down, KeyCode::Enter, KeyCode::Esc, KeyCode::Esc, KeyCode::Esc]);
+    assert!(text.contains("╭ Detalle ─") && text.contains("1  Subagentes"), "the overview again\n{text}");
+    assert_eq!(draws, 6, "the third Esc has nothing to go back from and, with no turn running, draws nothing");
+    // With no window open the same keys are the radar's, as before: up moves the selection onto the project header.
+    let (_, text) = keys(&[KeyCode::Up]);
+    assert!(text.contains("proyecto: one") && text.contains("╭ Detalle ─"), "{text}");
+    // Typing: a digit is text and opens nothing.
+    let (_, text) = keys(&[KeyCode::Char('i'), KeyCode::Char('1')]);
+    assert!(text.contains("╭ Detalle ─") && text.lines().last().unwrap().contains("❯ 1"), "{text}");
+}
+
+#[test]
+fn a_click_on_a_window_opens_it_a_click_on_the_hint_goes_back_and_the_radar_still_selects_through_the_loop() {
+    use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+    let click = |text: &str, needle: &str| {
+        let (y, row) = text.lines().enumerate().find(|(_, l)| l.contains(needle)).unwrap_or_else(|| panic!("{needle}\n{text}"));
+        let x = row[..row.find(needle).unwrap()].chars().count() as u16;
+        Event::Mouse(MouseEvent { kind: MouseEventKind::Down(MouseButton::Left), column: x, row: y as u16, modifiers: KeyModifiers::NONE })
+    };
+    let (_, overview) = run_with_fleet(vec![]);
+    let (draws, open) = run_with_fleet(vec![click(&overview, "Archivos")]);
+    assert_eq!(draws, 2);
+    assert!(open.contains("╭ Detalle › Archivos ─") && open.contains("2 modificados"), "{open}");
+    let (_, back) = run_with_fleet(vec![click(&overview, "Archivos"), click(&open, "Esc  volver")]);
+    assert!(back.contains("╭ Detalle ─") && back.contains("3  Archivos"), "{back}");
+    // The header opens the «Sesión» sheet; the wheel scrolls nothing in a window that fits, so it draws nothing.
+    let (_, sheet) = run_with_fleet(vec![click(&overview, "claude-opus-5-5")]);
+    assert!(sheet.contains("╭ Detalle › Sesión ─") && sheet.contains("proyecto: one"), "{sheet}");
+    let wheel = |text: &str| match click(text, "2 modificados") {
+        Event::Mouse(m) => Event::Mouse(MouseEvent { kind: MouseEventKind::ScrollDown, ..m }),
+        other => other,
+    };
+    let (draws, _) = run_with_fleet(vec![click(&overview, "Archivos"), wheel(&open)]);
+    assert_eq!(draws, 2, "nothing to scroll");
+    // A click on a radar row still selects it with a window open: the window stays, for the project header's summary.
+    let (_, text) = run_with_fleet(vec![click(&overview, "Archivos"), click(&open, "▼ one")]);
+    assert!(text.contains("▶ one") && text.contains("proyecto: one") && text.contains("╭ Detalle ─"), "the header was selected and folded\n{text}");
+}
+
+/// A running turn that Esc did not cancel yet, in navigation focus: the turn starts from the input and the secret entry
+/// is left with Esc, the one way out of the input that cancels nothing. Then `after`, with the sample fleet mirrored.
+fn frame_with_a_running_turn_and_the_fleet_after(after: &[KeyCode]) -> String {
+    use crate::tui::detail::tests::{fleet, NOW};
+    let release = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (_d, _db, panel) = key_chat_with(&Arc::new(FakeStore::default()), Arc::new(Held(release.clone())));
+    let mut events = vec![press(KeyCode::Char('i'))];
+    events.extend(chars("hola"));
+    events.push(press(KeyCode::Enter)); // the turn starts and keeps running
+    events.extend(chars("/key deepseek"));
+    events.push(press(KeyCode::Enter)); // secret entry
+    events.push(press(KeyCode::Esc)); // out of it, into navigation focus: the turn is still running
+    events.extend(after.iter().map(|c| press(*c)));
+    let shift = crate::collector::now_ms() - NOW;
+    let mut offered = Some(fleet().into_iter().map(|mut e| { e.ts += shift; e }).collect::<Vec<_>>());
+    let mut terminal = Terminal::new(TestBackend::new(120, 40)).unwrap();
+    let mut queue: std::collections::VecDeque<_> = events.into();
+    run_loop_chat(&mut terminal, || {
+        Ok(Some(queue.pop_front().unwrap_or_else(|| {
+            release.store(true, std::sync::atomic::Ordering::SeqCst); // everything was drawn: let the turn end
+            ctrl_c()
+        })))
+    }, || None, |_| Some(Mirror { key: [1, 0, 0], coverage: Coverage::Live, offset_min: 0, events: offered.take() }), Some(panel), || {}, || {}).unwrap();
+    screen(&terminal)
+}
+
+#[test]
+fn esc_with_a_detail_window_open_goes_back_and_never_cancels_the_running_turn() {
+    let open = frame_with_a_running_turn_and_the_fleet_after(&[KeyCode::Char('1')]);
+    assert!(open.contains("╭ Detalle › Subagentes ─") && !open.contains("cancelando"), "the window is open and the turn runs:\n{open}");
+    // Esc: one level back, and nothing else.
+    let back = frame_with_a_running_turn_and_the_fleet_after(&[KeyCode::Char('1'), KeyCode::Enter, KeyCode::Esc, KeyCode::Esc]);
+    assert!(back.contains("╭ Detalle ─") && back.contains("1  Subagentes"), "sheet, list, overview:\n{back}");
+    assert!(!back.contains("cancelando"), "the turn was not cancelled:\n{back}");
+    // With no window open Esc does what it did: it cancels the turn.
+    let cancelled = frame_with_a_running_turn_and_the_fleet_after(&[KeyCode::Char('1'), KeyCode::Esc, KeyCode::Esc]);
+    assert!(cancelled.contains("cancelando"), "the second Esc had no window to close:\n{cancelled}");
+    let plain = frame_with_a_running_turn_and_the_fleet_after(&[KeyCode::Esc]);
+    assert!(plain.contains("cancelando"), "{plain}");
+}
+
+#[test]
+fn clicking_a_suggestion_in_the_loop_fills_the_input() {
+    use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+    let before = typed_screen(80, 24, "/");
+    let (y, row) = before.lines().enumerate().find(|(_, l)| l.contains(ABOUTS[1])).expect(&before);
+    let x = row.chars().take_while(|c| *c != 'g').count() as u16;
+    let click = Event::Mouse(MouseEvent { kind: MouseEventKind::Down(MouseButton::Left), column: x, row: y as u16, modifiers: KeyModifiers::NONE });
+    let mut events = vec![press(KeyCode::Char('i'))];
+    events.extend(chars("/"));
+    events.extend([click, ctrl_c()]);
+    let text = last_screen(80, 24, events);
+    assert!(text.lines().last().unwrap().contains("/key "), "{text}");
+    assert!(text.contains("/key deepseek"), "the usage hint follows:\n{text}");
+}
+
+
+#[test]
+fn typing_a_slash_during_the_real_secret_entry_draws_no_popup() {
+    let (_d, _db, panel) = key_chat(&Arc::new(FakeStore::default()));
+    let mut events = command("key deepseek");
+    events.extend(chars("/pr"));
+    let frame = run_chat(panel, events);
+    assert!(frame.contains("clave de DeepSeek"), "the secret entry is on:\n{frame}");
+    assert!(!frame.contains("Comandos"), "{frame}");
+}
+
+// ---- T1 (S6, S7): the whole `/` + arrows + Tab + Enter flow through the real loop ---------------------------------
+
+/// `i`, the typed `line`, then `keys`; the last frame with a panel that has no chat.
+fn flow(line: &str, keys: &[KeyCode]) -> String {
+    let mut events = vec![press(KeyCode::Char('i'))];
+    events.extend(chars(line));
+    events.extend(keys.iter().map(|k| press(*k)));
+    bare_chat_screen(events)
+}
+
+#[test]
+fn slash_down_tab_completes_key_and_shows_its_hint_in_the_loop() {
+    let text = flow("/", &[KeyCode::Down, KeyCode::Tab]);
+    assert!(text.lines().last().unwrap().contains("/key "), "{text}");
+    assert!(text.contains("/key deepseek") && !text.contains(ABOUTS[0]), "one hint row replaced the list:\n{text}");
+}
+
+#[test]
+fn slash_down_down_enter_completes_login_and_the_next_enter_runs_it() {
+    let text = flow("/", &[KeyCode::Down, KeyCode::Down, KeyCode::Enter]);
+    assert!(text.lines().last().unwrap().contains("/login "), "{text}");
+    assert!(text.contains("/login openai") && !text.contains("Comando desconocido"), "completed, nothing run yet:\n{text}");
+    let text = flow("/", &[KeyCode::Down, KeyCode::Down, KeyCode::Enter, KeyCode::Enter]);
+    assert!(text.contains("Uso: /login openai"), "the note of /login:\n{text}");
+}
+
+#[test]
+fn a_partial_provider_is_completed_by_enter_and_then_opens_the_modal() {
+    let text = flow("/pr", &[KeyCode::Enter]);
+    assert!(!text.contains("Selección actual") && text.lines().last().unwrap().contains("/provider "), "{text}");
+    let text = flow("/pr", &[KeyCode::Enter, KeyCode::Enter]);
+    assert!(text.contains("Selección actual"), "{text}");
+}
+
+#[test]
+fn model_is_completed_by_tab_and_the_following_enter_runs_it() {
+    let text = flow("/model", &[KeyCode::Tab]);
+    assert!(text.lines().last().unwrap().contains("/model") && !text.contains("Sin chat"), "completed, not run:\n{text}");
+    // T9: a bare `/model` opens the two-step picker (here without a chat: the unchecked one).
+    let text = flow("/mo", &[KeyCode::Tab, KeyCode::Enter]);
+    assert!(text.contains("Selección actual: no disponible en la terminal"), "{text}");
+    let text = flow("/mo", &[KeyCode::Enter, KeyCode::Enter]);
+    assert!(text.contains("Selección actual: no disponible en la terminal"), "Enter completes, Enter runs:\n{text}");
+}
+
+#[test]
+fn enter_on_a_complete_word_runs_it_and_the_loop_keeps_answering_afterwards() {
+    let text = flow("/provider", &[KeyCode::Enter]);
+    assert!(text.contains("Selección actual"), "{text}");
+    // After a completion the popup keeps working: a second round on the same line.
+    let mut events = vec![press(KeyCode::Char('i'))];
+    events.extend(chars("/lo"));
+    events.extend([press(KeyCode::Tab), press(KeyCode::Enter)]);
+    events.extend(chars("/"));
+    events.extend([press(KeyCode::Down), press(KeyCode::Tab)]);
+    let text = bare_chat_screen(events);
+    assert!(text.lines().last().unwrap().contains("/key ") && text.contains("/key deepseek"), "{text}");
+}
+
+#[test]
+fn key_completed_by_tab_then_deepseek_starts_the_real_secret_entry() {
+    let (_d, _db, panel) = key_chat(&Arc::new(FakeStore::default()));
+    let mut events = vec![press(KeyCode::Char('i'))];
+    events.extend(chars("/"));
+    events.extend([press(KeyCode::Down), press(KeyCode::Tab)]);
+    events.extend(chars("deepseek"));
+    events.push(press(KeyCode::Enter));
+    let frame = run_chat(panel, events);
+    assert!(frame.contains("clave de DeepSeek") && !frame.contains("Comandos"), "the secret entry is on and the popup is gone:\n{frame}");
+}
+
+#[test]
+fn the_modal_shows_the_real_availability_of_each_cli_and_writes_nothing_while_opening() {
+    use crate::assistant::availability::{tests::Tmp, tests_host, Host};
+    let home = Tmp::new();
+    let touch = |rel: &str| { let p = home.0.join(rel); std::fs::create_dir_all(p.parent().unwrap()).unwrap(); std::fs::write(p, "x").unwrap(); };
+    let exe = |n: &str| if cfg!(windows) { format!("{n}.exe") } else { n.to_owned() };
+    touch(&format!("local/agy/bin/{}", exe("agy")));
+    touch(&format!("home/.local/bin/{}", exe("claude")));
+    touch("home/.claude/.credentials.json");
+    tests_host::set(Host { home: Some(home.0.join("home")), local_app_data: Some(home.0.join("local")), app_data: Some(home.0.join("roaming")), ..Host::default() });
+    let listing = |root: &std::path::Path| {
+        fn walk(p: &std::path::Path, out: &mut Vec<(std::path::PathBuf, u64)>) {
+            for e in std::fs::read_dir(p).unwrap().flatten() {
+                let m = e.metadata().unwrap();
+                out.push((e.path(), m.len()));
+                if m.is_dir() { walk(&e.path(), out); }
+            }
+        }
+        let mut out = vec![];
+        walk(root, &mut out);
+        out.sort();
+        out
+    };
+    let before = listing(&home.0);
+    let (_dir, _db, panel) = key_chat(&Arc::new(FakeStore::default()));
+    let frame = run_chat(panel, vec![press(KeyCode::Char('m'))]);
+    assert_eq!(listing(&home.0), before, "opening /provider must not create or change any file under the profile");
+    assert!(row_of(&frame, "agy").contains("Disponible"), "{frame}");
+    assert!(row_of(&frame, "auto").contains("(actual)"), "{frame}");
+    assert!(row_of(&frame, "claude").contains("Disponible"), "{frame}");
+    assert!(row_of(&frame, "openai").contains("CLI no encontrada."), "{frame}");
+    assert!(row_of(&frame, "deepseek").contains("Sin clave."), "{frame}");
+}
+
+/// A primary provider that counts every `readiness()` (AGY's writes files, so the modal must never call it).
+struct CountingReadiness(Arc<std::sync::atomic::AtomicUsize>);
+impl crate::assistant::Provider for CountingReadiness {
+    fn name(&self) -> &'static str { "agy" }
+    fn model(&self) -> String { "counting".into() }
+    fn readiness(&self) -> Result<(), String> { self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst); Ok(()) }
+    fn run(&self, _: &str, _: &std::sync::atomic::AtomicBool, _: &crate::assistant::Limits) -> Result<crate::assistant::ProviderReply, crate::assistant::AssistantError> {
+        Ok(crate::assistant::ProviderReply { response: r#"{"say":"ok"}"#.into(), model: "counting".into() })
+    }
+}
+
+#[test]
+fn opening_the_provider_modal_never_calls_the_primary_providers_readiness() {
+    for events in [vec![press(KeyCode::Char('m'))], command("provider"), { let mut e = vec![press(KeyCode::Char('m'))]; e.extend([press(KeyCode::Char('j')), press(KeyCode::Char('j')), press(KeyCode::Enter)]); e }] {
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (_dir, _db, panel) = key_chat_with(&Arc::new(FakeStore::default()), Arc::new(CountingReadiness(calls.clone())));
+        let before = calls.load(std::sync::atomic::Ordering::SeqCst);
+        let frame = run_chat(panel, events);
+        assert!(frame.contains("Proveedor") || frame.contains("Enter guarda"), "the provider step, or the model step the last sequence reaches\n{frame}");
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), before, "the modal must not call readiness()");
+    }
+}
+
+// ---- T3 (S10, S11): the provider and the model on the AETHER header, in the redraw of the change ------------------
+
+/// The row of the frame that carries the AETHER panel's title (the HUD brand above it says AETHER too, without a border).
+fn header_row(frame: &str) -> &str {
+    frame.lines().find(|l| l.contains("✦ AETHER") && l.contains('╭')).unwrap_or_else(|| panic!("no AETHER header:\n{frame}"))
+}
+
+#[test]
+fn without_a_chat_the_header_is_the_plain_title() {
+    let frame = bare_chat_screen(vec![]);
+    let row = header_row(&frame);
+    assert!(!row.contains(" · ") && !row.contains("auto"), "{row}");
+}
+
+#[test]
+fn the_header_shows_the_engine_and_the_real_model_of_the_provider() {
+    let (_d, _db, panel) = key_chat(&Arc::new(FakeStore::default()));
+    let frame = run_chat(panel, vec![]);
+    assert!(header_row(&frame).contains("✦ AETHER · auto→agy · silent"), "{frame}");
+}
+
+#[test]
+fn a_provider_command_changes_the_header_in_the_same_redraw() {
+    let (_d, _db, panel) = key_chat(&Arc::new(FakeStore::default()));
+    let frame = run_chat(panel, command("provider deepseek"));
+    assert!(frame.contains("Proveedor: deepseek"), "{frame}");
+    assert!(header_row(&frame).contains("✦ AETHER · deepseek · deepseek-flash"), "the note and the header agree:\n{frame}");
+}
+
+#[test]
+fn a_model_command_changes_the_header_in_the_same_redraw_and_audits_the_change() {
+    let (_d, db, panel) = key_chat(&Arc::new(FakeStore::default()));
+    let mut events = command("provider deepseek");
+    events.extend(command("model deepseek-v4-pro"));
+    let frame = run_chat(panel, events);
+    assert!(header_row(&frame).contains("✦ AETHER · deepseek · deepseek-v4-pro"), "{frame}");
+    assert!(frame.contains("deepseek-v4-pro") && frame.contains("próximo turno"), "{frame}");
+    let memory = crate::persistence::Memory::open(&db).unwrap();
+    assert_eq!(memory.engine_models().get("deepseek").map(String::as_str), Some("deepseek-v4-pro"));
+}
+
+#[test]
+fn a_refused_model_leaves_the_header_and_the_store_alone() {
+    let (_d, db, panel) = key_chat(&Arc::new(FakeStore::default()));
+    let mut events = command("provider deepseek");
+    events.extend(command("model gpt-9"));
+    let frame = run_chat(panel, events);
+    assert!(header_row(&frame).contains("deepseek · deepseek-flash"), "{frame}");
+    assert!(frame.contains("deepseek-v4-pro") && !frame.contains("gpt-9"), "the note lists the valid names:\n{frame}");
+    assert!(crate::persistence::Memory::open(&db).unwrap().engine_models().is_empty());
+}
+
+#[test]
+fn the_provider_picker_changes_the_header_in_the_same_redraw() {
+    let (_d, _db, panel) = key_chat(&Arc::new(FakeStore::default()));
+    let mut events = command("provider");
+    events.extend(std::iter::repeat_with(|| press(KeyCode::Down)).take(3));
+    events.extend([press(KeyCode::Enter), press(KeyCode::Enter)]); // the provider, then its default model (T9)
+    let frame = run_chat(panel, events);
+    assert!(header_row(&frame).contains("✦ AETHER · deepseek · deepseek-flash"), "{frame}");
+}
+
+#[test]
+fn the_model_hint_row_lists_the_models_of_the_active_provider() {
+    let (_d, _db, panel) = key_chat(&Arc::new(FakeStore::default()));
+    let mut events = command("provider deepseek");
+    events.push(press(KeyCode::Char('/')));
+    events.extend(chars("model "));
+    let frame = run_chat(panel, events);
+    assert!(frame.contains("/model <nombre>") && frame.contains("deepseek-flash · deepseek-v4-pro"), "{frame}");
+}
+
+#[test]
+fn a_narrow_header_is_cut_with_an_ellipsis_and_keeps_its_border() {
+    let (_d, _db, panel) = key_chat(&Arc::new(FakeStore::default()));
+    let mut full = None;
+    for width in [120u16, 90, 70, 60, 50, 40] {
+        let mut terminal = Terminal::new(TestBackend::new(width, 30)).unwrap();
+        terminal.draw(|f| render_board_chat(f, &State::default(), None, None, &Picker::default(), Some(&panel))).unwrap();
+        let frame = screen(&terminal);
+        let row = header_row(&frame);
+        assert_eq!(row.chars().count(), usize::from(width), "never wider than the terminal: {row}");
+        assert!(row.trim_end().ends_with('╮'), "the corner survives at {width}: {row}");
+        match full {
+            None => { assert!(row.contains("auto→agy · silent"), "{row}"); full = Some(width); }
+            Some(_) if row.contains("auto→agy · silent") => {}
+            Some(_) => assert!(row.contains('…'), "cut, not silently dropped at {width}: {row}"),
+        }
+    }
+}
+
+// ---- T3 verification D1: the header and the hint never read the credential store on every frame --------------------
+
+#[test]
+fn typing_redraws_without_reading_the_credential_store_on_every_frame() {
+    let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counter = reads.clone();
+    let reader: crate::assistant_deepseek::KeySource = Arc::new(move || { counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst); Some("sk-synthetic".to_owned()) });
+    let (_d, _db, panel) = key_chat_reader(&Arc::new(FakeStore::default()), Arc::new(Silent), reader);
+    let mut events = vec![press(KeyCode::Char('/'))];
+    events.extend(chars("model deepseek-flash 1234"));
+    let draws = events.len();
+    let frame = run_chat(panel, events);
+    assert!(draws >= 20, "{draws}");
+    assert!(reads.load(std::sync::atomic::Ordering::SeqCst) <= 4, "{} credential reads for {draws} frames", reads.load(std::sync::atomic::Ordering::SeqCst));
+    assert!(frame.contains("✦ AETHER · "), "the header is still drawn:\n{frame}");
+}
+
+#[test]
+fn the_cached_header_follows_the_key_being_stored_in_the_same_redraw() {
+    let store = Arc::new(FakeStore::default());
+    let (_d, _db, panel) = key_chat(&store);
+    let mut events = command("key deepseek");
+    events.push(Event::Paste(MARKER.to_owned()));
+    events.push(press(KeyCode::Enter));
+    events.extend(command("provider auto"));
+    let frame = run_chat(panel, events);
+    assert!(header_row(&frame).contains("auto→"), "{frame}");
+}
+
+// ---- T9 (S17): `/model` opens a two-step picker: providers, then every model of the one chosen --------------------------
+
+fn stored_pair(db: &std::path::Path) -> (String, std::collections::BTreeMap<String, String>, usize) {
+    let memory = crate::persistence::Memory::open(db).unwrap();
+    (memory.engine_settings().engine, memory.engine_models(), memory.audit_list(50).iter().filter(|e| e.action_kind == "engine_settings").count())
+}
+
+/// Keys that put the step-1 cursor on `engine` (the order of the rows: auto, claude, openai, deepseek, agy).
+fn down_to(engine: &str) -> Vec<Event> {
+    let rows = ["auto", "claude", "openai", "deepseek", "agy"];
+    vec![press(KeyCode::Char('j')); rows.iter().position(|r| *r == engine).unwrap()]
+}
+
+/// `/model`, the cursor on `engine`, Enter: step 2 of that provider is open.
+fn open_models_of(engine: &str) -> Vec<Event> {
+    let mut events = command("model");
+    events.extend(down_to(engine));
+    events.push(press(KeyCode::Enter));
+    events
+}
+
+#[test]
+fn model_m_and_provider_without_arguments_open_the_same_provider_step() {
+    for events in [command("model"), vec![press(KeyCode::Char('m'))], command("provider")] {
+        let (_d, db, panel) = key_chat(&Arc::new(FakeStore::default()));
+        let frame = run_chat(panel, events);
+        for engine in ["auto", "claude", "openai", "deepseek", "agy"] {
+            row_of(&frame, engine);
+        }
+        assert!(row_of(&frame, "auto").contains("(actual)") && row_of(&frame, "deepseek").contains("Sin clave."), "real availability in step 1\n{frame}");
+        assert!(!frame.contains("Comando desconocido") && !frame.contains("Modelo de "), "{frame}");
+        assert_eq!(stored_pair(&db).2, 0, "opening saves nothing");
+    }
+}
+
+#[test]
+fn enter_on_a_provider_closes_step_one_and_opens_that_providers_models_saving_nothing() {
+    for (engine, first, last) in [("agy", "Gemini 3.8 Flash (Low)", "gpt-oss-120b-medium"), ("claude", "Claude Sonnet 5.5", "claude-haiku-5-5"), ("openai", "Predeterminado de Codex", "gpt-5.6-luna"), ("deepseek", "DeepSeek V4.1 Flash", "deepseek-v4-pro")] {
+        let (_d, db, panel) = key_chat(&Arc::new(FakeStore::default()));
+        let frame = run_chat(panel, open_models_of(engine));
+        assert!(frame.contains(first) && frame.contains(last), "{engine}: every model is listed\n{frame}");
+        assert!(!frame.contains("Selección actual") && !frame.contains("Sin clave."), "{engine}: step 1 is closed\n{frame}");
+        assert!(frame.contains("predeterminado") && frame.contains("Enter guarda"), "{engine}\n{frame}");
+        assert_eq!(stored_pair(&db), ("auto".into(), Default::default(), 0), "{engine}: nothing is saved until a model is chosen");
+    }
+}
+
+#[test]
+fn enter_in_the_model_step_saves_provider_and_model_together_closes_and_shows_both_in_that_redraw() {
+    let (_d, db, panel) = key_chat(&Arc::new(FakeStore::default()));
+    let mut events = open_models_of("agy");
+    events.extend([press(KeyCode::Char('j')), press(KeyCode::Char('j')), press(KeyCode::Enter)]);
+    let frame = run_chat(panel, events);
+    let (engine, models, audits) = stored_pair(&db);
+    assert_eq!((engine.as_str(), models.get("agy").map(String::as_str), audits), ("agy", Some("gemini-3.8-flash-high"), 1), "one audited change");
+    assert!(!frame.contains("Enter guarda") && !frame.contains("Selección actual"), "the picker closed\n{frame}");
+    assert!(header_row(&frame).contains("✦ AETHER · agy · gemini-3.8-flash-high"), "{frame}");
+    assert!(frame.contains("Proveedor: agy") && frame.contains("próximo turno"), "the note and the header agree in the same redraw\n{frame}");
+}
+
+#[test]
+fn the_model_step_starts_on_the_saved_model_and_marks_it_actual() {
+    let (_d, _db, panel) = key_chat(&Arc::new(FakeStore::default()));
+    let mut events = command("provider deepseek");
+    events.extend(command("model deepseek-v4-pro"));
+    events.extend(open_models_of("deepseek"));
+    let frame = run_chat(panel, events);
+    let cursor = frame.lines().find(|l| l.contains('❯') && l.contains("deepseek-v4-pro")).unwrap_or_else(|| panic!("the cursor starts on the saved model\n{frame}"));
+    assert!(cursor.contains("(actual)"), "{cursor}");
+    assert!(frame.lines().any(|l| l.contains("deepseek-flash") && l.contains("(predeterminado)") && !l.contains("(actual)")), "{frame}");
+}
+
+#[test]
+fn esc_in_the_model_step_goes_back_to_the_providers_on_the_one_opened_and_a_second_esc_closes() {
+    let (_d, db, panel) = key_chat(&Arc::new(FakeStore::default()));
+    let mut events = open_models_of("deepseek");
+    events.push(press(KeyCode::Esc));
+    let back = run_chat(panel, events.clone());
+    assert!(back.lines().any(|l| l.contains('❯') && l.contains("deepseek:")), "step 1 again, cursor on deepseek\n{back}");
+    assert!(!back.contains("Enter guarda"), "{back}");
+    assert_eq!(stored_pair(&db).2, 0, "backing out saves nothing");
+    let (_d, db, panel) = key_chat(&Arc::new(FakeStore::default()));
+    events.push(press(KeyCode::Esc));
+    let closed = run_chat(panel, events);
+    assert!(!closed.contains("Enter guarda") && !closed.contains("Selección actual") && !closed.contains("deepseek:"), "Esc in step 1 closes\n{closed}");
+    assert_eq!(stored_pair(&db).2, 0);
+}
+
+#[test]
+fn choosing_auto_saves_at_once_and_closes_without_a_model_step() {
+    let (_d, db, panel) = key_chat(&Arc::new(FakeStore::default()));
+    let mut events = command("provider deepseek");
+    events.extend(command("model"));
+    events.extend(down_to("auto")); // the cursor starts on the saved engine (deepseek, row 3): go back up to auto
+    events.extend(vec![press(KeyCode::Char('k')); 3]);
+    events.push(press(KeyCode::Enter));
+    let frame = run_chat(panel, events);
+    assert_eq!(stored_pair(&db).0, "auto");
+    assert!(frame.contains("Proveedor: auto") && !frame.contains("Enter guarda") && !frame.contains("Selección actual"), "{frame}");
+    assert!(header_row(&frame).contains("auto→"), "{frame}");
+}
+
+#[test]
+fn the_unavailable_providers_can_still_be_chosen_and_step_one_shows_why() {
+    let (_d, db, panel) = key_chat(&Arc::new(FakeStore::default()));
+    let mut events = open_models_of("claude");
+    events.push(press(KeyCode::Enter));
+    let frame = run_chat(panel, events);
+    assert_eq!(stored_pair(&db).0, "claude", "no CLI found: still chosen, its turn fails with its fixed reason");
+    assert!(header_row(&frame).contains("claude · claude-sonnet-5-5"), "{frame}");
+    let (_d, _db, panel) = key_chat(&Arc::new(FakeStore::default()));
+    let step_one = run_chat(panel, command("model"));
+    assert!(row_of(&step_one, "claude").contains("CLI no encontrada.") && row_of(&step_one, "deepseek").contains("Sin clave."), "{step_one}");
+}
+
+#[test]
+fn the_text_forms_keep_working() {
+    let (_d, db, panel) = key_chat(&Arc::new(FakeStore::default()));
+    let mut events = command("provider claude");
+    events.extend(command("model opus"));
+    let frame = run_chat(panel, events);
+    assert!(header_row(&frame).contains("claude · claude-opus-5-5"), "an alias typed by the user is still accepted, shown by its full name\n{frame}");
+    assert_eq!(stored_pair(&db).1.get("claude").map(String::as_str), Some("opus"));
+    let (_d, _db, panel) = key_chat(&Arc::new(FakeStore::default()));
+    let mut events = command("provider deepseek");
+    events.extend(command("model default"));
+    assert!(header_row(&run_chat(panel, events)).contains("deepseek · deepseek-flash"));
+}
+
+#[test]
+fn without_a_chat_model_opens_the_unchecked_picker_and_enter_only_shows_the_footer() {
+    let text = bare_chat_screen(command("model"));
+    assert!(text.contains("Selección actual: no disponible en la terminal"), "{text}");
+    let mut events = command("model");
+    events.push(press(KeyCode::Enter));
+    let text = bare_chat_screen(events);
+    assert!(text.contains(provider::CHOOSE_LATER) && !text.contains("Enter guarda"), "no chat, no model step: nothing can be saved\n{text}");
+}
+
+#[test]
+fn the_model_step_fits_a_narrow_terminal_with_a_long_list() {
+    let (_d, _db, panel) = key_chat(&Arc::new(FakeStore::default()));
+    let mut events = open_models_of("agy");
+    events.extend(vec![press(KeyCode::Char('j')); 17]);
+    events.push(ctrl_c());
+    let mut terminal = Terminal::new(TestBackend::new(50, 14)).unwrap();
+    let mut queue: std::collections::VecDeque<_> = events.into();
+    run_loop_chat(&mut terminal, || Ok(queue.pop_front()), || None, |_| None, Some(panel), || {}, || {}).unwrap();
+    let frame = screen(&terminal);
+    assert!(frame.lines().any(|l| l.contains('❯') && (l.contains("gpt-oss") || l.contains('…'))), "the cursor on the last model stays visible\n{frame}");
+    assert!(frame.lines().all(|l| l.chars().count() <= 50), "{frame}");
+}
+
+#[test]
+fn the_input_row_legend_says_volver_in_the_model_step_and_cerrar_in_the_provider_step() {
+    let last = |frame: String| words(frame.lines().last().unwrap());
+    let (_d, _db, panel) = key_chat(&Arc::new(FakeStore::default()));
+    let step1 = last(run_chat(panel, command("model")));
+    assert!(step1.contains("Esc cerrar") && !step1.contains("volver"), "{step1}");
+    let (_d, _db, panel) = key_chat(&Arc::new(FakeStore::default()));
+    let step2 = last(run_chat(panel, open_models_of("claude")));
+    assert!(step2.contains("Esc volver") && !step2.contains("cerrar"), "{step2}");
+}
+
+#[test]
+fn a_stored_claude_alias_starts_step_two_on_its_full_name_marked_actual_and_the_header_shows_it() {
+    for (alias, full) in [("sonnet", "claude-sonnet-5-5"), ("opus", "claude-opus-5-5"), ("fable", "claude-fable-5-2")] {
+        let (_d, db, panel) = key_chat(&Arc::new(FakeStore::default()));
+        let mut events = command("provider claude");
+        events.extend(command(&format!("model {alias}")));
+        events.extend(open_models_of("claude"));
+        let frame = run_chat(panel, events);
+        let cursor = frame.lines().find(|l| l.contains('❯') && l.contains(full)).unwrap_or_else(|| panic!("{alias}: cursor on {full}\n{frame}"));
+        assert!(cursor.contains("(actual)"), "{cursor}");
+        assert_eq!(frame.matches("(actual)").count(), 1, "{frame}");
+        assert!(header_row(&frame).contains(&format!("claude · {full}")), "{frame}");
+        assert_eq!(stored_pair(&db).1.get("claude").map(String::as_str), Some(alias), "opening the picker keeps the stored row");
+    }
+}
+
+#[test]
+fn without_a_chat_effort_answers_in_the_chat_and_opens_no_picker() {
+    for line in ["effort", "effort high"] {
+        let text = bare_chat_screen(command(line));
+        assert!(text.contains("Sin chat no hay modelo que cambiar."), "{line}: with no engine it says what /model says\n{text}");
+        assert!(!text.contains("Selección actual") && !text.contains("Enter guarda"), "{line}: no modal\n{text}");
+    }
+}
+
+#[test]
+fn the_help_note_lists_effort_next_to_model() {
+    let text = bare_chat_screen(command("zzz"));
+    assert!(text.contains("/model <nombre>") && text.contains("/effort <nivel>"), "{text}");
+}
+
+// ---- T6 (S2, S6): bare `/effort` opens a picker modal, the text forms stay -----------------------------------------
+
+/// What a chat holds after `events`: the last frame, the stored efforts and models, and the audit rows beyond the ones `setup` itself
+/// writes (a run of `setup` alone is the baseline).
+struct EffortRun {
+    frame: String,
+    efforts: std::collections::BTreeMap<String, String>,
+    models: std::collections::BTreeMap<String, String>,
+    audits: usize,
+}
+
+fn effort_run(setup: &[&str], events: Vec<Event>) -> EffortRun {
+    let stored = |db: &std::path::Path| {
+        let memory = crate::persistence::Memory::open(db).unwrap();
+        (memory.engine_efforts(), memory.engine_models(), memory.audit_list(100).iter().filter(|e| e.action_kind == "engine_settings").count())
+    };
+    let start = |setup: &[&str]| {
+        let (dir, db, panel) = key_chat(&Arc::new(FakeStore::default()));
+        let mut events = Vec::new();
+        for line in setup {
+            events.extend(command(line));
+        }
+        (dir, db, panel, events)
+    };
+    let baseline = {
+        let (_d, db, panel, events) = start(setup);
+        run_chat(panel, events);
+        stored(&db).2
+    };
+    let (_d, db, panel, mut all) = start(setup);
+    all.extend(events);
+    let frame = run_chat(panel, all);
+    let (efforts, models, audits) = stored(&db);
+    EffortRun { frame, efforts, models, audits: audits - baseline }
+}
+
+/// The line of the modal that holds `text` right after its left border (`│`), so the radar and the chat beside it never match.
+fn modal_row<'a>(frame: &'a str, text: &str) -> &'a str {
+    frame.lines().find(|l| l.contains(&format!("│{text}"))).unwrap_or_else(|| panic!("no modal row «{text}» in\n{frame}"))
+}
+
+fn the_modal_is_closed(frame: &str) {
+    assert!(!frame.contains("Esfuerzo ·") && !frame.contains("Enter guarda"), "no effort modal:\n{frame}");
+}
+
+fn downs(n: usize) -> Vec<Event> {
+    vec![press(KeyCode::Down); n]
+}
+
+#[test]
+fn bare_effort_opens_a_picker_with_the_levels_marks_and_the_cursor_on_the_current_effort_saving_nothing() {
+    let run = effort_run(&["provider claude"], command("effort"));
+    assert!(run.frame.contains("Esfuerzo · claude · Claude Sonnet 5.5"), "{}", run.frame);
+    let rows: Vec<usize> = ["  low", "  medium", "❯ high (predeterminado) (actual)", "  xhigh", "  max", "  default"]
+        .iter()
+        .map(|text| run.frame.lines().position(|l| l.contains(&format!("│{text}"))).unwrap_or_else(|| panic!("no row «{text}»\n{}", run.frame)))
+        .collect();
+    assert!(rows.windows(2).all(|w| w[1] == w[0] + 1), "the levels in table order, then default, one per line: {rows:?}\n{}", run.frame);
+    assert_eq!(run.frame.matches("(actual)").count(), 1, "{}", run.frame);
+    assert!(modal_row(&run.frame, "  default").contains("predeterminado del modelo"), "{}", run.frame);
+    assert!(run.frame.contains("Enter guarda · Esc cierra"), "the keys of the modal:\n{}", run.frame);
+    assert!(!run.frame.contains("Esfuerzo de claude") && !run.frame.contains("Selección actual"), "the levels are rows, not a chat line:\n{}", run.frame);
+    assert!(run.efforts.is_empty() && run.audits == 0, "opening saves nothing");
+}
+
+#[test]
+fn the_picker_starts_on_the_saved_effort_and_the_default_mark_stays_on_the_table_default() {
+    let run = effort_run(&["provider claude", "effort max"], command("effort"));
+    modal_row(&run.frame, "❯ max (actual)");
+    modal_row(&run.frame, "  high (predeterminado)");
+    assert_eq!(run.frame.matches("(actual)").count(), 1, "{}", run.frame);
+}
+
+#[test]
+fn enter_on_a_level_saves_it_like_the_text_form_closes_the_picker_and_the_chat_answers() {
+    let run = effort_run(&["provider claude"], [command("effort"), downs(1), vec![press(KeyCode::Enter)]].concat());
+    the_modal_is_closed(&run.frame);
+    assert_eq!(run.efforts.get("claude").map(String::as_str), Some("xhigh"));
+    assert_eq!(run.audits, 1, "one audited change");
+    assert!(run.frame.contains("Esfuerzo de claude: xhigh (desde el") && run.frame.contains("próximo turno)"), "the answer is the text form's:\n{}", run.frame);
+    assert!(header_row(&run.frame).contains("claude · claude-sonnet-5-5 · xhigh"), "{}", run.frame);
+    let typed = effort_run(&["provider claude"], command("effort xhigh"));
+    assert_eq!((typed.efforts, typed.audits), (run.efforts, run.audits), "same stored value and audit as the typed form");
+}
+
+#[test]
+fn enter_on_the_default_row_forgets_the_saved_level_like_effort_default() {
+    // The cursor starts on max (saved); default is the row right below it.
+    let run = effort_run(&["provider claude", "effort max"], [command("effort"), downs(1), vec![press(KeyCode::Enter)]].concat());
+    the_modal_is_closed(&run.frame);
+    assert!(run.efforts.is_empty(), "{:?}", run.efforts);
+    assert_eq!(run.audits, 1, "the default is one more audited change");
+    assert!(run.frame.contains("Esfuerzo de claude: high (predeterminado,") && run.frame.contains("desde el próximo turno)"), "{}", run.frame);
+}
+
+#[test]
+fn esc_closes_the_effort_picker_saving_nothing_and_never_returns_to_the_providers() {
+    let run = effort_run(&["provider claude"], [command("effort"), downs(1), vec![press(KeyCode::Esc)]].concat());
+    the_modal_is_closed(&run.frame);
+    assert!(!run.frame.contains("Selección actual"), "Esc is a close here, not a step back:\n{}", run.frame);
+    assert!(run.efforts.is_empty() && run.audits == 0);
+    assert!(!run.frame.contains("Esfuerzo de claude"), "{}", run.frame);
+}
+
+#[test]
+fn a_model_without_efforts_and_a_chat_that_does_not_exist_open_no_picker_and_answer_in_the_chat() {
+    let run = effort_run(&["provider agy", "model gemini-pro-orchestrator-g1-pro"], command("effort"));
+    the_modal_is_closed(&run.frame);
+    assert!(run.frame.contains("este modelo no tiene niveles de esfuerzo.") && run.frame.contains("Orchestrator (Argon)"), "{}", run.frame);
+    assert!(run.efforts.is_empty());
+    let text = bare_chat_screen(command("effort"));
+    the_modal_is_closed(&text);
+    assert!(text.contains("Sin chat no hay modelo que cambiar."), "{text}");
+}
+
+#[test]
+fn on_agy_the_rows_are_the_levels_without_a_default_row_and_enter_switches_the_model() {
+    let setup = ["provider agy", "model gemini-4-hydrogen-medium"];
+    let run = effort_run(&setup, command("effort"));
+    assert!(run.frame.contains("Esfuerzo · agy · Gemini 4 Hydrogen (Medium)"), "{}", run.frame);
+    for text in ["  low", "❯ medium (actual)", "  high", "  xhigh"] {
+        modal_row(&run.frame, text);
+    }
+    assert!(!run.frame.contains("predeterminado") && !run.frame.lines().any(|l| l.contains("│  default")), "AGY has no default row:\n{}", run.frame);
+    let run = effort_run(&setup, [command("effort"), downs(1), vec![press(KeyCode::Enter)]].concat());
+    the_modal_is_closed(&run.frame);
+    assert_eq!(run.models.get("agy").map(String::as_str), Some("gemini-4-hydrogen-high"));
+    assert!(run.efforts.is_empty(), "AGY keeps no separate effort");
+    assert!(run.frame.contains("Esfuerzo de agy: high") && run.frame.contains("gemini-4-hydrogen-high"), "the text form's answer
+{}", run.frame);
+}
+
+#[test]
+fn up_down_j_k_the_wheel_and_a_click_move_the_effort_cursor_and_nothing_is_saved() {
+    use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+    let moved = |keys: Vec<Event>| effort_run(&["provider claude"], [command("effort"), keys].concat());
+    let cursor = |run: &EffortRun| modal_row(&run.frame, "❯ ").split("│❯ ").nth(1).unwrap().split_whitespace().next().unwrap().to_owned();
+    assert_eq!(cursor(&moved(vec![])), "high");
+    assert_eq!(cursor(&moved(vec![press(KeyCode::Up)])), "medium");
+    assert_eq!(cursor(&moved(vec![press(KeyCode::Char('k')), press(KeyCode::Char('k')), press(KeyCode::Up)])), "low", "it clamps at the first row");
+    assert_eq!(cursor(&moved(vec![press(KeyCode::Char('j')), press(KeyCode::Down)])), "max");
+    assert_eq!(cursor(&moved(downs(9))), "default", "it clamps at the last row");
+    let first = moved(vec![]).frame;
+    let at = |needle: &str, kind: MouseEventKind| {
+        let (y, row) = first.lines().enumerate().find(|(_, l)| l.contains(&format!("│{needle}"))).unwrap();
+        let column = row[..row.find(&format!("│{needle}")).unwrap()].chars().count() as u16 + 2;
+        Event::Mouse(MouseEvent { kind, column, row: y as u16, modifiers: KeyModifiers::NONE })
+    };
+    let clicked = moved(vec![at("  max", MouseEventKind::Down(MouseButton::Left))]);
+    assert_eq!(cursor(&clicked), "max", "a click moves the cursor without choosing");
+    assert!(clicked.efforts.is_empty() && clicked.audits == 0);
+    assert_eq!(cursor(&moved(vec![at("❯ high", MouseEventKind::ScrollDown)])), "xhigh", "a wheel notch is one row");
+    assert_eq!(cursor(&moved(vec![at("❯ high", MouseEventKind::ScrollUp)])), "medium");
+    let outside = moved(vec![Event::Mouse(MouseEvent { kind: MouseEventKind::Down(MouseButton::Left), column: 0, row: 0, modifiers: KeyModifiers::NONE })]);
+    the_modal_is_closed(&outside.frame);
+}
+
+#[test]
+fn the_effort_picker_in_a_short_terminal_clips_keeps_the_cursor_and_says_what_is_hidden() {
+    let (_d, _db, panel) = key_chat(&Arc::new(FakeStore::default()));
+    let mut events = command("provider claude");
+    events.extend(command("effort"));
+    events.extend(downs(3)); // xhigh, max, default
+    events.push(ctrl_c());
+    let mut terminal = Terminal::new(TestBackend::new(50, 8)).unwrap();
+    let mut queue: std::collections::VecDeque<_> = events.into();
+    run_loop_chat(&mut terminal, || Ok(queue.pop_front()), || None, |_| None, Some(panel), || {}, || {}).unwrap();
+    let frame = screen(&terminal);
+    assert!(frame.lines().any(|l| l.contains("❯ default")), "the cursor on the last row stays visible\n{frame}");
+    assert!(frame.contains("▲ ") && frame.contains(" más"), "the rows above are announced\n{frame}");
+    assert!(!frame.contains('▼'), "nothing is hidden below the last row\n{frame}");
+    assert!(frame.lines().all(|l| l.chars().count() <= 50), "{frame}");
+}
+
+#[test]
+fn effort_opens_from_the_popup_and_from_a_trailing_space_and_the_text_forms_still_answer_in_the_chat() {
+    // `/` + four Downs picks «effort» (the last command of the table); Enter completes it, the next Enter runs it.
+    let mut events = vec![press(KeyCode::Char('/'))];
+    events.extend(downs(4));
+    events.extend([press(KeyCode::Enter), press(KeyCode::Enter)]);
+    let run = effort_run(&["provider claude"], events);
+    assert!(run.frame.contains("Esfuerzo · claude · Claude Sonnet 5.5") && run.frame.contains("Enter guarda"), "from the popup:\n{}", run.frame);
+    let run = effort_run(&["provider claude"], command("effort "));
+    assert!(run.frame.contains("Enter guarda"), "with a trailing space:\n{}", run.frame);
+    for line in ["effort high", "effort default"] {
+        let run = effort_run(&["provider claude"], command(line));
+        the_modal_is_closed(&run.frame);
+        assert!(run.frame.contains("Esfuerzo de claude:"), "{line}: the answer is a chat line\n{}", run.frame);
+    }
+    let run = effort_run(&["provider claude"], command("effort max"));
+    assert_eq!((run.efforts.get("claude").map(String::as_str), run.audits), (Some("max"), 1), "the typed level is saved as before");
+}
+
+#[test]
+fn the_provider_and_model_pickers_behave_as_before_around_the_effort_picker() {
+    let run = effort_run(&["provider claude"], [command("effort"), vec![press(KeyCode::Esc)], command("model")].concat());
+    assert!(run.frame.contains("Proveedor") && run.frame.contains("Selección actual") && !run.frame.contains("Esfuerzo ·"), "{}", run.frame);
+    let mut events = open_models_of("claude");
+    events.push(press(KeyCode::Esc));
+    let run = effort_run(&[], events);
+    assert!(run.frame.contains("Proveedor") && run.frame.contains("Selección actual"), "Esc in the model step still goes back to the providers\n{}", run.frame);
+    assert!(run.efforts.is_empty());
 }

@@ -1,0 +1,92 @@
+//! Engine-owned, bounded provenance for this turn only; never parse the model's source claims.
+use super::Call;
+use serde_json::Value;
+
+#[derive(Default)]
+pub(super) struct Sources { rows: Vec<String> }
+impl Sources {
+    fn push(&mut self, row: String) {
+        if self.rows.len() < super::MAX_STEPS * 3 && !self.rows.contains(&row) { self.rows.push(row); }
+    }
+    /// `ok` is the existing read gate's result, NOT a string found in the file or terminal.
+    pub(super) fn local(&mut self, tool: &str, ok: bool) {
+        let detail = match tool {
+            "read_file" => "contenido leído (acotado)",
+            "list_dir" => "entradas enumeradas; no contenido de archivos",
+            "search" => "búsqueda acotada; no proyecto completo",
+            "terminal_tail" => "cola de terminal alojada; no historial completo",
+            "memory" => "registro local de Aether; no Engram",
+            "audit" => "auditoría local",
+            _ => return,
+        };
+        self.push(format!("Aether · {tool} · {}: {}", if ok { "available" } else { "unavailable" },
+            if ok { detail } else { "sin contenido consultado" }));
+    }
+    pub(super) fn record(&mut self, call: &Call, text: &str) {
+        let Ok(v) = serde_json::from_str::<Value>(text) else { return };
+        let state = state(&v);
+        let unavailable = matches!(state, "unavailable" | "refused");
+        let tool = call.tool.as_str();
+        let (label, detail) = match tool {
+            "memory_search" | "memory_context" | "memory_observation" => {
+                let project = reference(&call.text("project"));
+                let ids = v["rows"].as_array().into_iter().flatten().filter_map(|r|r["id"].as_u64())
+                    .take(10).map(|n|n.to_string()).collect::<Vec<_>>();
+                let ids = if ids.is_empty() { String::new() } else { format!(" · IDs {}", ids.join(", ")) };
+                self.push(format!("Engram · {tool} · proyecto `{project}`{ids} · {state}: {}",
+                    if unavailable || state == "partial" { "cobertura incompleta, no ausencia de recuerdos" }
+                    else { "recuerdos, no hechos actuales" }));
+                return;
+            },
+            "memory_projects" | "memory_status" => ("Engram", "descubrimiento/conexión; no recuerdos leídos"),
+            "project_card" => ("Proyecto", if v["card"].as_str().is_some_and(|s|!s.is_empty()) { "metadatos; no lectura del código" } else { "sin ficha consultada" }),
+            "list_projects" | "scan_projects" => ("Proyecto", "inventario acotado; no contenido de archivos"),
+            "agent_status" | "last_failure" => ("Aether", "evidencia derivada local; no transcripción original ni terminal viva"),
+            "agent_tree" => ("Aether", "árbol observado/derivado; no historial completo"),
+            "verification_status" => ("Aether", "recibos locales; solo sus veredictos respaldan resultados"),
+            "session_list" => ("Aether", "índice de sesiones; no páginas leídas"),
+            "source_coverage" => ("Aether", "capacidades/cobertura; no actividad nueva consultada"),
+            "session_read" => {
+                let source = v["foundIn"].as_str().or(v["source"].as_str()).unwrap_or("pi");
+                let source = if matches!(source,"pi"|"claude"|"codex"|"agy"|"opencode") { source } else { "sin identificar" };
+                let session = reference(&call.text("sessionId"));
+                self.push(format!("Aether · session_read · {source} · sesión `{session}` · {state}: {}",
+                    if unavailable { "sin página consultada" } else { "página original acotada; no sesión completa" }));
+                return;
+            },
+            _ => return,
+        };
+        self.push(format!("{label} · {tool} · {state}: {}", if unavailable { "sin contenido consultado" } else { detail }));
+    }
+    pub(super) fn finish(&self, answer: &str, omitted: bool) -> String {
+        if self.rows.is_empty() { return answer.to_owned(); }
+        let mut text = format!("{answer}\n\n### Fuentes consultadas (este turno)\n- Aether · World: observaciones acotadas; no historial completo.");
+        for row in &self.rows { text.push_str("\n- "); text.push_str(row); }
+        if omitted { text.push_str("\n- Límite: parte de los resultados quedó fuera del contexto del modelo."); }
+        text
+    }
+}
+
+fn state(v: &Value) -> &'static str {
+    if !v.is_object() || v.get("error").is_some() { return "unavailable"; }
+    match v["state"].as_str() {
+        Some("refused") => "refused",
+        Some("unavailable" | "offline" | "unknown") => "unavailable",
+        Some("partial" | "limited") => "partial",
+        _ if v["truncated"] == true || v["metadataOmitted"] == true || v["eof"] == false
+            || v["skippedChars"].as_u64().unwrap_or(0) > 0
+            || ["next", "nextSkip"].iter().any(|key|v.get(key).is_some_and(|x| !x.is_null())) => "partial",
+        _ => "available",
+    }
+}
+/// Never echo raw paths, payloads, Markdown, credentials or arbitrary IDs in provenance.
+fn reference(value: &str) -> String {
+    let value = crate::assistant::redact(value);
+    if !value.is_empty() && value.len() <= 80 && value.chars().all(|c|c.is_alphanumeric() || "-_.".contains(c)) {
+        value
+    } else { "referencia omitida".into() }
+}
+
+#[cfg(test)]
+#[path = "response_tests.rs"]
+mod tests;

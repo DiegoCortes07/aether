@@ -12,6 +12,8 @@ pub struct AgySubagentMeta {
     pub model: Option<String>,
     pub effort: Option<String>,
     pub project: Option<String>,
+    /// The spawn request prompt, bounded; emitted only through a sink that did not strip it (capture on).
+    pub brief: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -19,6 +21,7 @@ struct PendingSpawn {
     actor: String,
     model: Option<String>,
     effort: Option<String>,
+    prompt: Option<String>,
 }
 
 pub struct AgyParser {
@@ -119,6 +122,7 @@ impl AgyParser {
         e.source = Some("Antigravity CLI".into());
         e.status = Some(Status::Ok);
         self.enrich(&mut e);
+        e.text = meta.brief.clone();
         Some(e)
     }
 
@@ -172,6 +176,7 @@ impl AgyParser {
                                     model,
                                     effort,
                                     project: project.or_else(|| self.project.clone()),
+                                    brief: pending.as_ref().and_then(|p| p.prompt.clone()),
                                 },
                             );
                         }
@@ -237,8 +242,11 @@ impl AgyParser {
                         None => (None, None),
                     };
                     let actor = role.or(type_name).unwrap_or_else(|| "subagent".to_owned());
+                    // Held in memory only (bounded); it never leaves the parser with capture off: `withhold_capture` strips the
+                    // metadata event's text in every watcher sink, exactly like every other captured body.
+                    let prompt = unquote_arg_str(&tool["args"]["Prompt"]).map(|p| cap(p.trim(), 300)).filter(|p| !p.is_empty());
                     if self.pending_spawns.len() < 64 {
-                        self.pending_spawns.push(PendingSpawn { actor, model, effort });
+                        self.pending_spawns.push(PendingSpawn { actor, model, effort, prompt });
                     }
                 }
             }
@@ -342,6 +350,17 @@ fn agy_diff_stat(args: &Value) -> Option<String> {
         return Some(format!("+{}", line_count(&content)));
     }
     None
+}
+
+/// Strips what a capture-off sink must not see from an event parsed while capture was on:
+/// the body text and the tool path folded into a tool request's detail.
+pub fn withhold_capture(e: &mut AgentEvent) {
+    e.text = None;
+    if e.kind == Kind::Message && e.id.contains(":request-") {
+        if let Some(name) = e.tool.as_deref() {
+            e.detail = Some(describe_agy_tool_call(name, &Value::Null, false));
+        }
+    }
 }
 
 fn describe_agy_tool_call(name: &str, args: &Value, capture: bool) -> String {
@@ -708,7 +727,39 @@ mod tests {
         assert_eq!(update.actor_id.as_deref(), Some("child-uuid"));
         assert_eq!(update.model.as_deref(), Some("flash"));
         assert_eq!(update.project.as_deref(), Some("C:/Users/diego/agent-radar"));
-        assert!(update.text.is_none());
+        assert_eq!(update.text.as_deref(), Some("Find files"), "the spawn brief rides on the metadata update (capture on)");
+    }
+
+    #[test]
+    fn agy_spawn_brief_follows_the_child_only_when_capture_is_on() {
+        let long_prompt = format!("Revisa el parser api_key=sk-secret1234567890 {}", "y".repeat(500));
+        for capture in [true, false] {
+            let mut parent = AgyParser::new("parent-uuid");
+            let invoke = serde_json::json!({
+                "step_index": 1, "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE", "content": "Launching",
+                "tool_calls": [{"name": "invoke_subagent", "args": {"Prompt": format!("\"{long_prompt}\""), "Role": "\"Reviewer\""}}]
+            }).to_string();
+            let _ = parent.parse_line(&invoke, 11, capture);
+            let created = serde_json::json!({
+                "step_index": 2, "source": "MODEL", "type": "GENERIC", "status": "DONE",
+                "content": "Created the following subagent:\n{\n  \"conversationId\": \"child-uuid\"\n}\n"
+            }).to_string();
+            let _ = parent.parse_line(&created, 12, capture);
+            let meta = parent.spawned().get("child-uuid").expect("spawned").clone();
+            let mut child = AgyParser::new("child-uuid");
+            let update = child.attach_meta(&meta, 21).expect("metadata update event");
+            if capture {
+                let brief = update.text.clone().expect("brief attached to the child");
+                assert!(brief.starts_with("Revisa el parser"), "{brief}");
+                assert!(brief.chars().count() <= 300, "bounded");
+            } else {
+                assert!(meta.brief.is_some(), "held in memory so a later capture-on sink can show it");
+            }
+            // The sink-side guard strips it again when capture is switched off after parsing.
+            let mut stripped = update.clone();
+            withhold_capture(&mut stripped);
+            assert!(stripped.text.is_none());
+        }
     }
 
     #[test]

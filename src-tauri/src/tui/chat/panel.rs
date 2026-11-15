@@ -14,8 +14,14 @@
 //! left to the process exit: it only owns the engine and a channel and never touches the terminal, so the terminal guard
 //! restores the screen right after, as before. `Drop` runs the same shutdown, so a panic or an early return cannot leave a turn behind.
 use crate::tui::assistant;
+use crate::tui::commands;
+use crate::assistant::models;
 use super::{total_rows as chat_rows, Entry, Log};
 use crate::tui::keys::Scroll;
+use crate::tui::provider::Picker;
+use crate::tui::secret::Secret;
+use crate::deepseek_balance::{self, KeyStore};
+use crate::persistence::AuditEntry;
 use std::cell::Cell;
 use crate::aether::{self, AetherEvent};
 use crate::observer::backend::Backend;
@@ -24,10 +30,23 @@ use crate::persistence::AetherTurn;
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, TryRecvError};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 #[cfg(test)]
 mod tests;
+
+/// How long the header's engine label and the model hint may go without being read again when nothing in the panel changed them.
+const ENGINE_VIEW_EVERY: Duration = Duration::from_secs(5);
+
+/// What the header and the `/model ` hint show, read once and kept: reading it costs a credential-store read and a few queries, which
+/// a redraw (every key, every tick) must not pay. Refreshed where something can have changed it (see `Panel::refresh_engine_view`).
+struct EngineView {
+    label: Option<String>,
+    choices: Vec<&'static str>,
+    /// The levels the hint row of `/effort ` lists: the active model's, then `default`; empty when it has none.
+    efforts: Vec<&'static str>,
+    at: Instant,
+}
 
 /// Events applied per `poll`.
 pub(in crate::tui) const MAX_PER_TICK: usize = 64;
@@ -37,9 +56,32 @@ pub(in crate::tui) const QUIT_WAIT: Duration = Duration::from_secs(2);
 const BUSY_NOTE: &str = "AETHER sigue con el turno anterior: espera o pulsa Esc para cancelarlo";
 const CANCELLING_NOTE: &str = "cancelando…";
 const QUESTION_CANCELLED_NOTE: &str = "confirmación cancelada";
+const LOGIN_USAGE: &str = "Uso: /login openai (te dice cómo iniciar sesión en Codex)";
+/// `/login openai`: Radar never starts a login; OpenAI answers with the user's own Codex session.
+const LOGIN_OPENAI: &str = "OpenAI usa tu sesión de Codex: inicia sesión con `codex login` en otra terminal. Radar no inicia sesiones.";
+const NO_MODEL_CHAT: &str = "Sin chat no hay modelo que cambiar.";
+const EFFORT_USAGE: &str = "uso: /effort <nivel> (o /effort default)";
+const EFFORT_NOT_SAVED: &str = "No se pudo guardar el esfuerzo; no se cambió nada.";
+const MODEL_NOT_SAVED: &str = "No se pudo guardar el modelo; no se cambió nada.";
+const PROVIDER_USAGE: &str = "Uso: /provider <deepseek|auto|agy|claude|openai>";
+const PROVIDER_NOT_SAVED: &str = "No se pudo guardar el proveedor; no se cambió nada.";
+const PAIR_NOT_SAVED: &str = "No se pudo guardar el proveedor y el modelo; no se cambió nada.";
+const NO_PROVIDER_CHAT: &str = "Sin chat no hay ajustes que cambiar.";
+const KEY_USAGE: &str = "Solo se puede guardar la clave de DeepSeek: /key deepseek";
+const KEY_SAVED: &str = "Clave de DeepSeek guardada.";
+const KEY_REJECTED: &str = "La clave no tiene un formato válido; no se guardó nada.";
+const KEY_NOT_SAVED: &str = "No se pudo guardar la clave; no se guardó nada.";
+const KEY_AUDIT_OPEN: &str = "No se pudo escribir el registro de auditoría; no se guardó nada.";
+const KEY_AUDIT_CLOSE: &str = "Clave de DeepSeek guardada, pero no se pudo cerrar su registro de auditoría.";
+const NO_KEY_CHAT: &str = "Sin chat no hay dónde guardar la clave.";
+const KEY_ACTION: &str = "deepseek_key";
 const NO_SESSION: &str = "Chat no disponible: esta sesión no tiene datos de Radar con los que armarlo.";
 const DIED: &str = "AETHER se detuvo de forma inesperada";
 const STATE_IDLE: &str = "reposo";
+/// The state a turn starts in, before the engine reports one: the message was taken.
+const STATE_HEARD: &str = "escuchando";
+/// How long one frame of the live row of a running turn lasts. The loop ticks every 250 ms too, so no frame is skipped.
+const FRAME: Duration = Duration::from_millis(250);
 
 /// What the panel needs from AETHER; `aether::Aether` is the real one.
 pub(in crate::tui) trait Engine: Send + Sync + 'static {
@@ -75,8 +117,21 @@ pub(in crate::tui) enum Submit {
     Empty,
 }
 
+/// What a running turn shows on its live row (`chat::render`): the last state the engine announced, the animation frame
+/// and the seconds since Enter. All of it is measured here; none of it comes from the model.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::tui) struct Activity {
+    pub(in crate::tui) state: &'static str,
+    pub(in crate::tui) frame: usize,
+    pub(in crate::tui) secs: u64,
+    /// Esc was pressed and the turn has not ended yet.
+    pub(in crate::tui) cancelling: bool,
+}
+
 struct Turn {
     handle: JoinHandle<()>,
+    /// When Enter started it: the clock of the live row.
+    started: Instant,
     done: Receiver<Result<(), String>>,
     /// The result once read (`Some(None)`: the thread died without one); read before the events are drained.
     result: Option<Option<Result<(), String>>>,
@@ -88,7 +143,12 @@ pub(in crate::tui) struct Panel {
     events: Option<Receiver<AetherEvent>>,
     turn: Option<Turn>,
     state: &'static str,
+    memory_state: &'static str,
     note: Option<String>,
+    /// The frame of the live row the next draw shows (`animate`); 0 when a turn starts.
+    frame: usize,
+    /// Esc cancelled the running turn and it has not ended yet.
+    cancelling: bool,
     /// A confirmation was shown and no message has answered it since.
     asking: bool,
     /// Rows between the view and the newest row (0: pinned to the bottom). Clamped when drawn, so a `Cell`.
@@ -97,8 +157,16 @@ pub(in crate::tui) struct Panel {
     view: Cell<(usize, usize)>,
     /// `Log::pushed` when the view left the bottom; what arrived since is `unseen`.
     mark: usize,
+    /// Where `/key deepseek` writes (the OS credential store, or a fake in the tests); `None` without a chat.
+    keys: Option<deepseek_balance::Service>,
     /// Keeps the assembly alive (its engine, assistant and database); `None` for fakes.
     _backend: Option<Backend>,
+    /// The cached header label and model choices (T3, S11).
+    view_cache: EngineView,
+}
+
+impl EngineView {
+    fn empty() -> Self { Self { label: None, choices: Vec::new(), efforts: Vec::new(), at: Instant::now() } }
 }
 
 impl Panel {
@@ -106,7 +174,253 @@ impl Panel {
     /// them to the model as context, but they are not drawn again; only what is said from now on is.
     pub(in crate::tui) fn new(engine: Arc<dyn Engine>, events: Receiver<AetherEvent>) -> Self {
         let log = Log::default();
-        Self { log, engine: Some(engine), events: Some(events), turn: None, state: STATE_IDLE, note: None, asking: false, scroll: Cell::new(0), view: Cell::new(DEFAULT_VIEW), mark: 0, _backend: None }
+        Self { log, engine: Some(engine), events: Some(events), turn: None, state: STATE_IDLE, memory_state: "unavailable", note: None, frame: 0, cancelling: false, asking: false, scroll: Cell::new(0), view: Cell::new(DEFAULT_VIEW), mark: 0, keys: None, _backend: None, view_cache: EngineView::empty() }
+    }
+
+    /// `/provider <name>` (T10, S10, S11): saves the choice through the assistant (one audited, atomic write), reads it back, and
+    /// reports the saved state in the note in the same tick. An unknown name is refused
+    /// before anything is written, so a failed change is never shown as applied.
+    /// True when the choice was saved and read back.
+    pub(in crate::tui) fn set_provider(&mut self, name: &str) -> bool {
+        let (note, saved) = match self.choose_provider(name) {
+            Ok(note) => (note, true),
+            Err(refusal) => (refusal, false),
+        };
+        self.note = Some(note);
+        self.refresh_engine_view();
+        saved
+    }
+
+    /// The `/model` picker's Enter on a model (T9, S17): saves the provider AND its model through the assistant in one audited, atomic
+    /// write, reads both back, and reports them in the note on the same redraw (the header cache is refreshed before it). A refusal
+    /// (no chat, a model that is not the provider's, a write that failed or did not read back) saves nothing and says so; what was
+    /// refused is never echoed. True when it was saved.
+    pub(in crate::tui) fn set_provider_model(&mut self, engine: &str, model: &str) -> bool {
+        let (note, saved) = match self.choose_provider_model(engine, model) {
+            Ok(note) => (note, true),
+            Err(refusal) => (refusal, false),
+        };
+        self.note = Some(note);
+        self.refresh_engine_view();
+        saved
+    }
+
+    fn choose_provider_model(&self, engine: &str, model: &str) -> Result<String, String> {
+        let backend = self._backend.as_ref().ok_or_else(|| NO_PROVIDER_CHAT.to_owned())?;
+        let (info, saved) = backend.assistant.set_engine_and_model(engine, model, crate::collector::now_ms()).map_err(|_| PAIR_NOT_SAVED.to_owned())?;
+        if info.engine != engine || backend.assistant.engine_model(engine) != saved {
+            return Err(PAIR_NOT_SAVED.to_owned());
+        }
+        let key = if engine == "deepseek" && !info.deepseek_ready { " (sin clave: usa /key deepseek)" } else { "" };
+        Ok(format!("Proveedor: {} · modelo: {saved} · responde: {} (desde el próximo turno){key}", info.engine, info.effective))
+    }
+
+    /// The model step's «(actual)» (T9): the model saved for `engine`, or, when `engine` is the saved provider and none is saved, the
+    /// model it answers with. `None` for any other provider and without a chat. Reads only the local database.
+    pub(in crate::tui) fn saved_model(&self, engine: &str) -> Option<String> {
+        let assistant = &self._backend.as_ref()?.assistant;
+        let stored = assistant.memory().and_then(|m| m.engine_models().remove(engine));
+        stored.or_else(|| (assistant.engine_settings().engine == engine).then(|| assistant.engine_model(engine))).map(|m| models::canonical(engine, &m).to_owned())
+    }
+
+    /// A command line of the input bar (prefix stripped) that the chat panel answers in its note on the same redraw (T10):
+    /// `provider <name>` saves the choice, `model [name]` shows or saves the active provider's model (T3), `login` answers with a fixed word, anything else is said not to exist.
+    /// Nothing typed after the command word is ever echoed, and no command reaches the model.
+    pub(in crate::tui) fn run_command(&mut self, text: &str) {
+        let text = text.trim();
+        let (word, arg) = text.split_once(char::is_whitespace).unwrap_or((text, ""));
+        match word {
+            "provider" if !arg.is_empty() => drop(self.set_provider(arg)),
+            "login" => {
+                self.note = Some(if arg.trim().eq_ignore_ascii_case("openai") { LOGIN_OPENAI } else { LOGIN_USAGE }.to_owned());
+            }
+            "model" => self.note = Some(self.model_command(arg)),
+            "effort" => self.note = Some(self.effort_command(arg)),
+            _ => self.note = Some(commands::unknown_note()),
+        }
+        self.refresh_engine_view();
+    }
+    /// `/model [name]` (T3, S10): with a name, saves the model of the ACTIVE provider (what `auto` resolves to) through the
+    /// assistant (one audited, atomic write) and reads it back; without one, says the current model and the valid names. An unknown
+    /// name, or more than one word, is refused with the valid names before anything is written, and what was typed is never
+    /// echoed. The models of claude and openai come from the same table (T4: both engines are enabled).
+    fn model_command(&self, arg: &str) -> String {
+        let Some(backend) = self._backend.as_ref() else { return NO_MODEL_CHAT.to_owned() };
+        let assistant = &backend.assistant;
+        let info = assistant.engine_info();
+        let engine = info.effective;
+        let valid = models::listing(engine);
+        let target = if info.engine == "auto" { format!("{engine} (auto)") } else { engine.to_owned() };
+        let arg = arg.trim();
+        if arg.is_empty() {
+            return format!("Modelo de {target}: {} · válidos: {valid} · uso: /model <nombre>", assistant.engine_model(engine));
+        }
+        if matches!(arg, "default" | "-") {
+            return match assistant.clear_model(engine, crate::collector::now_ms()) {
+                Ok(()) => format!("Modelo de {target}: {} (predeterminado, desde el próximo turno)", assistant.engine_model(engine)),
+                Err(_) => MODEL_NOT_SAVED.to_owned(),
+            };
+        }
+        let refusal = || format!("Modelo desconocido para {engine}; válidos: {valid}. Uso: /model <nombre> (o /model default)");
+        let Some(model) = models::find(engine, arg) else { return refusal() };
+        match assistant.set_model(engine, model, crate::collector::now_ms()) {
+            Ok(saved) if assistant.engine_model(engine) == saved => format!("Modelo de {target}: {saved} (desde el próximo turno)"),
+            Ok(_) | Err(_) => MODEL_NOT_SAVED.to_owned(),
+        }
+    }
+
+    /// `/effort [level]` (T4, S2, S3): acts on the ACTIVE provider and its model (what `auto` resolves to). Without a level it says
+    /// the model, its current effort, the default and the levels; `default` forgets the saved level; a level the model accepts is
+    /// saved through the assistant (one audited, atomic write) and read back. An unknown level, one the model lacks, or more than one
+    /// word is refused with the valid ones before anything is written, and what was typed is never echoed. It only answers in the
+    /// note: the bare command opens the effort modal in the loop (`effort_picker`) and only falls back to this answer when there is none.
+    fn effort_command(&self, arg: &str) -> String {
+        let Some(backend) = self._backend.as_ref() else { return NO_MODEL_CHAT.to_owned() };
+        let assistant = &backend.assistant;
+        let info = assistant.engine_info();
+        let engine = info.effective;
+        let model = assistant.engine_model(engine);
+        let model = models::canonical(engine, &model);
+        let name = models::display_name(engine, model).unwrap_or(model);
+        let levels = models::efforts_for(engine, model);
+        let target = if info.engine == "auto" { format!("{engine} (auto)") } else { engine.to_owned() };
+        let arg = arg.trim();
+        if levels.is_empty() {
+            let tail = if arg.is_empty() { "." } else { "; no se cambió nada." };
+            return format!("Esfuerzo de {engine} · {name}: este modelo no tiene niveles de esfuerzo{tail}");
+        }
+        let current = assistant.engine_effort(engine);
+        if arg.is_empty() {
+            // AGY's default is just the level its id carries: nothing to mark.
+            let default = models::default_effort(engine, model).filter(|_| !models::effort_is_in_model(engine));
+            let marked: Vec<String> = levels
+                .iter()
+                .map(|l| {
+                    let default = if default == Some(*l) { " (predeterminado)" } else { "" };
+                    let actual = if current.as_deref() == Some(*l) { " (actual)" } else { "" };
+                    format!("{l}{default}{actual}")
+                })
+                .collect();
+            return format!("Esfuerzo de {engine} · {name}: {} · {EFFORT_USAGE}", marked.join(", "));
+        }
+        if arg.eq_ignore_ascii_case("default") {
+            return match assistant.clear_effort(engine, crate::collector::now_ms()) {
+                Ok(()) => match models::default_effort(engine, model) {
+                    Some(default) => format!("Esfuerzo de {target}: {default} (predeterminado, desde el próximo turno)"),
+                    None => format!("Esfuerzo de {target}: el predeterminado del modelo (desde el próximo turno)"),
+                },
+                Err(refusal) => refusal,
+            };
+        }
+        let Some(level) = models::find_effort(engine, model, arg) else {
+            let valid: Vec<&str> = levels.iter().copied().chain(["default"]).collect();
+            return format!("Esfuerzo desconocido para {name}; válidos: {}. Uso: /effort <nivel> (o /effort default)", valid.join(", "));
+        };
+        match assistant.set_effort(engine, level, crate::collector::now_ms()) {
+            Ok((level, saved)) if models::effort_is_in_model(engine) => {
+                if assistant.engine_model(engine) == saved { format!("Esfuerzo de {target}: {level} · modelo: {saved} (desde el próximo turno)") } else { EFFORT_NOT_SAVED.to_owned() }
+            }
+            Ok((level, _)) if assistant.engine_effort(engine).as_deref() == Some(level.as_str()) => format!("Esfuerzo de {target}: {level} (desde el próximo turno)"),
+            Ok(_) | Err(_) => EFFORT_NOT_SAVED.to_owned(),
+        }
+    }
+
+    /// What the AETHER header adds to its title (T3, S11): `<engine> · <model>`, with `auto→<effective>` for `auto`. `None`
+    /// without a chat (the header is then the plain title). The cached value: it costs nothing per redraw, and every change made
+    /// through this panel (`/provider`, the picker, `/model`, `/key`) refreshes it before the redraw that shows it.
+    pub(in crate::tui) fn engine_label(&self) -> Option<String> {
+        self.view_cache.label.clone()
+    }
+
+    /// The models the active provider accepts (the hint row of `/model `); empty without a chat. Cached like the label.
+    pub(in crate::tui) fn model_choices(&self) -> Vec<&'static str> {
+        self.view_cache.choices.clone()
+    }
+
+    /// The modal of a bare `/effort` (T6, S6): the levels of the ACTIVE engine's model (what `effort_command` acts on), with the table
+    /// default and the effort in use marked and the cursor on the one in use. `None` without a chat or for a model with no levels:
+    /// the command then answers in the note, as before. Reads only; nothing is written.
+    pub(in crate::tui) fn effort_picker(&self) -> Option<Picker> {
+        let assistant = &self._backend.as_ref()?.assistant;
+        let engine = assistant.engine_info().effective;
+        let model = assistant.engine_model(engine);
+        let model = models::canonical(engine, &model);
+        let name = models::display_name(engine, model).unwrap_or(model);
+        let levels = models::efforts_for(engine, model);
+        Picker::for_efforts(engine, format!("Esfuerzo · {engine} · {name}"), &levels, models::default_effort(engine, model), assistant.engine_effort(engine).as_deref())
+    }
+
+    /// Enter in the effort modal: the chosen level (or `default`) goes through the very path of the typed `/effort <level>`, so the
+    /// stored value, the audit row, the answer in the note and every refusal are the same.
+    pub(in crate::tui) fn apply_effort(&mut self, level: &str) {
+        self.run_command(&format!("effort {level}"));
+    }
+
+    /// The levels of the active model plus `default` (the hint row of `/effort `); empty without a chat or for a model with none.
+    pub(in crate::tui) fn effort_choices(&self) -> Vec<&'static str> {
+        self.view_cache.efforts.clone()
+    }
+
+    /// Reads the engine, its model and the models it accepts again (one `engine_info`: one credential-store read) and keeps them.
+    /// Called where they can change: the commands, the picker, a stored key, a finished turn and, for a change made by another
+    /// process (the desktop app shares the settings), every `ENGINE_VIEW_EVERY`. True when what is on screen changed.
+    fn refresh_engine_view(&mut self) -> bool {
+        let fresh = match self._backend.as_ref() {
+            Some(backend) => {
+                let info = backend.assistant.engine_info();
+                let model = backend.assistant.engine_model(info.effective);
+                let model = models::canonical(info.effective, &model);
+                let engine = if info.engine == "auto" { format!("auto→{}", info.effective) } else { info.engine };
+                let mut efforts = models::efforts_for(info.effective, model);
+                // AGY's level is the end of its id, which the label already shows.
+                let applied = if models::effort_is_in_model(info.effective) { None } else { backend.assistant.engine_effort(info.effective).filter(|_| !efforts.is_empty()) };
+                if !efforts.is_empty() {
+                    efforts.push("default");
+                }
+                let label = match applied {
+                    Some(effort) => format!("{engine} · {model} · {effort}"),
+                    None => format!("{engine} · {model}"),
+                };
+                EngineView { label: Some(label), choices: models::names(info.effective), efforts, at: Instant::now() }
+            }
+            None => EngineView::empty(),
+        };
+        let changed = fresh.label != self.view_cache.label || fresh.choices != self.view_cache.choices || fresh.efforts != self.view_cache.efforts;
+        self.view_cache = fresh;
+        changed
+    }
+
+    /// Makes the cache look `age` old, so the next `poll` refreshes it.
+    #[cfg(test)]
+    pub(in crate::tui) fn refresh_after(&mut self, age: Duration) {
+        self.view_cache.at = Instant::now().checked_sub(age).unwrap_or_else(Instant::now);
+    }
+
+    /// True when `provider_state` has something to show; unlike it, probes nothing (no file is stat-ed).
+    pub(in crate::tui) fn has_provider_state(&self) -> bool { self._backend.is_some() }
+
+    /// What the provider modal shows (T21a, S28): the capability table with DeepSeek's readiness and the saved engine. Reads only
+    /// local state (DeepSeek's readiness is a credential-store read; AGY is never probed, no CLI is spawned, no network) and writes
+    /// nothing. `None` without a chat and its backend: the modal then keeps its unchecked rows.
+    pub(in crate::tui) fn provider_state(&self) -> Option<(Vec<crate::assistant::engine::EngineCapability>, String)> {
+        let backend = self._backend.as_ref()?;
+        Some((backend.assistant.engine_capabilities(), backend.assistant.engine_settings().engine))
+    }
+
+    fn choose_provider(&self, name: &str) -> Result<String, String> {
+        let name = name.trim().to_ascii_lowercase();
+        match name.as_str() {
+            "deepseek" | "auto" | "agy" | "claude" | "openai" => {}
+            _ => return Err(PROVIDER_USAGE.to_owned()),
+        }
+        let backend = self._backend.as_ref().ok_or_else(|| NO_PROVIDER_CHAT.to_owned())?;
+        let fallback = backend.assistant.engine_settings().fallback;
+        let info = backend.assistant.set_engine(&name, fallback, crate::collector::now_ms()).map_err(|_| PROVIDER_NOT_SAVED.to_owned())?;
+        if info.engine != name {
+            return Err(PROVIDER_NOT_SAVED.to_owned());
+        }
+        let key = if name == "deepseek" && !info.deepseek_ready { " (sin clave: usa /key deepseek)" } else { "" };
+        Ok(format!("Proveedor: {} · responde: {}{key}", info.engine, info.effective))
     }
 
     /// A conversation already on screen, for the tests and the preview that need one.
@@ -118,17 +432,74 @@ impl Panel {
 
     /// The assembled chat of `assistant::open`.
     pub(in crate::tui) fn open(chat: assistant::Chat) -> Self {
+        Self::open_with_keys(chat, default_store())
+    }
+
+    /// `open` with the store `/key deepseek` writes to (built like `Providers::from_env` does, over any `KeyStore`).
+    pub(in crate::tui) fn open_with_keys(chat: assistant::Chat, store: Box<dyn KeyStore>) -> Self {
         let assistant::Chat { backend, events } = chat;
         let mut panel = Self::new(backend.aether.clone(), events);
+        // The first frame already says «comprobando» instead of a «no disponible» nobody measured (this starts the probe).
+        panel.memory_state = backend.aether.memory_status();
         panel._backend = Some(backend);
+        panel.refresh_engine_view();
+        panel.keys = Some(deepseek_balance::Service::new(store, deepseek_balance::BASE));
         panel
+    }
+
+    /// Whether a key can be saved here: there is a chat with its database (for the audit row) and a store.
+    pub(in crate::tui) fn can_set_key(&self) -> bool {
+        self.keys.is_some() && self._backend.as_ref().is_some_and(|b| b.assistant.memory().is_some())
+    }
+
+    /// `/key deepseek` where nothing can be saved (no chat, no database): a fixed refusal, asked before the key is typed.
+    pub(in crate::tui) fn key_unavailable(&mut self) {
+        self.note = Some(NO_KEY_CHAT.to_owned());
+    }
+
+    /// `/key <other>` or `/key` alone: a fixed refusal; nothing is written.
+    pub(in crate::tui) fn key_refused(&mut self) {
+        self.note = Some(KEY_USAGE.to_owned());
+        self.refresh_engine_view();
+    }
+
+    /// Submit of the secret entry (T10b, S9–S11): checks the format, writes through the credential store and audits it as
+    /// `deepseek_key` (payload `set`, never the key or its length): `pending` before, `ok` or `error` after. The note says what
+    /// happened in the same redraw and success is shown only after the write. The buffer is wiped before returning.
+    /// True when the key now sits in the store (even if its audit row could not be closed), so the caller refreshes the balance.
+    pub(in crate::tui) fn set_deepseek_key(&mut self, mut secret: Secret) -> bool {
+        let (note, stored) = self.store_key(&secret);
+        self.note = Some(note);
+        secret.wipe();
+        self.refresh_engine_view();
+        stored
+    }
+
+    fn store_key(&self, secret: &Secret) -> (String, bool) {
+        let (Some(keys), Some(backend)) = (self.keys.as_ref(), self._backend.as_ref()) else { return (NO_KEY_CHAT.to_owned(), false) };
+        let Some(memory) = backend.assistant.memory() else { return (NO_KEY_CHAT.to_owned(), false) };
+        let id = uuid::Uuid::new_v4().to_string();
+        let audit = |status: &str| AuditEntry {
+            id: id.clone(), timestamp: crate::collector::now_ms(), action_kind: KEY_ACTION.into(), target_session: None,
+            payload: "set".into(), approved_by_user: true, execution_status: status.into(),
+        };
+        if memory.audit_insert(&audit("pending")).is_err() {
+            return (KEY_AUDIT_OPEN.to_owned(), false);
+        }
+        let outcome = deepseek_balance::validate_key(secret.expose()).map_err(|_| KEY_REJECTED).and_then(|_| keys.set_key(secret.expose()).map_err(|_| KEY_NOT_SAVED));
+        let closed = memory.audit_update_status(&id, if outcome.is_ok() { "ok" } else { "error" });
+        match (outcome, closed) {
+            (Ok(()), Ok(())) => (KEY_SAVED.to_owned(), true),
+            (Ok(()), Err(_)) => (KEY_AUDIT_CLOSE.to_owned(), true),
+            (Err(note), _) => (note.to_owned(), false),
+        }
     }
 
     /// No chat: the panel shows `reason` (fixed words) and nothing is ever sent.
     pub(in crate::tui) fn unavailable(reason: &str) -> Self {
         let mut log = Log::default();
         log.push(Entry::Notice(reason.to_owned()));
-        Self { log, engine: None, events: None, turn: None, state: STATE_IDLE, note: None, asking: false, scroll: Cell::new(0), view: Cell::new(DEFAULT_VIEW), mark: 0, _backend: None }
+        Self { log, engine: None, events: None, turn: None, state: STATE_IDLE, memory_state: "unavailable", note: None, frame: 0, cancelling: false, asking: false, scroll: Cell::new(0), view: Cell::new(DEFAULT_VIEW), mark: 0, keys: None, _backend: None, view_cache: EngineView::empty() }
     }
 
     /// For a session that has nothing to build the chat from.
@@ -153,9 +524,44 @@ impl Panel {
         self.note.as_deref()
     }
 
+    /// Engram's state as of the last `poll` (`Aether::memory_status`: available | offline | unknown | unavailable); the
+    /// telemetry bar draws it as a chip. A cached word: drawing never probes anything.
+    pub(in crate::tui) fn memory_state(&self) -> &'static str {
+        self.memory_state
+    }
+
     /// What AETHER is doing: its last announced state while a turn runs or a question waits, else `reposo`.
+    #[cfg(test)]
     pub(in crate::tui) fn state_word(&self) -> String {
         if self.busy() || self.asking { format!("{}…", self.state) } else { STATE_IDLE.to_owned() }
+    }
+
+    /// The running turn, as its live row shows it; `None` at rest.
+    pub(in crate::tui) fn activity(&self) -> Option<Activity> {
+        self.turn.as_ref()?;
+        let secs = (self.frame as u64).saturating_mul(FRAME.as_millis() as u64) / 1000;
+        Some(Activity { state: self.state, frame: self.frame, secs, cancelling: self.cancelling })
+    }
+
+    /// Moves the live row of a running turn to the frame the clock is at. True when that frame is not the one last shown,
+    /// so a turn repaints four times a second and a panel at rest never does. Separate from `poll`, which reports events only.
+    pub(in crate::tui) fn animate(&mut self) -> bool {
+        let Some(turn) = &self.turn else { return false };
+        let frame = (turn.started.elapsed().as_millis() / FRAME.as_millis()) as usize;
+        std::mem::replace(&mut self.frame, frame) != frame
+    }
+
+    /// Puts the live row at `frame` without waiting for the clock.
+    #[cfg(test)]
+    pub(in crate::tui) fn set_frame(&mut self, frame: usize) {
+        self.frame = frame;
+    }
+
+    /// The Engram state the bar shows, for the preview scenes (a real panel reads it in `poll`).
+    #[cfg(test)]
+    pub(in crate::tui) fn with_memory_state(mut self, state: &'static str) -> Self {
+        self.memory_state = state;
+        self
     }
 
     /// Rows the view is above the newest one (0: pinned to the bottom).
@@ -235,10 +641,11 @@ impl Panel {
         };
         self.note = None;
         self.asking = false;
-        self.state = "escuchando";
+        self.state = STATE_HEARD;
+        (self.frame, self.cancelling) = (0, false);
         self.log.push(Entry::User(text.to_owned()));
         self.scroll.set(0);
-        self.turn = Some(Turn { handle, done, result: None });
+        self.turn = Some(Turn { handle, started: Instant::now(), done, result: None });
         Submit::Sent
     }
 
@@ -249,6 +656,7 @@ impl Panel {
             return false;
         }
         let note = if self.turn.is_some() { CANCELLING_NOTE } else { QUESTION_CANCELLED_NOTE };
+        self.cancelling = self.turn.is_some();
         engine.cancel();
         self.asking = false;
         self.note = Some(note.to_owned());
@@ -259,7 +667,16 @@ impl Panel {
     /// is scrolled up keeps its rows still while the new ones arrive below it.
     pub(in crate::tui) fn poll(&mut self) -> bool {
         let (pushed, rows) = (self.log.pushed(), (self.scroll.get() > 0).then(|| chat_rows(&self.log, self.view.get().0)));
-        let changed = self.poll_events();
+        let mut changed = self.poll_events();
+        if self._backend.is_some() && self.view_cache.at.elapsed() >= ENGINE_VIEW_EVERY {
+            changed |= self.refresh_engine_view();
+        }
+        // A cheap cached read also schedules a single-flight refresh after TTL expiry.
+        // Only label transitions dirty the frame, never an in-flight or unchanged result.
+        let memory_state = self._backend.as_ref().map(|b| b.aether.memory_status()).unwrap_or("unavailable");
+        let memory_changed = memory_state != self.memory_state;
+        self.memory_state = memory_state;
+        changed |= memory_changed;
         if let Some(rows) = rows.filter(|_| self.log.pushed() > pushed) {
             let grown = chat_rows(&self.log, self.view.get().0).saturating_sub(rows);
             self.scroll.set(self.scroll.get() + grown);
@@ -315,6 +732,8 @@ impl Panel {
             let _ = turn.handle.join();
         }
         self.note = None;
+        self.cancelling = false;
+        self.refresh_engine_view();
         match result {
             Some(Ok(())) => {}
             Some(Err(message)) => self.log.push(Entry::Error(message)),
@@ -338,6 +757,23 @@ impl Panel {
             }
         }
     }
+}
+
+/// The real credential store; under test it refuses, so no test can reach the user's credentials by forgetting a fake.
+#[cfg(not(test))]
+fn default_store() -> Box<dyn KeyStore> {
+    Box::new(deepseek_balance::OsKeyStore)
+}
+
+#[cfg(test)]
+fn default_store() -> Box<dyn KeyStore> {
+    struct Refuse;
+    impl KeyStore for Refuse {
+        fn get(&self) -> Result<Option<String>, String> { Ok(None) }
+        fn set(&self, _: &str) -> Result<(), String> { Err("tests never use the OS credential store".into()) }
+        fn clear(&self) -> Result<(), String> { Ok(()) }
+    }
+    Box::new(Refuse)
 }
 
 impl Drop for Panel {

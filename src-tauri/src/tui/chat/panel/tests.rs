@@ -236,7 +236,7 @@ fn ctrl_c() -> Event {
 fn run(script: Vec<Event>, panel: Panel) {
     let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
     let mut script: VecDeque<Event> = script.into();
-    crate::tui::run_loop_chat(&mut terminal, || Ok(script.pop_front()), || None, |_| None, Some(panel), || {}).unwrap();
+    crate::tui::run_loop_chat(&mut terminal, || Ok(script.pop_front()), || None, |_| None, Some(panel), || {}, || {}).unwrap();
 }
 
 #[test]
@@ -325,6 +325,73 @@ fn a_busy_panel_shows_the_state_and_the_refusal_note() {
 }
 
 #[test]
+fn a_running_turn_says_what_it_is_doing_under_the_conversation_until_it_ends() {
+    let (fake, tx, mut panel) = fixture(vec![], false);
+    panel.submit("¿qué hacen mis agentes?");
+    // At once, before the engine has said anything: the user is heard.
+    assert!(all_text(120, 40, &panel).contains("✧ ◐ Escuchando…"), "{}", all_text(120, 40, &panel));
+    for (state, words) in [("pensando", "Pensando…"), ("investigando", "Buscando información…"), ("actuando", "Ejecutando la acción…"), ("hablando", "Escribiendo la respuesta…")] {
+        tx.send(AetherEvent::State { state }).unwrap();
+        panel.poll();
+        let all = all_text(120, 40, &panel);
+        assert!(all.contains(&format!("✧ ◐ {words}")) && all.contains("Esc para cancelar"), "{state}\n{all}");
+    }
+    // The row is the last one above the footer, a blank row under the conversation.
+    let (rows, _) = screen(120, 40, &panel);
+    let text: Vec<String> = rows.iter().map(|r| text_of(r)).collect();
+    let last = text.len() - 2;
+    assert!(text[last].contains("Escribiendo la respuesta…"), "{text:#?}");
+    assert!(text[last - 1].trim().is_empty() && text[last - 2].contains("¿qué hacen mis agentes?"), "{text:#?}");
+    // The phase is bold in its own colour (cells are one column each here, so a char offset is a column).
+    let at = text[last].chars().collect::<Vec<_>>().windows(11).position(|w| w.iter().collect::<String>() == "Escribiendo").expect("the phase");
+    assert!(rows[last][at..at + 11].iter().all(|c| c.modifier.contains(Modifier::BOLD) && c.fg == crate::tui::theme::LAVENDER), "{:?}", &rows[last][at..at + 11]);
+    // Its clock is the panel's own: a frame is a quarter of a second, the spinner turns with it and the seconds follow.
+    assert!(text[last].contains("  0 s  ·  Esc para cancelar"), "{text:#?}");
+    panel.set_frame(261);
+    let later = all_text(120, 40, &panel);
+    assert!(later.contains("✧ ◓ Escribiendo la respuesta…  1 min 05 s"), "{later}");
+    assert!(all_text(200, 40, &panel).contains("…  1 min 05 s  ·  Esc para cancelar"), "with room, the hint stays beside the longer clock");
+    assert!(later.contains("◓ escribiendo la respuesta…"), "the state pill turns with it\n{later}");
+    fake.release.send(Ok(())).unwrap();
+    wait_idle(&mut panel);
+    let all = all_text(120, 40, &panel);
+    assert!(!all.contains("Escribiendo") && !all.contains("Esc para cancelar") && all.contains("○ en reposo"), "{all}");
+}
+
+#[test]
+fn only_a_running_turn_animates_and_a_frame_is_reported_once() {
+    let (fake, _, mut panel) = fixture(vec![], false);
+    assert!(!panel.animate() && panel.activity().is_none(), "a panel at rest never asks for a frame");
+    panel.submit("x");
+    assert_eq!(panel.activity(), Some(Activity { state: "escuchando", frame: 0, secs: 0, cancelling: false }));
+    // The clock, not a call count, moves the frame: within one frame nothing is reported, a later frame is reported once.
+    panel.set_frame(usize::MAX);
+    assert!(panel.animate(), "the frame the clock is at replaces the one on screen");
+    let frame = panel.activity().unwrap().frame;
+    assert!(frame < 40, "about ten seconds at most have passed: {frame}");
+    std::thread::sleep(FRAME + Duration::from_millis(30));
+    assert!(panel.animate() && panel.activity().unwrap().frame > frame);
+    fake.release.send(Ok(())).unwrap();
+    wait_idle(&mut panel);
+    assert!(!panel.animate() && panel.activity().is_none(), "the row goes with the turn");
+}
+
+#[test]
+fn esc_turns_the_live_row_into_cancelando_and_a_narrow_panel_keeps_the_phase() {
+    let (fake, tx, mut panel) = fixture(vec![], false);
+    panel.submit("largo");
+    tx.send(AetherEvent::State { state: "investigando" }).unwrap();
+    panel.poll();
+    // Too narrow for the whole row: the hint goes first, the phase stays.
+    let narrow = all_text(44, 40, &panel);
+    assert!(narrow.contains("Buscando información…") && !narrow.contains("Esc para cancelar"), "{narrow}");
+    assert!(panel.escape());
+    let all = all_text(120, 40, &panel);
+    assert!(all.contains("✧ ◐ Cancelando…") && !all.contains("Esc para cancelar") && !all.contains("Buscando"), "{all}");
+    let _ = fake.release.send(Ok(()));
+}
+
+#[test]
 fn an_unavailable_panel_draws_its_fixed_reason() {
     let (terminal, area) = drawn(120, 40, &Panel::unavailable(assistant::UNREADABLE));
     let buf = terminal.backend().buffer();
@@ -344,6 +411,77 @@ impl Provider for Canned {
     fn run(&self, _: &str, _: &AtomicBool, _: &crate::assistant::Limits) -> Result<ProviderReply, AssistantError> {
         Ok(ProviderReply { response: self.0.to_owned(), model: "canned".into() })
     }
+}
+
+struct HealthGate {
+    available: AtomicBool,
+    calls: std::sync::atomic::AtomicUsize,
+    entered: Sender<()>,
+    release: Mutex<Receiver<()>>,
+}
+impl crate::engram::MemoryClient for HealthGate {
+    fn health(&self) -> Result<(), crate::engram::Failure> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        self.entered.send(()).unwrap();
+        self.release.lock().unwrap().recv_timeout(Duration::from_secs(2)).unwrap();
+        if self.available.load(Ordering::SeqCst) { Ok(()) } else { Err(crate::engram::Failure::Unavailable) }
+    }
+    fn search(&self, _: &str, _: &str, _: usize) -> Result<crate::engram::Page, crate::engram::Failure> {
+        panic!("status must not retrieve memories")
+    }
+    fn context(&self, _: &str) -> Result<crate::engram::Context, crate::engram::Failure> {
+        panic!("status must not retrieve memories")
+    }
+}
+
+#[test]
+fn idle_memory_health_completion_and_expiry_invalidate_panel_once() {
+    let dir = Dir(std::env::temp_dir().join(format!("agent-radar-health-{}", uuid::Uuid::new_v4())));
+    std::fs::create_dir_all(&dir.0).unwrap();
+    let db = dir.0.join(crate::persistence::DB_FILE);
+    drop(Memory::open(&db).unwrap());
+    let chat = open_chat(&db);
+    let aether = chat.backend.aether.clone();
+    let (entered, ready) = channel();
+    let (release, wait) = channel();
+    let fake = Arc::new(HealthGate { available: AtomicBool::new(true), calls: std::sync::atomic::AtomicUsize::new(0), entered, release: Mutex::new(wait) });
+    aether.set_memory_client(fake.clone());
+    let mut panel = Panel::open(chat);
+    assert_eq!(aether.memory_status(), "unknown");
+    ready.recv_timeout(Duration::from_secs(1)).unwrap();
+    panel.poll(); // establish the first displayed snapshot
+    let (terminal, _) = drawn(200, 60, &panel);
+    let frame: String = terminal.backend().buffer().content.iter().map(|cell| cell.symbol()).collect();
+    assert!(frame.contains("comprobando"));
+    assert!(!panel.poll(), "an unchanged in-flight status must not dirty idle frames");
+    release.send(()).unwrap();
+    aether.finish_memory_probe();
+    assert!(panel.poll(), "health completion must invalidate an otherwise idle panel");
+    let (terminal, _) = drawn(200, 60, &panel);
+    let frame: String = terminal.backend().buffer().content.iter().map(|cell| cell.symbol()).collect();
+    assert!(frame.contains("disponible"));
+    assert!(!panel.poll());
+    fake.available.store(false, Ordering::SeqCst);
+    aether.expire_memory_status();
+    assert!(!panel.poll(), "TTL schedules refresh without changing the cached label");
+    ready.recv_timeout(Duration::from_secs(1)).unwrap();
+    for _ in 0..10 { assert!(!panel.poll()); }
+    assert_eq!(fake.calls.load(Ordering::SeqCst), 2, "expired polling must stay single-flight");
+    release.send(()).unwrap();
+    aether.finish_memory_probe();
+    assert!(panel.poll(), "a TTL refresh result must invalidate idle frames too");
+    assert_eq!(panel.memory_state(), "unavailable");
+    assert!(!panel.poll());
+    aether.expire_memory_status();
+    assert!(!panel.poll());
+    ready.recv_timeout(Duration::from_secs(1)).unwrap();
+    release.send(()).unwrap();
+    aether.finish_memory_probe();
+    assert!(!panel.poll(), "same health result must not force a redraw");
+    assert_eq!(fake.calls.load(Ordering::SeqCst), 3);
+    assert_eq!(panel.state_word(), "reposo");
+    assert!(panel.note().is_none());
+    assert_eq!(panel.log().entries().count(), 0);
 }
 
 struct Dir(std::path::PathBuf);
@@ -452,11 +590,12 @@ fn key_hints_are_one_line_of_key_caps_at_the_bottom_right() {
 }
 
 #[test]
-fn the_text_area_has_no_stars_and_every_letter_has_an_explicit_colour() {
+fn the_text_area_has_only_deliberate_sparse_accents_and_explicit_colours() {
     for (w, h) in [(120, 40), (80, 30)] {
-        let (rows, inner) = screen(w, h, &long_chat());
+        let (rows, inner) = screen(w, h, &context_conversation());
         let figure_rows = universe::layout(inner).figure.map_or(0, |f| usize::from(f.height));
         let mut checked = 0;
+        let mut accented = 0;
         for (y, row) in rows.iter().enumerate() {
             if !row.iter().any(|c| c.symbol().chars().any(char::is_alphabetic)) {
                 continue;
@@ -466,12 +605,17 @@ fn the_text_area_has_no_stars_and_every_letter_has_an_explicit_colour() {
                     continue; // beside the figure only the letters of the status are text; the rest is sky
                 }
                 assert!(!matches!(c.symbol(), "✦" | "⋆"), "{w}x{h} star glyph in a text row at ({x},{y})");
+                if super::super::tests::PROSE_ACCENTS.contains(&c.fg) {
+                    accented += 1;
+                    assert!(c.symbol().len() == 1 && c.symbol().chars().all(|c| c.is_ascii_alphabetic()), "only single prose letters are decorated");
+                }
                 assert!(c.fg != universe::BRIGHT_STAR && !universe::STAR_COLORS.contains(&c.fg), "{w}x{h} star colour at ({x},{y}) {:?}", c.fg);
                 assert!(c.fg != ratatui::style::Color::Reset, "{w}x{h} no explicit fg at ({x},{y}) {:?}", c.symbol());
                 assert!(c.bg != ratatui::style::Color::Reset, "{w}x{h} no bg at ({x},{y})");
                 checked += 1;
             }
         }
+        assert!(accented <= 4, "rare accents, not a rainbow: {accented}");
         assert!(checked > 20, "enough text rows were checked: {checked} in {}x{}", inner.width, inner.height);
     }
 }
@@ -615,4 +759,489 @@ fn a_refused_scoped_submit_never_reaches_the_engine() {
     fake.release.send(Ok(())).unwrap();
     wait_idle(&mut panel);
     assert_eq!(*fake.scopes.lock().unwrap(), [Some("s-1".to_owned())]);
+}
+
+#[test]
+fn login_and_model_commands_are_answered_with_fixed_notes_and_start_nothing() {
+    let (fake, _, mut panel) = fixture(vec![], false);
+    panel.run_command("login openai");
+    assert!(panel.note().unwrap().contains("codex login"), "OpenAI uses the user's own Codex session: {:?}", panel.note());
+    panel.run_command("login");
+    assert!(panel.note().unwrap().contains("/login openai"), "{:?}", panel.note());
+    panel.run_command("model gpt-x");
+    assert!(panel.note().unwrap().contains("modelo"), "no chat, no model to change: {:?}", panel.note());
+    assert!(!panel.note().unwrap().contains("gpt-x"), "the typed name is never echoed");
+    panel.run_command("frobnicate now");
+    assert_eq!(panel.note(), Some(crate::tui::commands::unknown_note().as_str()), "an unknown command is answered, never silently dropped");
+    for command in &crate::tui::commands::COMMANDS {
+        assert!(panel.note().unwrap().contains(command.usage), "the note lists {} from the table", command.usage);
+    }
+    assert!(fake.said.lock().unwrap().is_empty(), "no command is ever sent to the model");
+}
+
+// ---------- /model (T3, S10, S11) over the real engine and a temporary database ----------
+
+fn real_panel() -> (Dir, std::path::PathBuf, Panel) {
+    let dir = Dir(std::env::temp_dir().join(format!("agent-radar-tui-model-{}", uuid::Uuid::new_v4())));
+    std::fs::create_dir_all(&dir.0).unwrap();
+    let db = dir.0.join(crate::persistence::DB_FILE);
+    drop(Memory::open(&db).unwrap());
+    let panel = Panel::open(open_chat(&db));
+    (dir, db, panel)
+}
+
+fn stored(db: &std::path::Path) -> (std::collections::BTreeMap<String, String>, usize) {
+    let m = Memory::open(db).unwrap();
+    (m.engine_models(), m.audit_list(100).iter().filter(|e| e.action_kind == "engine_settings").count())
+}
+
+#[test]
+fn model_sets_the_model_of_the_active_provider_audited_and_says_which_engine_got_it() {
+    let (_dir, db, mut panel) = real_panel();
+    panel.run_command("provider deepseek");
+    let before = stored(&db).1;
+    panel.run_command("model deepseek-v4-pro");
+    let note = panel.note().unwrap().to_owned();
+    assert!(note.contains("deepseek") && note.contains("deepseek-v4-pro") && note.contains("próximo turno"), "{note}");
+    let (models, audits) = stored(&db);
+    assert_eq!(models.get("deepseek").map(String::as_str), Some("deepseek-v4-pro"));
+    assert_eq!(audits, before + 1, "one audit row per change");
+    assert_eq!(panel.engine_label().as_deref(), Some("deepseek · deepseek-v4-pro · none"), "the header reads it on the very next redraw");
+}
+
+#[test]
+fn model_under_auto_goes_to_what_auto_resolves_to_and_the_note_says_so() {
+    let (_dir, db, mut panel) = real_panel();
+    panel.run_command("provider auto");
+    panel.run_command("model gemini-3.8-flash-low");
+    let note = panel.note().unwrap().to_owned();
+    assert!(note.contains("auto") && note.contains("agy") && note.contains("gemini-3.8-flash-low"), "no key: auto is AGY\n{note}");
+    assert_eq!(stored(&db).0.get("agy").map(String::as_str), Some("gemini-3.8-flash-low"));
+    assert_eq!(stored(&db).0.len(), 1);
+}
+
+#[test]
+fn an_unknown_model_writes_nothing_lists_the_valid_ones_and_never_echoes_the_text() {
+    let (_dir, db, mut panel) = real_panel();
+    panel.run_command("provider deepseek");
+    let before = stored(&db);
+    for typed in ["model gpt-9", "model sonnet", "model --evil", "model deepseek-flash extra"] {
+        panel.run_command(typed);
+        let note = panel.note().unwrap();
+        assert!(note.contains("deepseek-flash") && note.contains("deepseek-v4-pro") && note.contains("/model <nombre>"), "{typed}: {note}");
+        assert!(!note.contains("gpt-9") && !note.contains("--evil") && !note.contains("extra") && !note.contains("aplicado"), "{typed}: {note}");
+        assert_eq!(stored(&db), before, "{typed}");
+    }
+    assert_eq!(panel.engine_label().as_deref(), Some("deepseek · deepseek-flash · none"), "still the old model on screen");
+}
+
+#[test]
+fn model_alone_shows_the_current_model_and_the_valid_names_and_writes_nothing() {
+    let (_dir, db, mut panel) = real_panel();
+    panel.run_command("provider deepseek");
+    let before = stored(&db);
+    panel.run_command("model");
+    let note = panel.note().unwrap();
+    assert!(note.contains("deepseek-flash") && note.contains("deepseek-v4-pro") && note.contains("deepseek"), "{note}");
+    assert_eq!(stored(&db), before);
+    assert_eq!(panel.model_choices(), ["deepseek-flash", "deepseek-v4-pro"]);
+}
+
+#[test]
+fn a_model_of_claude_is_saved_like_any_other_and_the_note_says_when_it_applies() {
+    let (_dir, db, mut panel) = real_panel();
+    panel._backend.as_ref().unwrap().assistant.set_engine("claude", true, 1).unwrap();
+    panel.run_command("model opus");
+    let note = panel.note().unwrap().to_owned();
+    assert!(note.contains("claude") && note.contains("opus") && note.contains("próximo turno") && !note.contains("deshabilitado"), "{note}");
+    assert_eq!(stored(&db).0.get("claude").map(String::as_str), Some("opus"));
+    assert_eq!(panel.engine_label().as_deref(), Some("claude · claude-opus-5-5 · medium"), "the header shows the full name of the stored alias");
+    panel.run_command("model gpt-9");
+    assert!(panel.note().unwrap().contains("sonnet"), "{:?}", panel.note());
+}
+
+#[test]
+fn the_header_label_shows_the_engine_the_real_model_and_what_auto_resolves_to() {
+    let (_dir, _db, mut panel) = real_panel();
+    assert_eq!(panel.engine_label().as_deref(), Some("auto→agy · canned"), "the provider's own model while nothing is saved");
+    panel.run_command("provider agy");
+    assert_eq!(panel.engine_label().as_deref(), Some("agy · canned"));
+    let (_, _, bare) = fixture(vec![], false);
+    assert_eq!(bare.engine_label(), None, "without a chat there is only the plain title");
+    assert!(bare.model_choices().is_empty());
+}
+
+#[test]
+fn model_without_a_chat_changes_nothing_and_says_so() {
+    let (_, _, mut panel) = fixture(vec![], false);
+    panel.run_command("model deepseek-flash");
+    assert_eq!(panel.note(), Some("Sin chat no hay modelo que cambiar."));
+}
+
+#[test]
+fn model_default_clears_the_saved_model_of_the_active_provider_and_the_header_follows() {
+    let (_dir, db, mut panel) = real_panel();
+    panel.run_command("provider deepseek");
+    panel.run_command("model deepseek-v4-pro");
+    assert_eq!(panel.engine_label().as_deref(), Some("deepseek · deepseek-v4-pro · none"));
+    let audits = stored(&db).1;
+    for word in ["default", "-"] {
+        panel.run_command("model deepseek-v4-pro");
+        panel.run_command(&format!("model {word}"));
+        let note = panel.note().unwrap().to_owned();
+        assert!(note.contains("deepseek") && note.contains("deepseek-flash") && note.contains("predeterminado"), "{word}: {note}");
+        assert!(stored(&db).0.is_empty(), "{word}");
+        assert_eq!(panel.engine_label().as_deref(), Some("deepseek · deepseek-flash · none"));
+    }
+    assert!(stored(&db).1 > audits);
+    let before = stored(&db);
+    panel.run_command("model default");
+    assert_eq!(stored(&db), before, "nothing saved: nothing written");
+}
+
+#[test]
+fn the_cached_label_and_choices_are_refreshed_by_a_slow_interval_too() {
+    let (_dir, _db, mut panel) = real_panel();
+    assert_eq!(panel.engine_label().as_deref(), Some("auto→agy · canned"));
+    panel._backend.as_ref().unwrap().assistant.set_engine("deepseek", true, 1).unwrap();
+    assert_eq!(panel.engine_label().as_deref(), Some("auto→agy · canned"), "a change made behind the panel's back waits for the interval");
+    panel.refresh_after(std::time::Duration::from_secs(6));
+    assert!(panel.poll() || panel.engine_label().as_deref() == Some("deepseek · deepseek-flash · none"));
+    assert_eq!(panel.engine_label().as_deref(), Some("deepseek · deepseek-flash · none"));
+    assert_eq!(panel.model_choices(), ["deepseek-flash", "deepseek-v4-pro"]);
+}
+
+// ---------- the two-step `/model` picker over the panel (T9, S17) ----------
+
+fn audits(db: &std::path::Path) -> usize {
+    stored(db).1
+}
+
+#[test]
+fn a_provider_and_its_model_are_saved_in_one_audited_change_and_the_header_and_note_agree() {
+    let (_dir, db, mut panel) = real_panel();
+    let before = audits(&db);
+    assert!(panel.set_provider_model("claude", "claude-opus-5-5"));
+    let note = panel.note().unwrap().to_owned();
+    assert!(note.contains("claude") && note.contains("claude-opus-5-5") && note.contains("próximo turno"), "{note}");
+    assert_eq!(panel.engine_label().as_deref(), Some("claude · claude-opus-5-5 · medium"), "the header reads it on the very next redraw");
+    assert_eq!(audits(&db), before + 1, "one change, one audit row");
+    let memory = Memory::open(&db).unwrap();
+    assert_eq!(memory.engine_settings().engine, "claude");
+    assert_eq!(memory.engine_models().get("claude").map(String::as_str), Some("claude-opus-5-5"));
+}
+
+#[test]
+fn a_refused_provider_and_model_writes_nothing_and_never_shows_as_applied() {
+    let (_dir, db, mut panel) = real_panel();
+    panel.run_command("provider deepseek");
+    let (before, label) = (stored(&db), panel.engine_label());
+    for (engine, model) in [("claude", "gpt-9"), ("deepseek", "sonnet"), ("auto", "deepseek-flash"), ("gpt", "x")] {
+        assert!(!panel.set_provider_model(engine, model), "{engine}/{model}");
+        let note = panel.note().unwrap();
+        assert!(note.contains("no se cambió nada") && !note.contains("próximo turno") && !note.contains(model), "{engine}/{model}: {note}");
+        assert_eq!(stored(&db), before, "{engine}/{model}");
+        assert_eq!(panel.engine_label(), label);
+    }
+    assert_eq!(Memory::open(&db).unwrap().engine_settings().engine, "deepseek");
+}
+
+#[test]
+fn a_provider_and_model_without_a_chat_change_nothing_and_say_so() {
+    let (_, _, mut panel) = fixture(vec![], false);
+    assert!(!panel.set_provider_model("deepseek", "deepseek-flash"));
+    assert_eq!(panel.note(), Some("Sin chat no hay ajustes que cambiar."));
+}
+
+#[test]
+fn set_provider_reports_whether_it_saved() {
+    let (_dir, _db, mut panel) = real_panel();
+    assert!(panel.set_provider("auto"));
+    assert!(panel.set_provider("deepseek"));
+    assert!(!panel.set_provider("gpt"));
+    assert!(panel.note().unwrap().contains("Uso: /provider"));
+    let (_, _, mut bare) = fixture(vec![], false);
+    assert!(!bare.set_provider("auto"));
+}
+
+#[test]
+fn the_saved_model_of_a_provider_is_the_stored_one_or_the_active_providers_own() {
+    let (_dir, _db, mut panel) = real_panel();
+    assert_eq!(panel.saved_model("claude"), None, "nothing saved and not the active provider");
+    panel.run_command("provider deepseek");
+    assert_eq!(panel.saved_model("deepseek").as_deref(), Some("deepseek-flash"), "the active provider answers with its own model");
+    assert_eq!(panel.saved_model("agy"), None);
+    panel.run_command("model deepseek-v4-pro");
+    panel.run_command("provider agy");
+    assert_eq!(panel.saved_model("deepseek").as_deref(), Some("deepseek-v4-pro"), "a stored model survives the engine change");
+    let (_, _, bare) = fixture(vec![], false);
+    assert_eq!(bare.saved_model("deepseek"), None);
+}
+
+#[test]
+fn a_stored_claude_alias_is_shown_by_its_full_name_and_opening_never_rewrites_the_row() {
+    for (alias, full, effort) in [("sonnet", "claude-sonnet-5-5", "high"), ("opus", "claude-opus-5-5", "medium"), ("fable", "claude-fable-5-2", "high")] {
+        let (_dir, db, mut panel) = real_panel();
+        panel._backend.as_ref().unwrap().assistant.set_engine("claude", true, 1).unwrap();
+        panel.run_command(&format!("model {alias}"));
+        assert_eq!(stored(&db).0.get("claude").map(String::as_str), Some(alias), "the text form stores what was typed");
+        let before = stored(&db);
+        assert_eq!(panel.engine_label().as_deref(), Some(format!("claude · {full} · {effort}").as_str()), "{alias}");
+        assert_eq!(panel.saved_model("claude").as_deref(), Some(full), "{alias}");
+        assert_eq!(stored(&db), before, "reading it for display writes nothing");
+    }
+}
+
+// ---------- /effort (T4, S2, S3) over the real engine and a temporary database ----------
+
+fn efforts_stored(db: &std::path::Path) -> (std::collections::BTreeMap<String, String>, std::collections::BTreeMap<String, String>, usize) {
+    let m = Memory::open(db).unwrap();
+    (m.engine_models(), m.engine_efforts(), m.audit_list(100).iter().filter(|e| e.action_kind == "engine_settings").count())
+}
+
+fn claude_panel() -> (Dir, std::path::PathBuf, Panel) {
+    let (dir, db, mut panel) = real_panel();
+    panel._backend.as_ref().unwrap().assistant.set_engine("claude", true, 1).unwrap();
+    panel.run_command("effort");
+    (dir, db, panel)
+}
+
+#[test]
+fn effort_alone_says_the_model_its_current_effort_the_default_and_the_levels_and_writes_nothing() {
+    let (_dir, db, mut panel) = claude_panel();
+    let before = efforts_stored(&db);
+    assert_eq!(
+        panel.note(),
+        Some("Esfuerzo de claude · Claude Sonnet 5.5: low, medium, high (predeterminado) (actual), xhigh, max · uso: /effort <nivel> (o /effort default)")
+    );
+    panel.run_command("effort xhigh");
+    panel.run_command("effort");
+    assert_eq!(
+        panel.note(),
+        Some("Esfuerzo de claude · Claude Sonnet 5.5: low, medium, high (predeterminado), xhigh (actual), max · uso: /effort <nivel> (o /effort default)")
+    );
+    let after = efforts_stored(&db);
+    panel.run_command("effort");
+    assert_eq!(efforts_stored(&db), after, "asking writes nothing");
+    assert_eq!(before.2 + 1, after.2, "only the set before it was audited");
+}
+
+#[test]
+fn effort_with_a_level_saves_it_audited_says_when_it_applies_and_the_header_follows() {
+    let (_dir, db, mut panel) = claude_panel();
+    let before = efforts_stored(&db);
+    panel.run_command("effort XHigh");
+    assert_eq!(panel.note(), Some("Esfuerzo de claude: xhigh (desde el próximo turno)"));
+    let (models, efforts, audits) = efforts_stored(&db);
+    assert_eq!(efforts.get("claude").map(String::as_str), Some("xhigh"), "the table's spelling");
+    assert_eq!((models, audits), (before.0, before.2 + 1), "one audit row, no model change");
+    assert_eq!(panel.engine_label().as_deref(), Some("claude · claude-sonnet-5-5 · xhigh"));
+}
+
+#[test]
+fn effort_on_agy_switches_the_model_id_and_the_answer_names_it() {
+    let (_dir, db, mut panel) = real_panel();
+    panel.run_command("provider agy");
+    panel.run_command("model gemini-4-hydrogen-medium");
+    panel.run_command("effort high");
+    assert_eq!(panel.note(), Some("Esfuerzo de agy: high · modelo: gemini-4-hydrogen-high (desde el próximo turno)"));
+    let (models, efforts, _) = efforts_stored(&db);
+    assert_eq!(models.get("agy").map(String::as_str), Some("gemini-4-hydrogen-high"));
+    assert!(efforts.is_empty(), "AGY keeps no separate effort");
+    assert_eq!(panel.engine_label().as_deref(), Some("agy · gemini-4-hydrogen-high"), "the id already says it: nothing extra");
+    panel.run_command("effort");
+    assert_eq!(
+        panel.note(),
+        Some("Esfuerzo de agy · Gemini 4 Hydrogen (High): low, medium, high (actual), xhigh · uso: /effort <nivel> (o /effort default)")
+    );
+}
+
+#[test]
+fn effort_under_auto_acts_on_the_engine_that_answers_and_says_so() {
+    let (_dir, db, mut panel) = real_panel();
+    panel.run_command("provider auto");
+    panel.run_command("model gemini-4-hydrogen-low");
+    panel.run_command("effort medium");
+    let note = panel.note().unwrap().to_owned();
+    assert!(note.contains("auto") && note.contains("agy") && note.contains("gemini-4-hydrogen-medium"), "{note}");
+    assert_eq!(efforts_stored(&db).0.get("agy").map(String::as_str), Some("gemini-4-hydrogen-medium"));
+}
+
+#[test]
+fn effort_default_forgets_the_saved_level_and_agy_refuses_it_changing_nothing() {
+    let (_dir, db, mut panel) = claude_panel();
+    panel.run_command("effort max");
+    assert_eq!(efforts_stored(&db).1.get("claude").map(String::as_str), Some("max"));
+    let audits = efforts_stored(&db).2;
+    panel.run_command("effort default");
+    assert_eq!(panel.note(), Some("Esfuerzo de claude: high (predeterminado, desde el próximo turno)"));
+    assert!(efforts_stored(&db).1.is_empty());
+    assert_eq!(efforts_stored(&db).2, audits + 1);
+    assert_eq!(panel.engine_label().as_deref(), Some("claude · claude-sonnet-5-5 · high"));
+
+    panel.run_command("provider agy");
+    panel.run_command("model gemini-4-hydrogen-high");
+    let before = efforts_stored(&db);
+    panel.run_command("effort default");
+    assert_eq!(panel.note(), Some("Antigravity lleva el esfuerzo en el modelo: elige otro nivel con /effort"));
+    assert_eq!(efforts_stored(&db), before);
+}
+
+#[test]
+fn an_unknown_or_unsupported_level_lists_the_valid_ones_and_changes_nothing() {
+    let (_dir, db, mut panel) = claude_panel();
+    let before = efforts_stored(&db);
+    for typed in ["effort ultra", "effort --evil", "effort high extra", "effort 9"] {
+        panel.run_command(typed);
+        assert_eq!(
+            panel.note(),
+            Some("Esfuerzo desconocido para Claude Sonnet 5.5; válidos: low, medium, high, xhigh, max, default. Uso: /effort <nivel> (o /effort default)"),
+            "{typed}"
+        );
+        assert_eq!(efforts_stored(&db), before, "{typed}");
+    }
+    panel.run_command("model claude-opus-4-6");
+    let before = efforts_stored(&db);
+    panel.run_command("effort xhigh");
+    let note = panel.note().unwrap();
+    assert!(note.contains("válidos: low, medium, high, max, default") && !note.contains("aplicado"), "{note}");
+    assert_eq!(efforts_stored(&db), before, "Opus 4.6 has no xhigh");
+}
+
+#[test]
+fn a_model_without_efforts_says_so_and_refuses_any_level() {
+    let (_dir, db, mut panel) = real_panel();
+    panel.run_command("provider agy");
+    panel.run_command("model gemini-pro-orchestrator-g1-pro");
+    let before = efforts_stored(&db);
+    panel.run_command("effort");
+    assert_eq!(panel.note(), Some("Esfuerzo de agy · Orchestrator (Argon): este modelo no tiene niveles de esfuerzo."));
+    panel.run_command("effort high");
+    assert_eq!(panel.note(), Some("Esfuerzo de agy · Orchestrator (Argon): este modelo no tiene niveles de esfuerzo; no se cambió nada."));
+    assert_eq!(efforts_stored(&db), before);
+    assert_eq!(panel.engine_label().as_deref(), Some("agy · gemini-pro-orchestrator-g1-pro"), "no effort in the header");
+    assert!(panel.effort_choices().is_empty());
+}
+
+#[test]
+fn the_effort_hint_choices_are_the_levels_of_the_active_model_plus_default() {
+    let (_dir, _db, mut panel) = claude_panel();
+    assert_eq!(panel.effort_choices(), ["low", "medium", "high", "xhigh", "max", "default"]);
+    panel.run_command("model claude-opus-4-6");
+    assert_eq!(panel.effort_choices(), ["low", "medium", "high", "max", "default"]);
+    let (_, _, bare) = fixture(vec![], false);
+    assert!(bare.effort_choices().is_empty());
+}
+
+#[test]
+fn the_header_shows_the_effort_that_applies_and_deepseeks_default_is_none() {
+    let (_dir, _db, mut panel) = real_panel();
+    panel.run_command("provider deepseek");
+    assert_eq!(panel.engine_label().as_deref(), Some("deepseek · deepseek-flash · none"));
+    panel.run_command("effort high");
+    assert_eq!(panel.engine_label().as_deref(), Some("deepseek · deepseek-flash · high"));
+}
+
+#[test]
+fn effort_without_a_chat_changes_nothing_and_says_what_model_says() {
+    let (_, _, mut panel) = fixture(vec![], false);
+    for line in ["effort", "effort high", "effort default"] {
+        panel.run_command(line);
+        assert_eq!(panel.note(), Some("Sin chat no hay modelo que cambiar."), "{line}");
+    }
+}
+
+// ---------- the effort picker the panel builds for a bare `/effort` (T6, S6) ----------
+
+#[test]
+fn the_panel_builds_the_effort_picker_from_the_active_model_and_writes_nothing() {
+    let (_dir, db, mut panel) = claude_panel();
+    let before = efforts_stored(&db);
+    let mut picker = panel.effort_picker().expect("claude Sonnet has levels");
+    assert_eq!(picker.len(), 6, "five levels and default");
+    assert_eq!(picker.cursor_effort(), Some("high"), "the table default is the current effort");
+    panel.run_command("effort max");
+    picker = panel.effort_picker().unwrap();
+    assert_eq!(picker.cursor_effort(), Some("max"), "the saved effort");
+    let after = efforts_stored(&db);
+    let _ = panel.effort_picker();
+    assert_eq!(efforts_stored(&db), after, "building it writes nothing");
+    assert_ne!(after, before, "only the typed form wrote");
+}
+
+#[test]
+fn the_panel_builds_no_effort_picker_without_levels_or_without_a_chat() {
+    let (_dir, _db, mut panel) = real_panel();
+    panel.run_command("provider agy");
+    panel.run_command("model gemini-pro-orchestrator-g1-pro");
+    assert!(panel.effort_picker().is_none(), "a model without efforts");
+    let (_, _, bare) = fixture(vec![], false);
+    assert!(bare.effort_picker().is_none(), "no chat");
+}
+
+#[test]
+fn the_panel_applies_a_picked_level_through_the_text_form() {
+    let (_dir, db, mut panel) = claude_panel();
+    panel.apply_effort("xhigh");
+    assert_eq!(panel.note(), Some("Esfuerzo de claude: xhigh (desde el próximo turno)"));
+    assert_eq!(efforts_stored(&db).1.get("claude").map(String::as_str), Some("xhigh"));
+    panel.apply_effort("default");
+    assert_eq!(panel.note(), Some("Esfuerzo de claude: high (predeterminado, desde el próximo turno)"));
+    assert!(efforts_stored(&db).1.is_empty());
+}
+
+/// Synthetic readings only: this fixture claims no access to real project files or memory.
+fn context_conversation() -> Panel {
+    let (_, tx, mut panel) = fixture(vec![turn("user", "Contrasta la memoria con el contexto disponible y explica los límites.")], false);
+    for event in [
+        AetherEvent::Say { text: "Voy a contrastar la memoria con las lecturas de esta sesión.".into(), is_final: false },
+        AetherEvent::Tool { tool: "memory_search".into(), ok: true, summary: "fixture".into() },
+        AetherEvent::Tool { tool: "memory_observation".into(), ok: true, summary: "fixture".into() },
+        AetherEvent::Tool { tool: "session_list".into(), ok: true, summary: "fixture".into() },
+        AetherEvent::Say { text: "## Resultado\nLa memoria aporta decisiones anteriores; el radar muestra actividad reciente. Son evidencias complementarias, no equivalentes: una lectura de actividad no demuestra por sí sola que alguien haya inspeccionado el contenido actual del proyecto.\n\n## Evidencia y límites\n- Engram: recuperé la observación completa, no solo el resultado abreviado de una búsqueda.\n- Radar: consulté sesiones y estados registrados para contrastar el trabajo anunciado.\n- Proyecto: no leí archivos en este turno. No puedo afirmar que el código coincida con lo recordado.\n\n## Siguiente paso\nContrastar los archivos relevantes antes de recomendar cambios concretos.\n\n### Fuentes consultadas (este turno)\n- Engram · memory_search, memory_observation · observation_481\n- Aether · session_list · session_demo".into(), is_final: true },
+    ] { tx.send(event).unwrap(); }
+    panel.poll();
+    panel
+}
+
+#[test]
+fn grounded_synthesis_fixture_survives_full_and_narrow_terminal_layouts() {
+    for (w, h) in [(120, 52), (60, 64)] {
+        let panel = context_conversation();
+        let terminal = context_drawn(w, h, &panel);
+        let text: String = terminal.backend().buffer().content.iter().map(|c| c.symbol()).collect();
+        for expected in ["Respuesta", "Resultado", "Fuentes consultadas", "observation_481", "memory_search", "memory_observation", "session_list"] {
+            assert!(text.contains(expected), "{w}x{h} missing {expected}: {text}");
+        }
+        let first = context_drawn(w, h, &panel);
+        let second = context_drawn(w, h, &panel);
+        assert_eq!(first.backend().buffer(), second.backend().buffer(), "stable redraw");
+    }
+}
+
+#[test]
+#[ignore = "design preview: AETHER_TUI_PREVIEW selects the HTML output file"]
+fn write_grounded_chat_preview() {
+    let Some(path) = std::env::var_os("AETHER_TUI_PREVIEW") else { return };
+    let mut page = String::from("<!doctype html><meta charset=\"utf-8\"><title>Aether grounded chat</title><style>body{background:#0c0e20;color:#ddd;font:14px system-ui;padding:24px}pre{font:15px/1.3 Consolas,monospace}pre span{display:inline-block;height:1.3em;vertical-align:top}h2{font-weight:500}</style>");
+    for (w, h) in [(120, 52), (60, 64)] {
+        let panel = context_conversation();
+        let terminal = context_drawn(w, h, &panel);
+        page.push_str(&format!("<h2>{w} × {h} · contexto contrastado (datos de ejemplo)</h2>"));
+        page.push_str(&crate::tui::preview::html(terminal.backend().buffer()));
+    }
+    std::fs::write(path, page).unwrap();
+}
+
+
+fn context_drawn(w: u16, h: u16, panel: &Panel) -> Terminal<TestBackend> {
+    let mut terminal = Terminal::new(TestBackend::new(w, h)).unwrap();
+    terminal.draw(|frame| {
+        let area = frame.area();
+        let block = crate::tui::theme::block(crate::tui::AETHER_TITLE);
+        let inner = block.inner(area);
+        frame.render_widget(block, area);
+        crate::tui::chat::render(frame, inner, panel);
+    }).unwrap();
+    terminal
 }

@@ -91,3 +91,25 @@ fn the_reading_gets_the_current_time_for_the_services_cache() {
     let now = seen.lock().unwrap()[0];
     assert!(now >= before && now <= crate::collector::now_ms(), "{now}");
 }
+
+#[test]
+fn a_refresh_reads_again_at_once_with_the_cache_bypassed_and_dropping_still_ends_the_reader() {
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let log = seen.clone();
+    let balance = Balance::start_forced(Duration::from_secs(3600), move |_, force| {
+        log.lock().unwrap().push(force);
+        Report::NoKey
+    });
+    until("the first reading", || seen.lock().unwrap().len() == 1);
+    assert_eq!(*seen.lock().unwrap(), vec![false], "the poll never forces");
+    balance.refresh();
+    until("the extra reading", || seen.lock().unwrap().len() == 2);
+    assert_eq!(*seen.lock().unwrap(), vec![false, true], "the refresh forces, long before the interval");
+    drop(balance);
+    std::thread::sleep(Duration::from_millis(60));
+    balance_still(&seen, 2);
+}
+
+fn balance_still(seen: &Arc<Mutex<Vec<bool>>>, n: usize) {
+    assert_eq!(seen.lock().unwrap().len(), n, "no reading after the drop");
+}

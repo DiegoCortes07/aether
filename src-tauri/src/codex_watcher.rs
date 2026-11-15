@@ -27,12 +27,19 @@ fn no_links(path: &Path) -> bool {
     })
 }
 
+// A subagent names its direct parent thread. A fork (`forked_from_id`) and the root `session_id` never count.
+fn spawn_parent(payload: &Value) -> Option<String> {
+    let text = |v: Option<&Value>| v.and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_owned);
+    text(payload.pointer("/source/subagent/thread_spawn/parent_thread_id")).or_else(|| text(payload.get("parent_thread_id")))
+}
+
 #[derive(Default)]
 struct Session {
     id: Option<String>,
     project: Option<String>,
     model: Option<String>,
     effort: Option<String>,
+    parent: Option<String>,
     announced: bool,
     tools: HashMap<String, String>,
 }
@@ -42,6 +49,7 @@ impl Session {
         event.project = self.project.clone();
         event.model = self.model.clone();
         event.effort = self.effort.clone();
+        event.parent_session_id = self.parent.clone();
         event.text = text;
         Some(event)
     }
@@ -57,6 +65,7 @@ impl Session {
                 if let Some(id) = field("id") {
                     self.id = Some(id);
                     self.project = field("cwd");
+                    self.parent = spawn_parent(payload);
                     if live { self.announce(ts, &mut events); }
                 }
             }

@@ -428,8 +428,10 @@ fn a_slash_that_is_not_the_first_character_stays_a_message() {
 
 #[test]
 fn a_bare_slash_line_sends_nothing() {
+    // T1: with the list open Enter completes the first suggestion (nothing is sent); Esc hides the list and Enter then sends nothing.
     let mut s = typing();
     type_str(&mut s, "/");
+    assert_eq!(s.handle(key(K::Esc)), Action::Redraw);
     assert_eq!(s.handle(key(K::Enter)), Action::None);
     assert!(s.input.is_empty());
 }
@@ -535,4 +537,606 @@ fn a_modal_swallows_the_scroll_keys_and_a_held_page_key_repeats() {
     s.handle(kev(K::Esc, M::NONE));
     assert_eq!(s.handle(ev(K::PageUp, M::NONE, Kind::Repeat)), Action::ChatScroll(Scroll::PageUp));
     assert_eq!(s.handle(ev(K::PageUp, M::NONE, Kind::Release)), Action::None);
+}
+
+// ---- T10b: secret entry (`/key deepseek`) -----------------------------------------------------
+
+use crate::tui::secret::tests::MARKER;
+
+fn enter_key(s: &mut State, line: &str) -> Action {
+    type_str(s, line);
+    s.handle(key(K::Enter))
+}
+
+#[test]
+fn key_deepseek_starts_secret_entry_and_is_never_a_command() {
+    for line in ["/key deepseek", "/KEY  DeepSeek ", "/key deepseek"] {
+        let mut s = typing();
+        assert_eq!(enter_key(&mut s, line), Action::SecretStart, "{line:?}");
+        assert!(s.secret.is_some() && s.input.is_empty() && !s.command_mode);
+    }
+    let mut s = commanding();
+    assert_eq!(enter_key(&mut s, "key deepseek"), Action::SecretStart, ":key deepseek is the alias");
+    assert!(s.secret.is_some());
+}
+
+#[test]
+fn typed_characters_and_paste_go_to_the_secret_buffer_only() {
+    let mut s = typing();
+    enter_key(&mut s, "/key deepseek");
+    let half = &MARKER[..10];
+    for c in half.chars() {
+        assert_eq!(s.handle(ch(c)), Action::Redraw);
+    }
+    assert_eq!(s.paste(&format!("{}\n", &MARKER[10..])), Action::Redraw);
+    assert!(s.input.is_empty(), "nothing reaches the plain input");
+    assert_eq!(s.secret.as_ref().unwrap().expose(), MARKER);
+    assert!(!format!("{s:?}").contains("sk-"), "Debug of the state is redacted: {s:?}");
+    // `/`, `q` and `i` are text here, never shortcuts or commands.
+    assert_eq!(s.handle(ch('/')), Action::Redraw);
+    assert_eq!(s.handle(ch('q')), Action::Redraw);
+    s.handle(key(K::Backspace));
+    s.handle(key(K::Backspace));
+    assert_eq!(s.secret.as_ref().unwrap().expose(), MARKER);
+}
+
+#[test]
+fn enter_submits_without_an_action_carrying_the_secret_and_leaves_the_mode() {
+    let mut s = typing();
+    enter_key(&mut s, "/key deepseek");
+    type_str(&mut s, MARKER);
+    let action = s.handle(key(K::Enter));
+    assert_eq!(action, Action::SecretSubmit);
+    assert!(!format!("{action:?}").contains("sk-"));
+    let secret = s.take_secret().expect("the buffer is handed over once");
+    assert_eq!(secret.expose(), MARKER);
+    assert!(s.secret.is_none() && s.take_secret().is_none(), "the mode ended");
+    assert_eq!(s.handle(ch('a')), Action::Redraw);
+    assert_eq!(s.input, "a", "typing is plain again");
+}
+
+#[test]
+fn escape_cancels_and_wipes_the_secret() {
+    let mut s = typing();
+    enter_key(&mut s, "/key deepseek");
+    type_str(&mut s, MARKER);
+    assert_eq!(s.handle(key(K::Esc)), Action::LeaveInput);
+    assert!(s.secret.is_none() && s.input.is_empty());
+    assert_eq!(s.focus, Focus::Navigation);
+    assert!(!format!("{s:?}").contains("sk-"));
+}
+
+#[test]
+fn other_key_names_are_refused_before_any_text_is_kept() {
+    for line in ["/key openai", "/key", "/key deepseek extra", "/key sk-abc12345"] {
+        let mut s = typing();
+        assert_eq!(enter_key(&mut s, line), Action::KeyRefused, "{line:?}");
+        assert!(s.secret.is_none() && s.input.is_empty());
+    }
+}
+
+#[test]
+fn commands_keep_their_previous_behaviour() {
+    let mut s = typing();
+    assert_eq!(enter_key(&mut s, "/model fast"), Action::Command("model fast".into()));
+    assert_eq!(enter_key(&mut s, "/provider"), Action::Command("provider".into()));
+    assert_eq!(enter_key(&mut s, "/keyboard x"), Action::Command("keyboard x".into()), "only the word `key` is special");
+    assert!(s.secret.is_none());
+}
+
+#[test]
+fn a_doubled_slash_is_a_command_named_slash_key_and_never_the_secret_entry() {
+    // Pinned as it behaves: only the first `/` is the prefix, so `//key …` is the unknown command `/key …`.
+    let mut s = typing();
+    assert_eq!(enter_key(&mut s, "//key sk-abc12345"), Action::Command("/key sk-abc12345".into()));
+    assert!(s.secret.is_none() && s.input.is_empty());
+}
+
+// ---- T21b (S28): the command preview ------------------------------------------------------------------------------
+
+use crate::tui::commands::{Preview, COMMANDS};
+
+fn listed(s: &State) -> Vec<&'static str> {
+    match s.preview() {
+        Some(Preview::List { items, .. }) => items.iter().map(|c| c.name).collect(),
+        _ => Vec::new(),
+    }
+}
+fn chosen(s: &State) -> Option<usize> {
+    match s.preview() {
+        Some(Preview::List { cursor, .. }) => Some(cursor),
+        _ => None,
+    }
+}
+fn all_names() -> Vec<&'static str> {
+    COMMANDS.iter().map(|c| c.name).collect()
+}
+fn slashing(line: &str) -> State {
+    let mut s = typing();
+    type_str(&mut s, line);
+    s
+}
+
+#[test]
+fn a_bare_slash_lists_every_command_in_a_plain_line_in_command_mode_and_with_the_colon_alias() {
+    assert_eq!(listed(&slashing("/")), all_names());
+    for prefix in ['/', ':'] {
+        let mut s = State::default();
+        s.handle(ch(prefix));
+        assert_eq!(listed(&s), all_names(), "command mode opened with {prefix:?}");
+    }
+    let mut s = commanding();
+    type_str(&mut s, "/");
+    assert_eq!(listed(&s), all_names(), "a slash typed inside command mode is the prefix, as on Enter");
+}
+
+#[test]
+fn the_list_filters_by_the_prefix_of_the_first_word_ignoring_case() {
+    assert_eq!(listed(&slashing("/pr")), ["provider"]);
+    assert_eq!(listed(&slashing("/PR")), ["provider"]);
+    assert_eq!(listed(&slashing("/m")), ["model"]);
+    let mut s = commanding();
+    type_str(&mut s, "pr");
+    assert_eq!(listed(&s), ["provider"]);
+}
+
+#[test]
+fn no_match_and_no_slash_mean_no_popup() {
+    for line in ["/zzz", "hola", "a /pr", " /pr", ":pr", ""] {
+        assert!(slashing(line).preview().is_none(), "{line:?}");
+    }
+    assert!(State::default().preview().is_none(), "navigation focus has no popup");
+}
+
+#[test]
+fn a_complete_word_shows_its_usage_as_one_row_or_nothing_for_a_word_that_is_no_command() {
+    for (line, usage) in [("/provider ", "/provider <deepseek|auto|agy|claude|openai>"), ("/PROVIDER au", "/provider <deepseek|auto|agy|claude|openai>"), ("/key deepseek", "/key deepseek"), ("/login ", "/login openai"), ("/model ", "/model <nombre>"), ("/model x", "/model <nombre>")] {
+        match slashing(line).preview() {
+            Some(Preview::Usage(c)) => assert_eq!(c.usage, usage, "{line:?}"),
+            other => panic!("{line:?}: {other:?}"),
+        }
+    }
+    for line in ["/zzz ", "/provide "] {
+        assert!(slashing(line).preview().is_none(), "{line:?}");
+    }
+}
+
+#[test]
+fn up_and_down_choose_a_suggestion_and_clamp_at_both_ends_without_touching_the_input() {
+    let mut s = slashing("/");
+    assert_eq!(chosen(&s), Some(0));
+    assert_eq!(s.handle(key(K::Up)), Action::None, "clamped at the first");
+    assert_eq!(s.handle(key(K::Down)), Action::Redraw);
+    assert_eq!(chosen(&s), Some(1));
+    for _ in 0..10 {
+        s.handle(key(K::Down));
+    }
+    assert_eq!(chosen(&s), Some(COMMANDS.len() - 1), "clamped at the last");
+    assert_eq!(s.handle(key(K::Down)), Action::None);
+    assert_eq!(s.handle(key(K::Up)), Action::Redraw);
+    assert_eq!(chosen(&s), Some(COMMANDS.len() - 2));
+    assert_eq!((s.input.as_str(), s.focus), ("/", Focus::Input));
+}
+
+#[test]
+fn up_and_down_do_nothing_without_a_popup() {
+    let mut s = slashing("hola");
+    assert_eq!(s.handle(key(K::Down)), Action::None);
+    assert_eq!(s.handle(key(K::Up)), Action::None);
+    let mut s = slashing("/model x");
+    assert_eq!(s.handle(key(K::Down)), Action::None);
+    assert_eq!(s.input, "/model x");
+}
+
+#[test]
+fn the_choice_goes_back_to_the_first_suggestion_when_the_line_is_edited() {
+    let mut s = slashing("/");
+    s.handle(key(K::Down));
+    s.handle(key(K::Down));
+    s.handle(ch('p'));
+    assert_eq!(chosen(&s), Some(0));
+    assert_eq!(s.input, "/p");
+}
+
+#[test]
+fn tab_completes_the_chosen_command_with_a_space_only_when_it_takes_arguments() {
+    let mut s = slashing("/");
+    s.handle(key(K::Down));
+    assert_eq!(s.handle(key(K::Tab)), Action::Redraw);
+    assert_eq!((s.input.as_str(), s.cursor), ("/key ", 5));
+    assert!(matches!(s.preview(), Some(Preview::Usage(c)) if c.name == "key"), "the usage takes over");
+    let mut s = slashing("/mo");
+    s.handle(key(K::Tab));
+    assert_eq!((s.input.as_str(), s.cursor), ("/model ", 7), "T3: /model takes a name, so Tab leaves the space");
+    assert!(matches!(s.preview(), Some(Preview::Usage(c)) if c.name == "model"), "the usage takes over");
+    s.set_model_names(vec!["deepseek-flash", "deepseek-v4-pro"]);
+    assert!(matches!(s.preview(), Some(Preview::Models(c, ref names)) if c.name == "model" && names.len() == 2), "with the active provider's models known, the hint lists them");
+    // Command mode keeps what it had: no slash was typed, none is added.
+    let mut s = commanding();
+    type_str(&mut s, "pr");
+    s.handle(key(K::Tab));
+    assert_eq!((s.input.as_str(), s.command_mode), ("provider ", true));
+    let mut s = commanding();
+    type_str(&mut s, "/pr");
+    s.handle(key(K::Tab));
+    assert_eq!(s.input, "/provider ");
+}
+
+#[test]
+fn tab_completes_the_one_that_is_chosen_not_the_first() {
+    let mut s = slashing("/");
+    for _ in 0..COMMANDS.len() {
+        s.handle(key(K::Down));
+    }
+    s.handle(key(K::Tab));
+    assert_eq!(s.input, "/effort ", "T4: the last command of the table");
+}
+
+#[test]
+fn tab_without_a_list_does_nothing_in_input_focus() {
+    let mut s = slashing("/provider ");
+    assert_eq!(s.handle(key(K::Tab)), Action::None);
+    assert_eq!(s.input, "/provider ");
+}
+
+#[test]
+fn esc_hides_the_popup_for_this_line_keeps_the_input_and_a_second_esc_leaves_as_before() {
+    let mut s = slashing("/pro");
+    assert_eq!(s.handle(key(K::Esc)), Action::Redraw);
+    assert_eq!((s.input.as_str(), s.focus), ("/pro", Focus::Input));
+    assert!(s.preview().is_none());
+    s.handle(ch('v'));
+    assert!(s.preview().is_none(), "still hidden while this line is edited");
+    assert_eq!(s.handle(key(K::Esc)), Action::LeaveInput);
+    assert_eq!((s.focus, s.input.as_str()), (Focus::Navigation, "/prov"), "a plain draft is kept");
+    // The next line shows it again.
+    s.handle(ch('i'));
+    assert!(s.preview().is_some(), "the draft is a command line again");
+    s.handle(key(K::Enter)); // T1: completes `/prov` to `/provider `
+    s.handle(key(K::Enter)); // runs it and empties the line
+    type_str(&mut s, "/");
+    assert_eq!(listed(&s), all_names());
+}
+
+#[test]
+fn esc_in_command_mode_hides_the_popup_first_and_then_drops_the_command() {
+    let mut s = commanding();
+    type_str(&mut s, "pr");
+    assert_eq!(s.handle(key(K::Esc)), Action::Redraw);
+    assert!(s.command_mode && s.preview().is_none());
+    assert_eq!(s.input, "pr");
+    assert_eq!(s.handle(key(K::Esc)), Action::LeaveInput);
+    assert!(!s.command_mode);
+}
+
+#[test]
+fn enter_runs_a_complete_word_and_completes_a_partial_one_never_running_a_suggestion() {
+    let mut s = slashing("/pro");
+    s.handle(key(K::Down)); // the choice is `key`, the line is still `/pro`
+    assert_eq!(s.handle(key(K::Enter)), Action::Redraw, "T1: `pro` is not a command, Enter completes the chosen one");
+    assert_eq!(s.input, "/provider ", "the chosen one is `provider`, the only match of `pro`");
+    let mut s = commanding();
+    type_str(&mut s, "pro");
+    assert_eq!(s.handle(key(K::Enter)), Action::Redraw);
+    assert_eq!(s.input, "provider ");
+    let mut s = slashing("/provider");
+    assert_eq!(s.handle(key(K::Enter)), Action::Command("provider".into()));
+}
+
+#[test]
+fn the_shortcut_letters_stay_text_while_the_popup_is_open() {
+    let mut s = slashing("/");
+    for c in ['j', 'k', 'i', 'q', 'm', ':', ' '] {
+        assert_eq!(s.handle(ch(c)), Action::Redraw, "{c:?}");
+    }
+    assert_eq!(s.input, "/jkiqm: ");
+    let mut s = commanding();
+    for c in ['q', 'i', 'j'] {
+        assert_eq!(s.handle(ch(c)), Action::Redraw, "{c:?}");
+    }
+    assert_eq!((s.input.as_str(), s.focus), ("qij", Focus::Input));
+    let mut s = slashing("/pr");
+    assert_eq!(s.handle(ch('q')), Action::Redraw);
+    assert_eq!(s.input, "/prq");
+}
+
+#[test]
+fn a_paste_opens_the_popup_like_typing() {
+    let mut s = typing();
+    s.paste("/pr");
+    assert_eq!(listed(&s), ["provider"]);
+}
+
+#[test]
+fn the_popup_is_hidden_during_secret_entry_and_while_the_modal_is_open() {
+    let mut s = typing();
+    assert_eq!(enter_key(&mut s, "/key deepseek"), Action::SecretStart);
+    assert!(s.preview().is_none());
+    type_str(&mut s, "/");
+    assert!(s.preview().is_none(), "a typed slash is part of the secret, not a command");
+    let mut s = slashing("/pr");
+    s.modal = Some(Modal::Provider);
+    assert!(s.preview().is_none());
+    s.close_modal();
+    assert_eq!(listed(&s), ["provider"], "back after the modal");
+}
+
+#[test]
+fn leaving_the_input_hides_the_popup() {
+    let mut s = slashing("/pr");
+    s.handle(key(K::Esc));
+    s.handle(key(K::Esc));
+    assert_eq!(s.focus, Focus::Navigation);
+    assert!(s.preview().is_none());
+}
+
+#[test]
+fn a_click_fills_the_input_like_tab_and_refuses_an_index_that_is_not_listed() {
+    let mut s = slashing("/");
+    assert!(s.complete(1));
+    assert_eq!((s.input.as_str(), s.cursor), ("/key ", 5));
+    let mut s = slashing("/");
+    assert!(!s.complete(COMMANDS.len()));
+    assert_eq!(s.input, "/");
+    let mut s = slashing("/provider ");
+    assert!(!s.complete(0), "a usage hint is not a suggestion");
+    assert_eq!(s.input, "/provider ");
+}
+
+#[test]
+fn a_completed_line_still_runs_as_the_command_it_names() {
+    let mut s = slashing("/pr");
+    s.handle(key(K::Tab));
+    assert_eq!(s.handle(key(K::Enter)), Action::Command("provider ".into()));
+}
+
+
+// ---------- T1 (S6, S7): Enter on a half-typed command completes the chosen suggestion; the flow never sticks ----------
+
+fn press_all(s: &mut State, keys: &[K]) -> Action {
+    keys.iter().map(|k| s.handle(key(*k))).last().unwrap_or(Action::None)
+}
+
+#[test]
+fn slash_down_tab_completes_key_with_a_space_and_shows_its_usage() {
+    let mut s = slashing("/");
+    assert_eq!(press_all(&mut s, &[K::Down, K::Tab]), Action::Redraw);
+    assert_eq!((s.input.as_str(), s.cursor), ("/key ", 5));
+    assert!(matches!(s.preview(), Some(Preview::Usage(c)) if c.name == "key"));
+    type_str(&mut s, "deepseek");
+    assert_eq!(s.handle(key(K::Enter)), Action::SecretStart, "the completed line still starts the secret entry");
+    assert!(s.secret.is_some() && s.input.is_empty());
+}
+
+#[test]
+fn enter_on_a_half_typed_word_completes_the_chosen_suggestion_like_tab() {
+    let mut s = slashing("/pr");
+    assert_eq!(s.handle(key(K::Enter)), Action::Redraw);
+    assert_eq!((s.input.as_str(), s.cursor), ("/provider ", 10), "nothing was run, the line is completed");
+    assert!(matches!(s.preview(), Some(Preview::Usage(c)) if c.name == "provider"), "the hint row follows");
+    assert_eq!(s.handle(key(K::Enter)), Action::Command("provider ".into()), "the next Enter runs it");
+}
+
+#[test]
+fn a_bare_slash_then_arrows_then_enter_completes_the_chosen_one_and_does_not_swallow_the_line() {
+    let mut s = slashing("/");
+    assert_eq!(press_all(&mut s, &[K::Down, K::Down, K::Enter]), Action::Redraw);
+    assert_eq!(s.input, "/login ");
+    assert!(matches!(s.preview(), Some(Preview::Usage(c)) if c.name == "login"));
+    let mut s = slashing("/");
+    assert_eq!(s.handle(key(K::Enter)), Action::Redraw, "the first suggestion");
+    assert_eq!(s.input, "/provider ");
+}
+
+#[test]
+fn a_command_taking_a_name_is_completed_by_tab_or_enter_and_the_next_enter_runs_it_bare() {
+    for first in [K::Tab, K::Enter] {
+        let mut s = slashing("/mo");
+        assert_eq!(s.handle(key(first)), Action::Redraw, "{first:?}");
+        assert_eq!((s.input.as_str(), s.cursor), ("/model ", 7), "the trailing space waits for the name");
+        assert_eq!(s.handle(key(K::Enter)), Action::Command("model ".into()), "{first:?}");
+        assert!(s.input.is_empty());
+    }
+}
+
+#[test]
+fn enter_on_a_complete_word_runs_it_even_with_the_list_open() {
+    let mut s = slashing("/provider");
+    assert!(matches!(s.preview(), Some(Preview::List { .. })));
+    assert_eq!(s.handle(key(K::Enter)), Action::Command("provider".into()));
+    let mut s = slashing("/PROVIDER");
+    assert_eq!(s.handle(key(K::Enter)), Action::Command("PROVIDER".into()), "case is ignored");
+    let mut s = slashing("/key deepseek");
+    assert_eq!(s.handle(key(K::Enter)), Action::SecretStart);
+}
+
+#[test]
+fn enter_on_an_unknown_word_or_with_the_popup_hidden_runs_what_was_typed() {
+    let mut s = slashing("/zzz");
+    assert_eq!(s.handle(key(K::Enter)), Action::Command("zzz".into()), "no suggestion, nothing to complete");
+    let mut s = slashing("/pr");
+    s.handle(key(K::Esc));
+    assert_eq!(s.handle(key(K::Enter)), Action::Command("pr".into()), "Esc hid the list: Enter is a plain submit");
+}
+
+#[test]
+fn enter_completes_in_command_mode_and_keeps_the_mode_until_the_command_runs() {
+    let mut s = commanding();
+    type_str(&mut s, "pr");
+    assert_eq!(s.handle(key(K::Enter)), Action::Redraw);
+    assert_eq!((s.input.as_str(), s.command_mode), ("provider ", true));
+    assert_eq!(s.handle(key(K::Enter)), Action::Command("provider ".into()));
+    assert!(!s.command_mode);
+}
+
+#[test]
+fn the_flow_never_sticks_after_a_completion() {
+    // Tab, edit the word back, choose another one, complete again, with Up/Down/Tab/Enter all still answering.
+    let mut s = slashing("/");
+    press_all(&mut s, &[K::Tab]);
+    assert_eq!(s.input, "/provider ");
+    press_all(&mut s, &[K::Backspace; 10]);
+    assert_eq!((s.input.as_str(), chosen(&s)), ("", None));
+    type_str(&mut s, "/");
+    assert_eq!((listed(&s), chosen(&s)), (all_names(), Some(0)));
+    assert_eq!(press_all(&mut s, &[K::Down; 5]), Action::None, "clamped at the last one");
+    assert_eq!(chosen(&s), Some(4));
+    assert_eq!(s.handle(key(K::Up)), Action::Redraw);
+    assert_eq!(s.handle(key(K::Up)), Action::Redraw);
+    assert_eq!(press_all(&mut s, &[K::Tab]), Action::Redraw);
+    assert_eq!(s.handle(key(K::Tab)), Action::None, "a second Tab on a completed line (the hint row) is harmless");
+    assert_eq!(s.input, "/login ");
+    // The first Enter after a Tab on /model (it waits for a name) runs it bare; the line is then empty and free again.
+    let mut s = slashing("/mo");
+    press_all(&mut s, &[K::Tab, K::Tab, K::Tab]);
+    assert_eq!(s.input, "/model ", "repeated Tab stays put");
+    assert_eq!(s.handle(key(K::Enter)), Action::Command("model ".into()));
+    type_str(&mut s, "/");
+    assert_eq!(listed(&s), all_names(), "a fresh line gets a fresh list");
+}
+
+#[test]
+fn the_list_is_not_acted_on_by_enter_during_secret_entry_or_under_the_modal() {
+    let mut s = slashing("/key deepseek");
+    s.handle(key(K::Enter));
+    type_str(&mut s, "/pr");
+    assert_eq!(s.handle(key(K::Enter)), Action::SecretSubmit);
+    let mut s = with_modal();
+    assert_eq!(s.handle(key(K::Enter)), Action::ModalChoose);
+}
+
+// ---------- rule 9: the windows of the detail panel (detail windows, S4) ----------
+
+/// Navigation focus with a detail window on screen (the loop sets the flag from the board).
+fn with_window() -> State {
+    State { window: true, ..State::default() }
+}
+
+#[test]
+fn the_digits_open_the_detail_windows_in_navigation_focus() {
+    for (digit, pane) in [('1', Pane::Subagents), ('2', Pane::Activity), ('3', Pane::Files), ('4', Pane::Message), ('0', Pane::Session)] {
+        assert_eq!(State::default().handle(ch(digit)), Action::Window(Win::Open(pane)), "{digit}");
+        assert_eq!(with_window().handle(ch(digit)), Action::Window(Win::Open(pane)), "{digit} goes straight to another window when one is open");
+    }
+    assert_eq!(State::default().handle(ch('5')), Action::None, "there is no fifth window");
+    assert_eq!(State::default().handle(ev(K::Char('1'), M::CONTROL, Kind::Press)), Action::None, "a chord is not the key");
+    assert_eq!(State::default().handle(ev(K::Char('1'), M::NONE, Kind::Repeat)), Action::None, "holding a digit does not open twice");
+}
+
+#[test]
+fn with_a_window_open_esc_the_arrows_the_page_keys_and_enter_act_on_the_window() {
+    let rows = [
+        (key(K::Esc), Win::Back),
+        (key(K::Down), Win::Step(Dir::Down)),
+        (ch('j'), Win::Step(Dir::Down)),
+        (key(K::Up), Win::Step(Dir::Up)),
+        (ch('k'), Win::Step(Dir::Up)),
+        (key(K::PageDown), Win::Page(Dir::Down)),
+        (key(K::PageUp), Win::Page(Dir::Up)),
+        (key(K::Enter), Win::Enter),
+    ];
+    for (k, want) in rows {
+        assert_eq!(with_window().handle(k), Action::Window(want), "{k:?}");
+    }
+    // Holding an arrow or a page key repeats, like in the radar and the chat; holding Esc or Enter does not.
+    assert_eq!(with_window().handle(ev(K::Down, M::NONE, Kind::Repeat)), Action::Window(Win::Step(Dir::Down)));
+    assert_eq!(with_window().handle(ev(K::PageUp, M::NONE, Kind::Repeat)), Action::Window(Win::Page(Dir::Up)));
+    assert_eq!(with_window().handle(ev(K::Esc, M::NONE, Kind::Repeat)), Action::None);
+    assert_eq!(with_window().handle(ev(K::Enter, M::NONE, Kind::Repeat)), Action::None);
+    // Every other navigation key keeps its meaning with a window open.
+    let kept = [
+        (ch('q'), Action::Quit),
+        (ctrl_c(), Action::Quit),
+        (ch(' '), Action::ToggleGroup),
+        (key(K::Tab), Action::ToggleGroup),
+        (ch('i'), Action::FocusInput),
+        (ch('m'), Action::OpenProviderModal),
+        (ch('/'), Action::FocusInput),
+        (ch('x'), Action::None),
+        (key(K::Home), Action::ChatScroll(Scroll::Top)),
+        (key(K::End), Action::ChatScroll(Scroll::Bottom)),
+        (ev(K::Up, M::CONTROL, Kind::Press), Action::ChatScroll(Scroll::LineUp)),
+    ];
+    for (k, want) in kept {
+        assert_eq!(with_window().handle(k), want, "{k:?}");
+    }
+}
+
+#[test]
+fn with_no_window_open_the_same_keys_do_what_they_did() {
+    let rows = [
+        (key(K::Esc), Action::None),
+        (key(K::Down), Action::Move(Dir::Down)),
+        (ch('j'), Action::Move(Dir::Down)),
+        (key(K::Up), Action::Move(Dir::Up)),
+        (ch('k'), Action::Move(Dir::Up)),
+        (key(K::PageDown), Action::ChatScroll(Scroll::PageDown)),
+        (key(K::PageUp), Action::ChatScroll(Scroll::PageUp)),
+        (key(K::Enter), Action::Select),
+    ];
+    for (k, want) in rows {
+        assert_eq!(State::default().handle(k), want, "{k:?}");
+    }
+}
+
+#[test]
+fn input_focus_the_modal_the_command_preview_and_the_secret_entry_keep_every_key_with_a_window_open() {
+    // Input focus: digits and letters are text, the page keys scroll the chat, Enter submits, Esc leaves.
+    let mut s = typing();
+    s.window = true;
+    type_str(&mut s, "j1k0");
+    assert_eq!(s.input, "j1k0");
+    assert_eq!(s.handle(key(K::PageUp)), Action::ChatScroll(Scroll::PageUp));
+    assert_eq!(s.handle(key(K::Up)), Action::None, "the arrows do not reach the window from the input");
+    assert_eq!(s.handle(key(K::Enter)), Action::Submit("j1k0".into()));
+    assert_eq!(s.handle(key(K::Esc)), Action::LeaveInput);
+    // Command mode: a digit is part of the command.
+    let mut s = commanding();
+    s.window = true;
+    type_str(&mut s, "model 4");
+    assert_eq!(s.handle(key(K::Enter)), Action::Command("model 4".into()));
+    // The modal swallows the keys as before.
+    let mut s = with_modal();
+    s.window = true;
+    assert_eq!(s.handle(ch('1')), Action::None);
+    assert_eq!(s.handle(key(K::Down)), Action::ModalMove(Dir::Down));
+    assert_eq!(s.handle(key(K::Enter)), Action::ModalChoose);
+    assert_eq!(s.handle(key(K::Esc)), Action::ModalClose);
+    // The command preview takes Up/Down and Esc first.
+    let mut s = slashing("/");
+    s.window = true;
+    assert_eq!(s.handle(key(K::Down)), Action::Redraw);
+    assert_eq!(chosen(&s), Some(1));
+    assert_eq!(s.handle(key(K::Esc)), Action::Redraw, "Esc hides the popup");
+    assert_eq!(s.preview(), None);
+    // Secret entry: a digit is one more hidden character, Enter submits, Esc cancels the entry.
+    let mut s = slashing("/key deepseek");
+    assert_eq!(s.handle(key(K::Enter)), Action::SecretStart);
+    s.window = true;
+    assert_eq!(s.handle(ch('1')), Action::Redraw);
+    assert_eq!(s.secret.as_ref().map(|secret| secret.bullets().chars().count()), Some(1));
+    assert_eq!(s.handle(key(K::Enter)), Action::SecretSubmit);
+    assert_eq!(s.handle(key(K::Esc)), Action::LeaveInput);
+}
+
+// ---- T4 (S2): /effort in the key machine ------------------------------------------------------------------------
+
+#[test]
+fn tab_completes_effort_with_a_space_and_the_hint_lists_the_levels_once_they_are_known() {
+    let mut s = slashing("/ef");
+    assert_eq!(s.handle(key(K::Tab)), Action::Redraw);
+    assert_eq!((s.input.as_str(), s.cursor), ("/effort ", 8));
+    assert!(matches!(s.preview(), Some(Preview::Usage(c)) if c.name == "effort"), "the usage takes over");
+    assert!(s.wants_model_names(), "the loop must read the levels for this line");
+    s.set_effort_names(vec!["low", "high", "default"]);
+    assert!(matches!(s.preview(), Some(Preview::Models(c, ref names)) if c.name == "effort" && names == &["low", "high", "default"]), "the hint lists the levels");
+    let mut s = slashing("/model ");
+    s.set_effort_names(vec!["low"]);
+    assert!(matches!(s.preview(), Some(Preview::Usage(c)) if c.name == "model"), "/model is not given the levels");
+}
+
+#[test]
+fn enter_on_effort_runs_it_as_a_command() {
+    let mut s = slashing("/effort high");
+    assert_eq!(s.handle(key(K::Enter)), Action::Command("effort high".into()));
 }

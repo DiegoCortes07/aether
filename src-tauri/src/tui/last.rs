@@ -36,7 +36,7 @@ pub(super) struct Last {
     pub(super) text: Option<String>,
 }
 
-/// What the detail draws under the facts: the separator row, the body, and whether the body is a placeholder (dim).
+/// What the Mensaje window draws: the age of the message (its head), the body, and whether the body is a placeholder (dim).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Shown {
     pub(super) head: String,
@@ -71,7 +71,12 @@ pub(super) fn find(events: &[AgentEvent], session: &str) -> Option<Last> {
 /// Escape sequences dropped (CSI `ESC [ … final`, string sequences `ESC ] … BEL|ESC \` and the like, other `ESC` pairs), then
 /// every control character except `\n` dropped (a tab becomes a space), at most `MAX_CHARS` characters kept (the end).
 pub(super) fn sanitize(text: &str) -> String {
-    let mut out = String::with_capacity(text.len().min(MAX_CHARS * 4));
+    sanitize_bounded(text, MAX_CHARS)
+}
+
+/// Same terminal cleaning, with an explicit bound for validated memory-save approval entries only.
+pub(super) fn sanitize_bounded(text: &str, max_chars: usize) -> String {
+    let mut out = String::with_capacity(text.len().min(max_chars * 4));
     let mut chars = text.chars().peekable();
     while let Some(c) = chars.next() {
         match c {
@@ -103,25 +108,26 @@ pub(super) fn sanitize(text: &str) -> String {
         }
     }
     let total = out.chars().count();
-    let kept = if total > MAX_CHARS { out.chars().skip(total - MAX_CHARS).collect() } else { out };
+    let kept = if total > max_chars { out.chars().skip(total - max_chars).collect() } else { out };
     kept.trim().to_owned()
 }
 
-/// The separator and the body: `── último mensaje · hace N min ──` (the radar's age words; with a sub-agent's actor before
-/// the age), then the text, or a fixed sentence when there is no message or its text was not captured.
+/// The head and the body: `hace N min` (the radar's age words; with a sub-agent's actor before the age), then the text,
+/// or a fixed sentence when there is no message (no age either: the head is empty) or its text was not captured.
 pub(super) fn shown(last: Option<&Last>, now: u64) -> Shown {
     let Some(last) = last else {
-        return Shown { head: "── último mensaje ──".into(), body: NOTHING_YET.into(), placeholder: true };
+        return Shown { head: String::new(), body: NOTHING_YET.into(), placeholder: true };
     };
     let actor = last.actor.as_deref().map(|a| super::radar::clean(a, 40)).filter(|a| !a.is_empty()).map(|a| format!("{a} · ")).unwrap_or_default();
-    let head = format!("── último mensaje · {actor}hace {} ──", age_text(now.saturating_sub(last.ts)));
+    let head = format!("{actor}hace {}", age_text(now.saturating_sub(last.ts)));
     match &last.text {
         Some(text) => Shown { head, body: text.clone(), placeholder: false },
         None => Shown { head, body: NOT_CAPTURED.into(), placeholder: true },
     }
 }
 
-fn cells(c: char) -> usize {
+/// The display cells of one character.
+pub(super) fn cells(c: char) -> usize {
     Line::from(c.to_string()).width()
 }
 
@@ -176,26 +182,68 @@ pub(super) fn wrap(text: &str, width: usize) -> Vec<String> {
 /// Most files remembered for the detail panel; it shows the newest that fit and counts the rest.
 pub(super) const MAX_FILES: usize = 50;
 
+/// A file a session modified: its short name and, when the event carried them, the lines its newest edit added and removed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct Modified {
+    pub(super) name: String,
+    pub(super) added: Option<u32>,
+    pub(super) removed: Option<u32>,
+}
+
+/// The `+40/-12`, `+12` or `-3` an adapter appends to a path, as (added, removed); anything else is no delta.
+fn delta(text: Option<&str>) -> (Option<u32>, Option<u32>) {
+    let (mut added, mut removed) = (None, None);
+    for part in text.unwrap_or("").split('/') {
+        match (part.strip_prefix('+'), part.strip_prefix('-')) {
+            (Some(n), _) => added = n.parse().ok(),
+            (_, Some(n)) => removed = n.parse().ok(),
+            _ => return (None, None),
+        }
+    }
+    (added, removed)
+}
+
+/// One file from the `detail` of a file-writing tool (`path (+a/-b)`), cleaned for the terminal: the base name and the
+/// delta. Text that is not a path is kept as it is, cut short, with no delta: never a guessed name.
+pub(super) fn named(detail: &str) -> Modified {
+    let clean = sanitize(detail);
+    match crate::assistant::split_detail_path(&clean) {
+        Some((path, lines)) => {
+            let (added, removed) = delta(lines);
+            Modified { name: super::radar::clean(crate::assistant::base_name(path), 40), added, removed }
+        }
+        None => Modified { name: super::radar::clean(&clean, 40), added: None, removed: None },
+    }
+}
+
+/// `modified` as names alone.
+#[cfg(test)] // the panel draws `modified`; the tests of the name rules keep this form
+pub(super) fn files(events: &[AgentEvent], session: &str) -> Vec<String> {
+    modified(events, session).into_iter().map(|file| file.name).collect()
+}
+
 /// The files session `session` modified, newest first, each once, as short names (T20e, S27). Read from the events the
 /// board already holds (no file read, no request): an event of a file-writing tool (`assistant::classify_file_tool`:
 /// Edit, Write, MultiEdit, NotebookEdit, apply_patch and the like) whose `detail` is a path
 /// (`assistant::split_detail_path`), unless the event says the tool failed. Every event of the session counts, the
 /// ones of its Claude sub-agents too (they share its id and have no row of their own). A name is the file's base
 /// name; when two listed files share it, each gets its folder in front. Nothing is shown for a session whose adapter
-/// does not report paths (OpenCode) or while text capture is off, which strips `detail`: never a guessed name.
-pub(super) fn files(events: &[AgentEvent], session: &str) -> Vec<String> {
+/// does not report paths (OpenCode) or while text capture is off, which strips `detail`: never a guessed name. The
+/// `+/−` of a file is the one its newest event carried (an adapter repeats the path on the start and the end of one
+/// call, so deltas are never added up).
+pub(super) fn modified(events: &[AgentEvent], session: &str) -> Vec<Modified> {
     use crate::assistant::{base_name, classify_file_tool, split_detail_path};
     let mut seen = std::collections::HashSet::new();
-    let mut paths: Vec<String> = Vec::new();
+    let mut paths: Vec<(String, (Option<u32>, Option<u32>))> = Vec::new();
     for e in events.iter().rev().filter(|e| e.session_id == session) {
         let modifies = e.tool.as_deref().is_some_and(|t| classify_file_tool(t) == Some("modified"));
         if !modifies || e.status == Some(crate::model::Status::Error) {
             continue;
         }
         let clean = e.detail.as_deref().map(sanitize);
-        let Some(path) = clean.as_deref().and_then(split_detail_path).map(|(path, _)| path.to_owned()) else { continue };
+        let Some((path, lines)) = clean.as_deref().and_then(split_detail_path).map(|(path, lines)| (path.to_owned(), delta(lines))) else { continue };
         if seen.insert(path.replace('\\', "/").to_lowercase()) {
-            paths.push(path);
+            paths.push((path, lines));
             if paths.len() == MAX_FILES {
                 break;
             }
@@ -204,38 +252,15 @@ pub(super) fn files(events: &[AgentEvent], session: &str) -> Vec<String> {
     let name = |p: &str| super::radar::clean(base_name(p), 40);
     paths
         .iter()
-        .map(|p| {
+        .map(|(p, (added, removed))| {
             let own = name(p);
-            if paths.iter().filter(|other| name(other) == own).count() < 2 {
-                return own;
+            let file = |name: String| Modified { name, added: *added, removed: *removed };
+            if paths.iter().filter(|(other, _)| name(other) == own).count() < 2 {
+                return file(own);
             }
             // Same name twice: say which folder each one is in.
             let folder = p.trim_end_matches(['/', '\\']).rsplit(['/', '\\']).nth(1).filter(|f| !f.is_empty());
-            folder.map_or(own.clone(), |f| format!("{}/{own}", super::radar::clean(f, 20)))
+            file(folder.map_or(own.clone(), |f| format!("{}/{own}", super::radar::clean(f, 20))))
         })
         .collect()
-}
-
-/// The files row of the detail panel for `width` cells: `archivos: a.rs, b.rs +3`, the newest names that fit and how
-/// many more there are; `None` when the session modified none.
-pub(super) fn files_row(files: &[String], width: usize) -> Option<String> {
-    const LABEL: &str = "archivos: ";
-    let first = files.first()?;
-    let cells = |s: &str| Line::from(s).width();
-    let mut row = format!("{LABEL}{first}");
-    let mut shown = 1;
-    for name in &files[1..] {
-        let rest = files.len() - shown - 1;
-        let tail = if rest > 0 { format!(" +{rest}") } else { String::new() };
-        if cells(&row) + 2 + cells(name) + cells(&tail) > width {
-            break;
-        }
-        row.push_str(", ");
-        row.push_str(name);
-        shown += 1;
-    }
-    if files.len() > shown {
-        row.push_str(&format!(" +{}", files.len() - shown));
-    }
-    Some(row)
 }

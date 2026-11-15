@@ -4,9 +4,14 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 const GIT_BRANCH: &str = "git symbolic-ref --quiet --short HEAD";
-const GIT_COMMITS: &str = "git log -5 --pretty=format:%h %s";
+const GIT_LOG: &str = "git log -n 5 --name-only --format=%x01%h%x1f%as%x1f%an%x1f%s";
 const GIT_STATUS: &str = "git status --porcelain";
-const GIT_FILES: &str = "git log -5 --name-only --pretty=format:";
+const GIT_BRANCHES: &str = "git branch --format=%(HEAD)%(refname:short)";
+
+/// What `GIT_LOG` prints: `\x01hash\x1fdate\x1fauthor\x1fsubject`, a blank line, then that commit's files.
+fn log_out(commits: &[(&str, &str, &str, &str, &[&str])]) -> String {
+    commits.iter().map(|(h, d, a, s, files)| format!("\x01{h}\x1f{d}\x1f{a}\x1f{s}\n\n{}\n", files.join("\n"))).collect::<Vec<_>>().join("\n")
+}
 
 const SK_TOKEN: &str = "sk-abcdefghijklmnopqrstuvwxyz0123456789";
 
@@ -213,7 +218,11 @@ fn lock_files_are_never_read() {
     let before = card(&s);
     s.write("Cargo.lock", format!("[[package]]\nname = \"lockdep-marker\"\nversion = \"9.9.9\"\n{}", "x".repeat(3 << 20)));
     s.write("package-lock.json", format!("{{\"packages\":{{\"node_modules/lockdep-marker\":{{\"version\":\"9.9.9\"}}}},\"pad\":\"{}\"}}", "x".repeat(3 << 20)));
-    let after = card(&s);
+    let mut after = card(&s);
+    // The lock files are only listed by name in the structure; nothing else changes.
+    assert_eq!(after.entries, ["Cargo.lock", "Cargo.toml", "package-lock.json", "package.json"]);
+    after.entries = before.entries.clone();
+    after.entries_total = before.entries_total;
     assert_eq!(before, after);
     assert_eq!(card_text(&before, 2_000), card_text(&after, 2_000));
     assert!(!everything(&after).contains("lockdep-marker"));
@@ -286,9 +295,9 @@ fn a_script_is_redacted_before_it_is_cut_so_no_token_fragment_survives() {
 fn full_git() -> Fake {
     Fake::offline()
         .with(GIT_BRANCH, 0, "main\n")
-        .with(GIT_COMMITS, 0, "abc1234 first\ndef5678 second\n")
+        .with(GIT_LOG, 0, &log_out(&[("abc1234", "2026-11-10", "Ana Pérez", "first", &["src/a.rs"]), ("def5678", "2026-11-09", "Luis", "second", &["new.txt"])]))
         .with(GIT_STATUS, 0, " M src/a.rs\n?? new.txt\n")
-        .with(GIT_FILES, 0, "src/a.rs\n\nnew.txt\n")
+        .with(GIT_BRANCHES, 0, " dev\n*main\n zeta\n")
 }
 
 #[test]
@@ -299,15 +308,49 @@ fn git_is_asked_with_exactly_four_command_lines_in_the_folder() {
     let calls = fake.calls();
     let mut got: Vec<String> = calls.iter().map(|(l, _)| l.clone()).collect();
     got.sort();
-    let mut want: Vec<String> = [GIT_BRANCH, GIT_COMMITS, GIT_STATUS, GIT_FILES].iter().map(|l| l.to_string()).collect();
+    let mut want: Vec<String> = [GIT_BRANCH, GIT_LOG, GIT_STATUS, GIT_BRANCHES].iter().map(|l| l.to_string()).collect();
     want.sort();
     assert_eq!(got, want);
     assert!(calls.iter().all(|(_, cwd)| cwd.as_path() == s.dir()));
     assert_eq!(c.branch.as_deref(), Some("main"));
-    assert_eq!(c.commits, ["abc1234 first", "def5678 second"]);
+    assert_eq!(c.commits, ["abc1234 2026-11-10 Ana Pérez · first", "def5678 2026-11-09 Luis · second"]);
     assert_eq!(c.changes, [" M src/a.rs", "?? new.txt"]);
     assert_eq!(c.changed_total, 2);
     assert_eq!(c.recent_files, ["src/a.rs", "new.txt"]);
+    assert_eq!(c.branches, ["* main", "dev", "zeta"]);
+    assert_eq!(c.branches_total, 3);
+}
+
+#[test]
+fn branches_put_the_current_one_first_marked_and_are_bounded_redacted_and_optional() {
+    let s = Scratch::new("p");
+    let many = format!(" b{:02}\n*cur\n{}\n", 0, lines(24, |i| format!(" b{:02}", i + 1)));
+    let c = card_with(&s, &Fake::offline().with(GIT_BRANCHES, 0, &many));
+    assert_eq!(c.branches.len(), 15);
+    assert_eq!(c.branches[0], "* cur");
+    assert_eq!(c.branches[1], "b00");
+    assert_eq!(c.branches_total, 26);
+    let c = card_with(&s, &Fake::offline().with(GIT_BRANCHES, 0, &format!("*feat/{SK_TOKEN}\n {}\n", "é".repeat(300))));
+    assert!(!everything(&c).contains("sk-abcdefghij"));
+    assert_eq!(c.branches[1].chars().count(), 120);
+    for fake in [Fake::offline(), Fake::offline().with(GIT_BRANCHES, 128, "fatal"), Fake::offline().failing(GIT_BRANCHES, "boom")] {
+        let c = card_with(&s, &fake);
+        assert!(c.branches.is_empty());assert_eq!(c.branches_total, 0);
+    }
+    // A detached HEAD is listed as it is, still marked as current.
+    let c = card_with(&s, &Fake::offline().with(GIT_BRANCHES, 0, "*(HEAD detached at abc1234)\n main\n"));
+    assert_eq!(c.branches, ["* (HEAD detached at abc1234)", "main"]);
+}
+
+#[test]
+fn a_commit_without_metadata_still_counts_and_a_secret_in_the_author_is_masked() {
+    let s = Scratch::new("p");
+    let out = log_out(&[("abc1234", "2026-11-10", SK_TOKEN, "subject", &[])]);
+    let c = card_with(&s, &Fake::offline().with(GIT_LOG, 0, &out));
+    assert_eq!(c.commits.len(), 1);
+    assert!(!everything(&c).contains("sk-abcdefghij"));
+    let c = card_with(&s, &Fake::offline().with(GIT_LOG, 0, "\x01abc1234\x1f\x1f\x1fonly subject\n"));
+    assert_eq!(c.commits, ["abc1234 · only subject"]);
 }
 
 #[test]
@@ -321,14 +364,15 @@ fn a_failed_or_detached_branch_command_gives_no_branch() {
 #[test]
 fn at_most_five_commits_each_cut_to_120_characters() {
     let s = Scratch::new("p");
-    let out = format!("{}\n\n", lines(7, |i| format!("abc123{i} subject {i}")));
-    let c = card_with(&s, &Fake::offline().with(GIT_COMMITS, 0, &out));
+    let seven: Vec<(String, String)> = (0..7).map(|i| (format!("abc123{i}"), format!("subject {i}"))).collect();
+    let out = log_out(&seven.iter().map(|(h, sub)| (h.as_str(), "2026-11-10", "Ana", sub.as_str(), &[][..])).collect::<Vec<_>>());
+    let c = card_with(&s, &Fake::offline().with(GIT_LOG, 0, &out));
     assert_eq!(c.commits.len(), 5);
-    assert_eq!(c.commits[0], "abc1230 subject 0");
-    assert_eq!(c.commits[4], "abc1234 subject 4");
+    assert_eq!(c.commits[0], "abc1230 2026-11-10 Ana · subject 0");
+    assert_eq!(c.commits[4], "abc1234 2026-11-10 Ana · subject 4");
 
-    let long = format!("abc1234 {}", "é".repeat(300));
-    let c = card_with(&s, &Fake::offline().with(GIT_COMMITS, 0, &long));
+    let long = log_out(&[("abc1234", "2026-11-10", "Ana", &"é".repeat(300), &[])]);
+    let c = card_with(&s, &Fake::offline().with(GIT_LOG, 0, &long));
     assert_eq!(c.commits.len(), 1);
     assert_eq!(c.commits[0].chars().count(), 120);
 }
@@ -353,11 +397,13 @@ fn at_most_twenty_changes_but_the_true_total_is_kept() {
 #[test]
 fn recent_files_are_unique_in_order_of_first_appearance_and_at_most_ten() {
     let s = Scratch::new("p");
-    let c = card_with(&s, &Fake::offline().with(GIT_FILES, 0, "a.rs\nb.rs\n\nb.rs\nc.rs\n\na.rs\nd.rs\n"));
+    let one = |files: &[&str]| log_out(&[("abc1234", "2026-11-10", "Ana", "s", files)]);
+    let c = card_with(&s, &Fake::offline().with(GIT_LOG, 0, &log_out(&[
+        ("a1", "d", "x", "s", &["a.rs", "b.rs"]), ("a2", "d", "x", "s", &["b.rs", "c.rs"]), ("a3", "d", "x", "s", &["a.rs", "d.rs"])])));
     assert_eq!(c.recent_files, ["a.rs", "b.rs", "c.rs", "d.rs"]);
 
-    let many = lines(15, |i| format!("f{i:02}.rs"));
-    let c = card_with(&s, &Fake::offline().with(GIT_FILES, 0, &many));
+    let many: Vec<String> = (0..15).map(|i| format!("f{i:02}.rs")).collect();
+    let c = card_with(&s, &Fake::offline().with(GIT_LOG, 0, &one(&many.iter().map(String::as_str).collect::<Vec<_>>())));
     assert_eq!(c.recent_files.len(), 10);
     assert_eq!(c.recent_files[0], "f00.rs");
     assert_eq!(c.recent_files[9], "f09.rs");
@@ -368,9 +414,9 @@ fn when_git_fails_the_git_fields_are_empty_and_the_card_is_still_ok() {
     let s = Scratch::new("p");
     s.write("package.json", r#"{"dependencies":{"lodash":"4"}}"#);
     let failing_all = Fake::offline()
-        .with(GIT_BRANCH, 128, "fatal").with(GIT_COMMITS, 128, "fatal").with(GIT_STATUS, 128, "fatal").with(GIT_FILES, 128, "fatal");
+        .with(GIT_BRANCH, 128, "fatal").with(GIT_LOG, 128, "fatal").with(GIT_STATUS, 128, "fatal").with(GIT_BRANCHES, 128, "fatal");
     let erroring_all = Fake::offline()
-        .failing(GIT_BRANCH, "boom").failing(GIT_COMMITS, "boom").failing(GIT_STATUS, "boom").failing(GIT_FILES, "boom");
+        .failing(GIT_BRANCH, "boom").failing(GIT_LOG, "boom").failing(GIT_STATUS, "boom").failing(GIT_BRANCHES, "boom");
     for fake in [Fake::offline(), failing_all, erroring_all] {
         let c = card_with(&s, &fake);
         assert_eq!(c.branch, None);
@@ -385,7 +431,7 @@ fn when_git_fails_the_git_fields_are_empty_and_the_card_is_still_ok() {
 #[test]
 fn one_failing_git_command_does_not_hide_the_others() {
     let s = Scratch::new("p");
-    let c = card_with(&s, &Fake::offline().with(GIT_BRANCH, 0, "main\n").with(GIT_COMMITS, 128, "fatal").with(GIT_STATUS, 0, " M a.rs\n"));
+    let c = card_with(&s, &Fake::offline().with(GIT_BRANCH, 0, "main\n").with(GIT_LOG, 128, "fatal").with(GIT_STATUS, 0, " M a.rs\n"));
     assert_eq!(c.branch.as_deref(), Some("main"));
     assert!(c.commits.is_empty());
     assert_eq!(c.changes, [" M a.rs"]);
@@ -540,6 +586,12 @@ fn sample() -> ProjectCard {
         changed_total: 20,
         readme: format!("# README_HEAD\n{}", lines(20, |i| format!("readme body line number {i:02}"))),
         recent_files: vec![],
+        branches: vec!["* main".into(), "dev".into()],
+        branches_total: 2,
+        entries: vec!["src/".into(), "Cargo.toml".into()],
+        entries_total: 2,
+        workspace: vec!["cargo: crates/a".into()],
+        source_dirs: vec!["src/: lib.rs".into()],
     }
 }
 
@@ -674,9 +726,8 @@ fn secrets_in_git_output_never_reach_the_card_or_its_text() {
     let s = Scratch::new("p");
     let fake = Fake::offline()
         .with(GIT_BRANCH, 0, &format!("feat/{SK_TOKEN}\n"))
-        .with(GIT_COMMITS, 0, &format!("abc1234 deploy {SK_TOKEN} via https://user:pass@host/x\n"))
-        .with(GIT_STATUS, 0, &format!("?? {SK_TOKEN}.txt\n"))
-        .with(GIT_FILES, 0, &format!("{SK_TOKEN}.txt\n"));
+        .with(GIT_LOG, 0, &log_out(&[("abc1234", "2026-11-10", "Ana", &format!("deploy {SK_TOKEN} via https://user:pass@host/x"), &[format!("{SK_TOKEN}.txt").as_str()])]))
+        .with(GIT_STATUS, 0, &format!("?? {SK_TOKEN}.txt\n"));
     let c = card_with(&s, &fake);
     assert!(c.branch.is_some() && c.commits.len() == 1 && c.changes.len() == 1 && c.recent_files.len() == 1);
     let all = everything(&c);
@@ -720,7 +771,7 @@ fn a_multiline_inline_table_does_not_create_dependencies() {
 #[test]
 fn a_masked_secret_is_not_wrapped_in_double_brackets() {
     let s = Scratch::new("p");
-    let fake = Fake::offline().with(GIT_COMMITS, 0, "abc1234 set password=hunter2Secret9 now\n");
+    let fake = Fake::offline().with(GIT_LOG, 0, &log_out(&[("abc1234", "2026-11-10", "Ana", "set password=hunter2Secret9 now", &[])]));
     let c = card_with(&s, &fake);
     assert!(!everything(&c).contains("[[redacted"), "{:?}", c.commits);
     assert!(!everything(&c).contains("hunter2Secret9"));
@@ -745,4 +796,142 @@ fn an_unclosed_multiline_value_stops_at_the_next_table_header() {
     let s = Scratch::new("p");
     s.write("Cargo.toml", "[dependencies]\nfoo = {\n[[bin]]\nname = \"x\"\n[dev-dependencies]\nbar = \"1\"\n");
     assert_eq!(deps(&card(&s)), [("bar", "1"), ("foo", "*")]);
+}
+
+// ---- 12: branches, structure and architecture (S2) ----
+
+fn tree(s: &Scratch, dirs: &[&str], files: &[&str]) {
+    for d in dirs { std::fs::create_dir_all(s.dir().join(d)).unwrap(); }
+    for f in files { s.write(f, "MARKER_BODY password=hunter2"); }
+}
+
+#[test]
+fn structure_lists_top_level_entries_dirs_first_without_noise_secrets_or_content() {
+    let s = Scratch::new("p");
+    tree(&s, &["src", "docs", ".github", "node_modules", "target", ".git", ".claude", ".ssh", "dist"], &["Cargo.toml", "LICENSE", "notes.txt", ".env", "id_rsa", "server.pem"]);
+    let c = card(&s);
+    assert_eq!(c.entries, [".github/", "docs/", "src/", "Cargo.toml", "LICENSE", "notes.txt"]);
+    assert_eq!(c.entries_total, 6);
+    let all = everything(&c);
+    for hidden in ["node_modules", "target", ".git/", ".claude", ".ssh", ".env", "id_rsa", "server.pem", "MARKER_BODY", "hunter2"] {
+        assert!(!all.contains(hidden), "{hidden} leaked: {all}");
+    }
+}
+
+#[test]
+fn structure_is_bounded_to_thirty_entries_with_the_true_total_and_never_walks_deep() {
+    let s = Scratch::new("p");
+    let names: Vec<String> = (0..40).map(|i| format!("f{i:02}.txt")).collect();
+    tree(&s, &[], &names.iter().map(String::as_str).collect::<Vec<_>>());
+    std::fs::create_dir_all(s.dir().join("deep/a/b/c")).unwrap();
+    s.write("deep/a/b/c/hidden_leaf.txt", "x");
+    let c = card(&s);
+    assert_eq!(c.entries.len(), 30);
+    assert_eq!(c.entries_total, 41);
+    assert_eq!(c.entries[0], "deep/");
+    assert!(!everything(&c).contains("hidden_leaf"));
+}
+
+#[test]
+fn structure_entries_are_redacted_and_links_are_not_listed() {
+    let s = Scratch::new("p");
+    tree(&s, &[format!("{SK_TOKEN}-dir").as_str()], &[]);
+    let outside = Scratch::new("outside");
+    let link = s.dir().join("linked.txt");
+    outside.write("t.txt", "x");
+    if symlink_file(&outside.dir().join("t.txt"), &link).is_ok() {
+        assert!(!card(&s).entries.iter().any(|e| e == "linked.txt"));
+    }
+    let all = everything(&card(&s));
+    assert!(!all.contains("sk-abcdefghij"), "{all}");
+}
+
+#[test]
+fn a_cargo_workspace_a_package_workspace_and_a_tauri_backend_are_detected_from_a_fixed_read() {
+    let s = Scratch::new("p");
+    s.write("Cargo.toml", "[package]\nname = \"x\"\n\n[workspace]\nmembers = [\n  \"crates/a\", # first\n  \"crates/b\",\n]\n[dependencies]\nserde = \"1\"\n");
+    s.write("package.json", r#"{"workspaces":["packages/*","apps/web"]}"#);
+    tree(&s, &["src-tauri"], &[]);
+    let c = card(&s);
+    assert_eq!(c.workspace, ["cargo: crates/a", "cargo: crates/b", "npm: packages/*", "npm: apps/web", "tauri: src-tauri"]);
+    assert_eq!(deps(&c), [("serde", "1")], "the workspace table adds no dependencies");
+
+    let s = Scratch::new("p");
+    s.write("package.json", r#"{"workspaces":{"packages":["libs/*"]}}"#);
+    s.write("Cargo.toml", "[workspace]\nmembers = [\"one\", \"two\"]\n");
+    assert_eq!(card(&s).workspace, ["cargo: one", "cargo: two", "npm: libs/*"]);
+
+    let s = Scratch::new("p");
+    s.write("package.json", r#"{"workspaces":"nope"}"#);
+    s.write("Cargo.toml", "[workspace\nmembers = [");
+    assert!(card(&s).workspace.is_empty());
+}
+
+#[test]
+fn workspace_members_are_bounded_and_redacted() {
+    let s = Scratch::new("p");
+    let many = (0..30).map(|i| format!("\"m{i:02}\"")).collect::<Vec<_>>().join(", ");
+    s.write("Cargo.toml", format!("[workspace]\nmembers = [{many}, \"{SK_TOKEN}\"]\n"));
+    let c = card(&s);
+    assert_eq!(c.workspace.len(), 15);
+    assert_eq!(c.workspace[0], "cargo: m00");
+    s.write("Cargo.toml", format!("[workspace]\nmembers = [\"{SK_TOKEN}\"]\n"));
+    assert!(!everything(&card(&s)).contains("sk-abcdefghij"));
+}
+
+#[test]
+fn source_dirs_name_the_main_folders_and_their_children_one_level_deep() {
+    let s = Scratch::new("p");
+    tree(&s, &["src/aether", "src/tui", "src-tauri/src/engine", "src-tauri/target", "crates", "node_modules/x"], &["src/main.rs", "src/.env", "src/id_rsa"]);
+    let c = card(&s);
+    assert_eq!(c.source_dirs, ["src/: aether/, tui/, main.rs", "src-tauri/src/: engine/", "crates/"]);
+    assert!(!everything(&c).contains("id_rsa"));
+
+    let s = Scratch::new("p");
+    tree(&s, &["src"], &[]);
+    let names: Vec<String> = (0..20).map(|i| format!("m{i:02}.rs")).collect();
+    for n in &names { s.write(&format!("src/{n}"), "x"); }
+    let row = card(&s).source_dirs[0].clone();
+    assert_eq!(row.matches(".rs").count(), 12, "{row}");
+    assert!(row.chars().count() <= 120);
+}
+
+#[test]
+fn a_bare_or_missing_folder_has_no_structure_rows_and_the_card_is_still_ok() {
+    let s = Scratch::new("emptyproj");
+    let c = card(&s);
+    assert!(c.entries.is_empty() && c.workspace.is_empty() && c.source_dirs.is_empty());
+    assert_eq!(c.entries_total, 0);
+}
+
+#[test]
+fn text_shows_branches_structure_workspace_and_source_after_commits_and_before_recent_files() {
+    let mut c = sample();
+    c.recent_files = vec!["RECENT0.rs".into()];
+    let t = card_text(&c, 100_000);
+    for needle in ["Branches (2):", "* main", "Structure (2 top-level):", "Workspace:", "cargo: crates/a", "Source:", "src/: lib.rs"] {
+        assert!(t.contains(needle), "{needle} missing in {t}");
+    }
+    let at: Vec<usize> = ["COMMIT0", "Branches", "Structure", "Workspace", "Source:", "RECENT0.rs", "cmd0"].iter().map(|m| t.find(m).unwrap_or_else(|| panic!("{m} missing in {t}"))).collect();
+    assert!(at.windows(2).all(|w| w[0] < w[1]), "{at:?}\n{t}");
+    let mut bare = sample();
+    bare.branches.clear(); bare.entries.clear(); bare.workspace.clear(); bare.source_dirs.clear();
+    let t = card_text(&bare, 100_000);
+    assert!(!t.contains("Branches") && !t.contains("Structure") && !t.contains("Workspace") && !t.contains("Source:"));
+}
+
+#[test]
+fn the_full_card_with_every_new_field_still_fits_the_budget_in_whole_lines() {
+    let mut c = sample();
+    c.branches = (0..15).map(|i| format!("branch-{i:02}")).collect();
+    c.entries = (0..30).map(|i| format!("{}{i:02}/", "d".repeat(40))).collect();
+    c.workspace = (0..15).map(|i| format!("cargo: crates/{}{i}", "w".repeat(80))).collect();
+    c.source_dirs = (0..10).map(|i| format!("src{i}/: {}", "s".repeat(100))).collect();
+    for max in [200, 600, 2_000, 6_000] {
+        let t = card_text(&c, max);
+        assert!(t.chars().count() <= max, "max {max}: {}", t.chars().count());
+        assert!(t.lines().next().unwrap().contains("myproj"));
+    }
+    let t = card_text(&c, 6_000);
+    assert!(t.contains("CHG00") && t.contains("COMMIT0"), "high-priority rows survive: {t}");
 }

@@ -195,7 +195,7 @@ pub(crate) use client::{Client, End, Report};
 #[cfg(windows)]
 mod usage;
 #[cfg(windows)]
-pub(crate) use usage::UsageMirror;
+pub(crate) use usage::{FeedSink, UsageMirror};
 
 #[cfg(test)]
 mod tests;

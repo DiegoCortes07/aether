@@ -1,0 +1,248 @@
+use super::*;
+
+/// Every Claude model the docs list as effort-capable and not limited-availability: the current family first (the default
+/// first), then the previous generations.
+const CLAUDE_ALL: [&str; 13] = [
+    "claude-sonnet-5-5", "claude-opus-5-5", "claude-fable-5-2", "claude-haiku-5-5",
+    "claude-fable-5-1", "claude-fable-5", "claude-opus-5", "claude-sonnet-5",
+    "claude-opus-4-8", "claude-opus-4-7", "claude-opus-4-6", "claude-sonnet-4-6", "claude-opus-4-5-20251101",
+];
+const FIVE: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
+const SIX: [&str; 6] = ["low", "medium", "high", "xhigh", "max", "ultra"];
+
+#[test]
+fn each_engine_lists_its_default_first() {
+    let first = |engine| names(engine).first().copied();
+    assert_eq!(first("deepseek"), Some("deepseek-flash"));
+    assert_eq!(first("agy"), Some("gemini-3.8-flash-low"));
+    assert_eq!(first("claude"), Some("claude-sonnet-5-5"));
+    assert_eq!(first("openai"), Some("default"));
+    for engine in ["deepseek", "agy", "claude", "openai"] {
+        assert_eq!(default_model(engine), first(engine), "{engine}");
+    }
+    assert_eq!(names("deepseek"), ["deepseek-flash", "deepseek-v4-pro"]);
+    assert_eq!(names("claude"), CLAUDE_ALL);
+}
+
+#[test]
+fn the_tables_hold_the_whole_catalogue_of_each_provider_in_order() {
+    assert_eq!(names("agy"), [
+        "gemini-3.8-flash-low", "gemini-3.8-flash-medium", "gemini-3.8-flash-high",
+        "gemini-4-argon-low", "gemini-4-argon-medium", "gemini-4-argon-high",
+        "gemini-4-hydrogen-low", "gemini-4-hydrogen-medium", "gemini-4-hydrogen-high", "gemini-4-hydrogen-xhigh",
+        "gemini-pro-orchestrator-g1-pro",
+        "claude-opus-5-5-low", "claude-opus-5-5-medium", "claude-opus-5-5-high",
+        "claude-sonnet-5-5-low", "claude-sonnet-5-5-medium", "claude-sonnet-5-5-high",
+        "gpt-oss-120b-medium",
+    ]);
+    assert_eq!(names("openai"), ["default", "gpt-6.1-sol", "gpt-6-astra", "gpt-6.1-terra", "gpt-6-sol", "gpt-6-luna", "gpt-5.6-sol", "gpt-5.6-terra", "gpt-5.6-luna"]);
+}
+
+#[test]
+fn every_entry_has_a_display_name_and_a_dated_source() {
+    for engine in ["deepseek", "agy", "claude", "openai"] {
+        for model in models_for(engine) {
+            assert!(!model.display.trim().is_empty(), "{engine}/{}", model.name);
+            assert!(model.verified, "{engine}/{} is listed from a real catalogue", model.name);
+            assert!(model.source.contains("2026-11-1"), "{engine}/{}: {}", model.name, model.source);
+        }
+    }
+    assert_eq!(display_name("deepseek", "deepseek-flash"), Some("DeepSeek V4.1 Flash"));
+    assert_eq!(display_name("deepseek", "deepseek-v4-pro"), Some("DeepSeek V4 Pro"));
+    assert_eq!(display_name("agy", "gemini-4-argon-high"), Some("Gemini 4 Argon (High)"));
+    assert_eq!(display_name("claude", "claude-sonnet-5-5"), Some("Claude Sonnet 5.5"));
+    assert_eq!(display_name("agy", "gemini-pro-orchestrator-g1-pro"), Some("Orchestrator (Argon)"));
+    let codex = [("gpt-6.1-sol", "GPT-6.1-Sol"), ("gpt-6-astra", "GPT-6-Astra"), ("gpt-6.1-terra", "GPT-6.1 Terra"), ("gpt-6-sol", "GPT-6-Sol"), ("gpt-6-luna", "GPT-6-Luna"), ("gpt-5.6-sol", "GPT-5.6-Sol"), ("gpt-5.6-terra", "GPT-5.6-Terra"), ("gpt-5.6-luna", "GPT-5.6-Luna")];
+    for (id, name) in codex {
+        assert_eq!(display_name("openai", id), Some(name), "{id}");
+    }
+    assert_eq!(display_name("claude", "sonnet"), None, "an alias is not a listed model");
+    assert_eq!(display_name("auto", "x"), None);
+}
+
+#[test]
+fn the_old_claude_aliases_stay_accepted_but_are_not_listed() {
+    for alias in ["sonnet", "opus", "fable"] {
+        assert!(is_valid("claude", alias), "{alias} stored by T3 must keep loading");
+        assert_eq!(find("claude", &alias.to_uppercase()), Some(alias));
+        assert!(!names("claude").contains(&alias), "{alias} is not offered in the picker");
+        assert!(!is_valid("deepseek", alias) && !is_valid("openai", alias));
+    }
+    assert_eq!(listing("claude"), CLAUDE_ALL.join(", "));
+}
+
+#[test]
+fn an_alias_maps_to_its_full_name_for_display_and_a_full_name_maps_to_itself() {
+    for (alias, full) in [("sonnet", "claude-sonnet-5-5"), ("opus", "claude-opus-5-5"), ("fable", "claude-fable-5-2")] {
+        assert_eq!(canonical("claude", alias), full);
+        assert_eq!(canonical("claude", full), full);
+    }
+    assert_eq!(canonical("agy", "opus"), "opus", "only Claude has aliases");
+    assert_eq!(canonical("deepseek", "deepseek-flash"), "deepseek-flash");
+}
+
+#[test]
+fn the_unverified_o3_left_the_openai_table_and_is_no_longer_accepted() {
+    assert!(!is_valid("openai", "o3"));
+    assert_eq!(find("openai", "o3"), None);
+}
+
+#[test]
+fn auto_and_unknown_engines_have_no_models() {
+    for engine in ["auto", "", "gpt", "Claude"] {
+        assert!(names(engine).is_empty(), "{engine:?}");
+        assert_eq!(default_model(engine), None);
+        assert!(!is_valid(engine, "deepseek-flash"));
+    }
+}
+
+#[test]
+fn a_model_belongs_only_to_its_own_engine_and_is_found_ignoring_case() {
+    assert!(is_valid("deepseek", "deepseek-v4-pro"));
+    assert!(!is_valid("agy", "deepseek-v4-pro"));
+    assert!(!is_valid("deepseek", "sonnet"));
+    assert_eq!(find("claude", "OPUS"), Some("opus"));
+    assert_eq!(find("claude", "CLAUDE-OPUS-5-5"), Some("claude-opus-5-5"));
+    assert_eq!(find("deepseek", "deepseek-flash "), None, "no trimming here: the caller owns the text");
+    assert_eq!(find("deepseek", ""), None);
+    assert_eq!(find("deepseek", "--model"), None);
+}
+
+#[test]
+fn every_listed_name_is_safe_to_pass_as_a_cli_or_api_argument_and_has_a_source() {
+    for engine in ["deepseek", "agy", "claude", "openai"] {
+        for model in models_for(engine) {
+            assert!(crate::assistant::valid_model(model.name), "{}", model.name);
+            assert!(!model.source.is_empty(), "{} must say where its name comes from", model.name);
+        }
+    }
+    for alias in ["sonnet", "opus", "fable"] {
+        assert!(crate::assistant::valid_model(alias), "{alias}");
+    }
+}
+
+#[test]
+fn nothing_listed_is_unverified_any_more() {
+    let unverified: Vec<_> = ["deepseek", "agy", "claude", "openai"].into_iter().flat_map(models_for).filter(|m| !m.verified).map(|m| m.name).collect();
+    assert!(unverified.is_empty(), "{unverified:?}");
+}
+
+#[test]
+fn the_listing_note_names_every_valid_model_of_the_engine() {
+    assert_eq!(listing("deepseek"), "deepseek-flash, deepseek-v4-pro");
+    assert_eq!(listing("auto"), "");
+}
+
+// ---- efforts (T1; S2, S3, S4) ------------------------------------------------------------------------------------------
+
+#[test]
+fn claude_lists_the_current_family_and_the_previous_generations_with_fable_5_2_as_the_latest_fable() {
+    assert!(names("claude").contains(&"claude-fable-5-2"), "the current Fable");
+    assert!(is_valid("claude", "claude-fable-5-1"), "a stored 5.1 keeps loading");
+    assert_eq!(canonical("claude", "fable"), "claude-fable-5-2");
+}
+
+#[test]
+fn every_listed_model_that_has_efforts_names_them_with_a_default_among_them() {
+    for engine in ["deepseek", "agy", "claude", "openai"] {
+        for model in models_for(engine) {
+            let efforts = efforts_for(engine, model.name);
+            match default_effort(engine, model.name) {
+                Some(d) => assert!(efforts.contains(&d), "{engine}/{}: default {d} not in {efforts:?}", model.name),
+                None => assert!(engine == "openai" && model.name == "default" || engine == "agy" && efforts.is_empty(), "{engine}/{} has no default effort", model.name),
+            }
+            let mut seen = efforts.clone();
+            seen.dedup();
+            assert_eq!(seen, efforts, "{engine}/{}: no repeated levels", model.name);
+        }
+    }
+}
+
+#[test]
+fn openai_efforts_follow_codex_debug_models_per_model() {
+    for (id, default) in [("gpt-6.1-sol", "low"), ("gpt-6-astra", "medium"), ("gpt-6.1-terra", "low"), ("gpt-6-sol", "medium"), ("gpt-5.6-sol", "low"), ("gpt-5.6-terra", "medium")] {
+        assert_eq!(efforts_for("openai", id), SIX, "{id}");
+        assert_eq!(default_effort("openai", id), Some(default), "{id}");
+    }
+    for id in ["gpt-6-luna", "gpt-5.6-luna"] {
+        assert_eq!(efforts_for("openai", id), FIVE, "{id}: no ultra");
+        assert_eq!(default_effort("openai", id), Some("medium"), "{id}");
+    }
+    assert_eq!(efforts_for("openai", "default"), FIVE, "the model Codex picks: only the levels every listed model has");
+    assert_eq!(default_effort("openai", "default"), None, "no effort is passed for it unless one is chosen");
+}
+
+#[test]
+fn claude_efforts_follow_the_anthropic_effort_page() {
+    for id in ["claude-fable-5-2", "claude-fable-5-1", "claude-fable-5", "claude-opus-5-5", "claude-opus-5", "claude-sonnet-5-5", "claude-sonnet-5", "claude-haiku-5-5", "claude-opus-4-8", "claude-opus-4-7"] {
+        assert_eq!(efforts_for("claude", id), FIVE, "{id}");
+    }
+    for id in ["claude-opus-4-6", "claude-sonnet-4-6"] {
+        assert_eq!(efforts_for("claude", id), ["low", "medium", "high", "max"], "{id}: no xhigh");
+    }
+    assert_eq!(efforts_for("claude", "claude-opus-4-5-20251101"), ["low", "medium", "high"]);
+    for id in ["claude-opus-5-5", "claude-haiku-5-5"] {
+        assert_eq!(default_effort("claude", id), Some("medium"), "{id}");
+    }
+    for id in ["claude-fable-5-2", "claude-sonnet-5-5", "claude-opus-4-6"] {
+        assert_eq!(default_effort("claude", id), Some("high"), "{id}");
+    }
+    assert_eq!(efforts_for("claude", "opus"), efforts_for("claude", "claude-opus-5-5"), "an alias has its model's efforts");
+}
+
+#[test]
+fn deepseek_efforts_are_none_for_no_thinking_then_low_high_max_and_the_default_keeps_thinking_off() {
+    for id in ["deepseek-flash", "deepseek-v4-pro"] {
+        assert_eq!(efforts_for("deepseek", id), ["none", "low", "high", "max"], "{id}");
+        assert_eq!(default_effort("deepseek", id), Some("none"), "{id}: AETHER has always asked for no thinking");
+    }
+}
+
+#[test]
+fn agy_efforts_are_the_suffixes_its_ids_carry_and_the_effort_is_part_of_the_model() {
+    assert_eq!(efforts_for("agy", "gemini-4-hydrogen-medium"), ["low", "medium", "high", "xhigh"]);
+    assert_eq!(default_effort("agy", "gemini-4-hydrogen-medium"), Some("medium"), "the effort the id already carries");
+    assert_eq!(default_effort("agy", "gemini-4-hydrogen-xhigh"), Some("xhigh"));
+    assert_eq!(efforts_for("agy", "gemini-3.8-flash-low"), ["low", "medium", "high"]);
+    assert_eq!(efforts_for("agy", "claude-opus-5-5-high"), ["low", "medium", "high"]);
+    assert_eq!(efforts_for("agy", "gpt-oss-120b-medium"), ["medium"], "a family of one cannot change");
+    assert!(efforts_for("agy", "gemini-pro-orchestrator-g1-pro").is_empty());
+    assert_eq!(default_effort("agy", "gemini-pro-orchestrator-g1-pro"), None);
+    assert_eq!(with_effort("agy", "gemini-4-hydrogen-low", "xhigh"), Some("gemini-4-hydrogen-xhigh"));
+    assert_eq!(with_effort("agy", "claude-sonnet-5-5-medium", "high"), Some("claude-sonnet-5-5-high"));
+    assert_eq!(with_effort("agy", "gemini-3.8-flash-low", "xhigh"), None, "that family has no xhigh");
+    assert_eq!(with_effort("agy", "gemini-pro-orchestrator-g1-pro", "high"), None);
+}
+
+#[test]
+fn with_effort_keeps_the_model_for_every_engine_whose_effort_is_a_separate_setting() {
+    assert_eq!(with_effort("openai", "gpt-6.1-sol", "ultra"), Some("gpt-6.1-sol"));
+    assert_eq!(with_effort("openai", "gpt-6-luna", "ultra"), None);
+    assert_eq!(with_effort("claude", "claude-opus-4-6", "xhigh"), None);
+    assert_eq!(with_effort("claude", "opus", "max"), Some("opus"));
+    assert_eq!(with_effort("deepseek", "deepseek-flash", "none"), Some("deepseek-flash"));
+    assert!(!effort_is_in_model("openai") && !effort_is_in_model("claude") && !effort_is_in_model("deepseek") && effort_is_in_model("agy"));
+}
+
+#[test]
+fn find_effort_returns_the_tables_spelling_ignoring_case_and_never_crosses_models_or_engines() {
+    assert_eq!(find_effort("openai", "gpt-6.1-sol", "ULTRA"), Some("ultra"));
+    assert_eq!(find_effort("openai", "gpt-6-luna", "ultra"), None);
+    assert_eq!(find_effort("claude", "claude-opus-5-5", "XHigh"), Some("xhigh"));
+    assert_eq!(find_effort("deepseek", "deepseek-flash", "none"), Some("none"));
+    assert_eq!(find_effort("deepseek", "deepseek-flash", "xhigh"), None, "DeepSeek maps it down itself; the picker offers only its own levels");
+    assert_eq!(find_effort("agy", "gemini-4-hydrogen-low", "high"), Some("high"));
+    assert_eq!(find_effort("openai", "gpt-6.1-sol", " low"), None, "no trimming here: the caller owns the text");
+    assert_eq!(find_effort("openai", "gpt-6.1-sol", ""), None);
+    assert_eq!(find_effort("openai", "no-such-model", "low"), None);
+    assert_eq!(find_effort("auto", "x", "low"), None);
+}
+
+#[test]
+fn auto_and_unknown_engines_have_no_efforts() {
+    for engine in ["auto", "", "gpt", "Claude"] {
+        assert!(efforts_for(engine, "deepseek-flash").is_empty(), "{engine:?}");
+        assert_eq!(default_effort(engine, "deepseek-flash"), None);
+        assert_eq!(with_effort(engine, "deepseek-flash", "low"), None);
+    }
+}

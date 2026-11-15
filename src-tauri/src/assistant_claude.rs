@@ -1,0 +1,151 @@
+//! Claude Code provider for the project assistant (T4; S12).
+//!
+//! The installed `claude` CLI answers one turn with the user's own session. "Answer only" is enforced by the CLI's own
+//! flags, each one printed by `claude --help` (2.1.323), and then checked on the way out: the turn is accepted only when
+//! its output proves one turn with no tool use, otherwise the answer is discarded (fail closed). See docs/aether-providers.md.
+//!
+//! `--bare` is deliberately NOT used: its help says OAuth and keychain are never read under it, which would stop the
+//! user's own login from working. `--safe-mode` (all customizations off, auth untouched) and `--restricted` replace it.
+use crate::assistant::{provider_workspace, valid_model, AssistantError, Limits, Provider, ProviderReply};
+use crate::opencode_process;
+use serde_json::Value;
+use std::{ffi::OsString, path::PathBuf, process::Command, sync::{atomic::AtomicBool, Arc}};
+
+pub const DEFAULT_MODEL: &str = "claude-sonnet-5-5";
+pub const TOOL_USE: &str = "Claude Code intentó usar herramientas; respuesta descartada.";
+
+/// Every flag but `--model`, in order. Sources are the `claude --help` lines quoted in docs/aether-providers.md.
+const ARGS: [&str; 15] = [
+    "-p", "--output-format", "json",
+    "--tools", "",
+    "--restricted", "--safe-mode", "--strict-mcp-config", "--disable-slash-commands", "--no-session-persistence", "--no-chrome",
+    "--permission-mode", "dontAsk", "--permission-prompts", "none",
+];
+
+/// Variables that would switch the credential, the billing, the endpoint or the model of the user's own login.
+const SCRUBBED_ENV: [&str; 12] = [
+    "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL", "ANTHROPIC_MODEL", "ANTHROPIC_CUSTOM_HEADERS",
+    "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_USE_FOUNDRY", "ANTHROPIC_BEDROCK_BASE_URL", "ANTHROPIC_VERTEX_BASE_URL",
+    "CLAUDE_CODE_OAUTH_TOKEN", "CLAUDE_CODE_SIMPLE",
+];
+
+pub struct ClaudeProvider {
+    program: PathBuf,
+    prefix: Vec<OsString>,
+    workspace: PathBuf,
+    model: String,
+    /// The reasoning effort asked for (`/effort`); `None` passes none, so the command line is the one before efforts existed.
+    effort: Option<String>,
+}
+
+impl ClaudeProvider {
+    /// The installed CLI (the one the `/provider` modal probes), Radar's own empty workspace and the default model.
+    pub fn detect() -> Self { Self::detect_with(&crate::assistant::availability::Host::current()) }
+
+    /// `detect` over an explicit host (the live tests pass the real environment; unit tests' `Host::current()` is empty).
+    pub(crate) fn detect_with(host: &crate::assistant::availability::Host) -> Self {
+        let program = crate::assistant::availability::locate("claude", host).unwrap_or_else(|| PathBuf::from("claude"));
+        Self { program, prefix: vec![], workspace: provider_workspace("claude"), model: DEFAULT_MODEL.into(), effort: None }
+    }
+
+    #[cfg(test)]
+    fn with(program: &str, prefix: &[&std::path::Path], workspace: &std::path::Path, model: &str) -> Self {
+        Self { program: program.into(), prefix: prefix.iter().map(|p| p.as_os_str().to_owned()).collect(), workspace: workspace.to_path_buf(), model: model.into(), effort: None }
+    }
+}
+
+/// Short, fixed wording: provider diagnostics can carry private text and are never passed through.
+fn provider_error(raw: &str) -> AssistantError {
+    let r = raw.to_ascii_lowercase();
+    let msg = if ["usage limit", "rate limit", "quota", "429", "overloaded", "too many"].iter().any(|k| r.contains(k)) {
+        "Claude Code informó un límite de uso o de frecuencia; inténtalo de nuevo más tarde"
+    } else if ["/login", "not logged in", "logged in", "log in", "login", "sign in", "invalid api key", "unauthorized", "authentication", "oauth"].iter().any(|k| r.contains(k)) {
+        "Claude Code no tiene la sesión iniciada"
+    } else {
+        "Claude Code informó un error"
+    };
+    AssistantError::new("provider", msg)
+}
+
+fn tool_use() -> AssistantError { AssistantError::new("tool_use", TOOL_USE) }
+
+/// Checks the whole output of one run (`--output-format json`: one result object, or the array of the run's messages).
+/// Pure, so every failure shape is unit-tested. Accepts only a result that PROVES one turn: `num_turns` must be present and 1,
+/// no permission was denied and no message carries a tool call or a tool result. The answer is never read before that.
+pub fn parse_output(bytes: &[u8], requested: &str) -> Result<ProviderReply, AssistantError> {
+    let unsupported = || AssistantError::new("unsupported", "Claude Code no devolvió un resultado que se pueda verificar, así que no se aceptó la respuesta");
+    let Ok(value) = serde_json::from_slice::<Value>(bytes) else { return Err(unsupported()) };
+    let items: Vec<&Value> = match &value { Value::Array(a) => a.iter().collect(), other => vec![other] };
+    let used_tool = |m: &Value| m["message"]["content"].as_array().is_some_and(|c| c.iter().any(|b| matches!(b["type"].as_str(), Some("tool_use" | "tool_result" | "server_tool_use"))));
+    if items.iter().any(|m| used_tool(m)) { return Err(tool_use()); }
+    let Some(result) = items.iter().rev().find(|m| m["type"].as_str() == Some("result")) else { return Err(unsupported()) };
+    let text = result["result"].as_str().unwrap_or("");
+    // An error comes first: a run that failed before any turn (not logged in) has `num_turns: 0` and is not tool use.
+    if result["is_error"].as_bool() != Some(false) || result["subtype"].as_str() != Some("success") {
+        return Err(provider_error(text));
+    }
+    // Any denial, of any shape, means a tool was asked for.
+    if !matches!(&result["permission_denials"], Value::Null) && result["permission_denials"].as_array().is_none_or(|d| !d.is_empty()) { return Err(tool_use()); }
+    match result["num_turns"].as_u64() {
+        Some(1) => {}
+        Some(_) => return Err(tool_use()),
+        None => return Err(unsupported()),
+    }
+    let response = text.trim().to_owned();
+    if response.is_empty() { return Err(AssistantError::new("invalid_response", "Claude Code terminó sin dar una respuesta")); }
+    // The usage can list auxiliary models (and serde_json orders keys alphabetically): only a single entry names the model unambiguously;
+    // otherwise the model the turn was asked to use is reported.
+    let model = match result["modelUsage"].as_object() {
+        Some(m) if m.len() == 1 => m.keys().next().cloned().unwrap_or_else(|| requested.to_owned()),
+        _ => requested.to_owned(),
+    };
+    Ok(ProviderReply { response, model })
+}
+
+impl Provider for ClaudeProvider {
+    fn name(&self) -> &'static str { "claude" }
+    fn model(&self) -> String { self.model.clone() }
+
+    fn with_model(&self, model: &str) -> Option<Arc<dyn Provider>> {
+        if !valid_model(model) { return None; }
+        // The effort stays only while the new model accepts it: an unvalidated token never reaches the command line.
+        let effort = self.effort.as_deref().and_then(|e| crate::assistant::models::find_effort("claude", model, e)).map(str::to_owned);
+        Some(Arc::new(Self { program: self.program.clone(), prefix: self.prefix.clone(), workspace: self.workspace.clone(), model: model.to_owned(), effort }))
+    }
+
+    fn effort(&self) -> Option<String> { self.effort.clone() }
+
+    /// `None` when `effort` is not one of this model's (the table's spelling is what is kept and passed).
+    fn with_effort(&self, effort: &str) -> Option<Arc<dyn Provider>> {
+        let effort = crate::assistant::models::find_effort("claude", &self.model, effort)?;
+        Some(Arc::new(Self { program: self.program.clone(), prefix: self.prefix.clone(), workspace: self.workspace.clone(), model: self.model.clone(), effort: Some(effort.to_owned()) }))
+    }
+
+    /// Passive (T2): the CLI is found and a session file exists. Nothing is spawned or written.
+    fn readiness(&self) -> Result<(), String> {
+        match crate::assistant::availability::claude(&crate::assistant::availability::Host::current()) {
+            crate::assistant::availability::Availability::Ready => Ok(()),
+            crate::assistant::availability::Availability::Missing(why) => Err(why.to_owned()),
+        }
+    }
+
+    fn run(&self, prompt: &str, stop: &AtomicBool, limits: &Limits) -> Result<ProviderReply, AssistantError> {
+        if prompt.len() > limits.input_bytes { return Err(AssistantError::new("oversize", "El contexto supera el límite de entrada configurado")); }
+        std::fs::create_dir_all(&self.workspace).map_err(|_| AssistantError::new("provider", "Radar no pudo preparar su carpeta del asistente para Claude Code"))?;
+        let mut cmd = Command::new(&self.program);
+        cmd.args(&self.prefix).args(ARGS).args(["--model", &self.model]);
+        if let Some(effort) = &self.effort { cmd.args(["--effort", effort]); }
+        cmd.current_dir(&self.workspace);
+        for var in SCRUBBED_ENV { cmd.env_remove(var); }
+        match opencode_process::run_with_input(cmd, prompt.as_bytes(), stop, limits.timeout, limits.output_bytes) {
+            Ok(out) => parse_output(&out.bytes, &self.model).map_err(|e| {
+                // A failing exit with no usable output still needs a plain explanation.
+                if !out.success && e.code == "unsupported" { AssistantError::new("provider", "Claude Code terminó con un error") } else { e }
+            }),
+            Err(failure) => Err(crate::assistant::process_failure("Claude Code", failure)),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;

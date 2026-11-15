@@ -3,19 +3,28 @@
 //!
 //! Rules, in priority order:
 //! 1. Only a left press and the vertical wheel count; moves, drags, releases and other buttons are `Action::None`.
-//! 2. With the provider modal open it takes every event: a click on an engine row picks it (`ModalPick`), a click outside it
+//! 2. With the picker modal open (step 1, the providers, or step 2, the models of one, which scrolls) it takes every event: a click on a row picks it (`ModalPick`), a click outside it
 //!    closes it (like Esc), a click on its frame does nothing, the wheel moves the cursor.
-//! 3. A click on the input row or anywhere in the AETHER panel focuses the input (like `i`); the wheel over AETHER scrolls the
+//! 3. The command preview (T21b, S28) is drawn over the lower part of the panels, so it takes the events inside it first: a
+//!    click on a suggestion fills the input like Tab (`PreviewPick`); its frame and its usage hint do nothing; the wheel
+//!    over it does nothing (the chat below does not scroll).
+//! 4. A click on the input row or anywhere in the AETHER panel focuses the input (like `i`); the wheel over AETHER scrolls the
 //!    chat `WHEEL_LINES` rows per notch.
-//! 4. Radar: a click on the text of a session row picks that line; on the text of a project header it picks and folds it; on a
+//! 5. Radar: a click on the text of a session row picks that line; on the text of a project header it picks and folds it; on a
 //!    card's border or mascot it picks the card's header. The rows are those of the last frame (`radar_view`, the same
 //!    scroll window the radar drew). The wheel moves the selection one line.
-//! 5. Detail, Cuotas, the HUD and the empty cells do nothing.
+//! 6. Detail (detail windows, S2), while a session is selected: in the overview a click on a window opens it and a click on
+//!    the header opens the «Sesión» sheet; with a window open a click on the `Esc volver` hint of the top border goes back,
+//!    a click on any row of a sub-agent of the Subagentes list opens its sheet, and the wheel anywhere over the panel moves
+//!    the open window (the cursor of the list, the scroll of the others). The geometry is the frame's own (`detail::click`,
+//!    `detail::plan`). With no window open the wheel does nothing there; a project header's summary takes no click.
+//! 7. Cuotas, the HUD and the empty cells do nothing.
 
-use super::keys::{Action, Dir};
-use super::layout::{layout_for, Screen};
+use super::keys::{Action, Dir, Win};
+use super::layout::{self, layout_for, Screen};
+use super::commands;
 use super::provider::{self, Picker};
-use super::{modal_body, radar_view, theme, Content};
+use super::{detail, modal_body, radar_view, theme, Content};
 use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
 use ratatui::layout::{Position, Rect};
 
@@ -34,6 +43,8 @@ pub(super) struct View<'a> {
     /// The chat layout is on screen (`layout_for`): the input writes to AETHER.
     pub(super) chat: bool,
     pub(super) picker: &'a Picker,
+    /// The command preview the last frame showed (T21b).
+    pub(super) preview: Option<&'a super::commands::Preview>,
 }
 
 pub(super) fn act(view: &View, event: MouseEvent) -> Action {
@@ -50,23 +61,33 @@ pub(super) fn act(view: &View, event: MouseEvent) -> Action {
         return match wheel {
             Some(dir) => Action::ModalMove(dir),
             None if !modal.contains(at) => Action::ModalClose,
-            None => modal_row(modal, at, view.picker.rows().len()).map_or(Action::None, Action::ModalPick),
+            None => provider::row_at(view.picker, modal, at).map_or(Action::None, Action::ModalPick),
         };
+    }
+    if let Some(preview) = view.preview {
+        if let Some(popup) = layout::preview_area(modal_body(&p), preview.rows()).filter(|a| a.contains(at)) {
+            return match (wheel, commands::suggestion_at(popup, preview, at)) {
+                (None, Some(i)) => Action::PreviewPick(i),
+                _ => Action::None,
+            };
+        }
     }
     match wheel {
         Some(dir) if p.aether.contains(at) => Action::ChatWheel(if dir == Dir::Up { WHEEL_LINES } else { -WHEEL_LINES }),
         Some(dir) if p.radar.contains(at) => Action::Move(dir),
+        Some(dir) if p.detail.contains(at) && view.content.is_some_and(Content::window_open) => Action::Window(Win::Wheel(dir)),
         Some(_) => Action::None,
         None if p.input.contains(at) || p.aether.contains(at) => Action::FocusInput,
         None if p.radar.contains(at) => view.content.and_then(|c| radar_click(c, p.radar, at)).unwrap_or(Action::None),
+        None if p.detail.contains(at) => view.content.and_then(|c| detail_click(c, p.detail, at)).map_or(Action::None, Action::Window),
         None => Action::None,
     }
 }
 
-/// The engine row under `at`: the rows start under the modal's top border and stop above its footer.
-fn modal_row(modal: Rect, at: Position, rows: usize) -> Option<usize> {
-    let inner = theme::block("Proveedor").inner(modal);
-    (inner.contains(at) && usize::from(at.y - inner.y) < rows).then(|| usize::from(at.y - inner.y))
+/// A click on the detail panel of a selected session, by the geometry the frame drew it with (`detail::click`). A project
+/// header's summary has nothing to click.
+fn detail_click(content: &Content, panel: Rect, at: Position) -> Option<Win> {
+    detail::click(content.session.as_ref()?, &content.nav, panel, at)
 }
 
 fn radar_click(content: &Content, radar: Rect, at: Position) -> Option<Action> {

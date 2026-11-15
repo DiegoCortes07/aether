@@ -27,6 +27,7 @@ impl Aether {
     }
     pub(super) fn project_tool(&self, call: &Call, budget: usize) -> ToolOutcome {
         let known=self.known_projects();
+        let roots=self.roots();
         let value=if call.tool=="list_projects" {
             if !call.args.is_null() && !call.args.as_object().is_some_and(|args|args.is_empty()) { missing("refused") }
             else { json!({"origin":"local:project","state":"available","projects":known.iter().take(64).map(|p|crate::assistant::redact(p)).collect::<Vec<_>>(),"truncated":known.len()>64}) }
@@ -34,7 +35,7 @@ impl Aether {
             let key=if call.tool=="project_card" {"path"} else {"base"};
             let path=call.args.as_object().filter(|args|args.len()==1).and_then(|args|args.get(key)).and_then(Value::as_str);
             match path {
-                Some(path) if !path.trim().is_empty() => self.project_job(path.to_owned(),call.tool=="scan_projects",known),
+                Some(path) if !path.trim().is_empty() => self.project_job(path.to_owned(),call.tool=="scan_projects",Access{roots,seen:known}),
                 _ => missing("refused"),
             }
         };
@@ -52,7 +53,7 @@ impl Aether {
             return ToolOutcome::Result(missing("partial").to_string());
         }
     }
-    fn project_job(&self, requested: String, scan: bool, known: Vec<String>) -> Value {
+    fn project_job(&self, requested: String, scan: bool, access: Access) -> Value {
         if self.stop.load(Ordering::SeqCst) || self.projects.busy.swap(true,Ordering::SeqCst) { return missing("partial"); }
         let state=self.projects.clone();let runner=self.runner.clone();let stop=self.stop.clone();
         let deadline=Instant::now()+LIMIT;
@@ -62,12 +63,14 @@ impl Aether {
             struct Release(Arc<State>);
             impl Drop for Release {fn drop(&mut self){self.0.busy.store(false,Ordering::SeqCst);}}
             let _release=Release(state.clone());
-            let value=match guarded(&requested,&known) {
-                Some(path) if !expired(deadline,&stop) => {
+            let value=match guarded(&requested,&access,scan) {
+                Ok(path) if !expired(deadline,&stop) => {
                     if scan { scan_once(&path,deadline,&stop) }
                     else { card(&state,&path,DeadlineRunner{runner,deadline,stop:stop.clone()}) }
                 },
-                Some(_) => missing("partial"),None => missing("refused"),
+                Ok(_) => missing("partial"),
+                Err(Refusal::SeenOnly) => json!({"origin":"local:project","state":"refused","note":SEEN_ONLY_NOTE}),
+                Err(Refusal::Denied) => missing("refused"),
             };
             drop(_release);
             let _=sender.send(value);
@@ -85,24 +88,47 @@ fn plain(path: &Path) -> bool {
     }
     true
 }
-fn guarded(requested: &str, known: &[String]) -> Option<PathBuf> {
+/// What a project path may be checked against: saved working roots (scan and card) and every project already seen (card only).
+struct Access { roots: Vec<String>, seen: Vec<String> }
+enum Refusal { Denied, SeenOnly }
+const SEEN_ONLY_NOTE: &str = "scan_projects solo recorre dentro de las raíces de trabajo guardadas";
+/// The canonical form of `entry` when it is a real folder that passes the strict deny-list (root or seen project alike).
+fn usable(entry: &str) -> Option<PathBuf> {
+    let real=Path::new(entry).canonicalize().ok().filter(|p|p.is_dir())?;
+    (!lookups::denied_anywhere(&real)).then_some(real)
+}
+fn guarded(requested: &str, access: &Access, scan: bool) -> Result<PathBuf,Refusal> {
     let path=Path::new(requested);
-    if !path.is_absolute() || requested.replace('\\',"/").starts_with("//") || requested.chars().any(char::is_control) {return None;}
+    if !path.is_absolute() || requested.replace('\\',"/").starts_with("//") || requested.chars().any(char::is_control) {return Err(Refusal::Denied);}
+    // A denied path is refused before any disk access.
+    if lookups::denied_anywhere(path) {return Err(Refusal::Denied);}
     #[cfg(windows)] {
         let bytes=requested.as_bytes();
-        if bytes.get(1)==Some(&b':') && crate::terminal::win::is_remote_drive(bytes[0] as char) {return None;}
+        if bytes.get(1)==Some(&b':') && crate::terminal::win::is_remote_drive(bytes[0] as char) {return Err(Refusal::Denied);}
     }
     let mut prefix=PathBuf::new();
     for component in path.components() {
         prefix.push(component.as_os_str());
         match component {
-            std::path::Component::ParentDir => return None,
-            std::path::Component::Normal(_) if !plain(&prefix) => return None,
+            std::path::Component::ParentDir => return Err(Refusal::Denied),
+            std::path::Component::Normal(_) if !plain(&prefix) => return Err(Refusal::Denied),
             _=>(),
         }
     }
-    let env=LookupEnv{folders:vec![],roots:known.to_vec(),terminals:None,memory:None};
-    lookups::resolve(&env,requested,"").ok().map(|(_,path)|path)
+    // The resolved path (every component of the project and of its root) must pass the deny-list too.
+    let real=path.canonicalize().ok().filter(|p|p.is_dir()).ok_or(Refusal::Denied)?;
+    if lookups::denied_anywhere(&real) {return Err(Refusal::Denied);}
+    // A seen project that is itself too broad (home, a drive) only vouches for itself, never for what lies below it.
+    let under=|entries:&[String],strict:bool|entries.iter().filter_map(|e|usable(e)).find(|entry|
+        real.starts_with(entry) && (!strict || *entry==real || !lookups::too_broad(entry)));
+    let _anchor=match under(&access.roots,false) {
+        Some(root)=>root,
+        None if scan => return Err(if under(&access.seen,true).is_some() {Refusal::SeenOnly} else {Refusal::Denied}),
+        None => under(&access.seen,true).ok_or(Refusal::Denied)?,
+    };
+    // The anchor is already authorized and checked; `resolve` adds the network and too-broad guards without a substring check of folder names below it.
+    let env=LookupEnv{folders:vec![requested.to_owned()],roots:vec![],terminals:None,memory:None};
+    lookups::resolve(&env,requested,"").map(|(_,path)|path).map_err(|_|Refusal::Denied)
 }
 fn display_path(path: &Path) -> String {
     let raw=path.to_string_lossy();
@@ -113,7 +139,8 @@ fn card(state: &State, path: &Path, runner: DeadlineRunner) -> Value {
     let head=runner.run("git",&["rev-parse".into(),"--verify".into(),"HEAD".into()],path)
         .ok().filter(|(code,_)|*code==0).map(|(_,text)|text).unwrap_or_default();
     if expired(runner.deadline,&runner.stop) {return missing("partial");}
-    let stamps:Vec<_>=FILES.iter().map(|name|std::fs::symlink_metadata(path.join(name)).ok()
+    // Manifests, the folder itself (top-level entries) and the git files that move with staging and branches.
+    let stamps:Vec<_>=FILES.iter().copied().chain([".",".git/index",".git/packed-refs",".git/refs/heads",".git/HEAD"]).map(|name|std::fs::symlink_metadata(path.join(name)).ok()
         .and_then(|m|Some((m.len(),m.modified().ok()?)))).collect();
     if expired(runner.deadline,&runner.stop) {return missing("partial");}
     if let Ok(cache)=state.cache.lock() {

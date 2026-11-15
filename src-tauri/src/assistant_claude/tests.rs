@@ -1,0 +1,293 @@
+use super::*;
+use crate::assistant::availability::{tests::Tmp, tests_host, Host, CLI_MISSING, NO_SESSION};
+use serde_json::Value;
+use std::sync::atomic::Ordering;
+use std::time::{Duration, Instant};
+
+fn result_json(extra: Value) -> String {
+    let mut v = serde_json::json!({"type":"result","subtype":"success","is_error":false,"num_turns":1,"result":"  answer  ","permission_denials":[],"modelUsage":{"claude-sonnet-x":{}}});
+    for (k, x) in extra.as_object().unwrap() { v[k] = x.clone(); }
+    v.to_string()
+}
+
+// --- output validation (pure) -------------------------------------------------------------------
+
+#[test]
+fn a_one_turn_result_is_the_answer_and_names_the_model_the_cli_used() {
+    assert_eq!(parse_output(result_json(serde_json::json!({})).as_bytes(), "sonnet").unwrap(), ProviderReply { response: "answer".into(), model: "claude-sonnet-x".into() });
+    let bare = result_json(serde_json::json!({"modelUsage": null}));
+    assert_eq!(parse_output(bare.as_bytes(), "sonnet").unwrap().model, "sonnet", "without usage the requested model is reported");
+    let array = format!("[{{\"type\":\"system\",\"subtype\":\"init\"}},{}]", result_json(serde_json::json!({})));
+    assert_eq!(parse_output(array.as_bytes(), "sonnet").unwrap().response, "answer");
+}
+
+#[test]
+fn any_sign_of_tool_use_discards_the_answer_with_a_fixed_error() {
+    let cases = [
+        result_json(serde_json::json!({"num_turns": 2})),
+        result_json(serde_json::json!({"permission_denials": [{"tool_name":"Bash","tool_input":{"command":"echo SECRET"}}]})),
+        format!("[{{\"type\":\"assistant\",\"message\":{{\"content\":[{{\"type\":\"tool_use\",\"name\":\"Read\",\"input\":{{}}}}]}}}},{}]", result_json(serde_json::json!({}))),
+        format!("[{{\"type\":\"user\",\"message\":{{\"content\":[{{\"type\":\"tool_result\",\"content\":\"file text\"}}]}}}},{}]", result_json(serde_json::json!({}))),
+    ];
+    for out in cases {
+        let e = parse_output(out.as_bytes(), "sonnet").unwrap_err();
+        assert_eq!((e.code, e.message.as_str()), ("tool_use", TOOL_USE), "{out}");
+        assert!(!e.message.contains("answer") && !e.message.contains("SECRET"));
+    }
+}
+
+#[test]
+fn an_output_that_cannot_prove_a_single_toolless_turn_is_refused() {
+    let no_turns = serde_json::json!({"type":"result","subtype":"success","is_error":false,"result":"x"}).to_string();
+    for out in [no_turns, "plain text".into(), "".into(), "{}".into(), "[]".into(), serde_json::json!({"type":"system"}).to_string()] {
+        assert_eq!(parse_output(out.as_bytes(), "sonnet").unwrap_err().code, "unsupported", "{out}");
+    }
+}
+
+#[test]
+fn errors_and_empty_answers_become_short_fixed_sentences_never_the_raw_text() {
+    let err = |text: &str| parse_output(result_json(serde_json::json!({"is_error": true, "subtype": "error", "result": text})).as_bytes(), "sonnet").unwrap_err();
+    assert!(err("Claude AI usage limit reached|1700000000 for alice@example.com").message.contains("límite"));
+    assert!(err("Invalid API key · Please run /login").message.contains("sesión iniciada"));
+    let other = err("stack trace C:\\Users\\alice\\secret.txt");
+    assert_eq!((other.code, other.message.as_str()), ("provider", "Claude Code informó un error"));
+    assert_eq!(parse_output(result_json(serde_json::json!({"result": " \n"})).as_bytes(), "sonnet").unwrap_err().code, "invalid_response");
+    assert_eq!(parse_output(result_json(serde_json::json!({"subtype": "error_max_turns"})).as_bytes(), "sonnet").unwrap_err().code, "provider");
+}
+
+// --- process behaviour through a fake `claude` --------------------------------------------------
+
+fn scratch(tag: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("agent-radar-claude-test-{tag}-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+/// A node script standing in for `claude`: reads the prompt from stdin, then runs `body`.
+fn fake(body: &str) -> (ClaudeProvider, PathBuf) {
+    let dir = scratch("fake");
+    let script = dir.join("fake-claude.js");
+    let src = format!("let input='';process.stdin.on('data',d=>input+=d);process.stdin.on('end',()=>{{const argv=process.argv.slice(2);const out=o=>process.stdout.write(JSON.stringify(o));const ok=text=>out({{type:'result',subtype:'success',is_error:false,num_turns:1,result:text,permission_denials:[]}});{body}}});");
+    std::fs::write(&script, src).unwrap();
+    (ClaudeProvider::with("node", &[&script], &dir.join("workspace"), "test-model"), dir)
+}
+
+fn limits() -> Limits { Limits { input_bytes: 10_000, output_bytes: 100_000, timeout: Duration::from_secs(10) } }
+
+const EXPECTED_ARGV: [&str; 17] = [
+    "-p", "--output-format", "json", "--tools", "", "--restricted", "--safe-mode", "--strict-mcp-config", "--disable-slash-commands",
+    "--no-session-persistence", "--no-chrome", "--permission-mode", "dontAsk", "--permission-prompts", "none", "--model", "test-model",
+];
+
+#[test]
+fn the_prompt_travels_on_stdin_every_isolation_flag_is_present_and_it_runs_in_the_empty_workspace() {
+    std::env::set_var("ANTHROPIC_API_KEY", "synthetic-not-a-key");
+    std::env::set_var("ANTHROPIC_BASE_URL", "http://127.0.0.1:9");
+    std::env::set_var("CLAUDE_CODE_USE_BEDROCK", "1");
+    let (p, dir) = fake("ok(JSON.stringify({argv,input,key:process.env.ANTHROPIC_API_KEY||null,url:process.env.ANTHROPIC_BASE_URL||null,bedrock:process.env.CLAUDE_CODE_USE_BEDROCK||null,cwd:process.cwd(),entries:require('fs').readdirSync('.')}));");
+    let prompt = "line one \"quoted\" & | > echo hacked\nsecond line with 日本語";
+    let reply = p.run(prompt, &AtomicBool::new(false), &limits()).unwrap();
+    for k in ["ANTHROPIC_API_KEY", "ANTHROPIC_BASE_URL", "CLAUDE_CODE_USE_BEDROCK"] { std::env::remove_var(k); }
+    let seen: Value = serde_json::from_str(&reply.response).unwrap();
+    assert_eq!(seen["input"], prompt, "the whole prompt is on stdin");
+    let argv: Vec<&str> = seen["argv"].as_array().unwrap().iter().map(|v| v.as_str().unwrap()).collect();
+    assert_eq!(argv, EXPECTED_ARGV);
+    assert!(!seen["argv"].to_string().contains("hacked"), "no prompt text in the command line");
+    for k in ["key", "url", "bedrock"] { assert_eq!(seen[k], Value::Null, "{k} must not reach the CLI: it would switch the credential, the billing or the endpoint"); }
+    assert!(std::fs::canonicalize(seen["cwd"].as_str().unwrap()).unwrap().ends_with("workspace"), "runs only in Radar's own folder");
+    assert_eq!(seen["entries"], serde_json::json!([]), "the workspace is empty: no project to read");
+    assert_eq!(reply.model, "test-model");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn tool_use_in_the_output_returns_the_fixed_error_and_never_the_answer() {
+    let (p, dir) = fake("out({type:'result',subtype:'success',is_error:false,num_turns:3,result:'LEAKED ANSWER',permission_denials:[]});");
+    let e = p.run("hi", &AtomicBool::new(false), &limits()).unwrap_err();
+    assert_eq!((e.code, e.message.as_str()), ("tool_use", TOOL_USE));
+    assert!(!format!("{e:?}").contains("LEAKED"));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn exit_code_zero_is_not_success_and_a_failing_exit_still_explains_itself() {
+    let cases: [(&str, &str); 3] = [
+        ("ok('');", "invalid_response"),
+        ("console.log('plain text, not json');", "unsupported"),
+        ("ok('fine');", "ok"),
+    ];
+    for (body, code) in cases {
+        let (p, dir) = fake(body);
+        let got = p.run("hi", &AtomicBool::new(false), &limits());
+        assert_eq!(got.map(|_| "ok").unwrap_or_else(|e| e.code), code, "{body}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+    let (p, dir) = fake("out({type:'result',subtype:'success',is_error:true,num_turns:1,result:'rate limit reached',permission_denials:[]});process.exitCode=1;");
+    let e = p.run("hi", &AtomicBool::new(false), &limits()).unwrap_err();
+    assert!(e.code == "provider" && e.message.contains("límite"), "{e:?}");
+    std::fs::remove_dir_all(&dir).unwrap();
+    let (p, dir) = fake("process.stderr.write('C:/Users/alice/secret');process.exitCode=3;");
+    assert_eq!(p.run("hi", &AtomicBool::new(false), &limits()).unwrap_err().message, "Claude Code terminó con un error");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn hangs_floods_and_cancellation_are_bounded() {
+    let (p, dir) = fake("setInterval(()=>{},100);");
+    let start = Instant::now();
+    let slow = Limits { timeout: Duration::from_millis(400), ..limits() };
+    assert_eq!(p.run("hi", &AtomicBool::new(false), &slow).unwrap_err().code, "timeout");
+    assert!(start.elapsed() < Duration::from_secs(5));
+    let stop = Arc::new(AtomicBool::new(false));
+    let gate = stop.clone();
+    let signal = std::thread::spawn(move || { std::thread::sleep(Duration::from_millis(300)); gate.store(true, Ordering::SeqCst); });
+    let start = Instant::now();
+    assert_eq!(p.run("hi", &stop, &limits()).unwrap_err().code, "cancelled");
+    signal.join().unwrap();
+    assert!(start.elapsed() < Duration::from_secs(5));
+    std::fs::remove_dir_all(&dir).unwrap();
+    let (flood, dir) = fake("process.stdout.write('x'.repeat(500000));setInterval(()=>{},100);");
+    let small = Limits { output_bytes: 50_000, ..limits() };
+    assert_eq!(flood.run("hi", &AtomicBool::new(false), &small).unwrap_err().code, "oversize");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn input_over_the_limit_never_starts_a_process_and_a_missing_cli_is_reported() {
+    let (p, dir) = fake("ok('x');");
+    let tiny = Limits { input_bytes: 10, ..limits() };
+    assert_eq!(p.run("this prompt is longer than ten bytes", &AtomicBool::new(false), &tiny).unwrap_err().code, "oversize");
+    assert!(!dir.join("workspace").exists(), "refused before touching the filesystem");
+    std::fs::remove_dir_all(&dir).unwrap();
+    let workspace = scratch("missing");
+    let missing = ClaudeProvider::with(workspace.join("no-such-claude.exe").to_str().unwrap(), &[], &workspace.join("w"), "m");
+    assert_eq!(missing.run("hi", &AtomicBool::new(false), &limits()).unwrap_err().message, "No se pudo iniciar Claude Code");
+    std::fs::remove_dir_all(&workspace).unwrap();
+}
+
+#[test]
+fn readiness_is_the_passive_availability_with_its_fixed_reasons() {
+    let d = Tmp::new();
+    let touch = |rel: &str| { let p = d.0.join(rel); std::fs::create_dir_all(p.parent().unwrap()).unwrap(); std::fs::write(p, "x").unwrap(); };
+    let (p, dir) = fake("");
+    let host = || Host { path: vec![d.0.join("bin")], home: Some(d.0.join("home")), ..Host::default() };
+    tests_host::set(Host::default());
+    assert_eq!(p.readiness().unwrap_err(), CLI_MISSING);
+    touch(&format!("bin/{}", if cfg!(windows) { "claude.exe" } else { "claude" }));
+    tests_host::set(host());
+    assert_eq!(p.readiness().unwrap_err(), NO_SESSION);
+    touch("home/.claude/.credentials.json");
+    assert_eq!(p.readiness(), Ok(()));
+    tests_host::set(Host::default());
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn a_chosen_model_is_what_the_cli_is_asked_for_and_the_original_provider_keeps_its_own() {
+    let (p, dir) = fake("ok(JSON.stringify({argv}));");
+    let chosen = p.with_model("opus").expect("claude can be rebuilt for a model");
+    assert_eq!((chosen.name(), chosen.model()), ("claude", "opus".to_owned()));
+    assert_eq!(p.model(), "test-model");
+    let seen: Value = serde_json::from_str(&chosen.run("hola", &AtomicBool::new(false), &limits()).unwrap().response).unwrap();
+    let argv: Vec<&str> = seen["argv"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
+    assert_eq!(argv.iter().position(|a| *a == "--model").map(|i| argv[i + 1]), Some("opus"));
+    assert_eq!(argv.iter().filter(|a| **a == "--model").count(), 1);
+    assert!(p.with_model("--evil").is_none());
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+// --- verifier follow-ups (D2, D4, shim, live) -----------------------------------------------------
+
+#[test]
+fn several_models_in_the_usage_never_report_the_auxiliary_one() {
+    let two = result_json(serde_json::json!({"modelUsage": {"claude-haiku-aux": {}, "claude-sonnet-x": {}}}));
+    assert_eq!(parse_output(two.as_bytes(), "sonnet").unwrap().model, "sonnet", "ambiguous usage: the model the turn was asked for");
+    let one = result_json(serde_json::json!({"modelUsage": {"claude-sonnet-x": {}}}));
+    assert_eq!(parse_output(one.as_bytes(), "sonnet").unwrap().model, "claude-sonnet-x", "a single model is named unambiguously");
+}
+
+#[test]
+fn an_error_before_any_turn_is_a_provider_error_not_tool_use() {
+    let out = result_json(serde_json::json!({"is_error": true, "subtype": "error", "num_turns": 0, "result": "Not logged in · Please run /login"}));
+    let e = parse_output(out.as_bytes(), "sonnet").unwrap_err();
+    assert_eq!((e.code, e.message.as_str()), ("provider", "Claude Code no tiene la sesión iniciada"));
+    for denials in [serde_json::json!({"a": 1}), serde_json::json!("denied"), serde_json::json!([null]), serde_json::json!(1)] {
+        let out = result_json(serde_json::json!({"permission_denials": denials}));
+        assert_eq!(parse_output(out.as_bytes(), "sonnet").unwrap_err().code, "tool_use", "{denials}");
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn the_empty_tools_argument_and_the_prompt_survive_a_cmd_shim() {
+    let dir = scratch("shim");
+    let js = dir.join("fake.js");
+    std::fs::write(&js, "let i='';process.stdin.on('data',d=>i+=d);process.stdin.on('end',()=>process.stdout.write(JSON.stringify({type:'result',subtype:'success',is_error:false,num_turns:1,result:JSON.stringify({argv:process.argv.slice(2),i}),permission_denials:[]})));").unwrap();
+    let cmd = dir.join("claude.cmd");
+    std::fs::write(&cmd, format!("@node \"{}\" %*\r\n", js.display())).unwrap();
+    let p = ClaudeProvider::with(cmd.to_str().unwrap(), &[], &dir.join("w"), "sonnet");
+    let reply = p.run("hola \"x\" & y", &AtomicBool::new(false), &limits()).unwrap();
+    let seen: Value = serde_json::from_str(&reply.response).unwrap();
+    let argv: Vec<&str> = seen["argv"].as_array().unwrap().iter().map(|v| v.as_str().unwrap()).collect();
+    let at = argv.iter().position(|a| *a == "--tools").unwrap();
+    assert_eq!(argv[at + 1], "", "the empty argument that disables every tool is not lost");
+    assert_eq!(seen["i"], "hola \"x\" & y");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// Real `claude`, the user's own session, ONE turn. Run by hand: see docs/aether-providers.md.
+#[test]
+#[ignore = "real turn with the user's own session"]
+fn claude_answers_a_synthetic_prompt_without_any_tool() {
+    let host = Host::from_lookup(&|k| std::env::var_os(k));
+    let provider = ClaudeProvider::detect_with(&host);
+    let started = Instant::now();
+    // `Ok` already proves `num_turns == 1`, no permission denial and no tool message (parse_output refuses anything else).
+    let reply = provider.run("Responde únicamente con la palabra LISTO.", &AtomicBool::new(false), &Limits::default()).expect("one tool-less turn");
+    println!("model = {}, took {:?}, answer = {:?}", reply.model, started.elapsed(), reply.response);
+    assert!(reply.response.contains("LISTO"), "{:?}", reply.response);
+}
+
+// --- reasoning effort (T3; S3, S4) -------------------------------------------------------------
+
+#[test]
+fn a_chosen_effort_is_one_effort_argument_next_to_the_model_and_the_original_keeps_none() {
+    let (p, dir) = fake("ok(JSON.stringify({argv}));");
+    let chosen = p.with_model("claude-opus-5-5").unwrap().with_effort("XHigh").expect("opus 5.5 accepts xhigh");
+    assert_eq!((chosen.name(), chosen.model(), chosen.effort()), ("claude", "claude-opus-5-5".to_owned(), Some("xhigh".to_owned())), "the table's spelling");
+    assert_eq!(p.effort(), None);
+    let seen: Value = serde_json::from_str(&chosen.run("hola", &AtomicBool::new(false), &limits()).unwrap().response).unwrap();
+    let argv: Vec<&str> = seen["argv"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
+    let mut expected: Vec<&str> = EXPECTED_ARGV[..15].to_vec();
+    expected.extend(["--model", "claude-opus-5-5", "--effort", "xhigh"]);
+    assert_eq!(argv, expected);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn without_an_effort_the_command_line_is_byte_identical_to_before() {
+    let (p, dir) = fake("ok(JSON.stringify({argv}));");
+    let seen: Value = serde_json::from_str(&p.run("hola", &AtomicBool::new(false), &limits()).unwrap().response).unwrap();
+    let argv: Vec<&str> = seen["argv"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
+    assert_eq!(argv, EXPECTED_ARGV);
+    let model_only = p.with_model("claude-opus-5-5").unwrap();
+    let seen: Value = serde_json::from_str(&model_only.run("hola", &AtomicBool::new(false), &limits()).unwrap().response).unwrap();
+    assert!(!seen["argv"].to_string().contains("--effort"));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn an_effort_the_model_lacks_or_a_non_token_is_refused_and_a_model_change_keeps_only_a_valid_one() {
+    let (p, dir) = fake("ok(JSON.stringify({argv}));");
+    assert!(p.with_effort("high").is_none(), "test-model is not in the table: no efforts");
+    let opus46 = p.with_model("claude-opus-4-6").unwrap();
+    for bad in ["xhigh", "ultra", "", "--evil", "none", " high", "high\n"] {
+        assert!(opus46.with_effort(bad).is_none(), "{bad:?}");
+    }
+    assert_eq!(opus46.with_effort("max").unwrap().effort(), Some("max".to_owned()));
+    let opus55 = p.with_model("claude-opus-5-5").unwrap().with_effort("xhigh").unwrap();
+    assert_eq!(opus55.with_model("claude-opus-4-6").unwrap().effort(), None, "Opus 4.6 has no xhigh: dropped, never passed");
+    assert_eq!(opus55.with_model("claude-fable-5-2").unwrap().effort(), Some("xhigh".to_owned()));
+    assert_eq!(p.with_model("opus").unwrap().with_effort("high").unwrap().model(), "opus", "an old alias still resolves its efforts");
+    std::fs::remove_dir_all(&dir).unwrap();
+}

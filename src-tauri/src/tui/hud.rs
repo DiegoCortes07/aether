@@ -1,8 +1,9 @@
 //! HUD (T8b, T17a, T19a; S4, S13, S23, S26): what the terminal shows on its single HUD row, from real data only.
 //!
-//! The row is a telemetry bar (`bar`): the brand, a status pill for the observer's state, the observer's own word (the
-//! T8a mapping), the stale-build warning when the joined observer runs another build (S22), the radar counters and this
-//! build's version. `HudModel::line` is the same information as plain text (`AETHER — <observer word>`), which the tests
+//! The row is a telemetry bar (`bar`): the brand, a status chip for the observer (its signal, and its own word of the T8a
+//! mapping when that says more), a second chip for Engram (`Aether::memory_status`, engram-memory S5), the stale-build
+//! warning when the joined observer runs another build (S22), the radar counters and this build's version. Both chips
+//! are `theme::chip`, so the two services read alike. `HudModel::line` is the observer's part as plain text (`AETHER — <observer word>`), which the tests
 //! read. The usage strip that used to be a second row moved to the quota panel (`quota.rs`, S23); the model still
 //! carries that panel's data (`HudModel::quota`) because the 250 ms tick compares whole models to decide whether to
 //! redraw, and both are built from the same observer view.
@@ -113,18 +114,38 @@ impl Signal {
         }
     }
 
-    /// The pill's text and accent.
-    pub(super) fn pill(self) -> (&'static str, Color) {
+    /// The reading of the observer's chip and its accent.
+    pub(super) fn reading(self) -> (&'static str, Color) {
         match self {
-            Signal::Live => ("● LIVE", theme::EMERALD),
-            Signal::Partial => ("◐ PARCIAL", theme::AMBER),
-            Signal::Busy => ("◐ OCUPADO", theme::AMBER),
-            Signal::Connecting => ("◌ CONECTANDO", theme::CYAN),
-            Signal::Local => ("◆ LOCAL", theme::AMBER),
-            Signal::Offline => ("✕ OFFLINE", theme::RUBY),
-            Signal::Other => ("◇ ESTADO", theme::NEUTRAL),
-            Signal::None => ("○ SIN SEÑAL", theme::NEUTRAL),
+            Signal::Live => ("● conectado", theme::EMERALD),
+            Signal::Partial => ("◐ parcial", theme::AMBER),
+            Signal::Busy => ("◐ ocupado", theme::AMBER),
+            Signal::Connecting => ("◌ conectando", theme::CYAN),
+            Signal::Local => ("◆ local", theme::AMBER),
+            Signal::Offline => ("✕ desconectado", theme::RUBY),
+            Signal::Other => ("◇ estado", theme::NEUTRAL),
+            Signal::None => ("○ sin señal", theme::NEUTRAL),
         }
+    }
+
+    /// True when the chip already says everything `word` says, so the word is not repeated beside it. A word with a
+    /// detail (` · Motivo: …`) or of any other signal carries more than its chip and is always shown.
+    fn says(self, word: &str) -> bool {
+        matches!((self, word), (Signal::Live, "Observador conectado") | (Signal::Busy, "Observador ocupado") | (Signal::Connecting, "Conectando…"))
+    }
+}
+
+/// Where Engram listens (`engram::DEFAULT_BASE` without its scheme): the quiet detail beside its chip.
+const MEMORY_ENDPOINT: &str = "127.0.0.1:7437";
+
+/// The reading of Engram's chip and its accent, from `Aether::memory_status` (available | offline | unknown | unavailable).
+/// Only `available` is painted as working; anything else, a new state included, reads «no disponible».
+pub(super) fn memory_reading(state: &str) -> (&'static str, Color) {
+    match state {
+        "available" => ("● disponible", theme::EMERALD),
+        "offline" => ("✕ sin conexión", theme::RUBY),
+        "unknown" => ("◌ comprobando", theme::CYAN),
+        _ => ("○ no disponible", theme::NEUTRAL),
     }
 }
 
@@ -135,39 +156,64 @@ pub(super) struct Stats {
     pub(super) resting: usize,
 }
 
-/// The telemetry bar (S26) for `width` cells: the brand, the status pill and the observer's own word, the stale-build
-/// warning in amber, the radar counters and, at the right edge, this build's version. `model` of `None` (no observer
-/// connection) reads «sin lectura» behind a neutral pill. Everything shown is real data: no latency is measured anywhere,
-/// so none is drawn. What does not fit goes in this order: the version, then the counters; the word is cut by the terminal.
-pub(super) fn bar(model: Option<&HudModel>, stats: Stats, width: usize) -> Line<'static> {
+/// The telemetry bar (S26) for `width` cells: the brand, one status chip per service (the observer, then Engram), the
+/// stale-build warning in amber, the radar counters and, at the right edge, this build's version.
+///
+/// The observer's chip is its signal; its own word follows only when it says more than the chip (a detail, a lost or
+/// partial state). `model` of `None` (no observer connection) reads «sin lectura» behind a neutral chip. `memory` is the
+/// chat's Engram state (`Panel::memory_state`), `None` without a chat: then there is no Engram chip at all. Everything
+/// shown is real data: no latency is measured anywhere, so none is drawn. What does not fit goes in this order: the
+/// version, Engram's address, the counters, Engram's chip; the observer's chip always stays (the terminal cuts its word).
+pub(super) fn bar(model: Option<&HudModel>, stats: Stats, memory: Option<&str>, width: usize) -> Line<'static> {
     let (signal, word, stale) = match model {
         Some(m) => (Signal::of(&m.word), m.word.as_str(), m.stale_build),
         None => (Signal::None, NO_READING, false),
     };
-    let (label, accent) = signal.pill();
-    let mut spans = vec![
-        Span::styled(" ✦ AETHER", Style::new().fg(theme::LAVENDER).add_modifier(Modifier::BOLD)),
-        theme::divider(),
-        theme::pill(label, accent),
-        Span::styled(format!(" {word}"), Style::new().fg(if model.is_some() { theme::TEXT } else { theme::MUTED })),
-    ];
+    let (reading, accent) = signal.reading();
+    let mut spans = vec![Span::styled(" ✦ AETHER", Style::new().fg(theme::LAVENDER).add_modifier(Modifier::BOLD)), theme::divider()];
+    spans.extend(theme::chip("Observador", reading, accent));
+    if !signal.says(word) {
+        spans.push(Span::styled(format!(" {word}"), Style::new().fg(if model.is_some() { theme::TEXT } else { theme::MUTED })));
+    }
     if stale {
         spans.push(theme::divider());
         spans.push(Span::styled(format!("⚠ {STALE_BUILD}"), Style::new().fg(theme::AMBER).add_modifier(Modifier::BOLD)));
     }
     let used = |spans: &[Span]| spans.iter().map(Span::width).sum::<usize>();
+    let engram: Vec<Span> = memory.map(memory_reading).map_or_else(Vec::new, |(reading, accent)| {
+        let mut chip = vec![theme::divider()];
+        chip.extend(theme::chip("Engram", reading, accent));
+        chip
+    });
+    let endpoint = Span::styled(format!(" {MEMORY_ENDPOINT}"), Style::new().fg(theme::MUTED));
     let mut counters = Vec::new();
     if stats.active + stats.resting > 0 {
         counters.push(theme::divider());
         counters.push(Span::styled(format!("● {}", plural(stats.active, "activo", "activos")), Style::new().fg(if stats.active > 0 { theme::EMERALD } else { theme::MUTED })));
         counters.push(Span::styled(format!("  ○ {} en reposo", stats.resting), Style::new().fg(theme::MUTED)));
     }
-    let version = Span::styled(concat!("v", env!("CARGO_PKG_VERSION"), " "), Style::new().fg(theme::MUTED));
-    if used(&spans) + used(&counters) <= width {
+    // The fullest set of optional segments that fits, in the order they give way; they are drawn in reading order.
+    let room = width.saturating_sub(used(&spans));
+    let (with_engram, with_endpoint, with_counters) = [(true, true, true), (true, false, true), (true, false, false), (false, false, false)]
+        .into_iter()
+        .find(|&(chip, address, count)| {
+            let engram_width = if chip { used(&engram) + if address && !engram.is_empty() { endpoint.width() } else { 0 } } else { 0 };
+            engram_width + if count { used(&counters) } else { 0 } <= room
+        })
+        .unwrap_or_default();
+    if with_engram && !engram.is_empty() {
+        spans.extend(engram);
+        if with_endpoint {
+            spans.push(endpoint);
+        }
+    }
+    if with_counters {
         spans.append(&mut counters);
     }
+    // The version is the first to go: it is drawn only beside a bar that kept everything else.
+    let version = Span::styled(concat!("v", env!("CARGO_PKG_VERSION"), " "), Style::new().fg(theme::MUTED));
     let left = used(&spans);
-    if left + 2 + version.width() <= width {
+    if with_endpoint && left + 2 + version.width() <= width {
         spans.push(Span::raw(" ".repeat(width - left - version.width())));
         spans.push(version);
     }

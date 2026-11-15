@@ -33,17 +33,17 @@ fn plan(agent: Agent, percent: f64, updated_ms: u64) -> PlanUsage {
 }
 
 /// Real `serve` over in-memory stores on a unique local pipe.
-struct Fixture { events: EventStore, usage: UsageStore, claude: Mutex<Option<ClaudeUsageStatus>>, write_failures: Mutex<Option<u64>>, stop: AtomicBool, label: String }
+struct Fixture { events: EventStore, usage: UsageStore, claude: Mutex<Option<ClaudeUsageStatus>>, write_failures: Mutex<Option<u64>>, feed: Mutex<Option<crate::agent_feed::worker::CoverageSnapshot>>, stop: AtomicBool, label: String }
 impl Fixture {
     fn new() -> Self {
-        Self { events: EventStore::new(16), usage: UsageStore::new(), claude: Mutex::new(None), write_failures: Mutex::new(None), stop: AtomicBool::new(false), label: label() }
+        Self { events: EventStore::new(16), usage: UsageStore::new(), claude: Mutex::new(None), write_failures: Mutex::new(None), feed: Mutex::new(None), stop: AtomicBool::new(false), label: label() }
     }
     fn run<R>(&self, body: impl FnOnce(&Self, &ScopedJoinHandle<'_, io::Result<()>>) -> R) -> R {
         struct StopOnDrop<'a>(&'a AtomicBool); // a panicking body must not leave the server running
         impl Drop for StopOnDrop<'_> { fn drop(&mut self) { self.0.store(true, Ordering::SeqCst); } }
         scope(|s| {
             let server = s.spawn(|| serve(&self.label, Duration::from_secs(3), &self.events, &self.usage,
-                || HostFacts { status: HostStatus { capture_enabled: true }, claude: self.claude.lock().unwrap().clone(), write_failures: *self.write_failures.lock().unwrap() }, &self.stop));
+                || HostFacts { status: HostStatus { capture_enabled: true }, claude: self.claude.lock().unwrap().clone(), write_failures: *self.write_failures.lock().unwrap(), feed: self.feed.lock().unwrap().clone() }, &self.stop));
             let _stop = StopOnDrop(&self.stop);
             let started = Instant::now();
             while query(&self.label, Query::Status, Duration::from_secs(2)).is_err() {
@@ -361,5 +361,60 @@ fn a_panicking_facts_sink_ends_the_loop_and_join_reports_it() {
         let mirror = UsageMirror::start_every(f.label.clone(), h.sink(), h.local.clone(), h.status_sink(), Arc::new(|_| panic!("synthetic")), FAST);
         wait_until("the thread to end", || mirror.is_finished());
         assert!(mirror.join().is_err());
+    });
+}
+
+fn stream(source: crate::agent_feed::schedule::Source, session: &str) -> crate::agent_feed::schedule::StreamKey {
+    crate::agent_feed::schedule::StreamKey { source, session_id: session.to_owned(), actor_id: None }
+}
+
+type Seen = Arc<Mutex<Vec<Vec<(crate::agent_feed::schedule::StreamKey, crate::agent_feed::Coverage)>>>>;
+
+fn feed_host() -> (Seen, super::FeedSink) {
+    let seen: Seen = Arc::default();
+    let slot = seen.clone();
+    (seen, Arc::new(move |coverage| slot.lock().unwrap().push(coverage)))
+}
+
+#[test]
+fn the_observers_feed_coverage_reaches_the_feed_sink_and_follows_the_observer() {
+    use crate::agent_feed::{schedule::Source, Coverage};
+    let (f, h) = (Fixture::new(), Host::new());
+    let snapshot: crate::agent_feed::worker::CoverageSnapshot = Arc::new(Mutex::new(vec![(stream(Source::Claude, "s1"), Coverage::Complete)]));
+    *f.feed.lock().unwrap() = Some(snapshot.clone());
+    let (seen, on_feed) = feed_host();
+    f.run(|f, _| {
+        let mirror = UsageMirror::spawn(f.label.clone(), h.sink(), h.local.clone(), h.status_sink(), h.facts_sink(), Some(on_feed), FAST);
+        wait_until("the first coverage", || !seen.lock().unwrap().is_empty());
+        assert_eq!(seen.lock().unwrap()[0], vec![(stream(Source::Claude, "s1"), Coverage::Complete)]);
+        // The feed worker publishes a later pass: the next round delivers it whole.
+        *snapshot.lock().unwrap() = vec![(stream(Source::Codex, "s2"), Coverage::Stalled)];
+        wait_until("the changed coverage", || seen.lock().unwrap().last().is_some_and(|c| c == &vec![(stream(Source::Codex, "s2"), Coverage::Stalled)]));
+        mirror.join().unwrap();
+    });
+}
+
+#[test]
+fn an_observer_that_sends_no_feed_never_calls_the_feed_sink() {
+    let (f, h) = (Fixture::new(), Host::new());
+    let (seen, on_feed) = feed_host();
+    f.run(|f, _| {
+        let mirror = UsageMirror::spawn(f.label.clone(), h.sink(), h.local.clone(), h.status_sink(), h.facts_sink(), Some(on_feed), FAST);
+        wait_until("two facts rounds, so Status was answered", || h.facts().len() >= 2);
+        assert!(seen.lock().unwrap().is_empty(), "no field means no call: the client keeps what it had");
+        mirror.join().unwrap();
+    });
+}
+
+#[test]
+fn a_mirror_started_without_a_feed_sink_still_merges_facts_as_before() {
+    use crate::agent_feed::{schedule::Source, Coverage};
+    let (f, h) = (Fixture::new(), Host::new());
+    *f.feed.lock().unwrap() = Some(Arc::new(Mutex::new(vec![(stream(Source::Pi, "p"), Coverage::Partial)])));
+    f.run(|f, _| {
+        let mirror = h.start(&f.label);
+        wait_until("the facts", || !h.facts().is_empty());
+        assert!(h.facts()[0].capture_enabled);
+        mirror.join().unwrap();
     });
 }

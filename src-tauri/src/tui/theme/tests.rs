@@ -122,6 +122,11 @@ fn pills_and_badges_keep_their_words_readable() {
     }
     assert_eq!(pill("● LIVE", EMERALD).content, " ● LIVE ");
     assert!(contrast(CYAN, PILL_BG) >= AAA, "a key cap");
+    // A status chip: its label on the neutral pill colour, joined to its reading as a pill.
+    let [label, reading] = chip("Observador", "● conectado", EMERALD);
+    assert_eq!((label.content.as_ref(), label.style), (" Observador ", Style::new().fg(NEUTRAL).bg(PILL_BG)));
+    assert_eq!(reading, pill("● conectado", EMERALD));
+    assert!(contrast(NEUTRAL, PILL_BG) >= AAA, "a chip label: {:.2}", contrast(NEUTRAL, PILL_BG));
 }
 
 #[test]
