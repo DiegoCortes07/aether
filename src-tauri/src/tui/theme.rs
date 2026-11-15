@@ -25,8 +25,9 @@
 //! without truecolor (legacy 16-colour console) approximates or ignores them by itself, so text stays readable
 //! (every colour sits next to the word it decorates) but hues, pills and bar tracks may degrade. No detection is added.
 //!
-//! Width. Several glyphs are two cells wide (🌹 🐋 🤖 ⚡ ⏳); ratatui measures with `unicode-width`, leaves the cell after
-//! a wide glyph empty and never splits one at a panel edge, so panels stay aligned. ✻ ✦ ⬡ ⚙ ● ○ ✕ ❯ ✧ are one cell.
+//! Width. Every icon and state glyph is one cell wide and a text glyph with no emoji form (tui-constelacion S7): a
+//! two-cell emoji is drawn by the console's emoji font in its own colours, whatever the colour asked. Gentle Shell is
+//! ❀, DeepSeek ◈, OpenCode ϟ, an unknown agent ◇ and a permission wait ◆, beside ✻ ✦ ⬡ ⚙ ● ○ ✕ ❯ ✧.
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::Span;
 use ratatui::widgets::{Block, BorderType};
@@ -76,16 +77,16 @@ pub(super) const NEUTRAL: Color = Color::Rgb(176, 184, 210);
 
 const GENTLE_SHELL: &str = "gentle-shell";
 
-/// The identity of an agent or provider key; anything unknown is the cyan robot.
+/// The identity of an agent or provider key; anything unknown is the cyan diamond.
 pub(super) fn identity(key: &str) -> Identity {
     let (icon, color) = match key {
-        GENTLE_SHELL => ("🌹", Color::Rgb(255, 46, 136)),
+        GENTLE_SHELL => ("❀", Color::Rgb(255, 46, 136)),
         "claude" => ("✻", Color::Rgb(244, 140, 95)),
         "agy" | "gemini" => ("✦", Color::Rgb(188, 150, 255)),
         "codex" | "openai" => ("⬡", Color::Rgb(66, 214, 166)),
-        "deepseek" => ("🐋", Color::Rgb(77, 107, 254)),
-        "opencode" => ("⚡", Color::Rgb(122, 166, 255)),
-        _ => ("🤖", Color::Cyan),
+        "deepseek" => ("◈", Color::Rgb(77, 107, 254)),
+        "opencode" => ("ϟ", Color::Rgb(122, 166, 255)),
+        _ => ("◇", Color::Cyan),
     };
     Identity { icon, color }
 }
@@ -109,7 +110,7 @@ pub(super) fn display_name<'a>(agent: &'a str, source: Option<&str>) -> &'a str 
 /// a Gentle Shell (Pi) session is already the provider family (pi_session::agent_for_provider/agent_for_model), and
 /// `model` is `SessionRow.model`. The desktop names the model of a card the same way (`aetherSessions`, ui/app.js:2384)
 /// but shortens it with `shortModel` (:286, drops `claude-`); S20 asks for the full name, so it is not shortened.
-/// An unknown provider wears the robot and still names the model; with neither, the label is «desconocido».
+/// An unknown provider wears the unknown diamond and still names the model; with neither, the label is «desconocido».
 pub(super) fn provider_tag(agent: &str, model: Option<&str>) -> (Identity, String) {
     let who = identity(agent);
     let model = model.map(|m| m.split_whitespace().collect::<Vec<_>>().join(" ")).filter(|m| !m.is_empty());
@@ -126,7 +127,7 @@ pub(super) fn state_glyph(state: &str) -> (&'static str, Color) {
     match state {
         "working" => ("●", EMERALD),
         "running-tool" => ("⚙", CYAN),
-        "waiting-permission" => ("⏳", AMBER),
+        "waiting-permission" => ("◆", AMBER),
         "error" => ("✕", RUBY),
         _ => ("○", MUTED),
     }

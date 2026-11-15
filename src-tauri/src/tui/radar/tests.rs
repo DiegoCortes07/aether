@@ -421,7 +421,7 @@ fn a_gentle_shell_session_wears_the_rose_and_its_source_name() {
     e.source = Some("gentle-shell".into());
     let r = radar(&[e], NOW, Coverage::Live);
     assert_eq!(r.rows[0].line(), "claude · sin proyecto · trabajando · <1 min");
-    assert_eq!(plain(&r.rows[0].spans(false)), "  🌹 gentle-shell · sin proyecto · ● trabajando · <1 min");
+    assert_eq!(plain(&r.rows[0].spans(false)), "  ❀ gentle-shell · sin proyecto · ● trabajando · <1 min");
 }
 
 // ---------- selection over the tree (S20): headers are lines too ----------

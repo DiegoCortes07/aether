@@ -31,7 +31,7 @@ use ratatui::text::{Line, Span};
 #[cfg(test)]
 mod tests;
 
-pub(super) const TITLE: &str = "⚡ Cuotas";
+pub(super) const TITLE: &str = "Cuotas";
 
 const SIN_LECTURA: &str = "sin lectura";
 /// The agent key of the one provider that reports money instead of windows.

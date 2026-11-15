@@ -598,7 +598,7 @@ fn the_balance_is_a_row_under_its_provider_with_a_number_and_never_a_bar() {
     let usage = [plan(Agent::Claude, vec![window("5 hours", Some(300), 50.0, None), window("Weekly", Some(10_080), 10.0, None)])];
     let lines = model(&usage, None).with_balance(Some(&left(12.34, "USD"))).lines(60, 30);
     let rows: Vec<String> = lines.iter().map(Line::to_string).collect();
-    let head = rows.iter().position(|r| r == "🐋 DeepSeek").unwrap_or_else(|| panic!("{rows:#?}"));
+    let head = rows.iter().position(|r| r == "◈ DeepSeek").unwrap_or_else(|| panic!("{rows:#?}"));
     // «Saldo» sits in the label column of the batteries («5h», «Sem»), one cell in.
     assert_eq!(rows[head + 1], " Saldo $12.34");
     assert_eq!(head + 2, rows.len(), "the last provider of the panel");
@@ -627,11 +627,11 @@ fn a_short_band_keeps_the_providers_with_a_reading_and_drops_sin_lectura_rows_fi
     assert_eq!(rows.len(), 3);
     assert!(rows[0].starts_with("✻ Claude 5h "), "{rows:#?}");
     assert_eq!(rows[1], "⬡ Codex sin lectura");
-    assert_eq!(rows[2], "🐋 DeepSeek Saldo $3.50");
+    assert_eq!(rows[2], "◈ DeepSeek Saldo $3.50");
     // Two rows: both «sin lectura» rows go.
     let rows = text(&q, 70, 2);
     assert_eq!(rows.len(), 2);
-    assert!(rows[0].starts_with("✻ Claude") && rows[1] == "🐋 DeepSeek Saldo $3.50", "{rows:#?}");
+    assert!(rows[0].starts_with("✻ Claude") && rows[1] == "◈ DeepSeek Saldo $3.50", "{rows:#?}");
     // Without DeepSeek nothing changes: the three providers are the three rows whatever the height, Claude first,
     // «sin lectura» rows included (the panel shows the ones that fit).
     for height in [1, 2, 3] {

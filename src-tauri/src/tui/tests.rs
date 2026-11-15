@@ -312,7 +312,7 @@ fn the_quota_panel_draws_batteries_that_never_wrap_in_a_narrow_box() {
     let text = screen(&terminal);
     let buf = terminal.backend().buffer();
     let row = |y: u16| (68..100).map(|x| buf[(x, y)].symbol()).collect::<String>();
-    assert!(row(1).starts_with("╭ ⚡") && row(1).contains("Cuotas") && row(1).ends_with("╮"), "{}", row(1));
+    assert!(row(1).starts_with("╭ Cuotas") && row(1).ends_with("╮"), "{}", row(1));
     assert_eq!(row(2), "│✻ Claude                      │");
     assert_eq!(row(3), "│ 5h  ████▋       58%  ↻ 2h 05m│");
     assert_eq!(row(4), "│ Sem ██████████▌  5%  ↻ 3d 11h│");
@@ -1113,7 +1113,7 @@ mod visual {
             assert_bold(&name_cells, name);
         }
         // The icon sits right before the name, in the same colour.
-        let rose = cells(&buf, p.radar, "🌹");
+        let rose = cells(&buf, p.radar, "❀");
         assert_eq!(rose[0].fg, ROSE);
         let star = cells(&buf, p.radar, "✻");
         assert_eq!(star[0].fg, TERRACOTTA);
@@ -1133,8 +1133,8 @@ mod visual {
         for (text, color) in states {
             assert_fg(&cells(&buf, p.radar, text), color, text);
         }
-        // «⏳» takes two cells: the glyph and the word are checked apart.
-        assert_fg(&cells(&buf, p.radar, "⏳"), theme::AMBER, "⏳");
+        // The glyph and the word are checked apart.
+        assert_fg(&cells(&buf, p.radar, "◆"), theme::AMBER, "◆");
         assert_fg(&cells(&buf, p.radar, "esperando permiso"), theme::AMBER, "esperando permiso");
     }
 
@@ -1372,20 +1372,6 @@ mod visual {
                     let (l, r) = if first { ("╭", "╮") } else if last { ("╰", "╯") } else { ("│", "│") };
                     assert_eq!(buf[(area.x, y)].symbol(), l, "{w}x{h} left edge at y={y}");
                     assert_eq!(buf[(area.x + area.width - 1, y)].symbol(), r, "{w}x{h} right edge at y={y}");
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn the_wide_icons_are_drawn_whole_or_not_at_all() {
-        // At 40 columns the radar panel is cut inside the row: a two-cell icon is never split in half.
-        let buf = buffer(40, 12, &State::default(), &board_of(fleet()), &Picker::default());
-        let p = panels(40, 12);
-        for y in p.radar.y..p.radar.y + p.radar.height {
-            for x in p.radar.x..p.radar.x + p.radar.width {
-                if buf[(x, y)].symbol() == "🌹" {
-                    assert!(x + 2 < p.radar.x + p.radar.width, "the rose and its second cell stay inside the border");
                 }
             }
         }
