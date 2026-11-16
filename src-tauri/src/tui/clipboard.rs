@@ -88,8 +88,9 @@ mod imp {
             }
             let target = GlobalLock(memory).cast::<u16>();
             if target.is_null() {
+                let error = io::Error::last_os_error();
                 GlobalFree(memory);
-                return Err(io::Error::last_os_error());
+                return Err(error);
             }
             std::ptr::copy_nonoverlapping(wide.as_ptr(), target, wide.len());
             GlobalUnlock(memory);
