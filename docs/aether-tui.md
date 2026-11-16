@@ -2444,3 +2444,89 @@ only when the digest observed one; otherwise the tool's own ok/failed status lab
 | Antigravity | Same, from `transcript.jsonl` | Child conversations with `parent_session_id`, role as label, model | Child's first prompt; the parent's `invoke_subagent` prompt (300 chars) rides on the child's metadata `SessionStart`, now forwarded with the child's first lines (the sink strips it when capture is off) | Per-tool completion (GENERIC records are not correlated), so most results are `resultado no observado` |
 | OpenCode | Same, from the session API | Child sessions (`parentID`) | Child's first prompt | Exit codes outside the digest |
 | Gentle Shell / Pi | Same, from the Pi session files (tool activity, status, files come only from there) | Child sessions with `parentSessionId` from the tailed files; live `pi-live` frames add **lifecycle only** (`pi_live::to_event`: session start, shutdown) | Child's first prompt (from the tailed file) | A live frame has no outcome, so a closed child is `ended_result_unobserved`. A live event never decides a session's agent: it is emitted only for a session whose agent a tailed event already showed (`track_pi_agents`), with the id `pi-live:<observer>:<session>:<stream>:<sequence>`. Live tool frames never reach the store (they would shadow the tailed ToolEnd status). The desktop UI still receives every frame unchanged |
+
+## Constelación: the radar as a sky and the calm rule (tui-constelacion T1–T7; S1–S8)
+
+The look of the terminal after the «Constelación» redesign. It replaces what the sections above say about the project
+cards and their mascots («Radar, selection and detail», «Dual identity and project tree», «Celestial Obsidian look»),
+about the counters and chips of the HUD («HUD from real data»), about the fill of the quota bars («Quota panel») and
+about the boxes and glyphs of the detail overview («Detail windows»). What those sections say about the data, the
+selection, the keys, the windows that open and the chat still holds. The feature document is
+`odd/tasks/tui-constelacion.md`.
+
+```
+ ✦ AETHER │ 6 sesiones · 3 trabajando   2 avisos                                     ● en línea  v0.1.0
+╭ Radar ──────────────────────────────────────────────────────────────╮╭ Cuotas ───────────────────────╮
+│   agent-radar              hackamine2026              voybus         ││✻ Claude  Max 20x              │
+│  ❯ ❀ gentle-shell           ✻ claude                   ✦ agy         ││ 5h  ███████▍     58% restante │
+│       ∗ scout                  ·                       error · 4 min ││ Sem ██▋          22% restante │
+│     ∗ review-risk               ⬡ codex                   ·          ││                               │
+│                                 espera permiso · 3 min     ◈ deepseek 50 min                         │
+│   notes                                                              ││◈ DeepSeek                     │
+│    ϟ opencode                                                        ││ Saldo $8.42                   │
+╰ 4 proyectos · 6 sesiones ───────────────────────────────────────────╯╰───────────────────────────────╯
+```
+
+**The calm rule (S1).** The screen is quiet while things go well and marks only what needs the user. A state has no
+glyph of its own on every row. In the sky a session that is not idle is bright and one that rests is dim; in the
+panels a state is said once, as a word. Only two things take a state colour wherever they appear: a permission wait
+(amber) and an error (ruby). «Needs the user» is one rule, `tree::needs_user`: a permission wait at any depth, or a
+session (not a sub-agent) that ended in an error.
+
+**Glyphs (S7, `theme.rs`).** Every icon and state glyph is one cell wide and has no emoji form, so the console never
+swaps in a coloured emoji: Gentle Shell `❀`, DeepSeek `◈`, OpenCode `ϟ`, an unknown agent `◇`, a permission wait `◆`.
+The brand colours are unchanged.
+
+**The telemetry bar (S2, `hud.rs`).** The brand, one sentence about the radar (`6 sesiones · 3 trabajando`: a
+sub-agent is part of its session; a folded project still counts), one amber pill for what needs the user (`2 avisos`,
+absent at zero) and, at the right edge, `● en línea` and the version. A service is named only while it is not well,
+right after the brand, with the chip it always had: the observer (also when it runs another build, with the stale-build
+warning) and Engram with its address. What does not fit gives way in this order: the version, Engram's address, the
+sentence, «en línea»; the pill and a named service stay.
+
+**The radar (S3, `sky.rs`, `render_radar` in `tui.rs`).** The panel is the night sky of AETHER's panel
+(`universe::paint_sky`) and every project a constellation. The tree lines of `tree.rs`, their order, their ids, the
+selection, the keys and the click rules are the same list as before; `sky::sky` only places them:
+
+- A project is its name; a folded one adds how many sessions it hides (`notes · 1 sesión`).
+- A root session is a star: its brand glyph and name, bold in the brand colour while it is not idle, muted with its age
+  while it rests. The stars of a project zigzag and each is joined to the one before it by a dot.
+- A star that waits for a permission has one amber line under it (`espera permiso · 3 min`); one that ended in an error a
+  ruby one (`error · 4 min`).
+- Sub-agents are satellites, one `∗` each after the star's name (ruby or amber when one needs a look; six at most, then a
+  count). While the star or one of its sub-agents is selected the constellation is open and each sub-agent has its own
+  line under the star, by the role it was launched as (the engine's reading the detail panel shows, read for that one
+  session), or «subagente».
+- Constellations go side by side while they fit and wrap below, every second one a row lower. A sky taller than the
+  panel scrolls to keep the selection in view and the bottom border says `↑ más`, `↓ más` or both; the border also
+  counts projects and sessions.
+- No star of the background touches a mark: the cell before and after every name is plain night.
+- A click on a star, its alert line, its satellites or a listed sub-agent picks that line; on a project name it picks
+  and folds it; on the empty sky it does nothing.
+
+**Quotas (S4, `quota.rs`).** The fill of a bar is what is left, the same share «N% restante» names (the desktop's bar
+fills with what was used, which read as a full red bar beside «3% restante»); a window that has reset is full. A healthy
+window is drawn in the quiet violet (`theme::CALM`) with its percent in plain text; amber and ruby are for the windows
+that run low, at the same thresholds. Providers with no reading and nothing to add share one row (`Codex · Antigravity
+… sin lectura`); one that says why (Claude) keeps its block. Money left is plain text.
+
+**Detail overview (S5, `detail.rs`).** With room (48×12 inside the panel) the header takes four rows beside the mascot
+of the selected session (`sprite::mascot`, which the cards used to draw): who, the state as one word in its colour
+with its age, the project and its sub-agents, and the key of the «Sesión» sheet. «● vivo» is no longer drawn; a mirror
+that is not live still says «no en vivo» in amber. The four windows are titled sections (key cap, title, a hairline)
+three cells apart instead of rounded boxes, and their summaries are text: the counts of sub-agents and one row per
+sub-agent with its fate («terminó», «falló» in ruby), each open tool with «ahora», each finished command, a failed one
+with «falló». A window opened by its number, its lists and sheets are unchanged.
+
+**AETHER's panel (S6, `chat.rs`, `universe.rs`).** Once the conversation has a message the figure is the small planet
+whatever the size of the panel (`universe::layout(area, Figure::Small)`), so the header takes four rows and the
+messages the rest; the large planet stays for a conversation that has not started. The state pill carries no glyph. A
+tool chip is quiet text on the pill colour and says nothing when the tool went well; a failed one adds «falló». The
+danger confirmation keeps every word under one stripe row.
+
+**Keys (S8, `keys.rs`).** In navigation `!` selects the next line that needs the user (wrapping; a folded project that
+holds it unfolds first; nothing happens when there is none) and `?` opens the legend of the sky as a floating window
+that any key or click closes. In the input both are text. The input row's legend names them.
+
+**Preview.** `AETHER_TUI_PREVIEW=<file.html> cargo test --lib tui::preview -- --ignored` (from `src-tauri`) still writes
+every scene of the screen as an HTML page; `?s=<n>` shows one.
