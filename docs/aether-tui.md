@@ -2027,7 +2027,7 @@ makes that visible. Stale-copy cleanup skips running copies. `aether-tui` with n
 The TUI runs its own instance of the desktop's engine, in its own process: `aether.rs` with `world.rs` and `quota.rs`,
 built without Tauri by `observer::backend::Backend::new` (`src/tui/assistant.rs`). It shares the database, the audit
 log and the settings (autonomy, engine choice) with the desktop. It does not share the conversation.
-There is no panel yet (T9c) and no terminal wiring yet (T9a).
+There is no panel yet (T9c). Its terminals are the shared terminal host (T3b, below).
 
 **One engine, one prompt (S12).** Nothing in RULES, the prompts, the world, the quota text or the tools changed. Every
 message enters through `Aether::say`, so provider selection, the one-step fallback and the sticky engine inside a
@@ -2064,8 +2064,7 @@ notes are ignored (Jarvis is not started here); the coverage feed is the snapsho
 coverage in the TUI" above), empty until the first one arrives.
 
 **What it can and cannot do today.** It can answer from what the TUI mirrors, run the read-only lookups, keep its own
-history and use the shared settings. It cannot act on terminals: `wire_terminal` is not called until 9a, so every action
-the model asks for is refused with the existing «no hay conexión con las terminales de Radar».
+history and use the shared settings. **It drives agents (T3b; S1, S4).** Its `Terminals` is `HostTerminals` (`src/tui/assistant.rs`): the client (`terminal::client::TerminalClient`, `ClientConfig::for_app`) of the same shared terminal host the desktop uses, that is, this executable started with `--terminal-host` (`dispatch_helper` runs it before the entry of `aether-tui` too), state in `host.json` under `terminal::base_dir()`. List, tail, write (guarded by owner), stop and start (also with a model/effort, forwarded to `spawn_launch`) reach it. As on the desktop, a host that is not running lists no terminals (proposing an action never starts one) and starting an agent starts it; a host that cannot start is refused with «No se pudo iniciar el host de terminales». The program list comes from `PATH`/`LOCALAPPDATA` (`protocol::programs`), with or without a host. The old refusal «Esta terminal no aloja agentes: inícialos desde Radar de escritorio» no longer exists. Tests inject a fake link through `HostTerminals::with_link`; none starts a host process.
 
 **Per-process limits (shared with a desktop running at the same time).** These are not in the database and are not shared:
 - the stop flag and epoch ("parar todo" also sets `enabled = false` in the shared database, which blocks new autonomous
