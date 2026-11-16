@@ -1307,7 +1307,7 @@ A command ends command mode (the next Enter is a plain submit). Esc keeps a plai
 `:` parks the draft, starts an empty command and Esc/Enter bring the draft back, dropping the command.
 
 **Layout (S15, S23).** HUD is one row at the top and the input one row at the bottom in every layout.
-Width ≥ 100 (T15b, T17a, S21–S23): a top band (9/20 of the body rows) holds the radar (left) and the `⚡ Cuotas` panel (right, `width * 32 / 100`), with the detail (left, `width * 45 / 100`) and the AETHER panel (right, the rest: 55 %) side by side below it.
+Width ≥ 100 (T15b, T17a, S21–S23): a top band (9/20 of the body rows) holds the radar (left) and the `⚡ Cuotas` panel (right, `layout::quota_width`: `width * 32 / 100`, never under 42 columns), with the detail (left, `width * 45 / 100`) and the AETHER panel (right, the rest: 55 %) side by side below it.
 Width < 100: radar, quota band, detail, AETHER stacked, full width; the quota band is 5 rows from 20 body rows (else a fifth of the body, at least 1), the rest is split in three and the
 remainder rows go to the detail (the third panel). The Hilo panel is gone (S22). Below 20 columns or 6 rows one «terminal demasiado pequeño» area
 replaces everything. Rects never overlap or leave the area, for every size (swept 1×1 to 300×100).
@@ -1426,9 +1426,10 @@ A window without a finite percent reads «sin lectura» with no bar; an agent wi
 plan name (`PlanUsage::plan`) follows the provider name in a neutral pill when the usage carries one. Every digit comes from a `PlanUsage` field or the
 Claude status (property tests over random inputs); a provider without a reading never gets a bar.
 
-**Layout.** Wide (≥ 100 columns): the top band is split, radar on the left and `⚡ Cuotas` on the right (`width × 32 / 100`: 32 cells at
-100 columns, 38 at 120), so the radar keeps 66 inner cells at 100 columns, above `card::MIN_WIDTH` (40); the detail and AETHER stay
-under it. Stacked (< 100): radar, quota, detail, AETHER top to bottom; the quota band is 5 rows (borders + one compact row per
+**Layout.** Wide (≥ 100 columns): the top band is split, radar on the left and `⚡ Cuotas` on the right (`width × 32 / 100`, never
+under 42 columns: 42 cells from 100 to 131 columns, 51 at 160), so the radar keeps 56 inner cells at 100 columns, above
+`card::MIN_WIDTH` (40); the detail and AETHER stay under it. The chat layout keeps that same rectangle size for the panel
+(tui-five-adjustments S2), so opening the chat neither squeezes nor reshapes it: it draws the same lines. Stacked (< 100): radar, quota, detail, AETHER top to bottom; the quota band is 5 rows (borders + one compact row per
 provider) from 20 body rows, below that a fifth of the body (at least one row, in which case it shows what fits, Claude first).
 Because the radar shares the stacked height with a fourth panel, at 80×40 it has 9 inner rows (the first project card; further
 projects are a selection away).
@@ -1792,10 +1793,11 @@ cursor), the S13 classification, the key rules (S14) and the mouse geometry are 
   as context (`aether.rs`, `recent_turns`). An empty chat shows one quiet line, `✧ sesión nueva · pulsa i y pregunta por
   tus agentes`, which goes with the first message.
 - **Chat layout (T20c).** While the input writes to AETHER (input focus, not command mode) `layout::layout_for(area,
-  true)` is on screen. Wide (≥ 100 columns): AETHER is a column of the whole body height on the right, 58 % of the width
-  (about twice the cells of its everyday panel at 120×40), and the radar, the quota panel and the detail stack in the
-  left column, a third of the rows each; the radar keeps `card::MIN_WIDTH` inner cells from 100 columns, so its cards
-  are still drawn. Stacked: AETHER takes half of what the quota band leaves. Esc (navigation) brings the everyday layout
+  true)` is on screen. Wide (≥ 100 columns): AETHER is a column of the whole body height on the right (78 of 120
+  columns, about twice the cells of its everyday panel at 120×40), and the radar, the quota panel and the detail stack in
+  the left column, which is as wide as the everyday quota panel. The quota panel keeps its everyday size there (9/20 of
+  the body rows; tui-five-adjustments S2) and the radar and the detail share the rest, the remainder row to the detail;
+  the radar keeps `card::MIN_WIDTH` inner cells from 100 columns, so its cards are still drawn. Stacked: AETHER takes half of what the quota band leaves. Esc (navigation) brings the everyday layout
   back. The mouse is hit-tested through the same function, so a click lands on what the frame showed.
 - **Rested sub-agents leave the radar (T20d).** A row with a listed parent whose state is `idle` and whose last event is
   older than `radar::SUBAGENT_REST_MS` (10 minutes; the request says «bastante inactivo» and gives no number) is not

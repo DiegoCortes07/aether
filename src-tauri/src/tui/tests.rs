@@ -291,7 +291,7 @@ fn the_hud_shows_the_observer_word_and_the_quota_panel_the_providers_without_rea
     assert!(rows[1].contains("Radar") && rows[1].contains("Cuotas"), "the HUD takes exactly one row\n{text}");
     // The quota panel: its own box on the right of the radar, Claude with its reason (S13, S23) and the providers with
     // nothing to add on one shared row (tui-constelacion S4).
-    let panel = text.lines().skip(2).map(|l| l.chars().skip(82).collect::<String>()).collect::<Vec<_>>().join("\n");
+    let panel = text.lines().skip(2).map(|l| l.chars().skip(78).collect::<String>()).collect::<Vec<_>>().join("\n");
     for line in ["✻ Claude", "(Esperando la línea de estado)", "Codex · Antigravity"] {
         assert!(panel.contains(line), "{line}\n{text}");
     }
@@ -306,27 +306,27 @@ fn the_quota_panel_draws_batteries_that_never_wrap_in_a_narrow_box() {
     let w = |label: &str, mins: u64, used: f64, resets: u64| UsageWindow { label: label.into(), used_percent: used, window_mins: Some(mins), resets_at: Some(now + resets) };
     let usage = [PlanUsage { agent: Agent::Claude, plan: None, windows: vec![w("5 hours", 300, 42.4, 125 * 60_000), w("Weekly", 10_080, 95.0, 5_000 * 60_000)], updated_ms: now, source: "t".into() }];
     let model = hud_model("Observador conectado", &usage, None, now);
-    // 100 columns: the quota box is 32 wide, 30 inside. A battery is one row, never wrapped: the words give way
-    // («restante» goes, the reset time shortens to `↻`) so that the bar keeps 11 cells.
+    // 100 columns: the quota box is at its 42-column floor (tui-five-adjustments S2), 40 inside. A battery is one row,
+    // never wrapped: the words give way (the reset time shortens to `↻`) so that the bar keeps its cells; the narrower
+    // ladder is quota.rs's own tests.
     let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
     terminal.draw(|f| render(f, &State::default(), Some(&model))).unwrap();
     let text = screen(&terminal);
     let buf = terminal.backend().buffer();
-    let row = |y: u16| (68..100).map(|x| buf[(x, y)].symbol()).collect::<String>();
+    let row = |y: u16| (58..100).map(|x| buf[(x, y)].symbol()).collect::<String>();
     assert!(row(1).starts_with("╭ Cuotas") && row(1).ends_with("╮"), "{}", row(1));
-    assert_eq!(row(2), "│✻ Claude                      │");
-    assert_eq!(row(3), "│ 5h  ██████▍     58%  ↻ 2h 05m│");
-    assert_eq!(row(4), "│ Sem ▌            5%  ↻ 3d 11h│");
-    assert!(!text.contains("reinicia en"), "no room for the words of the reset time in 30 cells\n{text}");
+    assert_eq!(row(2), "│✻ Claude                                │");
+    assert_eq!(row(3), "│ 5h  ███████      58% restante  ↻ 2h 05m│");
+    assert_eq!(row(4), "│ Sem ▋             5% restante  ↻ 3d 11h│");
+    assert!(!text.contains("reinicia en"), "no room for the words of the reset time in 40 cells\n{text}");
     // The fill is what is left and its tip wears its hue: quiet for the healthy 5h, ruby for the 5 % of the week.
-    let tip = |y: u16, glyph: &str| (68..100).map(|x| &buf[(x, y)]).find(|c| c.symbol() == glyph).unwrap();
-    assert_eq!((tip(3, "▍").fg, tip(3, "▍").bg), (theme::CALM, theme::TRACK));
-    assert_eq!(tip(4, "▌").fg, theme::RUBY);
-    // The bar is 11 cells of track in both rows, from the same column.
-    for y in [3, 4] {
-        let track: Vec<u16> = (68..100).filter(|x| buf[(*x, y)].bg == theme::TRACK).collect();
-        assert_eq!(track, (74..85).collect::<Vec<u16>>(), "row {y}");
-    }
+    let tip = |y: u16| (58..100).map(|x| &buf[(x, y)]).filter(|c| "█▉▊▋▌▍▎▏".contains(c.symbol())).last().unwrap();
+    assert_eq!(tip(3).fg, theme::CALM);
+    assert_eq!(tip(4).fg, theme::RUBY);
+    // The bar is the same cells of track in both rows, from the same column.
+    let track = |y: u16| (58..100).filter(|x| buf[(*x, y)].bg == theme::TRACK || "█▉▊▋▌▍▎▏".contains(buf[(*x, y)].symbol())).collect::<Vec<u16>>();
+    assert_eq!((track(3).first(), track(3).len()), (track(4).first(), track(4).len()), "{:?} {:?}", track(3), track(4));
+    assert!(track(3).len() >= 11, "{:?}", track(3));
 }
 
 #[test]
@@ -2075,7 +2075,7 @@ fn key_with_another_name_is_refused_in_the_note() {
     let store = Arc::new(FakeStore::default());
     let (_dir, _db, panel) = key_chat(&store);
     let frame = run_chat(panel, command("key openai"));
-    assert!(frame.contains("/key deepseek"), "{frame}");
+    assert!(aether_note(&frame).contains("/key deepseek"), "{frame}");
     assert_eq!(store.saved(), None);
 }
 
@@ -2742,6 +2742,21 @@ fn opening_the_provider_modal_never_calls_the_primary_providers_readiness() {
 // ---- T3 (S10, S11): the provider and the model on the AETHER header, in the redraw of the change ------------------
 
 /// The row of the frame that carries the AETHER panel's title (the HUD brand above it says AETHER too, without a border).
+/// The words of the AETHER header beside the planet (the state pill and the note), its eight rows joined by one space:
+/// a note reads the same wherever the panel's width wraps it.
+fn aether_note(frame: &str) -> String {
+    let lines: Vec<Vec<char>> = frame.lines().map(|l| l.chars().collect()).collect();
+    let corner = |l: &Vec<char>| l.windows(3).position(|w| w == ['╭', ' ', '✦']);
+    let top = lines.iter().position(|l| corner(l).is_some()).unwrap_or_else(|| panic!("no AETHER header:\n{frame}"));
+    let row = &lines[top];
+    let left = corner(row).unwrap() + 1;
+    let right = row.iter().rposition(|c| *c == '╮').unwrap();
+    // The figure is 24 columns with one column of margin before the right border.
+    let words = right.saturating_sub(25);
+    let rows: Vec<String> = lines[top + 1..(top + 9).min(lines.len())].iter().map(|l| l[left.min(l.len())..words.min(l.len())].iter().collect::<String>()).collect();
+    rows.join(" ").split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
 fn header_row(frame: &str) -> &str {
     frame.lines().find(|l| l.contains("✦ AETHER") && l.contains('╭')).unwrap_or_else(|| panic!("no AETHER header:\n{frame}"))
 }
@@ -3133,7 +3148,7 @@ fn enter_on_a_level_saves_it_like_the_text_form_closes_the_picker_and_the_chat_a
     the_modal_is_closed(&run.frame);
     assert_eq!(run.efforts.get("claude").map(String::as_str), Some("xhigh"));
     assert_eq!(run.audits, 1, "one audited change");
-    assert!(run.frame.contains("Esfuerzo de claude: xhigh (desde el") && run.frame.contains("próximo turno)"), "the answer is the text form's:\n{}", run.frame);
+    assert!(aether_note(&run.frame).contains("Esfuerzo de claude: xhigh (desde el próximo turno)"), "the answer is the text form's:\n{}", run.frame);
     assert!(header_row(&run.frame).contains("claude · claude-sonnet-5-5 · xhigh"), "{}", run.frame);
     let typed = effort_run(&["provider claude"], command("effort xhigh"));
     assert_eq!((typed.efforts, typed.audits), (run.efforts, run.audits), "same stored value and audit as the typed form");
@@ -3146,7 +3161,7 @@ fn enter_on_the_default_row_forgets_the_saved_level_like_effort_default() {
     the_modal_is_closed(&run.frame);
     assert!(run.efforts.is_empty(), "{:?}", run.efforts);
     assert_eq!(run.audits, 1, "the default is one more audited change");
-    assert!(run.frame.contains("Esfuerzo de claude: high (predeterminado,") && run.frame.contains("desde el próximo turno)"), "{}", run.frame);
+    assert!(aether_note(&run.frame).contains("Esfuerzo de claude: high (predeterminado, desde el próximo turno)"), "{}", run.frame);
 }
 
 #[test]
@@ -3162,7 +3177,7 @@ fn esc_closes_the_effort_picker_saving_nothing_and_never_returns_to_the_provider
 fn a_model_without_efforts_and_a_chat_that_does_not_exist_open_no_picker_and_answer_in_the_chat() {
     let run = effort_run(&["provider agy", "model gemini-pro-orchestrator-g1-pro"], command("effort"));
     the_modal_is_closed(&run.frame);
-    assert!(run.frame.contains("este modelo no tiene niveles de esfuerzo.") && run.frame.contains("Orchestrator (Argon)"), "{}", run.frame);
+    assert!(aether_note(&run.frame).contains("Orchestrator (Argon): este modelo no tiene niveles de esfuerzo."), "{}", run.frame);
     assert!(run.efforts.is_empty());
     let text = bare_chat_screen(command("effort"));
     the_modal_is_closed(&text);
@@ -3293,5 +3308,24 @@ fn closing_the_legend_never_reopens_the_picker_a_saved_model_left_in_its_second_
         assert!(!closed.contains("Leyenda") && !closed.contains("Enter guarda") && !closed.contains("Selección actual"), "{close:?}: no window is left on screen\n{closed}");
         assert!(closed.lines().last().unwrap().starts_with(" NORMAL "), "{close:?}\n{closed}");
         assert!(header_row(&closed).contains("✦ AETHER · agy"), "{close:?}: the model had been saved, so the picker was left in its model step\n{closed}");
+    }
+}
+
+// ---------- tui-five-adjustments S2: the quota panel draws the same before and after the chat opens ----------
+
+#[test]
+fn the_quota_panel_draws_the_same_lines_before_and_after_the_chat_opens() {
+    for (w, h) in [(100, 30), (120, 34), (131, 40), (160, 48), (80, 24)] {
+        let day = last_screen(w, h, vec![ctrl_c()]);
+        let chat = last_screen(w, h, vec![press(KeyCode::Char('i')), ctrl_c()]);
+        let quota = |chat: bool| match layout_for(Rect::new(0, 0, w, h), chat) {
+            Screen::Panels(p) => p.quota,
+            other => panic!("{other:?}"),
+        };
+        let cut = |text: &str, r: Rect| -> Vec<String> {
+            text.lines().skip(usize::from(r.y)).take(usize::from(r.height)).map(|l| l.chars().skip(usize::from(r.x)).take(usize::from(r.width)).collect()).collect()
+        };
+        assert!(day.contains("Cuotas") && chat.contains("Cuotas"));
+        assert_eq!(cut(&day, quota(false)), cut(&chat, quota(true)), "{w}x{h}\n{day}\n{chat}");
     }
 }
