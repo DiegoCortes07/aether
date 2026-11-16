@@ -368,7 +368,8 @@ impl Host {
                 Ok(json!(programs))
             }
             "list" => Ok(json!(self.list())),
-            "spawn" => self.spawn(request),
+            "spawn" => self.spawn(request, false),
+            "spawn_launch" => self.spawn(request, true),
             "write" | "write_guarded" => {
                 let session = self.find(request)?;
                 let owner: Option<ExpectedOwner> = if op == "write_guarded" {
@@ -463,7 +464,8 @@ impl Host {
         }
     }
 
-    fn spawn(self: &Arc<Self>, request: &Value) -> Result<Value, TermError> {
+    /// `chosen` is true for `spawn_launch`, the only operation that reads the model and effort of the request.
+    fn spawn(self: &Arc<Self>, request: &Value, chosen: bool) -> Result<Value, TermError> {
         let program_id = request.get("program").and_then(Value::as_str).ok_or_else(TermError::bad_request)?;
         let cwd_text = request.get("cwd").and_then(Value::as_str).ok_or_else(TermError::bad_request)?;
         // `resume` is the only caller text that can reach the program's argv; resolve_program_resume validates it.
@@ -471,7 +473,8 @@ impl Host {
             None | Some(Value::Null) => None,
             Some(value) => Some(value.as_str().ok_or_else(TermError::bad_request)?),
         };
-        let program = protocol::resolve_program_resume(program_id, resume, &env_lookup)?;
+        let options = if chosen { protocol::LaunchOptions::from_request(request)? } else { protocol::LaunchOptions::default() };
+        let program = protocol::resolve_program_launch(program_id, resume, &options, &env_lookup)?;
         let cwd = protocol::validate_cwd(cwd_text, &win::is_remote_drive)?;
         let dimension = |name: &str, default| -> Result<u16, TermError> {
             match request.get(name) {

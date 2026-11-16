@@ -186,6 +186,16 @@ impl TerminalClient {
         parse(self.inner.request("spawn", fields, SPAWN_TIMEOUT)?)
     }
 
+    /// Like `spawn_resume`, with the model and effort in `options`. A separate operation makes an older host reject rather than
+    /// ignore the choice, and that rejection is reported as an outdated host.
+    pub fn spawn_launch(&self, program: &str, cwd: &str, title: Option<&str>, resume: Option<&str>, options: &protocol::LaunchOptions, cols: u16, rows: u16) -> Result<Spawned, TermError> {
+        if options.is_empty() {
+            return self.spawn_resume(program, cwd, title, resume, cols, rows);
+        }
+        let fields = launch_fields(program, cwd, title, resume, options, cols, rows);
+        parse(self.inner.request("spawn_launch", fields, SPAWN_TIMEOUT).map_err(outdated_host)?)
+    }
+
     /// `data` is base64, as it arrives from the UI.
     pub fn write(&self, id: &str, data: &str) -> Result<(), TermError> {
         if base64::decode(data).is_none() {
@@ -401,6 +411,22 @@ impl Inner {
     }
 }
 
+/// The fields of a `spawn_launch` request: those of `spawn`, the resume id and the chosen model and effort when there are any.
+fn launch_fields(program: &str, cwd: &str, title: Option<&str>, resume: Option<&str>, options: &protocol::LaunchOptions, cols: u16, rows: u16) -> Value {
+    let mut fields = json!({ "program": program, "cwd": cwd, "title": title, "cols": cols, "rows": rows });
+    for (name, value) in [("resume", resume), ("model", options.model.as_deref()), ("effort", options.effort.as_deref())] {
+        if let Some(value) = value {
+            fields[name] = json!(value);
+        }
+    }
+    fields
+}
+
+/// A host built before `spawn_launch` answers it with `bad_request`; that is a stale host, not a malformed request.
+fn outdated_host(err: TermError) -> TermError {
+    if err.code == "bad_request" { TermError::host_outdated() } else { err }
+}
+
 fn to_event(msg: &Value) -> Option<TermEvent> {
     let text = |k: &str| msg.get(k).and_then(Value::as_str).map(str::to_string);
     match msg.get("ev")?.as_str()? {
@@ -548,6 +574,25 @@ mod tests {
 
         assert!(to_event(&json!({"ev": "nonsense"})).is_none());
         assert!(to_event(&json!({"ev": "output", "id": "a"})).is_none());
+    }
+
+    #[test]
+    fn a_launch_request_carries_the_model_and_effort_only_when_chosen() {
+        let both = protocol::LaunchOptions { model: Some("claude-opus-5-5".into()), effort: Some("high".into()) };
+        assert_eq!(
+            launch_fields("claude", "C:\\w", Some("t"), Some("abcdefgh"), &both, 120, 30),
+            json!({"program": "claude", "cwd": "C:\\w", "title": "t", "cols": 120, "rows": 30, "resume": "abcdefgh", "model": "claude-opus-5-5", "effort": "high"})
+        );
+        let none = protocol::LaunchOptions::default();
+        assert_eq!(launch_fields("codex", "C:\\w", None, None, &none, 80, 24), json!({"program": "codex", "cwd": "C:\\w", "title": null, "cols": 80, "rows": 24}));
+    }
+
+    #[test]
+    fn an_old_host_rejecting_the_launch_operation_is_reported_as_outdated_and_other_errors_pass_through() {
+        assert_eq!(outdated_host(TermError::bad_request()), TermError::host_outdated());
+        for other in [TermError::program_missing(), TermError::bad_launch(), TermError::launch_unsupported(), TermError::timeout()] {
+            assert_eq!(outdated_host(other.clone()), other);
+        }
     }
 
     #[test]

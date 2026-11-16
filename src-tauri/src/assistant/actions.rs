@@ -42,6 +42,11 @@ pub trait Terminals: Send + Sync {
     fn tail(&self, id: &str, lines: usize) -> Result<Vec<String>, TermError>;
     /// Starts an allowlisted program in `cwd` and returns the new terminal's id.
     fn spawn(&self, program: &str, cwd: &str, title: &str) -> Result<String, TermError>;
+    /// `spawn` with the model and effort chosen for the agent. A host that cannot carry the choice refuses it instead of
+    /// starting the agent on another model; no choice is a plain `spawn`.
+    fn spawn_launch(&self, program: &str, cwd: &str, title: &str, options: &crate::terminal::protocol::LaunchOptions) -> Result<String, TermError> {
+        if options.is_empty() { self.spawn(program, cwd, title) } else { Err(TermError::launch_unsupported()) }
+    }
     /// Why this host cannot start programs at all, when it cannot: a proposal to start one is refused with these words
     /// instead of being offered and failing after the user said yes. The default is a host that can.
     fn spawn_refusal(&self) -> Option<&'static str> { None }

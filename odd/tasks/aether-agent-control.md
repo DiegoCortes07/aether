@@ -1,0 +1,33 @@
+# AETHER agent control: dispatch with chosen model/profile, chat control, hide/delete
+
+Objective: AETHER delegates work to agents on the model the user chooses (or AETHER recommends), launches Gentle Shell under a chosen profile, and the whole agent lifecycle (create, query, reply, hide, delete) is controllable from the AETHER chat.
+Branch: `feat/aether-agent-control` (from `main` 527aba5). Delivery: work-unit commits on the branch; push/PR/merge are the user's.
+Test runner: `cd src-tauri && cargo test --lib <filter>` (test-first: RED, then GREEN).
+
+## Specs
+
+- **S1 — Dispatch fix.** "necesito arreglar el "dispatch" que tiene ahora mismo aether, cuando intenté que delegara trabajo a un agente, falló."
+  - The exact failure was not captured. Every refusal path of `dispatch_mission` must name its cause in plain words and what to do, and the likely causes found by exploration (program detection, TUI host refusing spawn) are fixed or reported clearly.
+- **S2 — Choose the model.** "Necesito que sea capaz de delegar el trabajo a agentes, a los modelos que yo quiera (o me recomiende), con la version que yo quiera; opus,astra, gemini hydrogen EL QUE SEA SEGUN EL PROVEEDOR y lo que dejamos establecido en recomendaciones."
+  - A launch can carry a model and an effort, mapped to each program's own flags (Claude Code, Codex, OpenCode, AGY for the Gemini models, Gentle Shell). Values are validated against a safe character set; the user never supplies a path or free arguments.
+  - `recommend_agent` also recommends a model per provider, following `docs/aether-providers.md` and `docs/aether-gentle-shell-profiles.md`.
+- **S3 — Gentle Shell profile.** "en gentle shell, que permita eligir el profile con el que se inicializa la terminal, de esa manera, con el profile, tenemos con que modelos va a trabajar"
+  - Profiles are read (read-only) from `%LOCALAPPDATA%\gentle-shell\config\gentle-ai\profiles.json`; a launch of Gentle Shell can name one. The profile's orchestrator model and thinking level are passed to that launch only (pi flags); no global Gentle Shell file is written.
+- **S4 — Everything from the chat.** "se debe poder contestar todo desde el chat de aether, crear sesiones de agentes, consultar sobre sus estados, contestarles atravez de aether, (con el chat o directamente hablarle)."
+  - Chat tools to create an agent session (program, model, effort, profile), to query the state of agents, and to answer an agent (chat text, or talking directly to the agent's terminal).
+- **S5 — Hide and delete.** "ademas, de poder borrar agentes (externos (creados en otro lado del pc) o internos (creados en aether)), como tambien ocultarlos, de manera que ya no aparezcan en la vista."
+  - Hide: a persisted flag; hidden agents do not appear in the TUI nor the desktop view until shown again.
+  - Delete: internal agents are stopped and forgotten by AETHER; external agents are removed from AETHER's stored data and hidden. Delete never removes another tool's files (transcripts, configuration) and never kills a process AETHER did not start without the user's confirmation. (Interpretation of "borrar" for external agents; to be confirmed by the user.)
+
+## Tasks
+
+- [x] **T1** (S2) — Launch spec: model/effort per program in the terminal protocol (Gemini models run through AGY, which already lists them). New host operation `spawn_launch`, so an older host rejects (reported as `host_outdated`) instead of ignoring the choice. Inline. Commit: see log.
+- [ ] **T2** (S3) — Gentle Shell profile reader and launch with a profile. Inline, test-first. Commit: pending.
+- [ ] **T3** (S1, S2) — `start_agent`/`dispatch_mission`/`recommend_agent` accept model/profile, recommend a model, name every refusal cause. Inline, test-first. Commit: pending.
+- [ ] **T4** (S4) — Chat tools: create session, agent states, answer an agent; prompt + docs. Inline, test-first. Commit: pending.
+- [ ] **T5** (S5) — Hide/delete agents: store + persistence + chat tools + TUI/UI filters. Inline, test-first. Commit: pending.
+- [ ] **T6** (all) — Docs, full test run, closing report. Commit: pending.
+
+## Log
+
+- L1 (user, verbatim): "trabaja en una rama aparte, necesito arreglar el "dispatch" que tiene ahora mismo aether, cuando intenté que delegara trabajo a un agente, falló. Necesito que sea capaz de delegar el trabajo a agentes, a los modelos que yo quiera (o me recomiende), con la version que yo quiera; opus,astra, gemini hydrogen EL QUE SEA SEGUN EL PROVEEDOR y lo que dejamos establecido en recomendaciones. Y, importante; en gentle shell, que permita eligir el profile con el que se inicializa la terminal, de esa manera, con el profile, tenemos con que modelos va a trabajar, considera eso tambien; considera que se debe poder contestar todo desde el chat de aether, crear sesiones de agentes, consultar sobre sus estados, contestarles atravez de aether, (con el chat o directamente hablarle). ademas, de poder borrar agentes (externos (creados en otro lado del pc) o internos (creados en aether)), como tambien ocultarlos, de manera que ya no aparezcan en la vista."

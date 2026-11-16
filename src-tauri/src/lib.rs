@@ -457,6 +457,9 @@ impl assistant::actions::Terminals for HostedTerminals {
     fn spawn(&self, program: &str, cwd: &str, title: &str) -> Result<String, terminal::protocol::TermError> {
         self.client()?.spawn(program, cwd, Some(title), 120, 30).map(|s| s.id)
     }
+    fn spawn_launch(&self, program: &str, cwd: &str, title: &str, options: &terminal::protocol::LaunchOptions) -> Result<String, terminal::protocol::TermError> {
+        self.client()?.spawn_launch(program, cwd, Some(title), None, options, 120, 30).map(|s| s.id)
+    }
 }
 
 /// "Autorizar": the only way a proposed action ever runs. The token and the proposal must match what Rust issued.

@@ -44,6 +44,9 @@ impl TermError {
     pub fn spawn_failed() -> Self { Self::new("spawn_failed", "No se pudo iniciar la terminal") }
     pub fn bad_resume() -> Self { Self::new("bad_resume", "El id de la sesión a continuar no es válido") }
     pub fn resume_unsupported() -> Self { Self::new("resume_unsupported", "Ese programa no permite continuar sesiones") }
+    pub fn host_outdated() -> Self { Self::new("host_outdated", "El host de terminales es de una versión anterior y no admite elegir modelo: ciérralo para que AETHER inicie uno nuevo") }
+    pub fn bad_launch() -> Self { Self::new("bad_launch", "El modelo o el esfuerzo elegido no es válido") }
+    pub fn launch_unsupported() -> Self { Self::new("launch_unsupported", "Ese programa no permite elegir ese modelo o esfuerzo desde AETHER") }
     pub fn exited() -> Self { Self::new("exited", "La terminal ya finalizó") }
     pub fn alive() -> Self { Self::new("alive", "La terminal sigue en ejecución") }
     pub fn busy() -> Self { Self::new("busy", "Todavía hay terminales en ejecución") }
@@ -431,6 +434,71 @@ pub fn programs(env: &dyn Fn(&str) -> Option<String>) -> Vec<ProgramInfo> {
     out
 }
 
+/// What a launch may choose besides the program: the model and the reasoning effort. Both are checked before anything is
+/// looked up and each program gets them through its own flags; nothing else of the caller's reaches argv.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LaunchOptions {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
+}
+
+impl LaunchOptions {
+    pub fn is_empty(&self) -> bool { self.model.is_none() && self.effort.is_none() }
+
+    /// The `model` and `effort` fields of a host request: absent or null is "not chosen", anything but text is a bad request.
+    pub fn from_request(request: &serde_json::Value) -> Result<Self, TermError> {
+        let field = |name: &str| match request.get(name) {
+            None | Some(serde_json::Value::Null) => Ok(None),
+            Some(value) => value.as_str().map(|s| Some(s.to_string())).ok_or_else(TermError::bad_request),
+        };
+        Ok(LaunchOptions { model: field("model")?, effort: field("effort")? })
+    }
+}
+
+/// Reasoning efforts any provider's table lists (`assistant/models.rs`).
+const EFFORTS: [&str; 8] = ["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"];
+const MODEL_MAX: usize = 100;
+
+/// A model name that is safe on a command line: 1..=100 characters of `[A-Za-z0-9._:/@+-]`, not starting with `-` or `.` and
+/// without `..` (it would read as an option, a hidden name or a path escape).
+pub fn validate_model(model: &str) -> Result<&str, TermError> {
+    let ok_char = |c: char| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | ':' | '/' | '@' | '+' | '-');
+    let ok = (1..=MODEL_MAX).contains(&model.len()) && model.chars().all(ok_char) && !model.starts_with(['-', '.']) && !model.contains("..");
+    if ok { Ok(model) } else { Err(TermError::bad_launch()) }
+}
+
+pub fn validate_effort(effort: &str) -> Result<&str, TermError> {
+    if EFFORTS.contains(&effort) { Ok(effort) } else { Err(TermError::bad_launch()) }
+}
+
+/// The flags that carry `options` for program `id`. A program that cannot take one of them refuses instead of ignoring it, so a
+/// launch never starts on a different model than the one asked for.
+fn launch_flags(id: &str, options: &LaunchOptions) -> Result<Vec<OsString>, TermError> {
+    let model = options.model.as_deref().map(validate_model).transpose()?;
+    let effort = options.effort.as_deref().map(validate_effort).transpose()?;
+    let mut out: Vec<OsString> = Vec::new();
+    let (model_flag, effort_flag): (&str, Option<&str>) = match id {
+        PROGRAM_CLAUDE => ("--model", Some("--effort")),
+        PROGRAM_CODEX => ("-m", Some("-c")),
+        PROGRAM_GENTLE_SHELL => ("--model", Some("--thinking")),
+        // AGY's effort is the suffix of its model id; OpenCode has no effort flag.
+        PROGRAM_AGY | PROGRAM_OPENCODE => ("--model", None),
+        _ if options.is_empty() => return Ok(out),
+        _ => return Err(TermError::launch_unsupported()),
+    };
+    if let Some(model) = model {
+        out.extend([model_flag.into(), model.into()]);
+    }
+    if let Some(effort) = effort {
+        let flag = effort_flag.ok_or_else(TermError::launch_unsupported)?;
+        out.push(flag.into());
+        out.push(if id == PROGRAM_CODEX { format!("model_reasoning_effort={effort}").into() } else { effort.into() });
+    }
+    Ok(out)
+}
+
 /// Maps a program id to the command line. The UI never supplies a path or arguments.
 pub fn resolve_program(id: &str, env: &dyn Fn(&str) -> Option<String>) -> Result<ResolvedProgram, TermError> {
     resolve_program_resume(id, None, env)
@@ -441,6 +509,16 @@ pub fn resolve_program(id: &str, env: &dyn Fn(&str) -> Option<String>) -> Result
 pub fn resolve_program_resume(
     id: &str,
     resume: Option<&str>,
+    env: &dyn Fn(&str) -> Option<String>,
+) -> Result<ResolvedProgram, TermError> {
+    resolve_program_launch(id, resume, &LaunchOptions::default(), env)
+}
+
+/// [`resolve_program_resume`] plus the model and effort in `options`, validated before the program is looked up.
+pub fn resolve_program_launch(
+    id: &str,
+    resume: Option<&str>,
+    options: &LaunchOptions,
     env: &dyn Fn(&str) -> Option<String>,
 ) -> Result<ResolvedProgram, TermError> {
     let known = id == PROGRAM_GENTLE_SHELL || id == super::console::PROGRAM_SHELL || CLI_PROGRAMS.iter().any(|c| c.id == id) || (id == PROGRAM_TEST_SHELL && test_shell_allowed(env));
@@ -456,6 +534,7 @@ pub fn resolve_program_resume(
     if resume.is_some() && (id == PROGRAM_TEST_SHELL || id == super::console::PROGRAM_SHELL) {
         return Err(TermError::resume_unsupported());
     }
+    let flags = launch_flags(id, options)?;
     match id {
         super::console::PROGRAM_SHELL => {
             if !super::console::shell_exe(env).is_file() {
@@ -468,7 +547,8 @@ pub fn resolve_program_resume(
             // A new session gets a fresh id; resuming reuses the given one (Pi creates the
             // session when missing and continues it when it exists).
             let session = resume.map(str::to_string).unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
-            let args = vec!["--".into(), "--session-id".into(), session.clone().into()];
+            let mut args: Vec<OsString> = vec!["--".into(), "--session-id".into(), session.clone().into()];
+            args.extend(flags);
             Ok(ResolvedProgram { argv: launch(script, args, env), linked_session_id: Some(session) })
         }
         PROGRAM_TEST_SHELL => Ok(ResolvedProgram {
@@ -478,13 +558,14 @@ pub fn resolve_program_resume(
         _ => {
             let cli = CLI_PROGRAMS.iter().find(|c| c.id == id).ok_or_else(TermError::unknown_program)?;
             let target = find_in_path(cli.executables, env).ok_or_else(TermError::program_missing)?;
-            let args: Vec<OsString> = match (id, resume) {
+            let mut args: Vec<OsString> = match (id, resume) {
                 (_, None) => Vec::new(),
                 (PROGRAM_CLAUDE, Some(r)) => vec!["--resume".into(), r.into()],
                 (PROGRAM_CODEX, Some(r)) => vec!["resume".into(), r.into()],
                 (PROGRAM_AGY, Some(r)) => vec!["--conversation".into(), r.into()],
                 (_, Some(r)) => vec!["--session".into(), r.into()], // opencode
             };
+            args.extend(flags);
             Ok(ResolvedProgram { argv: launch(target, args, env), linked_session_id: linked_resume })
         }
     }
@@ -851,6 +932,118 @@ mod tests {
         assert_eq!(r.argv, want);
         assert_eq!(r.linked_session_id.as_deref(), Some(RESUME_ID));
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    fn gentle_env(dir: &std::path::Path) -> impl Fn(&str) -> Option<String> {
+        let local = dir.to_string_lossy().to_string();
+        move |k: &str| match k {
+            "LOCALAPPDATA" => Some(local.clone()),
+            "SystemRoot" => Some("C:\\Windows".to_string()),
+            _ => None,
+        }
+    }
+
+    fn opts(model: Option<&str>, effort: Option<&str>) -> LaunchOptions {
+        LaunchOptions { model: model.map(str::to_string), effort: effort.map(str::to_string) }
+    }
+
+    #[test]
+    fn a_model_and_an_effort_reach_each_programs_own_flags() {
+        let fake = FakePath::new(&["claude.exe", "codex.cmd", "opencode.cmd", "agy.exe"]);
+        let env = fake.env();
+        let r = resolve_program_launch("claude", None, &opts(Some("claude-opus-5-5"), Some("high")), &env).unwrap();
+        assert_eq!(r.argv, vec![OsString::from(fake.dir.join("claude.exe")), "--model".into(), "claude-opus-5-5".into(), "--effort".into(), "high".into()]);
+
+        let r = resolve_program_launch("codex", None, &opts(Some("gpt-6-astra"), Some("xhigh")), &env).unwrap();
+        let mut want = cmd_prefix(&fake.dir.join("codex.cmd"));
+        want.extend(["-m", "gpt-6-astra", "-c", "model_reasoning_effort=xhigh"].map(OsString::from));
+        assert_eq!(r.argv, want);
+
+        // AGY carries its effort in the model id, so the model alone is what it takes.
+        let r = resolve_program_launch("agy", None, &opts(Some("gemini-4-hydrogen-high"), None), &env).unwrap();
+        assert_eq!(r.argv, vec![OsString::from(fake.dir.join("agy.exe")), "--model".into(), "gemini-4-hydrogen-high".into()]);
+
+        let r = resolve_program_launch("opencode", None, &opts(Some("opencode/beam-free"), None), &env).unwrap();
+        let mut want = cmd_prefix(&fake.dir.join("opencode.cmd"));
+        want.extend(["--model", "opencode/beam-free"].map(OsString::from));
+        assert_eq!(r.argv, want);
+
+        // Only an effort is as valid as only a model.
+        let r = resolve_program_launch("claude", None, &opts(None, Some("low")), &env).unwrap();
+        assert_eq!(r.argv, vec![OsString::from(fake.dir.join("claude.exe")), "--effort".into(), "low".into()]);
+    }
+
+    #[test]
+    fn a_model_follows_the_resume_flags_and_gentle_shell_gets_pi_flags() {
+        let fake = FakePath::new(&["claude.exe"]);
+        let r = resolve_program_launch("claude", Some(RESUME_ID), &opts(Some("claude-sonnet-5-5"), None), &fake.env()).unwrap();
+        assert_eq!(r.argv, vec![OsString::from(fake.dir.join("claude.exe")), "--resume".into(), RESUME_ID.into(), "--model".into(), "claude-sonnet-5-5".into()]);
+        assert_eq!(r.linked_session_id.as_deref(), Some(RESUME_ID));
+
+        let dir = std::env::temp_dir().join(format!("radar-term-prog-{}", uuid::Uuid::new_v4()));
+        let bin = dir.join("gentle-shell").join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::write(bin.join("gentle-shell.cmd"), "@echo off\r\n").unwrap();
+        let r = resolve_program_launch(PROGRAM_GENTLE_SHELL, Some(RESUME_ID), &opts(Some("claude-bridge/claude-opus-5-5"), Some("medium")), &gentle_env(&dir)).unwrap();
+        let mut want = cmd_prefix(&bin.join("gentle-shell.cmd"));
+        want.extend(["--", "--session-id", RESUME_ID, "--model", "claude-bridge/claude-opus-5-5", "--thinking", "medium"].map(OsString::from));
+        assert_eq!(r.argv, want);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn launch_options_are_read_from_a_host_request_and_only_text_counts() {
+        use serde_json::json;
+        assert_eq!(LaunchOptions::from_request(&json!({"program": "claude"})).unwrap(), LaunchOptions::default());
+        assert_eq!(LaunchOptions::from_request(&json!({"model": null, "effort": null})).unwrap(), LaunchOptions::default());
+        assert_eq!(LaunchOptions::from_request(&json!({"model": "m", "effort": "low"})).unwrap(), opts(Some("m"), Some("low")));
+        for bad in [json!({"model": 5}), json!({"effort": ["low"]}), json!({"model": {"a": 1}})] {
+            assert_eq!(LaunchOptions::from_request(&bad).unwrap_err().code, "bad_request", "{bad}");
+        }
+    }
+
+    #[test]
+    fn no_options_is_exactly_the_plain_resolver() {
+        let fake = FakePath::new(&["claude.exe", "codex.cmd"]);
+        let env = fake.env();
+        for program in ["claude", "codex"] {
+            assert_eq!(resolve_program_launch(program, None, &LaunchOptions::default(), &env).unwrap(), resolve_program(program, &env).unwrap());
+            assert_eq!(resolve_program_launch(program, Some(RESUME_ID), &LaunchOptions::default(), &env).unwrap(), resolve_program_resume(program, Some(RESUME_ID), &env).unwrap());
+        }
+    }
+
+    #[test]
+    fn an_unsafe_model_or_effort_never_reaches_an_argv() {
+        let fake = FakePath::new(&["claude.exe", "codex.cmd", "opencode.cmd"]);
+        let env = fake.env();
+        for program in ["claude", "codex", "opencode", PROGRAM_GENTLE_SHELL] {
+            for bad in ["", "--dangerously-skip-permissions", "-m", ".hidden", "a b", "x&calc.exe", "x|whoami", "%COMSPEC%", "a^b", "q\"q", "m\r\nx", "../x", &"y".repeat(101)] {
+                let err = resolve_program_launch(program, None, &opts(Some(bad), None), &env).unwrap_err();
+                assert_eq!(err.code, "bad_launch", "{program} / model {bad:?}");
+            }
+            for bad in ["", "HIGH", "high;calc", "--max", "ultra-high", "o k"] {
+                let err = resolve_program_launch(program, None, &opts(None, Some(bad)), &env).unwrap_err();
+                assert_eq!(err.code, "bad_launch", "{program} / effort {bad:?}");
+            }
+        }
+        // Validation comes before the executable is looked up, as it does for the resume id.
+        assert_eq!(resolve_program_launch("claude", None, &opts(Some("--x"), None), &no_env).unwrap_err().code, "bad_launch");
+    }
+
+    #[test]
+    fn a_program_that_cannot_take_the_choice_says_so_instead_of_ignoring_it() {
+        let fake = FakePath::new(&["opencode.cmd", "agy.exe"]);
+        let env = fake.env();
+        assert_eq!(resolve_program_launch("opencode", None, &opts(None, Some("high")), &env).unwrap_err().code, "launch_unsupported");
+        assert_eq!(resolve_program_launch("agy", None, &opts(None, Some("high")), &env).unwrap_err().code, "launch_unsupported");
+        let flag = |k: &str| match k {
+            k if k == crate::terminal::ENV_ALLOW_TEST_SHELL => Some("1".to_string()),
+            "SystemRoot" => Some("C:\\Windows".to_string()),
+            _ => None,
+        };
+        assert_eq!(resolve_program_launch(PROGRAM_TEST_SHELL, None, &opts(Some("m"), None), &flag).unwrap_err().code, "launch_unsupported");
+        assert_eq!(resolve_program_launch(super::super::console::PROGRAM_SHELL, None, &opts(Some("m"), None), &flag).unwrap_err().code, "launch_unsupported");
+        assert_eq!(resolve_program_launch("powershell", None, &opts(Some("m"), None), &flag).unwrap_err().code, "unknown_program");
     }
 
     #[test]
