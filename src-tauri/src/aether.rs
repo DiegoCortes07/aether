@@ -31,6 +31,8 @@ pub mod quota;
 pub mod workspace;
 pub mod world;
 pub(crate) mod agents;
+#[allow(dead_code)] // the tools that call it land in the dispatch wiring task (odd/tasks/aether-dispatch.md, T4)
+pub(crate) mod dispatch;
 
 pub const MAX_STEPS: usize = 6;
 const MAX_CALLS_PER_STEP: usize = 3;

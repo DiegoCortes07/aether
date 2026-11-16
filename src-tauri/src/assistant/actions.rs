@@ -161,7 +161,7 @@ pub fn under_root(path: &str, roots: &[String]) -> Option<String> {
 }
 
 /// Programs a new terminal may start from an action: the agents, never a bare shell.
-fn spawnable(p: &ProgramInfo) -> bool {
+pub(crate) fn spawnable(p: &ProgramInfo) -> bool {
     p.available && p.id != crate::terminal::console::PROGRAM_SHELL && p.id != PROGRAM_TEST_SHELL
 }
 
