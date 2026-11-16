@@ -9,6 +9,7 @@ pub mod base64;
 pub mod client;
 pub mod commands;
 pub mod console;
+pub mod gentle_profiles;
 pub mod host;
 pub mod protocol;
 pub(crate) mod win;
