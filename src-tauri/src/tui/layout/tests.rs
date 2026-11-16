@@ -18,8 +18,8 @@ fn panels(w: u16, h: u16) -> Panels {
 fn wide_120x40_is_a_radar_and_quota_band_over_detail_45_and_aether_55() {
     let p = panels(120, 40);
     assert_eq!(p.hud, Rect::new(0, 0, 120, 1));
-    assert_eq!(p.radar, Rect::new(0, 1, 82, 17));
-    assert_eq!(p.quota, Rect::new(82, 1, 38, 17));
+    assert_eq!(p.radar, Rect::new(0, 1, 78, 17));
+    assert_eq!(p.quota, Rect::new(78, 1, 42, 17));
     assert_eq!(p.detail, Rect::new(0, 18, 54, 21));
     assert_eq!(p.aether, Rect::new(54, 18, 66, 21));
     assert_eq!(p.input, Rect::new(0, 39, 120, 1));
@@ -59,16 +59,17 @@ fn breakpoint_is_99_stacked_100_side_by_side() {
     assert!(b.radar.x == 0 && b.radar.x < b.quota.x && b.quota.x == b.radar.width);
     assert_eq!((b.detail.y, b.aether.y), (b.radar.y + b.radar.height, b.radar.y + b.radar.height), "detail and aether share the row under the band");
     assert!(b.detail.x == 0 && b.detail.x < b.aether.x && b.aether.x == 45);
-    assert_eq!((b.radar.width, b.quota.width, b.detail.width, b.aether.width), (68, 32, 45, 55));
+    assert_eq!((b.radar.width, b.quota.width, b.detail.width, b.aether.width), (58, 42, 45, 55), "the quota panel's 42-column floor");
 }
 
 #[test]
 fn the_wide_radar_keeps_room_for_its_cards_at_every_wide_width() {
-    // The card needs MIN_WIDTH cells inside the border (card.rs); the quota takes 32 %, so 100 columns leave 66.
+    // The card needs MIN_WIDTH cells inside the border (card.rs); the quota takes 32 %, never under 42 columns (the
+    // width of the chat layout's left column, tui-five-adjustments S2), so 100 columns leave 56.
     for w in 100..=300u16 {
         let p = panels(w, 40);
         assert!(usize::from(p.radar.width - 2) >= RADAR_ROOM, "{w}: radar {:?}", p.radar);
-        assert_eq!(p.quota.width, w * 32 / 100, "{w}");
+        assert_eq!(p.quota.width, (w * 32 / 100).max(42), "{w}");
     }
 }
 
@@ -137,12 +138,14 @@ fn chat_panels(w: u16, h: u16) -> Panels {
 
 #[test]
 fn chat_mode_wide_gives_aether_a_column_of_the_whole_body_and_stacks_the_rest_beside_it() {
-    // 120×40: body rows 1..39. AETHER: the right 58 %, all 38 rows; the left column in thirds, the remainder in the detail.
+    // 120×40: body rows 1..39. AETHER: everything right of the left column, all 38 rows. The left column is as wide as the
+    // everyday quota panel (42) and the quota panel keeps its everyday 17 rows (tui-five-adjustments S2); the radar and
+    // the detail share the other 21, the remainder row in the detail.
     let p = chat_panels(120, 40);
-    assert_eq!(p.aether, Rect::new(50, 1, 70, 38));
-    assert_eq!(p.radar, Rect::new(0, 1, 50, 12));
-    assert_eq!(p.quota, Rect::new(0, 13, 50, 12));
-    assert_eq!(p.detail, Rect::new(0, 25, 50, 14));
+    assert_eq!(p.aether, Rect::new(42, 1, 78, 38));
+    assert_eq!(p.radar, Rect::new(0, 1, 42, 10));
+    assert_eq!(p.quota, Rect::new(0, 11, 42, 17));
+    assert_eq!(p.detail, Rect::new(0, 28, 42, 11));
     assert_eq!((p.hud, p.input), (panels(120, 40).hud, panels(120, 40).input), "the two bars do not move");
     // «hacer mas amplio el chat»: nearly twice the cells of the everyday panel.
     let cells = |r: Rect| u32::from(r.width) * u32::from(r.height);
@@ -202,6 +205,19 @@ fn a_short_or_narrow_body_gets_fewer_rows_or_none_and_never_leaves_the_body() {
                 assert_eq!(a, a.intersection(body), "{w}x{h} rows {rows}");
                 assert_eq!(a.y + a.height, p.input.y, "{w}x{h}: it ends right above the input row");
             }
+        }
+    }
+}
+
+// ---------- tui-five-adjustments S2: the quota panel does not move its size when the chat opens ----------
+
+#[test]
+fn the_quota_panel_keeps_its_size_when_the_chat_layout_takes_over() {
+    // «Ajusta el panel de cuotas para que no se comprima ni se deforme al abrir o desplegar el chat.»
+    for w in [20u16, 60, 99, 100, 110, 120, 131, 132, 160, 200, 300] {
+        for h in [6u16, 8, 12, 24, 34, 40, 60] {
+            let (Screen::Panels(day), Screen::Panels(chat)) = (layout_for(area(w, h), false), layout_for(area(w, h), true)) else { continue };
+            assert_eq!((chat.quota.width, chat.quota.height), (day.quota.width, day.quota.height), "{w}x{h}: {:?} vs {:?}", day.quota, chat.quota);
         }
     }
 }

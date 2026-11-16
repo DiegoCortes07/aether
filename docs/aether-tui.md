@@ -1277,6 +1277,13 @@ Pure logic in `tui/keys.rs` (state machine) and `tui/layout.rs` (rects), wired i
 navigation and in the modal, and for characters, Backspace, Delete, Left and Right while typing
 (holding a key types); a repeated `q`, Enter or Esc never fires twice. Ctrl+C is `Quit` everywhere.
 
+**Input in bursts (tui-five-adjustments S4).** The loop no longer draws a frame after every key. After an action that
+changes the screen it reads again with a zero wait (`next_event(Duration::ZERO)`), so every key already queued, from a
+fast typist or from a paste that Windows Terminal delivers as keystrokes, is handled first and one frame shows them
+all; a key never waits behind a redraw, and the HUD, the mirror and the chat are refreshed with that frame. An Enter
+in the input with more text already queued behind it (`text_follows`, which looks past key releases) is a line break of
+such a paste: it types a space and sends nothing. An Enter with nothing queued behind it sends the line as before.
+
 | Context | Key | Action |
 |---|---|---|
 | any | Ctrl+C | `Quit` |
@@ -1307,7 +1314,7 @@ A command ends command mode (the next Enter is a plain submit). Esc keeps a plai
 `:` parks the draft, starts an empty command and Esc/Enter bring the draft back, dropping the command.
 
 **Layout (S15, S23).** HUD is one row at the top and the input one row at the bottom in every layout.
-Width ≥ 100 (T15b, T17a, S21–S23): a top band (9/20 of the body rows) holds the radar (left) and the `⚡ Cuotas` panel (right, `width * 32 / 100`), with the detail (left, `width * 45 / 100`) and the AETHER panel (right, the rest: 55 %) side by side below it.
+Width ≥ 100 (T15b, T17a, S21–S23): a top band (9/20 of the body rows) holds the radar (left) and the `⚡ Cuotas` panel (right, `layout::quota_width`: `width * 32 / 100`, never under 42 columns), with the detail (left, `width * 45 / 100`) and the AETHER panel (right, the rest: 55 %) side by side below it.
 Width < 100: radar, quota band, detail, AETHER stacked, full width; the quota band is 5 rows from 20 body rows (else a fifth of the body, at least 1), the rest is split in three and the
 remainder rows go to the detail (the third panel). The Hilo panel is gone (S22). Below 20 columns or 6 rows one «terminal demasiado pequeño» area
 replaces everything. Rects never overlap or leave the area, for every size (swept 1×1 to 300×100).
@@ -1426,9 +1433,10 @@ A window without a finite percent reads «sin lectura» with no bar; an agent wi
 plan name (`PlanUsage::plan`) follows the provider name in a neutral pill when the usage carries one. Every digit comes from a `PlanUsage` field or the
 Claude status (property tests over random inputs); a provider without a reading never gets a bar.
 
-**Layout.** Wide (≥ 100 columns): the top band is split, radar on the left and `⚡ Cuotas` on the right (`width × 32 / 100`: 32 cells at
-100 columns, 38 at 120), so the radar keeps 66 inner cells at 100 columns, above `card::MIN_WIDTH` (40); the detail and AETHER stay
-under it. Stacked (< 100): radar, quota, detail, AETHER top to bottom; the quota band is 5 rows (borders + one compact row per
+**Layout.** Wide (≥ 100 columns): the top band is split, radar on the left and `⚡ Cuotas` on the right (`width × 32 / 100`, never
+under 42 columns: 42 cells from 100 to 131 columns, 51 at 160), so the radar keeps 56 inner cells at 100 columns, above
+`card::MIN_WIDTH` (40); the detail and AETHER stay under it. The chat layout keeps that same rectangle size for the panel
+(tui-five-adjustments S2), so opening the chat neither squeezes nor reshapes it: it draws the same lines. Stacked (< 100): radar, quota, detail, AETHER top to bottom; the quota band is 5 rows (borders + one compact row per
 provider) from 20 body rows, below that a fifth of the body (at least one row, in which case it shows what fits, Claude first).
 Because the radar shares the stacked height with a fourth panel, at 80×40 it has 9 inner rows (the first project card; further
 projects are a selection away).
@@ -1624,12 +1632,13 @@ walks the table through the loop and fails when a listed command is answered by 
 | `login` | `/login openai` | inicia sesión con OpenAI (Codex): only says how, Radar never logs in |
 | `model` | `/model <nombre>` | elige la mente de AETHER: proveedor y modelo (alone: opens the two-step picker; with a name: sets the active provider's model) |
 | `effort` | `/effort <nivel>` | elige el esfuerzo de pensamiento del modelo (alone: opens the effort modal; with a level: sets it; `default`: forgets it) |
+| `clear` | `/clear` | limpia la conversación en pantalla (tui-five-adjustments S3): empties the visible log of this session and puts the view back at the bottom; the stored turns stay and the engine still gives them to the model as context; nothing is sent. Refused while a turn runs or a confirmation waits (`termina o pulsa Esc antes de /clear`), with an argument (`Uso: /clear (sin argumentos)`) and without a chat (`Sin chat no hay conversación que limpiar.`) |
 
 - **When.** The line is a command (plain input whose first character is `/`, or command mode opened with `/` or `:`), the
   input has the focus and neither the provider modal nor the secret entry is open. A bare `/` lists every command; otherwise
   the commands whose name starts with the first word (case-insensitive). No match, no popup: the line is a normal message or an
   unknown command, as before. Once the first word is a complete command followed by a space or argument, the popup is one row
-  with its usage (`/provider <deepseek|auto|agy|claude|openai>`); after `/model ` the row also lists the models the active provider accepts (`/model <nombre>  deepseek-flash · deepseek-v4-pro`, T3). No command lacks arguments any more, so a typed word that is not a command shows nothing.
+  with its usage (`/provider <deepseek|auto|agy|claude|openai>`); after `/model ` the row also lists the models the active provider accepts (`/model <nombre>  deepseek-flash · deepseek-v4-pro`, T3). `/clear` takes no arguments: Tab or Enter on `/cl` completes it to `/clear` with no space, and Enter runs it.
 - **Keys (keys rule 8).** Up/Down choose a suggestion and clamp at both ends (the provider picker's convention); Tab puts the
   chosen command in the input (its name plus a space when it takes arguments; a typed slash is kept, none is added in command
   mode); Esc hides the popup for this line without clearing it (the loop then does not cancel a running turn with that Esc; the
@@ -1791,10 +1800,11 @@ cursor), the S13 classification, the key rules (S14) and the mouse geometry are 
   as context (`aether.rs`, `recent_turns`). An empty chat shows one quiet line, `✧ sesión nueva · pulsa i y pregunta por
   tus agentes`, which goes with the first message.
 - **Chat layout (T20c).** While the input writes to AETHER (input focus, not command mode) `layout::layout_for(area,
-  true)` is on screen. Wide (≥ 100 columns): AETHER is a column of the whole body height on the right, 58 % of the width
-  (about twice the cells of its everyday panel at 120×40), and the radar, the quota panel and the detail stack in the
-  left column, a third of the rows each; the radar keeps `card::MIN_WIDTH` inner cells from 100 columns, so its cards
-  are still drawn. Stacked: AETHER takes half of what the quota band leaves. Esc (navigation) brings the everyday layout
+  true)` is on screen. Wide (≥ 100 columns): AETHER is a column of the whole body height on the right (78 of 120
+  columns, about twice the cells of its everyday panel at 120×40), and the radar, the quota panel and the detail stack in
+  the left column, which is as wide as the everyday quota panel. The quota panel keeps its everyday size there (9/20 of
+  the body rows; tui-five-adjustments S2) and the radar and the detail share the rest, the remainder row to the detail;
+  the radar keeps `card::MIN_WIDTH` inner cells from 100 columns, so its cards are still drawn. Stacked: AETHER takes half of what the quota band leaves. Esc (navigation) brings the everyday layout
   back. The mouse is hit-tested through the same function, so a click lands on what the frame showed.
 - **Rested sub-agents leave the radar (T20d).** A row with a listed parent whose state is `idle` and whose last event is
   older than `radar::SUBAGENT_REST_MS` (10 minutes; the request says «bastante inactivo» and gives no number) is not
@@ -2171,7 +2181,10 @@ dim `·` arms): static, no timer, no extra redraw; every cell keeps the night ba
 The figure (`tui/universe/figure.rs`) is a TUI design: the `SPRITES` of `ui/aether-render.js` hold only the agents and the
 rose, so there is nothing to pin. Large: 24×16 pixels as 24 columns × 8 rows of half blocks, a planet lit from the upper
 left in five lavender tones (`#bc96ff` body, light, mid shadow, shadow, bright core), a two-tone glow halo, a ring tilted up
-to the right (back arc behind the body, front arc over it) and three satellite sparkles (plus two dim specks). Small (fallback): the 12×8-pixel
+to the right (back arc behind the body, front arc over it) and three satellite sparkles (plus a dim speck). Its pixels were
+redrawn by tui-five-adjustments S1b without changing that design: a round body shaded per pixel, a halo one pixel thin so
+it reads as a glow and not a dark square, and a one-pixel ring on a smooth ellipse tilted 12°. The large planet is drawn
+whatever the conversation holds. Small (fallback): the 12×8-pixel
 ringed planet as 12 × 4. Transparent pixels show the night colour. It sits top right (one column from the border), drawn by
 `universe::paint` after the sky; the state and a note are on its left and the conversation starts below it:
 
@@ -2267,6 +2280,27 @@ plus the geometry of the last frame in, one `keys::Action` out, so the loop reus
 and the vertical wheel count; moves, drags, releases and other buttons are ignored and never redraw. The radar rows come from the
 same function that draws them (`radar_view`, the scroll window included), so a click lands on what the last frame showed. A mouse
 event never types text into the input (S14).
+
+**Select, copy and paste (tui-five-adjustments S5).** Mouse capture keeps the host's own drag-to-select from reaching the
+screen, so the loop selects itself (`tui/selection.rs`) on top of `mouse::act`, which is unchanged:
+
+- A left press anchors a selection at its cell (the click still acts as before) and a drag moves its free end. Windows
+  Terminal sends no drag events with the mouse captured, only the press and the release, so the release sets the free
+  end too. The cells between both ends in reading order (the rest of the first row, the rows between, the start of the
+  last one) are selected; a release on the cell of the press is a click and selects nothing. A press whose click changed
+  what is on screen (it focused the input and brought the chat layout, opened a window, closed a modal, folded a group)
+  anchors nothing, since the cells under the release would not be the ones it was pressed on; selecting a radar line
+  moves no text and keeps the anchor. So from navigation focus a first click on AETHER opens the chat, and a drag then
+  selects in it.
+- When the release ends a selection it is painted reversed on the frame and its text is read from that same frame (each
+  row's blank end dropped, rows joined by a line break, a wide character once) and put on the system clipboard
+  (`tui/clipboard.rs`: Win32 `CF_UNICODETEXT`, declared by hand). The chat says `Copiado al portapapeles: N caracteres.`
+  (or `No se pudo copiar al portapapeles.`). The highlight stays until the next key, press or resize.
+- Ctrl+V in the input or the secret entry pastes the clipboard (`Action::PasteClipboard`); a right click pastes it into the
+  input from anywhere, focusing the input first, as the Windows console does. Windows Terminal pastes on Ctrl+V by
+  itself, as keystrokes (see «Input in bursts»). A paste is one line: the line breaks and tabs at its ends go and each
+  run of them inside it is one space. An unreadable clipboard says `No se pudo leer el portapapeles.`
+- The tests use an in-memory clipboard per test thread and never touch the user's.
 
 | Where | Left click | Wheel |
 | --- | --- | --- |
@@ -2518,9 +2552,9 @@ three cells apart instead of rounded boxes, and their summaries are text: the co
 sub-agent with its fate («terminó», «falló» in ruby), each open tool with «ahora», each finished command, a failed one
 with «falló». A window opened by its number, its lists and sheets are unchanged.
 
-**AETHER's panel (S6, `chat.rs`, `universe.rs`).** Once the conversation has a message the figure is the small planet
-whatever the size of the panel (`universe::layout(area, Figure::Small)`), so the header takes four rows and the
-messages the rest; the large planet stays for a conversation that has not started. The state pill carries no glyph. A
+**AETHER's panel (S6, `chat.rs`, `universe.rs`).** The figure no longer shrinks to the small planet once the
+conversation has a message: tui-five-adjustments S1 restored the large planet wherever it fits (the placement table under
+«Universe»). The state pill carries no glyph. A
 tool chip is quiet text on the pill colour and says nothing when the tool went well; a failed one adds «falló». The
 danger confirmation keeps every word under one stripe row.
 

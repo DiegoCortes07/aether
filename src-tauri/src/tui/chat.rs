@@ -160,10 +160,11 @@ impl Log {
         self.pushed
     }
 
-    /// Whether the conversation has a message: something was said or done in it. A notice or an error alone (the reason
-    /// of a panel without a chat, «conversación borrada») is not one, so such a panel still looks like a new session.
-    pub(super) fn started(&self) -> bool {
-        self.entries.iter().any(|entry| !matches!(entry, Entry::Notice(_) | Entry::Error(_)))
+    /// Empties what is on screen (`/clear`). Only the view: the stored turns are not this log's, and `pushed` keeps
+    /// counting so «nuevos» stays right.
+    pub(super) fn clear(&mut self) {
+        self.entries.clear();
+        self.draft = false;
     }
 
     /// Appends `entry` with its text sanitized, dropping the oldest beyond `MAX_ENTRIES`.
@@ -890,12 +891,11 @@ fn scroll_thumb(buf: &mut Buffer, body: Rect, panel: &Panel) {
 /// figure; the conversation below it, full width, over a star-free text area with its scroll thumb; and the footer
 /// (new-content hint, key hints). The name is the block's title, not repeated here.
 pub(super) fn render(frame: &mut Frame, inner: Rect, panel: &Panel) {
-    // The figure follows the conversation (tui-constelacion S6): the large planet is the look of a chat with no message
-    // yet; once there is one, the small planet leaves the conversation the rows. `layout` decides it once, for the
-    // drawing and for the text, so the text never runs under the figure.
-    let largest = if panel.log().started() { universe::Figure::Small } else { universe::Figure::Large };
-    let parts = universe::layout(inner, largest);
-    universe::paint(frame.buffer_mut(), inner, &parts);
+    // The sky and, where it fits, the large planet whatever the conversation holds (tui-five-adjustments S1 restores the
+    // look from before tui-constelacion S6). `layout` is the one decision for the drawing and for the text, so the text
+    // never runs under the figure.
+    universe::paint(frame.buffer_mut(), inner);
+    let parts = universe::layout(inner);
     let footer = (inner.height >= 6 && inner.width >= 24).then(|| Rect::new(inner.x, inner.y + inner.height - 1, inner.width, 1));
     let mut body = parts.body;
     if footer.is_some() && body.height > 1 {

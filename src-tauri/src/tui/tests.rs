@@ -291,7 +291,7 @@ fn the_hud_shows_the_observer_word_and_the_quota_panel_the_providers_without_rea
     assert!(rows[1].contains("Radar") && rows[1].contains("Cuotas"), "the HUD takes exactly one row\n{text}");
     // The quota panel: its own box on the right of the radar, Claude with its reason (S13, S23) and the providers with
     // nothing to add on one shared row (tui-constelacion S4).
-    let panel = text.lines().skip(2).map(|l| l.chars().skip(82).collect::<String>()).collect::<Vec<_>>().join("\n");
+    let panel = text.lines().skip(2).map(|l| l.chars().skip(78).collect::<String>()).collect::<Vec<_>>().join("\n");
     for line in ["✻ Claude", "(Esperando la línea de estado)", "Codex · Antigravity"] {
         assert!(panel.contains(line), "{line}\n{text}");
     }
@@ -306,27 +306,27 @@ fn the_quota_panel_draws_batteries_that_never_wrap_in_a_narrow_box() {
     let w = |label: &str, mins: u64, used: f64, resets: u64| UsageWindow { label: label.into(), used_percent: used, window_mins: Some(mins), resets_at: Some(now + resets) };
     let usage = [PlanUsage { agent: Agent::Claude, plan: None, windows: vec![w("5 hours", 300, 42.4, 125 * 60_000), w("Weekly", 10_080, 95.0, 5_000 * 60_000)], updated_ms: now, source: "t".into() }];
     let model = hud_model("Observador conectado", &usage, None, now);
-    // 100 columns: the quota box is 32 wide, 30 inside. A battery is one row, never wrapped: the words give way
-    // («restante» goes, the reset time shortens to `↻`) so that the bar keeps 11 cells.
+    // 100 columns: the quota box is at its 42-column floor (tui-five-adjustments S2), 40 inside. A battery is one row,
+    // never wrapped: the words give way (the reset time shortens to `↻`) so that the bar keeps its cells; the narrower
+    // ladder is quota.rs's own tests.
     let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
     terminal.draw(|f| render(f, &State::default(), Some(&model))).unwrap();
     let text = screen(&terminal);
     let buf = terminal.backend().buffer();
-    let row = |y: u16| (68..100).map(|x| buf[(x, y)].symbol()).collect::<String>();
+    let row = |y: u16| (58..100).map(|x| buf[(x, y)].symbol()).collect::<String>();
     assert!(row(1).starts_with("╭ Cuotas") && row(1).ends_with("╮"), "{}", row(1));
-    assert_eq!(row(2), "│✻ Claude                      │");
-    assert_eq!(row(3), "│ 5h  ██████▍     58%  ↻ 2h 05m│");
-    assert_eq!(row(4), "│ Sem ▌            5%  ↻ 3d 11h│");
-    assert!(!text.contains("reinicia en"), "no room for the words of the reset time in 30 cells\n{text}");
+    assert_eq!(row(2), "│✻ Claude                                │");
+    assert_eq!(row(3), "│ 5h  ███████      58% restante  ↻ 2h 05m│");
+    assert_eq!(row(4), "│ Sem ▋             5% restante  ↻ 3d 11h│");
+    assert!(!text.contains("reinicia en"), "no room for the words of the reset time in 40 cells\n{text}");
     // The fill is what is left and its tip wears its hue: quiet for the healthy 5h, ruby for the 5 % of the week.
-    let tip = |y: u16, glyph: &str| (68..100).map(|x| &buf[(x, y)]).find(|c| c.symbol() == glyph).unwrap();
-    assert_eq!((tip(3, "▍").fg, tip(3, "▍").bg), (theme::CALM, theme::TRACK));
-    assert_eq!(tip(4, "▌").fg, theme::RUBY);
-    // The bar is 11 cells of track in both rows, from the same column.
-    for y in [3, 4] {
-        let track: Vec<u16> = (68..100).filter(|x| buf[(*x, y)].bg == theme::TRACK).collect();
-        assert_eq!(track, (74..85).collect::<Vec<u16>>(), "row {y}");
-    }
+    let tip = |y: u16| (58..100).map(|x| &buf[(x, y)]).filter(|c| "█▉▊▋▌▍▎▏".contains(c.symbol())).last().unwrap();
+    assert_eq!(tip(3).fg, theme::CALM);
+    assert_eq!(tip(4).fg, theme::RUBY);
+    // The bar is the same cells of track in both rows, from the same column.
+    let track = |y: u16| (58..100).filter(|x| buf[(*x, y)].bg == theme::TRACK || "█▉▊▋▌▍▎▏".contains(buf[(*x, y)].symbol())).collect::<Vec<u16>>();
+    assert_eq!((track(3).first(), track(3).len()), (track(4).first(), track(4).len()), "{:?} {:?}", track(3), track(4));
+    assert!(track(3).len() >= 11, "{:?}", track(3));
 }
 
 #[test]
@@ -2030,7 +2030,7 @@ fn run_chat(panel: Panel, mut events: Vec<Event>) -> String {
     events.push(ctrl_c());
     let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
     let mut queue: std::collections::VecDeque<_> = events.into();
-    run_loop_chat(&mut terminal, || Ok(queue.pop_front()), || None, |_| None, Some(panel), || {}, || {}).unwrap();
+    run_loop_chat(&mut terminal, one_at_a_time(|| Ok(queue.pop_front())), || None, |_| None, Some(panel), || {}, || {}).unwrap();
     screen(&terminal)
 }
 
@@ -2075,7 +2075,7 @@ fn key_with_another_name_is_refused_in_the_note() {
     let store = Arc::new(FakeStore::default());
     let (_dir, _db, panel) = key_chat(&store);
     let frame = run_chat(panel, command("key openai"));
-    assert!(frame.contains("/key deepseek"), "{frame}");
+    assert!(aether_note(&frame).contains("/key deepseek"), "{frame}");
     assert_eq!(store.saved(), None);
 }
 
@@ -2113,7 +2113,7 @@ fn run_counting_refreshes(panel: Panel, mut events: Vec<Event>) -> usize {
     let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
     let mut queue: std::collections::VecDeque<_> = events.into();
     let mut refreshes = 0;
-    run_loop_chat(&mut terminal, || Ok(queue.pop_front()), || None, |_| None, Some(panel), || refreshes += 1, || {}).unwrap();
+    run_loop_chat(&mut terminal, one_at_a_time(|| Ok(queue.pop_front())), || None, |_| None, Some(panel), || refreshes += 1, || {}).unwrap();
     refreshes
 }
 
@@ -2166,12 +2166,12 @@ fn frame_with_a_running_turn_after(after: &[KeyCode]) -> String {
     events.extend(after.iter().map(|c| press(*c)));
     let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
     let mut queue: std::collections::VecDeque<_> = events.into();
-    run_loop_chat(&mut terminal, || {
+    run_loop_chat(&mut terminal, one_at_a_time(|| {
         Ok(Some(queue.pop_front().unwrap_or_else(|| {
             release.store(true, std::sync::atomic::Ordering::SeqCst); // everything was drawn: let the turn end
             ctrl_c()
         })))
-    }, || None, |_| None, Some(panel), || {}, || {}).unwrap();
+    }), || None, |_| None, Some(panel), || {}, || {}).unwrap();
     screen(&terminal)
 }
 
@@ -2290,7 +2290,7 @@ fn typed_screen(w: u16, h: u16, line: &str) -> String {
     last_screen(w, h, events)
 }
 
-const ABOUTS: [&str; 5] = ["abre el selector de proveedor", "guarda la clave de DeepSeek", "inicia sesión con OpenAI", "elige la mente de AETHER: proveedor y modelo", "elige el esfuerzo de pensamiento del modelo"];
+const ABOUTS: [&str; 6] = ["abre el selector de proveedor", "guarda la clave de DeepSeek", "inicia sesión con OpenAI", "elige la mente de AETHER: proveedor y modelo", "elige el esfuerzo de pensamiento del modelo", "limpia la conversación en pantalla"];
 
 #[test]
 fn a_bare_slash_draws_every_command_just_above_the_input_bar_at_80x24() {
@@ -2412,7 +2412,7 @@ fn bare_chat_screen(mut events: Vec<Event>) -> String {
     events.push(ctrl_c());
     let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
     let mut queue: std::collections::VecDeque<_> = events.into();
-    run_loop_chat(&mut terminal, || Ok(queue.pop_front()), || None, |_| None, Some(Panel::no_session()), || {}, || {}).unwrap();
+    run_loop_chat(&mut terminal, one_at_a_time(|| Ok(queue.pop_front())), || None, |_| None, Some(Panel::no_session()), || {}, || {}).unwrap();
     screen(&terminal)
 }
 
@@ -2449,12 +2449,12 @@ fn esc_hides_the_popup_before_it_cancels_a_running_turn() {
         events.extend(after.iter().map(|c| press(*c)));
         let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
         let mut queue: std::collections::VecDeque<_> = events.into();
-        run_loop_chat(&mut terminal, || {
+        run_loop_chat(&mut terminal, one_at_a_time(|| {
             Ok(Some(queue.pop_front().unwrap_or_else(|| {
                 release.store(true, std::sync::atomic::Ordering::SeqCst);
                 ctrl_c()
             })))
-        }, || None, |_| None, Some(panel), || {}, || {}).unwrap();
+        }), || None, |_| None, Some(panel), || {}, || {}).unwrap();
         screen(&terminal)
     };
     let once = run(&[KeyCode::Esc]);
@@ -2561,12 +2561,12 @@ fn frame_with_a_running_turn_and_the_fleet_after(after: &[KeyCode]) -> String {
     let mut offered = Some(fleet().into_iter().map(|mut e| { e.ts += shift; e }).collect::<Vec<_>>());
     let mut terminal = Terminal::new(TestBackend::new(120, 40)).unwrap();
     let mut queue: std::collections::VecDeque<_> = events.into();
-    run_loop_chat(&mut terminal, || {
+    run_loop_chat(&mut terminal, one_at_a_time(|| {
         Ok(Some(queue.pop_front().unwrap_or_else(|| {
             release.store(true, std::sync::atomic::Ordering::SeqCst); // everything was drawn: let the turn end
             ctrl_c()
         })))
-    }, || None, |_| Some(Mirror { key: [1, 0, 0], coverage: Coverage::Live, offset_min: 0, events: offered.take() }), Some(panel), || {}, || {}).unwrap();
+    }), || None, |_| Some(Mirror { key: [1, 0, 0], coverage: Coverage::Live, offset_min: 0, events: offered.take() }), Some(panel), || {}, || {}).unwrap();
     screen(&terminal)
 }
 
@@ -2742,6 +2742,21 @@ fn opening_the_provider_modal_never_calls_the_primary_providers_readiness() {
 // ---- T3 (S10, S11): the provider and the model on the AETHER header, in the redraw of the change ------------------
 
 /// The row of the frame that carries the AETHER panel's title (the HUD brand above it says AETHER too, without a border).
+/// The words of the AETHER header beside the planet (the state pill and the note), its eight rows joined by one space:
+/// a note reads the same wherever the panel's width wraps it.
+fn aether_note(frame: &str) -> String {
+    let lines: Vec<Vec<char>> = frame.lines().map(|l| l.chars().collect()).collect();
+    let corner = |l: &Vec<char>| l.windows(3).position(|w| w == ['╭', ' ', '✦']);
+    let top = lines.iter().position(|l| corner(l).is_some()).unwrap_or_else(|| panic!("no AETHER header:\n{frame}"));
+    let row = &lines[top];
+    let left = corner(row).unwrap() + 1;
+    let right = row.iter().rposition(|c| *c == '╮').unwrap();
+    // The figure is 24 columns with one column of margin before the right border.
+    let words = right.saturating_sub(25);
+    let rows: Vec<String> = lines[top + 1..(top + 9).min(lines.len())].iter().map(|l| l[left.min(l.len())..words.min(l.len())].iter().collect::<String>()).collect();
+    rows.join(" ").split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
 fn header_row(frame: &str) -> &str {
     frame.lines().find(|l| l.contains("✦ AETHER") && l.contains('╭')).unwrap_or_else(|| panic!("no AETHER header:\n{frame}"))
 }
@@ -3006,7 +3021,7 @@ fn the_model_step_fits_a_narrow_terminal_with_a_long_list() {
     events.push(ctrl_c());
     let mut terminal = Terminal::new(TestBackend::new(50, 14)).unwrap();
     let mut queue: std::collections::VecDeque<_> = events.into();
-    run_loop_chat(&mut terminal, || Ok(queue.pop_front()), || None, |_| None, Some(panel), || {}, || {}).unwrap();
+    run_loop_chat(&mut terminal, one_at_a_time(|| Ok(queue.pop_front())), || None, |_| None, Some(panel), || {}, || {}).unwrap();
     let frame = screen(&terminal);
     assert!(frame.lines().any(|l| l.contains('❯') && (l.contains("gpt-oss") || l.contains('…'))), "the cursor on the last model stays visible\n{frame}");
     assert!(frame.lines().all(|l| l.chars().count() <= 50), "{frame}");
@@ -3133,7 +3148,7 @@ fn enter_on_a_level_saves_it_like_the_text_form_closes_the_picker_and_the_chat_a
     the_modal_is_closed(&run.frame);
     assert_eq!(run.efforts.get("claude").map(String::as_str), Some("xhigh"));
     assert_eq!(run.audits, 1, "one audited change");
-    assert!(run.frame.contains("Esfuerzo de claude: xhigh (desde el") && run.frame.contains("próximo turno)"), "the answer is the text form's:\n{}", run.frame);
+    assert!(aether_note(&run.frame).contains("Esfuerzo de claude: xhigh (desde el próximo turno)"), "the answer is the text form's:\n{}", run.frame);
     assert!(header_row(&run.frame).contains("claude · claude-sonnet-5-5 · xhigh"), "{}", run.frame);
     let typed = effort_run(&["provider claude"], command("effort xhigh"));
     assert_eq!((typed.efforts, typed.audits), (run.efforts, run.audits), "same stored value and audit as the typed form");
@@ -3146,7 +3161,7 @@ fn enter_on_the_default_row_forgets_the_saved_level_like_effort_default() {
     the_modal_is_closed(&run.frame);
     assert!(run.efforts.is_empty(), "{:?}", run.efforts);
     assert_eq!(run.audits, 1, "the default is one more audited change");
-    assert!(run.frame.contains("Esfuerzo de claude: high (predeterminado,") && run.frame.contains("desde el próximo turno)"), "{}", run.frame);
+    assert!(aether_note(&run.frame).contains("Esfuerzo de claude: high (predeterminado, desde el próximo turno)"), "{}", run.frame);
 }
 
 #[test]
@@ -3162,7 +3177,7 @@ fn esc_closes_the_effort_picker_saving_nothing_and_never_returns_to_the_provider
 fn a_model_without_efforts_and_a_chat_that_does_not_exist_open_no_picker_and_answer_in_the_chat() {
     let run = effort_run(&["provider agy", "model gemini-pro-orchestrator-g1-pro"], command("effort"));
     the_modal_is_closed(&run.frame);
-    assert!(run.frame.contains("este modelo no tiene niveles de esfuerzo.") && run.frame.contains("Orchestrator (Argon)"), "{}", run.frame);
+    assert!(aether_note(&run.frame).contains("Orchestrator (Argon): este modelo no tiene niveles de esfuerzo."), "{}", run.frame);
     assert!(run.efforts.is_empty());
     let text = bare_chat_screen(command("effort"));
     the_modal_is_closed(&text);
@@ -3220,7 +3235,7 @@ fn the_effort_picker_in_a_short_terminal_clips_keeps_the_cursor_and_says_what_is
     events.push(ctrl_c());
     let mut terminal = Terminal::new(TestBackend::new(50, 8)).unwrap();
     let mut queue: std::collections::VecDeque<_> = events.into();
-    run_loop_chat(&mut terminal, || Ok(queue.pop_front()), || None, |_| None, Some(panel), || {}, || {}).unwrap();
+    run_loop_chat(&mut terminal, one_at_a_time(|| Ok(queue.pop_front())), || None, |_| None, Some(panel), || {}, || {}).unwrap();
     let frame = screen(&terminal);
     assert!(frame.lines().any(|l| l.contains("❯ default")), "the cursor on the last row stays visible\n{frame}");
     assert!(frame.contains("▲ ") && frame.contains(" más"), "the rows above are announced\n{frame}");
@@ -3294,4 +3309,136 @@ fn closing_the_legend_never_reopens_the_picker_a_saved_model_left_in_its_second_
         assert!(closed.lines().last().unwrap().starts_with(" NORMAL "), "{close:?}\n{closed}");
         assert!(header_row(&closed).contains("✦ AETHER · agy"), "{close:?}: the model had been saved, so the picker was left in its model step\n{closed}");
     }
+}
+
+// ---------- tui-five-adjustments S2: the quota panel draws the same before and after the chat opens ----------
+
+#[test]
+fn the_quota_panel_draws_the_same_lines_before_and_after_the_chat_opens() {
+    for (w, h) in [(100, 30), (120, 34), (131, 40), (160, 48), (80, 24)] {
+        let day = last_screen(w, h, vec![ctrl_c()]);
+        let chat = last_screen(w, h, vec![press(KeyCode::Char('i')), ctrl_c()]);
+        let quota = |chat: bool| match layout_for(Rect::new(0, 0, w, h), chat) {
+            Screen::Panels(p) => p.quota,
+            other => panic!("{other:?}"),
+        };
+        let cut = |text: &str, r: Rect| -> Vec<String> {
+            text.lines().skip(usize::from(r.y)).take(usize::from(r.height)).map(|l| l.chars().skip(usize::from(r.x)).take(usize::from(r.width)).collect()).collect()
+        };
+        assert!(day.contains("Cuotas") && chat.contains("Cuotas"));
+        assert_eq!(cut(&day, quota(false)), cut(&chat, quota(true)), "{w}x{h}\n{day}\n{chat}");
+    }
+}
+
+// ---------- tui-five-adjustments S4: every queued key is typed, and a burst is drawn once ----------
+
+fn release(code: KeyCode) -> Event {
+    Event::Key(key(code, KeyModifiers::NONE, KeyEventKind::Release))
+}
+
+/// Runs the loop over a script where `None` is the moment the input queue is empty (an idle tick, or the end of a burst
+/// of queued events) and returns the last frame and how many frames were drawn.
+fn burst_run(script: Vec<Option<Event>>) -> (String, usize) {
+    let mut queue: std::collections::VecDeque<Option<Event>> = script.into();
+    // A last quiet moment, so the last burst is drawn before Ctrl+C (which draws nothing).
+    queue.extend([None, Some(ctrl_c())]);
+    let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
+    let mut draws = 0;
+    run_loop_chat(&mut terminal, |_wait| Ok(queue.pop_front().flatten()), || None, |_| None, None, || {}, || draws += 1).unwrap();
+    (screen(&terminal), draws)
+}
+
+/// Each character as a keyboard sends it: a press, then its release.
+fn typed(text: &str) -> Vec<Option<Event>> {
+    text.chars().flat_map(|c| [Some(press(KeyCode::Char(c))), Some(release(KeyCode::Char(c)))]).collect()
+}
+
+#[test]
+fn keys_that_queue_up_while_a_frame_is_drawn_are_all_typed_and_drawn_once() {
+    let text = "el veloz murciélago hindú comía feliz cardillo y kiwi";
+    let script = [vec![Some(press(KeyCode::Char('i'))), None], typed(text), vec![None]].concat();
+    let (frame, draws) = burst_run(script);
+    assert!(frame.lines().last().unwrap().contains(&format!("❯ {text}")), "every character is in the input:\n{frame}");
+    assert_eq!(draws, 3, "the first frame, the focus, then one frame for the whole burst");
+}
+
+#[test]
+fn an_enter_inside_a_pasted_burst_is_a_space_and_sends_nothing() {
+    // Windows Terminal pastes as keystrokes: a line break arrives as Enter with the rest of the text already queued.
+    let script = [vec![Some(press(KeyCode::Char('i'))), None], typed("linea uno"), vec![Some(press(KeyCode::Enter)), Some(release(KeyCode::Enter))], typed("linea dos"), vec![None]].concat();
+    let (frame, _) = burst_run(script);
+    assert!(frame.lines().last().unwrap().contains("❯ linea uno linea dos"), "{frame}");
+}
+
+#[test]
+fn an_enter_with_nothing_typed_behind_it_still_sends_the_line() {
+    for tail in [vec![None], vec![Some(release(KeyCode::Enter)), None]] {
+        let script = [vec![Some(press(KeyCode::Char('i'))), None], typed("hola"), vec![None, Some(press(KeyCode::Enter))], tail].concat();
+        let (frame, _) = burst_run(script);
+        assert!(!frame.lines().last().unwrap().contains("hola"), "the line was sent and the input is empty again:\n{frame}");
+    }
+}
+
+// ---------- tui-five-adjustments S5: select, copy and paste inside the app ----------
+
+fn mouse_at(kind: crossterm::event::MouseEventKind, column: u16, row: u16) -> Option<Event> {
+    Some(Event::Mouse(crossterm::event::MouseEvent { kind, column, row, modifiers: KeyModifiers::NONE }))
+}
+
+/// `burst_run` with a chat panel that has no chat (its notes are drawn), keeping the terminal for the cells' styles.
+fn clip_run(script: Vec<Option<Event>>) -> Terminal<TestBackend> {
+    let mut queue: std::collections::VecDeque<Option<Event>> = script.into();
+    queue.extend([None, Some(ctrl_c())]);
+    let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
+    run_loop_chat(&mut terminal, |_wait| Ok(queue.pop_front().flatten()), || None, |_| None, Some(Panel::no_session()), || {}, || {}).unwrap();
+    terminal
+}
+
+#[test]
+fn a_drag_copies_the_text_under_it_to_the_clipboard_and_leaves_it_highlighted() {
+    use crossterm::event::{MouseButton, MouseEventKind};
+    clipboard::set("antes").unwrap();
+    // Row 0 is the telemetry bar: « ✦ AETHER │ …», so columns 3 to 8 hold «AETHER». Windows Terminal sends no drag
+    // events, only the press and the release, so these two are the whole gesture.
+    let terminal = clip_run(vec![mouse_at(MouseEventKind::Down(MouseButton::Left), 3, 0), mouse_at(MouseEventKind::Up(MouseButton::Left), 8, 0)]);
+    assert_eq!(clipboard::get().unwrap().as_deref(), Some("AETHER"));
+    let buf = terminal.backend().buffer();
+    let reversed: Vec<u16> = (0..20).filter(|x| buf[(*x, 0)].modifier.contains(ratatui::style::Modifier::REVERSED)).collect();
+    assert_eq!(reversed, (3..=8).collect::<Vec<u16>>(), "the selection stays highlighted");
+    let frame = screen(&terminal);
+    assert!(aether_note(&frame).contains("Copiado al portapapeles"), "{frame}");
+    // A drag event, where the host sends one, moves the free end the same way; the selection spans rows in reading order.
+    clip_run(vec![mouse_at(MouseEventKind::Down(MouseButton::Left), 3, 0), mouse_at(MouseEventKind::Drag(MouseButton::Left), 5, 0), mouse_at(MouseEventKind::Up(MouseButton::Left), 5, 0)]);
+    assert_eq!(clipboard::get().unwrap().as_deref(), Some("AET"));
+}
+
+#[test]
+fn a_click_copies_nothing_and_a_key_clears_the_highlight() {
+    use crossterm::event::{MouseButton, MouseEventKind};
+    clipboard::set("antes").unwrap();
+    clip_run(vec![mouse_at(MouseEventKind::Down(MouseButton::Left), 3, 0), mouse_at(MouseEventKind::Up(MouseButton::Left), 3, 0)]);
+    assert_eq!(clipboard::get().unwrap().as_deref(), Some("antes"), "a click is not a selection");
+    let terminal = clip_run(vec![mouse_at(MouseEventKind::Down(MouseButton::Left), 3, 0), mouse_at(MouseEventKind::Up(MouseButton::Left), 8, 0), None, Some(press(KeyCode::Char('j')))]);
+    let buf = terminal.backend().buffer();
+    assert!((0..120).all(|x| !buf[(x, 0)].modifier.contains(ratatui::style::Modifier::REVERSED)), "the next key ends the selection");
+}
+
+#[test]
+fn a_right_click_and_ctrl_v_paste_the_clipboard_into_the_input() {
+    use crossterm::event::{MouseButton, MouseEventKind};
+    clipboard::set("hola\r\nmundo\r\n").unwrap();
+    // From navigation focus: the right click focuses the input, like a click on AETHER, and types the text.
+    let frame = screen(&clip_run(vec![mouse_at(MouseEventKind::Down(MouseButton::Right), 60, 12)]));
+    assert!(frame.lines().last().unwrap().contains("❯ hola mundo"), "{frame}");
+    let ctrl_v = Some(Event::Key(key(KeyCode::Char('v'), KeyModifiers::CONTROL, KeyEventKind::Press)));
+    let frame = screen(&clip_run(vec![Some(press(KeyCode::Char('i'))), None, ctrl_v]));
+    assert!(frame.lines().last().unwrap().contains("❯ hola mundo"), "{frame}");
+    // A right click ends a selection on screen, the highlight included.
+    let terminal = clip_run(vec![mouse_at(MouseEventKind::Down(MouseButton::Left), 3, 0), mouse_at(MouseEventKind::Up(MouseButton::Left), 8, 0), None, mouse_at(MouseEventKind::Down(MouseButton::Right), 60, 12)]);
+    let buf = terminal.backend().buffer();
+    assert!((0..120).all(|x| !buf[(x, 0)].modifier.contains(ratatui::style::Modifier::REVERSED)), "the right click ends the selection");
+    // An empty clipboard pastes nothing and a right click then changes nothing.
+    clipboard::set("").unwrap();
+    let frame = screen(&clip_run(vec![mouse_at(MouseEventKind::Down(MouseButton::Right), 60, 12)]));
+    assert!(frame.lines().last().unwrap().contains("NORMAL"), "{frame}");
 }

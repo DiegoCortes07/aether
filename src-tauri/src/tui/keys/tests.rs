@@ -324,10 +324,12 @@ fn alt_keys_do_nothing_in_the_modal() {
 
 #[test]
 fn paste_strips_control_characters_in_input_focus() {
+    // tui-five-adjustments S5: a line break or a tab inside the text is one space (the input is one line); the breaks at
+    // its ends go, and every other control character is dropped.
     let mut s = typing();
     s.handle(ch('>'));
-    assert_eq!(s.paste("a\tb\r\nc\u{1b}[31m\u{7f}ñ"), Action::Redraw);
-    assert_eq!(s.input, ">abc[31mñ");
+    assert_eq!(s.paste("\r\na\tb\r\n\r\nc\u{1b}[31m\u{7f}ñ\r\n"), Action::Redraw);
+    assert_eq!(s.input, ">a b c[31mñ");
     assert_eq!(s.cursor, s.input.len());
 }
 
@@ -769,7 +771,7 @@ fn tab_completes_the_one_that_is_chosen_not_the_first() {
         s.handle(key(K::Down));
     }
     s.handle(key(K::Tab));
-    assert_eq!(s.input, "/effort ", "T4: the last command of the table");
+    assert_eq!(s.input, "/clear", "T4: the last command of the table (it takes no argument, so no space follows)");
 }
 
 #[test]
@@ -979,8 +981,9 @@ fn the_flow_never_sticks_after_a_completion() {
     assert_eq!((s.input.as_str(), chosen(&s)), ("", None));
     type_str(&mut s, "/");
     assert_eq!((listed(&s), chosen(&s)), (all_names(), Some(0)));
-    assert_eq!(press_all(&mut s, &[K::Down; 5]), Action::None, "clamped at the last one");
-    assert_eq!(chosen(&s), Some(4));
+    assert_eq!(press_all(&mut s, &[K::Down; 6]), Action::None, "clamped at the last one");
+    assert_eq!(chosen(&s), Some(5));
+    assert_eq!(s.handle(key(K::Up)), Action::Redraw);
     assert_eq!(s.handle(key(K::Up)), Action::Redraw);
     assert_eq!(s.handle(key(K::Up)), Action::Redraw);
     assert_eq!(press_all(&mut s, &[K::Tab]), Action::Redraw);
@@ -1263,4 +1266,22 @@ fn bang_and_question_mark_do_nothing_with_a_detail_window_on_screen_or_under_a_m
     }
     // The keys the window had are untouched by the new rule: a digit still opens its window from another one.
     assert_eq!(with_window().handle(ch('2')), Action::Window(Win::Open(Pane::Activity)));
+}
+
+// ---------- tui-five-adjustments S5: Ctrl+V pastes the clipboard ----------
+
+#[test]
+fn ctrl_v_asks_for_the_clipboard_in_the_input_and_the_secret_entry_only() {
+    let ctrl_v = |kind| ev(K::Char('v'), M::CONTROL, kind);
+    let mut s = typing();
+    assert_eq!(s.handle(ctrl_v(Kind::Press)), Action::PasteClipboard);
+    assert_eq!(s.input, "", "the key itself types nothing");
+    assert_eq!(s.handle(ctrl_v(Kind::Release)), Action::None, "Windows Terminal lets the release through after its own paste");
+    let mut secret = typing();
+    enter_key(&mut secret, "/key deepseek");
+    assert_eq!(secret.handle(ctrl_v(Kind::Press)), Action::PasteClipboard);
+    assert_eq!(State::default().handle(ctrl_v(Kind::Press)), Action::None, "navigation focus: nothing to paste into");
+    let mut modal = typing();
+    modal.modal = Some(Modal::Provider);
+    assert_eq!(modal.handle(ctrl_v(Kind::Press)), Action::None);
 }

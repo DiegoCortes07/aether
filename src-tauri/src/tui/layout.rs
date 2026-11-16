@@ -20,6 +20,14 @@ pub(crate) const HUD_ROWS: u16 = 1;
 const QUOTA_BAND: u16 = 5;
 /// Body rows from which the stacked quota band is `QUOTA_BAND`; below it the band is a fifth of the body.
 const QUOTA_BAND_FROM: u16 = 20;
+/// The narrowest wide quota panel: 40 inner cells, which is also the radar's room beside the chat (the chat layout's
+/// left column is as wide as the quota panel).
+const QUOTA_MIN_WIDTH: u16 = 42;
+
+/// Width of the quota panel in both wide layouts (tui-five-adjustments S2): 32 % of the screen, at least `QUOTA_MIN_WIDTH`.
+fn quota_width(width: u16) -> u16 {
+    (width * 32 / 100).max(QUOTA_MIN_WIDTH)
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Panels {
@@ -40,8 +48,9 @@ pub(crate) enum Screen {
 
 /// The body is what remains between the HUD and the input row. At `MIN_HEIGHT` it is 4 rows, one for each of four stacked panels.
 /// Wide (width ≥ 100): a top band of 9/20 of the body rows (room for the project cards) holds the radar (left) and the quota
-/// panel (right, 32 % of the width, so the radar keeps 66 inner cells at 100 columns, room for two constellations side by side); below it the
-/// detail (left, 45 % of the width) and AETHER (right, the rest), both with the remaining height.
+/// panel (right, `quota_width`: 32 % of the width, never under `QUOTA_MIN_WIDTH` columns, so the radar keeps 56 inner
+/// cells at 100 columns); below it the detail (left, 45 % of the width) and AETHER (right, the rest), both with the
+/// remaining height.
 /// Stacked (width < 100): radar, quota, detail, AETHER top to bottom, full width. The quota band is `QUOTA_BAND` rows (borders plus a
 /// compact row per provider) from 20 body rows, else a fifth of the body (at least one row); the rest is split in three
 /// and the remainder rows go to the detail (the panel with text to read). Every returned rect lies inside `area`, none
@@ -52,11 +61,13 @@ pub(crate) fn layout(area: Rect) -> Screen {
 }
 
 /// `layout` for what the user is doing (T20c, S27). `chat` is true while the input writes to AETHER: the conversation
-/// then gets the room. Wide: AETHER becomes a column of the whole body height on the right (58 % of the width) and the
-/// radar, the quota panel and the detail stack in the left column, a third of the rows each (the remainder rows go to
-/// the detail); at 100 columns the radar keeps 40 inner cells, room for a constellation with its alert line. Stacked:
-/// AETHER takes half of what the quota band leaves and the radar and the detail share the rest. The same guarantees hold
-/// (inside `area`, no overlap, none empty). With `chat` false this is the everyday layout described on `layout`.
+/// then gets the room. Wide: AETHER becomes a column of the whole body height on the right and the radar, the quota
+/// panel and the detail stack in the left column, which is as wide as the everyday quota panel (`quota_width`, so the
+/// radar keeps at least 40 inner cells, room for a constellation with its alert line). The quota panel keeps its
+/// everyday height too (9/20 of the body), so opening the chat neither squeezes nor reshapes it (tui-five-adjustments
+/// S2); the radar and the detail share the rest, the remainder row to the detail. Stacked: the quota band is the
+/// everyday one, AETHER takes half of what it leaves and the radar and the detail share the rest. The same guarantees
+/// hold (inside `area`, no overlap, none empty). With `chat` false this is the everyday layout described on `layout`.
 pub(crate) fn layout_for(area: Rect, chat: bool) -> Screen {
     if area.width < MIN_WIDTH || area.height < MIN_HEIGHT {
         return Screen::TooSmall(area);
@@ -66,18 +77,19 @@ pub(crate) fn layout_for(area: Rect, chat: bool) -> Screen {
     let input = Rect::new(x, y + height - 1, width, 1);
     let (by, bh) = (y + HUD_ROWS, height - HUD_ROWS - 1);
     let (radar, quota, detail, aether) = if width >= WIDE_FROM && chat {
-        let left = width * 42 / 100;
-        let third = bh / 3;
+        let (side, top) = (quota_width(width), bh * 9 / 20);
+        let rest = bh - top;
+        let upper = rest / 2;
         (
-            Rect::new(x, by, left, third),
-            Rect::new(x, by + third, left, third),
-            Rect::new(x, by + 2 * third, left, bh - 2 * third),
-            Rect::new(x + left, by, width - left, bh),
+            Rect::new(x, by, side, upper),
+            Rect::new(x, by + upper, side, top),
+            Rect::new(x, by + upper + top, side, rest - upper),
+            Rect::new(x + side, by, width - side, bh),
         )
     } else if width >= WIDE_FROM {
         let top = bh * 9 / 20;
         let left = width * 45 / 100;
-        let side = width * 32 / 100;
+        let side = quota_width(width);
         (
             Rect::new(x, by, width - side, top),
             Rect::new(x + width - side, by, side, top),
