@@ -290,8 +290,8 @@ fn the_panel_draws_the_universe_the_figure_and_the_conversation_at_120x60_and_80
         let all = rows.join("\n");
         assert!(all.contains("hola AETHER") && all.contains("✧ Hola, Diego.") && all.contains("¿qué hay?") && all.contains("tú"), "{w}x{h}\n{all}");
         assert!(rows[rows.len() - 2].contains("¿qué hay?"), "newest just above the footer line\n{all}");
-        let figure = universe::layout(inner, universe::Figure::Small).figure.expect("fits");
-        assert_eq!((figure.width, figure.height), (12, 4), "a conversation gets the small planet");
+        let figure = universe::layout(inner).figure.expect("fits");
+        assert_eq!((figure.width, figure.height), (24, 8), "a conversation keeps the large planet");
         for y in inner.y..inner.y + inner.height {
             for x in inner.x..inner.x + inner.width {
                 if figure.contains((x, y).into()) {
@@ -394,29 +394,25 @@ fn planet_cells(rows: &[Row]) -> Vec<(usize, usize)> {
 }
 
 #[test]
-fn once_there_is_a_message_the_figure_is_the_small_planet_whatever_the_size_and_the_conversation_starts_under_its_four_rows() {
+fn the_figure_stays_the_large_planet_once_there_is_a_message_and_the_conversation_starts_under_its_eight_rows() {
+    // tui-five-adjustments S1: the planet does not shrink to the 12x4 one when the conversation starts (the look from
+    // before tui-constelacion S6).
     for (w, h) in [(120, 40), (120, 60), (200, 60)] {
-        // No message yet: the large planet, as before, on the eight rows of the header. A panel that only gives its
-        // reason (a notice) has no message either.
-        let mut right = 0;
-        for quiet in [fixture(vec![], false).2, Panel::unavailable("sin backend")] {
-            let (rows, inner) = screen(w, h, &quiet);
+        for panel in [fixture(vec![], false).2, Panel::unavailable("sin backend"), long_chat()] {
+            let (rows, inner) = screen(w, h, &panel);
             assert!(inner.width >= universe::LARGE_MIN_WIDTH && inner.height >= universe::LARGE_MIN_HEIGHT, "{w}x{h}: a panel with room for the large one");
-            right = usize::from(inner.width) - 1;
+            let right = usize::from(inner.width) - 1;
             let large = planet_cells(&rows);
             assert!(large.iter().all(|(x, y)| (right - 24..right).contains(x) && *y < 8), "{w}x{h} {large:?}");
             assert!(large.iter().any(|(_, y)| *y >= 4) && large.iter().any(|(x, _)| *x < right - 12), "{w}x{h}: it is the 24x8 one {large:?}");
         }
-        // A conversation: the 12x4 planet, top right, one column in from the border.
+        // The header is the eight rows beside the planet, the state on the first one; the conversation takes every row
+        // under them (its scroll track, drawn on each of its rows, starts on the ninth).
         let (rows, _) = screen(w, h, &long_chat());
-        let small = planet_cells(&rows);
-        assert!(!small.is_empty() && small.iter().all(|(x, y)| (right - 12..right).contains(x) && *y < 4), "{w}x{h} {small:?}");
-        // The header is those four rows, the state on the first one; the conversation takes every row under them (its
-        // scroll track, drawn on each of its rows, starts on the fifth).
         assert!(text_of(&rows[0]).starts_with("  en reposo "), "{w}x{h} {:?}", text_of(&rows[0]));
         let track = |row: usize| matches!(rows[row].last().unwrap().symbol(), "┃" | "│");
-        assert!(!track(3) && (4..rows.len() - 1).all(track), "{w}x{h}: the conversation is rows 4 to the footer");
-        assert!(rows[4..8].iter().any(|r| text_of(r).contains("mensaje número")), "{w}x{h}: the rows the large figure took hold messages");
+        assert!(!track(7) && (8..rows.len() - 1).all(track), "{w}x{h}: the conversation is rows 8 to the footer");
+        assert!(rows[8..12].iter().any(|r| text_of(r).contains("mensaje número")), "{w}x{h}: the conversation starts right under the planet");
     }
 }
 
@@ -656,7 +652,7 @@ fn key_hints_are_one_line_of_key_caps_at_the_bottom_right() {
 fn the_text_area_has_only_deliberate_sparse_accents_and_explicit_colours() {
     for (w, h) in [(120, 40), (80, 30)] {
         let (rows, inner) = screen(w, h, &context_conversation());
-        let figure_rows = universe::layout(inner, universe::Figure::Small).figure.map_or(0, |f| usize::from(f.height));
+        let figure_rows = universe::layout(inner).figure.map_or(0, |f| usize::from(f.height));
         let mut checked = 0;
         let mut accented = 0;
         for (y, row) in rows.iter().enumerate() {
@@ -697,7 +693,7 @@ fn messages_sit_at_a_small_left_margin_and_use_the_width() {
 #[test]
 fn the_message_text_never_goes_under_the_figure() {
     let (rows, inner) = screen(120, 40, &long_chat());
-    let figure = universe::layout(inner, universe::Figure::Small).figure.expect("fits");
+    let figure = universe::layout(inner).figure.expect("fits");
     for y in figure.y..figure.y + figure.height {
         let row = &rows[usize::from(y - inner.y)];
         let cells: String = row[usize::from(figure.x - inner.x)..usize::from(figure.x + figure.width - inner.x)].iter().map(|c| c.symbol()).collect();

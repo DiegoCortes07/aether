@@ -121,25 +121,6 @@ fn cleared_empties_the_log_and_a_fallback_engine_is_noted() {
 }
 
 #[test]
-fn a_conversation_has_a_message_once_something_is_said_or_done_and_a_notice_or_an_error_alone_is_none() {
-    // tui-constelacion S6 reads this to choose the figure: «a conversation with no message yet» keeps the large planet.
-    let mut log = Log::default();
-    assert!(!log.started());
-    log.push(Entry::Notice("sin backend".into()));
-    log.push(Entry::Error("sin red".into()));
-    assert!(!log.started(), "what the panel says about itself is not a message");
-    log.push(Entry::User("hola".into()));
-    assert!(log.started());
-    log.apply(&AetherEvent::Cleared);
-    assert!(!log.started(), "a cleared conversation is new again");
-    for entry in [Entry::Aether { text: "voy".into(), is_final: false }, Entry::Tool { tool: "session_list".into(), ok: true }, Entry::Confirm { title: "Crear".into(), what: "algo".into(), danger: vec![] }] {
-        let mut log = Log::default();
-        log.push(entry);
-        assert!(log.started());
-    }
-}
-
-#[test]
 fn the_log_keeps_only_the_last_500_entries() {
     let mut log = Log::default();
     for i in 0..650 {

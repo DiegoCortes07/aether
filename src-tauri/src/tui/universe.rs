@@ -19,12 +19,7 @@
 //! | ≥ `MIN_WIDTH` 30 × ≥ `MIN_HEIGHT` 8      | `SMALL` 12×4    | 4           | ≥ 4 rows, header ≥ 17 wide  |
 //! | smaller                                  | none            | 1           | the rest                    |
 //!
-//! The first row is for a panel that asks for `Figure::Large` only (a conversation with no message yet). One that asks
-//! for `Figure::Small` (a conversation with a message, tui-constelacion S6) gets the small planet in an area of any size
-//! that fits it, so its header is four rows and the messages get the rest.
-//!
-//! `paint` draws the sky and then the figure in the rectangle `layout` gave, so the text and the figure follow one
-//! decision and a caller needs no separate figure step.
+//! `paint` draws the sky and then the figure, so a caller needs no separate figure step.
 mod figure;
 
 use ratatui::buffer::Buffer;
@@ -107,10 +102,10 @@ pub(super) fn paint_sky(buf: &mut Buffer, area: Rect) {
     }
 }
 
-/// The sky over `area` and, where `parts` (the `layout` of that area) has one, the figure over the sky.
-pub(super) fn paint(buf: &mut Buffer, area: Rect, parts: &Parts) {
+/// The sky over `area` and, where `layout` gives one, the figure over the sky.
+pub(super) fn paint(buf: &mut Buffer, area: Rect) {
     paint_sky(buf, area);
-    let Some(rect) = parts.figure else { return };
+    let Some(rect) = layout(area).figure else { return };
     let sprite: &[&str] = if rect.width == figure::LARGE_COLS { &figure::LARGE } else { &figure::SMALL };
     for (dy, line) in figure::lines(sprite).iter().enumerate() {
         for (dx, span) in line.spans.iter().enumerate() {
@@ -132,18 +127,8 @@ pub(super) struct Parts {
     pub(super) body: Rect,
 }
 
-/// The largest figure a panel asks for; whether it fits is the area's to say (`layout`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Figure {
-    /// The large planet where there is room for it, else the small one: a conversation with no message yet.
-    Large,
-    /// The small planet whatever the room, so the conversation gets the rows the large one would take.
-    Small,
-}
-
-/// The one place that decides the figure: its rectangle, if any, and where the text goes around it.
-pub(super) fn layout(area: Rect, largest: Figure) -> Parts {
-    let size = if largest == Figure::Large && area.width >= LARGE_MIN_WIDTH && area.height >= LARGE_MIN_HEIGHT {
+pub(super) fn layout(area: Rect) -> Parts {
+    let size = if area.width >= LARGE_MIN_WIDTH && area.height >= LARGE_MIN_HEIGHT {
         Some((figure::LARGE_COLS, figure::LARGE_ROWS))
     } else if area.width >= MIN_WIDTH && area.height >= MIN_HEIGHT {
         Some((figure::SMALL_COLS, figure::SMALL_ROWS))

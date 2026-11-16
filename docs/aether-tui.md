@@ -2171,7 +2171,10 @@ dim `·` arms): static, no timer, no extra redraw; every cell keeps the night ba
 The figure (`tui/universe/figure.rs`) is a TUI design: the `SPRITES` of `ui/aether-render.js` hold only the agents and the
 rose, so there is nothing to pin. Large: 24×16 pixels as 24 columns × 8 rows of half blocks, a planet lit from the upper
 left in five lavender tones (`#bc96ff` body, light, mid shadow, shadow, bright core), a two-tone glow halo, a ring tilted up
-to the right (back arc behind the body, front arc over it) and three satellite sparkles (plus two dim specks). Small (fallback): the 12×8-pixel
+to the right (back arc behind the body, front arc over it) and three satellite sparkles (plus a dim speck). Its pixels were
+redrawn by tui-five-adjustments S1b without changing that design: a round body shaded per pixel, a halo one pixel thin so
+it reads as a glow and not a dark square, and a one-pixel ring on a smooth ellipse tilted 12°. The large planet is drawn
+whatever the conversation holds. Small (fallback): the 12×8-pixel
 ringed planet as 12 × 4. Transparent pixels show the night colour. It sits top right (one column from the border), drawn by
 `universe::paint` after the sky; the state and a note are on its left and the conversation starts below it:
 
@@ -2518,9 +2521,9 @@ three cells apart instead of rounded boxes, and their summaries are text: the co
 sub-agent with its fate («terminó», «falló» in ruby), each open tool with «ahora», each finished command, a failed one
 with «falló». A window opened by its number, its lists and sheets are unchanged.
 
-**AETHER's panel (S6, `chat.rs`, `universe.rs`).** Once the conversation has a message the figure is the small planet
-whatever the size of the panel (`universe::layout(area, Figure::Small)`), so the header takes four rows and the
-messages the rest; the large planet stays for a conversation that has not started. The state pill carries no glyph. A
+**AETHER's panel (S6, `chat.rs`, `universe.rs`).** The figure no longer shrinks to the small planet once the
+conversation has a message: tui-five-adjustments S1 restored the large planet wherever it fits (the placement table under
+«Universe»). The state pill carries no glyph. A
 tool chip is quiet text on the pill colour and says nothing when the tool went well; a failed one adds «falló». The
 danger confirmation keeps every word under one stripe row.
 

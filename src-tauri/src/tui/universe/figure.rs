@@ -8,6 +8,10 @@
 //! arc, over the body) and satellite sparkles (`*` bright heart, `y` dim arms). `SMALL` is the first 12×8 ringed planet
 //! (`p h d r`). `.` is transparent: the cell shows the night colour, never the terminal's own background.
 //!
+//! The pixels of `LARGE` (tui-five-adjustments S1b) keep that design and redraw it cleanly: a round body of radius 5.8
+//! pixels shaded per pixel from the upper-left light, a halo one pixel thin (`G`) fading to `g` so it reads as a glow
+//! rather than a dark square, and a one-pixel ring traced on a smooth ellipse tilted 12° up to the right.
+//!
 //! Half blocks, as in `sprite.rs`: two pixel rows make one text row; `▀` has the top pixel as foreground and the bottom
 //! one as background; top transparent + bottom opaque is `▄`; top opaque + bottom transparent is `▀` over the night;
 //! both transparent is a space over the night.
@@ -41,22 +45,22 @@ pub(super) const SMALL_ROWS: u16 = 4;
 pub(super) const SMALL: [&str; 8] = ["....hhpp....", "..hhhppppp..", ".hhpppppppd.", "rrrrrrrrrrrr", ".pppppppddd.", "..ppppdddd..", "...pddddd...", "....dddd...."];
 
 pub(super) const LARGE: [&str; 16] = [
-    "..........gggg..........",
-    "...y....ggGGGGgg.y......",
-    "..y*y.ggGGGGGGGGgg......",
-    "...y..gGGhhhhppqqqqqyqqq",
-    ".....gGGhhhhhppsGGg.*qqr",
-    ".....gGhhwwhhppsdGg.yrrr",
-    "....gqqhhwwhpppsdGGg.rr.",
-    "...qqqGhhhhpppssdGGgrr..",
-    "..qqgGGhhhppppssdGrrr...",
-    ".qq.gGGppppppssdrrrg....",
-    "qqq..gGppppsssrrrGg.....",
-    "qrr..gGGssrrrrddGGg.....",
-    "rrrrrrrrrrdddddGGg...y..",
-    "......ggGGGGGGGGgg..y*y.",
-    ".....y..ggGGGGgg.....y..",
-    "..........gggg..........",
+    "....................y...",
+    "...y.....ggGGgg....y*y..",
+    "..y*y..gGGhppsGGg...y...",
+    "...y..gGhwhhppsdGg......",
+    "......Ghwwhhppssdqqqqqqq",
+    ".....gGhhhhpppssdGg....r",
+    "....qqphhhpppssdddg...rr",
+    "..qqqGppppppsssdddG..rr.",
+    ".qq..GpppppsssddddGrrr..",
+    "qq...gsppssssdddrrrr....",
+    "r....gGssssdrrrrrGg.....",
+    "rrrrrrrrrrrrrddddG......",
+    "......gGddddddddGg...y..",
+    ".......gGGddddGGg...y*y.",
+    ".....y...ggGGgg......y..",
+    "........................",
 ];
 
 pub(super) fn colour(ch: char) -> Option<Color> {

@@ -2,10 +2,10 @@ use super::figure::{self, LARGE, PALETTE, SMALL};
 use super::*;
 use ratatui::buffer::Buffer;
 
-fn painted(w: u16, h: u16, largest: Figure) -> Buffer {
+fn painted(w: u16, h: u16) -> Buffer {
     let area = Rect::new(0, 0, w, h);
     let mut buf = Buffer::empty(area);
-    paint(&mut buf, area, &layout(area, largest));
+    paint(&mut buf, area);
     buf
 }
 
@@ -23,8 +23,8 @@ fn pixel(sprite: &[&str], row: usize, col: usize) -> Option<Color> {
 
 #[test]
 fn the_background_is_deterministic() {
-    assert_eq!(painted(60, 20, Figure::Large), painted(60, 20, Figure::Large));
-    assert_eq!(painted(120, 40, Figure::Large), painted(120, 40, Figure::Large), "the figure too");
+    assert_eq!(painted(60, 20), painted(60, 20));
+    assert_eq!(painted(120, 40), painted(120, 40), "the figure too");
     // The same cell is the same star whatever the size of the area around it.
     let (small, big) = (sky(40, 10), sky(70, 30));
     for y in 0..10 {
@@ -144,53 +144,31 @@ fn the_figure_lines_are_half_blocks_over_the_night_never_the_terminals_backgroun
 
 #[test]
 fn transparent_pixels_show_the_sky_colour_behind_them() {
-    // The same area draws the sprite `layout` chose for what the panel asked: every cell of it, pixel by pixel.
-    for (largest, sprite, cols, rows) in [(Figure::Large, &LARGE[..], 24u16, 8u16), (Figure::Small, &SMALL[..], 12, 4)] {
-        let buf = painted(80, 20, largest);
-        let figure = layout(Rect::new(0, 0, 80, 20), largest).figure.unwrap();
-        assert_eq!((figure.width, figure.height), (cols, rows));
-        let mut empty = 0;
-        for line in 0..rows {
-            for col in 0..cols {
-                let (top, bottom) = (pixel(sprite, usize::from(2 * line), usize::from(col)), pixel(sprite, usize::from(2 * line + 1), usize::from(col)));
-                let cell = &buf[(figure.x + col, figure.y + line)];
-                match (top, bottom) {
-                    (None, None) => {
-                        empty += 1;
-                        assert_eq!((cell.symbol(), cell.bg), (" ", NIGHT), "({col}, {line})");
-                    }
-                    (Some(t), None) => assert_eq!((cell.symbol(), cell.fg, cell.bg), ("▀", t, NIGHT), "({col}, {line})"),
-                    (None, Some(b)) => assert_eq!((cell.symbol(), cell.fg, cell.bg), ("▄", b, NIGHT), "({col}, {line})"),
-                    (Some(t), Some(b)) => assert_eq!((cell.symbol(), cell.fg, cell.bg), ("▀", t, b), "({col}, {line})"),
+    let buf = painted(80, 20);
+    let figure = layout(Rect::new(0, 0, 80, 20)).figure.unwrap();
+    assert_eq!((figure.width, figure.height), (24, 8));
+    let mut empty = 0;
+    for line in 0..8u16 {
+        for col in 0..24u16 {
+            let (top, bottom) = (pixel(&LARGE, usize::from(2 * line), usize::from(col)), pixel(&LARGE, usize::from(2 * line + 1), usize::from(col)));
+            let cell = &buf[(figure.x + col, figure.y + line)];
+            match (top, bottom) {
+                (None, None) => {
+                    empty += 1;
+                    assert_eq!((cell.symbol(), cell.bg), (" ", NIGHT), "({col}, {line})");
                 }
+                (Some(t), None) => assert_eq!((cell.symbol(), cell.fg, cell.bg), ("▀", t, NIGHT), "({col}, {line})"),
+                (None, Some(b)) => assert_eq!((cell.symbol(), cell.fg, cell.bg), ("▄", b, NIGHT), "({col}, {line})"),
+                (Some(t), Some(b)) => assert_eq!((cell.symbol(), cell.fg, cell.bg), ("▀", t, b), "({col}, {line})"),
             }
         }
-        assert!(empty > 0, "the corners are open sky");
     }
-}
-
-#[test]
-fn a_panel_that_asks_for_the_small_figure_gets_it_whatever_its_size_with_a_header_of_four_rows() {
-    // tui-constelacion S6: once the conversation has a message the planet is the small one, however large the panel.
-    for (w, h) in [(200, 60), (120, 40), (53, 14), (30, 8)] {
-        let area = Rect::new(5, 3, w, h);
-        let l = layout(area, Figure::Small);
-        assert_eq!(l.figure, Some(Rect::new(area.right() - 13, area.y, 12, 4)), "{w}x{h}: top right, one column of margin");
-        assert_eq!(l.head, Rect::new(area.x, area.y, w - 13, 4), "{w}x{h}: the header is the rows beside it");
-        assert_eq!(l.body, Rect::new(area.x, area.y + 4, w, h - 4), "{w}x{h}: the conversation gets the rest");
-    }
-    // An area too small for the small planet draws none and keeps its one header row, whatever was asked for.
-    for (w, h) in [(29, 8), (30, 7), (20, 6)] {
-        let area = Rect::new(5, 3, w, h);
-        let l = layout(area, Figure::Small);
-        assert_eq!((l.figure, l.head.height), (None, 1), "{w}x{h}");
-        assert_eq!(l, layout(area, Figure::Large), "{w}x{h}");
-    }
+    assert!(empty > 0, "the corners are open sky");
 }
 
 #[test]
 fn the_large_figure_needs_53_columns_and_14_rows_the_small_one_30_and_8_and_both_sit_top_right() {
-    let size = |w, h| layout(Rect::new(5, 3, w, h), Figure::Large).figure.map(|f| (f.width, f.height));
+    let size = |w, h| layout(Rect::new(5, 3, w, h)).figure.map(|f| (f.width, f.height));
     for (w, h, want) in [
         (53, 14, Some((24, 8))),
         (52, 14, Some((12, 4))),
@@ -205,7 +183,7 @@ fn the_large_figure_needs_53_columns_and_14_rows_the_small_one_30_and_8_and_both
     }
     for (w, h) in [(60, 20), (40, 12)] {
         let area = Rect::new(5, 3, w, h);
-        let figure = layout(area, Figure::Large).figure.unwrap();
+        let figure = layout(area).figure.unwrap();
         assert_eq!(figure.y, area.y);
         assert_eq!(figure.x + figure.width + 1, area.x + area.width, "one column of margin at the right");
     }
@@ -213,45 +191,41 @@ fn the_large_figure_needs_53_columns_and_14_rows_the_small_one_30_and_8_and_both
 
 #[test]
 fn text_never_overlaps_the_figure() {
-    for largest in [Figure::Large, Figure::Small] {
-        for (w, h) in [(30, 8), (40, 12), (53, 14), (60, 20), (95, 25), (120, 40), (100, 30), (80, 40)] {
-            let area = Rect::new(2, 1, w, h);
-            let l = layout(area, largest);
-            let figure = l.figure.unwrap();
-            assert!(l.head.x + l.head.width <= figure.x, "{w}x{h}: the head is to the left of the figure");
-            assert!(l.head.width >= 17, "{w}x{h}: room for the name");
-            assert!(l.body.y >= figure.y + figure.height, "{w}x{h}: messages start below the figure");
-            assert!(l.body.height >= 4, "{w}x{h}: and keep room");
-            assert_eq!((l.body.x, l.body.width), (area.x, area.width));
-            assert_eq!(l.body.y + l.body.height, area.y + area.height);
-            assert!(figure.x >= area.x && figure.right() <= area.right() && figure.bottom() <= area.bottom());
-        }
+    for (w, h) in [(30, 8), (40, 12), (53, 14), (60, 20), (95, 25), (120, 40), (100, 30), (80, 40)] {
+        let area = Rect::new(2, 1, w, h);
+        let l = layout(area);
+        let figure = l.figure.unwrap();
+        assert!(l.head.x + l.head.width <= figure.x, "{w}x{h}: the head is to the left of the figure");
+        assert!(l.head.width >= 17, "{w}x{h}: room for the name");
+        assert!(l.body.y >= figure.y + figure.height, "{w}x{h}: messages start below the figure");
+        assert!(l.body.height >= 4, "{w}x{h}: and keep room");
+        assert_eq!((l.body.x, l.body.width), (area.x, area.width));
+        assert_eq!(l.body.y + l.body.height, area.y + area.height);
+        assert!(figure.x >= area.x && figure.right() <= area.right() && figure.bottom() <= area.bottom());
     }
-    let l = layout(Rect::new(0, 0, 20, 6), Figure::Large);
+    let l = layout(Rect::new(0, 0, 20, 6));
     assert!(l.figure.is_none());
     assert_eq!((l.head.height, l.body.y), (1, 1), "small panels keep one header row");
 }
 
 #[test]
 fn painting_never_leaves_half_blocks_outside_the_figure_so_text_rows_stay_sky() {
-    for largest in [Figure::Large, Figure::Small] {
-        for (w, h) in [(120, 40), (100, 30), (80, 40)] {
-            let buf = painted(w, h, largest);
-            let l = layout(Rect::new(0, 0, w, h), largest);
-            let figure = l.figure.unwrap();
-            for y in 0..h {
-                for x in 0..w {
-                    if figure.contains((x, y).into()) {
-                        continue;
-                    }
-                    let cell = &buf[(x, y)];
-                    assert_eq!(cell.bg, NIGHT, "{w}x{h} ({x}, {y})");
-                    assert!(!["▀", "▄"].contains(&cell.symbol()), "{w}x{h} ({x}, {y})");
+    for (w, h) in [(120, 40), (100, 30), (80, 40)] {
+        let buf = painted(w, h);
+        let l = layout(Rect::new(0, 0, w, h));
+        let figure = l.figure.unwrap();
+        for y in 0..h {
+            for x in 0..w {
+                if figure.contains((x, y).into()) {
+                    continue;
                 }
+                let cell = &buf[(x, y)];
+                assert_eq!(cell.bg, NIGHT, "{w}x{h} ({x}, {y})");
+                assert!(!["▀", "▄"].contains(&cell.symbol()), "{w}x{h} ({x}, {y})");
             }
-            for cell in l.body.positions().chain(l.head.positions()) {
-                assert!(!figure.contains(cell), "{w}x{h}");
-            }
+        }
+        for cell in l.body.positions().chain(l.head.positions()) {
+            assert!(!figure.contains(cell), "{w}x{h}");
         }
     }
 }
