@@ -102,6 +102,10 @@ fn rig_events(provider: Arc<dyn Provider>, seq: Arc<Seq>, settings: AutonomySett
 
 fn rig_events_runner(provider: Arc<dyn Provider>, seq: Arc<Seq>, settings: AutonomySettings, runner: Arc<dyn Runner>, more: impl FnOnce(&EventStore, &str)) -> Rig {
     let folder = std::env::current_dir().unwrap().join(".tmp").join(format!("agent-radar-aether-test-{}", uuid::Uuid::new_v4()));
+    rig_events_runner_in(provider, seq, settings, runner, folder, more)
+}
+
+fn rig_events_runner_in(provider: Arc<dyn Provider>, seq: Arc<Seq>, settings: AutonomySettings, runner: Arc<dyn Runner>, folder: std::path::PathBuf, more: impl FnOnce(&EventStore, &str)) -> Rig {
     std::fs::create_dir_all(&folder).unwrap();
     std::fs::write(folder.join("notes.md"), "FOUND_ME in the notes\n").unwrap();
     let cwd = folder.to_string_lossy().into_owned();
@@ -221,6 +225,889 @@ impl Runner for RecordingRunner {
         self.0.lock().unwrap().push(format!("{program} {args:?} {}", cwd.display()));
         Err("unexpected runner call".into())
     }
+}
+
+/// Test-only worker barrier. Release before joining or dropping any Aether owner.
+struct GitGateRunner { entered: std::sync::mpsc::Sender<()>, gate: Arc<(Mutex<bool>, std::sync::Condvar)> }
+impl Runner for GitGateRunner {
+    fn run(&self, _: &str, _: &[String], _: &std::path::Path) -> Result<(i32, String), String> {
+        let _ = self.entered.send(());
+        let (lock, wake) = &*self.gate;
+        let mut open = lock.lock().unwrap();
+        while !*open { open = wake.wait(open).unwrap(); }
+        Err("unavailable".into())
+    }
+}
+struct GitGateRelease(Arc<(Mutex<bool>, std::sync::Condvar)>);
+impl Drop for GitGateRelease { fn drop(&mut self) { *self.0.0.lock().unwrap() = true; self.0.1.notify_all(); } }
+
+/// Commands here run only when the parent executes the focused synthetic fixture tests.
+/// Every child receives a fixture-owned home and cannot inherit user Git configuration.
+fn fixture_command(cwd: &std::path::Path) -> std::process::Command {
+    let mut cmd = std::process::Command::new("git");
+    cmd.env_clear();
+    for key in ["PATH", "SYSTEMROOT", "WINDIR", "TEMP", "TMP"] { if let Some(value) = std::env::var_os(key) { cmd.env(key, value); } }
+    let home = cwd.join(".fixture-home");
+    std::fs::create_dir_all(&home).unwrap();
+    cmd.current_dir(cwd).env("HOME", &home).env("USERPROFILE", &home).env("XDG_CONFIG_HOME", &home);
+    workspace::pin_git_env(&mut cmd);
+    cmd.env("GIT_CONFIG_NOSYSTEM", "1").env("GIT_ATTR_NOSYSTEM", "1").env("GIT_CONFIG_GLOBAL", if cfg!(windows) { "NUL" } else { "/dev/null" })
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_AUTHOR_NAME", "Fixture").env("GIT_AUTHOR_EMAIL", "fixture@example.invalid")
+        .env("GIT_COMMITTER_NAME", "Fixture").env("GIT_COMMITTER_EMAIL", "fixture@example.invalid");
+    cmd
+}
+
+fn fixture_git(cwd: &std::path::Path, args: &[&str]) -> String {
+    let output = fixture_command(cwd).args(args).output().expect("synthetic fixture Git");
+    assert!(output.status.success(), "fixture Git {:?}: {}", args, String::from_utf8_lossy(&output.stderr));
+    String::from_utf8(output.stdout).unwrap().trim().to_owned()
+}
+
+/// Synthetic global config is passed to this child only; HOME and USERPROFILE remain fixture-owned.
+fn fixture_git_with_source(cwd: &std::path::Path, source: &std::path::Path, args: &[&str]) -> std::process::Output {
+    fixture_command(cwd).env("GIT_CONFIG_GLOBAL", source).args(args).output().expect("synthetic global-config Git")
+}
+
+fn ordinary_git_fixture(cwd: &str) -> String {
+    let dir = std::path::Path::new(cwd);
+    fixture_git(dir, &["init", "-b", "fixture-branch"]);
+    fixture_git(dir, &["config", "core.autocrlf", "true"]);
+    std::fs::write(dir.join("same.txt"), "alpha\r\nbeta\r\n").unwrap();
+    std::fs::write(dir.join("changed.txt"), "original\n").unwrap();
+    fixture_git(dir, &["add", "same.txt", "changed.txt"]);
+    fixture_git(dir, &["commit", "-m", "ordinary fixture commit"]);
+    assert_eq!(fixture_git(dir, &["show", "HEAD:same.txt"]), "alpha\nbeta");
+    fixture_git(dir, &["rev-parse", "--short", "HEAD"])
+}
+
+fn rewrite_equivalent_crlf(dir: &std::path::Path) {
+    let path = dir.join("same.txt");
+    std::fs::write(&path, "alpha\r\nbeta\r\n").unwrap();
+    // Preserve the indexed working size but force Git to compare normalized content.
+    let modified = std::time::UNIX_EPOCH + Duration::from_secs(946_684_800);
+    std::fs::File::options().write(true).open(path).unwrap().set_modified(modified).unwrap();
+}
+
+fn idle_git_fixture(cwd: &str) -> String {
+        let git = |args: &[&str]| { fixture_git(std::path::Path::new(cwd), args); };
+        git(&["init", "-b", "fixture-branch"]);
+        // Keep a separate unfiltered tracked file so its modification remains provable.
+        std::fs::write(std::path::Path::new(cwd).join("verified.txt"), "original\n").unwrap();
+        let verified = fixture_git(std::path::Path::new(cwd), &["hash-object", "-w", "verified.txt"]);
+        // Construct a dummy commit without running porcelain add/commit commands.
+        git(&["hash-object", "-w", "notes.md"]);
+        let output = fixture_command(std::path::Path::new(cwd)).args(["hash-object", "notes.md"]).output().unwrap();
+        let blob = String::from_utf8(output.stdout).unwrap();
+        let tree = format!("100644 blob {}\tnotes.md\n100644 blob {}\tverified.txt\n", blob.trim(), verified.trim());
+        let mut child = fixture_command(std::path::Path::new(cwd)).arg("mktree")
+            .stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).spawn().unwrap();
+        use std::io::Write;
+        child.stdin.take().unwrap().write_all(tree.as_bytes()).unwrap();
+        let tree = child.wait_with_output().unwrap();
+        assert!(tree.status.success());
+        let tree = String::from_utf8(tree.stdout).unwrap();
+        let commit = fixture_command(std::path::Path::new(cwd)).args(["commit-tree", tree.trim(), "-m", "fixture initial commit"]).output().unwrap();
+        assert!(commit.status.success());
+        let commit = String::from_utf8(commit.stdout).unwrap();
+        let expected: String = commit.trim().chars().take(7).collect();
+        git(&["update-ref", "refs/heads/fixture-branch", commit.trim()]);
+        git(&["read-tree", "HEAD"]);
+        // Dummy executable filters must never run during autonomous observation.
+        let dir = std::path::Path::new(cwd);
+        std::fs::write(dir.join(".gitattributes"), "*.md filter=fixture\n").unwrap();
+        let config = dir.join(".git/config");
+        writeln!(std::fs::OpenOptions::new().append(true).open(config).unwrap(),
+            "[filter \"fixture\"]\n\tclean = echo clean > FILTER_EXECUTED\n\tprocess = echo process > FILTER_EXECUTED").unwrap();
+        std::fs::write(std::path::Path::new(cwd).join("notes.md"), "changed\n").unwrap();
+        std::fs::write(std::path::Path::new(cwd).join("verified.txt"), "changed\n").unwrap();
+        std::fs::write(std::path::Path::new(cwd).join("new.txt"), "untracked\n").unwrap();
+        expected
+}
+
+#[test]
+fn first_request_reports_ordinary_autocrlf_status_without_false_changes() {
+    let seq = Arc::new(Seq { replies: Mutex::new([r#"{"say":"Consultado."}"#.to_owned()].into()), prompts: Mutex::new(vec![]) });
+    let folder = std::env::temp_dir().join(format!("aether-ordinary-git-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir(&folder).unwrap();
+    let captured = Mutex::new(None);
+    let on = AutonomySettings { enabled: true, auto_message: true, ..Default::default() };
+    let r = rig_events_runner_in(seq.clone(), seq, on.clone(), Arc::new(workspace::SystemRunner), folder, |store, cwd| {
+        let hash = ordinary_git_fixture(cwd);
+        let dir = std::path::Path::new(cwd);
+        rewrite_equivalent_crlf(dir);
+        std::fs::write(dir.join("changed.txt"), "genuinely changed\r\n").unwrap();
+        std::fs::write(dir.join("untracked.txt"), "new\n").unwrap();
+        // Original Git is the fixture oracle; no repository filter is configured here.
+        let oracle = fixture_git(dir, &["--no-optional-locks", "status", "--porcelain=v1", "--no-renames", "--untracked-files=normal", "--ignore-submodules=all"]);
+        let attributes = fixture_git(dir, &["check-attr", "text", "eol", "filter", "--", "same.txt"]);
+        let config = fixture_git(dir, &["config", "--local", "--get", "core.autocrlf"]);
+        println!("synthetic original-Git oracle status={oracle:?}; autocrlf={config:?}; attributes={attributes:?}");
+        assert!(oracle.contains("M changed.txt") && oracle.contains("?? untracked.txt"), "original-Git oracle missing expected changes: {oracle}");
+        assert!(!oracle.contains("same.txt"), "original-Git oracle does not regard the CRLF rewrite as clean: {oracle}");
+        *captured.lock().unwrap() = Some((hash, std::fs::read(dir.join(".git/index")).unwrap(), std::fs::read(dir.join(".git/HEAD")).unwrap()));
+        let mut end = AgentEvent::new(Agent::Claude, "radar-1", crate::collector::now_ms() + 1, Kind::SessionEnd);
+        end.project = Some(cwd.into());
+        store.push(end);
+    });
+    assert!(r.aether.project_state.wait_for_observation(&r.folder.to_string_lossy(), Duration::from_secs(15)), "observation did not arrive");
+    let (hash, index, head) = captured.lock().unwrap().clone().unwrap();
+    let audit = r.memory.audit_list(100);
+    let settings = r.memory.settings();
+    let name = r.folder.file_name().unwrap().to_string_lossy();
+    assert_eq!(r.aether.say(&format!("Estado de {name}")).unwrap().reply, "Consultado.");
+    let prompts = r.prompts();
+    assert_eq!(prompts.len(), 1);
+    let prompt = &prompts[0];
+    for expected in ["fixture-branch", hash.as_str(), "ordinary fixture commit", " M changed.txt", "?? untracked.txt"] {
+        assert!(prompt.contains(expected), "missing {expected}: {prompt}");
+    }
+    assert!(!prompt.contains(" M same.txt"), "CRLF-only rewrite is not a modification: {prompt}");
+    assert!(!prompt.contains("status coverage unknown"), "ordinary supported normalization must be precise: {prompt}");
+    assert_eq!(std::fs::read(r.folder.join(".git/index")).unwrap(), index);
+    assert_eq!(std::fs::read(r.folder.join(".git/HEAD")).unwrap(), head);
+    assert_eq!(r.memory.audit_list(100), audit);
+    assert_eq!(r.memory.settings(), settings);
+    assert!(r.host.log.lock().unwrap().is_empty());
+    assert!(!r.events.lock().unwrap().iter().any(|e| matches!(e, AetherEvent::Tool { .. } | AetherEvent::Confirm { .. })));
+    // Public follow-up behavior proves the observation consumed no automatic-action budget.
+    let baseline = rig(&[r#"{"say":"Consultado."}"#], on);
+    for candidate in [&r, &baseline] {
+        for _ in 0..crate::assistant::actions::MAX_AUTO_PER_WINDOW {
+            *candidate.seq.replies.lock().unwrap() = VecDeque::from([msg_call("continúa"), r#"{"say":"Listo."}"#.to_owned()]);
+            assert!(candidate.aether.say("envía el mensaje").unwrap().reply.starts_with("Listo."));
+        }
+        assert_eq!(candidate.host.log.lock().unwrap().len(), 2 * crate::assistant::actions::MAX_AUTO_PER_WINDOW);
+        *candidate.seq.replies.lock().unwrap() = VecDeque::from([msg_call("continúa")]);
+        candidate.aether.say("envía otro mensaje").unwrap();
+        assert_eq!(candidate.host.log.lock().unwrap().len(), 2 * crate::assistant::actions::MAX_AUTO_PER_WINDOW);
+        assert!(candidate.events.lock().unwrap().iter().any(|e| matches!(e, AetherEvent::Confirm { .. })));
+    }
+}
+
+#[test]
+fn first_request_uses_isolated_global_autocrlf_without_false_change() {
+    struct Owned(std::path::PathBuf);
+    impl Drop for Owned { fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); } }
+    let base = std::env::temp_dir().join(format!("aether-global-config-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir(&base).unwrap();
+    let _owned = Owned(base.clone());
+    let source = base.join("public-fixture.gitconfig");
+    std::fs::write(&source, "[core]\n\tautocrlf = true\n").unwrap();
+    let folder = base.join(format!("project-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir(&folder).unwrap();
+    let seq = Arc::new(Seq { replies: Mutex::new([r#"{"say":"Consultado."}"#.to_owned()].into()), prompts: Mutex::new(vec![]) });
+    let captured = Mutex::new(None);
+    let r = rig_events_runner_in(seq.clone(), seq, none(), Arc::new(workspace::SystemRunner), folder, |store, cwd| {
+        let dir = std::path::Path::new(cwd);
+        let git = |args: &[&str]| {
+            let output = fixture_git_with_source(dir, &source, args);
+            assert!(output.status.success(), "synthetic Git {:?}: {}", args, String::from_utf8_lossy(&output.stderr));
+            String::from_utf8(output.stdout).unwrap().trim().to_owned()
+        };
+        git(&["init", "-b", "fixture-branch"]);
+        assert_eq!(git(&["config", "--global", "--get", "core.autocrlf"]), "true");
+        let local = fixture_git_with_source(dir, &source, &["config", "--local", "--get", "core.autocrlf"]);
+        assert_eq!(local.status.code(), Some(1), "local config must not define autocrlf");
+        std::fs::write(dir.join("same.txt"), "alpha\r\nbeta\r\n").unwrap();
+        std::fs::write(dir.join("changed.txt"), "original\n").unwrap();
+        git(&["add", "same.txt", "changed.txt"]);
+        git(&["commit", "-m", "global fixture commit"]);
+        assert_eq!(git(&["show", "HEAD:same.txt"]), "alpha\nbeta");
+        let hash = git(&["rev-parse", "--short", "HEAD"]);
+        rewrite_equivalent_crlf(dir);
+        std::fs::write(dir.join("changed.txt"), "genuinely changed\r\n").unwrap();
+        std::fs::write(dir.join("untracked.txt"), "new\n").unwrap();
+        let oracle = git(&["--no-optional-locks", "status", "--porcelain=v1", "--no-renames", "--untracked-files=normal", "--ignore-submodules=all"]);
+        assert!(oracle.contains("M changed.txt") && oracle.contains("?? untracked.txt"), "original-Git oracle: {oracle}");
+        assert!(!oracle.contains("same.txt"), "original-Git oracle reports the equivalent CRLF rewrite: {oracle}");
+        *captured.lock().unwrap() = Some((hash, std::fs::read(dir.join(".git/index")).unwrap(), std::fs::read(dir.join(".git/HEAD")).unwrap()));
+        let mut end = AgentEvent::new(Agent::Claude, "radar-1", crate::collector::now_ms() + 1, Kind::SessionEnd);
+        end.project = Some(cwd.into());
+        store.push(end);
+    });
+    let generation = r.aether.project_state.set_fixture_source_for_test(source.clone());
+    assert!(r.aether.project_state.wait_for_fixture_source(&r.folder.to_string_lossy(), generation, Duration::from_secs(15)), "fixture-source observation did not arrive");
+    let (hash, index, head) = captured.lock().unwrap().clone().unwrap();
+    let audit = r.memory.audit_list(100);
+    let settings = r.memory.settings();
+    let name = r.folder.file_name().unwrap().to_string_lossy();
+    assert_eq!(r.aether.say(&format!("Estado de {name}")).unwrap().reply, "Consultado.");
+    let prompts = r.prompts();
+    assert_eq!(prompts.len(), 1);
+    for expected in ["fixture-branch", hash.as_str(), "global fixture commit", " M changed.txt", "?? untracked.txt"] {
+        assert!(prompts[0].contains(expected), "missing {expected}: {}", prompts[0]);
+    }
+    assert!(!prompts[0].contains(" M same.txt"), "CRLF-only rewrite is not modified: {}", prompts[0]);
+    assert!(!prompts[0].contains("status coverage unknown"), "synthetic effective config should be supported: {}", prompts[0]);
+    assert_eq!(std::fs::read(r.folder.join(".git/index")).unwrap(), index);
+    assert_eq!(std::fs::read(r.folder.join(".git/HEAD")).unwrap(), head);
+    assert_eq!(r.memory.audit_list(100), audit);
+    assert_eq!(r.memory.settings(), settings);
+    assert!(r.host.log.lock().unwrap().is_empty());
+    assert!(!r.events.lock().unwrap().iter().any(|e| matches!(e, AetherEvent::Tool { .. } | AetherEvent::Confirm { .. })));
+}
+
+#[test]
+fn first_request_uses_discovered_system_autocrlf_without_false_change() {
+    let base = std::env::temp_dir().join(format!("aether-system-config-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir(&base).unwrap();
+    let home = base.join("home");
+    let xdg = base.join("xdg");
+    std::fs::create_dir(&home).unwrap();
+    std::fs::create_dir(&xdg).unwrap();
+    let system_config = base.join("public-system.gitconfig");
+    let system_attributes = base.join("absent-system-attributes");
+    std::fs::write(&system_config, "[core]\n\tautocrlf = true\n").unwrap();
+    let folder = base.join("project");
+    std::fs::create_dir(&folder).unwrap();
+    let seq = Arc::new(Seq { replies: Mutex::new([r#"{"say":"Consultado."}"#.to_owned()].into()), prompts: Mutex::new(vec![]) });
+    let captured = Mutex::new(None);
+    let on = AutonomySettings { enabled: true, auto_message: true, ..Default::default() };
+    let r = rig_events_runner_in(seq.clone(), seq, on.clone(), Arc::new(workspace::SystemRunner), folder, |store, cwd| {
+        let dir = std::path::Path::new(cwd);
+        let command = |args: &[&str]| {
+            fixture_command(dir).env("HOME", &home).env("USERPROFILE", &home).env("XDG_CONFIG_HOME", &xdg)
+                .env_remove("GIT_CONFIG_NOSYSTEM").env("GIT_CONFIG_SYSTEM", &system_config)
+                .args(args).output().expect("synthetic system-config Git")
+        };
+        let git = |args: &[&str]| {
+            let output = command(args);
+            assert!(output.status.success(), "synthetic Git {:?}: {}", args, String::from_utf8_lossy(&output.stderr));
+            String::from_utf8(output.stdout).unwrap().trim().to_owned()
+        };
+        git(&["init", "-b", "fixture-branch"]);
+        assert_eq!(git(&["config", "--system", "--get", "core.autocrlf"]), "true");
+        assert_eq!(command(&["config", "--local", "--get", "core.autocrlf"]).status.code(), Some(1));
+        assert_eq!(command(&["config", "--global", "--get", "core.autocrlf"]).status.code(), Some(1));
+        std::fs::write(dir.join("same.txt"), "alpha\r\nbeta\r\n").unwrap();
+        std::fs::write(dir.join("changed.txt"), "original\n").unwrap();
+        git(&["add", "same.txt", "changed.txt"]);
+        git(&["commit", "-m", "system fixture commit"]);
+        assert_eq!(git(&["show", "HEAD:same.txt"]), "alpha\nbeta");
+        let hash = git(&["rev-parse", "--short", "HEAD"]);
+        rewrite_equivalent_crlf(dir);
+        std::fs::write(dir.join("changed.txt"), "genuinely changed\r\n").unwrap();
+        std::fs::write(dir.join("untracked.txt"), "new\n").unwrap();
+        let oracle = git(&["--no-optional-locks", "status", "--porcelain=v1", "--no-renames", "--untracked-files=normal", "--ignore-submodules=all"]);
+        assert!(oracle.contains("M changed.txt") && oracle.contains("?? untracked.txt"), "original-Git oracle: {oracle}");
+        assert!(!oracle.contains("same.txt"), "original-Git oracle reports equivalent CRLF: {oracle}");
+        *captured.lock().unwrap() = Some((hash, std::fs::read(dir.join(".git/index")).unwrap(), std::fs::read(dir.join(".git/HEAD")).unwrap()));
+        let mut end = AgentEvent::new(Agent::Claude, "radar-1", crate::collector::now_ms() + 1, Kind::SessionEnd);
+        end.project = Some(cwd.into());
+        store.push(end);
+    });
+    let origins = project_state::adapter::DiscoveryOrigins { home, xdg, system_config, system_attributes };
+    let generation = r.aether.project_state.set_discovery_origins_for_test(origins);
+    assert!(r.aether.project_state.wait_for_fixture_source(&r.folder.to_string_lossy(), generation, Duration::from_secs(15)));
+    let (hash, index, head) = captured.lock().unwrap().clone().unwrap();
+    let audit = r.memory.audit_list(100);
+    let settings = r.memory.settings();
+    let name = r.folder.file_name().unwrap().to_string_lossy();
+    assert_eq!(r.aether.say(&format!("Estado de {name}")).unwrap().reply, "Consultado.");
+    let prompts = r.prompts();
+    assert_eq!(prompts.len(), 1);
+    for expected in ["fixture-branch", hash.as_str(), "system fixture commit", " M changed.txt", "?? untracked.txt"] {
+        assert!(prompts[0].contains(expected), "missing {expected}: {}", prompts[0]);
+    }
+    assert!(!prompts[0].contains(" M same.txt"), "CRLF-only rewrite is not modified: {}", prompts[0]);
+    assert!(!prompts[0].contains("status coverage unknown"), "synthetic system origin should be supported: {}", prompts[0]);
+    assert_eq!(std::fs::read(r.folder.join(".git/index")).unwrap(), index);
+    assert_eq!(std::fs::read(r.folder.join(".git/HEAD")).unwrap(), head);
+    assert_eq!(r.memory.audit_list(100), audit);
+    assert_eq!(r.memory.settings(), settings);
+    assert!(r.host.log.lock().unwrap().is_empty());
+    assert!(!r.events.lock().unwrap().iter().any(|e| matches!(e, AetherEvent::Tool { .. } | AetherEvent::Confirm { .. })));
+    let baseline = rig(&[r#"{"say":"Consultado."}"#], on);
+    for candidate in [&r, &baseline] {
+        for _ in 0..crate::assistant::actions::MAX_AUTO_PER_WINDOW {
+            *candidate.seq.replies.lock().unwrap() = VecDeque::from([msg_call("continúa"), r#"{"say":"Listo."}"#.to_owned()]);
+            assert!(candidate.aether.say("envía el mensaje").unwrap().reply.starts_with("Listo."));
+        }
+        assert_eq!(candidate.host.log.lock().unwrap().len(), 2 * crate::assistant::actions::MAX_AUTO_PER_WINDOW);
+        *candidate.seq.replies.lock().unwrap() = VecDeque::from([msg_call("continúa")]);
+        candidate.aether.say("envía otro mensaje").unwrap();
+        assert_eq!(candidate.host.log.lock().unwrap().len(), 2 * crate::assistant::actions::MAX_AUTO_PER_WINDOW);
+        assert!(candidate.events.lock().unwrap().iter().any(|e| matches!(e, AetherEvent::Confirm { .. })));
+    }
+}
+
+#[test]
+fn first_request_local_autocrlf_overrides_synthetic_global() {
+    struct Owned(std::path::PathBuf);
+    impl Drop for Owned { fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); } }
+    let base = std::env::temp_dir().join(format!("aether-config-precedence-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir(&base).unwrap();
+    let _owned = Owned(base.clone());
+    let source = base.join("public-fixture.gitconfig");
+    std::fs::write(&source, "[core]\n\tautocrlf = true\n").unwrap();
+    let folder = base.join(format!("project-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir(&folder).unwrap();
+    let seq = Arc::new(Seq { replies: Mutex::new([r#"{"say":"Consultado."}"#.to_owned()].into()), prompts: Mutex::new(vec![]) });
+    let captured = Mutex::new(None);
+    let r = rig_events_runner_in(seq.clone(), seq, none(), Arc::new(workspace::SystemRunner), folder, |store, cwd| {
+        let dir = std::path::Path::new(cwd);
+        let git = |args: &[&str]| {
+            let output = fixture_git_with_source(dir, &source, args);
+            assert!(output.status.success(), "synthetic Git {:?}: {}", args, String::from_utf8_lossy(&output.stderr));
+            String::from_utf8(output.stdout).unwrap().trim().to_owned()
+        };
+        git(&["init", "-b", "fixture-branch"]);
+        git(&["config", "--local", "core.autocrlf", "false"]);
+        assert_eq!(git(&["config", "--global", "--get", "core.autocrlf"]), "true");
+        assert_eq!(git(&["config", "--local", "--get", "core.autocrlf"]), "false");
+        std::fs::write(dir.join("same.txt"), "alpha\nbeta\n").unwrap();
+        git(&["add", "same.txt"]);
+        git(&["commit", "-m", "precedence fixture commit"]);
+        let hash = git(&["rev-parse", "--short", "HEAD"]);
+        std::fs::write(dir.join("same.txt"), "alpha\r\nbeta\r\n").unwrap();
+        let oracle = git(&["--no-optional-locks", "status", "--porcelain=v1", "--no-renames", "--untracked-files=normal", "--ignore-submodules=all"]);
+        assert!(oracle.contains("M same.txt"), "original-Git precedence oracle: {oracle}");
+        *captured.lock().unwrap() = Some((hash, std::fs::read(dir.join(".git/index")).unwrap(), std::fs::read(dir.join(".git/HEAD")).unwrap()));
+        let mut end = AgentEvent::new(Agent::Claude, "radar-1", crate::collector::now_ms() + 1, Kind::SessionEnd);
+        end.project = Some(cwd.into());
+        store.push(end);
+    });
+    let generation = r.aether.project_state.set_fixture_source_for_test(source);
+    assert!(r.aether.project_state.wait_for_fixture_source(&r.folder.to_string_lossy(), generation, Duration::from_secs(15)));
+    let (hash, index, head) = captured.lock().unwrap().clone().unwrap();
+    let audit = r.memory.audit_list(100);
+    let name = r.folder.file_name().unwrap().to_string_lossy();
+    assert_eq!(r.aether.say(&format!("Estado de {name}")).unwrap().reply, "Consultado.");
+    let prompts = r.prompts();
+    assert_eq!(prompts.len(), 1);
+    for expected in ["fixture-branch", hash.as_str(), "precedence fixture commit", " M same.txt"] { assert!(prompts[0].contains(expected), "missing {expected}: {}", prompts[0]); }
+    assert!(!prompts[0].contains("status coverage unknown"));
+    assert_eq!(std::fs::read(r.folder.join(".git/index")).unwrap(), index);
+    assert_eq!(std::fs::read(r.folder.join(".git/HEAD")).unwrap(), head);
+    assert_eq!(r.memory.audit_list(100), audit);
+    assert!(r.host.log.lock().unwrap().is_empty());
+    assert!(!r.events.lock().unwrap().iter().any(|e| matches!(e, AetherEvent::Tool { .. } | AetherEvent::Confirm { .. })));
+}
+
+#[test]
+fn first_request_reads_packed_branch_tip_without_loose_ref() {
+    let seq = Arc::new(Seq { replies: Mutex::new([r#"{"say":"Consultado."}"#.to_owned()].into()), prompts: Mutex::new(vec![]) });
+    let folder = std::env::temp_dir().join(format!("aether-packed-git-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir(&folder).unwrap();
+    let captured = Mutex::new(None);
+    let r = rig_events_runner_in(seq.clone(), seq, none(), Arc::new(workspace::SystemRunner), folder, |store, cwd| {
+        let hash = ordinary_git_fixture(cwd);
+        let dir = std::path::Path::new(cwd);
+        fixture_git(dir, &["pack-refs", "--all", "--prune"]);
+        assert!(!dir.join(".git/refs/heads/fixture-branch").exists());
+        let packed = std::fs::read_to_string(dir.join(".git/packed-refs")).unwrap();
+        assert!(packed.contains("refs/heads/fixture-branch"));
+        *captured.lock().unwrap() = Some((hash, std::fs::read(dir.join(".git/index")).unwrap(), std::fs::read(dir.join(".git/HEAD")).unwrap(), packed));
+        let mut end = AgentEvent::new(Agent::Claude, "radar-1", crate::collector::now_ms() + 1, Kind::SessionEnd);
+        end.project = Some(cwd.into());
+        store.push(end);
+    });
+    assert!(r.aether.project_state.wait_for_observation(&r.folder.to_string_lossy(), Duration::from_secs(15)), "observation did not arrive");
+    let (hash, index, head, packed) = captured.lock().unwrap().clone().unwrap();
+    let audit = r.memory.audit_list(100);
+    let name = r.folder.file_name().unwrap().to_string_lossy();
+    assert_eq!(r.aether.say(&format!("Estado de {name}")).unwrap().reply, "Consultado.");
+    let prompts = r.prompts();
+    assert_eq!(prompts.len(), 1);
+    for expected in ["fixture-branch", hash.as_str(), "ordinary fixture commit"] { assert!(prompts[0].contains(expected), "missing {expected}: {}", prompts[0]); }
+    assert_eq!(std::fs::read(r.folder.join(".git/index")).unwrap(), index);
+    assert_eq!(std::fs::read(r.folder.join(".git/HEAD")).unwrap(), head);
+    assert_eq!(std::fs::read_to_string(r.folder.join(".git/packed-refs")).unwrap(), packed);
+    assert_eq!(r.memory.audit_list(100), audit);
+    assert!(r.host.log.lock().unwrap().is_empty());
+    assert!(!r.events.lock().unwrap().iter().any(|e| matches!(e, AetherEvent::Tool { .. })));
+}
+
+#[test]
+fn first_request_does_not_claim_custom_filter_changes_as_precise() {
+    let seq = Arc::new(Seq { replies: Mutex::new([r#"{"say":"Consultado."}"#.to_owned()].into()), prompts: Mutex::new(vec![]) });
+    let folder = std::env::temp_dir().join(format!("aether-filter-git-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir(&folder).unwrap();
+    let initial = Mutex::new(None);
+    let r = rig_events_runner_in(seq.clone(), seq, none(), Arc::new(workspace::SystemRunner), folder, |_, cwd| {
+        idle_git_fixture(cwd);
+        let dir = std::path::Path::new(cwd);
+        *initial.lock().unwrap() = Some((std::fs::read(dir.join(".git/index")).unwrap(), std::fs::read(dir.join(".git/HEAD")).unwrap()));
+    });
+    assert!(r.aether.project_state.wait_for_facts(&r.folder.to_string_lossy(), Duration::from_secs(15)));
+    let (index, head) = initial.lock().unwrap().clone().unwrap();
+    let audit = r.memory.audit_list(100);
+    let name = r.folder.file_name().unwrap().to_string_lossy();
+    assert_eq!(r.aether.say(&format!("Estado de {name}")).unwrap().reply, "Consultado.");
+    let prompts = r.prompts();
+    assert_eq!(prompts.len(), 1);
+    assert!(prompts[0].contains("status coverage unknown"), "custom filter must be reported unknown: {}", prompts[0]);
+    assert!(!prompts[0].contains(" M notes.md"), "unsupported normalization cannot prove modification: {}", prompts[0]);
+    assert!(prompts[0].contains(" M verified.txt"), "unfiltered change remains observable: {}", prompts[0]);
+    assert!(prompts[0].contains("?? new.txt"), "untracked evidence remains observable: {}", prompts[0]);
+    assert!(!r.folder.join("FILTER_EXECUTED").exists());
+    assert_eq!(std::fs::read(r.folder.join(".git/index")).unwrap(), index);
+    assert_eq!(std::fs::read(r.folder.join(".git/HEAD")).unwrap(), head);
+    assert_eq!(r.memory.audit_list(100), audit);
+    assert!(r.host.log.lock().unwrap().is_empty());
+    assert!(!r.events.lock().unwrap().iter().any(|e| matches!(e, AetherEvent::Tool { .. })));
+}
+
+#[test]
+fn first_request_marks_custom_filter_coverage_unknown_with_empty_status() {
+    let seq = Arc::new(Seq { replies: Mutex::new([r#"{"say":"Consultado."}"#.to_owned()].into()), prompts: Mutex::new(vec![]) });
+    let base = std::env::temp_dir().join(format!("aether-empty-filter-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir(&base).unwrap();
+    let folder = base.join("filter-fixture");
+    let initial = Mutex::new(None);
+    let r = rig_events_runner_in(seq.clone(), seq, none(), Arc::new(workspace::SystemRunner), folder, |store, cwd| {
+        ordinary_git_fixture(cwd);
+        let dir = std::path::Path::new(cwd);
+        std::fs::write(dir.join(".gitattributes"), "*.txt filter=fixture\n").unwrap();
+        // The rig creates notes.md; commit it too so the premise is genuinely empty status.
+        fixture_git(dir, &["add", ".gitattributes", "notes.md"]);
+        fixture_git(dir, &["commit", "-m", "fixture filter attributes"]);
+        let hash = fixture_git(dir, &["rev-parse", "--short", "HEAD"]);
+        let clean = fixture_command(dir).args(["--no-optional-locks", "status", "--porcelain=v1", "-z", "--no-renames", "--untracked-files=normal", "--ignore-submodules=all"]).output().unwrap();
+        assert_eq!(clean.status.code(), Some(0));
+        assert_eq!(clean.stdout, b"");
+        assert_eq!(clean.stderr, b"");
+        // From here onward, never ask source Git for status or run its conversion drivers.
+        for (key, driver) in [("filter.fixture.clean", "echo clean > FILTER_EXECUTED"), ("filter.fixture.process", "echo process > FILTER_EXECUTED")] {
+            let output = fixture_command(dir).args(["config", "--local", key, driver]).output().unwrap();
+            assert_eq!(output.status.code(), Some(0));
+            assert_eq!(output.stdout, b"");
+            assert_eq!(output.stderr, b"");
+        }
+        assert!(!dir.join("FILTER_EXECUTED").exists());
+        *initial.lock().unwrap() = Some((hash, std::fs::read(dir.join(".git/index")).unwrap(), std::fs::read(dir.join(".git/HEAD")).unwrap(), std::fs::read(dir.join(".git/config")).unwrap()));
+        let mut end = AgentEvent::new(Agent::Claude, "radar-1", crate::collector::now_ms() + 1, Kind::SessionEnd);
+        end.project = Some(cwd.into());
+        store.push(end);
+    });
+    assert!(r.aether.project_state.wait_for_facts(&r.folder.to_string_lossy(), Duration::from_secs(15)), "Git snapshot did not warm");
+    let (hash, index, head, config) = initial.lock().unwrap().clone().unwrap();
+    let audit = r.memory.audit_list(100);
+    let settings = r.memory.settings();
+    assert_eq!(r.aether.say("Estado de filter-fixture").unwrap().reply, "Consultado.");
+    let prompts = r.prompts();
+    assert_eq!(prompts.len(), 1);
+    let prompt = &prompts[0];
+    for expected in ["fixture-branch", hash.as_str(), "fixture filter attributes", ": []\nstatus limited:"] {
+        assert!(prompt.contains(expected), "missing {expected}: {prompt}");
+    }
+    assert!(!r.folder.join("FILTER_EXECUTED").exists());
+    assert_eq!(std::fs::read(r.folder.join(".git/index")).unwrap(), index);
+    assert_eq!(std::fs::read(r.folder.join(".git/HEAD")).unwrap(), head);
+    assert_eq!(std::fs::read(r.folder.join(".git/config")).unwrap(), config);
+    assert_eq!(r.memory.audit_list(100), audit);
+    assert_eq!(r.memory.settings(), settings);
+    assert!(r.host.log.lock().unwrap().is_empty());
+    assert!(r.host.tail_calls().is_empty());
+    assert!(!r.events.lock().unwrap().iter().any(|e| matches!(e, AetherEvent::Tool { .. } | AetherEvent::Confirm { .. })));
+    assert!(prompt.contains("status limited: true") && prompt.contains("status coverage unknown") && prompt.contains("custom filter normalization not executed"), "empty status cannot prove custom-filter coverage: {prompt}");
+    assert!(!prompt.contains("status limited: false"));
+}
+
+#[test]
+fn isolated_git_adapter_never_runs_source_filters() {
+    let seq = Arc::new(Seq { replies: Mutex::new([r#"{"say":"Consultado."}"#.to_owned()].into()), prompts: Mutex::new(vec![]) });
+    let folder = std::env::temp_dir().join(format!("aether-git-fixture-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir(&folder).unwrap();
+    let initial = Mutex::new(None);
+    let r = rig_events_runner_in(seq.clone(), seq, none(), Arc::new(workspace::SystemRunner), folder, |_, cwd| {
+        idle_git_fixture(cwd);
+        let dir = std::path::Path::new(cwd);
+        *initial.lock().unwrap() = Some((std::fs::read(dir.join(".git/index")).unwrap(), std::fs::read(dir.join(".git/HEAD")).unwrap()));
+    });
+    let (index, head) = initial.lock().unwrap().clone().unwrap();
+    let facts = project_state::adapter::observe(&r.folder).expect("isolated Git observation");
+    assert_eq!(facts.branch, "fixture-branch");
+    assert!(facts.commit.contains("fixture initial commit"));
+    assert!(facts.limited, "custom-filter status must be explicitly limited");
+    assert!(!facts.changes.iter().any(|s| s.contains("notes.md")), "unknown filtered path is not a proven modification");
+    assert!(facts.changes.iter().any(|s| s.contains(" M verified.txt")));
+    assert!(facts.changes.iter().any(|s| s.contains("new.txt")));
+    assert!(!r.folder.join("FILTER_EXECUTED").exists());
+    assert_eq!(std::fs::read(r.folder.join(".git/index")).unwrap(), index);
+    assert_eq!(std::fs::read(r.folder.join(".git/HEAD")).unwrap(), head);
+}
+
+#[test]
+fn first_request_includes_idle_project_git_facts() {
+    let seq = Arc::new(Seq { replies: Mutex::new([r#"{"say":"Consultado."}"#.to_owned()].into()), prompts: Mutex::new(vec![]) });
+    let expected_commit = Mutex::new(String::new());
+    let folder = std::env::temp_dir().join(format!("aether-git-fixture-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir(&folder).unwrap();
+    let r = rig_events_runner_in(seq.clone(), seq, none(), Arc::new(workspace::SystemRunner), folder, |store, cwd| {
+        *expected_commit.lock().unwrap() = idle_git_fixture(cwd);
+        let mut end = AgentEvent::new(Agent::Claude, "radar-1", crate::collector::now_ms() + 1, Kind::SessionEnd);
+        end.project = Some(cwd.into());
+        store.push(end);
+    });
+    assert!(r.aether.project_state.wait_for_facts(&r.folder.to_string_lossy(), Duration::from_secs(15)), "Git snapshot did not warm");
+    let original_index = std::fs::read(r.folder.join(".git/index")).unwrap();
+    let original_head = std::fs::read(r.folder.join(".git/HEAD")).unwrap();
+    let name = r.folder.file_name().unwrap().to_string_lossy();
+    let audit = r.memory.audit_list(100);
+    let settings = r.memory.settings();
+    r.aether.say(&format!("Estado de {name}")).unwrap();
+    let prompts = r.prompts();
+    assert_eq!(prompts.len(), 1);
+    assert!(!r.folder.join("FILTER_EXECUTED").exists());
+    assert_eq!(std::fs::read(r.folder.join(".git/index")).unwrap(), original_index);
+    assert_eq!(std::fs::read(r.folder.join(".git/HEAD")).unwrap(), original_head);
+    let hash = expected_commit.lock().unwrap().clone();
+    for expected in ["fixture-branch", "fixture initial commit", " M verified.txt", "new.txt", hash.as_str()] {
+        assert!(prompts[0].contains(expected), "missing {expected} in first provider request");
+    }
+    assert!(!r.events.lock().unwrap().iter().any(|e| matches!(e, AetherEvent::Tool { .. })));
+    assert_eq!(r.memory.audit_list(100), audit);
+    assert_eq!(r.memory.settings(), settings);
+    assert!(r.host.log.lock().unwrap().is_empty());
+}
+
+#[test]
+fn background_git_refreshes_head_and_status_for_later_public_turn() {
+    let seq = Arc::new(Seq { replies: Mutex::new([r#"{"say":"Consultado."}"#.to_owned()].into()), prompts: Mutex::new(vec![]) });
+    // Keep the synthetic repository outside externally watched source-tree fixture paths.
+    let folder = std::env::temp_dir().join(format!("aether-git-fixture-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir(&folder).unwrap();
+    let r = rig_events_runner_in(seq.clone(), seq, none(), Arc::new(workspace::SystemRunner), folder, |_, cwd| { idle_git_fixture(cwd); });
+    let key = r.folder.to_string_lossy();
+    assert!(r.aether.project_state.wait_for_facts(&key, Duration::from_secs(15)));
+    let git = |args: &[&str]| {
+        let out = fixture_command(&r.folder).args(["-c", "filter.fixture.clean=", "-c", "filter.fixture.process="]).args(args).output().unwrap();
+        assert!(out.status.success());
+        String::from_utf8(out.stdout).unwrap().trim().to_owned()
+    };
+    let tree = git(&["rev-parse", "HEAD^{tree}"]);
+    let commit = git(&["commit-tree", &tree, "-m", "fixture later commit"]);
+    git(&["update-ref", "refs/heads/fixture-branch", &commit]);
+    std::fs::write(r.folder.join("later.txt"), "new file\n").unwrap();
+    let short = &commit[..7];
+    assert!(r.aether.project_state.wait_for_commit(&key, short, Duration::from_secs(15)));
+    let name = r.folder.file_name().unwrap().to_string_lossy();
+    r.aether.say(&format!("Estado de {name}")).unwrap();
+    let prompts = r.prompts();
+    assert_eq!(prompts.len(), 1);
+    for expected in ["fixture-branch", short, "fixture later commit", "later.txt", "fresh"] { assert!(prompts[0].contains(expected), "missing {expected}"); }
+    assert!(!r.folder.join("FILTER_EXECUTED").exists());
+}
+
+#[test]
+fn first_request_does_not_publish_revoked_root_git_observations() {
+    let seq = Arc::new(Seq { replies: Mutex::new([r#"{"say":"Consultado."}"#.to_owned()].into()), prompts: Mutex::new(vec![]) });
+    let folder = std::env::temp_dir().join(format!("aether-git-fixture-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir(&folder).unwrap();
+    let r = rig_events_runner_in(seq.clone(), seq, none(), Arc::new(workspace::SystemRunner), folder, |_, cwd| { idle_git_fixture(cwd); });
+    let key = r.folder.to_string_lossy();
+    r.memory.aether_add_root(&key, 1).unwrap();
+    assert!(r.aether.project_state.wait_for_root(&key, Duration::from_secs(15)));
+    r.aether.assistant.set_memory(Arc::new(Memory::open_in_memory().unwrap()));
+    let name = r.folder.file_name().unwrap().to_string_lossy();
+    r.aether.say(&format!("Estado de {name}")).unwrap();
+    let prompts = r.prompts();
+    assert_eq!(prompts.len(), 1);
+    assert!(prompts[0].contains("Raíz revocada; sin datos Git"));
+    assert!(!prompts[0].contains("fixture initial commit"));
+    assert!(!r.events.lock().unwrap().iter().any(|e| matches!(e, AetherEvent::Tool { .. })));
+}
+
+#[test]
+fn first_request_labels_stale_git_while_refresh_is_blocked() {
+    let gate = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+    let (tx, rx) = std::sync::mpsc::channel();
+    let runner = Arc::new(GitGateRunner { entered: tx, gate: gate.clone() });
+    let seq = Arc::new(Seq { replies: Mutex::new([r#"{"say":"Consultado."}"#.to_owned()].into()), prompts: Mutex::new(vec![]) });
+    let folder = std::env::temp_dir().join(format!("aether-stale-git-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir(&folder).unwrap();
+    let r = rig_events_runner_in(seq.clone(), seq, none(), runner, folder, |_, cwd| { idle_git_fixture(cwd); });
+    let release = GitGateRelease(gate);
+    let key = r.folder.to_string_lossy();
+    assert!(r.aether.project_state.wait_for_facts(&key, Duration::from_secs(15)));
+    std::fs::write(r.folder.join(".git/AETHER_TEST_GATE"), "fixture").unwrap();
+    assert!(rx.recv_timeout(Duration::from_secs(10)).is_ok(), "refresh did not reach the gate");
+    assert!(r.aether.project_state.age_observation_for_test(&key, Duration::from_secs(30)));
+    let audit = r.memory.audit_list(100);
+    let name = r.folder.file_name().unwrap().to_string_lossy();
+    let result = r.aether.say(&format!("Estado de {name}"));
+    let prompts = r.prompts();
+    drop(release);
+    assert_eq!(result.unwrap().reply, "Consultado.");
+    assert_eq!(prompts.len(), 1);
+    assert!(prompts[0].contains("stale; observed at"), "{}", prompts[0]);
+    assert!(prompts[0].contains("fixture initial commit"));
+    assert_eq!(r.memory.audit_list(100), audit);
+    assert!(r.host.log.lock().unwrap().is_empty());
+    assert!(!r.events.lock().unwrap().iter().any(|e| matches!(e, AetherEvent::Tool { .. })));
+}
+
+#[cfg(windows)]
+#[test]
+fn first_request_with_replaced_root_withholds_old_git_facts() {
+    struct Junction(std::path::PathBuf);
+    impl Drop for Junction { fn drop(&mut self) { let _ = std::fs::remove_dir(&self.0); } }
+    struct OwnedDir(std::path::PathBuf);
+    impl Drop for OwnedDir { fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); } }
+    let seq = Arc::new(Seq { replies: Mutex::new([r#"{"say":"Consultado."}"#.to_owned()].into()), prompts: Mutex::new(vec![]) });
+    let gate = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+    let runner = Arc::new(GitGateRunner { entered: entered_tx, gate: gate.clone() });
+    let folder = std::env::temp_dir().join(format!("aether-drift-git-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir(&folder).unwrap();
+    let mut r = rig_events_runner_in(seq.clone(), seq, none(), runner, folder, |_, cwd| { idle_git_fixture(cwd); });
+    let root = r.folder.clone();
+    let key = root.to_string_lossy().into_owned();
+    let outside = std::env::temp_dir().join(format!("aether-drift-outside-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir(&outside).unwrap();
+    let outside_cleanup = OwnedDir(outside.clone());
+    ordinary_git_fixture(&outside.to_string_lossy());
+    fixture_git(&outside, &["commit", "--allow-empty", "-m", "outside forbidden commit"]);
+    std::fs::write(outside.join("outside-marker.txt"), "DUMMY_OUTSIDE_CONTENT").unwrap();
+    let release = GitGateRelease(gate);
+    r.memory.aether_add_root(&key, 1).unwrap();
+    assert!(r.aether.project_state.wait_for_root(&key, Duration::from_secs(15)));
+    std::fs::write(root.join(".git/AETHER_TEST_GATE"), "fixture").unwrap();
+    assert!(entered_rx.recv_timeout(Duration::from_secs(10)).is_ok(), "guard-to-read gate was not reached");
+    let before = r.aether.project_state.observation_token_for_test(&key).unwrap();
+    let source_index = std::fs::read(root.join(".git/index")).unwrap();
+    let source_head = std::fs::read(root.join(".git/HEAD")).unwrap();
+    let outside_index = std::fs::read(outside.join(".git/index")).unwrap();
+    let outside_head = std::fs::read(outside.join(".git/HEAD")).unwrap();
+    let original = root.with_extension("original");
+    std::fs::rename(&root, &original).unwrap();
+    r.folder = original;
+    let junction = std::process::Command::new("cmd").args(["/D", "/C", "mklink", "/J"]).arg(&root).arg(&outside).output().unwrap();
+    assert!(junction.status.success(), "fixture junction: {}", String::from_utf8_lossy(&junction.stderr));
+    let junction_cleanup = Junction(root.clone());
+    drop(release);
+    assert!(r.aether.project_state.wait_for_new_observation(&key, before, Duration::from_secs(15)), "refresh after root replacement did not publish");
+    let audit = r.memory.audit_list(100);
+    let name = root.file_name().unwrap().to_string_lossy();
+    assert_eq!(r.aether.say(&format!("Estado de {name}")).unwrap().reply, "Consultado.");
+    let prompts = r.prompts();
+    assert_eq!(prompts.len(), 1);
+    assert!(prompts[0].contains("unavailable or not a repository; sin datos"), "{}", prompts[0]);
+    assert!(!prompts[0].contains("fixture initial commit"));
+    assert!(!prompts[0].contains("DUMMY_OUTSIDE_CONTENT"));
+    assert!(!prompts[0].contains("outside forbidden commit"), "replaced root must not redirect background reads");
+    assert_eq!(std::fs::read(r.folder.join(".git/index")).unwrap(), source_index);
+    assert_eq!(std::fs::read(r.folder.join(".git/HEAD")).unwrap(), source_head);
+    assert_eq!(std::fs::read(outside.join(".git/index")).unwrap(), outside_index);
+    assert_eq!(std::fs::read(outside.join(".git/HEAD")).unwrap(), outside_head);
+    assert_eq!(r.memory.audit_list(100), audit);
+    assert!(!r.events.lock().unwrap().iter().any(|e| matches!(e, AetherEvent::Tool { .. })));
+    drop(junction_cleanup);
+    drop(outside_cleanup);
+}
+
+#[test]
+fn dropping_aether_joins_blocked_git_lane_after_release() {
+    struct Fixture(std::path::PathBuf);
+    impl Drop for Fixture { fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); } }
+    let folder = std::env::temp_dir().join(format!("aether-shutdown-git-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir(&folder).unwrap();
+    let fixture = Fixture(folder.clone());
+    std::fs::create_dir(folder.join(".git")).unwrap();
+    std::fs::write(folder.join(".git/AETHER_TEST_GATE"), "fixture").unwrap();
+    let gate = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+    let runner = Arc::new(GitGateRunner { entered: entered_tx, gate: gate.clone() });
+    let seq = Arc::new(Seq { replies: Mutex::new([r#"{"say":"Consultado."}"#.to_owned()].into()), prompts: Mutex::new(vec![]) });
+    let r = rig_events_runner(seq.clone(), seq, none(), runner, |store, _| {
+        let mut event = AgentEvent::new(Agent::Claude, "shutdown-session", crate::collector::now_ms(), Kind::Prompt);
+        event.project = Some(folder.to_string_lossy().into_owned());
+        store.push(event);
+    });
+    let release = GitGateRelease(gate);
+    assert!(entered_rx.recv_timeout(Duration::from_secs(10)).is_ok(), "Git lane did not reach gate");
+    assert_eq!(r.aether.say("estado").unwrap().reply, "Consultado.");
+    assert_eq!(r.prompts().len(), 1);
+    assert!(r.host.log.lock().unwrap().is_empty());
+    let aether = r.aether.clone();
+    // Drop only the unrelated Rig folder; the blocked Git fixture and Aether stay owned until release.
+    drop(r);
+    let (started_tx, started_rx) = std::sync::mpsc::channel();
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    let dropping = std::thread::spawn(move || { let _ = started_tx.send(()); drop(aether); let _ = done_tx.send(()); });
+    assert!(started_rx.recv_timeout(Duration::from_secs(5)).is_ok());
+    let finished_before_release = done_rx.recv_timeout(Duration::from_millis(200)).is_ok();
+    drop(release);
+    let finished_after_release = done_rx.recv_timeout(Duration::from_secs(10)).is_ok();
+    dropping.join().unwrap();
+    drop(fixture);
+    assert!(!finished_before_release, "owned lane was not joined");
+    assert!(finished_after_release, "shutdown did not finish after gate release");
+}
+
+#[test]
+fn first_request_rejects_ambiguous_known_project_names() {
+    struct Owned(std::path::PathBuf);
+    impl Drop for Owned { fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); } }
+    let first_base = std::env::temp_dir().join(format!("aether-name-a-{}", uuid::Uuid::new_v4()));
+    let second_base = std::env::temp_dir().join(format!("aether-name-b-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir(&first_base).unwrap();
+    std::fs::create_dir(&second_base).unwrap();
+    let _first = Owned(first_base.clone());
+    let _second = Owned(second_base.clone());
+    let first = first_base.join("same-project");
+    let second = second_base.join("same-project");
+    std::fs::create_dir(&first).unwrap();
+    std::fs::create_dir(&second).unwrap();
+    let seq = Arc::new(Seq { replies: Mutex::new([r#"{"say":"Consultado."}"#.to_owned()].into()), prompts: Mutex::new(vec![]) });
+    let r = rig_events_runner_in(seq.clone(), seq, none(), Arc::new(workspace::SystemRunner), first, |store, _| {
+        let mut event = AgentEvent::new(Agent::Claude, "other-project", crate::collector::now_ms(), Kind::Prompt);
+        event.project = Some(second.to_string_lossy().into_owned());
+        store.push(event);
+    });
+    let audit = r.memory.audit_list(100);
+    assert_eq!(r.aether.say("Estado de same-project").unwrap().reply, "Consultado.");
+    let prompts = r.prompts();
+    assert_eq!(prompts.len(), 1);
+    assert!(prompts[0].contains("Proyecto no identificado o ambiguo; sin datos Git seleccionados"));
+    assert_eq!(r.memory.audit_list(100), audit);
+    assert!(!r.events.lock().unwrap().iter().any(|e| matches!(e, AetherEvent::Tool { .. })));
+}
+
+#[test]
+fn first_request_selects_saved_root_without_agent_events() {
+    struct Owned(std::path::PathBuf);
+    impl Drop for Owned { fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); } }
+    let folder = std::env::temp_dir().join(format!("aether-idle-root-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir(&folder).unwrap();
+    let _owned = Owned(folder.clone());
+    let hash = ordinary_git_fixture(&folder.to_string_lossy());
+    let r = rig(&[r#"{"say":"Consultado."}"#], none());
+    r.memory.aether_add_root(&folder.to_string_lossy(), 1).unwrap();
+    assert!(r.aether.project_state.wait_for_facts(&folder.to_string_lossy(), Duration::from_secs(15)));
+    let audit = r.memory.audit_list(100);
+    let name = folder.file_name().unwrap().to_string_lossy();
+    assert_eq!(r.aether.say(&format!("Estado de {name}")).unwrap().reply, "Consultado.");
+    let prompts = r.prompts();
+    assert_eq!(prompts.len(), 1);
+    for expected in ["fixture-branch", hash.as_str(), "ordinary fixture commit"] { assert!(prompts[0].contains(expected), "missing {expected}: {}", prompts[0]); }
+    assert_eq!(r.memory.audit_list(100), audit);
+    assert!(r.host.log.lock().unwrap().is_empty());
+    assert!(!r.events.lock().unwrap().iter().any(|e| matches!(e, AetherEvent::Tool { .. })));
+}
+
+#[test]
+fn first_request_reports_unavailable_git_without_claiming_clean() {
+    let r = rig(&[r#"{"say":"Consultado."}"#], none());
+    assert!(r.aether.project_state.wait_for_observation(&r.folder.to_string_lossy(), Duration::from_secs(10)));
+    let name = r.folder.file_name().unwrap().to_string_lossy();
+    r.aether.say(&format!("Estado de {name}")).unwrap();
+    let prompts = r.prompts();
+    assert_eq!(prompts.len(), 1);
+    assert!(prompts[0].contains("unavailable or not a repository; sin datos"));
+    assert!(!prompts[0].contains("possible changes (status coverage"));
+    assert!(!r.events.lock().unwrap().iter().any(|e| matches!(e, AetherEvent::Tool { .. })));
+}
+
+#[test]
+fn background_git_config_pin_allows_concurrent_local_config_write() {
+    let gate = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+    let runner = Arc::new(GitGateRunner { entered: entered_tx, gate: gate.clone() });
+    let seq = Arc::new(Seq { replies: Mutex::new([r#"{"say":"Consultado."}"#.to_owned()].into()), prompts: Mutex::new(vec![]) });
+    let base = std::env::temp_dir().join(format!("aether-config-pin-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir(&base).unwrap();
+    // Keep the queried project name readable; opaque generated names may be redacted.
+    let folder = base.join("config-fixture");
+    std::fs::create_dir(&folder).unwrap();
+    let r = rig_events_runner_in(seq.clone(), seq, none(), runner, folder, |store, cwd| {
+        ordinary_git_fixture(cwd);
+        fixture_git(std::path::Path::new(cwd), &["config", "--local", "aether.fixture", "before"]);
+        let mut end = AgentEvent::new(Agent::Claude, "radar-1", crate::collector::now_ms() + 1, Kind::SessionEnd);
+        end.project = Some(cwd.into());
+        store.push(end);
+    });
+    let index = std::fs::read(r.folder.join(".git/index")).unwrap();
+    let head = std::fs::read(r.folder.join(".git/HEAD")).unwrap();
+    let audit = r.memory.audit_list(100);
+    let settings = r.memory.settings();
+    let previous_host = r.aether.snapshot.get().host_observed.map(|(_, observed)| observed);
+    // The guard is installed before arming, and releases even if fixture setup panics.
+    let release = GitGateRelease(gate);
+    std::fs::write(r.folder.join(".git/AETHER_TEST_CONFIG_GATE"), "fixture").unwrap();
+    let entered = entered_rx.recv_timeout(Duration::from_secs(20)).is_ok();
+    let mut write = None;
+    let mut get = None;
+    let mut refreshed = false;
+    let mut provider_result = None;
+    let mut turn = None;
+    if entered {
+        write = Some(fixture_command(&r.folder).args(["config", "--local", "aether.fixture", "after"]).output());
+        get = Some(fixture_command(&r.folder).args(["config", "--local", "--get", "aether.fixture"]).output());
+        r.aether.snapshot.refresh();
+        let aether = r.aether.clone();
+        let name = r.folder.file_name().unwrap().to_string_lossy().into_owned();
+        let (tx, rx) = std::sync::mpsc::channel();
+        turn = Some(std::thread::spawn(move || { let _ = tx.send(aether.say(&format!("Estado de {name}"))); }));
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while std::time::Instant::now() < deadline {
+            refreshed = r.aether.snapshot.get().host_observed.is_some_and(|(_, observed)| Some(observed) > previous_host);
+            if provider_result.is_none() { provider_result = rx.try_recv().ok(); }
+            if refreshed && provider_result.is_some() { break; }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+    // All expectations and any thread join happen after the blocked observer is released.
+    drop(release);
+    if let Some(turn) = turn { turn.join().unwrap(); }
+    assert!(entered, "background observer did not acquire the local config handle");
+    let write = write.unwrap().expect("synthetic Git config write");
+    let get = get.unwrap().expect("synthetic Git config get");
+    assert_eq!(write.status.code(), Some(0), "Git config write failed: {}", String::from_utf8_lossy(&write.stderr));
+    assert_eq!(write.stdout, b"");
+    assert_eq!(write.stderr, b"");
+    assert_eq!(get.status.code(), Some(0), "Git config get failed: {}", String::from_utf8_lossy(&get.stderr));
+    assert_eq!(get.stdout, b"after\n");
+    assert_eq!(get.stderr, b"");
+    assert!(refreshed, "host snapshot refresh was blocked by the Git observer");
+    let result = provider_result.expect("provider request was blocked by the Git observer");
+    assert_eq!(result.unwrap().reply, "Consultado.");
+    let prompts = r.prompts();
+    assert_eq!(prompts.len(), 1);
+    let expected_name = r.folder.file_name().unwrap().to_string_lossy();
+    let user_field = prompts[0].rfind("\nUser:").map(|at| prompts[0][at..].chars().take(240).collect::<String>());
+    assert!(prompts[0].contains(expected_name.as_ref()), "fixture={expected_name}; prompt_chars={}; user_field={user_field:?}", prompts[0].chars().count());
+    assert_eq!(std::fs::read(r.folder.join(".git/index")).unwrap(), index);
+    assert_eq!(std::fs::read(r.folder.join(".git/HEAD")).unwrap(), head);
+    assert_eq!(r.memory.audit_list(100), audit);
+    assert_eq!(r.memory.settings(), settings);
+    assert!(r.host.log.lock().unwrap().is_empty());
+    assert!(!r.events.lock().unwrap().iter().any(|e| matches!(e, AetherEvent::Tool { .. } | AetherEvent::Confirm { .. })));
+}
+
+#[test]
+fn first_request_does_not_wait_for_blocked_background_git() {
+    let gate = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+    let (tx, rx) = std::sync::mpsc::channel();
+    let runner = Arc::new(GitGateRunner { entered: tx, gate: gate.clone() });
+    let seq = Arc::new(Seq { replies: Mutex::new([r#"{"say":"Consultado."}"#.to_owned()].into()), prompts: Mutex::new(vec![]) });
+    let r = rig_events_runner(seq.clone(), seq, none(), runner, |_, cwd| {
+        std::fs::create_dir(std::path::Path::new(cwd).join(".git")).unwrap();
+        std::fs::write(std::path::Path::new(cwd).join(".git/AETHER_TEST_GATE"), "fixture").unwrap();
+    });
+    let release = GitGateRelease(gate);
+    assert!(rx.recv_timeout(Duration::from_secs(10)).is_ok(), "background Git did not start");
+    let name = r.folder.file_name().unwrap().to_string_lossy().into_owned();
+    let aether = r.aether.clone();
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    let turn = std::thread::spawn(move || { let _ = done_tx.send(aether.say(&format!("Estado de {name}"))); });
+    let result = done_rx.recv_timeout(Duration::from_secs(5));
+    let before = r.aether.snapshot.get().host_observed.unwrap().1;
+    r.aether.snapshot.refresh();
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while r.aether.snapshot.get().host_observed.is_some_and(|(_, time)| time <= before) && std::time::Instant::now() < deadline { std::thread::sleep(Duration::from_millis(5)); }
+    let host_progressed = r.aether.snapshot.get().host_observed.is_some_and(|(_, time)| time > before);
+    drop(release);
+    turn.join().unwrap();
+    assert!(result.unwrap().is_ok(), "provider waited for Git");
+    assert!(host_progressed, "host publication waited for Git");
+    let prompts = r.prompts();
+    assert_eq!(prompts.len(), 1);
+    assert!(prompts[0].contains("Warming; sin datos Git observados"));
+    assert!(prompts[0].contains("Host: fresh"));
+    assert!(!r.events.lock().unwrap().iter().any(|e| matches!(e, AetherEvent::Tool { .. })));
 }
 
 #[test]

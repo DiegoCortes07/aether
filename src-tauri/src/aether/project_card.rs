@@ -78,7 +78,7 @@ fn redacted(s: &str) -> String {
 }
 
 /// Redact first, then cut: a secret cut in half would no longer be recognised.
-fn bounded(s: &str, max: usize) -> String {
+pub(super) fn bounded(s: &str, max: usize) -> String {
     redacted(s).chars().map(|c| if c.is_control() { ' ' } else { c }).take(max).collect()
 }
 

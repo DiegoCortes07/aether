@@ -56,9 +56,9 @@ Base: `435d4bd`; branch: `feat/aether-instant-context`; publication is not autho
 
 ## Tasks
 
-- T1 [done] (S1, S2, S5) Remove blocking host/session discovery from the turn path with an owned bounded snapshot and freshness; route: worker (context backstop), independent verify (risk 4); commit: pending.
-- T2 [in_progress] (S1, S2, S3, S5) Include observed objectives, tool commands, file effects, subagent missions and blockers in the first provider request; route: worker after T1, independent verify (risk 2/3); commit: pending.
-- T3 [pending] (S2, S3, S5) Prewarm guarded Git facts for inactive projects and report freshness/unavailability without query-time Git; route: worker after T1/T2, independent verify (risk 2/4); commit: pending.
+- T1 [done] (S1, S2, S5) Remove blocking host/session discovery from the turn path with an owned bounded snapshot and freshness; route: worker (context backstop), independent verify (risk 4); commit: `6c223db6501a410416aa02c1869428d45cbf0305`.
+- T2 [done] (S1, S2, S3, S5) Include observed objectives, tool commands, file effects, subagent missions and blockers in the first provider request; route: worker after T1, independent verify (risk 2/3); commit: `5135875dabdb3ecdd7547d08ca48715652d0ddd2`.
+- T3 [in_progress] (S2, S3, S5) Prewarm guarded Git facts for inactive projects and report freshness/unavailability without query-time Git; route: worker after T1/T2, independent verify (risk 2/4); commit: pending. Bounded continuation: parent owns coverage correction and installed-toolchain setup, one correction each; same verifier rechecks.
 - T4 [pending] (S1, S4, S5) Apply natural senior response guidance and prevent redundant discovery for snapshot-covered status questions without changing action semantics; route: worker after T1-T3, independent verify (risk 3); commit: pending.
 - T5 [pending] (S1-S5) Run complete Rust/frontend acceptance, verify first-turn behavior and latency evidence independently, update docs and close tracking; route: parent + independent verify; commit: pending.
 
@@ -199,3 +199,279 @@ Necesito resolver de raíz la lentitud, la falta de profundidad informativa y el
 - Windows-launch continuation used 2/2 authorized corrections: native script path, then native backslash `ComSpec`. Official MSVC linker validated; no guards changed, no installs/network. Source correction allowance remains one.
 - Receipt/log: `.tmp/aether-instant-context/T1/verify/independent-01a1dfe0-L11-round2-{receipt.json,slow-host.log}`. Verifier found no concrete T1 defect and confirmed source/fixture preservation; only tracker bookkeeping differed from prepared input.
 - T1 is complete for its bounded portion of S1/S2/S5, not the entire feature. Record its commit immediately after creation. T2 now starts; T3-T5 remain pending.
+
+
+### L13 — T2 implementation and remaining boundary evidence
+
+- Worker added first-request selected-family/unique-project evidence from live events and background-cached digest history; no collector or public model contract changes.
+- Selected-session public scenario observed RED (`.tmp/aether-instant-context/T2/red.log`), then three public first-request scenarios passed. Focused suite: exit 0, 401 passed / 1 ignored / 2622 filtered (`T2/green-final.log`).
+- T2 remains incomplete: finish recording-provider/action-state assertions and missing/permission/end/stale-history boundary coverage. Supplementary project/boundary tests currently have GREEN-only evidence; do not invent RED.
+- Digest cache is bounded to 100 globally recent rows and 12 projected relevant rows; cold/unavailable/omitted evidence must remain explicit. Captured events may lack objective/mission/file effects, and tool starts do not prove completed file operations.
+- No T2 correction rounds consumed or exhausted limit reported. Continue the same bounded T2 to its required evidence, then independent risk-2/3 verification; T3-T5 remain pending.
+
+
+### L14 — T2 completed by writer; independent verification pending
+
+- First-request evidence now isolates providers/sources, handles parent-carried subagent end markers, and explicitly discloses capped/incomplete historical coverage.
+- Continuation REDs exposed source mixing, missing cache-bound disclosure and actor permission state surviving a later end marker; fixed before GREEN. Existing supplemental passing cases remain GREEN-only.
+- Nine public first-request tests passed; final focused suite exit 0, 407 passed / 1 ignored / 2622 filtered. Logs: `.tmp/aether-instant-context/T2/continuation-green-budget-correction.log` and `continuation-green-final-suite.log`.
+- Worker reports two production correction rounds plus one test-only footer-expectation correction; no reset or unclaimed extra allowance. Action-budget/confirmation/root preservation checks passed. T2 remains in progress pending independent risk-2/3 verification.
+
+
+### L15 — T2 independent preparation timed out
+
+- Same verifier inspected T2 and found no confirmed code defect. Supported temp/ComSpec/MSVC configuration was retained; no Windows-launch experiment or T1 budget reset.
+- Fresh mandatory preparation succeeded: 654 files, 17,617,947 bytes, candidate `C:/Users/diego/AppData/Local/Temp/aether-instant-context-t1-verify-01a1dfe0/t2-bH92Pe/work`, baseline `6c223db6501a410416aa02c1869428d45cbf0305`.
+- Isolated Cargo dependency-cache copy timed out after its configured 300 seconds (exit 124, empty cache log). Cargo/MSVC adapter never ran; ZERO independent tests executed. No automatic retry/migration.
+- Logs/receipt: `.tmp/aether-instant-context/T2/verify/independent-6c223db-{metadata.log,preparation.log,cache.log,receipt.json}`. All 654 source/prepared inputs matched afterward; original HEAD/index/status/candidate hashes and eleven preexisting fixture entries unchanged.
+- T2 writer evidence remains 407 passed / 1 ignored with nine public first-request scenarios, but T2 is not independently cleared or committed. T1 remains completed/committed; T3-T5 remain pending.
+- Recoverable blocker is dependency preparation, not a reproduced code failure. New human-controlled bounded continuation may authorize the same verifier to use a supported isolated cache arrangement (prefer existing task-owned prepared cache if native isolation allows), with at most two preparation corrections, then run the one pending nine-scenario command and resume T3-T5. Do not retry the unchanged large copy blindly, weaken checks, or invent a native clearance. No new correction allowance is active until authorized.
+
+
+### L16 — Human-directed continuation of T2 and remaining scope
+
+- User request verbatim: `sigue, no pares.`
+- Accepted the immediately preceding bounded proposal: same verifier resolves T2 isolated dependency preparation with at most TWO preparation corrections, executes the nine pending public scenarios, then continues T3-T5 automatically. The earlier timeout remains evidence; do not retry an unchanged massive copy blindly, reset any previous cycle, weaken guards, or claim unobserved results.
+- Parent reconciled memory/task file (only trailing whitespace differed) and confirmed all children completed before resuming. T1 remains committed at `6c223db`; T2 production bytes are unchanged since its inspection.
+- Parent session standing permission changed, but children receive no general permission or delivery grant. Private material remains forbidden: no reading/copying/transmitting `.env`, `.ssh`, credential files, keychains, key/certificate files or `secrets/`. No publication or unrelated work is part of this feature continuation.
+
+
+### L17 — Narrow public-artifact preparation plan
+
+- L16 preparation correction 1 was denied by the safety guard before execution because its generic rejection predicate named a prohibited path. No private file was requested/accessed; zero tests or new cache writes occurred. The denied program is abandoned, not retried/encoded or delegated elsewhere.
+- Parent inspected only existing verification receipts and directory metadata. Successful T1 task-owned Cargo cache exists at `.../p-6GGNK9/cargo-home` (generated cache metadata, config and registry), alongside separate prepared T2 source `.../t2-bH92Pe/work`.
+- Remaining correction may use a strictly positive, concrete task-artifact plan: validated prepared source, already-task-owned isolated public Cargo cache, new T2 temp/target outputs, exact approved MSVC runner and project verification logs. No generic tree scanner, user-profile copy, secret-path predicate, cleanup, native guard change or scope expansion. Reuse is conditional on the unchanged native isolation contract; any new denial remains a stop.
+- T2 is still in progress/unverified; preparation budget has 1 of 2 submitted (denied before execution). No extra allowance or source change.
+
+
+### L18 — T2 independently verified; T3 begins
+
+- Independent command `cargo test --lib aether::tests::first_request_` passed: exit 0, 9 passed / 0 failed / 3021 filtered, 0.08s test time (230.499s including compilation). Writer focused suite remains 407 passed / 1 ignored.
+- Supported positive-artifact preparation reused the complete task-owned isolated T1 Cargo cache via CARGO_HOME and generated build cache with one executor. No dependency copy, links, user-profile access, installs/network or private material. Native guards and MSVC validation retained.
+- L16 preparation cycle closed successfully at 2/2 submitted: first denied before execution, second passed. No previous/source budget reset. Receipt/log: `.tmp/aether-instant-context/T2/verify/independent-6c223db-L17-correction2-{receipt.json,first-request.log}`.
+- Verifier found no confirmed T2 defect; declared source inputs and eleven original fixture entries preserved. T2 covers its agent-evidence portion of S1/S2/S3/S5; T3 Git and T4 tone/full T5 acceptance remain pending. Record T2 commit after creation.
+
+
+### L19 — T3 RED and cohesive review-size decision
+
+- Public idle/ended-agent Git fixture scenario reproduced missing first-turn `fixture-branch`: exit101,0passed/1failed/3030filtered, `.tmp/aether-instant-context/T3/red-launch-correction.log`. Initial launcher returned0 without running Cargo; corrected launch produced the actual RED, not a false GREEN.
+- Worker forecasts500-650 authored lines for the separately owned guarded Git lane, complete lifecycle/boundary/public tests and docs. Production implementation not started; production corrections0, launcher correction1.
+- Parent chooses one isolated cohesive T3 work-unit commit at that disclosed size under current standing implementation authority. Do not split concurrency/security tests and docs away from their behavior, omit checks, compress code or widen feature scope to satisfy a nominal line budget. No repository-specific hard limit or publishing exception is invented. Report actual size and any growth beyond the forecast.
+- T3 remains in progress; complete exact-commit and deterministic prewarm assertions alongside implementation, then focused GREEN and independent verification. T4/T5 remain pending.
+
+
+### L20 — T3 experimental results withdrawn for filter safety
+
+- Experimental separate Git lane passed11 first-request tests and409 aether tests (1ignored), but the worker then disconnected it after recognizing that repository-configured clean/process filters can execute during status. These GREEN results do NOT apply to the final disconnected candidate.
+- Retained unwired project_state draft, unused marked-unsafe Git-facts helper, guarded resolver exposure and two pending public regressions; approximately257added lines. No T3 behavior delivered, docs incomplete, final candidate not rerun and expected RED.
+- Worker reports2 production/test corrections and1 earlier launcher correction, without an explicit exhausted-limit declaration. Resolve the exact active budget before further writer changes; no reset/inferred allowance.
+- Investigate an existing filter-free repository reader or a safe isolated Git metadata context, with no untrusted-config race. Do not enable the draft or rely on hook/fsmonitor pins alone. Root/freshness/revocation/drift/refresh/shutdown coverage remains required.
+
+
+### L21 — Safe Git strategy and correction-limit clarification
+
+- Read-only explorer found `verify/git.rs` filter preflight, but it is not race-safe because status runs afterward in the original repository configuration. It is not suitable as-is for autonomous background reads.
+- Official Git docs (Context7 `/git/htmldocs`, git-config/git/gitrepository-layout/gitattributes) confirm that a separate GIT_DIR/config/index can inspect a specified worktree and read existing objects, while GIT_COMMON_DIR would reintroduce original config/hooks and must not point at the source. Command-scoped allowlisted scalar config and disabled global/system config avoid executable filter configuration. Preserve ordinary normalization or report unsupported/custom normalization honestly.
+- Parent chooses a bounded task-owned isolated Git metadata/config context (not a preflight-then-original-status check), preserving root guards and original index/worktree. No original config/hooks/credential files are copied, no links, no index writes to the source. Validate metadata shape and fail closed for unsupported layouts rather than guessing. Prove no filter execution with synthetic marker fixtures before wiring the lane.
+- Worker clarified its actual ceiling is PER failing check: one correction, a second only if that same check still fails after a real fix. Its two earlier corrections fixed different checks on their first attempt; T3 ceiling is not exhausted. No budget was added/reset.
+- Parent process metadata check found no matching Cargo/Rust test process active; all child tasks completed. Continue original T3 within existing limits and the disclosed500-650-line cohesive forecast.
+
+
+### L22 — Preserve the existing logical Git boundary; do not invent object-store sandboxing
+
+- Added synthetic filter-marker/source-index/HEAD assertions; RED remains0passed/1failed, exit101, missing fixture-branch. Because the lane is disconnected, marker absence is NOT adapter safety proof. `.tmp/aether-instant-context/T3/filter-fixture-red.log`; no correction consumed in this continuation.
+- Exact disposable scratch `C:/Users/diego/Aether/.tmp/aether-instant-context/T3/runtime-temp/aether-git-scratch-76a73ef5-4833-45bf-b439-826657905351` was parent-authorized, exclusively created, empty after the check and removed. Re-creation only while absent remains authorized; no parent/sibling cleanup.
+- Parent spot-checked existing project_card.rs: its fixed Git commands operate on a guarded logical repository; no per-object filesystem sandbox is promised or implemented. Git object dependencies (including ordinary alternates) are existing Git metadata semantics, not newly selectable project roots. Preserving this boundary does not authorize arbitrary file reads, output of object contents, metadata enumeration outside the selected repository, network fetches or executable filters.
+- Clarification to L21: isolate executable configuration/index and retain the established logical Git metadata boundary. Do not block this task on inventing a hermetic object database, copy complete object/history stores, introduce dependencies or weaken root guards. The source object directory can back the isolated process under the same fixed-command Git metadata semantics as existing cards. Explicitly disable lazy fetching and inherited redirects; report actual unsupported layouts/normalization rather than claiming a filesystem sandbox. Independently verify this precise boundary and no-filter/no-source-mutation evidence.
+
+
+### L23 — Adapter passes direct check; refresh marker requires attribution
+
+- Isolated adapter added under project_state/adapter.rs. Direct safety check passed1/1 after a compile correction; connected idle-project passed1/1 and first_request_ passed12/12. These are experimental checks, not final-candidate acceptance.
+- Connected refresh test found FILTER_EXECUTED twice (`refresh-attempt.log`, `refresh-correction-1.log`). One attempted fixture-command override did not resolve it; the creator is not established. Worker disconnected the lane. Final full aether suite not run; draft roughly428added lines, docs/boundary/lifecycle evidence incomplete.
+- Preserve the marker failure. Diagnose exact producer with existing source/logs and, if needed, a separate bounded synthetic fixture-only reproduction. Do not delete/reset the marker, remove persistent hostile config or rerun the failed check unchanged. Only a real identified fix can use its existing second-correction allowance; no new budget/reset.
+- Temporary Git metadata uses the same exact disposable scratch from L22, recreated only if absent and removed only when exclusively owned/unused. All children completed; no task process reported active.
+
+
+### L24 — Negative attribution evidence and retained scratch
+
+- Fixture-only diagnostic and lane-off active public-turn diagnostic did not create the marker. Two direct sequential isolated observations also remained marker-free. Source trace places legacy project-card dispatch behind explicit tools; no Runner call occurred during the lane-off public turn. The proposed active-context cause is NOT established.
+- These diagnostics do not reproduce the concurrent owned refresh lane. Attribute the actual connected synthetic scenario before the remaining real correction; a test-only connected diagnostic is allowed while production wiring stays disabled. Do not confuse diagnostic repetition with acceptance GREEN or a correction attempt.
+- Instrument only the synthetic filter payload to record bounded process ancestry (names/PIDs, no environment or command-line contents) if needed to identify the writer, including possible external observers. Do not stop the running Aether instance or alter user tooling.
+- Child cleanup was denied: `Gentle AI child safety blocked a recognized destructive command. Return an explicit safer plan to the parent; children cannot authorize data loss.` Attempted `rm -r -- .tmp/aether-instant-context/T3/runtime-temp/aether-git-scratch-76a73ef5-4833-45bf-b439-826657905351`; no retry/bypass. That scratch is retained untouched. Fresh owned scratch `.../aether-git-scratch-c69e516c-6a72-42e8-98c0-c3c79249d605` also remains; leave both outer directories in place, preserve logs. Optional cleanup is not a prerequisite to implementation.
+- Draft roughly470added lines; T3 still incomplete, second refresh correction unspent, final focused/full suites not run. T4/T5 unchanged pending.
+
+
+### L25 — External marker creator attributed; final suite still fails
+
+- `lane-diagnostic.log` observed `powershell.exe <- sh.exe <- git.exe <- git.exe <- node.exe`. The marker creator was an external node-launched Git process; this does not identify a particular app. The same real owned-lane diagnostic in authorized task temp stayed marker-free. No running user app/tool was closed or reconfigured.
+- Synthetic fixture isolation preserved persistent hostile config and marker/source-preservation assertions. Original refresh check passed its SECOND correction:1passed, exit0, `refresh-correction-2.log`. This resolves that check without resetting any allowance. Focused first_request_ passed13/13 (`focused-post-attribution.log`); direct adapter safety1/1. Supplemental boundary checks are GREEN-only.
+- Lane now connected, but full `cargo test --lib aether::` failed:414passed/1failed/1ignored (`post-attribution-suite.log`). Failed existing test: workspace::tests::local_bare_push_of_pinned_oid_sets_real_branch_upstream; remote unable-to-write-file error not yet diagnosed. No retry.
+- Worker reported an indirect-command routing incident: existing fixture test invokes add/commit/local bare push, prohibited for that worker. No external push observed. Parent will inspect exact fixture isolation and failure before deciding its own authorized test execution; worker prohibitions remain unchanged and no publishing is authorized.
+- Public stale/root-drift/owned-shutdown coverage and ordinary normalization fidelity remain incomplete. Approx586added lines; final independent verification and full acceptance are pending. Both retained scratch roots preserved; no cleanup bypass.
+
+
+### L26 — Parent-owned localized suite recovery is running
+
+- Parent inspected workspace/tests.rs:70-105. All real add/commit/push mutations target freshly-created base/work and base/remote.git under task TMP, with dummy identity and disabled global/system config; the HTTPS stub is validation metadata, not the real push destination. No real-source or external publishing operation is authorized. Source branch/HEAD remain feat/aether-instant-context at5135875.
+- Exclusively created short task TMP `.tmp/aether-instant-context/T3/p-9f3c`, preserving both older scratch roots. Launcher `parent-local-push-short-9f3c.cmd` uses installed MSVC, approved separate Cargo target and offline mode. Shortening TMP is a controlled environment correction; the truncated original error does not yet prove its cause.
+- Parent background job `job-7` runs only `aether::workspace::tests::local_bare_push_of_pinned_oid_sets_real_branch_upstream --exact --nocapture`. Log `parent-local-push-short-9f3c.log`; result pending. No worker/source writes overlap compilation. Resume remaining T3 normalization/boundary/lifecycle work automatically after completion, then final suites/independent verification. T4/T5 remain pending.
+
+
+### L27 — Parent localized fixture check recovered
+
+- Job-7 completed exit0 in32s. `parent-local-push-short-9f3c.log` confirms1passed/0failed/3037filtered; test1.03s, compile28.74s. This is observed success under short task TMP, not proof of the truncated original OS error's cause. No source/global Git config or test assertions were changed.
+- Nonfatal startup warning: vswhere.exe not recognized. Cargo still compiled and executed the intended test;8existing compiler warnings remain. No automatic cargo fix or unrelated environment repair was performed.
+- Broader suites now belong to the parent because the worker cannot execute their indirect add/commit/local-push fixtures. This is routing, not relaxation of the worker prohibition or permission to publish. Resume T3 ordinary-status fidelity, stale/drift/shutdown checks and docs; run final full aether and complete feature suites only on stable final source.
+
+
+### L28 — Parent-run fidelity/boundary RED preparation
+
+- Same writer prepared tests-only coverage for ordinary CRLF normalization, packed-only refs, custom-filter uncertainty, stale observations, root replacement, shutdown, ambiguous names and saved roots without agents. Test-only clock/synchronization seams added; no production fix yet and no test run claimed.
+- Parent reviewed fixture helpers and drift/shutdown setup: all Git mutations and the junction are within fresh UUID fixtures under approved task TMP, with dummy identity and pinned configuration; no external remote. Parent owns their execution. Worker must not execute any Git-bearing tests or broad suite; its prohibition is unchanged.
+- Current draft roughly945added lines including temporary attribution helpers. Do not trim safety tests or code-golf; eventual observer and owned-lane commits must each retain their tests/docs, in reviewable roughly400-line units where cohesive. Source remains within AETHER scope; no new dependency/backend rewrite/publication.
+- Prepared `parent-fidelity-red-1.cmd` for first_request_ on existing short owned p-9f3c, separate Cargo target and offline mode. Expected REDs are hypotheses until observed; lifecycle boundaries may be GREEN-only. Run before production corrections, preserve raw results and actual per-check limits. Final acceptance remains pending.
+
+
+### L29 — Four genuine fidelity/boundary REDs observed
+
+- Parent job-8 exited101 after63s; `parent-fidelity-red-1.log` reports20tests,16passed/4failed/3026filtered, test5.22s (compile55.21s). No production correction preceded this run.
+- `first_request_reports_ordinary_autocrlf_status_without_false_changes`: false ` M same.txt` for equivalent CRLF; current adapter ignores supported source normalization.
+- `first_request_reads_packed_branch_tip_without_loose_ref`: missing fixture-branch; current reader fails when branch tip is packed-only.
+- `first_request_does_not_claim_custom_filter_changes_as_precise`: unsupported filtered ` M notes.md` still appears, alongside valid unfiltered verified.txt/untracked new.txt.
+- `first_request_with_replaced_root_withholds_old_git_facts`: public prompt exposed synthetic `outside forbidden commit` and outside-marker.txt after a junction replacement at the guard-to-read barrier. This is a real draft root-drift failure, not the previously resolved external filter-marker issue. All targets were synthetic owned temp fixtures.
+- Stale labeling, revocation, ambiguity, saved root/no-agent and earlier first-request cases passed; those added boundary cases are GREEN-only. Shutdown/direct adapter checks still await parent execution. Implement these four observed rules without weakening tests, then parent runs GREEN and broader acceptance on stable source. Original refresh correction history remains closed/passed; no budget reset.
+
+
+### L30 — Four-rule source draft awaits GREEN; platform/fidelity limitations remain open
+
+- Same writer changed adapter normalization scalars, packed refs and NUL-delimited filtered paths; added Windows root pins/use-publication validation and bounded root history. Removed only completed temporary attribution diagnostics. No execution claimed; optional compilation was skipped because the worker had no established safe isolated Cargo home.
+- Source now roughly1033added lines. Four-rule Windows behavior must be checked before any completion claim. `parent-fidelity-green-1.cmd` retains the same short parent TMP, target and first_request_ command used for RED.
+- Writer explicitly reports non-Windows observation now fails closed and ungated tests would fail there. This is an open source/acceptance limitation, NOT an accepted platform-scope reduction; investigate existing portable guard contracts before adding an unrelated OS sandbox or skipping tests.
+- Global/system configuration and external attributes are not inspected in this draft. Generic incompleteness wording does not by itself prove precise effective status; review supported normalization/uncertainty semantics rather than claiming S3 complete from local fixture success alone.
+- Parent remains test executor; original correction histories and denied-cleanup dispositions stand. Full aether, shutdown/direct safety, independent verification, T4 and T5 remain pending.
+
+
+### L31 — First post-fix run:19/20; portable contract and configuration precision
+
+- Parent job-9 exited101 after64s. `parent-fidelity-green-1.log`:19passed/1failed/3024filtered; compile54.79s, test6.02s. Compilation succeeded. Packed refs, filtered-path uncertainty and Windows replaced-root cases now pass; ordinary CRLF still fails at tests.rs:351 with ` M same.txt` and `local status limited: false`. This is NOT aggregate GREEN.
+- One scoped explorer mapped existing portable canonical/allowed-root/use-time validation (`workspace.rs:126-163`, `projects.rs:83-119`) versus Windows-only handle pins; existing non-Windows creation pins are no-ops, not a demonstrated kernel lock. Parent disposition: preserve the actual portable guard contract with pre-use/publication revalidation; keep Windows pinning as stronger platform support, never call a portable no-op a lock. A newly invented all-OS hermetic filesystem guarantee must not disable the feature or justify skipping tests.
+- Existing file_diff metadata-only attribute checking is relevant, but does not prove complete configuration/attribute coverage. Remaining ordinary normalization requires diagnosis against a synthetic Git oracle, not a weaker assertion or merely different uncertainty wording.
+- No actual user profile/config/credential inspection or copying is authorized for development/testing. Any additional effective-setting coverage must use isolated public synthetic Git configuration and fixed metadata outputs; source filters remain unexecuted and source worktree/index/HEAD unchanged. Current local-only flags are not evidence of complete effective semantics.
+- Begin first correction for the still-failing CRLF check; earlier successful checks remain closed. Portable/source-fidelity review issues are still open. Parent execution, existing bounds and preserved scratch remain unchanged; no commit/delivery yet.
+
+
+### L32 — Writer interruption; preserve partial source before continuation
+
+- Initial continuation admission rejected only malformed Allowed-edit-surfaces annotations; corrected that section without shortening the task. No child/source action occurred on that rejection.
+- Admitted task `mwijjgqy-17-vfjl` timed out/stalled4minutes after edit (7turns/13tool calls). Status/result both confirm terminal timed_out; no active child/job. This is a worker execution interruption, not a new test result or an exhausted correction-check outcome.
+- Parent inspected actual adapter/lane/fidelity-test state and recorded `partial-worker-17.sha256`. Portable fallback and explicit portable-contract comment, submodule-ignore status/coverage wording, and owned child-tree termination are present. No new synthetic configuration seam appears in the inspected modules; CRLF correction/oracle completion is not established. Do not replay the last edit or claim fresh compilation/GREEN.
+- Current tracked source/docs adds~572lines plus468untracked module lines (tracker excluded), approximately1040added lines. Preexisting src-tauri/.tmp and retained task scratch remain untouched. Last executed public result remains historical job-9 19pass/1fail; current partial edits are untested.
+- Continue only unfinished source work within the existing first CRLF correction and authorized scope after reconciling real state. No new verification/retry budget, no executor bypass, no publishing or cleanup authorization is inferred from this interruption.
+
+
+### L33 — Recover interrupted source step; original-Git oracles ready
+
+- Continuation `mwikosa7-18-ndue` reconciled partial edits and finished its source-only preparation. It did not replay the stalled write or run tests. CRLF cause remains unproven; no speculative production normalization fix was claimed. Existing first correction remains in progress, not reset.
+- Added original-Git oracle/assertions to local fixture, and `first_request_uses_isolated_global_autocrlf_without_false_change` using an exclusively created public synthetic Git config and per-instance generation barrier. The production local-only reader intentionally ignores the synthetic source at this RED stage. No global process env mutation; test subprocesses clear env, omit HOME/USERPROFILE, disable system config, and use only the explicit owned config.
+- Parent inspected helper/test ownership and inputs before execution. Prepared `parent-oracles-1.cmd` to run the two exact checks sequentially, recording separate exit codes/logs. If the first command does not actually run its one exact test (e.g. compilation fails), the second is skipped rather than blindly recompiling. Logs: `parent-oracle-local-1.log`, `parent-oracle-global-1.log`.
+- Approx1157added source/doc lines. No new GREEN/compile result on this source yet. Global case is expected RED only after its original-Git oracle proves the fixture. Full suite, direct safety/shutdown, independent verification, T4/T5 and commit slices remain pending.
+
+
+### L34 — Both original-Git oracles reject the current CRLF premise
+
+- Parent job-10 exited101 after49s; both exact commands ran. Local:0passed/1failed/3044filtered, test0.31s/compile44.77s, exit101. Global:0passed/1failed/3044filtered, test0.28s/compile1.02s, exit101. Eight existing warnings and nonfatal vswhere warning remain.
+- Local oracle prints `M changed.txt\n M same.txt\n?? notes.md\n?? untracked.txt`, local autocrlf=true, and text/eol/filter attributes unspecified. Both cases fail their original-Git cleanliness assertion BEFORE evaluating AETHER's first request.
+- Withdraw the earlier assertion that this CRLF setup proved an adapter divergence: original Git agrees with M same.txt. Earlier CRLF failure is not valid evidence for a false-change production bug, nor is the new global case an application RED yet. Packed-ref/filter/root-swap evidence is unaffected.
+- Diagnose pinned effective settings and fixture/index-stat semantics in owned synthetic state, then construct a fixture whose original-Git result establishes the intended rule. No speculative production CRLF fix or weaker acceptance assertion. Existing correction history is preserved; no new allowance is created by reclassifying the evidence.
+
+
+### L35 — Controlled Git comparison establishes a valid CRLF fixture
+
+- Read-only explorer confirmed pin_git_env does not override autocrlf. Parent ran `normalization-oracle-comparison.cjs` in exclusively owned `p-9f3c/normalization-oracle-rJXTiG`, retaining it. No source-repository mutation/profile reads; exact operations/stdout/stderr/exits in `normalization-oracle-comparison.log`. Script exit0, Git2.52.0.windows.1.
+
+### Recovery record — Missing L35 remainder and L36–L45
+
+The prior task file was overwritten from a size-limited read result. Its first L35 bullet survives above; the original remaining wording of L35 and L36–L45 is unavailable here. The following is explicitly reconstructed technical evidence from retained logs, the compaction handoff and observations732–735, not a verbatim restoration or a new correction allowance. Specs and the original user request remain intact.
+
+- CRLF oracle: Git2.52.0.windows.1 reports a size-changing LF-index(11bytes) to CRLF-worktree(13bytes) rewrite dirty even though normalized diff is empty. Starting with committed CRLF(13bytes), rewriting identical CRLF and setting mtime to2000-01-01 gives a valid clean oracle. Job11 local case1passed/3044filtered (supplemental GREEN, not retroactive RED); global oracle passed then AETHER falsely reported ` M same.txt`,0passed/1failed/3044filtered,exit101. Logs: parent-oracle-local-2.log,parent-oracle-global-2.log,normalization-oracle-comparison.log.
+- Effective typed system/global/local normalization and local-over-global precedence were added without process-global environment changes or real-profile reads. Job12: first_request_22passed/3026filtered; safety1passed; shutdown1passed; aether425passed/0failed/1ignored/2622filtered; all seven effective-candidate-1 hashes matched. Genuine global correction closed GREEN; local/precedence cases were GREEN-only. Logs: effective-*-1.log.
+- System discovery: with GIT_CONFIG_NOSYSTEM=1 and GIT_ATTR_NOSYSTEM=1, git var system-path queries returned exit1/empty, not evidence of absence. Explicit `git config --system --no-includes` reads an explicitly owned system source even under NOSYSTEM. GIT_ATTR_SYSTEM input was not a working attribute override in observed Git; only the installed path was queried, not its body. Shared runtime discovery uses per-instance synthetic origins for tests. Job13 original-Git oracle passed but first request missed ` M changed.txt`:0passed/1failed/3048filtered,exit101. System correction1 used fixed explicit scope queries and honest attribute origins. Job14: system1passed, first_request_23passed/3026filtered,safety1passed,shutdown1passed,aether426passed/0failed/1ignored/2622filtered; production cargo check exit0. All system-candidate-1 hashes matched. System cycle closed GREEN for that earlier candidate. Logs: metadata-capabilities-1.log,system-discovery-red-1.log,system-*-1.log.
+- Windows config sharing: read-only pin share_mode1 denied ordinary Git atomic config replacement. Standalone owned probe (diagnostic, not application RED) showed write0 before pin, write4/permission denied during pin with public value still before, write0/value after on release. Actual observer test pauses after opening the config. Parent ensured gate release and provider-thread join precede assertions. Job16 actual integration RED:0passed/1failed/3049filtered,exit101,write4 instead of0. Logs: config-share-probe-1.log,config-integration-red-1.log.
+- Production correction1 binds constrained stdin queries to the validated original local/global file object, permits replacement sharing, serializes/rewinds duplicated handles and validates type/bounds/identity/revision. Windows native handle identity check added; root/directory guards retained. Raw config bodies are not copied. Explicit system queries are separate bounded queries, not a bound system revision snapshot. Writer mwipx9wh-1h-zhb7 submitted without compiling/testing; job17 followed. Other historical budgets remain as documented above/in retained handoff: refresh correction2 closed GREEN, interrupted writer reconciled without replay, invalid initial CRLF application-RED interpretation withdrawn, no cleanup denial bypass.
+
+### L46 — Config write succeeds; later prompt assertion remains unresolved
+
+- Job-17 exit101/41s; all7 candidate fingerprints match. Concurrent integration compiles37.85s/runs.38s:0passed/1failed/3049filtered. It now passes write exit0/empty stdout+stderr, public get=after, host refresh, responsive provider/reply and one prompt. Failure moved to tests.rs:1010: captured full prompt lacks fixture basename. Index/HEAD/settings/audit assertions after that point were not reached; other command stages stopped/unrun. No full GREEN.
+- Read-only attribution `mwiqi493-1i-7hyx` then `mwiqptm6-1j-8s7n` confirms Seq captures the whole provider prompt, build_prompt includes cleaned User text, and cold Git context itself need not show a name. Source alone does not prove why this particular full prompt lacks it; no redaction match or production omission established. Parent will not weaken assertion/spec based on speculation.
+- Added diagnostic message ONLY, retaining the exact failing assertion: fixture basename, prompt length, bounded240-character User field. All inputs are the owned synthetic fixture; no whole profile/prompt dump. Prepared one exact diagnostic run to attribute failure, not a correction/extra allowance. Production sharing correction1 and its original failure history stay intact; second correction not yet applied. An unnecessary missing-file read in the earlier result batch changed no state and did not affect the preserved check results.
+
+### L47 — Prompt diagnostic identifies redaction; fixture correction2 preserves assertions
+
+- Job-18 diagnostic exit101/38s,compile34.77s/test.43s:0passed/1failed/3049filtered. Bounded User field is exactly `User: Estado de [redacted]`; raw fixture name `aether-config-pin-209ef0c6-bf5e-4248-8100-f64e181c7c33`,prompt19324chars. Thus query text is present and sanitized; cold-state absence was not sufficient explanation. No production prompt-construction omission established. Specific redaction heuristic not inferred from this evidence.
+- Parent applied correction2 for this same failing test: retain exclusive UUID temp parent but use readable child project basename `config-fixture`. Original raw-name assertion, all write/get/provider/host/index/HEAD/settings/audit assertions and diagnostic remain. No change to production redaction, binding, config semantics or guards. Outer owned fixture parent retained; no cleanup retry.
+- Prepared fresh bound-checks-2 logs/fingerprint: exact concurrent case then all prior system/first-request/safety/shutdown/aether/production compilation checks. This consumes the second correction for the concurrent check; no new allowance or source replay. Still no full GREEN/independent verification until results.
+
+### L48 — Bound configuration concurrency correction verified
+
+- Job-19 exit0/74s. All7 source/doc fingerprints match bound-candidate-2.sha256. Concurrent exact1passed/3049filtered (.38s;28.65s compile); system1passed/3049filtered (3.69s); first_request_23passed/3027filtered (6.42s); direct filter safety1passed (.77s); owned shutdown1passed (.23s); aether::427passed/0failed/1ignored/2622filtered (12.78s); non-test cargo check --lib exit0/12.01s. All7 commands completed.9 test/7 production warnings; same optional live Engram test ignored.
+- Original observer Git write denial is fixed and the whole integration test now reaches/passes raw identity, index/HEAD preservation, settings/audit, host refresh and first-provider/no-tool/no-confirm assertions. Production correction1 plus fixture correction2 cycle closes GREEN; no redaction weakening, raw config copying or cleanup bypass.
+- Proceed to one independent high-risk T3 verification (security/config isolation and concurrency/handle lifecycle), preserving parent ownership of Git-mutating examples and all native scratch/preparation requirements. Functional evidence is the exact fingerprinted source and logs above; no T3 completion/commit/publication yet. Full feature cargo --lib/npm and T4 still pending.
+
+### L49 — Independent T3 verification preparation
+
+- RDD remains off; no native assessment/lifecycle started. Risk:item2 (untrusted configuration/root isolation) and item4 (owned background lane, handles/concurrent writes) require one independent verifier after parent self-checks. No child/job active.
+- Reuse proven public Cargo cache `C:/Users/diego/AppData/Local/Temp/aether-instant-context-t1-verify-01a1dfe0/p-6GGNK9/cargo-home` and build cache `C:/Users/diego/Aether/.tmp/main-integration-check-435d4bd/src-tauri/target`; prior T2 independent log confirms this exact target. No whole-cache copying or original target access.
+- Parent created new-only external `t3-msvc-quick-check-5135875.cmd`, retaining established MSVC/linker validation and selecting only exact non-Git-mutating first_provider_request_does_not_wait_for_host_discovery (--locked --offline). Existing wrappers/scratch/caches preserved. Independent mandatory preparation must create a fresh empty candidate under effective temp outside source; standard TMP/TEMP/TMPDIR and native ComSpec/batch path routing retain the previously successful Windows recipe.
+- Git init/add/commit/push fixtures and broader suites remain parent-only; their functional evidence is bound-candidate-2.sha256 plus seven passing logs. Verifier must distinguish independent execution from inspected parent evidence, review whole specs/task/log and report S# outcomes plus every actual blocker. Source/tracker held stable during verification; no production edits, publishing or guard bypass authorized.
+
+### L50 — Independent finding, exhausted setup and bounded stop
+
+- Independent verifier mwirtkqk-1k-pvkb completed; no active child. Source-derived P2 at project_state/adapter.rs623–627: filter attributes are checked only for tracked paths already reported by isolated status. Empty status can therefore report limited=false despite unsupported filters. This is not an observed application RED; the supplied direct-adapter regression sketch was not executed. Parent must reproduce through the public first-request boundary and preserve marker/index/HEAD/config/action assertions before correcting.
+- Mandatory preparation succeeded: baseline5135875dabdb3ecdd7547d08ca48715652d0ddd2;656files/17755402bytes/16.942s. All7 hashes match source and prepared candidate. Retained external scratch: C:/Users/diego/AppData/Local/Temp/aether-instant-context-t1-verify-01a1dfe0/t3-KpS013, containing preparation and both launch logs/receipts.
+- Independent launch1: spawnSync C:WindowsSystem32cmd.exe ENOENT,0.514ms,no process exit/no tests. Sole setup correction preserved ComSpec and validated Microsoft linker, then exit1/2.672s: `error: rustup could not choose a version of cargo to run, because one wasn't specified explicitly, and no default is configured.` Zero tests executed. This is infrastructure failure, not application RED. No further automatic setup allowance or alternate executor.
+- Verifier read all7 parent passing logs; supports config isolation, bound local/global stdin/ABI, logical root revalidation and owned joining on source inspection, but S2/S5 independent gate unmet and S3 coverage unmet. S1/T1/T2 interaction evidence retained; S4/T4 and full acceptance/T5 remain future work. Non-Windows runtime not executed. Preliminary enumeration mentioning *.pem was guard-denied before execution and abandoned; no sensitive access, cleanup or source mutation. Final source HEAD/status/hashes unchanged.
+- T3 blocked pending explicit human-controlled continuation, not ordinary shell permission: proposed parent reproduces/fixes empty-status coverage and establishes existing public Rust executables for clean isolated execution (no installs/private-profile access), at most one additional correction per named blocker; same verifier rechecks bounded scope and required responsiveness evidence. Parent retains Git-bearing tests and focused/broad checks; no publishing. The proposal is NOT approval. T4/T5 stay pending.
+
+### L51 — Repair task-history truncation without inventing history
+
+- Parent reused a size-limited read result in whole-file writes. Actual task file acquired read-tool placeholders after L35; L36–L48 were lost from that file. This was a bookkeeping error; seven source/test/docs fingerprints are unaffected. Original corrupt task file and returned memory projection are retained under T3/ledger-before-recovery-1.md and T3/ledger-memory-before-recovery-1.json.
+- Keep original specs/tasks/L1–L34 and surviving L35 text. The missing older technical history is explicitly reconstructed above, not claimed verbatim; L46–L48 are restored from this conversation's exact append text. L49 is preserved. No user requirement, correction budget, provenance or prior failure is silently rewritten.
+- Whole-file mirror handling must not consume tool display trailers. Read bounded pages, verify a complete byte-equal assembled copy, and keep the Engram mirror as a bounded index plus complete ordered chunks under odd/aether-instant-context/tasks. Large memory retrieval itself returned a truncated projection; bounded chunks permit exact readback comparison. The root index must identify the full document hash/chunk IDs and current blocked state. This is bookkeeping recovery only, not a new application verification attempt.
+
+### L52 — Human authorizes the bounded continuation
+
+> si, te autorizo
+
+- Acceptance refers to the immediately preceding proposal: parent reproduces/fixes empty-status custom-filter coverage and establishes existing installed Rust tools for the isolated verifier; one correction per named blocker, then checks and the SAME verifier. Historical cycles remain closed/exhausted as recorded, not reset. No publishing, installs/network, private-profile access, source-filter execution, user-tooling changes or old-scratch cleanup.
+- Reconciled memory index716 and all4 chunks, task file SHA11680a2384646f9016cc4700a2ca1408460716c01e3c01aa78b9e7c418b544be, HEAD5135875 and all7 bound-candidate-2 fingerprints. No active/uncertain child; verifier1k and explorer1j completed. T3 returns in_progress; T4/T5 remain pending. Independent clearance is still required.
+
+### L53 — Public empty-status RED and installed-toolchain prerequisite
+
+- The public first-request test first commits the rig-created notes.md and attributes, then proves source Git status exit0 with exact empty stdout/stderr BEFORE installing hostile filter drivers. No source status runs afterward. Readable filter-fixture basename retains redaction; marker/index/HEAD/config/settings/audit/provider/no-tool/no-host-action assertions precede the coverage assertion.
+- Job-20 exit101/45s: first_request_marks_custom_filter_coverage_unknown_with_empty_status,0passed/1failed/3050filtered,41.71s compilation/.97s test. Actual prompt: `changes under observed normalization: []` and `status limited: false; reasons: none`. Failure is the intended public coverage assertion, not fixture setup. Evidence: T3/empty-filter-red-1.log and empty-filter-red-candidate-1.sha256.
+- Generated build metadata identifies the existing public Rust SDK. Direct cargo.exe/rustc.exe --version both exit0 with empty stderr in a newly owned synthetic HOME/RUSTUP_HOME; rustc1.99.1 matches the prior successful build. This is only an environment prerequisite, not independent application verification. Evidence: T3/installed-rust-probe-1.log; no installs, profile reads/default changes or network.
+
+### L54 — Apply the two authorized corrections and start fresh checks
+
+> que pasa?
+> que sucede?
+> continua.
+
+- Parent explained the reproduced coverage defect and installed-Rust prerequisite, then continued the already authorized scope. Coverage correction1/1: enumerate all tracked index paths with isolated, bounded `ls-files --cached -z`, union reported tracked paths (including staged deletions), then apply NUL-safe filter checks. Empty status no longer skips coverage inspection. Existing byte/time caps and query failures withhold the observation, never claim complete coverage. Docs disclose this and the additional command (up to30).
+- Installed-Rust setup correction1/1: new external t3-msvc-direct-rust-5135875.cmd selects existing absolute cargo/RUSTC/RUSTDOC and prefixes their public bin directory, preserving native batch routing, MSVC linker validation and exact locked/offline responsiveness check. Old wrapper/scratch/caches remain. Same verifier must execute it; historical setup budgets are not reset.
+- Expected comparison against the RED manifest changed only adapter.rs and docs; other five fingerprints remained equal. git diff --check passed; HEAD remains5135875. New fingerprint: T3/coverage-candidate-1.sha256. Parent job-21 runs the new exact regression, prior concurrency/system/first-request/safety/shutdown checks, Aether suite and production cargo check, stopping on failure. Checks are pending; no independent clearance, task completion, commit or publication claimed.
+
+### L55 — Fresh parent checks pass; return to the same verifier
+
+- Job-21 exit0/87s and all8 stages completed on coverage-candidate-1: new empty-status exact1passed/3050filtered (40.27s compilation/1.11s test); concurrent-config exact1/.38s; system exact1/3.89s; first-request24passed/3027filtered/6.86s; isolated safety1/.80s; owned shutdown1/.22s; Aether428passed/0failed/1ignored/2622filtered/12.25s; production cargo check exit0/10.57s. Logs: T3/coverage-{empty,config,green,first-request,adapter,shutdown,aether-suite,cargo-check}-1.log; launcher parent-coverage-checks-1.log. Optional live Engram remains ignored; non-Windows runtime and full Rust/frontend acceptance remain pending. Existing nonfatal vswhere warning persists.
+- Coverage correction1/1 closed GREEN. Setup correction1/1 wrapper readback matches exactly, but this is not independent execution. Same verifier mwirtkqk-1k-pvkb is completed (11turns/44calls), with no active child created since its prior result. Continue it for source recheck and ONE actual prepared-candidate responsiveness run using the corrected wrapper, not a new executor or reset budget. Parent Git-bearing execution remains distinct from independent proof.
+- Remeasured T3 source/docs:1885additions/7deletions excluding tracker (887 test lines,289 project-state lines,689 adapter lines). Review workload is explicitly disclosed; cohesive commit planning remains open, not an oversized-change waiver. No staging/commit/publication. Risk: item2 (config/root isolation), item4 (owned background lifecycle). T3 remains in_progress; T4/T5 remain pending.
+
+### L56 — Independent T3 clearance and measured cohesive commit decision
+
+- Same verifier continuation mwj752k3-1m-qwh1, from mwirtkqk-1k-pvkb, passed bounded T3 S2/S3/S5 with no actionable finding. Fresh retained t3-wTUniB preparation:656files/17776944bytes/8.789s,exit0. Exact independent responsiveness check:running1test,1passed/0failed/3050filtered,exit0,2.01s tests/219.149s total; ONE launch, no retry. Parent read receipt.json and exact stdout evidence. Existing t3-KpS013 is preserved.
+- Manifest SHA2804c605c5f1bd72bb3a41f452d0dba56650b5673fc9c2d714a1be524ed6f8b4; all7 prepared/source fingerprints equal; baseline5135875 and source/index/ledger unchanged during verification. Parent Git-bearing8stage evidence remains distinct. Full Rust/frontend acceptance and T4 remain future work; non-Windows/live-model checks were not executed. Both authorized corrections are now resolved without resetting historical limits.
+- Read-only explorer mwj7hmif-1n-c4s9 mapped commit dependencies: ProjectState and adapter are coupled through Facts/observation/path guards; their integration and public tests require both. An approximately400-line split would require refactoring the already verified candidate, disconnecting behavior, separating applicable tests/docs, or unbuildable intermediate commits. No such split is claimed.
+- Parent makes a specific measured cohesive-unit decision under existing standing implementation authority: one local T3 commit of1885source/docs additions and7deletions, with applicable tests/docs and ledger evidence. This is substantially larger than the original500-650 forecast and has been disclosed; it is not a blanket size waiver for later work. Preserve exact verified source bytes instead of adding refactoring solely for line counts. No repository hard limit, publishing permission or new scope is invented. T4 remains a separate work unit. Risk: item2 (configuration/root isolation), item4 (owned lifecycle).
+- Pre-commit: feature branch correct, index empty, only seven intended source/docs paths plus tracker will be staged. Existing src-tauri/.tmp/ remains untracked and untouched. No local hook path or active local hook found; source fingerprints still match. T3 remains in_progress until its commit is recorded.
