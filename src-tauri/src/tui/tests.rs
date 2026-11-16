@@ -3433,6 +3433,10 @@ fn a_right_click_and_ctrl_v_paste_the_clipboard_into_the_input() {
     let ctrl_v = Some(Event::Key(key(KeyCode::Char('v'), KeyModifiers::CONTROL, KeyEventKind::Press)));
     let frame = screen(&clip_run(vec![Some(press(KeyCode::Char('i'))), None, ctrl_v]));
     assert!(frame.lines().last().unwrap().contains("❯ hola mundo"), "{frame}");
+    // A right click ends a selection on screen, the highlight included.
+    let terminal = clip_run(vec![mouse_at(MouseEventKind::Down(MouseButton::Left), 3, 0), mouse_at(MouseEventKind::Up(MouseButton::Left), 8, 0), None, mouse_at(MouseEventKind::Down(MouseButton::Right), 60, 12)]);
+    let buf = terminal.backend().buffer();
+    assert!((0..120).all(|x| !buf[(x, 0)].modifier.contains(ratatui::style::Modifier::REVERSED)), "the right click ends the selection");
     // An empty clipboard pastes nothing and a right click then changes nothing.
     clipboard::set("").unwrap();
     let frame = screen(&clip_run(vec![mouse_at(MouseEventKind::Down(MouseButton::Right), 60, 12)]));

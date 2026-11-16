@@ -788,8 +788,12 @@ where
                 }
                 None => Action::None,
             },
-            // A right click pastes the clipboard into the input, as in the Windows console.
-            Some(Event::Mouse(event)) if matches!(event.kind, MouseEventKind::Down(MouseButton::Right)) => right_click_paste(&mut state, panel.as_mut()),
+            // A right click pastes the clipboard into the input, as in the Windows console, and ends a selection on screen.
+            Some(Event::Mouse(event)) if matches!(event.kind, MouseEventKind::Down(MouseButton::Right)) => {
+                let unselected = selection.take().is_some_and(|s| !s.is_empty());
+                let action = right_click_paste(&mut state, panel.as_mut());
+                if unselected && action == Action::None { Action::Redraw } else { action }
+            }
             Some(Event::Mouse(event)) => {
                 // A left press anchors a new selection and ends the one on screen; the click itself acts as before.
                 let unselected = matches!(event.kind, MouseEventKind::Down(MouseButton::Left))
