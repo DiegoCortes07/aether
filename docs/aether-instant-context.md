@@ -25,6 +25,14 @@ Each observation checks the existing project guard before and after the read and
 
 The worker remembers at most 16 root identities and refuses additional unseen roots once that history is full, rather than forgetting a revocation. A successful production observation can run up to 30 bounded Git commands per project; projects are refreshed serially, so the two-second pause is not a per-project freshness guarantee. Each command has a ten-second timeout. On Windows the worker holds existing project path components against replacement while reading; other platforms use the existing canonical-path and authorization revalidation without an atomic rename lock. A filesystem change after an observation is not synchronously detected by a query. Destruction joins the worker and may wait for its bounded in-flight Git commands.
 
+## Response guidance
+
+The first provider request asks for an approachable, empathetic answer without empty introductions: explain observed failures, loops or risks with their likely impact and a concrete next step, marking inferences as such. Short prose carries the explanation; bullets carry technical facts rather than raw logs.
+
+For status questions already answered by sufficiently fresh supplied observations, the guidance requests a final answer without redundant tool discovery. Stale, partial, warming or missing data remains uncertain. Material gaps, conflicting evidence and explicit requests to refresh or inspect details may still use the existing tools; only missing information needs fetching. Actions retain their tools, confirmations, safety rules and budgets. Pi session-tail guidance follows the same evidence-gap condition.
+
+Public provider-boundary tests verify delivery of these instructions with real synthetic event evidence and unchanged action/settings/audit state. Canned provider replies do not establish live-model tone or tool choices; no live-model evaluation is performed by these tests.
+
 ## Scope
 
-This removes discovery waits from context assembly; it does not promise zero model or network latency. Conversation guidance remains separate work. Existing confirmation, egress and root controls still apply to actions and explicit tools.
+This removes discovery waits from context assembly; it does not promise zero model or network latency. Existing confirmation, egress and root controls still apply to actions and explicit tools.

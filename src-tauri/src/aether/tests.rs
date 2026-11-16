@@ -2704,6 +2704,56 @@ fn the_real_runner_pins_hooks_off_whatever_the_folders_own_config_says() {
 }
 
 // ---- the persona: a staff engineer and pair programmer, not a database auditor --------------------------------
+// Verify instructions at the public provider boundary; canned replies do not prove live-model style.
+fn delivered_status_guidance() -> String {
+    let seq = Arc::new(Seq { replies: Mutex::new([r#"{"say":"Entendido."}"#.to_owned()].into()), prompts: Mutex::new(vec![]) });
+    let r = rig_events(seq.clone(), seq, none(), |store, cwd| {
+        store.push(ev(Agent::Claude, "radar-1", Kind::Prompt, crate::collector::now_ms() + 1, Some(cwd), Some("Revisar el compilador")));
+    });
+    let settings = r.memory.settings();
+    let audit = r.memory.audit_list(100);
+    assert_eq!(r.aether.say("¿Qué está haciendo Claude?").unwrap().reply, "Entendido.");
+    let prompts = r.prompts();
+    assert_eq!(prompts.len(), 1);
+    assert!(prompts[0].contains("Revisar el compilador"), "observed objective missing from the first request");
+    assert_eq!(r.memory.settings(), settings);
+    assert_eq!(r.memory.audit_list(100), audit);
+    assert!(r.host.log.lock().unwrap().is_empty());
+    assert!(r.host.tail_calls().is_empty());
+    assert!(!r.events.lock().unwrap().iter().any(|e| matches!(e, AetherEvent::Tool { .. } | AetherEvent::Confirm { .. })));
+    prompts[0].split_once("\n<world>\n").expect("untrusted world fence").0.to_owned()
+}
+
+#[test]
+fn first_request_guidance_is_approachable_without_empty_introductions() {
+    let rules = delivered_status_guidance();
+    assert!(rules.contains("Be approachable and empathetic without empty introductory phrases or forced cheerfulness."));
+}
+
+#[test]
+fn first_request_guidance_explains_observed_failure_impact() {
+    let rules = delivered_status_guidance();
+    assert!(rules.contains("When observations show an error, a repeated loop or risk, explain the likely impact and recommend one concrete next step"));
+    assert!(rules.contains("label any inference instead of asserting an unobserved cause"));
+}
+
+#[test]
+fn first_request_guidance_structures_technical_evidence() {
+    let rules = delivered_status_guidance();
+    assert!(rules.contains("Use short, natural-language paragraphs for the explanation and clean bullets for concrete technical facts such as files, commands and errors"));
+    assert!(rules.contains("do not turn the answer into a raw log"));
+}
+
+#[test]
+fn first_request_guidance_stops_snapshot_covered_discovery() {
+    let rules = delivered_status_guidance();
+    assert!(rules.contains("For status questions, if the supplied observations answer the requested fields with adequate freshness, reply in this first turn with say and no calls."));
+    assert!(rules.contains("stale, partial, warming or missing fields remain uncertain"));
+    assert!(rules.contains("Use tools only for a material gap, conflicting evidence, or an explicit request to refresh or inspect more detail"));
+    assert!(rules.contains("If World lacks adequate recent evidence for a running Pi/Gentle Shell session, fill that gap with session_read"));
+    assert!(!rules.contains("To learn what a running Pi/Gentle Shell session is doing now, read its recent activity"));
+}
+
 #[test]
 fn aether_speaks_as_a_staff_engineer_who_summarises_and_proposes_the_next_step() {
     let r = RULES.to_lowercase();
