@@ -281,3 +281,17 @@ fn an_agent_quiet_at_a_question_is_not_reported_as_finished() {
     assert!(wait_for(|| r.says().iter().any(|s| s.starts_with("Misión «pregunta»") && s.contains("silencio"))), "{:?}", r.says());
     assert_eq!(r.says().iter().filter(|s| s.contains("parece esperar")).count(), 1, "said once");
 }
+
+#[test]
+fn a_dangerous_mission_task_needs_the_exact_typed_phrase() {
+    let r = rig();
+    r.model(&[call("dispatch_mission", serde_json::json!({"repo": r.repo(), "task": "revisa el .env", "slug": "env"}))]);
+    let q = r.aether.say("revisa el env en una misión").unwrap().reply;
+    assert!(q.starts_with("⚠ Esto es peligroso"), "{q}");
+    let worktree = r.t.root.join("proj-worktrees").join("env");
+    assert!(r.aether.say("sí").unwrap().reply.contains("escribe exactamente"), "a plain yes is not enough");
+    assert!(r.aether.say_with("AUTORIZO PELIGRO", true).unwrap().reply.starts_with("Por seguridad"), "not by voice");
+    assert!(!worktree.exists() && r.host.log.lock().unwrap().is_empty());
+    assert!(r.aether.say("AUTORIZO PELIGRO").unwrap().reply.starts_with("Hecho. Creé el worktree"));
+    assert!(worktree.is_dir());
+}

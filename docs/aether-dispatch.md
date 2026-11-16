@@ -63,5 +63,6 @@ Tracker: `odd/tasks/aether-dispatch.md`. Plan context: `docs/aether-copilot-plan
   - A new folder may show the agent's trust prompt. AETHER then holds the task back and tells the user. It never pre-trusts the folder by editing the agent's configuration.
 - **"Aislado en su rama", never "sandbox".** A worktree shares refs, stash, config and hooks with the repository, and the agent's process has the user's permissions.
 - **Kept, not deleted.** A mission with commits or uncommitted work is never removed. Delivery, merge and cleanup of finished missions are the user's.
+- **Cancelling a chat turn while the task is still waiting to be typed drops the task**, as it already did for `start_agent` (`deliver_later` listens to the turn epoch). The watch keeps running, and the user can send the task with `message_agent`.
 - **Missions live in memory.** They are not persisted across restarts yet. Their worktrees and branches stay on disk.
 - Not in this feature: headless mode, the `AETHER.md` briefing file (BRF-08), running checks in the worktree (VER-01), delivery (REV-08).
