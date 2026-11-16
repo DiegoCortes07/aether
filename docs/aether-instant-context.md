@@ -33,6 +33,24 @@ For status questions already answered by sufficiently fresh supplied observation
 
 Public provider-boundary tests verify delivery of these instructions with real synthetic event evidence and unchanged action/settings/audit state. Canned provider replies do not establish live-model tone or tool choices; no live-model evaluation is performed by these tests.
 
+## Deterministic acceptance
+
+Run from the repository root with the existing Rust/Node toolchains and cached dependencies. On Windows, use an MSVC developer environment; select a separate `CARGO_TARGET_DIR` if the running desktop app locks the normal target.
+
+```sh
+cargo test --locked --offline --manifest-path src-tauri/Cargo.toml --lib
+cargo test --locked --offline --manifest-path src-tauri/Cargo.toml --test native_activity native_watchers_share_store_and_public_ui_events -- --exact
+npm test
+```
+
+The second command generates synthetic `.tmp/native-activity/events.json` through the native watchers; the frontend suite consumes it. The library-only suite does not generate this integration fixture. No hand-written event substitute or separate fixture generator is needed. Live-service tests remain opt-in/ignored.
+
+Run full acceptance from an isolated source copy with its own build target: some fixtures create source-local `target/` children independently of `CARGO_TARGET_DIR`. Use a temporary directory outside any Git checkout for the full suite: tests for non-repositories must not inherit an ancestor `.git`. Synthetic Windows profiles must keep `APPDATA` aligned with `USERPROFILE/AppData/Roaming` rather than removing that variable to skip checks.
+
+The blocked-host regression proves that the provider can receive its first request before discovery is released, not a wall-clock guarantee for model/network latency. Program-inventory fixtures explicitly await actual cache publication during test setup before their first query; cold/blocked-host tests separately retain the nonblocking, unknown-data contract. A supplied catalog whose entries are all unavailable reports `(none available)`; no supplied catalog still reports unknown data. Cached facts keep their existing freshness labels.
+
+Windows acceptance in a fresh source copy and build target passed: **3041 Rust library tests** (14 ignored), the native watcher fixture producer (**1 passed**), and **731 frontend tests** (12 Columns tests skipped). The native fixture's public Thread/privacy/source-isolation consumer passed. The focused prompt-equality and source build-ID checks also passed. Source-tree digests matched before/after execution in both the original and prepared copies; the full run took about 5m38s including preparation and compilation. These timings are verification costs, not first-response latency measurements. First-request fixtures verify captured evidence, uncertainty and preserved action boundaries; prompt-contract tests do not measure live-model conversational quality.
+
 ## Scope
 
 This removes discovery waits from context assembly; it does not promise zero model or network latency. Existing confirmation, egress and root controls still apply to actions and explicit tools.

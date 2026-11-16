@@ -171,6 +171,7 @@ fn the_world_of_the_chat_lists_the_programs_it_can_start_instead_of_none_availab
     let f = fixture("world");
     f.create_db();
     let chat = assemble_with(&f.db(), parts(), || f.providers(&[r#"{"say":"Hola."}"#]), Arc::new(some)).ok().unwrap();
+    assert!(chat.backend.aether.wait_for_host_snapshot_for_test(std::time::Duration::from_secs(10)), "controlled PATH discovery did not publish");
     chat.backend.aether.say("¿qué agentes puedes iniciar?").unwrap();
     let prompt = f.prompts.lock().unwrap()[0].clone();
     assert!(prompt.contains("## Programs you can start\nclaude (Claude Code), codex (Codex)"), "{prompt}");
@@ -179,6 +180,7 @@ fn the_world_of_the_chat_lists_the_programs_it_can_start_instead_of_none_availab
     let g = fixture("world-empty");
     g.create_db();
     let bare = assemble_with(&g.db(), parts(), || g.providers(&[r#"{"say":"Hola."}"#]), Arc::new(empty)).ok().unwrap();
+    assert!(bare.backend.aether.wait_for_host_snapshot_for_test(std::time::Duration::from_secs(10)), "controlled empty PATH discovery did not publish");
     bare.backend.aether.say("hola").unwrap();
     assert!(g.prompts.lock().unwrap()[0].contains("## Programs you can start\n(none available)"), "an empty PATH still says so honestly");
 }

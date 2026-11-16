@@ -341,6 +341,18 @@ impl Aether {
         Arc::new(Self { snapshot, project_state, projects: Arc::new(projects::State::default()), feed_coverage: Mutex::new(None), assistant, monitor, sink, runner, task_wait, stop: Arc::new(AtomicBool::new(false)), epoch: Arc::new(AtomicU64::new(0)), creates: Mutex::new(vec![]), turn: Mutex::new(()), pending: Mutex::new(None), last_engine: Mutex::new(None), quota: Mutex::new(None), conversation: std::sync::OnceLock::new(), memory_client: Mutex::new(None), memory_status: Mutex::new(Arc::new(Mutex::new(memory::status::Status::default()))), #[cfg(test)] transcript_roots: roots, #[cfg(test)] retained_get: Mutex::new(None) })
     }
 
+    /// Wait only while arranging fixtures; production construction and provider turns never call this.
+    #[cfg(test)]
+    pub(crate) fn wait_for_host_snapshot_for_test(&self, timeout: Duration) -> bool {
+        self.snapshot.refresh();
+        let start = std::time::Instant::now();
+        loop {
+            if self.snapshot.get().host_observed.is_some() { return true; }
+            if start.elapsed() >= timeout { return false; }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
     /// Provider for the quota section: bounded text with source, window and confidence.
     /// Without it the world says there are no reports; absence is never zero.
     pub fn set_quota_source(&self, source: Arc<dyn Fn() -> String + Send + Sync>) {

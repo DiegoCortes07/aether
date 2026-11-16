@@ -113,6 +113,10 @@ impl Snapshot {
         });
         Self { shared, thread: Some(thread) }
     }
+    #[cfg(test)]
+    pub fn fixed_for_test(data: Data) -> Self {
+        Self { shared: Arc::new(Shared { data: Mutex::new(data), control: Mutex::new((true, 0)), wake: Condvar::new() }), thread: None }
+    }
     pub fn get(&self) -> Data { self.shared.data.lock().unwrap_or_else(|e| e.into_inner()).clone() }
     #[cfg(test)]
     pub fn set_for_test(&self, data: Data) { *self.shared.data.lock().unwrap_or_else(|e| e.into_inner()) = data; }

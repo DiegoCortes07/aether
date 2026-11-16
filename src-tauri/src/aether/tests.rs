@@ -3874,17 +3874,21 @@ fn a_bound_instance_stores_and_forgets_only_its_own_conversation() {
 
 #[test]
 fn the_prompt_is_byte_identical_for_the_same_world_and_history_whatever_the_conversation() {
-    let r = rig(&[r#"{"say":"Hola."}"#], none());
+    let mut r = rig(&[r#"{"say":"Hola."}"#], none());
     for (role, text) in [("user", "una"), ("aether", "dos")] {
         r.memory.aether_add_turn(role, text, 1).unwrap();
         r.memory.conversation_add_turn("tui", role, text, 1).unwrap();
     }
-    let tui = bound_twin(&r, "tui");
+    let mut tui = bound_twin(&r, "tui");
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
-    while (r.aether.snapshot.get().links_observed.is_none() || tui.snapshot.get().links_observed.is_none()) && std::time::Instant::now() < deadline { std::thread::sleep(Duration::from_millis(5)); }
+    let ready = |a: &Aether| { let d = a.snapshot.get(); d.links_observed.is_some() && d.digests_observed.is_some() };
+    while (!ready(&r.aether) || !ready(&tui)) && std::time::Instant::now() < deadline { std::thread::sleep(Duration::from_millis(5)); }
     assert!(tui.snapshot.get().links_observed.is_some());
-    // Identical input includes the observed timestamps of the background snapshot.
-    tui.snapshot.set_for_test(r.aether.snapshot.get());
+    assert!(ready(&r.aether) && ready(&tui), "both fixtures must publish initial evidence");
+    // Both public turns receive the same captured data; a periodic refresh cannot race the copy.
+    let captured = r.aether.snapshot.get();
+    Arc::get_mut(&mut r.aether).expect("fixture owns desktop").snapshot = snapshot::Snapshot::fixed_for_test(captured.clone());
+    Arc::get_mut(&mut tui).expect("fixture owns TUI").snapshot = snapshot::Snapshot::fixed_for_test(captured);
     r.aether.say("pregunta").unwrap();
     tui.say("pregunta").unwrap();
     let prompts = r.prompts();
