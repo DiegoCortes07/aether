@@ -461,7 +461,8 @@ mod board_tests {
         assert!(text.contains("❯ ✻ claude ") && text.contains("  ✻ claude "), "{text}");
         assert_eq!(lines_of(&board)[1], "  ✻ claude · ⚙ ejecutando herramienta · <1 min · 1 herramienta abierta");
         // The detail panel: the header of the selected session and its windows.
-        assert!(text.contains("⚙ ejecutando herramienta · hace <1 min · ● vivo") && text.contains("⚙ Bash cargo test") && text.contains("1 abierta ahora"), "{text}");
+        assert!(text.contains("ejecutando herramienta · hace <1 min") && text.contains("Bash cargo test") && text.contains(" ahora"), "{text}");
+        assert!(!text.contains("● vivo") && !text.contains('⚙') && !text.contains("abierta ahora"), "the overview says a state in words (tui-constelacion S1, S5)\n{text}");
         assert!(!text.contains("datos posiblemente incompletos"), "{text}");
     }
 
@@ -503,7 +504,7 @@ mod board_tests {
         // 10 s later the ages are rebuilt from the cached events; only a changed text counts as a change.
         assert!(!board.sync(Some(quiet(3, Coverage::Live)), NOW + 10_000), "<1 min stays <1 min");
         assert!(board.sync(Some(quiet(3, Coverage::Live)), NOW + 60_000), "the radar row now reads 1 min");
-        assert!(drawn_board(&board, 260, 30).contains("⚙ ejecutando herramienta · hace 1 min"));
+        assert!(drawn_board(&board, 260, 30).contains("ejecutando herramienta · hace 1 min"));
     }
 
     #[test]
@@ -739,7 +740,7 @@ mod board_tests {
             let mut mirrors: VecDeque<Option<Mirror>> = VecDeque::new();
             mirrors.push_back(Some(feed(sessions_at(crate::collector::now_ms()), 3, Coverage::Live)));
             let (_, text) = run_with(vec![Some(press(fold)), Some(ctrl_c())], mirrors, &mut seen);
-            assert!(text.contains("❯ one · 1 sesión") && !text.contains("⚙ ejecutando herramienta"), "{fold:?}\n{text}");
+            assert!(text.contains("❯ one · 1 sesión") && !text.contains("ejecutando herramienta"), "{fold:?}\n{text}");
         }
     }
 
@@ -750,7 +751,7 @@ mod board_tests {
         mirrors.push_back(Some(feed(sessions_at(crate::collector::now_ms()), 3, Coverage::Live)));
         let script = vec![Some(press(KeyCode::Char('i'))), Some(press(KeyCode::Char(' '))), Some(press(KeyCode::Tab)), Some(press(KeyCode::Char('x'))), Some(ctrl_c())];
         let (_, text) = run_with(script, mirrors, &mut seen);
-        assert!(text.contains("  one ") && !text.contains("1 sesión") && text.contains("⚙ ejecutando herramienta"), "nothing folded\n{text}");
+        assert!(text.contains("  one ") && !text.contains("1 sesión") && text.contains("ejecutando herramienta"), "nothing folded\n{text}");
         assert!(text.contains("❯  x"), "Space was typed, Tab ignored, and the input kept the focus\n{text}");
     }
 
@@ -781,7 +782,7 @@ mod board_tests {
         let (draws, text) = run_with(script, mirrors, &mut seen);
         assert_eq!(draws, 4);
         assert!(text.contains("❯ ✻ claude ") && text.contains("  one ") && text.contains("  two "), "j j moved past the name of two to its star\n{text}");
-        assert!(text.contains("● trabajando · hace 1 min · ● vivo"), "the detail shows the session of two\n{text}");
+        assert!(text.contains("trabajando · hace 1 min"), "the detail shows the session of two\n{text}");
         assert_eq!(seen[0], None, "the first ask carries no token");
     }
 
@@ -807,7 +808,7 @@ mod board_tests {
         script.push(Some(press(KeyCode::Down)));
         script.push(Some(ctrl_c()));
         let (_, text) = run_with(script, mirrors, &mut seen);
-        assert!(text.contains("❯ ✻ claude ") && text.contains("⚙ ejecutando herramienta"), "the first session is still selected\n{text}");
+        assert!(text.contains("❯ ✻ claude ") && text.contains("ejecutando herramienta"), "the first session is still selected\n{text}");
         assert!(text.contains("❯ jjkk"), "the keys were typed\n{text}");
     }
 
@@ -846,7 +847,7 @@ mod board_tests {
         let (draws, text) = run_with(vec![left_click(spot("  one", 0)), Some(ctrl_c())], one_board(), &mut seen);
         assert_eq!(draws, 2);
         assert!(text.contains("❯ one · 1 sesión") && text.contains("  two ") && !text.contains("two ·"), "{text}");
-        assert!(!text.contains("⚙ ejecutando herramienta"), "the folded session is gone\n{text}");
+        assert!(!text.contains("ejecutando herramienta"), "the folded session is gone\n{text}");
         // The folded project is its name on the first row of the sky: a click on it unfolds it again and its star is back.
         let (_, text) = run_with(vec![left_click(spot("  one", 0)), left_click((4, 2)), Some(ctrl_c())], one_board(), &mut seen);
         assert!(text.contains("❯ one ") && !text.contains("1 sesión") && text.matches("✻ claude").count() == 2, "{text}");
@@ -857,7 +858,7 @@ mod board_tests {
         let mut seen = Vec::new();
         // The second `✻ claude` row is project two's session.
         let (_, text) = run_with(vec![left_click(spot("✻ claude", 1)), Some(ctrl_c())], one_board(), &mut seen);
-        assert!(text.contains("● trabajando · hace 1 min · ● vivo"), "the detail follows the clicked session\n{text}");
+        assert!(text.contains("trabajando · hace 1 min"), "the detail follows the clicked session\n{text}");
         assert!(text.contains("  one ") && text.contains("  two ") && !text.contains("1 sesión"), "nothing folded\n{text}");
     }
 
@@ -867,7 +868,7 @@ mod board_tests {
         let script = vec![left_click((200, 20)), Some(press(KeyCode::Char('q'))), Some(press(KeyCode::Char('j'))), Some(ctrl_c())];
         let (_, text) = run_with(script, one_board(), &mut seen);
         assert!(text.contains("❯ qj"), "the click focused the input; nothing was injected by it\n{text}");
-        assert!(text.contains("❯ ✻ claude ") && text.contains("⚙ ejecutando herramienta"), "j was typed, the selection stayed\n{text}");
+        assert!(text.contains("❯ ✻ claude ") && text.contains("ejecutando herramienta"), "j was typed, the selection stayed\n{text}");
     }
 
     #[test]
@@ -904,7 +905,7 @@ mod board_tests {
         let script = vec![mouse_event(MouseEventKind::ScrollDown, (3, 5)), mouse_event(MouseEventKind::ScrollDown, (3, 5)), Some(ctrl_c())];
         let (draws, text) = run_with(script, one_board(), &mut seen);
         assert_eq!(draws, 3);
-        assert!(text.contains("● trabajando · hace 1 min · ● vivo"), "alpha, then header two, then beta: one line per notch\n{text}");
+        assert!(text.contains("trabajando · hace 1 min"), "alpha, then header two, then beta: one line per notch\n{text}");
     }
 
     #[test]
@@ -1212,7 +1213,7 @@ mod visual {
         let text: String = (0..inner(p.detail).height).map(|row| row_text(&buf, p.detail, row)).collect::<Vec<_>>().join("\n");
         assert!(!text.contains('#') && !text.contains("**") && !text.contains('`'), "{text}");
         let window = detail::plan(detail::inner(p.detail)).windows[3];
-        let i = Rect::new(window.x + 1, window.y + 1, window.width - 2, window.height - 2);
+        let i = Rect::new(window.x, window.y + 1, window.width, window.height - 1); // under its title row
         assert_fg(&cells(&buf, i, "Hecho"), theme::LAVENDER, "the message is the one inside the Mensaje window");
         for y in i.y..i.y + i.height {
             for x in i.x..i.x + i.width {
@@ -1403,13 +1404,16 @@ mod visual {
     }
 
     #[test]
-    fn the_detail_panel_no_longer_draws_a_mascot() {
+    fn the_detail_header_draws_the_mascot_of_the_selected_session_and_nothing_else_is_pixel_art() {
+        // tui-constelacion S5: the mascot the cards drew is back, at the left of the detail header.
         let board = board_of(vec![session(Agent::Claude, None, "c", Kind::Prompt, 1_000, "proj")]);
         let buf = buffer(120, 40, &State::default(), &board, &Picker::default());
         let area = panels(120, 40).detail;
-        assert!(row_text(&buf, area, 0).starts_with("✻ claude · modelo sin lectura"), "{:?}", row_text(&buf, area, 0));
+        assert!(row_text(&buf, area, 0).starts_with("  ▄▄▄▄▄▄▄▄    ✻ claude · modelo sin lectura"), "{:?}", row_text(&buf, area, 0));
         let i = inner(area);
-        assert!((i.y..i.y + i.height).all(|y| (i.x..i.x + i.width).all(|x| !matches!(buf[(x, y)].symbol(), "▀" | "▄"))));
+        assert_eq!(buf[(i.x + 2, i.y)].fg, theme::identity("claude").color, "the sprite wears the brand colour");
+        let sprite = Rect::new(i.x, i.y, 12, 4);
+        assert!((i.y..i.y + i.height).all(|y| (i.x..i.x + i.width).all(|x| sprite.contains(ratatui::layout::Position::new(x, y)) || !matches!(buf[(x, y)].symbol(), "▀" | "▄"))));
     }
 
     #[test]

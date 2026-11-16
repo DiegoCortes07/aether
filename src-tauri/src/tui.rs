@@ -31,7 +31,6 @@ mod secret;
 mod quota;
 mod radar;
 mod sky;
-#[cfg_attr(not(test), allow(dead_code))] // the cards that drew the mascots are gone (tui-constelacion T4); the detail header draws them from T5 on
 mod sprite;
 mod theme;
 mod tree;

@@ -72,16 +72,63 @@ The radar panel is a night sky (the same night and stars as AETHER's panel) and 
 
 ### S5 — detail panel («Detalle»), from the approved board
 
-- The header carries the mascot of the selected session (the 12×4 sprite the cards used to draw) at its left, when the panel has room for it.
-- The header says the state once, as a word in its colour, with no glyph and no «● vivo»; a mirror that is not live still says so in amber.
-- The four windows of the overview are titled sections (key cap, title, a hairline) instead of nested rounded boxes, and their rows carry no state glyph: counts and names as text, the running tool marked «ahora».
-- Opening a window, its keys, its clicks and the «Sesión» sheet do not change.
+Only the overview of a selected session changes (what `detail::overview` draws: the header and the four windows, in the grid and in the compact layout). An open window, its lists and sheets, its keys, its clicks, the «Sesión» sheet and the project summary do not change.
+
+```
+╭ Detalle ─────────────────────────────────────────────────╮
+│   ▄▄▄▄▄▄▄▄    ❀ gentle-shell · claude-opus-5-5 · esfuerzo high
+│ ▄▀▀▀▀▀▀▀▀▀▄   ejecutando herramienta · hace <1 min
+│ ▀▀▀▀▀▀▀▀▀▀▀   agent-radar · 3 subagentes
+│   ▀ ▀  ▀ ▀     0  ficha de la sesión
+│
+│  1  Subagentes ─────────────    2  Actividad ──────────────
+│ 2 corriendo · 1 terminado      Edit quota.rs          ahora
+│ scout                          cargo test --lib tui::
+│ review-risk                    cargo build
+│ general-purpose      terminó
+│
+│  3  Archivos ───────────────    4  Mensaje ───── hace <1 min
+│ 3 modificados                  …
+╰──────────────────────────────────────────────────────────╯
+```
+
+- The header. In the grid layout, when the inside of the panel is at least 48 cells wide and 12 rows high, the header takes four rows and carries the mascot of the selected session at its left (`sprite::mascot`, the 12×4 sprite the cards drew), two blank cells, then four rows of text: who (unchanged: icon and name in the brand colour, bold, the model, the effort); the state; the project and how many sub-agents it has («agent-radar · 3 subagentes», the sub-agent part only when it has any; muted); and the key cap `0` with «ficha de la sesión» (muted). A smaller grid and the compact layout keep the two rows of today (who, state) with no mascot. A click anywhere on the header, mascot included, still opens the «Sesión» sheet.
+- The state row says the state once, as its word (`radar::state_word`) in the colour of the state (`theme::state_glyph(state).1`), with no glyph; then the age («hace <1 min»). «● vivo» is not drawn; a mirror that is not live still adds «no en vivo» in amber at the end. A narrow row drops «hace», then the age, as today.
+- A window of the grid is a titled section, not a rounded box: its first row is the key cap, the title and a hairline (`─`, `theme::BORDER`) to the end of the cell; its summary starts on the next row, flush with the key cap. The two columns are three cells apart and the upper row of windows leaves one blank row above the lower one. The title is neutral and bold, muted when the window is empty (its cap does not shine, as today) and ruby when a sub-agent failed; cyan is no longer used for «something is running». The click areas stay the cells `plan` returns.
+- Summaries carry no state glyph (S1), in the grid and in the compact row:
+  - Subagentes: one row of counts as text, «2 corriendo · 1 terminado» (quiet; a failed count in ruby, a lost one in amber; when the counts do not fit the row it reads «N subagentes» instead of being cut), then one row per sub-agent, its role in the text colour while it runs and muted otherwise, a finished one with «terminó», a failed one with «falló» in ruby, one without a result with «sin resultado» and a lost one with «perdido» against the right edge; when they do not all fit, the last row is «+N más». The compact row is the counts alone.
+  - Actividad: each open tool as its name and detail with «ahora» in cyan against the right edge (no `⚙`); then the finished commands as their text, muted, a failed one with «falló» in ruby against the right edge (no `✓`, `✕`, `○`). «N abiertas ahora» is not drawn; «ninguna abierta ahora» stays when nothing is open. The compact row is the newest open tool followed by « · ahora» (and « · N abiertas» when more than one), else the newest command.
+  - Archivos and Mensaje are unchanged, except that the age of the message moves to the end of its title row in the grid («4 Mensaje ── hace <1 min») and the rows under it are the message alone.
+- `sprite` loses the `dead_code` allowance T4 gave it in `tui.rs`.
 
 ### S6 — AETHER's panel, from the approved board
 
-- The header shows the small planet at the right, with the state pill (no glyph) and the effort and memory line at its left; the large planet stays for a conversation with no message yet.
-- A tool chip is quiet (neutral text on the pill colour) and says nothing when it went well; a failed one adds «falló» in ruby.
-- The danger confirmation keeps its text and uses one stripe row and a ruby bar at its left instead of two stripe rows.
+Only the look of the chat panel changes (`chat.rs`, `chat/panel.rs`, `universe.rs`): what the panel says, what a turn does, the keys, the scroll and the confirmations do not.
+
+```
+╭ ✦ AETHER · claude · claude-sonnet-5-5 ───────────────────╮
+│  esperando tu respuesta                         ▄▄████▄▄  │
+│                                                ▀▀▀▀▀▀▀▀▀▀ │
+│                                                  ▀████▀   │
+│ ▎ No ha pedido ningún permiso todavía.                    │
+│                                                           │
+│ ❯ tú                                                      │
+│   borra la rama vieja                                     │
+│     git branch --merged                                   │
+│     read_file  falló                                      │
+│                                                           │
+│ ▞▞▞▞▞▞▞▞▞▞▞▞▞▞▞▞▞▞▞▞▞▞▞▞▞▞▞▞▞▞▞▞▞▞▞▞▞▞▞▞▞▞▞▞▞▞▞▞▞▞▞▞▞▞▞▞ │
+│ ▌ Borrar la rama feat/old                                 │
+│ ▌ git branch -D feat/old                                  │
+│ ▌ peligro: no se puede deshacer                           │
+│ ▌ escribe exactamente  AUTORIZO PELIGRO  o «no»           │
+╰───────────────────────────────────────────────────────────╯
+```
+
+- The figure. A conversation with no message yet keeps today's rule (the large 24×8 planet when the panel has room, else the small one). Once there is a message, the figure is the small 12×4 planet whatever the size of the panel, so the header takes four rows instead of eight and the conversation gets the rest; a panel too small for the small planet draws none, as today. Drawing and the layout of the text go through the one function that decides the figure, so the text never runs under it.
+- The header keeps what it says today, in the rows the figure leaves beside it; the state pill carries no glyph (its words and its colour are unchanged).
+- A tool chip is quiet: the name and what it ran in neutral text on the pill colour (`theme::PILL_BG`), with no `⚙`. One that went well says nothing more (no «· OK»); a failed one is followed by «falló» in ruby; one still running keeps whatever marks it as running today, without a glyph of its own.
+- The danger confirmation keeps every word. It has one stripe row (above) and a ruby bar on the left edge of each of its rows instead of a stripe row above and another below; its fill and its text colours stay.
 
 ### S7 — one-cell glyphs
 
@@ -89,9 +136,23 @@ The two-cell emoji leave the screen: Gentle Shell is `❀`, DeepSeek `◈`, Open
 
 ### S8 — keys
 
-- `!` in navigation selects the next session that waits for a permission or has an error (it wraps; nothing happens when there is none).
-- `?` in navigation opens the legend of the sky as a floating window; any key closes it.
-- The input row's legend names them: `/` comando, `i` escribir, `m` proveedor, `j k` mover, `Tab` plegar, `!` avisos, `?` leyenda, `q` salir.
+- `!` in navigation (no modal, no detail window open, nothing typed) selects the next line that needs the user, the ones the avisos pill counts (`tree::needs_user`): the first one after the selected line in the radar's order, wrapping to the first. One inside a folded project unfolds that project first, so it can be selected. With nothing that needs the user the key does nothing and nothing is redrawn. In the input it is text, like every other shortcut letter.
+- `?` in navigation (same condition) opens the legend of the sky as a floating window over the panels, centred like the provider modal and with the lavender halo; while it is open the mode badge reads «LEYENDA», every panel rests, any key or click closes it and does nothing else. In the input it is text.
+
+```
+╭ Leyenda ──────────────────────────────────────────────────╮
+│  ✻ claude               una sesión que trabaja             │
+│  ◈ deepseek 50 min      una en reposo, y hace cuánto       │
+│  espera permiso · 3 min necesita tu respuesta              │
+│  error · 4 min          terminó con un error               │
+│  ∗                      un subagente (rubí: falló)         │
+│  ·                      une las sesiones de un proyecto    │
+│  proyecto · 2 sesiones  un proyecto plegado                │
+╰ cualquier tecla cierra ───────────────────────────────────╯
+```
+
+- The legend draws its samples with the very styles the sky uses (the brand colour and bold for the working star, muted for the resting one, amber and ruby for the two alerts), its explanations in quiet text, and fits any terminal the panels fit (it is cut, never wrapped, in a narrow one).
+- The input row's legend names them: `/` comando, `i` escribir, `m` proveedor, `j k` mover, `Tab` plegar, `!` avisos, `?` leyenda, `q` salir. In a terminal too narrow for all of it the legend is cut at the right, as today.
 
 ## Tasks
 
@@ -99,12 +160,12 @@ The two-cell emoji leave the screen: Gentle Shell is `❀`, DeepSeek `◈`, Open
 - [x] T2 — quota panel: the bar is what remains, quiet when healthy, one line for the providers without a reading (S4). Route: inline. Commit: `342e447`. RED: the quota tests did not compile without `theme::CALM` and the row expectations failed; GREEN: 719 passed.
 - [x] T3 — HUD: sentence, avisos pill, «en línea», chips only for a failing service (S2). Route: inline. Commit: the one after `342e447` («feat(tui): keep the telemetry bar quiet»). RED: the new bar tests did not compile against the old `Stats`; GREEN: 721 passed.
 - [x] T4 — the sky radar: layout model, drawing over the night sky, scroll, mouse, bottom border (S1, S3). Route: inline. Commit: the one after `5f098a3` («feat(tui): draw the radar as a night sky of constellations»). The card module and its tests are removed; `sky.rs` has 11 unit tests and the board, mouse and end-to-end suites were rewritten for the sky. GREEN: 724 passed. Seen: the real preview at 140×44 shows the four projects.
-- [ ] T5 — detail panel: mascot header, one state word, titled sections (S5). Route: inline. Commit: —
+- [x] T5 — detail panel: mascot header, one state word, titled sections (S5). Route: delegated to one bounded writer (Writer trigger (b): the long-session context backstop; the parent session had already written T1–T4 inline). Commit: the one after `5b65548` («feat(tui): redraw the detail overview»). RED (writer): 10 of 23 detail tests failed on the old overview. GREEN: `cargo test --lib tui::` 727 passed (parent rerun). Seen: the real preview at 140×44.
 - [ ] T6 — AETHER's panel: small planet header, quiet tool chips, slimmer danger block (S6). Route: inline. Commit: —
 - [ ] T7 — keys `!` and `?`, input legend (S8). Route: inline. Commit: —
 - [ ] T8 — preview scenes and documents that describe the screen. Route: inline. Commit: —
 
-Route evidence: every task is written inline. The tasks share `theme.rs`, `tui.rs`, `tui/tests.rs` and `preview.rs`, so they are not units with disjoint edit surfaces; no writer trigger holds.
+Route evidence: T1–T4 were written inline. The tasks share `theme.rs`, `tui.rs`, `tui/tests.rs` and `preview.rs`, so they are not units with disjoint edit surfaces and are never written in parallel; from T5 on a task may go to one bounded writer at a time, for the context backstop alone.
 
 ## Log
 
@@ -115,4 +176,5 @@ Route evidence: every task is written inline. The tasks share `theme.rs`, `tui.r
 - L5 (2026-11-15): findings on the current screen that the specs answer, from the real preview at 140×44: only two of four projects fit in the radar (a 12×4 mascot per root session); the quota bar's length is what was used while its label says «% restante»; several bright borders at once; four nested rounded windows in the detail; the large planet leaves the chat header empty; two-cell emoji ignore the palette.
 - L7 (2026-11-15): S4 as built. The bottom-border note «la barra es lo que queda» of the board is not drawn: the row already reads «N% restante» beside a bar of that share, so the note would only add words. The brand colour of DeepSeek is not lifted (S7): it measures 4.5:1 on the canvas and the brand colours are the desktop's.
 - L8 (2026-11-15): T4 as built. The mascot leaves the radar with the cards; the detail header draws it from T5 on, so `sprite` carries a `dead_code` allowance for this one commit. The role names of an open constellation are the engine's reading the detail panel already shows (`detail::Model`), read for the selected star only. The sub-agents of an open constellation are not joined by dots (the board drew them so): each has its own line under the star, which keeps every one selectable and clickable. `tui::observer::tests::an_observer_without_a_feed_leaves_the_sessions_coverage_empty` timed out once in the full suite and once in three runs alone («timed out waiting for facts»); it does not touch the changed code and passes on rerun.
+- L9 (2026-11-15): T5 as built by the writer and checked by the parent (diff inside the allowed surfaces, suite rerun, preview looked at). The «Sesión» sheet keeps its two header rows and no mascot; only its state row has the new wording. The blank rows and the gap between the columns belong to no window, so a click there does nothing. In the compact layout the window names are no longer cyan either. A lost sub-agent's «perdido» is muted in its row (S5 names a colour for «falló» only); the lost count stays amber. Parent change on top: counts that do not fit their row read «N subagentes» instead of «1 corriendo · 1 termina…», which the writer had left cut at 120×40. The writer's run was cut once by a server error (HTTP 529) after it had rewritten the tests and was resumed.
 - L6 (2026-11-15): keys of the prototype that are not taken: `h j k l` «saltar de estrella» and `Tab` «siguiente constelación». `j k` keep moving through the lines in order and `Tab` keeps folding, so every existing key and click rule holds; a spatial move can be asked for later.

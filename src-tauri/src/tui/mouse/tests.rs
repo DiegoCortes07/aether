@@ -260,19 +260,27 @@ fn a_click_on_a_window_of_the_overview_opens_it_and_a_click_on_the_header_opens_
             assert_eq!(act_on(&b, w, h, false, click(x, y)), Action::Window(Win::Open(pane)), "{w}x{h} the title of {needle}");
         }
         // Anywhere inside a window, its summary included; the grid and the one-row layout alike.
-        for (needle, pane) in [("● 1 corriendo", Pane::Subagents), ("2 modificados", Pane::Files), ("corre cargo", Pane::Message)] {
+        // The grid lists the sub-agents by role under their count; the one-row layout says the counts alone.
+        let sub = if w == 120 { "Explore" } else { "1 corriendo" };
+        for (needle, pane) in [(sub, Pane::Subagents), ("2 modificados", Pane::Files), ("corre cargo", Pane::Message)] {
             let (x, y) = find(&rows, needle);
             assert_eq!(act_on(&b, w, h, false, click(x + 2, y)), Action::Window(Win::Open(pane)), "{w}x{h} {needle}");
         }
         let (x, y) = find(&rows, "✻ claude · claude-opus-5-5");
         assert_eq!(act_on(&b, w, h, false, click(x + 30, y)), Action::Window(Win::Open(Pane::Session)), "{w}x{h} the header");
     }
-    // The second header row opens it too; the blank cell between the two columns of windows opens nothing.
+    // The other header rows open it too, and so does the mascot at their left; the blank cells between the two columns
+    // of windows and the blank row under the header open nothing.
     let rows = frame(&b, 120, 40, false);
-    let (x, y) = find(&rows, "⚙ ejecutando herramienta · hace");
-    assert_eq!(act_on(&b, 120, 40, false, click(x, y)), Action::Window(Win::Open(Pane::Session)));
-    let (x, y) = find(&rows, "╮ ╭ 2  Actividad");
+    for needle in ["ejecutando herramienta · hace", "one · 2 subagentes", "ficha de la sesión"] {
+        let (x, y) = find(&rows, needle);
+        assert_eq!(act_on(&b, 120, 40, false, click(x, y)), Action::Window(Win::Open(Pane::Session)), "{needle}");
+    }
+    let p = panels(120, 40);
+    assert_eq!(act_on(&b, 120, 40, false, click(p.detail.x + 1, p.detail.y + 4)), Action::Window(Win::Open(Pane::Session)), "the last row of the mascot");
+    let (x, y) = find(&rows, "    2  Actividad");
     assert_eq!(act_on(&b, 120, 40, false, click(x + 1, y + 1)), Action::None, "between the windows");
+    assert_eq!(act_on(&b, 120, 40, false, click(x + 5, y - 1)), Action::None, "between the header and the windows");
     // A project header selected: the summary is not clickable.
     let mut on_header = board_of(fleet());
     on_header.act(&Action::Move(Dir::Up), NOW);

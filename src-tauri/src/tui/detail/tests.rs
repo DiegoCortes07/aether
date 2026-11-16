@@ -147,7 +147,7 @@ fn a_project_header_has_no_session_model_and_a_subagent_that_ends_is_a_change_on
     assert_eq!(board.content().unwrap().session, None, "a project is not a session");
 }
 
-// ---------- T2: the overview (header, four windows, compact rows, borders, empty states) ----------
+// ---------- T2: the overview (header and its mascot, four titled sections, compact rows, empty states) ----------
 
 /// The frame of the whole terminal for `state`, and the inside of its «Detalle» panel.
 fn drawn(board: &Board, w: u16, h: u16, state: &State) -> (Buffer, Rect) {
@@ -180,39 +180,145 @@ fn all_fg(cells: &[&Cell], colour: Color) -> bool {
     cells.iter().all(|c| c.fg == colour)
 }
 
-/// What the inside of window `pane` reads, row by row (the grid layout: inside its border and its padding).
+/// What window `pane` reads under its title row, row by row (the grid layout).
 fn window_rows(buf: &Buffer, panel: Rect, pane: usize) -> Vec<String> {
     let w = plan(panel).windows[pane];
-    rows(buf, Rect::new(w.x + 2, w.y + 1, w.width - 4, w.height - 2)).into_iter().filter(|row| !row.is_empty()).collect()
+    rows(buf, Rect::new(w.x, w.y + 1, w.width, w.height - 1)).into_iter().filter(|row| !row.is_empty()).collect()
+}
+
+/// The title row of window `pane` (the grid layout): the whole first row of its cell.
+fn title_of(buf: &Buffer, panel: Rect, pane: usize) -> String {
+    rows(buf, Rect { height: 1, ..plan(panel).windows[pane] }).remove(0)
+}
+
+/// A board whose mirror does not vouch for what it holds.
+fn stale(events: Vec<AgentEvent>) -> Board {
+    let mut board = Board::default();
+    board.sync(Some(Mirror { key: [1, 0, 0], coverage: Coverage::Incomplete, offset_min: 0, events: Some(events) }), NOW);
+    board
+}
+
+/// `quiet` after two shell commands of its own, none open: a `cargo build` that went well, then a `cargo fmt` that failed.
+fn rested() -> Vec<AgentEvent> {
+    let ended = |age: u64, call: &str, status: Status| {
+        let mut e = tool("solo", Kind::ToolEnd, age, "Bash", None, call);
+        e.status = Some(status);
+        e
+    };
+    let mut events = quiet();
+    events.extend([
+        tool("solo", Kind::ToolStart, 20_000, "Bash", Some("cargo build"), "c1"),
+        ended(19_000, "c1", Status::Ok),
+        tool("solo", Kind::ToolStart, 18_000, "Bash", Some("cargo fmt --check"), "c2"),
+        ended(17_000, "c2", Status::Error),
+    ]);
+    events
+}
+
+/// `fleet` with a sub-agent in every other state: one running with no tool, one failed, one that ended with no result
+/// and a child session nobody has heard of for three hours.
+fn every_fate() -> Vec<AgentEvent> {
+    let mark = |kind: Kind, age: u64, id: &str, status: Option<Status>| {
+        let mut e = tool("orch", kind, age, "general-purpose", None, id);
+        e.status = status;
+        e
+    };
+    let mut events = fleet();
+    events.extend([
+        mark(Kind::SubagentStart, 9_000, "idle", None),
+        mark(Kind::SubagentStart, 9_000, "bad", None),
+        mark(Kind::SubagentEnd, 8_000, "bad", Some(Status::Error)),
+        mark(Kind::SubagentStart, 9_000, "mute", None),
+        mark(Kind::SubagentEnd, 8_000, "mute", None),
+    ]);
+    let mut lost = ev("gone", Kind::Prompt, 3 * 3_600_000);
+    lost.parent_session_id = Some("orch".into());
+    events.insert(0, lost);
+    events
 }
 
 #[test]
-fn the_header_names_the_agent_its_model_and_effort_then_its_state_its_age_and_whether_it_is_live() {
-    let (buf, panel) = drawn(&board_of(fleet()), 120, 40, &State::default());
+fn the_header_names_the_agent_its_model_and_effort_then_its_state_as_one_word_and_its_age() {
+    // 110×32 leaves the panel 47 cells: a grid one cell too narrow for the mascot, so the header is its two rows.
+    let (buf, panel) = drawn(&board_of(fleet()), 110, 32, &State::default());
     let text = rows(&buf, panel);
-    assert_eq!(text[0], "✻ claude · claude-opus-5-5 · esfuerzo high");
-    assert_eq!(text[1], "⚙ ejecutando herramienta · hace <1 min · ● vivo");
+    assert_eq!((panel.width, text[0].as_str(), text[1].as_str()), (47, "✻ claude · claude-opus-5-5 · esfuerzo high", "ejecutando herramienta · hace <1 min"));
     let name = cells(&buf, panel, "✻ claude");
-    assert!(all_fg(&name, theme::identity("claude").color) && name.iter().all(|c| c.modifier.contains(Modifier::BOLD)), "the mascot and the name wear the brand colour");
+    assert!(all_fg(&name, theme::identity("claude").color) && name.iter().all(|c| c.modifier.contains(Modifier::BOLD)), "the icon and the name wear the brand colour");
     assert!(all_fg(&cells(&buf, panel, "claude-opus-5-5"), theme::TEXT) && all_fg(&cells(&buf, panel, "esfuerzo high"), theme::MUTED));
-    assert!(all_fg(&cells(&buf, panel, "⚙ ejecutando herramienta"), theme::CYAN), "the glyph and the colour of the state");
-    assert!(all_fg(&cells(&buf, panel, "hace <1 min"), theme::MUTED) && all_fg(&cells(&buf, panel, "● vivo"), theme::EMERALD));
-    // A mirror that is not live says so in amber; a model nobody reported is said, never guessed.
-    let mut lost = Board::default();
-    lost.sync(Some(Mirror { key: [1, 0, 0], coverage: Coverage::Incomplete, offset_min: 0, events: Some(quiet()) }), NOW);
-    let (buf, panel) = drawn(&lost, 120, 40, &State::default());
-    let text = rows(&buf, panel);
-    assert_eq!(text[0], "✻ claude · modelo sin lectura");
-    assert_eq!(text[1], "● trabajando · hace <1 min · no en vivo");
-    assert!(all_fg(&cells(&buf, panel, "no en vivo"), theme::AMBER) && all_fg(&cells(&buf, panel, "modelo sin lectura"), theme::MUTED));
-    // A panel too narrow for the whole state row drops the word «hace», never the live flag at its end.
-    let (buf, panel) = drawn(&board_of(fleet()), 100, 32, &State::default());
-    assert_eq!((panel.width, rows(&buf, panel)[1].as_str()), (43, "⚙ ejecutando herramienta · <1 min · ● vivo"));
-    // Narrower still (the chat layout): the age goes, then the effort; the state, the live flag and the model stay whole.
+    // The state is said once, as its word in its colour: no glyph before it, and nothing after the age while the mirror is live.
+    assert!(all_fg(&cells(&buf, panel, "ejecutando herramienta"), theme::state_glyph("running-tool").1) && all_fg(&cells(&buf, panel, "hace <1 min"), theme::MUTED));
+    let head = text[..2].join("\n");
+    assert!(!head.contains(['⚙', '●']) && !head.contains("vivo"), "{head}");
+    // A mirror that is not live says so in amber at the end; a model nobody reported is said, never guessed.
+    let (buf, panel) = drawn(&stale(quiet()), 110, 32, &State::default());
+    assert_eq!(rows(&buf, panel)[..2], ["✻ claude · modelo sin lectura", "trabajando · hace <1 min · no en vivo"]);
+    assert!(all_fg(&cells(&buf, panel, "trabajando"), theme::state_glyph("working").1) && all_fg(&cells(&buf, panel, "no en vivo"), theme::AMBER) && all_fg(&cells(&buf, panel, "modelo sin lectura"), theme::MUTED));
+    // A row too narrow for all of it drops the word «hace», then the age: the state and the «no en vivo» at its end stay whole.
+    let (buf, panel) = drawn(&stale(fleet()), 110, 32, &State::default());
+    assert_eq!(rows(&buf, panel)[1], "ejecutando herramienta · <1 min · no en vivo");
+    let (buf, panel) = drawn(&stale(fleet()), 100, 32, &State::default());
+    assert_eq!((panel.width, rows(&buf, panel)[1].as_str()), (43, "ejecutando herramienta · no en vivo"));
+    // The compact layout (the chat layout at 100×32) keeps the two rows too; its first one gives up the effort.
     let mut typing = State::default();
     typing.focus = Focus::Input;
     let (buf, panel) = drawn(&board_of(fleet()), 100, 32, &typing);
-    assert_eq!((panel.width, rows(&buf, panel)[..2].to_vec()), (40, vec!["✻ claude · claude-opus-5-5".to_owned(), "⚙ ejecutando herramienta · ● vivo".to_owned()]));
+    assert_eq!((panel.width, rows(&buf, panel)[..2].to_vec()), (40, vec!["✻ claude · claude-opus-5-5".to_owned(), "ejecutando herramienta · hace <1 min".to_owned()]));
+}
+
+#[test]
+fn a_roomy_grid_draws_the_mascot_beside_four_header_rows_and_a_click_on_any_of_them_opens_the_session_sheet() {
+    let board = board_of(fleet());
+    let (buf, panel) = drawn(&board, 140, 44, &State::default());
+    let header = plan(panel).header;
+    assert_eq!((panel.width, panel.height, header), (61, 22, Rect { height: sprite::ROWS, ..panel }));
+    // The 12×4 sprite of the session at the left edge, cell for cell.
+    let mascot = sprite::mascot("claude", None);
+    assert_eq!((mascot.len(), mascot[0].spans.len()), (4, sprite::COLS));
+    for (y, line) in mascot.iter().enumerate() {
+        for (x, span) in line.spans.iter().enumerate() {
+            let cell = &buf[(panel.x + x as u16, panel.y + y as u16)];
+            assert_eq!((cell.symbol(), span.style.fg.unwrap_or(cell.fg), span.style.bg.unwrap_or(cell.bg)), (span.content.as_ref(), cell.fg, cell.bg), "the cell {x},{y} of the mascot");
+        }
+    }
+    assert!(buf[(panel.x + 2, panel.y + 1)].symbol() == "▀" && buf[(panel.x + 2, panel.y + 1)].fg == theme::identity("claude").color, "the sprite wears the brand colour");
+    // Two blank cells, then the four rows of text: who, the state, the project with its sub-agents, the key of the sheet.
+    assert!((0..4).all(|y| (12..14).all(|x| buf[(panel.x + x, panel.y + y)].symbol() == " ")));
+    let words = Rect { x: panel.x + 14, width: panel.width - 14, ..header };
+    assert_eq!(rows(&buf, words), ["✻ claude · claude-opus-5-5 · esfuerzo high", "ejecutando herramienta · hace <1 min", "one · 2 subagentes", " 0  ficha de la sesión"]);
+    assert!(all_fg(&cells(&buf, words, "one · 2 subagentes"), theme::MUTED) && all_fg(&cells(&buf, words, "ficha de la sesión"), theme::MUTED));
+    let cap = cells(&buf, words, " 0 ");
+    assert!(cap.iter().all(|c| c.fg == theme::CYAN && c.bg == theme::PILL_BG && c.modifier.contains(Modifier::BOLD)), "the key that opens the sheet is a key cap");
+    // One blank row, then the windows.
+    assert!(rows(&buf, panel)[4].is_empty() && rows(&buf, panel)[5].starts_with(" 1  Subagentes ─"), "{:?}", rows(&buf, panel));
+    // A click anywhere on the header, the mascot and the fourth row included, opens the «Sesión» sheet.
+    let outer = Rect::new(panel.x - 1, panel.y - 1, panel.width + 2, panel.height + 2);
+    for (x, y) in [(0, 0), (11, 3), (13, 2), (panel.width - 1, 3)] {
+        assert_eq!(click(model(&board), &Nav::default(), outer, Position::new(panel.x + x, panel.y + y)), Some(Win::Open(Pane::Session)), "{x},{y}");
+    }
+    assert_eq!(click(model(&board), &Nav::default(), outer, Position::new(panel.x, panel.y + 4)), None, "the blank row under the header is nobody's");
+    // A session with one sub-agent counts it in the singular; one with none names its project alone.
+    let alone: Vec<AgentEvent> = fleet().into_iter().filter(|e| e.session_id == "orch").collect();
+    let (buf, _) = drawn(&board_of(alone), 140, 44, &State::default());
+    assert_eq!(rows(&buf, words)[2], "one · 1 subagente");
+    let (buf, _) = drawn(&board_of(quiet()), 140, 44, &State::default());
+    assert_eq!(rows(&buf, words)[2..], ["one", " 0  ficha de la sesión"]);
+    // The mascot needs 48 columns and 12 rows inside the panel, which the chat layout at 120×40 has exactly: there the
+    // rows of text are 34 cells and give up what a narrow header gives up.
+    let mut typing = State::default();
+    typing.focus = Focus::Input;
+    let (buf, panel) = drawn(&board, 120, 40, &typing);
+    assert_eq!((panel.width, panel.height, plan(panel).header.height), (48, 12, 4));
+    assert_eq!(buf[(panel.x + 2, panel.y + 1)].symbol(), "▀");
+    assert_eq!(rows(&buf, Rect { x: panel.x + 14, width: 34, height: 4, ..panel }), ["✻ claude · claude-opus-5-5", "ejecutando herramienta · <1 min", "one · 2 subagentes", " 0  ficha de la sesión"]);
+    // One column or one row less (47×15, 48×11): the grid keeps the two rows of text, with no mascot.
+    for (w, h, inside) in [(110, 32, (47, 15)), (112, 24, (48, 11))] {
+        let (buf, panel) = drawn(&board, w, h, &State::default());
+        let text = rows(&buf, panel);
+        assert_eq!(((panel.width, panel.height), plan(panel).grid, plan(panel).header.height), (inside, true, 2));
+        assert_eq!(text[..3], ["✻ claude · claude-opus-5-5 · esfuerzo high", "ejecutando herramienta · hace <1 min", ""]);
+        assert!(!text.join("\n").contains(['▀', '▄']) && !text.join("\n").contains("ficha de la sesión"), "{text:?}");
+    }
 }
 
 #[test]
@@ -232,41 +338,32 @@ fn the_one_row_summary_of_the_message_keeps_the_end_of_its_last_line() {
 }
 
 #[test]
-fn the_four_windows_wear_their_number_and_each_shows_a_summary_of_its_own() {
+fn the_four_windows_are_titled_sections_with_their_key_cap_and_a_hairline_instead_of_a_box() {
     let (buf, panel) = drawn(&board_of(fleet()), 120, 40, &State::default());
-    let text = rows(&buf, panel).join("\n");
-    for title in ["╭ 1  Subagentes ─", "╭ 2  Actividad ─", "╭ 3  Archivos ─", "╭ 4  Mensaje ─"] {
-        assert!(text.contains(title), "{title}\n{text}");
-    }
-    // The number is a key cap, like the keys of every legend.
-    let cap = cells(&buf, panel, " 1 ");
-    assert!(cap.iter().all(|c| c.fg == theme::CYAN && c.bg == theme::PILL_BG && c.modifier.contains(Modifier::BOLD)));
-    // Subagentes: counts by state, then the roles.
-    assert_eq!(window_rows(&buf, panel, 0), ["● 1 corriendo", "✓ 1 terminado", "Explore · review-risk"]);
-    // Actividad: the open tools (newest first), the latest commands, how many are open.
-    assert_eq!(window_rows(&buf, panel, 1), ["⚙ Bash cargo test --l…", "⚙ Edit quota.rs", "✕ cargo fmt --check", "✓ cargo build", "2 abiertas ahora"]);
-    // Archivos: how many, then the newest with the lines the data carried.
-    assert_eq!(window_rows(&buf, panel, 2), ["2 modificados", "quota.rs     +120 −80", "theme.rs      +40 −12"]);
-    // Mensaje: its age, then the end of the message.
-    assert_eq!(window_rows(&buf, panel, 3), ["hace <1 min", "Hecho", "Rediseñé las baterías", "de cuota.", "• cambié dos", "  archivos", "• corre cargo test"]);
     let window = plan(panel).windows;
-    assert!(all_fg(&cells(&buf, window[0], "● 1"), theme::EMERALD) && all_fg(&cells(&buf, window[1], "✕"), theme::RUBY));
-    assert!(all_fg(&cells(&buf, window[2], "+120"), theme::EMERALD) && all_fg(&cells(&buf, window[2], "−80"), theme::RUBY));
-    assert!(all_fg(&cells(&buf, window[3], "hace <1 min"), theme::MUTED));
-}
-
-#[test]
-fn a_window_with_something_live_wears_a_coloured_border_and_the_others_rest() {
-    let border = |buf: &Buffer, panel: Rect, pane: usize| {
-        let w = plan(panel).windows[pane];
-        (buf[(w.x, w.y)].symbol().to_owned(), buf[(w.x, w.y)].fg)
-    };
-    let (buf, panel) = drawn(&board_of(fleet()), 120, 40, &State::default());
-    assert_eq!(border(&buf, panel, 0), ("╭".to_owned(), theme::CYAN), "a sub-agent is running");
-    assert_eq!(border(&buf, panel, 1), ("╭".to_owned(), theme::CYAN), "a tool is open");
-    assert_eq!((border(&buf, panel, 2).1, border(&buf, panel, 3).1), (theme::BORDER, theme::BORDER), "nothing live in the files or the message");
-    assert!(all_fg(&cells(&buf, panel, "Subagentes"), theme::CYAN) && all_fg(&cells(&buf, panel, "Archivos"), theme::NEUTRAL));
-    // One failed: ruby wins over the running ones, it needs a look.
+    assert_eq!((panel.width, panel.height, window.map(|w| w.width)), (52, 19, [24, 25, 24, 25]));
+    // The first row of each: its key cap, its title and a hairline to the end of its cell.
+    assert_eq!([0, 1, 2].map(|pane| title_of(&buf, panel, pane)), [format!(" 1  Subagentes {}", "─".repeat(9)), format!(" 2  Actividad {}", "─".repeat(11)), format!(" 3  Archivos {}", "─".repeat(11))]);
+    assert!(title_of(&buf, panel, 3).starts_with(" 4  Mensaje ─"));
+    assert!(window.iter().all(|w| all_fg(&cells(&buf, Rect { height: 1, ..*w }, "─"), theme::BORDER)), "the hairline is the colour of a border at rest");
+    // No box is drawn anywhere inside the panel.
+    let text = rows(&buf, panel).join("\n");
+    assert!(!text.contains(['╭', '╮', '╰', '╯', '│']), "{text}");
+    // The number is a key cap, like the keys of every legend. The title is quiet and bold: a running sub-agent or an
+    // open tool no longer turns it cyan.
+    let cap = cells(&buf, window[0], " 1 ");
+    assert!(cap.iter().all(|c| c.fg == theme::CYAN && c.bg == theme::PILL_BG && c.modifier.contains(Modifier::BOLD)));
+    for title in ["Subagentes", "Actividad", "Archivos", "Mensaje"] {
+        let name = cells(&buf, panel, title);
+        assert!(all_fg(&name, theme::NEUTRAL) && name.iter().all(|c| c.modifier.contains(Modifier::BOLD)), "{title}");
+    }
+    // The summary starts on the next row, flush with the key cap.
+    assert_eq!([0, 1, 2, 3].map(|pane| buf[(window[pane].x, window[pane].y + 1)].symbol().to_owned()), ["2", "B", "2", "H"], "{text}");
+    // The two columns are three cells apart, and one blank row separates the upper windows from the lower ones.
+    assert_eq!((window[1].x - (window[0].x + window[0].width), window[2].y - (window[0].y + window[0].height)), (3, 1));
+    let gap = Rect::new(window[0].x + window[0].width, window[0].y, 3, panel.y + panel.height - window[0].y);
+    assert!(rows(&buf, gap).iter().all(String::is_empty) && rows(&buf, panel)[usize::from(window[2].y - panel.y) - 1].is_empty(), "{text}");
+    // One sub-agent failed: the title of its window is ruby (it needs a look) and nothing else changes colour.
     let mut events = fleet();
     let mut failed = by(ev("orch", Kind::ToolStart, 9_000), "general-purpose", "ag2");
     failed.tool = Some("Read".into());
@@ -274,8 +371,112 @@ fn a_window_with_something_live_wears_a_coloured_border_and_the_others_rest() {
     end.status = Some(Status::Error);
     events.extend([failed, end]);
     let (buf, panel) = drawn(&board_of(events), 120, 40, &State::default());
-    assert_eq!(border(&buf, panel, 0).1, theme::RUBY);
-    assert_eq!(window_rows(&buf, panel, 0)[..3], ["● 1 corriendo", "✓ 1 terminado", "✕ 1 fallido"]);
+    let name = cells(&buf, panel, "Subagentes");
+    assert!(all_fg(&name, theme::RUBY) && name.iter().all(|c| c.modifier.contains(Modifier::BOLD)));
+    assert!(all_fg(&cells(&buf, panel, "Actividad"), theme::NEUTRAL) && all_fg(&cells(&buf, window[0], "─"), theme::BORDER));
+}
+
+#[test]
+fn the_subagents_summary_counts_in_words_and_lists_every_subagent_with_its_fate() {
+    // 140×44 leaves each window 29 cells and seven rows under its title.
+    let (buf, panel) = drawn(&board_of(fleet()), 140, 44, &State::default());
+    let area = plan(panel).windows[0];
+    assert_eq!((area.width, area.height), (29, 8));
+    // One row of counts, as text; then one row per sub-agent: a running one is its role alone, a finished one says so
+    // against the right edge.
+    assert_eq!(window_rows(&buf, panel, 0), ["1 corriendo · 1 terminado".to_owned(), "Explore".to_owned(), format!("{:<22}terminó", "review-risk")]);
+    assert!(all_fg(&cells(&buf, area, "1 corriendo"), theme::NEUTRAL) && all_fg(&cells(&buf, area, "1 terminado"), theme::NEUTRAL), "the counts are quiet");
+    assert!(all_fg(&cells(&buf, area, "Explore"), theme::TEXT), "a running one is read first");
+    assert!(all_fg(&cells(&buf, area, "review-risk"), theme::MUTED) && all_fg(&cells(&buf, area, "terminó"), theme::MUTED));
+    // Every fate, each with its words against the right edge; only «falló» carries colour. Counts that do not fit
+    // their row are never cut in the middle of a word: the row says how many sub-agents there are, and the rows under
+    // it say the fate of each.
+    let (buf, panel) = drawn(&board_of(every_fate()), 140, 44, &State::default());
+    assert_eq!(
+        window_rows(&buf, panel, 0),
+        [
+            "6 subagentes".to_owned(),
+            "Explore".to_owned(),
+            "general-purpose".to_owned(),
+            format!("{:<24}falló", "general-purpose"),
+            format!("{:<16}sin resultado", "general-purpose"),
+            format!("{:<22}terminó", "review-risk"),
+            format!("{:<22}perdido", "subagente"),
+        ]
+    );
+    assert!(all_fg(&cells(&buf, area, "falló"), theme::RUBY) && all_fg(&cells(&buf, area, "sin resultado"), theme::MUTED) && all_fg(&cells(&buf, area, "perdido"), theme::MUTED));
+    // (The needle ends in a blank so it is the role «subagente» of the lost one, not the «6 subagentes» of the count.)
+    assert!(all_fg(&cells(&buf, area, "subagente ")[..9], theme::MUTED), "one that does not run is dim");
+    // No state glyph anywhere in the window (S1).
+    let text = rows(&buf, area).join("\n");
+    assert!(!text.contains(['●', '✓', '✕', '○', '◌']), "{text}");
+    // When they do not all fit (120×40 leaves four rows under the counts), the last row says how many are left out.
+    let (buf, panel) = drawn(&board_of(every_fate()), 120, 40, &State::default());
+    let area = plan(panel).windows[0];
+    assert_eq!((area.height, window_rows(&buf, panel, 0)[1..].to_vec()), (6, vec!["Explore".to_owned(), "general-purpose".to_owned(), format!("{:<19}falló", "general-purpose"), "+3 más".to_owned()]));
+    assert!(all_fg(&cells(&buf, area, "+3 más"), theme::MUTED));
+    // The compact row is the counts alone, whole in the 96 cells of the stacked 98×32 (two header rows above it): a
+    // failed count is ruby, a lost one amber, the others quiet.
+    let (buf, panel) = drawn(&board_of(every_fate()), 98, 32, &State::default());
+    assert_eq!((plan(panel).grid, panel.width, rows(&buf, panel)[2].as_str()), (false, 96, " 1  Subagentes  2 corriendo · 1 terminado · 1 fallido · 1 sin resultado · 1 perdido"));
+    assert!(all_fg(&cells(&buf, panel, "1 fallido"), theme::RUBY) && all_fg(&cells(&buf, panel, "1 perdido"), theme::AMBER));
+    assert!(all_fg(&cells(&buf, panel, "2 corriendo"), theme::NEUTRAL) && all_fg(&cells(&buf, panel, "1 terminado"), theme::NEUTRAL) && all_fg(&cells(&buf, panel, "1 sin resultado"), theme::NEUTRAL));
+}
+
+#[test]
+fn the_activity_summary_marks_an_open_tool_with_ahora_and_a_failed_command_with_fallo() {
+    let (buf, panel) = drawn(&board_of(fleet()), 140, 44, &State::default());
+    let area = plan(panel).windows[1];
+    assert_eq!(area.width, 29);
+    // The open tools (newest first), each with «ahora» against the right edge; then the finished commands, newest
+    // first, a failed one with «falló» there. Nothing counts the open ones.
+    assert_eq!(window_rows(&buf, panel, 1), [format!("{:<24}ahora", "Bash cargo test --lib"), format!("{:<24}ahora", "Edit quota.rs"), format!("{:<24}falló", "cargo fmt --check"), "cargo build".to_owned()]);
+    assert!(all_fg(&cells(&buf, area, "Bash"), theme::TEXT) && all_fg(&cells(&buf, area, "cargo test --lib"), theme::NEUTRAL) && all_fg(&cells(&buf, area, "ahora"), theme::CYAN));
+    assert!(all_fg(&cells(&buf, area, "cargo fmt --check"), theme::MUTED) && all_fg(&cells(&buf, area, "falló"), theme::RUBY) && all_fg(&cells(&buf, area, "cargo build"), theme::MUTED));
+    let text = rows(&buf, area).join("\n");
+    assert!(!text.contains(['⚙', '✓', '✕', '○']) && !text.contains("abierta"), "no state glyph (S1) and no count of what is open\n{text}");
+    // A tool whose row is too narrow is cut, never its «ahora» (120×40 leaves the window 25 cells).
+    let (buf, panel) = drawn(&board_of(fleet()), 120, 40, &State::default());
+    assert_eq!(window_rows(&buf, panel, 1)[0], "Bash cargo test --… ahora");
+    // The compact row: the newest open tool, «ahora», and how many are open when it is more than one.
+    let (buf, panel) = drawn(&board_of(fleet()), 80, 24, &State::default());
+    assert_eq!(rows(&buf, panel)[2], " 2  Actividad   Bash cargo test --lib · ahora · 2 abiertas");
+    assert!(all_fg(&cells(&buf, panel, "ahora"), theme::CYAN) && all_fg(&cells(&buf, panel, "2 abiertas"), theme::MUTED));
+    let mut one = fleet();
+    one.retain(|e| e.call_id.as_deref() != Some("e1"));
+    let (buf, panel) = drawn(&board_of(one), 80, 24, &State::default());
+    assert_eq!(rows(&buf, panel)[2], " 2  Actividad   Bash cargo test --lib · ahora");
+    // Nothing open: the commands, then the quiet «ninguna abierta ahora» that was there; the compact row is the newest command.
+    let (buf, panel) = drawn(&board_of(rested()), 140, 44, &State::default());
+    let area = plan(panel).windows[1];
+    assert_eq!(window_rows(&buf, panel, 1), [format!("{:<24}falló", "cargo fmt --check"), "cargo build".to_owned(), "ninguna abierta ahora".to_owned()]);
+    assert!(all_fg(&cells(&buf, area, "ninguna abierta ahora"), theme::MUTED));
+    let (buf, panel) = drawn(&board_of(rested()), 80, 24, &State::default());
+    assert_eq!(rows(&buf, panel)[2], " 2  Actividad   cargo fmt --check · falló");
+    assert!(all_fg(&cells(&buf, panel, "cargo fmt --check"), theme::MUTED) && all_fg(&cells(&buf, panel, "falló"), theme::RUBY));
+}
+
+#[test]
+fn the_files_summary_is_as_it_was_and_the_age_of_the_message_ends_its_title_row() {
+    let (buf, panel) = drawn(&board_of(fleet()), 120, 40, &State::default());
+    let window = plan(panel).windows;
+    // Archivos: how many, then the newest with the lines the data carried.
+    assert_eq!(window_rows(&buf, panel, 2), ["2 modificados", "quota.rs        +120 −80", "theme.rs         +40 −12"]);
+    assert!(all_fg(&cells(&buf, window[2], "2 modificados"), theme::NEUTRAL) && all_fg(&cells(&buf, window[2], "+120"), theme::EMERALD) && all_fg(&cells(&buf, window[2], "−80"), theme::RUBY));
+    // Mensaje: its age after the hairline, against the right edge of its title row; under it, the message alone.
+    assert_eq!(title_of(&buf, panel, 3), " 4  Mensaje ─ hace <1 min");
+    assert!(all_fg(&cells(&buf, window[3], "hace <1 min"), theme::MUTED) && all_fg(&cells(&buf, window[3], "─"), theme::BORDER));
+    assert_eq!(window_rows(&buf, panel, 3), ["Hecho", "Rediseñé las baterías de", "cuota.", "• cambié dos archivos", "• corre cargo test"]);
+    // A narrower title row drops the word «hace» (100×32 leaves the window 20 cells), then the age: the title stays whole.
+    let (buf, panel) = drawn(&board_of(fleet()), 100, 32, &State::default());
+    assert_eq!((plan(panel).windows[3].width, title_of(&buf, panel, 3).as_str()), (20, " 4  Mensaje ─ <1 min"));
+    let mut old = fleet();
+    old.iter_mut().filter(|e| e.kind == Kind::Message).for_each(|e| e.ts = NOW - 3 * 3_600_000);
+    let (buf, panel) = drawn(&board_of(old), 100, 32, &State::default());
+    assert_eq!(title_of(&buf, panel, 3), format!(" 4  Mensaje {}", "─".repeat(8)));
+    // No message yet: the hairline runs to the end of the cell.
+    let (buf, panel) = drawn(&board_of(quiet()), 120, 40, &State::default());
+    assert_eq!(title_of(&buf, panel, 3), format!(" 4  Mensaje {}", "─".repeat(13)));
 }
 
 #[test]
@@ -284,26 +485,31 @@ fn an_empty_window_is_dimmed_and_says_so() {
     assert_eq!(window_rows(&buf, panel, 0), ["sin subagentes"]);
     assert_eq!(window_rows(&buf, panel, 1), ["sin actividad"]);
     assert_eq!(window_rows(&buf, panel, 2), ["sin archivos"]);
-    assert_eq!(window_rows(&buf, panel, 3), ["sin mensajes del", "agente todavía"], "the existing placeholder");
-    for words in ["sin subagentes", "sin actividad", "sin archivos", "agente todavía", "Subagentes", "Mensaje"] {
+    assert_eq!(window_rows(&buf, panel, 3), ["sin mensajes del agente", "todavía"], "the existing placeholder");
+    for words in ["sin subagentes", "sin actividad", "sin archivos", "todavía", "Subagentes", "Mensaje"] {
         assert!(all_fg(&cells(&buf, panel, words), theme::MUTED), "{words} is quiet");
     }
-    let cap = cells(&buf, panel, " 1 ");
-    assert!(cap.iter().all(|c| c.fg == theme::NEUTRAL && !c.modifier.contains(Modifier::BOLD)), "the number of an empty window does not shine");
-    let w = plan(panel).windows[0];
-    assert_ne!(buf[(w.x, w.y)].fg, theme::CYAN);
+    let cap = cells(&buf, plan(panel).windows[0], " 1 ");
+    assert!(cap.iter().all(|c| c.fg == theme::NEUTRAL && c.bg == theme::PILL_BG && !c.modifier.contains(Modifier::BOLD)), "the number of an empty window does not shine");
+    assert!(all_fg(&cells(&buf, plan(panel).windows[0], "─"), theme::BORDER), "its hairline is the one of every window");
 }
 
 #[test]
 fn the_grid_needs_forty_columns_and_ten_rows_and_a_smaller_panel_gets_one_row_per_window() {
     let at = |w: u16, h: u16| plan(Rect::new(3, 5, w, h));
-    assert_eq!((GRID_MIN_WIDTH, GRID_MIN_HEIGHT), (40, 10));
-    // The grid: two header rows, then two rows of two windows that share the rest (the lower row takes the odd one).
+    assert_eq!((GRID_MIN_WIDTH, GRID_MIN_HEIGHT, MASCOT_MIN_WIDTH, MASCOT_MIN_HEIGHT), (40, 10, 48, 12));
+    // The grid: two header rows and a blank one, then two rows of two windows that share the rest: three cells between
+    // the columns (the right one takes the odd cell), a blank row between the rows (the lower one takes the odd row).
     let p = at(40, 10);
     assert!(p.grid && !at(39, 10).grid && !at(40, 9).grid);
     assert_eq!(p.header, Rect::new(3, 5, 40, 2));
-    assert_eq!(p.windows, [Rect::new(3, 7, 19, 4), Rect::new(23, 7, 20, 4), Rect::new(3, 11, 19, 4), Rect::new(23, 11, 20, 4)]);
-    assert_eq!(at(53, 19).windows.map(|w| w.height), [8, 8, 9, 9]);
+    assert_eq!(p.windows, [Rect::new(3, 8, 18, 3), Rect::new(24, 8, 19, 3), Rect::new(3, 12, 18, 3), Rect::new(24, 12, 19, 3)]);
+    assert_eq!(at(47, 15).windows.map(|w| w.height), [5, 5, 6, 6]);
+    // From 48 columns and 12 rows on the header takes the four rows of the mascot, and each window still has its title
+    // and two rows.
+    assert_eq!([at(48, 12), at(47, 12), at(48, 11)].map(|p| p.header.height), [sprite::ROWS, 2, 2]);
+    assert_eq!(at(48, 12).windows, [Rect::new(3, 10, 22, 3), Rect::new(28, 10, 23, 3), Rect::new(3, 14, 22, 3), Rect::new(28, 14, 23, 3)]);
+    assert_eq!(at(53, 19).windows.map(|w| w.height), [6, 6, 7, 7]);
     // Compact: one row per window under the header; a short panel keeps the windows and gives up the header rows.
     let p = at(39, 10);
     assert_eq!((p.header, p.windows), (Rect::new(3, 5, 39, 2), [Rect::new(3, 7, 39, 1), Rect::new(3, 8, 39, 1), Rect::new(3, 9, 39, 1), Rect::new(3, 10, 39, 1)]));
@@ -316,21 +522,21 @@ fn the_grid_needs_forty_columns_and_ten_rows_and_a_smaller_panel_gets_one_row_pe
         rows(&buf, panel),
         [
             "✻ claude · claude-opus-5-5 · esfuerzo high",
-            " 1  Subagentes  ● 1 corriendo · ✓ 1",
-            " 2  Actividad   ⚙ Bash cargo test --lib · 2 abiertas",
+            " 1  Subagentes  1 corriendo · 1 terminado",
+            " 2  Actividad   Bash cargo test --lib · ahora · 2 abiertas",
             " 3  Archivos    2 modificados · quota.rs, theme.rs",
             " 4  Mensaje     hace <1 min · • corre cargo test",
         ]
     );
     let cap = cells(&buf, panel, " 3 ");
     assert!(cap.iter().all(|c| c.fg == theme::CYAN && c.bg == theme::PILL_BG), "the number is a key cap there too");
-    assert!(all_fg(&cells(&buf, panel, "Subagentes"), theme::CYAN) && all_fg(&cells(&buf, panel, "Archivos"), theme::NEUTRAL), "the live accent is kept on the name");
+    assert!(all_fg(&cells(&buf, panel, "Subagentes"), theme::NEUTRAL) && all_fg(&cells(&buf, panel, "Archivos"), theme::NEUTRAL), "a name is quiet there too: nothing is cyan because something runs");
     // The chat layout at 100×32 is compact too, with both header rows.
     let mut typing = State::default();
     typing.focus = Focus::Input;
     let (buf, panel) = drawn(&board_of(fleet()), 100, 32, &typing);
     assert!(!plan(panel).grid && plan(panel).header.height == 2, "{panel:?}");
-    assert!(rows(&buf, panel)[2].starts_with(" 1  Subagentes  ● 1 corriendo"), "{:?}", rows(&buf, panel));
+    assert!(rows(&buf, panel)[2].starts_with(" 1  Subagentes  1 corriendo"), "{:?}", rows(&buf, panel));
 }
 
 #[test]
@@ -411,7 +617,7 @@ fn a_window_opens_over_the_whole_panel_with_its_path_in_the_title_and_the_way_ba
     assert!(board.window(Win::Back, size(120, 40)));
     let (buf, panel) = drawn(&board, 120, 40, &State::default());
     assert!(top_border(&buf, panel).starts_with("╭ Detalle ─") && !top_border(&buf, panel).contains("Esc"), "{}", top_border(&buf, panel));
-    assert!(rows(&buf, panel)[2].starts_with("╭ 1  Subagentes"), "the overview is back");
+    assert!(rows(&buf, panel)[5].starts_with(" 1  Subagentes ─"), "the overview is back");
     assert!(!board.window(Win::Back, size(120, 40)), "with no window open there is nothing to go back from");
 }
 
@@ -581,7 +787,8 @@ fn the_header_opens_the_session_sheet_with_the_facts_the_panel_listed() {
     let (buf, panel) = drawn(&board, 120, 40, &State::default());
     assert!(top_border(&buf, panel).starts_with("╭ Detalle › Sesión ─"));
     let text = rows(&buf, panel);
-    assert_eq!(text[..3], ["✻ claude · claude-opus-5-5 · esfuerzo high", "⚙ ejecutando herramienta · hace <1 min · ● vivo", ""], "the header stays on top of its own sheet");
+    // Its two rows, with no mascot (that is the overview's), and the state as the overview words it.
+    assert_eq!(text[..3], ["✻ claude · claude-opus-5-5 · esfuerzo high", "ejecutando herramienta · hace <1 min", ""], "the header stays on top of its own sheet");
     let labels: Vec<&str> = text[3..].iter().filter(|row| !row.starts_with(' ') && !row.is_empty()).map(|row| row.split(": ").next().unwrap()).collect();
     assert_eq!(labels, ["proyecto", "inicio", "última actividad", "estado", "terminada", "herramientas abiertas", "observación", "motivo"]);
     assert!(text.contains(&"proyecto: one".to_owned()) && text.contains(&"observación: en vivo".to_owned()) && text.contains(&"motivo: en curso".to_owned()), "{text:?}");

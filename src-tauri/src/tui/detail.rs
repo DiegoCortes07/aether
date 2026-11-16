@@ -1,5 +1,7 @@
-//! The «Detalle» panel of a selected session (detail windows; S1–S5): a two-row header and four small windows
-//! (Subagentes, Actividad, Archivos, Mensaje) that open over the whole panel, with the «Sesión» sheet behind the header.
+//! The «Detalle» panel of a selected session (detail windows; S1–S5): a header (the session's mascot beside it when
+//! there is room) and four small windows (Subagentes, Actividad, Archivos, Mensaje) that open over the whole panel, with
+//! the «Sesión» sheet behind the header. The overview follows the calm rule (tui-constelacion S1, S5): a state is said
+//! in words, never with a glyph of its own, and only what needs a look carries colour.
 //!
 //! `Model` is what the panel shows of one session, built once per board rebuild from data the terminal already holds: the
 //! row of `assistant::session_rows`, the mirrored events and the engine's own reading of them (`aether::agents::observed`,
@@ -13,6 +15,7 @@ use super::commands;
 use super::keys::{Dir, Pane, Win};
 use super::last::{self, Modified};
 use super::radar::{self, Coverage};
+use super::sprite;
 use super::theme;
 use crate::aether::agents;
 use crate::assistant::SessionRow;
@@ -21,7 +24,7 @@ use ratatui::buffer::Buffer;
 use ratatui::layout::{Position, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, BorderType, Padding, Paragraph};
+use ratatui::widgets::{Block, BorderType, Paragraph};
 use ratatui::Frame;
 use std::ops::Range;
 
@@ -105,6 +108,10 @@ pub(super) struct Sub {
 pub(super) struct Model {
     pub(super) who: theme::Identity,
     pub(super) name: String,
+    /// Its mascot as `sprite::mascot` draws it (12×4 cells): kept drawn, so no raw agent text is kept for it.
+    pub(super) mascot: Vec<Line<'static>>,
+    /// The project it works in, in the words of the «proyecto» fact of `radar::detail`.
+    pub(super) project: String,
     pub(super) model: Option<String>,
     pub(super) effort: Option<String>,
     /// The `session_rows` state (its glyph is `theme::state_glyph`, its word `radar::state_word`).
@@ -173,6 +180,8 @@ impl Model {
         Some(Model {
             who: theme::identity_of(&row.agent, row.source.as_deref()),
             name: radar::clean(theme::display_name(&row.agent, row.source.as_deref()), FIELD),
+            mascot: sprite::mascot(&row.agent, row.source.as_deref()),
+            project: facts.iter().find_map(|fact| fact.strip_prefix("proyecto: ")).unwrap_or_default().to_owned(),
             model: row.model.as_deref().and_then(field),
             effort: row.effort.as_deref().and_then(field),
             state: row.state,
@@ -189,10 +198,14 @@ impl Model {
     }
 }
 
-/// The 2×2 grid of windows needs at least this inner width and height: the two header rows and two rows of windows,
-/// each a border pair around two summary rows. A smaller panel gets one row per window.
+/// The 2×2 grid of windows needs at least this inner width and height: the two header rows, a blank one, and two rows of
+/// windows with a blank row between them, each a title row over two summary rows. A smaller panel gets one row per window.
 pub(super) const GRID_MIN_WIDTH: u16 = 40;
 pub(super) const GRID_MIN_HEIGHT: u16 = 10;
+/// From this inner width and height on, the header of the grid takes the four rows of the mascot: every window still
+/// has its title and two rows, and the words beside the mascot 34 cells.
+pub(super) const MASCOT_MIN_WIDTH: u16 = 48;
+pub(super) const MASCOT_MIN_HEIGHT: u16 = 12;
 
 /// Where the overview puts its parts inside the panel: the header rows on top and the four windows in the order of
 /// their numbers, as a 2×2 `grid` or as one row each. A part that does not fit is an empty rectangle. Drawn and
@@ -206,18 +219,27 @@ pub(super) struct Plan {
 
 /// Rows of the header: who and with what, then in which state.
 const HEADER_ROWS: u16 = 2;
+/// Rows of the header that carries the mascot: the sprite's own (those two, then the project and the key of the sheet).
+const MASCOT_ROWS: u16 = (sprite::PIXEL_ROWS / 2) as u16;
+/// Cells the mascot takes at the left of its header: the sprite and two blank ones.
+const MASCOT_CELLS: u16 = sprite::COLS as u16 + 2;
+/// Blank cells between the two columns of windows.
+const COLUMN_GAP: u16 = 3;
 
-/// Grid: the header's two rows, then two rows of two windows sharing what is left (the lower row takes the odd row, the
-/// right column the odd cell) with one blank cell between the columns. Compact: one row per window, and as many header
-/// rows as are left over (a panel of five rows or fewer gives its header up before any window).
+/// Grid: the header (two rows, or the mascot's four when the panel has room for it), a blank row, then two rows of two
+/// windows sharing what is left (the lower row takes the odd row, the right column the odd cell), with three blank cells
+/// between the columns and a blank row between the rows. Compact: one row per window, and as many header rows as are
+/// left over (a panel of five rows or fewer gives its header up before any window).
 pub(super) fn plan(inner: Rect) -> Plan {
     let Rect { x, y, width, height } = inner;
     if width >= GRID_MIN_WIDTH && height >= GRID_MIN_HEIGHT {
-        let (top, rows) = (y + HEADER_ROWS, height - HEADER_ROWS);
-        let (upper, left) = (rows / 2, (width - 1) / 2);
-        let right = width - 1 - left;
-        let cell = |col: bool, row: bool| Rect::new(if col { x + left + 1 } else { x }, if row { top + upper } else { top }, if col { right } else { left }, if row { rows - upper } else { upper });
-        return Plan { header: Rect::new(x, y, width, HEADER_ROWS), windows: [cell(false, false), cell(true, false), cell(false, true), cell(true, true)], grid: true };
+        let head = if width >= MASCOT_MIN_WIDTH && height >= MASCOT_MIN_HEIGHT { MASCOT_ROWS } else { HEADER_ROWS };
+        // Two rows are nobody's: the one under the header and the one between the windows.
+        let (top, rows) = (y + head + 1, height - head - 2);
+        let (upper, left) = (rows / 2, (width - COLUMN_GAP) / 2);
+        let right = width - COLUMN_GAP - left;
+        let cell = |col: bool, row: bool| Rect::new(if col { x + left + COLUMN_GAP } else { x }, if row { top + upper + 1 } else { top }, if col { right } else { left }, if row { rows - upper } else { upper });
+        return Plan { header: Rect::new(x, y, width, head), windows: [cell(false, false), cell(true, false), cell(false, true), cell(true, true)], grid: true };
     }
     let rows = height.min(4);
     let head = (height - rows).min(HEADER_ROWS);
@@ -373,10 +395,11 @@ fn widest(rows: Vec<Vec<Span<'static>>>, width: usize) -> Line<'static> {
     fit(rows.into_iter().nth(at).unwrap_or_default(), width)
 }
 
-/// The two header rows: the agent with its mascot in its brand colour, its model and its effort when reported; then its
-/// state (glyph and colour of `theme::state_glyph`), the age of its last activity and whether the observation is live.
-/// A narrow panel drops the effort from the first row, and from the second the word «hace», then the age: who it is,
-/// its state and the live flag stay whole.
+/// The two header rows: the agent with its icon in its brand colour, its model and its effort when reported; then its
+/// state, said once as its word in the colour of `theme::state_glyph` (no glyph: tui-constelacion S1), and the age of its
+/// last activity. A live mirror adds nothing; one that is not says «no en vivo» at the end. A narrow panel drops the
+/// effort from the first row, and from the second the word «hace», then the age: who it is, its state and that warning
+/// stay whole.
 fn header(model: &Model, width: usize) -> Vec<Line<'static>> {
     let mut who = vec![Span::styled(format!("{} {}", model.who.icon, model.name), Style::new().fg(model.who.color).add_modifier(Modifier::BOLD)), dot()];
     who.push(match &model.model {
@@ -384,40 +407,52 @@ fn header(model: &Model, width: usize) -> Vec<Line<'static>> {
         None => muted(format!("modelo {NO_READING}")),
     });
     let with_effort = model.effort.as_ref().map(|effort| who.iter().cloned().chain([dot(), muted(format!("esfuerzo {effort}"))]).collect::<Vec<_>>());
-    let (glyph, colour) = theme::state_glyph(model.state);
-    let live = if model.live { Span::styled("● vivo", Style::new().fg(theme::EMERALD)) } else { Span::styled("no en vivo", Style::new().fg(theme::AMBER)) };
+    let (_, colour) = theme::state_glyph(model.state);
     let state = |age: Option<String>| {
-        let mut row = vec![Span::styled(format!("{glyph} {}", radar::state_word(model.state)), Style::new().fg(colour)), dot()];
-        row.extend(age.into_iter().flat_map(|age| [muted(age), dot()]));
-        row.push(live.clone());
+        let mut row = vec![Span::styled(radar::state_word(model.state), Style::new().fg(colour))];
+        row.extend(age.into_iter().flat_map(|age| [dot(), muted(age)]));
+        if !model.live {
+            row.extend([dot(), Span::styled("no en vivo", Style::new().fg(theme::AMBER))]);
+        }
         row
     };
     vec![widest(with_effort.into_iter().chain([who]).collect(), width), widest(vec![state(Some(format!("hace {}", model.age))), state(Some(model.age.clone())), state(None)], width)]
 }
 
-/// How a window looks from outside: the accent of what is live in it, and whether it has nothing to show.
+/// The two rows under those in the header that carries the mascot: the project with how many sub-agents the session has
+/// (only when it has any), and the key that opens the «Sesión» sheet.
+fn header_more(model: &Model, width: usize) -> [Line<'static>; 2] {
+    let mut project = vec![muted(model.project.clone())];
+    match model.subs.len() {
+        0 => {}
+        1 => project.extend([dot(), muted("1 subagente")]),
+        n => project.extend([dot(), muted(format!("{n} subagentes"))]),
+    }
+    [fit(project, width), fit(vec![theme::key(number(Pane::Session)), muted(" ficha de la sesión")], width)]
+}
+
+/// How a window looks from outside: whether something in it needs a look, and whether it has nothing to show.
 #[derive(Clone, Copy)]
 struct Look {
-    accent: Option<Color>,
+    alert: bool,
     empty: bool,
 }
 
-/// Subagentes is ruby when one failed (it needs a look) and cyan while one runs; Actividad is cyan while a tool is open.
+/// Only Subagentes can need a look: when one of them failed. Something running marks no window (tui-constelacion S1).
 fn look(model: &Model, pane: Pane) -> Look {
-    let any = |state: SubState| model.subs.iter().any(|s| s.state == state);
     match pane {
-        Pane::Subagents => Look { accent: if any(SubState::Failed) { Some(theme::RUBY) } else if any(SubState::Running) { Some(theme::CYAN) } else { None }, empty: model.subs.is_empty() },
-        Pane::Activity => Look { accent: (!model.open.is_empty()).then_some(theme::CYAN), empty: model.open.is_empty() && finished(model).next().is_none() },
-        Pane::Files => Look { accent: None, empty: model.files.is_empty() },
-        Pane::Message => Look { accent: None, empty: model.message.placeholder },
+        Pane::Subagents => Look { alert: model.subs.iter().any(|s| s.state == SubState::Failed), empty: model.subs.is_empty() },
+        Pane::Activity => Look { alert: false, empty: model.open.is_empty() && finished(model).next().is_none() },
+        Pane::Files => Look { alert: false, empty: model.files.is_empty() },
+        Pane::Message => Look { alert: false, empty: model.message.placeholder },
         // The sheet behind the header is not a window of the overview.
-        Pane::Session => Look { accent: None, empty: false },
+        Pane::Session => Look { alert: false, empty: false },
     }
 }
 
-/// The name of a window: its accent while something is live, quiet at rest, muted when empty.
+/// The name of a window: ruby when it needs a look, quiet otherwise, muted when empty.
 fn name_style(look: Look) -> Style {
-    Style::new().fg(if look.empty { theme::MUTED } else { look.accent.unwrap_or(theme::NEUTRAL) }).add_modifier(Modifier::BOLD)
+    Style::new().fg(if look.alert { theme::RUBY } else if look.empty { theme::MUTED } else { theme::NEUTRAL }).add_modifier(Modifier::BOLD)
 }
 
 /// The number of a window as a key cap, like the keys of every legend; the one of an empty window does not shine.
@@ -425,14 +460,27 @@ fn cap(pane: Pane, look: Look) -> Span<'static> {
     if look.empty { Span::styled(format!(" {} ", number(pane)), Style::new().fg(theme::NEUTRAL).bg(theme::PILL_BG)) } else { theme::key(number(pane)) }
 }
 
-/// A window of the grid: a rounded border in its accent (a dimmer one when empty) with its number and its name on top.
-fn window_block(pane: Pane, look: Look) -> Block<'static> {
-    let border = if look.empty { theme::mix(theme::CANVAS, theme::BORDER, 0.7) } else { look.accent.unwrap_or(theme::BORDER) };
-    Block::bordered()
-        .border_type(BorderType::Rounded)
-        .border_style(Style::new().fg(border))
-        .padding(Padding::horizontal(1))
-        .title(Line::from(vec![cap(pane, look), Span::styled(format!(" {} ", title(pane)), name_style(look))]))
+/// The first row of a window of the grid, `width` cells: its number, its name and a hairline to the end of the cell. The
+/// first of `tails` that fits (the age of the message, then a shorter wording of it) ends the row after the hairline,
+/// which keeps one cell; when none fits the hairline runs to the end.
+fn title_row(pane: Pane, look: Look, tails: &[String], width: usize) -> Line<'static> {
+    let mut spans = vec![cap(pane, look), Span::styled(format!(" {} ", title(pane)), name_style(look))];
+    let used: usize = spans.iter().map(Span::width).sum();
+    let tail = tails.iter().map(|tail| muted(tail.clone())).find(|tail| used + 2 + tail.width() <= width);
+    let taken = tail.as_ref().map_or(0, |tail| tail.width() + 1);
+    spans.push(Span::styled("─".repeat(width.saturating_sub(used + taken)), Style::new().fg(theme::BORDER)));
+    spans.extend(tail.into_iter().flat_map(|tail| [Span::raw(" "), tail]));
+    fit(spans, width)
+}
+
+/// What ends the title row of Mensaje: the age of the message as it is said, then without the word «hace». A
+/// placeholder shows no age there, as it showed none in its summary.
+fn message_tails(message: &last::Shown) -> Vec<String> {
+    if message.placeholder || message.head.is_empty() {
+        return Vec::new();
+    }
+    let short = message.head.rfind("hace ").map(|at| format!("{}{}", &message.head[..at], &message.head[at + "hace ".len()..]));
+    std::iter::once(message.head.clone()).chain(short).collect()
 }
 
 /// Glyph and colour of a sub-agent state.
@@ -482,10 +530,45 @@ fn stated(subs: &[Sub]) -> Vec<(SubState, usize)> {
     STATES.iter().map(|state| (*state, count(subs, *state))).filter(|(_, n)| *n > 0).collect()
 }
 
-/// A tool that is open: `⚙ Bash cargo test`. `short` names a file by its base name alone (a path is long for a summary).
-fn tool_spans(tool: &Tool, short: bool) -> Vec<Span<'static>> {
-    let detail = if short && crate::assistant::classify_file_tool(&tool.name).is_some() { last::named(&tool.detail).name } else { tool.detail.clone() };
-    let mut spans = vec![Span::styled("⚙ ", Style::new().fg(theme::CYAN)), text(tool.name.clone())];
+/// `2 corriendo · 1 terminado`: every state that has sub-agents, as text. Only a failed count (ruby) and a lost one
+/// (amber) carry colour.
+fn counts(subs: &[Sub]) -> Vec<Span<'static>> {
+    let colour = |state: SubState| match state {
+        SubState::Failed => theme::RUBY,
+        SubState::Lost => theme::AMBER,
+        _ => theme::NEUTRAL,
+    };
+    stated(subs).into_iter().enumerate().flat_map(|(i, (state, n))| (i > 0).then(dot).into_iter().chain([Span::styled(format!("{n} {}", sub_word(state, n)), Style::new().fg(colour(state)))])).collect()
+}
+
+/// A sub-agent in the summary: its role, bright while it runs and dim otherwise, and against the right edge how it
+/// ended (nothing for one that runs). Only a failure carries colour.
+fn sub_line(sub: &Sub, width: usize) -> Line<'static> {
+    let role = if sub.state == SubState::Running { text(sub.role.clone()) } else { muted(sub.role.clone()) };
+    let fate = match sub.state {
+        SubState::Running => Vec::new(),
+        SubState::Done => vec![muted("terminó")],
+        SubState::Failed => vec![failed()],
+        SubState::Unobserved => vec![muted("sin resultado")],
+        SubState::Lost => vec![muted("perdido")],
+    };
+    spread(vec![role], fate, width)
+}
+
+/// The word of something that failed, in a summary.
+fn failed() -> Span<'static> {
+    Span::styled("falló", Style::new().fg(theme::RUBY))
+}
+
+/// The word of a tool that is open, in a summary.
+fn now() -> Span<'static> {
+    Span::styled("ahora", Style::new().fg(theme::CYAN))
+}
+
+/// A tool that is open, in a summary: `Bash cargo test`, a file by its base name alone (a path is long for a summary).
+fn tool_spans(tool: &Tool) -> Vec<Span<'static>> {
+    let detail = tool_detail(tool, true);
+    let mut spans = vec![text(tool.name.clone())];
     if !detail.is_empty() {
         spans.push(quiet(format!(" {detail}")));
     }
@@ -508,10 +591,9 @@ fn command_text(command: &Command) -> Span<'static> {
     }
 }
 
-/// A finished command in a summary: `✓ cargo build`.
-fn command_spans(command: &Command) -> Vec<Span<'static>> {
-    let (glyph, colour, _) = verdict(command.ok);
-    vec![Span::styled(format!("{glyph} "), Style::new().fg(colour)), command_text(command)]
+/// A finished command in a summary: its text, dim (what is over is not what is read first).
+fn command_brief(command: &Command) -> Span<'static> {
+    muted(command.text.clone().unwrap_or_else(|| "comando no capturado".to_owned()))
 }
 
 /// The commands that ended, newest first (one that is still running is listed as an open tool).
@@ -548,68 +630,70 @@ fn message_rows(message: &last::Shown, width: usize) -> Vec<Line<'static>> {
     chat::markdown(&message.body, width, chat::Paper::flush(theme::CANVAS))
 }
 
-/// The summary a window of the grid shows in `width`×`height` cells (two or three rows in the smallest grid, more when
-/// the panel is taller). An empty window says so, quietly.
+/// The summary a window of the grid shows under its title, in `width`×`height` cells (two or three rows in the smallest
+/// grid, more when the panel is taller). No row carries a state glyph (tui-constelacion S1). An empty window says so,
+/// quietly.
 fn summary(model: &Model, pane: Pane, width: usize, height: usize) -> Vec<Line<'static>> {
     match pane {
-        // Counts by state, then the roles. When the counts would push the roles out, they share one row.
+        // The counts by state on one row, then a row per sub-agent; when they do not all fit, the last row counts the rest.
         Pane::Subagents if model.subs.is_empty() => vec![Line::from(muted("sin subagentes"))],
         Pane::Subagents => {
-            let states = stated(&model.subs);
-            let mut rows: Vec<Line<'static>> = if states.len() + 1 > height { vec![fit(brief(model, pane, width), width)] } else { states.iter().map(|(state, n)| fit(counted(*state, *n, true), width)).collect() };
-            let mut roles: Vec<&str> = Vec::new();
-            for sub in &model.subs {
-                if !roles.contains(&sub.role.as_str()) {
-                    roles.push(&sub.role);
-                }
+            let room = height.saturating_sub(1);
+            let shown = if model.subs.len() > room { room.saturating_sub(1) } else { model.subs.len() };
+            // Counts that do not fit are not cut in the middle of a word: the row says how many there are, and the
+            // rows under it say the fate of each.
+            let total = quiet(if model.subs.len() == 1 { "1 subagente".to_owned() } else { format!("{} subagentes", model.subs.len()) });
+            let mut rows = vec![widest(vec![counts(&model.subs), vec![total]], width)];
+            rows.extend(model.subs.iter().take(shown).map(|sub| sub_line(sub, width)));
+            if shown < model.subs.len() {
+                rows.push(fit(vec![muted(format!("+{} más", model.subs.len() - shown))], width));
             }
-            rows.push(fit(vec![quiet(roles.join(" · "))], width));
             rows
         }
-        // The open tools (newest first), then the latest commands, then how many are open.
+        // The open tools (newest first), each with «ahora» against the right edge; then the latest commands, a failed one
+        // with «falló» there. Only when nothing is open does the last row say so.
         Pane::Activity => {
-            let items: Vec<Vec<Span<'static>>> = model.open.iter().rev().map(|tool| tool_spans(tool, true)).chain(finished(model).map(command_spans)).collect();
-            if items.is_empty() {
+            let tools = model.open.iter().rev().map(|tool| spread(tool_spans(tool), vec![now()], width));
+            let ran = finished(model).map(|command| spread(vec![command_brief(command)], (command.ok == Some(false)).then(failed).into_iter().collect(), width));
+            let mut rows: Vec<Line<'static>> = tools.chain(ran).collect();
+            if rows.is_empty() {
                 return vec![Line::from(muted("sin actividad"))];
             }
-            let open = match model.open.len() {
-                0 => "ninguna abierta ahora".to_owned(),
-                1 => "1 abierta ahora".to_owned(),
-                n => format!("{n} abiertas ahora"),
-            };
-            let mut rows: Vec<Line<'static>> = items.into_iter().take(height.saturating_sub(1).max(1)).map(|item| fit(item, width)).collect();
-            rows.push(fit(vec![muted(open)], width));
+            if model.open.is_empty() {
+                rows.truncate(height.saturating_sub(1).max(1));
+                rows.push(fit(vec![muted("ninguna abierta ahora")], width));
+            }
             rows
         }
         // How many were modified, then the newest ones with their `+/−`.
         Pane::Files if model.files.is_empty() => vec![Line::from(muted("sin archivos"))],
         Pane::Files => std::iter::once(Line::from(quiet(modified_count(model.files.len())))).chain(model.files.iter().map(|file| file_line(file, width))).collect(),
-        // Its age, then the end of the message.
         Pane::Session => Vec::new(),
+        // The end of the message, alone: its age is on the title row (`message_tails`).
         Pane::Message if model.message.placeholder => message_rows(&model.message, width),
         Pane::Message => {
             let body = message_rows(&model.message, width);
-            let room = height.saturating_sub(1);
-            std::iter::once(fit(vec![muted(model.message.head.clone())], width)).chain(body[body.len().saturating_sub(room)..].iter().cloned()).collect()
+            body[body.len().saturating_sub(height)..].to_vec()
         }
     }
 }
 
-/// The one-row summary of a window in the compact layout, for `width` cells: `● 2 corriendo · ✓ 1`.
+/// The one-row summary of a window in the compact layout, for `width` cells: `2 corriendo · 1 terminado`.
 fn brief(model: &Model, pane: Pane, width: usize) -> Vec<Span<'static>> {
     match pane {
         Pane::Subagents if model.subs.is_empty() => vec![muted("sin subagentes")],
-        // The first state carries its word; the others are their glyph and their number.
-        Pane::Subagents => stated(&model.subs).into_iter().enumerate().flat_map(|(i, (state, n))| (i > 0).then(dot).into_iter().chain(counted(state, n, i == 0))).collect(),
+        Pane::Subagents => counts(&model.subs),
+        // The newest open tool, that it is open now and how many are; else the newest command, and whether it failed.
         Pane::Activity => match (model.open.last(), finished(model).next()) {
             (Some(tool), _) => {
-                let mut spans = tool_spans(tool, true);
+                let mut spans = tool_spans(tool);
+                spans.extend([dot(), now()]);
                 if model.open.len() > 1 {
                     spans.extend([dot(), muted(format!("{} abiertas", model.open.len()))]);
                 }
                 spans
             }
-            (None, Some(command)) => command_spans(command),
+            (None, Some(command)) => std::iter::once(command_brief(command)).chain((command.ok == Some(false)).then(|| [dot(), failed()]).into_iter().flatten()).collect(),
             (None, None) => vec![muted("sin actividad")],
         },
         Pane::Files if model.files.is_empty() => vec![muted("sin archivos")],
@@ -1094,21 +1178,30 @@ pub(super) fn click(model: &Model, nav: &Nav, panel: Rect, at: Position) -> Opti
     Pane::WINDOWS.into_iter().zip(plan.windows).find(|(_, area)| area.contains(at)).map(|(pane, _)| Win::Open(pane))
 }
 
-/// The overview inside `inner`: the header rows and the four windows, where `plan` puts them.
+/// The overview inside `inner`: the header rows and the four windows, where `plan` puts them. A header taller than its
+/// two rows is the one with the mascot: the sprite at its left, two blank cells, then the rows of text. A window of the
+/// grid is a titled section: its title row, then its summary flush under it.
 fn overview(frame: &mut Frame, inner: Rect, model: &Model) {
     let plan = plan(inner);
-    let head: Vec<Line<'static>> = header(model, usize::from(inner.width)).into_iter().take(usize::from(plan.header.height)).collect();
-    frame.render_widget(Paragraph::new(head), plan.header);
+    let (mut words, mut head) = (plan.header, Vec::new());
+    if plan.header.height > HEADER_ROWS {
+        frame.render_widget(Paragraph::new(model.mascot.clone()), Rect { width: sprite::COLS as u16, ..plan.header });
+        (words.x, words.width) = (words.x + MASCOT_CELLS, words.width - MASCOT_CELLS);
+        head.extend(header_more(model, usize::from(words.width)));
+    }
+    head.splice(0..0, header(model, usize::from(words.width)));
+    head.truncate(usize::from(words.height));
+    frame.render_widget(Paragraph::new(head), words);
     for (pane, area) in Pane::WINDOWS.into_iter().zip(plan.windows) {
         if area.height == 0 {
             continue;
         }
         let look = look(model, pane);
         if plan.grid {
-            let block = window_block(pane, look);
-            let inside = block.inner(area);
-            frame.render_widget(block, area);
-            frame.render_widget(Paragraph::new(summary(model, pane, usize::from(inside.width), usize::from(inside.height))), inside);
+            let tails = if pane == Pane::Message { message_tails(&model.message) } else { Vec::new() };
+            let under = Rect { y: area.y + 1, height: area.height - 1, ..area };
+            frame.render_widget(Paragraph::new(title_row(pane, look, &tails, usize::from(area.width))), Rect { height: 1, ..area });
+            frame.render_widget(Paragraph::new(summary(model, pane, usize::from(under.width), usize::from(under.height))), under);
         } else {
             frame.render_widget(Paragraph::new(compact_row(model, pane, look, usize::from(area.width))), area);
         }
