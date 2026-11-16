@@ -31,7 +31,8 @@ Non-goals (this feature): headless mode, `AETHER.md` briefing file (BRF-08), ver
 | T1 | S1 | inline | done (RED 8/8 → GREEN) | 2e8b180 |
 | T2 | S2 (worktree plan/create/remove), S3 (diff) | inline | done (RED 8/8 → GREEN) | 952c2ad |
 | T3 | S3 (settle predicate) | inline | done (RED 3/4 → GREEN) | 489fb41 |
-| T4 | S1, S2, S3, S4 (tools in Aether, watcher, prompt, docs) | inline | done (RED 5/6 by disabling routing → GREEN) | see Log L8 |
+| T4 | S1, S2, S3, S4 (tools in Aether, watcher, prompt, docs) | inline | done (RED 5/6 by disabling routing → GREEN) | 1b8e8d3 |
+| T5 | S2, S3 (review fixes: slot leak, cancel_turn, waiting-at-question, watch from spawn) | inline | done (RED 3/9 against 1b8e8d3 → GREEN) | see Log L9 |
 
 Route evidence: one feature, units depend on each other (T4 needs T1-T3), so no Writer trigger; all inline.
 
@@ -45,3 +46,10 @@ Route evidence: one feature, units depend on each other (T4 needs T1-T3), so no 
 - **L6 (decision, one confirmation):** `dispatch_mission` always asks (`ask_op`, keyboard only because `voice_ok` only admits `CreateProject`). On yes, `run_op` writes the audit row, creates the worktree, then issues the `term_spawn` proposal with `confirm_only` and executes it with the same yes, so the spawn is audited as user-approved and still passes the allowlist and root checks. The first instruction goes through `deliver_then` (new: `deliver_later` plus a continuation) with `automatic=false`; the watcher starts only after the instruction was typed.
 - **L7 (decision, settle):** settled = terminal exited or gone, or idle ≥ 120 s after output was seen within 5 s, or 4 h cap; "parar todo" (epoch) ends the watch. A failed `list()` is not "gone". If the trust prompt holds the task back, no watcher starts; `mission_status` still reads the diff.
 - **L8 (T4 evidence):** T4 code was written before its integration tests (`dispatch/tools_tests.rs`); RED was then checked by renaming the three `run_tool` arms (5 of 6 tests failed; the RULES one is independent) and GREEN restored. Shared task checks were extracted into `Aether::first_task` and reused by `start_agent` (existing `start_agent` tests are the regression guard).
+- **L9 (review fixes, supersedes part of L7):** an advisory review found four defects in 1b8e8d3, now fixed with tests:
+  - (a) A mission whose task was held back (the trust prompt in the new folder) never settled and held one of the 3 slots until a restart. Now a mission is active only while its terminal is listed and alive.
+  - (b) `cancel_turn` bumped the shared `epoch` and silently ended every watch. Watches now use `mission_epoch`, which only `stop_all` bumps.
+  - (c) Quiet at a permission prompt was reported as finished. Now `looks_like_question(tail)` or `waiting_sessions` re-arms the watch, and AETHER says it once.
+  - (d) The watch started only after delivery, so with a trust prompt the end was never reported. It now starts at spawn, and silence counts only after the task was typed.
+  - The dead `self.stop` check in `run_dispatch` was removed: `say_scoped` resets `stop` before answering.
+  - RED was observed by stashing the fix: 3 of 9 tool tests failed. The cancel test was first racy: cancel and exit fell inside one poll, so it passed on the old code. A 300 ms pause after `cancel_turn` fixed the race.

@@ -6,6 +6,7 @@
 //! instruction (it never types into a question the agent asks the user), and `verify::git` for the diff.
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 
 use super::{diff, router, watch, worktree};
@@ -105,7 +106,11 @@ impl Aether {
         let Ok(programs) = term.programs() else { return self.refuse(TOOL, "no se pudo consultar los programas disponibles") };
         let pick = match router::choose(&call.text("program"), &task, &programs) { Ok(p) => p, Err(why) => return self.refuse(TOOL, &why) };
         let slug = match call.text("slug") { s if s.trim().is_empty() => worktree::slugify(&task), s => s.trim().to_owned() };
-        let active = self.missions.lock().unwrap().iter().filter(|m| m.settled.is_none()).count();
+        // Active = still being watched AND its terminal is still listed and alive: a mission whose task was held
+        // back, or whose watch ended early, must not hold a slot forever.
+        let live = term.list().ok();
+        let active = self.missions.lock().unwrap().iter().filter(|m| m.settled.is_none())
+            .filter(|m| live.as_ref().map_or(true, |list| list.iter().any(|s| s.id == m.hosted && s.alive))).count();
         if active >= MAX_ACTIVE { return self.refuse(TOOL, &format!("ya hay {MAX_ACTIVE} misiones en marcha; espera a que alguna termine")); }
         let id = new_shortid();
         let plan = match worktree::plan(&*self.runner, &repo, &slug, &id) { Ok(p) => p, Err(why) => return self.refuse(TOOL, &why) };
@@ -117,7 +122,6 @@ impl Aether {
 
     /// After the user's yes (inside `run_op`, so the audit row already exists): worktree, agent, first instruction.
     pub(in crate::aether) fn run_dispatch(&self, m: &MissionRequest) -> Result<String, String> {
-        if self.stop.load(Ordering::SeqCst) { return Err("se pidió parar; no creé la misión".into()); }
         worktree::create(&*self.runner, &m.plan)?;
         let raw = RawProposal {
             title: "Iniciar un agente en una misión".into(), target_session: m.plan.path.to_string_lossy().into_owned(),
@@ -147,43 +151,66 @@ impl Aether {
                 missions.remove(i);
             }
         }
-        let watcher = self.mission_watcher(m.clone(), hosted.clone());
-        self.deliver_then(hosted, m.task.clone(), false, Some(watcher));
+        // The watch starts now, so an exit, a closed terminal or the cap is always reported, even when the task is
+        // held back (a trust prompt in the new folder); silence only counts once the task was actually typed.
+        let delivered = Arc::new(AtomicBool::new(false));
+        self.spawn_mission_watch(m.clone(), hosted.clone(), delivered.clone());
+        self.deliver_then(hosted, m.task.clone(), false, Some(Box::new(move || delivered.store(true, Ordering::SeqCst))));
         Ok(format!(
             "Creé el worktree {} (rama {}) y lancé {} allí. Le paso la tarea en cuanto esté listo y te aviso con el diff cuando termine; tu árbol y tus terminales no se tocan.",
             m.plan.path.to_string_lossy(), m.plan.branch, m.label,
         ))
     }
 
-    /// Runs after the first instruction was typed: polls the terminal until the mission settles, then says the diff.
-    fn mission_watcher(&self, m: MissionRequest, hosted: String) -> Box<dyn FnOnce() + Send> {
+    /// Polls the mission's terminal on its own thread until the mission settles, then says the diff. Only "parar
+    /// todo" (`mission_epoch`, bumped by `stop_all` alone) ends it early: cancelling an unrelated turn does not.
+    fn spawn_mission_watch(&self, m: MissionRequest, hosted: String, delivered: Arc<AtomicBool>) {
         let assistant = self.assistant.clone();
         let sink = self.sink.clone();
-        let epoch = self.epoch.clone();
+        let epoch = self.mission_epoch.clone();
         let born = epoch.load(Ordering::SeqCst);
         let conversation = self.conversation.get().cloned();
         let missions = self.missions.clone();
         let settle = *self.settle.lock().unwrap();
-        Box::new(move || {
+        std::thread::spawn(move || {
+            let say = |text: String| {
+                if let Some(mem) = assistant.memory() { let _ = record_turn(&mem, conversation.as_ref(), "aether", &text, now_ms()); }
+                sink(&AetherEvent::Say { text, is_final: true });
+            };
+            let settle_as = |why: &str| {
+                if let Some(x) = missions.lock().unwrap().iter_mut().find(|x| x.request.id == m.id) { x.settled = Some(why.to_owned()); }
+            };
             let poll = Duration::from_millis((settle.active_ms / 2).clamp(10, 2_000));
             let mut watch = watch::Watch::new(now_ms(), settle);
+            let mut told_waiting = false;
             let verdict = loop {
-                // "parar todo" ends the watch; the mission stays as it is, and mission_status still reads it.
-                if epoch.load(Ordering::SeqCst) != born { return; }
+                // "parar todo" ends the watch; the mission stays on disk and mission_status still reads it.
+                if epoch.load(Ordering::SeqCst) != born { settle_as("vigilancia detenida por «parar todo»"); return; }
                 std::thread::sleep(poll);
-                let Some(term) = assistant.terminals() else { return };
+                let Some(term) = assistant.terminals() else { settle_as("vigilancia interrumpida: sin conexión con las terminales"); return };
                 // A failed listing is not a closed terminal.
                 let Ok(list) = term.list() else { continue };
-                if let Some(v) = watch.observe(list.iter().find(|s| s.id == hosted), now_ms()) { break v; }
+                let mut seen = list.iter().find(|s| s.id == hosted).cloned();
+                // Before the task was typed, silence means nothing (the agent may be waiting at its trust prompt).
+                if !delivered.load(Ordering::SeqCst) { if let Some(s) = seen.as_mut() { s.idle_ms = None; } }
+                let Some(v) = watch.observe(seen.as_ref(), now_ms()) else { continue };
+                if v != watch::Settled::Idle { break v; }
+                // Quiet at a question (a permission prompt) is not finished: say so once and keep watching.
+                let owner = crate::assistant::actions::targets(&list).into_iter().find(|t| t.hosted_id == hosted).and_then(|t| t.owner);
+                let waiting = owner.is_some_and(|o| crate::assistant::waiting_sessions(&assistant.events()).contains(&o.session_id))
+                    || crate::aether::looks_like_question(&term.tail(&hosted, 30).unwrap_or_default());
+                if !waiting { break v; }
+                watch.rearm();
+                if !std::mem::replace(&mut told_waiting, true) {
+                    say(format!("La misión «{}» con {} parece esperar una respuesta tuya en su terminal; sigo vigilando.", m.plan.slug, clean(&m.label, 40)));
+                }
             };
-            let text = format!(
+            settle_as(&verdict.describe());
+            say(format!(
                 "Misión «{}» con {}: {}. {} Rama {} en {}; nada se integró en tu árbol.",
                 m.plan.slug, clean(&m.label, 40), verdict.describe(), diff_sentence(&m.plan), m.plan.branch, m.plan.path.to_string_lossy(),
-            );
-            if let Some(x) = missions.lock().unwrap().iter_mut().find(|x| x.request.id == m.id) { x.settled = Some(verdict.describe()); }
-            if let Some(mem) = assistant.memory() { let _ = record_turn(&mem, conversation.as_ref(), "aether", &text, now_ms()); }
-            sink(&AetherEvent::Say { text, is_final: true });
-        })
+            ));
+        });
     }
 
     /// `mission_status`: every mission of this run (or the one named), newest first, with its diff read now. Read-only.

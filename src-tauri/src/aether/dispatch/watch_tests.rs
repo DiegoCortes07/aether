@@ -41,3 +41,13 @@ fn every_verdict_reads_as_a_sentence() {
     assert!(Settled::TimedOut.describe().contains("tiempo máximo"));
     assert!(Settled::Gone.describe().contains("se cerró"));
 }
+
+#[test]
+fn rearming_needs_new_work_before_quiet_counts_again() {
+    let mut w = Watch::new(0, S);
+    assert_eq!(w.observe(Some(&term(true, Some(0), None)), 1_000), None);
+    w.rearm();
+    assert_eq!(w.observe(Some(&term(true, Some(20_000), None)), 21_000), None, "quiet after a rearm is not done yet");
+    assert_eq!(w.observe(Some(&term(true, Some(0), None)), 22_000), None);
+    assert_eq!(w.observe(Some(&term(true, Some(10_000), None)), 32_000), Some(Settled::Idle));
+}

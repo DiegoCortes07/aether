@@ -163,6 +163,8 @@ pub struct Aether {
     memory_client: Mutex<Option<memory::Client>>,
     /// Dispatched missions of this run, newest last (odd/tasks/aether-dispatch.md).
     missions: Arc<Mutex<Vec<dispatch::tools::Mission>>>,
+    /// Bumped by "parar todo" only (not by cancelling a turn): it ends every mission's watch.
+    mission_epoch: Arc<AtomicU64>,
     /// When a mission's agent counts as finished.
     settle: Mutex<dispatch::watch::Settle>,
     memory_status: Mutex<Arc<Mutex<memory::status::Status>>>,
@@ -342,7 +344,7 @@ impl Aether {
     }
 
     pub fn with(assistant: Arc<Assistant>, monitor: Arc<Monitor>, sink: EventSink, runner: Arc<dyn Runner>, task_wait: Duration) -> Arc<Self> {
-        Arc::new(Self { projects: Arc::new(projects::State::default()), feed_coverage: Mutex::new(None), assistant, monitor, sink, runner, task_wait, stop: Arc::new(AtomicBool::new(false)), epoch: Arc::new(AtomicU64::new(0)), creates: Mutex::new(vec![]), turn: Mutex::new(()), pending: Mutex::new(None), last_engine: Mutex::new(None), quota: Mutex::new(None), conversation: std::sync::OnceLock::new(), memory_client: Mutex::new(None), memory_status: Mutex::new(Arc::new(Mutex::new(memory::status::Status::default()))), missions: Arc::new(Mutex::new(Vec::new())), settle: Mutex::new(dispatch::watch::Settle::default()), #[cfg(test)] transcript_roots: Mutex::new(None), #[cfg(test)] retained_get: Mutex::new(None) })
+        Arc::new(Self { projects: Arc::new(projects::State::default()), feed_coverage: Mutex::new(None), assistant, monitor, sink, runner, task_wait, stop: Arc::new(AtomicBool::new(false)), epoch: Arc::new(AtomicU64::new(0)), creates: Mutex::new(vec![]), turn: Mutex::new(()), pending: Mutex::new(None), last_engine: Mutex::new(None), quota: Mutex::new(None), conversation: std::sync::OnceLock::new(), memory_client: Mutex::new(None), memory_status: Mutex::new(Arc::new(Mutex::new(memory::status::Status::default()))), missions: Arc::new(Mutex::new(Vec::new())), mission_epoch: Arc::new(AtomicU64::new(0)), settle: Mutex::new(dispatch::watch::Settle::default()), #[cfg(test)] transcript_roots: Mutex::new(None), #[cfg(test)] retained_get: Mutex::new(None) })
     }
 
     /// Provider for the quota section: bounded text with source, window and confidence.
@@ -387,6 +389,7 @@ impl Aether {
     pub fn stop_all(&self) {
         self.stop.store(true, Ordering::SeqCst);
         self.epoch.fetch_add(1, Ordering::SeqCst);
+        self.mission_epoch.fetch_add(1, Ordering::SeqCst);
         self.drop_pending();
         if let Some(m) = self.assistant.memory() {
             let mut s = m.settings();

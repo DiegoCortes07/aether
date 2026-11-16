@@ -44,6 +44,9 @@ pub struct Watch { started_ms: u64, settle: Settle, worked: bool }
 impl Watch {
     pub fn new(started_ms: u64, settle: Settle) -> Self { Watch { started_ms, settle, worked: false } }
 
+    /// Forget the work seen so far: quiet counts again only after new output (the agent was waiting at a question).
+    pub fn rearm(&mut self) { self.worked = false; }
+
     /// One look at the terminal (`None` = it is no longer listed). `Some` once the mission has settled.
     pub fn observe(&mut self, session: Option<&SessionInfo>, now_ms: u64) -> Option<Settled> {
         let Some(s) = session else { return Some(Settled::Gone) };

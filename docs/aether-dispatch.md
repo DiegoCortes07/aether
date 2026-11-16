@@ -48,12 +48,12 @@ Tracker: `odd/tasks/aether-dispatch.md`. Plan context: `docs/aether-copilot-plan
 4. **Agent.** The `term_spawn` gate starts it in the worktree: the program allowlist, the working-root check, the ConPTY host and its Job Object, and the audit row. The user's yes to the mission answers that gate's own question.
    - If the agent cannot start, the worktree and its branch, which has no commits yet, are removed.
 5. **First instruction.** `deliver_later` types the task once the agent is quiet. It never types into something that looks like a question to the user, such as the folder-trust prompt a new worktree may show.
-6. **Watch.** After the task was typed, the terminal is polled until the mission settles:
+6. **Watch.** From the moment the agent starts, its terminal is polled until the mission settles:
    - the terminal exited or disappeared,
-   - or it went quiet for 2 minutes after it was seen working,
+   - or, once the task was typed, it went quiet for 2 minutes after it was seen working,
    - or 4 hours passed.
 
-   "Parar todo" ends the watch.
+   Quiet at what looks like a question (a permission prompt) is not "finished". AETHER says once that the agent seems to be waiting for an answer and keeps watching. Only "parar todo" ends the watch; cancelling a chat turn does not. A mission holds one of the 3 slots only while its terminal is still alive.
 7. **Report.** AETHER says the diff, read inside the worktree only through `verify::git`: the commits since the base, plus uncommitted and untracked files. Nothing is merged. `mission_status` gives the same diff on demand.
 
 ## Decisions and limits

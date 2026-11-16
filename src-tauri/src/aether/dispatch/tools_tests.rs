@@ -35,6 +35,7 @@ struct Host {
     alive: AtomicBool,
     idle: AtomicU64,
     fail_spawn: AtomicBool,
+    tail: Mutex<Vec<String>>,
 }
 impl Terminals for Host {
     fn list(&self) -> Result<Vec<SessionInfo>, TermError> {
@@ -57,7 +58,7 @@ impl Terminals for Host {
         Ok(())
     }
     fn kill(&self, id: &str) -> Result<(), TermError> { self.log.lock().unwrap().push(format!("kill {id}")); Ok(()) }
-    fn tail(&self, _: &str, _: usize) -> Result<Vec<String>, TermError> { Ok(vec!["ready".into()]) }
+    fn tail(&self, _: &str, _: usize) -> Result<Vec<String>, TermError> { Ok(self.tail.lock().unwrap().clone()) }
     fn spawn(&self, program: &str, cwd: &str, _: &str) -> Result<String, TermError> {
         if self.fail_spawn.load(Ordering::SeqCst) { return Err(TermError::new("spawn_failed", "no")); }
         let id = format!("n{}", self.spawned.lock().unwrap().len() + 1);
@@ -80,7 +81,7 @@ fn rig() -> Rig {
     let t = temp_repo();
     let script = Arc::new(Script { replies: Mutex::new(VecDeque::new()) });
     let assistant = Arc::new(Assistant::new(Arc::new(EventStore::new(100)), script.clone() as Arc<dyn Provider>, None, Limits::default()));
-    let host = Arc::new(Host { log: Mutex::new(vec![]), spawned: Mutex::new(vec![]), alive: AtomicBool::new(true), idle: AtomicU64::new(5_000), fail_spawn: AtomicBool::new(false) });
+    let host = Arc::new(Host { log: Mutex::new(vec![]), spawned: Mutex::new(vec![]), alive: AtomicBool::new(true), idle: AtomicU64::new(5_000), fail_spawn: AtomicBool::new(false), tail: Mutex::new(vec!["ready".into()]) });
     assistant.set_terminals(host.clone());
     let memory = Arc::new(Memory::open_in_memory().unwrap());
     memory.set_settings(&AutonomySettings::default(), 1).unwrap();
@@ -225,4 +226,58 @@ fn the_prompt_documents_the_dispatch_tools() {
         assert!(crate::aether::RULES.contains(&format!("\"tool\":\"{tool}\"")), "{tool} missing from RULES");
     }
     assert!(crate::aether::RULES.contains("aislado en su rama"));
+}
+
+/// Dispatches one mission with `slug` and approves it.
+fn dispatch(r: &Rig, slug: &str) -> String {
+    r.model(&[call("dispatch_mission", serde_json::json!({"repo": r.repo(), "task": "arregla el CSS", "slug": slug}))]);
+    let q = r.aether.say("lanza una misión").unwrap().reply;
+    if q.starts_with("refused") || !q.starts_with("Para esto necesito tu OK") { return q; }
+    r.aether.say("sí").unwrap().reply
+}
+
+#[test]
+fn missions_whose_task_was_held_back_do_not_hold_a_slot_once_their_terminal_ends() {
+    let r = rig();
+    // A new folder: the agent asks whether to trust it, so the task is held back and never typed.
+    *r.host.tail.lock().unwrap() = vec!["Do you trust the files in this folder? (y/n)".into()];
+    for slug in ["uno", "dos", "tres"] { assert!(dispatch(&r, slug).starts_with("Hecho."), "{slug}"); }
+    r.host.alive.store(false, Ordering::SeqCst);
+    assert!(wait_for(|| r.says().iter().filter(|s| s.starts_with("Misión «")).count() == 3), "{:?}", r.says());
+    r.host.alive.store(true, Ordering::SeqCst);
+    let fourth = dispatch(&r, "cuatro");
+    assert!(fourth.starts_with("Hecho."), "the slots were freed: {fourth}");
+}
+
+#[test]
+fn cancelling_an_unrelated_turn_does_not_end_a_missions_watch() {
+    let r = rig();
+    assert!(dispatch(&r, "sigue").starts_with("Hecho."));
+    assert!(wait_for(|| r.says().iter().any(|s| s.starts_with("Ya le pasé la tarea"))));
+    let _ = r.aether.cancel_turn();
+    // Longer than a poll, so a watch that the cancel ended has surely noticed before the agent exits.
+    std::thread::sleep(Duration::from_millis(300));
+    r.host.alive.store(false, Ordering::SeqCst);
+    assert!(wait_for(|| r.says().iter().any(|s| s.starts_with("Misión «sigue»"))), "{:?}", r.says());
+}
+
+#[test]
+fn an_agent_quiet_at_a_question_is_not_reported_as_finished() {
+    let r = rig();
+    assert!(dispatch(&r, "pregunta").starts_with("Hecho."));
+    assert!(wait_for(|| r.says().iter().any(|s| s.starts_with("Ya le pasé la tarea"))));
+    // It works, then stops at a permission prompt.
+    r.host.idle.store(0, Ordering::SeqCst);
+    std::thread::sleep(Duration::from_millis(150));
+    *r.host.tail.lock().unwrap() = vec!["Allow edit to menu.css? (y/n)".into()];
+    r.host.idle.store(5_000, Ordering::SeqCst);
+    assert!(wait_for(|| r.says().iter().any(|s| s.contains("parece esperar una respuesta tuya"))), "{:?}", r.says());
+    assert!(!r.says().iter().any(|s| s.starts_with("Misión «pregunta»")), "waiting is not done");
+    // The user answers; it works again and then goes quiet for real.
+    *r.host.tail.lock().unwrap() = vec!["done".into()];
+    r.host.idle.store(0, Ordering::SeqCst);
+    std::thread::sleep(Duration::from_millis(150));
+    r.host.idle.store(5_000, Ordering::SeqCst);
+    assert!(wait_for(|| r.says().iter().any(|s| s.starts_with("Misión «pregunta»") && s.contains("silencio"))), "{:?}", r.says());
+    assert_eq!(r.says().iter().filter(|s| s.contains("parece esperar")).count(), 1, "said once");
 }
