@@ -22,10 +22,11 @@ Test runner: `cd src-tauri && cargo test --lib <filter>` (test-first: RED, then 
 ## Tasks
 
 - [x] **T1** (S2) — Launch spec: model/effort per program in the terminal protocol (Gemini models run through AGY, which already lists them). New host operation `spawn_launch`, so an older host rejects (reported as `host_outdated`) instead of ignoring the choice. Inline. Commit: see log.
-- [ ] **T2** (S3) — Gentle Shell profile reader and launch with a profile. Inline, test-first. Commit: pending.
+- [ ] **T2** (S3) — Gentle Shell profile reader and launch with a profile (`LaunchOptions.profile`, resolved by the host from profiles.json). Worker. Commit: pending.
+- [ ] **T3b** (S1, S4) — The TUI chat hosts agents: its `Terminals` talks to the shared terminal host through `TerminalClient` instead of refusing with `NO_HOST` (agents are driven from the chat: list, tail, write, stop, start). Worker. Commit: pending.
 - [ ] **T3** (S1, S2) — `start_agent`/`dispatch_mission`/`recommend_agent` accept model/profile, recommend a model, name every refusal cause. Inline, test-first. Commit: pending.
 - [ ] **T4** (S4) — Chat tools: create session, agent states, answer an agent; prompt + docs. Inline, test-first. Commit: pending.
-- [ ] **T5** (S5) — Hide/delete agents: store + persistence + chat tools + TUI/UI filters. Inline, test-first. Commit: pending.
+- [ ] **T5** (S5) — Hide/delete agents: data layer + TUI/UI filters (worker); chat tools for them are wired inline in T4. Commit: pending.
 - [ ] **T6** (all) — Docs, full test run, closing report. Commit: pending.
 
 ## Log
