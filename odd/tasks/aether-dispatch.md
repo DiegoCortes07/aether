@@ -28,10 +28,10 @@ Non-goals (this feature): headless mode, `AETHER.md` briefing file (BRF-08), ver
 
 | ID | Specs | Route | Status | Commit |
 |----|-------|-------|--------|--------|
-| T1 | S1 | inline | pending | — |
-| T2 | S2 (worktree create/remove), S3 (diff) | inline | pending | — |
-| T3 | S3 (settle predicate + watcher) | inline | pending | — |
-| T4 | S1, S2, S3, S4 (tools in Aether, prompt, docs) | inline | pending | — |
+| T1 | S1 | inline | done (RED 8/8 → GREEN) | 2e8b180 |
+| T2 | S2 (worktree plan/create/remove), S3 (diff) | inline | done (RED 8/8 → GREEN) | 952c2ad |
+| T3 | S3 (settle predicate) | inline | done (RED 3/4 → GREEN) | 489fb41 |
+| T4 | S1, S2, S3, S4 (tools in Aether, watcher, prompt, docs) | inline | done (RED 5/6 by disabling routing → GREEN) | see Log L8 |
 
 Route evidence: one feature, units depend on each other (T4 needs T1-T3), so no Writer trigger; all inline.
 
@@ -40,4 +40,8 @@ Route evidence: one feature, units depend on each other (T4 needs T1-T3), so no 
 - **L1 (2026-11-16, user request, verbatim excerpt):** "Desarrollar la capacidad de **Despacho y Recomendación de Agentes** de AETHER en `src-tauri`: 1. **Recomendador de agentes (Router):** Que Aether evalúe un encargo y sugiera el agente CLI ideal (Claude Code para UI/TUI/frontend; Gentle Shell/Codex para TDD/Rust backend riguroso; AGY para documentación/búsqueda rápida). 2. **Despacho en Worktrees (Misiones automáticas):** Un flujo que permita crear un worktree hermano aislado (`<repo>-worktrees/<slug>`), lanzar al agente allí mediante el ConPTY host nativo con su primer briefing (`start_agent`), y vigilar su diff al terminar sin tocar la terminal ni el árbol activo del usuario." Constraints: work only in `C:\Users\diego\Aether-dispatch`; no `git push`, no `git merge main`; git in tests only in temp dirs; atomic conventional commits; `cargo test --lib` green.
 - **L2 (setup):** `C:\Users\diego\Aether-dispatch` and `feat/aether-dispatch` did not exist. Created them with `git worktree add ../Aether-dispatch -b feat/aether-dispatch main` (base 435d4bd). The only effect on `C:\Users\diego\Aether` is git metadata (`.git/worktrees/Aether-dispatch` and the new branch ref); its working tree was not touched.
 - **L3 (decision, user override of ADR-09):** ADR-09 is open and recommends headless; DSP-09's anti-criterion is "Lanzar el TUI y teclear el briefing como hace hoy `start_agent`". The user explicitly asked for the ConPTY host and `start_agent`, so missions run **interactive**. Known costs: each new worktree may show the agent's folder-trust dialog (`deliver_later` already holds back and tells the user); there is no exit code as an end signal, so "finished" is exit-or-idle-after-activity. The folder is never pre-trusted by editing the user's agent config (HDL-05).
-- **L4 (decision, router):** `gentle-shell` comes before `codex` for TDD/Rust backend work; both only when reported spawnable by the host. Default when nothing matches: Claude Code.
+- **L4 (decision, router):** `gentle-shell` comes before `codex` for TDD/Rust backend work; both only when reported spawnable by the host. Default when nothing matches: Claude Code. Words that name the interface outright (ui, tui, frontend, interfaz) count twice so "una TUI en Rust con tests" routes to Claude Code, as S1 says for TUI work.
+- **L5 (decision, worktree):** folder `<slug>` as ADR-01 says (refused if it exists) and branch `aether/<slug>-<6 hex>` as WKT-10 says. The worktree path is computed from the canonical repo path; a `<repo>-worktrees` that resolves elsewhere (junction/symlink) is refused. `remove` only undoes a clean worktree whose branch is still at `commit_base` (`branch -D` is safe then: no unique commits).
+- **L6 (decision, one confirmation):** `dispatch_mission` always asks (`ask_op`, keyboard only because `voice_ok` only admits `CreateProject`). On yes, `run_op` writes the audit row, creates the worktree, then issues the `term_spawn` proposal with `confirm_only` and executes it with the same yes, so the spawn is audited as user-approved and still passes the allowlist and root checks. The first instruction goes through `deliver_then` (new: `deliver_later` plus a continuation) with `automatic=false`; the watcher starts only after the instruction was typed.
+- **L7 (decision, settle):** settled = terminal exited or gone, or idle ≥ 120 s after output was seen within 5 s, or 4 h cap; "parar todo" (epoch) ends the watch. A failed `list()` is not "gone". If the trust prompt holds the task back, no watcher starts; `mission_status` still reads the diff.
+- **L8 (T4 evidence):** T4 code was written before its integration tests (`dispatch/tools_tests.rs`); RED was then checked by renaming the three `run_tool` arms (5 of 6 tests failed; the RULES one is independent) and GREEN restored. Shared task checks were extracted into `Aether::first_task` and reused by `start_agent` (existing `start_agent` tests are the regression guard).
