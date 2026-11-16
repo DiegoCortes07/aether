@@ -640,3 +640,16 @@ fn without_a_mirrored_feed_coverage_reads_unknown_never_zero() {
 fn offline(env: impl Fn(&str) -> Option<String> + Send + Sync + 'static) -> HostTerminals {
     HostTerminals::with_link(Box::new(FakeLink::default()), env)
 }
+
+#[test]
+fn hiding_an_agent_from_the_chat_leaves_the_observer_mirror_store_at_once() {
+    let f = fixture("hide");
+    f.create_db();
+    let shared = parts();
+    let store = shared.store.clone();
+    let chat = assemble(&f.db(), shared, || f.providers(&[r#"{"say":"","calls":[{"tool":"hide_agent","args":{"session":"s1"}}]}"#, r#"{"say":"Oculto."}"#])).ok().expect("builds");
+    assert!(store.snapshot().iter().any(|e| e.session_id == "s1"), "listed before");
+    assert_eq!(chat.backend.aether.say("oculta el agente Alpha").unwrap().reply, "Oculto.");
+    assert!(!store.snapshot().iter().any(|e| e.session_id == "s1"), "the mirror's own store drops it with no wait for the database re-read");
+    assert!(chat.backend.assistant.memory().unwrap().is_agent_hidden("s1"));
+}

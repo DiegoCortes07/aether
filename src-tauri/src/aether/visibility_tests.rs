@@ -1,0 +1,275 @@
+//! The chat tools that hide and delete agents (odd/tasks/aether-agent-control.md, S5 and S4): a scripted model, a fake
+//! terminal host and an in-memory database. Nothing here touches a file or a process.
+use std::collections::VecDeque;
+use std::sync::atomic::AtomicBool;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use crate::aether::dispatch::tools::{Mission, MissionRequest};
+use crate::aether::dispatch::worktree::Plan;
+use crate::aether::protocol::Call;
+use crate::aether::{workspace, Aether, AetherEvent, ToolOutcome};
+use crate::assistant::actions::Terminals;
+use crate::assistant::{Assistant, AssistantError, Limits, Provider, ProviderReply};
+use crate::model::{Agent, AgentEvent, Kind};
+use crate::monitor::Monitor;
+use crate::persistence::{AutonomySettings, Memory};
+use crate::store::EventStore;
+use crate::terminal::protocol::{ExpectedOwner, ProgramInfo, SessionInfo, TermError};
+
+struct Script { replies: Mutex<VecDeque<String>> }
+impl Provider for Script {
+    fn name(&self) -> &'static str { "agy" }
+    fn model(&self) -> String { "script".into() }
+    fn readiness(&self) -> Result<(), String> { Ok(()) }
+    fn run(&self, _: &str, _: &AtomicBool, _: &Limits) -> Result<ProviderReply, AssistantError> {
+        let mut q = self.replies.lock().unwrap();
+        let r = if q.len() > 1 { q.pop_front().unwrap() } else { q.front().cloned().unwrap_or_default() };
+        Ok(ProviderReply { response: r, model: "script".into() })
+    }
+}
+
+/// A host with the terminals the test puts in it; it only records what it was asked to do.
+struct Host { sessions: Mutex<Vec<SessionInfo>>, log: Mutex<Vec<String>> }
+impl Terminals for Host {
+    fn list(&self) -> Result<Vec<SessionInfo>, TermError> { Ok(self.sessions.lock().unwrap().clone()) }
+    fn programs(&self) -> Result<Vec<ProgramInfo>, TermError> { Ok(vec![]) }
+    fn write_guarded(&self, id: &str, bytes: &[u8], _: &ExpectedOwner) -> Result<(), TermError> {
+        self.log.lock().unwrap().push(format!("write {id}:{}", String::from_utf8_lossy(bytes)));
+        Ok(())
+    }
+    fn kill(&self, id: &str) -> Result<(), TermError> { self.log.lock().unwrap().push(format!("kill {id}")); Ok(()) }
+    fn tail(&self, _: &str, _: usize) -> Result<Vec<String>, TermError> { Ok(vec![]) }
+    fn spawn(&self, _: &str, _: &str, _: &str) -> Result<String, TermError> { Err(TermError::new("no", "no")) }
+}
+
+fn terminal(id: &str, linked: Option<&str>, alive: bool) -> SessionInfo {
+    SessionInfo {
+        id: id.into(), program: "claude".into(), title: "t".into(), cwd: "C:\\work\\proj".into(), linked_session_id: linked.map(str::to_owned),
+        started_ms: 2, alive, exit_code: (!alive).then_some(0), idle_ms: Some(0), agents: vec![],
+    }
+}
+
+struct Rig { aether: Arc<Aether>, host: Arc<Host>, memory: Arc<Memory>, store: Arc<EventStore>, script: Arc<Script>, events: Arc<Mutex<Vec<AetherEvent>>> }
+
+fn rig() -> Rig {
+    let script = Arc::new(Script { replies: Mutex::new(VecDeque::new()) });
+    let store = Arc::new(EventStore::new(100));
+    let assistant = Arc::new(Assistant::new(store.clone(), script.clone() as Arc<dyn Provider>, None, Limits::default()));
+    let host = Arc::new(Host { sessions: Mutex::new(vec![]), log: Mutex::new(vec![]) });
+    assistant.set_terminals(host.clone());
+    let memory = Arc::new(Memory::open_in_memory().unwrap());
+    memory.set_settings(&AutonomySettings::default(), 1).unwrap();
+    memory.attach_hidden(&store.hidden());
+    assistant.set_memory(memory.clone());
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let sink = events.clone();
+    let aether = Aether::with(assistant, Arc::new(Monitor::new(Arc::new(|_| {}))), Arc::new(move |e: &AetherEvent| sink.lock().unwrap().push(e.clone())), Arc::new(workspace::SystemRunner), Duration::from_millis(100));
+    Rig { aether, host, memory, store, script, events }
+}
+
+impl Rig {
+    /// A session the observers know: in the store (what every listing reads) and in the database (what delete forgets).
+    fn session(&self, id: &str, project: &str) {
+        for (n, kind) in [Kind::SessionStart, Kind::Prompt, Kind::SessionEnd].into_iter().enumerate() {
+            let mut e = AgentEvent::new(Agent::Claude, id, 1_000 + n as u64, kind);
+            e.project = Some(project.to_owned());
+            self.memory.observe(&e);
+            self.store.push(e);
+        }
+    }
+    fn run(&self, tool: &str, args: serde_json::Value) -> ToolOutcome { self.aether.run_tool(&Call { tool: tool.into(), args }, 8_000) }
+    fn text(&self, tool: &str, args: serde_json::Value) -> String {
+        match self.run(tool, args) { ToolOutcome::Result(t) => t, ToolOutcome::Ask(q) => panic!("unexpected question: {q}") }
+    }
+    /// The model calls `tool`; the answer is the question AETHER puts to the user.
+    fn ask(&self, tool: &str, args: serde_json::Value) -> String {
+        *self.script.replies.lock().unwrap() = [serde_json::json!({ "say": "", "calls": [{ "tool": tool, "args": args }] }).to_string()].into_iter().collect();
+        self.aether.say("hazlo").unwrap().reply
+    }
+    fn tree(&self) -> String { self.text("agent_tree", serde_json::json!({})) }
+    fn killed(&self) -> Vec<String> { self.host.log.lock().unwrap().clone() }
+    fn audit(&self, kind: &str) -> Vec<String> { self.memory.audit_list(50).into_iter().filter(|e| e.action_kind == kind).map(|e| e.execution_status).collect() }
+}
+
+#[test]
+fn hiding_an_agent_runs_at_once_audited_and_takes_it_out_of_aethers_listing() {
+    let r = rig();
+    r.session("s-ext", "proyecto-visible");
+    r.session("s-other", "otro-proyecto");
+    assert!(r.tree().contains("proyecto-visible"));
+    let said = r.text("hide_agent", serde_json::json!({"session": "s-ext"}));
+    assert!(said.starts_with("Oculté ") && said.contains("proyecto-visible") && said.contains("no borré nada"), "{said}");
+    assert!(r.memory.is_agent_hidden("s-ext"));
+    assert!(!r.tree().contains("proyecto-visible"), "AETHER's own listing no longer shows it");
+    assert!(r.tree().contains("otro-proyecto"), "the others stay");
+    assert!(!r.aether.assistant.events().iter().any(|e| e.session_id == "s-ext"));
+    assert_eq!(r.audit("aether_hide_agent"), vec!["auto_ok"]);
+    assert!(r.killed().is_empty(), "hide never stops anything");
+    assert_eq!(r.memory.hidden_agents().len(), 1);
+    assert!(r.memory.hidden_agents()[0].session_id == "s-ext" && !r.memory.hidden_agents()[0].deleted);
+}
+
+#[test]
+fn hidden_agents_lists_what_is_hidden_and_deleted_with_when() {
+    let r = rig();
+    assert!(r.text("hidden_agents", serde_json::json!({})).contains("\"rows\":[]"));
+    r.session("s1", "uno");
+    r.session("s2", "dos");
+    r.text("hide_agent", serde_json::json!({"session": "s1"}));
+    r.memory.delete_agent("s2", 9_000).unwrap();
+    let v: serde_json::Value = serde_json::from_str(&r.text("hidden_agents", serde_json::json!({}))).unwrap();
+    assert_eq!(v["state"], "hidden_agents");
+    let rows = v["rows"].as_array().unwrap();
+    assert_eq!(rows.len(), 2, "{v}");
+    let s1 = rows.iter().find(|x| x["sessionId"] == "s1").unwrap();
+    let s2 = rows.iter().find(|x| x["sessionId"] == "s2").unwrap();
+    assert_eq!(s1["deleted"], false);
+    assert_eq!(s2["deleted"], true);
+    assert_eq!(s2["hiddenAt"], 9_000);
+    assert!(s1["hiddenAt"].as_u64().unwrap() > 0);
+}
+
+#[test]
+fn unhide_agent_shows_it_again_and_refuses_what_was_not_hidden() {
+    let r = rig();
+    r.session("s1", "uno");
+    r.text("hide_agent", serde_json::json!({"session": "s1"}));
+    let said = r.text("unhide_agent", serde_json::json!({"session": "s1"}));
+    assert!(said.starts_with("Volví a mostrar") && !r.memory.is_agent_hidden("s1"), "{said}");
+    assert!(r.tree().contains("uno"));
+    assert_eq!(r.audit("aether_unhide_agent"), vec!["auto_ok"]);
+    let again = r.text("unhide_agent", serde_json::json!({"session": "s1"}));
+    assert!(again.starts_with("refused:") && again.contains("no está entre los agentes ocultos") && again.contains("hidden_agents"), "{again}");
+}
+
+#[test]
+fn an_agent_nobody_holds_is_refused_in_spanish_and_nothing_changes() {
+    let r = rig();
+    r.session("real", "uno");
+    for (tool, args, why) in [
+        ("hide_agent", serde_json::json!({"session": "inventado"}), "no encuentro ningún agente «inventado»"),
+        ("hide_agent", serde_json::json!({}), "falta decir a qué agente"),
+        ("hide_agent", serde_json::json!({"target": "t-ghost"}), "no encuentro la terminal «t-ghost»"),
+        ("delete_agent", serde_json::json!({"session": "inventado"}), "no encuentro ningún agente «inventado»"),
+        ("delete_agent", serde_json::json!({"target": "t-ghost"}), "terminal_agents"),
+        ("delete_agent", serde_json::json!({}), "falta decir a qué agente"),
+    ] {
+        let out = r.text(tool, args.clone());
+        assert!(out.starts_with("refused:") && out.contains(why), "{tool} {args} -> {out}");
+    }
+    assert!(r.memory.hidden_agents().is_empty(), "no refusal flagged anything");
+    assert!(r.killed().is_empty());
+    assert!(r.aether.pending.lock().unwrap().is_none(), "no question was opened");
+}
+
+#[test]
+fn deleting_an_external_agent_asks_naming_it_then_forgets_only_what_radar_stored() {
+    let r = rig();
+    r.session("s-ext", "proyecto-ext");
+    let q = r.ask("delete_agent", serde_json::json!({"session": "s-ext"}));
+    assert!(q.starts_with("Para esto necesito tu OK: voy a borrar "), "{q}");
+    for part in ["proyecto-ext", "olvidar lo que Radar guardó", "registros", "resúmenes de herramientas", "recibos de verificación", "NO borro archivos de otras herramientas", "transcripciones", "ni toco procesos que Radar no inició"] {
+        assert!(q.contains(part), "{part} missing from: {q}");
+    }
+    assert!(!q.contains("detener su terminal"), "an external agent has no terminal to stop: {q}");
+    assert!(r.memory.hidden_agents().is_empty(), "asking deletes nothing");
+    assert!(r.aether.say_with("sí", true).unwrap().reply.starts_with("Por seguridad"), "not by voice");
+    assert!(r.memory.hidden_agents().is_empty());
+
+    let done = r.aether.say("sí").unwrap().reply;
+    assert!(done.starts_with("Hecho. ") && done.contains("1 registros") && done.contains("no toqué transcripciones ni configuración"), "{done}");
+    assert!(r.killed().is_empty(), "an external agent's process is never touched");
+    let flagged = r.memory.hidden_agents();
+    assert_eq!(flagged.len(), 1);
+    assert!(flagged[0].session_id == "s-ext" && flagged[0].deleted);
+    assert!(!r.tree().contains("proyecto-ext"));
+    let audit = r.memory.audit_list(50);
+    assert!(audit.iter().any(|e| e.action_kind == "aether_delete_agent" && e.approved_by_user && e.execution_status == "ok"));
+}
+
+#[test]
+fn a_no_to_the_delete_question_leaves_everything_as_it_was() {
+    let r = rig();
+    r.session("s-ext", "proyecto-ext");
+    r.ask("delete_agent", serde_json::json!({"session": "s-ext"}));
+    let answer = r.aether.say("no").unwrap().reply;
+    assert!(!answer.starts_with("Hecho"), "{answer}");
+    assert!(r.memory.hidden_agents().is_empty() && !r.memory.is_agent_hidden("s-ext"));
+    assert!(r.killed().is_empty());
+    assert!(r.tree().contains("proyecto-ext"));
+}
+
+#[test]
+fn deleting_an_internal_agent_stops_its_terminal_then_forgets_it() {
+    let r = rig();
+    r.session("s-int", "proyecto-int");
+    r.host.sessions.lock().unwrap().push(terminal("h1", Some("s-int"), true));
+    // The same agent by terminal ref, terminal id or its session id is one agent.
+    for name in ["t-h1", "h1", "s-int"] {
+        let q = r.ask("delete_agent", serde_json::json!({"target": name}));
+        assert!(q.contains("detener su terminal (y todo lo que inició)") && q.contains("t-h1") && q.contains("proyecto-int"), "{name}: {q}");
+        assert!(r.killed().is_empty() && r.memory.hidden_agents().is_empty(), "{name}: nothing before the yes");
+        r.aether.say("no").unwrap();
+    }
+    r.ask("delete_agent", serde_json::json!({"target": "t-h1"}));
+    let done = r.aether.say("sí").unwrap().reply;
+    assert!(done.contains("etuve la terminal t-h1") && done.contains("sigue listada como terminada"), "{done}");
+    assert_eq!(r.killed(), vec!["kill h1"]);
+    assert!(r.memory.hidden_agents().iter().any(|h| h.session_id == "s-int" && h.deleted));
+}
+
+#[test]
+fn deleting_an_internal_agent_that_already_ended_does_not_stop_anything() {
+    let r = rig();
+    r.session("s-int", "proyecto-int");
+    r.host.sessions.lock().unwrap().push(terminal("h1", Some("s-int"), false));
+    r.ask("delete_agent", serde_json::json!({"session": "s-int"}));
+    let done = r.aether.say("sí").unwrap().reply;
+    assert!(done.contains("ya había terminado"), "{done}");
+    assert!(r.killed().is_empty(), "an exited terminal is not killed again");
+    assert!(r.memory.hidden_agents().iter().any(|h| h.deleted));
+}
+
+#[test]
+fn an_agent_is_also_found_by_mission_slug_and_a_gone_mission_terminal_is_refused() {
+    let r = rig();
+    r.session("s-mis", "mision-proj");
+    r.host.sessions.lock().unwrap().push(terminal("h9", Some("s-mis"), true));
+    r.aether.missions.lock().unwrap().push(Mission {
+        request: MissionRequest {
+            id: "abc123".into(), plan: Plan { repo: "r".into(), path: "p".into(), branch: "aether/x".into(), slug: "arreglo".into(), commit_base: "deadbee".into() },
+            program: "claude".into(), label: "Claude Code".into(), reason: "r".into(), task: "t".into(), launch: Default::default(),
+        },
+        hosted: "h9".into(), started_ms: 1, settled: None,
+    });
+    assert!(r.text("hide_agent", serde_json::json!({"mission": "arreglo"})).starts_with("Oculté "));
+    assert!(r.memory.is_agent_hidden("s-mis"));
+    r.host.sessions.lock().unwrap().clear();
+    let gone = r.text("delete_agent", serde_json::json!({"target": "abc123"}));
+    assert!(gone.starts_with("refused:") && gone.contains("ya no está en el host"), "{gone}");
+}
+
+#[test]
+fn a_terminal_without_a_linked_session_cannot_be_hidden_but_can_be_stopped_by_delete() {
+    let r = rig();
+    r.host.sessions.lock().unwrap().push(terminal("h2", None, true));
+    let hide = r.text("hide_agent", serde_json::json!({"target": "t-h2"}));
+    assert!(hide.starts_with("refused:") && hide.contains("todavía no tiene una sesión observada"), "{hide}");
+    let q = r.ask("delete_agent", serde_json::json!({"target": "t-h2"}));
+    assert!(q.contains("no hay nada guardado que olvidar") && q.contains("detener su terminal"), "{q}");
+    let done = r.aether.say("sí").unwrap().reply;
+    assert!(done.contains("etuve la terminal t-h2") && done.contains("no tenía sesión observada"), "{done}");
+    assert_eq!(r.killed(), vec!["kill h2"]);
+    assert!(r.memory.hidden_agents().is_empty());
+}
+
+#[test]
+fn the_prompt_documents_the_visibility_tools_and_how_the_user_asks() {
+    for tool in ["hide_agent", "unhide_agent", "hidden_agents", "delete_agent"] {
+        assert!(crate::aether::RULES.contains(&format!("\"tool\":\"{tool}\"")), "{tool} missing from RULES");
+    }
+    for part in ["oculta el agente", "ya no quiero ver", "borra", "qué tengo oculto", "no borra archivos de otras herramientas", "sin confirmación"] {
+        assert!(crate::aether::RULES.contains(part), "{part} missing from RULES");
+    }
+}

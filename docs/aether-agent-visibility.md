@@ -32,7 +32,60 @@ no existing table changes.
 Another tool's files (transcripts, configuration), any process, the feed cursors, project memory, the
 audit log and the AETHER conversation. Delete is not a wipe.
 
-## Desktop commands
+## Chat tools (AETHER, desktop and terminal)
 
-`hide_agent`, `unhide_agent`, `delete_agent` and `list_hidden_agents` (`sessionId` argument). The AETHER
-party panel has an "Ocultar" button; there is no delete or "show hidden" control in the UI yet.
+The user can do everything from the AETHER chat ("oculta el agente X", "ya no quiero ver Y", "borra Z",
+"qué tengo oculto"). The tools live in `src-tauri/src/aether/visibility.rs`:
+
+| Tool | Does | Confirmation |
+| --- | --- | --- |
+| `hide_agent {session}` | Flags the agent hidden. Reversible; nothing is erased. | None; audited as `aether_hide_agent`. |
+| `unhide_agent {session}` | Shows it again (only what is in `hidden_agents`). | None; audited as `aether_unhide_agent`. |
+| `hidden_agents {}` | Read-only list: session id, when it was flagged, deleted or only hidden. | None. |
+| `delete_agent {session}` | Forgets what Radar stored (see Delete) and, for an internal agent, stops it. | Always: the supervised question (`ask_op`), then audited as `aether_delete_agent`. A spoken yes is not enough. |
+
+Naming an agent. The user says it the way they see it, and AETHER checks it against what the event store, the
+database and the terminal host actually hold; nothing is guessed:
+
+- a session id (from `agent_tree` or `session_list`);
+- a hosted terminal (`t-...` or its id from `terminal_agents`);
+- a mission id or its short name (slug).
+
+An unknown name is refused in Spanish with what to call next. A terminal that has no observed session yet cannot be
+hidden (there is no flag to set); it can still be stopped with `stop_agent` or removed with `delete_agent`.
+Hide and delete accept `session`, `target` or `mission` as the argument name.
+
+The delete question names the agent, says it will forget its stored rows, tool digests and verification receipts
+(not recoverable), and states that it does NOT delete other tools' files (transcripts, configuration) nor touch
+processes Radar did not start.
+
+### Internal and external delete
+
+- **Internal** (a terminal AETHER/Radar hosts, found by its `t-` ref, its id, or the session it is linked to): after the
+  yes, a running terminal is stopped (`Terminals::kill`, the same stop as `stop_agent`; one that already exited is not
+  killed again), then `Memory::delete_agent` forgets the data side. The `Terminals` seam has no `forget`, so the
+  stopped terminal stays listed as exited until the user closes it in the terminals tab (the desktop's
+  `term_forget`). If the stop fails, nothing is deleted.
+- **External** (observed from another tool's transcripts or hooks): only `Memory::delete_agent`. No kill, no file.
+
+### What stays out of every view
+
+`agent_tree` and the World AETHER reads come from `EventStore::snapshot()`, which skips hidden sessions, so a hidden
+agent disappears from them at once and is only visible through `hidden_agents`. Not filtered (known gap): `session_list` /
+`session_read`, which read each tool's own session store from disk, and the evidence tools (`agent_status`,
+`verification_status`), which read the digest rows; a delete does forget those rows, a plain hide does not.
+The terminal chat shares the observer mirror's hidden set with its `Memory`
+(`memory.attach_hidden(&store.hidden())`), so hiding from the terminal chat takes effect without waiting for the
+once-a-second re-read of the database flag.
+
+## Desktop window
+
+`hide_agent`, `unhide_agent`, `delete_agent` and `list_hidden_agents` are Tauri commands (`sessionId` argument).
+In `ui/app.js` every session card has **Ocultar** and **Borrar** actions (the AETHER party panel's "Ocultar" chip
+calls the same re-read). After any change the window reads `get_recent` again, so the agent leaves every tab at once.
+**Borrar** asks inline ("¿Borrar este agente? ... No borra archivos de otras herramientas ni detiene su proceso") with
+**Borrar** / **Conservar**; from the window it only forgets what Radar stored (an internal agent's terminal is stopped
+with the card's **Detener** action, or by asking AETHER). A disclosure **Ocultos (n)** lists `list_hidden_agents`; a
+hidden agent has **Mostrar**, a deleted one is marked "borrado" and cannot be restored.
+
+"Quitar" on a card is a separate, older, per-window choice stored in the browser; it does not set the backend flag.

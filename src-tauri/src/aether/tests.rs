@@ -2789,6 +2789,7 @@ fn the_safety_rules_and_every_tool_survive_the_rewrite() {
         "create_github_repo", "push_initial", "add_root", "list_workspaces", "list_dir", "read_file", "search",
         "terminal_tail", "memory", "audit", "agent_status", "last_failure", "verification_status",
         "project_card", "list_projects", "scan_projects", "memory_search", "memory_context",
+        "hide_agent", "unhide_agent", "hidden_agents", "delete_agent",
     ] {
         assert!(RULES.contains(&format!("\"tool\":\"{tool}\"")), "tool missing from the prompt: {tool}");
     }

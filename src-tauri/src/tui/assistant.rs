@@ -119,6 +119,8 @@ pub(super) fn assemble_feed(db: &Path, parts: Parts, providers: impl FnOnce() ->
     // `Memory::open` creates what is missing, and the terminal must not create the database.
     if !db.is_file() { return Err(UNAVAILABLE); }
     let memory = Arc::new(Memory::open(db).map_err(|_| UNREADABLE)?);
+    // One hidden set with the observer mirror's store: hiding from the chat leaves every listing of this client at once.
+    memory.attach_hidden(&parts.store.hidden());
     let Providers { primary, fallback, limits, key_reader } = providers();
     let (tx, events) = channel();
     let tx = Mutex::new(tx);
