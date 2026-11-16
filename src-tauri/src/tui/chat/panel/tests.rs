@@ -290,7 +290,8 @@ fn the_panel_draws_the_universe_the_figure_and_the_conversation_at_120x60_and_80
         let all = rows.join("\n");
         assert!(all.contains("hola AETHER") && all.contains("✧ Hola, Diego.") && all.contains("¿qué hay?") && all.contains("tú"), "{w}x{h}\n{all}");
         assert!(rows[rows.len() - 2].contains("¿qué hay?"), "newest just above the footer line\n{all}");
-        let figure = universe::layout(inner).figure.expect("fits");
+        let figure = universe::layout(inner, universe::Figure::Small).figure.expect("fits");
+        assert_eq!((figure.width, figure.height), (12, 4), "a conversation gets the small planet");
         for y in inner.y..inner.y + inner.height {
             for x in inner.x..inner.x + inner.width {
                 if figure.contains((x, y).into()) {
@@ -351,11 +352,72 @@ fn a_running_turn_says_what_it_is_doing_under_the_conversation_until_it_ends() {
     let later = all_text(120, 40, &panel);
     assert!(later.contains("✧ ◓ Escribiendo la respuesta…  1 min 05 s"), "{later}");
     assert!(all_text(200, 40, &panel).contains("…  1 min 05 s  ·  Esc para cancelar"), "with room, the hint stays beside the longer clock");
-    assert!(later.contains("◓ escribiendo la respuesta…"), "the state pill turns with it\n{later}");
+    assert!(later.contains(" escribiendo la respuesta… ") && !later.contains("◓ escribiendo"), "the state pill says the same phase, in words alone\n{later}");
     fake.release.send(Ok(())).unwrap();
     wait_idle(&mut panel);
     let all = all_text(120, 40, &panel);
-    assert!(!all.contains("Escribiendo") && !all.contains("Esc para cancelar") && all.contains("○ en reposo"), "{all}");
+    assert!(!all.contains("Escribiendo") && !all.contains("Esc para cancelar") && all.contains(" en reposo "), "{all}");
+}
+
+#[test]
+fn the_state_pill_says_its_words_in_its_colour_with_no_glyph() {
+    use crate::tui::theme;
+    // tui-constelacion S6: the pill is the first thing on the first row, one margin cell in: ` words ` on the tint of its colour.
+    let pill = |panel: &Panel| {
+        let (rows, _) = screen(120, 40, panel);
+        let cells: Vec<_> = rows[0][1..].iter().take_while(|c| c.bg != universe::NIGHT).collect();
+        let first = cells.first().expect("a pill at the start of the header");
+        (cells.iter().map(|c| c.symbol()).collect::<String>(), first.fg, first.bg)
+    };
+    let (fake, tx, mut panel) = fixture(vec![], false);
+    assert_eq!(pill(&panel), (" en reposo ".to_owned(), theme::NEUTRAL, theme::tint(theme::NEUTRAL)));
+    // A running turn: its phase, without the spinner the live row turns.
+    panel.submit("hola");
+    tx.send(AetherEvent::State { state: "pensando" }).unwrap();
+    panel.poll();
+    for frame in [0, 1, 6] {
+        panel.set_frame(frame);
+        assert_eq!(pill(&panel), (" pensando… ".to_owned(), theme::LAVENDER, theme::tint(theme::LAVENDER)), "frame {frame}");
+    }
+    fake.release.send(Ok(())).unwrap();
+    wait_idle(&mut panel);
+    // A question that waits for its answer.
+    tx.send(AetherEvent::Confirm { title: "Crear".into(), what: "algo".into(), danger: vec![], expires_at: 1 }).unwrap();
+    panel.poll();
+    assert!(panel.asking());
+    assert_eq!(pill(&panel), (" esperando tu respuesta ".to_owned(), theme::AMBER, theme::tint(theme::AMBER)));
+}
+
+/// Where the half blocks of the figure are inside the panel, as (column, row) offsets; nothing else draws one.
+fn planet_cells(rows: &[Row]) -> Vec<(usize, usize)> {
+    rows.iter().enumerate().flat_map(|(y, row)| row.iter().enumerate().filter(|(_, c)| matches!(c.symbol(), "▀" | "▄")).map(move |(x, _)| (x, y))).collect()
+}
+
+#[test]
+fn once_there_is_a_message_the_figure_is_the_small_planet_whatever_the_size_and_the_conversation_starts_under_its_four_rows() {
+    for (w, h) in [(120, 40), (120, 60), (200, 60)] {
+        // No message yet: the large planet, as before, on the eight rows of the header. A panel that only gives its
+        // reason (a notice) has no message either.
+        let mut right = 0;
+        for quiet in [fixture(vec![], false).2, Panel::unavailable("sin backend")] {
+            let (rows, inner) = screen(w, h, &quiet);
+            assert!(inner.width >= universe::LARGE_MIN_WIDTH && inner.height >= universe::LARGE_MIN_HEIGHT, "{w}x{h}: a panel with room for the large one");
+            right = usize::from(inner.width) - 1;
+            let large = planet_cells(&rows);
+            assert!(large.iter().all(|(x, y)| (right - 24..right).contains(x) && *y < 8), "{w}x{h} {large:?}");
+            assert!(large.iter().any(|(_, y)| *y >= 4) && large.iter().any(|(x, _)| *x < right - 12), "{w}x{h}: it is the 24x8 one {large:?}");
+        }
+        // A conversation: the 12x4 planet, top right, one column in from the border.
+        let (rows, _) = screen(w, h, &long_chat());
+        let small = planet_cells(&rows);
+        assert!(!small.is_empty() && small.iter().all(|(x, y)| (right - 12..right).contains(x) && *y < 4), "{w}x{h} {small:?}");
+        // The header is those four rows, the state on the first one; the conversation takes every row under them (its
+        // scroll track, drawn on each of its rows, starts on the fifth).
+        assert!(text_of(&rows[0]).starts_with("  en reposo "), "{w}x{h} {:?}", text_of(&rows[0]));
+        let track = |row: usize| matches!(rows[row].last().unwrap().symbol(), "┃" | "│");
+        assert!(!track(3) && (4..rows.len() - 1).all(track), "{w}x{h}: the conversation is rows 4 to the footer");
+        assert!(rows[4..8].iter().any(|r| text_of(r).contains("mensaje número")), "{w}x{h}: the rows the large figure took hold messages");
+    }
 }
 
 #[test]
@@ -459,7 +521,8 @@ fn idle_memory_health_completion_and_expiry_invalidate_panel_once() {
     assert!(panel.poll(), "health completion must invalidate an otherwise idle panel");
     let (terminal, _) = drawn(200, 60, &panel);
     let frame: String = terminal.backend().buffer().content.iter().map(|cell| cell.symbol()).collect();
-    assert!(frame.contains("disponible"));
+    // An available Engram is no longer named on the bar (tui-constelacion S2): its chip goes away.
+    assert!(!frame.contains("comprobando") && !frame.contains("Engram"));
     assert!(!panel.poll());
     fake.available.store(false, Ordering::SeqCst);
     aether.expire_memory_status();
@@ -593,7 +656,7 @@ fn key_hints_are_one_line_of_key_caps_at_the_bottom_right() {
 fn the_text_area_has_only_deliberate_sparse_accents_and_explicit_colours() {
     for (w, h) in [(120, 40), (80, 30)] {
         let (rows, inner) = screen(w, h, &context_conversation());
-        let figure_rows = universe::layout(inner).figure.map_or(0, |f| usize::from(f.height));
+        let figure_rows = universe::layout(inner, universe::Figure::Small).figure.map_or(0, |f| usize::from(f.height));
         let mut checked = 0;
         let mut accented = 0;
         for (y, row) in rows.iter().enumerate() {
@@ -634,7 +697,7 @@ fn messages_sit_at_a_small_left_margin_and_use_the_width() {
 #[test]
 fn the_message_text_never_goes_under_the_figure() {
     let (rows, inner) = screen(120, 40, &long_chat());
-    let figure = universe::layout(inner).figure.expect("fits");
+    let figure = universe::layout(inner, universe::Figure::Small).figure.expect("fits");
     for y in figure.y..figure.y + figure.height {
         let row = &rows[usize::from(y - inner.y)];
         let cells: String = row[usize::from(figure.x - inner.x)..usize::from(figure.x + figure.width - inner.x)].iter().map(|c| c.symbol()).collect();

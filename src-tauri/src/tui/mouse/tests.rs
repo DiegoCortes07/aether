@@ -69,7 +69,7 @@ fn click(column: u16, row: u16) -> MouseEvent {
 
 fn act_on(board: &Board, w: u16, h: u16, modal: bool, ev: MouseEvent) -> Action {
     let picker = Picker::default();
-    act(&View { area: area(w, h), content: board.content(), modal, chat: false, picker: &picker, preview: None }, ev)
+    act(&View { area: area(w, h), content: board.content(), modal, legend: false, chat: false, picker: &picker, preview: None }, ev)
 }
 
 fn line_of(board: &Board, text: &str) -> usize {
@@ -88,11 +88,15 @@ fn a_click_on_a_session_row_picks_that_line_without_folding() {
 }
 
 #[test]
-fn a_click_on_a_project_header_row_picks_it_and_folds() {
+fn a_click_on_a_project_name_picks_it_and_folds() {
     let b = board(0);
     let rows = frame(&b, 120, 30, false);
-    let (x, y) = find(&rows, "▼ two");
+    let (x, y) = find(&rows, "two");
     assert_eq!(act_on(&b, 120, 30, false, click(x, y)), Action::Pick { line: line_of(&b, "two"), fold: true });
+    // The two cells of its gutter are part of it; the cell before them is empty sky.
+    assert_eq!(act_on(&b, 120, 30, false, click(x - 2, y)), Action::Pick { line: line_of(&b, "two"), fold: true });
+    assert_eq!(act_on(&b, 120, 30, false, click(x + 2, y)), Action::Pick { line: line_of(&b, "two"), fold: true });
+    assert_eq!(act_on(&b, 120, 30, false, click(x + 5, y)), Action::None, "past the name");
 }
 
 #[test]
@@ -100,52 +104,70 @@ fn a_click_on_a_folded_project_unfolds_it_too() {
     let mut b = board(0);
     b.act(&Action::Pick { line: line_of(&b, "two"), fold: true }, NOW);
     let rows = frame(&b, 120, 30, false);
-    let (x, y) = find(&rows, "▶ two");
+    let (x, y) = find(&rows, "two · 1 sesión");
     assert_eq!(act_on(&b, 120, 30, false, click(x, y)), Action::Pick { line: line_of(&b, "two"), fold: true });
+    assert_eq!(act_on(&b, 120, 30, false, click(x + 8, y)), Action::Pick { line: line_of(&b, "two"), fold: true }, "what it hides is part of the name");
 }
 
 #[test]
-fn card_borders_and_mascot_cells_pick_the_card_header_without_folding() {
-    let b = board(0);
+fn the_alert_under_a_star_and_its_satellites_pick_the_star_and_the_empty_sky_picks_nothing() {
+    // Project `one`: `alpha` and `gamma`, which waits for a permission. Project `two`: `beta` with a sub-agent.
+    let mut wait = AgentEvent::new(Agent::Codex, "gamma", NOW - 60_000, Kind::PermissionRequest);
+    wait.project = Some("C:\\work\\one".into());
+    let mut kid = ev("kid", NOW - 20_000, "C:\\work\\two");
+    kid.parent_session_id = Some("beta".into());
+    let events = vec![ev("alpha", NOW - 30_000, "C:\\work\\one"), ev("beta", NOW - 70_000, "C:\\work\\two"), wait, kid];
+    let mut b = Board::default();
+    b.sync(Some(Mirror { key: [1, 0, 0], coverage: Coverage::Live, offset_min: 0, events: Some(events) }), NOW);
+    let line = |b: &Board, id: &str| b.ids.iter().position(|x| x == id).unwrap_or_else(|| panic!("{id}"));
+    // With `alpha` selected the constellation of `beta` is closed: its sub-agent is a satellite beside it.
+    b.act(&Action::Pick { line: line(&b, "alpha"), fold: false }, NOW);
     let rows = frame(&b, 120, 30, false);
-    let header = line_of(&b, "one");
-    let (_, hy) = find(&rows, "▼ one");
-    // The card's left edge: the first `│╭` is the radar frame followed by the card's corner.
-    let (fx, by) = find(&rows, "│╭");
-    let bx = fx + 1;
-    // Top border of the card, any column inside it.
-    assert_eq!(act_on(&b, 120, 30, false, click(bx + 10, by)), Action::Pick { line: header, fold: false });
-    // The mascot cells (left of the text) of the header row and of the session row under it.
-    assert_eq!(act_on(&b, 120, 30, false, click(bx + 4, hy)), Action::Pick { line: header, fold: false });
-    assert_eq!(act_on(&b, 120, 30, false, click(bx + 4, hy + 1)), Action::Pick { line: header, fold: false });
-    // The left border cell of the session row.
-    assert_eq!(act_on(&b, 120, 30, false, click(bx, hy + 1)), Action::Pick { line: header, fold: false });
+    let (x, y) = find(&rows, "✻ claude ∗");
+    for dx in [0, 2, 9] {
+        assert_eq!(act_on(&b, 120, 30, false, click(x + dx, y)), Action::Pick { line: line(&b, "beta"), fold: false }, "cell {dx} of the star and its satellite");
+    }
+    assert_eq!(act_on(&b, 120, 30, false, click(x + 10, y)), Action::None, "past the satellite");
+    // The alert line under `gamma` is the star's: a click on it picks the star.
+    let (x, y) = find(&rows, "espera permiso");
+    assert_eq!(act_on(&b, 120, 30, false, click(x + 3, y)), Action::Pick { line: line(&b, "gamma"), fold: false });
+    let (gx, gy) = find(&rows, "⬡ codex");
+    assert_eq!((gx, gy + 1), (x, y), "it sits under the star's glyph");
+    // Selecting `beta` opens its constellation: the sub-agent has its own line and its own click.
+    b.act(&Action::Pick { line: line(&b, "beta"), fold: false }, NOW);
+    let rows = frame(&b, 120, 30, false);
+    let (x, y) = find(&rows, "∗ subagente");
+    assert_eq!(act_on(&b, 120, 30, false, click(x, y)), Action::Pick { line: line(&b, "kid"), fold: false });
+    // The empty sky (the right end of the first row of the panel) picks nothing.
+    let p = panels(120, 30);
+    assert_eq!(act_on(&b, 120, 30, false, click(p.radar.x + p.radar.width - 2, p.radar.y + 1)), Action::None);
 }
 
 #[test]
-fn the_click_uses_the_scroll_window_the_radar_drew() {
+fn the_click_uses_the_scroll_the_radar_drew() {
     let mut b = board(6);
-    for _ in 0..8 {
+    for _ in 0..20 {
         b.act(&Action::Move(Dir::Down), NOW);
     }
-    // A short terminal: the radar scrolls to keep the selection in view.
-    let (w, h) = (120, 20);
+    // A short, narrow terminal: one constellation per shelf, so the sky scrolls to keep the selection in view.
+    let (w, h) = (40, 20);
     let rows = frame(&b, w, h, false);
     let p = panels(w, h);
     let tree = &b.content().unwrap().tree;
+    let radar: Vec<(u16, &String)> = (p.radar.y + 1..p.radar.y + p.radar.height - 1).map(|y| (y, &rows[usize::from(y)])).collect();
+    let mut drawn = 0;
     let mut headers = 0;
-    for y in p.radar.y + 1..p.radar.y + p.radar.height - 1 {
-        let row = &rows[usize::from(y)];
-        // The tree lines whose own text is on this row (a session's text repeats; a header's does not).
-        let drawn: Vec<usize> = (0..tree.len()).filter(|&i| row.contains(tree[i].line().trim())).collect();
-        let Some(&first) = drawn.first() else { continue };
-        let (x, _) = find(&rows[usize::from(y)..=usize::from(y)], tree[first].line().trim());
-        let Action::Pick { line: got, .. } = act_on(&b, w, h, false, click(x, y)) else { panic!("{row}") };
-        assert!(drawn.contains(&got), "{got} is not what {row} shows");
-        headers += usize::from(tree[got].is_header());
+    for (line, entry) in tree.iter().enumerate() {
+        let crate::tui::tree::TreeLine::Header { name, .. } = entry else { continue };
+        headers += 1;
+        // The name with the space after it: `extra1` is not found inside another name.
+        let Some((y, row)) = radar.iter().find(|(_, row)| row.contains(&format!(" {name} "))) else { continue };
+        let (x, _) = find(std::slice::from_ref(*row), &format!(" {name} "));
+        assert_eq!(act_on(&b, w, h, false, click(x + 1, *y)), Action::Pick { line, fold: true }, "{name} is what row {y} shows");
+        drawn += 1;
     }
-    assert!(headers >= 1, "the scrolled radar drew at least one project header\n{}", rows.join("\n"));
-    assert!(!rows.iter().any(|r| r.contains("▼ one")), "the first project scrolled out, so this is about a window\n{}", rows.join("\n"));
+    assert!(drawn >= 1 && drawn < headers, "the sky scrolled: {drawn} of {headers} projects are drawn\n{}", rows.join("\n"));
+    assert!(!radar.iter().any(|(_, row)| row.contains(" one ")), "the first project scrolled out\n{}", rows.join("\n"));
 }
 
 #[test]
@@ -238,19 +260,27 @@ fn a_click_on_a_window_of_the_overview_opens_it_and_a_click_on_the_header_opens_
             assert_eq!(act_on(&b, w, h, false, click(x, y)), Action::Window(Win::Open(pane)), "{w}x{h} the title of {needle}");
         }
         // Anywhere inside a window, its summary included; the grid and the one-row layout alike.
-        for (needle, pane) in [("● 1 corriendo", Pane::Subagents), ("2 modificados", Pane::Files), ("corre cargo", Pane::Message)] {
+        // The grid lists the sub-agents by role under their count; the one-row layout says the counts alone.
+        let sub = if w == 120 { "Explore" } else { "1 corriendo" };
+        for (needle, pane) in [(sub, Pane::Subagents), ("2 modificados", Pane::Files), ("corre cargo", Pane::Message)] {
             let (x, y) = find(&rows, needle);
             assert_eq!(act_on(&b, w, h, false, click(x + 2, y)), Action::Window(Win::Open(pane)), "{w}x{h} {needle}");
         }
         let (x, y) = find(&rows, "✻ claude · claude-opus-5-5");
         assert_eq!(act_on(&b, w, h, false, click(x + 30, y)), Action::Window(Win::Open(Pane::Session)), "{w}x{h} the header");
     }
-    // The second header row opens it too; the blank cell between the two columns of windows opens nothing.
+    // The other header rows open it too, and so does the mascot at their left; the blank cells between the two columns
+    // of windows and the blank row under the header open nothing.
     let rows = frame(&b, 120, 40, false);
-    let (x, y) = find(&rows, "⚙ ejecutando herramienta · hace");
-    assert_eq!(act_on(&b, 120, 40, false, click(x, y)), Action::Window(Win::Open(Pane::Session)));
-    let (x, y) = find(&rows, "╮ ╭ 2  Actividad");
+    for needle in ["ejecutando herramienta · hace", "one · 2 subagentes", "ficha de la sesión"] {
+        let (x, y) = find(&rows, needle);
+        assert_eq!(act_on(&b, 120, 40, false, click(x, y)), Action::Window(Win::Open(Pane::Session)), "{needle}");
+    }
+    let p = panels(120, 40);
+    assert_eq!(act_on(&b, 120, 40, false, click(p.detail.x + 1, p.detail.y + 4)), Action::Window(Win::Open(Pane::Session)), "the last row of the mascot");
+    let (x, y) = find(&rows, "    2  Actividad");
     assert_eq!(act_on(&b, 120, 40, false, click(x + 1, y + 1)), Action::None, "between the windows");
+    assert_eq!(act_on(&b, 120, 40, false, click(x + 5, y - 1)), Action::None, "between the header and the windows");
     // A project header selected: the summary is not clickable.
     let mut on_header = board_of(fleet());
     on_header.act(&Action::Move(Dir::Up), NOW);
@@ -276,7 +306,7 @@ fn with_a_window_open_a_click_on_the_hint_goes_back_and_the_wheel_scrolls_it() {
     assert_eq!(act_on(&b, 120, 40, false, mouse(MouseEventKind::ScrollDown, cx, cy)), Action::Window(Win::Wheel(Dir::Down)));
     assert_eq!(act_on(&b, 120, 40, false, click(cx, cy)), Action::None);
     // The radar keeps its clicks and its wheel while a window is open.
-    let (x, y) = find(&rows, "▼ one");
+    let (x, y) = find(&rows, "one");
     assert_eq!(act_on(&b, 120, 40, false, click(x, y)), Action::Pick { line: line_of(&b, "one"), fold: true });
     assert_eq!(act_on(&b, 120, 40, false, mouse(MouseEventKind::ScrollDown, x, y)), Action::Move(Dir::Down));
 }
@@ -333,6 +363,59 @@ fn a_terminal_too_small_for_panels_ignores_the_mouse() {
     assert_eq!(act_on(&board(0), 10, 4, false, click(2, 2)), Action::None);
 }
 
+/// `act` with the legend of the sky open over `board` (tui-constelacion S8), as the loop builds the view.
+fn act_under_the_legend(board: &Board, w: u16, h: u16, ev: MouseEvent) -> Action {
+    let picker = Picker::default();
+    act(&View { area: area(w, h), content: board.content(), modal: true, legend: true, chat: false, picker: &picker, preview: None }, ev)
+}
+
+#[test]
+fn with_the_legend_open_a_click_anywhere_closes_it_and_reaches_nothing_under_it() {
+    let b = board(0);
+    let p = panels(120, 30);
+    let rows = frame(&b, 120, 30, false);
+    let window = crate::tui::legend::area(crate::tui::modal_body(&p));
+    let (star_x, star_y) = find(&rows, "✻ claude");
+    let spots = [
+        ("a star of the radar", (star_x, star_y)),
+        ("a project name", find(&rows, "two")),
+        ("the AETHER panel", (p.aether.x + 3, p.aether.y + 3)),
+        ("the detail panel", (p.detail.x + 3, p.detail.y + 3)),
+        ("the quota panel", (p.quota.x + 3, p.quota.y + 2)),
+        ("the input row", (p.input.x + 2, p.input.y)),
+        ("the telemetry bar", (p.hud.x + 2, p.hud.y)),
+        ("a row of the legend", (window.x + 4, window.y + 2)),
+        ("the border of the legend", (window.x, window.y)),
+    ];
+    for (what, (x, y)) in spots {
+        assert_eq!(act_under_the_legend(&b, 120, 30, click(x, y)), Action::CloseLegend, "{what}");
+    }
+    // Without the legend the same clicks keep their meaning: the rule is the legend's alone.
+    assert!(matches!(act_on(&b, 120, 30, false, click(star_x, star_y)), Action::Pick { fold: false, .. }));
+    assert_eq!(act_on(&b, 120, 30, false, click(p.aether.x + 3, p.aether.y + 3)), Action::FocusInput);
+}
+
+#[test]
+fn with_the_legend_open_only_a_left_press_counts_and_the_wheel_moves_nothing() {
+    let b = board(0);
+    let p = panels(120, 30);
+    for (x, y) in [(p.radar.x + 3, p.radar.y + 3), (p.aether.x + 3, p.aether.y + 3), (p.detail.x + 3, p.detail.y + 3)] {
+        for kind in [
+            MouseEventKind::ScrollUp,
+            MouseEventKind::ScrollDown,
+            MouseEventKind::Moved,
+            MouseEventKind::Drag(MouseButton::Left),
+            MouseEventKind::Up(MouseButton::Left),
+            MouseEventKind::Down(MouseButton::Right),
+            MouseEventKind::Down(MouseButton::Middle),
+        ] {
+            assert_eq!(act_under_the_legend(&b, 120, 30, mouse(kind, x, y)), Action::None, "{kind:?} at ({x},{y})");
+        }
+    }
+    // A terminal too small for panels draws no legend and ignores the mouse, as it always did.
+    assert_eq!(act_under_the_legend(&b, 10, 4, click(2, 2)), Action::None);
+}
+
 fn modal_rect(w: u16, h: u16) -> Rect {
     provider::modal_area(crate::tui::modal_body(&panels(w, h)), &Picker::default())
 }
@@ -379,7 +462,7 @@ fn clicks_follow_the_chat_layout_while_it_is_on_screen() {
     // column of the whole body, so the same cell focuses the input, and the wheel there scrolls the chat.
     let board = board(0);
     let picker = Picker::default();
-    let view = |chat: bool| View { area: area(120, 40), content: board.content(), modal: false, chat, picker: &picker, preview: None };
+    let view = |chat: bool| View { area: area(120, 40), content: board.content(), modal: false, legend: false, chat, picker: &picker, preview: None };
     assert_eq!(act(&view(false), click(100, 5)), Action::None);
     assert_eq!(act(&view(true), click(100, 5)), Action::FocusInput);
     assert_eq!(act(&view(true), mouse(MouseEventKind::ScrollUp, 100, 5)), Action::ChatWheel(3));
@@ -408,7 +491,7 @@ fn preview_frame(state: &State, w: u16, h: u16) -> Vec<String> {
 /// What the loop would give `act` for `state`: the preview it draws and the layout it hit-tests.
 fn act_over(state: &State, w: u16, h: u16, ev: MouseEvent) -> Action {
     let (picker, preview) = (Picker::default(), state.preview());
-    act(&View { area: area(w, h), content: None, modal: state.modal.is_some(), chat: crate::tui::chatting(state), picker: &picker, preview: preview.as_ref() }, ev)
+    act(&View { area: area(w, h), content: None, modal: state.modal.is_some(), legend: false, chat: crate::tui::chatting(state), picker: &picker, preview: preview.as_ref() }, ev)
 }
 
 #[test]
@@ -431,7 +514,7 @@ fn the_popup_has_hit_test_priority_over_the_panels_it_covers_and_the_wheel_does_
     let rows = preview_frame(&state, 80, 24);
     let (x, y) = find(&rows, "guarda la clave");
     // Without the popup the same cell is inside AETHER: a click focuses the input and the wheel scrolls the chat.
-    let bare = |ev| act(&View { area: area(80, 24), content: None, modal: false, chat: true, picker: &Picker::default(), preview: None }, ev);
+    let bare = |ev| act(&View { area: area(80, 24), content: None, modal: false, legend: false, chat: true, picker: &Picker::default(), preview: None }, ev);
     assert_eq!(bare(mouse(MouseEventKind::ScrollUp, x, y)), Action::ChatWheel(3), "the cell is over the chat");
     assert_eq!(act_over(&state, 80, 24, mouse(MouseEventKind::ScrollUp, x, y)), Action::None);
     assert_eq!(act_over(&state, 80, 24, mouse(MouseEventKind::ScrollDown, x, y)), Action::None);
@@ -477,7 +560,7 @@ fn models_frame(picker: &Picker, w: u16, h: u16) -> Vec<String> {
 }
 
 fn act_models(picker: &Picker, w: u16, h: u16, ev: MouseEvent) -> Action {
-    act(&View { area: area(w, h), content: None, modal: true, chat: true, picker, preview: None }, ev)
+    act(&View { area: area(w, h), content: None, modal: true, legend: false, chat: true, picker, preview: None }, ev)
 }
 
 #[test]

@@ -60,7 +60,7 @@ fn sessions_are_grouped_under_their_project_with_the_counters_of_the_spec() {
             "▼ agent-radar (3 activos · 1 en reposo)",
             "  ✻ claude · ○ en reposo · 1 min",
             "  ✻ claude · ● trabajando · 3 min",
-            "  🌹 gentle-shell · [✻ claude-opus-5-5] · ● trabajando · 5 min",
+            "  ❀ gentle-shell · [✻ claude-opus-5-5] · ● trabajando · 5 min",
             "  └─ ✻ subagente · ● trabajando · 18 min",
         ]
     );
@@ -170,10 +170,10 @@ fn open_tools_are_still_listed_on_the_session_line() {
 #[test]
 fn a_gentle_shell_session_shows_the_rose_and_the_real_provider_and_model() {
     let table = [
-        (Agent::Claude, "claude-opus-5-5", "🌹 gentle-shell · [✻ claude-opus-5-5]"),
-        (Agent::Codex, "gpt-5.5", "🌹 gentle-shell · [⬡ gpt-5.5]"),
-        (Agent::Agy, "gemini-3-pro", "🌹 gentle-shell · [✦ gemini-3-pro]"),
-        (Agent::Deepseek, "deepseek-v4", "🌹 gentle-shell · [🐋 deepseek-v4]"),
+        (Agent::Claude, "claude-opus-5-5", "❀ gentle-shell · [✻ claude-opus-5-5]"),
+        (Agent::Codex, "gpt-5.5", "❀ gentle-shell · [⬡ gpt-5.5]"),
+        (Agent::Agy, "gemini-3-pro", "❀ gentle-shell · [✦ gemini-3-pro]"),
+        (Agent::Deepseek, "deepseek-v4", "❀ gentle-shell · [◈ deepseek-v4]"),
     ];
     for (agent, model, want) in table {
         let lines = tree_of(vec![gentle(at(agent, "g", Some("p"), Kind::Prompt, 1_000), Some(model))]);
@@ -184,15 +184,15 @@ fn a_gentle_shell_session_shows_the_rose_and_the_real_provider_and_model() {
 #[test]
 fn an_unknown_model_shows_only_the_provider_and_an_unknown_provider_the_robot() {
     let one = |e: AgentEvent| tree_of(vec![e])[1].line();
-    assert_eq!(one(gentle(claude("g", Some("p"), Kind::Prompt, 1_000), None)), "  🌹 gentle-shell · [✻ claude] · ● trabajando · <1 min");
+    assert_eq!(one(gentle(claude("g", Some("p"), Kind::Prompt, 1_000), None)), "  ❀ gentle-shell · [✻ claude] · ● trabajando · <1 min");
     let mut unknown = gentle(claude("g", Some("p"), Kind::Prompt, 1_000), Some("mystery-1"));
     let mut rows = rows_of(vec![unknown.clone()]);
     rows[0].agent = String::new();
-    assert_eq!(tree(&rows, &HashSet::new())[1].line(), "  🌹 gentle-shell · [🤖 mystery-1] · ● trabajando · <1 min");
+    assert_eq!(tree(&rows, &HashSet::new())[1].line(), "  ❀ gentle-shell · [◇ mystery-1] · ● trabajando · <1 min");
     unknown.model = None;
     let mut rows = rows_of(vec![unknown]);
     rows[0].agent = String::new();
-    assert_eq!(tree(&rows, &HashSet::new())[1].line(), "  🌹 gentle-shell · [🤖 desconocido] · ● trabajando · <1 min");
+    assert_eq!(tree(&rows, &HashSet::new())[1].line(), "  ❀ gentle-shell · [◇ desconocido] · ● trabajando · <1 min");
 }
 
 #[test]
@@ -211,7 +211,7 @@ fn the_dual_identity_is_styled_rose_bold_then_the_provider_colour() {
     let lines = tree_of(vec![gentle(claude("g", Some("p"), Kind::Prompt, 1_000), Some("claude-opus-5-5"))]);
     let line = lines[1].spans(false);
     assert_eq!(plain(&line), format!("  {}", lines[1].line()));
-    assert_eq!(style_of(&line, "🌹 gentle-shell"), Style::new().fg(ROSE).add_modifier(Modifier::BOLD));
+    assert_eq!(style_of(&line, "❀ gentle-shell"), Style::new().fg(ROSE).add_modifier(Modifier::BOLD));
     assert_eq!(style_of(&line, "[✻ claude-opus-5-5]"), Style::new().fg(TERRACOTTA).add_modifier(Modifier::BOLD));
     assert_eq!(style_of(&line, "● trabajando").fg, Some(theme::EMERALD));
 }
@@ -221,7 +221,7 @@ fn the_provider_colours_of_the_other_families() {
     let table = [
         (Agent::Codex, "gpt-5.5", "[⬡ gpt-5.5]", Color::Rgb(66, 214, 166)),
         (Agent::Agy, "gemini-3-pro", "[✦ gemini-3-pro]", Color::Rgb(188, 150, 255)),
-        (Agent::Deepseek, "deepseek-v4", "[🐋 deepseek-v4]", Color::Rgb(77, 107, 254)),
+        (Agent::Deepseek, "deepseek-v4", "[◈ deepseek-v4]", Color::Rgb(77, 107, 254)),
     ];
     for (agent, model, tag, color) in table {
         let lines = tree_of(vec![gentle(at(agent, "g", Some("p"), Kind::Prompt, 1_000), Some(model))]);

@@ -289,18 +289,6 @@ fn navigation_keys_move_but_typing_j_and_k_in_the_input_never_does() {
     assert_eq!(s.selected(), Some("b"));
 }
 
-// ---------- visible window ----------
-
-#[test]
-fn the_visible_window_keeps_the_selected_row_in_view() {
-    assert_eq!(window(3, Some(2), 10), 0..3);
-    assert_eq!(window(10, Some(0), 4), 0..4);
-    assert_eq!(window(10, Some(9), 4), 6..10);
-    assert_eq!(window(10, Some(5), 4), 2..6);
-    assert_eq!(window(10, None, 4), 0..4);
-    assert_eq!(window(10, Some(3), 0), 0..0);
-}
-
 // ---------- detail ----------
 
 fn detail_of(events: &[AgentEvent], id: &str, coverage: Coverage) -> Vec<String> {
@@ -421,7 +409,7 @@ fn a_gentle_shell_session_wears_the_rose_and_its_source_name() {
     e.source = Some("gentle-shell".into());
     let r = radar(&[e], NOW, Coverage::Live);
     assert_eq!(r.rows[0].line(), "claude · sin proyecto · trabajando · <1 min");
-    assert_eq!(plain(&r.rows[0].spans(false)), "  🌹 gentle-shell · sin proyecto · ● trabajando · <1 min");
+    assert_eq!(plain(&r.rows[0].spans(false)), "  ❀ gentle-shell · sin proyecto · ● trabajando · <1 min");
 }
 
 // ---------- selection over the tree (S20): headers are lines too ----------

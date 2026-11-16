@@ -3,17 +3,17 @@ use super::*;
 #[test]
 fn every_agent_key_has_its_exact_icon_and_brand_colour() {
     let table: [(&str, &str, Color); 11] = [
-        ("gentle-shell", "🌹", Color::Rgb(255, 46, 136)),
+        ("gentle-shell", "❀", Color::Rgb(255, 46, 136)),
         ("claude", "✻", Color::Rgb(244, 140, 95)),
         ("agy", "✦", Color::Rgb(188, 150, 255)),
         ("gemini", "✦", Color::Rgb(188, 150, 255)),
         ("codex", "⬡", Color::Rgb(66, 214, 166)),
         ("openai", "⬡", Color::Rgb(66, 214, 166)),
-        ("deepseek", "🐋", Color::Rgb(77, 107, 254)),
-        ("opencode", "⚡", Color::Rgb(122, 166, 255)),
-        ("", "🤖", Color::Cyan),
-        ("something-new", "🤖", Color::Cyan),
-        ("Claude", "🤖", Color::Cyan),
+        ("deepseek", "◈", Color::Rgb(77, 107, 254)),
+        ("opencode", "ϟ", Color::Rgb(122, 166, 255)),
+        ("", "◇", Color::Cyan),
+        ("something-new", "◇", Color::Cyan),
+        ("Claude", "◇", Color::Cyan),
     ];
     for (key, icon, color) in table {
         assert_eq!(identity(key), Identity { icon, color }, "{key:?}");
@@ -23,11 +23,11 @@ fn every_agent_key_has_its_exact_icon_and_brand_colour() {
 #[test]
 fn the_identity_of_a_session_is_its_source_when_gentle_shell_else_its_agent() {
     // ui/app.js identityHue (:295): source gentle-shell wins over the agent hue; any other source keeps the agent.
-    assert_eq!(identity_of("claude", Some("gentle-shell")).icon, "🌹");
+    assert_eq!(identity_of("claude", Some("gentle-shell")).icon, "❀");
     assert_eq!(identity_of("claude", None).icon, "✻");
     assert_eq!(identity_of("agy", Some("Antigravity CLI")).icon, "✦");
-    assert_eq!(identity_of("deepseek", Some("other")).icon, "🐋");
-    assert_eq!(identity_of("", None).icon, "🤖");
+    assert_eq!(identity_of("deepseek", Some("other")).icon, "◈");
+    assert_eq!(identity_of("", None).icon, "◇");
     assert_eq!(display_name("claude", Some("gentle-shell")), "gentle-shell");
     assert_eq!(display_name("codex", None), "codex");
 }
@@ -37,7 +37,7 @@ fn every_state_has_its_glyph_and_semantic_colour() {
     // S26: «● trabajando» with an emerald glyph, «⚙ herramienta» in bright cyan; amber waits, ruby fails, rest is muted.
     assert_eq!(state_glyph("working"), ("●", EMERALD));
     assert_eq!(state_glyph("running-tool"), ("⚙", CYAN));
-    assert_eq!(state_glyph("waiting-permission"), ("⏳", AMBER));
+    assert_eq!(state_glyph("waiting-permission"), ("◆", AMBER));
     assert_eq!(state_glyph("error"), ("✕", RUBY));
     assert_eq!(state_glyph("idle"), ("○", MUTED));
     assert_eq!(state_glyph("ended"), ("○", MUTED));
@@ -149,7 +149,7 @@ fn the_provider_tag_is_the_real_model_in_the_providers_brand() {
         ("claude", Some("claude-opus-5-5"), "✻", Color::Rgb(244, 140, 95), "claude-opus-5-5"),
         ("codex", Some("gpt-5.5"), "⬡", Color::Rgb(66, 214, 166), "gpt-5.5"),
         ("agy", Some("gemini-3-pro"), "✦", Color::Rgb(188, 150, 255), "gemini-3-pro"),
-        ("deepseek", Some("deepseek-v4"), "🐋", Color::Rgb(77, 107, 254), "deepseek-v4"),
+        ("deepseek", Some("deepseek-v4"), "◈", Color::Rgb(77, 107, 254), "deepseek-v4"),
     ];
     for (agent, model, icon, color, label) in table {
         assert_eq!(provider_tag(agent, model), (Identity { icon, color }, label.to_string()), "{agent}");
@@ -165,7 +165,7 @@ fn an_unknown_model_shows_the_provider_alone() {
 
 #[test]
 fn an_unknown_provider_wears_the_unknown_identity() {
-    let robot = Identity { icon: "🤖", color: Color::Cyan };
+    let robot = Identity { icon: "◇", color: Color::Cyan };
     assert_eq!(provider_tag("", Some("mystery-1")), (robot, "mystery-1".to_string()));
     assert_eq!(provider_tag("something-new", None), (robot, "something-new".to_string()));
     assert_eq!(provider_tag("", None), (robot, "desconocido".to_string()));
@@ -182,4 +182,19 @@ fn the_claude_icon_is_a_text_glyph_that_no_console_swaps_for_an_emoji() {
     }
     assert_eq!(identity_of("claude", None).icon, icon);
     assert_eq!(provider_tag("claude", Some("claude-opus-5-5")).0.icon, icon, "the provider tag of a Gentle Shell session too");
+}
+
+#[test]
+fn every_icon_and_state_glyph_is_one_cell_wide_and_has_no_emoji_form() {
+    // S7 (tui-constelacion): a two-cell emoji is drawn by the console's emoji font in its own colours, whatever the colour
+    // asked, so none is left: the rose, the whale, the robot, the bolt and the hourglass are text glyphs now.
+    let emoji = ['\u{1F339}', '\u{1F40B}', '\u{1F916}', '\u{26A1}', '\u{23F3}', '\u{FE0F}'];
+    let icons = ["gentle-shell", "claude", "agy", "codex", "deepseek", "opencode", "something-new"].map(|key| identity(key).icon);
+    let glyphs = ["working", "running-tool", "waiting-permission", "error", "idle"].map(|state| state_glyph(state).0);
+    for glyph in icons.into_iter().chain(glyphs) {
+        assert_eq!(Span::raw(glyph).width(), 1, "{glyph:?}");
+        assert!(!glyph.chars().any(|c| emoji.contains(&c)), "{glyph:?}");
+    }
+    assert_eq!(["gentle-shell", "deepseek", "opencode", "something-new"].map(|key| identity(key).icon), ["❀", "◈", "ϟ", "◇"]);
+    assert_eq!(super::super::quota::TITLE, "Cuotas", "the panel title carries no emoji either");
 }

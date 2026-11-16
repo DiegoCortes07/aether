@@ -40,7 +40,7 @@ pub(crate) enum Screen {
 
 /// The body is what remains between the HUD and the input row. At `MIN_HEIGHT` it is 4 rows, one for each of four stacked panels.
 /// Wide (width ≥ 100): a top band of 9/20 of the body rows (room for the project cards) holds the radar (left) and the quota
-/// panel (right, 32 % of the width, so the radar keeps 66 inner cells at 100 columns, above `card::MIN_WIDTH`); below it the
+/// panel (right, 32 % of the width, so the radar keeps 66 inner cells at 100 columns, room for two constellations side by side); below it the
 /// detail (left, 45 % of the width) and AETHER (right, the rest), both with the remaining height.
 /// Stacked (width < 100): radar, quota, detail, AETHER top to bottom, full width. The quota band is `QUOTA_BAND` rows (borders plus a
 /// compact row per provider) from 20 body rows, else a fifth of the body (at least one row); the rest is split in three
@@ -54,7 +54,7 @@ pub(crate) fn layout(area: Rect) -> Screen {
 /// `layout` for what the user is doing (T20c, S27). `chat` is true while the input writes to AETHER: the conversation
 /// then gets the room. Wide: AETHER becomes a column of the whole body height on the right (58 % of the width) and the
 /// radar, the quota panel and the detail stack in the left column, a third of the rows each (the remainder rows go to
-/// the detail); at 100 columns the radar keeps 40 inner cells, `card::MIN_WIDTH`, so its cards are still drawn. Stacked:
+/// the detail); at 100 columns the radar keeps 40 inner cells, room for a constellation with its alert line. Stacked:
 /// AETHER takes half of what the quota band leaves and the radar and the detail share the rest. The same guarantees hold
 /// (inside `area`, no overlap, none empty). With `chat` false this is the everyday layout described on `layout`.
 pub(crate) fn layout_for(area: Rect, chat: bool) -> Screen {

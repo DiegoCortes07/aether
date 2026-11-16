@@ -30,8 +30,8 @@
 //! Only `Action::Move`/`Action::Select` act, and the key state machine never emits them while the
 //! input has focus (S14), which `Selection::apply` relies on and the tests assert.
 //!
-//! S20: the radar panel draws the project tree of `tree.rs`, whose lines (project headers and sessions) are what is
-//! selected, so a selection id is a session id or a header id (`tree::header_id`). The first selection is the first
+//! S20: the radar panel shows the project tree of `tree.rs` (as a sky since tui-constelacion S3, `sky.rs`), whose lines
+//! (project headers and sessions) are what is selected, so a selection id is a session id or a header id (`tree::header_id`). The first selection is the first
 //! session; while a header is selected the detail shows the project summary.
 use super::keys::{Action, Dir};
 #[cfg(test)]
@@ -43,7 +43,6 @@ use ratatui::style::{Modifier, Style};
 #[cfg(test)]
 use ratatui::text::{Line, Span};
 use std::collections::{HashMap, HashSet};
-use std::ops::Range;
 
 #[cfg(test)]
 mod tests;
@@ -119,6 +118,10 @@ pub(super) struct RadarRow {
     pub(super) word: &'static str,
     pub(super) age_ms: u64,
     pub(super) open_tools: usize,
+    /// What a sub-agent was launched as (`Explore`, `general-purpose`, …), for the sky of an open constellation
+    /// (tui-constelacion S3). `radar_rows` leaves it empty: the board fills it from the engine's reading of the one
+    /// session whose constellation is open, never for the whole radar.
+    pub(super) role: Option<String>,
 }
 
 impl RadarRow {
@@ -249,20 +252,11 @@ pub(super) fn radar_rows(rows: &[SessionRow], now: u64, coverage: Coverage) -> R
                 word: state_word(r.state),
                 age_ms: now.saturating_sub(r.last_ts),
                 open_tools: r.open_tools.len(),
+                role: None,
             }
         })
         .collect();
     Radar { rows, incomplete: coverage == Coverage::Incomplete }
-}
-
-/// The rows that fit in `height`, scrolled just enough to keep the selected one visible.
-pub(super) fn window(total: usize, selected: Option<usize>, height: usize) -> Range<usize> {
-    let height = height.min(total);
-    if height == 0 {
-        return 0..0;
-    }
-    let start = selected.map_or(0, |s| (s + 1).saturating_sub(height).min(total - height));
-    start..start + height
 }
 
 #[derive(Debug, Default)]

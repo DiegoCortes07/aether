@@ -2,9 +2,13 @@
 //! in, lines out. The classification stays `assistant::session_rows` (through `radar::radar_rows`, S13); the tree only
 //! regroups and counts it, it never reads an event.
 //!
+//! Since tui-constelacion S3 the radar panel draws these lines as a sky (`sky.rs`): the lines, their order and their
+//! ids are what is selected, folded and clicked, and `line()` stays the text model the board compares to decide
+//! whether the screen changed. The tree below is that model as text; `spans` is its old drawing, kept for the tests.
+//!
 //! ```text
 //! ▼ agent-radar (2 activos · 1 en reposo)        header, expanded
-//!   🌹 gentle-shell · [✻ claude] · ● trabajando · 5 min
+//!   ❀ gentle-shell · [✻ claude] · ● trabajando · 5 min
 //!   ├─ ✻ subagente · ● trabajando · 18 min      sub-agent under its parent
 //!   └─ ⬡ subagente · ○ en reposo · 20 min       the last one of its parent closes the branch
 //! ▶ hackamine2026 (1 activo)                     header, collapsed: its sessions are hidden
@@ -20,7 +24,7 @@
 //! - Order: groups by their most recent activity (the smallest age among their rows), ties by first appearance; inside
 //!   a group the radar's own order (newest root first, each sub-agent right under its parent).
 //! - Lines. A session line is the radar text without the project (the header says it) and with the state glyph:
-//!   `🌹 gentle-shell · [✻ claude-opus-5-5] · ● trabajando · 5 min` for a Gentle Shell session (rose, then the real
+//!   `❀ gentle-shell · [✻ claude-opus-5-5] · ● trabajando · 5 min` for a Gentle Shell session (rose, then the real
 //!   provider and model, S20 item 1; `theme::provider_tag`), `✻ claude · ● trabajando · 5 min` for any other, and
 //!   `├─ ✻ subagente · ● trabajando · 18 min` for a sub-agent (its own provider's icon, no model), drawn under its
 //!   parent's icon with `├─` and, for the last sub-agent of that parent, `└─` (S26). Ages keep the radar's «N min»
@@ -31,7 +35,10 @@
 use super::radar::{age_text, clean, RadarRow};
 use super::theme;
 use crate::assistant::base_name;
-use ratatui::style::{Color, Modifier, Style};
+use ratatui::style::Color;
+#[cfg(test)]
+use ratatui::style::{Modifier, Style};
+#[cfg(test)]
 use ratatui::text::{Line, Span};
 use std::collections::HashSet;
 
@@ -60,9 +67,22 @@ pub(super) fn is_active(state: &str) -> bool {
     state != "idle"
 }
 
+/// Whether a `session_rows` state is work in progress: `working` or `running-tool`.
+pub(super) fn is_working(state: &str) -> bool {
+    matches!(state, "working" | "running-tool")
+}
+
+/// Whether a radar row needs the user (tui-constelacion S1, S2): it waits for a permission, at any depth (nothing moves
+/// until it is answered), or it is a session that ended in an error. A failed sub-agent is its parent's business: the
+/// sky marks it, but it is not an alert of its own.
+pub(super) fn needs_user(row: &RadarRow) -> bool {
+    row.state == "waiting-permission" || (row.state == "error" && row.depth == 0)
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum TreeLine {
-    Header { id: String, name: String, collapsed: bool, active: usize, resting: usize },
+    /// `sessions`: the root sessions of the group (a sub-agent is part of its session), what a folded constellation says it hides.
+    Header { id: String, name: String, collapsed: bool, active: usize, resting: usize, sessions: usize },
     /// `last`: no later sub-agent of the same parent follows (it closes the branch with `└─`); false for a root session.
     Session { row: RadarRow, last: bool },
 }
@@ -79,8 +99,9 @@ fn counters(active: usize, resting: usize) -> String {
 }
 
 /// The identity part of a session line.
+#[cfg_attr(not(test), allow(dead_code))] // the colours are read by `spans`, which only the tests draw since the sky
 struct Who {
-    /// `🌹 gentle-shell`, `✻ claude` or `✻ subagente`, in `color`.
+    /// `❀ gentle-shell`, `✻ claude` or `✻ subagente`, in `color`.
     text: String,
     color: Color,
     /// The `[✻ claude-opus-5-5]` of a Gentle Shell session, in the provider's colour.
@@ -160,6 +181,7 @@ impl TreeLine {
     /// The line as drawn: a `❯ ` (bright cyan, bold) or two-space gutter, then `line()` styled: the project name bold
     /// with its active count in emerald, a session's name in its brand colour, its state in the state's colour, and the
     /// connectors, separators and ages muted. The selected line has the tinted background across the row (never REVERSED).
+    #[cfg(test)] // the radar panel draws the sky of `sky.rs` since tui-constelacion S3; this stays as the S20 reference the tests pin
     pub(super) fn spans(&self, selected: bool) -> Line<'static> {
         // Secondary text: muted, and one step lighter on the tinted background of the selected row so it stays readable.
         let muted = Style::new().fg(if selected { theme::NEUTRAL } else { theme::MUTED });
@@ -245,7 +267,8 @@ pub(super) fn tree(rows: &[RadarRow], collapsed: &HashSet<String>) -> Vec<TreeLi
     for g in groups {
         let active = g.rows.iter().filter(|r| is_active(r.state)).count();
         let collapsed = collapsed.contains(&g.id);
-        lines.push(TreeLine::Header { id: g.id, name: g.name, collapsed, active, resting: g.rows.len() - active });
+        let sessions = g.rows.iter().filter(|r| r.depth == 0).count();
+        lines.push(TreeLine::Header { id: g.id, name: g.name, collapsed, active, resting: g.rows.len() - active, sessions });
         if !collapsed {
             for (i, row) in g.rows.iter().enumerate() {
                 // The radar order is depth first, so the next row that is not deeper tells whether a sibling follows.

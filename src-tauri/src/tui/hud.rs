@@ -1,9 +1,11 @@
 //! HUD (T8b, T17a, T19a; S4, S13, S23, S26): what the terminal shows on its single HUD row, from real data only.
 //!
-//! The row is a telemetry bar (`bar`): the brand, a status chip for the observer (its signal, and its own word of the T8a
-//! mapping when that says more), a second chip for Engram (`Aether::memory_status`, engram-memory S5), the stale-build
-//! warning when the joined observer runs another build (S22), the radar counters and this build's version. Both chips
-//! are `theme::chip`, so the two services read alike. `HudModel::line` is the observer's part as plain text (`AETHER — <observer word>`), which the tests
+//! The row is a telemetry bar (`bar`) that stays quiet while things go well (tui-constelacion S2): the brand, one
+//! sentence about the sessions on the radar, one amber pill for what needs the user, and `● en línea` with this build's
+//! version at the right edge. A service is named only while it is not well: a status chip for the observer (its signal,
+//! and its own word of the T8a mapping when that says more), a second chip for Engram (`Aether::memory_status`,
+//! engram-memory S5) and the stale-build warning when the joined observer runs another build (S22). Both chips are
+//! `theme::chip`, so the two services read alike. `HudModel::line` is the observer's part as plain text (`AETHER — <observer word>`), which the tests
 //! read. The usage strip that used to be a second row moved to the quota panel (`quota.rs`, S23); the model still
 //! carries that panel's data (`HudModel::quota`) because the 250 ms tick compares whole models to decide whether to
 //! redraw, and both are built from the same observer view.
@@ -149,73 +151,107 @@ pub(super) fn memory_reading(state: &str) -> (&'static str, Color) {
     }
 }
 
-/// The sessions on the radar, for the bar's counters.
+/// The sessions on the radar, for the bar's sentence (tui-constelacion S2).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) struct Stats {
-    pub(super) active: usize,
-    pub(super) resting: usize,
+    /// The sessions listed on the radar; a sub-agent is part of its session and is not counted.
+    pub(super) sessions: usize,
+    /// The sessions that work right now (`tree::is_working`).
+    pub(super) working: usize,
+    /// The lines that need the user (`tree::needs_user`): a permission wait, an error.
+    pub(super) alerts: usize,
 }
 
-/// The telemetry bar (S26) for `width` cells: the brand, one status chip per service (the observer, then Engram), the
-/// stale-build warning in amber, the radar counters and, at the right edge, this build's version.
+/// What Engram reads while it is well: it is then not named on the bar.
+const MEMORY_AVAILABLE: &str = "available";
+
+/// The telemetry bar (S26, tui-constelacion S2) for `width` cells. It is quiet while things go well: the brand, one
+/// sentence about the radar (` 6 sesiones · 3 trabajando`), one amber pill when something needs the user (` 2 avisos `)
+/// and, at the right edge, `● en línea` and this build's version.
 ///
-/// The observer's chip is its signal; its own word follows only when it says more than the chip (a detail, a lost or
-/// partial state). `model` of `None` (no observer connection) reads «sin lectura» behind a neutral chip. `memory` is the
-/// chat's Engram state (`Panel::memory_state`), `None` without a chat: then there is no Engram chip at all. Everything
-/// shown is real data: no latency is measured anywhere, so none is drawn. What does not fit goes in this order: the
-/// version, Engram's address, the counters, Engram's chip; the observer's chip always stays (the terminal cuts its word).
+/// A service is named only while it is not well, right after the brand, so what is wrong is read first. The observer's
+/// chip is its signal; its own word follows when it says more than the chip (a detail, a lost or partial state), and so
+/// does the stale-build warning in amber. `model` of `None` (no observer connection) reads «sin lectura» behind a neutral
+/// chip. `memory` is the chat's Engram state (`Panel::memory_state`), `None` without a chat: Engram's chip and where it
+/// listens are drawn for any state but `available`. «en línea» is drawn only when no service is named. Everything shown
+/// is real data: no latency is measured anywhere, so none is drawn. What does not fit goes in this order: the version,
+/// Engram's address, the sentence, «en línea»; the pill and a named service always stay (the terminal cuts the rest).
 pub(super) fn bar(model: Option<&HudModel>, stats: Stats, memory: Option<&str>, width: usize) -> Line<'static> {
     let (signal, word, stale) = match model {
         Some(m) => (Signal::of(&m.word), m.word.as_str(), m.stale_build),
         None => (Signal::None, NO_READING, false),
     };
-    let (reading, accent) = signal.reading();
-    let mut spans = vec![Span::styled(" ✦ AETHER", Style::new().fg(theme::LAVENDER).add_modifier(Modifier::BOLD)), theme::divider()];
-    spans.extend(theme::chip("Observador", reading, accent));
-    if !signal.says(word) {
-        spans.push(Span::styled(format!(" {word}"), Style::new().fg(if model.is_some() { theme::TEXT } else { theme::MUTED })));
-    }
-    if stale {
-        spans.push(theme::divider());
-        spans.push(Span::styled(format!("⚠ {STALE_BUILD}"), Style::new().fg(theme::AMBER).add_modifier(Modifier::BOLD)));
-    }
-    let used = |spans: &[Span]| spans.iter().map(Span::width).sum::<usize>();
-    let engram: Vec<Span> = memory.map(memory_reading).map_or_else(Vec::new, |(reading, accent)| {
-        let mut chip = vec![theme::divider()];
-        chip.extend(theme::chip("Engram", reading, accent));
-        chip
-    });
-    let endpoint = Span::styled(format!(" {MEMORY_ENDPOINT}"), Style::new().fg(theme::MUTED));
-    let mut counters = Vec::new();
-    if stats.active + stats.resting > 0 {
-        counters.push(theme::divider());
-        counters.push(Span::styled(format!("● {}", plural(stats.active, "activo", "activos")), Style::new().fg(if stats.active > 0 { theme::EMERALD } else { theme::MUTED })));
-        counters.push(Span::styled(format!("  ○ {} en reposo", stats.resting), Style::new().fg(theme::MUTED)));
-    }
-    // The fullest set of optional segments that fits, in the order they give way; they are drawn in reading order.
-    let room = width.saturating_sub(used(&spans));
-    let (with_engram, with_endpoint, with_counters) = [(true, true, true), (true, false, true), (true, false, false), (false, false, false)]
-        .into_iter()
-        .find(|&(chip, address, count)| {
-            let engram_width = if chip { used(&engram) + if address && !engram.is_empty() { endpoint.width() } else { 0 } } else { 0 };
-            engram_width + if count { used(&counters) } else { 0 } <= room
-        })
-        .unwrap_or_default();
-    if with_engram && !engram.is_empty() {
-        spans.extend(engram);
-        if with_endpoint {
-            spans.push(endpoint);
+    let muted = Style::new().fg(theme::MUTED);
+    let observer_well = model.is_some() && signal == Signal::Live && signal.says(word) && !stale;
+    let engram = memory.filter(|state| *state != MEMORY_AVAILABLE).map(memory_reading);
+    let mut named = vec![Span::styled(" ✦ AETHER", Style::new().fg(theme::LAVENDER).add_modifier(Modifier::BOLD))];
+    if !observer_well {
+        let (reading, accent) = signal.reading();
+        named.push(theme::divider());
+        named.extend(theme::chip("Observador", reading, accent));
+        if !signal.says(word) {
+            named.push(Span::styled(format!(" {word}"), Style::new().fg(if model.is_some() { theme::TEXT } else { theme::MUTED })));
+        }
+        if stale {
+            named.push(theme::divider());
+            named.push(Span::styled(format!("⚠ {STALE_BUILD}"), Style::new().fg(theme::AMBER).add_modifier(Modifier::BOLD)));
         }
     }
-    if with_counters {
-        spans.append(&mut counters);
+    if let Some((reading, accent)) = engram {
+        named.push(theme::divider());
+        named.extend(theme::chip("Engram", reading, accent));
     }
-    // The version is the first to go: it is drawn only beside a bar that kept everything else.
-    let version = Span::styled(concat!("v", env!("CARGO_PKG_VERSION"), " "), Style::new().fg(theme::MUTED));
-    let left = used(&spans);
-    if with_endpoint && left + 2 + version.width() <= width {
-        spans.push(Span::raw(" ".repeat(width - left - version.width())));
-        spans.push(version);
+    let mut sentence = Vec::new();
+    if stats.sessions > 0 {
+        sentence.push(Span::styled(plural(stats.sessions, "sesión", "sesiones"), Style::new().fg(theme::NEUTRAL)));
+        if stats.working > 0 {
+            sentence.push(Span::styled(format!(" · {} trabajando", stats.working), muted));
+        }
+    }
+    let pill = (stats.alerts > 0).then(|| theme::pill(plural(stats.alerts, "aviso", "avisos"), theme::AMBER));
+    let online = observer_well && engram.is_none();
+    // The row for one set of optional parts: what goes at the left and what is pushed to the right edge.
+    let row = |version: bool, address: bool, counts: bool, reading: bool| {
+        let mut left = named.clone();
+        if address && engram.is_some() {
+            left.push(Span::styled(format!(" {MEMORY_ENDPOINT}"), muted));
+        }
+        let counts = counts && !sentence.is_empty();
+        if counts {
+            left.push(theme::divider());
+            left.extend(sentence.iter().cloned());
+        }
+        if let Some(pill) = &pill {
+            left.push(if counts { Span::raw("  ") } else { theme::divider() });
+            left.push(pill.clone());
+        }
+        let mut right = Vec::new();
+        if reading && online {
+            right.push(Span::styled("●", Style::new().fg(theme::EMERALD)));
+            right.push(Span::styled(" en línea", muted));
+        }
+        if version {
+            if !right.is_empty() {
+                right.push(Span::raw("  "));
+            }
+            right.push(Span::styled(concat!("v", env!("CARGO_PKG_VERSION")), muted));
+        }
+        if !right.is_empty() {
+            right.push(Span::raw(" "));
+        }
+        (left, right)
+    };
+    let used = |spans: &[Span]| spans.iter().map(Span::width).sum::<usize>();
+    // The fullest row that fits, in the order its parts give way; with no room at all, the one with nothing optional.
+    let ladder = [(true, true, true, true), (false, true, true, true), (false, false, true, true), (false, false, false, true), (false, false, false, false)];
+    let (mut spans, right) = ladder
+        .into_iter()
+        .map(|(version, address, counts, reading)| row(version, address, counts, reading))
+        .find(|(left, right)| used(left) + if right.is_empty() { 0 } else { 2 + used(right) } <= width)
+        .unwrap_or_else(|| row(false, false, false, false));
+    if !right.is_empty() {
+        spans.push(Span::raw(" ".repeat(width.saturating_sub(used(&spans) + used(&right)))));
+        spans.extend(right);
     }
     Line::from(spans)
 }

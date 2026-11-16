@@ -17,7 +17,6 @@
 mod assistant;
 #[cfg(windows)]
 mod balance;
-mod card;
 mod chat;
 mod commands;
 mod detail;
@@ -26,11 +25,13 @@ mod hud;
 mod keys;
 mod last;
 mod layout;
+mod legend;
 mod mouse;
 mod provider;
 mod secret;
 mod quota;
 mod radar;
+mod sky;
 mod sprite;
 mod theme;
 mod tree;
@@ -249,6 +250,8 @@ struct Content {
     /// Where the user is inside the detail panel: the open window, its cursor and its scroll. Kept while a project
     /// header is selected (the window is suspended, not closed), although nothing of it is drawn then.
     nav: detail::Nav,
+    /// What the telemetry bar says about the radar: every listed row counts, a folded project included.
+    stats: hud::Stats,
 }
 
 impl Content {
@@ -260,13 +263,14 @@ impl Content {
     /// Whether `other` draws the same screen. `tree` also carries the raw ages, which move without the text
     /// moving («<1 min» stays «<1 min»), so they are compared through the text and the identity instead.
     fn same_screen(&self, other: &Content) -> bool {
-        let identity = |c: &Content| c.tree.iter().map(|l| match l { tree::TreeLine::Session { row, .. } => (row.source.clone(), row.depth), tree::TreeLine::Header { .. } => (None, 0) }).collect::<Vec<_>>();
+        let identity = |c: &Content| c.tree.iter().map(|l| match l { tree::TreeLine::Session { row, .. } => (row.source.clone(), row.depth, row.role.clone()), tree::TreeLine::Header { .. } => (None, 0, None) }).collect::<Vec<_>>();
         self.header == other.header
             && self.radar == other.radar
             && self.selected == other.selected
             && self.detail == other.detail
             && self.session == other.session
             && self.nav == other.nav
+            && self.stats == other.stats
             && identity(self) == identity(other)
     }
 }
@@ -288,6 +292,9 @@ struct Board {
     collapsed: HashSet<String>,
     /// The id of every displayed tree line, in order.
     ids: Vec<String>,
+    /// Every row the radar listed at the last rebuild, the ones a folded project hides included: what `!` looks through
+    /// (tui-constelacion S8), since a line that needs the user may not be displayed.
+    rows: Vec<radar::RadarRow>,
     /// The windows of the detail panel (S2): which one is open and where the user is in it.
     nav: detail::Nav,
     /// The session `nav`'s cursor and scroll belong to: another one selected makes them start again.
@@ -343,12 +350,16 @@ impl Board {
         dirty && self.rebuild(now)
     }
 
-    /// A selection key: Move/Select/ToggleGroup act (the key machine emits them in navigation focus alone). Space or
-    /// Tab (ToggleGroup) folds the group of the selected line, and so does Enter on a project header; Enter on a
-    /// session changes nothing (the detail already follows the selection).
+    /// A selection key: Move/Select/ToggleGroup/NextAlert act (the key machine emits them in navigation focus alone).
+    /// Space or Tab (ToggleGroup) folds the group of the selected line, and so does Enter on a project header; Enter on
+    /// a session changes nothing (the detail already follows the selection). `!` (NextAlert) is true only when it had
+    /// somewhere to go.
     fn act(&mut self, action: &Action, now: u64) -> bool {
         if let Action::Pick { line, fold } = action {
             return self.pick(*line, *fold) && self.rebuild(now);
+        }
+        if *action == Action::NextAlert {
+            return self.next_alert() && self.rebuild(now);
         }
         let fold = match action {
             Action::ToggleGroup => true,
@@ -373,6 +384,29 @@ impl Board {
         moved
     }
 
+    /// `!` (tui-constelacion S8): selects the next line that needs the user (`tree::needs_user`, what the avisos pill
+    /// counts), the first one after the selected line in the radar's order, wrapping to the first. The order is the
+    /// tree's with nothing folded, so a line inside a folded project is found too; its project is then unfolded, and
+    /// no other, so the line can be selected. False, and nothing changes, when no line needs the user or the only one
+    /// that does is already selected.
+    fn next_alert(&mut self) -> bool {
+        let all = tree::tree(&self.rows, &HashSet::new());
+        let needs_user = |line: &tree::TreeLine| matches!(line, tree::TreeLine::Session { row, .. } if tree::needs_user(row));
+        // A selected line is always in the unfolded tree: a session of a folded project cannot be selected.
+        let after = self.selection.selected().and_then(|id| all.iter().position(|line| line.id() == id)).map_or(0, |at| at + 1);
+        let Some(target) = (0..all.len()).map(|step| (after + step) % all.len()).find(|&at| needs_user(&all[at])) else { return false };
+        let id = all[target].id();
+        if self.selection.selected() == Some(id) {
+            return false;
+        }
+        let folded = all[..target].iter().rev().find(|line| line.is_header()).is_some_and(|header| self.collapsed.remove(header.id()));
+        if folded {
+            self.ids = tree::tree(&self.rows, &self.collapsed).iter().map(|line| line.id().to_owned()).collect();
+        }
+        self.selection.select_id(id, &self.ids);
+        true
+    }
+
     /// Folds or unfolds the group of the selected line and leaves the selection on its header (a session of a group
     /// that just folded is no longer displayed). False when nothing is selected.
     fn toggle_group(&mut self) -> bool {
@@ -386,11 +420,54 @@ impl Board {
         true
     }
 
+    /// Gives the sub-agents of the open constellation (the selected star's, or the one the selected sub-agent belongs to)
+    /// the role they were launched as, for the sky to list them by (tui-constelacion S3). The roles are the engine's own
+    /// reading (`aether::agents::observed`), the one the detail panel shows: taken from `session` when the star itself is
+    /// selected, read once for the star otherwise. Nothing is read for a star without sub-agents or a project header.
+    fn name_satellites(&self, tree: &mut [tree::TreeLine], rows: &[crate::assistant::SessionRow], session: Option<&detail::Model>, now: u64) {
+        fn collect(subs: &[detail::Sub], roles: &mut std::collections::HashMap<String, String>) {
+            for sub in subs {
+                roles.insert(sub.id.clone(), sub.role.clone());
+                collect(&sub.subs, roles);
+            }
+        }
+        let Some(at) = self.selection.index().filter(|at| *at < tree.len()) else { return };
+        let depth = |line: &tree::TreeLine| match line {
+            tree::TreeLine::Session { row, .. } => Some(row.depth),
+            tree::TreeLine::Header { .. } => None,
+        };
+        // The star above the selection; a project header in between means the selection is that header.
+        let Some(star) = (0..=at).rev().take_while(|&i| depth(&tree[i]).is_some()).find(|&i| depth(&tree[i]) == Some(0)) else { return };
+        if !tree.get(star + 1).is_some_and(|next| depth(next).is_some_and(|d| d > 0)) {
+            return;
+        }
+        let id = tree[star].id().to_owned();
+        let read;
+        let model = match session.filter(|_| self.selection.selected() == Some(id.as_str())) {
+            Some(model) => model,
+            None => match detail::Model::build(&self.events, rows, &id, now, self.coverage.unwrap_or(Coverage::Incomplete), self.offset_min) {
+                Some(model) => {
+                    read = model;
+                    &read
+                }
+                None => return,
+            },
+        };
+        let mut roles = std::collections::HashMap::new();
+        collect(&model.subs, &mut roles);
+        for line in &mut tree[star + 1..] {
+            match line {
+                tree::TreeLine::Session { row, .. } if row.depth > 0 => row.role = roles.get(&row.id).cloned(),
+                _ => break,
+            }
+        }
+    }
+
     fn rebuild(&mut self, now: u64) -> bool {
         let Some(coverage) = self.coverage else { return false };
         let rows = crate::assistant::session_rows(&self.events);
         let radar = radar::radar_rows(&rows, now, coverage);
-        let tree = tree::tree(&radar.rows, &self.collapsed);
+        let mut tree = tree::tree(&radar.rows, &self.collapsed);
         self.ids = tree.iter().map(|l| l.id().to_owned()).collect();
         self.selection.reconcile(&self.ids);
         // A project header selected shows the project summary; a session its own facts.
@@ -412,10 +489,19 @@ impl Board {
             }
             self.nav.reconcile(model);
         }
-        let content = Content { header: radar.header(), radar: tree.iter().map(tree::TreeLine::line).collect(), selected: self.selection.index(), detail, session, nav: self.nav.clone(), tree };
+        self.name_satellites(&mut tree, &rows, session.as_ref(), now);
+        // A sub-agent is part of its session: the bar counts sessions, and what needs the user wherever it is.
+        let sessions = || radar.rows.iter().filter(|r| r.depth == 0);
+        let stats = hud::Stats {
+            sessions: sessions().count(),
+            working: sessions().filter(|r| tree::is_working(r.state)).count(),
+            alerts: radar.rows.iter().filter(|r| tree::needs_user(r)).count(),
+        };
+        let content = Content { header: radar.header(), radar: tree.iter().map(tree::TreeLine::line).collect(), selected: self.selection.index(), detail, session, nav: self.nav.clone(), stats, tree };
         self.bucket = now / AGE_BUCKET_MS;
         let changed = !self.content.as_ref().is_some_and(|old| old.same_screen(&content));
         self.content = Some(content);
+        self.rows = radar.rows;
         changed
     }
 }
@@ -536,15 +622,14 @@ where
                 // A cancel from navigation focus changes no key state, but its note must be drawn now.
                 let action = if cancelled && action == Action::None { Action::Redraw } else { action };
                 // The machine emits Move/Select in navigation focus only (S14); the focus check is a second guard.
-                if state.focus == Focus::Navigation && state.modal.is_none() {
-                    board.act(&action, crate::collector::now_ms());
-                }
-                action
+                let moved = state.focus == Focus::Navigation && state.modal.is_none() && board.act(&action, crate::collector::now_ms());
+                // `!` with nowhere to go changes nothing, so nothing is redrawn (tui-constelacion S8).
+                if action == Action::NextAlert && !moved { Action::None } else { action }
             }
             Some(Event::Mouse(event)) => {
                 let size = terminal.size().map_err(io::Error::other)?;
                 let preview = state.preview();
-                let view = mouse::View { area: Rect::new(0, 0, size.width, size.height), content: board.content(), modal: state.modal.is_some(), chat: chatting(&state), picker: &picker, preview: preview.as_ref() };
+                let view = mouse::View { area: Rect::new(0, 0, size.width, size.height), content: board.content(), modal: state.modal.is_some(), legend: state.modal == Some(Modal::Legend), chat: chatting(&state), picker: &picker, preview: preview.as_ref() };
                 let now = crate::collector::now_ms();
                 match mouse::act(&view, event) {
                     // The same effect as `i`: only the focus moves, nothing is typed (S14).
@@ -571,6 +656,11 @@ where
                     Action::ModalClose => {
                         state.close_modal();
                         Action::ModalClose
+                    }
+                    // A click with the legend open closes it, as any key does, and nothing under it is reached.
+                    Action::CloseLegend => {
+                        state.close_modal();
+                        Action::CloseLegend
                     }
                     other => other,
                 }
@@ -768,7 +858,7 @@ fn render_board_chat(frame: &mut Frame, state: &State, hud: Option<&HudModel>, c
             let content = content.unwrap_or(&empty);
             // The telemetry bar: a stale observer (another build) adds its restart hint in amber, so it is noticed.
             // Engram's chip is the chat's cached reading: no chat, no chip.
-            let bar = hud::bar(hud, stats(content), panel.map(Panel::memory_state), usize::from(p.hud.width));
+            let bar = hud::bar(hud, content.stats, panel.map(Panel::memory_state), usize::from(p.hud.width));
             frame.render_widget(Paragraph::new(bar).style(Style::new().fg(theme::TEXT).bg(theme::SURFACE)), p.hud);
             // Without an observer connection every provider reads «sin lectura» (S13), never an invented bar.
             let no_quota;
@@ -785,6 +875,10 @@ fn render_board_chat(frame: &mut Frame, state: &State, hud: Option<&HudModel>, c
             let window = content.window_open();
             for (title, area) in [("Radar", p.radar), (quota::TITLE, p.quota), ("Detalle", p.detail), (AETHER_TITLE, p.aether)] {
                 let halo = halo(title, state, window);
+                if title == "Radar" {
+                    render_radar(frame, area, content, halo);
+                    continue;
+                }
                 // A selected session: its header and its four windows, or the open one (`detail`), in the same rectangle
                 // a click is tested against. A project header keeps the summary rows below.
                 if let ("Detalle", Some(session)) = (title, &content.session) {
@@ -806,7 +900,7 @@ fn render_board_chat(frame: &mut Frame, state: &State, hud: Option<&HudModel>, c
                     chat::render(frame, inner, panel);
                     continue;
                 }
-                let rows = panel_rows(title, content, usize::from(inner.width), usize::from(inner.height));
+                let rows = panel_rows(title, content, usize::from(inner.height));
                 let paragraph = if rows.is_empty() {
                     Paragraph::new(SIN_LECTURA).style(Style::new().fg(theme::MUTED))
                 } else {
@@ -821,8 +915,10 @@ fn render_board_chat(frame: &mut Frame, state: &State, hud: Option<&HudModel>, c
                     commands::render(frame, area, &preview);
                 }
             }
-            if state.modal.is_some() {
-                provider::render(frame, modal_body(&p), picker);
+            match state.modal {
+                Some(Modal::Legend) => legend::render(frame, modal_body(&p)),
+                Some(Modal::Provider | Modal::Effort) => provider::render(frame, modal_body(&p), picker),
+                None => {}
             }
         }
     }
@@ -837,7 +933,7 @@ fn chatting(state: &State) -> bool {
 
 /// The halo of a panel (S26): the cyan one is where the navigation keys go, the radar or, while a detail `window` is on
 /// screen, the detail panel (the radar then rests); AETHER wears the lavender one while it takes the text (input focus).
-/// Under the provider modal every panel rests: the modal has the halo.
+/// Under a modal, the provider picker or the legend of the sky, every panel rests: the modal has the halo.
 fn halo(title: &str, state: &State, window: bool) -> theme::Halo {
     match (title, state.focus) {
         _ if state.modal.is_some() => theme::Halo::Idle,
@@ -860,59 +956,92 @@ fn detail_size(area: Rect, chat: bool) -> (usize, usize) {
     }
 }
 
-/// The radar counters of the telemetry bar: the sum of the project headers (a folded project counts what it hides).
-fn stats(content: &Content) -> hud::Stats {
-    content.tree.iter().fold(hud::Stats::default(), |mut total, line| {
-        if let tree::TreeLine::Header { active, resting, .. } = line {
-            total.active += active;
-            total.resting += resting;
-        }
-        total
-    })
-}
-
-/// The area between the HUD and the input row, where the provider modal is centred (drawn and hit-tested alike).
+/// The area between the HUD and the input row, where the provider modal and the legend are centred (drawn and hit-tested alike).
 fn modal_body(p: &layout::Panels) -> Rect {
     let top = p.hud.y + p.hud.height;
     Rect::new(p.hud.x, top, p.hud.width, p.input.y - top)
 }
 
-/// What the radar shows in an inner `width`×`height`: `header_rows` of the incomplete-data notice, then the `span` of the
-/// card rows that fits and keeps the selection in view. Drawn and hit-tested through this one function, so a click lands on
-/// what the last frame showed.
+/// What the radar shows in an inner `width`×`height`: `header_rows` of the incomplete-data notice, then `room` rows of the
+/// sky (`sky.rs`), from row `scroll` on so the selection stays in view. Drawn and hit-tested through this one function, so
+/// a click lands on what the last frame showed.
 struct RadarView {
     header_rows: usize,
-    cards: card::Rows,
-    span: std::ops::Range<usize>,
+    sky: sky::Sky,
+    scroll: usize,
+    room: usize,
 }
 
 fn radar_view(content: &Content, width: usize, height: usize) -> RadarView {
     let header_rows = usize::from(content.header.is_some());
     let room = height.saturating_sub(header_rows);
-    let cards = card::rows(&content.tree, content.selected, width);
-    let span = radar::window(cards.lines.len(), cards.selected, room);
-    RadarView { header_rows, cards, span }
+    let sky = sky::sky(&content.tree, content.selected, width);
+    let scroll = sky::scroll(&sky, room);
+    RadarView { header_rows, sky, scroll, room }
 }
 
-/// The visible rows of one panel for `height` rows: radar rows scroll to keep the selection in view (with the
-/// incomplete-data header on top and a `> ` gutter on the selected row), the radar draws each expanded project as a card
-/// with its mascot (T15b, S21), the detail shows the facts of the selected line (the project summary; a selected session
-/// is drawn by `detail::render` instead) and AETHER has nothing yet (T16c). Empty means «sin lectura». The text is the
-/// models' (`TreeLine::line`, `Content::detail`); only the spans carry the style (S19).
-fn panel_rows(title: &str, content: &Content, width: usize, height: usize) -> Vec<Line<'static>> {
-    match title {
-        "Radar" => {
-            let mut rows = Vec::new();
-            if let Some(header) = &content.header {
-                rows.push(Line::styled(header.clone(), Style::new().fg(theme::AMBER).add_modifier(Modifier::BOLD)));
-            }
-            let view = radar_view(content, width, height);
-            rows.extend(view.cards.lines[view.span].iter().cloned());
-            if content.radar.is_empty() && content.header.is_some() {
-                rows.push(Line::styled(SIN_LECTURA, Style::new().fg(theme::MUTED)));
-            }
-            rows
+/// What the bottom border of the radar counts: the projects and the sessions on it (a sub-agent is part of its session).
+fn radar_count(content: &Content) -> Option<String> {
+    let projects = content.tree.iter().filter(|line| line.is_header()).count();
+    let plural = |n: usize, one: &str, many: &str| format!("{n} {}", if n == 1 { one } else { many });
+    (projects > 0).then(|| format!("{} · {}", plural(projects, "proyecto", "proyectos"), plural(content.stats.sessions, "sesión", "sesiones")))
+}
+
+/// The radar panel (tui-constelacion S3): the night sky of AETHER's panel on every cell, the incomplete-data notice on
+/// its first row when the mirror is not live, then the constellations of `sky.rs`. The bottom border counts what is on
+/// the radar and, when the sky is taller than the panel, says that there is more above or below. With nothing to show
+/// it reads «sin lectura», quietly.
+fn render_radar(frame: &mut Frame, area: Rect, content: &Content, halo: theme::Halo) {
+    let mut block = theme::panel("Radar", halo);
+    let inner = block.inner(area);
+    let view = radar_view(content, usize::from(inner.width), usize::from(inner.height));
+    let quiet = Style::new().fg(theme::MUTED);
+    if let Some(count) = radar_count(content) {
+        block = block.title_bottom(Line::from(Span::styled(format!(" {count} "), quiet)));
+    }
+    let more = match (view.scroll > 0, view.sky.height > view.scroll + view.room) {
+        (true, true) => Some("↑ ↓ más"),
+        (true, false) => Some("↑ más"),
+        (false, true) => Some("↓ más"),
+        (false, false) => None,
+    };
+    if let Some(more) = more {
+        block = block.title_bottom(Line::from(Span::styled(format!(" {more} "), quiet)).right_aligned());
+    }
+    frame.render_widget(block, area);
+    let buf = frame.buffer_mut();
+    universe::paint_sky(buf, inner);
+    if let Some(header) = &content.header {
+        buf.set_line(inner.x, inner.y, &Line::styled(header.clone(), Style::new().fg(theme::AMBER).add_modifier(Modifier::BOLD)), inner.width);
+    }
+    let top = inner.y + u16::try_from(view.header_rows).unwrap_or(u16::MAX);
+    if content.tree.is_empty() {
+        if top < inner.y + inner.height {
+            buf.set_line(inner.x, top, &Line::styled(SIN_LECTURA, quiet), inner.width);
         }
+        return;
+    }
+    for mark in &view.sky.marks {
+        let (Some(row), Ok(x)) = (mark.y.checked_sub(view.scroll).filter(|row| *row < view.room), u16::try_from(mark.x)) else { continue };
+        if x >= inner.width {
+            continue;
+        }
+        let y = top + row as u16;
+        // No star of the background touches a mark: the cell before it and the cell after it are plain night, so a
+        // name never reads as «claude·».
+        let after = u16::try_from(mark.x + mark.width()).ok().filter(|after| *after < inner.width);
+        for clear in x.checked_sub(1).into_iter().chain(after) {
+            buf[(inner.x + clear, y)].set_symbol(" ");
+        }
+        buf.set_line(inner.x + x, y, &Line::from(mark.spans.clone()), inner.width - x);
+    }
+}
+
+/// The visible rows of one panel for `height` rows: the detail shows the facts of the selected line (the project summary;
+/// a selected session is drawn by `detail::render` instead) and AETHER has nothing yet (T16c). Empty means «sin lectura».
+/// The radar is not rows: it is drawn by `render_radar`.
+fn panel_rows(title: &str, content: &Content, height: usize) -> Vec<Line<'static>> {
+    match title {
         AETHER_TITLE => Vec::new(),
         _ => content.detail.iter().take(height).map(|text| detail_line(text)).collect(),
     }
@@ -935,7 +1064,9 @@ fn legend(items: &[(&'static str, &'static str)]) -> Line<'static> {
     Line::from(spans)
 }
 
-const NORMAL_KEYS: [(&str, &str); 6] = [("/", " comando  "), ("i", " escribir  "), ("m", " proveedor  "), ("j k", " mover  "), ("Tab", " plegar  "), ("q", " salir")];
+/// The legend of navigation. `!` and `?` (tui-constelacion S8) come last before the way out; a terminal too narrow for
+/// the whole row cuts it at the right.
+const NORMAL_KEYS: [(&str, &str); 8] = [("/", " comando  "), ("i", " escribir  "), ("m", " proveedor  "), ("j k", " mover  "), ("Tab", " plegar  "), ("!", " avisos  "), ("?", " leyenda  "), ("q", " salir")];
 /// The legend of the model step: Esc goes back to the providers there (T9).
 const MODAL_MODEL_KEYS: [(&str, &str); 3] = [("j k", " mover  "), ("Enter", " elegir  "), ("Esc", " volver")];
 const MODAL_KEYS: [(&str, &str); 3] = [("j k", " mover  "), ("Enter", " elegir  "), ("Esc", " cerrar")];
@@ -947,8 +1078,11 @@ const SECRET_PROMPT: &str = "clave de DeepSeek (oculta) ❯ ";
 
 /// The mode badge of the input row (S26), like a modal editor's: what the keys do right now.
 fn mode(state: &State) -> Span<'static> {
-    if state.modal.is_some() {
-        return theme::badge("PROVEEDOR", theme::FOCUS);
+    match state.modal {
+        // The legend wears the halo of a floating window, like the picker.
+        Some(Modal::Legend) => return theme::badge("LEYENDA", theme::FOCUS),
+        Some(Modal::Provider | Modal::Effort) => return theme::badge("PROVEEDOR", theme::FOCUS),
+        None => {}
     }
     if state.secret.is_some() {
         return theme::badge("CLAVE", theme::AMBER);
@@ -963,13 +1097,18 @@ fn mode(state: &State) -> Span<'static> {
 
 /// Input row: the mode badge, then the shortcut legend (navigation with nothing typed, or the provider modal) or the
 /// prompt. The prompt is `❯ ` while typing and the command prefix (`/`, or the `:` alias) in command mode. The terminal
-/// cursor is shown only while the input has focus, and the line scrolls so it stays visible.
+/// cursor is shown only while the input has focus, and the line scrolls so it stays visible. With the legend of the sky
+/// open the row is the badge alone: no shortcut works then (any key closes the legend, as its own border says), so none
+/// is offered.
 fn render_input(frame: &mut Frame, state: &State, area: Rect, models_step: bool) {
     frame.render_widget(Block::new().style(Style::new().fg(theme::TEXT).bg(theme::SURFACE)), area);
     let badge = mode(state);
     let badge_width = u16::try_from(badge.width() + 1).unwrap_or(u16::MAX).min(area.width);
     frame.render_widget(Paragraph::new(Line::from(badge)), Rect::new(area.x, area.y, badge_width, area.height));
     let area = Rect::new(area.x + badge_width, area.y, area.width - badge_width, area.height);
+    if state.modal == Some(Modal::Legend) {
+        return;
+    }
     if state.modal.is_some() {
         frame.render_widget(Paragraph::new(legend(if models_step { &MODAL_MODEL_KEYS } else { &MODAL_KEYS })), area);
         return;
