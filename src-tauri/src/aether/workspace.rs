@@ -124,7 +124,7 @@ pub fn valid_name(name: &str) -> Result<(), String> {
 }
 
 /// The real (canonical) path of `p`, even when its last parts do not exist yet; verbatim prefix removed.
-fn real_path(p: &Path) -> Result<PathBuf, String> {
+pub(crate) fn real_path(p: &Path) -> Result<PathBuf, String> {
     let mut tail: Vec<std::ffi::OsString> = Vec::new();
     let mut probe = p.to_path_buf();
     while !probe.exists() {
@@ -189,7 +189,7 @@ fn pin_directory(path: &Path, handles: &mut Vec<std::fs::File>) -> Result<(), St
 #[cfg(not(windows))]
 fn pin_directory(_path: &Path, _handles: &mut Vec<std::fs::File>) -> Result<(), String> { Ok(()) }
 
-fn unchanged_path(path: &Path) -> bool {
+pub(crate) fn unchanged_path(path: &Path) -> bool {
     let norm = |p: &Path| {
         let s = p.to_string_lossy().replace('\\', "/").trim_end_matches('/').to_owned();
         if cfg!(windows) { s.to_lowercase() } else { s }
