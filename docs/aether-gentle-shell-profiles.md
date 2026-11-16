@@ -140,11 +140,31 @@ En estos perfiles, las 6 lentes de revisión RDD (`review-risk`, `review-resilie
 - **Subagentes y Jueces:** `C:\Users\diego\.gentle-shell\agent\subagents.json` (`model_profiles`).
 
 ### Cómo AETHER activa un perfil
-AETHER lanza Gentle Shell con un perfil **solo para esa terminal**: lee `profiles.json` (solo lectura, nunca lo escribe), toma el `orchestrator` del perfil elegido y arranca `gentle-shell.cmd -- --session-id <id> --model <modelo> --thinking <nivel>` (flags de pi). Un `model`/`effort` explícito en el mismo lanzamiento tiene prioridad sobre el del perfil. No se escribe ningún archivo global de Gentle Shell, así que el perfil activo del usuario no cambia.
+AETHER lanza Gentle Shell con un perfil **solo para esa terminal** y sin escribir ningún archivo global de Gentle Shell (ni `active` de `profiles.json`, ni `settings.json`, ni `subagents.json`, ni pins de repositorio). Lo hace en dos capas:
 
-**Limitación:** el enrutamiento de subagentes del perfil (workers y jueces) **no** se aplica con este lanzamiento. Esos modelos los resuelve Gentle Shell con su propio perfil activo (`subagents.json`), que puede diferir del elegido. Solo el orquestador de esa terminal usa el modelo del perfil.
+1. **Orquestador (flags de pi).** Lee `profiles.json` (solo lectura), toma el `orchestrator` del perfil y arranca `gentle-shell.cmd -- --session-id <id> -e <extensión> --model <modelo> --thinking <nivel>`. Un `model`/`effort` explícito en el mismo lanzamiento tiene prioridad sobre el del perfil. Estos flags siguen siendo el respaldo del orquestador.
+2. **Perfil completo, subagentes incluidos (extensión por lanzamiento).** No existe un `/gentle:profiles use <nombre>`; la vía equivalente a «Use in this session» es el registro de sesión documentado `gentle-pi.session-profile/v1` con `{"kind":"bind","origin":"user","name":<perfil>,"modelProfiles":<enrutamiento del perfil>}`. AETHER lo escribe así:
+   - El binario lleva embebida la extensión `src-tauri/src/terminal/gentle_extension/aether-profile.ts` y la copia (solo si cambió) a `%LOCALAPPDATA%agent-radargentle-shellaether-profile.ts`. Se carga con `-e` solo en ese lanzamiento; no se instala en la configuración de Gentle Shell.
+   - Justo antes de arrancar, el host deja un *handoff* de un solo uso `%LOCALAPPDATA%agent-radarlaunch<session-id>.json` = `{"profile":"<nombre>","createdMs":<n>}` (escritura atómica, nombres validados, solo en ese directorio).
+   - En `session_start` la extensión calcula el id de sesión, lee y **borra** el handoff (por eso las sesiones hijas de los subagentes, con otro id, nunca se enlazan), ignora uno de más de 60 s, relee `profiles.json` (solo lectura), valida nombre y rutas (un registro inválido bloquearía los lanzamientos de subagentes, así que jamás se escribe uno) y añade el registro `bind` con `pi.appendEntry`. Ante cualquier discrepancia no enlaza nada y avisa con una línea.
+   - Si no se puede preparar la extensión o el handoff (ruta con metacaracteres de `cmd`, disco), el lanzamiento se **rechaza** (`extension_unavailable`) en lugar de arrancar con subagentes en otro modelo.
 
-Para cambiar el perfil activo de forma global (fuera de AETHER, o desde un script automatizado):
+**Verificado (ejecutando código real de Pi y gentle-pi 4.8.0, sin red ni credenciales, en directorios temporales):**
+- `-e` acepta un `.ts` plano: Pi lo carga con jiti (documentado en `docs/extensions.md`; la sonda lo cargó con jiti).
+- Con el `SessionManager` real de Pi y el lector de autoridad real de gentle-pi (`readSessionProfileAuthority`, `resolveSessionProfile`): tras el registro, el enrutamiento que ven los lanzamientos de subagentes es el del perfil (`explicit`, roles `gentle-ai-*`).
+- Pruebas: `node --test scripts/aether-profile-extension.test.cjs` (extensión con un `pi` falso) y `cargo test --lib terminal::`.
+
+**Inferido (leyendo el código, no probado de extremo a extremo):**
+- Pi **no escribe el archivo de sesión hasta el primer mensaje del usuario**; un registro añadido en `session_start` solo está en memoria y gentle-pi no lo acepta sin corroboración en disco. La sonda lo mostró: antes del primer mensaje la autoridad figura *no disponible*; tras el primer mensaje (Pi vuelca todas las entradas) queda enlazada. Como los subagentes se lanzan durante un turno, ya después de ese volcado, debería bastar. No hay que re-añadir el registro en otro evento.
+- El orden de carga: `-e` se fusiona antes que los paquetes, así que la extensión debería ir primero; el lector de gentle-pi es «independiente del orden de carga» y se relee en cada lanzamiento, y su `session_start` no añade registros de inicio, por lo que no debería pisar el nuestro.
+
+**No verificado:**
+- Un arranque real de `gentle-shell.cmd` con `-e` (hacerlo exige un modelo/credenciales, así que no se probó), ni el tiempo de arranque real frente a la ventana de 60 s del handoff.
+- Que un subagente real use los modelos del perfil. **La prueba final es una sesión real con un subagente real** (lanzar desde AETHER con un perfil, pedir una delegación y comprobar el modelo del subagente).
+
+**Riesgo de acoplamiento con las actualizaciones:** el formato `gentle-pi.session-profile/v1` y su lectura son internos de gentle-pi (documentados en su `docs/session-profile-format.md`, pero no una API para terceros). Una versión nueva que cambie el formato o la corroboración haría que el registro se ignore o se marque inválido (bloquea lanzamientos de subagentes hasta elegir un perfil o `/gentle:profiles clear`). Tras actualizar Gentle Shell, repetir la prueba final.
+
+Para cambiar el perfil activo de forma **global** (fuera de AETHER, o desde un script automatizado; AETHER nunca lo hace):
 1. Modificar el campo `"active": "<nombre-perfil>"` en `profiles.json`.
 2. Actualizar `settings.json` con los datos de `orchestrator`.
 3. Actualizar `subagents.json` con el mapeo de `model_profiles` correspondiente al perfil.

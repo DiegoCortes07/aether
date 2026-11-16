@@ -476,6 +476,12 @@ impl Host {
         let options = if chosen { protocol::LaunchOptions::from_request(request)? } else { protocol::LaunchOptions::default() };
         let program = protocol::resolve_program_launch(program_id, resume, &options, &env_lookup)?;
         let cwd = protocol::validate_cwd(cwd_text, &win::is_remote_drive)?;
+        // A profile launch needs its extension and one-shot handoff on disk before Gentle Shell starts; a failure refuses the launch
+        // instead of starting a session whose subagents would ignore the profile.
+        if let Some((session_id, profile)) = &program.handoff {
+            super::gentle_extension::ensure_extension(&env_lookup)?;
+            super::gentle_extension::write_handoff(&env_lookup, session_id, profile)?;
+        }
         let dimension = |name: &str, default| -> Result<u16, TermError> {
             match request.get(name) {
                 None => Ok(default),

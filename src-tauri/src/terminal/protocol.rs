@@ -46,6 +46,7 @@ impl TermError {
     pub fn resume_unsupported() -> Self { Self::new("resume_unsupported", "Ese programa no permite continuar sesiones") }
     pub fn host_outdated() -> Self { Self::new("host_outdated", "El host de terminales es de una versión anterior y no admite elegir modelo: ciérralo para que AETHER inicie uno nuevo") }
     pub fn bad_launch() -> Self { Self::new("bad_launch", "El modelo o el esfuerzo elegido no es válido") }
+    pub fn extension_unavailable() -> Self { Self::new("extension_unavailable", "No pude preparar la extensión que aplica el perfil a los subagentes de Gentle Shell; no se inicia para no usar otro modelo") }
     pub fn unknown_profile() -> Self { Self::new("unknown_profile", "Ese perfil de Gentle Shell no existe") }
     pub fn launch_unsupported() -> Self { Self::new("launch_unsupported", "Ese programa no permite elegir ese modelo o esfuerzo desde AETHER") }
     pub fn exited() -> Self { Self::new("exited", "La terminal ya finalizó") }
@@ -316,6 +317,9 @@ const RESUME_ID_MAX: usize = 128;
 pub struct ResolvedProgram {
     pub argv: Vec<OsString>,
     pub linked_session_id: Option<String>,
+    /// `(session id, profile)` for a Gentle Shell launch with a profile: the host writes the extension and the one-shot handoff
+    /// for it (`gentle_extension`) just before the spawn. The resolver itself writes nothing.
+    pub handoff: Option<(String, String)>,
 }
 
 /// A third-party CLI the host may start: fixed id, label and executable names. The user
@@ -379,7 +383,7 @@ fn is_cmd_script(path: &Path) -> bool {
 }
 
 /// A `.cmd` path goes through `cmd.exe /c`, where these characters change how the line is parsed.
-fn cmd_safe_path(path: &Path) -> bool {
+pub(super) fn cmd_safe_path(path: &Path) -> bool {
     !path.to_string_lossy().chars().any(|c| matches!(c, '&' | '|' | '<' | '>' | '^' | '%' | '!' | '"' | '\0'))
 }
 
@@ -560,7 +564,7 @@ pub fn resolve_program_launch(
             if !super::console::shell_exe(env).is_file() {
                 return Err(TermError::program_missing());
             }
-            Ok(ResolvedProgram { argv: super::console::shell_argv(env), linked_session_id: None })
+            Ok(ResolvedProgram { argv: super::console::shell_argv(env), linked_session_id: None, handoff: None })
         }
         PROGRAM_GENTLE_SHELL => {
             let script = gentle_shell_cmd(env).filter(|p| p.is_file()).ok_or_else(TermError::program_missing)?;
@@ -568,12 +572,22 @@ pub fn resolve_program_launch(
             // session when missing and continues it when it exists).
             let session = resume.map(str::to_string).unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
             let mut args: Vec<OsString> = vec!["--".into(), "--session-id".into(), session.clone().into()];
+            // A profile also loads AETHER's extension (`-e`), which binds the whole profile to this session so its subagents follow
+            // it; `--model/--thinking` stay as the orchestrator's own fallback. Only the path is computed here.
+            let handoff = match options.profile.as_deref() {
+                Some(profile) => {
+                    args.extend(["-e".into(), super::gentle_extension::extension_path(env)?.into()]);
+                    Some((session.clone(), profile.to_string()))
+                }
+                None => None,
+            };
             args.extend(flags);
-            Ok(ResolvedProgram { argv: launch(script, args, env), linked_session_id: Some(session) })
+            Ok(ResolvedProgram { argv: launch(script, args, env), linked_session_id: Some(session), handoff })
         }
         PROGRAM_TEST_SHELL => Ok(ResolvedProgram {
             argv: vec![cmd_exe(env).into(), "/d".into(), "/q".into(), "/k".into()],
             linked_session_id: None,
+            handoff: None,
         }),
         _ => {
             let cli = CLI_PROGRAMS.iter().find(|c| c.id == id).ok_or_else(TermError::unknown_program)?;
@@ -586,7 +600,7 @@ pub fn resolve_program_launch(
                 (_, Some(r)) => vec!["--session".into(), r.into()], // opencode
             };
             args.extend(flags);
-            Ok(ResolvedProgram { argv: launch(target, args, env), linked_session_id: linked_resume })
+            Ok(ResolvedProgram { argv: launch(target, args, env), linked_session_id: linked_resume, handoff: None })
         }
     }
 }
@@ -1090,18 +1104,71 @@ mod tests {
         "evil":{"orchestrator":{"model":"--dangerous","thinking":"medium"}},
         "evilthink":{"orchestrator":{"model":"a/b","thinking":"x&calc"}}}}"#;
 
+    /// Where the resolver says AETHER's extension lives for an install rooted at `dir`.
+    fn extension_of(dir: &Path) -> OsString {
+        dir.join("agent-radar").join("gentle-shell").join("aether-profile.ts").into()
+    }
+
     #[test]
-    fn a_gentle_shell_profile_becomes_the_model_and_thinking_flags_after_the_session_id() {
+    fn a_gentle_shell_profile_becomes_the_extension_and_the_model_and_thinking_flags_after_the_session_id() {
         let (dir, script, env) = gentle_with_profiles(PROFILES);
         let r = resolve_program_launch(PROGRAM_GENTLE_SHELL, Some(RESUME_ID), &profile_opts("work", None, None), &env).unwrap();
         let mut want = cmd_prefix(&script);
-        want.extend(["--", "--session-id", RESUME_ID, "--model", "claude-bridge/claude-opus-5-5", "--thinking", "medium"].map(OsString::from));
+        want.extend(["--", "--session-id", RESUME_ID, "-e"].map(OsString::from));
+        want.extend([extension_of(&dir)]);
+        want.extend(["--model", "claude-bridge/claude-opus-5-5", "--thinking", "medium"].map(OsString::from));
         assert_eq!(r.argv, want);
+        assert_eq!(r.handoff, Some((RESUME_ID.to_string(), "work".to_string())));
         // A profile without thinking passes only the model.
         let r = resolve_program_launch(PROGRAM_GENTLE_SHELL, Some(RESUME_ID), &profile_opts("nothink", None, None), &env).unwrap();
         let mut want = cmd_prefix(&script);
-        want.extend(["--", "--session-id", RESUME_ID, "--model", "opencode/beam-free"].map(OsString::from));
+        want.extend(["--", "--session-id", RESUME_ID, "-e"].map(OsString::from));
+        want.extend([extension_of(&dir)]);
+        want.extend(["--model", "opencode/beam-free"].map(OsString::from));
         assert_eq!(r.argv, want);
+        // Resolving is pure: neither the extension nor a handoff is written.
+        assert!(!dir.join("agent-radar").exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_new_profile_launch_hands_the_fresh_session_id_to_the_extension() {
+        let (dir, _, env) = gentle_with_profiles(PROFILES);
+        let r = resolve_program_launch(PROGRAM_GENTLE_SHELL, None, &profile_opts("work", None, None), &env).unwrap();
+        let session = r.linked_session_id.clone().unwrap();
+        assert_eq!(r.handoff, Some((session.clone(), "work".to_string())));
+        let at = r.argv.iter().position(|a| a == "--session-id").unwrap();
+        assert_eq!(r.argv[at + 1], OsString::from(&session));
+        assert_eq!(r.argv[at + 2], OsString::from("-e"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn without_a_profile_gentle_shell_argv_has_no_extension_and_no_handoff() {
+        let (dir, script, env) = gentle_with_profiles(PROFILES);
+        let r = resolve_program_launch(PROGRAM_GENTLE_SHELL, Some(RESUME_ID), &opts(Some("openai/gpt-6-astra"), Some("high")), &env).unwrap();
+        let mut want = cmd_prefix(&script);
+        want.extend(["--", "--session-id", RESUME_ID, "--model", "openai/gpt-6-astra", "--thinking", "high"].map(OsString::from));
+        assert_eq!(r.argv, want);
+        assert_eq!(r.handoff, None);
+        let plain = resolve_program(PROGRAM_GENTLE_SHELL, &env).unwrap();
+        assert!(!plain.argv.iter().any(|a| a == "-e") && plain.handoff.is_none());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_location_cmd_could_misparse_refuses_the_profile_launch_but_not_a_plain_one() {
+        let dir = std::env::temp_dir().join(format!("radar-term&prof-{}", uuid::Uuid::new_v4()));
+        let bin = dir.join("gentle-shell").join("bin");
+        let cfg = dir.join("gentle-shell").join("config").join("gentle-ai");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::create_dir_all(&cfg).unwrap();
+        std::fs::write(bin.join("gentle-shell.cmd"), "@echo off\r\n").unwrap();
+        std::fs::write(cfg.join("profiles.json"), PROFILES).unwrap();
+        let env = gentle_env(&dir);
+        let err = resolve_program_launch(PROGRAM_GENTLE_SHELL, None, &profile_opts("work", None, None), &env).unwrap_err();
+        assert_eq!(err.code, "extension_unavailable");
+        assert!(resolve_program_launch(PROGRAM_GENTLE_SHELL, None, &opts(None, None), &env).is_ok());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -1110,11 +1177,15 @@ mod tests {
         let (dir, script, env) = gentle_with_profiles(PROFILES);
         let r = resolve_program_launch(PROGRAM_GENTLE_SHELL, Some(RESUME_ID), &profile_opts("work", Some("openai/gpt-6-astra"), None), &env).unwrap();
         let mut want = cmd_prefix(&script);
-        want.extend(["--", "--session-id", RESUME_ID, "--model", "openai/gpt-6-astra", "--thinking", "medium"].map(OsString::from));
+        want.extend(["--", "--session-id", RESUME_ID, "-e"].map(OsString::from));
+        want.extend([extension_of(&dir)]);
+        want.extend(["--model", "openai/gpt-6-astra", "--thinking", "medium"].map(OsString::from));
         assert_eq!(r.argv, want);
         let r = resolve_program_launch(PROGRAM_GENTLE_SHELL, Some(RESUME_ID), &profile_opts("work", None, Some("high")), &env).unwrap();
         let mut want = cmd_prefix(&script);
-        want.extend(["--", "--session-id", RESUME_ID, "--model", "claude-bridge/claude-opus-5-5", "--thinking", "high"].map(OsString::from));
+        want.extend(["--", "--session-id", RESUME_ID, "-e"].map(OsString::from));
+        want.extend([extension_of(&dir)]);
+        want.extend(["--model", "claude-bridge/claude-opus-5-5", "--thinking", "high"].map(OsString::from));
         assert_eq!(r.argv, want);
         std::fs::remove_dir_all(&dir).unwrap();
     }
