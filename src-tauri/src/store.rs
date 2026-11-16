@@ -1,6 +1,7 @@
 //! In-memory ring buffer holding the most recent events for the live view.
 
 use crate::model::AgentEvent;
+use crate::persistence::Hidden;
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 use std::sync::Mutex;
@@ -54,12 +55,15 @@ impl State {
 pub struct EventStore {
     cap: usize,
     state: Mutex<State>,
+    /// Sessions the user hid or deleted: kept in the ring, never listed (`snapshot`).
+    hidden: Hidden,
 }
 
 impl EventStore {
     pub fn new(cap: usize) -> Self {
         Self {
             cap,
+            hidden: Hidden::default(),
             state: Mutex::new(State {
                 events: VecDeque::with_capacity(cap),
                 epoch: uuid::Uuid::new_v4().to_string(),
@@ -93,9 +97,13 @@ impl EventStore {
             .min()
     }
 
-    /// Oldest-first snapshot.
+    /// The hidden set every reader of this store goes through; hand it to `Memory::attach_hidden`.
+    pub fn hidden(&self) -> Hidden { self.hidden.clone() }
+
+    /// Oldest-first snapshot of what is listed: events of hidden sessions are left out (they stay in the ring, so
+    /// showing the agent again restores them). `read_page` is the raw transport and is not filtered.
     pub fn snapshot(&self) -> Vec<AgentEvent> {
-        self.state.lock().unwrap().events.iter().cloned().collect()
+        self.state.lock().unwrap().events.iter().filter(|e| !self.hidden.hides(e)).cloned().collect()
     }
 
     pub fn clear(&self) {

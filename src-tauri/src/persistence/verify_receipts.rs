@@ -125,15 +125,21 @@ impl Memory {
         Ok(id)
     }
 
-    /// Newest first (created_ms, then id), `limit` clamped to 1..=MAX_QUERY_ROWS.
+    /// Newest first (created_ms, then id), `limit` clamped to 1..=MAX_QUERY_ROWS. An open read (no session id) leaves
+    /// out hidden or deleted agents; naming the exact session id still reads it.
     pub fn verify_receipts(&self, filter: ReceiptFilter<'_>, limit: usize) -> Result<Vec<ReceiptRow>, String> {
+        self.receipts_query(filter, limit, filter.session_id.is_none())
+    }
+
+    fn receipts_query(&self, filter: ReceiptFilter<'_>, limit: usize, skip_hidden: bool) -> Result<Vec<ReceiptRow>, String> {
         if filter.session_id.is_some_and(|id| !valid_identity(id))
             || filter.project.is_some_and(|p| !valid_project(p))
         { return Err(INVALID_INPUT.into()); }
         let project = filter.project.map(masked_project);
         let conn = self.conn.lock().map_err(|_| UNAVAILABLE.to_owned())?;
+        let hidden = if skip_hidden { format!(" AND {}", super::agent_digest::NOT_HIDDEN) } else { String::new() };
         let mut stmt = conn.prepare(&format!(
-            "SELECT {ROW_COLUMNS} FROM verify_receipts WHERE (?1 IS NULL OR session_id = ?1) AND (?2 IS NULL OR project = ?2) ORDER BY created_ms DESC, id DESC LIMIT ?3",
+            "SELECT {ROW_COLUMNS} FROM verify_receipts WHERE (?1 IS NULL OR session_id = ?1) AND (?2 IS NULL OR project = ?2){hidden} ORDER BY created_ms DESC, id DESC LIMIT ?3",
         )).map_err(|_| UNAVAILABLE.to_owned())?;
         let mapped = stmt.query_map(params![filter.session_id, project, limit.clamp(1, MAX_QUERY_ROWS) as i64], row_from)
             .map_err(|_| UNAVAILABLE.to_owned())?;
@@ -142,7 +148,8 @@ impl Memory {
 
     /// The newest receipt of a project (compared after `norm`), or `None`.
     pub fn verify_receipt_last_for_project(&self, project: &str) -> Result<Option<ReceiptRow>, String> {
-        Ok(self.verify_receipts(ReceiptFilter { session_id: None, project: Some(project) }, 1)?.into_iter().next())
+        // The project's verification fact for the gate: it does not depend on whether an agent is shown.
+        Ok(self.receipts_query(ReceiptFilter { session_id: None, project: Some(project) }, 1, false)?.into_iter().next())
     }
 
     /// Deletes every receipt; secure_delete plus VACUUM leave no row bytes in the database file.

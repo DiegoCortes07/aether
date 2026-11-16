@@ -424,6 +424,30 @@ fn memory_forget_project(project: String, state: tauri::State<AppState>) -> Resu
     match &state.memory { Some(m) => m.forget_project(&project), None => Ok(false) }
 }
 
+/// Hides an agent (by session id) from every list until `unhide_agent`; nothing is deleted.
+#[tauri::command]
+fn hide_agent(session_id: String, state: tauri::State<AppState>) -> Result<(), String> {
+    state.memory.as_ref().ok_or_else(|| "no local memory: the choice could not be remembered".to_owned())?.hide_agent(&session_id, collector::now_ms())
+}
+
+/// Shows a hidden agent again; `false` when it was not hidden.
+#[tauri::command]
+fn unhide_agent(session_id: String, state: tauri::State<AppState>) -> Result<bool, String> {
+    state.memory.as_ref().ok_or_else(|| "no local memory".to_owned())?.unhide_agent(&session_id)
+}
+
+/// Forgets what Radar stored about an agent and keeps it hidden. Never touches another tool's files or a process.
+#[tauri::command]
+fn delete_agent(session_id: String, state: tauri::State<AppState>) -> Result<persistence::DeleteReport, String> {
+    state.memory.as_ref().ok_or_else(|| "no local memory: the agent could not be deleted".to_owned())?.delete_agent(&session_id, collector::now_ms())
+}
+
+/// The agents the user hid or deleted, oldest first.
+#[tauri::command]
+fn list_hidden_agents(state: tauri::State<AppState>) -> Vec<persistence::HiddenAgent> {
+    state.memory.as_ref().map(|m| m.hidden_agents()).unwrap_or_default()
+}
+
 /// Wipes everything stored in `radar_memory.db`. Answers built with that memory are dropped too.
 #[tauri::command]
 fn memory_clear(state: tauri::State<AppState>) -> Result<(), String> {
@@ -456,6 +480,9 @@ impl assistant::actions::Terminals for HostedTerminals {
     fn tail(&self, id: &str, lines: usize) -> Result<Vec<String>, terminal::protocol::TermError> { self.client()?.tail(id, lines) }
     fn spawn(&self, program: &str, cwd: &str, title: &str) -> Result<String, terminal::protocol::TermError> {
         self.client()?.spawn(program, cwd, Some(title), 120, 30).map(|s| s.id)
+    }
+    fn spawn_launch(&self, program: &str, cwd: &str, title: &str, options: &terminal::protocol::LaunchOptions) -> Result<String, terminal::protocol::TermError> {
+        self.client()?.spawn_launch(program, cwd, Some(title), None, options, 120, 30).map(|s| s.id)
     }
 }
 
@@ -795,6 +822,9 @@ pub fn run() {
             let memory = data_root.as_ref()
                 .and_then(|root| persistence::Memory::open(&root.memory_path()).ok())
                 .map(Arc::new);
+            // One hidden-agents flag for every reader of the store: the desktop list, AETHER and the terminal mirror.
+            if let Some(m) = &memory { m.attach_hidden(&store.hidden()); }
+            let hidden_events = store.hidden();
             // Native toasts for the alerts that need the user, only while the window is out of view.
             let notifier = Arc::new(notify::Notifier::new(
                 memory.as_ref().map(|m| m.notify_settings()).unwrap_or_default(),
@@ -812,7 +842,7 @@ pub fn run() {
             let observer::state::State { verification: started, monitor, gentle_sessions, jarvis_slot, sink, mirrored } = observer::state::State::new(
                 observer::state::Inputs { store: store.clone(), memory: memory.clone(), notifier: notifier.clone(), away: away.clone() },
                 observer::state::Callbacks {
-                    event: Arc::new(move |event| { let _ = handle.emit("agent-event", event); }),
+                    event: Arc::new(move |event| { if !hidden_events.hides(&event) { let _ = handle.emit("agent-event", event); } }),
                     alert: Arc::new(move |alert| { let _ = alert_handle.emit("radar://alert", alert); }),
                     receipt: Arc::new(move |row| { let _ = receipts_handle.emit("verify://receipt", row); }),
                     verification: Arc::new(move |event| { let _ = state_handle.emit("verify://state", verify::runtime::state_json(event)); }),

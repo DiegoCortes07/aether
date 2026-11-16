@@ -1,0 +1,137 @@
+//! The model, effort and profile of a new agent (odd/tasks/aether-agent-control.md, T3; S1-S3).
+use super::*;
+
+fn ok(program: &str, model: &str, effort: &str, profile: &str) -> LaunchOptions { launch::validate(program, model, effort, profile).unwrap() }
+fn refused(program: &str, model: &str, effort: &str, profile: &str) -> String { launch::validate(program, model, effort, profile).unwrap_err() }
+
+#[test]
+fn a_choice_is_mapped_to_each_programs_catalog_and_spelled_as_the_catalog_does() {
+    let o = ok("claude", "opus", "HIGH", "");
+    assert_eq!((o.model.as_deref(), o.effort.as_deref(), o.profile), (Some("claude-opus-5-5"), Some("high"), None), "an alias becomes the full name");
+    assert_eq!(ok("claude", "Claude-Sonnet-5-5", "", "").model.as_deref(), Some("claude-sonnet-5-5"));
+    assert_eq!(ok("codex", "gpt-6-astra", "ultra", "").effort.as_deref(), Some("ultra"));
+    assert_eq!(ok("codex", "astra", "", "").model.as_deref(), Some("gpt-6-astra"), "one name that contains the word is that model");
+    assert_eq!(ok("codex", "default", "", ""), LaunchOptions::default(), "Codex's own default is no -m at all");
+    assert_eq!(ok("agy", "gemini-4-hydrogen-high", "", "").model.as_deref(), Some("gemini-4-hydrogen-high"));
+    assert_eq!(ok("opencode", "anthropic/claude-opus-5-5", "", "").model.as_deref(), Some("anthropic/claude-opus-5-5"), "no catalog: any safe name");
+    let g = ok("gentle-shell", "claude-bridge/claude-opus-5-5", "medium", "work");
+    assert_eq!((g.model.as_deref(), g.effort.as_deref(), g.profile.as_deref()), (Some("claude-bridge/claude-opus-5-5"), Some("medium"), Some("work")));
+    assert_eq!(ok("claude", "", "", ""), LaunchOptions::default(), "no choice, no options");
+}
+
+#[test]
+fn a_choice_the_program_cannot_take_is_refused_naming_the_valid_ones() {
+    let m = refused("claude", "zzz-model", "", "");
+    assert!(m.contains("zzz-model") && m.contains("claude-opus-5-5") && m.contains("claude-sonnet-5-5"), "{m}");
+    let m = refused("codex", "gemini-4-hydrogen-high", "", "");
+    assert!(m.contains("gpt-6-astra"), "{m}");
+    let m = refused("agy", "hydrogen", "", "");
+    assert!(m.contains("gemini-4-hydrogen-low") && m.contains("gemini-4-hydrogen-xhigh") && m.contains("ambiguo"), "several matches are listed, not guessed: {m}");
+    let m = refused("claude", "opus", "ultra", "");
+    assert!(m.contains("low, medium, high, xhigh, max"), "{m}");
+    let m = refused("agy", "gemini-4-hydrogen-low", "high", "");
+    assert!(m.contains("dentro del id del modelo"), "agy has no separate effort: {m}");
+    assert!(refused("opencode", "x", "high", "").contains("OpenCode"), "OpenCode has no effort flag");
+    assert!(refused("opencode", "--evil", "", "").contains("no es un nombre de modelo válido"));
+    assert!(refused("claude", "", "", "work").contains("solo existen en Gentle Shell"));
+    assert!(refused("gentle-shell", "", "", "a b").contains("no es válido"));
+    assert!(refused("shell", "opus", "", "").contains("no permite elegir"));
+}
+
+#[test]
+fn a_chosen_model_picks_its_program_when_none_was_named() {
+    assert_eq!(launch::program_for_model("opus").unwrap(), ("claude", "claude-opus-5-5"));
+    assert_eq!(launch::program_for_model("gpt-6-astra").unwrap(), ("codex", "gpt-6-astra"));
+    assert_eq!(launch::program_for_model("gemini-4-hydrogen-high").unwrap(), ("agy", "gemini-4-hydrogen-high"));
+    assert!(launch::program_for_model("zzz").unwrap_err().contains("claude-opus-5-5"));
+}
+
+#[test]
+fn a_spawn_with_a_choice_goes_through_spawn_launch_and_the_card_carries_it() {
+    let w = world();
+    let reg = Registry::new();
+    let mem = memory();
+    let project = dir();
+    w.sessions.lock().unwrap().push(session_in("spawned-before", &project));
+    let chosen = RawProposal { launch: LaunchOptions { model: Some("opus".into()), effort: Some("high".into()), profile: None }, ..raw("term_spawn", &project, "claude") };
+    let issued = reg.issue(&chosen, &w, &[project.clone()], NOW).unwrap();
+    assert_eq!(issued.proposal.launch.model.as_deref(), Some("claude-opus-5-5"), "validated and canonical in what the user sees");
+    assert!(reg.execute(&issued.token, &issued.proposal, &w, Some(&mem), NOW + 1).is_ok());
+    assert_eq!(w.log(), vec![format!("spawn_launch claude {project} Asistente Some(\"claude-opus-5-5\")/Some(\"high\")/None")]);
+    assert!(mem.audit_list(5)[0].payload.contains("claude-opus-5-5"), "the audit row says which model");
+    // A bad choice is refused at the proposal, before any token exists.
+    let bad = RawProposal { launch: LaunchOptions { model: Some("zzz".into()), ..Default::default() }, ..raw("term_spawn", &project, "claude") };
+    assert_eq!(reg.issue(&bad, &w, &[project.clone()], NOW).unwrap_err().code, "action_invalid");
+    let _ = std::fs::remove_dir_all(project);
+}
+
+#[test]
+fn a_spawn_without_a_choice_still_calls_plain_spawn() {
+    let w = world();
+    let reg = Registry::new();
+    let mem = memory();
+    let project = dir();
+    w.sessions.lock().unwrap().push(session_in("spawned-before", &project));
+    let issued = reg.issue(&raw("term_spawn", &project, "claude"), &w, &[project.clone()], NOW).unwrap();
+    assert!(issued.proposal.launch.is_empty());
+    assert!(!serde_json::to_string(&issued.proposal).unwrap().contains("launch"), "an ordinary proposal serializes as it always did");
+    reg.execute(&issued.token, &issued.proposal, &w, Some(&mem), NOW + 1).unwrap();
+    assert_eq!(w.log(), vec![format!("spawn claude {project} Asistente")]);
+    let _ = std::fs::remove_dir_all(project);
+}
+
+#[test]
+fn every_spawn_error_says_the_cause_and_what_to_do() {
+    let say = |program: &str, code: &str| launch::spawn_error(program, &TermError::new(code, "interno"));
+    let m = say("claude", "host_outdated");
+    assert!(m.contains("versión anterior") && m.contains("Ciérralo"), "{m}");
+    let m = say("codex", "launch_unsupported");
+    assert!(m.contains("Codex") && m.contains("sin esa opción"), "{m}");
+    assert!(say("claude", "bad_launch").contains("no es válido"));
+    assert!(say("gentle-shell", "unknown_profile").contains("perfil"));
+    let m = say("claude", "program_missing");
+    assert!(m.contains("claude.exe") && m.contains("PATH"), "names the executable it looked for: {m}");
+    assert!(say("agy", "program_missing").contains("agy.exe"));
+    assert!(say("gentle-shell", "program_missing").contains("gentle-shell.cmd"));
+    assert!(say("claude", "unavailable").contains("host de terminales"));
+    assert!(say("claude", "no_host").contains("host de terminales"));
+    let other = say("claude", "spawn_failed");
+    assert!(other.contains("No se pudo iniciar") && other.contains("spawn_failed"), "an unmapped code still says what failed: {other}");
+}
+
+#[test]
+fn a_spawn_the_host_refuses_reports_the_cause_not_a_generic_failure() {
+    let w = world();
+    let reg = Registry::new();
+    let mem = memory();
+    let project = dir();
+    w.sessions.lock().unwrap().push(session_in("spawned-before", &project));
+    let chosen = RawProposal { launch: LaunchOptions { model: Some("opus".into()), ..Default::default() }, ..raw("term_spawn", &project, "claude") };
+    let issued = reg.issue(&chosen, &w, &[project.clone()], NOW).unwrap();
+    *w.spawn_error.lock().unwrap() = Some(TermError::host_outdated());
+    let err = reg.execute(&issued.token, &issued.proposal, &w, Some(&mem), NOW + 1).unwrap_err();
+    assert_eq!(err.code, "action_failed");
+    assert!(err.message.contains("versión anterior"), "{}", err.message);
+    let _ = std::fs::remove_dir_all(project);
+}
+
+#[test]
+fn an_unavailable_program_says_which_executable_was_missing_and_what_is_available() {
+    let w = world();
+    let reg = Registry::new();
+    let err = reg.issue(&raw("term_spawn", "C:\\work\\alpha", "codex"), &w, &[], NOW).unwrap_err();
+    assert!(err.message.contains("Codex") && err.message.contains("codex.exe") && err.message.contains("PATH") && err.message.contains("Claude Code"), "{}", err.message);
+    let err = reg.issue(&raw("term_spawn", "C:\\work\\alpha", "shell"), &w, &[], NOW).unwrap_err();
+    assert!(err.message.contains("solo puede iniciar agentes"), "{}", err.message);
+}
+
+#[test]
+fn the_executables_named_in_a_refusal_are_the_ones_the_host_looks_for() {
+    for (program, words) in [("claude", "claude.exe"), ("codex", "codex.exe o codex.cmd"), ("opencode", "opencode.exe u opencode.cmd"), ("agy", "agy.exe o agy.cmd")] {
+        assert_eq!(launch::executables(program), words);
+        assert!(!crate::terminal::protocol::cli_executables(program).is_empty() && crate::terminal::protocol::cli_executables(program).iter().all(|n| words.contains(n)), "{program}");
+    }
+    assert!(launch::executables("gentle-shell").starts_with("gentle-shell.cmd"));
+    assert_eq!(launch::executables("nope"), "su ejecutable");
+    assert!(crate::terminal::protocol::cli_executables("nope").is_empty());
+}

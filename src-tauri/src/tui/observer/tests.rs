@@ -681,3 +681,34 @@ fn an_observer_without_a_feed_leaves_the_sessions_coverage_empty() {
         assert!(server.join().unwrap().is_ok());
     });
 }
+
+// ---------- hidden agents (the flag lives in radar_memory.db; this process only reads it) ----------
+
+#[test]
+fn the_terminal_mirror_drops_an_agent_the_desktop_hid_and_brings_it_back_when_shown() {
+    let (_temp, root) = temp_root();
+    let mut session = start(&root, |_| LaunchResult::Failed(LaunchFailure::NotReady));
+    for id in ["keep", "gone"] { session.events.push(AgentEvent::new(Agent::Claude, id, 1, Kind::Prompt)); }
+    let ids = |m: &Mirror| m.events.clone().unwrap().into_iter().map(|e| e.session_id).collect::<Vec<_>>();
+    let Mirror { key: k, events: first, .. } = session.mirror(None);
+    assert_eq!(first.unwrap().len(), 2);
+    let seen = Some(k);
+    assert!(session.mirror(seen.as_ref()).events.is_none(), "nothing changed: no new snapshot");
+    let memory = crate::persistence::Memory::open(&root.memory_path()).unwrap();
+    memory.hide_agent("gone", 5).unwrap();
+    *session.hidden_polled.lock().unwrap() = None; // do not wait out the poll interval
+    assert_eq!(ids(&session.mirror(seen.as_ref())), vec!["keep".to_string()], "a changed flag refreshes the snapshot even when no event arrived");
+    memory.unhide_agent("gone").unwrap();
+    *session.hidden_polled.lock().unwrap() = None;
+    assert_eq!(ids(&session.mirror(seen.as_ref())).len(), 2);
+    assert!(session.stop());
+}
+
+#[test]
+fn the_terminal_never_creates_the_database_to_read_the_hidden_flag() {
+    let (_temp, root) = temp_root();
+    let mut session = start(&root, |_| LaunchResult::Failed(LaunchFailure::NotReady));
+    let _ = session.mirror(None);
+    assert!(!root.memory_path().exists());
+    assert!(session.stop());
+}

@@ -9,9 +9,11 @@
 //!   It must already exist: the terminal never creates it. Without it the chat is unavailable, with a fixed
 //!   reason (`UNAVAILABLE`), and no file or folder is created. Opening an existing database adds the
 //!   conversation table (`CREATE TABLE IF NOT EXISTS`) and touches no existing row.
-//! * **Terminals**: `PathTerminals`: the programs found on this machine (`gentle-shell`, `claude`, `codex`, `opencode`,
-//!   `agy`), so the world lists what could be started, and no hosted terminal, so writing to, tailing, stopping or
-//!   starting one is refused with `NO_HOST`.
+//! * **Terminals**: `HostTerminals`: the shared terminal host the desktop uses (this same executable started with
+//!   `--terminal-host`, state in `host.json`) through `TerminalClient`, so AETHER lists, tails, writes to, stops and
+//!   starts agents from the chat. A host that is not running lists nothing (proposing never starts one); starting an
+//!   agent starts it, and a host that cannot start is refused with its own message. The programs come from this
+//!   machine (`gentle-shell`, `claude`, `codex`, `opencode`, `agy`), host or not, so the world lists what could be started.
 //! * **Monitor**: built without a ticker and never fed, so the world of this instance lists no alerts.
 //! * **Quota**: the usage and Claude status this client mirrors, and an empty OpenCode report; what it does
 //!   not have reads «sin datos», never zero.
@@ -41,9 +43,10 @@ use crate::observer::data_root::DataRoot;
 use crate::opencode_usage;
 use crate::persistence::Memory;
 use crate::store::EventStore;
-use crate::terminal::protocol::{self, ExpectedOwner, ProgramInfo, SessionInfo, TermError};
+use crate::terminal::{self, client::{ClientConfig, TerminalClient}};
+use crate::terminal::protocol::{self, ExpectedOwner, LaunchOptions, ProgramInfo, SessionInfo, TermError};
 use crate::usage::{ClaudeUsageStatus, PlanUsage};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Receiver};
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -97,12 +100,12 @@ pub(super) fn open(root: &DataRoot, parts: Parts) -> Result<Chat, &'static str> 
 /// The real assembly for `root`. The providers are only built once the database is known to exist. The feed coverage
 /// the observer sends (S4) goes in with it: AETHER's coverage tools read it exactly as the desktop's.
 pub(super) fn open_with_feed(root: &DataRoot, parts: Parts, feed: Option<CoverageSnapshot>) -> Result<Chat, &'static str> {
-    assemble_feed(&root.memory_path(), parts, Providers::from_env, Arc::new(PathTerminals::system()), feed)
+    assemble_feed(&root.memory_path(), parts, Providers::from_env, Arc::new(HostTerminals::system()), feed)
 }
 
 /// Builds the chat over the database at `db`, which must already be a file.
 pub(super) fn assemble(db: &Path, parts: Parts, providers: impl FnOnce() -> Providers) -> Result<Chat, &'static str> {
-    assemble_with(db, parts, providers, Arc::new(PathTerminals::system()))
+    assemble_with(db, parts, providers, Arc::new(HostTerminals::system()))
 }
 
 /// `assemble` over any terminals, so a test does not depend on what this machine has installed.
@@ -116,6 +119,8 @@ pub(super) fn assemble_feed(db: &Path, parts: Parts, providers: impl FnOnce() ->
     // `Memory::open` creates what is missing, and the terminal must not create the database.
     if !db.is_file() { return Err(UNAVAILABLE); }
     let memory = Arc::new(Memory::open(db).map_err(|_| UNREADABLE)?);
+    // One hidden set with the observer mirror's store: hiding from the chat leaves every listing of this client at once.
+    memory.attach_hidden(&parts.store.hidden());
     let Providers { primary, fallback, limits, key_reader } = providers();
     let (tx, events) = channel();
     let tx = Mutex::new(tx);
@@ -138,38 +143,88 @@ pub(super) fn assemble_feed(db: &Path, parts: Parts, providers: impl FnOnce() ->
 }
 
 
-/// The programs this machine can start, read from the environment (`PATH`, `LOCALAPPDATA`) the way the terminal
-/// host reads them (`terminal::protocol::programs`), with no host and no desktop window behind it. The terminal
-/// client hosts no terminals of its own, so there is nothing to list, write to, tail or stop, and starting one is
-/// refused with its own words: AETHER can know what exists without this client pretending to run it.
-pub(super) struct PathTerminals {
+/// What `HostTerminals` needs from the shared terminal host. The real one is `ClientLink` (a `TerminalClient`); a test
+/// injects a fake, because a unit test never starts a host process.
+pub(super) trait HostLink: Send + Sync {
+    /// True when a host is already up. Never starts one.
+    fn running(&self) -> bool;
+    fn list(&self) -> Result<Vec<SessionInfo>, TermError>;
+    fn write_guarded(&self, id: &str, bytes: &[u8], owner: &ExpectedOwner) -> Result<(), TermError>;
+    fn kill(&self, id: &str) -> Result<(), TermError>;
+    fn tail(&self, id: &str, lines: usize) -> Result<Vec<String>, TermError>;
+    /// Starts the host when it is not running (the client does it on its first request).
+    fn spawn_launch(&self, program: &str, cwd: &str, title: &str, options: &LaunchOptions) -> Result<String, TermError>;
+}
+
+/// The real link: the client of the shared host, which is this same executable started with `--terminal-host`
+/// (`ClientConfig::for_app` uses the running executable, and `lib::dispatch_helper` runs that flag before the entry of
+/// `aether-tui` too), with its state in `host.json` under `terminal::base_dir()`.
+struct ClientLink {
+    client: TerminalClient,
+    base: PathBuf,
+}
+
+impl ClientLink {
+    fn system() -> Self {
+        let client = TerminalClient::new(ClientConfig::for_app(), Arc::new(|_| {}));
+        Self { client, base: terminal::base_dir() }
+    }
+}
+
+impl HostLink for ClientLink {
+    fn running(&self) -> bool {
+        if self.client.host_pid().is_some() { return true; }
+        let Some(info) = protocol::read_host_info(&terminal::host_file(&self.base)) else { return false };
+        terminal::client::probe_host(&info)
+    }
+    fn list(&self) -> Result<Vec<SessionInfo>, TermError> { self.client.list() }
+    fn write_guarded(&self, id: &str, bytes: &[u8], owner: &ExpectedOwner) -> Result<(), TermError> {
+        self.client.write_guarded(id, &terminal::base64::encode(bytes), owner)
+    }
+    fn kill(&self, id: &str) -> Result<(), TermError> { self.client.kill(id) }
+    fn tail(&self, id: &str, lines: usize) -> Result<Vec<String>, TermError> { self.client.tail(id, lines) }
+    fn spawn_launch(&self, program: &str, cwd: &str, title: &str, options: &LaunchOptions) -> Result<String, TermError> {
+        self.client.spawn_launch(program, cwd, Some(title), None, options, 120, 30).map(|s| s.id)
+    }
+}
+
+/// The terminals AETHER drives from the terminal client: the same shared host the desktop uses, as `HostedTerminals`
+/// in `lib.rs` does. A host that is not running reports no terminals, so merely proposing an action never starts one;
+/// starting an agent does start it. Failures (a host that cannot start reads `TermError::unavailable`) reach the
+/// model in the host's own words, never as silence. The program list is read from the environment (`PATH`,
+/// `LOCALAPPDATA`) the way the host reads it (`terminal::protocol::programs`), so AETHER knows what exists with no host.
+pub(super) struct HostTerminals {
+    link: Box<dyn HostLink>,
     env: Box<dyn Fn(&str) -> Option<String> + Send + Sync>,
 }
 
-/// Why every action other than the program list is refused here.
-pub(super) const NO_HOST: &str = "Esta terminal no aloja agentes: inícialos desde Radar de escritorio";
-
-impl PathTerminals {
+impl HostTerminals {
     pub(super) fn system() -> Self {
-        Self::with_env(|key| std::env::var(key).ok())
+        Self::with_link(Box::new(ClientLink::system()), |key| std::env::var(key).ok())
     }
 
-    pub(super) fn with_env(env: impl Fn(&str) -> Option<String> + Send + Sync + 'static) -> Self {
-        Self { env: Box::new(env) }
+    pub(super) fn with_link(link: Box<dyn HostLink>, env: impl Fn(&str) -> Option<String> + Send + Sync + 'static) -> Self {
+        Self { link, env: Box::new(env) }
     }
 }
 
-impl Terminals for PathTerminals {
-    fn list(&self) -> Result<Vec<SessionInfo>, TermError> { Ok(vec![]) }
+impl Terminals for HostTerminals {
+    fn list(&self) -> Result<Vec<SessionInfo>, TermError> {
+        if !self.link.running() { return Ok(vec![]); }
+        self.link.list()
+    }
     fn programs(&self) -> Result<Vec<ProgramInfo>, TermError> { Ok(protocol::programs(&*self.env)) }
-    fn write_guarded(&self, _: &str, _: &[u8], _: &ExpectedOwner) -> Result<(), TermError> { Err(no_host()) }
-    fn kill(&self, _: &str) -> Result<(), TermError> { Err(no_host()) }
-    fn tail(&self, _: &str, _: usize) -> Result<Vec<String>, TermError> { Err(no_host()) }
-    fn spawn(&self, _: &str, _: &str, _: &str) -> Result<String, TermError> { Err(no_host()) }
-    fn spawn_refusal(&self) -> Option<&'static str> { Some(NO_HOST) }
+    fn write_guarded(&self, id: &str, bytes: &[u8], owner: &ExpectedOwner) -> Result<(), TermError> { self.link.write_guarded(id, bytes, owner) }
+    fn kill(&self, id: &str) -> Result<(), TermError> { self.link.kill(id) }
+    fn tail(&self, id: &str, lines: usize) -> Result<Vec<String>, TermError> { self.link.tail(id, lines) }
+    fn spawn(&self, program: &str, cwd: &str, title: &str) -> Result<String, TermError> {
+        self.link.spawn_launch(program, cwd, title, &LaunchOptions::default())
+    }
+    fn spawn_launch(&self, program: &str, cwd: &str, title: &str, options: &LaunchOptions) -> Result<String, TermError> {
+        self.link.spawn_launch(program, cwd, title, options)
+    }
 }
 
-fn no_host() -> TermError { TermError::new("no_host", NO_HOST) }
 /// The desktop's quota brief over this client's data and an empty OpenCode report.
 fn quota_text(usage: &(dyn Fn() -> Vec<PlanUsage> + Send + Sync), claude: &(dyn Fn() -> ClaudeUsageStatus + Send + Sync)) -> String {
     aether::quota::brief(&usage(), &claude(), &opencode_usage::Report::default(), crate::collector::now_ms())

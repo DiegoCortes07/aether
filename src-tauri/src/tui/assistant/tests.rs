@@ -101,7 +101,7 @@ fn an_action_the_model_asks_for_is_refused_because_this_client_hosts_no_terminal
     let on = crate::persistence::AutonomySettings { enabled: true, auto_message: true, ..Default::default() };
     Memory::open(&f.db()).unwrap().set_settings(&on, 1).unwrap();
     let call = r#"{"say":"","calls":[{"tool":"message_agent","args":{"target":"t-gs1","text":"ls"}}]}"#;
-    let chat = assemble_with(&f.db(), parts(), || f.providers(&[call, r#"{"say":"No pude."}"#]), Arc::new(PathTerminals::with_env(|_| None))).ok().unwrap();
+    let chat = assemble_with(&f.db(), parts(), || f.providers(&[call, r#"{"say":"No pude."}"#]), Arc::new(offline(|_| None))).ok().unwrap();
     chat.backend.aether.say("escribe ls en la terminal").unwrap();
     let refused: Vec<String> = chat.events.try_iter().filter_map(|e| match e {
         AetherEvent::Tool { ok: false, summary, .. } => Some(summary),
@@ -113,15 +113,15 @@ fn an_action_the_model_asks_for_is_refused_because_this_client_hosts_no_terminal
 }
 
 /// A `PATH` of one folder holding empty files named like the executables.
-fn path_with(files: &[&str]) -> (Fixture, PathTerminals) {
+fn path_with(files: &[&str]) -> (Fixture, HostTerminals) {
     let f = fixture("path");
     for name in files { std::fs::write(f.dir.join(name), b"").unwrap(); }
     let path = f.dir.to_string_lossy().into_owned();
-    let terminals = PathTerminals::with_env(move |key| (key == "PATH").then(|| path.clone()));
+    let terminals = offline(move |key| (key == "PATH").then(|| path.clone()));
     (f, terminals)
 }
 
-fn availability(terminals: &PathTerminals) -> Vec<(String, bool)> {
+fn availability(terminals: &HostTerminals) -> Vec<(String, bool)> {
     terminals.programs().unwrap().into_iter().filter(|p| p.id != "shell").map(|p| (p.id, p.available)).collect()
 }
 
@@ -146,23 +146,92 @@ fn gentle_shell_is_available_when_its_launcher_is_installed() {
     std::fs::create_dir_all(&bin).unwrap();
     std::fs::write(bin.join("gentle-shell.cmd"), b"").unwrap();
     let local = f.dir.to_string_lossy().into_owned();
-    let terminals = PathTerminals::with_env(move |key| (key == "LOCALAPPDATA").then(|| local.clone()));
+    let terminals = offline(move |key| (key == "LOCALAPPDATA").then(|| local.clone()));
     assert!(availability(&terminals).contains(&("gentle-shell".to_owned(), true)));
 }
 
-#[test]
-fn this_client_hosts_no_terminal_so_everything_but_the_program_list_is_refused() {
-    let (_f, terminals) = path_with(&["claude.exe"]);
-    assert!(terminals.list().unwrap().is_empty());
-    let owner = ExpectedOwner { session_id: "s".into(), run_id: None };
-    for refused in [
-        terminals.write_guarded("t", b"ls", &owner).unwrap_err(),
-        terminals.kill("t").unwrap_err(),
-        terminals.tail("t", 5).map(drop).unwrap_err(),
-        terminals.spawn("claude", "C:\\w", "x").map(drop).unwrap_err(),
-    ] {
-        assert_eq!((refused.code.as_str(), refused.message.as_str()), ("no_host", NO_HOST));
+/// A host link that records what it is asked and answers from a script; no process is ever started.
+#[derive(Default)]
+struct FakeLink {
+    running: bool,
+    spawn_fails: bool,
+    calls: Arc<Mutex<Vec<String>>>,
+}
+
+impl FakeLink {
+    fn note(&self, what: String) { self.calls.lock().unwrap().push(what); }
+}
+
+impl HostLink for FakeLink {
+    fn running(&self) -> bool { self.running }
+    fn list(&self) -> Result<Vec<SessionInfo>, TermError> { self.note("list".into()); Ok(vec![]) }
+    fn write_guarded(&self, id: &str, bytes: &[u8], owner: &ExpectedOwner) -> Result<(), TermError> {
+        self.note(format!("write {id} {} {}", String::from_utf8_lossy(bytes), owner.session_id)); Ok(())
     }
+    fn kill(&self, id: &str) -> Result<(), TermError> { self.note(format!("kill {id}")); Ok(()) }
+    fn tail(&self, id: &str, lines: usize) -> Result<Vec<String>, TermError> { self.note(format!("tail {id} {lines}")); Ok(vec!["ok".into()]) }
+    fn spawn_launch(&self, program: &str, cwd: &str, title: &str, options: &LaunchOptions) -> Result<String, TermError> {
+        self.note(format!("spawn {program} {cwd} {title} {options:?}"));
+        if self.spawn_fails { Err(TermError::unavailable()) } else { Ok("t-new".into()) }
+    }
+}
+
+fn with_link(link: FakeLink) -> (HostTerminals, Arc<Mutex<Vec<String>>>) {
+    let calls = link.calls.clone();
+    (HostTerminals::with_link(Box::new(link), |_| None), calls)
+}
+
+#[test]
+fn listing_with_no_host_running_is_empty_and_never_asks_the_host() {
+    let (terminals, calls) = with_link(FakeLink::default());
+    assert!(terminals.list().unwrap().is_empty());
+    assert!(calls.lock().unwrap().is_empty(), "proposing an action must not reach (or start) a host");
+}
+
+#[test]
+fn listing_with_a_host_running_asks_it() {
+    let (terminals, calls) = with_link(FakeLink { running: true, ..Default::default() });
+    terminals.list().unwrap();
+    assert_eq!(*calls.lock().unwrap(), vec!["list".to_owned()]);
+}
+
+#[test]
+fn spawn_goes_to_the_host_and_returns_the_new_terminal_id() {
+    let (terminals, calls) = with_link(FakeLink::default());
+    assert_eq!(terminals.spawn("claude", "/w", "x").unwrap(), "t-new");
+    assert_eq!(*calls.lock().unwrap(), vec![format!("spawn claude /w x {:?}", LaunchOptions::default())]);
+}
+
+#[test]
+fn spawn_launch_forwards_the_model_and_effort_to_the_host() {
+    let (terminals, calls) = with_link(FakeLink::default());
+    let options = LaunchOptions { model: Some("claude-opus-5-5".into()), effort: Some("high".into()), ..Default::default() };
+    assert_eq!(terminals.spawn_launch("claude", "/w", "x", &options).unwrap(), "t-new");
+    assert_eq!(*calls.lock().unwrap(), vec![format!("spawn claude /w x {options:?}")]);
+}
+
+#[test]
+fn a_host_that_cannot_start_is_refused_with_its_own_message_and_no_refusal_is_announced_up_front() {
+    let (terminals, _) = with_link(FakeLink { spawn_fails: true, ..Default::default() });
+    let err = terminals.spawn("claude", "/w", "x").unwrap_err();
+    assert_eq!((err.code.as_str(), err.message.as_str()), ("unavailable", "No se pudo iniciar el host de terminales"));
+    assert_eq!(terminals.spawn_refusal(), None, "the old «no aloja agentes» refusal is gone");
+}
+
+#[test]
+fn write_kill_and_tail_reach_the_host() {
+    let (terminals, calls) = with_link(FakeLink { running: true, ..Default::default() });
+    let owner = ExpectedOwner { session_id: "s".into(), run_id: None };
+    terminals.write_guarded("t", b"ls", &owner).unwrap();
+    terminals.kill("t").unwrap();
+    assert_eq!(terminals.tail("t", 5).unwrap(), vec!["ok".to_owned()]);
+    assert_eq!(*calls.lock().unwrap(), vec!["write t ls s".to_owned(), "kill t".into(), "tail t 5".into()]);
+}
+
+#[test]
+fn programs_come_from_the_environment_even_with_no_host() {
+    let (_f, terminals) = path_with(&["claude.exe"]);
+    assert!(availability(&terminals).contains(&("claude".to_owned(), true)));
 }
 
 #[test]
@@ -315,19 +384,21 @@ fn with_no_digest_yet_the_tool_says_so_instead_of_inventing_activity() {
 }
 
 #[test]
-fn start_agent_is_refused_when_proposed_with_the_real_reason_instead_of_failing_after_the_yes() {
+fn start_agent_is_now_offered_from_the_tui_chat_instead_of_refused_for_hosting_no_terminals() {
     let (_path, terminals) = path_with(&["claude.exe"]);
     let f = fixture("start");
     f.create_db();
     let on = crate::persistence::AutonomySettings { enabled: true, auto_spawn: true, auto_message: true, ..Default::default() };
     Memory::open(&f.db()).unwrap().set_settings(&on, 1).unwrap();
-    let call = format!(r#"{{"say":"","calls":[{{"tool":"start_agent","args":{{"program":"claude","folder":{},"task":"hola"}}}}]}}"#, serde_json::json!(f.dir.to_string_lossy()));
+    Memory::open(&f.db()).unwrap().aether_add_root(&f.dir.to_string_lossy(), 1).unwrap();
+    let work = f.dir.join("work");
+    std::fs::create_dir_all(&work).unwrap();
+    let call = format!(r#"{{"say":"","calls":[{{"tool":"start_agent","args":{{"program":"claude","folder":{},"task":"hola"}}}}]}}"#, serde_json::json!(work.to_string_lossy()));
     let chat = assemble_with(&f.db(), parts(), || f.providers(&[&call, r#"{"say":"No pude."}"#]), Arc::new(terminals)).ok().unwrap();
-    let out = chat.backend.aether.say("inicia claude en esa carpeta").unwrap();
+    chat.backend.aether.say("inicia claude en esa carpeta").unwrap();
     let tools: Vec<(bool, String)> = chat.events.try_iter().filter_map(|e| match e { AetherEvent::Tool { ok, summary, .. } => Some((ok, summary)), _ => None }).collect();
-    assert!(tools.iter().any(|(ok, why)| !ok && why.contains("no aloja agentes")), "{tools:?}");
-    assert!(!out.reply.contains("¿Lo hago?"), "no question is asked about something that cannot run: {}", out.reply);
-    assert!(f.prompts.lock().unwrap().iter().skip(1).any(|p| p.contains("no aloja agentes")), "the model is told why, to say it to the user");
+    assert!(!tools.iter().any(|(_, why)| why.contains("no aloja agentes")), "{tools:?}");
+    assert!(tools.iter().any(|(ok, what)| *ok && what.starts_with("Claude Code")), "the start is proposed, since the host can run it: {tools:?}");
 }
 
 /// T10 (S10, S11): `/provider <name>` saves the choice through the assistant, audited in the same step, says so in the panel's
@@ -538,7 +609,7 @@ fn without_an_engram_client_the_tui_tool_is_unavailable_and_the_turn_continues()
 fn coverage_prompt(feed: Option<crate::agent_feed::worker::CoverageSnapshot>) -> String {
     let f = fixture("feed-coverage");
     f.create_db();
-    let chat = assemble_feed(&f.db(), parts(), || f.providers(&[r#"{"say":"miro","calls":[{"tool":"agent_status","args":{}}]}"#, r#"{"say":"listo"}"#]), Arc::new(PathTerminals::with_env(|_| None)), feed).ok().expect("builds");
+    let chat = assemble_feed(&f.db(), parts(), || f.providers(&[r#"{"say":"miro","calls":[{"tool":"agent_status","args":{}}]}"#, r#"{"say":"listo"}"#]), Arc::new(offline(|_| None)), feed).ok().expect("builds");
     chat.backend.aether.say("¿cómo va la cobertura?").unwrap();
     assert_eq!(tools(&chat), [("agent_status".to_owned(), true)]);
     let prompt = f.prompts.lock().unwrap()[1].clone();
@@ -563,4 +634,22 @@ fn without_a_mirrored_feed_coverage_reads_unknown_never_zero() {
         assert!(prompt.contains(r#""source":"claude","status":null"#), "{prompt}");
         assert!(!prompt.contains(r#""status":"complete""#), "{prompt}");
     }
+}
+
+/// Terminals over a host that is not running, with `env` as the environment the program list reads.
+fn offline(env: impl Fn(&str) -> Option<String> + Send + Sync + 'static) -> HostTerminals {
+    HostTerminals::with_link(Box::new(FakeLink::default()), env)
+}
+
+#[test]
+fn hiding_an_agent_from_the_chat_leaves_the_observer_mirror_store_at_once() {
+    let f = fixture("hide");
+    f.create_db();
+    let shared = parts();
+    let store = shared.store.clone();
+    let chat = assemble(&f.db(), shared, || f.providers(&[r#"{"say":"","calls":[{"tool":"hide_agent","args":{"session":"s1"}}]}"#, r#"{"say":"Oculto."}"#])).ok().expect("builds");
+    assert!(store.snapshot().iter().any(|e| e.session_id == "s1"), "listed before");
+    assert_eq!(chat.backend.aether.say("oculta el agente Alpha").unwrap().reply, "Oculto.");
+    assert!(!store.snapshot().iter().any(|e| e.session_id == "s1"), "the mirror's own store drops it with no wait for the database re-read");
+    assert!(chat.backend.assistant.memory().unwrap().is_agent_hidden("s1"));
 }

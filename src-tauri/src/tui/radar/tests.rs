@@ -530,3 +530,22 @@ fn new_activity_brings_a_subagent_back() {
     events.push(child(ev("sub", Kind::Prompt, NOW - 100), "main"));
     assert_eq!(listed(&events), ["main", "sub"]);
 }
+
+// ---------- hidden agents: one filter in the store, so every row builder above it agrees ----------
+
+#[test]
+fn a_hidden_agent_is_in_neither_the_radar_rows_nor_the_shared_session_rows_and_comes_back_when_shown() {
+    let store = crate::store::EventStore::new(10);
+    let memory = crate::persistence::Memory::open_in_memory().unwrap();
+    memory.attach_hidden(&store.hidden());
+    for e in [ev("a", Kind::Prompt, NOW - 3000), ev("b", Kind::Prompt, NOW - 2000), child(ev("a-sub", Kind::Prompt, NOW - 1000), "a")] { store.push(e); }
+    memory.hide_agent("a", NOW).unwrap();
+    let events = store.snapshot();
+    let radar_ids: Vec<_> = radar(&events, NOW, Coverage::Live).rows.into_iter().map(|r| r.id).collect();
+    assert_eq!(radar_ids, ["b"], "the hidden parent and its sub-agent leave the rows; the others stay");
+    assert_eq!(session_rows(&events).into_iter().map(|r| r.id).collect::<Vec<_>>(), ["b"]);
+    store.push(ev("a", Kind::ToolStart, NOW - 500));
+    assert_eq!(radar(&store.snapshot(), NOW, Coverage::Live).rows.len(), 1, "a later event does not resurrect it");
+    memory.unhide_agent("a").unwrap();
+    assert_eq!(radar(&store.snapshot(), NOW, Coverage::Live).rows.len(), 3);
+}

@@ -36,6 +36,9 @@ struct Host {
     idle: AtomicU64,
     fail_spawn: AtomicBool,
     tail: Mutex<Vec<String>>,
+    /// Every `spawn_launch` (a start that carried a choice), as `program cwd model/effort/profile`.
+    launches: Mutex<Vec<String>>,
+    launch_error: Mutex<Option<TermError>>,
 }
 impl Terminals for Host {
     fn list(&self) -> Result<Vec<SessionInfo>, TermError> {
@@ -50,6 +53,7 @@ impl Terminals for Host {
             ProgramInfo { id: "claude".into(), label: "Claude Code".into(), available: true, can_resume: true },
             ProgramInfo { id: "codex".into(), label: "Codex".into(), available: true, can_resume: true },
             ProgramInfo { id: "agy".into(), label: "Antigravity CLI".into(), available: false, can_resume: false },
+            ProgramInfo { id: "gentle-shell".into(), label: "Gentle Shell".into(), available: true, can_resume: true },
             ProgramInfo { id: "shell".into(), label: "Consola".into(), available: true, can_resume: false },
         ])
     }
@@ -63,6 +67,13 @@ impl Terminals for Host {
         if self.fail_spawn.load(Ordering::SeqCst) { return Err(TermError::new("spawn_failed", "no")); }
         let id = format!("n{}", self.spawned.lock().unwrap().len() + 1);
         self.log.lock().unwrap().push(format!("spawn {program} {cwd}"));
+        self.spawned.lock().unwrap().push((id.clone(), cwd.to_owned()));
+        Ok(id)
+    }
+    fn spawn_launch(&self, program: &str, cwd: &str, _: &str, o: &crate::terminal::protocol::LaunchOptions) -> Result<String, TermError> {
+        if let Some(e) = self.launch_error.lock().unwrap().clone() { return Err(e); }
+        let id = format!("n{}", self.spawned.lock().unwrap().len() + 1);
+        self.launches.lock().unwrap().push(format!("{program} {cwd} {:?}/{:?}/{:?}", o.model, o.effort, o.profile));
         self.spawned.lock().unwrap().push((id.clone(), cwd.to_owned()));
         Ok(id)
     }
@@ -81,7 +92,7 @@ fn rig() -> Rig {
     let t = temp_repo();
     let script = Arc::new(Script { replies: Mutex::new(VecDeque::new()) });
     let assistant = Arc::new(Assistant::new(Arc::new(EventStore::new(100)), script.clone() as Arc<dyn Provider>, None, Limits::default()));
-    let host = Arc::new(Host { log: Mutex::new(vec![]), spawned: Mutex::new(vec![]), alive: AtomicBool::new(true), idle: AtomicU64::new(5_000), fail_spawn: AtomicBool::new(false), tail: Mutex::new(vec!["ready".into()]) });
+    let host = Arc::new(Host { log: Mutex::new(vec![]), spawned: Mutex::new(vec![]), alive: AtomicBool::new(true), idle: AtomicU64::new(5_000), fail_spawn: AtomicBool::new(false), tail: Mutex::new(vec!["ready".into()]), launches: Mutex::new(vec![]), launch_error: Mutex::new(None) });
     assistant.set_terminals(host.clone());
     let memory = Arc::new(Memory::open_in_memory().unwrap());
     memory.set_settings(&AutonomySettings::default(), 1).unwrap();
@@ -222,10 +233,262 @@ fn mission_status_without_missions_says_so() {
 
 #[test]
 fn the_prompt_documents_the_dispatch_tools() {
-    for tool in ["recommend_agent", "dispatch_mission", "mission_status"] {
+    for tool in ["recommend_agent", "dispatch_mission", "mission_status", "terminal_agents", "start_agent", "message_agent", "stop_agent"] {
         assert!(crate::aether::RULES.contains(&format!("\"tool\":\"{tool}\"")), "{tool} missing from RULES");
     }
     assert!(crate::aether::RULES.contains("aislado en su rama"));
+    // The arguments that choose the model, and how a chat message reaches an agent.
+    for part in ["\"model\"", "\"effort\"", "\"profile\"", "opus", "astra", "hydrogen", "dile a", "id de misión o su slug", "no elijas tú el modelo"] {
+        assert!(crate::aether::RULES.contains(part), "{part} missing from RULES");
+    }
+}
+
+fn ask(r: &Rig, tool: &str, args: serde_json::Value) -> String {
+    r.model(&[call(tool, args)]);
+    r.aether.say("hazlo").unwrap().reply
+}
+
+/// What a tool answers (a result or a question) without a model turn, so a refusal is read as it is.
+fn outcome(r: &Rig, tool: &str, args: serde_json::Value) -> String {
+    match r.aether.run_tool(&Call { tool: tool.into(), args }, 4_000) { ToolOutcome::Result(text) | ToolOutcome::Ask(text) => text }
+}
+
+fn folder_args(r: &Rig, extra: serde_json::Value) -> serde_json::Value {
+    let mut args = serde_json::json!({ "folder": r.repo(), "task": "" });
+    for (k, v) in extra.as_object().unwrap() { args[k] = v.clone(); }
+    args
+}
+
+#[test]
+fn start_agent_asks_naming_the_model_effort_and_starts_through_spawn_launch() {
+    let r = rig();
+    // A folder where a terminal of the host already runs is startable.
+    r.host.spawned.lock().unwrap().push(("seed".into(), r.repo()));
+    let q = ask(&r, "start_agent", folder_args(&r, serde_json::json!({"program": "claude", "model": "opus", "effort": "high"})));
+    assert!(q.starts_with("Para esto necesito tu OK: voy a iniciar claude con modelo claude-opus-5-5, esfuerzo high en "), "{q}");
+    assert!(r.host.launches.lock().unwrap().is_empty() && r.host.log.lock().unwrap().is_empty(), "asking starts nothing");
+    let done = r.aether.say("sí").unwrap().reply;
+    assert!(done.starts_with("Hecho."), "{done}");
+    assert_eq!(*r.host.launches.lock().unwrap(), vec![format!("claude {} Some(\"claude-opus-5-5\")/Some(\"high\")/None", r.repo())]);
+    assert!(r.host.log.lock().unwrap().is_empty(), "a choice never goes through plain spawn");
+}
+
+#[test]
+fn start_agent_refuses_a_bad_choice_before_asking_and_names_the_valid_ones() {
+    let r = rig();
+    r.host.spawned.lock().unwrap().push(("seed".into(), r.repo()));
+    for (extra, why) in [
+        (serde_json::json!({"program": "claude", "model": "zzz"}), "claude-sonnet-5-5"),
+        (serde_json::json!({"program": "codex", "model": "gpt-6-astra", "effort": "nope"}), "Esfuerzos válidos"),
+        (serde_json::json!({"program": "claude", "profile": "work"}), "solo existen en Gentle Shell"),
+        (serde_json::json!({"program": "gentle-shell", "profile": "ghost"}), "no hay perfiles de Gentle Shell guardados"),
+    ] {
+        let text = outcome(&r, "start_agent", folder_args(&r, extra.clone()));
+        assert!(text.contains(why) && !text.starts_with("Para esto necesito tu OK"), "{extra} -> {text}");
+    }
+    assert!(r.host.launches.lock().unwrap().is_empty() && r.host.log.lock().unwrap().is_empty());
+}
+
+#[test]
+fn start_agent_with_a_saved_profile_asks_naming_it() {
+    let r = rig();
+    r.host.spawned.lock().unwrap().push(("seed".into(), r.repo()));
+    r.aether.set_profile_source(Arc::new(|| vec![crate::terminal::gentle_profiles::ProfileInfo { name: "opus-sonnet-deepseek".into(), orchestrator_model: Some("claude-bridge/claude-opus-5-5".into()), orchestrator_thinking: None, worker_model: None, active: false }]));
+    let q = ask(&r, "start_agent", folder_args(&r, serde_json::json!({"program": "gentle-shell", "profile": "opus-sonnet-deepseek"})));
+    assert!(q.contains("iniciar gentle-shell con perfil opus-sonnet-deepseek en "), "{q}");
+    assert!(r.aether.say("sí").unwrap().reply.starts_with("Hecho."));
+    assert_eq!(r.host.launches.lock().unwrap().len(), 1);
+    assert!(r.host.launches.lock().unwrap()[0].ends_with("None/None/Some(\"opus-sonnet-deepseek\")"));
+}
+
+#[test]
+fn start_agent_without_a_choice_still_calls_plain_spawn() {
+    let r = rig();
+    r.host.spawned.lock().unwrap().push(("seed".into(), r.repo()));
+    let q = ask(&r, "start_agent", folder_args(&r, serde_json::json!({"program": "claude"})));
+    assert!(q.contains("voy a iniciar claude en ") && !q.contains("con modelo"), "{q}");
+    assert!(r.aether.say("sí").unwrap().reply.starts_with("Hecho."));
+    assert_eq!(*r.host.log.lock().unwrap(), vec![format!("spawn claude {}", r.repo())]);
+    assert!(r.host.launches.lock().unwrap().is_empty());
+}
+
+#[test]
+fn a_mission_with_a_model_picks_the_program_that_serves_it_and_names_everything_in_the_question() {
+    let r = rig();
+    let q = ask(&r, "dispatch_mission", serde_json::json!({"repo": r.repo(), "task": "implementa el parser con TDD", "model": "astra", "effort": "high", "slug": "parser"}));
+    assert!(q.contains("lanzar Codex con modelo gpt-6-astra, esfuerzo high allí"), "{q}");
+    let done = r.aether.say("sí").unwrap().reply;
+    assert!(done.starts_with("Hecho. Creé el worktree ") && done.contains("lancé Codex con modelo gpt-6-astra"), "{done}");
+    let worktree = r.t.root.join("proj-worktrees").join("parser");
+    assert_eq!(*r.host.launches.lock().unwrap(), vec![format!("codex {} Some(\"gpt-6-astra\")/Some(\"high\")/None", worktree.to_string_lossy())]);
+}
+
+#[test]
+fn a_mission_refuses_a_bad_choice_before_creating_anything() {
+    let r = rig();
+    for (extra, why) in [
+        (serde_json::json!({"program": "claude", "model": "zzz"}), "claude-opus-5-5"),
+        (serde_json::json!({"program": "agy", "model": "gemini-4-hydrogen-high"}), "no encontré agy.exe"),
+        (serde_json::json!({"program": "codex", "profile": "x"}), "solo existen en Gentle Shell"),
+        (serde_json::json!({"model": "zzz"}), "No conozco el modelo"),
+        (serde_json::json!({"program": "gentle-shell", "profile": "ghost"}), "no hay perfiles"),
+    ] {
+        let mut args = serde_json::json!({"repo": r.repo(), "task": "arregla"});
+        for (k, v) in extra.as_object().unwrap() { args[k] = v.clone(); }
+        let text = result(r.aether.run_tool(&Call { tool: "dispatch_mission".into(), args }, 4_000));
+        assert!(text.starts_with("refused:") && text.contains(why), "{extra} -> {text}");
+    }
+    assert!(!r.t.root.join("proj-worktrees").exists() && r.host.launches.lock().unwrap().is_empty());
+}
+
+#[test]
+fn a_mission_without_a_choice_still_starts_with_plain_spawn() {
+    let r = rig();
+    assert!(dispatch(&r, "plain").starts_with("Hecho."));
+    assert!(r.host.launches.lock().unwrap().is_empty());
+    assert!(wait_for(|| r.host.log.lock().unwrap().iter().any(|l| l.starts_with("spawn claude "))), "{:?}", r.host.log.lock().unwrap());
+}
+
+#[test]
+fn a_mission_whose_start_the_host_refuses_says_the_cause_and_undoes_the_worktree() {
+    let r = rig();
+    *r.host.launch_error.lock().unwrap() = Some(TermError::host_outdated());
+    let q = ask(&r, "dispatch_mission", serde_json::json!({"repo": r.repo(), "task": "arregla", "program": "claude", "model": "opus", "slug": "viejo"}));
+    assert!(q.starts_with("Para esto necesito tu OK"), "{q}");
+    let done = r.aether.say("sí").unwrap().reply;
+    assert!(done.starts_with("No pude hacerlo: no pude lanzar el agente") && done.contains("versión anterior") && done.contains("deshice el worktree"), "{done}");
+    assert!(!r.t.root.join("proj-worktrees").join("viejo").exists());
+}
+
+#[test]
+fn recommend_agent_also_recommends_a_model_from_the_catalog_and_real_profiles() {
+    let r = rig();
+    let rec = |task: &str, program: &str| -> serde_json::Value {
+        serde_json::from_str(&result(r.aether.run_tool(&Call { tool: "recommend_agent".into(), args: serde_json::json!({"task": task, "program": program}) }, 8_000))).unwrap()
+    };
+    let ui = rec("arregla el CSS del menú", "");
+    assert_eq!((ui["program"].as_str(), ui["model"].as_str()), (Some("claude"), Some("claude-sonnet-5-5")), "{ui}");
+    assert!(ui["modelReason"].as_str().unwrap().contains("Claude Sonnet 5.5"));
+    assert!(ui["validModels"].as_array().unwrap().iter().any(|m| m == "claude-opus-5-5"), "the model can list what it may choose from");
+    assert!(!ui["efforts"].as_array().unwrap().is_empty());
+    let design = rec("diseña la arquitectura del módulo", "claude");
+    assert_eq!(design["model"], "claude-opus-5-5");
+    assert_eq!(rec("implementa el parser con TDD", "codex")["model"], "gpt-6-astra", "the user's program is kept");
+    // Gentle Shell: a profile the machine really has, never an invented one.
+    let none = rec("implementa el parser con TDD", "gentle-shell");
+    assert_eq!(none["profile"], serde_json::Value::Null);
+    assert!(none["modelReason"].as_str().unwrap().contains("no hay perfiles"));
+    r.aether.set_profile_source(Arc::new(|| vec![crate::terminal::gentle_profiles::ProfileInfo { name: "opus-sonnet-deepseek".into(), orchestrator_model: Some("claude-bridge/claude-opus-5-5".into()), orchestrator_thinking: Some("medium".into()), worker_model: None, active: true }]));
+    let gs = rec("implementa el parser con TDD", "gentle-shell");
+    assert_eq!(gs["profile"], "opus-sonnet-deepseek");
+    assert_eq!(gs["profiles"][0]["orchestrator"], "claude-bridge/claude-opus-5-5");
+}
+
+#[test]
+fn every_dispatch_refusal_names_its_cause_and_what_to_do() {
+    let r = rig();
+    let refusal = |args: serde_json::Value| result(r.aether.run_tool(&Call { tool: "dispatch_mission".into(), args }, 4_000));
+    assert!(refusal(serde_json::json!({"repo": r.repo()})).contains("dime qué debe hacer"));
+    let outside = std::env::temp_dir().to_string_lossy().into_owned();
+    assert!(refusal(serde_json::json!({"repo": outside, "task": "x"})).contains("add_root"));
+    assert!(refusal(serde_json::json!({"repo": r.repo(), "task": "x", "slug": "Bad Slug"})).contains("otro nombre corto"));
+    assert!(refusal(serde_json::json!({"repo": r.repo(), "task": "x", "program": "agy"})).contains("PATH"));
+    // No terminal host at all.
+    let bare_assistant = Arc::new(Assistant::new(Arc::new(EventStore::new(10)), r.script.clone() as Arc<dyn Provider>, None, Limits::default()));
+    bare_assistant.set_memory(r.memory.clone());
+    let bare = Aether::with(
+        bare_assistant,
+        Arc::new(Monitor::new(Arc::new(|_| {}))), Arc::new(|_| {}), Arc::new(workspace::SystemRunner), Duration::from_millis(100));
+    let text = result(bare.run_tool(&Call { tool: "dispatch_mission".into(), args: serde_json::json!({"repo": r.repo(), "task": "x"}) }, 4_000));
+    assert!(text.starts_with("refused:") && text.contains("no hay conexión con las terminales de Radar") && text.contains("abre Radar"), "{text}");
+}
+
+/// A mission that is running, so its agent can be addressed by terminal id, ref, mission id or slug.
+fn running_mission(r: &Rig, slug: &str) -> String {
+    assert!(dispatch(r, slug).starts_with("Hecho."));
+    assert!(wait_for(|| r.says().iter().any(|s| s.starts_with("Ya le pasé la tarea"))));
+    r.host.log.lock().unwrap().clear();
+    r.host.spawned.lock().unwrap()[0].0.clone()
+}
+
+#[test]
+fn an_agent_is_answered_by_terminal_id_ref_mission_slug_or_mission_id() {
+    let r = rig();
+    let id = running_mission(&r, "charla");
+    let mission_id = r.aether.missions.lock().unwrap()[0].request.id.clone();
+    for (n, target) in [id.clone(), format!("t-{id}"), "charla".to_owned(), mission_id].into_iter().enumerate() {
+        let words = format!("cambia el color {n}");
+        let q = ask(&r, "message_agent", serde_json::json!({"target": target, "text": words}));
+        assert!(q.starts_with("Para esto necesito tu OK: voy a escribir en ") && q.contains(&words), "{target}: {q}");
+        assert!(r.host.log.lock().unwrap().is_empty(), "supervised: nothing is typed before the yes");
+        assert!(r.aether.say("sí").unwrap().reply.starts_with("Hecho."), "{target}");
+        assert_eq!(*r.host.log.lock().unwrap(), vec![format!("{id}:{words}"), format!("{id}:\r")], "{target}");
+        r.host.log.lock().unwrap().clear();
+    }
+}
+
+#[test]
+fn an_agent_that_does_not_exist_or_already_ended_is_refused_with_what_to_do() {
+    let r = rig();
+    running_mission(&r, "fin");
+    let unknown = outcome(&r, "message_agent", serde_json::json!({"target": "nadie", "text": "hola"}));
+    assert!(unknown.starts_with("refused:") && unknown.contains("terminal_agents"), "{unknown}");
+    let none = outcome(&r, "message_agent", serde_json::json!({"text": "hola"}));
+    assert!(none.contains("falta decir a qué agente"), "{none}");
+    r.host.alive.store(false, Ordering::SeqCst);
+    let ended = outcome(&r, "message_agent", serde_json::json!({"target": "fin", "text": "hola"}));
+    assert!(ended.contains("ya terminó") && !ended.starts_with("Para esto"), "{ended}");
+    assert!(r.host.log.lock().unwrap().is_empty());
+}
+
+#[test]
+fn stop_agent_also_takes_a_mission_slug_and_still_asks() {
+    let r = rig();
+    let id = running_mission(&r, "parar");
+    let q = ask(&r, "stop_agent", serde_json::json!({"target": "parar"}));
+    assert!(q.contains("detener") && r.host.log.lock().unwrap().is_empty(), "{q}");
+    assert!(r.aether.say("sí").unwrap().reply.starts_with("Hecho."));
+    assert_eq!(*r.host.log.lock().unwrap(), vec![format!("kill {id}")]);
+}
+
+#[test]
+fn terminal_agents_reports_every_agent_and_the_tail_of_the_one_asked_for() {
+    let r = rig();
+    let id = running_mission(&r, "estado");
+    *r.host.tail.lock().unwrap() = vec!["compilando".into(), "".into(), "token=sk-abcdefghijklmnopqrstuvwx listo".into()];
+    let list: serde_json::Value = serde_json::from_str(&result(r.aether.run_tool(&Call { tool: "terminal_agents".into(), args: serde_json::json!({}) }, 8_000))).unwrap();
+    let row = &list["rows"][0];
+    assert_eq!((row["id"].as_str(), row["program"].as_str(), row["alive"].as_bool(), row["linkedSession"].as_str()), (Some(id.as_str()), Some("claude"), Some(true), Some(format!("radar-{id}").as_str())));
+    assert_eq!(row["target"], format!("t-{id}"));
+    assert_eq!(row["mission"]["slug"], "estado");
+    assert!(list.get("tail").is_none(), "the list alone never reads a terminal");
+    for selector in [serde_json::json!({"target": format!("t-{id}")}), serde_json::json!({"mission": "estado"}), serde_json::json!({"target": id.clone(), "lines": 5})] {
+        let one: serde_json::Value = serde_json::from_str(&result(r.aether.run_tool(&Call { tool: "terminal_agents".into(), args: selector.clone() }, 8_000))).unwrap();
+        let lines: Vec<&str> = one["tail"]["lines"].as_array().unwrap().iter().map(|l| l.as_str().unwrap()).collect();
+        assert_eq!(lines.len(), 2, "{selector}: blank lines are dropped: {lines:?}");
+        assert_eq!(lines[0], "compilando");
+        assert!(!lines[1].contains("sk-abcdefghijklmnopqrstuvwx"), "output is masked: {lines:?}");
+    }
+    r.host.alive.store(false, Ordering::SeqCst);
+    let ended: serde_json::Value = serde_json::from_str(&result(r.aether.run_tool(&Call { tool: "terminal_agents".into(), args: serde_json::json!({}) }, 8_000))).unwrap();
+    assert_eq!((ended["rows"][0]["alive"].as_bool(), ended["rows"][0]["exitCode"].as_i64()), (Some(false), Some(0)));
+    assert_eq!(ended["rows"][0]["canReceiveText"], false);
+    let unknown = result(r.aether.run_tool(&Call { tool: "terminal_agents".into(), args: serde_json::json!({"target": "nadie"}) }, 8_000));
+    assert!(unknown.starts_with("refused:") && unknown.contains("terminal_agents"), "{unknown}");
+}
+
+#[test]
+fn terminal_agents_stays_inside_the_budget_and_with_no_agents_says_so() {
+    let r = rig();
+    let empty: serde_json::Value = serde_json::from_str(&result(r.aether.run_tool(&Call { tool: "terminal_agents".into(), args: serde_json::json!({}) }, 8_000))).unwrap();
+    assert_eq!(empty["rows"].as_array().unwrap().len(), 0);
+    r.host.spawned.lock().unwrap().push(("big".into(), r.repo()));
+    *r.host.tail.lock().unwrap() = (0..60).map(|i| format!("linea numero {i} con bastante texto para ocupar sitio")).collect();
+    let text = result(r.aether.run_tool(&Call { tool: "terminal_agents".into(), args: serde_json::json!({"target": "big", "lines": 60}) }, 1_200));
+    assert!(text.chars().count() <= 1_200, "{}", text.chars().count());
+    let v: serde_json::Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(v["truncated"], true);
+    assert_eq!(v["tail"]["lines"].as_array().unwrap().last().unwrap(), "linea numero 59 con bastante texto para ocupar sitio", "the newest output is what stays");
 }
 
 /// Dispatches one mission with `slug` and approves it.
