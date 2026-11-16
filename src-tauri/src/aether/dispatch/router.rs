@@ -67,7 +67,7 @@ fn ideal_label(id: &str) -> &'static str {
 }
 
 /// Lower case with the Spanish accents folded, so "Diseño" and "diseno" are the same word.
-fn fold(text: &str) -> String {
+pub(crate) fn fold(text: &str) -> String {
     text.chars().flat_map(char::to_lowercase).map(|c| match c {
         'á' | 'à' | 'ä' | 'â' => 'a',
         'é' | 'è' | 'ë' | 'ê' => 'e',
