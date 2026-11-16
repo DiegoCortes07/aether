@@ -6,8 +6,9 @@
 //!    while typing. A repeated `q`, `Enter`, `Esc`... never fires an action twice.
 //! 2. Ctrl+C is `Quit` in every focus and mode.
 //! 3. A modal swallows keys: j/k/Up/Down move, Enter chooses, Esc or `q` closes (it does not quit); in the model step of the `/model` picker (T9) the loop turns that close into a step back to the providers.
+//!    The legend of the sky is a modal too, with its own one-line form of this rule (rule 10).
 //! 4. Navigation focus owns the shortcuts (`q`, `j`/`k`, `m`, `i`, Space and Tab to fold a project group (S20), `/` and
-//!    its alias `:` ...). Tab no longer focuses the input there: `i` does.
+//!    its alias `:`, `!` and `?` (rule 10) ...). Tab no longer focuses the input there: `i` does.
 //! 5. Input focus never interprets a printable character as a shortcut (S14); every one is typed. The one routing
 //!    rule on Enter (S10): a submitted line whose FIRST character is `/` is a command, never a chat message.
 //!    `/` is the primary command prefix, `:` the secondary alias.
@@ -32,6 +33,14 @@
 //!    and does nothing else, and Up/Down, `j`/`k`, PageUp/PageDown and Enter act on the window instead of the radar and
 //!    the chat. Input focus, the modal, the command preview and the secret entry keep every key they had: there a digit
 //!    is text, or nothing.
+//!
+//! 10. Alerts and legend (tui-constelacion S8), in navigation focus with no detail window on screen: `!` asks the board for
+//!    the next line of the radar that needs the user (`Action::NextAlert`) and `?` opens the legend of the sky
+//!    (`Modal::Legend`, `Action::OpenLegend`). The legend is a modal with nothing to choose, so rule 3 is one line for it:
+//!    any press closes it (`Action::CloseLegend`) and does nothing else, the keys that mean something elsewhere (`q`, Esc,
+//!    Enter, `j`…) included; a held key never closes it (no repeat counts there), and Ctrl+C still quits (rule 2). In
+//!    input focus, command mode and the secret entry both characters are text (rule 5), and under the picker modal or
+//!    with a detail window on screen they do nothing.
 //!
 //! Alt/Ctrl combinations other than Ctrl+C do nothing and never insert text. The one exception is
 //! Ctrl+Alt on a character: Windows reports AltGr (needed for `@` on Spanish layouts) that way, so
@@ -106,6 +115,8 @@ pub(crate) enum Modal {
     Provider,
     /// The effort modal (a bare `/effort`, T6): the levels of the active model, drawn by the same `tui::provider` picker; the loop applies the row.
     Effort,
+    /// The legend of the sky (`?`, rule 10): drawn by `tui::legend`. It has nothing to choose: any key closes it.
+    Legend,
 }
 
 /// What the caller must do after a key. Payloads are consumed from T8 on.
@@ -159,6 +170,12 @@ pub(crate) enum Action {
     PreviewPick(usize),
     /// A key or a click for the windows of the detail panel (rule 9).
     Window(Win),
+    /// `!` in navigation (rule 10): select the next line of the radar that needs the user. The board finds it.
+    NextAlert,
+    /// `?` in navigation (rule 10): the legend of the sky is now open (`Modal::Legend`).
+    OpenLegend,
+    /// Any key, or a click, with the legend open: it closed, and nothing else happened.
+    CloseLegend,
     /// State changed in a way that only needs a redraw (typing, cursor, resize).
     Redraw,
     None,
@@ -280,8 +297,14 @@ impl State {
         if key.kind == KeyEventKind::Repeat && !self.repeatable(key.code) {
             return Action::None;
         }
-        if self.modal.is_some() {
-            return self.modal_key(key);
+        match self.modal {
+            // The legend has nothing to move in or to choose: whatever was pressed closes it, and that is all (rule 10).
+            Some(Modal::Legend) => {
+                self.modal = None;
+                return Action::CloseLegend;
+            }
+            Some(Modal::Provider | Modal::Effort) => return self.modal_key(key),
+            None => {}
         }
         // A detail window on screen takes its keys before the chat scroll and the radar do (rule 9).
         if self.window && self.focus == Focus::Navigation && self.secret.is_none() {
@@ -359,6 +382,10 @@ impl State {
     }
 
     fn repeatable(&self, code: KeyCode) -> bool {
+        // A key held a moment too long must not close the legend it just opened, nor open it again (rule 10).
+        if self.modal == Some(Modal::Legend) {
+            return false;
+        }
         if matches!(code, KeyCode::PageUp | KeyCode::PageDown | KeyCode::Up | KeyCode::Down) {
             return true;
         }
@@ -443,6 +470,12 @@ impl State {
             KeyCode::Char('m') => {
                 self.modal = Some(Modal::Provider);
                 Action::OpenProviderModal
+            }
+            // `!` and `?` (rule 10) belong to the radar: with a detail window on screen they do nothing.
+            KeyCode::Char('!') if !self.window => Action::NextAlert,
+            KeyCode::Char('?') if !self.window => {
+                self.modal = Some(Modal::Legend);
+                Action::OpenLegend
             }
             KeyCode::Char(prefix @ ('/' | ':')) => {
                 self.stash = std::mem::take(&mut self.input);

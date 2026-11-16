@@ -33,6 +33,9 @@
 //! Placement. Constellations go side by side while they fit the width and wrap below (`GAP_X`, `GAP_Y`); the room a
 //! shelf leaves is shared between them and every second one starts a row lower, so the sky is not a table. The result
 //! may be taller than the panel: `scroll` keeps the selection in view.
+//!
+//! The legend (`legend.rs`, S8) explains these marks with samples it draws through `star`, `alert`, `orbit`, `link` and
+//! `project`, the functions the sky is drawn with: that is why they are visible to it, and why a mark has one look.
 use super::radar::{age_text, clean, RadarRow};
 use super::theme;
 use super::tree::{TreeLine, CURSOR};
@@ -109,7 +112,7 @@ fn alert_colour(state: &str) -> Option<Color> {
 }
 
 /// The one line under a star that needs the user: what it waits for or how it ended, and since when.
-fn alert(row: &RadarRow) -> Option<Span<'static>> {
+pub(super) fn alert(row: &RadarRow) -> Option<Span<'static>> {
     let words = match row.state {
         "waiting-permission" => "espera permiso",
         "error" => "error",
@@ -138,9 +141,29 @@ fn quiet(selected: bool) -> Style {
     Style::new().fg(if selected { theme::NEUTRAL } else { theme::MUTED })
 }
 
+/// A sub-agent as a satellite beside its star: quiet, or the colour that says it needs a look. `selected` is its star.
+pub(super) fn orbit(kid: &RadarRow, selected: bool) -> Span<'static> {
+    Span::styled(SATELLITE, alert_colour(kid.state).map_or(quiet(selected), |colour| Style::new().fg(colour)))
+}
+
+/// The dot that joins a star to the one before it in its project.
+pub(super) fn link() -> Span<'static> {
+    Span::styled(LINK, Style::new().fg(theme::MUTED))
+}
+
+/// A project: the gutter, its name (brighter while the selection is `inside` it) and, when it is folded, how many
+/// sessions it `hides`. `picked` is the project line itself being the selected one.
+pub(super) fn project(name: &str, hides: Option<usize>, inside: bool, picked: bool) -> Vec<Span<'static>> {
+    let mut spans = vec![gutter(picked), Span::styled(name.to_owned(), Style::new().fg(if inside { theme::TEXT } else { theme::NEUTRAL }).add_modifier(Modifier::BOLD))];
+    if let Some(sessions) = hides {
+        spans.push(Span::styled(format!(" · {sessions} {}", if sessions == 1 { "sesión" } else { "sesiones" }), quiet(picked)));
+    }
+    spans
+}
+
 /// A root session: its brand glyph and name, bright while it is not idle; its sub-agents as satellites unless the
 /// constellation is `open`; its age while it rests.
-fn star(row: &RadarRow, kids: &[&RadarRow], open: bool, selected: bool) -> Vec<Span<'static>> {
+pub(super) fn star(row: &RadarRow, kids: &[&RadarRow], open: bool, selected: bool) -> Vec<Span<'static>> {
     let who = theme::identity_of(&row.agent, row.source.as_deref());
     let name = clean(theme::display_name(&row.agent, row.source.as_deref()), MAX_FIELD);
     let idle = row.state == "idle";
@@ -149,7 +172,7 @@ fn star(row: &RadarRow, kids: &[&RadarRow], open: bool, selected: bool) -> Vec<S
     if !open && !kids.is_empty() {
         spans.push(Span::raw(" "));
         for kid in kids.iter().take(SATELLITES_MAX) {
-            spans.push(Span::styled(SATELLITE, alert_colour(kid.state).map_or(quiet(selected), |colour| Style::new().fg(colour))));
+            spans.push(orbit(kid, selected));
         }
         if kids.len() > SATELLITES_MAX {
             spans.push(Span::styled(format!("+{}", kids.len() - SATELLITES_MAX), quiet(selected)));
@@ -213,14 +236,10 @@ fn constellation(tree: &[TreeLine], span: Range<usize>, selected: Option<usize>)
     let mut at = span.start;
     if let TreeLine::Header { name, collapsed, sessions, .. } = &tree[at] {
         let picked = selected == Some(at);
-        let mut spans = vec![gutter(picked), Span::styled(name.clone(), Style::new().fg(if inside { theme::TEXT } else { theme::NEUTRAL }).add_modifier(Modifier::BOLD))];
-        if *collapsed {
-            spans.push(Span::styled(format!(" · {sessions} {}", if *sessions == 1 { "sesión" } else { "sesiones" }), quiet(picked)));
-        }
         if picked {
             out.selected = Some(0..1);
         }
-        out.rows.push(Piece { x: 0, spans: banded(spans, picked), line: Some(at) });
+        out.rows.push(Piece { x: 0, spans: banded(project(name, collapsed.then_some(*sessions), inside, picked), picked), line: Some(at) });
         at += 1;
     }
     let mut before: Option<usize> = None;
@@ -235,7 +254,7 @@ fn constellation(tree: &[TreeLine], span: Range<usize>, selected: Option<usize>)
         let x = ZIG[turn % ZIG.len()];
         if let Some(before) = before {
             // Midway between the two glyphs, which sit right after their two-cell gutters.
-            out.rows.push(Piece { x: 2 + (before + x) / 2, spans: vec![Span::styled(LINK, Style::new().fg(theme::MUTED))], line: None });
+            out.rows.push(Piece { x: 2 + (before + x) / 2, spans: vec![link()], line: None });
         }
         let kids: Vec<&RadarRow> = tree[at + 1..end].iter().filter_map(session).collect();
         let open = selected.is_some_and(|s| (at..end).contains(&s));

@@ -4,7 +4,9 @@
 //! Rules, in priority order:
 //! 1. Only a left press and the vertical wheel count; moves, drags, releases and other buttons are `Action::None`.
 //! 2. With the picker modal open (step 1, the providers, or step 2, the models of one, which scrolls) it takes every event: a click on a row picks it (`ModalPick`), a click outside it
-//!    closes it (like Esc), a click on its frame does nothing, the wheel moves the cursor.
+//!    closes it (like Esc), a click on its frame does nothing, the wheel moves the cursor. The legend of the sky
+//!    (tui-constelacion S8) is a modal with nothing to pick: a click anywhere, on it or outside it, closes it
+//!    (`CloseLegend`) and reaches nothing under it, and the wheel does nothing.
 //! 3. The command preview (T21b, S28) is drawn over the lower part of the panels, so it takes the events inside it first: a
 //!    click on a suggestion fills the input like Tab (`PreviewPick`); its frame and its usage hint do nothing; the wheel
 //!    over it does nothing (the chat below does not scroll).
@@ -40,6 +42,8 @@ pub(super) struct View<'a> {
     pub(super) area: Rect,
     pub(super) content: Option<&'a Content>,
     pub(super) modal: bool,
+    /// The open modal is the legend of the sky (tui-constelacion S8), which has no rows to pick.
+    pub(super) legend: bool,
     /// The chat layout is on screen (`layout_for`): the input writes to AETHER.
     pub(super) chat: bool,
     pub(super) picker: &'a Picker,
@@ -56,6 +60,10 @@ pub(super) fn act(view: &View, event: MouseEvent) -> Action {
     };
     let Screen::Panels(p) = layout_for(view.area, view.chat) else { return Action::None };
     let at = Position::new(event.column, event.row);
+    if view.legend {
+        // Nothing in the legend is picked and nothing under it is reached: a click closes it, the wheel is not a click.
+        return if wheel.is_none() { Action::CloseLegend } else { Action::None };
+    }
     if view.modal {
         let modal = provider::modal_area(modal_body(&p), view.picker);
         return match wheel {

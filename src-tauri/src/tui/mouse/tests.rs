@@ -69,7 +69,7 @@ fn click(column: u16, row: u16) -> MouseEvent {
 
 fn act_on(board: &Board, w: u16, h: u16, modal: bool, ev: MouseEvent) -> Action {
     let picker = Picker::default();
-    act(&View { area: area(w, h), content: board.content(), modal, chat: false, picker: &picker, preview: None }, ev)
+    act(&View { area: area(w, h), content: board.content(), modal, legend: false, chat: false, picker: &picker, preview: None }, ev)
 }
 
 fn line_of(board: &Board, text: &str) -> usize {
@@ -363,6 +363,59 @@ fn a_terminal_too_small_for_panels_ignores_the_mouse() {
     assert_eq!(act_on(&board(0), 10, 4, false, click(2, 2)), Action::None);
 }
 
+/// `act` with the legend of the sky open over `board` (tui-constelacion S8), as the loop builds the view.
+fn act_under_the_legend(board: &Board, w: u16, h: u16, ev: MouseEvent) -> Action {
+    let picker = Picker::default();
+    act(&View { area: area(w, h), content: board.content(), modal: true, legend: true, chat: false, picker: &picker, preview: None }, ev)
+}
+
+#[test]
+fn with_the_legend_open_a_click_anywhere_closes_it_and_reaches_nothing_under_it() {
+    let b = board(0);
+    let p = panels(120, 30);
+    let rows = frame(&b, 120, 30, false);
+    let window = crate::tui::legend::area(crate::tui::modal_body(&p));
+    let (star_x, star_y) = find(&rows, "✻ claude");
+    let spots = [
+        ("a star of the radar", (star_x, star_y)),
+        ("a project name", find(&rows, "two")),
+        ("the AETHER panel", (p.aether.x + 3, p.aether.y + 3)),
+        ("the detail panel", (p.detail.x + 3, p.detail.y + 3)),
+        ("the quota panel", (p.quota.x + 3, p.quota.y + 2)),
+        ("the input row", (p.input.x + 2, p.input.y)),
+        ("the telemetry bar", (p.hud.x + 2, p.hud.y)),
+        ("a row of the legend", (window.x + 4, window.y + 2)),
+        ("the border of the legend", (window.x, window.y)),
+    ];
+    for (what, (x, y)) in spots {
+        assert_eq!(act_under_the_legend(&b, 120, 30, click(x, y)), Action::CloseLegend, "{what}");
+    }
+    // Without the legend the same clicks keep their meaning: the rule is the legend's alone.
+    assert!(matches!(act_on(&b, 120, 30, false, click(star_x, star_y)), Action::Pick { fold: false, .. }));
+    assert_eq!(act_on(&b, 120, 30, false, click(p.aether.x + 3, p.aether.y + 3)), Action::FocusInput);
+}
+
+#[test]
+fn with_the_legend_open_only_a_left_press_counts_and_the_wheel_moves_nothing() {
+    let b = board(0);
+    let p = panels(120, 30);
+    for (x, y) in [(p.radar.x + 3, p.radar.y + 3), (p.aether.x + 3, p.aether.y + 3), (p.detail.x + 3, p.detail.y + 3)] {
+        for kind in [
+            MouseEventKind::ScrollUp,
+            MouseEventKind::ScrollDown,
+            MouseEventKind::Moved,
+            MouseEventKind::Drag(MouseButton::Left),
+            MouseEventKind::Up(MouseButton::Left),
+            MouseEventKind::Down(MouseButton::Right),
+            MouseEventKind::Down(MouseButton::Middle),
+        ] {
+            assert_eq!(act_under_the_legend(&b, 120, 30, mouse(kind, x, y)), Action::None, "{kind:?} at ({x},{y})");
+        }
+    }
+    // A terminal too small for panels draws no legend and ignores the mouse, as it always did.
+    assert_eq!(act_under_the_legend(&b, 10, 4, click(2, 2)), Action::None);
+}
+
 fn modal_rect(w: u16, h: u16) -> Rect {
     provider::modal_area(crate::tui::modal_body(&panels(w, h)), &Picker::default())
 }
@@ -409,7 +462,7 @@ fn clicks_follow_the_chat_layout_while_it_is_on_screen() {
     // column of the whole body, so the same cell focuses the input, and the wheel there scrolls the chat.
     let board = board(0);
     let picker = Picker::default();
-    let view = |chat: bool| View { area: area(120, 40), content: board.content(), modal: false, chat, picker: &picker, preview: None };
+    let view = |chat: bool| View { area: area(120, 40), content: board.content(), modal: false, legend: false, chat, picker: &picker, preview: None };
     assert_eq!(act(&view(false), click(100, 5)), Action::None);
     assert_eq!(act(&view(true), click(100, 5)), Action::FocusInput);
     assert_eq!(act(&view(true), mouse(MouseEventKind::ScrollUp, 100, 5)), Action::ChatWheel(3));
@@ -438,7 +491,7 @@ fn preview_frame(state: &State, w: u16, h: u16) -> Vec<String> {
 /// What the loop would give `act` for `state`: the preview it draws and the layout it hit-tests.
 fn act_over(state: &State, w: u16, h: u16, ev: MouseEvent) -> Action {
     let (picker, preview) = (Picker::default(), state.preview());
-    act(&View { area: area(w, h), content: None, modal: state.modal.is_some(), chat: crate::tui::chatting(state), picker: &picker, preview: preview.as_ref() }, ev)
+    act(&View { area: area(w, h), content: None, modal: state.modal.is_some(), legend: false, chat: crate::tui::chatting(state), picker: &picker, preview: preview.as_ref() }, ev)
 }
 
 #[test]
@@ -461,7 +514,7 @@ fn the_popup_has_hit_test_priority_over_the_panels_it_covers_and_the_wheel_does_
     let rows = preview_frame(&state, 80, 24);
     let (x, y) = find(&rows, "guarda la clave");
     // Without the popup the same cell is inside AETHER: a click focuses the input and the wheel scrolls the chat.
-    let bare = |ev| act(&View { area: area(80, 24), content: None, modal: false, chat: true, picker: &Picker::default(), preview: None }, ev);
+    let bare = |ev| act(&View { area: area(80, 24), content: None, modal: false, legend: false, chat: true, picker: &Picker::default(), preview: None }, ev);
     assert_eq!(bare(mouse(MouseEventKind::ScrollUp, x, y)), Action::ChatWheel(3), "the cell is over the chat");
     assert_eq!(act_over(&state, 80, 24, mouse(MouseEventKind::ScrollUp, x, y)), Action::None);
     assert_eq!(act_over(&state, 80, 24, mouse(MouseEventKind::ScrollDown, x, y)), Action::None);
@@ -507,7 +560,7 @@ fn models_frame(picker: &Picker, w: u16, h: u16) -> Vec<String> {
 }
 
 fn act_models(picker: &Picker, w: u16, h: u16, ev: MouseEvent) -> Action {
-    act(&View { area: area(w, h), content: None, modal: true, chat: true, picker, preview: None }, ev)
+    act(&View { area: area(w, h), content: None, modal: true, legend: false, chat: true, picker, preview: None }, ev)
 }
 
 #[test]

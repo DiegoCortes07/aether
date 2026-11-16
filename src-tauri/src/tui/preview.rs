@@ -303,6 +303,9 @@ fn write_the_preview_page() {
     let command = state(Focus::Input, "provider", true, false);
     let slash = state(Focus::Input, "/", false, false);
     let modal = state(Focus::Navigation, "", false, true);
+    // `?` in navigation (tui-constelacion S8): the legend of the sky floats over the panels.
+    let mut legend = State::default();
+    legend.modal = Some(Modal::Legend);
     let scenes = [
         ("140×44 · navegación", scene(140, 44, &State::default(), true)),
         ("140×44 · escribiendo", scene(140, 44, &typing, true)),
@@ -320,6 +323,7 @@ fn write_the_preview_page() {
         ("140×44 · detalle · ficha de un subagente", detail_scene(140, 44, &State::default(), "c", &[Win::Open(Pane::Subagents), Win::Enter])),
         ("140×44 · detalle · Mensaje con formato", detail_scene(140, 44, &State::default(), "g", &[Win::Open(Pane::Message)])),
         ("100×32 · detalle · compacto (escribiendo a AETHER)", detail_scene(100, 32, &typing, "g", &[])),
+        ("140×44 · leyenda del cielo (?)", scene(140, 44, &legend, true)),
     ];
     let mut page = String::from(
         "<!doctype html><meta charset=\"utf-8\"><title>AETHER TUI</title><style>body{background:#05060b;color:#99a;font:13px system-ui;margin:24px}\

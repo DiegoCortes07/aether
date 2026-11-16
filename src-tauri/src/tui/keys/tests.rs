@@ -1140,3 +1140,127 @@ fn enter_on_effort_runs_it_as_a_command() {
     let mut s = slashing("/effort high");
     assert_eq!(s.handle(key(K::Enter)), Action::Command("effort high".into()));
 }
+
+// ---- tui-constelacion S8: `!` (the next line that needs the user) and `?` (the legend of the sky) ----
+
+fn with_legend() -> State {
+    let mut s = State::default();
+    assert_eq!(s.handle(ch('?')), Action::OpenLegend);
+    s
+}
+
+/// What a key may have moved besides the action it returned: focus, typed text, command mode, the open modal.
+fn key_state(s: &State) -> (Focus, String, bool, Option<Modal>) {
+    (s.focus, s.input.clone(), s.command_mode, s.modal)
+}
+
+#[test]
+fn bang_in_navigation_asks_for_the_next_line_that_needs_the_user_and_moves_no_key_state() {
+    // `!` is Shift+1 on the layouts that have it there: Shift only changes the character (rule 4).
+    for k in [ch('!'), ev(K::Char('!'), M::SHIFT, Kind::Press)] {
+        let mut s = State::default();
+        assert_eq!(s.handle(k), Action::NextAlert, "{k:?}");
+        assert_eq!(key_state(&s), (Focus::Navigation, String::new(), false, None), "the board moves the selection; the key machine keeps nothing");
+    }
+    // Any other modifier makes it a combination, which does nothing in navigation; a held `!` does not fire twice (rule 1).
+    for k in [ev(K::Char('!'), M::ALT, Kind::Press), ev(K::Char('!'), M::CONTROL, Kind::Press), ev(K::Char('!'), M::NONE, Kind::Repeat), ev(K::Char('!'), M::NONE, Kind::Release)] {
+        assert_eq!(State::default().handle(k), Action::None, "{k:?}");
+    }
+}
+
+#[test]
+fn question_mark_in_navigation_opens_the_legend_and_changes_nothing_else() {
+    for k in [ch('?'), ev(K::Char('?'), M::SHIFT, Kind::Press)] {
+        let mut s = State::default();
+        assert_eq!(s.handle(k), Action::OpenLegend, "{k:?}");
+        assert_eq!(key_state(&s), (Focus::Navigation, String::new(), false, Some(Modal::Legend)));
+    }
+    for k in [ev(K::Char('?'), M::ALT, Kind::Press), ev(K::Char('?'), M::CONTROL, Kind::Press), ev(K::Char('?'), M::NONE, Kind::Repeat), ev(K::Char('?'), M::NONE, Kind::Release)] {
+        let mut s = State::default();
+        assert_eq!(s.handle(k), Action::None, "{k:?}");
+        assert_eq!(s.modal, None, "{k:?}");
+    }
+}
+
+#[test]
+fn any_key_closes_the_legend_and_does_nothing_else() {
+    // Every key that means something in navigation, a modal or the input, and a few that mean nothing anywhere.
+    let keys = [
+        ch('q'), ch('j'), ch('k'), ch('m'), ch('i'), ch('/'), ch(':'), ch('!'), ch('?'), ch(' '), ch('0'), ch('1'), ch('4'), ch('x'), ch('ñ'),
+        key(K::Tab), key(K::Enter), key(K::Esc), key(K::Up), key(K::Down), key(K::PageUp), key(K::PageDown), key(K::Home), key(K::End), key(K::Backspace), key(K::F(1)),
+        ev(K::Char('x'), M::ALT, Kind::Press), ev(K::Up, M::CONTROL, Kind::Press), ev(K::Char('?'), M::SHIFT, Kind::Press),
+    ];
+    for k in keys {
+        let mut s = with_legend();
+        assert_eq!(s.handle(k), Action::CloseLegend, "{k:?}");
+        assert_eq!(key_state(&s), (Focus::Navigation, String::new(), false, None), "{k:?}: the legend closed and nothing else moved");
+        assert!(s.secret.is_none() && s.preview().is_none(), "{k:?}");
+    }
+    // The second press of the same key does what it always did: the legend took only the first.
+    let mut s = with_legend();
+    s.handle(ch('q'));
+    assert_eq!(s.handle(ch('q')), Action::Quit);
+}
+
+#[test]
+fn only_a_press_closes_the_legend_and_ctrl_c_still_quits_from_it() {
+    // A held `?` opens the legend once: its repeats, and the release, leave it open (rule 1).
+    for k in [ev(K::Char('?'), M::SHIFT, Kind::Repeat), ev(K::Down, M::NONE, Kind::Repeat), ev(K::PageDown, M::NONE, Kind::Repeat), ev(K::Char('?'), M::SHIFT, Kind::Release), ev(K::Esc, M::NONE, Kind::Release)] {
+        let mut s = with_legend();
+        assert_eq!(s.handle(k), Action::None, "{k:?}");
+        assert_eq!(s.modal, Some(Modal::Legend), "{k:?}");
+    }
+    let mut s = with_legend();
+    assert_eq!(s.paste("hola"), Action::None, "a paste is not a key and types nothing in navigation");
+    assert_eq!(key_state(&s), (Focus::Navigation, String::new(), false, Some(Modal::Legend)));
+    assert_eq!(s.handle(ctrl_c()), Action::Quit, "rule 2 comes before every modal");
+}
+
+#[test]
+fn bang_and_question_mark_are_text_in_the_input_in_command_mode_and_in_the_secret_entry() {
+    // Plain input (S14): typed, never a shortcut.
+    let mut s = typing();
+    for c in ['!', '?'] {
+        assert_eq!(s.handle(ch(c)), Action::Redraw, "{c}");
+    }
+    assert_eq!(key_state(&s), (Focus::Input, "!?".to_owned(), false, None));
+    assert_eq!(s.handle(key(K::Enter)), Action::Submit("!?".into()), "and sent as the message they are");
+    // Command mode, from `/` and from its `:` alias.
+    for prefix in ['/', ':'] {
+        let mut s = State::default();
+        s.handle(ch(prefix));
+        for c in ['?', '!'] {
+            assert_eq!(s.handle(ch(c)), Action::Redraw, "{prefix}{c}");
+        }
+        assert_eq!(key_state(&s), (Focus::Input, "?!".to_owned(), true, None), "{prefix}");
+    }
+    // With the command preview open they are text too, like the other shortcut letters.
+    let mut s = slashing("/");
+    assert!(s.preview().is_some());
+    type_str(&mut s, "!?");
+    assert_eq!(key_state(&s), (Focus::Input, "/!?".to_owned(), false, None));
+    // The secret entry takes them as characters of the key: nothing reaches the input, no legend opens.
+    let mut s = typing();
+    assert_eq!(enter_key(&mut s, "/key deepseek"), Action::SecretStart);
+    for c in ['!', '?'] {
+        assert_eq!(s.handle(ch(c)), Action::Redraw, "{c}");
+    }
+    assert_eq!(s.secret.as_ref().map(|secret| secret.bullets().chars().count()), Some(2));
+    assert_eq!((s.input.as_str(), s.modal), ("", None));
+}
+
+#[test]
+fn bang_and_question_mark_do_nothing_with_a_detail_window_on_screen_or_under_a_modal() {
+    for c in ['!', '?'] {
+        // A detail window on screen (rule 9): neither key is one of the window's, and neither reaches the radar.
+        let mut s = with_window();
+        assert_eq!(s.handle(ch(c)), Action::None, "{c}");
+        assert_eq!(key_state(&s), (Focus::Navigation, String::new(), false, None), "{c}");
+        // The picker modal swallows them like any key it does not know (rule 3).
+        let mut s = with_modal();
+        assert_eq!(s.handle(ch(c)), Action::None, "{c}");
+        assert_eq!(s.modal, Some(Modal::Provider), "{c}");
+    }
+    // The keys the window had are untouched by the new rule: a digit still opens its window from another one.
+    assert_eq!(with_window().handle(ch('2')), Action::Window(Win::Open(Pane::Activity)));
+}

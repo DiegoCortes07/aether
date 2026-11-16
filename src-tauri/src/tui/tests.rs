@@ -930,6 +930,195 @@ mod board_tests {
         assert!(!text.contains("Proveedor"), "a click outside closed the modal\n{text}");
         assert!(text.lines().last().unwrap().starts_with(" NORMAL "), "and did not focus the input\n{text}");
     }
+
+    // ---------- tui-constelacion S8: `!` goes to the next line that needs the user ----------
+
+    /// Three projects, newest first: `one` (alpha, at work), `two` (beta, waiting for a permission) and `three` (gamma,
+    /// ended in an error, then delta, at work). Tree lines: 0 one, 1 alpha, 2 two, 3 beta, 4 three, 5 gamma, 6 delta.
+    fn alerts_at(now: u64) -> Vec<AgentEvent> {
+        let session = |id: &str, kind: Kind, age: u64, project: &str| {
+            let mut e = ev(id, kind, now - age);
+            e.project = Some(format!("C:\\work\\{project}"));
+            e
+        };
+        vec![
+            session("alpha", Kind::Prompt, 10_000, "one"),
+            session("beta", Kind::PermissionRequest, 20_000, "two"),
+            session("gamma", Kind::Error, 30_000, "three"),
+            session("delta", Kind::Prompt, 40_000, "three"),
+        ]
+    }
+
+    fn with_alerts() -> Board {
+        let mut board = Board::default();
+        board.sync(Some(feed(alerts_at(NOW), 3, Coverage::Live)), NOW);
+        board
+    }
+
+    /// The first word of every tree line that is a project header: `▼ one`, `▶ two`…
+    fn headers_of(board: &Board) -> Vec<String> {
+        lines_of(board).iter().filter(|l| l.starts_with(['▼', '▶'])).map(|l| l.split(" (").next().unwrap().to_owned()).collect()
+    }
+
+    #[test]
+    fn bang_selects_the_next_line_that_needs_the_user_in_the_radars_order_and_wraps() {
+        let mut board = with_alerts();
+        assert_eq!(headers_of(&board), ["▼ one", "▼ two", "▼ three"]);
+        assert_eq!(board.content().unwrap().stats.alerts, 2, "the two lines the avisos pill counts");
+        assert_eq!(board.selected_session(), Some("alpha"));
+        // From a line that needs nothing: the first one after it, then the next, then round to the first again.
+        let mut stops = Vec::new();
+        for _ in 0..4 {
+            assert!(board.act(&Action::NextAlert, NOW), "the selection moved, so the screen changed");
+            stops.push(board.selected_session().unwrap().to_owned());
+        }
+        assert_eq!(stops, ["beta", "gamma", "beta", "gamma"]);
+        let content = board.content().unwrap();
+        assert_eq!(content.selected, Some(5), "the content follows the selection");
+        assert!(content.detail.iter().any(|l| l == "estado: con error") && content.session.is_some(), "and so does the detail panel: {:?}", content.detail);
+        // From the last line of the radar it wraps; from a project header it takes the next line under it.
+        board.act(&Action::Move(keys::Dir::Down), NOW); // delta
+        assert_eq!(board.selected_session(), Some("delta"));
+        assert!(board.act(&Action::NextAlert, NOW));
+        assert_eq!(board.selected_session(), Some("beta"));
+        board.act(&Action::Move(keys::Dir::Down), NOW); // the header of three
+        assert!(board.selection.selected_is_header());
+        assert!(board.act(&Action::NextAlert, NOW));
+        assert_eq!(board.selected_session(), Some("gamma"));
+        assert_eq!(headers_of(&board), ["▼ one", "▼ two", "▼ three"], "nothing was folded or unfolded on the way");
+        assert_eq!(lines_of(&board).len(), 7);
+    }
+
+    #[test]
+    fn bang_unfolds_the_project_of_the_line_it_goes_to_and_leaves_the_other_folded_ones_alone() {
+        let mut board = with_alerts();
+        // Fold `two` (from beta) and `three` (from its header): both lines that need the user are now hidden.
+        board.act(&Action::NextAlert, NOW);
+        board.act(&Action::ToggleGroup, NOW);
+        board.act(&Action::Move(keys::Dir::Down), NOW);
+        board.act(&Action::ToggleGroup, NOW);
+        assert_eq!(headers_of(&board), ["▼ one", "▶ two", "▶ three"]);
+        assert_eq!(lines_of(&board).len(), 4);
+        assert_eq!(board.content().unwrap().stats.alerts, 2, "the pill still counts what the folded projects hide");
+        // The header of `three` is selected: the next line that needs the user is gamma, inside it.
+        assert!(board.act(&Action::NextAlert, NOW));
+        assert_eq!(board.selected_session(), Some("gamma"));
+        assert_eq!(headers_of(&board), ["▼ one", "▶ two", "▼ three"], "three unfolded so gamma can be selected; two stays folded");
+        assert_eq!(selected_text(&board), lines_of(&board)[4], "gamma is the line right under its header");
+        // The next one wraps to beta, inside the folded `two`.
+        assert!(board.act(&Action::NextAlert, NOW));
+        assert_eq!(board.selected_session(), Some("beta"));
+        assert_eq!(headers_of(&board), ["▼ one", "▼ two", "▼ three"]);
+        assert!(board.collapsed.is_empty());
+        assert_eq!(board.content().unwrap().selected, Some(3));
+    }
+
+    #[test]
+    fn bang_with_nothing_that_needs_the_user_or_nowhere_else_to_go_changes_nothing() {
+        // Nothing needs the user: the selection, the folds and the content stay as they were.
+        let mut board = two_projects();
+        board.act(&Action::Move(keys::Dir::Down), NOW);
+        board.act(&Action::ToggleGroup, NOW);
+        let before = (lines_of(&board), board.content().unwrap().selected, board.collapsed.clone());
+        assert_eq!(board.content().unwrap().stats.alerts, 0);
+        assert!(!board.act(&Action::NextAlert, NOW));
+        assert_eq!((lines_of(&board), board.content().unwrap().selected, board.collapsed.clone()), before);
+        // An empty radar has nowhere to go either.
+        assert!(!Board::default().act(&Action::NextAlert, NOW));
+        // The one line that needs the user is already selected: wrapping comes back to it, which is no change.
+        let mut board = Board::default();
+        board.sync(Some(feed(alerts_at(NOW).into_iter().filter(|e| e.session_id != "gamma").collect(), 3, Coverage::Live)), NOW);
+        assert!(board.act(&Action::NextAlert, NOW));
+        assert_eq!(board.selected_session(), Some("beta"));
+        assert!(!board.act(&Action::NextAlert, NOW));
+        assert_eq!(board.selected_session(), Some("beta"));
+    }
+
+    fn alert_board() -> VecDeque<Option<Mirror>> {
+        let mut mirrors: VecDeque<Option<Mirror>> = VecDeque::new();
+        mirrors.push_back(Some(feed(alerts_at(crate::collector::now_ms()), 3, Coverage::Live)));
+        mirrors
+    }
+
+    #[test]
+    fn bang_through_the_loop_moves_the_selection_and_draws_nothing_when_it_has_nowhere_to_go() {
+        let bang = || Some(press(KeyCode::Char('!')));
+        let mut seen = Vec::new();
+        let (draws, text) = run_with(vec![bang(), Some(ctrl_c())], alert_board(), &mut seen);
+        assert_eq!(draws, 2, "the first frame and the one of the key");
+        assert!(text.contains("esperando permiso · hace <1 min"), "the detail shows the session that waits\n{text}");
+        let (draws, text) = run_with(vec![bang(), bang(), Some(ctrl_c())], alert_board(), &mut seen);
+        assert_eq!(draws, 3);
+        assert!(text.contains("con error · hace <1 min"), "then the one that ended in an error\n{text}");
+        // Nothing needs the user: the key does nothing and nothing is redrawn.
+        let (_, base) = run_with(vec![Some(ctrl_c())], one_board(), &mut seen);
+        let (draws, text) = run_with(vec![bang(), bang(), Some(ctrl_c())], one_board(), &mut seen);
+        assert_eq!(draws, 1, "only the first frame");
+        assert_eq!(text, base);
+    }
+
+    #[test]
+    fn bang_and_question_mark_typed_in_the_input_or_in_command_mode_are_text_through_the_loop() {
+        let mut seen = Vec::new();
+        let mut script = vec![Some(press(KeyCode::Char('i')))];
+        script.extend(chars("!?").into_iter().map(Some));
+        script.push(Some(ctrl_c()));
+        let (draws, text) = run_with(script, alert_board(), &mut seen);
+        assert_eq!(draws, 4, "the first frame, the focus and one per character");
+        assert!(text.lines().last().unwrap().starts_with(" INPUT  ❯ !?"), "{text}");
+        assert!(!text.contains("Leyenda") && !text.contains("esperando permiso") && text.contains("trabajando"), "no legend, and the selection stayed on alpha\n{text}");
+        let mut script = vec![Some(press(KeyCode::Char('/')))];
+        script.extend(chars("?!").into_iter().map(Some));
+        script.push(Some(ctrl_c()));
+        let (_, text) = run_with(script, alert_board(), &mut seen);
+        assert!(text.lines().last().unwrap().starts_with(" CMD  /?!"), "{text}");
+        assert!(!text.contains("Leyenda") && !text.contains("esperando permiso"), "{text}");
+    }
+
+    // ---------- tui-constelacion S8: `?` opens the legend of the sky ----------
+
+    #[test]
+    fn question_mark_opens_the_legend_and_any_key_or_click_closes_it_and_does_nothing_else() {
+        use crossterm::event::MouseEventKind;
+        let open = || Some(press(KeyCode::Char('?')));
+        let mut seen = Vec::new();
+        let (_, base) = run_with(vec![Some(ctrl_c())], alert_board(), &mut seen);
+        let (draws, text) = run_with(vec![open(), Some(ctrl_c())], alert_board(), &mut seen);
+        assert_eq!(draws, 2);
+        assert!(text.contains("╭ Leyenda ─") && text.contains("╰ cualquier tecla cierra ─") && text.contains("una sesión que trabaja"), "{text}");
+        assert_eq!(words(text.lines().last().unwrap()), "LEYENDA", "the badge says what the keys do now, and the row offers no shortcut\n{text}");
+        // Any key closes it and that is all it does: the screen is the one before `?`. `q` did not quit, `j` did not
+        // move, `i` and `/` did not focus the input, `m` opened no picker, Space folded nothing, `1` opened no window,
+        // `!` selected nothing and `?` did not open it again.
+        let keys = [
+            KeyCode::Char('q'), KeyCode::Char('j'), KeyCode::Down, KeyCode::Char('i'), KeyCode::Char('m'), KeyCode::Char('/'), KeyCode::Char(' '),
+            KeyCode::Tab, KeyCode::Enter, KeyCode::Char('1'), KeyCode::Esc, KeyCode::Char('!'), KeyCode::Char('?'), KeyCode::Char('x'),
+        ];
+        for code in keys {
+            let (draws, text) = run_with(vec![open(), Some(press(code)), Some(ctrl_c())], alert_board(), &mut seen);
+            assert_eq!(draws, 3, "{code:?}: one frame to open, one to close");
+            assert_eq!(text, base, "{code:?}");
+        }
+        // The key after the one that closed it is an ordinary key again.
+        let (_, text) = run_with(vec![open(), Some(press(KeyCode::Char('x'))), Some(press(KeyCode::Char('!'))), Some(ctrl_c())], alert_board(), &mut seen);
+        assert!(text.contains("esperando permiso · hace <1 min") && !text.contains("Leyenda"), "{text}");
+        // A click anywhere closes it too and reaches nothing under it: no star picked, no project folded, no input focused.
+        let on = |needle: &str, nth: usize| {
+            let (y, row) = base.lines().enumerate().filter(|(_, r)| r.contains(needle)).nth(nth).unwrap_or_else(|| panic!("{needle}\n{base}"));
+            (row[..row.find(needle).unwrap()].chars().count() as u16, y as u16)
+        };
+        // The second star, a project name, the AETHER panel, the input row, the telemetry bar and the legend itself.
+        for at in [on("✻ claude", 1), on("  two", 0), (200, 20), (5, 29), (0, 0), (130, 15)] {
+            let (draws, text) = run_with(vec![open(), left_click(at), Some(ctrl_c())], alert_board(), &mut seen);
+            assert_eq!(draws, 3, "{at:?}");
+            assert_eq!(text, base, "{at:?}");
+        }
+        // The wheel and a mouse move are neither a key nor a click: the legend stays and nothing is redrawn.
+        let script = vec![open(), mouse_event(MouseEventKind::ScrollDown, (3, 5)), mouse_event(MouseEventKind::Moved, (200, 20)), Some(ctrl_c())];
+        let (draws, text) = run_with(script, alert_board(), &mut seen);
+        assert_eq!(draws, 2);
+        assert!(text.contains("╭ Leyenda ─") && text.contains("trabajando · hace <1 min"), "still open, the selection where it was\n{text}");
+    }
 }
 
 /// Runs the loop over `events` and returns the last frame drawn (the events must end with Ctrl+C, which draws nothing).
@@ -1298,11 +1487,12 @@ mod visual {
         let p = panels(120, 30);
         let buf = buffer(120, 30, &State::default(), &board_of(vec![]), &Picker::default());
         let row: String = (0..120).map(|x| buf[(x, p.input.y)].symbol()).collect();
-        assert_eq!(words(&row), "NORMAL / comando i escribir m proveedor j k mover Tab plegar q salir");
+        // tui-constelacion S8: the row names `!` and `?` too, between the fold key and the way out.
+        assert_eq!(words(&row), "NORMAL / comando i escribir m proveedor j k mover Tab plegar ! avisos ? leyenda q salir");
         let badge = cells(&buf, p.input, "NORMAL");
         assert!(badge.iter().all(|c| c.fg == theme::CANVAS && c.bg == theme::CYAN), "a solid badge");
         assert_bold(&badge, "badge");
-        for (key, word) in [("/", "comando"), ("i", "escribir"), ("m", "proveedor"), ("q", "salir")] {
+        for (key, word) in [("/", "comando"), ("i", "escribir"), ("m", "proveedor"), ("!", "avisos"), ("?", "leyenda"), ("q", "salir")] {
             let cap = format!(" {key}  {word}");
             let at = row[..row.find(&cap).unwrap_or_else(|| panic!("{cap:?} in {row:?}"))].chars().count() as u16;
             // The cap is three cells on the pill background, its key bright and bold.
@@ -1314,6 +1504,113 @@ mod visual {
             // The word after the key is quiet, on the bar itself.
             let first = &buf[(at + 4, p.input.y)];
             assert_eq!((first.fg, first.bg), (theme::MUTED, theme::SURFACE), "{word}");
+        }
+    }
+
+    #[test]
+    fn a_terminal_too_narrow_for_the_whole_shortcut_row_cuts_it_at_the_right() {
+        // S8: «In a terminal too narrow for all of it the legend is cut at the right, as today»: the keys keep their
+        // order, the row never wraps onto the panels and what does not fit is simply not drawn.
+        let whole = "NORMAL / comando i escribir m proveedor j k mover Tab plegar ! avisos ? leyenda q salir";
+        for (w, kept) in [(100, "NORMAL / comando i escribir m proveedor j k mover Tab plegar ! avisos ? leye"), (80, "NORMAL / comando i escribir m proveedor j k mover Tab plegar !"), (40, "NORMAL / comando i escribir m")] {
+            let p = panels(w, 30);
+            let buf = buffer(w, 30, &State::default(), &board_of(vec![]), &Picker::default());
+            let row: String = (0..w).map(|x| buf[(x, p.input.y)].symbol()).collect();
+            assert!(whole.starts_with(&words(&row)), "{w}: {row:?}");
+            assert!(words(&row).starts_with(kept), "{w}: {row:?}");
+            assert_eq!(p.input.height, 1, "{w}: the row stays one row");
+        }
+    }
+
+    // ---- tui-constelacion S8: the legend of the sky ----
+
+    fn legend_open() -> State {
+        let mut state = State::default();
+        assert_eq!(state.handle(KeyEvent::from(KeyCode::Char('?'))), Action::OpenLegend);
+        state
+    }
+
+    #[test]
+    fn the_legend_floats_centred_with_the_lavender_halo_over_panels_at_rest_and_the_badge_says_leyenda() {
+        let p = panels(140, 44);
+        let body = modal_body(&p);
+        let area = legend::area(body);
+        assert_eq!(area, Rect::new(body.x + (body.width - 62) / 2, body.y + (body.height - 9) / 2, 62, 9), "centred in the body, like the provider modal");
+        let board = board_of(fleet());
+        let buf = buffer(140, 44, &legend_open(), &board, &Picker::default());
+        // The window: rounded, the lavender halo, a bold title, and how to close it on its bottom border, quietly.
+        let (r, b) = (area.x + area.width - 1, area.y + area.height - 1);
+        for ((x, y), symbol) in [((area.x, area.y), "╭"), ((r, area.y), "╮"), ((area.x, b), "╰"), ((r, b), "╯")] {
+            assert_eq!((buf[(x, y)].symbol(), buf[(x, y)].fg), (symbol, theme::FOCUS), "corner at ({x},{y})");
+        }
+        let title = cells(&buf, Rect::new(area.x, area.y, area.width, 1), "Leyenda");
+        assert_fg(&title, theme::FOCUS, "title");
+        assert_bold(&title, "title");
+        assert_fg(&cells(&buf, Rect::new(area.x, b, area.width, 1), "cualquier tecla cierra"), theme::MUTED, "the hint");
+        assert!((area.y..=b).all(|y| (area.x..=r).all(|x| buf[(x, y)].bg == theme::SURFACE)), "the window sits on the lifted surface, over whatever was there");
+        // The samples wear the sky's own styles: bright in the brand colour, dim, amber, ruby.
+        let working = cells(&buf, area, "✻ claude");
+        assert_fg(&working, TERRACOTTA, "the working star");
+        assert_bold(&working, "the working star");
+        let resting = cells(&buf, area, "◈ deepseek 50 min");
+        assert_fg(&resting, theme::MUTED, "the resting star");
+        assert!(resting.iter().all(|c| !c.modifier.contains(Modifier::BOLD)), "the resting star is not bold");
+        assert_fg(&cells(&buf, area, "espera permiso · 3 min"), theme::AMBER, "the permission wait");
+        assert_fg(&cells(&buf, area, "error · 4 min"), theme::RUBY, "the error");
+        assert_fg(&cells(&buf, area, "∗"), theme::MUTED, "a satellite");
+        let name = cells(&buf, Rect::new(area.x, area.y + 7, area.width, 1), "proyecto");
+        assert_fg(&name, theme::NEUTRAL, "the folded project");
+        assert_bold(&name, "the folded project");
+        assert_fg(&cells(&buf, area, "· 2 sesiones"), theme::MUTED, "what it hides");
+        // The explanations are quiet text.
+        for what in ["una sesión que trabaja", "una en reposo, y hace cuánto", "necesita tu respuesta", "terminó con un error", "un subagente (rubí: falló)", "une las sesiones de un proyecto", "un proyecto plegado"] {
+            let cells = cells(&buf, area, what);
+            assert_fg(&cells, theme::MUTED, what);
+            assert!(cells.iter().all(|c| !c.modifier.contains(Modifier::BOLD)), "{what} is not bold");
+        }
+        // Every panel rests: no halo on a border nor on a title, the radar included (a corner the window does not cover).
+        for (title, (x, y)) in [
+            ("Radar", (p.radar.x, p.radar.y)),
+            ("Cuotas", (p.quota.x + p.quota.width - 1, p.quota.y)),
+            ("Detalle", (p.detail.x, p.detail.y + p.detail.height - 1)),
+            ("✦ AETHER", (p.aether.x + p.aether.width - 1, p.aether.y + p.aether.height - 1)),
+        ] {
+            assert_eq!(buf[(x, y)].fg, theme::BORDER, "{title} border");
+        }
+        // The radar is the panel the keys moved in a moment ago: its title is quiet too, not cyan.
+        assert_fg(&cells(&buf, Rect::new(p.radar.x, p.radar.y, p.radar.width, 1), "Radar"), theme::NEUTRAL, "Radar");
+        // The sky it explains stays readable beside it: the stars keep their colours.
+        assert_fg(&cells(&buf, p.radar, "❀ gentle-shell"), ROSE, "the rose star");
+        // The input row: the mode badge, solid lavender like the window's halo, and no shortcut that would not work.
+        let row: String = (0..140).map(|x| buf[(x, p.input.y)].symbol()).collect();
+        assert_eq!(words(&row), "LEYENDA");
+        let badge = cells(&buf, p.input, "LEYENDA");
+        assert!(badge.iter().all(|c| c.fg == theme::CANVAS && c.bg == theme::FOCUS), "a solid badge");
+        assert_bold(&badge, "badge");
+    }
+
+    #[test]
+    fn the_legend_stays_inside_the_body_of_every_terminal_the_panels_fit_and_is_not_drawn_in_a_smaller_one() {
+        for (w, h) in [(140, 44), (100, 32), (80, 24), (62, 11), (40, 12), (20, 6)] {
+            let p = panels(w, h);
+            let body = modal_body(&p);
+            let area = legend::area(body);
+            assert_eq!(area.intersection(body), area, "{w}×{h}: {area:?} in {body:?}");
+            let buf = buffer(w, h, &legend_open(), &board_of(fleet()), &Picker::default());
+            assert_eq!(buf[(area.x, area.y)].symbol(), "╭", "{w}×{h}");
+            // Cut, never wrapped: the first row is the working star's, and its explanation starts on that same row or nowhere.
+            let first: String = (area.x..area.x + area.width).map(|x| buf[(x, area.y + 1)].symbol()).collect();
+            assert!(first.contains("✻ claude") || area.width < 12, "{w}×{h}: {first:?}");
+            let second: String = (area.x..area.x + area.width).map(|x| buf[(x, area.y + 2)].symbol()).collect();
+            assert!(!second.contains("trabaja"), "{w}×{h}: {second:?}");
+            let hud: String = (0..w).map(|x| buf[(x, p.hud.y)].symbol()).collect();
+            assert!(hud.contains("AETHER"), "{w}×{h}: the telemetry bar is not covered");
+        }
+        // Too small for panels: the notice, and no window.
+        for (w, h) in [(19, 6), (20, 5), (3, 1), (0, 0)] {
+            let mut terminal = Terminal::new(TestBackend::new(w, h)).unwrap();
+            terminal.draw(|f| render(f, &legend_open(), None)).unwrap();
+            assert!(!screen(&terminal).contains('╭'), "{w}×{h}");
         }
     }
 
@@ -2959,4 +3256,42 @@ fn the_provider_and_model_pickers_behave_as_before_around_the_effort_picker() {
     let run = effort_run(&[], events);
     assert!(run.frame.contains("Proveedor") && run.frame.contains("Selección actual"), "Esc in the model step still goes back to the providers\n{}", run.frame);
     assert!(run.efforts.is_empty());
+}
+
+// ---- tui-constelacion S8: closing the legend does nothing else, with a chat behind it ----
+
+#[test]
+fn esc_on_the_legend_closes_it_and_never_cancels_the_running_turn() {
+    let open = frame_with_a_running_turn_and_the_fleet_after(&[KeyCode::Char('?')]);
+    assert!(open.contains("╭ Leyenda ─") && !open.contains("cancelando"), "the legend is open and the turn runs:\n{open}");
+    let closed = frame_with_a_running_turn_and_the_fleet_after(&[KeyCode::Char('?'), KeyCode::Esc]);
+    assert!(!closed.contains("Leyenda") && !closed.contains("cancelando"), "Esc closed the legend and that is all it did:\n{closed}");
+    // With the legend gone Esc does what it did: it cancels the turn.
+    let cancelled = frame_with_a_running_turn_and_the_fleet_after(&[KeyCode::Char('?'), KeyCode::Esc, KeyCode::Esc]);
+    assert!(cancelled.contains("cancelando"), "{cancelled}");
+}
+
+#[test]
+fn closing_the_legend_never_reopens_the_picker_a_saved_model_left_in_its_second_step() {
+    // `m`, AGY, its first model: saved, and the picker closes while it still remembers the model step it was in.
+    let chosen = || {
+        let mut events = vec![press(KeyCode::Char('m'))];
+        events.extend(down_to("agy"));
+        events.extend([press(KeyCode::Enter), press(KeyCode::Enter)]);
+        events
+    };
+    let (_d, _db, panel) = key_chat(&Arc::new(FakeStore::default()));
+    let mut events = chosen();
+    events.push(press(KeyCode::Char('?')));
+    let open = run_chat(panel, events);
+    assert!(open.contains("╭ Leyenda ─") && !open.contains("Enter guarda"), "the legend opens from navigation, alone\n{open}");
+    for close in [KeyCode::Char('q'), KeyCode::Esc] {
+        let (_d, _db, panel) = key_chat(&Arc::new(FakeStore::default()));
+        let mut events = chosen();
+        events.extend([press(KeyCode::Char('?')), press(close)]);
+        let closed = run_chat(panel, events);
+        assert!(!closed.contains("Leyenda") && !closed.contains("Enter guarda") && !closed.contains("Selección actual"), "{close:?}: no window is left on screen\n{closed}");
+        assert!(closed.lines().last().unwrap().starts_with(" NORMAL "), "{close:?}\n{closed}");
+        assert!(header_row(&closed).contains("✦ AETHER · agy"), "{close:?}: the model had been saved, so the picker was left in its model step\n{closed}");
+    }
 }

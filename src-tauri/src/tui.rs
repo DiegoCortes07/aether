@@ -25,6 +25,7 @@ mod hud;
 mod keys;
 mod last;
 mod layout;
+mod legend;
 mod mouse;
 mod provider;
 mod secret;
@@ -291,6 +292,9 @@ struct Board {
     collapsed: HashSet<String>,
     /// The id of every displayed tree line, in order.
     ids: Vec<String>,
+    /// Every row the radar listed at the last rebuild, the ones a folded project hides included: what `!` looks through
+    /// (tui-constelacion S8), since a line that needs the user may not be displayed.
+    rows: Vec<radar::RadarRow>,
     /// The windows of the detail panel (S2): which one is open and where the user is in it.
     nav: detail::Nav,
     /// The session `nav`'s cursor and scroll belong to: another one selected makes them start again.
@@ -346,12 +350,16 @@ impl Board {
         dirty && self.rebuild(now)
     }
 
-    /// A selection key: Move/Select/ToggleGroup act (the key machine emits them in navigation focus alone). Space or
-    /// Tab (ToggleGroup) folds the group of the selected line, and so does Enter on a project header; Enter on a
-    /// session changes nothing (the detail already follows the selection).
+    /// A selection key: Move/Select/ToggleGroup/NextAlert act (the key machine emits them in navigation focus alone).
+    /// Space or Tab (ToggleGroup) folds the group of the selected line, and so does Enter on a project header; Enter on
+    /// a session changes nothing (the detail already follows the selection). `!` (NextAlert) is true only when it had
+    /// somewhere to go.
     fn act(&mut self, action: &Action, now: u64) -> bool {
         if let Action::Pick { line, fold } = action {
             return self.pick(*line, *fold) && self.rebuild(now);
+        }
+        if *action == Action::NextAlert {
+            return self.next_alert() && self.rebuild(now);
         }
         let fold = match action {
             Action::ToggleGroup => true,
@@ -374,6 +382,29 @@ impl Board {
             return self.toggle_group();
         }
         moved
+    }
+
+    /// `!` (tui-constelacion S8): selects the next line that needs the user (`tree::needs_user`, what the avisos pill
+    /// counts), the first one after the selected line in the radar's order, wrapping to the first. The order is the
+    /// tree's with nothing folded, so a line inside a folded project is found too; its project is then unfolded, and
+    /// no other, so the line can be selected. False, and nothing changes, when no line needs the user or the only one
+    /// that does is already selected.
+    fn next_alert(&mut self) -> bool {
+        let all = tree::tree(&self.rows, &HashSet::new());
+        let needs_user = |line: &tree::TreeLine| matches!(line, tree::TreeLine::Session { row, .. } if tree::needs_user(row));
+        // A selected line is always in the unfolded tree: a session of a folded project cannot be selected.
+        let after = self.selection.selected().and_then(|id| all.iter().position(|line| line.id() == id)).map_or(0, |at| at + 1);
+        let Some(target) = (0..all.len()).map(|step| (after + step) % all.len()).find(|&at| needs_user(&all[at])) else { return false };
+        let id = all[target].id();
+        if self.selection.selected() == Some(id) {
+            return false;
+        }
+        let folded = all[..target].iter().rev().find(|line| line.is_header()).is_some_and(|header| self.collapsed.remove(header.id()));
+        if folded {
+            self.ids = tree::tree(&self.rows, &self.collapsed).iter().map(|line| line.id().to_owned()).collect();
+        }
+        self.selection.select_id(id, &self.ids);
+        true
     }
 
     /// Folds or unfolds the group of the selected line and leaves the selection on its header (a session of a group
@@ -470,6 +501,7 @@ impl Board {
         self.bucket = now / AGE_BUCKET_MS;
         let changed = !self.content.as_ref().is_some_and(|old| old.same_screen(&content));
         self.content = Some(content);
+        self.rows = radar.rows;
         changed
     }
 }
@@ -590,15 +622,14 @@ where
                 // A cancel from navigation focus changes no key state, but its note must be drawn now.
                 let action = if cancelled && action == Action::None { Action::Redraw } else { action };
                 // The machine emits Move/Select in navigation focus only (S14); the focus check is a second guard.
-                if state.focus == Focus::Navigation && state.modal.is_none() {
-                    board.act(&action, crate::collector::now_ms());
-                }
-                action
+                let moved = state.focus == Focus::Navigation && state.modal.is_none() && board.act(&action, crate::collector::now_ms());
+                // `!` with nowhere to go changes nothing, so nothing is redrawn (tui-constelacion S8).
+                if action == Action::NextAlert && !moved { Action::None } else { action }
             }
             Some(Event::Mouse(event)) => {
                 let size = terminal.size().map_err(io::Error::other)?;
                 let preview = state.preview();
-                let view = mouse::View { area: Rect::new(0, 0, size.width, size.height), content: board.content(), modal: state.modal.is_some(), chat: chatting(&state), picker: &picker, preview: preview.as_ref() };
+                let view = mouse::View { area: Rect::new(0, 0, size.width, size.height), content: board.content(), modal: state.modal.is_some(), legend: state.modal == Some(Modal::Legend), chat: chatting(&state), picker: &picker, preview: preview.as_ref() };
                 let now = crate::collector::now_ms();
                 match mouse::act(&view, event) {
                     // The same effect as `i`: only the focus moves, nothing is typed (S14).
@@ -625,6 +656,11 @@ where
                     Action::ModalClose => {
                         state.close_modal();
                         Action::ModalClose
+                    }
+                    // A click with the legend open closes it, as any key does, and nothing under it is reached.
+                    Action::CloseLegend => {
+                        state.close_modal();
+                        Action::CloseLegend
                     }
                     other => other,
                 }
@@ -879,8 +915,10 @@ fn render_board_chat(frame: &mut Frame, state: &State, hud: Option<&HudModel>, c
                     commands::render(frame, area, &preview);
                 }
             }
-            if state.modal.is_some() {
-                provider::render(frame, modal_body(&p), picker);
+            match state.modal {
+                Some(Modal::Legend) => legend::render(frame, modal_body(&p)),
+                Some(Modal::Provider | Modal::Effort) => provider::render(frame, modal_body(&p), picker),
+                None => {}
             }
         }
     }
@@ -895,7 +933,7 @@ fn chatting(state: &State) -> bool {
 
 /// The halo of a panel (S26): the cyan one is where the navigation keys go, the radar or, while a detail `window` is on
 /// screen, the detail panel (the radar then rests); AETHER wears the lavender one while it takes the text (input focus).
-/// Under the provider modal every panel rests: the modal has the halo.
+/// Under a modal, the provider picker or the legend of the sky, every panel rests: the modal has the halo.
 fn halo(title: &str, state: &State, window: bool) -> theme::Halo {
     match (title, state.focus) {
         _ if state.modal.is_some() => theme::Halo::Idle,
@@ -918,7 +956,7 @@ fn detail_size(area: Rect, chat: bool) -> (usize, usize) {
     }
 }
 
-/// The area between the HUD and the input row, where the provider modal is centred (drawn and hit-tested alike).
+/// The area between the HUD and the input row, where the provider modal and the legend are centred (drawn and hit-tested alike).
 fn modal_body(p: &layout::Panels) -> Rect {
     let top = p.hud.y + p.hud.height;
     Rect::new(p.hud.x, top, p.hud.width, p.input.y - top)
@@ -1026,7 +1064,9 @@ fn legend(items: &[(&'static str, &'static str)]) -> Line<'static> {
     Line::from(spans)
 }
 
-const NORMAL_KEYS: [(&str, &str); 6] = [("/", " comando  "), ("i", " escribir  "), ("m", " proveedor  "), ("j k", " mover  "), ("Tab", " plegar  "), ("q", " salir")];
+/// The legend of navigation. `!` and `?` (tui-constelacion S8) come last before the way out; a terminal too narrow for
+/// the whole row cuts it at the right.
+const NORMAL_KEYS: [(&str, &str); 8] = [("/", " comando  "), ("i", " escribir  "), ("m", " proveedor  "), ("j k", " mover  "), ("Tab", " plegar  "), ("!", " avisos  "), ("?", " leyenda  "), ("q", " salir")];
 /// The legend of the model step: Esc goes back to the providers there (T9).
 const MODAL_MODEL_KEYS: [(&str, &str); 3] = [("j k", " mover  "), ("Enter", " elegir  "), ("Esc", " volver")];
 const MODAL_KEYS: [(&str, &str); 3] = [("j k", " mover  "), ("Enter", " elegir  "), ("Esc", " cerrar")];
@@ -1038,8 +1078,11 @@ const SECRET_PROMPT: &str = "clave de DeepSeek (oculta) ❯ ";
 
 /// The mode badge of the input row (S26), like a modal editor's: what the keys do right now.
 fn mode(state: &State) -> Span<'static> {
-    if state.modal.is_some() {
-        return theme::badge("PROVEEDOR", theme::FOCUS);
+    match state.modal {
+        // The legend wears the halo of a floating window, like the picker.
+        Some(Modal::Legend) => return theme::badge("LEYENDA", theme::FOCUS),
+        Some(Modal::Provider | Modal::Effort) => return theme::badge("PROVEEDOR", theme::FOCUS),
+        None => {}
     }
     if state.secret.is_some() {
         return theme::badge("CLAVE", theme::AMBER);
@@ -1054,13 +1097,18 @@ fn mode(state: &State) -> Span<'static> {
 
 /// Input row: the mode badge, then the shortcut legend (navigation with nothing typed, or the provider modal) or the
 /// prompt. The prompt is `❯ ` while typing and the command prefix (`/`, or the `:` alias) in command mode. The terminal
-/// cursor is shown only while the input has focus, and the line scrolls so it stays visible.
+/// cursor is shown only while the input has focus, and the line scrolls so it stays visible. With the legend of the sky
+/// open the row is the badge alone: no shortcut works then (any key closes the legend, as its own border says), so none
+/// is offered.
 fn render_input(frame: &mut Frame, state: &State, area: Rect, models_step: bool) {
     frame.render_widget(Block::new().style(Style::new().fg(theme::TEXT).bg(theme::SURFACE)), area);
     let badge = mode(state);
     let badge_width = u16::try_from(badge.width() + 1).unwrap_or(u16::MAX).min(area.width);
     frame.render_widget(Paragraph::new(Line::from(badge)), Rect::new(area.x, area.y, badge_width, area.height));
     let area = Rect::new(area.x + badge_width, area.y, area.width - badge_width, area.height);
+    if state.modal == Some(Modal::Legend) {
+        return;
+    }
     if state.modal.is_some() {
         frame.render_widget(Paragraph::new(legend(if models_step { &MODAL_MODEL_KEYS } else { &MODAL_KEYS })), area);
         return;
