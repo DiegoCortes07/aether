@@ -71,9 +71,22 @@ processes Radar did not start.
 ### What stays out of every view
 
 `agent_tree` and the World AETHER reads come from `EventStore::snapshot()`, which skips hidden sessions, so a hidden
-agent disappears from them at once and is only visible through `hidden_agents`. Not filtered (known gap): `session_list` /
-`session_read`, which read each tool's own session store from disk, and the evidence tools (`agent_status`,
-`verification_status`), which read the digest rows; a delete does forget those rows, a plain hide does not.
+agent disappears from them at once and is only visible through `hidden_agents`. The other readers are filtered too,
+at the lowest layer that holds the rows:
+
+- `Memory::agent_digest_status`, `agent_digest_last_failure` and `verify_receipts` (behind `agent_status`,
+  `last_failure`, `verification_status` and the desktop receipts list) leave out rows of hidden or deleted sessions
+  whenever the read names no session id. Nothing is erased: the rows stay and come back with `unhide_agent`.
+  `verify_receipt_last_for_project` (the verify gate's fact about a project) is not filtered.
+- `session_list` (the Pi store and the native/OpenCode lists) never lists a hidden session id.
+
+Final behavior: **lists never include hidden agents; a read that names the exact session id is allowed and the answer
+is marked `hidden: true`** (`session_read` also adds a `hiddenNote` in Spanish saying the agent is hidden and
+`unhide_agent` shows it again). This is how "qué le pasó al agente que oculté" still works, while no overview shows it.
+
+An internal agent's terminal that `delete_agent` stopped stays listed as exited until the user closes it in the
+terminals tab (the `Terminals` seam has no `forget`).
+
 The terminal chat shares the observer mirror's hidden set with its `Memory`
 (`memory.attach_hidden(&store.hidden())`), so hiding from the terminal chat takes effect without waiting for the
 once-a-second re-read of the database flag.

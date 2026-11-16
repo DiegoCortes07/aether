@@ -13,6 +13,8 @@ const ROW_COLUMNS: &str = "id,source,session_id,actor_id,call_id,sequence,timest
 /// Failure evidence, and nothing else: an explicit nonzero exit, or a nonempty error excerpt.
 /// Never copied from a value. Wrapped in one outer pair of parentheses so that joining it with
 /// AND-ed narrowing clauses keeps its `OR` inside the group.
+/// Rows of a session the user hid or deleted: left out of every open read (see hidden.rs).
+pub(super) const NOT_HIDDEN: &str = "session_id NOT IN (SELECT session_id FROM hidden_agents)";
 const FAILURE_CONDITION: &str = "((exit_code IS NOT NULL AND exit_code <> 0) OR error_excerpt <> '')";
 pub const COMMAND_CHARS: usize = 120;
 pub const EXCERPT_CHARS: usize = 300;
@@ -192,6 +194,9 @@ impl Memory {
         if let Some(session_id) = filter.session_id {
             clauses.push("session_id = ?");
             binds.push(Value::Text(session_id.to_owned()));
+        } else {
+            // An open read never lists what the user hid or deleted; naming the exact session still reads it.
+            clauses.push(NOT_HIDDEN);
         }
         if let Some(actor_id) = filter.actor_id {
             clauses.push("actor_id = ?");

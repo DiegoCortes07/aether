@@ -338,6 +338,11 @@ const CLI_PROGRAMS: [CliProgram; 4] = [
     CliProgram { id: PROGRAM_AGY, label: "Antigravity CLI", executables: &["agy.exe", "agy.cmd"] },
 ];
 
+/// The executable names the host looks for to start a CLI program (empty for any other id), for the words of a refusal.
+pub fn cli_executables(program_id: &str) -> &'static [&'static str] {
+    CLI_PROGRAMS.iter().find(|c| c.id == program_id).map_or(&[], |c| c.executables)
+}
+
 fn cmd_exe(env: &dyn Fn(&str) -> Option<String>) -> PathBuf {
     let root = env("SystemRoot").filter(|s| !s.is_empty()).unwrap_or_else(|| "C:\\Windows".to_string());
     PathBuf::from(root).join("System32").join("cmd.exe")

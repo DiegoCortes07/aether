@@ -4234,3 +4234,89 @@ fn independent_verify_actual_tool_sources_and_reset() {
     *r.seq.replies.lock().unwrap()=[r#"{"say":"Hola."}"#.to_owned()].into_iter().collect();
     assert_eq!(r.aether.say("hola").unwrap().reply,"Hola.");
 }
+
+// ---- S5: what the user hid stays out of AETHER's own readers --------------------------------------------------
+// A list never names a hidden agent; naming its exact id still reads it, marked `hidden: true`.
+
+fn two_pi_sessions(r: &Rig) {
+    for id in ["s-open", "s-hid"] {
+        std::fs::write(r.folder.join(format!("{id}.jsonl")), format!("{}\n{}\n", serde_json::json!({"type":"session","id":id}), serde_json::json!({"type":"message","id":"entry","message":{"role":"user","content":format!("text of {id}")}}))).unwrap();
+    }
+}
+
+fn run_text(r: &Rig, tool: &str, args: serde_json::Value) -> serde_json::Value {
+    evidence(r, tool, args)
+}
+
+#[test]
+fn session_list_leaves_out_a_hidden_agent_and_keeps_the_others() {
+    let r = rig(&[r#"{"say":"ok"}"#], none());
+    two_pi_sessions(&r);
+    r.memory.hide_agent("s-hid", 5).unwrap();
+    let list: serde_json::Value = serde_json::from_str(&r.aether.session_tool(&Call { tool: "session_list".into(), args: serde_json::json!({"limit":50}) }).unwrap()).unwrap();
+    let ids: Vec<&str> = list["sessions"].as_array().unwrap().iter().filter_map(|s| s["id"].as_str()).collect();
+    assert!(ids.contains(&"s-open") && !ids.contains(&"s-hid"), "{ids:?}");
+}
+
+#[test]
+fn session_list_of_a_native_source_leaves_out_a_hidden_agent() {
+    let r = rig(&[r#"{"say":"ok"}"#], none());
+    retained_fixture(&r, "claude", false, "root text");
+    r.memory.hide_agent("native-root", 5).unwrap();
+    let list: serde_json::Value = serde_json::from_str(&r.aether.session_tool(&Call { tool: "session_list".into(), args: serde_json::json!({"source":"claude","limit":50}) }).unwrap()).unwrap();
+    assert!(list["sessions"].as_array().unwrap().is_empty(), "{list}");
+}
+
+#[test]
+fn session_read_by_exact_id_of_a_hidden_agent_is_marked_hidden_and_points_to_unhide_agent() {
+    let r = rig(&[r#"{"say":"ok"}"#], none());
+    two_pi_sessions(&r);
+    r.memory.hide_agent("s-hid", 5).unwrap();
+    let page: serde_json::Value = serde_json::from_str(&r.aether.session_tool(&Call { tool: "session_read".into(), args: serde_json::json!({"sessionId":"s-hid"}) }).unwrap()).unwrap();
+    assert_eq!(page["hidden"], true, "{page}");
+    assert!(page["content"].as_str().unwrap().contains("text of s-hid"));
+    let note = page["hiddenNote"].as_str().unwrap();
+    assert!(note.contains("oculto") && note.contains("unhide_agent"), "{note}");
+}
+
+#[test]
+fn session_read_of_a_visible_agent_carries_no_hidden_mark() {
+    let r = rig(&[r#"{"say":"ok"}"#], none());
+    two_pi_sessions(&r);
+    r.memory.hide_agent("s-hid", 5).unwrap();
+    let page: serde_json::Value = serde_json::from_str(&r.aether.session_tool(&Call { tool: "session_read".into(), args: serde_json::json!({"sessionId":"s-open"}) }).unwrap()).unwrap();
+    assert!(page.get("hidden").is_none() && page["content"].as_str().unwrap().contains("text of s-open"), "{page}");
+}
+
+#[test]
+fn agent_status_and_last_failure_skip_a_hidden_agent_unless_it_is_named_exactly() {
+    let r = rig(&[r#"{"say":"ok"}"#], none());
+    seed(&r.memory, evidence_row(Source::Claude, "s-open", None, 1, 20, "cargo test", Some(1), &["boom"]));
+    seed(&r.memory, evidence_row(Source::Claude, "s-hid", None, 1, 10, "cargo build", Some(1), &["secret failure"]));
+    r.memory.hide_agent("s-hid", 5).unwrap();
+    for tool in ["agent_status", "last_failure"] {
+        let all = run_text(&r, tool, serde_json::json!({}));
+        let rows = all["rows"].as_array().unwrap();
+        assert!(!rows.is_empty() && rows.iter().all(|row| row["sessionId"] == "s-open"), "{tool}: {all}");
+        assert!(all.get("hidden").is_none(), "{tool}: {all}");
+        let named = run_text(&r, tool, serde_json::json!({"sessionId":"s-hid"}));
+        assert_eq!(named["hidden"], true, "{tool}: {named}");
+        assert_eq!(named["rows"].as_array().unwrap().len(), 1, "{tool}: {named}");
+        let visible = run_text(&r, tool, serde_json::json!({"sessionId":"s-open"}));
+        assert!(visible.get("hidden").is_none(), "{tool}: {visible}");
+    }
+}
+
+#[test]
+fn verification_status_skips_a_hidden_agent_unless_it_is_named_exactly() {
+    let r = rig(&[r#"{"say":"ok"}"#], none());
+    seed_receipt(&r.memory, receipt("s-open", "C:/work/app", "passed", "ok"), 20);
+    seed_receipt(&r.memory, receipt("s-hid", "C:/work/app", "failed", "secret"), 10);
+    r.memory.hide_agent("s-hid", 5).unwrap();
+    let all = verification(&r, serde_json::json!({}));
+    let rows = all["rows"].as_array().unwrap();
+    assert!(rows.len() == 1 && rows[0]["sessionId"] == "s-open" && all.get("hidden").is_none(), "{all}");
+    let named = verification(&r, serde_json::json!({"sessionId":"s-hid"}));
+    assert_eq!(named["hidden"], true, "{named}");
+    assert_eq!(named["rows"].as_array().unwrap().len(), 1, "{named}");
+}

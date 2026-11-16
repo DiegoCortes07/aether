@@ -30,16 +30,17 @@ pub fn label(program: &str) -> &str {
     }
 }
 
-/// What the host looks for on this machine (mirrors `terminal::protocol`'s program table), for the words of a refusal.
-pub fn executables(program: &str) -> &'static str {
-    match program {
-        "claude" => "claude.exe",
-        "codex" => "codex.exe o codex.cmd",
-        OPENCODE => "opencode.exe u opencode.cmd",
-        "agy" => "agy.exe o agy.cmd",
-        GENTLE_SHELL => "gentle-shell.cmd (en %LOCALAPPDATA%\\gentle-shell\\bin)",
-        _ => "su ejecutable",
-    }
+/// What the host looks for on this machine (read from `terminal::protocol`'s program table), for the words of a refusal.
+pub fn executables(program: &str) -> String {
+    if program == GENTLE_SHELL { return "gentle-shell.cmd (en %LOCALAPPDATA%\\gentle-shell\\bin)".into(); }
+    let names = protocol::cli_executables(program);
+    if names.is_empty() { return "su ejecutable".into(); }
+    // Spanish "o" becomes "u" before a word that starts with o ("codex.exe o codex.cmd", "opencode.exe u opencode.cmd").
+    names.iter().enumerate().fold(String::new(), |mut out, (i, name)| {
+        if i > 0 { out.push_str(if name.starts_with('o') { " u " } else { " o " }); }
+        out.push_str(name);
+        out
+    })
 }
 
 /// `typed` as one of the catalog's models of `engine` (an alias becomes its full name; a word that only one listed name

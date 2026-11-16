@@ -188,3 +188,56 @@ fn a_session_deleted_by_another_process_is_not_written_by_one_still_tracking_it(
     assert!(Memory::open(&db).unwrap().session("s1").is_none(), "the stale in-memory set did not resurrect it");
     let _ = std::fs::remove_dir_all(dir);
 }
+
+fn failing_digest(m: &Memory, session: &str) {
+    m.conn.lock().unwrap().execute(
+        "INSERT INTO agent_digest (source,session_id,actor_id,sequence,timestamp_ms,summary,error_excerpt,files_modified,confidence) VALUES (1,?1,'a',2,2,'s','boom','[]',1)",
+        [session],
+    ).unwrap();
+}
+
+fn digest_sessions(rows: Vec<crate::persistence::agent_digest::AgentDigestRow>) -> Vec<String> {
+    rows.into_iter().map(|r| r.pointer.session_id).collect()
+}
+
+#[test]
+fn a_hidden_agent_has_no_digest_or_receipt_rows_in_the_open_lists_and_the_others_keep_theirs() {
+    use crate::persistence::agent_digest::DigestFilter;
+    use crate::persistence::verify_receipts::ReceiptFilter;
+    let m = Memory::open_in_memory().unwrap();
+    stored(&m, "gone");
+    stored(&m, "kept");
+    failing_digest(&m, "gone");
+    failing_digest(&m, "kept");
+    m.hide_agent("gone", 5).unwrap();
+    let open = || DigestFilter { source: None, session_id: None, actor_id: None };
+    let status = digest_sessions(m.agent_digest_status(open(), 50).unwrap());
+    assert!(!status.is_empty() && status.iter().all(|s| s == "kept"), "{status:?}");
+    let failures = digest_sessions(m.agent_digest_last_failure(open(), 50).unwrap());
+    assert!(!failures.is_empty() && failures.iter().all(|s| s == "kept"), "{failures:?}");
+    let receipts: Vec<String> = m.verify_receipts(ReceiptFilter { session_id: None, project: None }, 50).unwrap().into_iter().map(|r| r.session_id).collect();
+    assert_eq!(receipts, vec!["kept".to_owned()]);
+}
+
+#[test]
+fn naming_a_hidden_agent_exactly_still_reads_its_rows_and_nothing_is_erased() {
+    use crate::persistence::agent_digest::DigestFilter;
+    use crate::persistence::verify_receipts::ReceiptFilter;
+    let m = Memory::open_in_memory().unwrap();
+    stored(&m, "gone");
+    m.hide_agent("gone", 5).unwrap();
+    let named = DigestFilter { source: None, session_id: Some("gone"), actor_id: None };
+    assert_eq!(m.agent_digest_status(named, 50).unwrap().len(), 1);
+    assert_eq!(m.verify_receipts(ReceiptFilter { session_id: Some("gone"), project: None }, 50).unwrap().len(), 1);
+    assert_eq!((rows(&m, "agent_digest", "gone"), rows(&m, "verify_receipts", "gone")), (1, 1));
+    m.unhide_agent("gone").unwrap();
+    assert_eq!(m.agent_digest_status(DigestFilter { source: None, session_id: None, actor_id: None }, 50).unwrap().len(), 1);
+}
+
+#[test]
+fn the_project_level_receipt_used_by_the_verify_gate_ignores_the_hidden_flag() {
+    let m = Memory::open_in_memory().unwrap();
+    stored(&m, "gone");
+    m.hide_agent("gone", 5).unwrap();
+    assert!(m.verify_receipt_last_for_project("p").unwrap().is_some());
+}

@@ -124,3 +124,14 @@ fn an_unavailable_program_says_which_executable_was_missing_and_what_is_availabl
     let err = reg.issue(&raw("term_spawn", "C:\\work\\alpha", "shell"), &w, &[], NOW).unwrap_err();
     assert!(err.message.contains("solo puede iniciar agentes"), "{}", err.message);
 }
+
+#[test]
+fn the_executables_named_in_a_refusal_are_the_ones_the_host_looks_for() {
+    for (program, words) in [("claude", "claude.exe"), ("codex", "codex.exe o codex.cmd"), ("opencode", "opencode.exe u opencode.cmd"), ("agy", "agy.exe o agy.cmd")] {
+        assert_eq!(launch::executables(program), words);
+        assert!(!crate::terminal::protocol::cli_executables(program).is_empty() && crate::terminal::protocol::cli_executables(program).iter().all(|n| words.contains(n)), "{program}");
+    }
+    assert!(launch::executables("gentle-shell").starts_with("gentle-shell.cmd"));
+    assert_eq!(launch::executables("nope"), "su ejecutable");
+    assert!(crate::terminal::protocol::cli_executables("nope").is_empty());
+}
