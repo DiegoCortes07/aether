@@ -27,6 +27,7 @@ Test runner: `cd src-tauri && cargo test --lib <filter>` (test-first: RED, then 
 - [ ] **T3** (S1, S2) — `start_agent`/`dispatch_mission`/`recommend_agent` accept model/profile, recommend a model, name every refusal cause. Inline, test-first. Commit: pending.
 - [ ] **T4** (S4) — Chat tools: create session, agent states, answer an agent; prompt + docs. Inline, test-first. Commit: pending.
 - [x] **T5** (S5) — Hide/delete agents: data layer + TUI/UI filters (worker); chat tools for them are wired inline in T4. Commit: pending.
+- [ ] **T7** (S3) — Per-launch Gentle Shell extension (`-e`) that binds the FULL saved profile to that session only, so subagents follow it. AETHER writes a one-shot handoff keyed by session id and ships the extension embedded. Worker. Commit: pending.
 - [ ] **T6** (all) — Docs, full test run, closing report. Commit: pending.
 
 ## Log
@@ -35,3 +36,4 @@ Test runner: `cd src-tauri && cargo test --lib <filter>` (test-first: RED, then 
 - L2 (finding): the TUI chat cannot start agents at all (`tui/assistant.rs` `PathTerminals::spawn_refusal` -> "Esta terminal no aloja agentes: inícialos desde Radar de escritorio"). Probable cause of the failed dispatch (S1); new task T3b below.
 - L3 (T5 report, open gaps): `ui/app.js` must re-fetch/drop the session after `hide_agent`; no delete button or "show hidden" list in the desktop UI; the TUI chat should call `memory.attach_hidden(&events.hidden())`; chat tools for hide/unhide/delete/list-hidden are wired in T4 after T3 (same file `aether.rs`). Delete of an internal agent = `term_kill` + `term_forget` + `Memory::delete_agent`.
 - L4: `aether::workspace` and `aether::tests::first_request_*` failures (17) are environmental: the sandbox redirects TEMP into AppData, which the workspace-root test forbids; no `src/aether` change in T1-T5.
+- L5 (user, verbatim): "vale, eso es lo que quiero, poder utilizar mis profiles con los subagentes, sino, no tiene sentido, habrá alguna manera de integrar una extension dentro de gentle shell para hacer esto?" — S3 is reinterpreted: the profile must govern the subagents too, not only the orchestrator. Exploration: no `/gentle:profiles use`; the viable route is appending the documented `gentle-pi.session-profile/v1` record from a per-launch extension (`-e`). T7.
