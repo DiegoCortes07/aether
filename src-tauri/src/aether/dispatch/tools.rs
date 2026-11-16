@@ -9,11 +9,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use super::{diff, router, watch, worktree};
+use super::{diff, models, router, watch, worktree};
 use crate::aether::protocol::Call;
 use crate::aether::{record_turn, workspace, Aether, AetherEvent, Op, ToolOutcome};
-use crate::assistant::actions::RawProposal;
+use crate::assistant::actions::{launch, RawProposal};
 use crate::assistant::clean;
+use crate::terminal::protocol::LaunchOptions;
 
 /// Missions still being watched at once; more is refused until one settles.
 pub const MAX_ACTIVE: usize = 3;
@@ -21,6 +22,9 @@ pub const MAX_ACTIVE: usize = 3;
 const MAX_KEPT: usize = 16;
 /// Paths named in one diff summary.
 const SUMMARY_FILES: usize = 8;
+/// The words when the terminal host cannot be reached, and what to do.
+const NO_HOST: &str = "no hay conexión con las terminales de Radar: el host de terminales no está activo; abre Radar (o reinicíalo) e inténtalo de nuevo";
+const NO_PROGRAMS: &str = "no se pudo consultar los programas disponibles del host de terminales; reinicia Radar e inténtalo de nuevo";
 
 /// Everything the user is asked to approve, decided before anything exists.
 #[derive(Debug, Clone)]
@@ -31,17 +35,25 @@ pub(crate) struct MissionRequest {
     pub label: String,
     pub reason: String,
     pub task: String,
+    /// The model, effort and profile the user chose for the agent; empty when none was chosen.
+    pub launch: LaunchOptions,
 }
 
 impl MissionRequest {
     /// What the confirmation says it will do.
     pub fn summary(&self) -> String {
         format!(
-            "crear un worktree aislado en {} (rama {}, desde el commit {} de {}; los cambios sin commitear de tu árbol no entran) y lanzar {} allí ({}) con la tarea «{}»",
+            "crear un worktree aislado en {} (rama {}, desde el commit {} de {}; los cambios sin commitear de tu árbol no entran) y lanzar {}{} allí ({}) con la tarea «{}»",
             clean(&self.plan.path.to_string_lossy(), 200), self.plan.branch, short(&self.plan.commit_base),
-            clean(&self.plan.repo.to_string_lossy(), 200), clean(&self.label, 40), clean(&self.reason, 160), clean(&self.task, 800),
+            clean(&self.plan.repo.to_string_lossy(), 200), clean(&self.label, 40), launch::describe(&self.launch), clean(&self.reason, 160), clean(&self.task, 800),
         )
     }
+}
+
+/// A worktree refusal with what to do about it.
+fn plan_refusal(why: &str) -> String {
+    if why.contains("ningún commit") { return format!("{why}: haz un commit inicial (git commit) y vuelve a pedirlo"); }
+    format!("{why}; revisa la carpeta del repositorio o usa otro nombre corto (slug) e inténtalo de nuevo")
 }
 
 #[derive(Debug, Clone)]
@@ -75,19 +87,35 @@ fn diff_sentence(plan: &worktree::Plan) -> String {
 }
 
 impl Aether {
-    /// `recommend_agent`: which agent fits a task, among the ones the host can start. Read-only.
+    /// `recommend_agent`: which agent fits a task, among the ones the host can start, and which model (or Gentle Shell
+    /// profile) suits it. Read-only. A `program` the user named is kept; the model is only ever a suggestion.
     pub(in crate::aether) fn recommend_agent(&self, call: &Call) -> ToolOutcome {
         const TOOL: &str = "recommend_agent";
         let task = crate::assistant::actions::clean_message(&call.text("task"));
-        if task.is_empty() { return self.refuse(TOOL, "falta el encargo a evaluar"); }
-        let Some(term) = self.assistant.terminals() else { return self.refuse(TOOL, "no hay conexión con las terminales de Radar") };
-        let Ok(programs) = term.programs() else { return self.refuse(TOOL, "no se pudo consultar los programas disponibles") };
-        let Some(r) = router::recommend(&task, &programs) else { return self.refuse(TOOL, "no hay ningún agente disponible para iniciarse") };
-        self.emit(AetherEvent::Tool { tool: TOOL.into(), ok: true, summary: clean(&r.reason, 160) });
+        if task.is_empty() { return self.refuse(TOOL, "falta el encargo a evaluar: dime qué quiere hacer el usuario"); }
+        let Some(term) = self.assistant.terminals() else { return self.refuse(TOOL, NO_HOST) };
+        let Ok(programs) = term.programs() else { return self.refuse(TOOL, NO_PROGRAMS) };
+        let named = call.text("program");
+        let r = if named.trim().is_empty() {
+            match router::recommend(&task, &programs) { Some(r) => r, None => return self.refuse(TOOL, &launch::refuse_program("", &programs)) }
+        } else {
+            match router::choose(&named, &task, &programs) { Ok(r) => r, Err(why) => return self.refuse(TOOL, &why) }
+        };
+        let profiles = self.profiles();
+        let advice = models::advise(&r.program, models::role(&task, r.kind), &profiles);
+        let engine = launch::engine_for(&r.program);
+        let efforts: Vec<&str> = match (engine, &advice.model) { (Some(e), Some(m)) => crate::assistant::models::efforts_for(e, m), _ => Vec::new() };
+        let summary = format!("{} · {}", clean(&r.reason, 100), clean(&advice.reason, 100));
+        self.emit(AetherEvent::Tool { tool: TOOL.into(), ok: true, summary: clean(&summary, 200) });
         ToolOutcome::Result(serde_json::json!({
             "state": "recommendation", "program": r.program, "label": r.label, "kind": format!("{:?}", r.kind).to_lowercase(),
             "reason": r.reason, "fallback": r.fallback,
-            "note": "sugerencia por palabras del encargo; el usuario puede elegir otro programa",
+            "model": advice.model, "profile": advice.profile, "modelReason": advice.reason, "efforts": efforts,
+            "validModels": engine.map(crate::assistant::models::names).unwrap_or_default(),
+            "profiles": if r.program == "gentle-shell" { profiles.iter().map(|p| serde_json::json!({
+                "name": p.name, "orchestrator": p.orchestrator_model, "thinking": p.orchestrator_thinking, "worker": p.worker_model, "active": p.active,
+            })).collect::<Vec<_>>() } else { Vec::new() },
+            "note": "sugerencia por palabras del encargo; el usuario elige: si pide otro programa, modelo, esfuerzo o perfil, se usa el suyo (start_agent y dispatch_mission aceptan model, effort y profile)",
         }).to_string())
     }
 
@@ -96,27 +124,35 @@ impl Aether {
         const TOOL: &str = "dispatch_mission";
         let (task, danger) = match self.first_task(TOOL, &call.text("task")) {
             Ok(Some((task, danger, _))) => (task, danger),
-            Ok(None) => return self.refuse(TOOL, "una misión necesita una tarea para el agente"),
+            Ok(None) => return self.refuse(TOOL, "una misión necesita una tarea para el agente: dime qué debe hacer"),
             Err(refused) => return refused,
         };
         let repo = std::path::PathBuf::from(call.text("repo"));
-        if let Err(why) = self.inside_roots(&repo) { return self.refuse(TOOL, &why); }
-        let Some(term) = self.assistant.terminals() else { return self.refuse(TOOL, "no hay conexión con las terminales de Radar") };
-        if let Some(why) = term.spawn_refusal() { return self.refuse(TOOL, why); }
-        let Ok(programs) = term.programs() else { return self.refuse(TOOL, "no se pudo consultar los programas disponibles") };
-        let pick = match router::choose(&call.text("program"), &task, &programs) { Ok(p) => p, Err(why) => return self.refuse(TOOL, &why) };
+        if let Err(why) = self.inside_roots(&repo) { return self.refuse(TOOL, &format!("{why}; elige un repositorio dentro de una raíz o añade la carpeta con add_root")); }
+        let Some(term) = self.assistant.terminals() else { return self.refuse(TOOL, NO_HOST) };
+        if let Some(why) = term.spawn_refusal() { return self.refuse(TOOL, &format!("{why}: abre Radar de escritorio o reinícialo e inténtalo de nuevo")); }
+        let Ok(programs) = term.programs() else { return self.refuse(TOOL, NO_PROGRAMS) };
+        let (model, effort, profile) = (call.text("model"), call.text("effort"), call.text("profile"));
+        // A model with no program says which program serves it ("opus" is Claude Code, "astra" is Codex).
+        let named = match (call.text("program"), model.trim()) {
+            (p, m) if p.trim().is_empty() && !m.is_empty() => match launch::program_for_model(m) { Ok((program, _)) => program.to_owned(), Err(why) => return self.refuse(TOOL, &why) },
+            (p, _) => p,
+        };
+        let pick = match router::choose(&named, &task, &programs) { Ok(p) => p, Err(why) => return self.refuse(TOOL, &why) };
+        let launch = match launch::validate(&pick.program, &model, &effort, &profile) { Ok(l) => l, Err(why) => return self.refuse(TOOL, &why) };
+        if let Err(why) = self.check_profile(launch.profile.as_deref()) { return self.refuse(TOOL, &why); }
         let slug = match call.text("slug") { s if s.trim().is_empty() => worktree::slugify(&task), s => s.trim().to_owned() };
         // Active = still being watched AND its terminal is still listed and alive: a mission whose task was held
         // back, or whose watch ended early, must not hold a slot forever.
         let live = term.list().ok();
         let active = self.missions.lock().unwrap().iter().filter(|m| m.settled.is_none())
             .filter(|m| live.as_ref().map_or(true, |list| list.iter().any(|s| s.id == m.hosted && s.alive))).count();
-        if active >= MAX_ACTIVE { return self.refuse(TOOL, &format!("ya hay {MAX_ACTIVE} misiones en marcha; espera a que alguna termine")); }
+        if active >= MAX_ACTIVE { return self.refuse(TOOL, &format!("ya hay {MAX_ACTIVE} misiones en marcha; espera a que alguna termine o detenla con stop_agent")); }
         let id = new_shortid();
-        let plan = match worktree::plan(&*self.runner, &repo, &slug, &id) { Ok(p) => p, Err(why) => return self.refuse(TOOL, &why) };
+        let plan = match worktree::plan(&*self.runner, &repo, &slug, &id) { Ok(p) => p, Err(why) => return self.refuse(TOOL, &plan_refusal(&why)) };
         // The agent may only be started where `term_spawn` allows it: strictly inside a working root.
-        if !within_roots(&plan.path, &self.roots()) { return self.refuse(TOOL, "la carpeta de la misión quedaría fuera de tus raíces de trabajo"); }
-        let request = MissionRequest { id, plan, program: pick.program, label: pick.label, reason: pick.reason, task };
+        if !within_roots(&plan.path, &self.roots()) { return self.refuse(TOOL, "la carpeta de la misión quedaría fuera de tus raíces de trabajo; usa un repositorio dentro de una raíz"); }
+        let request = MissionRequest { id, plan, program: pick.program, label: pick.label, reason: pick.reason, task, launch };
         self.ask_op(Op::Dispatch(Box::new(request)), danger)
     }
 
@@ -126,6 +162,7 @@ impl Aether {
         let raw = RawProposal {
             title: "Iniciar un agente en una misión".into(), target_session: m.plan.path.to_string_lossy().into_owned(),
             action: "term_spawn".into(), payload: m.program.clone(), explanation: format!("Misión {} aprobada por el usuario", m.id),
+            launch: m.launch.clone(),
         };
         // Always through the gate's own question, answered by the yes the user already gave to the whole mission:
         // the spawn is validated, audited as approved and run exactly like any other `term_spawn`.
@@ -139,10 +176,10 @@ impl Aether {
             Ok(hosted) => hosted,
             Err(why) => {
                 let undo = match worktree::remove(&*self.runner, &m.plan) { Ok(()) => "deshice el worktree".to_owned(), Err(e) => format!("el worktree se conservó: {e}") };
-                return Err(format!("no pude lanzar el agente ({}); {undo}", clean(&why, 160)));
+                return Err(format!("no pude lanzar el agente ({}); {undo}", clean(&why, 400)));
             }
         };
-        self.emit(AetherEvent::Tool { tool: "term_spawn".into(), ok: true, summary: clean(&format!("{} · {}", m.label, m.plan.path.to_string_lossy()), 160) });
+        self.emit(AetherEvent::Tool { tool: "term_spawn".into(), ok: true, summary: clean(&format!("{}{} · {}", m.label, launch::describe(&m.launch), m.plan.path.to_string_lossy()), 160) });
         {
             let mut missions = self.missions.lock().unwrap();
             missions.push(Mission { request: m.clone(), hosted: hosted.clone(), started_ms: now_ms(), settled: None });
@@ -157,8 +194,8 @@ impl Aether {
         self.spawn_mission_watch(m.clone(), hosted.clone(), delivered.clone());
         self.deliver_then(hosted, m.task.clone(), false, Some(Box::new(move || delivered.store(true, Ordering::SeqCst))));
         Ok(format!(
-            "Creé el worktree {} (rama {}) y lancé {} allí. Le paso la tarea en cuanto esté listo y te aviso con el diff cuando termine; tu árbol y tus terminales no se tocan.",
-            m.plan.path.to_string_lossy(), m.plan.branch, m.label,
+            "Creé el worktree {} (rama {}) y lancé {}{} allí. Le paso la tarea en cuanto esté listo y te aviso con el diff cuando termine; tu árbol y tus terminales no se tocan.",
+            m.plan.path.to_string_lossy(), m.plan.branch, m.label, launch::describe(&m.launch),
         ))
     }
 

@@ -1,5 +1,6 @@
 use super::*;
 use crate::terminal::console::{AgentRun, PROGRAM_SHELL};
+use crate::terminal::protocol::LaunchOptions;
 
 const NOW: u64 = 5_000_000;
 
@@ -9,6 +10,7 @@ struct Fake {
     programs: Mutex<Vec<ProgramInfo>>,
     log: Mutex<Vec<String>>,
     fail_kill: std::sync::atomic::AtomicBool,
+    spawn_error: Mutex<Option<TermError>>,
 }
 
 impl Terminals for Fake {
@@ -27,6 +29,11 @@ impl Terminals for Fake {
     fn spawn(&self, program: &str, cwd: &str, title: &str) -> Result<String, TermError> {
         self.log.lock().unwrap().push(format!("spawn {program} {cwd} {title}"));
         Ok("new-1".into())
+    }
+    fn spawn_launch(&self, program: &str, cwd: &str, title: &str, options: &LaunchOptions) -> Result<String, TermError> {
+        if let Some(e) = self.spawn_error.lock().unwrap().clone() { return Err(e); }
+        self.log.lock().unwrap().push(format!("spawn_launch {program} {cwd} {title} {:?}/{:?}/{:?}", options.model, options.effort, options.profile));
+        Ok("new-2".into())
     }
 }
 
@@ -70,7 +77,7 @@ fn world() -> Fake {
 }
 
 fn raw(action: &str, target: &str, payload: &str) -> RawProposal {
-    RawProposal { title: "Título".into(), target_session: target.into(), action: action.into(), payload: payload.into(), explanation: "Porque sí".into() }
+    RawProposal { title: "Título".into(), target_session: target.into(), action: action.into(), payload: payload.into(), explanation: "Porque sí".into(), launch: LaunchOptions::default() }
 }
 
 fn memory() -> Memory { Memory::open_in_memory().unwrap() }
@@ -542,3 +549,5 @@ fn nothing_is_typed_alone_into_an_agent_that_is_waiting_at_its_own_permission_pr
     assert!(matches!(reg.issue_with(&raw("term_write", "t-gs1", "continúa"), &w, &[], &ctx, NOW + 1).unwrap(), Issued::Auto(_)));
     assert!(matches!(reg.issue_with(&raw("term_kill", "t-con1", ""), &w, &[], &ctx, NOW + 2).unwrap(), Issued::Auto(_)));
 }
+
+mod launch_tests;

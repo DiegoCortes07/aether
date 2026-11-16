@@ -119,10 +119,10 @@ pub fn recommend(task: &str, programs: &[ProgramInfo]) -> Option<Recommendation>
 pub fn choose(explicit: &str, task: &str, programs: &[ProgramInfo]) -> Result<Recommendation, String> {
     let explicit = explicit.trim();
     if explicit.is_empty() {
-        return recommend(task, programs).ok_or_else(|| "no hay ningún agente disponible para iniciarse".to_owned());
+        return recommend(task, programs).ok_or_else(|| crate::assistant::actions::launch::refuse_program("", programs));
     }
     let program = programs.iter().find(|p| p.id == explicit && spawnable(p))
-        .ok_or_else(|| "ese programa no está disponible para iniciarse desde una acción".to_owned())?;
+        .ok_or_else(|| crate::assistant::actions::launch::refuse_program(explicit, programs))?;
     Ok(Recommendation {
         program: program.id.clone(), label: program.label.clone(), kind: classify(task),
         reason: format!("{}: lo elegiste tú", program.label), fallback: false, chosen: true,

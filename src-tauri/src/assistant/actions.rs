@@ -12,7 +12,7 @@
 //! go through the host's guarded write so they only reach the agent that owns that terminal.
 use super::{clean, is_network_path, norm, redact, AssistantError};
 use crate::persistence::{AuditEntry, AutonomySettings, Memory};
-use crate::terminal::protocol::{ExpectedOwner, ProgramInfo, SessionInfo, TermError, PROGRAM_TEST_SHELL};
+use crate::terminal::protocol::{ExpectedOwner, LaunchOptions, ProgramInfo, SessionInfo, TermError, PROGRAM_TEST_SHELL};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -26,6 +26,8 @@ const MAX_TARGETS: usize = 12;
 pub const MAX_TARGETS_PUBLIC: usize = MAX_TARGETS;
 const MAX_PROJECTS: usize = 8;
 const AUDIT_PAYLOAD_CHARS: usize = 2_000;
+
+pub mod launch;
 
 pub const ACTION_WRITE: &str = "term_write";
 pub const ACTION_KILL: &str = "term_kill";
@@ -61,6 +63,8 @@ pub struct RawProposal {
     pub action: String,
     #[serde(default)] pub payload: String,
     #[serde(default)] pub explanation: String,
+    /// The model, effort and profile a `term_spawn` is asked to start with (checked in `launch`).
+    #[serde(default)] pub launch: LaunchOptions,
 }
 
 #[derive(Deserialize)]
@@ -81,6 +85,9 @@ pub struct Proposal {
     pub action: String,
     pub payload: String,
     pub explanation: String,
+    /// What a `term_spawn` starts with, validated and spelled as the catalog does; absent when nothing was chosen.
+    #[serde(default, skip_serializing_if = "LaunchOptions::is_empty")]
+    pub launch: LaunchOptions,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -212,7 +219,7 @@ struct Stored {
 enum Plan {
     Write { hosted_id: String, owner: ExpectedOwner, text: String },
     Kill { hosted_id: String, owner: Option<ExpectedOwner> },
-    Spawn { program: String, cwd: String },
+    Spawn { program: String, cwd: String, launch: LaunchOptions },
 }
 
 #[derive(Default)]
@@ -304,7 +311,7 @@ impl Registry {
                 let target = targets(&list).into_iter().take(MAX_TARGETS).find(|t| t.reference == raw.target_session)
                     .ok_or_else(|| invalid("La terminal elegida no existe, ya no está activa o no la aloja Radar"))?;
                 if raw.action == ACTION_KILL {
-                    (Proposal { title, target_session: target.reference.clone(), action: raw.action.clone(), payload: String::new(), explanation },
+                    (Proposal { title, target_session: target.reference.clone(), action: raw.action.clone(), payload: String::new(), explanation, launch: LaunchOptions::default() },
                         Plan::Kill { hosted_id: target.hosted_id.clone(), owner: target.owner.clone() }, label(&target))
                 } else {
                     let owner = target.owner.clone().ok_or_else(|| invalid("Esa terminal no tiene un agente identificado al que escribirle"))?;
@@ -318,7 +325,7 @@ impl Registry {
                         super::policy::Danger::Max(reasons) => danger = reasons,
                         super::policy::Danger::None => {}
                     }
-                    (Proposal { title, target_session: target.reference.clone(), action: raw.action.clone(), payload: text.clone(), explanation },
+                    (Proposal { title, target_session: target.reference.clone(), action: raw.action.clone(), payload: text.clone(), explanation, launch: LaunchOptions::default() },
                         Plan::Write { hosted_id: target.hosted_id.clone(), owner, text }, label(&target))
                 }
             }
@@ -326,7 +333,8 @@ impl Registry {
                 if let Some(why) = term.spawn_refusal() { return Err(invalid(why)); }
                 let programs = term.programs().map_err(|_| invalid("No se pudo consultar los programas disponibles"))?;
                 let program = programs.iter().find(|p| p.id == raw.payload.trim() && spawnable(p))
-                    .ok_or_else(|| invalid("Ese programa no está disponible para iniciarse desde una acción"))?;
+                    .ok_or_else(|| invalid(&launch::refuse_program(raw.payload.trim(), &programs)))?;
+                let chosen = launch::validate(&program.id, raw.launch.model.as_deref().unwrap_or(""), raw.launch.effort.as_deref().unwrap_or(""), raw.launch.profile.as_deref().unwrap_or("")).map_err(|why| invalid(&why))?;
                 let list = term.list().map_err(|_| invalid("No se pudo consultar las terminales de Radar"))?;
                 let wanted = norm(&raw.target_session);
                 let cwd = eligible_projects(&list, known_projects).into_iter().find(|p| norm(p) == wanted)
@@ -334,8 +342,8 @@ impl Registry {
                     .ok_or_else(|| invalid("Solo se puede iniciar un agente en una carpeta de tus raíces de trabajo o donde ya corre o corrió una terminal de Radar"))?;
                 if is_network_path(&cwd) || !std::path::Path::new(&cwd).is_dir() { return Err(invalid("La carpeta del proyecto no está disponible en este equipo")); }
                 // The label carries the whole path: it is what decides where code will run.
-                (Proposal { title, target_session: cwd.clone(), action: raw.action.clone(), payload: program.id.clone(), explanation },
-                    Plan::Spawn { program: program.id.clone(), cwd: cwd.clone() }, format!("{} · {}", clean(&program.label, 40), clean(&cwd, 200)))
+                (Proposal { title, target_session: cwd.clone(), action: raw.action.clone(), payload: program.id.clone(), explanation, launch: chosen.clone() },
+                    Plan::Spawn { program: program.id.clone(), cwd: cwd.clone(), launch: chosen.clone() }, format!("{}{} · {}", clean(&program.label, 40), launch::describe(&chosen), clean(&cwd, 200)))
             }
             _ => return Err(invalid("Esa acción no está permitida")),
         };
@@ -467,7 +475,8 @@ impl Registry {
 
 fn entry(p: &Proposal, target: &str, now: u64, approved: bool, status: &str) -> AuditEntry {
     let payload = match p.action.as_str() {
-        ACTION_SPAWN => format!("{} @ {}", p.payload, p.target_session),
+        ACTION_SPAWN if p.launch.is_empty() => format!("{} @ {}", p.payload, p.target_session),
+        ACTION_SPAWN => format!("{} @ {}{}", p.payload, p.target_session, launch::describe(&p.launch)),
         _ => p.payload.clone(),
     };
     AuditEntry {
@@ -502,11 +511,11 @@ fn run(plan: &Plan, term: &dyn Terminals) -> Result<Done, String> {
             term.kill(hosted_id).map_err(|_| "No se pudo detener la terminal".to_owned())?;
             Ok(said("Terminal detenida."))
         }
-        Plan::Spawn { program, cwd } => {
+        Plan::Spawn { program, cwd, launch } => {
             let programs = term.programs().map_err(|_| "No se pudo consultar los programas disponibles".to_owned())?;
             if !programs.iter().any(|p| p.id == *program && spawnable(p)) { return Err("El programa ya no está disponible".into()); }
             if !std::path::Path::new(cwd).is_dir() { return Err("La carpeta del proyecto ya no está disponible".into()); }
-            let id = term.spawn(program, cwd, "Asistente").map_err(|_| "No se pudo iniciar el agente".to_owned())?;
+            let id = launch::start(term, program, cwd, "Asistente", launch)?;
             Ok(Done { message: "Agente iniciado.".into(), spawned: Some(id) })
         }
     }

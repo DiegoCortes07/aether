@@ -1,0 +1,177 @@
+//! The model, effort and profile an agent may be started with (odd/tasks/aether-agent-control.md, T3; S1-S3), checked
+//! BEFORE anyone is asked: a choice the program cannot take is refused in plain Spanish naming what is valid, so the
+//! user never approves something that fails afterwards. Also the words for every way a start can fail.
+//!
+//! Claude Code, Codex and Antigravity (agy) have a catalog (`assistant::models`); OpenCode and Gentle Shell take any
+//! name that is safe on a command line (`protocol::validate_model`). The host validates again when it builds argv.
+use super::{spawnable, Terminals};
+use crate::assistant::{clean, models};
+use crate::terminal::gentle_profiles;
+use crate::terminal::protocol::{self, LaunchOptions, ProgramInfo, TermError, PROGRAM_TEST_SHELL};
+
+const GENTLE_SHELL: &str = "gentle-shell";
+const OPENCODE: &str = "opencode";
+/// Programs the catalog serves, by engine name.
+const ENGINES: [(&str, &str); 3] = [("claude", "claude"), ("codex", "openai"), ("agy", "agy")];
+
+/// The catalog engine of a program, when it has one (OpenCode and Gentle Shell do not).
+pub fn engine_for(program: &str) -> Option<&'static str> {
+    ENGINES.iter().find(|(p, _)| *p == program).map(|(_, e)| *e)
+}
+
+pub fn label(program: &str) -> &str {
+    match program {
+        "claude" => "Claude Code",
+        "codex" => "Codex",
+        OPENCODE => "OpenCode",
+        "agy" => "Antigravity CLI",
+        GENTLE_SHELL => "Gentle Shell",
+        other => other,
+    }
+}
+
+/// What the host looks for on this machine (mirrors `terminal::protocol`'s program table), for the words of a refusal.
+pub fn executables(program: &str) -> &'static str {
+    match program {
+        "claude" => "claude.exe",
+        "codex" => "codex.exe o codex.cmd",
+        OPENCODE => "opencode.exe u opencode.cmd",
+        "agy" => "agy.exe o agy.cmd",
+        GENTLE_SHELL => "gentle-shell.cmd (en %LOCALAPPDATA%\\gentle-shell\\bin)",
+        _ => "su ejecutable",
+    }
+}
+
+/// `typed` as one of the catalog's models of `engine` (an alias becomes its full name; a word that only one listed name
+/// contains, such as "astra", is that model). Several candidates are listed, never guessed.
+fn resolve_model(engine: &str, typed: &str, program: &str) -> Result<&'static str, String> {
+    if let Some(found) = models::find(engine, typed) { return Ok(models::canonical(engine, found)); }
+    let word = typed.to_ascii_lowercase();
+    let candidates: Vec<&'static str> = if word.len() >= 3 { models::names(engine).into_iter().filter(|n| n.contains(&word)).collect() } else { Vec::new() };
+    match candidates.as_slice() {
+        [one] => Ok(one),
+        [] => Err(format!("El modelo «{}» no existe para {}. Modelos válidos: {}.", clean(typed, 60), label(program), models::listing(engine))),
+        many => Err(format!("«{}» es ambiguo en {}: {}. Elige uno de esos nombres exactos.", clean(typed, 60), label(program), many.join(", "))),
+    }
+}
+
+/// The program that serves `typed` when the user named a model but no program, and the model's full name.
+pub fn program_for_model(typed: &str) -> Result<(&'static str, &'static str), String> {
+    let typed = typed.trim();
+    for (program, engine) in ENGINES {
+        if let Some(found) = models::find(engine, typed) { return Ok((program, models::canonical(engine, found))); }
+    }
+    let word = typed.to_ascii_lowercase();
+    let mut hits: Vec<(&'static str, &'static str)> = Vec::new();
+    if word.len() >= 3 {
+        for (program, engine) in ENGINES {
+            hits.extend(models::names(engine).into_iter().filter(|n| n.contains(&word)).map(|n| (program, n)));
+        }
+    }
+    match hits.as_slice() {
+        [one] => Ok(*one),
+        [] => Err(format!("No conozco el modelo «{}». Claude Code: {}. Codex: {}. Antigravity: {}.", clean(typed, 60), models::listing("claude"), models::listing("openai"), models::listing("agy"))),
+        many => Err(format!("«{}» es ambiguo: {}. Elige uno de esos nombres exactos.", clean(typed, 60), many.iter().map(|(_, n)| *n).collect::<Vec<_>>().join(", "))),
+    }
+}
+
+/// The options for starting `program` with the given model, effort and profile (empty text is "not chosen").
+pub fn validate(program: &str, model: &str, effort: &str, profile: &str) -> Result<LaunchOptions, String> {
+    let (model, effort, profile) = (model.trim(), effort.trim(), profile.trim());
+    if model.is_empty() && effort.is_empty() && profile.is_empty() { return Ok(LaunchOptions::default()); }
+    let name = label(program);
+    let engine = engine_for(program);
+    if engine.is_none() && program != OPENCODE && program != GENTLE_SHELL {
+        return Err(format!("{name} no permite elegir modelo, esfuerzo ni perfil desde AETHER. Inícialo sin esas opciones o elige otro agente."));
+    }
+    let profile = if profile.is_empty() { None } else {
+        if program != GENTLE_SHELL {
+            return Err(format!("Los perfiles solo existen en Gentle Shell: con {name} elige un modelo, o inicia Gentle Shell con ese perfil."));
+        }
+        gentle_profiles::validate_name(profile).map_err(|_| format!("El nombre de perfil «{}» no es válido: solo letras, dígitos, punto, guion y guion bajo.", clean(profile, 60)))?;
+        Some(profile.to_owned())
+    };
+    let model = if model.is_empty() { None } else {
+        match engine {
+            Some(engine) => {
+                let full = resolve_model(engine, model, program)?;
+                // Codex's "default" is no `-m` at all.
+                (!(engine == "openai" && full == "default")).then(|| full.to_owned())
+            }
+            None => Some(protocol::validate_model(model)
+                .map_err(|_| format!("«{}» no es un nombre de modelo válido: usa letras, dígitos y . _ : / @ + - (sin empezar por - ni .).", clean(model, 60)))?.to_owned()),
+        }
+    };
+    let effort = if effort.is_empty() { None } else { Some(check_effort(program, engine, model.as_deref(), &effort.to_ascii_lowercase())?) };
+    Ok(LaunchOptions { model, effort, profile })
+}
+
+fn check_effort(program: &str, engine: Option<&str>, model: Option<&str>, effort: &str) -> Result<String, String> {
+    if program == "agy" {
+        return Err("En Antigravity el esfuerzo va dentro del id del modelo (por ejemplo gemini-4-hydrogen-high): elige el modelo con el esfuerzo en su nombre y no pases esfuerzo aparte.".into());
+    }
+    if program == OPENCODE {
+        return Err("OpenCode no permite elegir el esfuerzo desde AETHER: elige solo el modelo.".into());
+    }
+    let bad = |valid: String| format!("{} no admite el esfuerzo «{}». Esfuerzos válidos: {valid}.", model.map_or_else(|| label(program).to_owned(), str::to_owned), clean(effort, 30));
+    let Some(engine) = engine else {
+        return protocol::validate_effort(effort).map(str::to_owned)
+            .map_err(|_| bad("none, minimal, low, medium, high, xhigh, max, ultra".into()));
+    };
+    // Codex without a model is its own default; Claude without one may be any of its models.
+    let known = model.or(if engine == "openai" { Some("default") } else { None });
+    match known {
+        Some(m) => models::find_effort(engine, m, effort).map(str::to_owned).ok_or_else(|| bad(models::efforts_for(engine, m).join(", "))),
+        None => models::models_for(engine).iter().find_map(|m| models::find_effort(engine, m.name, effort)).map(str::to_owned)
+            .ok_or_else(|| bad(models::models_for(engine).iter().flat_map(|m| models::efforts_for(engine, m.name)).fold(Vec::new(), |mut all, e| { if !all.contains(&e) { all.push(e); } all }).join(", "))),
+    }
+}
+
+/// ` con el modelo X, esfuerzo Y y perfil Z`, or nothing when no choice was made.
+pub fn describe(launch: &LaunchOptions) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    if let Some(m) = &launch.model { parts.push(format!("modelo {}", clean(m, 80))); }
+    if let Some(e) = &launch.effort { parts.push(format!("esfuerzo {}", clean(e, 20))); }
+    if let Some(p) = &launch.profile { parts.push(format!("perfil {}", clean(p, 60))); }
+    if parts.is_empty() { String::new() } else { format!(" con {}", parts.join(", ")) }
+}
+
+/// Why `program` cannot be started now, and what to do: it is not an agent, or it is one whose executable was not found.
+pub fn refuse_program(program: &str, programs: &[ProgramInfo]) -> String {
+    let startable: Vec<String> = programs.iter().filter(|p| spawnable(p)).map(|p| format!("{} ({})", clean(&p.label, 40), clean(&p.id, 30))).collect();
+    let known = programs.iter().find(|p| p.id == program);
+    let alternatives = if startable.is_empty() {
+        "Ahora no hay ningún agente disponible en este equipo: instala Claude Code, Codex, OpenCode, Antigravity o Gentle Shell.".to_owned()
+    } else {
+        format!("Disponibles ahora: {}.", startable.join(", "))
+    };
+    let is_agent = |p: &ProgramInfo| p.id != crate::terminal::console::PROGRAM_SHELL && p.id != PROGRAM_TEST_SHELL;
+    match known {
+        _ if program.is_empty() => format!("No hay ningún agente disponible para iniciarse. {alternatives}"),
+        Some(p) if !p.available && is_agent(p) => format!(
+            "{} no está disponible: no encontré {} en el PATH de este equipo. Instálalo o elige otro agente. {alternatives}", clean(&p.label, 40), executables(&p.id)),
+        _ => format!("«{}» no está disponible: AETHER solo puede iniciar agentes, no consolas ni programas desconocidos. {alternatives}", clean(program, 40)),
+    }
+}
+
+/// The words for a start the host refused or could not do (never the host's raw text alone).
+pub fn spawn_error(program: &str, err: &TermError) -> String {
+    let name = label(program);
+    match err.code.as_str() {
+        "host_outdated" => "El host de terminales es de una versión anterior y no admite elegir modelo ni perfil. Ciérralo (cierra y vuelve a abrir Radar) para que AETHER inicie uno nuevo, o inicia el agente sin elegir modelo.".into(),
+        "launch_unsupported" => format!("{name} no permite elegir ese modelo, esfuerzo o perfil desde AETHER. Inícialo sin esa opción o elige otro agente."),
+        "bad_launch" => "El modelo, el esfuerzo o el perfil elegido no es válido. Usa un nombre de la lista del agente (letras, dígitos y . _ : / @ + -).".into(),
+        "unknown_profile" => format!("Ese perfil de Gentle Shell no existe o no tiene modelo orquestador. {} Elige uno de esos nombres.", clean(&gentle_profiles::profile_listing(&|k| std::env::var(k).ok()), 400)),
+        "program_missing" => format!("{name} no está instalado: busqué {} en el PATH de este equipo y no lo encontré. Instálalo o elige otro agente.", executables(program)),
+        "unavailable" | "no_host" | "disconnected" | "timeout" => "No se pudo iniciar o alcanzar el host de terminales (el proceso que aloja las terminales). Reinicia Radar e inténtalo de nuevo.".into(),
+        "limit" => "Hay demasiadas terminales en ejecución. Detén alguna con stop_agent (o ciérrala) e inténtalo de nuevo.".into(),
+        "bad_cwd" => "La carpeta no es válida para el host: debe ser una carpeta local existente (letra de unidad, no de red).".into(),
+        code => format!("No se pudo iniciar el agente ({code}: {}). Inténtalo de nuevo o elige otro agente.", clean(&err.message, 120)),
+    }
+}
+
+/// Starts `program` through the host: plain `spawn` when nothing was chosen, `spawn_launch` otherwise.
+pub fn start(term: &dyn Terminals, program: &str, cwd: &str, title: &str, launch: &LaunchOptions) -> Result<String, String> {
+    let started = if launch.is_empty() { term.spawn(program, cwd, title) } else { term.spawn_launch(program, cwd, title, launch) };
+    started.map_err(|e| spawn_error(program, &e))
+}
