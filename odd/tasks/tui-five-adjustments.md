@@ -50,11 +50,15 @@ Branch: `fix/tui-five-adjustments`. Delivery: one work-unit commit per item, sin
   tests RED then GREEN. `cargo test --lib tui::` 770 pass; `tui::e2e` and `tui::observer` are timing-sensitive
   under the parallel run and pass alone.
 - L5 S4 evidence: with a crossterm event logger in Windows Terminal, rollover typing, Shift, ñ, dead-key accents
-  (á é í ó ú ü), AltGr and a 60 ms/event slow consumer lost no character; the base build typed a 63-char burst and a
-  110-char rollover sentence complete. No loss was reproduced at the event layer. What was broken and reproducible: a
+  (á é í ó ú ü), AltGr and a 60 ms/event slow consumer lost no character; the base build typed a 63-char burst complete
+  (of a 110-char rollover sentence only the visible tail was checked). Conhost was not tested. No loss was reproduced at the event layer. What was broken and reproducible: a
   frame per key, and a multi-line paste (WT delivers it as keystrokes with Enter) sending its first line.
 - L6 S6 real-UI runs (debug build, WT 120×34): everyday and chat layouts draw identical quota lines; the planet stays
   large after a real one-line exchange with AETHER («ok»); `/clear` empties the view with its note; a drag over
   «✦ AETHER │ 3» copied those 12 characters and highlighted them; a right click pasted a two-line clipboard as one line;
   WT Ctrl+V pasted one line; a two-line WT paste (after WT's own warning) stayed in the input as «linea uno linea dos».
-  The run's harness restored the user's clipboard text afterwards.
+  The harness saved the clipboard only after the paste probes had overwritten it: the user's original clipboard
+  content was lost (what was «restored» was the probe text). A first scenario-A run, before the harness checked the
+  foreground window, lost focus to activity on the machine; its keystrokes may have reached another window.
+- L7 review of S5: a drag that starts with a press that changes the screen (from navigation over AETHER) copied cells of
+  the new layout. Fixed: such a press anchors nothing; tests drag over a seeded message in both focuses.

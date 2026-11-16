@@ -835,6 +835,12 @@ where
                     }
                     other => other,
                 };
+                // A press that changed what is on screen (it focused the input and brought the chat layout, opened a
+                // window, closed a modal, folded a group...) anchors nothing: the cells under the release would not be
+                // the ones it was pressed on. Selecting a radar line moves no text, so it keeps the anchor.
+                if !matches!(action, Action::None | Action::Pick { fold: false, .. }) {
+                    selection = None;
+                }
                 if unselected && action == Action::None { Action::Redraw } else { action }
             }
             Some(Event::Paste(text)) => state.paste(&text),

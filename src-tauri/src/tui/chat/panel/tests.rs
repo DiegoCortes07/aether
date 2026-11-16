@@ -1358,3 +1358,60 @@ fn context_drawn(w: u16, h: u16, panel: &Panel) -> Terminal<TestBackend> {
     }).unwrap();
     terminal
 }
+
+// ---------- tui-five-adjustments S5: a drag copies the text it was dragged over ----------
+
+fn drag_run(before: Vec<Event>, drag: Option<((u16, u16), (u16, u16))>, panel: Panel) -> Terminal<TestBackend> {
+    use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+    let mut script: VecDeque<Event> = before.into();
+    if let Some(((x1, y1), (x2, y2))) = drag {
+        let at = |kind, column, row| Event::Mouse(MouseEvent { kind, column, row, modifiers: KeyModifiers::NONE });
+        script.extend([at(MouseEventKind::Down(MouseButton::Left), x1, y1), at(MouseEventKind::Up(MouseButton::Left), x2, y2)]);
+    }
+    script.push_back(ctrl_c());
+    let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
+    crate::tui::run_loop_chat(&mut terminal, crate::tui::one_at_a_time(|| Ok(script.pop_front())), || None, |_| None, Some(panel), || {}, || {}).unwrap();
+    terminal
+}
+
+/// Where `needle` starts and ends on the last frame (columns of its first and last character, its row).
+fn find(terminal: &Terminal<TestBackend>, needle: &str) -> ((u16, u16), (u16, u16)) {
+    let buf = terminal.backend().buffer();
+    for y in 0..buf.area.height {
+        let row: Vec<&str> = (0..buf.area.width).map(|x| buf[(x, y)].symbol()).collect();
+        let text: String = row.concat();
+        if let Some(byte) = text.find(needle) {
+            let x = text[..byte].chars().count() as u16;
+            return ((x, y), (x + needle.chars().count() as u16 - 1, y));
+        }
+    }
+    panic!("{needle} not on screen");
+}
+
+fn reversed(terminal: &Terminal<TestBackend>) -> usize {
+    terminal.backend().buffer().content().iter().filter(|c| c.modifier.contains(ratatui::style::Modifier::REVERSED)).count()
+}
+
+#[test]
+fn a_drag_over_a_message_in_input_focus_copies_exactly_that_message() {
+    let words = "respuesta para copiar";
+    let seeded = || fixture(vec![turn("aether", words)], false).2;
+    let (from, to) = find(&drag_run(vec![press(KeyCode::Char('i'))], None, seeded()), words);
+    crate::tui::clipboard::set("antes").unwrap();
+    let terminal = drag_run(vec![press(KeyCode::Char('i'))], Some((from, to)), seeded());
+    assert_eq!(crate::tui::clipboard::get().unwrap().as_deref(), Some(words));
+    assert_eq!(reversed(&terminal), words.chars().count());
+}
+
+#[test]
+fn a_press_that_opens_the_chat_layout_starts_no_selection() {
+    // From navigation focus a press on AETHER focuses the input and the chat layout moves every panel: the cells under
+    // the release are not the ones the press was on, so nothing is copied or highlighted.
+    let words = "respuesta para copiar";
+    let seeded = || fixture(vec![turn("aether", words)], false).2;
+    let (from, to) = find(&drag_run(vec![], None, seeded()), words);
+    crate::tui::clipboard::set("antes").unwrap();
+    let terminal = drag_run(vec![], Some((from, to)), seeded());
+    assert_eq!(crate::tui::clipboard::get().unwrap().as_deref(), Some("antes"));
+    assert_eq!(reversed(&terminal), 0);
+}

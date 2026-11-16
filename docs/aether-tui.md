@@ -2287,7 +2287,11 @@ screen, so the loop selects itself (`tui/selection.rs`) on top of `mouse::act`, 
 - A left press anchors a selection at its cell (the click still acts as before) and a drag moves its free end. Windows
   Terminal sends no drag events with the mouse captured, only the press and the release, so the release sets the free
   end too. The cells between both ends in reading order (the rest of the first row, the rows between, the start of the
-  last one) are selected; a release on the cell of the press is a click and selects nothing.
+  last one) are selected; a release on the cell of the press is a click and selects nothing. A press whose click changed
+  what is on screen (it focused the input and brought the chat layout, opened a window, closed a modal, folded a group)
+  anchors nothing, since the cells under the release would not be the ones it was pressed on; selecting a radar line
+  moves no text and keeps the anchor. So from navigation focus a first click on AETHER opens the chat, and a drag then
+  selects in it.
 - When the release ends a selection it is painted reversed on the frame and its text is read from that same frame (each
   row's blank end dropped, rows joined by a line break, a wide character once) and put on the system clipboard
   (`tui/clipboard.rs`: Win32 `CF_UNICODETEXT`, declared by hand). The chat says `Copiado al portapapeles: N caracteres.`
