@@ -160,6 +160,13 @@ impl Log {
         self.pushed
     }
 
+    /// Empties what is on screen (`/clear`). Only the view: the stored turns are not this log's, and `pushed` keeps
+    /// counting so «nuevos» stays right.
+    pub(super) fn clear(&mut self) {
+        self.entries.clear();
+        self.draft = false;
+    }
+
     /// Appends `entry` with its text sanitized, dropping the oldest beyond `MAX_ENTRIES`.
     pub(super) fn push(&mut self, entry: Entry) {
         self.push_bounded(entry, last::MAX_CHARS);

@@ -33,12 +33,13 @@ pub(crate) struct Command {
 /// The word of the one command that never travels as an `Action::Command` (`keys::State::command`).
 pub(crate) const KEY: &str = "key";
 
-pub(crate) const COMMANDS: [Command; 5] = [
+pub(crate) const COMMANDS: [Command; 6] = [
     Command { name: "provider", usage: "/provider <deepseek|auto|agy|claude|openai>", about: "abre el selector de proveedor", takes_args: true },
     Command { name: KEY, usage: "/key deepseek", about: "guarda la clave de DeepSeek", takes_args: true },
     Command { name: "login", usage: "/login openai", about: "inicia sesión con OpenAI (Codex)", takes_args: true },
     Command { name: "model", usage: "/model <nombre>", about: "elige la mente de AETHER: proveedor y modelo", takes_args: true },
     Command { name: "effort", usage: "/effort <nivel>", about: "elige el esfuerzo de pensamiento del modelo", takes_args: true },
+    Command { name: "clear", usage: "/clear", about: "limpia la conversación en pantalla", takes_args: false },
 ];
 
 /// The command named `word` (case-insensitive).

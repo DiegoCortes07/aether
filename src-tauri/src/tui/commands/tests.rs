@@ -13,7 +13,7 @@ fn the_table_is_well_formed() {
         assert!(!seen.contains(&c.name), "duplicate {}", c.name);
         seen.push(c.name);
     }
-    assert_eq!(seen, ["provider", "key", "login", "model", "effort"], "the commands that exist today");
+    assert_eq!(seen, ["provider", "key", "login", "model", "effort", "clear"], "the commands that exist today");
 }
 
 #[test]
@@ -70,7 +70,7 @@ fn drawn(w: u16, h: u16, area: Rect, preview: &Preview) -> Vec<String> {
 
 #[test]
 fn the_list_draws_every_command_with_the_cursor_on_the_chosen_one_and_the_usage_draws_one_row() {
-    let rows = drawn(60, 9, Rect::new(0, 1, 60, 7), &Preview::for_line("", 1).unwrap());
+    let rows = drawn(60, 10, Rect::new(0, 1, 60, 8), &Preview::for_line("", 1).unwrap());
     assert!(rows[1].contains("Comandos"), "{rows:?}");
     for (i, c) in COMMANDS.iter().enumerate() {
         assert!(rows[2 + i].contains(&format!("/{}", c.name)) && rows[2 + i].contains(c.about), "{}", rows[2 + i]);

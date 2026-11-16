@@ -1624,12 +1624,13 @@ walks the table through the loop and fails when a listed command is answered by 
 | `login` | `/login openai` | inicia sesión con OpenAI (Codex): only says how, Radar never logs in |
 | `model` | `/model <nombre>` | elige la mente de AETHER: proveedor y modelo (alone: opens the two-step picker; with a name: sets the active provider's model) |
 | `effort` | `/effort <nivel>` | elige el esfuerzo de pensamiento del modelo (alone: opens the effort modal; with a level: sets it; `default`: forgets it) |
+| `clear` | `/clear` | limpia la conversación en pantalla (tui-five-adjustments S3): empties the visible log of this session and puts the view back at the bottom; the stored turns stay and the engine still gives them to the model as context; nothing is sent. Refused while a turn runs or a confirmation waits (`termina o pulsa Esc antes de /clear`), with an argument (`Uso: /clear (sin argumentos)`) and without a chat (`Sin chat no hay conversación que limpiar.`) |
 
 - **When.** The line is a command (plain input whose first character is `/`, or command mode opened with `/` or `:`), the
   input has the focus and neither the provider modal nor the secret entry is open. A bare `/` lists every command; otherwise
   the commands whose name starts with the first word (case-insensitive). No match, no popup: the line is a normal message or an
   unknown command, as before. Once the first word is a complete command followed by a space or argument, the popup is one row
-  with its usage (`/provider <deepseek|auto|agy|claude|openai>`); after `/model ` the row also lists the models the active provider accepts (`/model <nombre>  deepseek-flash · deepseek-v4-pro`, T3). No command lacks arguments any more, so a typed word that is not a command shows nothing.
+  with its usage (`/provider <deepseek|auto|agy|claude|openai>`); after `/model ` the row also lists the models the active provider accepts (`/model <nombre>  deepseek-flash · deepseek-v4-pro`, T3). `/clear` takes no arguments: Tab or Enter on `/cl` completes it to `/clear` with no space, and Enter runs it.
 - **Keys (keys rule 8).** Up/Down choose a suggestion and clamp at both ends (the provider picker's convention); Tab puts the
   chosen command in the input (its name plus a space when it takes arguments; a typed slash is kept, none is added in command
   mode); Esc hides the popup for this line without clearing it (the loop then does not cancel a running turn with that Esc; the

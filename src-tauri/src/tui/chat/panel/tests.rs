@@ -838,6 +838,60 @@ fn login_and_model_commands_are_answered_with_fixed_notes_and_start_nothing() {
     assert!(fake.said.lock().unwrap().is_empty(), "no command is ever sent to the model");
 }
 
+// ---------- /clear (tui-five-adjustments S3) ----------
+
+fn panel_text(panel: &Panel) -> String {
+    let (rows, _) = screen(120, 40, panel);
+    rows.iter().map(|r| text_of(r)).collect::<Vec<_>>().join("\n")
+}
+
+#[test]
+fn clear_empties_the_visible_conversation_of_the_active_session_and_sends_nothing() {
+    let (fake, _, mut panel) = fixture(vec![turn("user", "hola AETHER"), turn("aether", "Hola, Diego.")], false);
+    assert!(panel_text(&panel).contains("hola AETHER"));
+    panel.run_command("clear");
+    assert_eq!(panel.log().entries().count(), 0, "nothing of the conversation stays on screen");
+    assert!(panel.note().unwrap().contains("limpiada"), "{:?}", panel.note());
+    let text = panel_text(&panel);
+    assert!(!text.contains("hola AETHER") && !text.contains("Hola, Diego."), "{text}");
+    assert!(text.contains("sesión nueva"), "the cleared chat looks like a new session:\n{text}");
+    assert!(fake.said.lock().unwrap().is_empty(), "nothing is sent to the model");
+    // The chat goes on: what is said after the clear is drawn.
+    assert_eq!(panel.submit("otra cosa"), Submit::Sent);
+    assert!(panel_text(&panel).contains("otra cosa"));
+    fake.release.send(Ok(())).unwrap();
+    wait_idle(&mut panel);
+}
+
+#[test]
+fn clear_brings_a_scrolled_view_back_to_the_bottom_with_nothing_unseen() {
+    let mut panel = long_chat();
+    drop(panel_text(&panel)); // the draw measures the view the scroll is clamped to
+    panel.scroll_by(5);
+    assert!(panel.scroll_offset() > 0);
+    panel.run_command("clear");
+    assert_eq!((panel.scroll_offset(), panel.unseen(), panel.max_scroll()), (0, 0, 0));
+}
+
+#[test]
+fn clear_waits_for_a_running_turn_refuses_arguments_and_a_panel_without_a_chat_keeps_its_reason() {
+    let (fake, _, mut panel) = fixture(vec![turn("user", "hola")], false);
+    assert_eq!(panel.submit("x"), Submit::Sent);
+    let before = panel.log().entries().count();
+    panel.run_command("clear");
+    assert_eq!(panel.log().entries().count(), before, "a running turn is not hidden under a cleared view");
+    assert!(panel.note().unwrap().contains("Esc"), "{:?}", panel.note());
+    fake.release.send(Ok(())).unwrap();
+    wait_idle(&mut panel);
+    panel.run_command("clear todo");
+    assert_eq!(panel.log().entries().count(), before, "an argument clears nothing");
+    assert!(panel.note().unwrap().contains("/clear") && !panel.note().unwrap().contains("todo"), "usage, never an echo: {:?}", panel.note());
+    let mut bare = Panel::no_session();
+    bare.run_command("clear");
+    assert_eq!(bare.log().entries().count(), 1, "the reason of a panel without a chat stays");
+    assert!(bare.note().unwrap().contains("Sin chat"), "{:?}", bare.note());
+}
+
 // ---------- /model (T3, S10, S11) over the real engine and a temporary database ----------
 
 fn real_panel() -> (Dir, std::path::PathBuf, Panel) {

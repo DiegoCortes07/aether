@@ -769,7 +769,7 @@ fn tab_completes_the_one_that_is_chosen_not_the_first() {
         s.handle(key(K::Down));
     }
     s.handle(key(K::Tab));
-    assert_eq!(s.input, "/effort ", "T4: the last command of the table");
+    assert_eq!(s.input, "/clear", "T4: the last command of the table (it takes no argument, so no space follows)");
 }
 
 #[test]
@@ -979,8 +979,9 @@ fn the_flow_never_sticks_after_a_completion() {
     assert_eq!((s.input.as_str(), chosen(&s)), ("", None));
     type_str(&mut s, "/");
     assert_eq!((listed(&s), chosen(&s)), (all_names(), Some(0)));
-    assert_eq!(press_all(&mut s, &[K::Down; 5]), Action::None, "clamped at the last one");
-    assert_eq!(chosen(&s), Some(4));
+    assert_eq!(press_all(&mut s, &[K::Down; 6]), Action::None, "clamped at the last one");
+    assert_eq!(chosen(&s), Some(5));
+    assert_eq!(s.handle(key(K::Up)), Action::Redraw);
     assert_eq!(s.handle(key(K::Up)), Action::Redraw);
     assert_eq!(s.handle(key(K::Up)), Action::Redraw);
     assert_eq!(press_all(&mut s, &[K::Tab]), Action::Redraw);

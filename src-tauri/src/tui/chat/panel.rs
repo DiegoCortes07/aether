@@ -74,6 +74,10 @@ const KEY_NOT_SAVED: &str = "No se pudo guardar la clave; no se guardó nada.";
 const KEY_AUDIT_OPEN: &str = "No se pudo escribir el registro de auditoría; no se guardó nada.";
 const KEY_AUDIT_CLOSE: &str = "Clave de DeepSeek guardada, pero no se pudo cerrar su registro de auditoría.";
 const NO_KEY_CHAT: &str = "Sin chat no hay dónde guardar la clave.";
+const CLEAR_DONE: &str = "Conversación limpiada en pantalla; lo guardado sigue como contexto de AETHER.";
+const CLEAR_BUSY: &str = "AETHER sigue con un turno o espera tu respuesta: termina o pulsa Esc antes de /clear.";
+const CLEAR_USAGE: &str = "Uso: /clear (sin argumentos)";
+const NO_CLEAR_CHAT: &str = "Sin chat no hay conversación que limpiar.";
 const KEY_ACTION: &str = "deepseek_key";
 const NO_SESSION: &str = "Chat no disponible: esta sesión no tiene datos de Radar con los que armarlo.";
 const DIED: &str = "AETHER se detuvo de forma inesperada";
@@ -236,9 +240,30 @@ impl Panel {
             }
             "model" => self.note = Some(self.model_command(arg)),
             "effort" => self.note = Some(self.effort_command(arg)),
+            "clear" => self.note = Some(self.clear_command(arg).to_owned()),
             _ => self.note = Some(commands::unknown_note()),
         }
         self.refresh_engine_view();
+    }
+
+    /// `/clear` (tui-five-adjustments S3): empties the conversation on screen for this session and puts the view back at
+    /// the bottom. Nothing stored is deleted (the engine still gives the earlier turns to the model as context) and nothing
+    /// is sent. Refused while a turn runs or a question waits for its answer, so no late event of that turn lands on a
+    /// cleared view and no question is hidden; a panel without a chat keeps the reason it shows.
+    fn clear_command(&mut self, arg: &str) -> &'static str {
+        if !arg.trim().is_empty() {
+            return CLEAR_USAGE;
+        }
+        if self.engine.is_none() {
+            return NO_CLEAR_CHAT;
+        }
+        if self.busy() || self.asking {
+            return CLEAR_BUSY;
+        }
+        self.log.clear();
+        self.scroll.set(0);
+        self.mark = self.log.pushed();
+        CLEAR_DONE
     }
     /// `/model [name]` (T3, S10): with a name, saves the model of the ACTIVE provider (what `auto` resolves to) through the
     /// assistant (one audited, atomic write) and reads it back; without one, says the current model and the valid names. An unknown
