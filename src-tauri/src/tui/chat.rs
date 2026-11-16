@@ -7,10 +7,11 @@
 //! A user turn is a block on a slightly lighter night colour with the label `❯ tú` and the words under the name. An answer
 //! (`Say` final) starts with a bold lavender `✧` and its body is indented to that mark; the usual Markdown of a model's
 //! answer is drawn, not shown raw (`answer_body`: fenced code as a darker slot, headings, list items, `**bold**` and
-//! `` `code` ``). An intermediate `Say` (not final) is a muted line behind the same mark. A tool is a compact pill and
-//! its outcome (`⚙ <tool> · OK|ERROR`; the event carries no duration and the summary is not shown). A confirmation is
-//! a banner behind a `▌` bar, amber for an ordinary one and ruby between two hazard rules for a dangerous one, with how
-//! to answer it. Notices and errors have their own colours. The name AETHER is the panel title only (S25): S26's brief
+//! `` `code` ``). An intermediate `Say` (not final) is a muted line behind the same mark. A tool is a quiet chip, its
+//! name in neutral text on the pill colour with no glyph, followed by «falló» in ruby only when it failed
+//! (tui-constelacion S6; the event carries no duration and the summary is not shown). A confirmation is a banner
+//! behind a `▌` bar, amber for an ordinary one and ruby under one hazard rule for a dangerous one, with how to answer
+//! it. Notices and errors have their own colours. The name AETHER is the panel title only (S25): S26's brief
 //! names a `✧ AETHER` label per answer, and the mark alone does that job without repeating the word. Events that carry
 //! no conversation (`State`, `OutsideRead`, plain `Engine`) change nothing here; `State` is the panel's. Every span
 //! carries an explicit colour on the night background and the text area is cleared of stars before it is drawn.
@@ -76,7 +77,7 @@ pub(super) const USER_BG: Color = theme::USER_BG;
 pub(super) const CODE_BG: Color = Color::Rgb(5, 6, 15);
 /// Code, fenced or inline: a cool white, apart from the prose.
 const CODE: Color = Color::Rgb(186, 222, 255);
-/// The background of inline code and of the tool pill.
+/// The background of inline code.
 const CHIP_BG: Color = Color::Rgb(28, 33, 62);
 /// `**bold**` in an answer: a warm gold, so what the model stresses stands out from the prose (paler than the amber of a warning).
 const STRONG: Color = Color::Rgb(255, 214, 140);
@@ -114,8 +115,10 @@ const AETHER_MARK: &str = "✧ ";
 const USER_LABEL: &str = "tú";
 /// What the empty chat says: every session starts without the earlier conversation on screen.
 const EMPTY_HINT: &str = "sesión nueva · pulsa i y pregunta por tus agentes";
-/// The rule above and below a dangerous confirmation.
+/// The rule above a dangerous confirmation.
 const HAZARD: &str = "▞";
+/// What follows the chip of a tool that failed; one that went well says nothing.
+const TOOL_FAILED: &str = "falló";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum Entry {
@@ -155,6 +158,12 @@ impl Log {
     /// How many entries were ever pushed.
     pub(super) fn pushed(&self) -> usize {
         self.pushed
+    }
+
+    /// Whether the conversation has a message: something was said or done in it. A notice or an error alone (the reason
+    /// of a panel without a chat, «conversación borrada») is not one, so such a panel still looks like a new session.
+    pub(super) fn started(&self) -> bool {
+        self.entries.iter().any(|entry| !matches!(entry, Entry::Notice(_) | Entry::Error(_)))
     }
 
     /// Appends `entry` with its text sanitized, dropping the oldest beyond `MAX_ENTRIES`.
@@ -646,9 +655,10 @@ pub(super) fn markdown(text: &str, inner: usize, paper: Paper) -> Vec<Line<'stat
     out
 }
 
-/// A confirmation (S26): a banner on a tinted block behind a `▌` bar, amber for an ordinary question and ruby, between
-/// two hazard rules, for a dangerous one. It says what will be done, why it is dangerous and how to answer; the exact
-/// phrase a dangerous one needs is drawn as a badge.
+/// A confirmation (S26): a banner on a tinted block behind a `▌` bar, amber for an ordinary question and ruby, under
+/// one hazard rule, for a dangerous one (tui-constelacion S6: the bar on every row closes the block, so no second rule
+/// follows it). It says what will be done, why it is dangerous and how to answer; the exact phrase a dangerous one
+/// needs is drawn as a badge.
 fn confirm_lines(title: &str, what: &str, danger: &[String], inner: usize) -> Vec<Line<'static>> {
     let accent = if danger.is_empty() { theme::AMBER } else { theme::RUBY };
     let bg = theme::mix(NIGHT, accent, 0.14);
@@ -666,10 +676,9 @@ fn confirm_lines(title: &str, what: &str, danger: &[String], inner: usize) -> Ve
         });
     }
     let bar = Span::styled("▌ ", Style::new().fg(accent).bg(bg));
-    let rule = || Line::from(vec![margin(), Span::styled(HAZARD.repeat(inner), Style::new().fg(theme::mix(NIGHT, accent, 0.7)).bg(bg))]);
     let mut lines = Vec::new();
     if !danger.is_empty() {
-        lines.push(rule());
+        lines.push(Line::from(vec![margin(), Span::styled(HAZARD.repeat(inner), Style::new().fg(theme::mix(NIGHT, accent, 0.7)).bg(bg))]));
     }
     for row in rows {
         let used: usize = 2 + row.iter().map(Span::width).sum::<usize>();
@@ -677,9 +686,6 @@ fn confirm_lines(title: &str, what: &str, danger: &[String], inner: usize) -> Ve
         spans.extend(row);
         spans.push(Span::styled(" ".repeat(inner.saturating_sub(used)), on));
         lines.push(Line::from(spans));
-    }
-    if !danger.is_empty() {
-        lines.push(rule());
     }
     lines
 }
@@ -705,16 +711,15 @@ fn entry_lines(entry: &Entry, width: usize) -> Vec<Line<'static>> {
         }
         Entry::Aether { text, is_final: false } => marked(AETHER_MARK, aether, muted, text, inner),
         Entry::Tool { tool, ok } => {
-            let (word, colour) = if *ok { ("OK", theme::EMERALD) } else { ("ERROR", theme::RUBY) };
-            // The pill, ` · ` and the word must fit: a long tool name is cut.
-            let name = last::wrap(tool, inner.saturating_sub(INDENT + 4 + 3 + cells(word)).max(1)).into_iter().next().unwrap_or_default();
-            vec![Line::from(vec![
-                margin(),
-                Span::styled(" ".repeat(INDENT), base()),
-                Span::styled(format!(" ⚙ {name} "), Style::new().fg(theme::CYAN).bg(CHIP_BG)),
-                Span::styled(" · ", muted),
-                Span::styled(word, base().fg(colour).add_modifier(Modifier::BOLD)),
-            ])]
+            // A quiet chip (tui-constelacion S6): only a failure is worth a word after it. The chip and that word must
+            // fit: a long tool name is cut.
+            let after = if *ok { 0 } else { 1 + cells(TOOL_FAILED) };
+            let name = last::wrap(tool, inner.saturating_sub(INDENT + 2 + after).max(1)).into_iter().next().unwrap_or_default();
+            let mut spans = vec![margin(), Span::styled(" ".repeat(INDENT), base()), Span::styled(format!(" {name} "), Style::new().fg(theme::NEUTRAL).bg(theme::PILL_BG))];
+            if !*ok {
+                spans.extend([Span::styled(" ", base()), Span::styled(TOOL_FAILED, base().fg(theme::RUBY))]);
+            }
+            vec![Line::from(spans)]
         }
         Entry::Confirm { title, what, danger } => confirm_lines(title, what, danger, inner),
         Entry::Notice(text) => last::wrap(text, inner).into_iter().map(|l| Line::from(vec![margin(), Span::styled(l, muted)])).collect(),
@@ -845,18 +850,19 @@ fn activity_line(activity: &Activity, width: usize) -> Line<'static> {
     Line::from(spans)
 }
 
-/// AETHER's state as a pill: neutral at rest, the phase of the running turn in its colour (with the live row's spinner),
-/// amber while a question waits for its answer.
+/// AETHER's state as a pill, in words alone (tui-constelacion S6: the colour says the state, no glyph does): neutral at
+/// rest, the phase of the running turn in its colour, amber while a question waits for its answer. The spinner turns
+/// on the live row only.
 fn state_pill(panel: &Panel) -> Span<'static> {
     if panel.asking() {
-        return theme::pill("◆ esperando tu respuesta", theme::AMBER);
+        return theme::pill("esperando tu respuesta", theme::AMBER);
     }
     match panel.activity() {
         Some(activity) => {
             let (words, accent) = doing(&activity);
-            theme::pill(format!("{} {}…", spinner(activity.frame), words.to_lowercase()), accent)
+            theme::pill(format!("{}…", words.to_lowercase()), accent)
         }
-        None => theme::pill("○ en reposo", theme::NEUTRAL),
+        None => theme::pill("en reposo", theme::NEUTRAL),
     }
 }
 
@@ -884,9 +890,12 @@ fn scroll_thumb(buf: &mut Buffer, body: Rect, panel: &Panel) {
 /// figure; the conversation below it, full width, over a star-free text area with its scroll thumb; and the footer
 /// (new-content hint, key hints). The name is the block's title, not repeated here.
 pub(super) fn render(frame: &mut Frame, inner: Rect, panel: &Panel) {
-    // The sky and, when it fits, the figure (drawn by `paint` itself, sized to the panel).
-    universe::paint(frame.buffer_mut(), inner);
-    let parts = universe::layout(inner);
+    // The figure follows the conversation (tui-constelacion S6): the large planet is the look of a chat with no message
+    // yet; once there is one, the small planet leaves the conversation the rows. `layout` decides it once, for the
+    // drawing and for the text, so the text never runs under the figure.
+    let largest = if panel.log().started() { universe::Figure::Small } else { universe::Figure::Large };
+    let parts = universe::layout(inner, largest);
+    universe::paint(frame.buffer_mut(), inner, &parts);
     let footer = (inner.height >= 6 && inner.width >= 24).then(|| Rect::new(inner.x, inner.y + inner.height - 1, inner.width, 1));
     let mut body = parts.body;
     if footer.is_some() && body.height > 1 {

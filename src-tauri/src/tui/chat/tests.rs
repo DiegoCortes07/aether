@@ -7,7 +7,7 @@ fn the_chat_header_says_the_state_alone_and_the_engram_reading_sits_in_the_telem
     let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, 32)).unwrap();
     terminal.draw(|frame| render(frame, frame.area(), &panel)).unwrap();
     let screen: String = terminal.backend().buffer().content.iter().map(|c| c.symbol()).collect();
-    assert!(screen.contains("○ en reposo") && !screen.contains("Engram") && !screen.contains("7437"), "{screen}");
+    assert!(screen.contains(" en reposo ") && !screen.contains('○') && !screen.contains("Engram") && !screen.contains("7437"), "{screen}");
     assert_eq!(panel.state_word(), "reposo");
     // The Engram reading is one of the bar's status chips (engram-memory S5: «para el HUD/estado de AETHER»).
     terminal.draw(|frame| crate::tui::render_board_chat(frame, &crate::tui::keys::State::default(), None, None, &Default::default(), Some(&panel))).unwrap();
@@ -121,6 +121,25 @@ fn cleared_empties_the_log_and_a_fallback_engine_is_noted() {
 }
 
 #[test]
+fn a_conversation_has_a_message_once_something_is_said_or_done_and_a_notice_or_an_error_alone_is_none() {
+    // tui-constelacion S6 reads this to choose the figure: «a conversation with no message yet» keeps the large planet.
+    let mut log = Log::default();
+    assert!(!log.started());
+    log.push(Entry::Notice("sin backend".into()));
+    log.push(Entry::Error("sin red".into()));
+    assert!(!log.started(), "what the panel says about itself is not a message");
+    log.push(Entry::User("hola".into()));
+    assert!(log.started());
+    log.apply(&AetherEvent::Cleared);
+    assert!(!log.started(), "a cleared conversation is new again");
+    for entry in [Entry::Aether { text: "voy".into(), is_final: false }, Entry::Tool { tool: "session_list".into(), ok: true }, Entry::Confirm { title: "Crear".into(), what: "algo".into(), danger: vec![] }] {
+        let mut log = Log::default();
+        log.push(entry);
+        assert!(log.started());
+    }
+}
+
+#[test]
 fn the_log_keeps_only_the_last_500_entries() {
     let mut log = Log::default();
     for i in 0..650 {
@@ -163,7 +182,7 @@ fn labels_are_coloured_and_text_wraps_inside_the_width() {
 }
 
 #[test]
-fn intermediate_steps_are_dim_and_tools_are_one_compact_line() {
+fn intermediate_steps_are_dim_and_a_tool_is_a_quiet_chip_that_only_says_more_when_it_failed() {
     let mut log = Log::default();
     log.apply(&say("pensando en voz alta", false));
     log.apply(&AetherEvent::Tool { tool: "session_list".into(), ok: true, summary: "largo".into() });
@@ -173,24 +192,31 @@ fn intermediate_steps_are_dim_and_tools_are_one_compact_line() {
     assert_eq!(plain(&lines)[0], " ✧ pensando en voz alta");
     let words = lines[0].spans.iter().find(|s| s.content.contains("pensando")).unwrap();
     assert_eq!(words.style.fg, Some(MUTED));
-    // S26: a tool is a compact pill, then how it went. No duration exists in the event, so none is shown.
-    let text: Vec<String> = plain(&lines).iter().map(|l| l.trim().to_owned()).collect();
-    assert_eq!(text[1..], ["⚙ session_list  · OK", "⚙ read_file  · ERROR"], "tools hug the entry before them");
-    let pill = lines[1].spans.iter().find(|s| s.content.contains('⚙')).unwrap();
-    assert_eq!((pill.content.as_ref(), pill.style.fg, pill.style.bg), (" ⚙ session_list ", Some(theme::CYAN), Some(CHIP_BG)));
-    let outcome = |row: usize, word: &str| lines[row].spans.iter().find(|s| s.content == word).unwrap().style;
-    assert_eq!(outcome(1, "OK").fg, Some(theme::EMERALD));
-    assert_eq!(outcome(2, "ERROR").fg, Some(theme::RUBY));
-    assert!(outcome(1, "OK").add_modifier.contains(Modifier::BOLD));
+    // tui-constelacion S6: a tool is a quiet chip, its name in neutral text on the pill colour, with no glyph of its own.
+    // One that went well says nothing more; a failed one is followed by «falló» in ruby. The event carries no duration.
+    let text = plain(&lines);
+    assert_eq!(text[1..], ["    session_list ", "    read_file  falló"], "tools hug the entry before them");
+    assert!(!text.iter().any(|l| l.contains('⚙') || l.contains('·') || l.contains("OK") || l.contains("ERROR")), "{text:?}");
+    for (row, name) in [(1, " session_list "), (2, " read_file ")] {
+        let chip = &lines[row].spans[2];
+        assert_eq!((chip.content.as_ref(), chip.style.fg, chip.style.bg), (name, Some(theme::NEUTRAL), Some(theme::PILL_BG)));
+        assert!(!chip.style.add_modifier.contains(Modifier::BOLD), "quiet: {chip:?}");
+    }
+    assert_eq!(lines[1].spans.len(), 3, "the margin, the indent and the chip: {:?}", lines[1]);
+    let failed = lines[2].spans.last().unwrap();
+    assert_eq!((failed.content.as_ref(), failed.style.fg, failed.style.bg), ("falló", Some(theme::RUBY), Some(NIGHT)));
 }
 
 #[test]
-fn a_tool_name_too_long_for_the_row_is_cut_and_the_outcome_stays() {
-    let mut log = Log::default();
-    log.apply(&AetherEvent::Tool { tool: "una herramienta con un nombre larguísimo de verdad".into(), ok: true, summary: String::new() });
-    let text = plain(&rows(&log, 30, 5));
-    assert_eq!(text.len(), 1);
-    assert!(Line::from(text[0].as_str()).width() <= 30 && text[0].ends_with("· OK"), "{text:?}");
+fn a_tool_name_too_long_for_the_row_is_cut_and_a_failed_one_still_says_so() {
+    for ok in [true, false] {
+        let mut log = Log::default();
+        log.apply(&AetherEvent::Tool { tool: "una herramienta con un nombre larguísimo de verdad".into(), ok, summary: String::new() });
+        let text = plain(&rows(&log, 30, 5));
+        assert_eq!(text.len(), 1);
+        assert!(text[0].starts_with("    una herramienta") && Line::from(text[0].as_str()).width() <= 29, "cut inside the right margin: {text:?}");
+        assert_eq!(text[0].ends_with("  falló"), !ok, "{text:?}");
+    }
 }
 
 #[test]
@@ -426,7 +452,7 @@ fn code_in_a_named_language_gets_keywords_strings_numbers_and_comments_in_colour
 }
 
 #[test]
-fn a_dangerous_confirmation_is_a_ruby_banner_between_hazard_rules_with_the_phrase_as_a_badge() {
+fn a_dangerous_confirmation_is_a_ruby_banner_under_one_hazard_rule_with_a_bar_on_every_row_and_the_phrase_as_a_badge() {
     let confirm = |danger: Vec<String>| {
         let mut log = Log::default();
         log.apply(&AetherEvent::Confirm { title: "Borrar".into(), what: "Borrar todo".into(), danger, expires_at: 1 });
@@ -434,18 +460,27 @@ fn a_dangerous_confirmation_is_a_ruby_banner_between_hazard_rules_with_the_phras
     };
     let lines = confirm(vec!["borra archivos".into()]);
     let text = plain(&lines);
-    // S26: «banner de alta visibilidad con borde rayado o barra lateral ámbar/rojo (`▌`)».
-    for edge in [&text[0], text.last().unwrap()] {
-        assert_eq!(edge.trim(), HAZARD.repeat(48), "a hazard rule above and below: {text:?}");
-    }
-    for row in &lines[1..lines.len() - 1] {
+    // tui-constelacion S6: one stripe row, above, and a ruby bar on the left edge of each of its rows; no stripe row below.
+    let fill = theme::mix(NIGHT, theme::RUBY, 0.14);
+    assert_eq!(text[0].trim(), HAZARD.repeat(48), "the hazard rule is the first row: {text:?}");
+    assert_eq!(lines[0].spans[1].style, Style::new().fg(theme::mix(NIGHT, theme::RUBY, 0.7)).bg(fill));
+    assert_eq!(text.iter().filter(|l| l.contains(HAZARD)).count(), 1, "and the only one: {text:?}");
+    for row in &lines[1..] {
         let bar = &row.spans[1];
-        assert_eq!((bar.content.as_ref(), bar.style.fg), ("▌ ", Some(theme::RUBY)), "{row:?}");
+        assert_eq!((bar.content.as_ref(), bar.style.fg, bar.style.bg), ("▌ ", Some(theme::RUBY), Some(fill)), "{row:?}");
         assert_eq!(row.width(), 49, "the banner spans the row");
+        assert!(row.spans[2..].iter().all(|s| s.style.bg == Some(fill) || s.content == MAX_PHRASE), "one fill behind the whole row: {row:?}");
     }
+    // Every word stays, in its colour: the title, what will be done, why it is dangerous and how to answer.
+    let words: Vec<&str> = text[1..].iter().map(|l| l.trim()).collect();
+    assert_eq!(words, ["▌ ⚠ Borrar", "▌ Borrar todo", "▌ peligro: borra archivos", "▌ escribe exactamente AUTORIZO PELIGRO o «no»"]);
+    let style = |row: usize| lines[row].spans[2].style;
+    assert!(style(1).fg == Some(theme::RUBY) && style(1).add_modifier.contains(Modifier::BOLD));
+    assert!(style(2).fg == Some(TEXT) && !style(2).add_modifier.contains(Modifier::BOLD));
+    assert!(style(3).fg == Some(theme::RUBY) && style(3).add_modifier.contains(Modifier::BOLD));
+    assert!(style(4).fg == Some(TEXT) && style(4).add_modifier.contains(Modifier::BOLD));
     let phrase = lines.iter().flat_map(|l| &l.spans).find(|s| s.content == MAX_PHRASE).expect("the phrase is one span");
-    assert_eq!(phrase.style.bg, Some(theme::RUBY));
-    assert!(text.iter().any(|l| l.contains("peligro: borra archivos")));
+    assert_eq!((phrase.style.fg, phrase.style.bg), (Some(NIGHT), Some(theme::RUBY)));
     // An ordinary question: amber bar, no hazard rules, no phrase.
     let lines = confirm(vec![]);
     let text = plain(&lines);
