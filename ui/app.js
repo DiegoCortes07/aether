@@ -1068,8 +1068,81 @@
     note.append(el('span', '', n === 1 ? '1 sesión quitada' : `${n} sesiones quitadas`), back);
     return note;
   }
+  // Agents hidden or deleted through the backend (hide_agent, delete_agent; AETHER's chat sets the same flags). Unlike
+  // "Quitar", the flag is stored by Radar and every view drops the agent: after a change the sessions are read again.
+  // Delete forgets only what Radar stored about it; no file of another tool and no process is touched.
+  const hiddenAgents = (() => {
+    let list = [], open = false, asking = null;
+    const invoke = (name, args) => tauri.core.invoke(name, args);
+    async function refresh() {
+      try {
+        const recent = await invoke('get_recent');
+        resetAll();
+        for (const ev of Array.isArray(recent) ? recent : []) ingest(ev);
+      } catch (e) { /* keep what is shown */ }
+      try {
+        const rows = await invoke('list_hidden_agents');
+        list = (Array.isArray(rows) ? rows : []).filter((x) => x && typeof x.sessionId === 'string');
+      } catch (e) { list = []; }
+      if (!list.length) open = false;
+      schedule();
+    }
+    async function change(command, sessionId) {
+      asking = null;
+      try { await invoke(command, { sessionId }); } catch (e) { console.error(e); }
+      await refresh();
+    }
+    function confirmRow(sessionId) {
+      const row = el('div', 'term-confirm');
+      row.setAttribute('role', 'group');
+      const yes = el('button', 'btn term-confirm-yes', 'Borrar'), no = el('button', 'btn term-confirm-no', 'Conservar');
+      yes.type = 'button'; no.type = 'button';
+      yes.addEventListener('click', () => change('delete_agent', sessionId));
+      no.addEventListener('click', () => { asking = null; schedule(); });
+      row.append(el('span', 'term-confirm-text', '¿Borrar este agente? Radar olvidará lo que guardó de él (registros, resúmenes y recibos) y dejará de mostrarlo. No borra archivos de otras herramientas ni detiene su proceso.'), yes, no);
+      return row;
+    }
+    function note() {
+      const box = el('div', 'tdismissed tdismissed-hidden');
+      const toggle = el('button', 'btn tdismissed-restore', `Ocultos (${list.length})`);
+      toggle.type = 'button';
+      toggle.setAttribute('aria-expanded', String(open));
+      toggle.addEventListener('click', () => { open = !open; schedule(); });
+      box.append(toggle);
+      if (open) {
+        const rows = el('ul', 'tdismissed-list');
+        for (const h of list) {
+          const li = el('li', 'tdismissed-row');
+          const name = el('span', '', `${String(h.sessionId).slice(0, 24)} · ${h.deleted ? 'borrado' : 'oculto'}`);
+          name.title = String(h.sessionId);
+          li.append(name);
+          if (!h.deleted) {
+            const show = el('button', 'btn tdismissed-show', 'Mostrar');
+            show.type = 'button';
+            show.addEventListener('click', () => change('unhide_agent', h.sessionId));
+            li.append(show);
+          }
+          rows.append(li);
+        }
+        box.append(rows);
+      }
+      return box;
+    }
+    return {
+      refresh, note, confirmRow,
+      count: () => list.length,
+      asking: (sessionId) => asking === sessionId,
+      hide: (sessionId) => change('hide_agent', sessionId),
+      ask: (sessionId) => { asking = sessionId; schedule(); },
+    };
+  })();
   const seenCards = new Map();
   function actionsRow(info) {
+    if (info.sessionId && !info.isSub && hiddenAgents.asking(info.sessionId)) {
+      const asked = el('div', 'sc-actions');
+      asked.append(hiddenAgents.confirmRow(info.sessionId));
+      return asked;
+    }
     if (info.sessionId && !info.isSub) {
       if (seenCards.size > 2000) seenCards.clear();
       seenCards.set(info.sessionId, info);
@@ -2193,6 +2266,7 @@
       sessionBuckets(groups).tops.map(sessionCard).forEach(initializeCard);
       nodes.push(...renderTree(groups));
       if (dismissed.size || dismissedChildren.size) nodes.push(dismissedNote());
+      if (hiddenAgents.count()) nodes.push(hiddenAgents.note());
       if (!groups.length) nodes.push(el('p', 'tempty', 'Aún no hay nada. Inicia un agente y lo que haga aparecerá aquí.'));
       scroller.replaceChildren(...nodes);
       const visibleMessages = new Set(groups.flatMap(g => g.msgs.map(m => m.id)));
@@ -2396,7 +2470,7 @@
     return (typeof getComputedStyle === 'function' && getComputedStyle(document.documentElement).getPropertyValue(m[1]).trim()) || '#999';
   };
   const aetherView = window.AetherUI && tauri ? window.AetherUI.create({
-    el, tauri, getSessions: aetherSessions, getAlerts: () => radarAlerts.list(), getUsage: usageStrip, reducedMotion, mascot,
+    el, tauri, onAgentsChanged: () => hiddenAgents.refresh(), getSessions: aetherSessions, getAlerts: () => radarAlerts.list(), getUsage: usageStrip, reducedMotion, mascot,
     colors: cssColor, visible: () => document.body.dataset.view === 'aether',
     getNotes: () => jarvisNotes.list().map((n) => {
       const alert = radarAlerts.get(n.alertId);
@@ -4249,6 +4323,18 @@
       when: (card) => !!card.sessionId && !card.isSub,
       run: (card) => { dismissed.add(card.sessionId); saveDismissed(); schedule(); },
     });
+    if (tauri) {
+      registerCardAction({
+        id: 'hide', label: 'Ocultar',
+        when: (card) => !!card.sessionId && !card.isSub,
+        run: (card) => { hiddenAgents.hide(card.sessionId); },
+      });
+      registerCardAction({
+        id: 'delete', label: 'Borrar',
+        when: (card) => !!card.sessionId && !card.isSub,
+        run: (card) => { hiddenAgents.ask(card.sessionId); },
+      });
+    }
     registerCardAction({
       id: 'dismiss-child', label: 'Quitar',
       when: (card) => !!card.sessionId && card.isSub && card.state !== 'active' && card.state !== 'waiting',
@@ -4338,6 +4424,7 @@
     const recent = await tauri.core.invoke('get_recent');
     for (const ev of recent) ingest(ev);
     schedule();
+    hiddenAgents.refresh();
 
     let previousStates = sessionStates();
     setInterval(() => {

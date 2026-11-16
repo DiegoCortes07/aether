@@ -645,7 +645,7 @@
           // Hides the agent from every view (the flag is persisted by the backend; AETHER can show it again). Nothing is deleted.
           const sid = sessionOf(b.id);
           if (sid) body.append(button('ae-chip ae-hide', 'Ocultar', () => {
-            Promise.resolve(call('hide_agent', { sessionId: sid.sessionId })).then(() => { s.hiddenIds.add(b.id); refreshScene(); }).catch(() => {});
+            Promise.resolve(call('hide_agent', { sessionId: sid.sessionId })).then(() => { s.hiddenIds.add(b.id); refreshScene(); if (deps.onAgentsChanged) deps.onAgentsChanged(); }).catch(() => {});
           }));
           // Fills the bar for the user to send or change: nothing is sent on its own.
           body.append(button('ae-chip ae-ask', 'Preguntar a AETHER', () => {
