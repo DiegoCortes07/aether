@@ -2030,7 +2030,7 @@ fn run_chat(panel: Panel, mut events: Vec<Event>) -> String {
     events.push(ctrl_c());
     let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
     let mut queue: std::collections::VecDeque<_> = events.into();
-    run_loop_chat(&mut terminal, || Ok(queue.pop_front()), || None, |_| None, Some(panel), || {}, || {}).unwrap();
+    run_loop_chat(&mut terminal, one_at_a_time(|| Ok(queue.pop_front())), || None, |_| None, Some(panel), || {}, || {}).unwrap();
     screen(&terminal)
 }
 
@@ -2113,7 +2113,7 @@ fn run_counting_refreshes(panel: Panel, mut events: Vec<Event>) -> usize {
     let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
     let mut queue: std::collections::VecDeque<_> = events.into();
     let mut refreshes = 0;
-    run_loop_chat(&mut terminal, || Ok(queue.pop_front()), || None, |_| None, Some(panel), || refreshes += 1, || {}).unwrap();
+    run_loop_chat(&mut terminal, one_at_a_time(|| Ok(queue.pop_front())), || None, |_| None, Some(panel), || refreshes += 1, || {}).unwrap();
     refreshes
 }
 
@@ -2166,12 +2166,12 @@ fn frame_with_a_running_turn_after(after: &[KeyCode]) -> String {
     events.extend(after.iter().map(|c| press(*c)));
     let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
     let mut queue: std::collections::VecDeque<_> = events.into();
-    run_loop_chat(&mut terminal, || {
+    run_loop_chat(&mut terminal, one_at_a_time(|| {
         Ok(Some(queue.pop_front().unwrap_or_else(|| {
             release.store(true, std::sync::atomic::Ordering::SeqCst); // everything was drawn: let the turn end
             ctrl_c()
         })))
-    }, || None, |_| None, Some(panel), || {}, || {}).unwrap();
+    }), || None, |_| None, Some(panel), || {}, || {}).unwrap();
     screen(&terminal)
 }
 
@@ -2412,7 +2412,7 @@ fn bare_chat_screen(mut events: Vec<Event>) -> String {
     events.push(ctrl_c());
     let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
     let mut queue: std::collections::VecDeque<_> = events.into();
-    run_loop_chat(&mut terminal, || Ok(queue.pop_front()), || None, |_| None, Some(Panel::no_session()), || {}, || {}).unwrap();
+    run_loop_chat(&mut terminal, one_at_a_time(|| Ok(queue.pop_front())), || None, |_| None, Some(Panel::no_session()), || {}, || {}).unwrap();
     screen(&terminal)
 }
 
@@ -2449,12 +2449,12 @@ fn esc_hides_the_popup_before_it_cancels_a_running_turn() {
         events.extend(after.iter().map(|c| press(*c)));
         let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
         let mut queue: std::collections::VecDeque<_> = events.into();
-        run_loop_chat(&mut terminal, || {
+        run_loop_chat(&mut terminal, one_at_a_time(|| {
             Ok(Some(queue.pop_front().unwrap_or_else(|| {
                 release.store(true, std::sync::atomic::Ordering::SeqCst);
                 ctrl_c()
             })))
-        }, || None, |_| None, Some(panel), || {}, || {}).unwrap();
+        }), || None, |_| None, Some(panel), || {}, || {}).unwrap();
         screen(&terminal)
     };
     let once = run(&[KeyCode::Esc]);
@@ -2561,12 +2561,12 @@ fn frame_with_a_running_turn_and_the_fleet_after(after: &[KeyCode]) -> String {
     let mut offered = Some(fleet().into_iter().map(|mut e| { e.ts += shift; e }).collect::<Vec<_>>());
     let mut terminal = Terminal::new(TestBackend::new(120, 40)).unwrap();
     let mut queue: std::collections::VecDeque<_> = events.into();
-    run_loop_chat(&mut terminal, || {
+    run_loop_chat(&mut terminal, one_at_a_time(|| {
         Ok(Some(queue.pop_front().unwrap_or_else(|| {
             release.store(true, std::sync::atomic::Ordering::SeqCst); // everything was drawn: let the turn end
             ctrl_c()
         })))
-    }, || None, |_| Some(Mirror { key: [1, 0, 0], coverage: Coverage::Live, offset_min: 0, events: offered.take() }), Some(panel), || {}, || {}).unwrap();
+    }), || None, |_| Some(Mirror { key: [1, 0, 0], coverage: Coverage::Live, offset_min: 0, events: offered.take() }), Some(panel), || {}, || {}).unwrap();
     screen(&terminal)
 }
 
@@ -3021,7 +3021,7 @@ fn the_model_step_fits_a_narrow_terminal_with_a_long_list() {
     events.push(ctrl_c());
     let mut terminal = Terminal::new(TestBackend::new(50, 14)).unwrap();
     let mut queue: std::collections::VecDeque<_> = events.into();
-    run_loop_chat(&mut terminal, || Ok(queue.pop_front()), || None, |_| None, Some(panel), || {}, || {}).unwrap();
+    run_loop_chat(&mut terminal, one_at_a_time(|| Ok(queue.pop_front())), || None, |_| None, Some(panel), || {}, || {}).unwrap();
     let frame = screen(&terminal);
     assert!(frame.lines().any(|l| l.contains('❯') && (l.contains("gpt-oss") || l.contains('…'))), "the cursor on the last model stays visible\n{frame}");
     assert!(frame.lines().all(|l| l.chars().count() <= 50), "{frame}");
@@ -3235,7 +3235,7 @@ fn the_effort_picker_in_a_short_terminal_clips_keeps_the_cursor_and_says_what_is
     events.push(ctrl_c());
     let mut terminal = Terminal::new(TestBackend::new(50, 8)).unwrap();
     let mut queue: std::collections::VecDeque<_> = events.into();
-    run_loop_chat(&mut terminal, || Ok(queue.pop_front()), || None, |_| None, Some(panel), || {}, || {}).unwrap();
+    run_loop_chat(&mut terminal, one_at_a_time(|| Ok(queue.pop_front())), || None, |_| None, Some(panel), || {}, || {}).unwrap();
     let frame = screen(&terminal);
     assert!(frame.lines().any(|l| l.contains("❯ default")), "the cursor on the last row stays visible\n{frame}");
     assert!(frame.contains("▲ ") && frame.contains(" más"), "the rows above are announced\n{frame}");
@@ -3327,5 +3327,54 @@ fn the_quota_panel_draws_the_same_lines_before_and_after_the_chat_opens() {
         };
         assert!(day.contains("Cuotas") && chat.contains("Cuotas"));
         assert_eq!(cut(&day, quota(false)), cut(&chat, quota(true)), "{w}x{h}\n{day}\n{chat}");
+    }
+}
+
+// ---------- tui-five-adjustments S4: every queued key is typed, and a burst is drawn once ----------
+
+fn release(code: KeyCode) -> Event {
+    Event::Key(key(code, KeyModifiers::NONE, KeyEventKind::Release))
+}
+
+/// Runs the loop over a script where `None` is the moment the input queue is empty (an idle tick, or the end of a burst
+/// of queued events) and returns the last frame and how many frames were drawn.
+fn burst_run(script: Vec<Option<Event>>) -> (String, usize) {
+    let mut queue: std::collections::VecDeque<Option<Event>> = script.into();
+    // A last quiet moment, so the last burst is drawn before Ctrl+C (which draws nothing).
+    queue.extend([None, Some(ctrl_c())]);
+    let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
+    let mut draws = 0;
+    run_loop_chat(&mut terminal, |_wait| Ok(queue.pop_front().flatten()), || None, |_| None, None, || {}, || draws += 1).unwrap();
+    (screen(&terminal), draws)
+}
+
+/// Each character as a keyboard sends it: a press, then its release.
+fn typed(text: &str) -> Vec<Option<Event>> {
+    text.chars().flat_map(|c| [Some(press(KeyCode::Char(c))), Some(release(KeyCode::Char(c)))]).collect()
+}
+
+#[test]
+fn keys_that_queue_up_while_a_frame_is_drawn_are_all_typed_and_drawn_once() {
+    let text = "el veloz murciélago hindú comía feliz cardillo y kiwi";
+    let script = [vec![Some(press(KeyCode::Char('i'))), None], typed(text), vec![None]].concat();
+    let (frame, draws) = burst_run(script);
+    assert!(frame.lines().last().unwrap().contains(&format!("❯ {text}")), "every character is in the input:\n{frame}");
+    assert_eq!(draws, 3, "the first frame, the focus, then one frame for the whole burst");
+}
+
+#[test]
+fn an_enter_inside_a_pasted_burst_is_a_space_and_sends_nothing() {
+    // Windows Terminal pastes as keystrokes: a line break arrives as Enter with the rest of the text already queued.
+    let script = [vec![Some(press(KeyCode::Char('i'))), None], typed("linea uno"), vec![Some(press(KeyCode::Enter)), Some(release(KeyCode::Enter))], typed("linea dos"), vec![None]].concat();
+    let (frame, _) = burst_run(script);
+    assert!(frame.lines().last().unwrap().contains("❯ linea uno linea dos"), "{frame}");
+}
+
+#[test]
+fn an_enter_with_nothing_typed_behind_it_still_sends_the_line() {
+    for tail in [vec![None], vec![Some(release(KeyCode::Enter)), None]] {
+        let script = [vec![Some(press(KeyCode::Char('i'))), None], typed("hola"), vec![None, Some(press(KeyCode::Enter))], tail].concat();
+        let (frame, _) = burst_run(script);
+        assert!(!frame.lines().last().unwrap().contains("hola"), "the line was sent and the input is empty again:\n{frame}");
     }
 }

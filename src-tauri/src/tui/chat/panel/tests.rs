@@ -236,7 +236,7 @@ fn ctrl_c() -> Event {
 fn run(script: Vec<Event>, panel: Panel) {
     let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
     let mut script: VecDeque<Event> = script.into();
-    crate::tui::run_loop_chat(&mut terminal, || Ok(script.pop_front()), || None, |_| None, Some(panel), || {}, || {}).unwrap();
+    crate::tui::run_loop_chat(&mut terminal, crate::tui::one_at_a_time(|| Ok(script.pop_front())), || None, |_| None, Some(panel), || {}, || {}).unwrap();
 }
 
 #[test]

@@ -56,7 +56,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Paragraph, Wrap};
 use ratatui::{Frame, Terminal};
 use chat::{Panel, Submit};
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::io::{self, IsTerminal};
 use std::time::Duration;
 
@@ -216,9 +216,9 @@ fn finish<T: guard::Term + Send + 'static>(mut guard: Guard<T>, body: impl FnOnc
     }
 }
 
-/// Waits up to `TICK` for an event: `None` is an idle tick, not an event.
-fn next_event() -> io::Result<Option<Event>> {
-    if event::poll(TICK)? { event::read().map(Some) } else { Ok(None) }
+/// Waits up to `wait` for an event: `None` is an idle tick (or, with a zero wait, an empty queue), not an event.
+fn next_event(wait: Duration) -> io::Result<Option<Event>> {
+    if event::poll(wait)? { event::read().map(Some) } else { Ok(None) }
 }
 
 /// Change key of the mirrored events: events applied, store resets and retention losses of the mirror report.
@@ -538,7 +538,39 @@ where
     B: Backend,
     B::Error: std::error::Error + Send + Sync + 'static,
 {
-    run_loop_chat(terminal, next_event, hud, mirror, None, || {}, after_draw)
+    run_loop_chat(terminal, one_at_a_time(next_event), hud, mirror, None, || {}, after_draw)
+}
+
+/// A test's event source for the loop that never has a second event queued: the loop's zero-wait look ahead always finds
+/// the queue empty, so every event is drawn on its own frame (the loop as it was before tui-five-adjustments S4).
+#[cfg(test)]
+fn one_at_a_time(mut next_event: impl FnMut() -> io::Result<Option<Event>>) -> impl FnMut(Duration) -> io::Result<Option<Event>> {
+    move |wait: Duration| if wait.is_zero() { Ok(None) } else { next_event() }
+}
+
+/// Whether more typed text is already queued behind an Enter (tui-five-adjustments S4). Windows Terminal pastes as
+/// keystrokes, so a line break of a paste is an Enter with the rest of the text right behind it, while an Enter the user
+/// types has nothing waiting behind it. Releases are looked past; what is read is kept in `ahead`, in order, for the loop.
+fn text_follows(next_event: &mut impl FnMut(Duration) -> io::Result<Option<Event>>, ahead: &mut VecDeque<Event>) -> io::Result<bool> {
+    let mut seen = 0;
+    loop {
+        let event = match ahead.get(seen) {
+            Some(event) => event.clone(),
+            None => match next_event(Duration::ZERO)? {
+                Some(event) => {
+                    ahead.push_back(event.clone());
+                    event
+                }
+                None => return Ok(false),
+            },
+        };
+        seen += 1;
+        match event {
+            Event::Key(key) if key.kind == KeyEventKind::Release => {}
+            Event::Key(key) => return Ok(matches!(key.code, KeyCode::Char(_) | KeyCode::Enter)),
+            _ => return Ok(false),
+        }
+    }
 }
 
 /// `run_loop` plus the panels' data: `mirror` is asked on every tick and after every action, with the change key the
@@ -549,9 +581,15 @@ where
 /// after every key; Esc (outside the provider modal) cancels the running turn, a plain line (`Action::Submit`) is sent to
 /// AETHER on a background thread, and a refused one (turn running, no chat) keeps its text in the input. Leaving the loop,
 /// by `Quit`, an error or a panic, cancels a running turn and waits for it a bounded time (`Panel::shutdown` and `Drop`).
+///
+/// Input is handled in bursts (tui-five-adjustments S4). `next_event(wait)` waits up to `wait` for an event; after an
+/// action that changes the screen the loop asks with a zero wait, so every key already queued (a fast typist, a paste
+/// that arrives as keystrokes) is handled before the one frame that shows them all, and no key waits behind a redraw.
+/// An Enter in the input with more text already queued behind it (`text_follows`) is a line break of a paste: it is
+/// typed as a space and sends nothing.
 fn run_loop_chat<B>(
     terminal: &mut Terminal<B>,
-    mut next_event: impl FnMut() -> io::Result<Option<Event>>,
+    mut next_event: impl FnMut(Duration) -> io::Result<Option<Event>>,
     mut hud: impl FnMut() -> Option<HudModel>,
     mut mirror: impl FnMut(Option<&FeedKey>) -> Option<Mirror>,
     mut panel: Option<Panel>,
@@ -572,8 +610,40 @@ where
     board.sync(mirror(board.key()), crate::collector::now_ms());
     draw(terminal, &state, shown.as_ref(), &board, &picker, panel.as_ref())?;
     after_draw();
+    // Events read while looking past an Enter (`text_follows`); they are handled before anything new is read.
+    let mut ahead: VecDeque<Event> = VecDeque::new();
+    // Something changed the screen and its frame waits until the queued input is handled.
+    let mut dirty = false;
     loop {
-        let action = match next_event()? {
+        let event = match ahead.pop_front() {
+            Some(event) => Some(event),
+            None => next_event(if dirty { Duration::ZERO } else { TICK })?,
+        };
+        let action = match event {
+            None if dirty => {
+                dirty = false;
+                shown = hud();
+                board.sync(mirror(board.key()), crate::collector::now_ms());
+                if let Some(panel) = panel.as_mut() {
+                    panel.poll();
+                    panel.animate();
+                }
+                sync_model_names(&mut state, panel.as_ref());
+                draw(terminal, &state, shown.as_ref(), &board, &picker, panel.as_ref())?;
+                after_draw();
+                continue;
+            }
+            // A line break inside a paste that arrives as keystrokes: a space, never a send.
+            Some(Event::Key(key))
+                if key.code == KeyCode::Enter
+                    && key.kind == KeyEventKind::Press
+                    && state.focus == Focus::Input
+                    && state.modal.is_none()
+                    && state.secret.is_none()
+                    && text_follows(&mut next_event, &mut ahead)? =>
+            {
+                state.paste(" ")
+            }
             None => {
                 let now = hud();
                 let panels = board.sync(mirror(board.key()), crate::collector::now_ms());
@@ -741,17 +811,8 @@ where
                 return Ok(());
             }
             Action::None => {}
-            _ => {
-                shown = hud();
-                board.sync(mirror(board.key()), crate::collector::now_ms());
-                if let Some(panel) = panel.as_mut() {
-                    panel.poll();
-                    panel.animate();
-                }
-                sync_model_names(&mut state, panel.as_ref());
-                draw(terminal, &state, shown.as_ref(), &board, &picker, panel.as_ref())?;
-                after_draw();
-            }
+            // Drawn once the queue is empty (the `None if dirty` arm above).
+            _ => dirty = true,
         }
     }
 }

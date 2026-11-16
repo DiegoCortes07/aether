@@ -1277,6 +1277,13 @@ Pure logic in `tui/keys.rs` (state machine) and `tui/layout.rs` (rects), wired i
 navigation and in the modal, and for characters, Backspace, Delete, Left and Right while typing
 (holding a key types); a repeated `q`, Enter or Esc never fires twice. Ctrl+C is `Quit` everywhere.
 
+**Input in bursts (tui-five-adjustments S4).** The loop no longer draws a frame after every key. After an action that
+changes the screen it reads again with a zero wait (`next_event(Duration::ZERO)`), so every key already queued, from a
+fast typist or from a paste that Windows Terminal delivers as keystrokes, is handled first and one frame shows them
+all; a key never waits behind a redraw, and the HUD, the mirror and the chat are refreshed with that frame. An Enter
+in the input with more text already queued behind it (`text_follows`, which looks past key releases) is a line break of
+such a paste: it types a space and sends nothing. An Enter with nothing queued behind it sends the line as before.
+
 | Context | Key | Action |
 |---|---|---|
 | any | Ctrl+C | `Quit` |
