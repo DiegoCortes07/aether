@@ -24,11 +24,11 @@ Test runner: `cd src-tauri && cargo test --lib <filter>` (test-first: RED, then 
 - [x] **T1** (S2) — Launch spec: model/effort per program in the terminal protocol (Gemini models run through AGY, which already lists them). New host operation `spawn_launch`, so an older host rejects (reported as `host_outdated`) instead of ignoring the choice. Inline. Commit: see log.
 - [x] **T2** (S3) — Gentle Shell profile reader and launch with a profile (`LaunchOptions.profile`, resolved by the host from profiles.json). Worker. Commit: pending.
 - [x] **T3b** (S1, S4) — The TUI chat hosts agents: its `Terminals` talks to the shared terminal host through `TerminalClient` instead of refusing with `NO_HOST` (agents are driven from the chat: list, tail, write, stop, start). Worker. Commit: pending.
-- [ ] **T3** (S1, S2) — `start_agent`/`dispatch_mission`/`recommend_agent` accept model/profile, recommend a model, name every refusal cause. Inline, test-first. Commit: pending.
-- [ ] **T4** (S4) — Chat tools: create session, agent states, answer an agent; prompt + docs. Inline, test-first. Commit: pending.
+- [x] **T3** (S1, S2) — `start_agent`/`dispatch_mission`/`recommend_agent` accept model/profile, recommend a model, name every refusal cause. Inline, test-first. Commit: pending.
+- [x] **T4** (S4) — Chat tools: create session, agent states, answer an agent; prompt + docs. Inline, test-first. Commit: pending.
 - [x] **T5** (S5) — Hide/delete agents: data layer + TUI/UI filters (worker); chat tools for them are wired inline in T4. Commit: pending.
-- [ ] **T7** (S3) — Per-launch Gentle Shell extension (`-e`) that binds the FULL saved profile to that session only, so subagents follow it. AETHER writes a one-shot handoff keyed by session id and ships the extension embedded. Worker. Commit: pending.
-- [ ] **T6** (all) — Docs, full test run, closing report. Commit: pending.
+- [x] **T7** (S3) — Per-launch Gentle Shell extension (`-e`) that binds the FULL saved profile to that session only, so subagents follow it. AETHER writes a one-shot handoff keyed by session id and ships the extension embedded. Worker. Commit: pending.
+- [x] **T6** (all) — Docs, full test run, closing report. Commit: pending.
 
 ## Log
 
@@ -37,3 +37,4 @@ Test runner: `cd src-tauri && cargo test --lib <filter>` (test-first: RED, then 
 - L3 (T5 report, open gaps): `ui/app.js` must re-fetch/drop the session after `hide_agent`; no delete button or "show hidden" list in the desktop UI; the TUI chat should call `memory.attach_hidden(&events.hidden())`; chat tools for hide/unhide/delete/list-hidden are wired in T4 after T3 (same file `aether.rs`). Delete of an internal agent = `term_kill` + `term_forget` + `Memory::delete_agent`.
 - L4: `aether::workspace` and `aether::tests::first_request_*` failures (17) are environmental: the sandbox redirects TEMP into AppData, which the workspace-root test forbids; no `src/aether` change in T1-T5.
 - L5 (user, verbatim): "vale, eso es lo que quiero, poder utilizar mis profiles con los subagentes, sino, no tiene sentido, habrá alguna manera de integrar una extension dentro de gentle shell para hacer esto?" — S3 is reinterpreted: the profile must govern the subagents too, not only the orchestrator. Exploration: no `/gentle:profiles use`; the viable route is appending the documented `gentle-pi.session-profile/v1` record from a per-launch extension (`-e`). T7.
+- L6 (closing): commits T1 d87358e, T2 23c55dd (+516ebdc), T3b b29aabf, T5 d4bdacf, T3 8c6729e/a5fb7bd, T7 2464d0b, T4 ac7dddf/8d641a3, T6 (hidden-agent leaks) last commit. Final run: `cargo test --lib` 3189 passed, 18 failed = the 17 environmental ones (TEMP redirected into AppData) + `observer::build_id`, which passes (5/5) after `touch build.rs` (stale compile-time id). `node --test ui/*.test.cjs scripts/aether-profile-extension.test.cjs`: 756 tests, 744 pass, 0 fail, 12 skipped. `cargo check --all-targets` clean. NOT verified: a real dispatch from the TUI chat, a real `gentle-shell -e` start, and a real subagent running on the profile's models (user to try). `cargo test --test tui_process` did not run (aether-tui.exe locked).
