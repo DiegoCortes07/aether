@@ -482,6 +482,11 @@ impl Panel {
         self.note = Some(NO_KEY_CHAT.to_owned());
     }
 
+    /// A note from the terminal itself (tui-five-adjustments S5: what a copy or a paste did), shown like a command's answer.
+    pub(in crate::tui) fn tell(&mut self, note: String) {
+        self.note = Some(note);
+    }
+
     /// `/key <other>` or `/key` alone: a fixed refusal; nothing is written.
     pub(in crate::tui) fn key_refused(&mut self) {
         self.note = Some(KEY_USAGE.to_owned());

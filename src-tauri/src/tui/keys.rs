@@ -44,7 +44,9 @@
 //!
 //! Alt/Ctrl combinations other than Ctrl+C do nothing and never insert text. The one exception is
 //! Ctrl+Alt on a character: Windows reports AltGr (needed for `@` on Spanish layouts) that way, so
-//! in input focus it types the character.
+//! in input focus it types the character. Ctrl+V in the input or the secret entry is `PasteClipboard`
+//! (tui-five-adjustments S5): the loop pastes the system clipboard there. Windows Terminal pastes on
+//! Ctrl+V by itself (as keystrokes) and lets only the key's release through, which counts for nothing.
 
 use super::commands::{self, Preview};
 use super::secret::Secret;
@@ -176,6 +178,8 @@ pub(crate) enum Action {
     OpenLegend,
     /// Any key, or a click, with the legend open: it closed, and nothing else happened.
     CloseLegend,
+    /// Ctrl+V in the input or the secret entry (tui-five-adjustments S5): the loop reads the system clipboard and pastes it.
+    PasteClipboard,
     /// State changed in a way that only needs a redraw (typing, cursor, resize).
     Redraw,
     None,
@@ -212,6 +216,11 @@ pub(crate) struct State {
 /// Modifiers that leave the key meaning "the plain key": Shift only changes the character.
 fn plain(mods: KeyModifiers) -> bool {
     mods.difference(KeyModifiers::SHIFT).is_empty()
+}
+
+/// Ctrl+V (any case, Shift allowed), the paste key.
+fn is_ctrl_v(key: KeyEvent) -> bool {
+    key.modifiers.difference(KeyModifiers::SHIFT) == KeyModifiers::CONTROL && matches!(key.code, KeyCode::Char(c) if c.eq_ignore_ascii_case(&'v'))
 }
 
 /// Whether a `Char` with these modifiers is typed text (AltGr is reported as Ctrl+Alt).
@@ -324,8 +333,9 @@ impl State {
         }
     }
 
-    /// Bracketed paste: typed into the input with control characters (newlines included) removed;
-    /// ignored outside input focus and while a modal is open.
+    /// A paste (bracketed, or the clipboard on Ctrl+V or a right click): typed into the input as one line. The line breaks
+    /// and tabs at its ends go, each run of them inside it is one space (tui-five-adjustments S5), and every other control
+    /// character is removed; ignored outside input focus and while a modal is open.
     pub(crate) fn paste(&mut self, text: &str) -> Action {
         if self.modal.is_some() || self.focus != Focus::Input {
             return Action::None;
@@ -335,8 +345,20 @@ impl State {
             secret.push_str(text);
             return if secret.bullets().len() != before { Action::Redraw } else { Action::None };
         }
+        let breaks: &[char] = &['\r', '\n', '\t'];
         let mut any = false;
-        for c in text.chars().filter(|c| !c.is_control()) {
+        let mut gap = false;
+        for c in text.trim_matches(breaks).chars() {
+            if breaks.contains(&c) {
+                gap = true;
+                continue;
+            }
+            if c.is_control() {
+                continue;
+            }
+            if std::mem::take(&mut gap) {
+                self.insert(' ');
+            }
             self.insert(c);
             any = true;
         }
@@ -418,7 +440,7 @@ impl State {
         let Some(secret) = self.secret.as_mut() else { return Action::None };
         if let KeyCode::Char(c) = key.code {
             if !types_text(key.modifiers) {
-                return Action::None;
+                return if is_ctrl_v(key) { Action::PasteClipboard } else { Action::None };
             }
             secret.push(c);
             return Action::Redraw;
@@ -493,7 +515,7 @@ impl State {
     fn input_key(&mut self, key: KeyEvent) -> Action {
         if let KeyCode::Char(c) = key.code {
             if !types_text(key.modifiers) {
-                return Action::None;
+                return if is_ctrl_v(key) { Action::PasteClipboard } else { Action::None };
             }
             self.insert(c);
             return Action::Redraw;

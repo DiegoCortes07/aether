@@ -3378,3 +3378,63 @@ fn an_enter_with_nothing_typed_behind_it_still_sends_the_line() {
         assert!(!frame.lines().last().unwrap().contains("hola"), "the line was sent and the input is empty again:\n{frame}");
     }
 }
+
+// ---------- tui-five-adjustments S5: select, copy and paste inside the app ----------
+
+fn mouse_at(kind: crossterm::event::MouseEventKind, column: u16, row: u16) -> Option<Event> {
+    Some(Event::Mouse(crossterm::event::MouseEvent { kind, column, row, modifiers: KeyModifiers::NONE }))
+}
+
+/// `burst_run` with a chat panel that has no chat (its notes are drawn), keeping the terminal for the cells' styles.
+fn clip_run(script: Vec<Option<Event>>) -> Terminal<TestBackend> {
+    let mut queue: std::collections::VecDeque<Option<Event>> = script.into();
+    queue.extend([None, Some(ctrl_c())]);
+    let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
+    run_loop_chat(&mut terminal, |_wait| Ok(queue.pop_front().flatten()), || None, |_| None, Some(Panel::no_session()), || {}, || {}).unwrap();
+    terminal
+}
+
+#[test]
+fn a_drag_copies_the_text_under_it_to_the_clipboard_and_leaves_it_highlighted() {
+    use crossterm::event::{MouseButton, MouseEventKind};
+    clipboard::set("antes").unwrap();
+    // Row 0 is the telemetry bar: « ✦ AETHER │ …», so columns 3 to 8 hold «AETHER». Windows Terminal sends no drag
+    // events, only the press and the release, so these two are the whole gesture.
+    let terminal = clip_run(vec![mouse_at(MouseEventKind::Down(MouseButton::Left), 3, 0), mouse_at(MouseEventKind::Up(MouseButton::Left), 8, 0)]);
+    assert_eq!(clipboard::get().unwrap().as_deref(), Some("AETHER"));
+    let buf = terminal.backend().buffer();
+    let reversed: Vec<u16> = (0..20).filter(|x| buf[(*x, 0)].modifier.contains(ratatui::style::Modifier::REVERSED)).collect();
+    assert_eq!(reversed, (3..=8).collect::<Vec<u16>>(), "the selection stays highlighted");
+    let frame = screen(&terminal);
+    assert!(aether_note(&frame).contains("Copiado al portapapeles"), "{frame}");
+    // A drag event, where the host sends one, moves the free end the same way; the selection spans rows in reading order.
+    clip_run(vec![mouse_at(MouseEventKind::Down(MouseButton::Left), 3, 0), mouse_at(MouseEventKind::Drag(MouseButton::Left), 5, 0), mouse_at(MouseEventKind::Up(MouseButton::Left), 5, 0)]);
+    assert_eq!(clipboard::get().unwrap().as_deref(), Some("AET"));
+}
+
+#[test]
+fn a_click_copies_nothing_and_a_key_clears_the_highlight() {
+    use crossterm::event::{MouseButton, MouseEventKind};
+    clipboard::set("antes").unwrap();
+    clip_run(vec![mouse_at(MouseEventKind::Down(MouseButton::Left), 3, 0), mouse_at(MouseEventKind::Up(MouseButton::Left), 3, 0)]);
+    assert_eq!(clipboard::get().unwrap().as_deref(), Some("antes"), "a click is not a selection");
+    let terminal = clip_run(vec![mouse_at(MouseEventKind::Down(MouseButton::Left), 3, 0), mouse_at(MouseEventKind::Up(MouseButton::Left), 8, 0), None, Some(press(KeyCode::Char('j')))]);
+    let buf = terminal.backend().buffer();
+    assert!((0..120).all(|x| !buf[(x, 0)].modifier.contains(ratatui::style::Modifier::REVERSED)), "the next key ends the selection");
+}
+
+#[test]
+fn a_right_click_and_ctrl_v_paste_the_clipboard_into_the_input() {
+    use crossterm::event::{MouseButton, MouseEventKind};
+    clipboard::set("hola\r\nmundo\r\n").unwrap();
+    // From navigation focus: the right click focuses the input, like a click on AETHER, and types the text.
+    let frame = screen(&clip_run(vec![mouse_at(MouseEventKind::Down(MouseButton::Right), 60, 12)]));
+    assert!(frame.lines().last().unwrap().contains("❯ hola mundo"), "{frame}");
+    let ctrl_v = Some(Event::Key(key(KeyCode::Char('v'), KeyModifiers::CONTROL, KeyEventKind::Press)));
+    let frame = screen(&clip_run(vec![Some(press(KeyCode::Char('i'))), None, ctrl_v]));
+    assert!(frame.lines().last().unwrap().contains("❯ hola mundo"), "{frame}");
+    // An empty clipboard pastes nothing and a right click then changes nothing.
+    clipboard::set("").unwrap();
+    let frame = screen(&clip_run(vec![mouse_at(MouseEventKind::Down(MouseButton::Right), 60, 12)]));
+    assert!(frame.lines().last().unwrap().contains("NORMAL"), "{frame}");
+}

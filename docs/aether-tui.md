@@ -2281,6 +2281,23 @@ and the vertical wheel count; moves, drags, releases and other buttons are ignor
 same function that draws them (`radar_view`, the scroll window included), so a click lands on what the last frame showed. A mouse
 event never types text into the input (S14).
 
+**Select, copy and paste (tui-five-adjustments S5).** Mouse capture keeps the host's own drag-to-select from reaching the
+screen, so the loop selects itself (`tui/selection.rs`) on top of `mouse::act`, which is unchanged:
+
+- A left press anchors a selection at its cell (the click still acts as before) and a drag moves its free end. Windows
+  Terminal sends no drag events with the mouse captured, only the press and the release, so the release sets the free
+  end too. The cells between both ends in reading order (the rest of the first row, the rows between, the start of the
+  last one) are selected; a release on the cell of the press is a click and selects nothing.
+- When the release ends a selection it is painted reversed on the frame and its text is read from that same frame (each
+  row's blank end dropped, rows joined by a line break, a wide character once) and put on the system clipboard
+  (`tui/clipboard.rs`: Win32 `CF_UNICODETEXT`, declared by hand). The chat says `Copiado al portapapeles: N caracteres.`
+  (or `No se pudo copiar al portapapeles.`). The highlight stays until the next key, press or resize.
+- Ctrl+V in the input or the secret entry pastes the clipboard (`Action::PasteClipboard`); a right click pastes it into the
+  input from anywhere, focusing the input first, as the Windows console does. Windows Terminal pastes on Ctrl+V by
+  itself, as keystrokes (see «Input in bursts»). A paste is one line: the line breaks and tabs at its ends go and each
+  run of them inside it is one space. An unreadable clipboard says `No se pudo leer el portapapeles.`
+- The tests use an in-memory clipboard per test thread and never touch the user's.
+
 | Where | Left click | Wheel |
 | --- | --- | --- |
 | Radar, a session row | selects it (like `j`/`k`) | selection one line up/down |

@@ -18,6 +18,7 @@ mod assistant;
 #[cfg(windows)]
 mod balance;
 mod chat;
+mod clipboard;
 mod commands;
 mod detail;
 mod guard;
@@ -29,6 +30,7 @@ mod legend;
 mod mouse;
 mod provider;
 mod secret;
+mod selection;
 mod quota;
 mod radar;
 mod sky;
@@ -48,9 +50,9 @@ mod preview;
 mod tests;
 
 use crate::model::AgentEvent;
-use crossterm::event::{self, Event, KeyCode, KeyEventKind};
+use crossterm::event::{self, Event, KeyCode, KeyEventKind, MouseButton, MouseEventKind};
 use ratatui::backend::{Backend, CrosstermBackend};
-use ratatui::layout::Rect;
+use ratatui::layout::{Position, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Paragraph, Wrap};
@@ -71,6 +73,9 @@ use layout::{layout_for, Screen};
 use radar::{Coverage, Selection};
 
 const NOT_INTERACTIVE: &str = "aether-tui needs an interactive terminal";
+/// What a copy or a paste of the terminal says when the system clipboard does not answer (tui-five-adjustments S5).
+const COPY_FAILED: &str = "No se pudo copiar al portapapeles.";
+const PASTE_FAILED: &str = "No se pudo leer el portapapeles.";
 const RESTORE_FAILED: &str = "aether-tui could not restore the terminal";
 /// How long the loop waits for a key before it checks whether the HUD text changed (status moves without input).
 const TICK: Duration = Duration::from_millis(250);
@@ -548,6 +553,48 @@ fn one_at_a_time(mut next_event: impl FnMut() -> io::Result<Option<Event>>) -> i
     move |wait: Duration| if wait.is_zero() { Ok(None) } else { next_event() }
 }
 
+/// Puts the text of a finished selection on the system clipboard (tui-five-adjustments S5) and says what happened, for
+/// the chat's note. A selection over blank cells copies nothing.
+fn copy_selection(text: &str) -> String {
+    if text.trim().is_empty() {
+        return "La selección no tiene texto; no se copió nada.".to_owned();
+    }
+    match clipboard::set(text) {
+        Ok(()) => format!("Copiado al portapapeles: {} caracteres.", text.chars().count()),
+        Err(_) => COPY_FAILED.to_owned(),
+    }
+}
+
+/// Ctrl+V (tui-five-adjustments S5): the clipboard's text into the input or the secret entry, as a paste types it
+/// (`State::paste`). A clipboard that cannot be read says so in the chat's note.
+fn paste_clipboard(state: &mut State, panel: Option<&mut Panel>) -> Action {
+    match clipboard::get() {
+        Ok(Some(text)) => state.paste(&text),
+        Ok(None) => Action::None,
+        Err(_) => panel.map_or(Action::None, |panel| {
+            panel.tell(PASTE_FAILED.to_owned());
+            Action::Redraw
+        }),
+    }
+}
+
+/// A right click (tui-five-adjustments S5) pastes the clipboard into the input, as in the Windows console. From
+/// navigation focus it focuses the input first, like a click on AETHER; under a modal, or with nothing on the clipboard,
+/// nothing changes.
+fn right_click_paste(state: &mut State, panel: Option<&mut Panel>) -> Action {
+    if state.modal.is_some() {
+        return Action::None;
+    }
+    let text = match clipboard::get() {
+        Ok(Some(text)) if !text.trim().is_empty() => text,
+        Ok(_) => return Action::None,
+        Err(_) => return paste_clipboard(state, panel),
+    };
+    state.focus = Focus::Input;
+    state.paste(&text);
+    Action::Redraw
+}
+
 /// Whether more typed text is already queued behind an Enter (tui-five-adjustments S4). Windows Terminal pastes as
 /// keystrokes, so a line break of a paste is an Enter with the rest of the text right behind it, while an Enter the user
 /// types has nothing waiting behind it. Releases are looked past; what is read is kept in `ahead`, in order, for the loop.
@@ -603,12 +650,26 @@ where
     let mut state = State::default();
     let mut board = Board::default();
     let mut picker = Picker::default();
-    let draw = |terminal: &mut Terminal<B>, state: &State, hud: Option<&HudModel>, board: &Board, picker: &Picker, panel: Option<&Panel>| {
-        terminal.draw(|frame| render_board_chat(frame, state, hud, board.content(), picker, panel)).map(drop).map_err(io::Error::other)
+    // The mouse selection on screen (tui-five-adjustments S5), and whether its text goes to the clipboard once drawn.
+    let mut selection: Option<selection::Selection> = None;
+    let mut copy = false;
+    // Draws a frame with the selection painted over it and returns the selection's text, read from that same frame.
+    let draw = |terminal: &mut Terminal<B>, state: &State, hud: Option<&HudModel>, board: &Board, picker: &Picker, panel: Option<&Panel>, selection: Option<&selection::Selection>| {
+        let mut text = String::new();
+        terminal
+            .draw(|frame| {
+                render_board_chat(frame, state, hud, board.content(), picker, panel);
+                if let Some(selection) = selection {
+                    text = selection.text(frame.buffer_mut());
+                    selection.paint(frame.buffer_mut());
+                }
+            })
+            .map_err(io::Error::other)?;
+        Ok::<_, io::Error>(text)
     };
     let mut shown = hud();
     board.sync(mirror(board.key()), crate::collector::now_ms());
-    draw(terminal, &state, shown.as_ref(), &board, &picker, panel.as_ref())?;
+    draw(terminal, &state, shown.as_ref(), &board, &picker, panel.as_ref(), None)?;
     after_draw();
     // Events read while looking past an Enter (`text_follows`); they are handled before anything new is read.
     let mut ahead: VecDeque<Event> = VecDeque::new();
@@ -629,8 +690,18 @@ where
                     panel.animate();
                 }
                 sync_model_names(&mut state, panel.as_ref());
-                draw(terminal, &state, shown.as_ref(), &board, &picker, panel.as_ref())?;
+                let text = draw(terminal, &state, shown.as_ref(), &board, &picker, panel.as_ref(), selection.as_ref())?;
                 after_draw();
+                // A finished selection: its text, read from the frame that shows it, goes to the clipboard, and the chat
+                // says so on one more frame.
+                if std::mem::take(&mut copy) {
+                    let note = copy_selection(&text);
+                    if let Some(panel) = panel.as_mut() {
+                        panel.tell(note);
+                        draw(terminal, &state, shown.as_ref(), &board, &picker, Some(&*panel), selection.as_ref())?;
+                        after_draw();
+                    }
+                }
                 continue;
             }
             // A line break inside a paste that arrives as keystrokes: a space, never a send.
@@ -655,12 +726,14 @@ where
                 if now != shown || panels || chat {
                     shown = now;
                     sync_model_names(&mut state, panel.as_ref());
-                    draw(terminal, &state, shown.as_ref(), &board, &picker, panel.as_ref())?;
+                    draw(terminal, &state, shown.as_ref(), &board, &picker, panel.as_ref(), selection.as_ref())?;
                     after_draw();
                 }
                 continue;
             }
             Some(Event::Key(key)) => {
+                // Any key ends a selection on screen (tui-five-adjustments S5); it then needs a frame without it.
+                let unselected = key.kind != KeyEventKind::Release && selection.take().is_some_and(|s| !s.is_empty());
                 // The key machine is told whether a detail window is on screen: its keys then go to the window (keys rule 9).
                 state.window = board.window_open();
                 // Esc reaches the chat before the key machine: it cancels whatever AETHER is doing, then does its usual job.
@@ -673,7 +746,11 @@ where
                         cancelled = panel.escape();
                     }
                 }
-                let action = state.handle(key);
+                let action = match state.handle(key) {
+                    // Ctrl+V (tui-five-adjustments S5): the system clipboard, pasted where the key was pressed.
+                    Action::PasteClipboard => paste_clipboard(&mut state, panel.as_mut()),
+                    other => other,
+                };
                 // A key for the detail windows redraws only when it changed something in them.
                 let action = match action {
                     Action::Window(win) => {
@@ -694,14 +771,34 @@ where
                 // The machine emits Move/Select in navigation focus only (S14); the focus check is a second guard.
                 let moved = state.focus == Focus::Navigation && state.modal.is_none() && board.act(&action, crate::collector::now_ms());
                 // `!` with nowhere to go changes nothing, so nothing is redrawn (tui-constelacion S8).
-                if action == Action::NextAlert && !moved { Action::None } else { action }
+                let action = if action == Action::NextAlert && !moved { Action::None } else { action };
+                if unselected && action == Action::None { Action::Redraw } else { action }
             }
+            // The free end of a selection (tui-five-adjustments S5). Windows Terminal sends no drag events, so the release
+            // sets it too; a release on the cell of the press is a click and selects nothing.
+            Some(Event::Mouse(event)) if matches!(event.kind, MouseEventKind::Drag(MouseButton::Left)) => {
+                let moved = selection.as_mut().is_some_and(|selection| selection.extend(Position::new(event.column, event.row)));
+                if moved { Action::Redraw } else { Action::None }
+            }
+            Some(Event::Mouse(event)) if matches!(event.kind, MouseEventKind::Up(MouseButton::Left)) => match selection.as_mut() {
+                Some(selection) => {
+                    selection.extend(Position::new(event.column, event.row));
+                    copy = !selection.is_empty();
+                    if copy { Action::Redraw } else { Action::None }
+                }
+                None => Action::None,
+            },
+            // A right click pastes the clipboard into the input, as in the Windows console.
+            Some(Event::Mouse(event)) if matches!(event.kind, MouseEventKind::Down(MouseButton::Right)) => right_click_paste(&mut state, panel.as_mut()),
             Some(Event::Mouse(event)) => {
+                // A left press anchors a new selection and ends the one on screen; the click itself acts as before.
+                let unselected = matches!(event.kind, MouseEventKind::Down(MouseButton::Left))
+                    && selection.replace(selection::Selection::new(Position::new(event.column, event.row))).is_some_and(|s| !s.is_empty());
                 let size = terminal.size().map_err(io::Error::other)?;
                 let preview = state.preview();
                 let view = mouse::View { area: Rect::new(0, 0, size.width, size.height), content: board.content(), modal: state.modal.is_some(), legend: state.modal == Some(Modal::Legend), chat: chatting(&state), picker: &picker, preview: preview.as_ref() };
                 let now = crate::collector::now_ms();
-                match mouse::act(&view, event) {
+                let action = match mouse::act(&view, event) {
                     // The same effect as `i`: only the focus moves, nothing is typed (S14).
                     Action::FocusInput if state.focus == Focus::Input => Action::None,
                     Action::FocusInput => {
@@ -733,10 +830,15 @@ where
                         Action::CloseLegend
                     }
                     other => other,
-                }
+                };
+                if unselected && action == Action::None { Action::Redraw } else { action }
             }
             Some(Event::Paste(text)) => state.paste(&text),
-            Some(Event::Resize(..)) => Action::Redraw,
+            // The cells under a selection move with the layout, so a resize ends it.
+            Some(Event::Resize(..)) => {
+                selection = None;
+                Action::Redraw
+            }
             Some(_) => Action::None,
         };
         // The picker modal: moving touches only the picker; Enter goes through `choose_in_picker` (T9: provider step, then model step; `Panel` saves).
