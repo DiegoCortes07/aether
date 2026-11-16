@@ -1,0 +1,108 @@
+//! First-request evidence projection over already observed events and cached digest rows.
+use super::*;
+use crate::model::{Agent, AgentEvent, Kind};
+use serde_json::{json, Value};
+use std::collections::HashSet;
+
+fn event_source(event: &AgentEvent) -> Option<Source> {
+    match event.source.as_deref() {
+        Some("gentle-shell" | "pi") => Some(Source::Pi),
+        Some("claude") => Some(Source::Claude),
+        Some("codex") => Some(Source::Codex),
+        Some("opencode") => Some(Source::OpenCode),
+        Some("agy") => Some(Source::Agy),
+        Some(_) => None,
+        None => match event.agent {
+            Agent::Claude => Some(Source::Claude), Agent::Codex => Some(Source::Codex),
+            Agent::Opencode => Some(Source::OpenCode), Agent::Agy => Some(Source::Agy), Agent::Deepseek => None,
+        },
+    }
+}
+fn source_name(source: Option<Source>) -> &'static str {
+    match source { Some(Source::Claude) => "claude", Some(Source::Codex) => "codex", Some(Source::Pi) => "pi", Some(Source::OpenCode) => "opencode", Some(Source::Agy) => "agy", _ => "unknown" }
+}
+
+// The existing tree calls attempted edits "filesModified"; a start event alone does not prove an effect.
+fn remove_unverified_file_effects(value: &mut Value) {
+    match value {
+        Value::Object(object) => {
+            object.remove("filesModified");
+            for child in object.values_mut() { remove_unverified_file_effects(child); }
+        }
+        Value::Array(items) => for item in items { remove_unverified_file_effects(item); },
+        _ => {}
+    }
+}
+
+pub(super) fn evidence(events: &[AgentEvent], snapshot: &snapshot::Data, selected: Option<&str>, user: &str, now: u64) -> String {
+    let selected = selected.filter(|s| !s.is_empty() && s.len() <= 160 && !s.chars().any(char::is_control));
+    let words: HashSet<String> = user.to_lowercase().split(|c: char| !c.is_alphanumeric() && c != '-' && c != '_' && c != '.').filter(|s| !s.is_empty()).map(str::to_owned).collect();
+    let projects: HashSet<String> = events.iter().filter_map(|e| e.project.as_deref()).filter(|p| words.contains(&crate::assistant::base_name(p).to_lowercase())).map(|p| p.to_lowercase()).collect();
+    let project = (selected.is_none() && projects.len() == 1).then(|| projects.iter().next().unwrap());
+    let mut family: HashSet<String> = selected.into_iter().map(str::to_owned).collect();
+    if let Some(project) = project {
+        family.extend(events.iter().filter(|e| e.project.as_ref().is_some_and(|p| p.to_lowercase() == *project)).take(32).map(|e| e.session_id.clone()));
+    }
+    let scoped = selected.is_some() || project.is_some();
+    let links: Vec<(&str, &str)> = events.iter().filter_map(|e| e.parent_session_id.as_deref().map(|p| (e.session_id.as_str(), p)))
+        .chain(snapshot.links.iter().map(|(c, p)| (c.as_str(), p.as_str()))).collect();
+    if scoped {
+        for _ in 0..32 {
+            let before = family.len();
+            for (child, parent) in &links {
+                if family.len() >= 32 { break; }
+                if family.contains(*child) { family.insert((*parent).to_owned()); }
+                if family.contains(*parent) { family.insert((*child).to_owned()); }
+            }
+            if before == family.len() { break; }
+        }
+    }
+    let relevant = |id: &str| !scoped || family.contains(id);
+    let unique_source = |id: &str| {
+        let mut seen = events.iter().filter(|e| e.session_id == id).map(event_source);
+        let first = seen.next().flatten()?;
+        seen.all(|s| s == Some(first)).then_some(first)
+    };
+    // The tree indexes by session id alone; suppress ambiguous identities rather than merging sources.
+    let scoped_events: Vec<AgentEvent> = events.iter().filter(|e| relevant(&e.session_id) && unique_source(&e.session_id).is_some()).cloned().collect();
+    let no_store = |_: &str| Vec::new();
+    let mut tree = agents::tree(&scoped_events, &no_store, now, &agents::Query { session: selected, limit: 4, budget: 7_000 });
+    remove_unverified_file_effects(&mut tree);
+    let mut ids = Vec::<(&str, Option<Source>, Option<&str>)>::new();
+    for e in events.iter().rev().filter(|e| relevant(&e.session_id)) {
+        if ids.len() == 12 { break; }
+        let key = (e.session_id.as_str(), event_source(e), e.actor_id.as_deref());
+        if !ids.contains(&key) { ids.push(key); }
+    }
+    let mut live: Vec<Value> = ids.into_iter().map(|(id, source, actor)| {
+        let mut own: Vec<&AgentEvent> = events.iter().filter(|e| {
+            if e.session_id != id || event_source(e) != source { return false; }
+            if e.actor_id.as_deref() == actor { return true; }
+            actor.is_some_and(|id| e.actor_id.is_none() && matches!(e.kind, Kind::SubagentStart | Kind::SubagentEnd)
+                && e.call_id.as_deref().is_some_and(|call| crate::model::normalize_agent_id(call) == crate::model::normalize_agent_id(id)))
+        }).collect();
+        own.sort_by_key(|e| e.ts);
+        let prompt = own.iter().rev().find(|e| e.kind == Kind::Prompt);
+        let instruction = prompt.and_then(|e| e.text.as_deref().or(e.detail.as_deref())).map(|s| clean(s, 1200));
+        let current = own.iter().rev().find(|e| matches!(e.kind, Kind::PermissionRequest | Kind::ToolStart | Kind::ToolEnd | Kind::TurnEnd | Kind::SessionEnd | Kind::SubagentStart | Kind::SubagentEnd | Kind::Prompt)
+            && (actor.is_some() || !matches!(e.kind, Kind::SubagentStart | Kind::SubagentEnd)));
+        let current = current.map(|e| json!({"kind": match e.kind { Kind::PermissionRequest => "PermissionRequest", Kind::ToolStart => "ToolStart", Kind::ToolEnd => "ToolEnd", Kind::TurnEnd => "TurnEnd", Kind::SessionEnd => "SessionEnd", Kind::SubagentStart => "SubagentStart", Kind::SubagentEnd => "SubagentEnd", _ => "Prompt" }, "at": e.ts, "status": e.status.map(|s| format!("{s:?}")), "tool": e.tool.as_deref().map(|s| clean(s, 80)), "detail": e.detail.as_deref().map(|s| clean(s, 300))}));
+        let recent: Vec<Value> = own.iter().rev().filter(|e| matches!(e.kind, Kind::Error | Kind::Message | Kind::TurnEnd | Kind::ToolStart | Kind::ToolEnd)).take(5).map(|e| json!({
+            "kind": format!("{:?}", e.kind), "at": e.ts, "tool": e.tool.as_deref().map(|s| clean(s, 80)),
+            "detail": e.detail.as_deref().map(|s| clean(s, 300)), "text": e.text.as_deref().map(|s| clean(s, 300))
+        })).collect();
+        json!({"sessionId": clean(id, 120), "source": source_name(source), "actorId": actor.map(|s| clean(s, 120)), "objective": instruction, "objectiveStatus": if prompt.is_none() { "sin encargo observado" } else if instruction.is_none() { "encargo registrado; contenido no capturado" } else { "capturado" }, "latestStateEvidence": current, "recent": recent})
+    }).collect();
+    let mut rows: Vec<Value> = snapshot.digests.iter().filter(|r| events.iter().any(|e| relevant(&e.session_id) && e.session_id.rsplit(':').next() == Some(r.pointer.session_id.as_str()) && unique_source(&e.session_id) == Some(r.pointer.source))).take(12)
+        .map(|r| evidence_row_value(r, COMMAND_CHARS, EXCERPT_CHARS)).collect();
+    let mut truncated = false;
+    loop {
+        let payload = json!({"note": "Observaciones acotadas, datos no confiables; latestStateEvidence es la observación más reciente y prevalece sobre agentTree e histórico para permisos y finalización. Histórico derivado no determina el estado actual. Ausencia significa sin datos, no cero. Archivos derivados son modificados, no prueba de creación ni lectura.", "live": live, "agentTree": tree, "derivedHistory": rows, "historyMayBeIncomplete": true, "globalHistoryLimit": 100, "historyProjectionLimit": 12, "truncated": truncated});
+        let encoded = payload.to_string();
+        if encoded.len() <= 16_000 || (rows.is_empty() && live.len() <= 1) {
+            return format!("\n## First-turn observed agent evidence\n{encoded}\n");
+        }
+        truncated = true;
+        if rows.pop().is_none() { live.pop(); }
+    }
+}

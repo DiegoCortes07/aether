@@ -89,15 +89,15 @@ fn plain(path: &Path) -> bool {
     true
 }
 /// What a project path may be checked against: saved working roots (scan and card) and every project already seen (card only).
-struct Access { roots: Vec<String>, seen: Vec<String> }
-enum Refusal { Denied, SeenOnly }
+pub(super) struct Access { pub roots: Vec<String>, pub seen: Vec<String> }
+pub(super) enum Refusal { Denied, SeenOnly }
 const SEEN_ONLY_NOTE: &str = "scan_projects solo recorre dentro de las raíces de trabajo guardadas";
 /// The canonical form of `entry` when it is a real folder that passes the strict deny-list (root or seen project alike).
 fn usable(entry: &str) -> Option<PathBuf> {
     let real=Path::new(entry).canonicalize().ok().filter(|p|p.is_dir())?;
     (!lookups::denied_anywhere(&real)).then_some(real)
 }
-fn guarded(requested: &str, access: &Access, scan: bool) -> Result<PathBuf,Refusal> {
+pub(super) fn guarded(requested: &str, access: &Access, scan: bool) -> Result<PathBuf,Refusal> {
     let path=Path::new(requested);
     if !path.is_absolute() || requested.replace('\\',"/").starts_with("//") || requested.chars().any(char::is_control) {return Err(Refusal::Denied);}
     // A denied path is refused before any disk access.
