@@ -411,10 +411,10 @@ impl Inner {
     }
 }
 
-/// The fields of a `spawn_launch` request: those of `spawn`, the resume id and the chosen model and effort when there are any.
+/// The fields of a `spawn_launch` request: those of `spawn`, the resume id and the chosen model, effort and profile when there are any.
 fn launch_fields(program: &str, cwd: &str, title: Option<&str>, resume: Option<&str>, options: &protocol::LaunchOptions, cols: u16, rows: u16) -> Value {
     let mut fields = json!({ "program": program, "cwd": cwd, "title": title, "cols": cols, "rows": rows });
-    for (name, value) in [("resume", resume), ("model", options.model.as_deref()), ("effort", options.effort.as_deref())] {
+    for (name, value) in [("resume", resume), ("model", options.model.as_deref()), ("effort", options.effort.as_deref()), ("profile", options.profile.as_deref())] {
         if let Some(value) = value {
             fields[name] = json!(value);
         }
@@ -578,11 +578,18 @@ mod tests {
 
     #[test]
     fn a_launch_request_carries_the_model_and_effort_only_when_chosen() {
-        let both = protocol::LaunchOptions { model: Some("claude-opus-5-5".into()), effort: Some("high".into()) };
+        let both = protocol::LaunchOptions { model: Some("claude-opus-5-5".into()), effort: Some("high".into()), profile: None };
         assert_eq!(
             launch_fields("claude", "C:\\w", Some("t"), Some("abcdefgh"), &both, 120, 30),
             json!({"program": "claude", "cwd": "C:\\w", "title": "t", "cols": 120, "rows": 30, "resume": "abcdefgh", "model": "claude-opus-5-5", "effort": "high"})
         );
+        // A profile travels by name only; the host resolves its model.
+        let profile = protocol::LaunchOptions { profile: Some("work".into()), ..Default::default() };
+        assert_eq!(
+            launch_fields("gentle-shell", "C:\\w", None, None, &profile, 80, 24),
+            json!({"program": "gentle-shell", "cwd": "C:\\w", "title": null, "cols": 80, "rows": 24, "profile": "work"})
+        );
+        assert!(!profile.is_empty());
         let none = protocol::LaunchOptions::default();
         assert_eq!(launch_fields("codex", "C:\\w", None, None, &none, 80, 24), json!({"program": "codex", "cwd": "C:\\w", "title": null, "cols": 80, "rows": 24}));
     }

@@ -139,8 +139,12 @@ En estos perfiles, las 6 lentes de revisión RDD (`review-risk`, `review-resilie
 - **Settings del Orquestador:** `C:\Users\diego\.gentle-shell\agent\settings.json` (`defaultProvider`, `defaultModel`, `defaultThinkingLevel`).
 - **Subagentes y Jueces:** `C:\Users\diego\.gentle-shell\agent\subagents.json` (`model_profiles`).
 
-### Cómo AETHER activa un perfil programáticamente
-Para cambiar el perfil activo desde AETHER o un script automatizado:
+### Cómo AETHER activa un perfil
+AETHER lanza Gentle Shell con un perfil **solo para esa terminal**: lee `profiles.json` (solo lectura, nunca lo escribe), toma el `orchestrator` del perfil elegido y arranca `gentle-shell.cmd -- --session-id <id> --model <modelo> --thinking <nivel>` (flags de pi). Un `model`/`effort` explícito en el mismo lanzamiento tiene prioridad sobre el del perfil. No se escribe ningún archivo global de Gentle Shell, así que el perfil activo del usuario no cambia.
+
+**Limitación:** el enrutamiento de subagentes del perfil (workers y jueces) **no** se aplica con este lanzamiento. Esos modelos los resuelve Gentle Shell con su propio perfil activo (`subagents.json`), que puede diferir del elegido. Solo el orquestador de esa terminal usa el modelo del perfil.
+
+Para cambiar el perfil activo de forma global (fuera de AETHER, o desde un script automatizado):
 1. Modificar el campo `"active": "<nombre-perfil>"` en `profiles.json`.
 2. Actualizar `settings.json` con los datos de `orchestrator`.
 3. Actualizar `subagents.json` con el mapeo de `model_profiles` correspondiente al perfil.
