@@ -162,7 +162,7 @@
     const speech = deps.speech || {};
     const voiceOK = !!speech.Recognition;
     const s = {
-      listening: false, rec: null, voiceTurn: false, muted: false, held: 0, mounted: false, scene: buildScene([], []),
+      listening: false, rec: null, voiceTurn: false, muted: false, held: 0, mounted: false, scene: buildScene([], []), hiddenIds: new Set(),
       entity: { state: 'reposo', target: null, boost: 0, since: 0 }, busy: false, thread: [], seq: 0, loop: 0, started: now(), loaded: false, ripples: [],
       outsideReads: new Map(), openSteps: new Map(), selected: null, partyHidden: false, partySig: '', questionSession: null,
       raw: new Map(), con: newConsoleState(),
@@ -642,6 +642,11 @@
             }
             body.append(subs);
           } else body.append(el('p', 'ae-none', 'Sin subagentes.'));
+          // Hides the agent from every view (the flag is persisted by the backend; AETHER can show it again). Nothing is deleted.
+          const sid = sessionOf(b.id);
+          if (sid) body.append(button('ae-chip ae-hide', 'Ocultar', () => {
+            Promise.resolve(call('hide_agent', { sessionId: sid.sessionId })).then(() => { s.hiddenIds.add(b.id); refreshScene(); }).catch(() => {});
+          }));
           // Fills the bar for the user to send or change: nothing is sent on its own.
           body.append(button('ae-chip ae-ask', 'Preguntar a AETHER', () => {
             ui.input.value = `¿Qué está haciendo ${b.label}${b.project && b.project !== b.label ? ` en ${b.project}` : ''}?`;

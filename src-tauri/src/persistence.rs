@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 use std::sync::Mutex;
 
 pub mod agent_digest;
@@ -20,6 +21,10 @@ mod agent_digest_tests;
 pub(crate) mod agent_feed;
 #[cfg(test)]
 mod agent_feed_tests;
+pub(crate) mod hidden;
+#[cfg(test)]
+mod hidden_tests;
+pub use hidden::{DeleteReport, Hidden, HiddenAgent, read_hidden_ids};
 pub(crate) mod ledger;
 #[cfg(test)]
 mod ledger_tests;
@@ -141,6 +146,11 @@ CREATE TABLE IF NOT EXISTS verify_projects (
   enabled INTEGER NOT NULL,
   confirmed_ms INTEGER NOT NULL,
   updated_ms INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS hidden_agents (
+  session_id TEXT PRIMARY KEY,
+  hidden_at INTEGER NOT NULL,
+  deleted INTEGER NOT NULL DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS agent_feed_cursor (
   source INTEGER NOT NULL,
@@ -318,6 +328,8 @@ pub struct Memory {
     /// Session writes that failed (status, closed_at, ts), retried at the next flush point; at most one per tracked session.
     pending: Mutex<HashMap<String, (&'static str, Option<u64>, u64)>>,
     failures: AtomicU64,
+    /// Hidden and deleted sessions (`hidden.rs`); shared with the event store once attached.
+    hidden: Mutex<Hidden>,
 }
 
 fn agent_name(e: &AgentEvent) -> String {
@@ -358,11 +370,17 @@ impl Memory {
         // Deleted rows are overwritten, so "clear" really removes what was stored.
         conn.execute_batch("PRAGMA secure_delete = ON; PRAGMA busy_timeout = 2000;").map_err(|e| e.to_string())?;
         conn.execute_batch(SCHEMA).map_err(|e| e.to_string())?;
-        Ok(Self { conn: Mutex::new(conn), acc: Mutex::new(HashMap::new()), pending: Mutex::new(HashMap::new()), failures: AtomicU64::new(0) })
+        let this = Self { conn: Mutex::new(conn), acc: Mutex::new(HashMap::new()), pending: Mutex::new(HashMap::new()), failures: AtomicU64::new(0), hidden: Mutex::new(Hidden::default()) };
+        // Until a store is attached the memory keeps its own set, so the flags still work and persist.
+        let own = Hidden::default();
+        this.attach_hidden(&own);
+        Ok(this)
     }
 
     /// Feeds one live event. Cheap until a turn or a session ends, which writes that session's record.
     pub fn observe(&self, e: &AgentEvent) {
+        // A deleted agent is forgotten for good: its live events must not rebuild what was removed.
+        if self.hidden.lock().unwrap().is_deleted(&e.session_id) { return; }
         let jobs: Vec<(String, Acc, &'static str, Option<u64>, u64)> = {
             let mut map = self.acc.lock().unwrap();
             if !map.contains_key(&e.session_id) && map.len() >= MAX_TRACKED {
@@ -446,6 +464,9 @@ impl Memory {
             started_at: acc.started.min(old.as_ref().map_or(u64::MAX, |o| o.started_at)),
             closed_at: if status == "closed" { closed_at.or(old.as_ref().and_then(|o| o.closed_at)) } else { None },
         };
+        // Another process (the desktop) may have deleted this session since it was tracked here: its flag wins.
+        let deleted: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM hidden_agents WHERE session_id = ?1 AND deleted = 1)", [&rec.session_id], |r| r.get(0))?;
+        if deleted { return Ok(()); }
         tx.execute(
             "INSERT OR REPLACE INTO session_records (session_id, parent_session_id, agent, source, project, model, turn_count, touched_files, status, started_at, closed_at) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
             params![rec.session_id, rec.parent_session_id, rec.agent, rec.source, rec.project, rec.model, rec.turn_count as i64,

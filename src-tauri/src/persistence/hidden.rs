@@ -1,0 +1,144 @@
+//! Agents the user hid or deleted: one persisted flag per session id, one shared set every view reads.
+//!
+//! Hide keeps everything and only removes the agent from what is listed (the desktop, the terminal and what
+//! AETHER shows the model) until `unhide_agent`. Delete (`delete_agent`) also forgets what Radar stored about
+//! that session (its record, its tool digests, its verification receipts) and keeps the flag so the live
+//! observation of a process that is still running cannot bring it back. Neither touches another tool's files
+//! (transcripts, configuration), the feed cursors, project memory, the audit log, or any process.
+use super::*;
+use std::collections::HashSet;
+use std::sync::RwLock;
+
+const MAX_ID_CHARS: usize = 200;
+
+/// One flagged session, as `hidden_agents` lists it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HiddenAgent {
+    pub session_id: String,
+    pub hidden_at: u64,
+    /// Deleted (stored data forgotten) rather than only hidden.
+    pub deleted: bool,
+}
+
+/// What `delete_agent` removed from Radar's own database.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct DeleteReport {
+    pub records: usize,
+    pub digests: usize,
+    pub receipts: usize,
+}
+
+/// The shared set of hidden session ids (value: deleted rather than only hidden). Cloning shares it, so the
+/// `Memory` that writes the flag and the `EventStore` that every view reads from always agree.
+#[derive(Clone, Default)]
+pub struct Hidden(Arc<RwLock<HashMap<String, bool>>>);
+
+impl Hidden {
+    fn read(&self) -> std::sync::RwLockReadGuard<'_, HashMap<String, bool>> { self.0.read().unwrap_or_else(|e| e.into_inner()) }
+    fn write(&self) -> std::sync::RwLockWriteGuard<'_, HashMap<String, bool>> { self.0.write().unwrap_or_else(|e| e.into_inner()) }
+
+    pub fn contains(&self, session_id: &str) -> bool { self.read().contains_key(session_id) }
+    pub fn is_deleted(&self, session_id: &str) -> bool { self.read().get(session_id).copied().unwrap_or(false) }
+    pub fn ids(&self) -> HashSet<String> { self.read().keys().cloned().collect() }
+    pub fn is_empty(&self) -> bool { self.read().is_empty() }
+
+    /// Whether `event` belongs to a hidden session, or to a sub-agent of one.
+    pub fn hides(&self, event: &AgentEvent) -> bool {
+        let set = self.read();
+        !set.is_empty() && (set.contains_key(&event.session_id) || event.parent_session_id.as_deref().is_some_and(|p| set.contains_key(p)))
+    }
+
+    /// Replaces the whole set with `ids` (all plainly hidden), for a reader that only mirrors the database.
+    pub fn replace_ids(&self, ids: HashSet<String>) {
+        *self.write() = ids.into_iter().map(|id| (id, false)).collect();
+    }
+
+    fn replace(&self, rows: HashMap<String, bool>) { *self.write() = rows; }
+    fn set(&self, id: &str, deleted: bool) { self.write().insert(id.to_owned(), deleted); }
+    fn clear_one(&self, id: &str) { self.write().remove(id); }
+}
+
+fn valid(id: &str) -> Result<&str, String> {
+    if id.is_empty() || id.chars().count() > MAX_ID_CHARS || id.chars().any(char::is_control) { Err("invalid agent identity".to_owned()) } else { Ok(id) }
+}
+
+fn load(conn: &Connection) -> HashMap<String, bool> {
+    let Ok(mut stmt) = conn.prepare("SELECT session_id, deleted FROM hidden_agents") else { return HashMap::new() };
+    stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)? != 0)))
+        .map(|rows| rows.flatten().collect())
+        .unwrap_or_default()
+}
+
+/// The hidden ids of the database at `path`, read-only: it creates nothing and answers empty when the file or
+/// the table is missing. For a process (the terminal) that must not open `Memory`.
+pub fn read_hidden_ids(path: &Path) -> HashSet<String> {
+    use rusqlite::OpenFlags;
+    let Ok(conn) = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX) else { return HashSet::new() };
+    let _ = conn.busy_timeout(std::time::Duration::from_millis(200));
+    load(&conn).into_keys().collect()
+}
+
+impl Memory {
+    /// Makes `hidden` the set this memory keeps up to date, loaded from the database now. Call it with
+    /// `EventStore::hidden()` so one flag drives every reader of that store.
+    pub fn attach_hidden(&self, hidden: &Hidden) {
+        let conn = self.conn.lock().unwrap();
+        hidden.replace(load(&conn));
+        *self.hidden.lock().unwrap() = hidden.clone();
+    }
+
+    /// Flags `session_id` hidden. Keeps the first time when it already was.
+    pub fn hide_agent(&self, session_id: &str, now: u64) -> Result<(), String> {
+        self.flag(valid(session_id)?, now, false)
+    }
+
+    /// Shows `session_id` again. `Ok(false)` when it was not hidden.
+    pub fn unhide_agent(&self, session_id: &str) -> Result<bool, String> {
+        let id = valid(session_id)?;
+        let conn = self.conn.lock().unwrap();
+        let removed = conn.execute("DELETE FROM hidden_agents WHERE session_id = ?1", [id]).map_err(|e| e.to_string())?;
+        self.hidden.lock().unwrap().clear_one(id);
+        Ok(removed > 0)
+    }
+
+    /// Forgets what Radar stored about `session_id` and keeps it hidden. Files of other tools and processes are never touched.
+    pub fn delete_agent(&self, session_id: &str, now: u64) -> Result<DeleteReport, String> {
+        let id = valid(session_id)?;
+        // Flag first: from here a late event no longer re-creates the record.
+        self.flag(id, now, true)?;
+        self.acc.lock().unwrap().remove(id);
+        self.pending.lock().unwrap().remove(id);
+        let conn = self.conn.lock().unwrap();
+        let gone = |sql: &str| conn.execute(sql, [id]).map_err(|e| e.to_string());
+        Ok(DeleteReport {
+            records: gone("DELETE FROM session_records WHERE session_id = ?1")?,
+            digests: gone("DELETE FROM agent_digest WHERE session_id = ?1")?,
+            receipts: gone("DELETE FROM verify_receipts WHERE session_id = ?1")?,
+        })
+    }
+
+    /// Every hidden or deleted agent, oldest flag first.
+    pub fn hidden_agents(&self) -> Vec<HiddenAgent> {
+        let conn = self.conn.lock().unwrap();
+        let Ok(mut stmt) = conn.prepare("SELECT session_id, hidden_at, deleted FROM hidden_agents ORDER BY hidden_at, session_id") else { return vec![] };
+        stmt.query_map([], |r| Ok(HiddenAgent { session_id: r.get(0)?, hidden_at: r.get::<_, i64>(1)? as u64, deleted: r.get::<_, i64>(2)? != 0 }))
+            .map(|rows| rows.flatten().collect())
+            .unwrap_or_default()
+    }
+
+    pub fn is_agent_hidden(&self, session_id: &str) -> bool { self.hidden.lock().unwrap().contains(session_id) }
+
+    fn flag(&self, id: &str, now: u64, deleted: bool) -> Result<(), String> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO hidden_agents (session_id, hidden_at, deleted) VALUES (?1, ?2, ?3)
+             ON CONFLICT(session_id) DO UPDATE SET deleted = MAX(deleted, excluded.deleted)",
+            params![id, now as i64, deleted as i64],
+        ).map_err(|e| e.to_string())?;
+        let set = self.hidden.lock().unwrap();
+        let deleted = deleted || set.is_deleted(id);
+        set.set(id, deleted);
+        Ok(())
+    }
+}

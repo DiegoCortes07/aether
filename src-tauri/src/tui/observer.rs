@@ -101,6 +101,10 @@ pub(super) struct Session {
     usage_mirror: Option<UsageMirror>,
     /// The reader of what is left in DeepSeek (T20f). Only the real session has one: `start` never reads a credential.
     balance: Option<Balance>,
+    /// Where the desktop keeps the hidden-agents flag; read-only, never created from here.
+    memory_db: std::path::PathBuf,
+    /// When the flag was last read, so the 250 ms tick does not open the database each time.
+    hidden_polled: Mutex<Option<std::time::Instant>>,
     /// Result of the last `stop`, so a second call answers the same.
     clean: bool,
 }
@@ -112,6 +116,8 @@ pub(super) struct Session {
 const REPLACE_WAIT: Duration = Duration::from_secs(5);
 /// How often that is checked.
 const REPLACE_POLL: Duration = Duration::from_millis(50);
+/// How often the hidden-agents flag is re-read from the database.
+const HIDDEN_POLL: Duration = Duration::from_secs(1);
 /// How long one question about the observer's build may wait.
 const STATUS_TIMEOUT: Duration = Duration::from_millis(500);
 
@@ -235,7 +241,7 @@ pub(super) fn start(root: &DataRoot, launcher: impl FnOnce(&DataRoot) -> LaunchR
     let on_feed: FeedSink = Arc::new(move |coverage| *feed_slot.lock().unwrap_or_else(PoisonError::into_inner) = coverage);
     let usage_mirror = startup::start_usage_mirror_with_feed(root, usage_sink, usage.clone(), on_status, on_facts, on_feed);
 
-    Session { events, usage, claude, facts, feed, report, launch, mirror: Some(mirror), usage_mirror: Some(usage_mirror), balance: None, clean: true }
+    Session { events, usage, claude, facts, feed, report, launch, mirror: Some(mirror), usage_mirror: Some(usage_mirror), balance: None, memory_db: root.memory_path(), hidden_polled: Mutex::new(None), clean: true }
 }
 
 fn read<T: Clone>(slot: &Mutex<T>) -> T {
@@ -272,6 +278,18 @@ impl Session {
         Snapshot { events: self.events.snapshot(), usage: self.usage.all(), claude: read(&self.claude), report, view }
     }
 
+    /// Copies the desktop's hidden-agents flag into the mirrored store, at most once a second. True when it changed.
+    fn refresh_hidden(&self) -> bool {
+        let mut polled = self.hidden_polled.lock().unwrap_or_else(PoisonError::into_inner);
+        if polled.is_some_and(|t| t.elapsed() < HIDDEN_POLL) { return false; }
+        *polled = Some(std::time::Instant::now());
+        let now = crate::persistence::read_hidden_ids(&self.memory_db);
+        let hidden = self.events.hidden();
+        if now == hidden.ids() { return false; }
+        hidden.replace_ids(now);
+        true
+    }
+
     /// What the panels read, cheaply: the change key and the coverage come from the mirror report alone, and the
     /// event store is cloned (up to 5000 events) only when `last` is not that key. The key moves when events were
     /// applied or the store was reset or lost history; it is read BEFORE the events, so at worst a later tick
@@ -281,7 +299,8 @@ impl Session {
         let key = counters.map_or([0; 3], |c| [c.events_applied, c.epoch_resets, c.retention_losses]);
         let now = collector::now_ms();
         let coverage = serde_json::to_value(self.status()).map_or(Coverage::Incomplete, |view| coverage(&view, now));
-        let events = (last != Some(&key)).then(|| self.events.snapshot());
+        let hidden_changed = self.refresh_hidden();
+        let events = (hidden_changed || last != Some(&key)).then(|| self.events.snapshot());
         Mirror { key, coverage, offset_min: local_offset_min(), events }
     }
 
