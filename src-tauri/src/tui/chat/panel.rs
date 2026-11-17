@@ -125,6 +125,7 @@ const STATE_COMMAND: &str = "actuando";
 /// What `/plan` and Shift+Tab say (S14).
 const PLAN_ON: &str = "Modo plan activado: AETHER solo lee e investiga; cualquier herramienta que escriba, lance, envíe o detenga se rechaza antes de preguntarte. Tus comandos (/send, /new…) siguen funcionando y piden tu «sí». Shift+Tab o /plan lo desactiva.";
 const PLAN_OFF: &str = "Modo plan desactivado: AETHER vuelve a poder actuar, con tu confirmación donde hace falta.";
+const PLAN_WITHDREW: &str = "La pregunta que esperaba tu respuesta quedó cancelada: no se hizo nada.";
 const NO_PLAN_CHAT: &str = "Sin chat no hay modo plan: no hay AETHER que limitar.";
 /// The plan-mode line of `/status` and `/context`.
 const PLAN_LINE_ON: &str = "Modo plan: activado (AETHER solo puede leer; tus comandos siguen funcionando)";
@@ -523,9 +524,16 @@ impl Panel {
             self.note = Some(NO_PLAN_CHAT.to_owned());
             return;
         };
+        // Turning plan mode on withdraws a question that still waits (`Aether::set_plan_mode`); the note says so.
+        let withdrawn = on && engine.question_expires().is_some();
         engine.set_plan_mode(on);
         self.plan = on;
-        self.note = Some(if on { PLAN_ON } else { PLAN_OFF }.to_owned());
+        self.note = Some(match (on, withdrawn) {
+            (true, true) => format!("{PLAN_ON} {PLAN_WITHDREW}"),
+            (true, false) => PLAN_ON.to_owned(),
+            (false, _) => PLAN_OFF.to_owned(),
+        });
+        self.sync_question();
     }
 
     /// Plan mode is on (S14): AETHER's model may only read.
@@ -1374,6 +1382,12 @@ impl Panel {
                     Ok(AetherEvent::State { state }) => {
                         changed |= self.state != state;
                         self.state = state;
+                        // A new step («pensando») or the answer («hablando») means the last tool is done, also for the
+                        // tools that send no `Tool` of their own (`list_projects`, `memory_status`, …). A tool's own
+                        // «investigando» keeps its row.
+                        if matches!(state, "pensando" | "hablando") {
+                            changed |= self.using.take().is_some();
+                        }
                     }
                     // The tool in use (S14): a live row while the turn runs, not an entry of the log.
                     Ok(AetherEvent::ToolStart { tool, summary }) => {

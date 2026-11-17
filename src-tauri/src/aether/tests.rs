@@ -4443,3 +4443,22 @@ fn in_plan_mode_the_users_typed_commands_still_ask_and_run_after_the_yes_without
     assert!(!format!("{mission:?}").contains("modo plan"), "{mission:?}");
     assert!(r.prompts().is_empty(), "neither the commands nor the yes reached the model");
 }
+
+#[test]
+fn turning_plan_mode_on_withdraws_a_question_that_still_waits_so_a_later_yes_runs_nothing() {
+    // Verifier T5a A1: a write asked before plan mode came on must not run on one «sí» after it.
+    let r = rig(&[r#"{"say":"respuesta del modelo"}"#], none());
+    let asked = r.aether.run_direct(&Call { tool: "message_agent".into(), args: serde_json::json!({"target": "t-gs1", "text": "corre los tests"}) }).unwrap();
+    assert!(matches!(&asked, direct::Direct::Asked(_)), "{asked:?}");
+    assert!(r.aether.question_expires().is_some());
+    r.aether.set_plan_mode(true);
+    assert!(r.aether.question_expires().is_none(), "the question is withdrawn");
+    let _ = r.aether.say("sí");
+    assert!(r.host.log.lock().unwrap().is_empty(), "nothing was typed into the agent");
+    // Switching plan mode off withdraws nothing: a typed write asked then still waits for its yes.
+    r.aether.set_plan_mode(false);
+    let asked = r.aether.run_direct(&Call { tool: "message_agent".into(), args: serde_json::json!({"target": "t-gs1", "text": "otra vez"}) }).unwrap();
+    assert!(matches!(&asked, direct::Direct::Asked(_)), "{asked:?}");
+    r.aether.set_plan_mode(false);
+    assert!(r.aether.question_expires().is_some());
+}

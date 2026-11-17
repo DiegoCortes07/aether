@@ -517,9 +517,14 @@ impl Aether {
 
     /// Plan mode on or off (aether-tui-terminal-manager S14): while on, the model may only use `READ_ONLY_TOOLS` and its
     /// prompt says so; every other call is refused before any confirmation (`think`). The user's own typed commands
-    /// (`run_direct`) and answers are not limited by it. For this run only: nothing is saved.
+    /// (`run_direct`) and answers are not limited by it. For this run only: nothing is saved. Turning it on withdraws a
+    /// question that still waits (rejected, as a cancel does): one asked before plan mode would otherwise still run on
+    /// a single «sí» or `y`.
     pub fn set_plan_mode(&self, on: bool) {
         self.plan.store(on, Ordering::SeqCst);
+        if on {
+            self.drop_pending();
+        }
     }
 
     /// Whether plan mode is on.

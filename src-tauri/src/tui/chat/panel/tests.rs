@@ -36,6 +36,10 @@ struct Fake {
 impl Engine for Fake {
     fn set_plan_mode(&self, on: bool) {
         self.plans.lock().unwrap().push(on);
+        // As `Aether::set_plan_mode`: turning it on withdraws a question that still waits.
+        if on {
+            *self.question.lock().unwrap() = None;
+        }
     }
     fn say(&self, text: &str, session: Option<&str>) -> Result<(), String> {
         self.scopes.lock().unwrap().push(session.map(str::to_owned));
@@ -1957,4 +1961,38 @@ fn plan_switches_with_the_command_or_shift_tab_tells_the_engine_and_says_so_in_s
     let mut bare = Panel::no_session();
     bare.run_command("plan");
     assert_eq!((bare.plan_mode(), bare.note()), (false, Some(NO_PLAN_CHAT)));
+}
+
+#[test]
+fn a_new_step_or_the_answer_ends_the_tool_in_use_even_for_a_tool_that_sends_no_result() {
+    // Verifier T5a B1: `list_projects`, `memory_status`, … send no `Tool`; the row must not outlive them.
+    let (_fake, tx, mut panel) = fixture(vec![], false);
+    panel.submit("¿qué proyectos tengo?");
+    tx.send(AetherEvent::ToolStart { tool: "list_projects".into(), summary: String::new() }).unwrap();
+    tx.send(AetherEvent::State { state: "investigando" }).unwrap();
+    panel.poll();
+    assert_eq!(panel.using(), Some(("list_projects", "")), "a tool's own «investigando» keeps its row");
+    tx.send(AetherEvent::State { state: "pensando" }).unwrap();
+    panel.poll();
+    assert_eq!(panel.using(), None, "the next step: the tool is done");
+    assert!(!all_text(120, 40, &panel).contains("usando"));
+    tx.send(AetherEvent::ToolStart { tool: "memory_status".into(), summary: String::new() }).unwrap();
+    tx.send(AetherEvent::State { state: "hablando" }).unwrap();
+    panel.poll();
+    assert_eq!(panel.using(), None, "the answer: the tool is done");
+}
+
+#[test]
+fn turning_plan_mode_on_says_the_waiting_question_was_withdrawn() {
+    // Verifier T5a A1: the engine withdraws it (`Aether::set_plan_mode`); the note says nothing was done.
+    let (fake, _, mut panel) = fixture(vec![], false);
+    *fake.question.lock().unwrap() = Some(u64::MAX);
+    panel.run_command("plan on");
+    assert_eq!(panel.note(), Some(format!("{PLAN_ON} {PLAN_WITHDREW}").as_str()));
+    assert!(fake.question.lock().unwrap().is_none());
+    // With nothing waiting, or switching it off, the notes are as before.
+    panel.run_command("plan off");
+    assert_eq!(panel.note(), Some(PLAN_OFF));
+    panel.run_command("plan on");
+    assert_eq!(panel.note(), Some(PLAN_ON));
 }
