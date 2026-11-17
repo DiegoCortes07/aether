@@ -32,6 +32,8 @@ pub(crate) const AYUDA: &str = "ayuda";
 pub(crate) const FILTRO: &str = "filtro del radar";
 /// The Ctrl+F search of the conversation.
 pub(crate) const BUSCAR_CHAT: &str = "búsqueda en el chat";
+/// The suggestions of an `@` word of a message.
+pub(crate) const MENCION: &str = "sugerencias de menciones";
 
 /// One row of the table: the key as the user presses it, where it works, what it does.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -118,6 +120,10 @@ pub(crate) const SHORTCUTS: &[Shortcut] = &[
     row("Tab", COMANDO, "completar la sugerencia elegida"),
     row("Enter", COMANDO, "completar una palabra a medias; con el comando completo, ejecutarlo"),
     row("Esc", COMANDO, "ocultar las sugerencias (otra vez, volver al radar)"),
+    row("@", ENTRADA, "al empezar una palabra: mencionar una terminal (@t-…), una misión o un archivo del proyecto"),
+    row("↑ / ↓", MENCION, "elegir la sugerencia"),
+    row("Tab / Enter", MENCION, "completar la mención elegida (va como texto en tu mensaje; otro Enter lo envía)"),
+    row("Esc", MENCION, "ocultar las sugerencias de esta palabra"),
     row("Ctrl+R", BUSQUEDA, "la siguiente coincidencia más antigua"),
     row("Enter / →", BUSQUEDA, "poner la coincidencia en la entrada (no envía nada)"),
     row("Esc", BUSQUEDA, "salir sin cambiar el borrador"),
@@ -239,6 +245,13 @@ pub(crate) const BAR_COMANDO: &[Hint] = &[
     hint(COMANDO, "Esc", "Esc", "ocultar"),
     hint(GLOBAL, "F1", "F1", "ayuda"),
 ];
+/// An `@` word with the preview of its mentions.
+pub(crate) const BAR_MENCION: &[Hint] = &[
+    hint(MENCION, "↑ / ↓", "↑ ↓", "elegir"),
+    hint(MENCION, "Tab / Enter", "Tab", "completar"),
+    hint(MENCION, "Esc", "Esc", "ocultar"),
+    hint(GLOBAL, "F1", "F1", "ayuda"),
+];
 /// The Ctrl+R search.
 pub(crate) const BAR_BUSQUEDA: &[Hint] = &[
     hint(BUSQUEDA, "Ctrl+R", "Ctrl+R", "anterior"),
@@ -272,4 +285,4 @@ pub(crate) const BAR_TERMINAL: &[Hint] = &[
 
 /// Every bar, for the tests that pin them to the table.
 #[cfg(test)]
-pub(crate) const BARS: &[&[Hint]] = &[BAR_RADAR, BAR_FILTRADO, BAR_FILTRO, BAR_VENTANA, BAR_ENTRADA, BAR_COMANDO, BAR_BUSQUEDA, BAR_BUSCAR_CHAT, BAR_SELECTOR, BAR_MODELOS, BAR_AYUDA, BAR_TERMINAL];
+pub(crate) const BARS: &[&[Hint]] = &[BAR_RADAR, BAR_FILTRADO, BAR_FILTRO, BAR_VENTANA, BAR_ENTRADA, BAR_COMANDO, BAR_MENCION, BAR_BUSQUEDA, BAR_BUSCAR_CHAT, BAR_SELECTOR, BAR_MODELOS, BAR_AYUDA, BAR_TERMINAL];

@@ -37,6 +37,7 @@ mod selection;
 mod settings;
 mod shortcuts;
 mod quota;
+mod mention;
 mod radar;
 mod search;
 mod sky;
@@ -354,6 +355,8 @@ struct Board {
     manage: Option<picker::Manage>,
     /// The programs `n` offers; `None` reads them from the environment the way the host does (`protocol::programs`).
     programs: Option<Vec<crate::terminal::protocol::ProgramInfo>>,
+    /// The files `@` offers, listed per folder off the UI thread (terminal-manager S14; a test hands its own lister).
+    mention_files: mention::Files,
     /// The names this computer gives the hosted terminals (`/alias`, `r`), by host id, as `tui-settings.json` keeps them.
     aliases: settings::Aliases,
 }
@@ -583,6 +586,16 @@ impl Board {
         let reported = self.events.iter().rev().filter(|e| e.session_id == row.id).find_map(|e| e.project.clone().filter(|p| !p.trim().is_empty()));
         let hosted = self.hosted.iter().find(|s| radar::host_row_id(s) == row.id).map(|s| radar::host_agent(s).1.to_owned());
         reported.or(hosted).or_else(|| row.project.clone()).filter(|folder| !folder.trim().is_empty())
+    }
+
+    /// The folder of the radar's selection (terminal-manager S14: the files `@` offers, where `!` runs), by the rule `n`
+    /// starts with: the selected session's project, else the selected hosted terminal's own folder (the first two
+    /// folders `new_folders` offers). `None` when nothing is selected or it names no folder; never another project.
+    fn selected_folder(&self) -> Option<String> {
+        let selected = self.selected_session().and_then(|id| self.rows.iter().find(|r| r.id == id));
+        selected
+            .and_then(|row| self.row_folder(row))
+            .or_else(|| self.selected_terminal().map(|s| radar::host_agent(s).1.to_owned()).filter(|c| !c.trim().is_empty()))
     }
 
     /// The folders `n` offers (terminal-manager S8), each once: the selected session's project first (Enter twice starts
@@ -1343,6 +1356,34 @@ fn alias_command(arg: &str, board: &mut Board, panel: Option<&mut Panel>) {
     }
 }
 
+/// Aether's own working folder: where `@` files come from and `!` runs with nothing selected on the radar
+/// (terminal-manager S14).
+fn aether_folder() -> std::path::PathBuf {
+    std::env::current_dir().unwrap_or_default()
+}
+
+/// What an `@` word may complete to (terminal-manager S14, keys rule 23), handed to the key machine only while the cursor
+/// ends one: the radar's hosted terminals with the names this computer gave them, the missions of this run, and the
+/// files of the selected row's folder (or Aether's), which `Board::mention_files` lists off this thread. True when a
+/// file listing came in since the last call, so its rows are drawn.
+fn sync_mentions(state: &mut State, board: &mut Board) -> bool {
+    if !state.wants_mentions() {
+        return false;
+    }
+    let folder = board.selected_folder().map(std::path::PathBuf::from).unwrap_or_else(aether_folder);
+    let (files, arrived) = board.mention_files.get(&folder);
+    let terminals: Vec<(String, Option<String>, String, String)> = board
+        .hosted
+        .iter()
+        .map(|s| {
+            let (program, folder) = radar::host_agent(s);
+            (s.id.clone(), board.aliases.get(&s.id).cloned(), program.to_owned(), folder.to_owned())
+        })
+        .collect();
+    state.set_mentions(std::sync::Arc::new(mention::candidates(&terminals, &board.mission_groups, &files)));
+    arrived
+}
+
 /// The first word of a command line (the command), and what follows it.
 fn command_word(line: &str) -> (&str, &str) {
     let line = line.trim();
@@ -1702,6 +1743,7 @@ where
                     view.take_dirty();
                 }
                 sync_model_names(&mut state, panel.as_ref());
+                sync_mentions(&mut state, &mut board);
                 let text = draw(terminal, &state, shown.as_ref(), &board, &picker, panel.as_ref(), selection.as_mut(), attached.as_mut())?;
                 after_draw();
                 // A finished selection: its text, read from the frame that shows it, goes to the clipboard, and the chat
@@ -1740,7 +1782,9 @@ where
                 }
                 // An armed quit that got no second Ctrl+C in time takes its hint away (keys rule 2).
                 let disarmed = state.expire_quit(crate::collector::now_ms());
-                if now != shown || panels || chat || disarmed || output {
+                // The files of an `@` word that came in from their listing show on this frame (terminal-manager S14).
+                let mentioned = sync_mentions(&mut state, &mut board);
+                if now != shown || panels || chat || disarmed || output || mentioned {
                     shown = now;
                     sync_model_names(&mut state, panel.as_ref());
                     draw(terminal, &state, shown.as_ref(), &board, &picker, panel.as_ref(), selection.as_mut(), attached.as_mut())?;
@@ -1818,6 +1862,8 @@ where
                         }
                     }
                 }
+                // ...and what an `@` word may complete to, so Tab and Enter take the list that was drawn (keys rule 23).
+                sync_mentions(&mut state, &mut board);
                 let action = match state.handle(key) {
                     // Ctrl+V (tui-five-adjustments S5): the system clipboard, pasted where the key was pressed.
                     Action::PasteClipboard => paste_clipboard(&mut state, panel.as_mut()),
@@ -2603,6 +2649,7 @@ fn bar_for(state: &State, window: bool, models_step: bool) -> &'static [shortcut
         None if state.secret.is_some() => &[],
         None if state.find_query().is_some() => shortcuts::BAR_BUSCAR_CHAT,
         None if state.search_view().is_some() => shortcuts::BAR_BUSQUEDA,
+        None if state.focus == Focus::Input && matches!(state.preview(), Some(commands::Preview::Mentions { .. })) => shortcuts::BAR_MENCION,
         None if state.focus == Focus::Input && state.preview().is_some() => shortcuts::BAR_COMANDO,
         None if state.focus == Focus::Input => shortcuts::BAR_ENTRADA,
         None if state.filter_typing() => shortcuts::BAR_FILTRO,

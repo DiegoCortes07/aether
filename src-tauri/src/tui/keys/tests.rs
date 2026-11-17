@@ -2524,3 +2524,104 @@ fn ctrl_r_keeps_searching_the_message_history_as_before() {
     assert_eq!(s.handle(key(K::Enter)), Action::Redraw);
     assert_eq!(s.input, "uno");
 }
+
+// ---- terminal-manager S14: `@` mentions (rule 23) --------------------------------------------------------------------
+
+fn with_mentions() -> State {
+    let mut s = typing();
+    let terminals = vec![("1a2b".to_owned(), Some("revisor".to_owned()), "claude".to_owned(), "C:/p".to_owned())];
+    let missions = vec![("C:/r-worktrees/arreglo-login".to_owned(), "C:/r".to_owned())];
+    let files = vec!["src/main.rs".to_owned(), "notas varias/a b.txt".to_owned()];
+    s.set_mentions(Arc::new(mention::candidates(&terminals, &missions, &files)));
+    s
+}
+
+fn mentioned(s: &State) -> Vec<String> {
+    match s.preview() {
+        Some(Preview::Mentions { items, .. }) => items.iter().map(|m| m.insert.clone()).collect(),
+        _ => Vec::new(),
+    }
+}
+
+#[test]
+fn an_at_word_shows_its_mentions_and_tab_or_enter_completes_only_that_word() {
+    let mut s = with_mentions();
+    type_str(&mut s, "mira ");
+    assert!(s.preview().is_none() && !s.wants_mentions());
+    type_str(&mut s, "@");
+    assert!(s.wants_mentions());
+    assert_eq!(mentioned(&s), ["t-1a2b", "arreglo-login", "src/main.rs", "\"notas varias/a b.txt\""]);
+    type_str(&mut s, "rev");
+    assert_eq!(mentioned(&s), ["t-1a2b"], "the name /alias gave it finds it");
+    assert_eq!(s.handle(key(K::Tab)), Action::Redraw);
+    assert_eq!((s.input.as_str(), s.cursor), ("mira @t-1a2b ", "mira @t-1a2b ".len()));
+    assert!(s.preview().is_none(), "the word is done");
+    type_str(&mut s, "y @not");
+    // Enter on an `@` word completes it and sends nothing; the next Enter sends the line as the user's own text.
+    s.handle(key(K::Backspace));
+    s.handle(key(K::Backspace));
+    s.handle(key(K::Backspace));
+    type_str(&mut s, "notas");
+    assert_eq!(mentioned(&s), ["\"notas varias/a b.txt\""]);
+    assert_eq!(s.handle(key(K::Enter)), Action::Redraw);
+    assert_eq!(s.input, "mira @t-1a2b y @\"notas varias/a b.txt\" ", "a path with blanks is quoted");
+    assert_eq!(s.handle(key(K::Enter)), Action::Submit("mira @t-1a2b y @\"notas varias/a b.txt\" ".to_owned()));
+}
+
+#[test]
+fn up_and_down_choose_a_mention_and_esc_hides_them_for_that_word_only() {
+    let mut s = with_mentions();
+    type_str(&mut s, "@");
+    assert_eq!(s.handle(key(K::Down)), Action::Redraw);
+    assert_eq!(s.handle(key(K::Down)), Action::Redraw);
+    assert!(matches!(s.preview(), Some(Preview::Mentions { cursor: 2, .. })));
+    assert_eq!(s.handle(key(K::Tab)), Action::Redraw);
+    assert_eq!(s.input, "@src/main.rs ");
+    type_str(&mut s, "@ar");
+    assert_eq!(s.handle(key(K::Esc)), Action::Redraw, "Esc hides the popup, the input keeps the focus");
+    assert_eq!((s.preview(), s.focus), (None, Focus::Input));
+    type_str(&mut s, "r");
+    assert!(s.preview().is_none(), "still hidden while that word is typed");
+    type_str(&mut s, " @ar");
+    assert_eq!(mentioned(&s), ["arreglo-login", "\"notas varias/a b.txt\""], "a new @ word shows its own");
+    // Ctrl+Z undoes a completion in one step.
+    s.handle(key(K::Tab));
+    assert_eq!(s.input, "@src/main.rs @arr @arreglo-login ");
+    s.handle(ev(K::Char('z'), M::CONTROL, Kind::Press));
+    assert_eq!(s.input, "@src/main.rs @arr @ar");
+}
+
+#[test]
+fn an_at_inside_a_word_a_command_or_command_mode_shows_no_mentions() {
+    let mut s = with_mentions();
+    type_str(&mut s, "ana@");
+    assert!(s.preview().is_none(), "an e-mail-like word");
+    let mut s = with_mentions();
+    type_str(&mut s, "/send t-1 @");
+    assert!(!matches!(s.preview(), Some(Preview::Mentions { .. })), "a command line keeps its own preview");
+    let mut s = commanding();
+    s.set_mentions(with_mentions().mentions.clone());
+    type_str(&mut s, "@");
+    assert!(s.preview().is_none());
+    let mut s = typing();
+    type_str(&mut s, "@");
+    assert!(s.preview().is_none(), "nothing to mention: no popup");
+    assert_eq!(s.handle(key(K::Enter)), Action::Submit("@".to_owned()), "and Enter sends as before");
+}
+
+#[test]
+fn the_slash_preview_and_enter_on_a_message_keep_their_rules() {
+    // Pinned as they were before mentions: `/pr` + Tab completes the first match with a space, Enter on a half word
+    // completes it and runs nothing, Enter on a plain message sends it.
+    let mut s = with_mentions();
+    type_str(&mut s, "/pr");
+    assert_eq!(s.handle(key(K::Tab)), Action::Redraw);
+    assert_eq!(s.input, "/provider ");
+    let mut s = with_mentions();
+    type_str(&mut s, "/mo");
+    assert_eq!(s.handle(key(K::Enter)), Action::Redraw);
+    assert_eq!(s.input, "/model ", "the space waits for its name, as before");
+    let mut s = with_mentions();
+    type_str(&mut s, "hola");
+    assert_eq!(s.handle(key(K::Enter)), Action::Submit("hola".to_owned()));
+}

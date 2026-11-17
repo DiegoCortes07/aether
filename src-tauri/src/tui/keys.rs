@@ -132,6 +132,12 @@
 //!    command preview, image paste or keystroke paste happens while it is open. In the secret entry, under a modal and
 //!    in the history search Ctrl+F does nothing.
 //!
+//! 23. Mentions (terminal-manager S14): in a message (not a command line, not command mode), a word that starts with `@`
+//!    and ends at the cursor shows the mentions that match it (`Preview::Mentions`, from `State::set_mentions`, which
+//!    the loop fills while `wants_mentions`: hosted terminals, missions, files; `mention`). Up/Down choose, Tab or Enter
+//!    complete the chosen one (only that word, with a space after it, one undo step) and Enter sends nothing then; Esc
+//!    hides them for that word. An `@` inside a word (an e-mail) is text, and with nothing to mention there is no popup.
+//!
 //! Alt/Ctrl combinations other than the actions above do nothing and never insert text. One exception is
 //! Ctrl+Alt on a character: Windows reports AltGr (needed for `@` on Spanish layouts) that way, so
 //! in input focus it types the character. Ctrl+V in the input or the secret entry is `PasteClipboard`
@@ -140,8 +146,10 @@
 //! reads the keys of that paste as one paste (`paste_key`), so the chip rule holds for it too.
 
 use super::commands::{self, Preview};
+use super::mention;
 use super::secret::Secret;
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use std::sync::Arc;
 
 #[cfg(test)]
 mod tests;
@@ -395,6 +403,10 @@ pub(crate) struct State {
     pub(crate) queued: usize,
     /// The chat search (rule 22): its query, while it is open.
     find: Option<String>,
+    /// Everything an `@` word may complete to (rule 23); the loop refreshes it while one is typed.
+    mentions: Arc<Vec<mention::Candidate>>,
+    /// Esc hid the mentions of the `@` word that starts at this byte (rule 23).
+    mention_off: Option<usize>,
 }
 
 /// The radar filter of rule 16: its query and whether it is being typed.
@@ -769,11 +781,34 @@ impl State {
     /// The command preview (T21b, S28), when the input shows one: the line is a command (plain input starting with `/`, or
     /// command mode) and no modal, secret entry or Esc has hidden it. It only reads the line; it never changes it.
     pub(crate) fn preview(&self) -> Option<Preview> {
-        if self.modal.is_some() || self.secret.is_some() || self.search.is_some() || self.find.is_some() || self.focus != Focus::Input || self.preview_off {
+        if self.modal.is_some() || self.secret.is_some() || self.search.is_some() || self.find.is_some() || self.focus != Focus::Input {
+            return None;
+        }
+        // An `@` word of a message (rule 23): its own Esc, so a later word of the line still shows its mentions.
+        if !self.command_mode && !self.input.starts_with('/') {
+            let (start, typed) = mention::word_at(&self.input, self.cursor)?;
+            if self.mention_off == Some(start) {
+                return None;
+            }
+            let items = mention::matching(&self.mentions, typed);
+            let cursor = self.choice.min(items.len().checked_sub(1)?);
+            return Some(Preview::Mentions { items, cursor });
+        }
+        if self.preview_off {
             return None;
         }
         let line = if self.command_mode { self.input.strip_prefix('/').unwrap_or(&self.input) } else { self.input.strip_prefix('/')? };
         Preview::for_line_with_hints(line, self.choice, &self.model_names, &self.effort_names)
+    }
+
+    /// Everything an `@` word may complete to (rule 23), from the loop.
+    pub(crate) fn set_mentions(&mut self, all: Arc<Vec<mention::Candidate>>) {
+        self.mentions = all;
+    }
+
+    /// Whether the cursor ends an `@` word of a message, so the loop gathers the mentions only then (rule 23).
+    pub(crate) fn wants_mentions(&self) -> bool {
+        self.focus == Focus::Input && !self.command_mode && !self.input.starts_with('/') && mention::word_at(&self.input, self.cursor).is_some()
     }
 
     /// The valid models of the active provider, listed by the hint row after `/model `.
@@ -795,7 +830,21 @@ impl State {
     /// Puts suggestion `i` of the preview into the input (Tab, or a click): its name, a space after it when it takes
     /// arguments, and the cursor at the end. A slash already typed stays. False when there is no such suggestion.
     pub(crate) fn complete(&mut self, i: usize) -> bool {
-        let Some(Preview::List { items, .. }) = self.preview() else { return false };
+        let preview = self.preview();
+        // A mention (rule 23) replaces only its `@` word, with a space after it; one undo step.
+        if let Some(Preview::Mentions { items, .. }) = &preview {
+            let (Some(mention), Some((start, _))) = (items.get(i), mention::word_at(&self.input, self.cursor)) else { return false };
+            self.checkpoint(false);
+            // A blank already after the word is the space: the cursor goes past it.
+            let blank = self.input[self.cursor..].chars().next().filter(|c| c.is_whitespace()).map_or(0, char::len_utf8);
+            let text = format!("@{}{}", mention.insert, if blank == 0 { " " } else { "" });
+            self.input.replace_range(start..self.cursor, &text);
+            self.cursor = start + text.len() + blank;
+            self.choice = 0;
+            self.typing_run = false;
+            return true;
+        }
+        let Some(Preview::List { items, .. }) = preview else { return false };
         let Some(command) = items.get(i) else { return false };
         let slash = if self.input.starts_with('/') { "/" } else { "" };
         self.input = format!("{slash}{}{}", command.name, if command.takes_args { " " } else { "" });
@@ -811,18 +860,20 @@ impl State {
 
     /// Up/Down over the suggestions; true when the choice moved (it clamps at both ends, like the provider picker).
     fn choose(&mut self, dir: Dir) -> bool {
-        let Some(Preview::List { items, cursor }) = self.preview() else { return false };
+        let Some((rows, cursor)) = self.preview().and_then(|p| p.is_list().then(|| p.rows()).zip(p.chosen())) else { return false };
         let next = match dir {
             Dir::Up => cursor.saturating_sub(1),
-            Dir::Down => (cursor + 1).min(items.len() - 1),
+            Dir::Down => (cursor + 1).min(rows - 1),
         };
         self.choice = next;
         next != cursor
     }
 
-    /// The line changed: the choice starts over, and an emptied line is a new one for the popup Esc hid.
+    /// The line changed: the choice starts over, an emptied line is a new one for the popup Esc hid, and an `@` word
+    /// Esc hid shows its mentions again once it is edited (rule 23).
     fn edited(&mut self) {
         self.choice = 0;
+        self.mention_off = None;
         if self.input.is_empty() {
             self.preview_off = false;
         }
@@ -1237,7 +1288,8 @@ impl State {
         }
         // The command preview (T21b) takes Up/Down/Tab/Esc while it is shown; every other key keeps its meaning.
         if let Some(preview) = self.preview() {
-            let list = matches!(preview, Preview::List { .. });
+            let list = preview.is_list();
+            let mentions = matches!(preview, Preview::Mentions { .. });
             match key.code {
                 KeyCode::Up | KeyCode::Down if list => {
                     let moved = self.choose(if key.code == KeyCode::Up { Dir::Up } else { Dir::Down });
@@ -1248,10 +1300,15 @@ impl State {
                     return if self.complete(at) { Action::Redraw } else { Action::None };
                 }
                 // Enter on a word that is not a command yet completes the chosen suggestion, like Tab; on a complete word
-                // (or with no list) it falls through and runs the line.
-                KeyCode::Enter if list && !self.word_is_command() => {
+                // (or with no list) it falls through and runs the line. On an `@` word it always completes (rule 23): the
+                // next Enter sends.
+                KeyCode::Enter if list && (mentions || !self.word_is_command()) => {
                     let at = self.choice;
                     return if self.complete(at) { Action::Redraw } else { Action::None };
+                }
+                KeyCode::Esc if mentions => {
+                    self.mention_off = mention::word_at(&self.input, self.cursor).map(|(start, _)| start);
+                    return Action::Redraw;
                 }
                 KeyCode::Esc => {
                     self.preview_off = true;

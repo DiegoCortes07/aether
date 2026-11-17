@@ -156,3 +156,12 @@ fn the_chat_search_keys_are_in_the_table() {
         assert!(listed(keys, BUSCAR_CHAT), "{keys} is missing from «{BUSCAR_CHAT}»");
     }
 }
+
+#[test]
+fn the_mention_keys_are_in_the_table() {
+    // terminal-manager S14: «Mención con `@` y autocompletado».
+    assert!(listed("@", ENTRADA));
+    for keys in ["↑ / ↓", "Tab / Enter", "Esc"] {
+        assert!(listed(keys, MENCION), "{keys} is missing from «{MENCION}»");
+    }
+}

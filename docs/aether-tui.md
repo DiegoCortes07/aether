@@ -2945,7 +2945,7 @@ secret entry, an attached terminal), or the command `/keys` with nothing after i
 `?`; `/keys` with an argument is answered with its usage), opens one floating window titled «Ayuda» over the panels: first the legend of the
 sky (`legend::lines`, its samples still drawn by the sky's own functions), then every row of `tui/shortcuts.rs` under
 the heading of its context («En cualquier sitio», «Radar», «Ventana», «Radar y entrada», «Entrada», «Sugerencias de
-comandos», «Búsqueda en el historial», «Búsqueda en el chat», «Selector», «Terminal», «Historial de la terminal», «Ayuda»), the contexts in the
+comandos», «Sugerencias de menciones», «Búsqueda en el historial», «Búsqueda en el chat», «Selector», «Terminal», «Historial de la terminal», «Ayuda»), the contexts in the
 order they first appear in the table. An explanation too long for the window wraps under its own column; nothing is
 cut. The window is up to 104 cells wide, centred in the body, one row free above and below when the body has more than
 ten rows; the lavender halo and the lifted surface of a floating window; its bottom border says «Esc, q o ? cierra · ↑ ↓
@@ -2974,6 +2974,7 @@ key the help does not describe:
 | A detail window | `Esc` volver · `j k` mover · `PgUp PgDn` página · `Enter` ficha · `F1` ayuda |
 | Typing | `Enter` envía · `Shift+Enter` línea · `↑` historial · `Ctrl+R` buscar · `Esc` radar · `F1` ayuda |
 | A command with suggestions | `↑ ↓` elegir · `Tab` completar · `Enter` ejecutar · `Esc` ocultar · `F1` ayuda |
+| An `@` word with mentions | `↑ ↓` elegir · `Tab` completar · `Esc` ocultar · `F1` ayuda |
 | Ctrl+R search | `Ctrl+R` anterior · `Enter` usar · `Esc` salir |
 | Chat search (Ctrl+F) | `Enter` anterior · `Shift+Enter` siguiente · `Esc` cerrar |
 | Picker / its model step | `j k` mover · `Enter` elegir · `Esc` cerrar / volver |
@@ -3151,3 +3152,36 @@ closing the search leaves the view where it is. Every match in view is lit amber
 
 Manual check owed: Windows Terminal leaves Ctrl+F to the application (its own find is Ctrl+Shift+F); confirm in a real
 Windows Terminal that Ctrl+F reaches the TUI.
+
+## `@` mentions (terminal-manager T5b; S14 «Mención con `@` y autocompletado: `@agente`, `@archivo`, `@misión`»)
+
+**Keys (`keys.rs` rule 23).** In a message (not a command line, not command mode), a word that starts with `@` (after a
+blank or at the start of the input: `ana@correo.es` is no mention) and ends at the cursor opens the same popup the `/`
+commands use (`commands::Preview::Mentions`, titled «Menciones», bar `↑ ↓` elegir · `Tab` completar · `Esc` ocultar).
+Up/Down choose, Tab or Enter complete the chosen one, and a click on a row does the same: only that word is replaced,
+by `@<referencia>` and a space, as one undo step (Ctrl+Z gives the typed word back). Enter on an `@` word always
+completes and sends nothing; the next Enter sends the line. Esc hides the popup for that word only; editing it, or a
+later `@` word, shows it again. With nothing to mention there is no popup and Enter sends as before.
+
+**Candidates (`tui/mention.rs`), in this order.**
+
+- The radar's hosted terminals: `@t-<id>`, found by the start of their ref or id, or of the name `/alias` gave them on
+  this computer; the row says «terminal «<nombre>» · <programa> · <carpeta>».
+- The missions of this run: their slug, the word `/diff`, `/merge` and `/discard` already take (read from the name of
+  the mission's worktree, `<repo>-worktrees/<slug>`; a name that is no slug is not offered); «misión · <repo>».
+- The files of the radar-selected session's project folder, else of the selected hosted terminal's folder (the first
+  folders `n` offers, `Board::selected_folder`), else of Aether's working folder: paths relative to it with `/`, found by
+  the start of the path, then of the file name, then anywhere in the path; «archivo». A path with blanks is inserted
+  quoted, `@"notas varias/a b.txt"`; a name with a control character or a double quote is not offered.
+
+At most 50 rows are listed at once (the popup scrolls with its cursor). A completed mention is plain text in the
+message: it goes to the model as the user's own words through the usual send path (radar scope, queue, plan mode), and
+nothing is attached or read for it.
+
+**Files, off the UI thread.** `git ls-files -z --cached --others --exclude-standard` in the folder when it is in a git
+repository (tracked files and the untracked ones git does not ignore; git is stopped after 2000 names), else a walk,
+breadth first and by name, of files at most four levels below the folder that never enters `.git`, `target`,
+`node_modules`, `dist`, `build`, `.venv` or `__pycache__` nor follows a link; at most 2000 entries either way.
+`mention::Files` (kept on the `Board`) lists each folder once on a thread of its own and keeps the list, listing it again
+in the background once it is a minute old; while the first listing runs the popup offers the terminals and missions,
+and the files appear on the frame after they come in. Typing never waits for the disk.

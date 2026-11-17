@@ -14,6 +14,7 @@
 //! conversation commands (S12: `/reset`, `/resume`, `/rename`, …) are parsed and worded in `conversation` and act on
 //! AETHER's conversations (`aether::conversation`). `docs/aether-tui-commands.md` lists them all.
 
+use super::mention;
 use super::theme;
 use super::tree::CURSOR;
 use ratatui::layout::Rect;
@@ -123,6 +124,9 @@ pub(crate) enum Preview {
     /// `/model ` or `/effort ` and what follows: its usage and, as the hint, the models the active provider accepts or the levels
     /// the active model accepts (one row).
     Models(&'static Command, Vec<&'static str>),
+    /// An `@` word of a message (terminal-manager S14): the mentions that match it, and the chosen one. The same popup,
+    /// keys and clicks as the command list (`keys::State::preview`, `complete`).
+    Mentions { items: Vec<mention::Candidate>, cursor: usize },
 }
 
 impl Preview {
@@ -161,19 +165,32 @@ impl Preview {
     pub(crate) fn rows(&self) -> usize {
         match self {
             Preview::List { items, .. } => items.len(),
+            Preview::Mentions { items, .. } => items.len(),
             Preview::Usage(_) | Preview::Models(..) => 1,
         }
     }
 
     fn cursor(&self) -> Option<usize> {
         match self {
-            Preview::List { cursor, .. } => Some(*cursor),
+            Preview::List { cursor, .. } | Preview::Mentions { cursor, .. } => Some(*cursor),
             Preview::Usage(_) | Preview::Models(..) => None,
         }
+    }
+
+    /// A list to choose from (commands or mentions), not a usage row.
+    pub(crate) fn is_list(&self) -> bool {
+        self.cursor().is_some()
+    }
+
+    /// The chosen suggestion of a list.
+    pub(crate) fn chosen(&self) -> Option<usize> {
+        self.cursor()
     }
 }
 
 const TITLE: &str = "Comandos";
+/// The title of the `@` popup (S14).
+const MENTIONS_TITLE: &str = "Menciones";
 const KEYS_HINT: &str = " ↑↓ elige · Tab completa · Esc oculta ";
 
 /// The rows inside the popup's border.
@@ -240,9 +257,20 @@ pub(super) fn render(frame: &mut Frame, area: Rect, preview: &Preview) {
         }
         Preview::Usage(c) => vec![row_line(c.usage, &format!("  {}", c.about), false, width)],
         Preview::Models(c, names) => vec![row_line(c.usage, &format!("  {}", names.join(" · ")), false, width)],
+        Preview::Mentions { items, cursor } => {
+            let start = window_start(*cursor, usize::from(inside.height));
+            items
+                .iter()
+                .enumerate()
+                .skip(start)
+                .take(usize::from(inside.height))
+                .map(|(i, m)| row_line(&format!("@{}", m.insert), &format!("  {}", m.about), i == *cursor, width))
+                .collect()
+        }
     };
-    let mut block = theme::panel(TITLE, theme::Halo::Lavender);
-    if matches!(preview, Preview::List { .. }) {
+    let title = if matches!(preview, Preview::Mentions { .. }) { MENTIONS_TITLE } else { TITLE };
+    let mut block = theme::panel(title, theme::Halo::Lavender);
+    if preview.is_list() {
         block = block.title_bottom(Span::styled(KEYS_HINT, Style::new().fg(theme::MUTED)));
     }
     frame.render_widget(Clear, area);

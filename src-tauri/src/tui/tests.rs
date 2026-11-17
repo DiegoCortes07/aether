@@ -5434,3 +5434,59 @@ fn esc_closing_the_chat_search_never_cancels_the_open_question() {
     let (_, said) = asked_run(later, true, false, vec![Some(ctrl_key('f')), Some(press(KeyCode::Esc)), None, Some(press(KeyCode::Char('y')))]);
     assert_eq!(said, ["sí"], "and `y` still answers it");
 }
+
+// ---- terminal-manager S14: `@` mentions in the loop ----------------------------------------------------------------
+
+/// A board with one hosted terminal named «revisor» (selected), whose files are listed by a fake that records the
+/// folder it was asked for.
+fn mention_board(asked: Arc<std::sync::Mutex<Vec<std::path::PathBuf>>>, warm: bool) -> Board {
+    let mut board = Board::default();
+    board.sync_hosted(vec![hosted("1a2b")], crate::collector::now_ms());
+    board.aliases.insert("1a2b".into(), "revisor".into());
+    board.mention_files = mention::Files::with_lister(Arc::new(move |folder: &std::path::Path| {
+        asked.lock().unwrap().push(folder.to_path_buf());
+        vec!["src/main.rs".to_owned()]
+    }));
+    // `warm`: the listing already came in, as it has once the user has typed for a moment.
+    let started = std::time::Instant::now();
+    while warm && !board.mention_files.get(std::path::Path::new(r"C:\fixture")).1 {
+        assert!(started.elapsed() < Duration::from_secs(5), "the fake listing never came in");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    board
+}
+
+/// The loop with a recording chat over `mention_board`: `i`, then `script`; the last frame, what the engine was sent and
+/// the folders the files were listed for.
+fn mention_run(script: Vec<Option<Event>>, warm: bool) -> (String, Vec<String>, Vec<std::path::PathBuf>) {
+    let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let engine = Arc::new(Asker { said: Default::default(), question: Default::default() });
+    let (_tx, rx) = std::sync::mpsc::channel();
+    let panel = Panel::new(engine.clone(), rx);
+    let script = [vec![None, Some(press(KeyCode::Char('i'))), None], script, vec![None, Some(scripted_quit())]].concat();
+    let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
+    run_loop_hosted(&mut terminal, scripted(script), || None, |_| None, Some(panel), || {}, || {}, mention_board(asked.clone(), warm), crate::terminal::client::ClientConfig::for_app()).unwrap();
+    let said = engine.said.lock().unwrap().clone();
+    // The listing runs on its own thread: wait for it to have been asked.
+    let started = std::time::Instant::now();
+    while asked.lock().unwrap().is_empty() && started.elapsed() < Duration::from_secs(5) {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let folders = asked.lock().unwrap().clone();
+    (screen(&terminal), said, folders)
+}
+
+#[test]
+fn an_at_word_in_the_loop_offers_the_terminals_and_the_selected_folders_files_and_the_mention_goes_as_text() {
+    let typed = |text: &str| chars(text).into_iter().map(Some).collect::<Vec<_>>();
+    let (frame, said, folders) = mention_run(typed("mira @rev"), false);
+    assert!(frame.contains("Menciones") && frame.contains("@t-1a2b") && frame.contains("terminal «revisor» · test-shell"), "{frame}");
+    assert!(said.is_empty(), "{said:?}");
+    assert_eq!(folders, [std::path::PathBuf::from(r"C:\fixture")], "the files of the selected terminal's folder, listed once");
+    // The files arrive on a later frame and match by their name.
+    let (frame, _, _) = mention_run([typed("mira @"), vec![None], typed("ma")].concat(), true);
+    assert!(frame.contains("@src/main.rs") && frame.contains("archivo"), "{frame}");
+    // Tab completes, Enter sends the line as the user's own words, nothing else is added.
+    let (_, said, _) = mention_run([typed("mira @rev"), vec![Some(press(KeyCode::Tab)), None], typed("y @t-1"), vec![Some(press(KeyCode::Enter)), None, Some(press(KeyCode::Enter))]].concat(), false);
+    assert_eq!(said, ["mira @t-1a2b y @t-1a2b"]);
+}
