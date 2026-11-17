@@ -794,12 +794,14 @@ fn a_bare_slash_lists_every_command_in_a_plain_line_in_command_mode_and_with_the
 
 #[test]
 fn the_list_filters_by_the_prefix_of_the_first_word_ignoring_case() {
-    assert_eq!(listed(&slashing("/pr")), ["provider"]);
-    assert_eq!(listed(&slashing("/PR")), ["provider"]);
-    assert_eq!(listed(&slashing("/m")), ["model"]);
+    // Every command whose name starts with the word, in the table's order.
+    assert_eq!(listed(&slashing("/pr")), ["provider", "project", "profile"]);
+    assert_eq!(listed(&slashing("/PR")), ["provider", "project", "profile"]);
+    assert_eq!(listed(&slashing("/prov")), ["provider"]);
+    assert_eq!(listed(&slashing("/mo")), ["model"]);
     let mut s = commanding();
     type_str(&mut s, "pr");
-    assert_eq!(listed(&s), ["provider"]);
+    assert_eq!(listed(&s), ["provider", "project", "profile"]);
 }
 
 #[test]
@@ -830,7 +832,7 @@ fn up_and_down_choose_a_suggestion_and_clamp_at_both_ends_without_touching_the_i
     assert_eq!(s.handle(key(K::Up)), Action::None, "clamped at the first");
     assert_eq!(s.handle(key(K::Down)), Action::Redraw);
     assert_eq!(chosen(&s), Some(1));
-    for _ in 0..10 {
+    for _ in 0..COMMANDS.len() {
         s.handle(key(K::Down));
     }
     assert_eq!(chosen(&s), Some(COMMANDS.len() - 1), "clamped at the last");
@@ -934,9 +936,9 @@ fn esc_in_command_mode_hides_the_popup_first_and_then_drops_the_command() {
 #[test]
 fn enter_runs_a_complete_word_and_completes_a_partial_one_never_running_a_suggestion() {
     let mut s = slashing("/pro");
-    s.handle(key(K::Down)); // the choice is `key`, the line is still `/pro`
+    s.handle(key(K::Down)); // `pro` lists provider, project, profile: the choice is `project`, the line is still `/pro`
     assert_eq!(s.handle(key(K::Enter)), Action::Redraw, "T1: `pro` is not a command, Enter completes the chosen one");
-    assert_eq!(s.input, "/provider ", "the chosen one is `provider`, the only match of `pro`");
+    assert_eq!(s.input, "/project ", "the chosen one, not the first match");
     let mut s = commanding();
     type_str(&mut s, "pro");
     assert_eq!(s.handle(key(K::Enter)), Action::Redraw);
@@ -966,7 +968,8 @@ fn the_shortcut_letters_stay_text_while_the_popup_is_open() {
 fn a_paste_opens_the_popup_like_typing() {
     let mut s = typing();
     s.paste("/pr");
-    assert_eq!(listed(&s), ["provider"]);
+    assert_eq!(listed(&s), ["provider", "project", "profile"]);
+    assert_eq!(listed(&s), listed(&slashing("/pr")), "the same list as typing it");
 }
 
 #[test]
@@ -980,7 +983,7 @@ fn the_popup_is_hidden_during_secret_entry_and_while_the_modal_is_open() {
     s.modal = Some(Modal::Provider);
     assert!(s.preview().is_none());
     s.close_modal();
-    assert_eq!(listed(&s), ["provider"], "back after the modal");
+    assert_eq!(listed(&s), ["provider", "project", "profile"], "back after the modal");
 }
 
 #[test]
@@ -1101,14 +1104,18 @@ fn the_flow_never_sticks_after_a_completion() {
     assert_eq!((s.input.as_str(), chosen(&s)), ("", None));
     type_str(&mut s, "/");
     assert_eq!((listed(&s), chosen(&s)), (all_names(), Some(0)));
-    assert_eq!(press_all(&mut s, &[K::Down; 6]), Action::None, "clamped at the last one");
-    assert_eq!(chosen(&s), Some(5));
-    assert_eq!(s.handle(key(K::Up)), Action::Redraw);
-    assert_eq!(s.handle(key(K::Up)), Action::Redraw);
-    assert_eq!(s.handle(key(K::Up)), Action::Redraw);
+    assert_eq!(press_all(&mut s, &vec![K::Down; COMMANDS.len()]), Action::None, "clamped at the last one");
+    assert_eq!(chosen(&s), Some(COMMANDS.len() - 1));
+    // Back up to the last command that takes an argument (`clear`, the last row, takes none): its completed line is a
+    // hint row, where Tab has nothing left to do.
+    let target = COMMANDS.iter().rposition(|c| c.takes_args).expect("a command with arguments");
+    assert!(target < COMMANDS.len() - 1, "at least one Up");
+    for _ in target..COMMANDS.len() - 1 {
+        assert_eq!(s.handle(key(K::Up)), Action::Redraw);
+    }
     assert_eq!(press_all(&mut s, &[K::Tab]), Action::Redraw);
     assert_eq!(s.handle(key(K::Tab)), Action::None, "a second Tab on a completed line (the hint row) is harmless");
-    assert_eq!(s.input, "/login ");
+    assert_eq!(s.input, format!("/{} ", COMMANDS[target].name));
     // The first Enter after a Tab on /model (it waits for a name) runs it bare; the line is then empty and free again.
     let mut s = slashing("/mo");
     press_all(&mut s, &[K::Tab, K::Tab, K::Tab]);

@@ -2522,19 +2522,46 @@ fn typed_screen(w: u16, h: u16, line: &str) -> String {
 
 const ABOUTS: [&str; 6] = ["abre el selector de proveedor", "guarda la clave de DeepSeek", "inicia sesión con OpenAI", "elige la mente de AETHER: proveedor y modelo", "elige el esfuerzo de pensamiento del modelo", "limpia la conversación en pantalla"];
 
-#[test]
-fn a_bare_slash_draws_every_command_just_above_the_input_bar_at_80x24() {
-    let text = typed_screen(80, 24, "/");
+/// The rows inside the command popup of `text` (a 24-row screen), between its top border and the one right above the
+/// input row.
+fn popup_rows(text: &str) -> Vec<&str> {
     let rows: Vec<&str> = text.lines().collect();
     assert_eq!(rows.len(), 24);
-    for about in ABOUTS {
-        assert!(text.contains(about), "{about}\n{text}");
-    }
-    let top = rows.iter().position(|r| r.contains("Comandos")).expect(&text);
+    let top = rows.iter().position(|r| r.contains("Comandos")).expect(text);
     assert!(rows[top].contains('╭') && rows[23 - 1].contains('╰'), "framed, bottom border right above the input row:\n{text}");
-    assert!(rows[top + 1..23 - 1].iter().all(|r| r.contains('│')) && 23 - 1 - top - 1 == ABOUTS.len(), "one row per command:\n{text}");
-    assert!(rows[top + 1].contains('❯') && rows[top + 1].contains("/provider"), "the first one is chosen:\n{text}");
-    assert!(rows[23].starts_with(" CMD ") && !rows[23].contains("Comandos"), "{}", rows[23]);
+    let inside = rows[top + 1..23 - 1].to_vec();
+    assert!(inside.iter().all(|r| r.contains('│')), "{text}");
+    inside
+}
+
+#[test]
+fn a_bare_slash_draws_the_first_commands_just_above_the_input_bar_at_80x24_and_the_window_follows_the_choice() {
+    let names: Vec<&str> = crate::tui::commands::COMMANDS.iter().map(|c| c.name).collect();
+    let text = typed_screen(80, 24, "/");
+    let inside = popup_rows(&text);
+    assert!(inside.len() >= 3 && inside.len() < names.len(), "as many rows as fit, not the whole table:\n{text}");
+    for (row, name) in inside.iter().zip(&names) {
+        assert!(row.contains(&format!("/{name} ")), "the table from its first row, in order: /{name}\n{text}");
+    }
+    assert!(inside[0].contains('❯') && inside[0].contains("/provider"), "the first one is chosen:\n{text}");
+    assert!(text.contains(ABOUTS[0]), "with what it does:\n{text}");
+    let input = text.lines().last().unwrap();
+    assert!(input.starts_with(" CMD ") && !input.contains("Comandos"), "{input}");
+    // Down to the last entry: the window follows the cursor, so `/clear` is in view on the bottom row, chosen, under the
+    // rows that come right before it in the table.
+    let mut events = vec![press(KeyCode::Char('i'))];
+    events.extend(chars("/"));
+    events.extend(std::iter::repeat_with(|| press(KeyCode::Down)).take(names.len()));
+    events.push(ctrl_c());
+    let text = last_screen(80, 24, events);
+    let scrolled = popup_rows(&text);
+    assert_eq!(scrolled.len(), inside.len(), "the popup keeps its height:\n{text}");
+    let last = scrolled.last().unwrap();
+    assert!(last.contains('❯') && last.contains("/clear") && last.contains(ABOUTS[5]), "the last one is in view and chosen:\n{text}");
+    for (row, name) in scrolled.iter().zip(&names[names.len() - scrolled.len()..]) {
+        assert!(row.contains(&format!("/{name} ")), "the table's last rows, in order: /{name}\n{text}");
+    }
+    assert!(!text.contains("/provider "), "the first rows scrolled out:\n{text}");
 }
 
 #[test]
@@ -2545,7 +2572,7 @@ fn the_same_popup_opens_in_command_mode_and_follows_the_typed_word() {
     let text = last_screen(80, 24, events);
     assert!(text.contains("/provider") && text.contains(ABOUTS[0]), "{text}");
     for about in &ABOUTS[1..] {
-        assert!(!text.contains(about), "only provider matches /pr: {about}\n{text}");
+        assert!(!text.contains(about), "not a match of /pr: {about}\n{text}");
     }
     assert!(text.lines().last().unwrap().contains("/pr"), "{text}");
 }
