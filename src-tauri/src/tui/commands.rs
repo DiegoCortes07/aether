@@ -6,7 +6,8 @@
 //! the loop (`provider` alone opens the modal) and `chat::Panel::run_command` (the rest); a test walks the table
 //! and fails when a listed command is answered by none of them. The agent commands (S11: `/agents`, `/tail`, `/send`,
 //! `/stop`, `/new`, `/open`, `/mission`, `/missions`, `/diff`, `/recommend`) and the work-control commands (S13:
-//! `/approve`, `/deny`, `/interrupt`, `/restart`, `/watch`, `/alerts`, `/worktrees`, `/project`, `/memory`, `/profile`)
+//! `/merge`, `/discard`, `/approve`, `/deny`, `/interrupt`, `/restart`, `/watch`, `/alerts`, `/worktrees`, `/project`,
+//! `/memory`, `/profile`)
 //! are parsed and worded in `direct`, and run AETHER's own tools without the model (`aether::direct`). The
 //! conversation commands (S12: `/reset`, `/resume`, `/rename`, …) are parsed and worded in `conversation` and act on
 //! AETHER's conversations (`aether::conversation`). `docs/aether-tui-commands.md` lists them all.
@@ -41,7 +42,7 @@ pub(crate) struct Command {
 pub(crate) const KEY: &str = "key";
 
 /// `clear` stays the last row: the key machine's tests walk the table up to it.
-pub(crate) const COMMANDS: [Command; 39] = [
+pub(crate) const COMMANDS: [Command; 41] = [
     Command { name: "provider", usage: "/provider <deepseek|auto|agy|claude|openai>", about: "abre el selector de proveedor", takes_args: true },
     Command { name: KEY, usage: "/key deepseek", about: "guarda la clave de DeepSeek", takes_args: true },
     Command { name: "login", usage: "/login openai", about: "inicia sesión con OpenAI (Codex)", takes_args: true },
@@ -58,6 +59,8 @@ pub(crate) const COMMANDS: [Command; 39] = [
     Command { name: "mission", usage: "/mission <repo> <tarea>", about: "despacha una misión en un worktree aislado (pide confirmación)", takes_args: true },
     Command { name: "missions", usage: "/missions", about: "lista las misiones de esta sesión", takes_args: false },
     Command { name: "diff", usage: "/diff <misión>", about: "muestra los cambios de una misión", takes_args: true },
+    Command { name: "merge", usage: "/merge <misión>", about: "integra los commits de una misión, sin push (pide confirmación)", takes_args: true },
+    Command { name: "discard", usage: "/discard <misión>", about: "borra el worktree y la rama de una misión (pide confirmación)", takes_args: true },
     Command { name: "recommend", usage: "/recommend <tarea>", about: "recomienda agente y modelo para una tarea", takes_args: true },
     Command { name: "approve", usage: "/approve <agente>", about: "aprueba el permiso que pide un agente: pulsa Enter (pide confirmación)", takes_args: true },
     Command { name: "deny", usage: "/deny <agente>", about: "rechaza el permiso que pide un agente: pulsa Esc (pide confirmación)", takes_args: true },

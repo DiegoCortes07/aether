@@ -20,6 +20,8 @@ use crate::terminal::protocol::{native_launch_run, ExpectedOwner, LaunchOptions,
 
 /// The work-control commands of S13 (approve, deny, interrupt, restart and the read-only views) over this same rig.
 mod work;
+/// `/merge` and `/discard` of S13 over this same rig, with real git.
+mod mission;
 
 /// A model that a command must never reach: every call is counted.
 struct Counting(AtomicUsize);

@@ -73,6 +73,41 @@ fn each_command_calls_its_tool_with_the_arguments_the_tool_takes() {
 }
 
 #[test]
+fn merge_and_discard_name_one_mission_and_call_their_typed_only_tools() {
+    assert_eq!(ok("merge m1"), Direct::Merge { mission: "m1".into() });
+    assert_eq!(ok("discard fix-login"), Direct::Discard { mission: "fix-login".into() });
+    for (line, name) in [("merge", "merge"), ("merge a b", "merge"), ("discard", "discard"), ("discard a b", "discard")] {
+        assert_eq!(usage(line), usage_note(name), "{line:?}");
+    }
+    let call = |d: Direct| d.call(Some("C:/radar")).map(|c| (c.tool, c.args));
+    assert_eq!(call(ok("merge m1")), Some(("merge_mission".into(), json!({"mission": "m1"}))), "the mission, never the radar's folder");
+    assert_eq!(call(ok("discard m1")), Some(("discard_mission".into(), json!({"mission": "m1"}))));
+    assert!(!ok("merge m1").takes_profile() && !ok("discard m1").takes_profile());
+    assert_eq!((ok("merge m1").name(), ok("discard m1").name()), ("merge", "discard"));
+    for name in ["merge", "discard"] {
+        assert!(find(name).is_some_and(|c| c.takes_args && c.about.contains("pide confirmación")), "{name} is in the table and says it asks");
+    }
+}
+
+#[test]
+fn a_merged_or_discarded_mission_is_said_so_and_only_then_the_lines_stop_saying_nothing_was_merged() {
+    let answer = json!({"rows": [
+        {"mission": "m1", "slug": "cmd", "agent": "Codex", "terminal": "t-n1", "branch": "aether/cmd-m1", "worktree": "C:/proj-worktrees/cmd", "base": "abc1234", "state": "el agente terminó", "diff": "1 archivo cambiado", "merged": "def5678", "into": "main", "discarded": false},
+        {"mission": "m2", "slug": "old", "agent": "Codex", "terminal": "t-n2", "branch": "aether/old-m2", "worktree": "C:/proj-worktrees/old", "base": "abc1234", "state": "descartada con /discard: su worktree y su rama se borraron", "diff": "La misión se descartó: ya no hay worktree que leer.", "merged": null, "into": "main", "discarded": true},
+    ]}).to_string();
+    let (_, body) = Direct::Missions.present(&answer).unwrap();
+    let lines: Vec<&str> = body.lines().collect();
+    assert_eq!(lines[0], "cmd (m1) · Codex · t-n1 · rama aether/cmd-m1 · integrada en main (merge def5678)");
+    assert_eq!(lines[3], "old (m2) · Codex · t-n2 · rama aether/old-m2");
+    assert_eq!(lines[4], "  descartada con /discard: su worktree y su rama se borraron");
+    assert_eq!(lines.last().copied(), Some("Solo tu /merge integra una misión en tu árbol; las demás siguen en su propia rama."));
+    assert!(!body.contains("Nada se integró"), "{body}");
+    let (_, body) = ok("diff cmd").present(&answer).unwrap();
+    assert!(body.ends_with("\nIntegrada en tu árbol con tu /merge: commit def5678 en main."), "{body}");
+    assert!(!body.contains("Nada se integró"), "{body}");
+}
+
+#[test]
 fn a_refusal_is_one_sentence_ending_in_the_usage_and_names_commands_not_tools() {
     assert_eq!(
         refusal("no encuentro ningún agente activo «x»; consúltalos con terminal_agents", "send"),
@@ -138,7 +173,8 @@ fn help_lists_every_command_of_the_table_and_points_to_the_shortcuts() {
         assert!(body.lines().any(|l| l.starts_with(c.usage) && l.ends_with(c.about)), "{} missing:\n{body}", c.usage);
     }
     assert!(body.ends_with("Atajos de teclado: pulsa ? en el radar."), "{body}");
-    assert!(body.chars().count() < 4_000, "fits one log entry whole");
+    // The bound of one `Output` entry of the log, which keeps only its tail: the whole table must fit in it.
+    assert!(body.chars().count() < crate::tui::chat::OUTPUT_CHARS, "fits one log entry whole");
     assert!(!body.contains("Comando desconocido"));
 }
 

@@ -134,7 +134,7 @@ pub(super) enum Entry {
 }
 
 /// Characters an `Output` keeps (the tail, like every entry): a full `/tail` of 60 lines fits.
-const OUTPUT_CHARS: usize = 16_000;
+pub(crate) const OUTPUT_CHARS: usize = 16_000;
 
 #[derive(Debug, Default)]
 pub(super) struct Log {

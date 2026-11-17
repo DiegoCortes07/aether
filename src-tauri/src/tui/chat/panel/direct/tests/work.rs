@@ -65,6 +65,19 @@ fn approve_shows_the_agents_screen_and_presses_enter_only_after_the_yes() {
 }
 
 #[test]
+fn merge_and_discard_reach_aethers_typed_only_tools_and_refuse_with_their_usage() {
+    let mut r = rig();
+    r.run("merge zz");
+    assert!(matches!(r.last(), Entry::Error(why) if why == "No hay ninguna misión «zz» en esta sesión; /missions las lista. Uso: /merge <misión>"), "{:?}", r.last());
+    r.run("discard zz");
+    assert!(matches!(r.last(), Entry::Error(why) if why == "No hay ninguna misión «zz» en esta sesión; /missions las lista. Uso: /discard <misión>"), "{:?}", r.last());
+    r.panel.run_command("merge");
+    assert_eq!(r.panel.note(), Some(usage_note("merge").as_str()), "no mission named: the usage, and nothing runs");
+    assert!(!r.panel.asking() && r.writes().is_empty());
+    assert_eq!(r.calls(), 0);
+}
+
+#[test]
 fn interrupt_and_restart_ask_first_and_a_no_runs_nothing() {
     let mut r = rig();
     r.run("interrupt build");

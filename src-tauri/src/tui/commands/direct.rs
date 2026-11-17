@@ -1,4 +1,5 @@
-//! The agent commands of the input bar (aether-tui-terminal-manager S11) and the work-control ones (S13): what the user
+//! The agent commands of the input bar (aether-tui-terminal-manager S11) and the work-control ones (S13, `/merge` and
+//! `/discard` among them): what the user
 //! typed, as one of AETHER's tool calls, and the tool's answer as lines a person reads. Parsing and wording only: the
 //! call runs through `aether::Aether::run_direct` (same gates, confirmation and audit as the model's calls), on the chat
 //! panel's turn thread. `/watch` alone and `/watch off` only read the panel's own list.
@@ -32,6 +33,9 @@ pub(crate) enum Direct {
     Mission { repo: String, task: String },
     Missions,
     Diff { mission: String },
+    /// S13 `/merge` and `/discard`: one mission by id or slug, through AETHER's typed-only operations.
+    Merge { mission: String },
+    Discard { mission: String },
     Recommend { task: String },
     /// S13 `/approve`, `/deny`, `/interrupt`: one allowlisted key to that agent (`key` is the intent the registry knows).
     Key { key: Key, agent: String },
@@ -137,6 +141,8 @@ impl Direct {
             "stop" => only_word(arg).map(|agent| Direct::Stop { agent }),
             "open" => only_word(arg).map(|agent| Direct::Open { agent }),
             "diff" => only_word(arg).map(|mission| Direct::Diff { mission }),
+            "merge" => only_word(arg).map(|mission| Direct::Merge { mission }),
+            "discard" => only_word(arg).map(|mission| Direct::Discard { mission }),
             "recommend" => rest(arg).map(|task| Direct::Recommend { task }),
             "new" => word(arg).and_then(|(program, after)| match word(after) {
                 Some((at, task)) if at.starts_with('@') => {
@@ -190,6 +196,8 @@ impl Direct {
             Direct::Mission { .. } => "mission",
             Direct::Missions => "missions",
             Direct::Diff { .. } => "diff",
+            Direct::Merge { .. } => "merge",
+            Direct::Discard { .. } => "discard",
             Direct::Recommend { .. } => "recommend",
             Direct::Key { key: Key::Approve, .. } => "approve",
             Direct::Key { key: Key::Deny, .. } => "deny",
@@ -230,6 +238,8 @@ impl Direct {
             Direct::Mission { repo, task } => ("dispatch_mission", json!({ "repo": repo, "task": task })),
             Direct::Missions => ("mission_status", json!({})),
             Direct::Diff { mission } => ("mission_status", json!({ "mission": mission })),
+            Direct::Merge { mission } => ("merge_mission", json!({ "mission": mission })),
+            Direct::Discard { mission } => ("discard_mission", json!({ "mission": mission })),
             Direct::Recommend { task } => ("recommend_agent", json!({ "task": task })),
         };
         Some(Call { tool: tool.into(), args })
@@ -447,9 +457,15 @@ fn tail_text(value: &Value) -> Option<(String, String)> {
     Some((format!("Últimas {} líneas de {target}", lines.len()), body.join("\n")))
 }
 
+/// The merge commit of a mission the user's `/merge` integrated, and the branch it went into.
+fn merged(row: &Value) -> Option<(String, String)> {
+    row["merged"].as_str().map(|commit| (text(commit, 12), field(row, "into")))
+}
+
 fn mission_line(row: &Value) -> String {
+    let integrated = merged(row).map(|(commit, into)| format!(" · integrada en {into} (merge {commit})")).unwrap_or_default();
     format!(
-        "{} ({}) · {} · {} · rama {}\n  {}\n  {}",
+        "{} ({}) · {} · {} · rama {}{integrated}\n  {}\n  {}",
         field(row, "slug"), field(row, "mission"), field(row, "agent"), field(row, "terminal"), field(row, "branch"), field(row, "state"), field(row, "diff"),
     )
 }
@@ -461,15 +477,23 @@ fn missions_text(value: &Value) -> (String, String) {
         return ("Misiones".into(), "No hay misiones despachadas en esta sesión. /mission <repo> <tarea> despacha una.".into());
     }
     let mut lines: Vec<String> = rows.iter().map(mission_line).collect();
-    lines.push("Nada se integró en tu árbol: cada misión trabaja en su propia rama.".into());
+    lines.push(if rows.iter().any(|row| merged(row).is_some()) {
+        "Solo tu /merge integra una misión en tu árbol; las demás siguen en su propia rama.".into()
+    } else {
+        "Nada se integró en tu árbol: cada misión trabaja en su propia rama.".into()
+    });
     (format!("Misiones ({})", rows.len()), lines.join("\n"))
 }
 
 /// `/diff <misión>`: that mission's diff, read now inside its worktree. `None` when no mission has that id or slug.
 fn diff_text(value: &Value) -> Option<(String, String)> {
     let row = value["rows"].as_array()?.first()?;
+    let integrated = match merged(row) {
+        Some((commit, into)) => format!("Integrada en tu árbol con tu /merge: commit {commit} en {into}."),
+        None => "Nada se integró en tu árbol.".to_owned(),
+    };
     let body = format!(
-        "{}\nRama {} en {} (desde {}); {}.\nNada se integró en tu árbol.",
+        "{}\nRama {} en {} (desde {}); {}.\n{integrated}",
         field(row, "diff"), field(row, "branch"), field(row, "worktree"), field(row, "base"), field(row, "state"),
     );
     Some((format!("Cambios de la misión {}", field(row, "slug")), body))

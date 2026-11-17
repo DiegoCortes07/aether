@@ -63,6 +63,10 @@ pub(crate) struct Mission {
     pub started_ms: u64,
     /// Why it settled, once it has.
     pub settled: Option<String>,
+    /// The merge commit, once the user's typed `/merge` integrated its branch into the source repository.
+    pub merged: Option<String>,
+    /// The user's typed `/discard` removed its worktree and its branch.
+    pub discarded: bool,
 }
 
 fn short(id: &str) -> &str { &id[..id.len().min(7)] }
@@ -193,7 +197,7 @@ impl Aether {
         self.emit(AetherEvent::Tool { tool: "term_spawn".into(), ok: true, summary: clean(&format!("{}{} · {}", m.label, launch::describe(&m.launch), m.plan.path.to_string_lossy()), 160) });
         {
             let mut missions = self.missions.lock().unwrap();
-            missions.push(Mission { request: m.clone(), hosted: hosted.clone(), started_ms: now_ms(), settled: None });
+            missions.push(Mission { request: m.clone(), hosted: hosted.clone(), started_ms: now_ms(), settled: None, merged: None, discarded: false });
             while missions.len() > MAX_KEPT {
                 let Some(i) = missions.iter().position(|x| x.settled.is_some()) else { break };
                 missions.remove(i);
@@ -254,8 +258,18 @@ impl Aether {
                 }
             };
             settle_as(&verdict.describe());
+            // What the user's typed /merge or /discard already did to it, so the announcement stays true.
+            let (merged, discarded) = missions.lock().unwrap().iter().find(|x| x.request.id == m.id).map(|x| (x.merged.clone(), x.discarded)).unwrap_or_default();
+            if discarded {
+                say(format!("Misión «{}» con {}: {}. La descartaste con /discard: su worktree y su rama ya no existen.", m.plan.slug, clean(&m.label, 40), verdict.describe()));
+                return;
+            }
+            let integrated = match merged {
+                Some(commit) => format!("su rama se integró en tu árbol con tu /merge (commit {})", short(&commit)),
+                None => "nada se integró en tu árbol".to_owned(),
+            };
             say(format!(
-                "Misión «{}» con {}: {}. {} Rama {} en {}; nada se integró en tu árbol.",
+                "Misión «{}» con {}: {}. {} Rama {} en {}; {integrated}.",
                 m.plan.slug, clean(&m.label, 40), verdict.describe(), diff_sentence(&m.plan), m.plan.branch, m.plan.path.to_string_lossy(),
             ));
         });
@@ -272,13 +286,21 @@ impl Aether {
             self.emit(AetherEvent::Tool { tool: TOOL.into(), ok: true, summary: "sin misiones".into() });
             return ToolOutcome::Result(serde_json::json!({ "state": "missions", "rows": [], "note": "no hay misiones despachadas en esta sesión" }).to_string());
         }
-        let mut rows: Vec<serde_json::Value> = missions.iter().map(|m| serde_json::json!({
-            "mission": m.request.id, "slug": m.request.plan.slug, "agent": m.request.label, "terminal": format!("t-{}", m.hosted),
-            "branch": m.request.plan.branch, "worktree": m.request.plan.path.to_string_lossy(), "base": short(&m.request.plan.commit_base),
-            "state": m.settled.clone().unwrap_or_else(|| "terminal iniciada; este estado no confirma entrega ni ejecución".into()), "diff": diff_sentence(&m.request.plan), "startedMs": m.started_ms,
-        })).collect();
+        let mut rows: Vec<serde_json::Value> = missions.iter().map(|m| {
+            let (state, diff) = if m.discarded {
+                ("descartada con /discard: su worktree y su rama se borraron".to_owned(), "La misión se descartó: ya no hay worktree que leer.".to_owned())
+            } else {
+                (m.settled.clone().unwrap_or_else(|| "terminal iniciada; este estado no confirma entrega ni ejecución".into()), diff_sentence(&m.request.plan))
+            };
+            serde_json::json!({
+                "mission": m.request.id, "slug": m.request.plan.slug, "agent": m.request.label, "terminal": format!("t-{}", m.hosted),
+                "branch": m.request.plan.branch, "worktree": m.request.plan.path.to_string_lossy(), "base": short(&m.request.plan.commit_base),
+                "state": state, "diff": diff, "startedMs": m.started_ms,
+                "merged": m.merged.as_deref().map(short), "into": m.request.plan.source_branch, "discarded": m.discarded,
+            })
+        }).collect();
         // Whole rows are dropped (oldest first) to fit the budget: a cut JSON object would not be an answer.
-        let note = "diff leído ahora dentro de cada worktree; nada se integró en el árbol del usuario; arranque, texto enviado, salida e inactividad no prueban trabajo ni tarea completada";
+        let note = "diff leído ahora dentro de cada worktree; AETHER no integra ni borra misiones por su cuenta: solo el /merge o el /discard que el usuario escribe y confirma (merged dice el commit de merge en la rama into; discarded, que se borró); arranque, texto enviado, salida e inactividad no prueban trabajo ni tarea completada";
         let mut truncated = false;
         let answer = loop {
             let answer = serde_json::json!({ "state": "missions", "rows": rows, "truncated": truncated, "note": note }).to_string();

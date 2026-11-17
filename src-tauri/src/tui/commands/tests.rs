@@ -16,7 +16,7 @@ fn the_table_is_well_formed() {
     assert_eq!(
         seen,
         [
-            "provider", "key", "login", "model", "effort", "help", "status", "agents", "tail", "send", "stop", "new", "open", "mission", "missions", "diff", "recommend",
+            "provider", "key", "login", "model", "effort", "help", "status", "agents", "tail", "send", "stop", "new", "open", "mission", "missions", "diff", "merge", "discard", "recommend",
             "approve", "deny", "interrupt", "restart", "watch", "alerts", "worktrees", "project", "memory", "profile",
             "reset", "resume", "rename", "undo", "compact", "export", "copy", "retry", "context", "cost", "usage", "clear",
         ],

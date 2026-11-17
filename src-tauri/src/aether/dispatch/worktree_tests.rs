@@ -65,6 +65,19 @@ fn a_plan_puts_the_worktree_next_to_the_repo_on_its_own_branch_from_head() {
 }
 
 #[test]
+fn a_plan_records_the_branch_the_repository_is_on_and_none_on_a_detached_head() {
+    let t = temp_repo();
+    let p = worktree::plan(&SystemRunner, &t.repo, "on-main", "a1b2c3").unwrap();
+    assert_eq!(p.source_branch.as_deref(), Some("main"), "what /merge integrates into");
+    git(&t.repo, &["switch", "-q", "-c", "feature/x"]);
+    assert_eq!(worktree::plan(&SystemRunner, &t.repo, "on-feature", "a1b2c3").unwrap().source_branch.as_deref(), Some("feature/x"));
+    git(&t.repo, &["switch", "-q", "--detach"]);
+    let detached = worktree::plan(&SystemRunner, &t.repo, "detached", "a1b2c3").unwrap();
+    assert_eq!(detached.source_branch, None, "a detached HEAD has no branch to merge into");
+    assert_eq!(detached.commit_base, git(&t.repo, &["rev-parse", "HEAD"]), "the plan itself is unchanged");
+}
+
+#[test]
 fn a_plan_refuses_what_is_not_a_repo_top_level_with_a_commit_or_has_bad_ids() {
     let t = temp_repo();
     std::fs::create_dir_all(t.repo.join("sub")).unwrap();

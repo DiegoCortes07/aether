@@ -92,6 +92,10 @@ enum Op {
     Dispatch(Box<dispatch::tools::MissionRequest>),
     /// Forget an agent Radar stored (and stop it when a terminal of the host runs it). Never another tool's files.
     DeleteAgent(Box<visibility::Agent>),
+    /// The user's typed `/merge`: a mission's committed branch into the clean branch it started from. Never the model's.
+    MergeMission(Box<direct::mission::MergeOp>),
+    /// The user's typed `/discard`: a mission's own worktree and branch deleted. Never the model's.
+    DiscardMission(Box<direct::mission::DiscardOp>),
 }
 
 impl Op {
@@ -104,6 +108,8 @@ impl Op {
             Op::PushInitial { .. } => "aether_git_push",
             Op::Dispatch(_) => "aether_dispatch_mission",
             Op::DeleteAgent(_) => "aether_delete_agent",
+            Op::MergeMission(_) => "aether_merge_mission",
+            Op::DiscardMission(_) => "aether_discard_mission",
         }
     }
     fn target(&self) -> String {
@@ -114,8 +120,12 @@ impl Op {
             Op::CreateRepo { folder, .. } | Op::PushInitial { folder, .. } => folder.to_string_lossy().into_owned(),
             Op::Dispatch(m) => format!("{} | {} | {}", m.plan.path.to_string_lossy(), m.plan.branch, m.program),
             Op::DeleteAgent(a) => format!("{} | {}", a.session.as_deref().unwrap_or("-"), a.hosted.as_deref().map(|h| format!("t-{h}")).unwrap_or_else(|| "-".into())),
+            Op::MergeMission(m) => m.target(),
+            Op::DiscardMission(d) => d.target(),
         }
     }
+    /// The ops only a command the user typed proposes: they never run without the user's yes.
+    fn typed_only(&self) -> bool { matches!(self, Op::MergeMission(_) | Op::DiscardMission(_)) }
 }
 
 /// What to say to a new agent once it is ready.
@@ -207,7 +217,7 @@ Reply with ONE JSON object and nothing else: {\"say\":\"text for the user\",\"ca
 - Risky actions are confirmed with the user by Radar itself. Just call the tool; if it needs confirmation Radar will ask. Do not ask the user for permission yourself and do not claim something was done before the tool result says so.
 - Before start_agent or dispatch_mission, the user must supply a concrete task. If they only ask to start an agent or create a worktree, ask \"¿Qué tarea quieres que haga el agente?\" and wait: do not call either launch tool, create a worktree, invent a task, or treat launch/setup itself as the task. Once the user supplies the task, use the normal launch tool and confirmation.
 - To build something new: create_project, then start_agent in that folder with a clear \"task\", and create_github_repo only when the user asks for GitHub. Names: letters, digits, dot, dash, underscore (no spaces).
-- To hand work on an existing repository to an agent without touching the user's tree, use dispatch_mission: a worktree of its own next to the repository on a new aether/ branch, the agent started there and its task typed once it is ready. Call recommend_agent first when the user did not name the agent, and say why that agent. Describe it as \"aislado en su rama\", never as a sandbox or as safe: it shares refs, config and hooks with the repository. Report a mission's changes only from mission_status or its own announcement; nothing is merged into the user's tree.
+- To hand work on an existing repository to an agent without touching the user's tree, use dispatch_mission: a worktree of its own next to the repository on a new aether/ branch, the agent started there and its task typed once it is ready. Call recommend_agent first when the user did not name the agent, and say why that agent. Describe it as \"aislado en su rama\", never as a sandbox or as safe: it shares refs, config and hooks with the repository. Report a mission's changes only from mission_status or its own announcement. You never merge, integrate or discard a mission and have no tool for it: only the user's own typed /merge (its committed branch into the clean branch it started from, never pushed) or /discard (deletes its worktree and branch) can, after the user's confirmation; mission_status says when one was merged or discarded. Nothing else is merged into the user's tree.
 - The user chooses the agent's model; you only suggest (no elijas tú el modelo: if the user names one, use exactly that). start_agent and dispatch_mission take optional \"model\", \"effort\" and \"profile\" (profile only with program gentle-shell). Model names depend on the program: claude (e.g. opus = claude-opus-5-5, sonnet, haiku), codex (e.g. astra = gpt-6-astra, terra, luna, sol), agy = Antigravity (Gemini and Claude models whose id carries the effort, e.g. hydrogen = gemini-4-hydrogen-high; never pass a separate effort), opencode and gentle-shell (any plain model name). If the user names a model and no program, leave program empty: Radar picks the program that serves it. Effort is one of the model's levels (e.g. low, medium, high, xhigh, max). When unsure of a name, call recommend_agent: it returns validModels, efforts, a suggested model and, for Gentle Shell, the saved profiles. A wrong name is refused with the valid ones: read the refusal and tell the user in one sentence what to pick. Never promise a model Radar did not confirm in its question.
 - Agents are controlled from this chat. terminal_agents (read-only) says which agents the terminal host runs (alive or exit code, cwd = terminal folder, workingDirectory = active agent folder, linked session, mission with repository and worktree). Use workingDirectory to answer where an agent works, not the project or terminal folder; mission.repository is its source repository, not its working folder. With target (or mission), it also returns the last lines of that agent's output: use it for \"cómo va\", \"qué está haciendo\" and \"qué te respondió\". To answer or talk to an agent (\"dile a X que ...\", \"responde que sí\"), call message_agent with target = its t- ref, terminal id, or id de misión o su slug, and text = the user's own words, not a paraphrase; Radar asks the user to confirm. If the agent seems to wait at a question, read its output first. To start a session, use start_agent (an existing project folder) or dispatch_mission (a worktree); to end one, stop_agent.
 - Ocultar y borrar agentes también se hace desde este chat. Ocultar (\"oculta el agente X\", \"ya no quiero ver Y\", \"quítalo de la vista\") es reversible: hide_agent se ejecuta sin confirmación, el agente deja de verse en el escritorio, la terminal y mis listas, y no se borra nada; unhide_agent lo vuelve a mostrar y hidden_agents (solo lectura) responde \"qué tengo oculto\". Borrar (\"borra Z\") es irreversible para lo que Radar guardó de él (sus registros, resúmenes de herramientas y recibos de verificación): delete_agent siempre pide confirmación y, si el agente corre en una terminal de Radar, también la detiene; un agente externo (creado en otro lado del PC) solo se olvida en Radar. Borrar no borra archivos de otras herramientas (transcripciones, configuración) ni toca procesos que Radar no inició. Identifica al agente con un id de sesión de agent_tree, una terminal t-... de terminal_agents o el id o slug de una misión; nunca inventes ids. Si el usuario solo quiere dejar de verlo, ofrece ocultar antes que borrar. Los agentes ocultos no salen en session_list, agent_status, last_failure ni verification_status; si el usuario pregunta por uno y das su id exacto, la respuesta trae hidden:true: dile que está oculto y que unhide_agent lo vuelve a mostrar.
@@ -373,6 +383,16 @@ fn op_summary(op: &Op) -> String {
         Op::PushInitial { folder, url } => format!("subir todo el contenido de {} a {}", clean(&folder.to_string_lossy(), 200), clean(url, 200)),
         Op::Dispatch(m) => m.summary(),
         Op::DeleteAgent(a) => visibility::summary(a),
+        Op::MergeMission(m) => m.summary(),
+        Op::DiscardMission(d) => d.summary(),
+    }
+}
+
+/// What a card adds under an op's sentence (the spoken question stays one sentence): what a `/merge` brings.
+fn op_details(op: &Op) -> String {
+    match op {
+        Op::MergeMission(m) => m.details(),
+        _ => String::new(),
     }
 }
 
@@ -1261,6 +1281,7 @@ impl Aether {
         let what = op_summary(&op);
         let question = self.ask_text(&what, &danger);
         let expires_at = crate::collector::now_ms() + QUESTION_MS;
+        let what = format!("{what}{}", op_details(&op));
         self.emit(AetherEvent::Confirm { title: op.kind().into(), what, danger: danger.clone(), expires_at });
         self.state(if danger.is_empty() { "esperando" } else { "peligro" });
         *self.pending.lock().unwrap() = Some(Pending::Op { op, danger, expires_at });
@@ -1342,6 +1363,9 @@ impl Aether {
         if matches!(op, Op::MemorySave { .. }) && (!approved || self.stop.load(Ordering::SeqCst)) {
             return Err("Guardado cancelado; requiere confirmación escrita vigente.".into());
         }
+        if op.typed_only() && !approved {
+            return Err("integrar o descartar una misión solo se hace desde un comando que escribiste, siempre con tu confirmación; no hice nada".into());
+        }
         let memory = self.assistant.memory().ok_or_else(|| "no hay registro de auditoría; no se ejecuta nada sin dejar constancia".to_owned())?;
         let id = uuid::Uuid::new_v4().to_string();
         memory.audit_insert(&crate::persistence::AuditEntry {
@@ -1366,6 +1390,8 @@ impl Aether {
             Op::PushInitial { folder, url } => self.inside_roots(folder).and_then(|_| workspace::push_initial(&*self.runner, folder, url)),
             Op::Dispatch(m) => self.mission_repo_allowed(&m.plan.repo).and_then(|_| self.run_dispatch(m)),
             Op::DeleteAgent(a) => self.run_delete_agent(a),
+            Op::MergeMission(m) => self.run_merge(m),
+            Op::DiscardMission(d) => self.run_discard(d),
         };
         let _ = memory.audit_update_status(&id, if result.is_ok() { if approved { "ok" } else { "auto_ok" } } else { "failed" });
         result

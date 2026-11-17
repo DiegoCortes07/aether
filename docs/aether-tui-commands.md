@@ -2,7 +2,7 @@
 
 Every command of the input bar of the terminal UI (`aether-tui`). Type `/` (or `:` in navigation) to see them with their usage; Tab completes, Enter runs. The list comes from one table, `src-tauri/src/tui/commands.rs` (`COMMANDS`): the popup, the «Comando desconocido» note, `/help` and the usage in every refusal all read it.
 
-Tracker: `odd/tasks/aether-tui-terminal-manager.md` (S11, S12, S13). How the agent commands reach AETHER's tools: `docs/aether-dispatch.md`, section "Running the tools from a typed command" (and "Work-control actions" for the keys and the restart).
+Tracker: `odd/tasks/aether-tui-terminal-manager.md` (S11, S12, S13). How the agent commands reach AETHER's tools: `docs/aether-dispatch.md`, section "Running the tools from a typed command" (and "Work-control actions" for the keys and the restart, "Merging and discarding a mission" for `/merge` and `/discard`).
 
 ## Commands
 
@@ -24,6 +24,8 @@ Tracker: `odd/tasks/aether-tui-terminal-manager.md` (S11, S12, S13). How the age
 | `/mission <repo> <tarea>` | Dispatches a mission: a worktree of its own next to the repository, on a new `aether/` branch, with the recommended agent and the task | Yes, always |
 | `/missions` | Lists the missions of this session: agent, terminal, branch, state and diff | No |
 | `/diff <misión>` | The diff of one mission (by id or slug), read now inside its worktree | No |
+| `/merge <misión>` | Integrates the mission's committed branch into the branch it started from with `git merge --no-ff --no-edit`, in the source repository, which must be clean and on that branch; aborted on conflict, never pushed; the mission's branch and worktree stay | Yes, always |
+| `/discard <misión>` | Deletes the mission's worktree and branch (only those). Refused while its agent runs; the card says what would be lost, and losing commits or uncommitted work needs the exact dangerous-action phrase | Yes, always |
 | `/recommend <tarea>` | Suggests the agent and model for a task, with the reason; only a suggestion | No |
 | `/approve <agente>` | Answers the agent's permission prompt with Enter (its highlighted default, «Yes» in Claude Code and Codex). Only while the agent waits for permission; the card shows its last lines | Yes, always |
 | `/deny <agente>` | Answers the agent's permission prompt with Esc. Only while the agent waits for permission | Yes, always |
@@ -72,7 +74,9 @@ A command that does not fit its usage answers in the chat header with `Uso: <usa
 
 ## The work-control commands
 
-`/approve`, `/deny`, `/interrupt`, `/restart`, `/alerts`, `/worktrees`, `/project`, `/memory` and `/profile` run on the turn thread too, with no model call, and only from a typed command: the model has no tool for them.
+`/merge`, `/discard`, `/approve`, `/deny`, `/interrupt`, `/restart`, `/alerts`, `/worktrees`, `/project`, `/memory` and `/profile` run on the turn thread too, with no model call, and only from a typed command: the model has no tool for them.
+
+- **Merge and discard.** The only commands that change a mission's work in your repository; AETHER never does it on its own. `/merge` refuses, in one sentence and before asking anything, a mission with uncommitted changes in its worktree (only committed work is merged: ask the agent to commit), a branch with nothing new, and a source repository that is on another branch, has changed tracked files or has a merge or rebase half done; it never switches branches for you. Its card shows the repository and branch, the mission's branch, the number of commits and `git diff --stat`, and warns when the agent still runs. After «sí» everything is checked again (a commit made since the card stops it), then the merge runs; a conflict is aborted and names the conflicting files, and the repository is left exactly as it was. `/discard` is refused while the agent runs (`/stop` it first); after the answer it removes the worktree (`git worktree remove --force`) and the branch (`git branch -D`), only when the folder is the mission's own worktree. Both write an audit row. `/missions` and `/diff` say when a mission was merged or discarded. Details: `docs/aether-dispatch.md`, "Merging and discarding a mission".
 
 - **Keys.** `/approve`, `/deny` and `/interrupt` press exactly one key in the agent's terminal (Enter, Esc, Esc), through the owner-checked write `/send` uses; nothing else can be sent. `/approve` and `/deny` need the agent to be waiting at its own permission prompt, as its session's events show it; any other state, or a terminal whose prompts Radar cannot see, is refused in one sentence. The card shows the agent and its last six lines (masked); after «sí» the key is pressed only if those lines are still on its screen, otherwise nothing is sent.
 - **Restart.** `/restart` checks the program and the folder first, then stops the terminal (if it runs) and starts the same program in the same folder, continuing its linked session when there is one. One card, one «sí», one audit row.

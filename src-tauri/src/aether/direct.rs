@@ -15,23 +15,24 @@
 //! The answer to the question is the user's next message, which `say_scoped` reads before any model call
 //! (`answer_pending`); `run_pending` reports the outcome with fixed words. So a command and its «sí» never reach the model.
 //!
-//! The work-control commands of S13 (`work`: approve, deny, interrupt, restart, alerts, worktrees, memory, profiles)
-//! run here too, and only here.
+//! The work-control commands of S13 (`work`: approve, deny, interrupt, restart, alerts, worktrees, memory, profiles;
+//! `mission`: merge and discard) run here too, and only here.
 use crate::aether::protocol::Call;
 use crate::aether::{Aether, ToolOutcome};
 use crate::assistant::clean;
 use crate::terminal::protocol::SessionInfo;
 
+pub(in crate::aether) mod mission;
 #[cfg(test)]
 mod tests;
 mod work;
 
 /// The tools a command may run: the agent and mission tools of S11, the read-only `project_card`, and the work-control
-/// operations of S13 (`work`). Those last ones exist only here: the model's tool table (`run_tool_recorded`, `RULES`)
-/// does not know them.
-const TOOLS: [&str; 14] = [
+/// operations of S13 (`work`, and `mission` for `/merge` and `/discard`). Those last ones exist only here: the model's
+/// tool table (`run_tool_recorded`, `RULES`) does not know them.
+const TOOLS: [&str; 16] = [
     "terminal_agents", "message_agent", "stop_agent", "start_agent", "dispatch_mission", "mission_status", "recommend_agent",
-    "project_card", work::KEY, work::RESTART, work::ALERTS, work::WORKTREES, work::MEMORY, work::PROFILES,
+    "project_card", work::KEY, work::RESTART, work::ALERTS, work::WORKTREES, work::MEMORY, work::PROFILES, mission::MERGE, mission::DISCARD,
 ];
 /// Characters a read tool may answer with (the model's per-result budget is about the same).
 const BUDGET: usize = 16_000;
@@ -84,6 +85,8 @@ impl Aether {
             work::WORKTREES => self.work_worktrees(&call, BUDGET),
             work::MEMORY => self.work_memory(&call, BUDGET),
             work::PROFILES => self.work_profiles(&call),
+            mission::MERGE => self.merge_mission(&call),
+            mission::DISCARD => self.discard_mission(&call),
             // `dispatch_mission` always asks (`ask_op`); the read tools never write.
             _ => self.run_tool_recorded(&call, BUDGET, None),
         };
