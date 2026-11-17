@@ -29,7 +29,9 @@ abrir y cada vez que el panel cambia. **Ctrl+]** separa la vista y vuelve a Rada
 **Ctrl+C** se envía al proceso hijo. Con el prefijo **Ctrl+B**, `n`/`p` cambian
 la pestaña a otra terminal alojada y `%` muestra una segunda al lado: cada cambio
 separa (`detach`) la que se deja y adjunta (`attach`) la otra, sin detener
-ninguna. Al abrir de nuevo se recibe otra instantánea del mismo ID. Mientras la vista está abierta, la consulta de posición del cursor
+ninguna. El historial propio del panel (5000 filas, rueda o `Ctrl+B [`) y la
+selección para copiar son locales: no piden nada al host. Al abrir de nuevo se
+recibe otra instantánea del mismo ID. Mientras la vista está abierta, la consulta de posición del cursor
 del hijo (`ESC [ 6 n`) la responde el panel. Separar, cerrar la vista o cerrar
 Aether no mata el proceso. El chat sigue usando su ruta de mensajes confirmados y
 protegidos para escribir a agentes; la vista solo envía lo que tecleas tú.

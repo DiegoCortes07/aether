@@ -71,6 +71,7 @@ process.
 | `n` / `p` | next / previous hosted terminal in this pane (tabs: the current one detaches, the other attaches); the tab strip above the pane lists them |
 | `%` | split: the next hosted terminal side by side; `o` or an arrow moves the focus between the two panes |
 | `x` | close the focused pane (it detaches); with one pane, the same as `d` |
+| `[` | history mode over the pane's own scrollback: PageUp/PageDown, ↑/↓, Home/End move; `/` searches back (Enter searches, Esc cancels) and `n` finds the next older match; `q` or Esc return to the live screen; nothing reaches the child meanwhile |
 | `z` | zoom: the pane takes the whole body and the chat is hidden; again to bring it back |
 | `d` | detach, like Ctrl+] |
 | `?` | a one-line hint of these keys in the status bar |
@@ -80,9 +81,20 @@ Any other key after the prefix is dropped with a short hint, never sent. The
 character after the prefix counts whatever Shift or AltGr it took to type it. A
 click on AETHER (or its input bar) also gives the keys to the chat.
 
+The mouse over a pane: if the child asked for mouse reporting (DEC 1000/1002/1003)
+its clicks, drags and wheel go to it at the pane's own cells (SGR with 1006,
+otherwise legacy bytes), as in the full-screen view. Otherwise the wheel moves the
+pane's own scrollback (5000 rows kept) and the status bar says `historial −N`;
+new output does not move what you are reading, and a key or scrolling back down
+returns to the live screen. A left drag selects the cells drawn in the pane (never
+past it) and copies them to the clipboard, with the same note as the chat's drag;
+a right click pastes the clipboard into the child. A press on a pane gives it the
+keys. Clicks and the wheel over AETHER keep the chat's behaviour.
+
 The status bar under the pane shows the program and its title, `t-<id>`, the
-state (`vivo`, or `finalizado (código N)`), where the keys go, and «Ctrl+B
-prefijo · Ctrl+] volver» (or the hint of the last key).
+state (`vivo`, or `finalizado (código N)`), how far back in the history it is
+(`historial −N`, and `modo historial` in that mode), where the keys go, and
+«Ctrl+B prefijo · Ctrl+] volver» (or the hint of the last key).
 When the child exits the pane keeps its last screen and says so until you
 detach; keys are refused with a note. Input the view cannot queue (more than
 64 KiB, or a full queue) is refused with a note in the status bar, never dropped

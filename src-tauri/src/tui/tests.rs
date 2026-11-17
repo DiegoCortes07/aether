@@ -3846,7 +3846,12 @@ fn an_attached_terminal_draws_its_output_inside_the_screen_while_the_chat_still_
 /// Runs the loop over `keys` after `o` attached `exact-host-id` (once its snapshot is drawn), each key followed by a quiet
 /// moment, and quits; returns the last frame, drawn while attached, and the host.
 fn attached_run(keys: Vec<Event>) -> (String, terminal_view::FakeHost) {
-    let host = terminal_view::FakeHost::start(vec![hosted("exact-host-id")], &[("exact-host-id", b"snapshot-line\r\n")]);
+    attached_run_with(b"snapshot-line\r\n", keys)
+}
+
+/// `attached_run` with `snapshot` as what the terminal shows when it is attached.
+fn attached_run_with(snapshot: &[u8], keys: Vec<Event>) -> (String, terminal_view::FakeHost) {
+    let host = terminal_view::FakeHost::start(vec![hosted("exact-host-id")], &[("exact-host-id", snapshot)]);
     let mut board = Board::default();
     board.sync_hosted(vec![hosted("exact-host-id")], crate::collector::now_ms());
     let mut terminal = Terminal::new(TestBackend::new(140, 30)).unwrap();
@@ -3868,8 +3873,47 @@ fn attached_run(keys: Vec<Event>) -> (String, terminal_view::FakeHost) {
         }
         Ok(None)
     };
-    run_loop_hosted(&mut terminal, source, || None, |_| None, Some(Panel::no_session()), || {}, || {}, board, host.config()).unwrap();
+    let (_events, rx) = std::sync::mpsc::channel();
+    run_loop_hosted(&mut terminal, source, || None, |_| None, Some(Panel::new(std::sync::Arc::new(Quiet), rx)), || {}, || {}, board, host.config()).unwrap();
     (screen(&terminal), host)
+}
+
+fn pointer_at(kind: MouseEventKind, column: u16, row: u16) -> Event {
+    Event::Mouse(crossterm::event::MouseEvent { kind, column, row, modifiers: KeyModifiers::NONE })
+}
+
+/// terminal-manager S9: a left drag over the attached pane selects the cells drawn there, never past the pane, and
+/// copies them as the chat's drag does (same note); a click on AETHER then gives the chat the keys. A child that asked
+/// for no mouse gets none.
+#[test]
+fn a_drag_over_the_attached_pane_copies_only_its_cells_and_a_click_on_aether_gives_the_chat_the_keys() {
+    // At 140×30 the pane is columns 0–95 (its cells: columns 1–94 from row 3); AETHER is the 44 columns on the right.
+    let keys = vec![
+        pointer_at(MouseEventKind::Down(MouseButton::Left), 1, 3),
+        pointer_at(MouseEventKind::Drag(MouseButton::Left), 120, 4),
+        pointer_at(MouseEventKind::Up(MouseButton::Left), 120, 4),
+        pointer_at(MouseEventKind::Down(MouseButton::Left), 120, 10),
+    ];
+    let (frame, host) = attached_run(keys);
+    assert_eq!(clipboard::get().unwrap().as_deref(), Some("snapshot-line\n"), "the pane's two rows, nothing of AETHER\n{frame}");
+    assert!(frame.contains("Copiado al portapapeles:"), "the chat says so, as for its own drag\n{frame}");
+    assert!(frame.contains("foco: chat"), "{frame}");
+    assert!(host.writes().is_empty(), "{:?}", host.writes());
+}
+
+/// terminal-manager S9 (agent-lifecycle S7: "no puedo hacer scroll"): the wheel over the attached pane of a child that
+/// asked for no mouse reads the pane's own history and says how far back; a key goes back to the live screen and is sent.
+#[test]
+fn the_wheel_over_the_attached_pane_reads_its_history_and_a_key_returns_to_the_live_screen() {
+    let lines: String = (0..60).map(|i| format!("linea {i}\r\n")).collect();
+    let wheel = || pointer_at(MouseEventKind::ScrollUp, 10, 10);
+    let (frame, host) = attached_run_with(lines.as_bytes(), vec![wheel(), wheel()]);
+    assert!(frame.contains("historial −6") && frame.contains("linea 30"), "two notches back\n{frame}");
+    assert!(!frame.contains("linea 59"), "the live rows are below the view\n{frame}");
+    assert!(host.writes().is_empty(), "{:?}", host.writes());
+    let (frame, host) = attached_run_with(lines.as_bytes(), vec![wheel(), press(KeyCode::Char('x'))]);
+    assert!(!frame.contains("historial −") && frame.contains("linea 59"), "back on the live screen\n{frame}");
+    assert!(host.wait(|h| h.writes() == vec![b"x".to_vec()]), "{:?}", host.writes());
 }
 
 fn ctrl(c: char) -> Event {

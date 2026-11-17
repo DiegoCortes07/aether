@@ -1125,7 +1125,59 @@ where
             },
             other => other,
         };
+        // The attached panes take the mouse events over their cells first (S9): a child that asked for the mouse gets
+        // it, the wheel moves the pane's history, a left press anchors a selection bounded to the pane (read from the
+        // frame, never bound to the chat's rows) and a right click pastes into the child. A modal, the command preview
+        // drawn over the pane, and the drags and the release of a selection in progress stay the loop's.
+        let mut pasted = None;
+        let pane_action = match (&event, attached.as_mut()) {
+            (Some(Event::Mouse(m)), Some(view)) if state.modal.is_none() => {
+                let size = terminal.size().map_err(io::Error::other)?;
+                let at = Position::new(m.column, m.row);
+                let popup = match (state.preview(), screen_of(Rect::new(0, 0, size.width, size.height), &state, Some(view.zoom))) {
+                    (Some(preview), Screen::Panels(p)) => layout::preview_area(modal_body(&p), preview.rows()),
+                    _ => None,
+                };
+                let selecting = selection.as_ref().is_some_and(selection::Selection::held) && matches!(m.kind, MouseEventKind::Drag(_) | MouseEventKind::Up(_));
+                if selecting || popup.is_some_and(|area| area.contains(at)) {
+                    None
+                } else {
+                    let pointer = view.mouse(*m);
+                    // A press on a pane gave it the keys; it also ends a selection on screen, as anywhere else.
+                    let unselected = pointer != terminal_view::Pointer::Pass && matches!(m.kind, MouseEventKind::Down(_)) && selection.take().is_some_and(|s| !s.is_empty());
+                    if view.focus == terminal_view::Focus::Terminal {
+                        state.focus = Focus::Navigation;
+                    }
+                    match pointer {
+                        terminal_view::Pointer::Pass => None,
+                        terminal_view::Pointer::Taken => Some(if unselected { Action::Redraw } else { Action::None }),
+                        terminal_view::Pointer::Redraw => Some(Action::Redraw),
+                        terminal_view::Pointer::Select(cells) => {
+                            selection = Some(selection::Selection::in_transcript(at, Some(cells)));
+                            Some(Action::Redraw)
+                        }
+                        terminal_view::Pointer::Paste => Some(match clipboard::get() {
+                            Ok(Some(text)) => {
+                                pasted = Some(view.paste(&text));
+                                Action::None
+                            }
+                            Ok(None) => Action::None,
+                            Err(_) => {
+                                if let Some(panel) = panel.as_mut() { panel.tell(PASTE_FAILED.to_owned()); }
+                                Action::Redraw
+                            }
+                        }),
+                    }
+                }
+            }
+            _ => None,
+        };
+        let pane_action = match pasted {
+            Some(outcome) => Some(attached_outcome(outcome, &mut attached, &mut leaving, &mut state, panel.as_mut())),
+            None => pane_action,
+        };
         let action = match event {
+            _ if pane_action.is_some() => pane_action.unwrap_or(Action::None),
             // A test script's Ctrl+C (`one_at_a_time`): the confirmed quit, with no frame for the first press.
             #[cfg(test)]
             Some(ref event) if *event == scripted_quit() => Action::Quit,
@@ -1363,6 +1415,15 @@ where
             }
             Some(_) => Action::None,
         };
+        // With a terminal attached the keys follow the focus the event left (S9): AETHER's input, or the terminal (a right
+        // click on the chat focuses its input, as it does on the board).
+        if let Some(view) = attached.as_mut() {
+            match (state.focus, view.focus) {
+                (Focus::Input, terminal_view::Focus::Terminal) => view.focus_chat(),
+                (Focus::Navigation, terminal_view::Focus::Chat) => view.focus_terminal(),
+                _ => {}
+            }
+        }
         // The picker modal: moving touches only the picker; Enter goes through `choose_in_picker` (T9: provider step, then model step; `Panel` saves).
         match &action {
             // The view uses this host identity, never a path or telemetry approximation.

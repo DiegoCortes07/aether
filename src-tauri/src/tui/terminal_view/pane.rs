@@ -109,6 +109,25 @@ impl Term {
         }
     }
 
+    /// Rows the history holds above the screen.
+    pub(crate) fn history(&self) -> usize {
+        self.parser.screen().scrollback_len()
+    }
+
+    /// Rows back (more than `from`) at which the view's top row is the nearest older row holding `query`, ignoring
+    /// case; `None` when no older row holds it. The parser is left on the live screen.
+    pub(crate) fn find(&mut self, from: usize, query: &str) -> Option<usize> {
+        let query = query.to_lowercase();
+        let screen = self.parser.screen_mut();
+        let cols = screen.size().1.get();
+        let found = (from + 1..=screen.scrollback_len()).find(|&back| {
+            screen.set_scrollback(back);
+            screen.rows(0, cols).next().is_some_and(|row| row.to_lowercase().contains(&query))
+        });
+        screen.set_scrollback(0);
+        found
+    }
+
     /// The bytes of a paste: bracketed when the child asked for it (`?2004`), as a terminal does.
     pub(super) fn paste(&self, text: &str) -> Vec<u8> {
         let bytes = super::input(Event::Paste(text.to_owned())).unwrap_or_default();
@@ -211,6 +230,9 @@ pub(crate) struct Pane {
     pub(crate) size: (u16, u16),
     /// Rows back in the history (0 is the live screen), clamped to what the history holds when painted.
     pub(crate) scroll: usize,
+    /// Rows the history held at the last frame: output that grows it while the user reads back keeps the same rows in
+    /// view instead of moving them (only a key or scrolling down returns to the live screen).
+    pub(crate) seen: usize,
 }
 
 impl Pane {
@@ -228,12 +250,17 @@ impl Pane {
         };
         Self {
             id: session.id.clone(), program: session.program.clone(), title: session.title.clone(),
-            term, dirty, stop, commands: Some(commands), worker: Some(worker), size, scroll: 0,
+            term, dirty, stop, commands: Some(commands), worker: Some(worker), size, scroll: 0, seen: 0,
         }
     }
 
     pub(crate) fn term(&self) -> MutexGuard<'_, Term> {
         lock(&self.term)
+    }
+
+    /// Rows its history holds above the screen.
+    pub(crate) fn history(&self) -> usize {
+        self.term().history()
     }
 
     /// New output, an exit or a problem arrived since the last call.

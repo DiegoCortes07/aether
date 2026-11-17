@@ -5,15 +5,21 @@
 //! Keys: with the terminal focused every key goes to the child with the passthrough's byte mapping (`input`), Ctrl+C
 //! included. Ctrl+] detaches. Ctrl+B is a tmux-style prefix (`command`): `c`/Tab give the chat the keys, `n`/`p` move the
 //! pane to the next or previous hosted terminal (tabs), `%` splits with a second one, `o`/arrows move the focus between
-//! panes, `x` closes the focused one, `z` zooms, `d` detaches, `?` explains, Ctrl+B Ctrl+B is a literal Ctrl+B; anything
-//! else is dropped with a hint. Detaching never stops a terminal: it stays hosted and the radar keeps showing it. A
-//! terminal that ends stays on screen, with its exit in the status bar, until the user detaches.
+//! panes, `x` closes the focused one, `[` opens the history mode (`history_key`: move, search, `q`/Esc leave), `z`
+//! zooms, `d` detaches, `?` explains, Ctrl+B Ctrl+B is a literal Ctrl+B; anything else is dropped with a hint.
+//!
+//! Mouse (`mouse`): a child that asked for the mouse gets it at its own cells; otherwise the wheel moves the pane's own
+//! history (5000 rows, «historial −N» in the status bar; a key or scrolling back down returns to the live screen,
+//! output does not), a left drag selects the pane's cells for the clipboard and a right click pastes into the child.
+//!
+//! Detaching never stops a terminal: it stays hosted and the radar keeps showing it. A terminal that ends stays on
+//! screen, with its exit in the status bar, until the user detaches.
 
 use super::pane::{self, Pane};
 use super::DETACHED;
 use crate::terminal::client::ClientConfig;
 use crate::terminal::protocol::SessionInfo;
-use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::layout::{Margin, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
@@ -47,6 +53,20 @@ pub(crate) enum Outcome {
     Detach(String),
 }
 
+/// What the loop does after a mouse event of the view.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Pointer {
+    /// Not over a pane's cells: the loop handles it as it does on the board (the chat, the input, a selection).
+    Pass,
+    /// The pane took it and nothing on screen changed (it went to the child, or changed nothing).
+    Taken,
+    Redraw,
+    /// A left press on a pane whose child asked for no mouse: the anchor of a selection bounded to these cells.
+    Select(Rect),
+    /// A right click on such a pane: the clipboard goes to the child, as in the Windows console.
+    Paste,
+}
+
 /// The view of the attached terminals.
 pub(crate) struct Attached {
     panes: Vec<Pane>,
@@ -58,14 +78,26 @@ pub(crate) struct Attached {
     hint: Option<String>,
     /// Ctrl+B was pressed: the next key is a command of the view, not the child's.
     prefix: bool,
+    /// `Ctrl+B [`: the keys move through the focused pane's history instead of reaching the child.
+    history_mode: bool,
+    /// `/` in the history mode: the text being typed to search for.
+    search: Option<String>,
+    /// The last text searched for, which `n` looks for again further back.
+    query: Option<String>,
     /// The host new panes attach to (`Ctrl+B n`, `p`, `%`).
     config: ClientConfig,
     /// Workers of detached panes still finishing their detach; waited for only when Aether quits (`close`).
     leaving: Vec<JoinHandle<()>>,
+    /// The pane area of the last frame (tabs, panes, status bar): where the mouse finds the panes.
+    area: Rect,
 }
 
 /// What `Ctrl+B ?` shows in the status bar: every key the prefix takes.
-pub(crate) const PREFIX_HELP: &str = "Ctrl+B y: c/Tab chat · n/p pestaña · % dividir · o/flechas cambiar panel · x cerrar panel · z zoom · d separar · Ctrl+B envía Ctrl+B";
+pub(crate) const PREFIX_HELP: &str = "Ctrl+B y: c/Tab chat · n/p pestaña · % dividir · o/flechas cambiar panel · x cerrar panel · [ historial · z zoom · d separar · Ctrl+B envía Ctrl+B";
+/// What the history mode says of itself, and when a key has no use there.
+const HISTORY_HELP: &str = "historial: PageUp/PageDown ↑/↓ Home/End · / buscar · n siguiente · q o Esc sale";
+/// Rows the wheel moves the history per notch, as it moves the chat.
+const WHEEL_ROWS: usize = 3;
 /// The status bar while the prefix waits for its key.
 const PREFIX_ARMED: &str = "Ctrl+B… (? muestra las teclas)";
 const PREFIX_UNKNOWN: &str = "Ctrl+B: tecla sin función (Ctrl+B ? muestra las teclas)";
@@ -125,7 +157,10 @@ impl Attached {
     /// Attaches `session` into a pane of `area` (the pane area of the attached layout).
     pub(crate) fn open(session: &SessionInfo, area: Rect, config: ClientConfig) -> Self {
         let pane = Pane::open(session, screen_size(area, 1), config.clone());
-        Self { panes: vec![pane], focused: 0, focus: Focus::Terminal, zoom: false, hint: None, prefix: false, config, leaving: Vec::new() }
+        Self {
+            panes: vec![pane], focused: 0, focus: Focus::Terminal, zoom: false, hint: None, prefix: false,
+            history_mode: false, search: None, query: None, config, leaving: Vec::new(), area,
+        }
     }
 
     /// The terminal the keys go to.
@@ -143,6 +178,48 @@ impl Attached {
     /// The focused pane takes the keys again.
     pub(crate) fn focus_terminal(&mut self) {
         self.focus = Focus::Terminal;
+    }
+
+    /// A mouse event at screen cells. Over a pane's cells: a child that asked for the mouse gets it at its own cells
+    /// (the passthrough's encoding); otherwise the wheel moves that pane's history, a left press anchors a selection of
+    /// its cells and a right click pastes. A press also gives that pane the keys. Anywhere else it is the loop's.
+    pub(crate) fn mouse(&mut self, event: MouseEvent) -> Pointer {
+        let at = ratatui::layout::Position::new(event.column, event.row);
+        let found = frames(self.area, self.panes.len()).into_iter().map(inside).enumerate().find(|(_, inner)| inner.contains(at));
+        let Some((index, inner)) = found else { return Pointer::Pass };
+        let press = matches!(event.kind, MouseEventKind::Down(_));
+        let moved = press && (index != self.focused || self.focus != Focus::Terminal);
+        if press {
+            self.focused = index;
+            self.focus = Focus::Terminal;
+            self.prefix = false;
+        }
+        let pane = &mut self.panes[index];
+        let modes = pane.term().modes();
+        if modes.mouse != 0 {
+            let local = MouseEvent { column: event.column - inner.x, row: event.row - inner.y, ..event };
+            let bytes = modes.mouse_input(local);
+            if let Err(note) = if bytes.is_empty() { Ok(()) } else { pane.send(bytes) } {
+                self.hint = Some(note.into());
+                return Pointer::Redraw;
+            }
+            return if moved { Pointer::Redraw } else { Pointer::Taken };
+        }
+        let history = pane.history();
+        match event.kind {
+            MouseEventKind::ScrollUp if pane.scroll < history => {
+                pane.scroll = (pane.scroll + WHEEL_ROWS).min(history);
+                Pointer::Redraw
+            }
+            MouseEventKind::ScrollDown if pane.scroll > 0 => {
+                pane.scroll = pane.scroll.saturating_sub(WHEEL_ROWS);
+                Pointer::Redraw
+            }
+            MouseEventKind::Down(MouseButton::Left) => Pointer::Select(inner),
+            MouseEventKind::Down(MouseButton::Right) => Pointer::Paste,
+            _ if moved => Pointer::Redraw,
+            _ => Pointer::Taken,
+        }
     }
 
     /// Output, an exit or a problem arrived in any pane since the last call: the frame must be drawn again.
@@ -176,6 +253,9 @@ impl Attached {
             self.prefix = true;
             return Outcome::Redraw;
         }
+        if self.history_mode {
+            return self.history_key(key);
+        }
         let snapped = std::mem::take(&mut self.panes[self.focused].scroll) > 0;
         let sent = if bytes.is_empty() { Outcome::None } else { self.deliver(bytes) };
         if sent == Outcome::None && (had_hint || snapped) { Outcome::Redraw } else { sent }
@@ -185,6 +265,9 @@ impl Attached {
     pub(crate) fn paste(&mut self, text: &str) -> Outcome {
         self.hint = None;
         let bytes = self.current().term().paste(text);
+        // A paste is typing: it ends the history mode and goes back to the live screen.
+        self.history_mode = false;
+        self.search = None;
         self.panes[self.focused].scroll = 0;
         match self.deliver(bytes) {
             Outcome::None => Outcome::Redraw,
@@ -246,9 +329,76 @@ impl Attached {
                 self.zoom = !self.zoom;
                 Outcome::Redraw
             }
+            (_, Some('[')) => {
+                self.history_mode = true;
+                Outcome::Redraw
+            }
             (_, Some('d')) => Outcome::Detach(DETACHED.into()),
             (_, Some('?')) => self.say(PREFIX_HELP),
             _ => self.say(PREFIX_UNKNOWN),
+        }
+    }
+
+    /// A key in the history mode (`Ctrl+B [`): it moves through the focused pane's history, searches it (`/`, then `n`
+    /// for the next older match), and `q` or Esc go back to the live screen. Nothing reaches the child.
+    fn history_key(&mut self, key: KeyEvent) -> Outcome {
+        if let Some(search) = self.search.as_mut() {
+            match key.code {
+                KeyCode::Enter => {
+                    let query = self.search.take().unwrap_or_default();
+                    return self.find(query);
+                }
+                KeyCode::Esc => self.search = None,
+                KeyCode::Backspace => { search.pop(); }
+                _ => {
+                    if let Some(c) = typed(key) {
+                        search.push(c);
+                    }
+                }
+            }
+            return Outcome::Redraw;
+        }
+        let pane = &self.panes[self.focused];
+        let (scroll, history, page) = (pane.scroll, pane.history(), usize::from(pane.size.1.max(1)));
+        let next = match (key.code, typed(key)) {
+            (KeyCode::PageUp, _) => (scroll + page).min(history),
+            (KeyCode::PageDown, _) => scroll.saturating_sub(page),
+            (KeyCode::Up, _) => (scroll + 1).min(history),
+            (KeyCode::Down, _) => scroll.saturating_sub(1),
+            (KeyCode::Home, _) => history,
+            (KeyCode::End, _) => 0,
+            (KeyCode::Esc, _) | (_, Some('q')) => {
+                self.history_mode = false;
+                0
+            }
+            (_, Some('/')) => {
+                self.search = Some(String::new());
+                return Outcome::Redraw;
+            }
+            (_, Some('n')) => match self.query.clone() {
+                Some(query) => return self.find(query),
+                None => return self.say(HISTORY_HELP),
+            },
+            _ => return self.say(HISTORY_HELP),
+        };
+        self.panes[self.focused].scroll = next;
+        Outcome::Redraw
+    }
+
+    /// Shows the nearest row older than the top of the view that holds `query`, or says there is none.
+    fn find(&mut self, query: String) -> Outcome {
+        if query.is_empty() {
+            return Outcome::Redraw;
+        }
+        let pane = &self.panes[self.focused];
+        let found = pane.term().find(pane.scroll, &query);
+        self.query = Some(query.clone());
+        match found {
+            Some(back) => {
+                self.panes[self.focused].scroll = back;
+                Outcome::Redraw
+            }
+            None => self.say(format!("sin más coincidencias para «{query}» (n busca otra vez, q sale)")),
         }
     }
 
@@ -293,6 +443,7 @@ impl Attached {
     /// of its frame first, so the child redraws for what is shown. While the terminal has the focus the cursor is the
     /// child's.
     pub(crate) fn render(&mut self, frame: &mut Frame, area: Rect, hosted: &[SessionInfo]) {
+        self.area = area;
         if area.height <= CHROME_ROWS + 2 || area.width < 4 {
             return;
         }
@@ -302,6 +453,12 @@ impl Attached {
             let inner = inside(outer);
             let pane = &mut self.panes[i];
             pane.fit(inner.width, inner.height);
+            // Rows that went into the history since the last frame while the user reads back keep what they read in view.
+            let history = pane.history();
+            if pane.scroll > 0 {
+                pane.scroll += history.saturating_sub(pane.seen);
+            }
+            pane.seen = history;
             let halo = if i == self.focused && self.focus == Focus::Terminal { theme::Halo::Cyan } else { theme::Halo::Idle };
             frame.render_widget(theme::panel(&pane.program, halo), outer);
             let (shown, cursor) = pane::paint(&mut pane.term(), pane.scroll, frame.buffer_mut(), inner);
@@ -359,14 +516,21 @@ impl Attached {
             spans.push(theme::divider());
             spans.push(Span::styled(format!("historial −{}", pane.scroll), Style::new().fg(theme::AMBER)));
         }
+        if self.history_mode {
+            spans.push(theme::divider());
+            spans.push(Span::styled("modo historial", Style::new().fg(theme::AMBER).add_modifier(Modifier::BOLD)));
+        }
         spans.push(theme::divider());
         spans.push(Span::styled(if self.focus == Focus::Terminal { "foco: terminal" } else { "foco: chat" }, Style::new().fg(theme::CYAN)));
         spans.push(theme::divider());
         if self.prefix {
             spans.push(Span::styled(PREFIX_ARMED, Style::new().fg(theme::CYAN).add_modifier(Modifier::BOLD)));
+        } else if let Some(search) = &self.search {
+            spans.push(Span::styled(format!("buscar: {search}▏ (Enter busca, Esc cancela)"), Style::new().fg(theme::CYAN)));
         } else {
             match self.hint.as_ref().or(term.problem.as_ref()) {
                 Some(hint) => spans.push(Span::styled(hint.clone(), Style::new().fg(theme::AMBER))),
+                None if self.history_mode => spans.push(Span::styled(HISTORY_HELP, muted)),
                 None => spans.push(Span::styled("Ctrl+B prefijo · Ctrl+] volver", muted)),
             }
         }

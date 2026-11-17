@@ -66,6 +66,8 @@ impl Selection {
     pub(crate) fn logical_bound(&self) -> bool { self.logical.is_some() }
     pub(crate) fn dragging(&self) -> bool { self.held && self.logical.as_ref().is_some_and(|log| log.valid) }
     pub(crate) fn release(&mut self) { self.held = false; }
+    /// The button that anchored it is still down: its drags and its release are this selection's.
+    pub(crate) fn held(&self) -> bool { self.held }
 
     /// Reproject the logical range; only a wheel updates the drag head, never an incoming message.
     pub(crate) fn viewport(&mut self, area: Rect, top: usize, wheel: bool) {

@@ -16,12 +16,8 @@ fn text(line: &Line) -> String {
 fn attached(host: &FakeHost, id: &str, sessions: &[SessionInfo]) -> Attached {
     let target = sessions.iter().find(|s| s.id == id).unwrap();
     let view = Attached::open(target, Rect::new(0, 0, 60, 12), host.config());
-    assert!(host.wait(|h| h.count("attach") >= 1), "{:?}", h_ops(host));
+    assert!(host.wait(|h| h.count("attach") >= 1), "{:?}", host.ops());
     view
-}
-
-fn h_ops(host: &FakeHost) -> Vec<String> {
-    host.ops()
 }
 
 /// The rows `render` draws in a `width`×`height` frame, and where the cursor is after it (a frame that sets none leaves
@@ -218,6 +214,123 @@ fn percent_splits_with_another_terminal_o_and_arrows_move_the_focus_and_x_closes
     assert_eq!(prefixed(&mut view, key_of('%'), &alone), Outcome::Redraw);
     assert!(text(&view.status()).contains("No hay otra terminal alojada"));
     assert!(host.only_views(), "{:?}", host.ops());
+}
+
+fn mouse(kind: MouseEventKind, column: u16, row: u16) -> MouseEvent {
+    MouseEvent { kind, column, row, modifiers: KeyModifiers::NONE }
+}
+
+/// `count` numbered lines, one of them `needle` lines at `needles`.
+fn lines(count: usize, needles: &[usize]) -> Vec<u8> {
+    (0..count).map(|i| if needles.contains(&i) { format!("needle {i}\r\n") } else { format!("l{i}\r\n") }).collect::<String>().into_bytes()
+}
+
+/// A view drawn once in 40×8 (its pane's cells are columns 1–38 of rows 2–5) with `snapshot` on its screen.
+fn drawn_view(host: &FakeHost, sessions: &[SessionInfo], snapshot_end: &str) -> Attached {
+    let mut view = attached(host, &sessions[0].id, sessions);
+    assert!(host.wait(|_| view.current().term().parser.screen().contents().contains(snapshot_end)));
+    drawn(&mut view, sessions, 40, 8);
+    view
+}
+
+#[test]
+fn the_wheel_scrolls_the_history_of_a_pane_whose_child_takes_no_mouse_and_a_key_snaps_back_to_live() {
+    let sessions = vec![session("t1", "test-shell", true)];
+    let host = FakeHost::start(sessions.clone(), &[("t1", &lines(30, &[]))]);
+    let mut view = drawn_view(&host, &sessions, "l29");
+    assert_eq!(view.mouse(mouse(MouseEventKind::ScrollUp, 10, 3)), Pointer::Redraw);
+    assert_eq!(view.current().scroll, 3);
+    let (rows, _) = drawn(&mut view, &sessions, 40, 8);
+    assert!(rows[2].contains("l24"), "three rows back:\n{}", rows.join("\n"));
+    assert!(text(&view.status()).contains("historial −3"), "{}", text(&view.status()));
+    // Output keeps the rows on screen where they are: the history grows under them.
+    host.output("t1", b"new\r\n");
+    assert!(host.wait(|_| view.current().term().parser.screen().contents().contains("new")));
+    let (rows, _) = drawn(&mut view, &sessions, 40, 8);
+    assert!(rows[2].contains("l24"), "output does not move the history in view:\n{}", rows.join("\n"));
+    assert_eq!(view.mouse(mouse(MouseEventKind::ScrollDown, 10, 3)), Pointer::Redraw);
+    assert_eq!(view.mouse(mouse(MouseEventKind::ScrollDown, 10, 3)), Pointer::Redraw);
+    assert_eq!(view.current().scroll, 0);
+    assert_eq!(view.mouse(mouse(MouseEventKind::ScrollDown, 10, 3)), Pointer::Taken, "down on the live screen changes nothing");
+    view.mouse(mouse(MouseEventKind::ScrollUp, 10, 3));
+    assert_eq!(view.key(key_of('a'), &sessions), Outcome::Redraw, "a key snaps back to live");
+    assert_eq!(view.current().scroll, 0);
+    assert!(host.wait(|h| h.writes() == vec![b"a".to_vec()]), "and is sent: {:?}", host.writes());
+}
+
+#[test]
+fn a_child_that_asked_for_the_mouse_gets_it_at_its_own_cells_and_a_press_focuses_its_pane() {
+    let sessions = vec![session("t1", "test-shell", true)];
+    let host = FakeHost::start(sessions.clone(), &[("t1", b"\x1b[?1000;1006hready")]);
+    let mut view = drawn_view(&host, &sessions, "ready");
+    view.focus_chat();
+    assert_eq!(view.mouse(mouse(MouseEventKind::Down(MouseButton::Left), 1, 2)), Pointer::Redraw, "the press moves the focus");
+    assert_eq!(view.focus, Focus::Terminal);
+    assert_eq!(view.mouse(mouse(MouseEventKind::ScrollUp, 5, 4)), Pointer::Taken);
+    assert_eq!(view.current().scroll, 0, "the child's wheel, not the history");
+    assert!(host.wait(|h| h.writes() == vec![b"\x1b[<0;1;1M".to_vec(), b"\x1b[<64;5;3M".to_vec()]), "pane cells, not screen cells: {:?}", host.writes());
+    assert_eq!(view.mouse(mouse(MouseEventKind::Down(MouseButton::Left), 0, 2)), Pointer::Pass, "the frame's border is no cell of the child");
+    assert_eq!(view.mouse(mouse(MouseEventKind::ScrollUp, 10, 7)), Pointer::Pass, "nor is the status bar");
+}
+
+#[test]
+fn a_left_press_without_mouse_reporting_anchors_a_selection_in_the_pane_and_a_right_click_pastes() {
+    let sessions = vec![session("t1", "test-shell", true)];
+    let host = FakeHost::start(sessions.clone(), &[("t1", b"text")]);
+    let mut view = drawn_view(&host, &sessions, "text");
+    assert_eq!(view.mouse(mouse(MouseEventKind::Down(MouseButton::Left), 3, 2)), Pointer::Select(Rect::new(1, 2, 38, 4)));
+    assert_eq!(view.mouse(mouse(MouseEventKind::Down(MouseButton::Right), 3, 2)), Pointer::Paste);
+    assert_eq!(view.mouse(mouse(MouseEventKind::Moved, 3, 2)), Pointer::Taken);
+    assert!(host.writes().is_empty(), "nothing reached a child that asked for no mouse");
+}
+
+#[test]
+fn ctrl_b_bracket_opens_the_history_mode_whose_keys_move_and_q_or_esc_leave() {
+    let sessions = vec![session("t1", "test-shell", true)];
+    let host = FakeHost::start(sessions.clone(), &[("t1", &lines(30, &[]))]);
+    let mut view = drawn_view(&host, &sessions, "l29");
+    let history = view.current().term().parser.screen().scrollback_len();
+    assert!(history >= 20, "{history}");
+    assert_eq!(prefixed(&mut view, key_of('['), &sessions), Outcome::Redraw);
+    assert!(text(&view.status()).contains("modo historial"), "{}", text(&view.status()));
+    for (code, expected) in [(KeyCode::PageUp, 4), (KeyCode::Up, 5), (KeyCode::Down, 4), (KeyCode::PageDown, 0), (KeyCode::Down, 0), (KeyCode::Home, history), (KeyCode::Up, history), (KeyCode::End, 0)] {
+        assert_eq!(view.key(press(code, KeyModifiers::NONE), &sessions), Outcome::Redraw, "{code:?}");
+        assert_eq!(view.current().scroll, expected, "{code:?}");
+    }
+    assert_eq!(view.key(key_of('w'), &sessions), Outcome::Redraw);
+    assert!(text(&view.status()).contains("q o Esc sale"), "other keys explain the mode: {}", text(&view.status()));
+    view.key(press(KeyCode::PageUp, KeyModifiers::NONE), &sessions);
+    assert_eq!(view.key(key_of('q'), &sessions), Outcome::Redraw);
+    assert_eq!(view.current().scroll, 0, "leaving goes back to the live screen");
+    assert!(!text(&view.status()).contains("modo historial"));
+    prefixed(&mut view, key_of('['), &sessions);
+    assert_eq!(view.key(press(KeyCode::Esc, KeyModifiers::NONE), &sessions), Outcome::Redraw);
+    assert!(!text(&view.status()).contains("modo historial"));
+    view.key(key_of('k'), &sessions);
+    assert!(host.wait(|h| h.writes() == vec![b"k".to_vec()]), "nothing of the mode reached the child: {:?}", host.writes());
+}
+
+#[test]
+fn slash_in_the_history_mode_finds_the_nearest_older_line_and_n_the_next_one() {
+    let sessions = vec![session("t1", "test-shell", true)];
+    let host = FakeHost::start(sessions.clone(), &[("t1", &lines(30, &[5, 20]))]);
+    let mut view = drawn_view(&host, &sessions, "l29");
+    prefixed(&mut view, key_of('['), &sessions);
+    assert_eq!(view.key(key_of('/'), &sessions), Outcome::Redraw);
+    for c in "needle".chars() {
+        view.key(key_of(c), &sessions);
+    }
+    assert!(text(&view.status()).contains("buscar: needle"), "{}", text(&view.status()));
+    assert_eq!(view.key(press(KeyCode::Enter, KeyModifiers::NONE), &sessions), Outcome::Redraw);
+    let (rows, _) = drawn(&mut view, &sessions, 40, 8);
+    assert!(rows[2].contains("needle 20"), "the match is the top row:\n{}", rows.join("\n"));
+    assert_eq!(view.key(key_of('n'), &sessions), Outcome::Redraw);
+    let (rows, _) = drawn(&mut view, &sessions, 40, 8);
+    assert!(rows[2].contains("needle 5"), "the next older match:\n{}", rows.join("\n"));
+    assert_eq!(view.key(key_of('n'), &sessions), Outcome::Redraw);
+    assert!(text(&view.status()).contains("sin más coincidencias"), "{}", text(&view.status()));
+    assert!(rows[2].contains("needle 5"), "a search that finds nothing more stays where it was");
+    assert!(host.writes().is_empty(), "{:?}", host.writes());
 }
 
 #[test]

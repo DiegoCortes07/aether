@@ -18,6 +18,8 @@ pub(crate) const VENTANA: &str = "ventana";
 pub(crate) const SELECTOR: &str = "selector";
 /// A hosted terminal is open (`o`).
 pub(crate) const TERMINAL: &str = "terminal";
+/// The history mode of an open terminal (`Ctrl+B [`).
+pub(crate) const HISTORIAL: &str = "historial de la terminal";
 
 /// One row of the table: the key as the user presses it, where it works, what it does.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -99,4 +101,14 @@ pub(crate) const SHORTCUTS: &[Shortcut] = &[
     row("Ctrl+B d", TERMINAL, "volver sin cerrar la terminal"),
     row("Ctrl+B ?", TERMINAL, "mostrar las teclas del prefijo"),
     row("Ctrl+B Ctrl+B", TERMINAL, "enviar Ctrl+B al programa"),
+    row("Ctrl+B [", TERMINAL, "modo historial: recorrer lo que la terminal ya mostró"),
+    row("PageUp / PageDown", HISTORIAL, "una página atrás o adelante"),
+    row("↑ / ↓", HISTORIAL, "una línea atrás o adelante"),
+    row("Home / End", HISTORIAL, "lo más antiguo o la pantalla en vivo"),
+    row("/", HISTORIAL, "buscar hacia atrás (Enter busca, Esc cancela)"),
+    row("n", HISTORIAL, "la siguiente coincidencia más antigua"),
+    row("q / Esc", HISTORIAL, "salir a la pantalla en vivo"),
+    row("rueda", TERMINAL, "el historial de la terminal (si el programa no pidió el ratón; si lo pidió, se le envía)"),
+    row("arrastrar", TERMINAL, "seleccionar y copiar texto de la terminal"),
+    row("clic derecho", TERMINAL, "pegar el portapapeles en la terminal"),
 ];

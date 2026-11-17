@@ -41,8 +41,11 @@ fn the_attached_terminal_keys_are_in_the_table_under_terminal() {
     // terminal-manager S9: the pane (`o`), its raw fallback (`O`) and the keys that stay the child's.
     assert!(listed("o", RADAR) && listed("O", RADAR));
     for keys in ["Ctrl+]", "Ctrl+C", "Ctrl+B c / Ctrl+B Tab", "Ctrl+B / Esc", "Ctrl+B n / Ctrl+B p", "Ctrl+B %", "Ctrl+B o / Ctrl+B flechas",
-        "Ctrl+B x", "Ctrl+B z", "Ctrl+B d", "Ctrl+B ?", "Ctrl+B Ctrl+B"] {
+        "Ctrl+B x", "Ctrl+B z", "Ctrl+B d", "Ctrl+B ?", "Ctrl+B Ctrl+B", "Ctrl+B [", "rueda", "arrastrar", "clic derecho"] {
         assert!(listed(keys, TERMINAL), "{keys} is missing from «{TERMINAL}»");
+    }
+    for keys in ["PageUp / PageDown", "↑ / ↓", "Home / End", "/", "n", "q / Esc"] {
+        assert!(listed(keys, HISTORIAL), "{keys} is missing from «{HISTORIAL}»");
     }
 }
 
