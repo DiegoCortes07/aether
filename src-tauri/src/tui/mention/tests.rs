@@ -157,3 +157,24 @@ fn files_are_listed_once_off_the_ui_thread_and_kept() {
     assert!(!files.get(folder).1, "it came in once");
     assert_eq!(calls.load(Ordering::SeqCst), 1, "one listing for the folder");
 }
+
+#[test]
+fn listing_a_repository_never_runs_the_fsmonitor_its_config_names() {
+    // A folder's own git config may name an fsmonitor command, which a plain `git ls-files` runs. Typing `@` never does.
+    let dir = scratch();
+    let git = |args: &[&str]| std::process::Command::new("git").args(args).current_dir(&dir.0).output().unwrap();
+    assert!(git(&["init", "-q"]).status.success());
+    touch(&dir.0, "a.txt");
+    let hook = dir.0.join("fsmon.sh");
+    std::fs::write(&hook, "#!/bin/sh\necho ran > \"$PWD/marca.txt\"\nexit 1\n").unwrap();
+    assert!(git(&["add", "a.txt"]).status.success(), "git asks an fsmonitor only once there is an index");
+    assert!(git(&["config", "core.fsmonitor", &hook.to_string_lossy().replace(std::path::MAIN_SEPARATOR, "/")]).status.success());
+    // The control: this git does run it.
+    git(&["ls-files", "-z", "--cached", "--others", "--exclude-standard"]);
+    assert!(dir.0.join("marca.txt").exists(), "the control: a plain ls-files runs the configured fsmonitor");
+    std::fs::remove_file(dir.0.join("marca.txt")).unwrap();
+    let mut listed = list(&dir.0);
+    listed.sort();
+    assert_eq!(listed, ["a.txt", "fsmon.sh"]);
+    assert!(!dir.0.join("marca.txt").exists(), "listing for `@` ran no command of the repository");
+}

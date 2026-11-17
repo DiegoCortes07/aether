@@ -3180,7 +3180,8 @@ At most 50 rows are listed at once (the popup scrolls with its cursor). A comple
 message: it goes to the model as the user's own words through the usual send path (radar scope, queue, plan mode), and
 nothing is attached or read for it.
 
-**Files, off the UI thread.** `git ls-files -z --cached --others --exclude-standard` in the folder when it is in a git
+**Files, off the UI thread.** `git -c core.fsmonitor=false ls-files -z --cached --others --exclude-standard` (no command a
+repository's config names, such as an fsmonitor, ever runs for it) in the folder when it is in a git
 repository (tracked files and the untracked ones git does not ignore; git is stopped after 2000 names), else a walk,
 breadth first and by name, of files at most four levels below the folder that never enters `.git`, `target`,
 `node_modules`, `dist`, `build`, `.venv` or `__pycache__` nor follows a link; at most 2000 entries either way.

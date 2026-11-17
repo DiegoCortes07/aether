@@ -234,7 +234,8 @@ pub(crate) fn list(folder: &Path) -> Vec<String> {
 fn git_files(folder: &Path) -> Option<Vec<String>> {
     let mut command = Command::new("git");
     command
-        .args(["ls-files", "-z", "--cached", "--others", "--exclude-standard"])
+        // A repository's own fsmonitor is a command of its config: listing files never runs it.
+        .args(["-c", "core.fsmonitor=false", "ls-files", "-z", "--cached", "--others", "--exclude-standard"])
         .current_dir(folder)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
