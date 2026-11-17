@@ -3,8 +3,10 @@
 //! There is no alternative system prompt: every message enters through `Aether::say`, whatever the engine.
 //!
 //! What differs from the desktop is only where it lives and what it can reach:
-//! * **Conversation**: bound to `tui` (table `aether_conversation_turns`); the desktop keeps `aether_turns`.
-//!   `forget` here clears only this conversation.
+//! * **Conversation**: bound to the `tui` family (table `aether_conversation_turns`); the desktop keeps `aether_turns`.
+//!   `tui` is the conversation of earlier builds; `/reset` and `/compact` start `tui-<8 hex>` ones, `/resume` goes back
+//!   to any of them, and a start goes on with the one used last (`aether/conversation.rs`, metadata in
+//!   `aether_conversations`). `forget` here clears only the current conversation.
 //! * **Database**: the existing one, shared with the desktop (settings, autonomy, audit log, engine choice).
 //!   It must already exist: the terminal never creates it. Without it the chat is unavailable, with a fixed
 //!   reason (`UNAVAILABLE`), and no file or folder is created. Opening an existing database adds the
@@ -139,7 +141,8 @@ pub(super) fn assemble_feed(db: &Path, parts: Parts, providers: impl FnOnce() ->
         quota: Arc::new(move || quota_text(&*usage, &*claude)),
     });
     backend.wire_terminal(None, Some(terminals));
-    backend.aether.bind_conversation(CONVERSATION);
+    // The conversation of the `tui` family the user was in last (`tui` itself until a `/reset` or `/resume`).
+    backend.aether.bind_last_conversation(CONVERSATION);
     Ok(Chat { backend, events })
 }
 

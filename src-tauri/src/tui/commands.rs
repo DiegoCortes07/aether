@@ -7,8 +7,9 @@
 //! and fails when a listed command is answered by none of them. The agent commands (S11: `/agents`, `/tail`, `/send`,
 //! `/stop`, `/new`, `/open`, `/mission`, `/missions`, `/diff`, `/recommend`) and the work-control commands (S13:
 //! `/approve`, `/deny`, `/interrupt`, `/restart`, `/watch`, `/alerts`, `/worktrees`, `/project`, `/memory`, `/profile`)
-//! are parsed and worded in `direct`, and run AETHER's own tools without the model (`aether::direct`).
-//! `docs/aether-tui-commands.md` lists them all.
+//! are parsed and worded in `direct`, and run AETHER's own tools without the model (`aether::direct`). The
+//! conversation commands (S12: `/reset`, `/resume`, `/rename`, …) are parsed and worded in `conversation` and act on
+//! AETHER's conversations (`aether::conversation`). `docs/aether-tui-commands.md` lists them all.
 
 use super::theme;
 use super::tree::CURSOR;
@@ -18,6 +19,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Clear, Paragraph};
 use ratatui::Frame;
 
+pub(crate) mod conversation;
 pub(crate) mod direct;
 #[cfg(test)]
 mod tests;
@@ -39,7 +41,7 @@ pub(crate) struct Command {
 pub(crate) const KEY: &str = "key";
 
 /// `clear` stays the last row: the key machine's tests walk the table up to it.
-pub(crate) const COMMANDS: [Command; 28] = [
+pub(crate) const COMMANDS: [Command; 31] = [
     Command { name: "provider", usage: "/provider <deepseek|auto|agy|claude|openai>", about: "abre el selector de proveedor", takes_args: true },
     Command { name: KEY, usage: "/key deepseek", about: "guarda la clave de DeepSeek", takes_args: true },
     Command { name: "login", usage: "/login openai", about: "inicia sesión con OpenAI (Codex)", takes_args: true },
@@ -67,6 +69,9 @@ pub(crate) const COMMANDS: [Command; 28] = [
     Command { name: "project", usage: "/project [carpeta]", about: "ficha del proyecto: stack, ramas, commits y cambios", takes_args: true },
     Command { name: "memory", usage: "/memory [consulta]", about: "estado de Engram y recuerdos del proyecto seleccionado", takes_args: true },
     Command { name: "profile", usage: "/profile [perfil]", about: "perfiles de Gentle Shell y el de /new gentle-shell en esta sesión", takes_args: true },
+    Command { name: "reset", usage: "/reset", about: "empieza una conversación nueva; la anterior queda guardada (/resume)", takes_args: false },
+    Command { name: "resume", usage: "/resume [n|id]", about: "lista las conversaciones guardadas o vuelve a una", takes_args: true },
+    Command { name: "rename", usage: "/rename <título>", about: "cambia el título de la conversación actual", takes_args: true },
     Command { name: "clear", usage: "/clear", about: "limpia la conversación en pantalla", takes_args: false },
 ];
 

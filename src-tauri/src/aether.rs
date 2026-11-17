@@ -32,13 +32,15 @@ pub mod quota;
 pub mod workspace;
 pub mod world;
 pub(crate) mod agents;
+pub(crate) mod conversation;
 pub(crate) mod direct;
 pub(crate) mod dispatch;
 
 pub const MAX_STEPS: usize = 6;
 const MAX_CALLS_PER_STEP: usize = 3;
-const HISTORY_TURNS: usize = 12;
-const TURN_CHARS: usize = 800;
+/// Turns of the conversation each prompt carries (the newest), and the characters each keeps (`build_prompt`).
+pub(crate) const HISTORY_TURNS: usize = 12;
+pub(crate) const TURN_CHARS: usize = 800;
 const USER_CHARS: usize = 2_000;
 /// A question left unanswered this long is dropped (the same minute the action tokens live).
 const QUESTION_MS: u64 = 60_000;
@@ -171,8 +173,9 @@ pub struct Aether {
     last_engine: Mutex<Option<&'static str>>,
     /// Provider-reported quota text; `None` until the host wires its stores.
     quota: Mutex<Option<Arc<dyn Fn() -> String + Send + Sync>>>,
-    /// Which conversation this instance reads and writes. Unset = the desktop's own (`aether_turns`).
-    conversation: std::sync::OnceLock<String>,
+    /// Which conversation this instance reads and writes. Unset = the desktop's own (`aether_turns`), for good: only a
+    /// bound instance (the terminal client) may switch to another conversation of its family (`conversation.rs`).
+    conversation: Mutex<Option<conversation::Bound>>,
     /// Engram access; writes require a frozen client and typed Pending approval. None opens no socket.
     memory_client: Mutex<Option<memory::Client>>,
     /// Dispatched missions of this run, newest last (odd/tasks/aether-dispatch.md).
@@ -388,7 +391,7 @@ impl Aether {
         let roots = Arc::new(Mutex::new(None));
         let snapshot = snapshot::Snapshot::new(assistant.clone(), roots.clone());
         let project_state = project_state::ProjectState::new(assistant.clone(), runner.clone());
-        Arc::new(Self { snapshot, project_state, projects: Arc::new(projects::State::default()), feed_coverage: Mutex::new(None), assistant, monitor, sink, runner, task_wait, stop: Arc::new(AtomicBool::new(false)), epoch: Arc::new(AtomicU64::new(0)), creates: Mutex::new(vec![]), turn: Mutex::new(()), pending: Mutex::new(None), last_engine: Mutex::new(None), quota: Mutex::new(None), conversation: std::sync::OnceLock::new(), memory_client: Mutex::new(None), memory_status: Mutex::new(Arc::new(Mutex::new(memory::status::Status::default()))), missions: Arc::new(Mutex::new(Vec::new())), profile_source: Mutex::new(Arc::new(dispatch::control::system_profiles)), mission_epoch: Arc::new(AtomicU64::new(0)), settle: Mutex::new(dispatch::watch::Settle::default()), #[cfg(test)] transcript_roots: roots, #[cfg(test)] retained_get: Mutex::new(None) })
+        Arc::new(Self { snapshot, project_state, projects: Arc::new(projects::State::default()), feed_coverage: Mutex::new(None), assistant, monitor, sink, runner, task_wait, stop: Arc::new(AtomicBool::new(false)), epoch: Arc::new(AtomicU64::new(0)), creates: Mutex::new(vec![]), turn: Mutex::new(()), pending: Mutex::new(None), last_engine: Mutex::new(None), quota: Mutex::new(None), conversation: Mutex::new(None), memory_client: Mutex::new(None), memory_status: Mutex::new(Arc::new(Mutex::new(memory::status::Status::default()))), missions: Arc::new(Mutex::new(Vec::new())), profile_source: Mutex::new(Arc::new(dispatch::control::system_profiles)), mission_epoch: Arc::new(AtomicU64::new(0)), settle: Mutex::new(dispatch::watch::Settle::default()), #[cfg(test)] transcript_roots: roots, #[cfg(test)] retained_get: Mutex::new(None) })
     }
 
     /// Wait only while arranging fixtures; production construction and provider turns never call this.
@@ -416,7 +419,16 @@ impl Aether {
 
     /// Binds this instance to a named conversation (the terminal client uses `tui`). Once, before the first turn;
     /// later calls are ignored. Only where the turns are stored changes: prompts, world and tools are shared.
-    pub fn bind_conversation(&self, key: &str) { let _ = self.conversation.set(key.to_owned()); }
+    /// `key` is also the family the conversations made later take their ids from (`conversation.rs`).
+    pub fn bind_conversation(&self, key: &str) {
+        let mut bound = self.conversation.lock().unwrap();
+        if bound.is_none() { *bound = Some(conversation::Bound { family: key.to_owned(), current: key.to_owned() }); }
+    }
+
+    /// The conversation this instance reads and writes now (`None`: the desktop's own).
+    fn conversation_key(&self) -> Option<String> {
+        self.conversation.lock().unwrap().as_ref().map(|b| b.current.clone())
+    }
 
     fn emit(&self, e: AetherEvent) { (self.sink)(&e); }
     fn state(&self, state: &'static str) { self.emit(AetherEvent::State { state }); }
@@ -426,18 +438,18 @@ impl Aether {
         let save_confirmation = matches!(&*self.pending.lock().unwrap(), Some(Pending::Op { op: Op::MemorySave { .. }, .. }));
         let text: String = text.trim().chars().take(if save_confirmation { 45_000 } else { 2_000 }).collect();
         if text.is_empty() { return; }
-        if let Some(m) = self.assistant.memory() { let _ = record_turn(&m, self.conversation.get(), "aether", &text, crate::collector::now_ms()); }
+        if let Some(m) = self.assistant.memory() { let _ = record_turn(&m, self.conversation_key().as_ref(), "aether", &text, crate::collector::now_ms()); }
         self.emit(AetherEvent::Say { text, is_final });
     }
 
     pub fn history(&self) -> Vec<crate::persistence::AetherTurn> {
-        self.assistant.memory().map(|m| recent_turns(&m, self.conversation.get(), 50)).unwrap_or_default()
+        self.assistant.memory().map(|m| recent_turns(&m, self.conversation_key().as_ref(), 50)).unwrap_or_default()
     }
 
     /// "Olvida lo que hablamos": drops the conversation and any pending question.
     pub fn forget(&self) {
         self.drop_pending();
-        if let Some(m) = self.assistant.memory() { let _ = clear_turns(&m, self.conversation.get()); }
+        if let Some(m) = self.assistant.memory() { let _ = clear_turns(&m, self.conversation_key().as_ref()); }
         self.emit(AetherEvent::Cleared);
     }
 
@@ -498,9 +510,11 @@ impl Aether {
         self.stop.store(false, Ordering::SeqCst);
         let engine = self.assistant.engine_snapshot();
         let memory = self.assistant.memory();
-        let history: Vec<(String, String)> = memory.as_ref().map(|m| recent_turns(m, self.conversation.get(), HISTORY_TURNS)).unwrap_or_default()
+        // One read of the key for the whole turn: a switch waits for the turn lock, so it cannot land in the middle.
+        let key = self.conversation_key();
+        let history: Vec<(String, String)> = memory.as_ref().map(|m| recent_turns(m, key.as_ref(), HISTORY_TURNS)).unwrap_or_default()
             .into_iter().map(|t| (t.role, t.text)).collect();
-        if let Some(m) = &memory { let _ = record_turn(m, self.conversation.get(), "user", &user, crate::collector::now_ms()); }
+        if let Some(m) = &memory { let _ = record_turn(m, key.as_ref(), "user", &user, crate::collector::now_ms()); }
         self.state("escuchando");
         let reply = match self.answer_pending(&user, voice) {
             Some(r) => r,
@@ -1187,7 +1201,7 @@ impl Aether {
         let wait = self.task_wait;
         let epoch = self.epoch.clone();
         let born = epoch.load(Ordering::SeqCst);
-        let conversation = self.conversation.get().cloned();
+        let conversation = self.conversation_key();
         std::thread::spawn(move || {
             let say = |text: &str| {
                 if let Some(m) = assistant.memory() { let _ = record_turn(&m, conversation.as_ref(), "aether", text, crate::collector::now_ms()); }

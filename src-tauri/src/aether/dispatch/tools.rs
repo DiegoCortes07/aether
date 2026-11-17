@@ -217,7 +217,7 @@ impl Aether {
         let sink = self.sink.clone();
         let epoch = self.mission_epoch.clone();
         let born = epoch.load(Ordering::SeqCst);
-        let conversation = self.conversation.get().cloned();
+        let conversation = self.conversation_key();
         let missions = self.missions.clone();
         let settle = *self.settle.lock().unwrap();
         std::thread::spawn(move || {

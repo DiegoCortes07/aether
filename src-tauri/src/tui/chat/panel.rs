@@ -26,8 +26,12 @@
 //! `/restart` of Gentle Shell) takes for this run; it is never saved. `/watch <agente>` keeps a terminal in a list of
 //! this panel: on each listing the host observation already makes (no thread of its own), `poll` posts one entry when a
 //! watched agent ends, starts waiting for permission or goes idle after working, and leaves a `Request::Bell`.
+//!
+//! Conversations (S12). `/reset`, `/resume` and `/rename` run on that same turn thread against AETHER's conversations
+//! (`conversation`); a switch replaces what is on screen with the new current conversation's turns.
 use crate::tui::assistant;
 use crate::tui::commands;
+use crate::tui::commands::conversation::Conv;
 use crate::tui::commands::direct::Direct;
 use crate::assistant::models;
 use super::{Entry, Log};
@@ -40,14 +44,15 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use ratatui::text::Line;
 use crate::aether::{self, AetherEvent};
+use crate::aether::conversation::Conversation;
 use crate::observer::backend::Backend;
-#[cfg(test)]
 use crate::persistence::AetherTurn;
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, TryRecvError};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+mod conversation;
 mod direct;
 #[cfg(test)]
 mod tests;
@@ -129,6 +134,16 @@ pub(in crate::tui) trait Engine: Send + Sync + 'static {
     /// The state each session's events last showed (`/watch`), in order; `None` when unknown. Reads memory only: called
     /// on the UI thread. The default engine knows none.
     fn session_states(&self, _sessions: &[String]) -> Vec<Option<&'static str>> { Vec::new() }
+    /// The stored conversations, the most recently used first (S12 `/resume`). Blocking: the turn thread.
+    fn conversations(&self) -> Result<Vec<Conversation>, String> { Err(conversation::NO_CONVERSATIONS.to_owned()) }
+    /// `/reset`: a new conversation becomes the current one. Blocking.
+    fn reset_conversation(&self) -> Result<Conversation, String> { Err(conversation::NO_CONVERSATIONS.to_owned()) }
+    /// `/resume <n|id>`: that conversation becomes current; its last turns for the screen. Blocking.
+    fn resume_conversation(&self, _reference: &str) -> Result<(Conversation, Vec<AetherTurn>), String> { Err(conversation::NO_CONVERSATIONS.to_owned()) }
+    /// `/rename <título>`. Blocking.
+    fn rename_conversation(&self, _title: &str) -> Result<Conversation, String> { Err(conversation::NO_CONVERSATIONS.to_owned()) }
+    /// The last turns of the current conversation (`Panel::show_current`). Reads the database.
+    fn current_turns(&self) -> Vec<AetherTurn> { Vec::new() }
 }
 
 impl Engine for aether::Aether {
@@ -156,6 +171,21 @@ impl Engine for aether::Aether {
     fn session_states(&self, sessions: &[String]) -> Vec<Option<&'static str>> {
         aether::Aether::session_states(self, sessions)
     }
+    fn conversations(&self) -> Result<Vec<Conversation>, String> {
+        aether::Aether::conversations(self)
+    }
+    fn reset_conversation(&self) -> Result<Conversation, String> {
+        self.new_conversation()
+    }
+    fn resume_conversation(&self, reference: &str) -> Result<(Conversation, Vec<AetherTurn>), String> {
+        aether::Aether::resume_conversation(self, reference)
+    }
+    fn rename_conversation(&self, title: &str) -> Result<Conversation, String> {
+        aether::Aether::rename_conversation(self, title)
+    }
+    fn current_turns(&self) -> Vec<AetherTurn> {
+        self.history()
+    }
 }
 
 /// What a command asks of the loop, which owns the screen (S11). Taken with `Panel::take_requests` after `poll`.
@@ -175,6 +205,8 @@ enum Effect {
     Watch(String),
     /// `/profile <perfil>`: the Gentle Shell profile of `/new gentle-shell` for the rest of this run.
     Profile(String),
+    /// S12 `/reset`, `/resume`: the current conversation changed; the screen shows these turns of it instead.
+    Switched(Vec<AetherTurn>),
 }
 
 /// What a finished background job leaves besides its events: a readable entry, a request for the loop, a note.
@@ -361,10 +393,14 @@ impl Panel {
             "clear" => self.note = Some(self.clear_command(arg).to_owned()),
             "help" => self.help_command(arg),
             "status" => self.status_command(arg),
-            _ => match Direct::parse(word, arg) {
-                Some(Ok(command)) => self.direct_command(command, session),
+            _ => match Conv::parse(word, arg) {
+                Some(Ok(command)) => self.conversation_command(command),
                 Some(Err(usage)) => self.note = Some(usage),
-                None => self.note = Some(commands::unknown_note()),
+                None => match Direct::parse(word, arg) {
+                    Some(Ok(command)) => self.direct_command(command, session),
+                    Some(Err(usage)) => self.note = Some(usage),
+                    None => self.note = Some(commands::unknown_note()),
+                },
             },
         }
         self.refresh_engine_view();
@@ -1104,6 +1140,7 @@ impl Panel {
                         if !self.watch.add(id.clone(), list.as_deref()) { self.note = Some(format!("Ya vigilas t-{id}.")); }
                     }
                     Some(Effect::Profile(name)) => self.profile = Some(name),
+                    Some(Effect::Switched(turns)) => self.show_turns(&turns),
                     None => {}
                 }
             }

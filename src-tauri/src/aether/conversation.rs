@@ -1,0 +1,155 @@
+//! The conversations of a bound instance (aether-tui-terminal-manager S12): the terminal client starts new ones
+//! (`/reset`), goes back to stored ones (`/resume`) and names them (`/rename`), always inside the family of the key it
+//! was bound to (`tui`, `tui-1a2b3c4d`, …). The desktop's instance is never bound, so it can never leave `aether_turns`.
+//!
+//! Nothing here deletes a turn: a new conversation leaves the old one stored and listed. Switching takes the turn lock,
+//! so it can never land in the middle of a turn (`say_scoped` reads the key once, under that lock).
+use super::*;
+use crate::persistence::{AetherTurn, ConversationRow, Memory};
+
+/// Which conversation a bound instance reads and writes, and the family new ones take their ids from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Bound {
+    pub(crate) family: String,
+    pub(crate) current: String,
+}
+
+/// One conversation as the terminal client shows it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Conversation {
+    pub id: String,
+    /// The title the user gave, else the start of its first message, else «sin título».
+    pub title: String,
+    pub created_at: u64,
+    pub updated_at: u64,
+    /// Lines stored (each message of the user and each thing AETHER said).
+    pub turns: usize,
+    /// It is the one this instance reads and writes now.
+    pub current: bool,
+}
+
+/// Characters of a title, given (`/rename`) or taken from the first message.
+pub const TITLE_CHARS: usize = 80;
+/// Characters of a title taken from the first message.
+const AUTO_TITLE_CHARS: usize = 60;
+/// Turns `/resume` shows of the conversation it goes back to (the same window as `history`).
+pub const SHOWN_TURNS: usize = 50;
+const UNTITLED: &str = "sin título";
+
+pub(crate) const BUSY: &str = "AETHER sigue con un turno: espera a que termine o pulsa Ctrl+X";
+pub(crate) const UNBOUND: &str = "este AETHER no tiene conversaciones propias";
+pub(crate) const NO_MEMORY: &str = "no hay base de datos de Aether donde estén las conversaciones";
+pub(crate) const QUESTION: &str = "hay una pregunta esperando tu respuesta: respóndela o pulsa Ctrl+X antes";
+const NOT_SAVED: &str = "no se pudo guardar; no se cambió nada";
+const EMPTY_TITLE: &str = "el título no puede estar vacío";
+
+impl Conversation {
+    fn from_row(row: &ConversationRow, current: &str) -> Self {
+        let title = row.title.clone()
+            .or_else(|| row.first_user.as_deref().map(|t| clean(t, AUTO_TITLE_CHARS)).filter(|t| !t.is_empty()))
+            .unwrap_or_else(|| UNTITLED.to_owned());
+        Self { id: row.id.clone(), title, created_at: row.created_at, updated_at: row.updated_at, turns: row.turns, current: row.id == current }
+    }
+}
+
+impl Aether {
+    /// `bind_conversation(family)`, current on the conversation of that family the terminal client made current last
+    /// (after a `/reset`, the next start goes on with the new one); `family` itself when it never switched. Reads only.
+    pub fn bind_last_conversation(&self, family: &str) {
+        let last = self.assistant.memory().and_then(|m| m.conversation_last_opened(family));
+        let mut bound = self.conversation.lock().unwrap();
+        if bound.is_none() {
+            *bound = Some(Bound { family: family.to_owned(), current: last.unwrap_or_else(|| family.to_owned()) });
+        }
+    }
+
+    /// The conversation this instance reads and writes now (`None`: the desktop's own).
+    pub fn conversation_id(&self) -> Option<String> {
+        self.conversation_key()
+    }
+
+    fn bound(&self) -> Result<Bound, String> {
+        self.conversation.lock().unwrap().clone().ok_or_else(|| UNBOUND.to_owned())
+    }
+
+    fn conversation_memory(&self) -> Result<Arc<Memory>, String> {
+        self.assistant.memory().ok_or_else(|| NO_MEMORY.to_owned())
+    }
+
+    /// Only ever called with the turn lock held.
+    fn set_current(&self, id: &str) {
+        if let Some(bound) = self.conversation.lock().unwrap().as_mut() { bound.current = id.to_owned(); }
+    }
+
+    /// The stored conversations of the family, the most recently used first; the current one is marked. Reads only.
+    pub fn conversations(&self) -> Result<Vec<Conversation>, String> {
+        let bound = self.bound()?;
+        let memory = self.conversation_memory()?;
+        Ok(memory.conversation_list(&bound.family).iter().map(|row| Conversation::from_row(row, &bound.current)).collect())
+    }
+
+    /// The current conversation, also when nothing of it is stored yet (a `tui` that never had a turn). Reads only.
+    pub fn current_conversation(&self) -> Result<Conversation, String> {
+        let bound = self.bound()?;
+        let found = self.conversations()?.into_iter().find(|c| c.current);
+        Ok(found.unwrap_or(Conversation { id: bound.current, title: UNTITLED.to_owned(), created_at: 0, updated_at: 0, turns: 0, current: true }))
+    }
+
+    /// `/reset`: a new, empty conversation of the family becomes the current one. The old one stays stored and listed;
+    /// a pending question is dropped (its token can never run afterwards). Refused while a turn runs.
+    pub fn new_conversation(&self) -> Result<Conversation, String> {
+        let Ok(_turn) = self.turn.try_lock() else { return Err(BUSY.to_owned()) };
+        let bound = self.bound()?;
+        let memory = self.conversation_memory()?;
+        let id = fresh_id(&memory, &bound.family);
+        memory.conversation_create(&id, None, crate::collector::now_ms()).map_err(|_| NOT_SAVED.to_owned())?;
+        self.drop_pending();
+        self.set_current(&id);
+        drop(_turn);
+        self.current_conversation()
+    }
+
+    /// `/resume <n|id>`: the `n`-th of `conversations` (1 is the most recent) or the one with that id becomes current,
+    /// and its last `SHOWN_TURNS` turns are returned for the screen. Refused while a turn runs or a question waits.
+    pub fn resume_conversation(&self, reference: &str) -> Result<(Conversation, Vec<AetherTurn>), String> {
+        let Ok(_turn) = self.turn.try_lock() else { return Err(BUSY.to_owned()) };
+        if self.question_expires().is_some() { return Err(QUESTION.to_owned()); }
+        let memory = self.conversation_memory()?;
+        let list = self.conversations()?;
+        let reference = reference.trim();
+        let chosen = match reference.parse::<usize>() {
+            Ok(n) => n.checked_sub(1).and_then(|i| list.get(i)),
+            Err(_) => list.iter().find(|c| c.id.eq_ignore_ascii_case(reference)),
+        };
+        let Some(chosen) = chosen else {
+            return Err(format!("no hay ninguna conversación «{}»; /resume las lista", clean(reference, 40)));
+        };
+        memory.conversation_open(&chosen.id, crate::collector::now_ms()).map_err(|_| NOT_SAVED.to_owned())?;
+        self.set_current(&chosen.id);
+        let turns = memory.conversation_turns(&chosen.id, SHOWN_TURNS);
+        drop(_turn);
+        Ok((self.current_conversation()?, turns))
+    }
+
+    /// `/rename <título>`: the current conversation's title (metadata only), on one line and at most `TITLE_CHARS`.
+    pub fn rename_conversation(&self, title: &str) -> Result<Conversation, String> {
+        let title = clean(title, TITLE_CHARS);
+        if title.is_empty() { return Err(EMPTY_TITLE.to_owned()); }
+        let bound = self.bound()?;
+        let memory = self.conversation_memory()?;
+        memory.conversation_rename(&bound.current, &title, crate::collector::now_ms()).map_err(|_| NOT_SAVED.to_owned())?;
+        self.current_conversation()
+    }
+}
+
+/// A key of `family` no stored conversation has: `<family>-` and eight hex digits.
+fn fresh_id(memory: &Memory, family: &str) -> String {
+    let taken: Vec<String> = memory.conversation_list(family).into_iter().map(|c| c.id).collect();
+    loop {
+        let id = format!("{family}-{}", &uuid::Uuid::new_v4().simple().to_string()[..8]);
+        if !taken.contains(&id) { return id; }
+    }
+}
+
+#[cfg(test)]
+mod tests;

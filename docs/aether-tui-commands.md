@@ -35,6 +35,9 @@ Tracker: `odd/tasks/aether-tui-terminal-manager.md` (S11, S12, S13). How the age
 | `/project [carpeta]` | The project card (stack, branches, recent commits, changed files) of the folder, or of the radar's selected session's project, under the same path guards as AETHER's `project_card` | No |
 | `/memory [consulta]` | Engram's status and, for the radar's selected session's project, its recent context or a search. Only the Engram project mapped to that exact folder is read | No |
 | `/profile [perfil]` | Bare, lists the saved Gentle Shell profiles and the default of this session; with a name, makes it the profile `/new gentle-shell` (and `/restart` of Gentle Shell) uses in this session. Never saved | No |
+| `/reset` | Starts a new, empty conversation and clears the screen; the previous one stays stored and listed by `/resume`. Drops a question that was waiting | No |
+| `/resume [n\|id]` | Bare, lists the stored conversations, most recently used first: number, title, id, date (UTC) and turns. With a number (as listed) or an id, goes back to that conversation and shows its last 50 turns | No |
+| `/rename <título>` | Gives the current conversation a title (one line, at most 80 characters); only its metadata changes | No |
 | `/clear` | Clears the conversation on screen; what is stored stays as AETHER's context | No |
 
 ## The agent commands
@@ -70,11 +73,21 @@ A command that does not fit its usage answers in the chat header with `Uso: <usa
 - **Views.** `/alerts`, `/worktrees`, `/project`, `/memory` and `/profile` only read. `/worktrees` and `/project` take a typed folder or the radar's selected session's project, and pass the path guards of AETHER's project tools (working roots or projects already seen); git runs through the same runner as the missions. `/memory` reads Engram only for the project Engram maps to that exact folder (a project with the same name elsewhere is listed, not read); an unreachable Engram is one sentence.
 - **Profile.** `/profile <perfil>` must be a saved Gentle Shell profile (an unknown one is refused naming the saved ones). It applies to `/new gentle-shell …` for the rest of this run; any other program starts without it.
 
+## The conversation commands
+
+The chat keeps several conversations, each with its own context. `tui` is the conversation of earlier builds and keeps its id and every turn; `/reset` starts new ones with ids `tui-<8 hex>`. AETHER sends the model the last 12 turns of the current conversation only, each cut to 800 characters.
+
+- **Where they are stored.** The turns stay in `aether_conversation_turns`, in the format they always had. A new table, `aether_conversations`, holds only a title and two dates per conversation (created, last made current); the turn count and the last activity are read from the turns. Opening an existing database writes nothing: `tui` is listed from its turns alone until it is renamed or resumed.
+- **Which one is current.** A start of the TUI goes on with the conversation made current last (by `/reset` or `/resume`), so the model keeps the context of a new conversation after a restart; a database that never switched stays on `tui`. The chat still opens empty: `/resume <n|id>` draws a conversation's turns.
+- **Nothing is deleted.** `/reset`, `/resume` and `/rename` never delete a turn. They run on the chat's turn thread (they read and write the database), so they are refused while a turn runs; `/resume <n|id>` is also refused while a question waits for your answer, and `/reset` drops that question.
+- The desktop app keeps its own conversation (`aether_turns`) and never switches. Its "clear memory" wipe also removes the conversations' metadata.
+
 ## For the run loop
 
-The chat panel exposes two seams the loop (`src-tauri/src/tui.rs`) uses:
+The chat panel exposes these seams to the loop (`src-tauri/src/tui.rs`):
 
 - `Panel::run_command_scoped(text, session)`: `run_command` with the radar row selected (`radar::host_row_id`); `/new`, `/project`, `/worktrees` and `/memory` use it.
 - `Panel::take_requests() -> Vec<Request>`: what commands asked of the loop, taken after `poll`:
   - `Request::OpenTerminal(id)` from `/open`, with the exact host terminal id (no `t-`);
   - `Request::Bell` from `/watch`: a watched agent changed and its line is already in the log; the loop rings the terminal bell (for example by writing `\x07`). Nothing was written to any agent's terminal.
+- `Panel::show_current()`: draws the last 50 turns of the current conversation (one database read on the calling thread). Nothing calls it yet: the chat opens empty, as the earlier "empty chat on every start" requirement asks. Calling it once after `Panel::open` would open the chat where the user left off instead.

@@ -1,6 +1,7 @@
 //! The conversation AETHER panel shows (T16c; S22): an ordered log of what the user said and what AETHER did, fed by the
 //! `AetherEvent`s of the running engine. It opens empty on every start (T20b, S27): the turns of earlier sessions stay in
-//! the `tui` conversation, where the engine reads them as context, and are not drawn again.
+//! the current conversation of the `tui` family, where the engine reads them as context, and are not drawn again until
+//! the user asks (`/resume`; aether-tui-terminal-manager S12).
 //! `Log` and `rows` are pure; `panel` owns the engine, the events and the background turn.
 //!
 //! What an entry is, and how it looks (T18a, T19d; S25, S26; margin of one cell, a blank row between turns, full width).
@@ -46,7 +47,6 @@ use super::universe::{self, NIGHT};
 use ratatui::buffer::Buffer;
 use crate::aether::AetherEvent;
 use crate::assistant::policy::MAX_PHRASE;
-#[cfg(test)]
 use crate::persistence::AetherTurn;
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
@@ -146,14 +146,20 @@ pub(super) struct Log {
 }
 
 impl Log {
-    /// Stored turns as a log, oldest first (the chat itself opens empty; the tests and the preview seed one with this).
-    #[cfg(test)]
+    /// Stored turns as a log, oldest first (the chat itself opens empty; `/resume` and `Panel::show_current` show a
+    /// conversation's turns with this, and the tests and the preview seed one).
     pub(super) fn from_history(turns: &[AetherTurn]) -> Self {
         let mut log = Log::default();
-        for t in turns {
-            log.push(if t.role == "user" { Entry::User(t.text.clone()) } else { Entry::Aether { text: t.text.clone(), is_final: true } });
-        }
+        log.show_history(turns);
         log
+    }
+
+    /// Empties what is on screen and shows `turns` instead (oldest first). `pushed` keeps counting, like `clear`.
+    pub(super) fn show_history(&mut self, turns: &[AetherTurn]) {
+        self.clear();
+        for t in turns {
+            self.push(if t.role == "user" { Entry::User(t.text.clone()) } else { Entry::Aether { text: t.text.clone(), is_final: true } });
+        }
     }
 
     #[cfg(test)]
