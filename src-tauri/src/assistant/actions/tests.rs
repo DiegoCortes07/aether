@@ -666,3 +666,6 @@ fn a_terminal_that_came_back_or_left_after_the_card_is_not_forgotten_and_a_host_
     assert_eq!(statuses, ["failed", "failed", "failed"], "each yes is audited with what happened");
 }
 
+
+// The launch and spawn tests (dropped by mistake in 6a3eb80; T6b verifier B1).
+mod launch_tests;
