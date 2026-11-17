@@ -5490,3 +5490,52 @@ fn an_at_word_in_the_loop_offers_the_terminals_and_the_selected_folders_files_an
     let (_, said, _) = mention_run([typed("mira @rev"), vec![Some(press(KeyCode::Tab)), None], typed("y @t-1"), vec![Some(press(KeyCode::Enter)), None, Some(press(KeyCode::Enter))]].concat(), false);
     assert_eq!(said, ["mira @t-1a2b y @t-1a2b"]);
 }
+
+// ---- terminal-manager S14: `/prompt` and own commands in the loop ---------------------------------------------------
+
+/// The loop over `script` (after `i`) with a recording chat whose data root is `root`; the last frame and what the
+/// engine was sent.
+fn rooted_run(root: &std::path::Path, script: Vec<Option<Event>>) -> (String, Vec<String>) {
+    let engine = Arc::new(Asker { said: Default::default(), question: Default::default() });
+    let (_tx, rx) = std::sync::mpsc::channel();
+    let panel = Panel::new(engine.clone(), rx).with_data_root(root);
+    let script = [vec![None, Some(press(KeyCode::Char('i'))), None], script, vec![None, Some(scripted_quit())]].concat();
+    let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
+    run_loop_chat(&mut terminal, scripted(script), || None, |_| None, Some(panel), || {}, || {}).unwrap();
+    let said = engine.said.lock().unwrap().clone();
+    (screen(&terminal), said)
+}
+
+fn typed_line(text: &str) -> Vec<Option<Event>> {
+    let mut events: Vec<Option<Event>> = chars(text).into_iter().map(Some).collect();
+    events.extend([Some(press(KeyCode::Enter)), None]);
+    events
+}
+
+#[test]
+fn prompt_guardar_saves_the_last_line_of_the_input_history_and_prompt_name_puts_it_back_in_the_input() {
+    let root = KeyDir(std::env::temp_dir().join(format!("aether-tui-prompt-loop-{}", uuid::Uuid::new_v4())));
+    std::fs::create_dir_all(&root.0).unwrap();
+    let (frame, said) = rooted_run(&root.0, [typed_line("hola mundo"), typed_line("/prompt guardar saludo")].concat());
+    assert_eq!(said, ["hola mundo"], "only the message went to AETHER");
+    assert_eq!(std::fs::read_to_string(root.0.join("prompts").join("saludo.md")).unwrap(), "hola mundo");
+    // (The note itself is pinned by the panel tests: here the turn of «hola mundo» may end after it and clear it.)
+    drop(frame);
+    let (frame, said) = rooted_run(&root.0, typed_line("/prompt saludo"));
+    assert!(said.is_empty(), "nothing is sent: {said:?}");
+    assert!(frame.lines().last().unwrap().contains("❯ hola mundo"), "the prompt is in the input: {frame}");
+}
+
+#[test]
+fn own_commands_show_in_the_slash_preview_after_the_built_ins_and_run_as_the_users_message() {
+    let root = KeyDir(std::env::temp_dir().join(format!("aether-tui-own-loop-{}", uuid::Uuid::new_v4())));
+    std::fs::create_dir_all(root.0.join("commands")).unwrap();
+    std::fs::write(root.0.join("commands").join("deploy.md"), "Despliega $ARGUMENTS ahora").unwrap();
+    let (frame, said) = rooted_run(&root.0, chars("/de").into_iter().map(Some).collect());
+    assert!(said.is_empty());
+    let row = frame.lines().find(|row| row.contains("/deploy")).unwrap_or_default();
+    assert!(row.contains("comando propio"), "{frame}");
+    assert!(frame.find("/deny").is_some_and(|deny| frame.find("/deploy").is_some_and(|own| deny < own)), "the built-in /deny comes first: {frame}");
+    let (_, said) = rooted_run(&root.0, typed_line("/deploy prod"));
+    assert_eq!(said, ["Despliega prod ahora"]);
+}

@@ -609,11 +609,21 @@ fn recommend_text(value: &Value) -> (String, String) {
     ("Recomendación".into(), lines.join("\n"))
 }
 
-/// `/help`: every command of the table with what it does, and where the keyboard shortcuts are.
+/// `/help`'s lines for the user's own commands, mentions and the chat search (terminal-manager S14).
+pub(crate) const HELP_OWN: &str = "/<nombre> [texto]  tus comandos propios: archivos commands/<nombre>.md de la carpeta de datos; su texto ($ARGUMENTS es lo que escribas) va como tu mensaje (/prompt los lista)";
+pub(crate) const HELP_MENTIONS: &str = "@  al empezar una palabra: menciona una terminal (@t-…), una misión o un archivo del proyecto; va como texto en tu mensaje";
+pub(crate) const HELP_FIND: &str = "Ctrl+F  busca en la conversación: Enter o ↑ la anterior, Shift+Enter o ↓ la siguiente, Esc cierra";
+
+/// `/help`: every command of the table with what it does, what else can be typed (S14), and where the keyboard
+/// shortcuts are.
 pub(crate) fn help_text() -> (String, String) {
     let width = COMMANDS.iter().map(|c| c.usage.chars().count()).max().unwrap_or(0);
     let mut lines: Vec<String> = COMMANDS.iter().map(|c| format!("{:<width$}  {}", c.usage, c.about)).collect();
     lines.push(String::new());
+    // terminal-manager S14: what is typed that is no command of the table.
+    lines.push(HELP_OWN.into());
+    lines.push(HELP_MENTIONS.into());
+    lines.push(HELP_FIND.into());
     lines.push("Atajos de teclado: pulsa ? en el radar.".into());
     ("Comandos".into(), lines.join("\n"))
 }

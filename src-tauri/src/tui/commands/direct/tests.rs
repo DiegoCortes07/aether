@@ -359,3 +359,13 @@ fn the_work_views_read_as_lines_a_person_reads() {
         "Predeterminado de /new gentle-shell en esta sesión: work", "/profile <perfil> lo elige solo para esta sesión; no se guarda.",
     ]);
 }
+
+#[test]
+fn help_also_says_how_to_use_own_commands_mentions_and_the_chat_search() {
+    // terminal-manager S14: every new key and command reaches `/help`.
+    let (_, body) = help_text();
+    for line in [HELP_OWN, HELP_MENTIONS, HELP_FIND] {
+        assert!(body.lines().any(|l| l == line), "{line} missing:\n{body}");
+    }
+    assert!(body.lines().any(|l| l.starts_with("/prompt [nombre | guardar <nombre>]")), "{body}");
+}

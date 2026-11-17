@@ -31,6 +31,7 @@ mod layout;
 mod legend;
 mod mouse;
 mod picker;
+mod prompts;
 mod provider;
 mod secret;
 mod selection;
@@ -1270,6 +1271,11 @@ where
                 panel.tell(copy_text(&text, COPY_EMPTY));
                 changed = true;
             }
+            // `/prompt <nombre>` (terminal-manager S14): the saved text into the input, to be edited; nothing is sent.
+            chat::Request::Fill(text) => {
+                state.fill(&text);
+                changed = true;
+            }
         }
     }
     Ok(changed)
@@ -1354,6 +1360,21 @@ fn alias_command(arg: &str, board: &mut Board, panel: Option<&mut Panel>) {
     if let Some(panel) = panel {
         panel.tell(note);
     }
+}
+
+/// The word of `/prompt` (terminal-manager S14), which the loop hands the input's history with.
+const PROMPT_COMMAND: &str = "prompt";
+/// How often the user's own commands are read again while a command line is typed (terminal-manager S14).
+const OWN_COMMANDS_EVERY: Duration = Duration::from_secs(1);
+
+/// The user's own commands for the `/` preview (terminal-manager S14), read from the chat's data root while a command
+/// line is typed, at most once every `OWN_COMMANDS_EVERY` (`read` is when they were last read).
+fn sync_own_commands(state: &mut State, panel: Option<&Panel>, read: &mut Option<std::time::Instant>) {
+    if !state.wants_own_commands() || read.is_some_and(|at| at.elapsed() < OWN_COMMANDS_EVERY) {
+        return;
+    }
+    *read = Some(std::time::Instant::now());
+    state.set_own_commands(panel.map(Panel::own_commands).unwrap_or_default());
 }
 
 /// Aether's own working folder: where `@` files come from and `!` runs with nothing selected on the radar
@@ -1607,6 +1628,8 @@ where
     let mut leaving: Vec<std::thread::JoinHandle<()>> = Vec::new();
     // When the HUD and the radar were last brought up to date: an attached pane makes the loop wake more often than that.
     let mut last_tick = std::time::Instant::now();
+    // When the user's own commands were last read for the `/` preview (terminal-manager S14).
+    let mut own_read: Option<std::time::Instant> = None;
     // Draws a frame with the selection painted over it and returns the selection's text, read from that same frame.
     let draw = |terminal: &mut Terminal<B>, state: &State, hud: Option<&HudModel>, board: &Board, picker: &Picker, panel: Option<&Panel>, selection: Option<&mut selection::Selection>, attached: Option<&mut terminal_view::Attached>| {
         let mut text = String::new();
@@ -1744,6 +1767,7 @@ where
                 }
                 sync_model_names(&mut state, panel.as_ref());
                 sync_mentions(&mut state, &mut board);
+                sync_own_commands(&mut state, panel.as_ref(), &mut own_read);
                 let text = draw(terminal, &state, shown.as_ref(), &board, &picker, panel.as_ref(), selection.as_mut(), attached.as_mut())?;
                 after_draw();
                 // A finished selection: its text, read from the frame that shows it, goes to the clipboard, and the chat
@@ -1784,6 +1808,7 @@ where
                 let disarmed = state.expire_quit(crate::collector::now_ms());
                 // The files of an `@` word that came in from their listing show on this frame (terminal-manager S14).
                 let mentioned = sync_mentions(&mut state, &mut board);
+                sync_own_commands(&mut state, panel.as_ref(), &mut own_read);
                 if now != shown || panels || chat || disarmed || output || mentioned {
                     shown = now;
                     sync_model_names(&mut state, panel.as_ref());
@@ -1864,6 +1889,7 @@ where
                 }
                 // ...and what an `@` word may complete to, so Tab and Enter take the list that was drawn (keys rule 23).
                 sync_mentions(&mut state, &mut board);
+                sync_own_commands(&mut state, panel.as_ref(), &mut own_read);
                 let action = match state.handle(key) {
                     // Ctrl+V (tui-five-adjustments S5): the system clipboard, pasted where the key was pressed.
                     Action::PasteClipboard => paste_clipboard(&mut state, panel.as_mut()),
@@ -2128,6 +2154,14 @@ where
             // `/alias` (terminal-manager S8) is the loop's own: the names are this computer's, kept with the radar.
             Action::Command(text) if command_word(text).0 == commands::direct::AliasCommand::NAME => {
                 alias_command(command_word(text).1, &mut board, panel.as_mut());
+            }
+            // `/prompt guardar <nombre>` (terminal-manager S14) saves the last message of the input's own history, which
+            // only the key machine holds.
+            Action::Command(text) if command_word(text).0 == PROMPT_COMMAND => {
+                let last = state.last_sent().map(str::to_owned);
+                if let Some(panel) = panel.as_mut() {
+                    panel.prompt_command(command_word(text).1, last.as_deref());
+                }
             }
             // `/provider <name>` and every other command are answered by the chat panel's note on this same redraw (T10),
             // with the session selected in the radar (S11–S13: `/new` without a folder, `/project`, `/worktrees`, `/memory`).

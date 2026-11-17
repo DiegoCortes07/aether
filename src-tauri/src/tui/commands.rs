@@ -8,7 +8,10 @@
 //! when a listed command is answered by none of them. The agent commands (S11: `/agents`, `/tail`, `/send`,
 //! `/stop`, `/new`, `/open`, `/mission`, `/missions`, `/diff`, `/recommend`) and the work-control commands (S13:
 //! `/merge`, `/discard`, `/approve`, `/deny`, `/interrupt`, `/restart`, `/watch`, `/alerts`, `/worktrees`, `/project`,
-//! `/memory`, `/profile`, and `/forget` of terminal-manager S8)
+//! `/memory`, `/profile`, and `/forget` of terminal-manager S8). `/prompt` (S14) is answered by the panel too
+//! (`prompts` holds its files); the user's own commands, files of the data root's `commands` folder, follow every
+//! built-in of this table in the preview («comando propio») and never take a built-in's name or place
+//! (`Preview::for_line_full`).
 //! are parsed and worded in `direct`, and run AETHER's own tools without the model (`aether::direct`). `/alias` (S8) is
 //! parsed there too (`direct::AliasCommand`) and answered by the loop, which keeps the names (`settings`). The
 //! conversation commands (S12: `/reset`, `/resume`, `/rename`, …) are parsed and worded in `conversation` and act on
@@ -47,7 +50,7 @@ pub(crate) const KEY: &str = "key";
 pub(crate) const KEYS: &str = "keys";
 
 /// `clear` stays the last row: the key machine's tests walk the table up to it.
-pub(crate) const COMMANDS: [Command; 46] = [
+pub(crate) const COMMANDS: [Command; 47] = [
     Command { name: "provider", usage: "/provider <deepseek|auto|agy|claude|openai>", about: "abre el selector de proveedor", takes_args: true },
     Command { name: KEY, usage: "/key deepseek", about: "guarda la clave de DeepSeek", takes_args: true },
     Command { name: "login", usage: "/login openai", about: "inicia sesión con OpenAI (Codex)", takes_args: true },
@@ -90,6 +93,8 @@ pub(crate) const COMMANDS: [Command; 46] = [
     Command { name: "retry", usage: "/retry", about: "vuelve a enviar tu último mensaje", takes_args: false },
     Command { name: "context", usage: "/context", about: "lo que ve el modelo: proveedor, conversación, turnos, sesión y pregunta", takes_args: false },
     Command { name: "plan", usage: "/plan [on|off]", about: "modo plan: AETHER solo lee y propone un plan (alterna; también Shift+Tab)", takes_args: true },
+    // After `plan`: `/p`, `/pr` and `/pro` still complete to `/provider`, `/pl` to `/plan` (pinned in the tests).
+    Command { name: "prompt", usage: "/prompt [nombre | guardar <nombre>]", about: "tus prompts y comandos propios; pone uno en la entrada o guarda tu último mensaje", takes_args: true },
     Command { name: "cost", usage: "/cost", about: "consumo de este proceso por proveedor (tokens y coste) y la cuota conocida", takes_args: false },
     Command { name: "usage", usage: "/usage", about: "lo mismo que /cost", takes_args: false },
     Command { name: "theme", usage: "/theme [nombre]", about: "lista los temas o cambia al que nombres (se guarda para el próximo inicio)", takes_args: true },
@@ -117,8 +122,9 @@ pub(crate) fn unknown_note() -> String {
 /// What the popup shows for the line typed after the command prefix.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Preview {
-    /// The first word is still being typed: the commands that match it, and the chosen one.
-    List { items: Vec<&'static Command>, cursor: usize },
+    /// The first word is still being typed: the commands that match it, then the user's own commands that match it
+    /// (terminal-manager S14, «comando propio»), and the chosen one (counted over both).
+    List { items: Vec<&'static Command>, own: Vec<String>, cursor: usize },
     /// The first word is a complete command that takes arguments: its usage, as one row.
     Usage(&'static Command),
     /// `/model ` or `/effort ` and what follows: its usage and, as the hint, the models the active provider accepts or the levels
@@ -144,11 +150,20 @@ impl Preview {
 
     /// `for_line_with` that also knows the levels of the active model (`efforts`, empty when it has none): after `effort ` the hint row lists them.
     pub(crate) fn for_line_with_hints(line: &str, choice: usize, models: &[&'static str], efforts: &[&'static str]) -> Option<Preview> {
+        Self::for_line_full(line, choice, models, efforts, &[])
+    }
+
+    /// `for_line_with_hints` that also knows the user's own commands (`own`, terminal-manager S14): while the first word
+    /// is typed they follow every built-in that matches it, so no own command ever takes the place of a built-in. One
+    /// named like a built-in is never listed.
+    pub(crate) fn for_line_full(line: &str, choice: usize, models: &[&'static str], efforts: &[&'static str], own: &[String]) -> Option<Preview> {
         match line.find(char::is_whitespace) {
             None => {
                 let items = matching(line);
-                let cursor = choice.min(items.len().checked_sub(1)?);
-                Some(Preview::List { items, cursor })
+                let prefix = line.to_lowercase();
+                let own: Vec<String> = own.iter().filter(|name| name.starts_with(&prefix) && find(name).is_none()).cloned().collect();
+                let cursor = choice.min((items.len() + own.len()).checked_sub(1)?);
+                Some(Preview::List { items, own, cursor })
             }
             Some(end) => {
                 let command = find(&line[..end]).filter(|c| c.takes_args)?;
@@ -164,7 +179,7 @@ impl Preview {
 
     pub(crate) fn rows(&self) -> usize {
         match self {
-            Preview::List { items, .. } => items.len(),
+            Preview::List { items, own, .. } => items.len() + own.len(),
             Preview::Mentions { items, .. } => items.len(),
             Preview::Usage(_) | Preview::Models(..) => 1,
         }
@@ -189,6 +204,8 @@ impl Preview {
 }
 
 const TITLE: &str = "Comandos";
+/// What the command preview says of a command the user keeps in a file (S14).
+pub(crate) const OWN_ABOUT: &str = "comando propio";
 /// The title of the `@` popup (S14).
 const MENTIONS_TITLE: &str = "Menciones";
 const KEYS_HINT: &str = " ↑↓ elige · Tab completa · Esc oculta ";
@@ -244,15 +261,16 @@ pub(super) fn render(frame: &mut Frame, area: Rect, preview: &Preview) {
     let inside = inner(area);
     let width = usize::from(inside.width);
     let lines: Vec<Line> = match preview {
-        Preview::List { items, cursor } => {
-            let label = items.iter().map(|c| c.name.chars().count()).max().unwrap_or(0) + 1;
+        Preview::List { items, own, cursor } => {
+            // The built-ins, then the user's own commands (terminal-manager S14), in one column.
+            let rows: Vec<(&str, &str)> = items.iter().map(|c| (c.name, c.about)).chain(own.iter().map(|name| (name.as_str(), OWN_ABOUT))).collect();
+            let label = rows.iter().map(|(name, _)| name.chars().count()).max().unwrap_or(0) + 1;
             let start = window_start(*cursor, usize::from(inside.height));
-            items
-                .iter()
+            rows.iter()
                 .enumerate()
                 .skip(start)
                 .take(usize::from(inside.height))
-                .map(|(i, c)| row_line(&format!("/{:<w$}", c.name, w = label - 1), &format!("  {}", c.about), i == *cursor, width))
+                .map(|(i, (name, about))| row_line(&format!("/{:<w$}", super::radar::clean(name, usize::MAX), w = label - 1), &format!("  {about}"), i == *cursor, width))
                 .collect()
         }
         Preview::Usage(c) => vec![row_line(c.usage, &format!("  {}", c.about), false, width)],

@@ -407,6 +407,8 @@ pub(crate) struct State {
     mentions: Arc<Vec<mention::Candidate>>,
     /// Esc hid the mentions of the `@` word that starts at this byte (rule 23).
     mention_off: Option<usize>,
+    /// The user's own commands (rule 8, terminal-manager S14), as the loop last read their folder.
+    own_commands: Vec<String>,
 }
 
 /// The radar filter of rule 16: its query and whether it is being typed.
@@ -798,7 +800,38 @@ impl State {
             return None;
         }
         let line = if self.command_mode { self.input.strip_prefix('/').unwrap_or(&self.input) } else { self.input.strip_prefix('/')? };
-        Preview::for_line_with_hints(line, self.choice, &self.model_names, &self.effort_names)
+        Preview::for_line_full(line, self.choice, &self.model_names, &self.effort_names, &self.own_commands)
+    }
+
+    /// The user's own commands (terminal-manager S14), listed after the built-ins while a command word is typed.
+    pub(crate) fn set_own_commands(&mut self, names: Vec<String>) {
+        self.own_commands = names;
+    }
+
+    /// Whether a command line is being typed, so the loop reads the user's own commands for its preview then.
+    pub(crate) fn wants_own_commands(&self) -> bool {
+        self.focus == Focus::Input && (self.command_mode || self.input.starts_with('/'))
+    }
+
+    /// The newest line of the run-local history (`/prompt guardar`, terminal-manager S14): the last message the user
+    /// sent, as it was sent.
+    pub(crate) fn last_sent(&self) -> Option<&str> {
+        self.history.back().map(String::as_str)
+    }
+
+    /// `/prompt <nombre>` (terminal-manager S14): a saved prompt's text into the input at the cursor, to be edited and
+    /// sent with Enter; nothing is sent. Cleaned like a paste (`\r\n` is `\n`, control characters and chip sentinels go),
+    /// never a chip, one undo step, and the input takes the focus.
+    pub(crate) fn fill(&mut self, text: &str) {
+        let text = clean_paste(text);
+        let text = text.trim_matches('\n');
+        self.checkpoint(false);
+        for c in text.chars() {
+            self.insert(c);
+        }
+        self.typing_run = false;
+        self.focus = Focus::Input;
+        self.edited();
     }
 
     /// Everything an `@` word may complete to (rule 23), from the loop.
@@ -844,9 +877,16 @@ impl State {
             self.typing_run = false;
             return true;
         }
-        let Some(Preview::List { items, .. }) = preview else { return false };
-        let Some(command) = items.get(i) else { return false };
+        let Some(Preview::List { items, own, .. }) = preview else { return false };
         let slash = if self.input.starts_with('/') { "/" } else { "" };
+        // After the built-ins, the user's own commands (S14): they take what is typed after them, so a space follows.
+        let Some(command) = items.get(i) else {
+            let Some(name) = i.checked_sub(items.len()).and_then(|at| own.get(at)) else { return false };
+            self.input = format!("{slash}{name} ");
+            self.cursor = self.input.len();
+            self.choice = 0;
+            return true;
+        };
         self.input = format!("{slash}{}{}", command.name, if command.takes_args { " " } else { "" });
         self.cursor = self.input.len();
         self.choice = 0;
@@ -855,7 +895,8 @@ impl State {
 
     /// Whether the word being typed (after the optional slash) already names a command, so Enter runs it.
     fn word_is_command(&self) -> bool {
-        commands::find(self.input.strip_prefix('/').unwrap_or(&self.input)).is_some()
+        let word = self.input.strip_prefix('/').unwrap_or(&self.input);
+        commands::find(word).is_some() || self.own_commands.iter().any(|name| name.eq_ignore_ascii_case(word))
     }
 
     /// Up/Down over the suggestions; true when the choice moved (it clamps at both ends, like the provider picker).

@@ -2,7 +2,7 @@
 
 Every command of the input bar of the terminal UI (`aether-tui`). Type `/` (or `:` in navigation) to see them with their usage; Tab completes, Enter runs. The list comes from one table, `src-tauri/src/tui/commands.rs` (`COMMANDS`): the popup, the «Comando desconocido» note, `/help` and the usage in every refusal all read it.
 
-Tracker: `odd/tasks/aether-tui-terminal-manager.md` (S11, S12, S13). How the agent commands reach AETHER's tools: `docs/aether-dispatch.md`, section "Running the tools from a typed command" (and "Work-control actions" for the keys and the restart, "Merging and discarding a mission" for `/merge` and `/discard`).
+Tracker: `odd/tasks/aether-tui-terminal-manager.md` (S11, S12, S13, S14). How the agent commands reach AETHER's tools: `docs/aether-dispatch.md`, section "Running the tools from a typed command" (and "Work-control actions" for the keys and the restart, "Merging and discarding a mission" for `/merge` and `/discard`).
 
 ## Commands
 
@@ -48,7 +48,8 @@ Tracker: `odd/tasks/aether-tui-terminal-manager.md` (S11, S12, S13). How the age
 | `/copy [n\|código]` | Copies AETHER's last answer on screen, the `n`-th counting from the last, or (`código`) the last code block of the last answer | No |
 | `/retry` | Sends your last message of this conversation again, as a new turn; never an answer you gave to a question («sí», «no», the dangerous-action phrase) | No |
 | `/context` | What the model sees now: provider, model and effort, the conversation and how many of its turns a prompt carries, the radar's selected session, a waiting question and whether plan mode is on | No |
-| `/plan [on\|off]` | Plan mode (S14): while on, AETHER's model may only use its read-only tools and is told to answer with a plan; any write, launch, message, stop, hide, delete, save or mission call of the model is refused before any question or audit row. Your own typed commands (`/send`, `/new`, `/stop`, `/mission`…) are not limited and still ask for your «sí». Bare, it switches (also Shift+Tab in the input); for this run only, never saved. `/status`, `/context` and the status bar («PLAN») say whether it is on | No |
+| `/plan [on|off]` | Plan mode (S14): \|off]` | Plan mode (S14): while on, AETHER's model may only use its read-only tools and is told to answer with a plan; any write, launch, message, stop, hide, delete, save or mission call of the model is refused before any question or audit row. Your own typed commands (`/send`, `/new`, `/stop`, `/mission`…) are not limited and still ask for your «sí». Bare, it switches (also Shift+Tab in the input); for this run only, never saved. `/status`, `/context` and the status bar («PLAN») say whether it is on | No |
+| `/prompt [nombre \| guardar <nombre>]` | Saved prompts and your own commands (S14). Bare, lists the saved prompts and your own commands, each with its folder, and the files that are ignored and why. `/prompt <nombre>` puts that prompt's text into the input to be edited; nothing is sent until you press Enter. `/prompt guardar <nombre>` saves the last message you sent (the newest line of the input's history) as a new prompt and never overwrites one. Names: 1–40 of `a`–`z`, `0`–`9`, `-`, `_`, never a path or a Windows device name | No |
 | `/cost`, `/usage` | One command, two names: what this TUI process spent per provider (DeepSeek's tokens and estimated money; the others report none) and the quota the providers report, as AETHER's world reads it | No |
 | `/theme [nombre]` | Bare, lists the themes («constelación», «alto-contraste», «claro») with the one in use marked; with a name (case, accents and blanks do not matter), draws the screen in that theme from the next frame and saves it for the next start (`tui-settings.json`). An unknown name changes nothing and lists the valid ones | No |
 | `/keys` | Opens the help window with the legend of the sky and every keyboard shortcut, the same as `?` in the radar or F1 anywhere | No |
@@ -109,6 +110,32 @@ The chat keeps several conversations, each with its own context. `tui` is the co
 - **`/copy`, `/retry`, `/context`, `/cost` and `/usage`** answer at once; the other conversation commands run on the turn thread.
 - The desktop app keeps its own conversation (`aether_turns`) and never switches. Its "clear memory" wipe also removes the conversations' metadata.
 
+## Saved prompts and your own commands (S14)
+
+Both are Markdown files in Aether's data folder, the one `/export` writes its `exports` folder to (next to the database):
+`prompts/<nombre>.md` and `commands/<nombre>.md`. The TUI only reads them and, for `/prompt guardar`, adds new prompts;
+to change or delete one, edit or delete its file (there is no delete command).
+
+- **Names.** 1 to 40 characters of `a`–`z`, `0`–`9`, `-` and `_`. Anything else, a path separator, `..`, an upper-case
+  letter or an accent included, is refused with «Nombre no válido: …» before any file is touched, and so are the device
+  names Windows reserves (`con`, `prn`, `aux`, `nul`, `com0`–`com9`, `lpt0`–`lpt9`). `/prompt` lists every other `.md`
+  file of those folders as ignored («nombre no válido»). `guardar` is the word of the save, never a prompt's name.
+- **Size and text.** A file is at most 32 KB and read as UTF-8 (a leading byte order mark is dropped); a bigger or
+  non-text one is refused with one sentence. A prompt put into the input is cleaned like a paste: line breaks kept,
+  control characters and chip markers dropped, never a chip, one undo step.
+- **`/prompt guardar <nombre>`** saves the newest line of the input's history (the loop hands it over: it is what you
+  sent last, a message or an answer, as it was sent). It writes a new file only (`create_new`): a prompt that exists is
+  refused («no lo sobrescribo»), and so is a text over 32 KB.
+- **Your own commands.** `commands/deploy.md` defines `/deploy [texto]`. Its text, every `$ARGUMENTS` replaced by what you
+  typed after the command (nothing, when you typed nothing), is sent as your own message through the very path of Enter:
+  with the radar row selected, waiting in the queue while a turn runs, under plan mode, shown in the conversation and
+  resent by `/retry`. One level only: a text that starts with `/` or `!` is sent as plain text and never runs a command
+  or a shell. A built-in command always wins: a file named like one (`help.md`) is never read, and `/prompt` lists it
+  as ignored («se llama como un comando de Aether, que tiene prioridad»).
+- **In the `/` preview** your own commands follow every built-in that matches the typed word, each with «comando propio»
+  (Tab completes it with a space after it; Enter on its whole name runs it), so no own command ever takes the place a
+  built-in had: every 1–3 letter prefix of the names of the table completes to the same built-in as before (pinned in the
+  tests). The loop reads the `commands` folder while a command line is typed, at most once a second.
 ## For the run loop
 
 The chat panel exposes these seams to the loop (`src-tauri/src/tui.rs`), which uses them as follows:
@@ -118,4 +145,7 @@ The chat panel exposes these seams to the loop (`src-tauri/src/tui.rs`), which u
   - `Request::OpenTerminal(id)` from `/open`, with the exact host terminal id (no `t-`): the loop attaches that terminal in a pane the way `o` does (`open_pane`), whatever the radar has selected, and gives it the keys. A terminal the radar does not list is looked for once more in the host's newest snapshot (`/open` right after `/new` names a terminal the radar may not have taken yet); only then is it said in the note («La terminal t-… ya no está en el radar; no se abrió nada.»).
   - `Request::Bell` from `/watch`: a watched agent changed and its line is already in the log; the loop rings the terminal bell, one BEL byte through the backend's own writer between two frames. Nothing was written to any agent's terminal.
   - `Request::Copy(text)` from `/copy` (and `y`, `Y`): the loop puts `text` on the clipboard (native, or OSC 52 where there is none) and replaces the note with the outcome, as for a drag: «Copiado al portapapeles: N caracteres.» or why the clipboard refused it.
+  - `Request::Fill(text)` from `/prompt <nombre>`: the loop puts the saved prompt's text into the input at the cursor (`keys::State::fill`), to be edited; nothing is sent.
+- `Panel::prompt_command(arg, last_sent)`: `/prompt`. The loop calls it with the newest line of the input's history (`keys::State::last_sent`), which `/prompt guardar` saves; `run_command_scoped("prompt …")` passes none.
+- `Panel::own_commands()`: the names of your own commands for the `/` preview (`keys::State::set_own_commands`).
 - `Panel::show_current()`: draws the last 50 turns of the current conversation (one database read on the calling thread). Nothing calls it yet: the chat opens empty, as the earlier "empty chat on every start" requirement asks. Calling it once after `Panel::open` would open the chat where the user left off instead.

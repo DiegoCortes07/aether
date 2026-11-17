@@ -2096,3 +2096,143 @@ fn the_matches_in_view_are_lit_and_the_current_one_apart() {
     assert_eq!(lit(theme::CYAN), "hola", "the current match (the newest)");
     assert_eq!(lit(theme::AMBER), "hola", "the other one");
 }
+
+// ---------- terminal-manager S14: `/prompt` and the user's own commands ----------
+
+/// A fresh data root (removed when dropped) and a chat over the fake engine whose data root it is.
+fn rooted() -> (Dir, Arc<Fake>, Sender<AetherEvent>, Panel) {
+    let root = Dir(std::env::temp_dir().join(format!("aether-tui-prompts-{}", uuid::Uuid::new_v4())));
+    std::fs::create_dir_all(&root.0).unwrap();
+    let (fake, tx, panel) = fixture(vec![], false);
+    let panel = panel.with_data_root(&root.0);
+    (root, fake, tx, panel)
+}
+
+fn write(root: &Dir, path: &str, text: &str) {
+    let path = root.0.join(path);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(path, text).unwrap();
+}
+
+fn last_output(panel: &Panel) -> (String, String) {
+    panel.log().entries().filter_map(|e| match e { Entry::Output { title, body } => Some((title.clone(), body.clone())), _ => None }).last().expect("an output")
+}
+
+#[test]
+fn slash_prompt_lists_the_saved_prompts_the_own_commands_their_folders_and_what_is_ignored() {
+    let (root, fake, _tx, mut panel) = rooted();
+    write(&root, "prompts/revisar.md", "Revisa esto");
+    write(&root, "prompts/Mal Nombre.md", "x");
+    write(&root, "commands/deploy.md", "Despliega $ARGUMENTS");
+    write(&root, "commands/help.md", "no soy /help");
+    panel.run_command("prompt");
+    let (title, body) = last_output(&panel);
+    assert_eq!(title, "Prompts y comandos propios");
+    assert!(body.contains("Prompts guardados: revisar") && body.contains("Comandos propios: /deploy"), "{body}");
+    assert!(body.contains(&root.0.join("prompts").display().to_string()) && body.contains(&root.0.join("commands").display().to_string()), "{body}");
+    assert!(body.contains("Mal Nombre.md (nombre no válido)") && body.contains("help.md (se llama como un comando de Aether"), "{body}");
+    assert_eq!(panel.own_commands(), ["deploy"], "the preview gets the same names");
+    assert!(said(&fake).is_empty());
+}
+
+#[test]
+fn slash_prompt_name_hands_its_text_to_the_input_and_sends_nothing() {
+    let (root, fake, _tx, mut panel) = rooted();
+    write(&root, "prompts/revisar.md", "Revisa\nestos cambios");
+    panel.run_command("prompt revisar");
+    assert_eq!(panel.take_requests(), [Request::Fill("Revisa\nestos cambios".to_owned())]);
+    assert_eq!(panel.note(), Some("Prompt «revisar» en la entrada: edítalo y pulsa Enter para enviarlo."));
+    panel.run_command("prompt falta");
+    assert!(panel.take_requests().is_empty());
+    assert!(panel.note().is_some_and(|n| n.starts_with("No pude usar el prompt «falta»: no existe")), "{:?}", panel.note());
+    for bad in ["../fuera", "Mayus", "nul"] {
+        panel.run_command(&format!("prompt {bad}"));
+        assert!(panel.take_requests().is_empty(), "{bad}");
+        assert!(panel.note().is_some_and(|n| n.contains("Nombre no válido") || n.contains("reserva")), "{bad}: {:?}", panel.note());
+    }
+    panel.run_command("prompt dos palabras");
+    assert_eq!(panel.note(), Some(crate::tui::commands::direct::usage_note("prompt").as_str()));
+    assert!(said(&fake).is_empty() && !panel.busy(), "nothing reached AETHER");
+}
+
+#[test]
+fn slash_prompt_guardar_saves_the_last_sent_line_once_and_never_outside_its_folder() {
+    let (root, fake, _tx, mut panel) = rooted();
+    let file = root.0.join("prompts").join("saludo.md");
+    panel.prompt_command("guardar saludo", Some("hola\nmundo"));
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "hola\nmundo", "exactly the line");
+    assert!(panel.note().is_some_and(|n| n.starts_with("Guardé tu último mensaje como el prompt «saludo»")), "{:?}", panel.note());
+    panel.prompt_command("guardar saludo", Some("otro"));
+    assert!(panel.note().is_some_and(|n| n.contains("no lo sobrescribo")), "{:?}", panel.note());
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "hola\nmundo", "kept");
+    panel.prompt_command("guardar nuevo", None);
+    assert_eq!(panel.note(), Some("No hay ningún mensaje tuyo en el historial que guardar: envía uno primero."));
+    panel.prompt_command("guardar ../fuera", Some("x"));
+    panel.prompt_command("guardar con", Some("x"));
+    panel.prompt_command("guardar grande", Some(&"x".repeat(crate::tui::prompts::MAX_BYTES + 1)));
+    let mut files: Vec<String> = std::fs::read_dir(root.0.join("prompts")).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+    files.sort();
+    assert_eq!(files, ["saludo.md"], "no refused name, no oversized text was written");
+    assert!(!root.0.join("fuera.md").exists());
+    // Typed straight to the panel there is no input history to save from.
+    panel.run_command("prompt guardar otro");
+    assert!(!root.0.join("prompts").join("otro.md").exists());
+    assert!(said(&fake).is_empty());
+}
+
+#[test]
+fn slash_prompt_without_a_data_root_says_so() {
+    let (_, _, mut panel) = fixture(vec![], false);
+    panel.run_command("prompt");
+    assert_eq!(panel.note(), Some(prompt::NO_ROOT));
+}
+
+#[test]
+fn an_own_command_sends_its_text_with_the_arguments_through_the_send_path_with_its_radar_row() {
+    let (root, fake, _tx, mut panel) = rooted();
+    write(&root, "commands/review.md", "Revisa $ARGUMENTS con cuidado");
+    fake.release.send(Ok(())).unwrap();
+    panel.run_command_scoped("review src/main.rs", Some("t-1"));
+    wait_idle(&mut panel);
+    assert_eq!(said(&fake), ["Revisa src/main.rs con cuidado"]);
+    assert_eq!(*fake.scopes.lock().unwrap(), [Some("t-1".to_owned())], "the radar row it was typed under");
+    assert!(texts(&panel).iter().any(|t| t.contains("Revisa src/main.rs con cuidado")), "shown as the user's message");
+    // While a turn runs it waits in the queue like any message.
+    panel.submit("primero");
+    panel.run_command("review otro");
+    assert_eq!(panel.queued(), ["Revisa otro con cuidado"]);
+    fake.release.send(Ok(())).unwrap();
+    fake.release.send(Ok(())).unwrap();
+    wait_until(&mut panel, || said(&fake).len() == 3);
+    wait_idle(&mut panel);
+    assert_eq!(said(&fake), ["Revisa src/main.rs con cuidado", "primero", "Revisa otro con cuidado"]);
+}
+
+#[test]
+fn an_own_command_is_one_level_its_text_is_a_message_even_when_it_starts_with_a_slash_or_a_bang() {
+    let (root, fake, _tx, mut panel) = rooted();
+    write(&root, "commands/parar.md", "/stop t-1");
+    write(&root, "commands/shell.md", "!echo hola > pwned.txt");
+    for (command, text) in [("parar", "/stop t-1"), ("shell", "!echo hola > pwned.txt")] {
+        fake.release.send(Ok(())).unwrap();
+        panel.run_command(command);
+        wait_idle(&mut panel);
+        assert_eq!(said(&fake).last().map(String::as_str), Some(text), "sent as the user's text");
+    }
+    assert!(panel.take_requests().is_empty(), "no command ran");
+    assert!(!root.0.join("pwned.txt").exists() && !std::path::Path::new("pwned.txt").exists(), "no shell ran");
+}
+
+#[test]
+fn a_built_in_always_wins_over_an_own_command_and_an_unknown_one_is_still_unknown() {
+    let (root, fake, _tx, mut panel) = rooted();
+    write(&root, "commands/help.md", "soy un impostor");
+    write(&root, "commands/Deploy.md", "nombre con mayúscula");
+    panel.run_command("help");
+    assert_eq!(last_output(&panel).0, "Comandos", "the built-in /help");
+    panel.run_command("deploy");
+    assert_eq!(panel.note(), Some(crate::tui::commands::unknown_note().as_str()), "Deploy.md is no valid name, so no /deploy");
+    panel.run_command("zzz");
+    assert_eq!(panel.note(), Some(crate::tui::commands::unknown_note().as_str()));
+    assert!(said(&fake).is_empty());
+}

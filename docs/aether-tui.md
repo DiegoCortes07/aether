@@ -3185,3 +3185,23 @@ breadth first and by name, of files at most four levels below the folder that ne
 `mention::Files` (kept on the `Board`) lists each folder once on a thread of its own and keeps the list, listing it again
 in the background once it is a minute old; while the first listing runs the popup offers the terminals and missions,
 and the files appear on the frame after they come in. Typing never waits for the disk.
+
+## `/prompt` and your own commands (terminal-manager T5b; S14 «Plantillas/prompts guardados (`/prompt <nombre>`) y comandos propios del usuario en un archivo»)
+
+The files, the names, `/prompt`, `/prompt <nombre>`, `/prompt guardar <nombre>` and how an own command is sent are in
+`docs/aether-tui-commands.md`, «Saved prompts and your own commands». On the TUI's side:
+
+- **The command table** has `/prompt` right after `/plan` (`COMMANDS`, 47 rows); `/p`, `/pr` and `/pro` still complete to
+  `/provider` and `/pl` to `/plan`.
+- **The `/` preview** (`commands::Preview::List` now carries `own`) lists the user's own commands after every built-in
+  that matches the typed word, with «comando propio»; Tab completes one with a space after it, a click too, and Enter on
+  its whole name runs it like a built-in's (`keys::State::word_is_command` knows them). The loop reads the names from the
+  chat's data root (`Panel::own_commands`) while a command line is typed, at most once a second (`sync_own_commands`).
+  A pinned test checks every 1–3 letter prefix of the names the table had before T5b: each still completes to the same
+  command, with own commands of the same prefixes present.
+- **`/prompt <nombre>`** leaves `Request::Fill(text)`; the loop puts the text into the input at the cursor
+  (`keys::State::fill`: cleaned like a paste, never a chip, one undo step, the input focused). Nothing is sent.
+- **`/prompt guardar <nombre>`** is intercepted by the loop, which hands the panel the newest line of the input's own
+  history (`keys::State::last_sent`), since only the key machine keeps it.
+- **`/help`** ends with three lines for what is typed that is no command of the table: own commands, `@` mentions and
+  Ctrl+F.

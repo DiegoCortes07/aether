@@ -70,6 +70,7 @@ mod conversation;
 mod direct;
 mod export;
 mod find;
+mod prompt;
 #[cfg(test)]
 mod tests;
 mod watch;
@@ -251,6 +252,8 @@ pub(in crate::tui) enum Request {
     /// `/copy` (S12): put this text on the clipboard (native, or OSC 52 where there is none). The note already says what
     /// is being copied; the loop may report the outcome with `Panel::tell`. Nothing else was done.
     Copy(String),
+    /// `/prompt <nombre>` (S14): put this saved prompt's text into the input, to be edited; nothing was sent.
+    Fill(String),
 }
 
 /// What a finished job changes in the panel itself (S13).
@@ -485,6 +488,8 @@ impl Panel {
             "status" => self.status_command(arg),
             "theme" => self.note = Some(theme_note(arg)),
             "plan" => self.plan_command(arg),
+            // The loop hands the input's history over (`prompt_command`); typed here, there is no last message to save.
+            "prompt" => self.prompt_command(arg, None),
             // `/keys` alone is the help window, which the key machine opens (`keys::State::command`); what reaches the
             // chat had something after the word.
             "keys" => self.note = Some(commands::direct::usage_note(commands::KEYS)),
@@ -494,6 +499,8 @@ impl Panel {
                 None => match Direct::parse(word, arg) {
                     Some(Ok(command)) => self.direct_command(command, session),
                     Some(Err(usage)) => self.note = Some(usage),
+                    // The user's own commands (S14) come after every built-in, which always wins.
+                    None if self.user_command(word, arg, session) => {}
                     None => self.note = Some(commands::unknown_note()),
                 },
             },

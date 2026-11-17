@@ -796,13 +796,13 @@ fn a_bare_slash_lists_every_command_in_a_plain_line_in_command_mode_and_with_the
 #[test]
 fn the_list_filters_by_the_prefix_of_the_first_word_ignoring_case() {
     // Every command whose name starts with the word, in the table's order.
-    assert_eq!(listed(&slashing("/pr")), ["provider", "project", "profile"]);
-    assert_eq!(listed(&slashing("/PR")), ["provider", "project", "profile"]);
+    assert_eq!(listed(&slashing("/pr")), ["provider", "project", "profile", "prompt"]);
+    assert_eq!(listed(&slashing("/PR")), ["provider", "project", "profile", "prompt"]);
     assert_eq!(listed(&slashing("/prov")), ["provider"]);
     assert_eq!(listed(&slashing("/mo")), ["model"]);
     let mut s = commanding();
     type_str(&mut s, "pr");
-    assert_eq!(listed(&s), ["provider", "project", "profile"]);
+    assert_eq!(listed(&s), ["provider", "project", "profile", "prompt"]);
 }
 
 #[test]
@@ -969,7 +969,7 @@ fn the_shortcut_letters_stay_text_while_the_popup_is_open() {
 fn a_paste_opens_the_popup_like_typing() {
     let mut s = typing();
     s.paste("/pr");
-    assert_eq!(listed(&s), ["provider", "project", "profile"]);
+    assert_eq!(listed(&s), ["provider", "project", "profile", "prompt"]);
     assert_eq!(listed(&s), listed(&slashing("/pr")), "the same list as typing it");
 }
 
@@ -984,7 +984,7 @@ fn the_popup_is_hidden_during_secret_entry_and_while_the_modal_is_open() {
     s.modal = Some(Modal::Provider);
     assert!(s.preview().is_none());
     s.close_modal();
-    assert_eq!(listed(&s), ["provider", "project", "profile"], "back after the modal");
+    assert_eq!(listed(&s), ["provider", "project", "profile", "prompt"], "back after the modal");
 }
 
 #[test]
@@ -2624,4 +2624,55 @@ fn the_slash_preview_and_enter_on_a_message_keep_their_rules() {
     let mut s = with_mentions();
     type_str(&mut s, "hola");
     assert_eq!(s.handle(key(K::Enter)), Action::Submit("hola".to_owned()));
+}
+
+// ---- terminal-manager S14: own commands in the `/` preview, and `/prompt`'s fill --------------------------------------
+
+#[test]
+fn own_commands_complete_after_the_built_ins_and_a_complete_one_runs_on_enter() {
+    let mut s = typing();
+    s.set_own_commands(vec!["deploy".to_owned(), "plantilla".to_owned()]);
+    assert!(!s.wants_own_commands());
+    type_str(&mut s, "/pl");
+    assert!(s.wants_own_commands());
+    assert_eq!(listed(&s), ["plan"], "the built-ins first");
+    assert!(matches!(s.preview(), Some(Preview::List { ref own, .. }) if own == &["plantilla".to_owned()]));
+    s.handle(key(K::Down));
+    assert_eq!(s.handle(key(K::Tab)), Action::Redraw);
+    assert_eq!(s.input, "/plantilla ", "a space waits for its text");
+    let mut s = typing();
+    s.set_own_commands(vec!["deploy".to_owned()]);
+    type_str(&mut s, "/dep");
+    assert_eq!(s.handle(key(K::Enter)), Action::Redraw, "a half word completes");
+    assert_eq!(s.input, "/deploy ");
+    type_str(&mut s, "prod");
+    assert_eq!(s.handle(key(K::Enter)), Action::Command("deploy prod".to_owned()));
+    let mut s = typing();
+    s.set_own_commands(vec!["deploy".to_owned()]);
+    type_str(&mut s, "/deploy");
+    assert_eq!(s.handle(key(K::Enter)), Action::Command("deploy".to_owned()), "a whole own command runs, as a built-in does");
+}
+
+#[test]
+fn a_filled_prompt_is_cleaned_typed_at_the_cursor_undone_in_one_step_and_never_sent() {
+    let mut s = State::default();
+    s.fill("Revisa\r\neste\u{1b}[31m código\n");
+    assert_eq!((s.input.as_str(), s.focus), ("Revisa\neste[31m código", Focus::Input), "line breaks kept, control characters gone, the input focused");
+    let chip = char::from_u32(0xF0000).unwrap();
+    let mut s = typing();
+    type_str(&mut s, "ab");
+    s.handle(key(K::Left));
+    s.fill(&format!("X{chip}Y"));
+    assert_eq!((s.input.as_str(), s.cursor), ("aXYb", 3), "at the cursor; a chip sentinel in a file is no chip");
+    s.handle(ev(K::Char('z'), M::CONTROL, Kind::Press));
+    assert_eq!(s.input, "ab", "one undo step");
+}
+
+#[test]
+fn the_last_sent_line_is_the_newest_of_the_history() {
+    let mut s = typing();
+    assert_eq!(s.last_sent(), None);
+    s.accepted_message("primero");
+    s.accepted_message("segundo");
+    assert_eq!(s.last_sent(), Some("segundo"));
 }
