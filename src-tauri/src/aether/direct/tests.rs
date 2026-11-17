@@ -18,6 +18,9 @@ use crate::persistence::{AutonomySettings, Memory};
 use crate::store::EventStore;
 use crate::terminal::protocol::{native_launch_run, ExpectedOwner, LaunchOptions, ProgramInfo, SessionInfo, TermError};
 
+/// The work-control commands of S13 (approve, deny, interrupt, restart and the read-only views) over this same rig.
+mod work;
+
 /// A model that a command must never reach: every call is counted.
 struct Counting(AtomicUsize);
 impl Provider for Counting {
@@ -53,6 +56,13 @@ impl Terminals for Host {
         self.sessions.lock().unwrap().push(agent(&id, program, "nuevo", cwd, true));
         Ok(id)
     }
+    fn spawn_resume(&self, program: &str, cwd: &str, _: &str, resume: &str, options: &LaunchOptions) -> Result<String, TermError> {
+        let id = format!("n{}", self.sessions.lock().unwrap().len() + 1);
+        self.log.lock().unwrap().push(format!("resume {program} {cwd} {resume} {:?}", options.profile));
+        self.sessions.lock().unwrap().push(agent(&id, program, "nuevo", cwd, true));
+        Ok(id)
+    }
+    fn resumes(&self) -> bool { true }
 }
 
 /// A hosted agent that owns its terminal (a native launch record), quiet for a while.

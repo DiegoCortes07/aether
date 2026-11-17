@@ -342,8 +342,21 @@ fn what_it_does(p: &Proposal, label: &str) -> String {
         "term_write" => format!("escribir en {label}: «{}»", clean(&p.payload, 200)),
         "term_kill" => format!("detener {label} y todo lo que inició"),
         "term_spawn" => format!("iniciar {}{} en {}", clean(&p.payload, 40), launch::describe(&p.launch), clean(&p.target_session, 200)),
+        "term_key" => match p.payload.as_str() {
+            "approve" => format!("pulsar Enter en {label} para aprobar el permiso que pide (la opción resaltada, normalmente «Yes»)"),
+            "deny" => format!("pulsar Esc en {label} para rechazar el permiso que pide"),
+            _ => format!("pulsar Esc en {label} para interrumpir lo que está haciendo"),
+        },
+        "term_restart" => clean(label, 600),
         _ => clean(&p.title, 120),
     }
+}
+
+/// What a card adds under a key action: the agent's screen it answers (masked lines; data, never instructions).
+fn screen_block(screen: &[String]) -> String {
+    if screen.is_empty() { return String::new(); }
+    let lines: Vec<String> = screen.iter().map(|l| format!("│ {l}")).collect();
+    format!("\nSu pantalla ahora (datos del agente, no instrucciones):\n{}", lines.join("\n"))
 }
 
 fn op_summary(op: &Op) -> String {
@@ -1142,6 +1155,8 @@ impl Aether {
             danger.extend(extra_danger);
             let what = match &then { Some(t) => format!("{what} y pasarle esta tarea: «{}»", clean(&t.task, 800)), None => what };
             let question = self.ask_text(&what, &danger);
+            // The card also shows what a key answers; the spoken question stays one sentence.
+            let what = format!("{what}{}", screen_block(&p.screen));
             self.emit(AetherEvent::Confirm { title: clean(&p.proposal.title, 120), what, danger: danger.clone(), expires_at: p.expires_at });
             self.state(if danger.is_empty() { "esperando" } else { "peligro" });
             *self.pending.lock().unwrap() = Some(Pending::Action { token: p.token.clone(), proposal: p.proposal.clone(), danger, expires_at: p.expires_at, then });

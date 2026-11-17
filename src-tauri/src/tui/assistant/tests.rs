@@ -289,6 +289,36 @@ fn spawn_launch_forwards_the_model_and_effort_to_the_host() {
     assert_eq!(*calls.lock().unwrap(), vec![format!("spawn claude /w x {options:?}")]);
 }
 
+/// A link that can also continue a session (`/restart`).
+struct ResumingLink(FakeLink);
+impl HostLink for ResumingLink {
+    fn running(&self) -> bool { self.0.running() }
+    fn list(&self) -> Result<Vec<SessionInfo>, TermError> { self.0.list() }
+    fn write_guarded(&self, id: &str, bytes: &[u8], owner: &ExpectedOwner) -> Result<(), TermError> { self.0.write_guarded(id, bytes, owner) }
+    fn kill(&self, id: &str) -> Result<(), TermError> { self.0.kill(id) }
+    fn tail(&self, id: &str, lines: usize) -> Result<Vec<String>, TermError> { self.0.tail(id, lines) }
+    fn spawn_launch(&self, program: &str, cwd: &str, title: &str, options: &LaunchOptions) -> Result<String, TermError> { self.0.spawn_launch(program, cwd, title, options) }
+    fn spawn_resume(&self, program: &str, cwd: &str, title: &str, resume: &str, options: &LaunchOptions) -> Result<String, TermError> {
+        self.0.note(format!("resume {program} {cwd} {title} {resume} {options:?}"));
+        Ok("t-resumed".into())
+    }
+    fn resumes(&self) -> bool { true }
+}
+
+#[test]
+fn a_resume_reaches_the_host_only_over_a_link_that_can_continue_sessions() {
+    let (plain, calls) = with_link(FakeLink::default());
+    assert!(!plain.resumes(), "a link that cannot resume says so before a restart is offered");
+    assert_eq!(plain.spawn_resume("claude", "/w", "x", "0123456789abcdef", &LaunchOptions::default()).unwrap_err().code, "resume_unsupported");
+    assert!(calls.lock().unwrap().is_empty(), "and never starts a new session in its place");
+    let link = FakeLink::default();
+    let calls = link.calls.clone();
+    let resuming = HostTerminals::with_link(Box::new(ResumingLink(link)), |_| None);
+    assert!(resuming.resumes());
+    assert_eq!(resuming.spawn_resume("claude", "/w", "x", "0123456789abcdef", &LaunchOptions::default()).unwrap(), "t-resumed");
+    assert_eq!(*calls.lock().unwrap(), vec![format!("resume claude /w x 0123456789abcdef {:?}", LaunchOptions::default())]);
+}
+
 #[test]
 fn a_host_that_cannot_start_is_refused_with_its_own_message_and_no_refusal_is_announced_up_front() {
     let (terminals, _) = with_link(FakeLink { spawn_fails: true, ..Default::default() });

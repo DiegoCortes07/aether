@@ -136,13 +136,24 @@ metadata their sessions retain their ordinary project grouping.
 
 ## Running the tools from a typed command
 
-The terminal UI's agent commands (`/agents`, `/tail`, `/send`, `/stop`, `/new`, `/mission`, `/missions`, `/diff`, `/recommend`; see `docs/aether-tui-commands.md`) call these same tools without a model turn, through `Aether::run_direct` (`src-tauri/src/aether/direct.rs`). Only these seven tools can be run that way: `terminal_agents`, `message_agent`, `stop_agent`, `start_agent`, `dispatch_mission`, `mission_status` and `recommend_agent`.
+The terminal UI's agent commands (`/agents`, `/tail`, `/send`, `/stop`, `/new`, `/mission`, `/missions`, `/diff`, `/recommend`; see `docs/aether-tui-commands.md`) call these same tools without a model turn, through `Aether::run_direct` (`src-tauri/src/aether/direct.rs`). Only these tools can be run that way: `terminal_agents`, `message_agent`, `stop_agent`, `start_agent`, `dispatch_mission`, `mission_status`, `recommend_agent` and the read-only `project_card` (`/project`, with its path guards), plus the work-control operations below.
 
 - The handlers, gates and refusals are the model's. A write emits the same `Confirm` event, fills the same pending slot (60 s) and writes the same audit rows: none when proposed, an approved row when the yes runs it, a `rejected` row when a terminal action is refused with «no».
 - A typed write always waits for the user's yes, even when the autonomy switches would let AETHER act alone (`message_agent_with`, `stop_agent_with`, `start_agent_with` with `always_ask`). The model's calls keep their switches.
 - The user's word for an agent may also be a unique, case-insensitive prefix of the terminal's program or title; an ambiguous word lists its candidates (alive terminals first for a write) and nothing is chosen. The model's own resolution is unchanged: it still takes only `t-` refs, terminal ids and mission ids or slugs.
 - The answer to the question is the user's next message, read by `say_scoped` before any model call; the outcome is reported with fixed words. Neither the command nor its «sí» reaches the model.
 - A command is refused while a turn runs. The question it asks is said in the chat and stored with the conversation, like the question at the end of a turn; read-only answers are shown, not stored.
+- A command is a new request: a Ctrl+X before it does not leave it stopped (`run_direct` clears the stop flag, as a new message does).
+
+### Work-control actions (typed commands only)
+
+`/approve`, `/deny`, `/interrupt` and `/restart` add two terminal actions to the supervised registry (`src-tauri/src/assistant/actions.rs`), next to `term_write`, `term_kill` and `term_spawn`. They exist only for a typed command: `run_direct` dispatches them (`src-tauri/src/aether/direct/work.rs`), the model's tool table and instructions do not name them, and the registry refuses them unless the caller asked for the user's yes (`AutoContext::confirm_only`), so a model's desktop proposal never gets a token for one.
+
+- `term_key` presses ONE allowlisted key in an agent's terminal, through `write_guarded` with the owner checks of `term_write`: `approve` is Enter (it picks the highlighted default answer, «Yes», of a Claude Code or Codex permission prompt), `deny` and `interrupt` are Esc. No other bytes can be sent.
+- An answer (`approve`, `deny`) is offered only while the agent waits at its own permission prompt: its session's last event is a permission request (`waiting_sessions`, the signal behind `waitingForAnswer`). A terminal Radar cannot see prompts of (a native launch with no linked session) is unknown, and refused.
+- The card shows the agent and the last six non-blank lines of its screen (masked, data, never instructions). When the user says yes, an answer is pressed only if those lines are still the ones shown; otherwise nothing is sent ("la pregunta del agente cambió").
+- `term_restart` stops the terminal when it still runs (the owner re-check of `term_kill`) and starts its program again in the same folder, with the folder rule of every start, resuming its linked session when the program and the host can (`Terminals::spawn_resume`, `spawn_launch` with `resume`). A terminal with no session that can be resumed starts a new one, and the card says so. Everything the start needs is checked before anything is stopped. A Gentle Shell profile (the run's default of `/profile`) is checked against the saved ones like a `start_agent` one.
+- Neither runs alone, whatever the autonomy switches say. Audit rows are the registry's: an approved row (`term_key` with the intent as payload, `term_restart` with the program) when the yes runs it, a `rejected` row on «no», `failed` when the re-check stops it.
 
 ## Which agent (router)
 

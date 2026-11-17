@@ -155,6 +155,12 @@ pub(super) trait HostLink: Send + Sync {
     fn tail(&self, id: &str, lines: usize) -> Result<Vec<String>, TermError>;
     /// Starts the host when it is not running (the client does it on its first request).
     fn spawn_launch(&self, program: &str, cwd: &str, title: &str, options: &LaunchOptions) -> Result<String, TermError>;
+    /// `spawn_launch` continuing the agent session `resume` (`/restart`). A link that cannot refuses.
+    fn spawn_resume(&self, _program: &str, _cwd: &str, _title: &str, _resume: &str, _options: &LaunchOptions) -> Result<String, TermError> {
+        Err(TermError::resume_unsupported())
+    }
+    /// Whether `spawn_resume` works over this link.
+    fn resumes(&self) -> bool { false }
 }
 
 /// The real link: the client of the shared host, which is this same executable started with `--terminal-host`
@@ -187,6 +193,10 @@ impl HostLink for ClientLink {
     fn spawn_launch(&self, program: &str, cwd: &str, title: &str, options: &LaunchOptions) -> Result<String, TermError> {
         self.client.spawn_launch(program, cwd, Some(title), None, options, 120, 30).map(|s| s.id)
     }
+    fn spawn_resume(&self, program: &str, cwd: &str, title: &str, resume: &str, options: &LaunchOptions) -> Result<String, TermError> {
+        self.client.spawn_launch(program, cwd, Some(title), Some(resume), options, 120, 30).map(|s| s.id)
+    }
+    fn resumes(&self) -> bool { true }
 }
 
 /// The terminals AETHER drives from the terminal client: the same shared host the desktop uses, as `HostedTerminals`
@@ -240,6 +250,10 @@ impl Terminals for HostTerminals {
     fn spawn_launch(&self, program: &str, cwd: &str, title: &str, options: &LaunchOptions) -> Result<String, TermError> {
         self.link.spawn_launch(program, cwd, title, options)
     }
+    fn spawn_resume(&self, program: &str, cwd: &str, title: &str, resume: &str, options: &LaunchOptions) -> Result<String, TermError> {
+        self.link.spawn_resume(program, cwd, title, resume, options)
+    }
+    fn resumes(&self) -> bool { self.link.resumes() }
 }
 
 /// Latest complete shared-host observation. Polling runs off the UI thread; dropping the

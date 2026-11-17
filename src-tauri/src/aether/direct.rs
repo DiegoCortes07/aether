@@ -14,6 +14,9 @@
 //!
 //! The answer to the question is the user's next message, which `say_scoped` reads before any model call
 //! (`answer_pending`); `run_pending` reports the outcome with fixed words. So a command and its «sí» never reach the model.
+//!
+//! The work-control commands of S13 (`work`: approve, deny, interrupt, restart, alerts, worktrees, memory, profiles)
+//! run here too, and only here.
 use crate::aether::protocol::Call;
 use crate::aether::{Aether, ToolOutcome};
 use crate::assistant::clean;
@@ -21,9 +24,15 @@ use crate::terminal::protocol::SessionInfo;
 
 #[cfg(test)]
 mod tests;
+mod work;
 
-/// The tools a command may run: the agent and mission tools of S11, nothing else.
-const TOOLS: [&str; 7] = ["terminal_agents", "message_agent", "stop_agent", "start_agent", "dispatch_mission", "mission_status", "recommend_agent"];
+/// The tools a command may run: the agent and mission tools of S11, the read-only `project_card`, and the work-control
+/// operations of S13 (`work`). Those last ones exist only here: the model's tool table (`run_tool_recorded`, `RULES`)
+/// does not know them.
+const TOOLS: [&str; 14] = [
+    "terminal_agents", "message_agent", "stop_agent", "start_agent", "dispatch_mission", "mission_status", "recommend_agent",
+    "project_card", work::KEY, work::RESTART, work::ALERTS, work::WORKTREES, work::MEMORY, work::PROFILES,
+];
 /// Characters a read tool may answer with (the model's per-result budget is about the same).
 const BUDGET: usize = 16_000;
 /// Candidates an ambiguous word lists.
@@ -52,6 +61,8 @@ impl Aether {
             return Err(format!("«{}» no se puede ejecutar como comando", clean(&call.tool, 40)));
         }
         let Ok(_turn) = self.turn.try_lock() else { return Err(BUSY.to_owned()) };
+        // A new command is a new request, as a new message is (`say_scoped`): a cancel before it does not stop it.
+        self.stop.store(false, std::sync::atomic::Ordering::SeqCst);
         let mut call = call.clone();
         if let Some(raw) = call.args.get("target").and_then(|v| v.as_str()).map(str::to_owned) {
             match self.resolve_reference(&raw, call.tool != "terminal_agents") {
@@ -67,6 +78,12 @@ impl Aether {
             "message_agent" => self.message_agent_with(&call, true),
             "stop_agent" => self.stop_agent_with(&call, true),
             "start_agent" => self.start_agent_with(&call, true),
+            work::KEY => self.agent_key(&call),
+            work::RESTART => self.restart_agent(&call),
+            work::ALERTS => self.work_alerts(BUDGET),
+            work::WORKTREES => self.work_worktrees(&call, BUDGET),
+            work::MEMORY => self.work_memory(&call, BUDGET),
+            work::PROFILES => self.work_profiles(&call),
             // `dispatch_mission` always asks (`ask_op`); the read tools never write.
             _ => self.run_tool_recorded(&call, BUDGET, None),
         };
@@ -147,5 +164,16 @@ impl Aether {
     pub(crate) fn question_expires(&self) -> Option<u64> {
         let now = crate::collector::now_ms();
         self.pending.lock().unwrap().as_ref().map(|p| p.expires_at()).filter(|at| *at >= now)
+    }
+
+    /// The state each session's events last showed (`assistant::session_rows`: working, running-tool,
+    /// waiting-permission, idle, error, ended), `None` for a session with no events (`/watch`). Reads the in-memory
+    /// event store only: no host, no file.
+    pub(crate) fn session_states(&self, sessions: &[String]) -> Vec<Option<&'static str>> {
+        if sessions.is_empty() {
+            return Vec::new();
+        }
+        let rows = crate::assistant::session_rows(&self.assistant.events());
+        sessions.iter().map(|id| rows.iter().find(|r| r.id == *id).map(|r| r.state)).collect()
     }
 }
