@@ -4126,6 +4126,24 @@ fn ctrl_b_c_gives_the_chat_the_keys_and_ctrl_b_gives_them_back_to_the_terminal_k
     assert!(host.writes().is_empty(), "{:?}", host.writes());
 }
 
+/// terminal-manager S9 (T3f A2): Ctrl+] detaches from the chat too, as the status bar offers it there; nothing typed
+/// in the chat reached the child.
+#[test]
+fn ctrl_close_bracket_in_the_chat_detaches_the_attached_terminal_too() {
+    let keys = [vec![ctrl('b'), press(KeyCode::Char('c'))], chars("hola"), vec![ctrl(']')]].concat();
+    let (frame, host) = attached_run(keys);
+    assert!(!frame.contains("foco:"), "the view is gone: back on the radar\n{frame}");
+    assert!(frame.contains("Terminal separada"), "the chat says so\n{frame}");
+    assert_eq!(host.count("detach"), 1, "{:?}", host.ops());
+    assert!(host.writes().is_empty() && host.only_views(), "{:?} {:?}", host.writes(), host.ops());
+    // AltGr (reported as Ctrl+Alt) types `]` on many layouts: in the chat that is a character, never the way out.
+    let altgr = Event::Key(key(KeyCode::Char(']'), KeyModifiers::CONTROL | KeyModifiers::ALT, KeyEventKind::Press));
+    let keys = [vec![ctrl('b'), press(KeyCode::Char('c'))], chars("lista[0"), vec![altgr]].concat();
+    let (frame, host) = attached_run(keys);
+    assert!(frame.contains("foco: chat") && frame.contains("lista[0]"), "still attached, `]` typed in the draft\n{frame}");
+    assert!(host.writes().is_empty(), "{:?}", host.writes());
+}
+
 /// `o` and `O` without a hosted terminal selected say so in the chat and open nothing.
 #[test]
 fn open_and_raw_open_without_a_hosted_terminal_say_so() {

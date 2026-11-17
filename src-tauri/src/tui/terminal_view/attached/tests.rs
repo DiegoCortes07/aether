@@ -345,6 +345,113 @@ fn slash_in_the_history_mode_finds_the_nearest_older_line_and_n_the_next_one() {
     assert!(host.writes().is_empty(), "{:?}", host.writes());
 }
 
+/// Waits up to `seconds` for `done` to hold.
+fn within(seconds: u64, mut done: impl FnMut() -> bool) -> bool {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(seconds);
+    while std::time::Instant::now() < deadline {
+        if done() {
+            return true;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    done()
+}
+
+#[test]
+fn a_notice_is_said_for_a_few_seconds_and_then_the_way_out_comes_back() {
+    // T3f A1: a notice of the attachment never hides «Ctrl+] volver» for good.
+    let sessions = vec![session("t1", "test-shell", true)];
+    let host = FakeHost::start(sessions.clone(), &[]);
+    let view = attached(&host, "t1", &sessions);
+    host.push(serde_json::json!({"ev":"output", "id":"t1", "data":"not base64 !"}));
+    assert!(host.wait(|_| text(&view.status()).contains("ilegible")), "{}", text(&view.status()));
+    assert!(!text(&view.status()).contains("Ctrl+] volver"), "the notice is said in its place for a while");
+    // Then it goes on its own: the loop is asked for one more frame, and the way out is back in it.
+    assert!(within(10, || view.take_dirty() && text(&view.status()).contains("Ctrl+B prefijo · Ctrl+] volver")), "{}", text(&view.status()));
+    assert!(!text(&view.status()).contains("ilegible"), "{}", text(&view.status()));
+    assert!(view.current().term().notice.is_none(), "the notice is gone, not only hidden");
+}
+
+#[test]
+fn with_the_chat_focused_the_status_bar_offers_the_keys_that_work_from_there() {
+    // T3f A2: from the chat, Ctrl+B gives the keys back to the terminal (no prefix there) and Ctrl+] detaches.
+    let sessions = vec![session("t1", "test-shell", true)];
+    let host = FakeHost::start(sessions.clone(), &[]);
+    let mut view = attached(&host, "t1", &sessions);
+    view.focus_chat();
+    let status = text(&view.status());
+    assert!(status.contains("foco: chat") && status.contains("Ctrl+B terminal · Ctrl+] volver"), "{status}");
+    assert!(!status.contains("prefijo"), "Ctrl+B is no prefix in the chat: {status}");
+    view.focus_terminal();
+    assert!(text(&view.status()).contains("Ctrl+B prefijo · Ctrl+] volver"), "{}", text(&view.status()));
+}
+
+#[test]
+fn ctrl_c_in_the_history_mode_goes_back_to_the_live_screen_and_reaches_the_child() {
+    // T3f A3 (S7: inside an attached terminal Ctrl+C stays a byte for the child): one press does both.
+    let sessions = vec![session("t1", "test-shell", true)];
+    let host = FakeHost::start(sessions.clone(), &[("t1", &lines(30, &[]))]);
+    let mut view = drawn_view(&host, &sessions, "l29");
+    let ctrl_c = press(KeyCode::Char('c'), KeyModifiers::CONTROL);
+    prefixed(&mut view, key_of('['), &sessions);
+    view.key(press(KeyCode::PageUp, KeyModifiers::NONE), &sessions);
+    assert_eq!(view.current().scroll, 4);
+    assert_eq!(view.key(ctrl_c, &sessions), Outcome::Redraw, "the mode is left on screen");
+    assert_eq!(view.current().scroll, 0, "back on the live screen");
+    assert!(!text(&view.status()).contains("modo historial"), "{}", text(&view.status()));
+    assert!(host.wait(|h| h.writes() == vec![vec![3]]), "the child got its Ctrl+C: {:?}", host.writes());
+    // While a search is typed too.
+    prefixed(&mut view, key_of('['), &sessions);
+    view.key(key_of('/'), &sessions);
+    view.key(key_of('l'), &sessions);
+    assert_eq!(view.key(ctrl_c, &sessions), Outcome::Redraw);
+    let status = text(&view.status());
+    assert!(!status.contains("modo historial") && !status.contains("buscar:"), "{status}");
+    assert!(host.wait(|h| h.writes() == vec![vec![3], vec![3]]), "{:?}", host.writes());
+}
+
+#[test]
+fn a_screen_too_small_for_the_pane_never_resizes_the_host_says_so_and_fits_once_there_is_room() {
+    // T3f A4: `o` on a screen too small for the layout opens the view over an empty area.
+    let sessions = vec![session("t1", "test-shell", true)];
+    let host = FakeHost::start(sessions.clone(), &[("t1", b"hola")]);
+    let mut view = Attached::open(&sessions[0], Rect::default(), host.config());
+    assert!(host.wait(|h| h.count("attach") == 1), "{:?}", host.ops());
+    assert_eq!(host.count("resize"), 0, "the host terminal keeps its size: {:?}", host.ops());
+    // A pane with room for a two-row screen is still too small, and says so.
+    let (rows, _) = drawn(&mut view, &sessions, 40, 6);
+    assert!(rows.iter().any(|r| r.contains("pantalla demasiado pequeña")), "{}", rows.join("\n"));
+    // With room the terminal gets the pane's size, once.
+    let (rows, _) = drawn(&mut view, &sessions, 40, 8);
+    assert!(!rows.iter().any(|r| r.contains("pantalla demasiado pequeña")), "{}", rows.join("\n"));
+    view.key(key_of('k'), &sessions);
+    // The worker takes its commands in order: once `k` is written, every resize before it was sent.
+    assert!(host.wait(|h| h.writes() == vec![b"k".to_vec()]), "{:?}", host.writes());
+    assert_eq!(host.count("resize"), 1, "only the size with room reached the host: {:?}", host.ops());
+    assert_eq!(view.current().size, (38, 4));
+}
+
+#[test]
+fn a_write_the_host_refuses_is_said_while_the_terminal_stays_live_and_watched() {
+    // T3f A7: a refused write is its own notice, never «desconectada»; the attachment goes on.
+    let sessions = vec![session("t1", "test-shell", true)];
+    let host = FakeHost::start(sessions.clone(), &[]);
+    let mut view = attached(&host, "t1", &sessions);
+    host.refuse_writes(true);
+    assert_eq!(view.key(key_of('x'), &sessions), Outcome::None);
+    assert!(host.wait(|_| text(&view.status()).contains("No se pudo escribir")), "{}", text(&view.status()));
+    let status = text(&view.status());
+    assert!(status.contains("vivo") && !status.contains("desconectada"), "{status}");
+    assert!(view.current().term().problem.is_none(), "{:?}", view.current().term().problem);
+    // The next key reaches the child, and an exit is still seen.
+    host.refuse_writes(false);
+    view.key(key_of('y'), &sessions);
+    assert!(host.wait(|h| h.writes() == vec![b"y".to_vec()]), "{:?}", host.writes());
+    host.push(serde_json::json!({"ev":"exit", "id":"t1", "code":0}));
+    assert!(host.wait(|_| text(&view.status()).contains("finalizado (código 0)")), "{}", text(&view.status()));
+    assert!(host.only_views(), "{:?}", host.ops());
+}
+
 #[test]
 fn z_zooms_the_pane_and_again_brings_the_chat_back() {
     let sessions = vec![session("t1", "test-shell", true)];

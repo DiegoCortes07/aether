@@ -58,6 +58,14 @@ fn the_copy_keys_are_in_the_table() {
 }
 
 #[test]
+fn ctrl_close_bracket_works_from_the_chat_and_ctrl_c_leaves_the_history_mode() {
+    // terminal-manager S9, T3f A2 and A3.
+    let about = |keys, context| SHORTCUTS.iter().find(|s| s.keys == keys && s.context == context).map(|s| s.about);
+    assert!(about("Ctrl+]", TERMINAL).is_some_and(|about| about.contains("también desde el chat")), "{:?}", about("Ctrl+]", TERMINAL));
+    assert!(about("Ctrl+C", HISTORIAL).is_some_and(|about| about.contains("pantalla en vivo") && about.contains("programa")), "{:?}", about("Ctrl+C", HISTORIAL));
+}
+
+#[test]
 fn no_row_is_repeated_and_every_row_says_something() {
     for (i, a) in SHORTCUTS.iter().enumerate() {
         assert!(!a.keys.is_empty() && !a.about.is_empty(), "{a:?}");

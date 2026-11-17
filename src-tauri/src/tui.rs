@@ -1344,6 +1344,12 @@ where
                 state.focus = Focus::Navigation;
                 Action::Redraw
             }
+            // Ctrl+] in the chat detaches too, as the pane's status bar offers it there (S9): no typing uses it. AltGr
+            // (reported as Ctrl+Alt) types `]` on many layouts, so with Alt it stays a character. A modal or the secret
+            // entry keeps its keys, as for Ctrl+B.
+            Some(Event::Key(key)) if attached.is_some() && terminal_view::is_detach(key) && !key.modifiers.contains(event::KeyModifiers::ALT) && state.modal.is_none() && state.secret.is_none() => {
+                attached_outcome(terminal_view::Outcome::Detach(terminal_view::DETACHED.into()), &mut attached, &mut leaving, &mut state, panel.as_mut())
+            }
             Some(Event::Key(key)) => {
                 // Any key ends a selection on screen (tui-five-adjustments S5); it then needs a frame without it.
                 let unselected = key.kind != KeyEventKind::Release && selection.take().is_some_and(|s| !s.is_empty());
@@ -1817,8 +1823,9 @@ const NO_TERMINAL: &str = "Selecciona una terminal alojada en Radar para abrirla
 fn render_attached(frame: &mut Frame, state: &State, hud: Option<&HudModel>, board: &Board, picker: &Picker, panel: Option<&Panel>, view: &mut terminal_view::Attached) {
     let area = frame.area();
     frame.render_widget(Block::new().style(Style::new().fg(theme::TEXT).bg(theme::CANVAS)), area);
+    // No room for the layout: the view is not drawn, so its terminal is not resized either (it fits once there is room).
     let Some(l) = layout::attached(area, input_rows(state), view.zoom) else {
-        frame.render_widget(Paragraph::new("terminal demasiado pequeño").style(Style::new().fg(theme::AMBER)).wrap(Wrap { trim: true }), area);
+        frame.render_widget(Paragraph::new(terminal_view::TOO_SMALL).style(Style::new().fg(theme::AMBER)).wrap(Wrap { trim: true }), area);
         return;
     };
     let empty = Content::default();

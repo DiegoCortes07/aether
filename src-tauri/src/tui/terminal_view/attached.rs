@@ -3,11 +3,15 @@
 //! frame; the pane's output wakes the loop (`take_dirty`) so it is drawn as it comes.
 //!
 //! Keys: with the terminal focused every key goes to the child with the passthrough's byte mapping (`input`), Ctrl+C
-//! included. Ctrl+] detaches. Ctrl+B is a tmux-style prefix (`command`): `c`/Tab give the chat the keys, `n`/`p` move the
-//! pane to the next or previous hosted terminal (tabs), `%` splits with a second one, `o`/arrows move the focus between
-//! panes, `x` closes the focused one, `[` opens the history mode (`history_key`: move, search, `q`/Esc leave), `z`
-//! zooms, `d` detaches, `y` copies the text the focused pane shows (its live screen, or the rows of its history in view;
-//! terminal-manager S5), `?` explains, Ctrl+B Ctrl+B is a literal Ctrl+B; anything else is dropped with a hint.
+//! included. Ctrl+] detaches (from the chat too: the loop asks `is_detach`). Ctrl+B is a tmux-style prefix (`command`):
+//! `c`/Tab give the chat the keys, `n`/`p` move the pane to the next or previous hosted terminal (tabs), `%` splits with
+//! a second one, `o`/arrows move the focus between panes, `x` closes the focused one, `[` opens the history mode
+//! (`history_key`: move, search, `q`/Esc leave; Ctrl+C leaves it and is still the child's), `z` zooms, `d` detaches, `y`
+//! copies the text the focused pane shows (its live screen, or the rows of its history in view; terminal-manager S5),
+//! `?` explains, Ctrl+B Ctrl+B is a literal Ctrl+B; anything else is dropped with a hint.
+//!
+//! A pane smaller than `MIN_SCREEN` resizes nothing: the host terminal keeps its size and the pane says
+//! «pantalla demasiado pequeña» (`TOO_SMALL`) until a frame has room for it.
 //!
 //! Mouse (`mouse`): a child that asked for the mouse gets it at its own cells; otherwise the wheel moves the pane's own
 //! history (5000 rows, «historial −N» in the status bar; a key or scrolling back down returns to the live screen,
@@ -24,7 +28,7 @@ use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, Mou
 use ratatui::layout::{Margin, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::Paragraph;
+use ratatui::widgets::{Paragraph, Wrap};
 use ratatui::Frame;
 use std::thread::JoinHandle;
 
@@ -107,6 +111,15 @@ const PREFIX_UNKNOWN: &str = "Ctrl+B: tecla sin función (Ctrl+B ? muestra las t
 const NO_OTHER: &str = "No hay otra terminal alojada.";
 const NO_SPLIT: &str = "Sin vista dividida: Ctrl+B % divide.";
 const TWO_PANES: &str = "Ya hay dos paneles: Ctrl+B x cierra el enfocado.";
+/// The way out the status bar offers while the terminal has the keys, and while the chat has them (Ctrl+B there gives
+/// them back to the terminal; it is no prefix).
+const WAY_OUT: &str = "Ctrl+B prefijo · Ctrl+] volver";
+const WAY_OUT_OF_CHAT: &str = "Ctrl+B terminal · Ctrl+] volver";
+/// The smallest screen (columns, rows) a pane gives its terminal. A smaller pane resizes nothing, since a host terminal
+/// shrunk to a few cells garbles what the child draws; it says `TOO_SMALL` instead.
+const MIN_SCREEN: (u16, u16) = (20, 4);
+/// What a pane without room for `MIN_SCREEN` shows, and the attached screen when the layout itself has no room.
+pub(crate) const TOO_SMALL: &str = "pantalla demasiado pequeña: agranda la ventana para ver la terminal";
 
 /// Ctrl+B, the prefix (tmux's): as a letter of either case or as the control character itself, never with Alt.
 pub(crate) fn is_prefix(key: KeyEvent) -> bool {
@@ -145,10 +158,26 @@ fn inside(frame: Rect) -> Rect {
     frame.inner(Margin::new(1, 1))
 }
 
-/// The size a pane of `area` gives its terminal (columns, rows).
-pub(crate) fn screen_size(area: Rect, count: usize) -> (u16, u16) {
-    let inner = inside(frames(area, count)[0]);
+/// The size the pane at `index` of `count` panes in `area` gives its terminal (columns, rows).
+fn screen_at(area: Rect, count: usize, index: usize) -> (u16, u16) {
+    let inner = inside(frames(area, count)[index]);
     (inner.width, inner.height)
+}
+
+/// A screen of `size` is big enough to give the host terminal (`MIN_SCREEN`).
+fn roomy((cols, rows): (u16, u16)) -> bool {
+    cols >= MIN_SCREEN.0 && rows >= MIN_SCREEN.1
+}
+
+/// A pane attaching `session` with a screen of `size`; without room for it the host terminal keeps its size until a
+/// frame with room fits it (`render`).
+fn attach(session: &SessionInfo, size: (u16, u16), config: ClientConfig) -> Pane {
+    if roomy(size) { Pane::open(session, size, config) } else { Pane::unfitted(session, config) }
+}
+
+/// `TOO_SMALL`, wrapped into whatever room there is.
+fn too_small() -> Paragraph<'static> {
+    Paragraph::new(TOO_SMALL).style(Style::new().fg(theme::AMBER)).wrap(Wrap { trim: true })
 }
 
 /// `t-` and the first characters of a host id, as the status bar names a terminal.
@@ -157,9 +186,10 @@ fn short(id: &str) -> String {
 }
 
 impl Attached {
-    /// Attaches `session` into a pane of `area` (the pane area of the attached layout).
+    /// Attaches `session` into a pane of `area` (the pane area of the attached layout, empty when the screen has no room
+    /// for that layout).
     pub(crate) fn open(session: &SessionInfo, area: Rect, config: ClientConfig) -> Self {
-        let pane = Pane::open(session, screen_size(area, 1), config.clone());
+        let pane = attach(session, screen_at(area, 1, 0), config.clone());
         Self {
             panes: vec![pane], focused: 0, focus: Focus::Terminal, zoom: false, hint: None, prefix: false,
             history_mode: false, search: None, query: None, config, leaving: Vec::new(), area,
@@ -256,12 +286,19 @@ impl Attached {
             self.prefix = true;
             return Outcome::Redraw;
         }
-        if self.history_mode {
+        // Ctrl+C stays the child's in the history mode too (S7): the one press leaves the mode, search included, for the
+        // live screen and is sent.
+        let left = self.history_mode && bytes == [3];
+        if self.history_mode && !left {
             return self.history_key(key);
+        }
+        if left {
+            self.history_mode = false;
+            self.search = None;
         }
         let snapped = std::mem::take(&mut self.panes[self.focused].scroll) > 0;
         let sent = if bytes.is_empty() { Outcome::None } else { self.deliver(bytes) };
-        if sent == Outcome::None && (had_hint || snapped) { Outcome::Redraw } else { sent }
+        if sent == Outcome::None && (had_hint || snapped || left) { Outcome::Redraw } else { sent }
     }
 
     /// A paste while the terminal has the focus: its text goes to the child, bracketed when the child asked for it.
@@ -436,7 +473,8 @@ impl Attached {
     /// `Ctrl+B n` / `p`: the focused pane detaches its terminal and attaches the next (or previous) hosted one.
     fn cycle(&mut self, step: isize, hosted: &[SessionInfo]) -> Outcome {
         let Some(next) = self.neighbour(step, hosted) else { return self.say(NO_OTHER) };
-        let pane = Pane::open(&next, self.current().size, self.config.clone());
+        // The size of the focused pane's frame in the last frame: none on a screen without room for it.
+        let pane = attach(&next, screen_at(self.area, self.panes.len(), self.focused), self.config.clone());
         let old = std::mem::replace(&mut self.panes[self.focused], pane);
         self.leaving.extend(old.detach());
         Outcome::Redraw
@@ -448,26 +486,32 @@ impl Attached {
             return self.say(TWO_PANES);
         }
         let Some(next) = self.neighbour(1, hosted) else { return self.say(NO_OTHER) };
-        // Half the width now; the next frame gives both panes their exact size.
-        let (cols, rows) = self.current().size;
-        self.panes.push(Pane::open(&next, (cols / 2, rows), self.config.clone()));
+        // The right half of the last frame; the next frame fits the left pane to its half.
+        self.panes.push(attach(&next, screen_at(self.area, 2, 1), self.config.clone()));
         self.focused = 1;
         Outcome::Redraw
     }
 
     /// Draws the view into the pane `area`: the tab strip, the panes, the status bar. Each pane's terminal gets the size
-    /// of its frame first, so the child redraws for what is shown. While the terminal has the focus the cursor is the
-    /// child's.
+    /// of its frame first, so the child redraws for what is shown; a frame without room for `MIN_SCREEN` resizes nothing
+    /// and says `TOO_SMALL`. While the terminal has the focus the cursor is the child's.
     pub(crate) fn render(&mut self, frame: &mut Frame, area: Rect, hosted: &[SessionInfo]) {
         self.area = area;
         if area.height <= CHROME_ROWS + 2 || area.width < 4 {
+            frame.render_widget(too_small(), area);
             return;
         }
         frame.render_widget(Paragraph::new(self.tabs(hosted)).style(Style::new().bg(theme::SURFACE)), Rect::new(area.x, area.y, area.width, 1));
         let count = self.panes.len();
         for (i, outer) in frames(area, count).into_iter().enumerate() {
             let inner = inside(outer);
+            let halo = if i == self.focused && self.focus == Focus::Terminal { theme::Halo::Cyan } else { theme::Halo::Idle };
             let pane = &mut self.panes[i];
+            frame.render_widget(theme::panel(&pane.program, halo), outer);
+            if !roomy((inner.width, inner.height)) {
+                frame.render_widget(too_small(), inner);
+                continue;
+            }
             pane.fit(inner.width, inner.height);
             // Rows that went into the history since the last frame while the user reads back keep what they read in view.
             let history = pane.history();
@@ -475,8 +519,6 @@ impl Attached {
                 pane.scroll += history.saturating_sub(pane.seen);
             }
             pane.seen = history;
-            let halo = if i == self.focused && self.focus == Focus::Terminal { theme::Halo::Cyan } else { theme::Halo::Idle };
-            frame.render_widget(theme::panel(&pane.program, halo), outer);
             let (shown, cursor) = pane::paint(&mut pane.term(), pane.scroll, frame.buffer_mut(), inner);
             pane.scroll = shown;
             if let (Some(position), true) = (cursor, i == self.focused && self.focus == Focus::Terminal) {
@@ -544,10 +586,11 @@ impl Attached {
         } else if let Some(search) = &self.search {
             spans.push(Span::styled(format!("buscar: {search}▏ (Enter busca, Esc cancela)"), Style::new().fg(theme::CYAN)));
         } else {
-            match self.hint.as_ref().or(term.problem.as_ref()).or(term.notice.as_ref()) {
-                Some(hint) => spans.push(Span::styled(hint.clone(), Style::new().fg(theme::AMBER))),
+            match self.hint.as_deref().or(term.problem.as_deref()).or(term.notice()) {
+                Some(hint) => spans.push(Span::styled(hint.to_owned(), Style::new().fg(theme::AMBER))),
                 None if self.history_mode => spans.push(Span::styled(HISTORY_HELP, muted)),
-                None => spans.push(Span::styled("Ctrl+B prefijo · Ctrl+] volver", muted)),
+                None if self.focus == Focus::Chat => spans.push(Span::styled(WAY_OUT_OF_CHAT, muted)),
+                None => spans.push(Span::styled(WAY_OUT, muted)),
             }
         }
         Line::from(spans)

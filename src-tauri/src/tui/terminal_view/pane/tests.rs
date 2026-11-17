@@ -7,13 +7,15 @@ use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
 
 /// A synthetic terminal host for the attached view's tests: it answers `hello`, `list`, `resize`, `attach` (with the
-/// session's snapshot), `write` (echoing what was written, control bytes shown as `^X`) and `detach`, records every
-/// operation, and lets a test push events to every connection. Any other operation (kill, forget, spawn...) is recorded
-/// too, so a test can prove the view never sends one.
+/// session's snapshot), `write` (echoing what was written, control bytes shown as `^X`, or refusing it while
+/// `refuse_writes` is on) and `detach`, records every operation, and lets a test push events to every connection. Any
+/// other operation (kill, forget, spawn...) is recorded too, so a test can prove the view never sends one.
 pub(in crate::tui) struct FakeHost {
     dir: PathBuf,
     ops: Arc<Mutex<Vec<String>>>,
     writes: Arc<Mutex<Vec<Vec<u8>>>>,
+    /// Writes are answered with the host's `io` error and not recorded.
+    refuse: Arc<AtomicBool>,
     /// The writing half of every connection, behind one lock each: a pushed event never interleaves with a reply.
     streams: Arc<Mutex<Vec<Arc<Mutex<TcpStream>>>>>,
     stop: Arc<AtomicBool>,
@@ -45,9 +47,10 @@ impl FakeHost {
         let ops: Arc<Mutex<Vec<String>>> = Arc::default();
         let writes: Arc<Mutex<Vec<Vec<u8>>>> = Arc::default();
         let streams: Arc<Mutex<Vec<Arc<Mutex<TcpStream>>>>> = Arc::default();
+        let refuse = Arc::new(AtomicBool::new(false));
         let stop = Arc::new(AtomicBool::new(false));
         let accept = {
-            let (ops, writes, streams, stop) = (Arc::clone(&ops), Arc::clone(&writes), Arc::clone(&streams), stop.clone());
+            let (ops, writes, streams, refuse, stop) = (Arc::clone(&ops), Arc::clone(&writes), Arc::clone(&streams), refuse.clone(), stop.clone());
             std::thread::spawn(move || {
                 while !stop.load(Ordering::SeqCst) {
                     let Ok((stream, _)) = listener.accept() else {
@@ -57,12 +60,17 @@ impl FakeHost {
                     stream.set_nonblocking(false).unwrap();
                     let out = Arc::new(Mutex::new(stream.try_clone().unwrap()));
                     streams.lock().unwrap().push(out.clone());
-                    let (ops, writes, sessions, snapshots) = (Arc::clone(&ops), Arc::clone(&writes), sessions.clone(), snapshots.clone());
-                    std::thread::spawn(move || serve(stream, &out, &sessions, &snapshots, &ops, &writes));
+                    let (ops, writes, refuse, sessions, snapshots) = (Arc::clone(&ops), Arc::clone(&writes), refuse.clone(), sessions.clone(), snapshots.clone());
+                    std::thread::spawn(move || serve(stream, &out, &sessions, &snapshots, &ops, &writes, &refuse));
                 }
             })
         };
-        Self { dir, ops, writes, streams, stop, accept: Some(accept) }
+        Self { dir, ops, writes, refuse, streams, stop, accept: Some(accept) }
+    }
+
+    /// From now on every write is refused (`true`), as a host that cannot write to the child does, or accepted again.
+    pub(in crate::tui) fn refuse_writes(&self, refuse: bool) {
+        self.refuse.store(refuse, Ordering::SeqCst);
     }
 
     pub(in crate::tui) fn config(&self) -> ClientConfig {
@@ -120,7 +128,7 @@ impl Drop for FakeHost {
     }
 }
 
-fn serve(stream: TcpStream, out: &Mutex<TcpStream>, sessions: &[SessionInfo], snapshots: &HashMap<String, Vec<u8>>, ops: &Mutex<Vec<String>>, writes: &Mutex<Vec<Vec<u8>>>) {
+fn serve(stream: TcpStream, out: &Mutex<TcpStream>, sessions: &[SessionInfo], snapshots: &HashMap<String, Vec<u8>>, ops: &Mutex<Vec<String>>, writes: &Mutex<Vec<Vec<u8>>>, refuse: &AtomicBool) {
     let reader = BufReader::new(stream);
     let send = |line: Value| writeln!(out.lock().unwrap(), "{line}").is_ok();
     for line in reader.lines() {
@@ -128,6 +136,13 @@ fn serve(stream: TcpStream, out: &Mutex<TcpStream>, sessions: &[SessionInfo], sn
         let request: Value = serde_json::from_str(&line).unwrap();
         let op = request["op"].as_str().unwrap_or_default().to_owned();
         ops.lock().unwrap().push(op.clone());
+        if op == "write" && refuse.load(Ordering::SeqCst) {
+            let error = json!({"code":"io", "message":"La terminal no aceptó la solicitud"});
+            if !send(json!({"rid":request["rid"], "ok":false, "error":error})) {
+                break;
+            }
+            continue;
+        }
         let id = request["id"].as_str().unwrap_or_default().to_owned();
         let result = match op.as_str() {
             "hello" => json!({"pid":42}),

@@ -34,6 +34,14 @@ pub(crate) const QUEUE_FULL: &str = "Entrada no enviada: la cola hacia la termin
 pub(crate) const TOO_BIG: &str = "Entrada demasiado grande (más de 64 KiB); no se envió.";
 pub(crate) const GONE: &str = "Terminal desconectada; Ctrl+] para volver.";
 const INVALID: &str = "El host envió salida ilegible; vuelve a abrir la terminal.";
+/// What a write the host refused says, before the host's own reason.
+const WRITE_FAILED: &str = "No se pudo escribir en la terminal: ";
+/// How long a notice stays in the status bar: then the way out is back in its place.
+const NOTICE_FOR: Duration = Duration::from_secs(3);
+/// How often the worker asks the host whether the terminal is still alive.
+const ALIVE_EVERY: Duration = Duration::from_secs(1);
+/// The screen of a pane attached on a screen too small for it, until a frame gives it its size (`Pane::unfitted`).
+const UNFITTED: (u16, u16) = (80, 24);
 
 /// Answers the child expects from a terminal, and the title it sets, collected while its output is parsed.
 #[derive(Default)]
@@ -65,9 +73,26 @@ pub(crate) struct Term {
     pub(crate) exit: Option<Option<i64>>,
     /// Why the attachment stopped (the worker's error): the terminal reads «desconectada» from then on.
     pub(crate) problem: Option<String>,
-    /// Something the attachment could not do while it goes on (an unreadable frame, an unanswered cursor query): said
-    /// in the status bar, the terminal still live.
-    pub(crate) notice: Option<String>,
+    /// Something the attachment could not do while it goes on (an unreadable frame, an unanswered cursor query, a write
+    /// the host refused): said in the status bar for `NOTICE_FOR`, the terminal still live.
+    pub(crate) notice: Option<Notice>,
+}
+
+/// A notice of the attachment and until when the status bar says it.
+pub(crate) struct Notice {
+    pub(crate) text: String,
+    until: Instant,
+}
+
+impl Notice {
+    fn new(text: impl Into<String>) -> Self {
+        Self { text: text.into(), until: Instant::now() + NOTICE_FOR }
+    }
+
+    /// It has been said long enough.
+    fn passed(&self) -> bool {
+        Instant::now() >= self.until
+    }
 }
 
 fn side(cells: u16) -> NonZeroU16 {
@@ -150,6 +175,11 @@ impl Term {
         let bytes = super::input(Event::Paste(text.to_owned())).unwrap_or_default();
         if self.parser.screen().bracketed_paste() { [b"\x1b[200~".as_slice(), &bytes, b"\x1b[201~"].concat() } else { bytes }
     }
+
+    /// The notice the status bar says now: none once it has been said for `NOTICE_FOR`.
+    pub(crate) fn notice(&self) -> Option<&str> {
+        self.notice.as_ref().filter(|notice| !notice.passed()).map(|notice| notice.text.as_str())
+    }
 }
 
 pub(crate) fn lock(term: &Mutex<Term>) -> MutexGuard<'_, Term> {
@@ -170,10 +200,10 @@ fn sink(id: String, term: Arc<Mutex<Term>>, dirty: Arc<AtomicBool>, commands: Sy
                     term.feed(&bytes, snapshot);
                     let answers = term.answers();
                     if !answers.is_empty() && commands.try_send(Command::Input(answers)).is_err() {
-                        term.notice = Some("No se pudo responder la posición del cursor: cola llena.".into());
+                        term.notice = Some(Notice::new("No se pudo responder la posición del cursor: cola llena."));
                     }
                 }
-                None => term.notice = Some(INVALID.into()),
+                None => term.notice = Some(Notice::new(INVALID)),
             },
             TermEvent::Exit { code, .. } => term.exit = Some(code),
             _ => return,
@@ -188,22 +218,31 @@ fn ended(term: &Mutex<Term>, dirty: &AtomicBool, code: Option<i64>) {
 }
 
 /// Every host request of one pane. Ends on `stop` (the view detached) and then only detaches and closes its own
-/// connection: never kill, forget, shutdown, spawn, or the chat's guarded message path.
-fn worker(client: TerminalClient, id: String, size: (u16, u16), commands: Receiver<Command>, term: Arc<Mutex<Term>>, dirty: Arc<AtomicBool>, stop: Arc<AtomicBool>) {
+/// connection: never kill, forget, shutdown, spawn, or the chat's guarded message path. `size` is what the host terminal
+/// is given first; `None` (a screen too small for the pane) leaves it the size it has.
+fn worker(client: TerminalClient, id: String, size: Option<(u16, u16)>, commands: Receiver<Command>, term: Arc<Mutex<Term>>, dirty: Arc<AtomicBool>, stop: Arc<AtomicBool>) {
     let result = (|| {
         let session = client.list()?.into_iter().find(|s| s.id == id).ok_or_else(TermError::not_found)?;
         let mut alive = session.alive;
-        if alive {
-            client.resize(&id, size.0, size.1)?;
-        } else {
+        if !alive {
             ended(&term, &dirty, session.exit_code);
+        } else if let Some((cols, rows)) = size {
+            client.resize(&id, cols, rows)?;
         }
         // An ended terminal still attaches: its snapshot is what it left on screen.
         client.attach(&id)?;
-        let mut check = Instant::now();
+        let mut check = Instant::now() + ALIVE_EVERY;
         while !stop.load(Ordering::SeqCst) {
             match commands.recv_timeout(Duration::from_millis(50)) {
-                Ok(Command::Input(bytes)) if alive => client.write_bytes(&id, &bytes)?,
+                // A write the host refuses is said, and the attachment goes on: the alive check right after it tells
+                // an ended terminal or a lost host (that one ends the worker) from a refusal the terminal lives through.
+                Ok(Command::Input(bytes)) if alive => {
+                    if let Err(error) = client.write_bytes(&id, &bytes) {
+                        lock(&term).notice = Some(Notice::new(format!("{WRITE_FAILED}{}", error.message)));
+                        dirty.store(true, Ordering::SeqCst);
+                        check = Instant::now();
+                    }
+                }
                 // A resize the host refuses changes nothing on screen; the alive check reports a gone terminal.
                 Ok(Command::Resize(cols, rows)) if alive => { let _ = client.resize(&id, cols, rows); }
                 // The view refuses input for an ended terminal before it is queued (`Attached::deliver`).
@@ -211,14 +250,14 @@ fn worker(client: TerminalClient, id: String, size: (u16, u16), commands: Receiv
                 Err(mpsc::RecvTimeoutError::Disconnected) => break,
                 Err(mpsc::RecvTimeoutError::Timeout) => {},
             }
-            if alive && check.elapsed() >= Duration::from_secs(1) {
+            if alive && Instant::now() >= check {
                 let list = client.list()?;
                 let current = list.iter().find(|s| s.id == id).ok_or_else(TermError::not_found)?;
                 if !current.alive {
                     alive = false;
                     ended(&term, &dirty, current.exit_code);
                 }
-                check = Instant::now();
+                check = Instant::now() + ALIVE_EVERY;
             }
         }
         Ok::<_, TermError>(())
@@ -245,8 +284,9 @@ pub(crate) struct Pane {
     worker: Option<JoinHandle<()>>,
     /// Columns and rows of the screen: `fit` changes them only when the pane changes size.
     pub(crate) size: (u16, u16),
-    /// The size last queued for the host; it differs from `size` while a resize waits for room in the queue.
-    hosted: (u16, u16),
+    /// The size last queued for the host; it differs from `size` while a resize waits for room in the queue, and is
+    /// `None` until the first one for a pane attached without a size (`unfitted`).
+    hosted: Option<(u16, u16)>,
     /// Rows back in the history (0 is the live screen), clamped to what the history holds when painted.
     pub(crate) scroll: usize,
     /// Rows the history held at the last frame: output that grows it while the user reads back keeps the same rows in
@@ -257,7 +297,17 @@ pub(crate) struct Pane {
 impl Pane {
     /// Attaches terminal `session` with a screen of `size` (columns, rows). The worker lists, resizes and attaches.
     pub(crate) fn open(session: &SessionInfo, size: (u16, u16), config: ClientConfig) -> Self {
-        let size = (side(size.0).get(), side(size.1).get());
+        Self::start(session, Some((side(size.0).get(), side(size.1).get())), config)
+    }
+
+    /// Attaches terminal `session` without resizing it: on a screen too small for a pane the host terminal keeps the
+    /// size it has, and the first `fit` gives it the pane's. Its screen is `UNFITTED` meanwhile.
+    pub(crate) fn unfitted(session: &SessionInfo, config: ClientConfig) -> Self {
+        Self::start(session, None, config)
+    }
+
+    fn start(session: &SessionInfo, hosted: Option<(u16, u16)>, config: ClientConfig) -> Self {
+        let size = hosted.unwrap_or(UNFITTED);
         let term = Arc::new(Mutex::new(Term::new(size.0, size.1)));
         let dirty = Arc::new(AtomicBool::new(true));
         let stop = Arc::new(AtomicBool::new(false));
@@ -265,11 +315,11 @@ impl Pane {
         let events = sink(session.id.clone(), term.clone(), dirty.clone(), commands.clone());
         let worker = {
             let (id, term, dirty, stop) = (session.id.clone(), term.clone(), dirty.clone(), stop.clone());
-            std::thread::spawn(move || worker(TerminalClient::existing(config, events), id, size, receiver, term, dirty, stop))
+            std::thread::spawn(move || worker(TerminalClient::existing(config, events), id, hosted, receiver, term, dirty, stop))
         };
         Self {
             id: session.id.clone(), program: session.program.clone(), title: session.title.clone(),
-            term, dirty, stop, commands: Some(commands), worker: Some(worker), size, hosted: size, scroll: 0, seen: 0,
+            term, dirty, stop, commands: Some(commands), worker: Some(worker), size, hosted, scroll: 0, seen: 0,
         }
     }
 
@@ -282,9 +332,16 @@ impl Pane {
         self.term().history()
     }
 
-    /// New output, an exit or a problem arrived since the last call.
+    /// New output, an exit or a problem arrived since the last call, or a notice has been said long enough: it goes,
+    /// and the frame without it brings the way out back to the status bar.
     pub(crate) fn take_dirty(&self) -> bool {
-        self.dirty.swap(false, Ordering::SeqCst)
+        let dirty = self.dirty.swap(false, Ordering::SeqCst);
+        let mut term = self.term();
+        let passed = term.notice.as_ref().is_some_and(Notice::passed);
+        if passed {
+            term.notice = None;
+        }
+        dirty || passed
     }
 
     /// Queues `bytes` for the child; what cannot be queued is said, never dropped silently.
@@ -307,8 +364,8 @@ impl Pane {
             self.term().parser.set_size(side(size.1), side(size.0));
             self.size = size;
         }
-        if self.hosted != self.size && self.commands.as_ref().is_some_and(|commands| commands.try_send(Command::Resize(size.0, size.1)).is_ok()) {
-            self.hosted = self.size;
+        if self.hosted != Some(self.size) && self.commands.as_ref().is_some_and(|commands| commands.try_send(Command::Resize(size.0, size.1)).is_ok()) {
+            self.hosted = Some(self.size);
         }
     }
 

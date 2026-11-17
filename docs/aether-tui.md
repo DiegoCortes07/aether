@@ -61,7 +61,8 @@ While the terminal has the focus every key goes to the child with the same byte
 mapping as the full-screen view: typing, arrows with their modifiers, paste
 (bracketed when the child asks for it) and **Ctrl+C**, which is the child's byte,
 never Aether's quit. **Ctrl+]** detaches and returns to Radar without stopping the
-process.
+process; it does so from the chat's input too (no typing uses it; AltGr+] still
+types `]` there), with a modal or the secret entry keeping their keys.
 
 **Ctrl+B** is a tmux-style prefix; the key after it is a command of the view:
 
@@ -71,7 +72,7 @@ process.
 | `n` / `p` | next / previous hosted terminal in this pane (tabs: the current one detaches, the other attaches); the tab strip above the pane lists them |
 | `%` | split: the next hosted terminal side by side; `o` or an arrow moves the focus between the two panes |
 | `x` | close the focused pane (it detaches); with one pane, the same as `d` |
-| `[` | history mode over the pane's own scrollback: PageUp/PageDown, ↑/↓, Home/End move; `/` searches back (Enter searches, Esc cancels) and `n` finds the next older match; `q` or Esc return to the live screen; nothing reaches the child meanwhile |
+| `[` | history mode over the pane's own scrollback: PageUp/PageDown, ↑/↓, Home/End move; `/` searches back (Enter searches, Esc cancels) and `n` finds the next older match; `q` or Esc return to the live screen; nothing reaches the child meanwhile, except **Ctrl+C**: one press leaves the mode (a search too) for the live screen and is sent to the child |
 | `z` | zoom: the pane takes the whole body and the chat is hidden; again to bring it back |
 | `y` | copy the text the pane shows (the live screen, or the history rows in view) to the clipboard (terminal-manager S5) |
 | `d` | detach, like Ctrl+] |
@@ -95,11 +96,24 @@ keys. Clicks and the wheel over AETHER keep the chat's behaviour.
 The status bar under the pane shows the program and its title, `t-<id>`, the
 state (`vivo`, or `finalizado (código N)`), how far back in the history it is
 (`historial −N`, and `modo historial` in that mode), where the keys go, and
-«Ctrl+B prefijo · Ctrl+] volver» (or the hint of the last key).
+«Ctrl+B prefijo · Ctrl+] volver» («Ctrl+B terminal · Ctrl+] volver» while the chat
+has the keys), or the hint of the last key. A notice of the attachment (an
+unreadable output frame, a cursor-position answer that could not be queued, or a
+write the host refused: «No se pudo escribir en la terminal: …») takes that place
+for three seconds, then the way out is back. A refused write keeps the terminal
+attached and its state true: the next alive check, run right after it, tells an
+ended terminal (`finalizado`) or a lost host (`desconectada`) from a refusal the
+terminal lives through (`vivo`).
 When the child exits the pane keeps its last screen and says so until you
 detach; keys are refused with a note. Input the view cannot queue (more than
 64 KiB, or a full queue) is refused with a note in the status bar, never dropped
 silently.
+
+A pane never shrinks the hosted terminal below 20 columns × 4 rows. On a screen
+too small for that (or for the attached layout itself) the pane shows «pantalla
+demasiado pequeña: agranda la ventana para ver la terminal», sends no resize, and
+the host terminal keeps its size; the first frame with room gives it the pane's
+size. Pressing `o` on such a screen attaches without resizing.
 
 **O** (Shift+o) opens the same terminal in the raw full-screen passthrough
 instead, described below: ratatui is suspended while it is open.

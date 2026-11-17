@@ -5,12 +5,12 @@
 //! `vt100` screen model, so the chat, the HUD and the radar keep running while it is open. `O` keeps the exclusive
 //! native passthrough below (`run_raw`): ratatui is suspended and the child's bytes go straight to the terminal.
 use crate::terminal::{base64, client::{ClientConfig, TermEvent, TerminalClient}};
-use crossterm::event::{Event, KeyCode, KeyEventKind, KeyModifiers, MouseEvent, MouseEventKind, MouseButton};
+use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEvent, MouseEventKind, MouseButton};
 use std::{io::{self, Write}, sync::{Arc, atomic::{AtomicBool, Ordering}, mpsc::{self, Receiver, SyncSender}}, time::{Duration, Instant}};
 
 mod attached;
 mod pane;
-pub(super) use attached::{is_prefix, Attached, Focus, Outcome, Pointer};
+pub(super) use attached::{is_prefix, Attached, Focus, Outcome, Pointer, TOO_SMALL};
 #[cfg(test)]
 pub(super) use pane::tests::FakeHost;
 
@@ -19,9 +19,16 @@ mod tests;
 
 const CAPACITY: usize = 8;
 const LIMIT: usize = 64 * 1024;
-const DETACHED: &str = "Terminal separada; sigue alojada en el host.";
+/// What the chat says when a view detaches: the terminal goes on.
+pub(super) const DETACHED: &str = "Terminal separada; sigue alojada en el host.";
 enum Command { Input(Vec<u8>), Resize(u16, u16) }
 enum Update { Event(TermEvent), Status(String) }
+
+/// Ctrl+], the views' way out, as a letter key or as the control character itself (never a release). No typing uses
+/// it, so it detaches from AETHER's input too while a terminal is attached.
+pub(super) fn is_detach(key: KeyEvent) -> bool {
+    key.kind != KeyEventKind::Release && key.modifiers.contains(KeyModifiers::CONTROL) && matches!(key.code, KeyCode::Char(']' | '\u{1d}'))
+}
 
 /// None means detach. Normal Ctrl+C is a byte for the child, never Aether's Quit.
 fn input(event: Event) -> Option<Vec<u8>> {
@@ -31,7 +38,7 @@ fn input(event: Event) -> Option<Vec<u8>> {
         _ => return Some(Vec::new()),
     };
     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
-    if ctrl && matches!(key.code, KeyCode::Char(']') | KeyCode::Char('\u{1d}')) { return None; }
+    if is_detach(key) { return None; }
     let modifier = 1 + u8::from(key.modifiers.contains(KeyModifiers::SHIFT))
         + 2 * u8::from(key.modifiers.contains(KeyModifiers::ALT)) + 4 * u8::from(ctrl);
     let navigation = match key.code {
