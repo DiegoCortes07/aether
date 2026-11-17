@@ -3864,10 +3864,12 @@ fn attached_run_with(snapshot: &[u8], keys: Vec<Event>) -> (String, terminal_vie
             return Ok(None);
         }
         std::thread::sleep(wait.min(Duration::from_millis(5)));
-        // The first key is `o`; the others wait for the attach, and each for a few quiet moments after the one before.
+        // The first key is `o`; the others wait until the snapshot is on the pane's screen, and each for a few quiet
+        // moments after the one before. The client hands the snapshot to the pane before the attach's reply, and the
+        // worker lists again (its alive check) only after that reply: a second `list` proves the snapshot is there.
         let first = keys.front() == Some(&press(KeyCode::Char('o')));
         quiet += 1;
-        if (first || host.count("attach") == 1) && quiet > 4 {
+        if (first || host.count("list") >= 2) && quiet > 4 {
             quiet = 0;
             return Ok(keys.pop_front());
         }

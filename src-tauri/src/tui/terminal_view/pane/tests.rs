@@ -281,6 +281,9 @@ fn an_ended_terminal_attaches_for_its_snapshot_without_resizing_and_a_gone_one_s
     assert!(host.wait(|_| missing.term().problem.is_some()));
     assert!(missing.term().problem.as_deref().unwrap().starts_with("Terminal: "), "{:?}", missing.term().problem);
     assert!(host.wait(|_| missing.send(vec![b'x']) == Err(GONE)), "input after the worker ended is refused, and said");
+    let mut missing = missing;
+    missing.fit(30, 5);
+    assert_eq!(missing.size, (30, 5), "a resize that cannot be queued keeps the screen's size, never a 2×2 one");
     drop((pane, missing));
     assert!(host.wait(|h| h.count("detach") == 2), "a dropped pane still detaches: {:?}", host.ops());
     assert!(host.only_views(), "{:?}", host.ops());

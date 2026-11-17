@@ -63,8 +63,11 @@ pub(crate) struct Term {
     pub(crate) parser: vt100::Parser<Replies>,
     /// The child ended: its exit code when the host knows it.
     pub(crate) exit: Option<Option<i64>>,
-    /// Why the attachment stopped, or what it could not do; said in the status bar.
+    /// Why the attachment stopped (the worker's error): the terminal reads «desconectada» from then on.
     pub(crate) problem: Option<String>,
+    /// Something the attachment could not do while it goes on (an unreadable frame, an unanswered cursor query): said
+    /// in the status bar, the terminal still live.
+    pub(crate) notice: Option<String>,
 }
 
 fn side(cells: u16) -> NonZeroU16 {
@@ -73,7 +76,7 @@ fn side(cells: u16) -> NonZeroU16 {
 
 impl Term {
     pub(crate) fn new(cols: u16, rows: u16) -> Self {
-        Self { parser: vt100::Parser::new_with_callbacks(side(rows), side(cols), SCROLLBACK, Replies::default()), exit: None, problem: None }
+        Self { parser: vt100::Parser::new_with_callbacks(side(rows), side(cols), SCROLLBACK, Replies::default()), exit: None, problem: None, notice: None }
     }
 
     /// The host's snapshot is its retained output from the start: it replays into a fresh screen of the same size, the
@@ -153,10 +156,10 @@ fn sink(id: String, term: Arc<Mutex<Term>>, dirty: Arc<AtomicBool>, commands: Sy
                     term.feed(&bytes, snapshot);
                     let answers = term.answers();
                     if !answers.is_empty() && commands.try_send(Command::Input(answers)).is_err() {
-                        term.problem = Some("No se pudo responder la posición del cursor: cola llena.".into());
+                        term.notice = Some("No se pudo responder la posición del cursor: cola llena.".into());
                     }
                 }
-                None => term.problem = Some(INVALID.into()),
+                None => term.notice = Some(INVALID.into()),
             },
             TermEvent::Exit { code, .. } => term.exit = Some(code),
             _ => return,
@@ -226,8 +229,10 @@ pub(crate) struct Pane {
     stop: Arc<AtomicBool>,
     commands: Option<SyncSender<Command>>,
     worker: Option<JoinHandle<()>>,
-    /// Columns and rows the screen and the host have: `fit` changes both only when the pane changes size.
+    /// Columns and rows of the screen: `fit` changes them only when the pane changes size.
     pub(crate) size: (u16, u16),
+    /// The size last queued for the host; it differs from `size` while a resize waits for room in the queue.
+    hosted: (u16, u16),
     /// Rows back in the history (0 is the live screen), clamped to what the history holds when painted.
     pub(crate) scroll: usize,
     /// Rows the history held at the last frame: output that grows it while the user reads back keeps the same rows in
@@ -250,7 +255,7 @@ impl Pane {
         };
         Self {
             id: session.id.clone(), program: session.program.clone(), title: session.title.clone(),
-            term, dirty, stop, commands: Some(commands), worker: Some(worker), size, scroll: 0, seen: 0,
+            term, dirty, stop, commands: Some(commands), worker: Some(worker), size, hosted: size, scroll: 0, seen: 0,
         }
     }
 
@@ -281,15 +286,16 @@ impl Pane {
     }
 
     /// Gives the screen and the host terminal `cols`×`rows` when that is a new size. A resize that cannot be queued is
-    /// tried again on the next frame.
+    /// tried again on the next frame; the screen keeps the new size meanwhile.
     pub(crate) fn fit(&mut self, cols: u16, rows: u16) {
         let size = (side(cols).get(), side(rows).get());
-        if size == self.size {
-            return;
+        if size != self.size {
+            self.term().parser.set_size(side(size.1), side(size.0));
+            self.size = size;
         }
-        self.term().parser.set_size(side(size.1), side(size.0));
-        let queued = self.commands.as_ref().is_some_and(|commands| commands.try_send(Command::Resize(size.0, size.1)).is_ok());
-        self.size = if queued { size } else { (0, 0) };
+        if self.hosted != self.size && self.commands.as_ref().is_some_and(|commands| commands.try_send(Command::Resize(size.0, size.1)).is_ok()) {
+            self.hosted = self.size;
+        }
     }
 
     /// Ends the attachment: the worker detaches and closes its connection. Returns the worker so the caller can wait for

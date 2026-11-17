@@ -528,7 +528,7 @@ impl Attached {
         } else if let Some(search) = &self.search {
             spans.push(Span::styled(format!("buscar: {search}▏ (Enter busca, Esc cancela)"), Style::new().fg(theme::CYAN)));
         } else {
-            match self.hint.as_ref().or(term.problem.as_ref()) {
+            match self.hint.as_ref().or(term.problem.as_ref()).or(term.notice.as_ref()) {
                 Some(hint) => spans.push(Span::styled(hint.clone(), Style::new().fg(theme::AMBER))),
                 None if self.history_mode => spans.push(Span::styled(HISTORY_HELP, muted)),
                 None => spans.push(Span::styled("Ctrl+B prefijo · Ctrl+] volver", muted)),

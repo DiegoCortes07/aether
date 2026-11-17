@@ -65,6 +65,18 @@ fn an_ended_terminal_stays_on_screen_says_its_exit_and_refuses_keys_until_detach
 }
 
 #[test]
+fn an_unreadable_frame_is_said_while_the_terminal_stays_live() {
+    let sessions = vec![session("t1", "test-shell", true)];
+    let host = FakeHost::start(sessions.clone(), &[]);
+    let view = attached(&host, "t1", &sessions);
+    host.push(serde_json::json!({"ev":"output", "id":"t1", "data":"not base64 !"}));
+    assert!(host.wait(|_| view.current().term().notice.is_some()));
+    let status = text(&view.status());
+    assert!(status.contains("vivo") && status.contains("ilegible"), "{status}");
+    assert!(view.current().term().problem.is_none(), "only the worker's error disconnects");
+}
+
+#[test]
 fn the_status_bar_names_the_terminal_its_state_the_history_and_the_focus() {
     let sessions = vec![session("abcdef0123456789", "claude", true)];
     let host = FakeHost::start(sessions.clone(), &[("abcdef0123456789", b"\x1b]2;mi tarea\x07ok")]);
