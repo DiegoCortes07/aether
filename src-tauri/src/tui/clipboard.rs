@@ -2,11 +2,50 @@
 //! and the wheel are its own), so the host's drag-to-select cannot reach the screen; the TUI selects and copies itself
 //! (`selection.rs`) and pastes from here on Ctrl+V or a right click.
 //!
-//! Windows: the Win32 clipboard as `CF_UNICODETEXT`, declared by hand like `terminal/win.rs` (no extra dependency).
+//! Windows: the Win32 clipboard as `CF_UNICODETEXT`, declared by hand like `terminal/win.rs` (no extra dependency), and a
+//! copied image as `CF_DIBV5` or `CF_DIB` (terminal-manager S3): `save_image` turns it into a PNG (`dib`) saved as a new
+//! file in the `pastes` folder of the app's data root, whose path the input then holds as an `[Image #N]` chip.
 //! Elsewhere there is no clipboard to reach and both calls fail, so the caller reports it instead of pretending. The
-//! tests use an in-memory clipboard per test thread, so they never touch the user's.
+//! tests use an in-memory clipboard per test thread, so they never touch the user's, and a data root they choose.
 
-use std::io;
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+
+mod dib;
+#[cfg(test)]
+mod tests;
+
+/// What a paste says when the clipboard cannot be read.
+pub(super) const READ_FAILED: &str = "No se pudo leer el portapapeles.";
+/// The folder of the data root that keeps pasted images.
+pub(super) const PASTES: &str = "pastes";
+/// Names tried for one pasted image before giving up: `paste-<stamp>-1.png`, `-2`...
+const NAMES: usize = 1000;
+
+/// Why an image on the clipboard was not pasted; `sentence` is what the chat's note says.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ImageError {
+    /// The clipboard did not answer (never, for the tests' in-memory one).
+    #[cfg_attr(test, allow(dead_code))]
+    Read,
+    /// The image is in a layout `dib` does not read.
+    Format,
+    /// Larger than `dib::MAX_RAW` bytes of pixels or `dib::MAX_SIDE` pixels on a side.
+    TooBig,
+    /// The PNG could not be written (no data root, a full disk...).
+    Save,
+}
+
+impl ImageError {
+    pub(super) fn sentence(self) -> &'static str {
+        match self {
+            ImageError::Read => READ_FAILED,
+            ImageError::Format => "La imagen del portapapeles tiene un formato que no se puede pegar.",
+            ImageError::TooBig => "La imagen del portapapeles es demasiado grande para pegarla.",
+            ImageError::Save => "No se pudo guardar la imagen pegada.",
+        }
+    }
+}
 
 /// Puts `text` on the clipboard, replacing what was there.
 pub(super) fn set(text: &str) -> io::Result<()> {
@@ -18,16 +57,71 @@ pub(super) fn get() -> io::Result<Option<String>> {
     imp::get()
 }
 
+/// The clipboard's image as a packed DIB (`CF_DIBV5` before `CF_DIB`), or `None` when it holds none.
+fn image() -> Result<Option<Vec<u8>>, ImageError> {
+    imp::image()
+}
+
+/// The image on the clipboard saved as a new PNG in the `pastes` folder of the data root (created when missing): its
+/// absolute path, or `None` when the clipboard holds no image. Nothing is written for an image that is refused.
+pub(super) fn save_image() -> Result<Option<PathBuf>, ImageError> {
+    let Some(dib) = image()? else { return Ok(None) };
+    let png = dib::png(&dib).map_err(|refused| match refused {
+        dib::Refused::Format => ImageError::Format,
+        dib::Refused::TooBig => ImageError::TooBig,
+    })?;
+    let root = imp::data_root().map_err(|_| ImageError::Save)?;
+    let path = save_png(&root.join(PASTES), &png, crate::collector::now_ms()).map_err(|_| ImageError::Save)?;
+    std::path::absolute(&path).map(Some).map_err(|_| ImageError::Save)
+}
+
+/// Writes `png` as `paste-<stamp>-<n>.png` in `dir` with the first `n` from 1 whose file does not exist yet, so a paste
+/// never replaces an earlier one.
+fn save_png(dir: &Path, png: &[u8], stamp: u64) -> io::Result<PathBuf> {
+    std::fs::create_dir_all(dir)?;
+    for n in 1..=NAMES {
+        let path = dir.join(format!("paste-{stamp}-{n}.png"));
+        match std::fs::OpenOptions::new().write(true).create_new(true).open(&path) {
+            Ok(mut file) => {
+                file.write_all(png)?;
+                return Ok(path);
+            }
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
+        }
+    }
+    Err(io::Error::new(io::ErrorKind::AlreadyExists, "sin nombre libre"))
+}
+
+/// Puts a packed DIB on this test thread's clipboard, next to its text.
+#[cfg(test)]
+pub(super) fn set_image(dib: Vec<u8>) {
+    imp::set_image(dib);
+}
+
+/// The data root `save_image` writes under on this test thread; without one it writes nothing.
+#[cfg(test)]
+pub(super) fn set_pastes_root(root: Option<PathBuf>) {
+    imp::set_data_root(root);
+}
+
 #[cfg(all(windows, not(test)))]
 mod imp {
+    use super::ImageError;
     use std::ffi::c_void;
     use std::io;
+    use std::path::PathBuf;
     use std::thread::sleep;
     use std::time::Duration;
 
     type HANDLE = *mut c_void;
     type BOOL = i32;
+    /// Most bytes of a DIB read off the clipboard: the largest image `dib::MAX_RAW` allows, plus room for a header and a
+    /// colour table.
+    const MAX_DIB: usize = super::dib::MAX_RAW as usize + 64 * 1024;
     const CF_UNICODETEXT: u32 = 13;
+    const CF_DIB: u32 = 8;
+    const CF_DIBV5: u32 = 17;
     const GMEM_MOVEABLE: u32 = 0x0002;
 
     #[link(name = "user32")]
@@ -127,11 +221,46 @@ mod imp {
             Ok(Some(text))
         }
     }
+
+    /// The bytes of the clipboard's DIB, copied out while it is locked; a block larger than `MAX_DIB` is not copied.
+    pub(super) fn image() -> Result<Option<Vec<u8>>, ImageError> {
+        // SAFETY: a format query needs no open clipboard.
+        let Some(format) = [CF_DIBV5, CF_DIB].into_iter().find(|format| unsafe { IsClipboardFormatAvailable(*format) } != 0) else {
+            return Ok(None);
+        };
+        let _open = Open::new().map_err(|_| ImageError::Read)?;
+        // SAFETY: the handle belongs to the clipboard (the system converts between the DIB formats on request); its size
+        // is checked against the bound before anything is read, and it is only read, within that size, while locked.
+        unsafe {
+            let memory = GetClipboardData(format);
+            if memory.is_null() {
+                return Ok(None);
+            }
+            let size = GlobalSize(memory);
+            if size > MAX_DIB {
+                return Err(ImageError::TooBig);
+            }
+            let source = GlobalLock(memory).cast::<u8>();
+            if source.is_null() {
+                return Err(ImageError::Read);
+            }
+            let bytes = std::slice::from_raw_parts(source, size).to_vec();
+            GlobalUnlock(memory);
+            Ok(Some(bytes))
+        }
+    }
+
+    /// The desktop's data root, the folder the TUI already joins (`tui::root`).
+    pub(super) fn data_root() -> io::Result<PathBuf> {
+        super::super::root::data_root().map(|root| root.as_path().to_path_buf())
+    }
 }
 
 #[cfg(all(not(windows), not(test)))]
 mod imp {
+    use super::ImageError;
     use std::io;
+    use std::path::PathBuf;
 
     pub(super) fn set(_text: &str) -> io::Result<()> {
         Err(io::Error::new(io::ErrorKind::Unsupported, "sin portapapeles"))
@@ -140,23 +269,54 @@ mod imp {
     pub(super) fn get() -> io::Result<Option<String>> {
         Err(io::Error::new(io::ErrorKind::Unsupported, "sin portapapeles"))
     }
+
+    /// No clipboard to read an image from: the terminal's own paste brings text only.
+    pub(super) fn image() -> Result<Option<Vec<u8>>, ImageError> {
+        Ok(None)
+    }
+
+    pub(super) fn data_root() -> io::Result<PathBuf> {
+        Err(io::Error::new(io::ErrorKind::Unsupported, "sin carpeta de datos"))
+    }
 }
 
 #[cfg(test)]
 mod imp {
+    use super::ImageError;
     use std::cell::RefCell;
     use std::io;
+    use std::path::PathBuf;
 
     thread_local! {
         static CLIPBOARD: RefCell<Option<String>> = const { RefCell::new(None) };
+        static IMAGE: RefCell<Option<Vec<u8>>> = const { RefCell::new(None) };
+        static DATA_ROOT: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
     }
 
+    /// Like `EmptyClipboard`, setting text drops the image.
     pub(super) fn set(text: &str) -> io::Result<()> {
         CLIPBOARD.with(|c| *c.borrow_mut() = Some(text.to_owned()));
+        IMAGE.with(|i| *i.borrow_mut() = None);
         Ok(())
     }
 
     pub(super) fn get() -> io::Result<Option<String>> {
         Ok(CLIPBOARD.with(|c| c.borrow().clone()))
+    }
+
+    pub(super) fn set_image(dib: Vec<u8>) {
+        IMAGE.with(|i| *i.borrow_mut() = Some(dib));
+    }
+
+    pub(super) fn image() -> Result<Option<Vec<u8>>, ImageError> {
+        Ok(IMAGE.with(|i| i.borrow().clone()))
+    }
+
+    pub(super) fn set_data_root(root: Option<PathBuf>) {
+        DATA_ROOT.with(|r| *r.borrow_mut() = root);
+    }
+
+    pub(super) fn data_root() -> io::Result<PathBuf> {
+        DATA_ROOT.with(|r| r.borrow().clone()).ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "sin carpeta de datos"))
     }
 }

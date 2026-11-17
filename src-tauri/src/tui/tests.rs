@@ -3567,6 +3567,121 @@ fn a_right_click_and_ctrl_v_paste_the_clipboard_into_the_input() {
     assert!(frame.lines().last().unwrap().contains("NORMAL"), "{frame}");
 }
 
+// ---------- terminal-manager S3: an image on the clipboard becomes an [Image #N] chip ----------
+
+/// A 2×2 24-bit bottom-up DIB, as Windows hands a copied picture over.
+fn tiny_dib() -> Vec<u8> {
+    let mut dib = vec![0u8; 40];
+    dib[0] = 40;
+    dib[4] = 2;
+    dib[8] = 2;
+    dib[12] = 1;
+    dib[14] = 24;
+    dib.extend_from_slice(&[255, 0, 0, 255, 255, 255, 0, 0, 0, 0, 255, 0, 255, 0, 0, 0]);
+    dib
+}
+
+/// A data root of its own under the test temp for `save_image`, removed with the value.
+struct PasteRoot(std::path::PathBuf);
+impl PasteRoot {
+    fn new() -> Self {
+        let root = std::env::temp_dir().join(format!("aether-tui-pastes-{}", uuid::Uuid::new_v4()));
+        clipboard::set_pastes_root(Some(root.clone()));
+        PasteRoot(root)
+    }
+    /// The images saved so far, by name.
+    fn saved(&self) -> Vec<std::path::PathBuf> {
+        let mut files: Vec<_> = std::fs::read_dir(self.0.join(clipboard::PASTES)).map(|d| d.map(|e| e.unwrap().path()).collect()).unwrap_or_default();
+        files.sort();
+        files
+    }
+}
+impl Drop for PasteRoot {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn alt_v() -> Option<Event> {
+    Some(Event::Key(key(KeyCode::Char('v'), KeyModifiers::ALT, KeyEventKind::Press)))
+}
+
+#[test]
+fn alt_v_saves_the_clipboard_image_as_a_png_and_enter_sends_its_absolute_path() {
+    let root = PasteRoot::new();
+    clipboard::set("").unwrap();
+    clipboard::set_image(tiny_dib());
+    let script = vec![Some(press(KeyCode::Char('i'))), None, alt_v()];
+    let (frame, said) = said_run(script.clone());
+    assert!(frame.lines().last().unwrap().contains("❯ [Image #1]") && said.is_empty(), "{frame}");
+    let saved = root.saved();
+    assert_eq!(saved.len(), 1, "{saved:?}");
+    assert!(saved[0].starts_with(root.0.join(clipboard::PASTES)) && saved[0].is_absolute());
+    assert_eq!(&std::fs::read(&saved[0]).unwrap()[..8], b"\x89PNG\r\n\x1a\n");
+    let (_, said) = said_run([script, vec![None, Some(press(KeyCode::Enter))]].concat());
+    let second = root.saved().into_iter().find(|p| *p != saved[0]).expect("a second paste is a second file");
+    assert_eq!(said, [second.to_string_lossy().into_owned()], "the chip goes out as the saved file's path");
+}
+
+#[test]
+fn ctrl_v_and_a_right_click_paste_an_image_when_the_clipboard_has_no_text() {
+    use crossterm::event::{MouseButton, MouseEventKind};
+    let root = PasteRoot::new();
+    clipboard::set_image(tiny_dib());
+    // From navigation focus a right click focuses the input, as it does for text.
+    let frame = screen(&clip_run(vec![mouse_at(MouseEventKind::Down(MouseButton::Right), 60, 12)]));
+    assert!(frame.lines().last().unwrap().contains("❯ [Image #1]"), "{frame}");
+    clipboard::set_image(tiny_dib());
+    let ctrl_v = Some(Event::Key(key(KeyCode::Char('v'), KeyModifiers::CONTROL, KeyEventKind::Press)));
+    let frame = screen(&clip_run(vec![Some(press(KeyCode::Char('i'))), None, ctrl_v]));
+    assert!(frame.lines().last().unwrap().contains("❯ [Image #1]"), "{frame}");
+    assert_eq!(root.saved().len(), 2);
+}
+
+#[test]
+fn a_right_click_pastes_text_before_an_image_and_alt_v_the_image_before_text() {
+    use crossterm::event::{MouseButton, MouseEventKind};
+    let root = PasteRoot::new();
+    // Excel and Word copy a picture of their text with it: the right click keeps pasting the text, as it did.
+    clipboard::set("hola").unwrap();
+    clipboard::set_image(tiny_dib());
+    let frame = screen(&clip_run(vec![mouse_at(MouseEventKind::Down(MouseButton::Right), 60, 12)]));
+    assert!(frame.lines().last().unwrap().contains("❯ hola"), "{frame}");
+    assert!(root.saved().is_empty(), "nothing is saved for a text paste");
+    let frame = screen(&clip_run(vec![Some(press(KeyCode::Char('i'))), None, alt_v()]));
+    assert!(frame.lines().last().unwrap().contains("❯ [Image #1]"), "{frame}");
+}
+
+#[test]
+fn alt_v_pastes_text_as_ctrl_v_does_and_says_so_when_there_is_nothing() {
+    clipboard::set("hola\r\nmundo").unwrap();
+    let frame = screen(&clip_run(vec![Some(press(KeyCode::Char('i'))), None, alt_v()]));
+    let rows: Vec<&str> = frame.lines().collect();
+    assert!(rows[28].contains("❯ hola") && rows[29].trim_end().ends_with("  mundo"), "{frame}");
+    clipboard::set("").unwrap();
+    let frame = screen(&clip_run(vec![Some(press(KeyCode::Char('i'))), None, alt_v()]));
+    assert!(aether_note(&frame).contains("El portapapeles no tiene ninguna imagen ni texto"), "{frame}");
+}
+
+#[test]
+fn an_image_that_cannot_be_pasted_inserts_nothing_and_the_note_says_why() {
+    let root = PasteRoot::new();
+    // An 8-bit paletted picture: a layout the paste does not read.
+    let mut paletted = tiny_dib();
+    paletted[14] = 8;
+    clipboard::set_image(paletted);
+    let frame = screen(&clip_run(vec![Some(press(KeyCode::Char('i'))), None, alt_v()]));
+    assert!(aether_note(&frame).contains("formato que no se puede pegar"), "{frame}");
+    assert!(!frame.contains("[Image"), "{frame}");
+    assert!(root.saved().is_empty());
+    // With no data root to write to, the image is not pasted either.
+    clipboard::set_pastes_root(None);
+    clipboard::set_image(tiny_dib());
+    let frame = screen(&clip_run(vec![Some(press(KeyCode::Char('i'))), None, alt_v()]));
+    assert!(aether_note(&frame).contains("No se pudo guardar la imagen pegada"), "{frame}");
+    assert!(!frame.contains("[Image"), "{frame}");
+}
+
 // ---------- terminal-manager S1, S2, S6: keystroke pastes, chips, the multiline bar and readline in the loop ----------
 
 /// An engine that keeps every line it is sent and answers at once.

@@ -1409,6 +1409,94 @@ fn ctrl_v_asks_for_the_clipboard_in_the_input_and_the_secret_entry_only() {
     assert_eq!(modal.handle(ctrl_v(Kind::Press)), Action::None);
 }
 
+// ---------- terminal-manager S3: Alt+V and image chips ----------
+
+#[test]
+fn alt_v_asks_for_the_clipboard_image_in_the_input_only() {
+    let mut s = typing();
+    for mods in [M::ALT, M::ALT | M::SHIFT] {
+        assert_eq!(s.handle(ev(K::Char('v'), mods, Kind::Press)), Action::PasteImage, "{mods:?}");
+    }
+    assert_eq!(s.handle(ev(K::Char('V'), M::ALT | M::SHIFT, Kind::Press)), Action::PasteImage);
+    assert_eq!(s.input, "", "the key itself types nothing");
+    assert_eq!(s.handle(ev(K::Char('v'), M::CONTROL | M::ALT, Kind::Press)), Action::Redraw, "Ctrl+Alt is AltGr: it types the v");
+    assert_eq!(s.input, "v");
+    assert_eq!(State::default().handle(ev(K::Char('v'), M::ALT, Kind::Press)), Action::None, "navigation focus");
+    let mut secret = typing();
+    enter_key(&mut secret, "/key deepseek");
+    assert_eq!(secret.handle(ev(K::Char('v'), M::ALT, Kind::Press)), Action::None, "no image in the secret entry");
+    let mut search = typing();
+    search.handle(ev(K::Char('r'), M::CONTROL, Kind::Press));
+    assert_eq!(search.handle(ev(K::Char('v'), M::ALT, Kind::Press)), Action::None, "nor in the history search");
+}
+
+#[test]
+fn an_image_chip_numbers_apart_from_text_chips_and_both_start_over_after_a_send() {
+    let mut s = typing();
+    s.paste(&block(3, "\n"));
+    assert_eq!(s.paste_image("C:\\datos\\pastes\\paste-1-1.png"), Action::Redraw);
+    s.paste(&block(4, "\n"));
+    s.paste_image("C:\\datos\\pastes\\paste-1-2.png");
+    let labels: Vec<_> = s.input.chars().filter_map(|c| s.chip_label(c)).collect();
+    assert_eq!(labels, ["[Pasted text #1 +2 lines]", "[Image #1]", "[Pasted text #2 +3 lines]", "[Image #2]"]);
+    assert!(matches!(s.handle(key(K::Enter)), Action::Submit(_)));
+    s.paste_image("C:\\datos\\pastes\\paste-1-3.png");
+    s.paste(&block(3, "\n"));
+    let labels: Vec<_> = s.input.chars().filter_map(|c| s.chip_label(c)).collect();
+    assert_eq!(labels, ["[Image #1]", "[Pasted text #1 +2 lines]"], "a new message counts both from 1 again");
+}
+
+#[test]
+fn enter_sends_an_image_chip_as_its_path_apart_from_the_words_around_it() {
+    let mut s = typing();
+    type_str(&mut s, "mira");
+    s.paste_image("C:\\datos\\pastes\\paste-7-1.png");
+    type_str(&mut s, "y dime");
+    assert_eq!(s.handle(key(K::Enter)), Action::Submit("mira C:\\datos\\pastes\\paste-7-1.png y dime".into()));
+    // Blanks already around it are kept as they are; a path with a blank is quoted.
+    type_str(&mut s, "ver ");
+    s.paste_image("C:\\Users\\Ana Paz\\pastes\\paste-7-2.png");
+    s.paste_image("C:\\p\\paste-7-3.png");
+    assert_eq!(s.handle(key(K::Enter)), Action::Submit("ver \"C:\\Users\\Ana Paz\\pastes\\paste-7-2.png\" C:\\p\\paste-7-3.png".into()));
+}
+
+#[test]
+fn an_image_chip_is_one_character_that_backspace_removes_and_undo_brings_back() {
+    let mut s = typing();
+    type_str(&mut s, "a");
+    s.paste_image("C:\\p\\paste-1-1.png");
+    assert_eq!(s.input.chars().count(), 2, "{:?}", s.input);
+    assert_eq!(s.handle(key(K::Backspace)), Action::Redraw);
+    assert_eq!((s.input.as_str(), s.text().as_str()), ("a", "a"), "one Backspace removes the whole chip");
+    assert_eq!(s.handle(ev(K::Char('z'), M::CONTROL, Kind::Press)), Action::Redraw);
+    assert_eq!(s.text(), "a C:\\p\\paste-1-1.png", "Ctrl+Z brings it back, path and all");
+    // A refused message comes back with it.
+    let Action::Submit(text) = s.handle(key(K::Enter)) else { panic!("sent") };
+    s.restore_submitted(&text);
+    assert_eq!(s.input.chars().filter_map(|c| s.chip_label(c)).collect::<Vec<_>>(), ["[Image #1]"]);
+    assert_eq!(s.text(), text);
+}
+
+#[test]
+fn no_image_chip_goes_into_the_secret_entry_the_history_search_a_modal_or_navigation() {
+    let mut secret = typing();
+    enter_key(&mut secret, "/key deepseek");
+    assert!(!secret.takes_image());
+    assert_eq!(secret.paste_image("C:\\p\\x.png"), Action::None);
+    let mut search = typing();
+    search.handle(ev(K::Char('r'), M::CONTROL, Kind::Press));
+    assert!(!search.takes_image());
+    let mut modal = typing();
+    modal.modal = Some(Modal::Provider);
+    assert!(!modal.takes_image());
+    let mut navigation = State::default();
+    assert!(navigation.takes_image(), "the loop focuses the input for a right click");
+    assert_eq!(navigation.paste_image("C:\\p\\x.png"), Action::None, "...and only then is the chip put in");
+    for s in [&secret, &search, &modal, &navigation] {
+        assert_eq!(s.input, "");
+    }
+}
+
 // ---------- terminal-manager S1: paste chips ----------
 
 /// A paste of `lines` lines of 10 characters each, joined by `sep`.

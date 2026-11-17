@@ -77,7 +77,9 @@ use radar::{Coverage, Selection};
 const NOT_INTERACTIVE: &str = "aether-tui needs an interactive terminal";
 /// What a copy or a paste of the terminal says when the system clipboard does not answer (tui-five-adjustments S5).
 const COPY_FAILED: &str = "No se pudo copiar al portapapeles.";
-const PASTE_FAILED: &str = "No se pudo leer el portapapeles.";
+const PASTE_FAILED: &str = clipboard::READ_FAILED;
+/// Alt+V on a clipboard with neither an image nor text (terminal-manager S3).
+const NOTHING_TO_PASTE: &str = "El portapapeles no tiene ninguna imagen ni texto que pegar.";
 const RESTORE_FAILED: &str = "aether-tui could not restore the terminal";
 /// How long the loop waits for a key before it checks whether the HUD text changed (status moves without input).
 const TICK: Duration = Duration::from_millis(250);
@@ -922,29 +924,67 @@ fn copy_selection(text: &str) -> String {
     }
 }
 
+/// `note` in the chat's note, on the next frame.
+fn tell(panel: Option<&mut Panel>, note: &str) -> Action {
+    panel.map_or(Action::None, |panel| {
+        panel.tell(note.to_owned());
+        Action::Redraw
+    })
+}
+
 /// Ctrl+V (tui-five-adjustments S5): the clipboard's text into the input or the secret entry, as a paste types it
-/// (`State::paste`). A clipboard that cannot be read says so in the chat's note.
+/// (`State::paste`); with no text, its image as a chip (`paste_image`, terminal-manager S3). A clipboard that cannot be
+/// read says so in the chat's note.
 fn paste_clipboard(state: &mut State, panel: Option<&mut Panel>) -> Action {
     match clipboard::get() {
         Ok(Some(text)) => state.paste(&text),
-        Ok(None) => Action::None,
-        Err(_) => panel.map_or(Action::None, |panel| {
-            panel.tell(PASTE_FAILED.to_owned());
-            Action::Redraw
-        }),
+        Ok(None) => paste_image(state, panel).unwrap_or(Action::None),
+        Err(_) => tell(panel, PASTE_FAILED),
+    }
+}
+
+/// The clipboard's image as an `[Image #N]` chip in the input (terminal-manager S3): saved as a new PNG in the `pastes`
+/// folder of the data root, the chip holding its absolute path. `None` when the clipboard holds no image, or when the
+/// input cannot take one now (`State::takes_image`: nothing is saved then); a refused or unsaved image is said in the
+/// chat's note and nothing is inserted. A chip focuses the input, as a pasted text does.
+fn paste_image(state: &mut State, panel: Option<&mut Panel>) -> Option<Action> {
+    if !state.takes_image() {
+        return None;
+    }
+    match clipboard::save_image() {
+        Ok(Some(path)) => {
+            state.focus = Focus::Input;
+            Some(state.paste_image(&path.to_string_lossy()))
+        }
+        Ok(None) => None,
+        Err(error) => Some(tell(panel, error.sentence())),
+    }
+}
+
+/// Alt+V (terminal-manager S3): the image chord, so the clipboard's image comes first; with no image its text is pasted
+/// as Ctrl+V pastes it. A clipboard with neither says so.
+fn paste_image_first(state: &mut State, mut panel: Option<&mut Panel>) -> Action {
+    if let Some(action) = paste_image(state, panel.as_deref_mut()) {
+        return action;
+    }
+    match clipboard::get() {
+        Ok(Some(text)) if !text.trim().is_empty() => state.paste(&text),
+        Ok(_) => tell(panel, NOTHING_TO_PASTE),
+        Err(_) => tell(panel, PASTE_FAILED),
     }
 }
 
 /// A right click (tui-five-adjustments S5) pastes the clipboard into the input, as in the Windows console. From
 /// navigation focus it focuses the input first, like a click on AETHER; under a modal, or with nothing on the clipboard,
-/// nothing changes.
+/// nothing changes. Text comes first, as it always did (Excel and Word copy a picture of their text too); a clipboard
+/// with only an image pastes it as a chip (terminal-manager S3).
 fn right_click_paste(state: &mut State, panel: Option<&mut Panel>) -> Action {
     if state.modal.is_some() {
         return Action::None;
     }
     let text = match clipboard::get() {
         Ok(Some(text)) if !text.trim().is_empty() => text,
-        Ok(_) => return Action::None,
+        Ok(_) => return paste_image(state, panel).unwrap_or(Action::None),
         Err(_) => return paste_clipboard(state, panel),
     };
     state.focus = Focus::Input;
@@ -1285,6 +1325,8 @@ where
                 let action = match state.handle(key) {
                     // Ctrl+V (tui-five-adjustments S5): the system clipboard, pasted where the key was pressed.
                     Action::PasteClipboard => paste_clipboard(&mut state, panel.as_mut()),
+                    // Alt+V (terminal-manager S3): the clipboard's image as a chip, else its text.
+                    Action::PasteImage => paste_image_first(&mut state, panel.as_mut()),
                     other => other,
                 };
                 // With a terminal attached the input never falls back to the radar (it is not on screen): leaving it

@@ -2463,7 +2463,8 @@ screen, so the loop selects itself (`tui/selection.rs`) on top of `mouse::act`, 
   (`tui/clipboard.rs`: Win32 `CF_UNICODETEXT`, declared by hand). The chat says `Copiado al portapapeles: N caracteres.`
   (or `No se pudo copiar al portapapeles.`). The highlight stays until the next key, press or resize.
 - Ctrl+V in the input or the secret entry pastes the clipboard (`Action::PasteClipboard`); a right click pastes it into the
-  input from anywhere, focusing the input first, as the Windows console does. Windows Terminal pastes on Ctrl+V by
+  input from anywhere, focusing the input first, as the Windows console does (an image, when the clipboard has no text:
+  see «Image paste»). Windows Terminal pastes on Ctrl+V by
   itself, as keystrokes (see «Input in bursts»). A paste is one line: the line breaks and tabs at its ends go and each
   run of them inside it is one space. An unreadable clipboard says `No se pudo leer el portapapeles.`
 - The tests use an in-memory clipboard per test thread and never touch the user's.
@@ -2777,6 +2778,34 @@ last (Down) line; the command preview keeps them while it is shown. Home/End mov
 
 Ctrl+↑/↓ and Ctrl+Home/End still scroll the chat, Ctrl+X still cancels the turn, Ctrl+V still pastes and Ctrl+Alt on a
 character (AltGr) still types it.
+
+## Image paste (terminal-manager T4; S3)
+
+A copied picture (a screenshot, an image copied from a browser or an editor) can go into a message the way Claude Code
+takes one: as the path of a PNG file that the agent reading the message opens.
+
+- **Alt+V** in the input (the chord Claude Code uses on Windows, where Windows Terminal keeps Ctrl+V to itself and pastes
+  only text) reads the clipboard's image first; with no image it pastes the clipboard's text exactly as Ctrl+V does, and
+  with neither the chat's note says «El portapapeles no tiene ninguna imagen ni texto que pegar.»
+- **A right click** keeps pasting the clipboard's text first, as it always did (Excel and Word put a picture of the
+  copied cells next to their text, and the text is what that paste meant); a clipboard with only an image pastes the
+  image. Ctrl+V, where a terminal lets it through, does the same.
+- The image is read as `CF_DIBV5` (else `CF_DIB`): 24- and 32-bit `BI_RGB`, 32-bit `BI_BITFIELDS` (masks after a
+  40-byte header or inside a V2–V5 header), bottom-up or top-down, a colour table skipped (`tui/clipboard/dib.rs`). A
+  32-bit image whose alpha is 0 everywhere is taken as opaque. It is encoded as an RGBA PNG (the `png` crate) and written
+  as a new file `paste-<ms since the epoch>-<n>.png` (the first free `n`, never overwriting) in the `pastes` folder of the
+  desktop's data root, the folder the TUI already joins (`%APPDATA%\dev.diegocortes.agentradar\pastes`, created when
+  missing); never the working directory or the repository.
+- The input shows one `[Image #N]` chip: atomic like a text chip (one Backspace removes it, Ctrl+Z brings it back), and
+  numbered apart from the text chips (`[Pasted text #1 …]`, `[Image #1]`, `[Pasted text #2 …]`); both count from 1
+  again after a message is sent. Enter sends the chip as the file's absolute path, quoted when it holds a blank, with a
+  space between it and a word that touches it. The secret entry, the history search and the modals take no image.
+- Refused, with one sentence in the chat's note and nothing inserted or written: another layout (paletted, 16-bit,
+  compressed, an embedded PNG or JPEG) «La imagen del portapapeles tiene un formato que no se puede pegar.»; more than
+  50 MB of RGBA or 32 768 pixels on a side (a 4K screenshot is about 33 MB) «La imagen del portapapeles es demasiado
+  grande para pegarla.»; a file that cannot be written «No se pudo guardar la imagen pegada.»
+- The tests give the in-memory clipboard an image slot (setting text empties it, as `EmptyClipboard` does) and
+  `save_image` a data root under the test temp, so they never touch the user's clipboard or data folder.
 
 ## Ctrl+C and Ctrl+D (terminal-manager T1; S7)
 

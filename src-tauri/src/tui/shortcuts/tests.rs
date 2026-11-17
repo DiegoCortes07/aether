@@ -10,6 +10,8 @@ fn every_key_of_the_input_editor_is_in_the_table_under_entrada() {
     for keys in [
         "Shift+Enter", "Alt+Enter", "Ctrl+J", "\\ + Enter", "↑ / ↓", "Home / End", "Ctrl+A / Ctrl+E", "Ctrl+W", "Alt+Backspace", "Ctrl+U",
         "Ctrl+K", "Ctrl+← / Ctrl+→", "Alt+← / Alt+→", "Alt+B / Alt+F", "Ctrl+Z", "Ctrl+R", "Ctrl+L", "Ctrl+V", "Enter", "Esc", "Tab",
+        // terminal-manager S3: the image paste.
+        "Alt+V", "clic derecho",
     ] {
         assert!(listed(keys, ENTRADA), "{keys} is missing from «{ENTRADA}»");
     }

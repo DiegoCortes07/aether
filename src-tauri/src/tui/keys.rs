@@ -73,6 +73,13 @@
 //!    backwards: typed characters extend the query, Ctrl+R again goes to the next older match, Enter or Right puts the
 //!    match in the input (nothing is sent), Esc leaves it with the draft untouched.
 //!
+//! 14. Image paste (terminal-manager S3), in input focus: Alt+V (`PasteImage`, the chord Claude Code uses on Windows,
+//!    where the terminal keeps Ctrl+V to itself) asks the loop for the clipboard's image. The loop saves it as a PNG and
+//!    hands its path to `State::paste_image`: one `[Image #N]` chip, numbered apart from the text chips (both count from
+//!    1 again after a message is sent), atomic like them, that Enter sends as the file's absolute path (quoted when it
+//!    holds a blank, a space between it and a word that touches it). No modal, secret entry or history search takes one
+//!    (`takes_image`).
+//!
 //! Alt/Ctrl combinations other than the actions above do nothing and never insert text. One exception is
 //! Ctrl+Alt on a character: Windows reports AltGr (needed for `@` on Spanish layouts) that way, so
 //! in input focus it types the character. Ctrl+V in the input or the secret entry is `PasteClipboard`
@@ -221,6 +228,8 @@ pub(crate) enum Action {
     CloseLegend,
     /// Ctrl+V in the input or the secret entry (tui-five-adjustments S5): the loop reads the system clipboard and pastes it.
     PasteClipboard,
+    /// Alt+V in the input (rule 14): the loop pastes the clipboard's image as an `[Image #N]` chip, else its text.
+    PasteImage,
     /// State changed in a way that only needs a redraw (typing, cursor, resize).
     Redraw,
     None,
@@ -256,9 +265,9 @@ pub(crate) struct State {
     /// A window of the detail panel is on screen (rule 9). The loop sets it from the board before every key: the key
     /// machine cannot know by itself whether a session is selected or a project header suspended the window.
     pub(crate) window: bool,
-    /// The text of every chip of the draft (rule 11): chip `i` is the sentinel `chip_char(i)` in `input`. Only grows until
-    /// a message is sent, so an undo or a parked draft always finds its chips.
-    chips: Vec<String>,
+    /// Every chip of the draft (rule 11): chip `i` is the sentinel `chip_char(i)` in `input`. Only grows until a message is
+    /// sent, so an undo or a parked draft always finds its chips.
+    chips: Vec<Chip>,
     /// Earlier states of the line (text, cursor), newest last, at most `UNDO_LIMIT` (rule 13).
     undo: Vec<(String, usize)>,
     /// The last edit typed a character: the next typed one joins its undo step.
@@ -305,7 +314,7 @@ fn chip_char(i: usize) -> Option<char> {
     u32::try_from(i).ok().and_then(|i| CHIP_BASE.checked_add(i)).filter(|code| *code <= CHIP_LAST).and_then(char::from_u32)
 }
 
-/// What chip `n` (from 1) reads in the input: its lines after the first, or its characters when it is one line.
+/// What text chip `n` (from 1) reads in the input: its lines after the first, or its characters when it is one line.
 fn chip_label(n: usize, text: &str) -> String {
     let body = text.trim_matches('\n');
     match body.split('\n').count() {
@@ -345,7 +354,16 @@ struct Search {
 struct Draft {
     input: String,
     cursor: usize,
-    chips: Vec<String>,
+    chips: Vec<Chip>,
+}
+
+/// What a chip stands for (rule 11): pasted text, or the path of a pasted image (rule 14). `number` is what its label
+/// reads, counted per kind from 1 in the draft, so text chips and image chips number apart.
+#[derive(Clone, Debug)]
+struct Chip {
+    text: String,
+    image: bool,
+    number: usize,
 }
 
 /// What a paste becomes: `\r\n` and a lone `\r` are `\n`, and every control character but `\n` and Tab goes, as do
@@ -367,6 +385,11 @@ fn plain(mods: KeyModifiers) -> bool {
 /// Ctrl+V (any case, Shift allowed), the paste key.
 fn is_ctrl_v(key: KeyEvent) -> bool {
     key.modifiers.difference(KeyModifiers::SHIFT) == KeyModifiers::CONTROL && matches!(key.code, KeyCode::Char(c) if c.eq_ignore_ascii_case(&'v'))
+}
+
+/// Alt+V (any case, Shift allowed, never Ctrl: Ctrl+Alt is AltGr), the image paste of rule 14.
+fn is_alt_v(key: KeyEvent) -> bool {
+    key.modifiers.difference(KeyModifiers::SHIFT) == KeyModifiers::ALT && matches!(key.code, KeyCode::Char(c) if c.eq_ignore_ascii_case(&'v'))
 }
 
 /// Whether a `Char` with these modifiers is typed text (AltGr is reported as Ctrl+Alt).
@@ -460,20 +483,67 @@ impl State {
         self.expand(&self.input)
     }
 
+    /// An image chip is its path (rule 14), quoted when it holds a blank and set apart by a space from a word that
+    /// touches it, so whoever reads the message finds where the path ends.
     fn expand(&self, line: &str) -> String {
-        line.chars().fold(String::new(), |mut out, c| {
-            match chip_index(c) {
-                Some(i) => out.push_str(self.chips.get(i).map_or("", String::as_str)),
-                None => out.push(c),
+        let mut out = String::new();
+        let mut chars = line.chars().peekable();
+        while let Some(c) = chars.next() {
+            let Some(i) = chip_index(c) else {
+                out.push(c);
+                continue;
+            };
+            match self.chips.get(i) {
+                Some(chip) if chip.image => {
+                    if out.chars().next_back().is_some_and(|before| !before.is_whitespace()) {
+                        out.push(' ');
+                    }
+                    if chip.text.contains(char::is_whitespace) {
+                        out.push_str(&format!("\"{}\"", chip.text));
+                    } else {
+                        out.push_str(&chip.text);
+                    }
+                    if chars.peek().is_some_and(|after| !after.is_whitespace()) {
+                        out.push(' ');
+                    }
+                }
+                Some(chip) => out.push_str(&chip.text),
+                None => {}
             }
-            out
-        })
+        }
+        out
     }
 
-    /// What a chip's sentinel reads in the input bar (rule 11); `None` for any other character.
+    /// What a chip's sentinel reads in the input bar (rules 11, 14); `None` for any other character.
     pub(crate) fn chip_label(&self, c: char) -> Option<String> {
-        let i = chip_index(c)?;
-        Some(chip_label(i + 1, self.chips.get(i)?))
+        let chip = self.chips.get(chip_index(c)?)?;
+        Some(if chip.image { format!("[Image #{}]", chip.number) } else { chip_label(chip.number, &chip.text) })
+    }
+
+    /// Puts a new chip of `text` at the cursor; false when no sentinel is left for it.
+    fn insert_chip(&mut self, text: String, image: bool) -> bool {
+        let Some(sentinel) = chip_char(self.chips.len()) else { return false };
+        let number = self.chips.iter().filter(|chip| chip.image == image).count() + 1;
+        self.chips.push(Chip { text, image, number });
+        self.insert(sentinel);
+        true
+    }
+
+    /// Whether a pasted image can become a chip now (rule 14): no modal, secret entry or history search is open. The
+    /// loop asks before it saves the image, so nothing is written for a paste that would be dropped.
+    pub(crate) fn takes_image(&self) -> bool {
+        self.modal.is_none() && self.secret.is_none() && self.search.is_none()
+    }
+
+    /// A pasted image saved at `path` (rule 14): an `[Image #N]` chip at the cursor, which Enter sends as the path. One
+    /// undo step. Ignored outside input focus and wherever `takes_image` is false.
+    pub(crate) fn paste_image(&mut self, path: &str) -> Action {
+        if !self.takes_image() || self.focus != Focus::Input {
+            return Action::None;
+        }
+        self.quit_armed = None;
+        self.checkpoint(false);
+        if self.insert_chip(path.to_owned(), true) { Action::Redraw } else { Action::None }
     }
 
     /// The lines of the input (rule 12): what the input bar grows with.
@@ -651,12 +721,8 @@ impl State {
             return Action::None;
         }
         self.checkpoint(false);
-        if body.split('\n').count() >= CHIP_LINES || body.chars().count() > CHIP_CHARS {
-            if let Some(sentinel) = chip_char(self.chips.len()) {
-                self.chips.push(text);
-                self.insert(sentinel);
-                return Action::Redraw;
-            }
+        if (body.split('\n').count() >= CHIP_LINES || body.chars().count() > CHIP_CHARS) && self.insert_chip(text.clone(), false) {
+            return Action::Redraw;
         }
         for c in body.chars() {
             self.insert(c);
@@ -827,7 +893,13 @@ impl State {
         }
         if let KeyCode::Char(c) = key.code {
             if !types_text(key.modifiers) {
-                return if is_ctrl_v(key) { Action::PasteClipboard } else { Action::None };
+                return if is_ctrl_v(key) {
+                    Action::PasteClipboard
+                } else if is_alt_v(key) {
+                    Action::PasteImage
+                } else {
+                    Action::None
+                };
             }
             if chip_index(c).is_some() {
                 return Action::None;
