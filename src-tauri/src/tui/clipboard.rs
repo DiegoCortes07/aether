@@ -5,8 +5,10 @@
 //! Windows: the Win32 clipboard as `CF_UNICODETEXT`, declared by hand like `terminal/win.rs` (no extra dependency), and a
 //! copied image as `CF_DIBV5` or `CF_DIB` (terminal-manager S3): `save_image` turns it into a PNG (`dib`) saved as a new
 //! file in the `pastes` folder of the app's data root, whose path the input then holds as an `[Image #N]` chip.
-//! Elsewhere there is no clipboard to reach and both calls fail, so the caller reports it instead of pretending. The
-//! tests use an in-memory clipboard per test thread, so they never touch the user's, and a data root they choose.
+//! Elsewhere (terminal-manager S4) there is no native clipboard to reach: a copy asks the terminal to do it with an
+//! OSC 52 sequence (`osc52`, bounded by `OSC52_LIMIT`), and reading fails, so a paste there is the terminal's own (its
+//! paste shortcut types the text, which the loop reads as one paste). The tests use an in-memory clipboard per test
+//! thread, so they never touch the user's, and a data root they choose.
 
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -55,6 +57,59 @@ pub(super) fn set(text: &str) -> io::Result<()> {
 /// The clipboard's text, or `None` when it holds no text.
 pub(super) fn get() -> io::Result<Option<String>> {
     imp::get()
+}
+
+/// Most bytes of text one OSC 52 copy carries (S4): its base64 is then 100 000 bytes, about where terminals stop taking
+/// the sequence. A longer copy is refused (`OSC52_TOO_LONG`) rather than cut.
+#[cfg(any(test, not(windows)))]
+pub(super) const OSC52_LIMIT: usize = 75_000;
+/// What a copy over `OSC52_LIMIT` says.
+#[cfg(any(test, not(windows)))]
+pub(super) const OSC52_TOO_LONG: &str = "El texto es demasiado largo para copiarlo a través de la terminal.";
+
+/// The OSC 52 sequence that asks the terminal to put `text` on the system clipboard: `ESC ] 52 ; c ; <base64> BEL`. An
+/// `InvalidInput` error carrying `OSC52_TOO_LONG` above `OSC52_LIMIT` bytes.
+#[cfg(any(test, not(windows)))]
+pub(super) fn osc52(text: &str) -> io::Result<Vec<u8>> {
+    if text.len() > OSC52_LIMIT {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, OSC52_TOO_LONG));
+    }
+    Ok([b"\x1b]52;c;".as_slice(), crate::terminal::base64::encode(text.as_bytes()).as_bytes(), b"\x07"].concat())
+}
+
+/// The content of the last fenced code block of `text` (terminal-manager S5, `Y`): the lines between a fence of three
+/// backticks (with or without a language) and the next line of backticks alone, without either fence, each losing the
+/// indent its opening fence had. A fence left open runs to the end, as Markdown draws it. Blocks with nothing but blanks
+/// are passed over; `None` when no block holds anything.
+pub(super) fn last_code_block(text: &str) -> Option<String> {
+    let indent = |line: &str| line.len() - line.trim_start_matches(' ').len();
+    let mut last = None;
+    // The open block: its fence's indent and its lines so far.
+    let mut open: Option<(usize, Vec<&str>)> = None;
+    for line in text.lines() {
+        let bare = line.trim_start_matches(' ');
+        open = match open {
+            None => bare.starts_with("```").then(|| (indent(line), Vec::new())),
+            Some((_, lines)) if bare.starts_with("```") && bare.trim_end().chars().all(|c| c == '`') => {
+                let block = lines.join("\n");
+                if !block.trim().is_empty() {
+                    last = Some(block);
+                }
+                None
+            }
+            Some((fence, mut lines)) => {
+                lines.push(&line[indent(line).min(fence)..]);
+                Some((fence, lines))
+            }
+        };
+    }
+    if let Some((_, lines)) = open {
+        let block = lines.join("\n");
+        if !block.trim().is_empty() {
+            last = Some(block);
+        }
+    }
+    last
 }
 
 /// The clipboard's image as a packed DIB (`CF_DIBV5` before `CF_DIB`), or `None` when it holds none.
@@ -259,13 +314,19 @@ mod imp {
 #[cfg(all(not(windows), not(test)))]
 mod imp {
     use super::ImageError;
-    use std::io;
+    use std::io::{self, Write};
     use std::path::PathBuf;
 
-    pub(super) fn set(_text: &str) -> io::Result<()> {
-        Err(io::Error::new(io::ErrorKind::Unsupported, "sin portapapeles"))
+    /// OSC 52 (S4): the terminal puts the text on the system clipboard. Written between two frames, so it never lands
+    /// inside one; a terminal without OSC 52 ignores it.
+    pub(super) fn set(text: &str) -> io::Result<()> {
+        let sequence = super::osc52(text)?;
+        let mut out = io::stdout().lock();
+        out.write_all(&sequence)?;
+        out.flush()
     }
 
+    /// No clipboard to read: the terminal's own paste shortcut types the text instead.
     pub(super) fn get() -> io::Result<Option<String>> {
         Err(io::Error::new(io::ErrorKind::Unsupported, "sin portapapeles"))
     }

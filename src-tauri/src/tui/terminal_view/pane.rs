@@ -131,6 +131,20 @@ impl Term {
         found
     }
 
+    /// The text the view shows `scroll` rows back in the history (0 is the live screen), for `Ctrl+B y`
+    /// (terminal-manager S5): each row's blank end dropped, rows joined by a line break, blank rows above and below the
+    /// text dropped. The parser is left on the live screen.
+    pub(crate) fn text(&mut self, scroll: usize) -> String {
+        let screen = self.parser.screen_mut();
+        screen.set_scrollback(scroll);
+        let cols = screen.size().1.get();
+        let rows: Vec<String> = screen.rows(0, cols).map(|row| row.trim_end().to_owned()).collect();
+        screen.set_scrollback(0);
+        let first = rows.iter().position(|row| !row.is_empty()).unwrap_or(rows.len());
+        let end = rows.iter().rposition(|row| !row.is_empty()).map_or(first, |last| last + 1);
+        rows[first..end].join("\n")
+    }
+
     /// The bytes of a paste: bracketed when the child asked for it (`?2004`), as a terminal does.
     pub(super) fn paste(&self, text: &str) -> Vec<u8> {
         let bytes = super::input(Event::Paste(text.to_owned())).unwrap_or_default();

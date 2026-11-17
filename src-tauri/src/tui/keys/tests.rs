@@ -1409,6 +1409,39 @@ fn ctrl_v_asks_for_the_clipboard_in_the_input_and_the_secret_entry_only() {
     assert_eq!(modal.handle(ctrl_v(Kind::Press)), Action::None);
 }
 
+// ---------- terminal-manager S5: y and Y copy in navigation ----------
+
+#[test]
+fn y_copies_the_last_reply_and_shift_y_its_last_code_block_in_navigation_only() {
+    assert_eq!(State::default().handle(ch('y')), Action::CopyReply);
+    assert_eq!(State::default().handle(ev(K::Char('Y'), M::SHIFT, Kind::Press)), Action::CopyCode);
+    assert_eq!(State::default().handle(ev(K::Char('y'), M::SHIFT, Kind::Press)), Action::CopyCode, "a host that reports Shift+y in lowercase");
+    assert_eq!(State::default().handle(ch('Y')), Action::CopyCode);
+    let mut window = State { window: true, ..State::default() };
+    assert_eq!(window.handle(ch('y')), Action::CopyReply, "a detail window keeps only its own keys");
+    // In the input both are text (rule 5), and Ctrl or Alt with them is nothing.
+    let mut s = typing();
+    assert_eq!((s.handle(ch('y')), s.handle(ch('Y'))), (Action::Redraw, Action::Redraw));
+    assert_eq!(s.input, "yY");
+    for mods in [M::CONTROL, M::ALT] {
+        assert_eq!(State::default().handle(ev(K::Char('y'), mods, Kind::Press)), Action::None, "{mods:?}");
+    }
+    // A held key copies once.
+    assert_eq!(State::default().handle(ev(K::Char('y'), M::NONE, Kind::Repeat)), Action::None);
+}
+
+#[test]
+fn the_navigation_keys_that_existed_keep_their_actions() {
+    let mut s = State::default();
+    assert_eq!(s.handle(ch('j')), Action::Move(Dir::Down));
+    assert_eq!(s.handle(ch('k')), Action::Move(Dir::Up));
+    assert_eq!(s.handle(ch('o')), Action::OpenTerminal);
+    assert_eq!(s.handle(ch('O')), Action::OpenRawTerminal);
+    assert_eq!(s.handle(ch('!')), Action::NextAlert);
+    assert_eq!(s.handle(key(K::Enter)), Action::Select);
+    assert_eq!(s.handle(ch('q')), Action::Quit);
+}
+
 // ---------- terminal-manager S3: Alt+V and image chips ----------
 
 #[test]

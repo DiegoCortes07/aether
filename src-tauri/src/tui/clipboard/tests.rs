@@ -153,6 +153,39 @@ fn the_file_name_takes_the_next_free_number_and_the_folder_is_created() {
     assert_eq!(std::fs::read(&first).unwrap(), b"uno", "the first file is left as it was");
 }
 
+// ---------- terminal-manager S4: OSC 52 where there is no native clipboard ----------
+
+#[test]
+fn an_osc_52_copy_is_the_exact_escape_sequence_and_a_text_over_the_bound_is_refused() {
+    assert_eq!(osc52("hola").unwrap(), b"\x1b]52;c;aG9sYQ==\x07");
+    assert_eq!(osc52("ñ\n").unwrap(), b"\x1b]52;c;w7EK\x07", "UTF-8 bytes, a line break included");
+    assert_eq!(osc52("").unwrap(), b"\x1b]52;c;\x07");
+    let at_bound = "x".repeat(OSC52_LIMIT);
+    assert_eq!(osc52(&at_bound).unwrap().len(), 7 + 100_000 + 1, "the bound itself goes: its base64 is 100 000 bytes");
+    let error = osc52(&format!("{at_bound}x")).unwrap_err();
+    assert_eq!((error.kind(), error.to_string()), (io::ErrorKind::InvalidInput, OSC52_TOO_LONG.to_owned()), "one byte over is refused, not cut");
+    // The bound is in bytes: 37 500 two-byte characters fill it.
+    assert!(osc52(&"ñ".repeat(OSC52_LIMIT / 2)).is_ok() && osc52(&"ñ".repeat(OSC52_LIMIT / 2 + 1)).is_err());
+}
+
+// ---------- terminal-manager S5: the last code block of a reply ----------
+
+#[test]
+fn the_last_code_block_is_its_content_without_fences_or_language() {
+    let reply = "Primero:\n```rust\nfn uno() {}\n```\nY luego:\n```\nlet dos = 2;\n  sangrado\n```\nfin";
+    assert_eq!(last_code_block(reply).as_deref(), Some("let dos = 2;\n  sangrado"), "the last one, its own indent kept");
+    assert_eq!(last_code_block("```sh\nls -la\n```").as_deref(), Some("ls -la"));
+    // A fence inside a list: the content loses the indent the fence had, no more.
+    assert_eq!(last_code_block("1. Ejecuta:\n   ```\n   cargo test\n     --lib\n   ```").as_deref(), Some("cargo test\n  --lib"));
+    // A fence with a language inside a block is content; only backticks alone close it.
+    assert_eq!(last_code_block("````\n```rust\n````").as_deref(), Some("```rust"));
+    // A fence left open runs to the end, as Markdown draws it; a blank block is passed over.
+    assert_eq!(last_code_block("```\nabierto\nsigue").as_deref(), Some("abierto\nsigue"));
+    assert_eq!(last_code_block("```\nbueno\n```\n```\n   \n```").as_deref(), Some("bueno"));
+    assert_eq!(last_code_block("sin código, solo `inline`"), None);
+    assert_eq!(last_code_block("```\n```"), None);
+}
+
 #[test]
 fn setting_text_empties_the_image_slot_as_the_real_clipboard_does() {
     set_image(packed(40, 2, 2, 24, 0, &[], &[&BOTTOM_24, &TOP_24]));

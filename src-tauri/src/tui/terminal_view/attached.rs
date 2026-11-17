@@ -6,7 +6,8 @@
 //! included. Ctrl+] detaches. Ctrl+B is a tmux-style prefix (`command`): `c`/Tab give the chat the keys, `n`/`p` move the
 //! pane to the next or previous hosted terminal (tabs), `%` splits with a second one, `o`/arrows move the focus between
 //! panes, `x` closes the focused one, `[` opens the history mode (`history_key`: move, search, `q`/Esc leave), `z`
-//! zooms, `d` detaches, `?` explains, Ctrl+B Ctrl+B is a literal Ctrl+B; anything else is dropped with a hint.
+//! zooms, `d` detaches, `y` copies the text the focused pane shows (its live screen, or the rows of its history in view;
+//! terminal-manager S5), `?` explains, Ctrl+B Ctrl+B is a literal Ctrl+B; anything else is dropped with a hint.
 //!
 //! Mouse (`mouse`): a child that asked for the mouse gets it at its own cells; otherwise the wheel moves the pane's own
 //! history (5000 rows, «historial −N» in the status bar; a key or scrolling back down returns to the live screen,
@@ -51,6 +52,8 @@ pub(crate) enum Outcome {
     FocusChat,
     /// Every pane detached; the note goes to the chat.
     Detach(String),
+    /// `Ctrl+B y` (terminal-manager S5): the text the focused pane shows, for the clipboard.
+    Copy(String),
 }
 
 /// What the loop does after a mouse event of the view.
@@ -93,9 +96,9 @@ pub(crate) struct Attached {
 }
 
 /// What `Ctrl+B ?` shows in the status bar: every key the prefix takes.
-pub(crate) const PREFIX_HELP: &str = "Ctrl+B y: c/Tab chat · n/p pestaña · % dividir · o/flechas cambiar panel · x cerrar panel · [ historial · z zoom · d separar · Ctrl+B envía Ctrl+B";
+pub(crate) const PREFIX_HELP: &str = "Tras Ctrl+B: c/Tab chat · n/p pestaña · % dividir · o/flechas cambiar panel · x cerrar panel · [ historial · y copiar lo que se ve · z zoom · d separar · Ctrl+B envía Ctrl+B";
 /// What the history mode says of itself, and when a key has no use there.
-const HISTORY_HELP: &str = "historial: PageUp/PageDown ↑/↓ Home/End · / buscar · n siguiente · q o Esc sale";
+const HISTORY_HELP: &str = "historial: PageUp/PageDown ↑/↓ Home/End · / buscar · n siguiente · Ctrl+B y copia · q o Esc sale";
 /// Rows the wheel moves the history per notch, as it moves the chat.
 const WHEEL_ROWS: usize = 3;
 /// The status bar while the prefix waits for its key.
@@ -289,6 +292,11 @@ impl Attached {
         }
     }
 
+    /// What the loop has to say in the status bar until the next key (what `Ctrl+B y` copied).
+    pub(crate) fn tell(&mut self, note: impl Into<String>) {
+        self.hint = Some(note.into());
+    }
+
     /// Puts `note` in the status bar until the next key.
     fn say(&mut self, note: impl Into<String>) -> Outcome {
         self.hint = Some(note.into());
@@ -334,6 +342,14 @@ impl Attached {
                 Outcome::Redraw
             }
             (_, Some('d')) => Outcome::Detach(DETACHED.into()),
+            // What the focused pane shows: the live screen, or the rows of its history in view (S5).
+            (_, Some('y')) => {
+                let pane = &self.panes[self.focused];
+                let mut term = pane.term();
+                // The rows the last frame showed: history that grew since then pushed them further back (`render`).
+                let back = if pane.scroll > 0 { pane.scroll + term.history().saturating_sub(pane.seen) } else { 0 };
+                Outcome::Copy(term.text(back))
+            }
             (_, Some('?')) => self.say(PREFIX_HELP),
             _ => self.say(PREFIX_UNKNOWN),
         }

@@ -4037,6 +4037,77 @@ fn ctrl(c: char) -> Event {
     Event::Key(key(KeyCode::Char(c), KeyModifiers::CONTROL, KeyEventKind::Press))
 }
 
+// ---------- terminal-manager S5: Ctrl+B y copies what the attached pane shows ----------
+
+#[test]
+fn ctrl_b_y_copies_the_text_the_attached_pane_shows_and_never_sends_it_to_the_child() {
+    clipboard::set("antes").unwrap();
+    let (frame, host) = attached_run_with(b"linea A\r\n  linea B  \r\n", vec![ctrl('b'), press(KeyCode::Char('y'))]);
+    assert_eq!(clipboard::get().unwrap().as_deref(), Some("linea A\n  linea B"), "the rows on screen, blank ends and rows dropped\n{frame}");
+    let status = frame.lines().last().unwrap();
+    assert!(status.contains("Copiado al portapapeles: 17"), "the status bar says it, in view even when the pane is zoomed\n{frame}");
+    assert!(frame.lines().filter(|row| row.contains("Copiado al portapapeles: 17")).count() == 2, "so does the chat's note, as for a drag\n{frame}");
+    assert!(host.writes().is_empty(), "the prefix and its y never reach the child: {:?}", host.writes());
+    // A pane with nothing on it copies nothing and says so.
+    clipboard::set("antes").unwrap();
+    let (frame, _) = attached_run_with(b"", vec![ctrl('b'), press(KeyCode::Char('y'))]);
+    assert_eq!(clipboard::get().unwrap().as_deref(), Some("antes"));
+    assert!(frame.contains("La terminal no muestra texto"), "{frame}");
+}
+
+#[test]
+fn ctrl_b_y_in_the_history_copies_the_rows_in_view_not_the_live_screen() {
+    let lines: String = (0..60).map(|i| format!("linea {i}\r\n")).collect();
+    let wheel = || pointer_at(MouseEventKind::ScrollUp, 10, 10);
+    let (frame, _) = attached_run_with(lines.as_bytes(), vec![wheel(), wheel(), ctrl('b'), press(KeyCode::Char('y'))]);
+    let copied = clipboard::get().unwrap().unwrap_or_default();
+    let shown: Vec<&str> = frame.lines().filter_map(|row| row.split('│').nth(1)).map(str::trim).filter(|cell| cell.starts_with("linea ")).collect();
+    assert_eq!(copied.lines().collect::<Vec<_>>(), shown, "exactly the rows the pane shows\n{frame}");
+    assert!(copied.contains("linea 30") && !copied.contains("linea 59"), "{copied}");
+    // The history mode (Ctrl+B [) copies what it shows the same way.
+    let up = || press(KeyCode::Up);
+    attached_run_with(lines.as_bytes(), vec![ctrl('b'), press(KeyCode::Char('[')), up(), up(), ctrl('b'), press(KeyCode::Char('y'))]);
+    let copied = clipboard::get().unwrap().unwrap_or_default();
+    assert_eq!(copied.lines().last(), Some("linea 58"), "two rows back: the blank live row and «linea 59» are below the view\n{copied}");
+}
+
+// ---------- terminal-manager S5: y and Y copy AETHER's last reply or its last code block ----------
+
+#[test]
+fn copying_a_reply_puts_its_text_or_its_last_code_block_on_the_clipboard() {
+    let reply = "Prueba esto:\n```sh\ncargo test --lib\n```\ny esto:\n```rust\nfn main() {}\n```";
+    clipboard::set("antes").unwrap();
+    assert_eq!(copy_reply(Some(reply), false), format!("Copiado al portapapeles: {} caracteres.", reply.chars().count()));
+    assert_eq!(clipboard::get().unwrap().as_deref(), Some(reply), "y: the whole reply, fences included");
+    assert_eq!(copy_reply(Some(reply), true), "Copiado al portapapeles: 12 caracteres.");
+    assert_eq!(clipboard::get().unwrap().as_deref(), Some("fn main() {}"), "Y: the last block's content only");
+    // Nothing to copy: the clipboard keeps what it had.
+    clipboard::set("antes").unwrap();
+    assert_eq!(copy_reply(Some("sin bloques de código"), true), NO_CODE);
+    assert_eq!(copy_reply(None, false), NO_REPLY);
+    assert_eq!(copy_reply(Some("  \n "), true), NO_REPLY);
+    assert_eq!(clipboard::get().unwrap().as_deref(), Some("antes"));
+}
+
+#[test]
+fn a_copy_the_clipboard_refuses_says_why_and_a_system_failure_stays_generic() {
+    let too_long = io::Error::new(io::ErrorKind::InvalidInput, clipboard::OSC52_TOO_LONG);
+    assert_eq!(copy_failed(&too_long), clipboard::OSC52_TOO_LONG, "S4: the OSC 52 bound is said word for word");
+    assert_eq!(copy_failed(&io::Error::from(io::ErrorKind::InvalidInput)), COPY_FAILED, "a system error is never shown raw");
+    assert_eq!(copy_failed(&io::Error::other("acceso denegado")), COPY_FAILED);
+}
+
+#[test]
+fn y_in_navigation_says_in_the_note_what_it_copied_and_types_in_the_input() {
+    // A chat with nothing said yet: `y` copies nothing and says so; in the input it is a letter.
+    clipboard::set("antes").unwrap();
+    let frame = screen(&clip_run(vec![Some(press(KeyCode::Char('y')))]));
+    assert!(aether_note(&frame).contains("AETHER todavía no ha respondido"), "{frame}");
+    let frame = screen(&clip_run(vec![Some(press(KeyCode::Char('i'))), None, Some(press(KeyCode::Char('y')))]));
+    assert!(frame.lines().last().unwrap().contains("❯ y"), "{frame}");
+    assert_eq!(clipboard::get().unwrap().as_deref(), Some("antes"));
+}
+
 /// terminal-manager S9: `Ctrl+B c` gives AETHER's input the keys while the terminal stays on screen, typing there is
 /// the chat's (nothing reaches the child), `Ctrl+B` in the chat gives the keys back, the draft is kept, and `Tab` after
 /// the prefix is `c` too.

@@ -80,6 +80,12 @@ const COPY_FAILED: &str = "No se pudo copiar al portapapeles.";
 const PASTE_FAILED: &str = clipboard::READ_FAILED;
 /// Alt+V on a clipboard with neither an image nor text (terminal-manager S3).
 const NOTHING_TO_PASTE: &str = "El portapapeles no tiene ninguna imagen ni texto que pegar.";
+/// `y` or `Y` before AETHER said anything (terminal-manager S5).
+const NO_REPLY: &str = "AETHER todavía no ha respondido nada que copiar.";
+/// `Y` on a reply without a fenced code block.
+const NO_CODE: &str = "La última respuesta de AETHER no tiene ningún bloque de código.";
+/// `Ctrl+B y` on a pane that shows no text.
+const PANE_EMPTY: &str = "La terminal no muestra texto; no se copió nada.";
 const RESTORE_FAILED: &str = "aether-tui could not restore the terminal";
 /// How long the loop waits for a key before it checks whether the HUD text changed (status moves without input).
 const TICK: Duration = Duration::from_millis(250);
@@ -915,13 +921,51 @@ fn scripted_quit() -> Event {
 /// Puts the text of a finished selection on the system clipboard (tui-five-adjustments S5) and says what happened, for
 /// the chat's note. A selection over blank cells copies nothing.
 fn copy_selection(text: &str) -> String {
+    copy_text(text, "La selección no tiene texto; no se copió nada.")
+}
+
+/// Puts `text` on the clipboard and says what happened, for the chat's note: `empty` when it holds nothing but blanks,
+/// else «Copiado al portapapeles: N caracteres.» or why not (`copy_failed`).
+fn copy_text(text: &str, empty: &str) -> String {
     if text.trim().is_empty() {
-        return "La selección no tiene texto; no se copió nada.".to_owned();
+        return empty.to_owned();
     }
     match clipboard::set(text) {
         Ok(()) => format!("Copiado al portapapeles: {} caracteres.", text.chars().count()),
-        Err(_) => COPY_FAILED.to_owned(),
+        Err(error) => copy_failed(&error),
     }
+}
+
+/// What a copy the clipboard did not take says: the clipboard's own refusal (an OSC 52 copy over its bound,
+/// terminal-manager S4: an `InvalidInput` error of its own making, never one of the system's) word for word, else
+/// `COPY_FAILED`.
+fn copy_failed(error: &io::Error) -> String {
+    match error.get_ref() {
+        Some(reason) if error.kind() == io::ErrorKind::InvalidInput => reason.to_string(),
+        _ => COPY_FAILED.to_owned(),
+    }
+}
+
+/// `y` and `Y` in navigation (terminal-manager S5): AETHER's last reply (`reply`), or the last fenced code block of it
+/// without its fences (`code`), onto the clipboard; what the chat's note says, as for a drag.
+fn copy_reply(reply: Option<&str>, code: bool) -> String {
+    let Some(reply) = reply.filter(|reply| !reply.trim().is_empty()) else { return NO_REPLY.to_owned() };
+    if !code {
+        return copy_text(reply, NO_REPLY);
+    }
+    match clipboard::last_code_block(reply) {
+        Some(block) => copy_text(&block, NO_CODE),
+        None => NO_CODE.to_owned(),
+    }
+}
+
+/// AETHER's last reply in the chat's log, for `y`/`Y` (terminal-manager S5).
+///
+/// PENDING (cross-lane, `tui/chat`): the log's entries have no reader outside `tui::chat` in a real build
+/// (`Log::entries` is test-only), so this finds nothing yet and `y`/`Y` say there is nothing to copy. The merge wires
+/// it to a `Log` accessor of the chat lane: the text of the last `Entry::Aether`.
+fn last_reply(_panel: &Panel) -> Option<String> {
+    None
 }
 
 /// `note` in the chat's note, on the next frame.
@@ -1495,6 +1539,13 @@ where
                 };
                 if let Some(panel) = panel.as_mut() { panel.tell(note); }
             }
+            // `y` / `Y` (terminal-manager S5): the last reply or its last code block, said in the chat's note.
+            Action::CopyReply | Action::CopyCode => {
+                if let Some(panel) = panel.as_mut() {
+                    let note = copy_reply(last_reply(panel).as_deref(), action == Action::CopyCode);
+                    panel.tell(note);
+                }
+            }
             Action::OpenProviderModal => open_picker(&mut picker, panel.as_ref()),
             Action::ModalMove(dir) => picker.step(*dir),
             // The row under the cursor goes through the audited `/provider` path and the rows are rebuilt for this same
@@ -1824,6 +1875,18 @@ fn attached_outcome(outcome: terminal_view::Outcome, attached: &mut Option<termi
             leaving.extend(attached.take().map(terminal_view::Attached::close).unwrap_or_default());
             // Back on the radar, where the terminal still is.
             state.focus = Focus::Navigation;
+            if let Some(panel) = panel {
+                panel.tell(note);
+            }
+            Action::Redraw
+        }
+        // `Ctrl+B y` (S5): what the pane shows goes to the clipboard; the chat's note says so, as for a drag over the
+        // pane, and so does the status bar, which stays in view when the pane is zoomed.
+        terminal_view::Outcome::Copy(text) => {
+            let note = copy_text(&text, PANE_EMPTY);
+            if let Some(view) = attached.as_mut() {
+                view.tell(note.clone());
+            }
             if let Some(panel) = panel {
                 panel.tell(note);
             }

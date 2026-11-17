@@ -80,6 +80,10 @@
 //!    holds a blank, a space between it and a word that touches it). No modal, secret entry or history search takes one
 //!    (`takes_image`).
 //!
+//! 15. Copy without the mouse (terminal-manager S5), in navigation focus: `y` is `CopyReply` (AETHER's last reply) and
+//!    `Y` is `CopyCode` (the last fenced code block of that reply, without its fences). The loop copies and says what in
+//!    the chat's note. In the input both are text (rule 5); Ctrl+Shift+C stays Windows Terminal's own copy.
+//!
 //! Alt/Ctrl combinations other than the actions above do nothing and never insert text. One exception is
 //! Ctrl+Alt on a character: Windows reports AltGr (needed for `@` on Spanish layouts) that way, so
 //! in input focus it types the character. Ctrl+V in the input or the secret entry is `PasteClipboard`
@@ -230,6 +234,10 @@ pub(crate) enum Action {
     PasteClipboard,
     /// Alt+V in the input (rule 14): the loop pastes the clipboard's image as an `[Image #N]` chip, else its text.
     PasteImage,
+    /// `y` in navigation (rule 15): AETHER's last reply onto the clipboard.
+    CopyReply,
+    /// `Y` in navigation (rule 15): the last fenced code block of AETHER's last reply onto the clipboard.
+    CopyCode,
     /// State changed in a way that only needs a redraw (typing, cursor, resize).
     Redraw,
     None,
@@ -860,6 +868,10 @@ impl State {
                 self.modal = Some(Modal::Provider);
                 Action::OpenProviderModal
             }
+            // Copy without the mouse (rule 15); some hosts report Shift+y as a lowercase `y` with Shift.
+            KeyCode::Char('Y') => Action::CopyCode,
+            KeyCode::Char('y') if key.modifiers.contains(KeyModifiers::SHIFT) => Action::CopyCode,
+            KeyCode::Char('y') => Action::CopyReply,
             // `!` and `?` (rule 10) belong to the radar: with a detail window on screen they do nothing.
             KeyCode::Char('!') if !self.window => Action::NextAlert,
             KeyCode::Char('?') if !self.window => {

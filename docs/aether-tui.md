@@ -73,6 +73,7 @@ process.
 | `x` | close the focused pane (it detaches); with one pane, the same as `d` |
 | `[` | history mode over the pane's own scrollback: PageUp/PageDown, ↑/↓, Home/End move; `/` searches back (Enter searches, Esc cancels) and `n` finds the next older match; `q` or Esc return to the live screen; nothing reaches the child meanwhile |
 | `z` | zoom: the pane takes the whole body and the chat is hidden; again to bring it back |
+| `y` | copy the text the pane shows (the live screen, or the history rows in view) to the clipboard (terminal-manager S5) |
 | `d` | detach, like Ctrl+] |
 | `?` | a one-line hint of these keys in the status bar |
 | Ctrl+B | send a literal Ctrl+B to the child |
@@ -2806,6 +2807,30 @@ takes one: as the path of a PNG file that the agent reading the message opens.
   grande para pegarla.»; a file that cannot be written «No se pudo guardar la imagen pegada.»
 - The tests give the in-memory clipboard an image slot (setting text empties it, as `EmptyClipboard` does) and
   `save_image` a data root under the test temp, so they never touch the user's clipboard or data folder.
+
+## Copy without the mouse, and beyond Windows (terminal-manager T4; S4, S5)
+
+**Keys (S5).** In navigation focus `y` copies AETHER's last reply and `Y` (Shift+y) the content of the last fenced code
+block of that reply: the lines between a ```` ``` ```` fence (with or without a language) and the next line of backticks
+alone, without either fence, each losing the indent its opening fence had; a fence left open runs to the end
+(`clipboard::last_code_block`). The chat's note says `Copiado al portapapeles: N caracteres.`, as for a drag, or
+«AETHER todavía no ha respondido nada que copiar.» / «La última respuesta de AETHER no tiene ningún bloque de código.»,
+and the clipboard keeps what it had. In the input both letters are text. Ctrl+Shift+C stays Windows Terminal's own copy.
+The reply comes from the chat's log, whose entries the chat module does not expose yet outside itself: until the merge
+wires `last_reply` (`tui.rs`) to that accessor, `y`/`Y` find no reply.
+
+**Ctrl+B y** in an attached terminal copies the text the focused pane shows: its live screen, or, after the wheel or in
+the history mode (`Ctrl+B [`), the rows of its history in view, exactly as the last frame drew them. Each row's blank end
+and the blank rows above and below the text are dropped. The chat's note and the pane's status bar say what was copied
+(«La terminal no muestra texto; no se copió nada.» for a blank pane); nothing reaches the child.
+
+**OSC 52 (S4).** Where there is no native clipboard (builds other than Windows), `clipboard::set` asks the terminal to
+copy: it writes `ESC ] 52 ; c ; <base64 of the UTF-8 text> BEL` to the terminal between two frames. A text over 75 000
+bytes (its base64 would pass 100 000, about where terminals stop taking the sequence) is refused, not cut, and the copy's
+note says «El texto es demasiado largo para copiarlo a través de la terminal.» A terminal without OSC 52 ignores the
+sequence. Reading the clipboard still fails there, so a paste is the terminal's own: its paste shortcut types the text,
+which the loop reads as one paste (chips included). Windows keeps the Win32 clipboard. The non-Windows path is not
+compiled on the Windows development machine; its byte sequence and bound are unit-tested (`clipboard::osc52`).
 
 ## Ctrl+C and Ctrl+D (terminal-manager T1; S7)
 

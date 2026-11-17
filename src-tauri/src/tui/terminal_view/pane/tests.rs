@@ -229,6 +229,22 @@ fn the_history_is_painted_rows_back_and_clamped_to_what_it_holds() {
 }
 
 #[test]
+fn the_text_of_the_view_is_its_rows_rows_back_without_blank_ends_and_leaves_the_live_screen() {
+    // terminal-manager S5, `Ctrl+B y`.
+    let mut term = Term::new(6, 3);
+    term.feed(b"\r\n ab  \r\ncd", false);
+    assert_eq!(term.text(0), " ab\ncd", "the blank row above and the blank ends go; the indent stays");
+    for line in 0..10 {
+        term.feed(format!("\r\nl{line}").as_bytes(), false);
+    }
+    assert_eq!(term.text(0), "l7\nl8\nl9");
+    assert_eq!(term.text(4), "l3\nl4\nl5", "four rows back, as `paint` shows them");
+    assert_eq!(term.text(usize::MAX).lines().next(), Some(" ab"), "clamped to the oldest row (the blank one above it dropped)");
+    assert_eq!(term.parser.screen().scrollback(), 0, "the parser stays on the live screen");
+    assert_eq!(Term::new(4, 2).text(0), "", "a blank screen has no text");
+}
+
+#[test]
 fn the_cursor_position_the_child_asks_for_is_answered_from_its_screen() {
     let mut term = Term::new(10, 3);
     term.feed(b"\r\nab\x1b[6n", false);
