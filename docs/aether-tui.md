@@ -1351,6 +1351,8 @@ Pure logic in `tui/keys.rs` (state machine) and `tui/layout.rs` (rects), wired i
 **Key events.** Only `Press` counts; `Release` is ignored. `Repeat` is honored only for Up/Down in
 navigation and in the modal, and for characters, Backspace, Delete, Left and Right while typing
 (holding a key types); a repeated `q`, Enter or Esc never fires twice. Ctrl+C is `Quit` everywhere.
+(Superseded: Ctrl+C now needs a second press, and pastes keep their line breaks or become chips; see «Input editor»
+and «Ctrl+C and Ctrl+D» below.)
 
 **Input in bursts (tui-five-adjustments S4).** The loop no longer draws a frame after every key. After an action that
 changes the screen it reads again with a zero wait (`next_event(Duration::ZERO)`), so every key already queued, from a
@@ -2711,3 +2713,24 @@ last (Down) line; the command preview keeps them while it is shown. Home/End mov
 
 Ctrl+↑/↓ and Ctrl+Home/End still scroll the chat, Ctrl+X still cancels the turn, Ctrl+V still pastes and Ctrl+Alt on a
 character (AltGr) still types it.
+
+## Ctrl+C and Ctrl+D (terminal-manager T1; S7)
+
+Ctrl+C no longer quits on the first press (it replaces «Ctrl+C is `Quit` everywhere», keys rule 2):
+
+- In the input with text, it clears the input; Ctrl+Z brings the text back, chips included.
+- With an empty input (or in navigation focus) while AETHER runs a turn, it cancels the turn exactly as Ctrl+X does.
+  Once a key has cancelled the turn, the next Ctrl+C arms the quit even if the turn has not ended yet, so a turn that
+  ignores the stop never traps the user.
+- Otherwise, and always under a modal (the picker, the legend) or in the secret entry, the first press arms the quit:
+  the input bar reads «Pulsa Ctrl+C otra vez para salir» and a second Ctrl+C within 2 seconds quits. Any other key press
+  (or a paste) disarms it; a key release or a held Ctrl+C does not. The loop drops an arm that got no second press in
+  time on its next tick, and the hint goes with it. In the Ctrl+R search, Ctrl+C leaves the search.
+- Ctrl+D with an empty input arms or confirms the quit the same way («Pulsa Ctrl+D otra vez para salir»); with text it
+  does nothing.
+- `q` in navigation still quits at once. Inside an attached terminal Ctrl+C is still a byte for the child.
+
+The key machine stays pure: the loop tells it the time (`State::now_ms`) and whether a turn that no key has cancelled
+is running (`State::busy`) before every key. Tests that script the loop through `one_at_a_time` end it with one Ctrl+C,
+which that test source turns into a confirmed quit (`scripted_quit`, tests only); the tests of the keys themselves hand
+the real key over.

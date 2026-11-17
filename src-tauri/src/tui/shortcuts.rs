@@ -57,6 +57,8 @@ pub(crate) const SHORTCUTS: &[Shortcut] = &[
     row("Ctrl+↑ / Ctrl+↓", RADAR_Y_ENTRADA, "desplazar el chat unas líneas"),
     row("Ctrl+Home / Ctrl+End", RADAR_Y_ENTRADA, "mensaje más antiguo o más reciente"),
     row("Ctrl+X", RADAR_Y_ENTRADA, "cancelar el turno de AETHER"),
+    row("Ctrl+C", RADAR_Y_ENTRADA, "borrar la entrada; vacía, cancelar el turno de AETHER; si no, dos veces para salir"),
+    row("Ctrl+D", RADAR_Y_ENTRADA, "con la entrada vacía, dos veces para salir"),
     row("Enter", ENTRADA, "enviar el mensaje o el comando"),
     row("Esc", ENTRADA, "volver al radar (el borrador se guarda)"),
     row("Shift+Enter", ENTRADA, "salto de línea"),
@@ -82,5 +84,6 @@ pub(crate) const SHORTCUTS: &[Shortcut] = &[
     row("j / k", SELECTOR, "mover"),
     row("Enter", SELECTOR, "elegir"),
     row("Esc / q", SELECTOR, "cerrar (o volver a los proveedores)"),
+    row("Ctrl+C", SELECTOR, "dos veces para salir"),
     row("Ctrl+]", TERMINAL, "volver sin cerrar la terminal"),
 ];

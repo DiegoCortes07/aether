@@ -20,7 +20,7 @@ fn hosted_terminal_open_is_a_navigation_action_not_chat_text() {
     let mut input = typing();
     assert_eq!(input.handle(ch('o')), Action::Redraw);
     assert_eq!(input.input, "o");
-    assert_eq!(State::default().handle(ctrl_c()), Action::Quit);
+    assert_eq!(State::default().handle(ctrl_c()), Action::QuitArmed, "terminal-manager S7: the first press only arms the quit");
 }
 
 fn typing() -> State {
@@ -220,13 +220,16 @@ fn shift_letter_inserts_the_uppercase_char() {
 }
 
 #[test]
-fn ctrl_c_quits_from_every_focus_and_mode() {
+fn ctrl_c_quits_from_every_focus_and_mode_on_the_second_press() {
+    // terminal-manager S7 (it used to quit on the first press): with nothing typed and no turn running, the first press
+    // arms the quit and the second quits.
     let upper = ev(K::Char('C'), M::CONTROL | M::SHIFT, Kind::Press);
     for k in [ctrl_c(), upper] {
-        assert_eq!(State::default().handle(k), Action::Quit);
-        assert_eq!(typing().handle(k), Action::Quit);
-        assert_eq!(commanding().handle(k), Action::Quit);
-        assert_eq!(with_modal().handle(k), Action::Quit);
+        for mut s in [State::default(), typing(), commanding(), with_modal()] {
+            assert_eq!(s.handle(k), Action::QuitArmed, "{k:?}");
+            assert_eq!(s.quit_hint(), Some(QUIT_HINT));
+            assert_eq!(s.handle(k), Action::Quit, "{k:?}");
+        }
     }
     let mut s = typing();
     s.handle(ctrl_c());
@@ -1166,7 +1169,8 @@ fn with_a_window_open_esc_the_arrows_the_page_keys_and_enter_act_on_the_window()
     // Every other navigation key keeps its meaning with a window open.
     let kept = [
         (ch('q'), Action::Quit),
-        (ctrl_c(), Action::Quit),
+        // terminal-manager S7: the first Ctrl+C arms the quit there as anywhere.
+        (ctrl_c(), Action::QuitArmed),
         (ch(' '), Action::ToggleGroup),
         (key(K::Tab), Action::ToggleGroup),
         (ch('i'), Action::FocusInput),
@@ -1333,7 +1337,9 @@ fn only_a_press_closes_the_legend_and_ctrl_c_still_quits_from_it() {
     let mut s = with_legend();
     assert_eq!(s.paste("hola"), Action::None, "a paste is not a key and types nothing in navigation");
     assert_eq!(key_state(&s), (Focus::Navigation, String::new(), false, Some(Modal::Legend)));
-    assert_eq!(s.handle(ctrl_c()), Action::Quit, "rule 2 comes before every modal");
+    assert_eq!(s.handle(ctrl_c()), Action::QuitArmed, "rule 2 comes before every modal");
+    assert_eq!(s.modal, Some(Modal::Legend), "the first press leaves the legend open");
+    assert_eq!(s.handle(ctrl_c()), Action::Quit);
 }
 
 #[test]
@@ -1771,6 +1777,147 @@ fn the_keys_that_already_had_a_meaning_keep_it_in_input_focus() {
     assert_eq!(s.handle(kev(K::Char('v'), M::CONTROL)), Action::PasteClipboard);
     assert_eq!(s.handle(ev(K::Char('@'), M::CONTROL | M::ALT, Kind::Press)), Action::Redraw, "AltGr still types");
     assert_eq!(s.input, "abc@");
+}
+
+// ---------- terminal-manager S7: Ctrl+C and Ctrl+D ----------
+
+#[test]
+fn ctrl_c_clears_a_non_empty_input_and_ctrl_z_brings_it_back_chips_included() {
+    let mut s = typing();
+    type_str(&mut s, "hola ");
+    s.paste(&block(3, "\n"));
+    let text = s.text();
+    assert_eq!(s.handle(ctrl_c()), Action::Redraw);
+    assert_eq!((s.input.as_str(), s.cursor, s.quit_hint()), ("", 0, None), "cleared, nothing armed");
+    assert_eq!(s.handle(kev(K::Char('z'), M::CONTROL)), Action::Redraw);
+    assert_eq!(s.text(), text, "Ctrl+Z restores the cleared text");
+    // In command mode too; the parked draft stays parked.
+    let mut c = typing();
+    type_str(&mut c, "borrador");
+    c.handle(key(K::Esc));
+    c.handle(ch(':'));
+    type_str(&mut c, "prov");
+    assert_eq!(c.handle(ctrl_c()), Action::Redraw);
+    assert_eq!((c.input.as_str(), c.command_mode), ("", true));
+    assert_eq!(c.handle(key(K::Esc)), Action::Redraw, "the empty command line lists every command: Esc hides the list");
+    assert_eq!(c.handle(key(K::Esc)), Action::LeaveInput);
+    assert_eq!(c.input, "borrador");
+}
+
+#[test]
+fn ctrl_c_with_an_empty_input_or_in_navigation_cancels_a_running_turn() {
+    let mut s = typing();
+    s.busy = true;
+    assert_eq!(s.handle(ctrl_c()), Action::CancelTurn);
+    assert_eq!(s.quit_hint(), None, "a cancel arms nothing");
+    let mut nav = typing();
+    type_str(&mut nav, "borrador");
+    nav.handle(key(K::Esc));
+    nav.busy = true;
+    assert_eq!(nav.handle(ctrl_c()), Action::CancelTurn, "navigation focus, even with a draft kept");
+    assert_eq!(nav.input, "borrador");
+    // Text in the input comes first: it is cleared, the turn keeps running.
+    let mut t = typing();
+    t.busy = true;
+    type_str(&mut t, "x");
+    assert_eq!(t.handle(ctrl_c()), Action::Redraw);
+    assert_eq!(t.handle(ctrl_c()), Action::CancelTurn);
+}
+
+#[test]
+fn the_second_press_quits_only_within_two_seconds_of_the_first() {
+    let mut s = State { now_ms: 10_000, ..State::default() };
+    assert_eq!(s.handle(ctrl_c()), Action::QuitArmed);
+    s.now_ms += QUIT_WINDOW_MS;
+    assert_eq!(s.handle(ctrl_c()), Action::Quit, "at two seconds");
+    let mut late = State { now_ms: 10_000, ..State::default() };
+    late.handle(ctrl_c());
+    late.now_ms += QUIT_WINDOW_MS + 1;
+    assert_eq!(late.handle(ctrl_c()), Action::QuitArmed, "too late: it arms again");
+    late.now_ms += 500;
+    assert_eq!(late.handle(ctrl_c()), Action::Quit);
+}
+
+#[test]
+fn the_loop_clears_an_expired_arm_on_its_tick() {
+    let mut s = State { now_ms: 1_000, ..State::default() };
+    s.handle(ctrl_c());
+    assert!(!s.expire_quit(1_000 + QUIT_WINDOW_MS), "still armed");
+    assert_eq!(s.quit_hint(), Some(QUIT_HINT));
+    assert!(s.expire_quit(1_001 + QUIT_WINDOW_MS));
+    assert_eq!(s.quit_hint(), None);
+    assert!(!s.expire_quit(9_999), "nothing left to expire");
+}
+
+#[test]
+fn any_other_key_or_a_paste_disarms_but_a_release_or_a_held_ctrl_c_does_not() {
+    for disarm in [ch('j'), key(K::Esc), ev(K::Down, M::NONE, Kind::Repeat), kev(K::Char('x'), M::ALT)] {
+        let mut s = State::default();
+        s.handle(ctrl_c());
+        s.handle(disarm);
+        assert_eq!(s.quit_hint(), None, "{disarm:?}");
+        assert_eq!(s.handle(ctrl_c()), Action::QuitArmed, "{disarm:?}: armed again, not quit");
+    }
+    let mut s = typing();
+    s.handle(ctrl_c());
+    assert_eq!(s.paste("hola"), Action::Redraw);
+    assert_eq!(s.quit_hint(), None, "a paste is typing");
+    for keep in [ev(K::Char('c'), M::CONTROL, Kind::Release), ev(K::Char('c'), M::CONTROL, Kind::Repeat), ev(K::Char('j'), M::NONE, Kind::Release)] {
+        let mut s = State::default();
+        s.handle(ctrl_c());
+        assert_eq!(s.handle(keep), Action::None, "{keep:?}");
+        assert_eq!(s.handle(ctrl_c()), Action::Quit, "{keep:?} kept the quit armed");
+    }
+}
+
+#[test]
+fn ctrl_d_on_an_empty_input_arms_and_confirms_the_quit_like_ctrl_c() {
+    let ctrl_d = kev(K::Char('d'), M::CONTROL);
+    for mut s in [State::default(), typing()] {
+        assert_eq!(s.handle(ctrl_d), Action::QuitArmed);
+        assert_eq!(s.quit_hint(), Some(QUIT_HINT_D));
+        assert_eq!(s.handle(ctrl_d), Action::Quit);
+    }
+    let mut mixed = typing();
+    mixed.handle(ctrl_c());
+    assert_eq!(mixed.handle(ctrl_d), Action::Quit, "a Ctrl+D confirms a Ctrl+C");
+    let mut mixed = typing();
+    mixed.handle(ctrl_d);
+    assert_eq!(mixed.handle(ctrl_c()), Action::Quit, "and the other way round");
+    let mut text = typing();
+    type_str(&mut text, "ab");
+    assert_eq!(text.handle(ctrl_d), Action::None, "with text it does nothing");
+    assert_eq!((text.input.as_str(), text.quit_hint()), ("ab", None));
+    let mut held = typing();
+    held.handle(ctrl_d);
+    assert_eq!(held.handle(ev(K::Char('d'), M::CONTROL, Kind::Repeat)), Action::None, "a held Ctrl+D never confirms");
+    assert_eq!(with_modal().handle(ctrl_d), Action::None, "the modal does not take it");
+}
+
+#[test]
+fn under_a_modal_in_the_secret_entry_or_the_search_ctrl_c_never_quits_on_the_first_press() {
+    for mut s in [with_modal(), with_legend()] {
+        let modal = s.modal;
+        assert_eq!(s.handle(ctrl_c()), Action::QuitArmed);
+        assert_eq!(s.modal, modal, "the modal stays open");
+        assert_eq!(s.handle(ctrl_c()), Action::Quit);
+    }
+    let mut secret = typing();
+    enter_key(&mut secret, "/key deepseek");
+    type_str(&mut secret, "sk-algo");
+    assert_eq!(secret.handle(ctrl_c()), Action::QuitArmed, "the key typed so far is not a text to clear");
+    assert!(secret.secret.as_ref().is_some_and(|k| !k.is_empty()));
+    assert_eq!(secret.handle(ctrl_c()), Action::Quit);
+    let mut search = typing();
+    type_str(&mut search, "borrador");
+    search.handle(kev(K::Char('r'), M::CONTROL));
+    assert_eq!(search.handle(ctrl_c()), Action::Redraw, "it leaves the search");
+    assert_eq!((search.search_view(), search.input.as_str()), (None, "borrador"));
+}
+
+#[test]
+fn q_in_navigation_still_quits_at_once() {
+    assert_eq!(State::default().handle(ch('q')), Action::Quit);
 }
 
 #[test]

@@ -4,7 +4,13 @@
 //! 1. Only `Press` counts. `Release` is always ignored. `Repeat` is honored only where holding a
 //!    key is natural: Up/Down in navigation and in the modal, and Char/Backspace/Delete/Left/Right
 //!    while typing. A repeated `q`, `Enter`, `Esc`... never fires an action twice.
-//! 2. Ctrl+C is `Quit` in every focus and mode.
+//! 2. Ctrl+C (terminal-manager S7), before every other rule: a second press within `QUIT_WINDOW_MS` of an armed one is
+//!    `Quit`. Otherwise, under a modal or in the secret entry it arms the quit (`QuitArmed`: the bar reads «Pulsa Ctrl+C
+//!    otra vez para salir»); in the history search it leaves the search; in input focus with text it clears the input
+//!    (Ctrl+Z brings it back); with a running turn (`State::busy`, set by the loop) it cancels it (`CancelTurn`, as Ctrl+X);
+//!    else it arms the quit. Ctrl+D with an empty input arms or confirms the quit the same way. Any other key press disarms;
+//!    releases and held repeats do not. The loop tells the time (`State::now_ms`) and clears an expired arm
+//!    (`expire_quit`). `q` in navigation still quits at once.
 //! 3. A modal swallows keys: j/k/Up/Down move, Enter chooses, Esc or `q` closes (it does not quit); in the model step of the `/model` picker (T9) the loop turns that close into a step back to the providers.
 //!    The legend of the sky is a modal too, with its own one-line form of this rule (rule 10).
 //! 4. Navigation focus owns the shortcuts (`q`, `j`/`k`, `m`, `i`, Space and Tab to fold a project group (S20), `/` and
@@ -38,7 +44,8 @@
 //!    the next line of the radar that needs the user (`Action::NextAlert`) and `?` opens the legend of the sky
 //!    (`Modal::Legend`, `Action::OpenLegend`). The legend is a modal with nothing to choose, so rule 3 is one line for it:
 //!    any press closes it (`Action::CloseLegend`) and does nothing else, the keys that mean something elsewhere (`q`, Esc,
-//!    Enter, `j`…) included; a held key never closes it (no repeat counts there), and Ctrl+C still quits (rule 2). In
+//!    Enter, `j`…) included; a held key never closes it (no repeat counts there), and Ctrl+C keeps rule 2 (it arms the
+//!    quit and leaves the legend open). In
 //!    input focus, command mode and the secret entry both characters are text (rule 5), and under the picker modal or
 //!    with a detail window on screen they do nothing.
 //!
@@ -164,6 +171,8 @@ pub(crate) enum Scroll {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Action {
     Quit,
+    /// The first Ctrl+C (or Ctrl+D) of rule 2: the quit waits for a second press; the input bar says so (`quit_hint`).
+    QuitArmed,
     /// Open the selected host-owned terminal; Ctrl+] returns without stopping it.
     OpenTerminal,
     Move(Dir),
@@ -251,6 +260,12 @@ pub(crate) struct State {
     undo: Vec<(String, usize)>,
     /// The last edit typed a character: the next typed one joins its undo step.
     typing_run: bool,
+    /// The clock in milliseconds (rule 2): the loop sets it before every key, so the machine reads no clock itself.
+    pub(crate) now_ms: u64,
+    /// AETHER is running a turn that no Ctrl+C or Ctrl+X has cancelled yet (rule 2); the loop sets it before every key.
+    pub(crate) busy: bool,
+    /// Ctrl+C or Ctrl+D armed the quit at this time (rule 2); the key names the hint.
+    quit_armed: Option<(u64, char)>,
     /// Ctrl+R (rule 13): the history search, while it is open.
     search: Option<Search>,
     /// The line as it was before the last plain message was sent, for `restore_submitted`.
@@ -266,6 +281,16 @@ pub(crate) const CHIP_LINES: usize = 3;
 pub(crate) const CHIP_CHARS: usize = 200;
 /// Most undo steps kept (rule 13).
 pub(crate) const UNDO_LIMIT: usize = 100;
+/// How long an armed quit waits for its second Ctrl+C (rule 2).
+pub(crate) const QUIT_WINDOW_MS: u64 = 2_000;
+/// What the input bar says while the quit is armed (rule 2).
+pub(crate) const QUIT_HINT: &str = "Pulsa Ctrl+C otra vez para salir";
+pub(crate) const QUIT_HINT_D: &str = "Pulsa Ctrl+D otra vez para salir";
+
+/// Ctrl+C, any case (Ctrl+Shift+C included).
+fn is_ctrl(key: KeyEvent, letter: char) -> bool {
+    key.modifiers.contains(KeyModifiers::CONTROL) && matches!(key.code, KeyCode::Char(c) if c.eq_ignore_ascii_case(&letter))
+}
 
 /// The chip a character of `input` stands for, when it is a chip's sentinel.
 pub(crate) fn chip_index(c: char) -> Option<usize> {
@@ -374,6 +399,57 @@ impl State {
             }
         }
         self.edited();
+    }
+
+    /// Ctrl+C (rule 2): quit on the second press, else the first thing it can do here.
+    fn ctrl_c(&mut self) -> Action {
+        if self.armed() {
+            return Action::Quit;
+        }
+        if self.modal.is_some() || self.secret.is_some() {
+            return self.arm_quit('C');
+        }
+        if self.search.take().is_some() {
+            return Action::Redraw;
+        }
+        if self.focus == Focus::Input && !self.input.is_empty() {
+            self.checkpoint(false);
+            self.input.clear();
+            self.cursor = 0;
+            self.edited();
+            return Action::Redraw;
+        }
+        if self.busy {
+            return Action::CancelTurn;
+        }
+        self.arm_quit('C')
+    }
+
+    fn armed(&self) -> bool {
+        self.quit_armed.is_some_and(|(at, _)| self.now_ms.saturating_sub(at) <= QUIT_WINDOW_MS)
+    }
+
+    /// The first press arms the quit (now); a second one, Ctrl+C or Ctrl+D, within `QUIT_WINDOW_MS` quits.
+    fn arm_quit(&mut self, key: char) -> Action {
+        if self.armed() {
+            return Action::Quit;
+        }
+        self.quit_armed = Some((self.now_ms, key));
+        Action::QuitArmed
+    }
+
+    /// What the input bar says while the quit is armed (rule 2).
+    pub(crate) fn quit_hint(&self) -> Option<&'static str> {
+        self.quit_armed.map(|(_, key)| if key == 'D' { QUIT_HINT_D } else { QUIT_HINT })
+    }
+
+    /// The loop's tick: an armed quit older than `QUIT_WINDOW_MS` at `now` is dropped; true when the hint must go.
+    pub(crate) fn expire_quit(&mut self, now: u64) -> bool {
+        let expired = self.quit_armed.is_some_and(|(at, _)| now.saturating_sub(at) > QUIT_WINDOW_MS);
+        if expired {
+            self.quit_armed = None;
+        }
+        expired
     }
 
     /// The line with every chip expanded to the text it stands for: what Enter sends (rule 11).
@@ -507,12 +583,14 @@ impl State {
         if key.kind == KeyEventKind::Release {
             return Action::None;
         }
-        if key.kind == KeyEventKind::Press
-            && key.modifiers.contains(KeyModifiers::CONTROL)
-            && matches!(key.code, KeyCode::Char(c) if c.eq_ignore_ascii_case(&'c'))
-        {
-            return Action::Quit;
+        // Rule 2: a held Ctrl+C or Ctrl+D repeats nothing, and neither disarms the quit it may have armed.
+        if is_ctrl(key, 'c') {
+            return if key.kind == KeyEventKind::Press { self.ctrl_c() } else { Action::None };
         }
+        if is_ctrl(key, 'd') && self.input.is_empty() && self.modal.is_none() && self.secret.is_none() && self.search.is_none() {
+            return if key.kind == KeyEventKind::Press { self.arm_quit('D') } else { Action::None };
+        }
+        self.quit_armed = None;
         if key.kind == KeyEventKind::Repeat && !self.repeatable(key.code) {
             return Action::None;
         }
@@ -557,6 +635,8 @@ impl State {
         if self.modal.is_some() || self.focus != Focus::Input || self.search.is_some() {
             return Action::None;
         }
+        // Typed text, as a key press would be (rule 2).
+        self.quit_armed = None;
         if let Some(secret) = self.secret.as_mut() {
             let before = secret.bullets().len();
             secret.push_str(text);
@@ -1026,8 +1106,8 @@ impl State {
     /// A plain line that starts with `/` is a command too (`/provider`), without the slash; a bare `/` sends nothing.
     /// Chips go out expanded (rule 11); a sent plain message also starts the next draft's chips and undo over.
     fn submit(&mut self) -> Action {
+        let text = self.text();
         let line = std::mem::take(&mut self.input);
-        let text = self.expand(&line);
         let cursor = std::mem::take(&mut self.cursor);
         self.typing_run = false;
         self.edited();

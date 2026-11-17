@@ -888,9 +888,26 @@ where
 
 /// A test's event source for the loop that never has a second event queued: the loop's zero-wait look ahead always finds
 /// the queue empty, so every event is drawn on its own frame (the loop as it was before tui-five-adjustments S4).
+/// A Ctrl+C press of the script becomes `scripted_quit`: the scripts end the loop with one Ctrl+C, as they did before the
+/// double press of terminal-manager S7. The tests of Ctrl+C itself use sources that hand the key over as it is.
 #[cfg(test)]
 fn one_at_a_time(mut next_event: impl FnMut() -> io::Result<Option<Event>>) -> impl FnMut(Duration) -> io::Result<Option<Event>> {
-    move |wait: Duration| if wait.is_zero() { Ok(None) } else { next_event() }
+    move |wait: Duration| {
+        if wait.is_zero() {
+            return Ok(None);
+        }
+        Ok(next_event()?.map(|event| match event {
+            Event::Key(key) if key.kind == KeyEventKind::Press && key.modifiers.contains(crossterm::event::KeyModifiers::CONTROL) && matches!(key.code, KeyCode::Char('c' | 'C')) => scripted_quit(),
+            other => other,
+        }))
+    }
+}
+
+/// Tests only: the event the loop takes as a confirmed quit (Ctrl+C twice) and draws nothing for. No terminal sends it.
+#[cfg(test)]
+fn scripted_quit() -> Event {
+    use crossterm::event::{KeyEvent, KeyModifiers};
+    Event::Key(KeyEvent::new_with_kind(KeyCode::F(24), KeyModifiers::all(), KeyEventKind::Press))
 }
 
 /// Puts the text of a finished selection on the system clipboard (tui-five-adjustments S5) and says what happened, for
@@ -997,15 +1014,16 @@ fn keystroke_paste(first: crossterm::event::KeyEvent, next_event: &mut impl FnMu
 /// redraws when the HUD or the panels' text changed; a Move/Select key changes the selection only in navigation focus.
 ///
 /// `panel` is AETHER's chat (`None`: the empty shell). Its events are drained and a finished turn noticed on every tick and
-/// after every key; Esc leaves input focus, Ctrl+X explicitly cancels the running turn, a plain line (`Action::Submit`) is sent to
+/// after every key; Esc leaves input focus, Ctrl+X (or Ctrl+C with an empty input) explicitly cancels the running turn, a
+/// first Ctrl+C otherwise only arms the quit (keys rule 2), a plain line (`Action::Submit`) is sent to
 /// AETHER on a background thread, and a refused one (turn running, no chat) keeps its text in the input. Leaving the loop,
 /// by `Quit`, an error or a panic, cancels a running turn and waits for it a bounded time (`Panel::shutdown` and `Drop`).
 ///
 /// Input is handled in bursts (tui-five-adjustments S4). `next_event(wait)` waits up to `wait` for an event; after an
 /// action that changes the screen the loop asks with a zero wait, so every key already queued (a fast typist, a paste
 /// that arrives as keystrokes) is handled before the one frame that shows them all, and no key waits behind a redraw.
-/// An Enter in the input with more text already queued behind it (`text_follows`) is a line break of a paste: it is
-/// typed as a space and sends nothing.
+/// A run of text keys already queued in the input is one paste (`keystroke_paste`, terminal-manager S1/S2): an Enter
+/// inside it is a line break and sends nothing.
 fn run_loop_chat<B>(
     terminal: &mut Terminal<B>,
     mut next_event: impl FnMut(Duration) -> io::Result<Option<Event>>,
@@ -1056,6 +1074,8 @@ where
     let mut ahead: VecDeque<Event> = VecDeque::new();
     // Something changed the screen and its frame waits until the queued input is handled.
     let mut dirty = false;
+    // The running turn was already cancelled by a key (keys rule 2); cleared once no turn runs.
+    let mut cancel_sent = false;
     loop {
         let event = match ahead.pop_front() {
             Some(event) => Some(event),
@@ -1070,6 +1090,9 @@ where
             other => other,
         };
         let action = match event {
+            // A test script's Ctrl+C (`one_at_a_time`): the confirmed quit, with no frame for the first press.
+            #[cfg(test)]
+            Some(ref event) if *event == scripted_quit() => Action::Quit,
             None if dirty => {
                 dirty = false;
                 shown = hud();
@@ -1105,7 +1128,9 @@ where
                     let polled = panel.poll();
                     panel.animate() || polled
                 });
-                if now != shown || panels || chat {
+                // An armed quit that got no second Ctrl+C in time takes its hint away (keys rule 2).
+                let disarmed = state.expire_quit(crate::collector::now_ms());
+                if now != shown || panels || chat || disarmed {
                     shown = now;
                     sync_model_names(&mut state, panel.as_ref());
                     draw(terminal, &state, shown.as_ref(), &board, &picker, panel.as_ref(), selection.as_mut())?;
@@ -1118,6 +1143,12 @@ where
                 let unselected = key.kind != KeyEventKind::Release && selection.take().is_some_and(|s| !s.is_empty());
                 // The key machine is told whether a detail window is on screen: its keys then go to the window (keys rule 9).
                 state.window = board.window_open();
+                // ...and the clock and whether a turn runs that nobody cancelled yet (keys rule 2): once a Ctrl+C or Ctrl+X
+                // has cancelled it, the next Ctrl+C arms the quit even if the turn has not ended.
+                let busy = panel.as_ref().is_some_and(Panel::busy);
+                cancel_sent &= busy;
+                state.busy = busy && !cancel_sent;
+                state.now_ms = crate::collector::now_ms();
                 // Esc dismisses a pending confirmation, never a running response. The key machine
                 // still owns modal/secret/preview/window dismissal and focus restoration.
                 let mut cancelled = false;
@@ -1323,7 +1354,9 @@ where
         // Plain text goes to AETHER; a refused line (turn running, no chat) stays in the input as a draft.
         if action == Action::CancelTurn {
             if let Some(panel) = panel.as_mut() {
-                panel.escape();
+                if panel.escape() && panel.busy() {
+                    cancel_sent = true;
+                }
             }
         }
         if let Action::Submit(text) = &action {
@@ -1524,9 +1557,10 @@ fn chatting(state: &State) -> bool {
 }
 
 /// The rows of the input bar (terminal-manager S2): one per line of the draft while it is typed into, bounded by the
-/// layout (`layout::INPUT_MAX_ROWS`). Navigation, a modal, the secret entry and the history search keep one row.
+/// layout (`layout::INPUT_MAX_ROWS`). Navigation, a modal, the secret entry, the history search and an armed quit keep
+/// one row.
 fn input_rows(state: &State) -> u16 {
-    if state.focus != Focus::Input || state.modal.is_some() || state.secret.is_some() || state.search_view().is_some() {
+    if state.focus != Focus::Input || state.modal.is_some() || state.secret.is_some() || state.search_view().is_some() || state.quit_hint().is_some() {
         return 1;
     }
     u16::try_from(state.input_lines()).unwrap_or(u16::MAX)
@@ -1726,6 +1760,11 @@ fn render_input(frame: &mut Frame, state: &State, area: Rect, models_step: bool)
     let badge_width = u16::try_from(badge.width() + 1).unwrap_or(u16::MAX).min(area.width);
     frame.render_widget(Paragraph::new(Line::from(badge)), Rect::new(area.x, area.y, badge_width, area.height));
     let area = Rect::new(area.x + badge_width, area.y, area.width - badge_width, area.height);
+    // An armed quit (keys rule 2) says so in every mode, over whatever the bar showed.
+    if let Some(hint) = state.quit_hint() {
+        frame.render_widget(Paragraph::new(Span::styled(hint, Style::new().fg(theme::AMBER).add_modifier(Modifier::BOLD))), area);
+        return;
+    }
     if state.modal == Some(Modal::Legend) {
         return;
     }

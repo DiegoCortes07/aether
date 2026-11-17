@@ -191,13 +191,26 @@ fn loop_redraws_on_resize_ignores_noise_and_quits_on_q() {
 }
 
 #[test]
-fn typing_q_in_the_input_does_not_quit_but_ctrl_c_does() {
-    let mut events = vec![press(KeyCode::Char('i'))];
-    events.extend(chars("qqj:m"));
-    events.push(ctrl_c());
-    let (reads, draws) = run(events);
-    assert_eq!(reads, 7);
-    assert_eq!(draws, 1 + 6, "initial + focus + five typed characters");
+fn typing_q_in_the_input_does_not_quit_and_ctrl_c_clears_then_arms_then_quits() {
+    // terminal-manager S7 (Ctrl+C used to quit at once): with text it clears the input, with nothing typed it arms the quit
+    // and says so, and the next press quits. `scripted` panics if the loop reads on after the last press.
+    let mut typing = vec![Some(press(KeyCode::Char('i'))), None];
+    for c in "qqj:m".chars() {
+        typing.extend([Some(press(KeyCode::Char(c))), None]);
+    }
+    let last_row = |script: Vec<Option<Event>>| {
+        let frame = live_run(script);
+        frame.lines().last().unwrap().to_owned()
+    };
+    assert!(last_row([typing.clone(), vec![Some(scripted_quit())]].concat()).contains("❯ qqj:m"));
+    let once = [typing.clone(), vec![Some(ctrl_c()), None]].concat();
+    let row = last_row([once.clone(), vec![Some(scripted_quit())]].concat());
+    assert!(row.contains("❯ escribe a AETHER"), "the first press cleared the input: {row:?}");
+    let twice = [once, vec![Some(ctrl_c()), None]].concat();
+    let row = last_row([twice.clone(), vec![Some(scripted_quit())]].concat());
+    assert_eq!(words(&row), "INPUT Pulsa Ctrl+C otra vez para salir", "the second armed the quit");
+    let row = last_row([twice, vec![Some(ctrl_c())]].concat());
+    assert_eq!(words(&row), "INPUT Pulsa Ctrl+C otra vez para salir", "the third quit, drawing nothing more");
 }
 
 #[test]
@@ -1191,13 +1204,16 @@ fn enter_shows_the_fixed_footer_and_keeps_the_modal_open() {
 }
 
 #[test]
-fn esc_and_q_close_the_modal_and_ctrl_c_quits_from_it() {
+fn esc_and_q_close_the_modal_and_ctrl_c_quits_from_it_with_a_second_press() {
     for close in [KeyCode::Esc, KeyCode::Char('q')] {
         let text = last_screen(80, 24, vec![press(KeyCode::Char('m')), press(close), ctrl_c()]);
         assert!(!text.contains("Selección actual") && text.contains("Radar"), "{text}");
     }
-    let (reads, _) = run(vec![press(KeyCode::Char('m')), ctrl_c()]);
-    assert_eq!(reads, 2);
+    // terminal-manager S7: under the modal the first Ctrl+C only arms the quit, the modal stays; the second quits.
+    let armed = live_run(vec![Some(press(KeyCode::Char('m'))), None, Some(ctrl_c()), None, Some(scripted_quit())]);
+    assert!(armed.contains("Selección actual"), "{armed}");
+    assert_eq!(words(armed.lines().last().unwrap()), "PROVEEDOR Pulsa Ctrl+C otra vez para salir");
+    live_run(vec![Some(press(KeyCode::Char('m'))), None, Some(ctrl_c()), None, Some(ctrl_c())]);
 }
 
 #[test]
@@ -3424,6 +3440,8 @@ fn release(code: KeyCode) -> Event {
 /// An event source over a script where `None` is the moment the input queue is empty (an idle tick, or the end of a
 /// burst of queued events). The queue stays empty for every zero-wait read after it, as a real one does until the loop
 /// waits again: a look ahead (`keystroke_paste`) that finds it empty leaves the loop the same empty queue to draw on.
+/// Keys are handed over as they are (a Ctrl+C is the real key, terminal-manager S7); a loop that waits for more after the
+/// script ends panics instead of hanging.
 fn scripted(script: Vec<Option<Event>>) -> impl FnMut(Duration) -> io::Result<Option<Event>> {
     let mut queue: VecDeque<Option<Event>> = script.into();
     let mut empty = false;
@@ -3431,6 +3449,7 @@ fn scripted(script: Vec<Option<Event>>) -> impl FnMut(Duration) -> io::Result<Op
         if empty && wait.is_zero() {
             return Ok(None);
         }
+        assert!(!queue.is_empty() || wait.is_zero(), "the loop waited past the end of the script without quitting");
         let event = queue.pop_front().flatten();
         empty = event.is_none();
         Ok(event)
@@ -3439,8 +3458,8 @@ fn scripted(script: Vec<Option<Event>>) -> impl FnMut(Duration) -> io::Result<Op
 
 /// Runs the loop over a `scripted` script and returns the last frame and how many frames were drawn.
 fn burst_run(script: Vec<Option<Event>>) -> (String, usize) {
-    // A last quiet moment, so the last burst is drawn before Ctrl+C (which draws nothing).
-    let script = [script, vec![None, Some(ctrl_c())]].concat();
+    // A last quiet moment, so the last burst is drawn before the quit (which draws nothing).
+    let script = [script, vec![None, Some(scripted_quit())]].concat();
     let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
     let mut draws = 0;
     run_loop_chat(&mut terminal, scripted(script), || None, |_| None, None, || {}, || draws += 1).unwrap();
@@ -3488,7 +3507,7 @@ fn mouse_at(kind: crossterm::event::MouseEventKind, column: u16, row: u16) -> Op
 
 /// `burst_run` with a chat panel that has no chat (its notes are drawn), keeping the terminal for the cells' styles.
 fn clip_run(script: Vec<Option<Event>>) -> Terminal<TestBackend> {
-    let script = [script, vec![None, Some(ctrl_c())]].concat();
+    let script = [script, vec![None, Some(scripted_quit())]].concat();
     let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
     run_loop_chat(&mut terminal, scripted(script), || None, |_| None, Some(Panel::no_session()), || {}, || {}).unwrap();
     terminal
@@ -3565,7 +3584,7 @@ fn said_run(script: Vec<Option<Event>>) -> (String, Vec<String>) {
     let engine = Arc::new(Said(Default::default()));
     let (_events, rx) = std::sync::mpsc::channel();
     let panel = Panel::new(engine.clone(), rx);
-    let script = [script, vec![None, Some(ctrl_c())]].concat();
+    let script = [script, vec![None, Some(scripted_quit())]].concat();
     let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
     run_loop_chat(&mut terminal, scripted(script), || None, |_| None, Some(panel), || {}, || {}).unwrap();
     let said = engine.0.lock().unwrap().clone();
@@ -3688,4 +3707,75 @@ fn ctrl_l_clears_the_conversation_like_the_clear_command() {
     let typed = run_chat(panel, command("clear"));
     assert!(!aether_note(&typed).is_empty(), "{typed}");
     assert_eq!(aether_note(&by_key), aether_note(&typed), "{by_key}");
+}
+
+// ---------- terminal-manager S7: Ctrl+C clears, cancels, then quits on a second press; Ctrl+D quits on an empty input ----------
+
+/// Runs the loop with no chat over a `scripted` script as it is, with no quit added (the script ends the loop itself),
+/// and returns the last frame.
+fn live_run(script: Vec<Option<Event>>) -> String {
+    let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
+    run_loop_chat(&mut terminal, scripted(script), || None, |_| None, None, || {}, || {}).unwrap();
+    screen(&terminal)
+}
+
+#[test]
+fn ctrl_d_on_an_empty_input_arms_the_quit_and_a_second_ctrl_d_or_ctrl_c_quits() {
+    let ctrl_d = || Some(Event::Key(key(KeyCode::Char('d'), KeyModifiers::CONTROL, KeyEventKind::Press)));
+    let start = vec![Some(press(KeyCode::Char('i'))), None, ctrl_d(), None];
+    let armed = live_run([start.clone(), vec![Some(scripted_quit())]].concat());
+    assert_eq!(words(armed.lines().last().unwrap()), "INPUT Pulsa Ctrl+D otra vez para salir");
+    live_run([start.clone(), vec![ctrl_d()]].concat());
+    live_run([start, vec![Some(ctrl_c())]].concat());
+    // With text, Ctrl+D does nothing, and the text stays.
+    let kept = live_run(vec![Some(press(KeyCode::Char('i'))), None, Some(press(KeyCode::Char('a'))), None, ctrl_d(), None, Some(scripted_quit())]);
+    assert!(kept.lines().last().unwrap().contains("❯ a"), "{kept}");
+}
+
+#[test]
+fn another_key_between_the_two_presses_disarms_the_quit() {
+    let script = vec![Some(press(KeyCode::Char('j'))), None, Some(ctrl_c()), None, Some(press(KeyCode::Char('j'))), None, Some(ctrl_c()), None, Some(scripted_quit())];
+    let frame = live_run(script);
+    assert_eq!(words(frame.lines().last().unwrap()), "NORMAL Pulsa Ctrl+C otra vez para salir", "armed again, not quit: {frame}");
+    // A release of the key between them disarms nothing.
+    live_run(vec![Some(ctrl_c()), Some(Event::Key(key(KeyCode::Char('c'), KeyModifiers::CONTROL, KeyEventKind::Release))), None, Some(ctrl_c())]);
+}
+
+#[test]
+fn ctrl_c_cancels_a_running_turn_and_the_next_presses_arm_and_quit_even_when_the_turn_ignores_the_stop() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    /// A turn that ignores the first stop: only a second cancel (the quit's) ends it.
+    struct Stubborn {
+        release: AtomicBool,
+        cancels: AtomicUsize,
+    }
+    impl chat::Engine for Stubborn {
+        fn say(&self, _: &str, _: Option<&str>) -> Result<(), String> {
+            let start = std::time::Instant::now();
+            while !self.release.load(Ordering::SeqCst) && start.elapsed() < Duration::from_secs(10) {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            Ok(())
+        }
+        fn cancel(&self) {
+            if self.cancels.fetch_add(1, Ordering::SeqCst) >= 1 {
+                self.release.store(true, Ordering::SeqCst);
+            }
+        }
+    }
+    let send = [vec![Some(press(KeyCode::Char('i'))), None], typed("hola"), vec![None, Some(press(KeyCode::Enter)), None]].concat();
+    let run = |script: Vec<Option<Event>>| {
+        let engine = Arc::new(Stubborn { release: AtomicBool::new(false), cancels: AtomicUsize::new(0) });
+        let (_events, rx) = std::sync::mpsc::channel();
+        let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
+        run_loop_chat(&mut terminal, scripted(script), || None, |_| None, Some(Panel::new(engine.clone(), rx)), || {}, || {}).unwrap();
+        (screen(&terminal), engine.cancels.load(Ordering::SeqCst))
+    };
+    // The first press cancels (the panel says so), the second arms the quit although the turn still runs.
+    let (frame, cancels) = run([send.clone(), vec![Some(ctrl_c()), None, Some(ctrl_c()), None, Some(scripted_quit())]].concat());
+    assert!(frame.contains("cancelando") && words(frame.lines().last().unwrap()) == "INPUT Pulsa Ctrl+C otra vez para salir", "{frame}");
+    assert_eq!(cancels, 2, "one from Ctrl+C, one from quitting");
+    // The third press quits: exactly three presses, and the turn was cancelled once by the key and once by the quit.
+    let (_, cancels) = run([send, vec![Some(ctrl_c()), None, Some(ctrl_c()), None, Some(ctrl_c())]].concat());
+    assert_eq!(cancels, 2);
 }

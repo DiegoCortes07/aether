@@ -16,6 +16,16 @@ fn every_key_of_the_input_editor_is_in_the_table_under_entrada() {
 }
 
 #[test]
+fn ctrl_c_and_ctrl_d_are_in_the_table_with_their_double_press() {
+    // terminal-manager S7.
+    for keys in ["Ctrl+C", "Ctrl+D"] {
+        let row = SHORTCUTS.iter().find(|s| s.keys == keys && s.context == RADAR_Y_ENTRADA).unwrap_or_else(|| panic!("{keys}"));
+        assert!(row.about.contains("dos veces para salir"), "{row:?}");
+    }
+    assert!(listed("Ctrl+C", SELECTOR));
+}
+
+#[test]
 fn the_keys_that_already_existed_are_in_the_table_too() {
     for keys in ["q", "o", "i", "/", ":", "!", "?", "m", "0", "1 – 4", "Espacio / Tab", "j / k", "Enter"] {
         assert!(listed(keys, RADAR), "{keys} is missing from «{RADAR}»");
