@@ -628,14 +628,27 @@ impl Board {
         self.aliases.get(host_id).map(|name| format!(" «{}»", radar::clean(name, settings::ALIAS_CHARS))).unwrap_or_default()
     }
 
-    /// The hosted terminal `/alias` names (terminal-manager S8): the name this computer gave it, then the rules every
-    /// typed command follows (`aether::direct::pick_terminal`: its `t-` ref, its id, or the start of its program or title)
-    /// over the terminals the radar has now. The exact host id, or why not.
+    /// The hosted terminal `/alias` names (terminal-manager S8), over the terminals the radar has now: its exact `t-` ref
+    /// or id first (a name never hides another terminal's ref), then the name this computer gave it, then the rules every
+    /// typed command follows (`aether::direct::pick_terminal`: the start of its program or title). A name several
+    /// terminals share is never a guess: their refs are listed. The exact host id, or why not.
     fn alias_target(&self, word: &str) -> Result<String, String> {
-        let named = self.aliases.iter().find(|(id, name)| name.eq_ignore_ascii_case(word.trim()) && self.hosted.iter().any(|s| s.id == **id));
-        match named {
-            Some((id, _)) => Ok(id.clone()),
-            None => crate::aether::direct::pick_terminal(&self.hosted, word),
+        let word = word.trim();
+        if let Some(id) = crate::aether::direct::exact_terminal(&self.hosted, word) {
+            return Ok(id);
+        }
+        let mut named: Vec<&String> = self.aliases.iter()
+            .filter(|(id, name)| name.eq_ignore_ascii_case(word) && self.hosted.iter().any(|s| s.id == **id))
+            .map(|(id, _)| id)
+            .collect();
+        named.sort();
+        match named.as_slice() {
+            [] => crate::aether::direct::pick_terminal(&self.hosted, word),
+            [id] => Ok((*id).clone()),
+            several => {
+                let refs: Vec<String> = several.iter().map(|id| format!("t-{}", radar::clean(id, 80))).collect();
+                Err(format!("«{}» es el nombre de varias terminales: {}; usa su ref t-…", radar::clean(word, settings::ALIAS_CHARS), refs.join(", ")))
+            }
         }
     }
 
@@ -1819,16 +1832,17 @@ where
                 continue;
             }
             // The window `n` opened over the radar (terminal-manager S8) takes every key and paste while it is open; the
-            // mouse does nothing under it.
-            Some(Event::Key(key)) if board.manage.is_some() => {
+            // mouse does nothing under it. It is drawn over the radar only, so while a pane is attached (an `/open` that
+            // arrived with the window open) it waits unseen and the keys go to the pane; it is back once the pane closes.
+            Some(Event::Key(key)) if board.manage.is_some() && attached.is_none() => {
                 let outcome = board.manage.as_mut().map_or(picker::Outcome::None, |manage| manage.key(key));
                 managed(outcome, &mut board, panel.as_mut())
             }
-            Some(Event::Paste(text)) if board.manage.is_some() => {
+            Some(Event::Paste(text)) if board.manage.is_some() && attached.is_none() => {
                 let outcome = board.manage.as_mut().map_or(picker::Outcome::None, |manage| manage.paste(&text));
                 managed(outcome, &mut board, panel.as_mut())
             }
-            Some(Event::Mouse(_)) if board.manage.is_some() => Action::None,
+            Some(Event::Mouse(_)) if board.manage.is_some() && attached.is_none() => Action::None,
             // A key for the attached terminal (S9): its bytes go to the child, Ctrl+C included; Ctrl+] detaches.
             Some(Event::Key(key)) if terminal_keys => {
                 let unselected = key.kind != KeyEventKind::Release && selection.take().is_some_and(|s| !s.is_empty());

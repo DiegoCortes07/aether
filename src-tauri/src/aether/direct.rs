@@ -172,7 +172,7 @@ impl Aether {
 const NO_AGENT: &str = "falta decir qué agente: su ref t-…, el id de su terminal, su misión o el principio de su programa o título";
 
 /// The terminal of `list` that `raw` names exactly: its `t-` ref or its id.
-fn exact_terminal(list: &[SessionInfo], raw: &str) -> Option<String> {
+pub(crate) fn exact_terminal(list: &[SessionInfo], raw: &str) -> Option<String> {
     let id = raw.strip_prefix("t-").unwrap_or(raw);
     list.iter().any(|s| s.id == id).then(|| id.to_owned())
 }

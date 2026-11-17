@@ -5336,6 +5336,24 @@ mod terminal_management {
     }
 
     #[test]
+    fn alias_targets_an_exact_ref_before_any_name_and_lists_the_terminals_that_share_a_name() {
+        // T6b verifier A-1, A-2: a name never hides another terminal's ref, and a shared name is never a guess.
+        let now = crate::collector::now_ms();
+        let names = settings::Aliases::from([("a1".to_owned(), "t-a2".to_owned()), ("a2".to_owned(), "rev".to_owned()), ("a3".to_owned(), "REV".to_owned())]);
+        let mut board = Board { aliases: names, ..Board::default() };
+        board.sync_hosted(vec![agent("a1", "build", r"C:\p", true), agent("a2", "docs", r"C:\p", true), agent("a3", "api", r"C:\p", true)], now);
+        assert_eq!(board.alias_target("t-a2"), Ok("a2".to_owned()), "the exact ref wins over a1's name «t-a2»");
+        assert_eq!(board.alias_target("a3"), Ok("a3".to_owned()));
+        let why = board.alias_target(" rev ").unwrap_err();
+        assert!(why.contains("«rev» es el nombre de varias terminales: t-a2, t-a3"), "{why}");
+        // A name one terminal has still names it; the program prefix rules come after.
+        let mut board = Board { aliases: settings::Aliases::from([("a2".to_owned(), "escritor".to_owned())]), ..Board::default() };
+        board.sync_hosted(vec![agent("a1", "build", r"C:\p", true), agent("a2", "docs", r"C:\p", true)], now);
+        assert_eq!(board.alias_target("Escritor"), Ok("a2".to_owned()));
+        assert_eq!(board.alias_target("bu"), Ok("a1".to_owned()), "the start of its title, as every typed command");
+    }
+
+    #[test]
     fn the_radar_filter_finds_a_terminal_by_its_name() {
         let now = crate::collector::now_ms();
         let mut board = Board { aliases: settings::Aliases::from([("a2".to_owned(), "escritor".to_owned())]), ..Board::default() };

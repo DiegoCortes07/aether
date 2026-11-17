@@ -3107,9 +3107,10 @@ nada», «La terminal ya no está en el host; no se olvidó nada»). Every answe
 `tui-settings.json` under `aliases` (`{"aliases": {"<id>": "<nombre>"}}`, every other key of the file kept;
 `settings::save_alias`): one line, its blanks collapsed, at most 40 characters; an empty name removes it, and the last
 one removed takes the key away. `/alias <agente> [nombre]` is the terminal client's own command, answered by the loop
-(`alias_command`), not by AETHER: the agent is the name a terminal already has, or the rules of every typed command
-(`aether::direct::pick_terminal`: its `t-` ref, its id, or a unique start of its program or title) over the terminals the
-radar has now; an ambiguous word lists the candidates and changes nothing. It says «t-<id> se llama ahora «<nombre>» en
+(`alias_command`), not by AETHER, over the terminals the radar has now: the agent is a terminal's exact `t-` ref or id
+first (a name never hides another terminal's ref), then the name a terminal already has (a name several terminals share
+lists their refs and changes nothing), then the rules of every typed command (`aether::direct::pick_terminal`: a unique
+start of its program or title); an ambiguous word lists the candidates and changes nothing. It says «t-<id> se llama ahora «<nombre>» en
 este equipo.» or «t-<id> ya no tiene nombre propio.»; a name that cannot be saved applies to this session and says so.
 `r` opens a one-line prompt over the radar, «nombre ❯ », starting from the name the terminal has, typed like the filter
 (AltGr too; a paste is one line); Enter saves, Esc or Ctrl+C change nothing. The name is shown in the radar's filter
