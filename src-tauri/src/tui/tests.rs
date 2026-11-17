@@ -3620,7 +3620,10 @@ fn alt_v_saves_the_clipboard_image_as_a_png_and_enter_sends_its_absolute_path() 
     assert_eq!(&std::fs::read(&saved[0]).unwrap()[..8], b"\x89PNG\r\n\x1a\n");
     let (_, said) = said_run([script, vec![None, Some(press(KeyCode::Enter))]].concat());
     let second = root.saved().into_iter().find(|p| *p != saved[0]).expect("a second paste is a second file");
-    assert_eq!(said, [second.to_string_lossy().into_owned()], "the chip goes out as the saved file's path");
+    // A temp folder with a blank in its path is sent quoted (keys rule 14).
+    let path = second.to_string_lossy().into_owned();
+    let sent = if path.contains(char::is_whitespace) { format!("\"{path}\"") } else { path };
+    assert_eq!(said, [sent], "the chip goes out as the saved file's path");
 }
 
 #[test]
