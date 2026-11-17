@@ -38,17 +38,52 @@ alive/exit values are explicitly labeled as previous; stale telemetry does not
 render as a current working-session detail or increment work/rest counters. A
 successful observation clears the warning even when the process facts are unchanged.
 
-### Open an existing hosted terminal (S2/S7)
+### Open an existing hosted terminal (S2/S7, terminal-manager S9)
 
-In navigation mode select the hosted agent in Radar and press **o**. The view
-attaches to that exact host ID; it does not launch another shell or agent. It
-replays the host's bounded ANSI scrollback, then passes live output to the native
-terminal full-screen (ratatui does not draw concurrently). Normal typing, arrows,
-paste and **Ctrl+C** go directly to the child. **Ctrl+]** returns to Radar without
-killing or stopping the process. Press **o** again to recover the same terminal's
-scrollback. The retained replay is a byte ring, not an unlimited screen archive;
-complex full-screen programs may redraw after resize. Reopening replays retained
-bytes and may duplicate text in the native history; it is not a screen emulator.
+In navigation mode select the hosted agent in Radar and press **o**. The
+terminal opens in a pane inside the normal screen, where the radar and the
+detail were; AETHER's chat stays beside it (below it under 100 columns) and keeps
+answering, and the HUD and the radar keep updating. The view attaches to that
+exact host ID; it does not launch another shell or agent, and it never kills,
+forgets or restarts one.
+
+The pane is a screen model (crate `vt100`): the host's bounded ANSI scrollback is
+replayed into a fresh screen of the pane's size, then live output is parsed and
+drawn as it arrives (colours, bold/italic/underline/inverse, the child's cursor).
+The hosted terminal is resized to the pane's inner size when it opens and
+whenever the pane changes size. Every output frame reaches the screen; nothing is
+queued between the host and the pane, so a burst is never dropped. Output and
+exits of other hosted terminals are ignored by exact ID. The child's cursor
+position queries (`ESC [ 6 n`) are answered from the pane's screen, and its title
+(OSC 0/2) shows in the status bar.
+
+While the terminal has the focus every key goes to the child with the same byte
+mapping as the full-screen view: typing, arrows with their modifiers, paste
+(bracketed when the child asks for it) and **Ctrl+C**, which is the child's byte,
+never Aether's quit. **Ctrl+]** detaches and returns to Radar without stopping the
+process. A click on AETHER (or its input bar) gives the keys to the chat; **Esc**
+gives them back to the terminal, keeping the draft.
+
+The status bar under the pane shows the program and its title, `t-<id>`, the
+state (`vivo`, or `finalizado (código N)`), where the keys go and the way out.
+When the child exits the pane keeps its last screen and says so until you
+detach; keys are refused with a note. Input the view cannot queue (more than
+64 KiB, or a full queue) is refused with a note in the status bar, never dropped
+silently.
+
+**O** (Shift+o) opens the same terminal in the raw full-screen passthrough
+instead, described below: ratatui is suspended while it is open.
+
+### Raw full-screen passthrough (`O`)
+
+The raw view replays the host's bounded ANSI scrollback, then passes live output
+to the native terminal full-screen (ratatui does not draw concurrently). Normal
+typing, arrows, paste and **Ctrl+C** go directly to the child. **Ctrl+]** returns
+to Radar without killing or stopping the process. Press **O** again to recover the
+same terminal's scrollback. The retained replay is a byte ring, not an unlimited
+screen archive; complex full-screen programs may redraw after resize. Reopening
+replays retained bytes and may duplicate text in the native history; it is not a
+screen emulator.
 
 The view leaves Aether's alternate screen without clearing the user's main
 screen or scrollback. Programs that stay on the main screen and do not request

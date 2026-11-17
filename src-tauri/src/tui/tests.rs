@@ -3779,3 +3779,78 @@ fn ctrl_c_cancels_a_running_turn_and_the_next_presses_arm_and_quit_even_when_the
     let (_, cancels) = run([send, vec![Some(ctrl_c()), None, Some(ctrl_c()), None, Some(ctrl_c())]].concat());
     assert_eq!(cancels, 2);
 }
+
+/// A hosted terminal the loop tests attach (terminal-manager S9).
+fn hosted(id: &str) -> crate::terminal::protocol::SessionInfo {
+    crate::terminal::protocol::SessionInfo {
+        id: id.into(), program: "test-shell".into(), title: "fixture".into(), cwd: r"C:\fixture".into(), linked_session_id: None,
+        started_ms: 1, alive: true, exit_code: None, idle_ms: None, agents: vec![],
+    }
+}
+
+/// An engine that answers nothing: the chat's events come from the test.
+struct Quiet;
+impl chat::Engine for Quiet {
+    fn say(&self, _: &str, _: Option<&str>) -> Result<(), String> { Ok(()) }
+    fn cancel(&self) {}
+}
+
+/// terminal-manager S9 (agent-lifecycle S7: "no puedo hacer scroll, no puedo hacer nada mas que escribir"): `o` attaches
+/// the selected hosted terminal inside the screen and the loop keeps running. The host's snapshot and live output are
+/// drawn in the pane while AETHER's chat still takes its events, a real Ctrl+C goes to the child as a byte, and quitting
+/// detaches without stopping the terminal.
+#[test]
+fn an_attached_terminal_draws_its_output_inside_the_screen_while_the_chat_still_answers() {
+    let host = terminal_view::FakeHost::start(vec![hosted("exact-host-id")], &[("exact-host-id", b"snapshot-line\r\n")]);
+    let mut board = Board::default();
+    board.sync_hosted(vec![hosted("exact-host-id")], crate::collector::now_ms());
+    assert!(board.selected_terminal().is_some(), "the hosted row is selected");
+    let (events, rx) = std::sync::mpsc::channel();
+    let panel = Panel::new(std::sync::Arc::new(Quiet), rx);
+    let mut terminal = Terminal::new(TestBackend::new(140, 30)).unwrap();
+    let started = std::time::Instant::now();
+    let (mut step, mut idle, mut said) = (0, 0, None::<std::time::Instant>);
+    let source = |wait: Duration| -> io::Result<Option<Event>> {
+        assert!(started.elapsed() < Duration::from_secs(10), "stuck at step {step}: {:?}", host.ops());
+        if wait.is_zero() {
+            return Ok(None);
+        }
+        std::thread::sleep(wait.min(Duration::from_millis(10)));
+        let event = match step {
+            0 => Some(press(KeyCode::Char('o'))),
+            // Idle while the pane attaches and draws its snapshot: the loop is not blocked by it.
+            1 if host.count("attach") == 1 && { idle += 1; idle > 10 } => Some(ctrl_c()),
+            2 if host.writes() == vec![vec![3]] && host.ops().iter().filter(|op| *op == "write").count() == 1 => {
+                events.send(crate::aether::AetherEvent::Say { text: "respuesta con la terminal abierta".into(), is_final: true }).unwrap();
+                said = Some(std::time::Instant::now());
+                None
+            }
+            // The chat polls its events on the loop's tick, as it always did.
+            3 if said.is_some_and(|at| at.elapsed() > Duration::from_millis(600)) => Some(scripted_quit()),
+            _ => return Ok(None),
+        };
+        step += 1;
+        Ok(event)
+    };
+    run_loop_hosted(&mut terminal, source, || None, |_| None, Some(panel), || {}, || {}, board, host.config()).unwrap();
+    let frame = screen(&terminal);
+    assert!(frame.contains("snapshot-line"), "the snapshot is drawn in the pane\n{frame}");
+    assert!(frame.contains("^C"), "the child got Ctrl+C and its echo is drawn\n{frame}");
+    assert!(frame.contains("respuesta con la terminal abierta"), "the chat took its event while attached\n{frame}");
+    assert!(frame.contains("foco: terminal") && frame.contains("TERMINAL"), "{frame}");
+    assert_eq!(host.writes(), vec![vec![3]], "Ctrl+C is the child's byte, never Aether's quit");
+    assert_eq!((host.count("attach"), host.count("detach")), (1, 1), "quitting detaches: {:?}", host.ops());
+    assert!(host.only_views(), "the view never kills, forgets or spawns: {:?}", host.ops());
+}
+
+/// `o` and `O` without a hosted terminal selected say so in the chat and open nothing.
+#[test]
+fn open_and_raw_open_without_a_hosted_terminal_say_so() {
+    for key in ['o', 'O'] {
+        let script = vec![Some(press(KeyCode::Char(key))), None, Some(scripted_quit())];
+        let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
+        run_loop_chat(&mut terminal, scripted(script), || None, |_| None, Some(Panel::no_session()), || {}, || {}).unwrap();
+        let frame = screen(&terminal);
+        assert!(frame.contains("Selecciona una terminal alojada"), "{key}\n{frame}");
+    }
+}

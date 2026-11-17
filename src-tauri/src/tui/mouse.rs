@@ -53,14 +53,21 @@ pub(super) struct View<'a> {
     pub(super) input_rows: u16,
 }
 
+#[cfg(test)] // the loop goes through `act_with`, with the screen it drew (an attached terminal changes it)
 pub(super) fn act(view: &View, event: MouseEvent) -> Action {
+    act_with(view, layout::layout_with(view.area, view.chat, view.input_rows), event)
+}
+
+/// `act` over `screen`, the screen the last frame was drawn with (`screen_of`): the everyday or chat layout, or the
+/// attached one (terminal-manager S9), where the radar, the quota panel and the detail are empty and so take nothing.
+pub(super) fn act_with(view: &View, screen: Screen, event: MouseEvent) -> Action {
     let wheel = match event.kind {
         MouseEventKind::Down(MouseButton::Left) => None,
         MouseEventKind::ScrollUp => Some(Dir::Up),
         MouseEventKind::ScrollDown => Some(Dir::Down),
         _ => return Action::None,
     };
-    let Screen::Panels(p) = layout::layout_with(view.area, view.chat, view.input_rows) else { return Action::None };
+    let Screen::Panels(p) = screen else { return Action::None };
     let at = Position::new(event.column, event.row);
     if view.legend {
         // Nothing in the legend is picked and nothing under it is reached: a click closes it, the wheel is not a click.

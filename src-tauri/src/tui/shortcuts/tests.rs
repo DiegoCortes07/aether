@@ -37,6 +37,15 @@ fn the_keys_that_already_existed_are_in_the_table_too() {
 }
 
 #[test]
+fn the_attached_terminal_keys_are_in_the_table_under_terminal() {
+    // terminal-manager S9: the pane (`o`), its raw fallback (`O`) and the keys that stay the child's.
+    assert!(listed("o", RADAR) && listed("O", RADAR));
+    for keys in ["Ctrl+]", "Ctrl+C"] {
+        assert!(listed(keys, TERMINAL), "{keys} is missing from «{TERMINAL}»");
+    }
+}
+
+#[test]
 fn no_row_is_repeated_and_every_row_says_something() {
     for (i, a) in SHORTCUTS.iter().enumerate() {
         assert!(!a.keys.is_empty() && !a.about.is_empty(), "{a:?}");

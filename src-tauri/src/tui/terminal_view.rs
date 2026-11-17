@@ -1,7 +1,18 @@
-//! Exclusive native-terminal passthrough. No tail rendering and no process lifecycle ownership.
+//! Hosted terminals inside the TUI (terminal-manager S9), with no process lifecycle ownership: a view attaches and
+//! detaches, it never kills, forgets or spawns.
+//!
+//! `o` attaches the selected terminal into a pane of the normal screen (`attached`, `pane`): its output goes through a
+//! `vt100` screen model, so the chat, the HUD and the radar keep running while it is open. `O` keeps the exclusive
+//! native passthrough below (`run_raw`): ratatui is suspended and the child's bytes go straight to the terminal.
 use crate::terminal::{base64, client::{ClientConfig, TermEvent, TerminalClient}};
 use crossterm::event::{Event, KeyCode, KeyEventKind, KeyModifiers, MouseEvent, MouseEventKind, MouseButton};
 use std::{io::{self, Write}, sync::{Arc, atomic::{AtomicBool, Ordering}, mpsc::{self, Receiver, SyncSender}}, time::{Duration, Instant}};
+
+mod attached;
+mod pane;
+pub(super) use attached::{Attached, Focus, Outcome};
+#[cfg(test)]
+pub(super) use pane::tests::FakeHost;
 
 #[cfg(test)]
 mod tests;
@@ -158,16 +169,18 @@ fn send(tx: &SyncSender<Update>, update: Update, overflow: &AtomicBool) {
     if tx.try_send(update).is_err() { overflow.store(true, Ordering::SeqCst); }
 }
 
+/// Whether a view of terminal `id` takes `event`. Exit is broadcast by the host, not restricted to attached sessions, and
+/// output of another session must never paint here: both are refused by exact id (a prefix collision is another id).
+/// Shared by the raw passthrough (`view_events`) and the attached panes (`pane`).
+fn admits(id: &str, event: &TermEvent) -> bool {
+    !matches!(event, TermEvent::Output { id: target, .. } | TermEvent::Exit { id: target, .. } if target != id)
+}
+
 /// The production protocol-to-view admission boundary, shared with synthetic host tests.
 fn view_events(id: String, events: SyncSender<Update>, failed: Arc<AtomicBool>) -> crate::terminal::client::EventSink {
     Arc::new(move |event| {
-        // Exit is broadcast by the host, not restricted to attached sessions. Filter
-        // before queuing so foreign output cannot paint or exhaust this view either.
-        match &event {
-            TermEvent::Output { id: target, .. } | TermEvent::Exit { id: target, .. } if target != &id => return,
-            _ => {},
-        }
-        send(&events, Update::Event(event), &failed);
+        // Filter before queuing so foreign output cannot paint or exhaust this view either.
+        if admits(&id, &event) { send(&events, Update::Event(event), &failed); }
     })
 }
 
@@ -205,8 +218,9 @@ fn worker(client: TerminalClient, id: String, size: (u16, u16), commands: Receiv
     if let Err(error) = result { send(&updates, Update::Status(format!("Terminal: {}", error.message)), &overflow); }
 }
 
-/// Runs on the input thread while ratatui is suspended. The worker alone performs host I/O.
-pub(super) fn run(id: &str) -> io::Result<String> {
+/// The raw fallback (`O`): the exclusive native passthrough. Runs on the input thread while ratatui is suspended; the
+/// worker alone performs host I/O.
+pub(super) fn run_raw(id: &str) -> io::Result<String> {
     let (updates, rx) = mpsc::sync_channel(CAPACITY);
     let (commands, command_rx) = mpsc::sync_channel(CAPACITY);
     let overflow = Arc::new(AtomicBool::new(false));

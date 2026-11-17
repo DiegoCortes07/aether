@@ -34,7 +34,8 @@ const fn row(keys: &'static str, context: &'static str, about: &'static str) -> 
 /// Every shortcut, grouped by context in the order a help screen lists them.
 pub(crate) const SHORTCUTS: &[Shortcut] = &[
     row("q", RADAR, "salir"),
-    row("o", RADAR, "abrir la terminal seleccionada"),
+    row("o", RADAR, "abrir la terminal seleccionada en un panel"),
+    row("O", RADAR, "abrir la terminal seleccionada a pantalla completa (modo directo)"),
     row("j / k", RADAR, "mover la selección"),
     row("↑ / ↓", RADAR, "mover la selección"),
     row("Enter", RADAR, "seleccionar la línea"),
@@ -86,4 +87,6 @@ pub(crate) const SHORTCUTS: &[Shortcut] = &[
     row("Esc / q", SELECTOR, "cerrar (o volver a los proveedores)"),
     row("Ctrl+C", SELECTOR, "dos veces para salir"),
     row("Ctrl+]", TERMINAL, "volver sin cerrar la terminal"),
+    row("Ctrl+C", TERMINAL, "se envía al programa de la terminal"),
+    row("clic en AETHER", TERMINAL, "escribir en el chat sin cerrar la terminal (Esc vuelve)"),
 ];

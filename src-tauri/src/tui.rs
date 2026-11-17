@@ -1026,31 +1026,65 @@ fn keystroke_paste(first: crossterm::event::KeyEvent, next_event: &mut impl FnMu
 /// inside it is a line break and sends nothing.
 fn run_loop_chat<B>(
     terminal: &mut Terminal<B>,
+    next_event: impl FnMut(Duration) -> io::Result<Option<Event>>,
+    hud: impl FnMut() -> Option<HudModel>,
+    mirror: impl FnMut(Option<&FeedKey>) -> Option<Mirror>,
+    panel: Option<Panel>,
+    key_saved: impl FnMut(),
+    after_draw: impl FnMut(),
+) -> io::Result<()>
+where
+    B: Backend,
+    B::Error: std::error::Error + Send + Sync + 'static,
+{
+    let host = crate::terminal::client::ClientConfig::for_app();
+    run_loop_hosted(terminal, next_event, hud, mirror, panel, key_saved, after_draw, Board::default(), host)
+}
+
+/// How often the loop looks for new output of an attached terminal (terminal-manager S9) when no key comes: its frames
+/// are drawn as they arrive, not on the `TICK` that keeps the HUD and the radar current.
+const PANE_TICK: Duration = Duration::from_millis(30);
+
+/// `run_loop_chat` from `board` (the tests start with hosted terminals on it), attaching terminals of `host`.
+#[allow(clippy::too_many_arguments)]
+fn run_loop_hosted<B>(
+    terminal: &mut Terminal<B>,
     mut next_event: impl FnMut(Duration) -> io::Result<Option<Event>>,
     mut hud: impl FnMut() -> Option<HudModel>,
     mut mirror: impl FnMut(Option<&FeedKey>) -> Option<Mirror>,
     mut panel: Option<Panel>,
     mut key_saved: impl FnMut(),
     mut after_draw: impl FnMut(),
+    mut board: Board,
+    host: crate::terminal::client::ClientConfig,
 ) -> io::Result<()>
 where
     B: Backend,
     B::Error: std::error::Error + Send + Sync + 'static,
 {
     let mut state = State::default();
-    let mut board = Board::default();
     let mut picker = Picker::default();
     // The mouse selection on screen (tui-five-adjustments S5), and whether its text goes to the clipboard once drawn.
     let mut selection: Option<selection::Selection> = None;
     let mut copy = false;
+    // The hosted terminal attached in a pane (terminal-manager S9), and the workers of detached panes still finishing
+    // their detach: Aether waits for them only when it quits.
+    let mut attached: Option<terminal_view::Attached> = None;
+    let mut leaving: Vec<std::thread::JoinHandle<()>> = Vec::new();
+    // When the HUD and the radar were last brought up to date: an attached pane makes the loop wake more often than that.
+    let mut last_tick = std::time::Instant::now();
     // Draws a frame with the selection painted over it and returns the selection's text, read from that same frame.
-    let draw = |terminal: &mut Terminal<B>, state: &State, hud: Option<&HudModel>, board: &Board, picker: &Picker, panel: Option<&Panel>, selection: Option<&mut selection::Selection>| {
+    let draw = |terminal: &mut Terminal<B>, state: &State, hud: Option<&HudModel>, board: &Board, picker: &Picker, panel: Option<&Panel>, selection: Option<&mut selection::Selection>, attached: Option<&mut terminal_view::Attached>| {
         let mut text = String::new();
         terminal
             .draw(|frame| {
-                render_board_chat(frame, state, hud, board.content(), picker, panel);
+                let body = attached.as_ref().map(|view| view.zoom);
+                match attached {
+                    Some(view) => render_attached(frame, state, hud, board, picker, panel, view),
+                    None => render_board_chat(frame, state, hud, board.content(), picker, panel),
+                }
                 if let Some(selection) = selection {
-                    if let (Screen::Panels(p), Some(panel)) = (screen_for(frame.area(), state), panel) {
+                    if let (Screen::Panels(p), Some(panel)) = (screen_of(frame.area(), state, body), panel) {
                         if let Some(area) = panel.transcript_area(theme::block(AETHER_TITLE).inner(p.aether)) {
                             if selection.logical_bound() {
                                 selection.refresh(panel.rendered_rows());
@@ -1068,7 +1102,7 @@ where
     let mut shown = hud();
     board.sync_missions(panel.as_ref(), crate::collector::now_ms());
     board.sync(mirror(board.key()), crate::collector::now_ms());
-    draw(terminal, &state, shown.as_ref(), &board, &picker, panel.as_ref(), None)?;
+    draw(terminal, &state, shown.as_ref(), &board, &picker, panel.as_ref(), None, None)?;
     after_draw();
     // Events read while looking past an Enter (`text_follows`); they are handled before anything new is read.
     let mut ahead: VecDeque<Event> = VecDeque::new();
@@ -1079,11 +1113,13 @@ where
     loop {
         let event = match ahead.pop_front() {
             Some(event) => Some(event),
-            None => next_event(if dirty { Duration::ZERO } else { TICK })?,
+            None => next_event(if dirty { Duration::ZERO } else if attached.is_some() { PANE_TICK } else { TICK })?,
         };
+        // Keys typed for an attached terminal go to it one by one, as the child would get them from a terminal (S9).
+        let terminal_keys = attached.as_ref().is_some_and(|view| view.focus == terminal_view::Focus::Terminal);
         // The keys of a paste typed by the terminal are one paste, chips and line breaks included (S1, S2).
         let event = match event {
-            Some(Event::Key(key)) if state.takes_paste_keys() && keys::paste_key(key).is_some() => match keystroke_paste(key, &mut next_event, &mut ahead)? {
+            Some(Event::Key(key)) if !terminal_keys && state.takes_paste_keys() && keys::paste_key(key).is_some() => match keystroke_paste(key, &mut next_event, &mut ahead)? {
                 Some(text) => Some(Event::Paste(text)),
                 None => Some(Event::Key(key)),
             },
@@ -1095,6 +1131,7 @@ where
             Some(ref event) if *event == scripted_quit() => Action::Quit,
             None if dirty => {
                 dirty = false;
+                last_tick = std::time::Instant::now();
                 shown = hud();
                 board.sync_missions(panel.as_ref(), crate::collector::now_ms());
                 board.sync(mirror(board.key()), crate::collector::now_ms());
@@ -1103,8 +1140,11 @@ where
                     panel.poll();
                     panel.animate();
                 }
+                if let Some(view) = attached.as_ref() {
+                    view.take_dirty();
+                }
                 sync_model_names(&mut state, panel.as_ref());
-                let text = draw(terminal, &state, shown.as_ref(), &board, &picker, panel.as_ref(), selection.as_mut())?;
+                let text = draw(terminal, &state, shown.as_ref(), &board, &picker, panel.as_ref(), selection.as_mut(), attached.as_mut())?;
                 after_draw();
                 // A finished selection: its text, read from the frame that shows it, goes to the clipboard, and the chat
                 // says so on one more frame.
@@ -1112,13 +1152,23 @@ where
                     let note = copy_selection(&text);
                     if let Some(panel) = panel.as_mut() {
                         panel.tell(note);
-                        draw(terminal, &state, shown.as_ref(), &board, &picker, Some(&*panel), selection.as_mut())?;
+                        draw(terminal, &state, shown.as_ref(), &board, &picker, Some(&*panel), selection.as_mut(), attached.as_mut())?;
                         after_draw();
                     }
                 }
                 continue;
             }
             None => {
+                // An attached terminal's output is drawn as it comes; the HUD, the radar and the chat keep their tick.
+                let output = attached.as_ref().is_some_and(terminal_view::Attached::take_dirty);
+                if attached.is_some() && last_tick.elapsed() < TICK {
+                    if output {
+                        draw(terminal, &state, shown.as_ref(), &board, &picker, panel.as_ref(), selection.as_mut(), attached.as_mut())?;
+                        after_draw();
+                    }
+                    continue;
+                }
+                last_tick = std::time::Instant::now();
                 let now = hud();
                 let groups = board.sync_missions(panel.as_ref(), crate::collector::now_ms());
                 let panels = board.sync(mirror(board.key()), crate::collector::now_ms()) || groups;
@@ -1130,13 +1180,24 @@ where
                 });
                 // An armed quit that got no second Ctrl+C in time takes its hint away (keys rule 2).
                 let disarmed = state.expire_quit(crate::collector::now_ms());
-                if now != shown || panels || chat || disarmed {
+                if now != shown || panels || chat || disarmed || output {
                     shown = now;
                     sync_model_names(&mut state, panel.as_ref());
-                    draw(terminal, &state, shown.as_ref(), &board, &picker, panel.as_ref(), selection.as_mut())?;
+                    draw(terminal, &state, shown.as_ref(), &board, &picker, panel.as_ref(), selection.as_mut(), attached.as_mut())?;
                     after_draw();
                 }
                 continue;
+            }
+            // A key for the attached terminal (S9): its bytes go to the child, Ctrl+C included; Ctrl+] detaches.
+            Some(Event::Key(key)) if terminal_keys => {
+                let unselected = key.kind != KeyEventKind::Release && selection.take().is_some_and(|s| !s.is_empty());
+                let outcome = attached.as_mut().map_or(terminal_view::Outcome::None, |view| view.key(key));
+                let action = attached_outcome(outcome, &mut attached, &mut leaving, &mut state, panel.as_mut());
+                if unselected && action == Action::None { Action::Redraw } else { action }
+            }
+            Some(Event::Paste(text)) if terminal_keys => {
+                let outcome = attached.as_mut().map_or(terminal_view::Outcome::None, |view| view.paste(&text));
+                attached_outcome(outcome, &mut attached, &mut leaving, &mut state, panel.as_mut())
             }
             Some(Event::Key(key)) => {
                 // Any key ends a selection on screen (tui-five-adjustments S5); it then needs a frame without it.
@@ -1165,6 +1226,11 @@ where
                     Action::PasteClipboard => paste_clipboard(&mut state, panel.as_mut()),
                     other => other,
                 };
+                // With a terminal attached the input never falls back to the radar (it is not on screen): leaving it
+                // gives the keys back to the terminal (S9).
+                if let (Some(view), Focus::Navigation) = (attached.as_mut(), state.focus) {
+                    view.focus_terminal();
+                }
                 // A key for the detail windows redraws only when it changed something in them.
                 let action = match action {
                     Action::Window(win) => {
@@ -1213,8 +1279,10 @@ where
                 // A left press anchors a new selection and ends the one on screen; the click itself acts as before.
                 // Only a transcript-origin drag is bounded; radar and other terminal selection stay unchanged.
                 let size = terminal.size().map_err(io::Error::other)?;
+                // The screen the last frame was drawn with: an attached terminal moves the chat (S9).
+                let screen = screen_of(Rect::new(0, 0, size.width, size.height), &state, attached.as_ref().map(|view| view.zoom));
                 let transcript = if state.modal.is_none() {
-                    match (screen_for(Rect::new(0, 0, size.width, size.height), &state), panel.as_ref()) {
+                    match (screen, panel.as_ref()) {
                         (Screen::Panels(p), Some(panel)) => panel.transcript_area(theme::block(AETHER_TITLE).inner(p.aether)),
                         _ => None,
                     }
@@ -1229,11 +1297,15 @@ where
                 let preview = state.preview();
                 let view = mouse::View { area: Rect::new(0, 0, size.width, size.height), content: board.content(), modal: state.modal.is_some(), legend: state.modal == Some(Modal::Legend), chat: chatting(&state), picker: &picker, preview: preview.as_ref(), input_rows: input_rows(&state) };
                 let now = crate::collector::now_ms();
-                let action = match mouse::act(&view, event) {
+                let action = match mouse::act_with(&view, screen, event) {
                     // The same effect as `i`: only the focus moves, nothing is typed (S14).
                     Action::FocusInput if state.focus == Focus::Input => Action::None,
                     Action::FocusInput => {
                         state.focus = Focus::Input;
+                        // Over an attached terminal the chat takes the keys (S9) the same way `Ctrl+B c` gives them.
+                        if let Some(view) = attached.as_mut() {
+                            view.focus_chat();
+                        }
                         Action::FocusInput
                     }
                     // Redraw only when the radar changed.
@@ -1284,15 +1356,30 @@ where
         };
         // The picker modal: moving touches only the picker; Enter goes through `choose_in_picker` (T9: provider step, then model step; `Panel` saves).
         match &action {
-            Action::OpenTerminal => {
+            // The view uses this host identity, never a path or telemetry approximation.
+            Action::OpenTerminal => match board.selected_terminal() {
+                // A pane of the screen (S9): the loop keeps running while it is attached.
+                Some(target) => {
+                    let size = terminal.size().map_err(io::Error::other)?;
+                    let area = layout::attached(Rect::new(0, 0, size.width, size.height), 1, false).map_or(Rect::default(), |l| l.pane);
+                    if let Some(old) = attached.replace(terminal_view::Attached::open(target, area, host.clone())) {
+                        leaving.extend(old.close());
+                    }
+                    selection = None;
+                }
+                None => {
+                    if let Some(panel) = panel.as_mut() { panel.tell(NO_TERMINAL.into()); }
+                }
+            },
+            // The raw fallback (`O`): the native full-screen passthrough, which blocks the loop until Ctrl+].
+            Action::OpenRawTerminal => {
                 let note = match board.selected_terminal() {
                     Some(target) => {
-                        // The view uses this host identity, never a path or telemetry approximation.
-                        let note = terminal_view::run(&target.id)?;
+                        let note = terminal_view::run_raw(&target.id)?;
                         terminal.clear().map_err(io::Error::other)?;
                         note
                     }
-                    None => "Selecciona una terminal alojada en Radar para abrirla (o).".into(),
+                    None => NO_TERMINAL.into(),
                 };
                 if let Some(panel) = panel.as_mut() { panel.tell(note); }
             }
@@ -1371,6 +1458,11 @@ where
             Action::Quit => {
                 if let Some(panel) = panel.as_mut() {
                     panel.shutdown(chat::QUIT_WAIT);
+                }
+                // Every attached terminal detaches (never stops) before Aether goes; each detach is deadline bounded.
+                leaving.extend(attached.take().map(terminal_view::Attached::close).unwrap_or_default());
+                for worker in leaving {
+                    let _ = worker.join();
                 }
                 return Ok(());
             }
@@ -1481,10 +1573,7 @@ fn render_board_chat(frame: &mut Frame, state: &State, hud: Option<&HudModel>, c
         Screen::Panels(p) => {
             let empty = Content::default();
             let content = content.unwrap_or(&empty);
-            // The telemetry bar: a stale observer (another build) adds its restart hint in amber, so it is noticed.
-            // Engram's chip is the chat's cached reading: no chat, no chip.
-            let bar = hud::bar(hud, content.stats, panel.map(Panel::memory_state), usize::from(p.hud.width));
-            frame.render_widget(Paragraph::new(bar).style(Style::new().fg(theme::TEXT).bg(theme::SURFACE)), p.hud);
+            render_hud(frame, hud, content, panel, p.hud);
             // Without an observer connection every provider reads «sin lectura» (S13), never an invented bar.
             let no_quota;
             let quota = match hud {
@@ -1549,6 +1638,84 @@ fn render_board_chat(frame: &mut Frame, state: &State, hud: Option<&HudModel>, c
     }
 }
 
+/// The telemetry bar: a stale observer (another build) adds its restart hint in amber, so it is noticed. Engram's chip is
+/// the chat's cached reading: no chat, no chip.
+fn render_hud(frame: &mut Frame, hud: Option<&HudModel>, content: &Content, panel: Option<&Panel>, area: Rect) {
+    let bar = hud::bar(hud, content.stats, panel.map(Panel::memory_state), usize::from(area.width));
+    frame.render_widget(Paragraph::new(bar).style(Style::new().fg(theme::TEXT).bg(theme::SURFACE)), area);
+}
+
+/// What the chat says when `o` or `O` finds no hosted terminal selected.
+const NO_TERMINAL: &str = "Selecciona una terminal alojada en Radar para abrirla (o).";
+
+/// The screen with a hosted terminal attached (terminal-manager S9): the HUD, the view (`Attached::render`: tabs, panes,
+/// status bar) where the radar and the detail were, AETHER beside it, and the input bar, which says the keys go to the
+/// terminal while it has the focus. The command preview and the modals float over it as on the board.
+fn render_attached(frame: &mut Frame, state: &State, hud: Option<&HudModel>, board: &Board, picker: &Picker, panel: Option<&Panel>, view: &mut terminal_view::Attached) {
+    let area = frame.area();
+    frame.render_widget(Block::new().style(Style::new().fg(theme::TEXT).bg(theme::CANVAS)), area);
+    let Some(l) = layout::attached(area, input_rows(state), view.zoom) else {
+        frame.render_widget(Paragraph::new("terminal demasiado pequeño").style(Style::new().fg(theme::AMBER)).wrap(Wrap { trim: true }), area);
+        return;
+    };
+    let empty = Content::default();
+    render_hud(frame, hud, board.content().unwrap_or(&empty), panel, l.hud);
+    view.render(frame, l.pane, &board.hosted);
+    let chat = view.focus == terminal_view::Focus::Chat;
+    if !l.aether.is_empty() {
+        let halo = if chat && state.modal.is_none() { theme::Halo::Lavender } else { theme::Halo::Idle };
+        let block = match panel.and_then(Panel::engine_label) {
+            Some(label) => aether_block(halo, &label, l.aether.width),
+            None => theme::panel(AETHER_TITLE, halo),
+        };
+        let inner = block.inner(l.aether);
+        match panel {
+            Some(panel) => {
+                frame.render_widget(block, l.aether);
+                chat::render(frame, inner, panel);
+            }
+            None => frame.render_widget(Paragraph::new(SIN_LECTURA).style(Style::new().fg(theme::MUTED)).block(block), l.aether),
+        }
+    }
+    if chat || state.modal.is_some() {
+        render_input(frame, state, l.input, picker.in_models());
+    } else {
+        frame.render_widget(Block::new().style(Style::new().fg(theme::TEXT).bg(theme::SURFACE)), l.input);
+        let mut spans = vec![theme::badge("TERMINAL", theme::CYAN), Span::raw(" ")];
+        spans.extend(legend(&TERMINAL_KEYS).spans);
+        frame.render_widget(Paragraph::new(Line::from(spans)), l.input);
+    }
+    let p = l.panels();
+    if let Some(preview) = state.preview() {
+        if let Some(area) = layout::preview_area(modal_body(&p), preview.rows()) {
+            commands::render(frame, area, &preview);
+        }
+    }
+    match state.modal {
+        Some(Modal::Legend) => legend::render(frame, modal_body(&p)),
+        Some(Modal::Provider | Modal::Effort) => provider::render(frame, modal_body(&p), picker),
+        None => {}
+    }
+}
+
+/// Applies what a key or a paste did in the attached view (S9) to the loop: a redraw, or the detach of every pane (their
+/// workers finish on their own; the note goes to the chat).
+fn attached_outcome(outcome: terminal_view::Outcome, attached: &mut Option<terminal_view::Attached>, leaving: &mut Vec<std::thread::JoinHandle<()>>, state: &mut State, panel: Option<&mut Panel>) -> Action {
+    match outcome {
+        terminal_view::Outcome::None => Action::None,
+        terminal_view::Outcome::Redraw => Action::Redraw,
+        terminal_view::Outcome::Detach(note) => {
+            leaving.extend(attached.take().map(terminal_view::Attached::close).unwrap_or_default());
+            // Back on the radar, where the terminal still is.
+            state.focus = Focus::Navigation;
+            if let Some(panel) = panel {
+                panel.tell(note);
+            }
+            Action::Redraw
+        }
+    }
+}
+
 /// Whether the chat layout is on screen (T20c, S27): the input has the focus and what is typed goes to AETHER. Command
 /// mode keeps the everyday layout, so typing `/provider` does not move the panels. Drawn and hit-tested through this one
 /// function (`screen_for`), so a click lands on what the frame showed.
@@ -1568,7 +1735,16 @@ fn input_rows(state: &State) -> u16 {
 
 /// The screen of `area` for what `state` shows: the layout the frame is drawn with and every click is tested against.
 fn screen_for(area: Rect, state: &State) -> Screen {
-    layout::layout_with(area, chatting(state), input_rows(state))
+    screen_of(area, state, None)
+}
+
+/// `screen_for` with a hosted terminal attached (`attached` is whether it is zoomed, terminal-manager S9): the attached
+/// layout as `Panels` (no radar, quota panel or detail on screen), the frame and every click going through it alike.
+fn screen_of(area: Rect, state: &State, attached: Option<bool>) -> Screen {
+    match attached {
+        Some(zoom) => layout::attached(area, input_rows(state), zoom).map_or(Screen::TooSmall(area), |l| Screen::Panels(l.panels())),
+        None => layout::layout_with(area, chatting(state), input_rows(state)),
+    }
 }
 
 /// The halo of a panel (S26): the cyan one is where the navigation keys go, the radar or, while a detail `window` is on
@@ -1713,6 +1889,8 @@ fn legend(items: &[(&'static str, &'static str)]) -> Line<'static> {
 /// The legend of navigation. `!` and `?` (tui-constelacion S8) come last before the way out; a terminal too narrow for
 /// the whole row cuts it at the right.
 const NORMAL_KEYS: [(&str, &str); 9] = [("/", " comando  "), ("i", " escribir  "), ("m", " proveedor  "), ("j k", " mover  "), ("Tab", " plegar  "), ("!", " avisos  "), ("?", " leyenda  "), ("q", " salir  "), ("o", " terminal · Ctrl+] volver")];
+/// The legend of the input bar while an attached terminal takes the keys (terminal-manager S9).
+const TERMINAL_KEYS: [(&str, &str); 2] = [("clic en AETHER", " chat  "), ("Ctrl+]", " volver")];
 /// The legend of the model step: Esc goes back to the providers there (T9).
 const MODAL_MODEL_KEYS: [(&str, &str); 3] = [("j k", " mover  "), ("Enter", " elegir  "), ("Esc", " volver")];
 const MODAL_KEYS: [(&str, &str); 3] = [("j k", " mover  "), ("Enter", " elegir  "), ("Esc", " cerrar")];

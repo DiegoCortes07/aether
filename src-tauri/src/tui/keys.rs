@@ -173,8 +173,11 @@ pub(crate) enum Action {
     Quit,
     /// The first Ctrl+C (or Ctrl+D) of rule 2: the quit waits for a second press; the input bar says so (`quit_hint`).
     QuitArmed,
-    /// Open the selected host-owned terminal; Ctrl+] returns without stopping it.
+    /// Open the selected host-owned terminal in a pane of the screen (terminal-manager S9); Ctrl+] returns without
+    /// stopping it.
     OpenTerminal,
+    /// `O`: the same terminal in the raw full-screen passthrough, the fallback of S9.
+    OpenRawTerminal,
     Move(Dir),
     Select,
     FocusInput,
@@ -776,6 +779,7 @@ impl State {
         match key.code {
             KeyCode::Char('q') => Action::Quit,
             KeyCode::Char('o') => Action::OpenTerminal,
+            KeyCode::Char('O') => Action::OpenRawTerminal,
             KeyCode::Char('j') | KeyCode::Down => Action::Move(Dir::Down),
             KeyCode::Char('k') | KeyCode::Up => Action::Move(Dir::Up),
             KeyCode::Enter => Action::Select,
