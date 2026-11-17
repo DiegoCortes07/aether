@@ -46,7 +46,7 @@ Routes: two parallel lanes with disjoint file ownership (Writer trigger (a) para
 - T5b | S14 (`Ctrl+F`, `@`, prompts/custom commands, `!`) | main checkout after MERGE-2, delegated writer (parent-context backstop), independent verifier (risk 2: `!` runs shell; risk 3: a non-typed leading `!` line is now refused instead of sent to AETHER; risk 4: shell/mention threads, find cache) | done (verified by the T7 final verifier) | `Ctrl+F` search («N de M», Enter/↑ older, Shift+Enter/↓ newer, drawn rows only, Esc restores the input); `@` mentions via `Preview::Mentions` (terminals by ref or alias, missions, files from `git ls-files -c core.fsmonitor=false` or a depth-4 walk, ≤2000, off the UI thread, cached); `/prompt`, `/prompt <nombre>`, `/prompt guardar <nombre>` (never overwrites, name rule, device names refused, 32 KB) and own commands `commands/<nombre>.md` (built-ins win, `$ARGUMENTS`, one level); `!` alone in 05b3391: typed `!` only, single line, `%SystemRoot%` PowerShell `-NoProfile -NonInteractive` (`sh -c` elsewhere), suspended start inside a kill-on-close job, 30 s timeout and Ctrl+C kill the tree, last 200 lines/16 KB, never recorded or sent to the model. tui:: 1193, aether:: 577, lib 3727 passed. Differential: all 18,278 prefixes `a`–`zzz` keep their first match. RED by stubbing per unit (8/14, 5/15, 14/18, 12/24). Manual: Ctrl+F and Shift+Enter reach the app, AltGr `@`, PowerShell start time, stdin-waiting and window-opening commands | commit: 8f27ffc, 1899d04, 85cae6a, 05b3391, cff8820, 766e71c, 1a3009a.
 - T6b-adv | S8 | parent, inline after T5b | done: A-1 a shared name lists its refs, A-2 exact `t-` refs win over names, A-4 the hidden `n` picker no longer takes a pane's keys; A-3 accepted (host ids are UUIDs, never reused). RED observed for A-1/A-2; terminal_management 10/10 | commit: 32070ff.
 - T6 | S8, S10, S12 (`/theme`, `/keys`) | superseded: split into T6a (help, key bar, themes engine), TM-a (`/theme`, `/keys`) and T6b (radar management keys) | — | commit: see those lines.
-- T7 | S1-S14 | parent + one independent verifier (T5b in depth, then feature-wide seams: test inventory vs `7a077d1`, docs vs `COMMANDS`/shortcuts, cross-feature invariants, unit interactions) | in_progress | Seam check: lib 3726 passed + 2 load failures (e2e live observer; the real `!` test, whose finishing command had the 1 s kill limit → fixed, both pass alone); `cargo build --release --bin aether-tui` Finished in 6 m 57 s (pre-existing `ProjectIdentity` warning); final verifier running | commit: pending.
+- T7 | S1-S14 | parent + one independent verifier (T5b in depth, then feature-wide seams: test inventory vs `7a077d1`, docs vs `COMMANDS`/shortcuts, cross-feature invariants, unit interactions) | done | Seam check: lib 3726 passed + 2 load failures (e2e live observer; the real `!` test, whose finishing command had the 1 s kill limit → fixed, both pass alone); `cargo build --release --bin aether-tui` Finished in 6 m 57 s (pre-existing `ProjectIdentity` warning); final verifier: every seam PASS, B1 fixed 7f040a1 (L8), recheck B1 FIXED (burst `ran=[]`, line waits; quiet-read Enter runs; every other non-typed source still runs nothing) | commit: 856f25c, 7f040a1, 9d01274.
 
 ## Log
 ### L1 — First request (verbatim)
@@ -72,3 +72,26 @@ Second merge (`feat/aether-tui-commands` → this branch): 7 small conflicts, bo
 
 ### L7 — T6b verifier (2026-11-17)
 Every S8 item PASS. **B1** (change-caused): 6a3eb80 replaced `mod launch_tests;` in `assistant/actions/tests.rs`, so 9 baseline spawn/launch tests stopped building → restored in 6076ebf (9/9 pass; recheck = the 9 names compile and pass). Advisories, to fix inline after T5b (T5b owns `tui.rs`): **A-1** `/alias <name>` with two terminals of the same name renames the lowest id, while the docs say an ambiguous name lists the candidates; **A-2** a name equal to another terminal's `t-` ref wins over that ref (exact refs should win); **A-3** aliases of forgotten terminals stay in `tui-settings.json`; **A-4** an async `/open` attaching a pane while the picker is open hides the picker but it keeps taking keys. Also: picker strips `"` from a typed folder and keeps a leading `@` literally (out of domain on Windows; `/new`'s folder gate decides).
+
+### L8 — Final verifier (T7, 2026-11-17)
+T5b items and seam checks PASS:
+- `!` reaches the model by no path: real Aether with a recording provider, `/export`, `/context`, `/retry`.
+- The real PowerShell tree kill holds: grandchild marker, timeout, Ctrl+C. Bounds, escapes and stdin=null hold.
+- Git config hooks, fsmonitor, filters and aliases do not fire on `@`. The walk follows no junction.
+- The `/prompt` name rule holds, including look-alikes and device names. `Ctrl+F` never matches hidden text.
+- All 18,278 prefixes keep their first match.
+- Test inventory against `7a077d1`: 24 names gone, each a rename or intentional replacement; no module dropped.
+- All 47 `COMMANDS` usages match `docs/aether-tui-commands.md`, and the shortcuts match `keys.rs`.
+- The chat opens empty, typed writes always ask, typed-only actions stay out of the model's reach, plan mode holds, and refusals leave the data unchanged.
+
+**B1:** after a typed `!`, a keystroke paste ending in a line break ran the line with no Enter from the user (`keystroke_paste` puts the trailing break back as a key). Fixed in 7f040a1 (`State::burst_break`; the line waits for the user's own Enter); RED observed; lib 3729 passed / 0 failed. Docs 9d01274. Recheck limited to B1: FIXED at 9d01274 (also closes a single keystroke paste of `!echo burst⏎` whose first key was read alone); scratch removed.
+
+Advisories accepted:
+- A1: Esc on an `@` word before its file list arrives cancels an open card (baseline Esc rule).
+- A2: `/Deploy` with `deploy.md` says «Comando desconocido»: the preview matches case-insensitively, but the panel needs lowercase.
+- A3: `/prompt guardar` after a `!` line saves the shell line, which `/prompt` then refuses as not typed.
+- A4: the non-Windows `sh -c` path is untested; a `setsid()` grandchild escapes the process group.
+- A5: WMI/COM-started processes are outside the job.
+- A6: symlinks in the walk were checked by reading only.
+- A7: the `!` folder shows only after the run.
+- Item-3 change kept: a non-typed `!` line is refused, as S14's «`!` runs only the user's own typed line» says.
