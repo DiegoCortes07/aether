@@ -59,6 +59,8 @@ fn plan_refusal(why: &str) -> String {
 #[derive(Debug, Clone)]
 pub(crate) struct Mission {
     pub request: MissionRequest,
+    /// The host terminal its agent runs in: the one the dispatch started, then the new one a typed `/restart` of it
+    /// started (`Aether::mission_restarted`).
     pub hosted: String,
     pub started_ms: u64,
     /// Why it settled, once it has.

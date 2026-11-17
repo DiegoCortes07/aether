@@ -5,13 +5,19 @@
 //! Both are AETHER's own operations (`Op`), like a dispatch: they need the git runner and the run's missions, which the
 //! terminal registry has neither of. Each reads every precondition first (`dispatch::integrate`) and refuses in one
 //! sentence before anything is asked; the card says what will happen; after the yes everything is read again and
-//! compared with what the card showed, the audit row goes in (`run_op`) and only then git runs.
-use super::super::dispatch::integrate::{self, changes_word, commits_word, named, DiscardFacts, MergeFacts};
+//! compared with what the card showed (`merge_ready`, `discard_ready`), and only then the audit row goes in (`run_op`)
+//! and git runs (`run_merge`, `run_discard`). A yes that the check stops runs nothing and leaves no row.
+//!
+//! A mission's agent counts as running while ANY terminal of the host runs in its worktree: the one it was dispatched
+//! in (`Mission::hosted`, which a `/restart` moves to the new terminal) and every other one whose folder, or whose
+//! running agent's reported folder, is the worktree or inside it.
+use super::super::dispatch::integrate::{self, changes_word, commits_word, named, regenerable, DiscardFacts, MergeFacts};
 use super::super::dispatch::tools::Mission;
 use super::super::dispatch::worktree::Plan;
 use crate::aether::protocol::Call;
 use crate::aether::{Aether, Op, ToolOutcome};
-use crate::assistant::clean;
+use crate::assistant::{clean, norm};
+use crate::terminal::protocol::SessionInfo;
 
 pub(super) const MERGE: &str = "merge_mission";
 pub(super) const DISCARD: &str = "discard_mission";
@@ -20,6 +26,39 @@ const NO_HOST: &str = "no puedo comprobar si el agente de la misión sigue activ
 
 fn short(id: &str) -> &str { &id[..id.len().min(7)] }
 
+/// A folder as the comparisons read it: `norm` (slashes, case on Windows, no trailing slash) without a `\\?\` prefix.
+fn folder_key(path: &str) -> String {
+    let n = norm(path);
+    n.strip_prefix("//?/").map(str::to_owned).unwrap_or(n)
+}
+
+/// The alive terminals of `list` that run in `folder` or inside it, the mission's own `hosted` one first: its own id,
+/// its folder, or the folder a running agent of it reported (a console shell's agent).
+fn live_in(list: &[SessionInfo], hosted: &str, folder: &str) -> Vec<String> {
+    let root = folder_key(folder);
+    let inside = |cwd: &str| { let c = folder_key(cwd); !root.is_empty() && (c == root || c.starts_with(&format!("{root}/"))) };
+    let mut ids: Vec<String> = list.iter()
+        .filter(|s| s.alive && (s.id == hosted || inside(&s.cwd) || s.agents.iter().any(|a| a.running() && inside(&a.cwd))))
+        .map(|s| s.id.clone()).collect();
+    ids.sort_by_key(|id| id != hosted);
+    ids
+}
+
+/// `t-a, t-b`, bounded.
+fn refs(ids: &[String]) -> String { named(&ids.iter().map(|i| format!("t-{i}")).collect::<Vec<_>>()) }
+
+/// `/stop t-a`, `/stop t-a y /stop t-b`, `/stop t-a, /stop t-b y /stop t-c`.
+fn stops(ids: &[String]) -> String {
+    let all: Vec<String> = ids.iter().map(|i| format!("/stop t-{i}")).collect();
+    match all.split_last() {
+        Some((last, rest)) if !rest.is_empty() => format!("{} y {last}", rest.join(", ")),
+        _ => all.join(""),
+    }
+}
+
+/// `1 ruta ignorada por git`, `3 rutas ignoradas por git`.
+fn ignored_word(n: usize) -> String { if n == 1 { "1 ruta ignorada por git".into() } else { format!("{n} rutas ignoradas por git") } }
+
 /// What a `/merge` asks the user, and what its yes is checked against.
 #[derive(Debug, Clone)]
 pub(in crate::aether) struct MergeOp {
@@ -27,8 +66,8 @@ pub(in crate::aether) struct MergeOp {
     slug: String,
     plan: Plan,
     facts: MergeFacts,
-    /// Whether the mission's agent still runs (`None`: the host could not say). A warning, never a refusal.
-    alive: Option<bool>,
+    /// The terminals still running in the mission's worktree (`None`: the host could not say). A warning, never a refusal.
+    alive: Option<Vec<String>>,
     hosted: String,
 }
 
@@ -41,10 +80,13 @@ impl MergeOp {
     pub(in crate::aether) fn summary(&self) -> String {
         let f = &self.facts;
         let size = f.stat.last().map(|s| format!("; {}", clean(s, 120))).unwrap_or_default();
-        let agent = match self.alive {
-            Some(false) => String::new(),
-            Some(true) => format!("; ojo: su agente sigue activo (t-{}) y solo se integra lo que ya está commiteado ahora", self.hosted),
-            None => "; no pude comprobar si su agente sigue activo: solo se integra lo que ya está commiteado ahora".to_owned(),
+        const ONLY_NOW: &str = "solo se integra lo que ya está commiteado ahora";
+        let agent = match self.alive.as_deref() {
+            Some([]) => String::new(),
+            Some([one]) if *one == self.hosted => format!("; ojo: su agente sigue activo (t-{one}) y {ONLY_NOW}"),
+            Some([one]) => format!("; ojo: sigue activa una terminal dentro de su worktree (t-{one}) y {ONLY_NOW}"),
+            Some(many) => format!("; ojo: siguen activas {} terminales dentro de su worktree ({}) y {ONLY_NOW}", many.len(), refs(many)),
+            None => format!("; no pude comprobar si su agente sigue activo: {ONLY_NOW}"),
         };
         format!(
             "integrar la rama {} de la misión «{}» ({}{size}, hasta el commit {}) en tu rama {} de {} (commit {}) con git merge --no-ff --no-edit; si hay conflictos lo aborto y tu repositorio queda como estaba; no subo nada (sin push), no toco otras ramas y conservo la rama y el worktree de la misión{agent}",
@@ -76,13 +118,27 @@ impl DiscardOp {
         format!("{} | {} | {}", self.plan.repo.to_string_lossy(), self.plan.path.to_string_lossy(), self.plan.branch)
     }
 
-    /// What would be lost, in words; `None` when nothing would.
+    /// The ignored paths a build or an install makes again, and the rest.
+    fn ignored(&self) -> (Vec<String>, Vec<String>) {
+        self.facts.ignored.iter().cloned().partition(|p| regenerable(p))
+    }
+
+    /// What would be lost, in words; `None` when nothing would (ignored build output aside, see `regenerated`).
     fn lost(&self) -> Option<String> {
         let f = &self.facts;
+        let (_, kept) = self.ignored();
         let mut parts = Vec::new();
         if f.unmerged > 0 { parts.push(format!("{} que ninguna otra rama tiene", commits_word(f.unmerged))); }
         if !f.dirty.is_empty() { parts.push(format!("{} sin commitear ({})", changes_word(f.dirty.len()), clean(&named(&f.dirty), 300))); }
+        if !kept.is_empty() { parts.push(format!("{} ({})", ignored_word(kept.len()), clean(&named(&kept), 300))); }
         (!parts.is_empty()).then(|| parts.join(" y "))
+    }
+
+    /// The ignored build output and dependencies that go too, in words (`se borra` / `se borró`); `None` when there is none.
+    fn regenerated(&self, verb: (&str, &str)) -> Option<String> {
+        let (regen, _) = self.ignored();
+        let (verb, can) = if regen.len() == 1 { (verb.0, "se puede") } else { (verb.1, "se pueden") };
+        (!regen.is_empty()).then(|| format!("{verb} {} que {can} regenerar ({})", ignored_word(regen.len()), clean(&named(&regen), 300)))
     }
 
     /// The danger that makes a plain «sí» not enough: work that exists nowhere else.
@@ -91,9 +147,12 @@ impl DiscardOp {
     }
 
     pub(in crate::aether) fn summary(&self) -> String {
-        let loss = match self.lost() {
-            Some(lost) => format!("se perderán {lost}"),
-            None => "no se pierde nada: sus commits ya están en otra rama y no tiene cambios sin commitear".to_owned(),
+        let regen = self.regenerated(("también se borra", "también se borran"));
+        let loss = match (self.lost(), regen) {
+            (Some(lost), None) => format!("se perderán {lost}"),
+            (Some(lost), Some(regen)) => format!("se perderán {lost}; {regen}"),
+            (None, Some(regen)) => format!("no se pierde trabajo: sus commits ya están en otra rama y no tiene cambios sin commitear; {regen}"),
+            (None, None) => "no se pierde nada: sus commits ya están en otra rama y no tiene cambios sin commitear".to_owned(),
         };
         format!(
             "descartar la misión «{}»: borrar su worktree {} (git worktree remove --force) y su rama {} (git branch -D) en {}; {loss}; no toco tu árbol, tus otras ramas ni tus terminales",
@@ -119,10 +178,19 @@ impl Aether {
             .ok_or_else(|| "la misión ya no está en esta sesión".to_owned())
     }
 
-    /// Whether the mission's terminal still runs; `None` when the host cannot be asked.
-    fn mission_alive(&self, m: &Mission) -> Option<bool> {
+    /// The terminals still running in the mission's worktree (`live_in`); `None` when the host cannot be asked.
+    fn mission_alive(&self, m: &Mission) -> Option<Vec<String>> {
         let list = self.assistant.terminals()?.list().ok()?;
-        Some(list.iter().any(|s| s.id == m.hosted && s.alive))
+        Some(live_in(&list, &m.hosted, &m.request.plan.path.to_string_lossy()))
+    }
+
+    /// After a `/restart` of a mission's agent said yes and started `new` (a terminal action, `run_pending`): the mission
+    /// follows its agent, so `/missions`, `/discard` and `/merge` name the terminal that runs it now.
+    pub(in crate::aether) fn mission_restarted(&self, target: &str, new: &str) {
+        let Some(old) = target.strip_prefix("t-") else { return };
+        for m in self.missions.lock().unwrap().iter_mut().filter(|m| m.hosted == old) {
+            m.hosted = new.to_owned();
+        }
     }
 
     /// `/merge <misión>`: every precondition, then one question. Nothing is written before the yes.
@@ -140,45 +208,59 @@ impl Aether {
         self.ask_op(Op::MergeMission(Box::new(op)), vec![])
     }
 
-    /// `/discard <misión>`: refused while its agent runs; the question says what would be lost, and losing work needs
-    /// the exact phrase instead of a plain «sí». Nothing is deleted before the answer.
+    /// `/discard <misión>`: refused while a terminal runs in its worktree; the question says what would be lost, and
+    /// losing work (gitignored files that no build makes again included) needs the exact phrase instead of a plain «sí».
+    /// Nothing is deleted before the answer.
     pub(super) fn discard_mission(&self, call: &Call) -> ToolOutcome {
         self.state("investigando");
         let m = match self.mission_named(&call.text("mission")) { Ok(m) => m, Err(why) => return self.refuse(DISCARD, &why) };
         if m.discarded {
             return self.refuse(DISCARD, &format!("la misión «{}» ya se descartó", m.request.plan.slug));
         }
-        if let Err(why) = self.agent_stopped(&m) {
-            return self.refuse(DISCARD, &why);
-        }
         if let Err(why) = self.mission_repo_allowed(&m.request.plan.repo) {
             return self.refuse(DISCARD, &format!("{why}; no borro nada"));
         }
+        // Whether the folder is still the mission's own worktree comes first: only then do the terminals in it count.
         let facts = match integrate::discard_facts(&*self.runner, &m.request.plan) { Ok(f) => f, Err(why) => return self.refuse(DISCARD, &why) };
+        if let Err(why) = self.agent_stopped(&m) {
+            return self.refuse(DISCARD, &why);
+        }
         let op = DiscardOp { id: m.request.id.clone(), slug: m.request.plan.slug.clone(), plan: m.request.plan.clone(), facts };
         let danger = op.danger();
         self.ask_op(Op::DiscardMission(Box::new(op)), danger)
     }
 
-    /// A discard waits until the mission's agent no longer runs, and until that can be told.
+    /// A discard waits until no terminal runs in the mission's worktree, and until that can be told.
     fn agent_stopped(&self, m: &Mission) -> Result<(), String> {
-        match self.mission_alive(m) {
-            Some(false) => Ok(()),
-            Some(true) => Err(format!(
-                "el agente de la misión «{}» sigue activo (t-{}): detén el agente primero con /stop t-{} y vuelve a pedir /discard",
-                m.request.plan.slug, m.hosted, m.hosted,
+        let slug = &m.request.plan.slug;
+        match self.mission_alive(m).as_deref() {
+            Some([]) => Ok(()),
+            Some([one]) if *one == m.hosted => Err(format!(
+                "el agente de la misión «{slug}» sigue activo (t-{one}): detén el agente primero con /stop t-{one} y vuelve a pedir /discard",
+            )),
+            Some([one]) => Err(format!(
+                "sigue activa una terminal dentro del worktree de la misión «{slug}» (t-{one}): detenla primero con /stop t-{one} y vuelve a pedir /discard",
+            )),
+            Some(many) => Err(format!(
+                "siguen activas {} terminales dentro del worktree de la misión «{slug}» ({}): detenlas primero con {} y vuelve a pedir /discard",
+                many.len(), refs(many), stops(many),
             )),
             None => Err(NO_HOST.to_owned()),
         }
     }
 
-    /// After the yes (inside `run_op`, so the audit row already exists): the same mission, the same facts, the merge.
-    pub(in crate::aether) fn run_merge(&self, op: &MergeOp) -> Result<String, String> {
+    /// After the yes and before the audit row (`run_op`): the same mission, the same facts. A refusal here runs nothing.
+    pub(in crate::aether) fn merge_ready(&self, op: &MergeOp) -> Result<(), String> {
         let m = self.mission_now(&op.id).map_err(|why| format!("{why}; no integré nada"))?;
         if m.discarded || m.request.plan != op.plan {
             return Err("la misión cambió desde la pregunta; no integré nada".into());
         }
         self.mission_repo_allowed(&op.plan.repo).map_err(|why| format!("{why}; no integré nada"))?;
+        integrate::merge_check(&*self.runner, &op.plan, &op.facts)
+    }
+
+    /// After `merge_ready` and the audit row: the merge of the commit the card showed.
+    pub(in crate::aether) fn run_merge(&self, op: &MergeOp) -> Result<String, String> {
         let merged = integrate::merge(&*self.runner, &op.plan, &op.facts)?;
         if let Some(x) = self.missions.lock().unwrap().iter_mut().find(|x| x.request.id == op.id) {
             x.merged = Some(merged.commit.clone());
@@ -190,22 +272,29 @@ impl Aether {
         ))
     }
 
-    /// After the yes (and the phrase when work would be lost): the agent still stopped, the same facts, the deletion.
-    pub(in crate::aether) fn run_discard(&self, op: &DiscardOp) -> Result<String, String> {
+    /// After the yes (and the phrase when work would be lost) and before the audit row (`run_op`): no terminal runs in
+    /// the worktree, the same facts. A refusal here deletes nothing.
+    pub(in crate::aether) fn discard_ready(&self, op: &DiscardOp) -> Result<(), String> {
         let m = self.mission_now(&op.id).map_err(|why| format!("{why}; no borré nada"))?;
         if m.discarded || m.request.plan != op.plan {
             return Err("la misión cambió desde la pregunta; no borré nada".into());
         }
         self.agent_stopped(&m).map_err(|why| format!("{why}; no borré nada"))?;
         self.mission_repo_allowed(&op.plan.repo).map_err(|why| format!("{why}; no borré nada"))?;
-        integrate::discard(&*self.runner, &op.plan, &op.facts)?;
+        integrate::discard_check(&*self.runner, &op.plan, &op.facts)
+    }
+
+    /// After `discard_ready` and the audit row: the deletion.
+    pub(in crate::aether) fn run_discard(&self, op: &DiscardOp) -> Result<String, String> {
+        integrate::discard(&*self.runner, &op.plan)?;
         if let Some(x) = self.missions.lock().unwrap().iter_mut().find(|x| x.request.id == op.id) {
             x.discarded = true;
             x.settled.get_or_insert_with(|| "descartada con /discard".to_owned());
         }
         let lost = op.lost().map(|lost| format!(" Se perdieron {lost}.")).unwrap_or_default();
+        let regen = op.regenerated(("También se borró", "También se borraron")).map(|r| format!(" {r}.")).unwrap_or_default();
         Ok(format!(
-            "Descarté la misión «{}»: borré su worktree {} y su rama {}.{lost} Tu árbol, tus otras ramas y tus terminales no se tocaron.",
+            "Descarté la misión «{}»: borré su worktree {} y su rama {}.{lost}{regen} Tu árbol, tus otras ramas y tus terminales no se tocaron.",
             op.slug, op.plan.path.to_string_lossy(), op.plan.branch,
         ))
     }

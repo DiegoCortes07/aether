@@ -144,7 +144,7 @@ enum Pending {
 
 impl Pending {
     /// Whether a spoken yes may answer it: only plain terminal actions and new projects, never what widens
-    /// where AETHER can act or touches GitHub.
+    /// where AETHER can act, touches GitHub, or merges or discards a mission.
     fn voice_ok(&self) -> bool { match self { Pending::Action { .. } => true, Pending::Op { op, .. } => matches!(op, Op::CreateProject { .. }) } }
     fn danger(&self) -> &[String] { match self { Pending::Action { danger, .. } | Pending::Op { danger, .. } => danger } }
     fn expires_at(&self) -> u64 { match self { Pending::Action { expires_at, .. } | Pending::Op { expires_at, .. } => *expires_at } }
@@ -558,6 +558,7 @@ impl Aether {
                 // The question stays open for a typed answer.
                 let dangerous = !pending.danger().is_empty();
                 let save = matches!(&pending, Pending::Op { op: Op::MemorySave { .. }, .. });
+                let typed = matches!(&pending, Pending::Op { op, .. } if op.typed_only());
                 *slot = Some(pending);
                 drop(slot);
                 self.state(if dangerous { "peligro" } else { "esperando" });
@@ -565,6 +566,8 @@ impl Aether {
                     format!("Por seguridad, lo peligroso solo lo autorizo si lo escribes: teclea exactamente {MAX_PHRASE}. Por voz solo puedes decir «no».")
                 } else if save {
                     "Por seguridad, guardar memoria requiere confirmación con el teclado. Por voz solo puedes decir «no».".to_owned()
+                } else if typed {
+                    "Por seguridad, integrar o descartar una misión solo lo autorizo si lo escribes con el teclado. Por voz solo puedes decir «no».".to_owned()
                 } else {
                     "Por seguridad, esto (tocar GitHub o ampliar dónde puedo actuar) solo lo autorizo si lo escribes con el teclado. Por voz solo puedes decir «no».".to_owned()
                 }
@@ -607,6 +610,10 @@ impl Aether {
             Pending::Action { token, proposal, then, .. } => match self.assistant.execute_action(&token, &proposal, confirmation) {
                 Ok(out) => {
                     self.emit(AetherEvent::Tool { tool: proposal.action.clone(), ok: true, summary: clean(&proposal.title, 120) });
+                    // A restarted mission agent runs in a new terminal: the mission follows it.
+                    if let (crate::assistant::actions::ACTION_RESTART, Some(new)) = (proposal.action.as_str(), out.spawned.as_deref()) {
+                        self.mission_restarted(&proposal.target_session, new);
+                    }
                     let mut msg = format!("Hecho. {}", out.message);
                     if proposal.launch.profile.is_some() { msg.push_str(" Perfil solicitado; el arranque no confirma su enlace ni ejecución."); }
                     if let (Some(then), Some(id)) = (then, out.spawned) {
@@ -1378,7 +1385,9 @@ impl Aether {
         if crate::assistant::actions::under_root(&folder.to_string_lossy(), &self.roots()).is_some() { Ok(()) } else { Err("esa carpeta no está dentro de tus raíces de trabajo".into()) }
     }
 
-    /// Runs an operation. The audit row goes in first; with no audit log nothing runs.
+    /// Runs an operation. The audit row goes in first; with no audit log nothing runs. `/merge` and `/discard` read
+    /// everything again before that row (`merge_ready`, `discard_ready`): a check that stops them runs nothing and,
+    /// like any refusal, writes no row.
     fn run_op(&self, op: &Op, approved: bool) -> Result<String, String> {
         if matches!(op, Op::MemorySave { .. }) && (!approved || self.stop.load(Ordering::SeqCst)) {
             return Err("Guardado cancelado; requiere confirmación escrita vigente.".into());
@@ -1387,6 +1396,11 @@ impl Aether {
             return Err("integrar o descartar una misión solo se hace desde un comando que escribiste, siempre con tu confirmación; no hice nada".into());
         }
         let memory = self.assistant.memory().ok_or_else(|| "no hay registro de auditoría; no se ejecuta nada sin dejar constancia".to_owned())?;
+        match op {
+            Op::MergeMission(m) => self.merge_ready(m)?,
+            Op::DiscardMission(d) => self.discard_ready(d)?,
+            _ => {}
+        }
         let id = uuid::Uuid::new_v4().to_string();
         memory.audit_insert(&crate::persistence::AuditEntry {
             id: id.clone(), timestamp: crate::collector::now_ms(), action_kind: op.kind().into(), target_session: Some(clean(&op.target(), 300)),

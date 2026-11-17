@@ -35,15 +35,29 @@ fn commit_file(dir: &Path, name: &str, text: &str) {
     git(dir, &["commit", "-q", "-m", &format!("add {name}")]);
 }
 
-/// Everything a refused or failed command must leave as it was: the commit, the status, every branch with its commit
-/// and every worktree with its commit.
+/// Everything a refused or failed command must leave as it was: the commit, the status (ignored files included), every
+/// ref with its commit and every worktree with its commit. Of the source repository, or of a mission's worktree.
 fn snapshot(repo: &Path) -> Vec<String> {
     vec![
         git(repo, &["rev-parse", "HEAD"]),
         git(repo, &["status", "--porcelain", "--untracked-files=all"]),
-        git(repo, &["for-each-ref", "--format=%(refname) %(objectname)", "refs/heads"]),
+        git(repo, &["status", "--porcelain=v2", "--ignored"]),
+        git(repo, &["for-each-ref", "--format=%(refname) %(objectname)"]),
         git(repo, &["worktree", "list", "--porcelain"]),
     ]
+}
+
+/// The git runner of the dispatch, which once armed commits on the mission's branch right before `git merge` runs: the
+/// race between the check after the yes and the merge itself.
+struct CommitsBeforeMerge { tree: std::sync::Mutex<Option<PathBuf>> }
+
+impl workspace::Runner for CommitsBeforeMerge {
+    fn run(&self, program: &str, args: &[String], cwd: &Path) -> Result<(i32, String), String> {
+        if args.first().is_some_and(|a| a == "merge") && args.iter().any(|a| a == "--no-ff") {
+            if let Some(tree) = self.tree.lock().unwrap().take() { commit_file(&tree, "late.txt", "tarde\n"); }
+        }
+        workspace::SystemRunner.run(program, args, cwd)
+    }
 }
 
 /// A file git checked out, with its line endings as committed (git may write CRLF on Windows, `core.autocrlf`).
@@ -199,8 +213,60 @@ fn a_merge_whose_branch_or_source_moved_after_the_question_merges_nothing_and_sa
     let reply = r.aether.say("sí").unwrap().reply;
     assert!(reply.starts_with("No pude hacerlo: el worktree de la misión tiene 1 cambio sin commitear (draft.txt)") && reply.ends_with("; no integré nada"), "{reply}");
     assert_eq!(snapshot(&r.t.repo), before);
-    assert_eq!(r.audit("aether_merge_mission"), [(true, "failed".to_owned()), (true, "failed".to_owned()), (true, "failed".to_owned())], "each yes left its approved, failed row");
+    // The check comes before the audit row: a yes that the check stops ran nothing and left no row, like any refusal,
+    // and the chat's tool line says it failed.
+    assert!(r.audit("aether_merge_mission").is_empty(), "no approved row for what never ran");
+    let failed = r.events.lock().unwrap().iter().filter(|e| matches!(e, AetherEvent::Tool { tool, ok: false, .. } if tool == "aether_merge_mission")).count();
+    assert_eq!(failed, 3);
     assert_eq!(r.model_calls(), 0);
+}
+
+#[test]
+fn merge_integrates_exactly_the_commit_the_card_showed_even_when_the_branch_moves_during_the_merge() {
+    let hook = Arc::new(CommitsBeforeMerge { tree: std::sync::Mutex::new(None) });
+    let r = rig_with(hook.clone());
+    let (tree, branch, hosted) = dispatched(&r, "m9");
+    stopped(&r, "m9", &hosted);
+    commit_file(&tree, "feature.txt", "nuevo\n");
+    let tip = git(&tree, &["rev-parse", "HEAD"]);
+    let head = git(&r.t.repo, &["rev-parse", "HEAD"]);
+    assert!(matches!(merge(&r, "m9"), Direct::Asked(_)));
+    // A commit lands on the mission's branch after the check of the yes, right before git merges.
+    *hook.tree.lock().unwrap() = Some(tree.clone());
+    let reply = r.aether.say("sí").unwrap().reply;
+    let late = git(&tree, &["rev-parse", "HEAD"]);
+    assert_ne!(late, tip, "the late commit was made");
+    let merged = git(&r.t.repo, &["rev-parse", "HEAD"]);
+    assert_eq!(reply, format!(
+        "Hecho. Integré la rama {branch} (1 commit) en tu rama main de {} con el commit de merge {} (git merge --no-ff). No subí nada (sin push), no toqué otras ramas y la rama y el worktree de la misión siguen ahí; /discard m9 los borra cuando quieras.",
+        r.repo(), &merged[..7],
+    ), "exactly the commits of the card, so no warning");
+    assert_eq!(git(&r.t.repo, &["rev-list", "--parents", "-n", "1", "HEAD"]), format!("{merged} {head} {tip}"), "the commit shown, not the branch's new one");
+    assert_eq!(git(&r.t.repo, &["log", "-1", "--format=%s"]), format!("Merge branch '{branch}'"), "git's own message for a branch merge");
+    assert!(!r.t.repo.join("late.txt").exists());
+    assert_eq!(git(&r.t.repo, &["rev-list", "--count", &format!("main..{late}")]), "1", "the late commit is still only the mission's");
+    assert_eq!(text(&r.t.repo.join("feature.txt")), "nuevo\n");
+    assert_eq!(r.audit("aether_merge_mission"), [(true, "ok".to_owned())]);
+    assert_eq!(r.model_calls(), 0);
+}
+
+#[test]
+fn a_merge_into_a_branch_other_than_main_keeps_gits_own_message() {
+    let r = rig();
+    git(&r.t.repo, &["switch", "-q", "-c", "otra"]);
+    let (tree, branch, hosted) = dispatched(&r, "m11");
+    stopped(&r, "m11", &hosted);
+    commit_file(&tree, "feature.txt", "nuevo\n");
+    let tip = git(&tree, &["rev-parse", "HEAD"]);
+    let head = git(&r.t.repo, &["rev-parse", "HEAD"]);
+    let Direct::Asked(question) = merge(&r, "m11") else { panic!("asks") };
+    assert!(question.contains(&format!("en tu rama otra de {}", r.repo())), "{question}");
+    assert!(r.aether.say("sí").unwrap().reply.starts_with(&format!("Hecho. Integré la rama {branch} (1 commit) en tu rama otra de ")));
+    let merged = git(&r.t.repo, &["rev-parse", "HEAD"]);
+    assert_eq!(git(&r.t.repo, &["rev-list", "--parents", "-n", "1", "HEAD"]), format!("{merged} {head} {tip}"));
+    assert_eq!(git(&r.t.repo, &["log", "-1", "--format=%s"]), format!("Merge branch '{branch}' into otra"), "git names the branch merged into when it is not main or master");
+    assert_eq!(git(&r.t.repo, &["symbolic-ref", "--short", "HEAD"]), "otra");
+    assert_eq!(git(&r.t.repo, &["rev-parse", "main"]), head, "main did not move");
 }
 
 #[test]
@@ -371,7 +437,7 @@ fn a_discard_is_checked_again_after_the_yes_and_never_deletes_what_is_not_the_mi
     assert_eq!(r.aether.say("sí").unwrap().reply, format!("No pude hacerlo: el agente de la misión «d5» sigue activo (t-{hosted}): detén el agente primero con /stop t-{hosted} y vuelve a pedir /discard; no borré nada"));
     assert!(tree.is_dir());
     r.host.sessions.lock().unwrap().iter_mut().find(|s| s.id == hosted).unwrap().alive = false;
-    assert_eq!(r.audit("aether_discard_mission"), [(true, "failed".to_owned()), (true, "failed".to_owned())]);
+    assert!(r.audit("aether_discard_mission").is_empty(), "the check comes before the audit row: nothing ran, no row");
     // A plan that points at the user's repository, or at a branch that is not the mission's, is never offered.
     let not_own = "la carpeta de la misión ya no es el worktree que AETHER creó para ella (falta, se movió o cambió de rama); no borro nada";
     let path = tree.clone();
@@ -387,4 +453,167 @@ fn a_discard_is_checked_again_after_the_yes_and_never_deletes_what_is_not_the_mi
     assert_eq!(refused(&r, || discard(&r, "d5")), not_own);
     assert!(tree.is_dir() && r.t.repo.join("README.md").is_file());
     assert_eq!(r.model_calls(), 0);
+}
+
+#[test]
+fn discard_sees_the_agent_a_restart_started_in_the_missions_worktree() {
+    let r = rig();
+    let (tree, _, hosted) = dispatched(&r, "d6");
+    stopped(&r, "d6", &hosted);
+    // The real /restart: the mission's agent runs again, in a new terminal of the host, in the same worktree.
+    assert!(matches!(r.direct("restart_agent", serde_json::json!({ "target": format!("t-{hosted}") })), Direct::Asked(_)));
+    assert_eq!(r.aether.say("sí").unwrap().reply, "Hecho. Agente reiniciado.");
+    let new = r.host.sessions.lock().unwrap().last().map(|s| s.id.clone()).unwrap();
+    assert_ne!(new, hosted);
+    assert_eq!(row(&r, "d6")["terminal"], format!("t-{new}"), "the mission follows its agent to the new terminal");
+    std::fs::write(tree.join("notas.txt"), "del agente\n").unwrap();
+    let before = (snapshot(&r.t.repo), snapshot(&tree), text(&tree.join("README.md")), text(&tree.join("notas.txt")));
+    let why = refused(&r, || discard(&r, "d6"));
+    assert_eq!(why, format!("el agente de la misión «d6» sigue activo (t-{new}): detén el agente primero con /stop t-{new} y vuelve a pedir /discard"));
+    assert_eq!((snapshot(&r.t.repo), snapshot(&tree), text(&tree.join("README.md")), text(&tree.join("notas.txt"))), before, "nothing was deleted");
+    // /merge warns about the same agent.
+    std::fs::remove_file(tree.join("notas.txt")).unwrap();
+    commit_file(&tree, "feature.txt", "nuevo\n");
+    let Direct::Asked(question) = merge(&r, "d6") else { panic!("asks") };
+    assert!(question.contains(&format!("; ojo: su agente sigue activo (t-{new}) y solo se integra lo que ya está commiteado ahora. ¿Lo hago?")), "{question}");
+    assert_eq!(r.aether.say("no").unwrap().reply, "Cancelado. No hice nada.");
+    assert!(r.audit("aether_discard_mission").is_empty() && r.audit("aether_merge_mission").is_empty());
+    assert_eq!(r.model_calls(), 0);
+}
+
+#[test]
+fn discard_waits_for_every_terminal_working_inside_the_worktree_but_not_for_a_folder_next_to_it() {
+    let r = rig();
+    let (tree, branch, hosted) = dispatched(&r, "d7");
+    stopped(&r, "d7", &hosted);
+    let folder = tree.to_string_lossy().into_owned();
+    // A folder whose name only starts like the worktree's is not inside it.
+    r.host.sessions.lock().unwrap().push(agent("s1", "claude", "vecina", &format!("{folder}0"), true));
+    assert!(matches!(discard(&r, "d7"), Direct::Asked(q) if q.starts_with("Para esto necesito tu OK")));
+    // Between the card and the yes, a terminal opens in a folder of the worktree (written another way).
+    r.host.sessions.lock().unwrap().push(agent("s2", "codex", "otra", &format!("{}/src/", folder.replace('\\', "/")), true));
+    let before = (snapshot(&r.t.repo), snapshot(&tree), text(&tree.join("README.md")));
+    assert_eq!(r.aether.say("sí").unwrap().reply, "No pude hacerlo: sigue activa una terminal dentro del worktree de la misión «d7» (t-s2): detenla primero con /stop t-s2 y vuelve a pedir /discard; no borré nada");
+    assert_eq!((snapshot(&r.t.repo), snapshot(&tree), text(&tree.join("README.md"))), before, "nothing was deleted");
+    assert!(r.audit("aether_discard_mission").is_empty(), "nothing ran, no row");
+    // A console shell started elsewhere whose running agent reports the worktree as its folder; and the mission's own
+    // agent back as well.
+    r.host.sessions.lock().unwrap().retain(|s| s.id != "s2");
+    let run = crate::terminal::console::AgentRun { run_id: Some("r1".into()), agent: "claude".into(), cwd: folder.clone(), started_ms: 2, ended_ms: None, session_id: Some("s-x".into()) };
+    let shell = SessionInfo { program: crate::terminal::console::PROGRAM_SHELL.into(), agents: vec![run], ..agent("s3", "shell", "consola", &r.repo(), true) };
+    r.host.sessions.lock().unwrap().push(shell);
+    r.host.sessions.lock().unwrap().iter_mut().find(|s| s.id == hosted).unwrap().alive = true;
+    assert_eq!(refused(&r, || discard(&r, "d7")), format!("siguen activas 2 terminales dentro del worktree de la misión «d7» (t-{hosted}, t-s3): detenlas primero con /stop t-{hosted} y /stop t-s3 y vuelve a pedir /discard"));
+    // Once its agent ended, the shell no longer works there: only what still runs counts.
+    r.host.sessions.lock().unwrap().iter_mut().find(|s| s.id == hosted).unwrap().alive = false;
+    r.host.sessions.lock().unwrap().iter_mut().find(|s| s.id == "s3").unwrap().agents[0].ended_ms = Some(3);
+    assert!(matches!(discard(&r, "d7"), Direct::Asked(_)));
+    assert!(r.aether.say("sí").unwrap().reply.starts_with("Hecho. Descarté la misión «d7»"));
+    assert!(!tree.exists() && git(&r.t.repo, &["for-each-ref", "--format=%(refname)", &format!("refs/heads/{branch}")]).is_empty());
+    assert_eq!(r.audit("aether_discard_mission"), [(true, "ok".to_owned())]);
+}
+
+#[test]
+fn discard_names_the_gitignored_files_it_deletes_and_one_that_cannot_be_regenerated_needs_the_exact_phrase() {
+    let r = rig();
+    commit_file(&r.t.repo, ".gitignore", "target/\n*.env\n");
+    let (tree, branch, hosted) = dispatched(&r, "d8");
+    stopped(&r, "d8", &hosted);
+    std::fs::create_dir_all(tree.join("target").join("debug")).unwrap();
+    std::fs::write(tree.join("target").join("debug").join("app.exe"), "bin").unwrap();
+    std::fs::write(tree.join("secret.env"), "TOKEN=1\n").unwrap();
+    let Direct::Asked(question) = discard(&r, "d8") else { panic!("asks") };
+    let lost = "1 ruta ignorada por git (secret.env)";
+    assert!(question.starts_with(&format!("⚠ Esto es peligroso (se pierden {lost}; no se puede deshacer desde aquí): voy a descartar la misión «d8»")), "{question}");
+    assert!(question.contains(&format!("; se perderán {lost}; también se borra 1 ruta ignorada por git que se puede regenerar (target/); no toco tu árbol")), "{question}");
+    assert!(!question.contains("no se pierde"), "{question}");
+    assert!(card(&r).contains(&format!("se perderán {lost}")), "the card says it too");
+    let before = (snapshot(&r.t.repo), snapshot(&tree), text(&tree.join("secret.env")));
+    let reply = r.aether.say("sí").unwrap().reply;
+    assert!(reply.starts_with(&format!("Esto es peligroso (se pierden {lost}; no se puede deshacer desde aquí). Para autorizarlo escribe exactamente {MAX_PHRASE}")), "a plain yes is not enough: {reply}");
+    assert_eq!((snapshot(&r.t.repo), snapshot(&tree), text(&tree.join("secret.env"))), before, "nothing was deleted");
+    assert!(r.aether.question_expires().is_some() && r.audit("aether_discard_mission").is_empty());
+    let reply = r.aether.say(MAX_PHRASE).unwrap().reply;
+    assert_eq!(reply, format!("Hecho. Descarté la misión «d8»: borré su worktree {} y su rama {branch}. Se perdieron {lost}. También se borró 1 ruta ignorada por git que se puede regenerar (target/). Tu árbol, tus otras ramas y tus terminales no se tocaron.", tree.to_string_lossy()));
+    assert!(!tree.exists());
+    assert_eq!(r.audit("aether_discard_mission"), [(true, "ok".to_owned())]);
+    assert_eq!(r.model_calls(), 0);
+}
+
+#[test]
+fn discard_whose_only_ignored_files_are_build_output_takes_a_plain_yes_and_says_they_can_be_regenerated() {
+    let r = rig();
+    commit_file(&r.t.repo, ".gitignore", "target/\nnode_modules/\n");
+    let (tree, branch, hosted) = dispatched(&r, "d9");
+    stopped(&r, "d9", &hosted);
+    std::fs::create_dir_all(tree.join("target").join("debug")).unwrap();
+    std::fs::write(tree.join("target").join("debug").join("app.exe"), "bin").unwrap();
+    std::fs::create_dir_all(tree.join("web").join("node_modules").join("x")).unwrap();
+    std::fs::write(tree.join("web").join("node_modules").join("x").join("index.js"), "x").unwrap();
+    let Direct::Asked(question) = discard(&r, "d9") else { panic!("asks") };
+    let regen = "2 rutas ignoradas por git que se pueden regenerar (target/, web/node_modules/)";
+    assert_eq!(question, format!(
+        "Para esto necesito tu OK: voy a descartar la misión «d9»: borrar su worktree {} (git worktree remove --force) y su rama {branch} (git branch -D) en {}; no se pierde trabajo: sus commits ya están en otra rama y no tiene cambios sin commitear; también se borran {regen}; no toco tu árbol, tus otras ramas ni tus terminales. ¿Lo hago? (responde sí o no)",
+        tree.to_string_lossy(), r.repo(),
+    ));
+    let reply = r.aether.say("sí").unwrap().reply;
+    assert_eq!(reply, format!("Hecho. Descarté la misión «d9»: borré su worktree {} y su rama {branch}. También se borraron {regen}. Tu árbol, tus otras ramas y tus terminales no se tocaron.", tree.to_string_lossy()));
+    assert!(!tree.exists());
+    assert_eq!(r.audit("aether_discard_mission"), [(true, "ok".to_owned())]);
+}
+
+#[test]
+fn worktrees_says_a_discarded_mission_is_gone_instead_of_listing_its_deleted_folder() {
+    let r = rig();
+    let (_, _, kept) = dispatched(&r, "w1");
+    let (tree, _, hosted) = dispatched(&r, "w2");
+    stopped(&r, "w2", &hosted);
+    assert!(matches!(discard(&r, "w2"), Direct::Asked(_)));
+    assert!(r.aether.say("sí").unwrap().reply.starts_with("Hecho. Descarté"));
+    let Direct::Answer(text) = r.direct("work_worktrees", serde_json::json!({})) else { panic!("an answer") };
+    let value: serde_json::Value = serde_json::from_str(&text).unwrap();
+    let rows = value["missions"].as_array().unwrap();
+    assert_eq!(rows.len(), 2, "{value}");
+    assert_eq!((rows[0]["slug"].as_str(), rows[0]["discarded"].as_bool(), rows[0]["alive"].as_bool()), (Some("w2"), Some(true), Some(false)), "{value}");
+    assert!(!tree.exists());
+    assert_eq!((rows[1]["slug"].as_str(), rows[1]["discarded"].as_bool(), rows[1]["terminal"].as_str()), (Some("w1"), Some(false), Some(format!("t-{kept}").as_str())), "{value}");
+}
+
+#[test]
+fn a_spoken_yes_never_merges_or_discards_and_says_so_in_its_own_words() {
+    let r = rig();
+    let (tree, _, hosted) = dispatched(&r, "v1");
+    stopped(&r, "v1", &hosted);
+    let (_, _, other) = dispatched(&r, "v2");
+    stopped(&r, "v2", &other);
+    commit_file(&tree, "feature.txt", "nuevo\n");
+    let typed = "Por seguridad, integrar o descartar una misión solo lo autorizo si lo escribes con el teclado. Por voz solo puedes decir «no».";
+    for (ask, slug) in [(merge as fn(&Rig, &str) -> Direct, "v1"), (discard, "v2")] {
+        let ask = ask(&r, slug);
+        assert!(matches!(ask, Direct::Asked(_)), "{ask:?}");
+        let before = (snapshot(&r.t.repo), snapshot(&tree));
+        assert_eq!(r.aether.say_with("sí", true).unwrap().reply, typed);
+        assert!(r.aether.question_expires().is_some(), "the question still waits for a typed answer");
+        assert_eq!((snapshot(&r.t.repo), snapshot(&tree)), before);
+        assert_eq!(r.aether.say_with("no", true).unwrap().reply, "Cancelado. No hice nada.");
+    }
+    assert!(r.audit("aether_merge_mission").is_empty() && r.audit("aether_discard_mission").is_empty());
+    assert_eq!(r.model_calls(), 0);
+}
+
+#[test]
+fn a_git_failure_is_reported_whole_instead_of_cut_at_160_characters() {
+    let r = rig();
+    let (tree, branch, hosted) = dispatched(&r, "d10");
+    stopped(&r, "d10", &hosted);
+    let reason = format!("{}end", "kept on purpose ".repeat(15));
+    git(&r.t.repo, &["worktree", "lock", "--reason", &reason, &tree.to_string_lossy()]);
+    assert!(matches!(discard(&r, "d10"), Direct::Asked(_)));
+    let reply = r.aether.say("sí").unwrap().reply;
+    assert_eq!(reply, format!(
+        "No pude hacerlo: git worktree remove falló (fatal: cannot remove a locked working tree, lock reason: {reason}); la rama {branch} se conserva y la carpeta {} puede haber quedado a medias: revísala",
+        tree.to_string_lossy(),
+    ));
+    assert!(tree.join("README.md").is_file() && git(&r.t.repo, &["rev-parse", &format!("refs/heads/{branch}")]).len() == 40);
+    assert_eq!(r.audit("aether_discard_mission"), [(true, "failed".to_owned())], "git ran: the approved row stays, failed");
 }

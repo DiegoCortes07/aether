@@ -348,7 +348,8 @@ fn alerts_text(value: &Value) -> (String, String) {
     (format!("Alertas ({})", rows.len()), lines.join("\n"))
 }
 
-/// `/worktrees`: the missions' worktrees of this run and, for a repository, what git lists there.
+/// `/worktrees`: the missions' worktrees of this run and, for a repository, what git lists there. A discarded mission
+/// is said to be gone, never listed with the folder it no longer has.
 fn worktrees_text(value: &Value) -> (String, String) {
     let mut lines = Vec::new();
     let missions = value["missions"].as_array().cloned().unwrap_or_default();
@@ -357,6 +358,10 @@ fn worktrees_text(value: &Value) -> (String, String) {
     } else {
         lines.push("Misiones de esta sesión:".to_owned());
         for m in &missions {
+            if m["discarded"].as_bool() == Some(true) {
+                lines.push(format!("  {} · descartada con /discard: su worktree y su rama {} ya no existen", field(m, "slug"), field(m, "branch")));
+                continue;
+            }
             let alive = if m["alive"].as_bool() == Some(true) { "agente activo" } else { "sin agente activo" };
             lines.push(format!("  {} · rama {} · {} · repo {} · {} ({alive})", field(m, "slug"), field(m, "branch"), field(m, "folder"), field(m, "repo"), field(m, "terminal")));
         }

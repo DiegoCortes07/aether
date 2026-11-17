@@ -1,21 +1,26 @@
 //! The two things only the user's typed commands do to a mission's work (aether-tui-terminal-manager S13): `/merge`
 //! integrates its committed branch into the source repository, `/discard` removes its worktree and its branch.
 //!
-//! Each has its facts first (`merge_facts`, `discard_facts`: every precondition, nothing written) and its act after the
-//! user's yes (`merge`, `discard`), which reads the facts again and runs only when they are still the ones the card
-//! showed. git runs through `workspace::Runner` with the shape of the rest of the dispatch (`worktree::git`): no shell,
-//! arguments as a list, hooks and fsmonitor pinned off. Never a push, never a checkout, never another branch: a merge
-//! runs only on the branch the mission started from, already checked out and clean, and a discard deletes only the
-//! mission's own registered worktree and its own `aether/` branch.
+//! Each has its facts first (`merge_facts`, `discard_facts`: every precondition, nothing written), its check after the
+//! user's yes (`merge_check`, `discard_check`: the facts read again, which must still be the ones the card showed) and
+//! its act (`merge`, `discard`), which the caller runs only after that check and its audit row. git runs through
+//! `workspace::Runner` with the shape of the rest of the dispatch (`worktree::git`): no shell, arguments as a list, hooks
+//! and fsmonitor pinned off. Never a push, never a checkout, never another branch: a merge runs only on the branch the
+//! mission started from, already checked out and clean, and integrates exactly the commit the card showed; a discard
+//! deletes only the mission's own registered worktree and its own `aether/` branch.
 use std::path::Path;
 
-use super::worktree::{self, first_line, git, is_commit_id, Plan};
+use super::worktree::{self, git, is_commit_id, Plan};
 use crate::aether::workspace::Runner;
 
 /// Lines of `git diff --stat` a card shows; git's summary line is always kept.
 const STAT_LINES: usize = 12;
 /// Paths a sentence names.
 const NAMED: usize = 6;
+/// Characters of git's own error a sentence keeps (a long path or lock reason fits).
+const DETAIL: usize = 400;
+/// Folders whose ignored content a build or an install makes again (at any depth): deleting them loses no work.
+const REGENERABLE: [&str; 7] = ["target", "node_modules", "dist", "build", ".venv", "__pycache__", ".next"];
 /// What git leaves while an operation waits to be finished.
 const IN_PROGRESS: [(&str, &str); 5] = [
     ("MERGE_HEAD", "una integración (merge)"), ("CHERRY_PICK_HEAD", "un cherry-pick"), ("REVERT_HEAD", "un revert"),
@@ -46,6 +51,9 @@ pub(crate) struct DiscardFacts {
     pub unmerged: usize,
     /// The worktree's uncommitted and untracked paths: what `git worktree remove --force` loses.
     pub dirty: Vec<String>,
+    /// The worktree's paths git ignores (a folder once when the whole folder is ignored): `git worktree remove --force`
+    /// deletes them too.
+    pub ignored: Vec<String>,
 }
 
 /// The integration a `/merge` made.
@@ -87,6 +95,26 @@ fn changed(runner: &dyn Runner, dir: &Path, untracked: bool) -> Result<Vec<Strin
         _ => Err(format!("{NO_ANSWER} al leer el estado de {}", dir.to_string_lossy())),
     }
 }
+
+/// The paths of `dir` git ignores: a folder whose whole content is ignored by one pattern is listed once (`target/`),
+/// never file by file (`--ignored=matching`), so a build folder stays one bounded line.
+fn ignored(runner: &dyn Runner, dir: &Path) -> Result<Vec<String>, String> {
+    match git(runner, dir, &["status", "--porcelain", "--ignored=matching", "--untracked-files=all"]) {
+        Ok((0, out)) => Ok(lines(&out).into_iter().filter_map(|l| l.strip_prefix("!! ")).map(|p| p.trim().to_owned()).collect()),
+        _ => Err(format!("{NO_ANSWER} al leer los archivos que git ignora en {}", dir.to_string_lossy())),
+    }
+}
+
+/// Whether an ignored path lies in a folder a build or an install makes again (`target/`, `web/node_modules/x.js`): one
+/// of its folders is in `REGENERABLE`. A file that only has such a name (`dist`) is not a folder and does not count.
+pub(crate) fn regenerable(path: &str) -> bool {
+    let parts: Vec<&str> = path.split('/').collect();
+    let folders = if path.ends_with('/') { &parts[..] } else { &parts[..parts.len().saturating_sub(1)] };
+    folders.iter().any(|f| REGENERABLE.contains(f))
+}
+
+/// The first line git printed, up to `DETAIL` characters.
+fn detail(s: &str) -> String { s.lines().find(|l| !l.trim().is_empty()).unwrap_or("").chars().take(DETAIL).collect() }
 
 /// The full porcelain status (untracked included, with the status letters), to compare a repository before and after.
 fn status(runner: &dyn Runner, dir: &Path) -> Option<Vec<String>> {
@@ -169,21 +197,34 @@ pub(crate) fn merge_facts(runner: &dyn Runner, plan: &Plan) -> Result<MergeFacts
     Ok(MergeFacts { source_branch: source, source_head, tip, commits, stat })
 }
 
-/// After the user's yes: every precondition again, the same commits the card showed, then
-/// `git merge --no-ff --no-edit <mission-branch>` in the source repository. A failure (a conflict among them) is
-/// aborted and the repository is checked to be exactly as before; the words say what happened.
-pub(crate) fn merge(runner: &dyn Runner, plan: &Plan, shown: &MergeFacts) -> Result<Merged, String> {
+/// After the user's yes and before anything is written: every precondition again, and the same commits the card showed.
+pub(crate) fn merge_check(runner: &dyn Runner, plan: &Plan, shown: &MergeFacts) -> Result<(), String> {
     let now = merge_facts(runner, plan).map_err(|why| format!("{}; no integré nada", why.trim_end_matches("; no integro nada")))?;
     if now.source_branch != shown.source_branch || now.source_head != shown.source_head || now.tip != shown.tip {
         return Err("tu repositorio o la rama de la misión cambiaron desde la pregunta; no integré nada: vuelve a pedir /merge para ver lo nuevo".into());
     }
+    Ok(())
+}
+
+/// The subject git itself writes for merging a branch: `Merge branch '<branch>'`, plus ` into <target>` unless the
+/// target is `main` or `master` (git's `merge.suppressDest` when it is not configured).
+fn merge_message(branch: &str, into: &str) -> String {
+    if matches!(into, "main" | "master") { format!("Merge branch '{branch}'") } else { format!("Merge branch '{branch}' into {into}") }
+}
+
+/// After `merge_check` (and the caller's audit row): `git merge --no-ff --no-edit -m <git's message> <commit>` in the
+/// source repository, with the exact mission commit the card showed, so a commit the branch got in between is never
+/// merged. A failure (a conflict among them) is aborted and the repository is checked to be exactly as before; the
+/// words say what happened.
+pub(crate) fn merge(runner: &dyn Runner, plan: &Plan, shown: &MergeFacts) -> Result<Merged, String> {
     let before = status(runner, &plan.repo).ok_or_else(|| format!("{NO_ANSWER} al leer el estado de tu repositorio; no integré nada"))?;
-    match git(runner, &plan.repo, &["merge", "--no-ff", "--no-edit", &plan.branch]) {
+    let message = merge_message(&plan.branch, &shown.source_branch);
+    match git(runner, &plan.repo, &["merge", "--no-ff", "--no-edit", "-m", &message, &shown.tip]) {
         Ok((0, _)) => {}
-        failed => return Err(undo(runner, plan, &now, &before, failed)),
+        failed => return Err(undo(runner, plan, shown, &before, failed)),
     }
     let merged = commit(runner, &plan.repo, "HEAD")?;
-    let exact = commit(runner, &plan.repo, "HEAD^1").is_ok_and(|p| p == now.source_head) && commit(runner, &plan.repo, "HEAD^2").is_ok_and(|p| p == now.tip);
+    let exact = commit(runner, &plan.repo, "HEAD^1").is_ok_and(|p| p == shown.source_head) && commit(runner, &plan.repo, "HEAD^2").is_ok_and(|p| p == shown.tip);
     Ok(Merged { commit: merged, exact })
 }
 
@@ -191,7 +232,7 @@ pub(crate) fn merge(runner: &dyn Runner, plan: &Plan, shown: &MergeFacts) -> Res
 /// repository compared with what it was before. The words for the user.
 fn undo(runner: &dyn Runner, plan: &Plan, facts: &MergeFacts, before: &[String], failed: Result<(i32, String), String>) -> String {
     let why = match &failed {
-        Ok((_, out)) => lines(out).first().map(|l| first_line(l)).unwrap_or_default(),
+        Ok((_, out)) => lines(out).first().map(|l| detail(l)).unwrap_or_default(),
         Err(e) => e.clone(),
     };
     let conflicts: Vec<String> = match git(runner, &plan.repo, &["diff", "--name-only", "--diff-filter=U"]) {
@@ -232,17 +273,23 @@ pub(crate) fn discard_facts(runner: &dyn Runner, plan: &Plan) -> Result<DiscardF
     let tip = commit(runner, &plan.repo, &format!("refs/heads/{}", plan.branch))?;
     let unmerged = count(runner, &plan.repo, &["rev-list", "--count", &format!("refs/heads/{}", plan.branch), "--not", &format!("--exclude={}", plan.branch), "--branches"])?;
     let dirty = changed(runner, &plan.path, true)?;
-    Ok(DiscardFacts { tip, unmerged, dirty })
+    let ignored = ignored(runner, &plan.path)?;
+    Ok(DiscardFacts { tip, unmerged, dirty, ignored })
 }
 
-/// After the user's yes (and the phrase when work would be lost): the same facts the card showed, then
-/// `git worktree remove --force <path>` and `git branch -D <branch>` in the source repository, and the worktrees folder
-/// when it is left empty.
-pub(crate) fn discard(runner: &dyn Runner, plan: &Plan, shown: &DiscardFacts) -> Result<(), String> {
+/// After the user's yes (and the phrase when work would be lost) and before anything is deleted: the same facts the
+/// card showed (no new commit, change or ignored file).
+pub(crate) fn discard_check(runner: &dyn Runner, plan: &Plan, shown: &DiscardFacts) -> Result<(), String> {
     let now = discard_facts(runner, plan).map_err(|why| format!("{}; no borré nada", why.trim_end_matches("; no borro nada")))?;
     if now != *shown {
         return Err("la misión cambió desde la pregunta (commits o cambios nuevos); no borré nada: vuelve a pedir /discard para ver lo que se perdería".into());
     }
+    Ok(())
+}
+
+/// After `discard_check` (and the caller's audit row): `git worktree remove --force <path>` and `git branch -D <branch>`
+/// in the source repository, and the worktrees folder when it is left empty.
+pub(crate) fn discard(runner: &dyn Runner, plan: &Plan) -> Result<(), String> {
     let path = plan.path.to_string_lossy().into_owned();
     // A removal that fails part way (a file still open on Windows) may have deleted some files: say so, never "nothing".
     let partial = |why: String| match std::fs::symlink_metadata(&plan.path) {
@@ -251,12 +298,12 @@ pub(crate) fn discard(runner: &dyn Runner, plan: &Plan, shown: &DiscardFacts) ->
     };
     match git(runner, &plan.repo, &["worktree", "remove", "--force", &path]) {
         Ok((0, _)) => {}
-        Ok((_, out)) => return Err(partial(first_line(&lines(&out).join("\n")))),
+        Ok((_, out)) => return Err(partial(detail(&lines(&out).join("\n")))),
         Err(e) => return Err(partial(e)),
     }
     match git(runner, &plan.repo, &["branch", "-D", &plan.branch]) {
         Ok((0, _)) => {}
-        Ok((_, out)) => return Err(format!("borré el worktree, pero git branch -D falló ({}); la rama {} sigue ahí", first_line(&lines(&out).join("\n")), plan.branch)),
+        Ok((_, out)) => return Err(format!("borré el worktree, pero git branch -D falló ({}); la rama {} sigue ahí", detail(&lines(&out).join("\n")), plan.branch)),
         Err(e) => return Err(format!("borré el worktree, pero no la rama {} ({e})", plan.branch)),
     }
     // Only succeeds when empty: other missions' folders are never touched.

@@ -93,7 +93,10 @@ impl Rig {
     }
 }
 
-fn rig() -> Rig {
+fn rig() -> Rig { rig_with(Arc::new(workspace::SystemRunner)) }
+
+/// The rig with the git runner a test chooses (one that does something of its own around a git command).
+fn rig_with(runner: Arc<dyn workspace::Runner>) -> Rig {
     let t = temp_repo();
     let repo = t.repo.to_string_lossy().into_owned();
     let model = Arc::new(Counting(AtomicUsize::new(0)));
@@ -111,7 +114,7 @@ fn rig() -> Rig {
     assistant.set_memory(memory.clone());
     let events = Arc::new(Mutex::new(Vec::new()));
     let sink = events.clone();
-    let aether = Aether::with(assistant, Arc::new(Monitor::new(Arc::new(|_| {}))), Arc::new(move |e: &AetherEvent| sink.lock().unwrap().push(e.clone())), Arc::new(workspace::SystemRunner), Duration::from_millis(1_500));
+    let aether = Aether::with(assistant, Arc::new(Monitor::new(Arc::new(|_| {}))), Arc::new(move |e: &AetherEvent| sink.lock().unwrap().push(e.clone())), runner, Duration::from_millis(1_500));
     *aether.settle.lock().unwrap() = Settle { active_ms: 40, idle_ms: 200, max_ms: 2_000 };
     Rig { aether, host, memory, model, store, events, t }
 }

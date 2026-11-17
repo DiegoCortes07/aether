@@ -92,16 +92,17 @@ impl Aether {
         ToolOutcome::Result(answer)
     }
 
-    /// `/worktrees [repo]`: the missions' worktrees of this run (repository, branch, folder, terminal and whether it still
-    /// runs) and, for `args.repo`, what `git worktree list --porcelain` says there, read through the runner the dispatch
-    /// uses. The folder passes the project guards first (`projects::guarded`); nothing is written.
+    /// `/worktrees [repo]`: the missions' worktrees of this run (repository, branch, folder, terminal, whether it still
+    /// runs, and `discarded` once a `/discard` deleted the folder and the branch) and, for `args.repo`, what
+    /// `git worktree list --porcelain` says there, read through the runner the dispatch uses. The folder passes the
+    /// project guards first (`projects::guarded`); nothing is written.
     pub(super) fn work_worktrees(&self, call: &Call, budget: usize) -> ToolOutcome {
         self.state("investigando");
         let list = self.assistant.terminals().and_then(|t| t.list().ok()).unwrap_or_default();
         let missions: Vec<Value> = self.missions.lock().unwrap().iter().rev().take(MISSION_ROWS).map(|m| json!({
             "slug": m.request.plan.slug, "repo": m.request.plan.repo.to_string_lossy(), "branch": m.request.plan.branch,
             "folder": m.request.plan.path.to_string_lossy(), "terminal": format!("t-{}", m.hosted),
-            "alive": list.iter().any(|s| s.id == m.hosted && s.alive),
+            "alive": list.iter().any(|s| s.id == m.hosted && s.alive), "discarded": m.discarded,
         })).collect();
         let mut answer = json!({ "state": "worktrees", "missions": missions, "truncated": false });
         let repo = call.text("repo");

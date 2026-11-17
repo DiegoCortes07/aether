@@ -295,6 +295,16 @@ fn the_work_views_read_as_lines_a_person_reads() {
     assert_eq!(lines[4], "  C:/proj-worktrees/wt · sin rama (detached) · def5678 · bloqueado · se puede podar");
     let (_, refused) = ok("worktrees").present(&json!({"missions": [], "repoNote": "esa carpeta no está en tus raíces de trabajo"}).to_string()).unwrap();
     assert!(refused.contains("Esa carpeta no está en tus raíces de trabajo."), "{refused}");
+    // A discarded mission is said to be gone, never listed with the folder and branch it no longer has.
+    let gone = json!({"missions": [
+        {"slug": "old", "repo": "C:/proj", "branch": "aether/old-1", "folder": "C:/proj-worktrees/old", "terminal": "t-n2", "alive": false, "discarded": true},
+        {"slug": "wt", "repo": "C:/proj", "branch": "aether/wt-1", "folder": "C:/proj-worktrees/wt", "terminal": "t-n1", "alive": true, "discarded": false},
+    ]}).to_string();
+    let (_, body) = ok("worktrees").present(&gone).unwrap();
+    let lines: Vec<&str> = body.lines().collect();
+    assert_eq!(lines[1], "  old · descartada con /discard: su worktree y su rama aether/old-1 ya no existen");
+    assert_eq!(lines[2], "  wt · rama aether/wt-1 · C:/proj-worktrees/wt · repo C:/proj · t-n1 (agente activo)");
+    assert!(!body.contains("C:/proj-worktrees/old"), "{body}");
 
     let memory = json!({"status": "Engram 127.0.0.1:7437 · disponible", "folder": "C:/proj", "project": "proj",
         "memory": {"state": "available", "rows": [{"id": 7, "title": "decisión", "type": "decision", "created_at": "2026-11-01", "content": "tokens cortos"}]}}).to_string();
