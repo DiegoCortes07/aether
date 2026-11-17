@@ -135,6 +135,8 @@ fn attached_input_owns_ctrl_c_detach_and_normal_terminal_keys() {
     assert_eq!(input(key(KeyCode::Up, M::NONE)), Some(b"\x1b[A".to_vec()));
     assert_eq!(input(Event::Paste("hello\nworld".into())), Some(b"hello\nworld".to_vec()));
     let mut state = super::super::keys::State::default();
+    // Outside the attached view Ctrl+C keeps Aether's rule (S7): the first press arms the quit, the second quits.
+    assert_eq!(state.handle(KeyEvent::new(KeyCode::Char('c'), M::CONTROL)), super::super::keys::Action::QuitArmed);
     assert_eq!(state.handle(KeyEvent::new(KeyCode::Char('c'), M::CONTROL)), super::super::keys::Action::Quit);
     state.handle(KeyEvent::new(KeyCode::Char('i'), M::NONE));
     state.paste("message after detach");
