@@ -38,6 +38,7 @@ Tracker: `odd/tasks/aether-tui-terminal-manager.md` (S11, S12, S13). How the age
 | `/reset` | Starts a new, empty conversation and clears the screen; the previous one stays stored and listed by `/resume`. Drops a question that was waiting | No |
 | `/resume [n\|id]` | Bare, lists the stored conversations, most recently used first: number, title, id, date (UTC) and turns. With a number (as listed) or an id, goes back to that conversation and shows its last 50 turns | No |
 | `/rename <título>` | Gives the current conversation a title (one line, at most 80 characters); only its metadata changes | No |
+| `/undo` | Deletes the last exchange of the current conversation from storage and from the screen: your last message and everything AETHER said after it. Says what it deleted | No (it says what went) |
 | `/clear` | Clears the conversation on screen; what is stored stays as AETHER's context | No |
 
 ## The agent commands
@@ -79,7 +80,8 @@ The chat keeps several conversations, each with its own context. `tui` is the co
 
 - **Where they are stored.** The turns stay in `aether_conversation_turns`, in the format they always had. A new table, `aether_conversations`, holds only a title and two dates per conversation (created, last made current); the turn count and the last activity are read from the turns. Opening an existing database writes nothing: `tui` is listed from its turns alone until it is renamed or resumed.
 - **Which one is current.** A start of the TUI goes on with the conversation made current last (by `/reset` or `/resume`), so the model keeps the context of a new conversation after a restart; a database that never switched stays on `tui`. The chat still opens empty: `/resume <n|id>` draws a conversation's turns.
-- **Nothing is deleted.** `/reset`, `/resume` and `/rename` never delete a turn. They run on the chat's turn thread (they read and write the database), so they are refused while a turn runs; `/resume <n|id>` is also refused while a question waits for your answer, and `/reset` drops that question.
+- **Nothing is deleted, except by `/undo`.** `/reset`, `/resume` and `/rename` never delete a turn. They run on the chat's turn thread (they read and write the database), so they are refused while a turn runs; `/resume <n|id>` is also refused while a question waits for your answer, and `/reset` drops that question.
+- **`/undo`** is the only command that deletes stored turns, and only the last exchange of the current conversation: its last user line and every line after it in that conversation (AETHER's answer, with its progress notes), in one transaction. Older turns, other conversations, the desktop's conversation and the metadata are never touched. It is refused while a turn runs, while a question waits (the exchange is still open) and when the conversation has no message of yours; a summary that starts a compacted conversation is never undone. What commands printed stays on screen. Run it again to undo the exchange before.
 - The desktop app keeps its own conversation (`aether_turns`) and never switches. Its "clear memory" wipe also removes the conversations' metadata.
 
 ## For the run loop

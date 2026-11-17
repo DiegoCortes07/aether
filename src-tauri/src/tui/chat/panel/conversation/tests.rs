@@ -213,13 +213,69 @@ fn rename_names_the_current_conversation_and_the_list_shows_it() {
 }
 
 #[test]
+fn undo_deletes_exactly_the_last_exchange_from_storage_and_screen_and_says_what_it_removed() {
+    let mut r = rig(&[r#"{"say":"Uno."}"#, r#"{"say":"De la otra."}"#, r#"{"say":"Dos."}"#]);
+    r.say("primera");
+    r.run("reset");
+    r.say("en la otra");
+    let other = r.current();
+    r.run("resume tui");
+    r.say("segunda");
+    r.run("help");
+    let before = dump(&r.db);
+    r.run("undo");
+    let after = dump(&r.db);
+    let gone: Vec<(String, String, String)> = before.0.iter().filter(|row| !after.0.contains(row)).map(|row| (row.1.clone(), row.3.clone(), row.4.clone())).collect();
+    assert_eq!(gone, [("tui".into(), "user".into(), "segunda".into()), ("tui".into(), "aether".into(), "Dos.".into())], "exactly that exchange");
+    assert_eq!(after.0.len(), before.0.len() - 2, "every other row is still there, identical");
+    assert_eq!(after.1, before.1, "no metadata changed");
+    assert_eq!(r.memory().conversation_turns(&other, 10).len(), 2, "the other conversation is untouched");
+    assert_eq!(r.panel.note(), Some("Deshecho: borré tu mensaje «segunda» y la respuesta de AETHER de esta conversación."));
+    let shown = r.entries();
+    assert_eq!(shown[..2], [user("primera"), aether("Uno.")], "older turns stay on screen");
+    assert!(matches!(&shown[2..], [Entry::Output { title, .. }] if title == "Comandos"), "what a command printed stays: {shown:?}");
+
+    r.run("undo");
+    assert_eq!(r.entries().len(), 1, "the next /undo takes the exchange before it");
+    assert!(r.memory().conversation_turns("tui", 10).is_empty());
+    r.run("undo");
+    assert!(matches!(r.entries().last(), Some(Entry::Error(e)) if e == "No hay ningún mensaje tuyo que deshacer en esta conversación. Uso: /undo"), "{:?}", r.entries());
+    assert_eq!(r.memory().conversation_turns(&other, 10).len(), 2);
+}
+
+#[test]
+fn undo_after_clear_still_deletes_the_stored_exchange_and_says_it_was_not_on_screen() {
+    let mut r = rig(&[r#"{"say":"Hola."}"#]);
+    r.say("hola");
+    r.run("clear");
+    r.run("undo");
+    assert_eq!(r.panel.note(), Some("Deshecho: borré tu mensaje «hola» y la respuesta de AETHER de esta conversación (no estaba en pantalla)."));
+    assert!(r.memory().conversation_turns("tui", 10).is_empty());
+}
+
+#[test]
+fn undo_is_refused_while_a_turn_runs_and_deletes_nothing() {
+    let mut r = rig(&[r#"{"say":"Hola."}"#]);
+    r.say("hola");
+    let before = dump(&r.db);
+    r.model.hold.store(true, Ordering::SeqCst);
+    assert_eq!(r.panel.submit("otra"), Submit::Sent);
+    r.panel.run_command("undo");
+    assert_eq!(r.panel.note(), Some(BUSY_NOTE));
+    r.model.hold.store(false, Ordering::SeqCst);
+    settle(&mut r.panel);
+    assert_eq!(dump(&r.db).0[..before.0.len()], before.0[..], "nothing stored before was deleted");
+    assert_eq!(dump(&r.db).0.len(), before.0.len() + 2, "and the running turn was stored whole");
+}
+
+#[test]
 fn without_a_chat_the_conversation_commands_say_so_and_wrong_arguments_get_the_usage() {
     let mut panel = Panel::no_session();
-    for line in ["reset", "resume", "resume 1", "rename Algo"] {
+    for line in ["reset", "resume", "resume 1", "rename Algo", "undo"] {
         panel.run_command(line);
         assert_eq!(panel.note(), Some("Sin chat no hay conversaciones."), "{line}");
     }
-    for (line, name) in [("reset ya", "reset"), ("resume uno dos", "resume"), ("rename", "rename")] {
+    for (line, name) in [("reset ya", "reset"), ("resume uno dos", "resume"), ("rename", "rename"), ("undo 2", "undo")] {
         panel.run_command(line);
         assert_eq!(panel.note().map(str::to_owned), Some(usage_note(name)), "{line}");
     }

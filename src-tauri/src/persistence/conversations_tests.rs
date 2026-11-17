@@ -102,6 +102,51 @@ fn a_rename_of_a_legacy_conversation_adds_its_row_and_keeps_its_turns() {
 }
 
 #[test]
+fn undo_deletes_exactly_the_last_user_line_and_what_followed_it_in_that_conversation_only() {
+    let dir = scratch("undo");
+    let path = dir.join("memory.db");
+    let m = Memory::open(&path).unwrap();
+    m.aether_add_turn("user", "del escritorio", 1).unwrap();
+    m.conversation_add_turn("tui", "user", "primera", 10).unwrap();
+    m.conversation_add_turn("tui", "aether", "respuesta 1", 11).unwrap();
+    m.conversation_add_turn("tui", "user", "segunda", 20).unwrap();
+    // Another conversation's lines interleave by id with the exchange that goes.
+    m.conversation_add_turn("tui-ffff6666", "user", "de la otra", 21).unwrap();
+    m.conversation_add_turn("tui", "aether", "nota de progreso", 22).unwrap();
+    m.conversation_add_turn("tui-ffff6666", "aether", "respuesta de la otra", 23).unwrap();
+    m.conversation_add_turn("tui", "aether", "respuesta 2", 24).unwrap();
+    m.conversation_rename("tui", "Con título", 25).unwrap();
+    let before = dump(&path);
+
+    let removed = m.conversation_undo("tui").unwrap();
+    assert_eq!(removed.iter().map(|t| (t.role.as_str(), t.text.as_str(), t.ts)).collect::<Vec<_>>(),
+        [("user", "segunda", 20), ("aether", "nota de progreso", 22), ("aether", "respuesta 2", 24)]);
+    let gone: Vec<i64> = removed.iter().map(|t| t.id).collect();
+    let after = dump(&path);
+    let expected: Vec<_> = before.0.iter().filter(|row| !gone.contains(&row.0)).cloned().collect();
+    assert_eq!(after.0, expected, "exactly those three rows went; every other row keeps its id, time and text");
+    assert_eq!(after.1, before.1, "the metadata stays");
+    assert_eq!(m.aether_turns(10).len(), 1, "the desktop's conversation is untouched");
+
+    assert_eq!(m.conversation_undo("tui").unwrap().iter().map(|t| t.text.as_str()).collect::<Vec<_>>(), ["primera", "respuesta 1"]);
+    assert!(m.conversation_undo("tui").unwrap().is_empty(), "no user line left: nothing to undo");
+    assert_eq!(m.conversation_turns("tui-ffff6666", 10).len(), 2, "the other conversation keeps both lines");
+    drop(m);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn undo_never_removes_lines_before_the_first_user_line() {
+    let m = Memory::open_in_memory().unwrap();
+    m.conversation_create("tui-abcd0000", Some(("aether", "Resumen de la conversación anterior: …")), 10).unwrap();
+    assert!(m.conversation_undo("tui-abcd0000").unwrap().is_empty());
+    assert_eq!(m.conversation_turns("tui-abcd0000", 10).len(), 1, "a compacted conversation keeps its summary");
+    m.conversation_add_turn("tui-abcd0000", "user", "sigue", 20).unwrap();
+    assert_eq!(m.conversation_undo("tui-abcd0000").unwrap().len(), 1);
+    assert_eq!(m.conversation_turns("tui-abcd0000", 10).iter().map(|t| t.text.as_str()).collect::<Vec<_>>(), ["Resumen de la conversación anterior: …"]);
+}
+
+#[test]
 fn the_desktop_wipe_also_forgets_the_conversation_metadata() {
     let m = Memory::open_in_memory().unwrap();
     m.conversation_create("tui-eeee5555", None, 10).unwrap();

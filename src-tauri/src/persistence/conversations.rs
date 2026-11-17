@@ -98,6 +98,30 @@ impl Memory {
         tx.commit().map_err(|e| e.to_string())
     }
 
+    /// `/undo`: deletes the last exchange of conversation `id` and nothing else: its last `user` line and every line
+    /// after it in that conversation (what AETHER said in answer, progress notes included). Returns the deleted lines,
+    /// oldest first; empty when the conversation has no user line (nothing is deleted then). One statement in one
+    /// transaction, scoped to `id`: no other conversation, no earlier line and no metadata row is touched.
+    pub fn conversation_undo(&self, id: &str) -> Result<Vec<AetherTurn>, String> {
+        let mut conn = self.conn.lock().unwrap();
+        // IMMEDIATE: what is read is exactly what is deleted, with no write in between.
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(|e| e.to_string())?;
+        let from: Option<i64> = tx.query_row(
+            "SELECT MAX(id) FROM aether_conversation_turns WHERE conversation = ?1 AND role = 'user'", [id], |r| r.get(0),
+        ).map_err(|e| e.to_string())?;
+        let Some(from) = from else { return Ok(Vec::new()) };
+        let removed: Vec<AetherTurn> = {
+            let mut stmt = tx.prepare("SELECT id, ts, role, text FROM aether_conversation_turns WHERE conversation = ?1 AND id >= ?2 ORDER BY id").map_err(|e| e.to_string())?;
+            let rows = stmt.query_map(params![id, from], |r| Ok(AetherTurn { id: r.get(0)?, ts: r.get::<_, i64>(1)? as u64, role: r.get(2)?, text: r.get(3)? }))
+                .map_err(|e| e.to_string())?;
+            rows.collect::<Result<_, _>>().map_err(|e| e.to_string())?
+        };
+        let deleted = tx.execute("DELETE FROM aether_conversation_turns WHERE conversation = ?1 AND id >= ?2", params![id, from]).map_err(|e| e.to_string())?;
+        if deleted != removed.len() { return Err("the exchange changed while it was being removed".into()); }
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok(removed)
+    }
+
     /// Gives `id` the title `title` (metadata only; the caller bounds it). A conversation without a row gets one, dated
     /// by its first turn and never opened.
     pub fn conversation_rename(&self, id: &str, title: &str, now: u64) -> Result<(), String> {

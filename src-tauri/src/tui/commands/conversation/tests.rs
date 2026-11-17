@@ -16,6 +16,16 @@ fn each_command_takes_exactly_its_arguments_and_refuses_the_rest_with_its_usage(
 }
 
 #[test]
+fn the_undo_note_says_which_message_went_and_how_much_of_the_answer() {
+    let t = |role: &str, text: &str| crate::persistence::AetherTurn { id: 1, ts: 1, role: role.into(), text: text.into() };
+    assert_eq!(undone_note(&[t("user", "hola")], true), "Deshecho: borré tu mensaje «hola», que no tenía respuesta, de esta conversación.");
+    assert_eq!(undone_note(&[t("user", "hola\nmundo"), t("aether", "nota"), t("aether", "final")], false),
+        "Deshecho: borré tu mensaje «hola mundo» y las 2 líneas de AETHER que lo siguieron de esta conversación (no estaba en pantalla).");
+    assert_eq!(Conv::parse("undo", ""), Some(Ok(Conv::Undo)));
+    assert_eq!(Conv::parse("undo", "todo"), Some(Err(usage_note("undo"))));
+}
+
+#[test]
 fn the_list_numbers_the_conversations_newest_first_and_marks_the_current_one() {
     let c = |id: &str, title: &str, turns, current| Conversation { id: id.into(), title: title.into(), created_at: 1, updated_at: 1_763_374_800_000, turns, current };
     let (title, body) = list_text(&[c("tui-1a2b3c4d", "Arreglar el login", 1, true), c("tui", "¿cómo va el build?", 40, false)]);

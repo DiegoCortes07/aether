@@ -150,14 +150,47 @@ fn rename_gives_a_bounded_single_line_title_and_touches_no_turn() {
 }
 
 #[test]
+fn undo_removes_the_last_exchange_of_the_current_conversation_and_the_next_prompt_no_longer_has_it() {
+    let r = rig(&[r#"{"say":"Primera respuesta."}"#, r#"{"say":"Segunda respuesta."}"#, r#"{"say":"Tercera."}"#]);
+    r.aether.say("uno").unwrap();
+    let other = r.aether.new_conversation().unwrap();
+    r.aether.say("en la otra").unwrap();
+    r.aether.resume_conversation("tui").unwrap();
+    r.aether.say("dos").unwrap();
+    let removed: Vec<(String, String)> = r.aether.undo_exchange().unwrap().into_iter().map(|t| (t.role, t.text)).collect();
+    assert_eq!(removed, [pair("user", "dos"), pair("aether", "Tercera.")]);
+    assert_eq!(r.rows("tui"), [pair("user", "uno"), pair("aether", "Primera respuesta.")], "older turns stay");
+    assert_eq!(r.rows(&other.id), [pair("user", "en la otra"), pair("aether", "Segunda respuesta.")], "another conversation is untouched");
+    r.aether.say("tres").unwrap();
+    assert!(r.prompts()[3].contains("<history>\nuser: uno\naether: Primera respuesta.\n</history>"), "{}", r.prompts()[3]);
+}
+
+#[test]
+fn undo_is_refused_while_a_turn_runs_while_a_question_waits_and_with_nothing_to_undo() {
+    let r = rig(&[r#"{"say":"Hola."}"#]);
+    assert_eq!(r.aether.undo_exchange(), Err(NOTHING_TO_UNDO.to_owned()), "an empty conversation");
+    r.aether.say("hola").unwrap();
+    let before = r.all_rows();
+    let held = r.aether.turn.lock().unwrap();
+    assert_eq!(r.aether.undo_exchange(), Err(BUSY.to_owned()));
+    drop(held);
+    ask(&r.aether);
+    assert_eq!(r.aether.undo_exchange(), Err(QUESTION.to_owned()));
+    assert_eq!(r.all_rows(), before, "a refused undo deletes nothing");
+}
+
+#[test]
 fn the_desktop_instance_has_no_conversations_and_keeps_its_own_table() {
     let r = rig_on(Arc::new(Memory::open_in_memory().unwrap()), &[r#"{"say":"Hola."}"#], false);
     assert_eq!(r.aether.conversation_id(), None);
     assert_eq!(r.aether.new_conversation(), Err(UNBOUND.to_owned()));
     assert_eq!(r.aether.conversations(), Err(UNBOUND.to_owned()));
     assert_eq!(r.aether.rename_conversation("x"), Err(UNBOUND.to_owned()));
+    r.memory.aether_add_turn("user", "antes", 1).unwrap();
+    assert_eq!(r.aether.undo_exchange(), Err(UNBOUND.to_owned()), "the desktop's table is never undone from here");
+    assert_eq!(r.memory.aether_turns(10).len(), 1);
     r.aether.say("desde el escritorio").unwrap();
-    assert_eq!(r.memory.aether_turns(10).len(), 2, "its turns still go to aether_turns");
+    assert_eq!(r.memory.aether_turns(10).len(), 3, "its turns still go to aether_turns");
     assert!(r.memory.conversation_list("tui").is_empty());
     assert!(r.events.lock().unwrap().iter().all(|e| !matches!(e, AetherEvent::Cleared)));
 }

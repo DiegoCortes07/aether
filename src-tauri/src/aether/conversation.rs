@@ -2,8 +2,9 @@
 //! (`/reset`), goes back to stored ones (`/resume`) and names them (`/rename`), always inside the family of the key it
 //! was bound to (`tui`, `tui-1a2b3c4d`, …). The desktop's instance is never bound, so it can never leave `aether_turns`.
 //!
-//! Nothing here deletes a turn: a new conversation leaves the old one stored and listed. Switching takes the turn lock,
-//! so it can never land in the middle of a turn (`say_scoped` reads the key once, under that lock).
+//! Only `/undo` deletes turns, and only the last exchange of the current conversation (`undo_exchange`): a new
+//! conversation leaves the old one stored and listed. Switching takes the turn lock, so it can never land in the
+//! middle of a turn (`say_scoped` reads the key once, under that lock).
 use super::*;
 use crate::persistence::{AetherTurn, ConversationRow, Memory};
 
@@ -41,6 +42,7 @@ pub(crate) const UNBOUND: &str = "este AETHER no tiene conversaciones propias";
 pub(crate) const NO_MEMORY: &str = "no hay base de datos de Aether donde estén las conversaciones";
 pub(crate) const QUESTION: &str = "hay una pregunta esperando tu respuesta: respóndela o pulsa Ctrl+X antes";
 const NOT_SAVED: &str = "no se pudo guardar; no se cambió nada";
+pub(crate) const NOTHING_TO_UNDO: &str = "no hay ningún mensaje tuyo que deshacer en esta conversación";
 const EMPTY_TITLE: &str = "el título no puede estar vacío";
 
 impl Conversation {
@@ -129,6 +131,19 @@ impl Aether {
         let turns = memory.conversation_turns(&chosen.id, SHOWN_TURNS);
         drop(_turn);
         Ok((self.current_conversation()?, turns))
+    }
+
+    /// `/undo`: deletes the last exchange of the current conversation (its last user line and everything AETHER said
+    /// after it) and returns those lines, oldest first. The only deletion of a stored turn the terminal client makes:
+    /// refused while a turn runs, while a question waits (the exchange is still open) and when there is nothing to undo.
+    pub fn undo_exchange(&self) -> Result<Vec<AetherTurn>, String> {
+        let Ok(_turn) = self.turn.try_lock() else { return Err(BUSY.to_owned()) };
+        if self.question_expires().is_some() { return Err(QUESTION.to_owned()); }
+        let bound = self.bound()?;
+        let memory = self.conversation_memory()?;
+        let removed = memory.conversation_undo(&bound.current).map_err(|_| "no se pudo deshacer; no se borró nada".to_owned())?;
+        if removed.is_empty() { return Err(NOTHING_TO_UNDO.to_owned()); }
+        Ok(removed)
     }
 
     /// `/rename <título>`: the current conversation's title (metadata only), on one line and at most `TITLE_CHARS`.

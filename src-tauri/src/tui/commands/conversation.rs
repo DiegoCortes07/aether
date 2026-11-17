@@ -13,6 +13,8 @@ pub(crate) enum Conv {
     Resume(Option<String>),
     /// `/rename <título>`.
     Rename(String),
+    /// `/undo`: the last exchange goes, from storage and from the screen.
+    Undo,
 }
 
 impl Conv {
@@ -25,6 +27,7 @@ impl Conv {
             "resume" if arg.is_empty() => Some(Conv::Resume(None)),
             "resume" => (!arg.contains(char::is_whitespace)).then(|| Conv::Resume(Some(arg.to_owned()))),
             "rename" => (!arg.is_empty()).then(|| Conv::Rename(arg.to_owned())),
+            "undo" => arg.is_empty().then_some(Conv::Undo),
             _ => return None,
         };
         Some(parsed.ok_or_else(|| usage_note(word)))
@@ -36,8 +39,22 @@ impl Conv {
             Conv::Reset => "reset",
             Conv::Resume(_) => "resume",
             Conv::Rename(_) => "rename",
+            Conv::Undo => "undo",
         }
     }
+}
+
+/// `/undo`'s answer: what went, in one sentence (the user's line, shortened, and how many lines of AETHER's).
+pub(crate) fn undone_note(removed: &[crate::persistence::AetherTurn], on_screen: bool) -> String {
+    let user = removed.iter().find(|t| t.role == "user").map(|t| crate::assistant::clean(&t.text, 60)).unwrap_or_default();
+    let answers = removed.iter().filter(|t| t.role != "user").count();
+    let what = match answers {
+        0 => format!("tu mensaje «{user}», que no tenía respuesta,"),
+        1 => format!("tu mensaje «{user}» y la respuesta de AETHER"),
+        n => format!("tu mensaje «{user}» y las {n} líneas de AETHER que lo siguieron"),
+    };
+    let screen = if on_screen { "" } else { " (no estaba en pantalla)" };
+    format!("Deshecho: borré {what} de esta conversación{screen}.")
 }
 
 /// `2026-11-17 10:20 UTC` for a time in ms; «sin fecha» for none.

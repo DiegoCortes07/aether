@@ -18,7 +18,7 @@ fn the_table_is_well_formed() {
         [
             "provider", "key", "login", "model", "effort", "help", "status", "agents", "tail", "send", "stop", "new", "open", "mission", "missions", "diff", "recommend",
             "approve", "deny", "interrupt", "restart", "watch", "alerts", "worktrees", "project", "memory", "profile",
-            "reset", "resume", "rename", "clear",
+            "reset", "resume", "rename", "undo", "clear",
         ],
         "the commands that exist today, `clear` last"
     );

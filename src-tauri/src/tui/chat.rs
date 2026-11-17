@@ -172,6 +172,18 @@ impl Log {
         self.pushed
     }
 
+    /// `/undo` on screen: drops the last `User` entry whose text is `user` (as the log keeps it) and the conversation
+    /// that followed it (answers, tools, cards, notices), keeping what commands printed. False when that message is not
+    /// on screen (cleared, or older than what the log keeps): nothing is dropped then.
+    pub(super) fn drop_exchange(&mut self, user: &str) -> bool {
+        let user = last::sanitize_bounded(user, last::MAX_CHARS);
+        let Some(at) = self.entries.iter().rposition(|e| matches!(e, Entry::User(t) if *t == user)) else { return false };
+        let tail: Vec<Entry> = self.entries.drain(at..).skip(1).filter(|e| matches!(e, Entry::Output { .. })).collect();
+        self.entries.extend(tail);
+        self.draft = false;
+        true
+    }
+
     /// Empties what is on screen (`/clear`). Only the view: the stored turns are not this log's, and `pushed` keeps
     /// counting so «nuevos» stays right.
     pub(super) fn clear(&mut self) {

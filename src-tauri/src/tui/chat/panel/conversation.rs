@@ -1,13 +1,14 @@
-//! The conversation commands on the chat panel (aether-tui-terminal-manager S12). `/reset`, `/resume` and `/rename`
-//! read and write the database, so they run on the panel's one turn thread like the agent commands (refused while a
-//! turn runs, never queued) and their result lands when `poll` sees the job end: a note, a listing as an
-//! `Entry::Output`, or, for a switch, the screen showing the new current conversation (`Effect::Switched`).
+//! The conversation commands on the chat panel (aether-tui-terminal-manager S12). `/reset`, `/resume`, `/rename` and
+//! `/undo` read and write the database, so they run on the panel's one turn thread like the agent commands (refused
+//! while a turn runs, never queued) and their result lands when `poll` sees the job end: a note, a listing as an
+//! `Entry::Output`, for a switch the screen showing the new current conversation (`Effect::Switched`), and for `/undo`
+//! the deleted exchange leaving the screen too (`Effect::Undone`). `/undo` is the only one that deletes stored turns.
 //!
 //! The chat still opens empty (S27 of the earlier feature: «cada vez que abra la sesión de aether, el chat se encuentre
 //! vacio»): a conversation's turns are drawn when the user goes back to it with `/resume`, or when the loop calls
 //! `show_current`.
 use super::{AetherTurn, Effect, Engine, Finished, Panel, BUSY_NOTE};
-use crate::tui::commands::conversation::{label, list_text, Conv};
+use crate::tui::commands::conversation::{label, list_text, undone_note, Conv};
 use crate::tui::commands::direct::refusal;
 
 /// An engine without conversations (a fake) answering a conversation command.
@@ -38,6 +39,15 @@ impl Panel {
         self.rendered.take();
         self.scroll.set(0);
         self.mark = self.log.pushed();
+    }
+
+    /// `/undo` on screen: the deleted exchange leaves the log too, and the note says what was deleted.
+    pub(super) fn drop_exchange(&mut self, removed: &[AetherTurn]) {
+        let user = removed.iter().find(|t| t.role == "user").map(|t| t.text.as_str()).unwrap_or_default();
+        let on_screen = self.log.drop_exchange(user);
+        self.rendered.take();
+        self.scroll.set(0);
+        self.note = Some(undone_note(removed, on_screen));
     }
 
     /// Draws the last turns of the current conversation, so the chat shows where the user left off. Reads the database
@@ -75,6 +85,10 @@ fn run(engine: &dyn Engine, command: Conv) -> Result<Finished, String> {
         Conv::Rename(title) => {
             let renamed = engine.rename_conversation(&title).map_err(refused)?;
             Ok(Finished { note: Some(format!("Conversación renombrada: {}.", label(&renamed))), ..Finished::default() })
+        }
+        Conv::Undo => {
+            let removed = engine.undo_exchange().map_err(refused)?;
+            Ok(Finished { effect: Some(Effect::Undone(removed)), ..Finished::default() })
         }
     }
 }

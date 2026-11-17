@@ -144,6 +144,8 @@ pub(in crate::tui) trait Engine: Send + Sync + 'static {
     fn rename_conversation(&self, _title: &str) -> Result<Conversation, String> { Err(conversation::NO_CONVERSATIONS.to_owned()) }
     /// The last turns of the current conversation (`Panel::show_current`). Reads the database.
     fn current_turns(&self) -> Vec<AetherTurn> { Vec::new() }
+    /// `/undo`: deletes the last exchange of the current conversation and returns its lines. Blocking.
+    fn undo_exchange(&self) -> Result<Vec<AetherTurn>, String> { Err(conversation::NO_CONVERSATIONS.to_owned()) }
 }
 
 impl Engine for aether::Aether {
@@ -186,6 +188,9 @@ impl Engine for aether::Aether {
     fn current_turns(&self) -> Vec<AetherTurn> {
         self.history()
     }
+    fn undo_exchange(&self) -> Result<Vec<AetherTurn>, String> {
+        aether::Aether::undo_exchange(self)
+    }
 }
 
 /// What a command asks of the loop, which owns the screen (S11). Taken with `Panel::take_requests` after `poll`.
@@ -207,6 +212,8 @@ enum Effect {
     Profile(String),
     /// S12 `/reset`, `/resume`: the current conversation changed; the screen shows these turns of it instead.
     Switched(Vec<AetherTurn>),
+    /// S12 `/undo`: these stored lines were deleted (the user's first); the screen drops them too.
+    Undone(Vec<AetherTurn>),
 }
 
 /// What a finished background job leaves besides its events: a readable entry, a request for the loop, a note.
@@ -1141,6 +1148,7 @@ impl Panel {
                     }
                     Some(Effect::Profile(name)) => self.profile = Some(name),
                     Some(Effect::Switched(turns)) => self.show_turns(&turns),
+                    Some(Effect::Undone(removed)) => self.drop_exchange(&removed),
                     None => {}
                 }
             }
