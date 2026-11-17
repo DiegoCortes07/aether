@@ -5644,3 +5644,16 @@ fn slow_scripted(script: Vec<Option<Event>>) -> impl FnMut(Duration) -> io::Resu
         Ok(event)
     }
 }
+
+#[test]
+fn the_stored_turn_count_of_the_bang_test_does_move_for_a_plain_message() {
+    // The control of `a_typed_bang_line_runs_in_aethers_folder_shows_its_output_and_stores_no_turn`: in the same harness a
+    // plain message IS stored, so «no turn was recorded» there is measured, not assumed.
+    let runner = Arc::new(LoopShell { calls: Default::default(), hold: false });
+    let mut script: Vec<Option<Event>> = chars("hola").into_iter().map(Some).collect();
+    script.extend([Some(press(KeyCode::Enter))]);
+    script.extend(std::iter::repeat_n(None, 40));
+    let (_, before, after) = bang_run(runner.clone(), script);
+    assert!(after.0 + after.1 > before.0 + before.1, "a message is stored: {before:?} -> {after:?}");
+    assert!(runner.calls.lock().unwrap().is_empty());
+}
