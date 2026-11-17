@@ -1208,14 +1208,15 @@ where
 
 /// What the chat's commands asked of the loop since the last poll (`chat::Request`, terminal-manager S11–S13), in
 /// order. `/open` attaches that exact host terminal in a pane as `o` does, with the keys (a typed `/open` left them in
-/// the input); one the radar no longer hosts is said in the note. `/watch` rings the terminal's bell, between two frames:
+/// the input); one the radar does not list is looked for once more in the host's newest snapshot (`/open` right after
+/// `/new` names a terminal the radar has not taken yet), and only then said gone in the note. `/watch` rings the terminal's bell, between two frames:
 /// the loop calls this after a poll, never inside `draw`. `/copy` (and `y`, `Y`) puts its text on the clipboard and the
 /// note says how that went, as for a drag. True when the screen needs a new frame.
 #[allow(clippy::too_many_arguments)]
 fn answer_requests<B>(
     terminal: &mut Terminal<B>,
     panel: &mut Panel,
-    board: &Board,
+    board: &mut Board,
     state: &mut State,
     attached: &mut Option<terminal_view::Attached>,
     leaving: &mut Vec<std::thread::JoinHandle<()>>,
@@ -1230,6 +1231,9 @@ where
     for request in panel.take_requests() {
         match request {
             chat::Request::OpenTerminal(id) => {
+                if !board.hosted.iter().any(|session| session.id == id) {
+                    board.sync_missions(Some(&*panel), crate::collector::now_ms());
+                }
                 match board.hosted.iter().find(|session| session.id == id) {
                     Some(target) => {
                         open_pane(terminal, target, attached, leaving, host)?;
@@ -1686,7 +1690,7 @@ where
                     panel.hold_selection(selection.as_ref().is_some_and(|s| s.dragging()));
                     panel.poll();
                     panel.animate();
-                    answer_requests(terminal, panel, &board, &mut state, &mut attached, &mut leaving, &mut selection, &host)?;
+                    answer_requests(terminal, panel, &mut board, &mut state, &mut attached, &mut leaving, &mut selection, &host)?;
                 }
                 if let Some(view) = attached.as_ref() {
                     view.take_dirty();
@@ -1726,7 +1730,7 @@ where
                     panel.hold_selection(selection.as_ref().is_some_and(|s| s.dragging()));
                     let polled = panel.poll();
                     chat = panel.animate() || polled;
-                    chat |= answer_requests(terminal, panel, &board, &mut state, &mut attached, &mut leaving, &mut selection, &host)?;
+                    chat |= answer_requests(terminal, panel, &mut board, &mut state, &mut attached, &mut leaving, &mut selection, &host)?;
                 }
                 // An armed quit that got no second Ctrl+C in time takes its hint away (keys rule 2).
                 let disarmed = state.expire_quit(crate::collector::now_ms());

@@ -4399,6 +4399,47 @@ fn an_open_request_for_a_terminal_the_radar_does_not_host_says_so_and_attaches_n
     assert!(!frame.contains("foco: terminal"), "{frame}");
 }
 
+/// terminal-manager A1: `/open` right after `/new` names a terminal the host already lists but the radar has not taken
+/// yet. The request reads the host's newest snapshot before calling it gone, so the pane opens.
+#[test]
+fn an_open_request_for_a_terminal_only_the_newest_snapshot_has_reads_it_and_attaches_it() {
+    struct Late(std::sync::atomic::AtomicUsize);
+    impl crate::assistant::actions::Terminals for Late {
+        fn list(&self) -> Result<Vec<crate::terminal::protocol::SessionInfo>, crate::terminal::protocol::TermError> {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(vec![hosted("late-id")])
+        }
+        fn programs(&self) -> Result<Vec<crate::terminal::protocol::ProgramInfo>, crate::terminal::protocol::TermError> { Ok(vec![]) }
+        fn write_guarded(&self, _: &str, _: &[u8], _: &crate::terminal::protocol::ExpectedOwner) -> Result<(), crate::terminal::protocol::TermError> { Ok(()) }
+        fn kill(&self, _: &str) -> Result<(), crate::terminal::protocol::TermError> { Ok(()) }
+        fn tail(&self, _: &str, _: usize) -> Result<Vec<String>, crate::terminal::protocol::TermError> { Ok(vec![]) }
+        fn spawn(&self, _: &str, _: &str, _: &str) -> Result<String, crate::terminal::protocol::TermError> { Ok(String::new()) }
+    }
+    let host = terminal_view::FakeHost::start(vec![hosted("late-id")], &[("late-id", b"recien-iniciada\r\n")]);
+    let late = std::sync::Arc::new(Late(std::sync::atomic::AtomicUsize::new(0)));
+    let (_events, panel) = chat_with_reply(None);
+    let mut panel = panel.observe_host_with(late.clone(), crate::persistence::Hidden::default());
+    // The observation listed the terminal (a second listing means the first one was handed over), the radar did not.
+    let started = std::time::Instant::now();
+    while late.0.load(std::sync::atomic::Ordering::SeqCst) < 2 {
+        assert!(started.elapsed() < Duration::from_secs(5), "the observation never listed");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let mut board = Board::default();
+    assert!(board.hosted.is_empty());
+    panel.push_request(chat::Request::OpenTerminal("late-id".into()));
+    let mut terminal = Terminal::new(TestBackend::new(140, 30)).unwrap();
+    let (mut state, mut attached, mut leaving, mut selection) = (State::default(), None, Vec::new(), None);
+    let changed = answer_requests(&mut terminal, &mut panel, &mut board, &mut state, &mut attached, &mut leaving, &mut selection, &host.config()).unwrap();
+    assert!(changed);
+    assert_eq!(attached.as_ref().map(|view| view.current().id.clone()), Some("late-id".to_owned()), "the pane opened on it");
+    assert!(panel.note().is_none_or(|note| !note.contains("ya no está en el radar")), "{:?}", panel.note());
+    leaving.extend(attached.take().map(terminal_view::Attached::close).unwrap_or_default());
+    for worker in leaving {
+        let _ = worker.join();
+    }
+}
+
 /// S11–S13 at the merge: a typed command sees the session selected in the radar (`/context` names it), the same row
 /// `/new` without a folder, `/project`, `/worktrees` and `/memory` start from.
 #[test]
