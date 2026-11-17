@@ -4,7 +4,7 @@ use crate::tui::tree::{header_id, tree};
 use std::collections::HashSet;
 
 fn row(id: &str, depth: usize, agent: &str, project: &str, state: &'static str, age_min: u64) -> RadarRow {
-    RadarRow { id: id.into(), depth, agent: agent.into(), source: None, project: Some(project.into()), model: None, state, word: state_word(state), age_ms: age_min * 60_000, open_tools: 0, role: None, unread: false }
+    RadarRow { id: id.into(), depth, agent: agent.into(), source: None, project: Some(project.into()), model: None, state, word: state_word(state), age_ms: age_min * 60_000, open_tools: 0, role: None, unread: false, alias: None }
 }
 
 fn rose(mut row: RadarRow) -> RadarRow {
@@ -377,4 +377,17 @@ fn a_star_that_needs_the_user_wears_its_badge_and_an_unseen_one_the_unread_dot()
     let sky = sky(&tree(&fleet, &HashSet::new()), None, 120);
     let texts: Vec<String> = sky.marks.iter().map(|m| plain(&m.spans)).collect();
     assert!(texts.iter().any(|t| t.ends_with("⬡ codex ◆")) && texts.iter().any(|t| t.ends_with("✻ claude •")), "{texts:?}");
+}
+
+#[test]
+fn a_named_terminal_wears_its_name_after_the_program_and_before_its_marks() {
+    // terminal-manager S8: `r` / `/alias` name a hosted terminal on this computer; its star says the name.
+    let named = RadarRow { alias: Some("revisor".into()), ..row("k", 0, "claude", "p", "working", 0) };
+    assert_eq!(plain(&star(&named, &[], false, false)), "  ✻ claude «revisor»");
+    let waiting = RadarRow { alias: Some("api".into()), unread: true, ..row("w", 0, "codex", "p", "waiting-permission", 3) };
+    assert_eq!(plain(&star(&waiting, &[], false, false)), "  ⬡ codex «api» ◆ •", "the name, then the badge and the dot");
+    let resting = RadarRow { alias: Some("docs".into()), ..row("r", 0, "deepseek", "p", "idle", 50) };
+    assert_eq!(plain(&star(&resting, &[], false, false)), "  ◈ deepseek «docs» 50 min");
+    // A terminal nobody named draws as before.
+    assert_eq!(plain(&star(&row("k", 0, "claude", "p", "working", 0), &[], false, false)), "  ✻ claude");
 }

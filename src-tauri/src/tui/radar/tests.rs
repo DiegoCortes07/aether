@@ -555,7 +555,7 @@ fn a_hidden_agent_is_in_neither_the_radar_rows_nor_the_shared_session_rows_and_c
 fn filter_row(id: &str, depth: usize, agent: &str, project: &str, state: &'static str) -> RadarRow {
     RadarRow {
         id: id.into(), depth, agent: agent.into(), source: None, project: Some(format!(r"C:\work\{project}")), model: None,
-        state, word: state_word(state), age_ms: 0, open_tools: 0, role: None, unread: false,
+        state, word: state_word(state), age_ms: 0, open_tools: 0, role: None, unread: false, alias: None,
     }
 }
 

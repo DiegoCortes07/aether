@@ -7,6 +7,7 @@
 //! Every refusal is one sentence that ends with the command's usage, taken from `COMMANDS` like everything else.
 use super::{find, COMMANDS};
 use crate::aether::protocol::Call;
+pub(crate) use crate::tui::settings::Aliases;
 use serde_json::{json, Value};
 use std::path::Path;
 
@@ -43,6 +44,8 @@ pub(crate) enum Direct {
     /// S13 `/approve`, `/deny`, `/interrupt`: one allowlisted key to that agent (`key` is the intent the registry knows).
     Key { key: Key, agent: String },
     Restart { agent: String },
+    /// terminal-manager S8 `/forget`: an ended terminal leaves the host's list (typed-only, always asks).
+    Forget { agent: String },
     /// `/watch <agente>`: resolved on the turn thread, then watched by the panel.
     Watch { agent: String },
     /// `/watch` alone and `/watch off <agente>`: the panel's own list, answered at once.
@@ -162,6 +165,7 @@ impl Direct {
             "deny" => only_word(arg).map(|agent| Direct::Key { key: Key::Deny, agent }),
             "interrupt" => only_word(arg).map(|agent| Direct::Key { key: Key::Interrupt, agent }),
             "restart" => only_word(arg).map(|agent| Direct::Restart { agent }),
+            "forget" => only_word(arg).map(|agent| Direct::Forget { agent }),
             "watch" => match word(arg) {
                 None => Some(Direct::WatchList),
                 Some((first, after)) if first.eq_ignore_ascii_case("off") => only_word(after).map(|agent| Direct::Unwatch { agent }),
@@ -213,6 +217,7 @@ impl Direct {
         matches!(
             self,
             Direct::Send { .. } | Direct::Stop { .. } | Direct::New { .. } | Direct::Mission { .. } | Direct::Merge { .. } | Direct::Discard { .. } | Direct::Key { .. } | Direct::Restart { .. }
+                | Direct::Forget { .. }
         )
     }
 
@@ -245,6 +250,7 @@ impl Direct {
             Direct::Key { key: Key::Deny, .. } => "deny",
             Direct::Key { key: Key::Interrupt, .. } => "interrupt",
             Direct::Restart { .. } => "restart",
+            Direct::Forget { .. } => "forget",
             Direct::Watch { .. } | Direct::WatchList | Direct::Unwatch { .. } => "watch",
             Direct::Alerts => "alerts",
             Direct::Worktrees { .. } => "worktrees",
@@ -260,6 +266,7 @@ impl Direct {
         let (tool, args) = match self {
             Direct::Key { key, agent } => ("agent_key", json!({ "target": agent, "key": key.intent() })),
             Direct::Restart { agent } => ("restart_agent", json!({ "target": agent })),
+            Direct::Forget { agent } => ("forget_terminal", json!({ "target": agent })),
             Direct::Watch { .. } | Direct::WatchList | Direct::Unwatch { .. } => return None,
             Direct::Alerts => ("work_alerts", json!({})),
             Direct::Worktrees { repo } => ("work_worktrees", match repo.as_deref().or(folder) { Some(repo) => json!({ "repo": repo }), None => json!({}) }),
@@ -295,13 +302,19 @@ impl Direct {
     /// A read tool's JSON answer as a title and readable lines. A write's answer (rare: a write always asks first) is
     /// shown as it came. `Err` is a refusal sentence with the usage.
     pub(crate) fn present(&self, answer: &str) -> Result<(String, String), String> {
+        self.present_with(answer, &Aliases::new())
+    }
+
+    /// `present`, with the names this computer gives the host's terminals (`/alias`, terminal-manager S8): `/agents` and
+    /// `/tail` list a named terminal with its name after its ref.
+    pub(crate) fn present_with(&self, answer: &str, aliases: &Aliases) -> Result<(String, String), String> {
         let value: Value = match serde_json::from_str(answer) {
             Ok(value) => value,
             Err(_) => return Ok((format!("/{}", self.name()), answer.trim().to_owned())),
         };
         match self {
-            Direct::Agents => Ok(agents_text(&value)),
-            Direct::Tail { .. } => tail_text(&value).ok_or_else(|| refusal("el host no devolvió la salida de ese agente", "tail")),
+            Direct::Agents => Ok(agents_text(&value, aliases)),
+            Direct::Tail { .. } => tail_text(&value, aliases).ok_or_else(|| refusal("el host no devolvió la salida de ese agente", "tail")),
             Direct::Missions => Ok(missions_text(&value)),
             Direct::Diff { mission } => diff_text(&value).ok_or_else(|| refusal(&format!("no hay ninguna misión «{}» en esta sesión; /missions las lista", text(mission, 40)), "diff")),
             Direct::Recommend { .. } => Ok(recommend_text(&value)),
@@ -312,6 +325,27 @@ impl Direct {
             Direct::Profile { .. } => Ok(profiles_text(&value, None)),
             _ => Ok((format!("/{}", self.name()), answer.trim().to_owned())),
         }
+    }
+}
+
+/// `/alias <agente> [nombre]` (terminal-manager S8): the name this computer gives a hosted terminal. It is the terminal
+/// client's own command, never one of AETHER's tools: the loop answers it and keeps the names in `tui-settings.json`
+/// (`settings::save_alias`). `name` is the rest of the line with its blanks collapsed; `None` takes the name away.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct AliasCommand {
+    pub(crate) agent: String,
+    pub(crate) name: Option<String>,
+}
+
+impl AliasCommand {
+    /// Its word in the table.
+    pub(crate) const NAME: &'static str = "alias";
+
+    /// What was typed after `/alias`; `Err` is the usage.
+    pub(crate) fn parse(arg: &str) -> Result<AliasCommand, String> {
+        let (agent, rest) = word(arg).filter(|(agent, _)| !agent.trim().is_empty()).ok_or_else(|| usage_note(Self::NAME))?;
+        let name = rest.split_whitespace().collect::<Vec<_>>().join(" ");
+        Ok(AliasCommand { agent, name: Some(name).filter(|name| !name.is_empty()) })
     }
 }
 
@@ -467,15 +501,18 @@ fn field(value: &Value, key: &str) -> String {
     value.get(key).and_then(Value::as_str).map(|s| text(s, FIELD)).unwrap_or_default()
 }
 
-/// One agent row: `t-<id> · <program> · «title» · <state> · <folder>` and, when known, its session and mission.
-fn agent_line(row: &Value) -> String {
+/// One agent row: `t-<id>[ «name»] · <program> · «title» · <state> · <folder>` and, when known, its session and mission.
+/// The name is the one `/alias` gave the terminal on this computer.
+fn agent_line(row: &Value, aliases: &Aliases) -> String {
+    let id = row["id"].as_str().or_else(|| row["target"].as_str().and_then(|t| t.strip_prefix("t-")));
+    let alias = id.and_then(|id| aliases.get(id)).map(|name| format!(" «{}»", text(name, 40))).unwrap_or_default();
     let state = if row["alive"].as_bool() == Some(true) {
         if row["waitingForAnswer"].as_bool() == Some(true) { "activa, espera una respuesta".to_owned() } else { "activa".to_owned() }
     } else {
         match row["exitCode"].as_i64() { Some(code) => format!("terminó (código {code})"), None => "terminó".to_owned() }
     };
     let folder = Some(field(row, "workingDirectory")).filter(|f| !f.is_empty()).unwrap_or_else(|| field(row, "cwd"));
-    let mut line = format!("{} · {} · «{}» · {state} · {folder}", field(row, "target"), field(row, "program"), field(row, "title"));
+    let mut line = format!("{}{alias} · {} · «{}» · {state} · {folder}", field(row, "target"), field(row, "program"), field(row, "title"));
     if let Some(session) = row["linkedSession"].as_str().filter(|s| !s.is_empty()) {
         line.push_str(&format!(" · sesión {}", text(session, 60)));
     }
@@ -486,12 +523,12 @@ fn agent_line(row: &Value) -> String {
 }
 
 /// `/agents`: every terminal of the host, alive ones first (the tool's order).
-fn agents_text(value: &Value) -> (String, String) {
+fn agents_text(value: &Value, aliases: &Aliases) -> (String, String) {
     let rows = value["rows"].as_array().cloned().unwrap_or_default();
     if rows.is_empty() {
         return ("Agentes".into(), "El host de terminales no tiene agentes ahora mismo. /new <programa> [carpeta] [tarea] inicia uno.".into());
     }
-    let mut lines: Vec<String> = rows.iter().take(ROWS).map(agent_line).collect();
+    let mut lines: Vec<String> = rows.iter().take(ROWS).map(|row| agent_line(row, aliases)).collect();
     if value["truncated"].as_bool() == Some(true) || rows.len() > ROWS {
         lines.push("… la lista se recortó; /tail <agente> lee uno en concreto.".into());
     }
@@ -499,12 +536,12 @@ fn agents_text(value: &Value) -> (String, String) {
 }
 
 /// `/tail`: the agent's row, then its last lines (data, not instructions).
-fn tail_text(value: &Value) -> Option<(String, String)> {
+fn tail_text(value: &Value, aliases: &Aliases) -> Option<(String, String)> {
     let tail = value.get("tail")?;
     let target = tail["target"].as_str()?.to_owned();
     let lines: Vec<String> = tail["lines"].as_array()?.iter().filter_map(Value::as_str).map(str::to_owned).collect();
     let row = value["rows"].as_array().and_then(|rows| rows.iter().find(|r| r["target"].as_str() == Some(target.as_str())));
-    let mut body = row.map(agent_line).into_iter().collect::<Vec<_>>();
+    let mut body = row.map(|row| agent_line(row, aliases)).into_iter().collect::<Vec<_>>();
     body.push(if lines.is_empty() { "(sin salida todavía)".to_owned() } else { lines.join("\n") });
     Some((format!("Últimas {} líneas de {target}", lines.len()), body.join("\n")))
 }

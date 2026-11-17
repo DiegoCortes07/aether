@@ -38,7 +38,7 @@
 //! adelante...) or «no» (cancela, olvídalo...), and for something dangerous the exact phrase `AUTORIZO PELIGRO`
 //! (`assistant::policy::MAX_PHRASE`). Anything else cancels the question and is taken as a new message. The question
 //! lasts 60 s in AETHER's memory. The newest card says how it is answered now (`Card`, terminal-manager S14): while the
-//! engine still holds it and no turn runs, `y` or `s` on an empty input answer «sí» and `n` «no» (`keys` rule 18; a
+//! engine still holds it and no turn runs, `y` on an empty input answers «sí» and `n` «no» (`keys` rule 18; a
 //! dangerous one takes only `n`, its phrase is typed); once it expired the card says so and no key answers it; an
 //! answered, cancelled or replaced card keeps only what it asked.
 //!
@@ -146,7 +146,7 @@ pub(super) enum Card {
     /// whether its question is still open (a fake) leaves the card here.
     #[default]
     Ask,
-    /// The engine still holds the question and no turn runs: its keys answer it (`y`/`s` «sí», `n` «no»; a dangerous
+    /// The engine still holds the question and no turn runs: its keys answer it (`y` «sí», `n` «no»; a dangerous
     /// one takes only `n`).
     Keys,
     /// It expired unanswered: nothing was done and no key answers it.

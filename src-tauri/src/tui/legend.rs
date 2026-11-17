@@ -44,6 +44,7 @@ fn sample(agent: &str, depth: usize, state: &'static str, age_min: u64) -> Radar
         open_tools: 0,
         role: None,
         unread: false,
+        alias: None,
     }
 }
 

@@ -161,7 +161,8 @@ fn navigation_table() {
         (ch('i'), Action::FocusInput),
         (key(K::Tab), Action::ToggleGroup),
         (ch(' '), Action::ToggleGroup),
-        (ch('x'), Action::None),
+        // `x` closes the selected terminal since terminal-manager S8 (rule 21); `z` is still no key of the radar.
+        (ch('z'), Action::None),
         (key(K::Esc), Action::None),
     ];
     for (k, want) in rows {
@@ -2278,13 +2279,18 @@ fn greater_and_less_than_step_through_the_hosted_terminals_in_navigation_only() 
 // ---------- terminal-manager S14: the keys of AETHER's question (rule 18) and the queue (rule 19) ----------
 
 #[test]
-fn y_s_and_n_on_an_empty_input_answer_an_open_question_as_the_typed_words_would() {
-    for (c, answer) in [('y', "sí"), ('Y', "sí"), ('s', "sí"), ('S', "sí"), ('n', "no"), ('N', "no")] {
+fn y_and_n_on_an_empty_input_answer_an_open_question_as_the_typed_words_would() {
+    for (c, answer) in [('y', "sí"), ('Y', "sí"), ('n', "no"), ('N', "no")] {
         let mut s = typing();
         s.question = Question::Plain;
         assert_eq!(s.handle(ch(c)), Action::Submit(answer.into()), "{c}");
         assert!(s.input.is_empty(), "{c}: nothing was typed");
     }
+    // `s` is typed: «sí», «sigue…» and «solo…» start with it, and typing «sí» + Enter answers as it always did.
+    let mut s = typing();
+    s.question = Question::Plain;
+    assert_eq!(s.handle(ch('s')), Action::Redraw);
+    assert_eq!(s.input, "s");
     // Shift reported as a modifier is still the plain letter.
     let mut s = typing();
     s.question = Question::Plain;
@@ -2376,4 +2382,48 @@ fn shift_tab_in_the_input_switches_plan_mode_even_over_the_command_preview_and_d
     assert_eq!(s.input, "/plan ");
     assert_eq!(State::default().handle(ev(K::BackTab, M::SHIFT, Kind::Press)), Action::None, "navigation: nothing, as before");
     assert_eq!(State::default().handle(key(K::Tab)), Action::ToggleGroup, "and Tab still folds a group there");
+}
+
+// ---------- terminal-manager S8: managing the hosted terminals from the radar (rule 21) ----------
+
+#[test]
+fn n_x_and_shift_r_ask_the_loop_to_manage_the_selected_terminal_in_navigation_only() {
+    for (k, manage) in [
+        (ch('n'), Manage::New), (ch('x'), Manage::Close), (ch('R'), Manage::Restart), (ev(K::Char('r'), M::SHIFT, Kind::Press), Manage::Restart),
+        (ch('d'), Manage::Forget), (ch('r'), Manage::Rename),
+    ] {
+        assert_eq!(State::default().handle(k), Action::Manage(manage), "{k:?}");
+    }
+    // In the input they are text (rule 5), and a held key fires once.
+    let mut s = typing();
+    for c in ['n', 'x', 'R', 'd', 'r'] {
+        assert_eq!(s.handle(ch(c)), Action::Redraw);
+    }
+    assert_eq!(s.input, "nxRdr");
+    assert_eq!(State::default().handle(ev(K::Char('x'), M::NONE, Kind::Repeat)), Action::None, "a held x closes nothing");
+    // Like `f`, `!` and `?` they belong to the radar: with a detail window on screen, under a modal or in command mode
+    // they do nothing, and AltGr (Ctrl+Alt) on them is no shortcut (Ctrl+Alt+D keeps being rule 2's Ctrl+D).
+    let mut window = State::default();
+    window.window = true;
+    for c in ['n', 'x', 'R', 'd', 'r'] {
+        assert_eq!(window.handle(ch(c)), Action::None, "{c} with a window open");
+        assert_eq!(with_modal().handle(ch(c)), Action::None, "{c} under the picker");
+        let altgr = State::default().handle(ev(K::Char(c), M::CONTROL | M::ALT, Kind::Press));
+        assert!(!matches!(altgr, Action::Manage(_)), "{c} with AltGr: {altgr:?}");
+    }
+}
+
+#[test]
+fn the_navigation_keys_that_were_there_keep_doing_what_they_did() {
+    let cases = [
+        (ch('q'), Action::Quit), (ch('o'), Action::OpenTerminal), (ch('O'), Action::OpenRawTerminal), (ch('j'), Action::Move(Dir::Down)),
+        (ch('k'), Action::Move(Dir::Up)), (key(K::Enter), Action::Select), (ch(' '), Action::ToggleGroup), (key(K::Tab), Action::ToggleGroup),
+        (ch('1'), Action::Window(Win::Open(Pane::Subagents))), (ch('0'), Action::Window(Win::Open(Pane::Session))), (ch('i'), Action::FocusInput),
+        (ch('m'), Action::OpenProviderModal), (ch('y'), Action::CopyReply), (ch('Y'), Action::CopyCode), (ch('!'), Action::NextAlert),
+        (ch('?'), Action::OpenHelp), (ch('f'), Action::Redraw), (ch('>'), Action::CycleTerminal(Dir::Down)), (ch('<'), Action::CycleTerminal(Dir::Up)),
+        (ch('/'), Action::FocusInput), (ch(':'), Action::FocusInput),
+    ];
+    for (k, action) in cases {
+        assert_eq!(State::default().handle(k), action, "{k:?}");
+    }
 }

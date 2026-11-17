@@ -30,6 +30,7 @@ mod last;
 mod layout;
 mod legend;
 mod mouse;
+mod picker;
 mod provider;
 mod secret;
 mod selection;
@@ -295,7 +296,7 @@ impl Content {
     /// Whether `other` draws the same screen. `tree` also carries the raw ages, which move without the text
     /// moving («<1 min» stays «<1 min»), so they are compared through the text and the identity instead.
     fn same_screen(&self, other: &Content) -> bool {
-        let identity = |c: &Content| c.tree.iter().map(|l| match l { tree::TreeLine::Session { row, .. } => (row.source.clone(), row.depth, row.role.clone(), row.unread), tree::TreeLine::Header { .. } => (None, 0, None, false) }).collect::<Vec<_>>();
+        let identity = |c: &Content| c.tree.iter().map(|l| match l { tree::TreeLine::Session { row, .. } => (row.source.clone(), row.depth, row.role.clone(), row.unread, row.alias.clone()), tree::TreeLine::Header { .. } => (None, 0, None, false, None) }).collect::<Vec<_>>();
         self.header == other.header
             && self.filter == other.filter
             && self.radar == other.radar
@@ -348,6 +349,12 @@ struct Board {
     unread: HashSet<String>,
     /// The host id of the terminal attached in a pane: the user is looking at it, so it is never unread.
     watching: Option<String>,
+    /// The window `n` opened over the radar (terminal-manager S8), while it is open: it takes every key.
+    manage: Option<picker::Manage>,
+    /// The programs `n` offers; `None` reads them from the environment the way the host does (`protocol::programs`).
+    programs: Option<Vec<crate::terminal::protocol::ProgramInfo>>,
+    /// The names this computer gives the hosted terminals (`/alias`, `r`), by host id, as `tui-settings.json` keeps them.
+    aliases: settings::Aliases,
 }
 
 impl Board {
@@ -562,6 +569,60 @@ impl Board {
         self.rebuild(now)
     }
 
+    /// The programs `n` offers (terminal-manager S8): the ones the host can start, never a bare shell
+    /// (`actions::spawnable`, the rule of every start), in the host's order.
+    fn startable_programs(&self) -> Vec<picker::Program> {
+        let programs = self.programs.clone().unwrap_or_else(|| crate::terminal::protocol::programs(&|key| std::env::var(key).ok()));
+        programs.into_iter().filter(crate::assistant::actions::spawnable).map(|p| picker::Program { id: p.id, label: p.label }).collect()
+    }
+
+    /// The folder of a radar row as it was reported (the rows carry it normalised): the project its newest event names,
+    /// else a hosted terminal's own folder as the host spells it.
+    fn row_folder(&self, row: &radar::RadarRow) -> Option<String> {
+        let reported = self.events.iter().rev().filter(|e| e.session_id == row.id).find_map(|e| e.project.clone().filter(|p| !p.trim().is_empty()));
+        let hosted = self.hosted.iter().find(|s| radar::host_row_id(s) == row.id).map(|s| radar::host_agent(s).1.to_owned());
+        reported.or(hosted).or_else(|| row.project.clone()).filter(|folder| !folder.trim().is_empty())
+    }
+
+    /// The folders `n` offers (terminal-manager S8), each once: the selected session's project first (Enter twice starts
+    /// there), the selected hosted terminal's folder, the other projects of the radar, then the missions' worktrees.
+    fn new_folders(&self) -> Vec<picker::Folder> {
+        const MOST: usize = 12;
+        let mut out: Vec<picker::Folder> = Vec::new();
+        let mut push = |path: Option<String>, why: &'static str| {
+            if let Some(path) = path.filter(|p| !out.iter().any(|f| crate::assistant::norm(&f.path) == crate::assistant::norm(p))) {
+                out.push(picker::Folder { path, why });
+            }
+        };
+        let selected = self.selected_session().and_then(|id| self.rows.iter().find(|r| r.id == id));
+        push(selected.and_then(|row| self.row_folder(row)), picker::SESSION_PROJECT);
+        push(self.selected_terminal().map(|s| radar::host_agent(s).1.to_owned()).filter(|c| !c.trim().is_empty()), picker::TERMINAL_FOLDER);
+        for row in self.rows.iter().filter(|r| r.depth == 0) {
+            push(self.row_folder(row), picker::RADAR_PROJECT);
+        }
+        for (worktree, _) in &self.mission_groups {
+            push(Some(worktree.clone()).filter(|w| !w.trim().is_empty()), picker::MISSION_WORKTREE);
+        }
+        out.truncate(MOST);
+        out
+    }
+
+    /// ` «name»` for a hosted terminal this computer named (`/alias`, `r`), empty for one it did not.
+    fn alias_text(&self, host_id: &str) -> String {
+        self.aliases.get(host_id).map(|name| format!(" «{}»", radar::clean(name, settings::ALIAS_CHARS))).unwrap_or_default()
+    }
+
+    /// The hosted terminal `/alias` names (terminal-manager S8): the name this computer gave it, then the rules every
+    /// typed command follows (`aether::direct::pick_terminal`: its `t-` ref, its id, or the start of its program or title)
+    /// over the terminals the radar has now. The exact host id, or why not.
+    fn alias_target(&self, word: &str) -> Result<String, String> {
+        let named = self.aliases.iter().find(|(id, name)| name.eq_ignore_ascii_case(word.trim()) && self.hosted.iter().any(|s| s.id == **id));
+        match named {
+            Some((id, _)) => Ok(id.clone()),
+            None => crate::aether::direct::pick_terminal(&self.hosted, word),
+        }
+    }
+
     /// The terminal attached in a pane (its host id), which the user is looking at: it is never unread.
     fn watch(&mut self, host_id: Option<&str>) {
         self.watching = host_id.map(str::to_owned);
@@ -664,8 +725,11 @@ impl Board {
         let listed = if needle.is_empty() {
             radar.rows.clone()
         } else {
+            // What the host knows of a terminal, and the name this computer gives it.
             let titles = |row: &radar::RadarRow| -> Vec<&str> {
-                self.hosted.iter().filter(|s| radar::host_row_id(s) == row.id).flat_map(|s| [s.title.as_str(), s.program.as_str()]).collect()
+                self.hosted.iter().filter(|s| radar::host_row_id(s) == row.id)
+                    .flat_map(|s| [Some(s.title.as_str()), Some(s.program.as_str()), self.aliases.get(&s.id).map(String::as_str)].into_iter().flatten())
+                    .collect()
             };
             radar::filtered(&radar.rows, |row| radar::matches(row, &needle, &titles(row)))
         };
@@ -682,6 +746,8 @@ impl Board {
         for line in &mut tree {
             if let tree::TreeLine::Session { row, .. } = line {
                 row.unread = self.unread.contains(&row.id);
+                let host = self.hosted.iter().find(|s| radar::host_row_id(s) == row.id);
+                row.alias = host.and_then(|s| self.aliases.get(&s.id)).map(|name| radar::clean(name, settings::ALIAS_CHARS)).filter(|name| !name.is_empty());
             }
         }
         // A project header selected shows the project summary; a session its own facts.
@@ -694,7 +760,7 @@ impl Board {
         if let Some(s) = self.selected_terminal() {
             let (agent, cwd) = radar::host_agent(s);
             let mut process = vec![
-                format!("terminal: t-{} · {}", radar::clean(&s.id, 80), radar::clean(agent, 60)),
+                format!("terminal: t-{}{} · {}", radar::clean(&s.id, 80), self.alias_text(&s.id), radar::clean(agent, 60)),
                 format!("cwd: {}", radar::clean(cwd, 240)),
                 if !self.host_current { format!("host sin observación actual · último alive={} · último exitCode: {:?}", s.alive, s.exit_code) }
                     else if s.alive { "proceso activo; no implica trabajo observado".into() }
@@ -730,7 +796,14 @@ impl Board {
         } else { radar.header() };
         let filter = (!needle.is_empty()).then(|| FilterView { query: self.filter.clone(), shown: listed.iter().filter(|r| r.depth == 0).count(), total: stats.sessions });
         let agents = self.hosted.iter().filter(|s| s.alive).count();
-        let content = Content { header, radar: tree.iter().map(tree::TreeLine::line).collect(), selected: self.selection.index(), detail, session, nav: self.nav.clone(), stats, tree, filter, agents };
+        // A named terminal's line says its name (`/alias`, `r`; terminal-manager S8).
+        let named = |line: &tree::TreeLine| {
+            let host = self.hosted.iter().find(|s| radar::host_row_id(s) == line.id()).filter(|_| !line.is_header());
+            let name = host.map(|s| self.alias_text(&s.id)).filter(|name| !name.is_empty());
+            name.map_or_else(|| line.line(), |name| format!("{} ·{name}", line.line()))
+        };
+        let radar_text = tree.iter().map(named).collect();
+        let content = Content { header, radar: radar_text, selected: self.selection.index(), detail, session, nav: self.nav.clone(), stats, tree, filter, agents };
         self.bucket = now / AGE_BUCKET_MS;
         let changed = !self.content.as_ref().is_some_and(|old| old.same_screen(&content));
         self.content = Some(content);
@@ -1141,14 +1214,15 @@ where
 
 /// What the chat's commands asked of the loop since the last poll (`chat::Request`, terminal-manager S11–S13), in
 /// order. `/open` attaches that exact host terminal in a pane as `o` does, with the keys (a typed `/open` left them in
-/// the input); one the radar no longer hosts is said in the note. `/watch` rings the terminal's bell, between two frames:
+/// the input); one the radar does not list is looked for once more in the host's newest snapshot (`/open` right after
+/// `/new` names a terminal the radar has not taken yet), and only then said gone in the note. `/watch` rings the terminal's bell, between two frames:
 /// the loop calls this after a poll, never inside `draw`. `/copy` (and `y`, `Y`) puts its text on the clipboard and the
 /// note says how that went, as for a drag. True when the screen needs a new frame.
 #[allow(clippy::too_many_arguments)]
 fn answer_requests<B>(
     terminal: &mut Terminal<B>,
     panel: &mut Panel,
-    board: &Board,
+    board: &mut Board,
     state: &mut State,
     attached: &mut Option<terminal_view::Attached>,
     leaving: &mut Vec<std::thread::JoinHandle<()>>,
@@ -1163,6 +1237,9 @@ where
     for request in panel.take_requests() {
         match request {
             chat::Request::OpenTerminal(id) => {
+                if !board.hosted.iter().any(|session| session.id == id) {
+                    board.sync_missions(Some(&*panel), crate::collector::now_ms());
+                }
                 match board.hosted.iter().find(|session| session.id == id) {
                     Some(target) => {
                         open_pane(terminal, target, attached, leaving, host)?;
@@ -1182,6 +1259,118 @@ where
         }
     }
     Ok(changed)
+}
+
+/// `x`, `R`, `d`, `r` on a row that no terminal of the host runs (an agent Radar only observes), and `n` with nothing to
+/// start.
+const NOT_HOSTED_CLOSE: &str = "Esa fila no es una terminal que aloje Radar: no puedo cerrar lo que no alojo.";
+const NOT_HOSTED_RESTART: &str = "Esa fila no es una terminal que aloje Radar: solo reinicio las que alojo (n abre una nueva).";
+const NOT_HOSTED_FORGET: &str = "Esa fila no es una terminal que aloje Radar: solo olvido las que alojo, cuando ya terminaron.";
+const NOT_HOSTED_RENAME: &str = "Esa fila no es una terminal que aloje Radar: solo pongo nombre a las que alojo.";
+const NO_PROGRAMS: &str = "No encuentro ningún agente instalado que pueda iniciar (Claude Code, Codex, Gentle Shell…).";
+
+/// `n`, `x`, `R`, `d`, `r` on the radar (terminal-manager S8). `x` runs `/stop`, `R` `/restart` and `d` `/forget` on the
+/// selected hosted terminal (its exact `t-` ref), as if typed, so AETHER asks «sí» first; on a row the host does not run,
+/// `x` on an ended terminal or `d` on an alive one, the chat says why and nothing runs. `n` opens the new-terminal picker
+/// (`picker::Launcher`), whose Enter runs `/new`, and `r` the name prompt (`picker::Rename`), whose Enter runs `/alias`.
+/// Without a chat there is nobody to ask, so nothing happens. True when the screen changed.
+fn manage_terminal(manage: keys::Manage, board: &mut Board, panel: Option<&mut Panel>) -> bool {
+    let Some(panel) = panel else { return false };
+    let selected = board.selected_terminal().map(|s| (s.id.clone(), s.alive));
+    let session = board.selected_session().map(str::to_owned);
+    match (manage, selected) {
+        (keys::Manage::New, _) => {
+            let programs = board.startable_programs();
+            if programs.is_empty() {
+                panel.tell(NO_PROGRAMS.to_owned());
+            } else {
+                board.manage = Some(picker::Manage::New(picker::Launcher::new(programs, board.new_folders())));
+            }
+        }
+        (keys::Manage::Close, Some((id, true))) => panel.run_command_scoped(&format!("stop t-{id}"), session.as_deref()),
+        (keys::Manage::Close, Some((id, false))) => panel.tell(format!("t-{id} ya terminó: no hay nada que cerrar. d la olvida; R la reinicia.")),
+        (keys::Manage::Close, None) => panel.tell(NOT_HOSTED_CLOSE.to_owned()),
+        (keys::Manage::Restart, Some((id, _))) => panel.run_command_scoped(&format!("restart t-{id}"), session.as_deref()),
+        (keys::Manage::Restart, None) => panel.tell(NOT_HOSTED_RESTART.to_owned()),
+        (keys::Manage::Forget, Some((id, false))) => panel.run_command_scoped(&format!("forget t-{id}"), session.as_deref()),
+        (keys::Manage::Forget, Some((id, true))) => panel.tell(format!("{}.", crate::assistant::actions::forget_alive(&id))),
+        (keys::Manage::Forget, None) => panel.tell(NOT_HOSTED_FORGET.to_owned()),
+        (keys::Manage::Rename, Some((id, _))) => {
+            let what = board.selected_terminal().map(|s| {
+                let title = Some(radar::clean(&s.title, 30)).filter(|t| !t.is_empty() && *t != s.program);
+                title.map_or_else(|| radar::clean(&s.program, 30), |title| format!("{} · {title}", radar::clean(&s.program, 30)))
+            });
+            let current = board.aliases.get(&id).cloned();
+            board.manage = Some(picker::Manage::Rename(picker::Rename::new(&id, &what.unwrap_or_default(), current.as_deref())));
+        }
+        (keys::Manage::Rename, None) => panel.tell(NOT_HOSTED_RENAME.to_owned()),
+    }
+    true
+}
+
+/// `/alias <agente> [nombre]` (terminal-manager S8), the terminal client's own command: the loop answers it, since the
+/// names are this computer's (`tui-settings.json`), never AETHER's or the host's. The agent is one of the radar's
+/// hosted terminals (`Board::alias_target`); its name is kept as `settings::alias_text` says, or taken away when none is
+/// given. A name that cannot be saved still applies to this session, and the chat says so. Nothing is asked: a name
+/// changes nothing on any terminal.
+fn alias_command(arg: &str, board: &mut Board, panel: Option<&mut Panel>) {
+    let note = match commands::direct::AliasCommand::parse(arg) {
+        Err(usage) => usage,
+        Ok(command) => match board.alias_target(&command.agent) {
+            Err(why) => commands::direct::refusal(&why, commands::direct::AliasCommand::NAME),
+            Ok(id) => {
+                let name = command.name.as_deref().map(settings::alias_text).filter(|name| !name.is_empty());
+                let saved = settings::save_alias(&id, name.as_deref());
+                match &saved {
+                    Ok(names) => board.aliases = names.clone(),
+                    Err(_) => match &name {
+                        Some(name) => drop(board.aliases.insert(id.clone(), name.clone())),
+                        None => drop(board.aliases.remove(&id)),
+                    },
+                }
+                board.rebuild(crate::collector::now_ms());
+                let only_now = if saved.is_ok() { "" } else { " (solo en esta sesión: no se pudo guardar)" };
+                match name {
+                    Some(name) => format!("t-{id} se llama ahora «{name}» en este equipo{only_now}."),
+                    None => format!("t-{id} ya no tiene nombre propio{only_now}."),
+                }
+            }
+        },
+    };
+    if let Some(panel) = panel {
+        panel.tell(note);
+    }
+}
+
+/// The first word of a command line (the command), and what follows it.
+fn command_word(line: &str) -> (&str, &str) {
+    let line = line.trim();
+    line.split_once(char::is_whitespace).unwrap_or((line, ""))
+}
+
+/// What the window over the radar handed back (terminal-manager S8): it closes on `Close` and `Run`, and a `Run` line goes
+/// to the chat as if it had been typed, with the radar's selection.
+fn managed(outcome: picker::Outcome, board: &mut Board, panel: Option<&mut Panel>) -> Action {
+    match outcome {
+        picker::Outcome::None => Action::None,
+        picker::Outcome::Redraw => Action::Redraw,
+        picker::Outcome::Close => {
+            board.manage = None;
+            Action::Redraw
+        }
+        picker::Outcome::Run(line) => {
+            board.manage = None;
+            match command_word(&line) {
+                (commands::direct::AliasCommand::NAME, arg) => alias_command(arg, board, panel),
+                _ => {
+                    if let Some(panel) = panel {
+                        panel.run_command_scoped(&line, board.selected_session());
+                    }
+                }
+            }
+            Action::Redraw
+        }
+    }
 }
 
 /// `note` in the chat's note, on the next frame.
@@ -1339,7 +1528,9 @@ where
     B::Error: std::error::Error + Send + Sync + 'static,
 {
     let host = crate::terminal::client::ClientConfig::for_app();
-    run_loop_hosted(terminal, next_event, hud, mirror, panel, key_saved, after_draw, Board::default(), host)
+    // The names this computer gave the hosted terminals (terminal-manager S8), read once.
+    let board = Board { aliases: settings::saved_aliases(), ..Board::default() };
+    run_loop_hosted(terminal, next_event, hud, mirror, panel, key_saved, after_draw, board, host)
 }
 
 /// How often the loop looks for new output of an attached terminal (terminal-manager S9) when no key comes: its frames
@@ -1383,6 +1574,10 @@ where
                 match attached {
                     Some(view) => render_attached(frame, state, hud, board, picker, panel, view),
                     None => render_board_chat(frame, state, hud, board.content(), picker, panel),
+                }
+                // The window `n` opened floats over the radar (terminal-manager S8).
+                if let (None, Some(manage), Screen::Panels(p)) = (body, board.manage.as_ref(), screen_for(frame.area(), state)) {
+                    picker::render(frame, modal_body(&p), manage);
                 }
                 if let Some(selection) = selection {
                     if let (Screen::Panels(p), Some(panel)) = (screen_of(frame.area(), state, body), panel) {
@@ -1500,7 +1695,7 @@ where
                     panel.hold_selection(selection.as_ref().is_some_and(|s| s.dragging()));
                     panel.poll();
                     panel.animate();
-                    answer_requests(terminal, panel, &board, &mut state, &mut attached, &mut leaving, &mut selection, &host)?;
+                    answer_requests(terminal, panel, &mut board, &mut state, &mut attached, &mut leaving, &mut selection, &host)?;
                 }
                 if let Some(view) = attached.as_ref() {
                     view.take_dirty();
@@ -1540,7 +1735,7 @@ where
                     panel.hold_selection(selection.as_ref().is_some_and(|s| s.dragging()));
                     let polled = panel.poll();
                     chat = panel.animate() || polled;
-                    chat |= answer_requests(terminal, panel, &board, &mut state, &mut attached, &mut leaving, &mut selection, &host)?;
+                    chat |= answer_requests(terminal, panel, &mut board, &mut state, &mut attached, &mut leaving, &mut selection, &host)?;
                 }
                 // An armed quit that got no second Ctrl+C in time takes its hint away (keys rule 2).
                 let disarmed = state.expire_quit(crate::collector::now_ms());
@@ -1552,6 +1747,17 @@ where
                 }
                 continue;
             }
+            // The window `n` opened over the radar (terminal-manager S8) takes every key and paste while it is open; the
+            // mouse does nothing under it.
+            Some(Event::Key(key)) if board.manage.is_some() => {
+                let outcome = board.manage.as_mut().map_or(picker::Outcome::None, |manage| manage.key(key));
+                managed(outcome, &mut board, panel.as_mut())
+            }
+            Some(Event::Paste(text)) if board.manage.is_some() => {
+                let outcome = board.manage.as_mut().map_or(picker::Outcome::None, |manage| manage.paste(&text));
+                managed(outcome, &mut board, panel.as_mut())
+            }
+            Some(Event::Mouse(_)) if board.manage.is_some() => Action::None,
             // A key for the attached terminal (S9): its bytes go to the child, Ctrl+C included; Ctrl+] detaches.
             Some(Event::Key(key)) if terminal_keys => {
                 let unselected = key.kind != KeyEventKind::Release && selection.take().is_some_and(|s| !s.is_empty());
@@ -1783,6 +1989,11 @@ where
                 _ => {}
             }
         }
+        // `n`, `x`, `R` on the radar (terminal-manager S8): the typed commands on the selected terminal, or the picker.
+        let action = match action {
+            Action::Manage(manage) => if manage_terminal(manage, &mut board, panel.as_mut()) { Action::Redraw } else { Action::None },
+            other => other,
+        };
         // The picker modal: moving touches only the picker; Enter goes through `choose_in_picker` (T9: provider step, then model step; `Panel` saves).
         match &action {
             // The view uses this host identity, never a path or telemetry approximation.
@@ -1857,6 +2068,10 @@ where
                 if let Some(panel) = panel.as_mut() {
                     panel.key_refused();
                 }
+            }
+            // `/alias` (terminal-manager S8) is the loop's own: the names are this computer's, kept with the radar.
+            Action::Command(text) if command_word(text).0 == commands::direct::AliasCommand::NAME => {
+                alias_command(command_word(text).1, &mut board, panel.as_mut());
             }
             // `/provider <name>` and every other command are answered by the chat panel's note on this same redraw (T10),
             // with the session selected in the radar (S11–S13: `/new` without a folder, `/project`, `/worktrees`, `/memory`).
@@ -2107,6 +2322,8 @@ fn render_attached(frame: &mut Frame, state: &State, hud: Option<&HudModel>, boa
     };
     let empty = Content::default();
     render_hud(frame, hud, board.content().unwrap_or(&empty), panel, l.hud);
+    // The names this computer gives the terminals (terminal-manager S8) go on the tabs and the status bar.
+    view.aliases.clone_from(&board.aliases);
     view.render(frame, l.pane, &board.hosted);
     let chat = view.focus == terminal_view::Focus::Chat;
     if !l.aether.is_empty() {

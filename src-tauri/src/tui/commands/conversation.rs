@@ -113,22 +113,40 @@ pub(crate) fn cost_text(deepseek: &[(String, crate::assistant_deepseek::AetherSp
     ("Consumo de este proceso".to_owned(), lines.join("\n"))
 }
 
-/// The last fenced code block of `text` (```` ``` ```` fences, with or without a language), without its fences. A fence
-/// left open runs to the end. `None` when the text has no block, or only empty ones.
+/// The content of the last fenced code block of `text` (`/copy código`, and `Y` in the radar, terminal-manager S5): the
+/// lines between a fence of three backticks (with or without a language) and the next line of backticks alone, without
+/// either fence, each losing the indent its opening fence had (a block inside a list item loses the item's indent, no
+/// more). A line with a language inside a block is content, never its end. A fence left open runs to the end, as
+/// Markdown draws it. Blocks with nothing but blanks are passed over; `None` when no block holds anything.
 pub(crate) fn last_code_block(text: &str) -> Option<String> {
-    let mut blocks: Vec<Vec<&str>> = Vec::new();
-    let mut open = false;
+    let indent = |line: &str| line.len() - line.trim_start_matches(' ').len();
+    let mut last = None;
+    // The open block: its fence's indent and its lines so far.
+    let mut open: Option<(usize, Vec<&str>)> = None;
     for line in text.lines() {
-        if line.trim_start().starts_with("```") {
-            if !open { blocks.push(Vec::new()); }
-            open = !open;
-            continue;
-        }
-        if open {
-            if let Some(block) = blocks.last_mut() { block.push(line); }
+        let bare = line.trim_start_matches(' ');
+        open = match open {
+            None => bare.starts_with("```").then(|| (indent(line), Vec::new())),
+            Some((_, lines)) if bare.starts_with("```") && bare.trim_end().chars().all(|c| c == '`') => {
+                let block = lines.join("\n");
+                if !block.trim().is_empty() {
+                    last = Some(block);
+                }
+                None
+            }
+            Some((fence, mut lines)) => {
+                lines.push(&line[indent(line).min(fence)..]);
+                Some((fence, lines))
+            }
+        };
+    }
+    if let Some((_, lines)) = open {
+        let block = lines.join("\n");
+        if !block.trim().is_empty() {
+            last = Some(block);
         }
     }
-    blocks.into_iter().rev().map(|b| b.join("\n")).find(|b| !b.trim().is_empty())
+    last
 }
 
 /// `/undo`'s answer: what went, in one sentence (the user's line, shortened, and how many lines of AETHER's).

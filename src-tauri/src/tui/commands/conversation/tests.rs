@@ -51,6 +51,17 @@ fn the_last_code_block_is_taken_with_or_without_a_language_and_an_open_fence_run
     assert_eq!(last_code_block("mira:\n  ```sh\ncargo test\n"), Some("cargo test".into()), "an open fence runs to the end");
     assert_eq!(last_code_block("```\nbueno\n```\n```\n\n```"), Some("bueno".into()), "an empty block is skipped");
     assert_eq!(last_code_block("sin código `inline`"), None);
+    // The cases of the extractor `y`/`Y` had before it moved here (terminal-manager S5, 614924f).
+    let reply = "Primero:\n```rust\nfn uno() {}\n```\nY luego:\n```\nlet dos = 2;\n  sangrado\n```\nfin";
+    assert_eq!(last_code_block(reply).as_deref(), Some("let dos = 2;\n  sangrado"), "the last one, its own indent kept");
+    assert_eq!(last_code_block("```sh\nls -la\n```").as_deref(), Some("ls -la"));
+    // A fence inside a list: the content loses the indent the fence had, no more.
+    assert_eq!(last_code_block("1. Ejecuta:\n   ```\n   cargo test\n     --lib\n   ```").as_deref(), Some("cargo test\n  --lib"));
+    // A fence with a language inside a block is content; only backticks alone close it.
+    assert_eq!(last_code_block("````\n```rust\n````").as_deref(), Some("```rust"));
+    assert_eq!(last_code_block("```\nabierto\nsigue").as_deref(), Some("abierto\nsigue"));
+    assert_eq!(last_code_block("```\nbueno\n```\n```\n   \n```").as_deref(), Some("bueno"));
+    assert_eq!(last_code_block("```\n```"), None);
 }
 
 #[test]

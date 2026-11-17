@@ -103,7 +103,7 @@ fn the_first_word_of_new_is_its_folder_when_it_is_an_existing_directory() {
 fn the_writes_are_exactly_the_commands_the_table_says_ask_for_confirmation() {
     let samples = [
         "agents", "tail a", "send a b", "stop a", "new codex", "open a", "mission r t", "missions", "diff m", "merge m", "discard m",
-        "recommend t", "approve a", "deny a", "interrupt a", "restart a", "watch a", "alerts", "worktrees", "project", "memory", "profile p",
+        "recommend t", "approve a", "deny a", "interrupt a", "restart a", "forget a", "watch a", "alerts", "worktrees", "project", "memory", "profile p",
     ];
     let mut named: Vec<&str> = Vec::new();
     for line in samples {
@@ -173,6 +173,36 @@ fn the_agents_answer_reads_as_one_line_per_agent() {
     assert_eq!(lines[1], "t-a4 · claude · «old» · terminó (código 1) · C:/repo");
     let (_, empty) = Direct::Agents.present(&json!({"rows": []}).to_string()).unwrap();
     assert!(empty.contains("no tiene agentes") && empty.contains("/new"), "{empty}");
+    // terminal-manager S8: a terminal named with `/alias` (or `r`) is listed with its name after its ref.
+    let aliases: Aliases = [("a4".to_owned(), "revisor".to_owned())].into();
+    let (_, body) = Direct::Agents.present_with(&answer, &aliases).unwrap();
+    let lines: Vec<&str> = body.lines().collect();
+    assert_eq!(lines[1], "t-a4 «revisor» · claude · «old» · terminó (código 1) · C:/repo");
+    assert!(lines[0].starts_with("t-a1 · codex"), "a terminal without a name reads as before: {}", lines[0]);
+    let tail = json!({"rows": [{"target": "t-a4", "id": "a4", "program": "claude", "title": "old", "cwd": "C:/repo", "alive": false}], "tail": {"target": "t-a4", "lines": ["fin"]}}).to_string();
+    let (_, body) = ok("tail a4").present_with(&tail, &aliases).unwrap();
+    assert_eq!(body, "t-a4 «revisor» · claude · «old» · terminó · C:/repo\nfin");
+}
+
+#[test]
+fn forget_names_one_agent_and_calls_its_typed_only_tool() {
+    assert_eq!(ok("forget t-a4"), Direct::Forget { agent: "t-a4".into() });
+    for line in ["forget", "forget a b"] {
+        assert_eq!(usage(line), usage_note("forget"), "{line:?}");
+    }
+    assert_eq!(ok("forget old").call(Some("C:/radar")).map(|c| (c.tool, c.args)), Some(("forget_terminal".into(), json!({"target": "old"}))));
+    assert!(ok("forget a").is_write() && !ok("forget a").takes_profile());
+    assert_eq!(ok("forget a").name(), "forget");
+}
+
+#[test]
+fn alias_takes_an_agent_and_the_rest_of_the_line_as_its_name_or_nothing_to_remove_it() {
+    assert_eq!(AliasCommand::parse("t-a1 mi  revisor "), Ok(AliasCommand { agent: "t-a1".into(), name: Some("mi revisor".into()) }));
+    assert_eq!(AliasCommand::parse("codex"), Ok(AliasCommand { agent: "codex".into(), name: None }), "no name: the alias goes");
+    assert_eq!(AliasCommand::parse("\"mi agente\" otro"), Ok(AliasCommand { agent: "mi agente".into(), name: Some("otro".into()) }));
+    assert_eq!(AliasCommand::parse("  "), Err(usage_note("alias")));
+    // It is the terminal client's own command, not one of AETHER's tools.
+    assert!(parse("alias t-a1 x").is_none());
 }
 
 #[test]

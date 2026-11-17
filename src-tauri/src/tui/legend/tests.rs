@@ -48,6 +48,7 @@ fn every_sample_is_a_piece_of_a_real_sky_with_the_style_the_sky_gives_it() {
         open_tools: 0,
         role: None,
         unread: false,
+        alias: None,
     };
     let fleet = vec![
         star("c", 0, "claude", "p", "working", 0),

@@ -8,8 +8,9 @@
 //! when a listed command is answered by none of them. The agent commands (S11: `/agents`, `/tail`, `/send`,
 //! `/stop`, `/new`, `/open`, `/mission`, `/missions`, `/diff`, `/recommend`) and the work-control commands (S13:
 //! `/merge`, `/discard`, `/approve`, `/deny`, `/interrupt`, `/restart`, `/watch`, `/alerts`, `/worktrees`, `/project`,
-//! `/memory`, `/profile`)
-//! are parsed and worded in `direct`, and run AETHER's own tools without the model (`aether::direct`). The
+//! `/memory`, `/profile`, and `/forget` of terminal-manager S8)
+//! are parsed and worded in `direct`, and run AETHER's own tools without the model (`aether::direct`). `/alias` (S8) is
+//! parsed there too (`direct::AliasCommand`) and answered by the loop, which keeps the names (`settings`). The
 //! conversation commands (S12: `/reset`, `/resume`, `/rename`, …) are parsed and worded in `conversation` and act on
 //! AETHER's conversations (`aether::conversation`). `docs/aether-tui-commands.md` lists them all.
 
@@ -45,7 +46,7 @@ pub(crate) const KEY: &str = "key";
 pub(crate) const KEYS: &str = "keys";
 
 /// `clear` stays the last row: the key machine's tests walk the table up to it.
-pub(crate) const COMMANDS: [Command; 44] = [
+pub(crate) const COMMANDS: [Command; 46] = [
     Command { name: "provider", usage: "/provider <deepseek|auto|agy|claude|openai>", about: "abre el selector de proveedor", takes_args: true },
     Command { name: KEY, usage: "/key deepseek", about: "guarda la clave de DeepSeek", takes_args: true },
     Command { name: "login", usage: "/login openai", about: "inicia sesión con OpenAI (Codex)", takes_args: true },
@@ -69,8 +70,11 @@ pub(crate) const COMMANDS: [Command; 44] = [
     Command { name: "deny", usage: "/deny <agente>", about: "rechaza el permiso que pide un agente: pulsa Esc (pide confirmación)", takes_args: true },
     Command { name: "interrupt", usage: "/interrupt <agente>", about: "interrumpe lo que hace un agente: pulsa Esc (pide confirmación)", takes_args: true },
     Command { name: "restart", usage: "/restart <agente>", about: "reinicia un agente en su carpeta y reanuda su sesión (pide confirmación)", takes_args: true },
+    Command { name: "forget", usage: "/forget <agente>", about: "olvida una terminal que ya terminó y su salida guardada (pide confirmación)", takes_args: true },
     Command { name: "watch", usage: "/watch [off] [agente]", about: "avisa cuando un agente termina, pide permiso o queda en reposo", takes_args: true },
     Command { name: "alerts", usage: "/alerts", about: "sesiones que te necesitan ahora: permisos y errores", takes_args: false },
+    // After `alerts`, so `/al` still completes to `/alerts` as it did before `/alias` existed.
+    Command { name: "alias", usage: "/alias <agente> [nombre]", about: "pone nombre a una terminal en este equipo; sin nombre, se lo quita", takes_args: true },
     Command { name: "worktrees", usage: "/worktrees [repo]", about: "worktrees de las misiones y del repositorio", takes_args: true },
     Command { name: "project", usage: "/project [carpeta]", about: "ficha del proyecto: stack, ramas, commits y cambios", takes_args: true },
     Command { name: "memory", usage: "/memory [consulta]", about: "estado de Engram y recuerdos del proyecto seleccionado", takes_args: true },

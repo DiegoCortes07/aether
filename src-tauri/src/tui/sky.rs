@@ -192,7 +192,9 @@ pub(super) fn star(row: &RadarRow, kids: &[&RadarRow], open: bool, selected: boo
     let name = clean(theme::display_name(&row.agent, row.source.as_deref()), MAX_FIELD);
     let idle = row.state == "idle";
     let style = if idle { quiet(selected) } else { Style::new().fg(who.color).add_modifier(Modifier::BOLD) };
-    let mut spans = vec![gutter(selected), Span::styled(format!("{} {name}", who.icon), style)];
+    // The name this computer gave the terminal (`/alias`, `r`) follows the program's (terminal-manager S8).
+    let named = row.alias.as_deref().map(|alias| format!(" «{alias}»")).unwrap_or_default();
+    let mut spans = vec![gutter(selected), Span::styled(format!("{} {name}{named}", who.icon), style)];
     for mark in [badge(row), row.unread.then(unread)].into_iter().flatten() {
         spans.push(Span::raw(" "));
         spans.push(mark);

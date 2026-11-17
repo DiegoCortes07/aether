@@ -104,10 +104,10 @@
 //!
 //! 18. The keys of AETHER's question (terminal-manager S14), in input focus with an EMPTY input only, and only while
 //!    the loop says a question waits whose keys apply (`State::question`, read from the chat before every key: the
-//!    engine still holds it, unexpired, and no turn runs): `y` or `s` is `Submit("sí")` and `n` is `Submit("no")`,
-//!    exactly as typing the word and Enter would. A dangerous question takes only `n`: `y` and `s` are typed, since its
-//!    exact phrase is what authorizes it. Any other key, and every key once a character is typed or in command mode, keeps
-//!    rule 5.
+//!    engine still holds it, unexpired, and no turn runs): `y` is `Submit("sí")` and `n` is `Submit("no")`,
+//!    exactly as typing the word and Enter would. `s` is always typed: «sí», «sigue…» or «solo…» start with it. A
+//!    dangerous question takes only `n`: `y` is typed, since its exact phrase is what authorizes it. Any other key, and
+//!    every key once a character is typed or in command mode, keeps rule 5.
 //!
 //! 19. The message queue (S14): with an EMPTY input and messages waiting in the chat's queue (`State::queued`, set by
 //!    the loop), Up is `Unqueue`: the loop takes the newest queued message back into the input (`State::take_back`),
@@ -116,6 +116,12 @@
 //! 20. Plan mode (S14): Shift+Tab in input focus (reported as BackTab, or as Tab with Shift) is `TogglePlan`, before the
 //!    command preview could take it as Tab; the loop switches the chat's plan mode, exactly as a bare `/plan`. In
 //!    navigation it does nothing, as before.
+//!
+//! 21. Managing terminals (terminal-manager S8), in navigation focus with no detail window on screen, like `f`: `n`
+//!    opens the new-terminal picker, `x` closes the selected hosted terminal, `R` restarts it, `d` forgets it once it
+//!    ended and `r` names it on this computer (`Action::Manage`). The loop does each through the typed command (`/new`,
+//!    `/stop`, `/restart`, `/forget`, `/alias`), so AETHER asks «sí» before any of its writes runs. In the input, command
+//!    mode and the secret entry they are text (rule 5).
 //!
 //! Alt/Ctrl combinations other than the actions above do nothing and never insert text. One exception is
 //! Ctrl+Alt on a character: Windows reports AltGr (needed for `@` on Spanish layouts) that way, so
@@ -150,9 +156,9 @@ pub(crate) enum Question {
     /// No question whose keys apply (none waits, a turn runs, or it expired): every key is what it always was.
     #[default]
     None,
-    /// An ordinary question: `y`/`s` answer «sí», `n` answers «no».
+    /// An ordinary question: `y` answers «sí», `n` answers «no».
     Plain,
-    /// A dangerous one: only its exact phrase authorizes it, so `y` and `s` are typed; `n` still answers «no».
+    /// A dangerous one: only its exact phrase authorizes it, so `y` is typed; `n` still answers «no».
     Danger,
 }
 
@@ -208,6 +214,22 @@ pub(crate) enum Modal {
     /// The help window (`?` or F1, rule 10): the legend of the sky and the shortcuts, drawn by `tui::help`. It has nothing
     /// to choose: it scrolls, and Esc, `q`, `?` or F1 close it. (The name is the legend's, which the window began as.)
     Legend,
+}
+
+/// What a radar key asks the loop to do with the selected terminal (rule 21). The loop runs the typed command for it, so
+/// every write still asks AETHER's «sí».
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Manage {
+    /// `n`: the new-terminal picker (program, then folder), which runs `/new`.
+    New,
+    /// `x`: `/stop` on the selected hosted terminal.
+    Close,
+    /// `R`: `/restart` on the selected hosted terminal.
+    Restart,
+    /// `d`: `/forget` on the selected hosted terminal once it ended.
+    Forget,
+    /// `r`: the prompt that names the selected hosted terminal on this computer (`/alias`).
+    Rename,
 }
 
 /// What the caller must do after a key. Payloads are consumed from T8 on.
@@ -282,6 +304,9 @@ pub(crate) enum Action {
     Jump(usize),
     /// `>` / `<` in navigation (rule 17): the next (`Down`) or previous (`Up`) hosted terminal of the radar, wrapping.
     CycleTerminal(Dir),
+    /// `n`, `x`, `R`, `d`, `r` in navigation (rule 21): the loop manages the radar's selected terminal with the typed
+    /// commands.
+    Manage(Manage),
     /// Ctrl+V in the input or the secret entry (tui-five-adjustments S5): the loop reads the system clipboard and pastes it.
     PasteClipboard,
     /// Alt+V in the input (rule 14): the loop pastes the clipboard's image as an `[Image #N]` chip, else its text.
@@ -534,14 +559,14 @@ impl State {
         self.edited();
     }
 
-    /// Rule 18: `y` or `s` alone on an empty line answer AETHER's open question with «sí», `n` with «no», as typing the
+    /// Rule 18: `y` alone on an empty line answers AETHER's open question with «sí», `n` with «no», as typing the
     /// word and Enter would; a dangerous question takes only `n`. `None`: the character is typed.
     fn answer_key(&mut self, c: char, mods: KeyModifiers) -> Option<Action> {
         if !self.input.is_empty() || self.command_mode || !plain(mods) {
             return None;
         }
         let answer = match (self.question, c.to_ascii_lowercase()) {
-            (Question::Plain, 'y' | 's') => "sí",
+            (Question::Plain, 'y') => "sí",
             (Question::Plain | Question::Danger, 'n') => "no",
             _ => return None,
         };
@@ -1111,6 +1136,13 @@ impl State {
                 self.filter = None;
                 Action::Redraw
             }
+            // Managing the selected terminal (rule 21): radar keys, like `f`; some hosts report Shift+r as `r` with Shift.
+            KeyCode::Char('n') if !self.window => Action::Manage(Manage::New),
+            KeyCode::Char('x') if !self.window => Action::Manage(Manage::Close),
+            KeyCode::Char('R') if !self.window => Action::Manage(Manage::Restart),
+            KeyCode::Char('r') if !self.window && key.modifiers.contains(KeyModifiers::SHIFT) => Action::Manage(Manage::Restart),
+            KeyCode::Char('r') if !self.window => Action::Manage(Manage::Rename),
+            KeyCode::Char('d') if !self.window => Action::Manage(Manage::Forget),
             // The next or previous hosted terminal (rule 17).
             KeyCode::Char('>') => Action::CycleTerminal(Dir::Down),
             KeyCode::Char('<') => Action::CycleTerminal(Dir::Up),

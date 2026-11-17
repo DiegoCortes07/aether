@@ -1,6 +1,7 @@
 //! The TUI's own settings (terminal-manager S12): one small JSON file, `tui-settings.json`, in the data root the TUI
-//! already joins (`root::data_root`, the desktop's folder; the image pastes live there too). It holds the theme for now:
-//! `{"theme": "claro"}`. Reading never fails: a missing, unreadable or corrupt file, or a value of the wrong kind, reads
+//! already joins (`root::data_root`, the desktop's folder; the image pastes live there too). It holds the theme and the
+//! names of the hosted terminals (`/alias`, terminal-manager S8): `{"theme": "claro", "aliases": {"a1": "revisor"}}`.
+//! Reading never fails: a missing, unreadable or corrupt file, or a value of the wrong kind, reads
 //! as no setting, and the caller keeps its default. Saving keeps every other key the file holds, creates the folder when
 //! it is missing, and writes a temporary file next to the real one that is then renamed over it, so a crash in the
 //! middle leaves the old file whole.
@@ -57,16 +58,71 @@ pub(super) fn saved_theme() -> Option<String> {
 /// Saves `name` as the theme, keeping every other key of the file. Fails when there is no data root or the file cannot
 /// be written; the old file is then as it was.
 pub(super) fn save_theme(name: &str) -> io::Result<()> {
+    update(|settings| {
+        settings.insert(THEME.to_owned(), Value::String(name.to_owned()));
+    })
+    .map(drop)
+}
+
+/// The names this computer gives the host's terminals (terminal-manager S8 `/alias`, `r` on the radar), by host id.
+pub(crate) type Aliases = std::collections::BTreeMap<String, String>;
+/// The key of the names: `{"aliases": {"<host id>": "<name>"}}`.
+const ALIASES: &str = "aliases";
+/// The longest a name is kept.
+pub(crate) const ALIAS_CHARS: usize = 40;
+
+/// A name as it is kept: one line (control characters are blanks), its blanks collapsed, at most `ALIAS_CHARS`.
+pub(crate) fn alias_text(name: &str) -> String {
+    let flat: String = name.chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
+    flat.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(ALIAS_CHARS).collect()
+}
+
+fn aliases_of(settings: &Map<String, Value>) -> Aliases {
+    let Some(Value::Object(names)) = settings.get(ALIASES) else { return Aliases::new() };
+    names.iter().filter_map(|(id, name)| Some((id.clone(), alias_text(name.as_str()?))).filter(|(_, name)| !name.is_empty())).collect()
+}
+
+/// The saved names; none when there is no file, no root, no such key, or it is not an object (a name that is not
+/// text, or blank, is left out).
+pub(super) fn saved_aliases() -> Aliases {
+    root().map(|root| aliases_of(&read(&root.join(FILE)))).unwrap_or_default()
+}
+
+/// Gives terminal `id` the name `name` (kept as `alias_text` says), or takes its name away when `name` is `None` or
+/// blank, keeping every other key and every other name of the file. Returns the names now saved. Fails, changing
+/// nothing, when there is no data root or the file cannot be written.
+pub(super) fn save_alias(id: &str, name: Option<&str>) -> io::Result<Aliases> {
+    let name = name.map(alias_text).filter(|name| !name.is_empty());
+    let settings = update(|settings| {
+        let mut names = match settings.remove(ALIASES) {
+            Some(Value::Object(names)) => names,
+            _ => Map::new(),
+        };
+        match &name {
+            Some(name) => drop(names.insert(id.to_owned(), Value::String(name.clone()))),
+            None => drop(names.remove(id)),
+        }
+        if !names.is_empty() {
+            settings.insert(ALIASES.to_owned(), Value::Object(names));
+        }
+    })?;
+    Ok(aliases_of(&settings))
+}
+
+/// Reads the file, applies `change` and writes it back whole: a temporary file next to it, renamed over it, so a crash
+/// in the middle leaves the old file. Returns what was written.
+fn update(change: impl FnOnce(&mut Map<String, Value>)) -> io::Result<Map<String, Value>> {
     let root = root().ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "sin carpeta de datos"))?;
     let path = root.join(FILE);
     let mut settings = read(&path);
-    settings.insert(THEME.to_owned(), Value::String(name.to_owned()));
-    let text = serde_json::to_string_pretty(&Value::Object(settings)).map_err(io::Error::other)?;
+    change(&mut settings);
+    let text = serde_json::to_string_pretty(&Value::Object(settings.clone())).map_err(io::Error::other)?;
     std::fs::create_dir_all(&root)?;
     let temporary = root.join(format!("{FILE}.tmp"));
     let mut file = std::fs::File::create(&temporary)?;
     file.write_all(text.as_bytes())?;
     file.sync_all()?;
     drop(file);
-    std::fs::rename(&temporary, &path)
+    std::fs::rename(&temporary, &path)?;
+    Ok(settings)
 }

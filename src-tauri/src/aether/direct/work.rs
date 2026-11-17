@@ -3,20 +3,22 @@
 //! `/profile`. They run only from `run_direct`, that is from a command the user typed: the model's tool table
 //! (`run_tool_recorded`, `RULES`) does not name them.
 //!
-//! The two writes are terminal actions of the supervised registry (`assistant::actions`), through the very path of
+//! The three writes are terminal actions of the supervised registry (`assistant::actions`), through the very path of
 //! `message_agent` and `stop_agent` (`act_with`): `term_key` presses ONE allowlisted key (Enter or Esc, never bytes from
-//! anyone) and `term_restart` stops a terminal and starts its program again in its folder. Both always ask, are audited
-//! like every terminal action and are checked again when the user says yes.
+//! anyone), `term_restart` stops a terminal and starts its program again in its folder, and `term_forget` (`/forget`,
+//! terminal-manager S8) drops an ended terminal from the host's list. All always ask, are audited like every terminal
+//! action and are checked again when the user says yes.
 use super::super::projects::{display_path, guarded, Access};
 use crate::aether::protocol::Call;
 use crate::aether::{Aether, AetherEvent, ToolOutcome};
-use crate::assistant::actions::{key_for, RawProposal, ACTION_KEY, ACTION_RESTART};
+use crate::assistant::actions::{key_for, RawProposal, ACTION_FORGET, ACTION_KEY, ACTION_RESTART};
 use crate::assistant::clean;
 use crate::terminal::protocol::LaunchOptions;
 use serde_json::{json, Value};
 
 pub(super) const KEY: &str = "agent_key";
 pub(super) const RESTART: &str = "restart_agent";
+pub(super) const FORGET: &str = "forget_terminal";
 pub(super) const ALERTS: &str = "work_alerts";
 pub(super) const WORKTREES: &str = "work_worktrees";
 pub(super) const MEMORY: &str = "work_memory";
@@ -63,6 +65,17 @@ impl Aether {
         let raw = RawProposal {
             title: "Reiniciar un agente".into(), target_session: target, action: ACTION_RESTART.into(), payload: program,
             explanation: EXPLANATION.into(), launch: LaunchOptions { profile, ..LaunchOptions::default() },
+        };
+        self.act_with(raw, None, vec![], true)
+    }
+
+    /// `/forget` (and `d` on the radar, terminal-manager S8): an ended terminal leaves the host's list, with the output it
+    /// kept, after the user's yes. Refused while it is alive (`actions::forget_alive`); the registry checks it again when
+    /// the user says yes, and offers the action only to a typed command.
+    pub(super) fn forget_terminal(&self, call: &Call) -> ToolOutcome {
+        let raw = RawProposal {
+            title: "Olvidar una terminal".into(), target_session: call.text("target"), action: ACTION_FORGET.into(), payload: String::new(),
+            explanation: EXPLANATION.into(), launch: LaunchOptions::default(),
         };
         self.act_with(raw, None, vec![], true)
     }

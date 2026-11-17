@@ -97,6 +97,9 @@ pub(crate) struct Attached {
     leaving: Vec<JoinHandle<()>>,
     /// The pane area of the last frame (tabs, panes, status bar): where the mouse finds the panes.
     area: Rect,
+    /// The names this computer gives the hosted terminals (`/alias`, terminal-manager S8), by host id: the loop sets them
+    /// before every frame; a named terminal wears its name on its tab and in the status bar.
+    pub(crate) aliases: std::collections::BTreeMap<String, String>,
 }
 
 /// What `Ctrl+B ?` shows in the status bar: every key the prefix takes.
@@ -192,7 +195,7 @@ impl Attached {
         let pane = attach(session, screen_at(area, 1, 0), config.clone());
         Self {
             panes: vec![pane], focused: 0, focus: Focus::Terminal, zoom: false, hint: None, prefix: false,
-            history_mode: false, search: None, query: None, config, leaving: Vec::new(), area,
+            history_mode: false, search: None, query: None, config, leaving: Vec::new(), area, aliases: Default::default(),
         }
     }
 
@@ -529,7 +532,8 @@ impl Attached {
         frame.render_widget(Paragraph::new(self.status()).style(Style::new().fg(theme::TEXT).bg(theme::SURFACE)), bar);
     }
 
-    /// The tab strip: every hosted terminal by its short name, the attached ones lit, the focused one brightest.
+    /// The tab strip: every hosted terminal by its short name (the name this computer gave it, else its program), the
+    /// attached ones lit, the focused one brightest.
     fn tabs(&self, hosted: &[SessionInfo]) -> Line<'static> {
         let mut spans = Vec::new();
         let mut names: Vec<(&str, &str)> = hosted.iter().map(|s| (s.id.as_str(), s.program.as_str())).collect();
@@ -545,20 +549,25 @@ impl Attached {
                 Some(_) => Style::new().fg(theme::LAVENDER).add_modifier(Modifier::BOLD),
                 None => Style::new().fg(theme::MUTED),
             };
-            spans.push(Span::styled(format!(" {}:{program} ", n + 1), style));
+            let name = self.aliases.get(*id).map_or(*program, String::as_str);
+            spans.push(Span::styled(format!(" {}:{name} ", n + 1), style));
             spans.push(Span::raw(" "));
         }
         Line::from(spans)
     }
 
-    /// The status bar of the focused pane: program and title, `t-<id>`, vivo or finalizado (código), the history it shows,
-    /// where the keys go, then the hint of the last key or the way out.
+    /// The status bar of the focused pane: the name this computer gave it (`/alias`), program and title, `t-<id>`, vivo
+    /// or finalizado (código), the history it shows, where the keys go, then the hint of the last key or the way out.
     pub(crate) fn status(&self) -> Line<'static> {
         let pane = self.current();
         let term = pane.term();
         let muted = Style::new().fg(theme::MUTED);
         let title = term.parser.callbacks().title.clone().unwrap_or_else(|| pane.title.clone());
         let name = if title.is_empty() || title == pane.program { pane.program.clone() } else { format!("{} · {title}", pane.program) };
+        let name = match self.aliases.get(&pane.id) {
+            Some(alias) => format!("{alias} · {name}"),
+            None => name,
+        };
         let (state, accent) = match (term.exit, &term.problem) {
             (Some(code), _) => (ended(code), theme::AMBER),
             (None, Some(_)) => ("desconectada".to_owned(), theme::RUBY),
