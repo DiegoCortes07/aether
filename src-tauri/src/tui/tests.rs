@@ -4959,3 +4959,23 @@ fn the_drawn_status_bar_names_the_chats_engine_and_counts_the_alive_hosted_agent
     assert!(hud.contains(&label) && hud.contains("2 agentes alojados"), "{hud:?}");
     assert!(!hud.contains("PLAN"), "plan mode is off");
 }
+
+/// terminal-manager S14: Shift+Tab in the input switches plan mode; the status bar says «PLAN» and the chat says so.
+#[test]
+fn shift_tab_in_the_input_switches_plan_mode_and_the_status_bar_says_plan() {
+    let run = |script: Vec<Option<Event>>| {
+        let (_events, rx) = std::sync::mpsc::channel();
+        let panel = Panel::new(std::sync::Arc::new(Quiet), rx);
+        let mut terminal = Terminal::new(TestBackend::new(140, 30)).unwrap();
+        run_loop_chat(&mut terminal, scripted([script, vec![None, Some(scripted_quit())]].concat()), || None, |_| None, Some(panel), || {}, || {}).unwrap();
+        screen(&terminal)
+    };
+    let back_tab = || Some(Event::Key(key(KeyCode::BackTab, KeyModifiers::SHIFT, KeyEventKind::Press)));
+    let on = run(vec![Some(press(KeyCode::Char('i'))), None, back_tab()]);
+    assert!(on.lines().next().unwrap().contains(" PLAN "), "{on}");
+    assert!(aether_note(&on).contains("Modo plan activado"), "{on}");
+    let off = run(vec![Some(press(KeyCode::Char('i'))), None, back_tab(), None, back_tab()]);
+    assert!(!off.lines().next().unwrap().contains("PLAN") && aether_note(&off).contains("Modo plan desactivado"), "{off}");
+    let navigation = run(vec![back_tab()]);
+    assert!(!navigation.lines().next().unwrap().contains("PLAN"), "{navigation}");
+}

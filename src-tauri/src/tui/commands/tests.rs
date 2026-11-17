@@ -18,7 +18,7 @@ fn the_table_is_well_formed() {
         [
             "provider", "key", "login", "model", "effort", "help", "status", "agents", "tail", "send", "stop", "new", "open", "mission", "missions", "diff", "merge", "discard", "recommend",
             "approve", "deny", "interrupt", "restart", "watch", "alerts", "worktrees", "project", "memory", "profile",
-            "reset", "resume", "rename", "undo", "compact", "export", "copy", "retry", "context", "cost", "usage", "theme", "keys", "clear",
+            "reset", "resume", "rename", "undo", "compact", "export", "copy", "retry", "context", "plan", "cost", "usage", "theme", "keys", "clear",
         ],
         "the commands that exist today, `clear` last"
     );
@@ -29,7 +29,7 @@ fn find_and_matching_ignore_case_and_match_by_prefix() {
     assert_eq!(find("PROVIDER").map(|c| c.name), Some("provider"));
     assert!(find("pro").is_none() && find("").is_none());
     assert_eq!(matching("").len(), COMMANDS.len());
-    assert_eq!(matching("P").iter().map(|c| c.name).collect::<Vec<_>>(), ["provider", "project", "profile"], "every match, in table order");
+    assert_eq!(matching("P").iter().map(|c| c.name).collect::<Vec<_>>(), ["provider", "project", "profile", "plan"], "every match, in table order");
     assert_eq!(matching("PROV").iter().map(|c| c.name).collect::<Vec<_>>(), ["provider"]);
     assert!(matching("zzz").is_empty());
 }

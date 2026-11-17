@@ -163,6 +163,7 @@ impl Panel {
             None => "Sesión seleccionada en el radar: ninguna".to_owned(),
         });
         lines.push(self.question_line());
+        lines.push(self.plan_line());
         self.note = None;
         self.print(("Contexto".to_owned(), lines.join("\n")));
     }

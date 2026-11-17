@@ -29,9 +29,14 @@ struct Fake {
     cancel_ends_turn: bool,
     /// When the question the engine holds expires (ms), as the test sets it; `None`: it holds none.
     question: Mutex<Option<u64>>,
+    /// Every plan mode the panel told it, in order.
+    plans: Mutex<Vec<bool>>,
 }
 
 impl Engine for Fake {
+    fn set_plan_mode(&self, on: bool) {
+        self.plans.lock().unwrap().push(on);
+    }
     fn say(&self, text: &str, session: Option<&str>) -> Result<(), String> {
         self.scopes.lock().unwrap().push(session.map(str::to_owned));
         self.said.lock().unwrap().push(text.to_owned());
@@ -56,7 +61,7 @@ fn turn(role: &str, text: &str) -> AetherTurn {
 
 fn fixture(history: Vec<AetherTurn>, cancel_ends_turn: bool) -> (Arc<Fake>, Sender<AetherEvent>, Panel) {
     let (release, gate) = channel();
-    let fake = Arc::new(Fake { said: Mutex::default(), scopes: Mutex::default(), cancels: AtomicUsize::new(0), gate: Mutex::new(gate), release, cancel_ends_turn, question: Mutex::default() });
+    let fake = Arc::new(Fake { said: Mutex::default(), scopes: Mutex::default(), cancels: AtomicUsize::new(0), gate: Mutex::new(gate), release, cancel_ends_turn, question: Mutex::default(), plans: Mutex::default() });
     let (tx, rx) = channel();
     // The chat opens empty; `history` is what a test wants on screen from the start.
     let panel = Panel::new(fake.clone(), rx).seeded(&history);
@@ -122,7 +127,7 @@ fn held_selection_keeps_bottom_view_still_when_a_message_arrives() {
 fn a_new_chat_is_empty_and_says_so_with_one_quiet_line() {
     // S27: «cada vez que abra la sesión de aether, el chat se encuentre vacio».
     let (release, gate) = channel();
-    let fake = Arc::new(Fake { said: Mutex::default(), scopes: Mutex::default(), cancels: AtomicUsize::new(0), gate: Mutex::new(gate), release, cancel_ends_turn: false, question: Mutex::default() });
+    let fake = Arc::new(Fake { said: Mutex::default(), scopes: Mutex::default(), cancels: AtomicUsize::new(0), gate: Mutex::new(gate), release, cancel_ends_turn: false, question: Mutex::default(), plans: Mutex::default() });
     let (_tx, rx) = channel();
     let panel = Panel::new(fake, rx);
     assert_eq!(panel.log().entries().count(), 0);
@@ -1915,4 +1920,41 @@ fn a_short_panel_keeps_the_live_row_before_the_tool_and_the_queue() {
     }
     assert!(full, "with room, all three are drawn");
     let _ = fake.release.send(Ok(()));
+}
+
+// ---------- terminal-manager S14: plan mode ----------
+
+#[test]
+fn plan_switches_with_the_command_or_shift_tab_tells_the_engine_and_says_so_in_status_and_context() {
+    let (fake, _, mut panel) = fixture(vec![], false);
+    assert!(!panel.plan_mode(), "off at start: nothing is saved");
+    panel.run_command("plan");
+    assert!(panel.plan_mode());
+    assert_eq!(panel.note(), Some(PLAN_ON));
+    panel.run_command("plan off");
+    assert_eq!((panel.plan_mode(), panel.note()), (false, Some(PLAN_OFF)));
+    panel.run_command("plan on");
+    assert!(panel.plan_mode());
+    panel.toggle_plan();
+    assert!(!panel.plan_mode(), "Shift+Tab is a bare /plan");
+    panel.run_command("plan quizá");
+    assert_eq!(panel.note(), Some(crate::tui::commands::direct::usage_note("plan").as_str()));
+    assert!(!panel.plan_mode(), "a word it does not know changes nothing");
+    assert_eq!(*fake.plans.lock().unwrap(), [true, false, true, false], "the engine is told every change, at once");
+    panel.run_command("plan on");
+    panel.run_command("status");
+    let Some(Entry::Output { body, .. }) = panel.log().entries().last() else { panic!("{:?}", texts(&panel)) };
+    assert!(body.lines().any(|l| l == PLAN_LINE_ON), "{body}");
+    panel.run_command("context");
+    let Some(Entry::Output { body, .. }) = panel.log().entries().last() else { panic!("{:?}", texts(&panel)) };
+    assert!(body.lines().any(|l| l == PLAN_LINE_ON), "{body}");
+    panel.run_command("plan off");
+    panel.run_command("status");
+    let Some(Entry::Output { body, .. }) = panel.log().entries().last() else { panic!() };
+    assert!(body.lines().any(|l| l == "Modo plan: desactivado"), "{body}");
+    assert!(said(&fake).is_empty(), "nothing reaches the model");
+    // Without a chat there is nothing to limit.
+    let mut bare = Panel::no_session();
+    bare.run_command("plan");
+    assert_eq!((bare.plan_mode(), bare.note()), (false, Some(NO_PLAN_CHAT)));
 }

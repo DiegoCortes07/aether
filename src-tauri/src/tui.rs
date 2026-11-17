@@ -1878,6 +1878,12 @@ where
                 panel.escape();
             }
         }
+        // Shift+Tab in the input switches plan mode, as a bare `/plan` (keys rule 20).
+        if action == Action::TogglePlan {
+            if let Some(panel) = panel.as_mut() {
+                panel.toggle_plan();
+            }
+        }
         // Up on an empty input takes the newest queued message back to be edited (keys rule 19).
         if action == Action::Unqueue {
             if let Some(text) = panel.as_mut().and_then(Panel::unqueue_last) {
@@ -2080,7 +2086,7 @@ fn render_board_chat(frame: &mut Frame, state: &State, hud: Option<&HudModel>, c
 /// the chat's cached reading: no chat, no chip. The chat's provider · model · effort (its cached label) and plan mode,
 /// and the hosted agents alive, make it the fixed status bar of terminal-manager S14.
 fn render_hud(frame: &mut Frame, hud: Option<&HudModel>, content: &Content, panel: Option<&Panel>, area: Rect) {
-    let chat = hud::Chat { engine: panel.and_then(Panel::engine_label), agents: content.agents, plan: false };
+    let chat = hud::Chat { engine: panel.and_then(Panel::engine_label), agents: content.agents, plan: panel.is_some_and(Panel::plan_mode) };
     let bar = hud::status_bar(hud, content.stats, panel.map(Panel::memory_state), &chat, usize::from(area.width));
     frame.render_widget(Paragraph::new(bar).style(Style::new().fg(theme::TEXT).bg(theme::SURFACE)), area);
 }

@@ -14,7 +14,7 @@ Tracker: `odd/tasks/aether-tui-terminal-manager.md` (S11, S12, S13). How the age
 | `/model <nombre>` | Saves the model of the active provider; bare, opens the picker | No |
 | `/effort <nivel>` | Saves the thinking effort of the active model; bare, opens the effort picker | No |
 | `/help` | Prints every command with what it does, and where the keyboard shortcuts are (`?` in the radar) | No |
-| `/status` | Prints provider, model and effort, the terminal host and its terminals (alive and ended), the missions of this session, whether a question is pending and whether a turn runs | No |
+| `/status` | Prints provider, model and effort, the terminal host and its terminals (alive and ended), the missions of this session, whether a question is pending, whether a turn runs, whether plan mode is on and, when there are any, how many messages wait in the queue | No |
 | `/agents` | Lists the agents of the terminal host: `t-` ref, program, title, state (alive, waiting for an answer, or ended with its exit code), folder, linked session and mission | No |
 | `/tail <agente> [n]` | The agent's row and the last `n` lines of its output (20 by default, at most 60), masked | No |
 | `/send <agente> <texto>` | Types the text into the agent's terminal and presses Enter | Yes, always |
@@ -45,7 +45,8 @@ Tracker: `odd/tasks/aether-tui-terminal-manager.md` (S11, S12, S13). How the age
 | `/export [archivo]` | Writes the current conversation (every stored turn, with a header: title, id, date, provider and model, turns) as Markdown to a new file and says its absolute path. Default: `aether-<título-o-id>-<fecha>.md` in the `exports` folder of Aether's data folder | No |
 | `/copy [n\|código]` | Copies AETHER's last answer on screen, the `n`-th counting from the last, or (`código`) the last code block of the last answer | No |
 | `/retry` | Sends your last message of this conversation again, as a new turn; never an answer you gave to a question («sí», «no», the dangerous-action phrase) | No |
-| `/context` | What the model sees now: provider, model and effort, the conversation and how many of its turns a prompt carries, the radar's selected session and a waiting question | No |
+| `/context` | What the model sees now: provider, model and effort, the conversation and how many of its turns a prompt carries, the radar's selected session, a waiting question and whether plan mode is on | No |
+| `/plan [on\|off]` | Plan mode (S14): while on, AETHER's model may only use its read-only tools and is told to answer with a plan; any write, launch, message, stop, hide, delete, save or mission call of the model is refused before any question or audit row. Your own typed commands (`/send`, `/new`, `/stop`, `/mission`…) are not limited and still ask for your «sí». Bare, it switches (also Shift+Tab in the input); for this run only, never saved. `/status`, `/context` and the status bar («PLAN») say whether it is on | No |
 | `/cost`, `/usage` | One command, two names: what this TUI process spent per provider (DeepSeek's tokens and estimated money; the others report none) and the quota the providers report, as AETHER's world reads it | No |
 | `/theme [nombre]` | Bare, lists the themes («constelación», «alto-contraste», «claro») with the one in use marked; with a name (case, accents and blanks do not matter), draws the screen in that theme from the next frame and saves it for the next start (`tui-settings.json`). An unknown name changes nothing and lists the valid ones | No |
 | `/keys` | Opens the help window with the legend of the sky and every keyboard shortcut, the same as `?` in the radar or F1 anywhere | No |

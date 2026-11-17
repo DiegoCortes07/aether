@@ -122,6 +122,13 @@ const NO_DIRECT: &str = "este chat no puede ejecutar comandos de agentes";
 const QUESTION_FIRST: &str = "Hay una pregunta pendiente: responde sí o no primero.";
 /// The state a command's job starts in, before the tool reports one.
 const STATE_COMMAND: &str = "actuando";
+/// What `/plan` and Shift+Tab say (S14).
+const PLAN_ON: &str = "Modo plan activado: AETHER solo lee e investiga; cualquier herramienta que escriba, lance, envíe o detenga se rechaza antes de preguntarte. Tus comandos (/send, /new…) siguen funcionando y piden tu «sí». Shift+Tab o /plan lo desactiva.";
+const PLAN_OFF: &str = "Modo plan desactivado: AETHER vuelve a poder actuar, con tu confirmación donde hace falta.";
+const NO_PLAN_CHAT: &str = "Sin chat no hay modo plan: no hay AETHER que limitar.";
+/// The plan-mode line of `/status` and `/context`.
+const PLAN_LINE_ON: &str = "Modo plan: activado (AETHER solo puede leer; tus comandos siguen funcionando)";
+const PLAN_LINE_OFF: &str = "Modo plan: desactivado";
 const KEY_ACTION: &str = "deepseek_key";
 const NO_SESSION: &str = "Chat no disponible: esta sesión no tiene datos de Radar con los que armarlo.";
 const DIED: &str = "AETHER se detuvo de forma inesperada";
@@ -148,6 +155,9 @@ pub(in crate::tui) trait Engine: Send + Sync + 'static {
     fn session_folder(&self, _row: &str) -> Option<String> { None }
     /// When the open question expires (ms), if one is open (`/status`). Reads one slot.
     fn question_expires(&self) -> Option<u64> { None }
+    /// Plan mode on or off (S14): while on, the model may only use AETHER's read-only tools (`Aether::set_plan_mode`).
+    /// The default engine has no tools to limit.
+    fn set_plan_mode(&self, _on: bool) {}
     /// The state each session's events last showed (`/watch`), in order; `None` when unknown. Reads memory only: called
     /// on the UI thread. The default engine knows none.
     fn session_states(&self, _sessions: &[String]) -> Vec<Option<&'static str>> { Vec::new() }
@@ -192,6 +202,9 @@ impl Engine for aether::Aether {
     }
     fn question_expires(&self) -> Option<u64> {
         aether::Aether::question_expires(self)
+    }
+    fn set_plan_mode(&self, on: bool) {
+        aether::Aether::set_plan_mode(self, on)
     }
     fn session_states(&self, sessions: &[String]) -> Vec<Option<&'static str>> {
         aether::Aether::session_states(self, sessions)
@@ -361,6 +374,8 @@ pub(in crate::tui) struct Panel {
     question: Option<Asked>,
     /// The tool the running turn uses now and what it acts on (`AetherEvent::ToolStart`, S14), until its `Tool` arrives.
     using: Option<(String, String)>,
+    /// Plan mode (S14), as this panel told the engine: for this run only, never saved.
+    plan: bool,
 }
 
 impl EngineView {
@@ -391,7 +406,7 @@ impl Panel {
     /// them to the model as context, but they are not drawn again; only what is said from now on is.
     pub(in crate::tui) fn new(engine: Arc<dyn Engine>, events: Receiver<AetherEvent>) -> Self {
         let log = Log::default();
-        Self { log, rendered: RefCell::new(None), selection_held: Cell::new(false), host: None, engine: Some(engine), events: Some(events), turn: None, state: STATE_IDLE, memory_state: "unavailable", note: None, frame: 0, cancelling: false, asking: false, scroll: Cell::new(0), view: Cell::new(DEFAULT_VIEW), mark: 0, keys: None, _backend: None, view_cache: EngineView::empty(), requests: Vec::new(), watch: watch::Watch::default(), profile: None, last_submitted: None, exports: None, spend: None, quota: None, queue: VecDeque::new(), question: None, using: None }
+        Self { log, rendered: RefCell::new(None), selection_held: Cell::new(false), host: None, engine: Some(engine), events: Some(events), turn: None, state: STATE_IDLE, memory_state: "unavailable", note: None, frame: 0, cancelling: false, asking: false, scroll: Cell::new(0), view: Cell::new(DEFAULT_VIEW), mark: 0, keys: None, _backend: None, view_cache: EngineView::empty(), requests: Vec::new(), watch: watch::Watch::default(), profile: None, last_submitted: None, exports: None, spend: None, quota: None, queue: VecDeque::new(), question: None, using: None, plan: false }
     }
 
     /// `/provider <name>` (T10, S10, S11): saves the choice through the assistant (one audited, atomic write), reads it back, and
@@ -465,6 +480,7 @@ impl Panel {
             "help" => self.help_command(arg),
             "status" => self.status_command(arg),
             "theme" => self.note = Some(theme_note(arg)),
+            "plan" => self.plan_command(arg),
             // `/keys` alone is the help window, which the key machine opens (`keys::State::command`); what reaches the
             // chat had something after the word.
             "keys" => self.note = Some(commands::direct::usage_note(commands::KEYS)),
@@ -479,6 +495,47 @@ impl Panel {
             },
         }
         self.refresh_engine_view();
+    }
+
+    /// `/plan [on|off]` (S14): alone it switches plan mode, with `on` or `off` it sets it; anything else is its usage.
+    fn plan_command(&mut self, arg: &str) {
+        let on = match arg.trim().to_lowercase().as_str() {
+            "" => !self.plan,
+            "on" | "sí" | "si" | "activar" => true,
+            "off" | "no" | "desactivar" => false,
+            _ => {
+                self.note = Some(commands::direct::usage_note("plan"));
+                return;
+            }
+        };
+        self.set_plan(on);
+    }
+
+    /// Shift+Tab in the input (S14, `keys` rule 20): plan mode switches, exactly as a bare `/plan`.
+    pub(in crate::tui) fn toggle_plan(&mut self) {
+        self.set_plan(!self.plan);
+    }
+
+    /// Plan mode on or off, told to the engine at once (its next tool call already follows it), said in the note.
+    /// Without a chat there is no AETHER to limit and nothing changes.
+    fn set_plan(&mut self, on: bool) {
+        let Some(engine) = self.engine.as_ref() else {
+            self.note = Some(NO_PLAN_CHAT.to_owned());
+            return;
+        };
+        engine.set_plan_mode(on);
+        self.plan = on;
+        self.note = Some(if on { PLAN_ON } else { PLAN_OFF }.to_owned());
+    }
+
+    /// Plan mode is on (S14): AETHER's model may only read.
+    pub(in crate::tui) fn plan_mode(&self) -> bool {
+        self.plan
+    }
+
+    /// `Modo plan: …` of `/status` and `/context`.
+    fn plan_line(&self) -> String {
+        if self.plan { PLAN_LINE_ON.to_owned() } else { PLAN_LINE_OFF.to_owned() }
     }
 
     /// What commands asked of the loop since the last call (S11 `/open`, S13 `/watch`, S12 `/copy`), oldest first. The
@@ -541,6 +598,7 @@ impl Panel {
         lines.push(format!("Misiones de esta sesión: {}", self.mission_project_groups().len()));
         lines.push(self.question_line());
         lines.push(if self.busy() { format!("Turno: en curso ({})", self.state) } else { "Turno: ninguno".to_owned() });
+        lines.push(self.plan_line());
         if !self.queue.is_empty() {
             lines.push(format!("Mensajes en cola: {}", self.queue.len()));
         }
@@ -967,7 +1025,7 @@ impl Panel {
     pub(in crate::tui) fn unavailable(reason: &str) -> Self {
         let mut log = Log::default();
         log.push(Entry::Notice(reason.to_owned()));
-        Self { log, rendered: RefCell::new(None), selection_held: Cell::new(false), host: None, engine: None, events: None, turn: None, state: STATE_IDLE, memory_state: "unavailable", note: None, frame: 0, cancelling: false, asking: false, scroll: Cell::new(0), view: Cell::new(DEFAULT_VIEW), mark: 0, keys: None, _backend: None, view_cache: EngineView::empty(), requests: Vec::new(), watch: watch::Watch::default(), profile: None, last_submitted: None, exports: None, spend: None, quota: None, queue: VecDeque::new(), question: None, using: None }
+        Self { log, rendered: RefCell::new(None), selection_held: Cell::new(false), host: None, engine: None, events: None, turn: None, state: STATE_IDLE, memory_state: "unavailable", note: None, frame: 0, cancelling: false, asking: false, scroll: Cell::new(0), view: Cell::new(DEFAULT_VIEW), mark: 0, keys: None, _backend: None, view_cache: EngineView::empty(), requests: Vec::new(), watch: watch::Watch::default(), profile: None, last_submitted: None, exports: None, spend: None, quota: None, queue: VecDeque::new(), question: None, using: None, plan: false }
     }
 
     /// For a session that has nothing to build the chat from.

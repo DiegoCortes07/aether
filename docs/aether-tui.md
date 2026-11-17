@@ -2869,7 +2869,7 @@ is running (`State::busy`) before every key. Tests that script the loop through 
 which that test source turns into a confirmed quit (`scripted_quit`, tests only); the tests of the keys themselves hand
 the real key over.
 
-## Chat behaviour (terminal-manager T5a; S14)
+## Chat behaviour: queue, cards, tool in use, status bar, plan mode (terminal-manager T5a; S14)
 
 **Message queue.** Enter while AETHER runs a turn no longer refuses the line: the message waits in the chat panel's
 queue (`Panel::submit_scoped` answers `Submit::Queued`; the input clears and the line goes to the input's history like
@@ -2925,6 +2925,17 @@ lowest share left of each provider's windows as the quota panel reads it («Clau
 ruby under 10 %; a provider without a reading is absent, never 0 %) and DeepSeek's balance. What does not fit gives way
 in this order: the version, Engram's address, the quotas, the sentence, the provider · model · effort, «en línea»; PLAN,
 a named service and the pills always stay. Without a chat and without a quota reading the row is the one it was.
+
+**Plan mode.** `/plan` switches it (`/plan on`, `/plan off` set it), and so does Shift+Tab in input focus (reported as
+BackTab, or Tab with Shift; keys rule 20, taken before the command preview could read it as Tab; in navigation it does
+nothing), as in Claude Code. The panel tells the engine at once (`Engine::set_plan_mode` → `Aether::set_plan_mode`) and
+says «Modo plan activado: AETHER solo lee e investiga; …» or «Modo plan desactivado: …» in its note; without a chat it
+says there is no AETHER to limit. While it is on, AETHER's model may only call its read-only tools, and every other call
+is refused in `Aether::think` before any confirmation, question or audit row (see `docs/aether-dispatch.md`, «Plan
+mode»); the prompt tells the model so, so it answers with a plan. The user's typed commands (`/send`, `/new`, `/stop`,
+`/mission`, …) are not limited and still ask for «sí». It is session-only state, never saved: the HUD shows «PLAN»,
+`/status` and `/context` read «Modo plan: activado (AETHER solo puede leer; tus comandos siguen funcionando)» or «Modo
+plan: desactivado».
 
 ## Help window and key bar (terminal-manager T6a; S10)
 

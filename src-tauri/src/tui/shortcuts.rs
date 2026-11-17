@@ -105,6 +105,7 @@ pub(crate) const SHORTCUTS: &[Shortcut] = &[
     row("↑", ENTRADA, "con la entrada vacía y mensajes en cola: sacar el último de la cola para editarlo"),
     row("y / s", ENTRADA, "con la entrada vacía y una pregunta de AETHER abierta: responder «sí» (en una peligrosa se escribe la frase)"),
     row("n", ENTRADA, "con la entrada vacía y una pregunta de AETHER abierta: responder «no»"),
+    row("Shift+Tab", ENTRADA, "activar o desactivar el modo plan: AETHER solo lee y propone (como /plan)"),
     row("↑ / ↓", COMANDO, "elegir la sugerencia"),
     row("Tab", COMANDO, "completar la sugerencia elegida"),
     row("Enter", COMANDO, "completar una palabra a medias; con el comando completo, ejecutarlo"),

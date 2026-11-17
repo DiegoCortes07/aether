@@ -407,9 +407,15 @@ fn context_says_what_the_model_sees_now() {
         "Al modelo van, en cada paso de un turno: los últimos 2 de esos turnos (como máximo 12, cada uno recortado a 800 caracteres), tu mensaje (hasta 2000 caracteres) y lo que Radar observa en ese momento (agentes, alertas, proyectos y cuota)",
         "Sesión seleccionada en el radar: sess-1 (va como contexto, nunca como orden)",
         "Pregunta pendiente: no",
+        "Modo plan: desactivado",
     ]);
     r.run("context");
     assert!(r.last_output().1.contains("Sesión seleccionada en el radar: ninguna"));
+    // terminal-manager S14: what the model may do this turn, with the real engine told too.
+    r.run("plan on");
+    assert!(r.panel.plan_mode());
+    r.run("context");
+    assert!(r.last_output().1.lines().any(|l| l == "Modo plan: activado (AETHER solo puede leer; tus comandos siguen funcionando)"), "{}", r.last_output().1);
 }
 
 #[test]

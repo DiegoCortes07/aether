@@ -113,6 +113,10 @@
 //!    the loop), Up is `Unqueue`: the loop takes the newest queued message back into the input (`State::take_back`),
 //!    where it is edited and sent again. With text in the input, or nothing queued, Up keeps rule 12.
 //!
+//! 20. Plan mode (S14): Shift+Tab in input focus (reported as BackTab, or as Tab with Shift) is `TogglePlan`, before the
+//!    command preview could take it as Tab; the loop switches the chat's plan mode, exactly as a bare `/plan`. In
+//!    navigation it does nothing, as before.
+//!
 //! Alt/Ctrl combinations other than the actions above do nothing and never insert text. One exception is
 //! Ctrl+Alt on a character: Windows reports AltGr (needed for `@` on Spanish layouts) that way, so
 //! in input focus it types the character. Ctrl+V in the input or the secret entry is `PasteClipboard`
@@ -288,6 +292,8 @@ pub(crate) enum Action {
     CopyCode,
     /// Up on an empty input with messages in the chat's queue (rule 19): the loop takes the newest back into the input.
     Unqueue,
+    /// Shift+Tab in the input (rule 20): the loop switches the chat's plan mode.
+    TogglePlan,
     /// State changed in a way that only needs a redraw (typing, cursor, resize).
     Redraw,
     None,
@@ -1155,6 +1161,10 @@ impl State {
         }
         if !plain(key.modifiers) {
             return Action::None;
+        }
+        // Shift+Tab switches plan mode (rule 20), before the command preview could take it as a Tab.
+        if key.code == KeyCode::BackTab || (key.code == KeyCode::Tab && key.modifiers.contains(KeyModifiers::SHIFT)) {
+            return Action::TogglePlan;
         }
         // The command preview (T21b) takes Up/Down/Tab/Esc while it is shown; every other key keeps its meaning.
         if let Some(preview) = self.preview() {

@@ -4358,3 +4358,88 @@ fn the_tool_start_is_an_additive_event_the_desktop_reads_as_one_more_type() {
     let done = AetherEvent::Tool { tool: "read_file".into(), ok: true, summary: "leído".into() };
     assert_eq!(serde_json::to_value(&done).unwrap(), serde_json::json!({"type": "tool", "tool": "read_file", "ok": true, "summary": "leído"}));
 }
+
+// ---------- aether-tui-terminal-manager S14: plan mode ----------
+
+/// Every autonomy switch on: without plan mode these writes would run with no question at all.
+fn every_switch() -> AutonomySettings {
+    AutonomySettings { enabled: true, auto_message: true, auto_kill: true, auto_spawn: true, ..AutonomySettings::default() }
+}
+
+fn one_call(tool: &str, args: serde_json::Value) -> String {
+    serde_json::json!({"say": "", "calls": [{"tool": tool, "args": args}]}).to_string()
+}
+
+#[test]
+fn in_plan_mode_every_write_tool_of_the_model_is_refused_before_any_question_or_audit_row_even_with_every_switch_on() {
+    let writes = [
+        ("message_agent", serde_json::json!({"target": "t-gs1", "text": "corre los tests"})),
+        ("stop_agent", serde_json::json!({"target": "t-gs1"})),
+        ("start_agent", serde_json::json!({"program": "claude", "folder": "C:/x", "task": "revisa el README"})),
+        ("dispatch_mission", serde_json::json!({"repo": "C:/x", "task": "agrega un test"})),
+        ("hide_agent", serde_json::json!({"session": "radar-1"})),
+        ("unhide_agent", serde_json::json!({"session": "radar-1"})),
+        ("delete_agent", serde_json::json!({"session": "radar-1"})),
+        ("create_project", serde_json::json!({"name": "demo"})),
+        ("create_github_repo", serde_json::json!({"folder": "C:/x", "visibility": "private"})),
+        ("push_initial", serde_json::json!({"folder": "C:/x"})),
+        ("add_root", serde_json::json!({"path": "C:/x"})),
+        ("memory_save", serde_json::json!({"project": "p", "type": "decision", "title": "t", "content": "c"})),
+        ("a_tool_added_later", serde_json::json!({})),
+    ];
+    for (tool, args) in writes {
+        let call = one_call(tool, args);
+        let r = rig(&[call.as_str(), r#"{"say":"Este es el plan."}"#], every_switch());
+        r.aether.set_plan_mode(true);
+        assert!(r.aether.plan_mode());
+        let audit = r.memory.audit_list(100);
+        let roots = r.aether.roots();
+        let reply = r.aether.say("hazlo").unwrap().reply;
+        assert!(reply.starts_with("Este es el plan."), "{tool}: {reply}");
+        assert!(r.host.log.lock().unwrap().is_empty(), "{tool}: nothing typed, stopped or started");
+        assert!(!r.events.lock().unwrap().iter().any(|e| matches!(e, AetherEvent::Confirm { .. } | AetherEvent::ToolStart { .. })), "{tool}: no question, and it never started");
+        assert!(r.aether.question_expires().is_none(), "{tool}: nothing waits for a yes");
+        assert_eq!(r.memory.audit_list(100), audit, "{tool}: no audit row");
+        assert!(r.memory.hidden_agents().is_empty() && r.aether.roots() == roots, "{tool}: nothing hidden, no root added");
+        assert!(r.events.lock().unwrap().iter().any(|e| matches!(e, AetherEvent::Tool { ok: false, summary, .. } if summary.starts_with("modo plan activo"))), "{tool}: the screen is told why");
+        // The model reads why, and every prompt of the turn says plan mode is on.
+        let prompts = r.prompts();
+        assert!(prompts[1].contains(&format!("refused: {PLAN_REFUSAL}")), "{tool}: {}", prompts[1]);
+        assert!(prompts.iter().all(|p| p.contains("PLAN MODE IS ON") && p.contains("Call only these read-only tools: session_list")), "{tool}");
+    }
+}
+
+#[test]
+fn in_plan_mode_the_read_tools_still_run_and_switched_off_the_model_acts_as_before() {
+    let read = one_call("terminal_agents", serde_json::json!({"target": "t-gs1", "lines": 5}));
+    let r = rig(&[read.as_str(), r#"{"say":"Plan: primero lo reviso."}"#], every_switch());
+    r.aether.set_plan_mode(true);
+    r.aether.say("¿cómo va?").unwrap();
+    assert_eq!(r.host.tail_calls(), ["gs1"], "the read tool ran");
+    assert!(event_at(&r, |e| matches!(e, AetherEvent::Tool { tool, ok: true, .. } if tool == "terminal_agents")).is_some());
+    assert!(!r.prompts()[1].contains(PLAN_REFUSAL), "nothing was refused");
+    // Off again: the very write it refused runs as the switches say, and the prompt no longer mentions plan mode.
+    let r = rig(&[msg_call("continúa").as_str(), r#"{"say":"Listo."}"#], every_switch());
+    r.aether.set_plan_mode(true);
+    r.aether.set_plan_mode(false);
+    assert!(!r.aether.plan_mode());
+    r.aether.say("envía el mensaje").unwrap();
+    assert_eq!(*r.host.log.lock().unwrap(), ["gs1:continúa", "gs1:\r"]);
+    assert!(r.prompts().iter().all(|p| !p.contains("PLAN MODE IS ON")));
+}
+
+#[test]
+fn in_plan_mode_the_users_typed_commands_still_ask_and_run_after_the_yes_without_the_model() {
+    let r = rig(&[r#"{"say":"respuesta del modelo"}"#], none());
+    r.aether.set_plan_mode(true);
+    let asked = r.aether.run_direct(&Call { tool: "message_agent".into(), args: serde_json::json!({"target": "t-gs1", "text": "corre los tests"}) }).unwrap();
+    assert!(matches!(&asked, direct::Direct::Asked(q) if q.contains("corre los tests")), "{asked:?}");
+    assert!(r.aether.question_expires().is_some(), "the typed write waits for the user's yes, as always");
+    let reply = r.aether.say("sí").unwrap().reply;
+    assert!(reply.starts_with("Hecho."), "{reply}");
+    assert_eq!(*r.host.log.lock().unwrap(), ["gs1:corre los tests", "gs1:\r"]);
+    // A typed mission goes through the same tool table as the model's calls; plan mode does not refuse it there.
+    let mission = r.aether.run_direct(&Call { tool: "dispatch_mission".into(), args: serde_json::json!({"repo": r.folder.to_string_lossy(), "task": "agrega un test"}) }).unwrap();
+    assert!(!format!("{mission:?}").contains("modo plan"), "{mission:?}");
+    assert!(r.prompts().is_empty(), "neither the commands nor the yes reached the model");
+}

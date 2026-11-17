@@ -130,3 +130,9 @@ fn the_queue_and_question_keys_are_in_the_table_under_entrada() {
     assert!(about("Ctrl+X", RADAR_Y_ENTRADA).contains("en cola"), "{}", about("Ctrl+X", RADAR_Y_ENTRADA));
     assert!(about("y / s", ENTRADA).contains("peligrosa"));
 }
+
+#[test]
+fn shift_tab_and_plan_mode_are_in_the_table() {
+    // terminal-manager S14: «Shift+Tab toggles plan mode, as in Claude Code».
+    assert!(listed("Shift+Tab", ENTRADA));
+}

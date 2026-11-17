@@ -2360,3 +2360,20 @@ fn up_on_an_empty_input_takes_the_newest_queued_message_back_and_otherwise_keeps
     assert_eq!(s.handle(key(K::Up)), Action::Redraw);
     assert_eq!(s.input, "anterior");
 }
+
+#[test]
+fn shift_tab_in_the_input_switches_plan_mode_even_over_the_command_preview_and_does_nothing_in_navigation() {
+    // terminal-manager S14: «Shift+Tab toggles plan mode, as in Claude Code» (rule 20).
+    let mut s = typing();
+    assert_eq!(s.handle(ev(K::BackTab, M::SHIFT, Kind::Press)), Action::TogglePlan);
+    assert_eq!(s.handle(ev(K::BackTab, M::NONE, Kind::Press)), Action::TogglePlan);
+    assert_eq!(s.handle(ev(K::Tab, M::SHIFT, Kind::Press)), Action::TogglePlan);
+    type_str(&mut s, "/pl");
+    assert!(s.preview().is_some());
+    assert_eq!(s.handle(ev(K::BackTab, M::SHIFT, Kind::Press)), Action::TogglePlan);
+    assert_eq!(s.input, "/pl", "nothing was completed");
+    assert_eq!(s.handle(key(K::Tab)), Action::Redraw, "plain Tab still completes");
+    assert_eq!(s.input, "/plan ");
+    assert_eq!(State::default().handle(ev(K::BackTab, M::SHIFT, Kind::Press)), Action::None, "navigation: nothing, as before");
+    assert_eq!(State::default().handle(key(K::Tab)), Action::ToggleGroup, "and Tab still folds a group there");
+}

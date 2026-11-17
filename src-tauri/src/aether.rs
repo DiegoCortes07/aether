@@ -180,6 +180,9 @@ pub struct Aether {
     /// How long to wait for a new agent to be ready for its first instruction.
     task_wait: Duration,
     stop: Arc<AtomicBool>,
+    /// Plan mode (aether-tui-terminal-manager S14): while set, the model's calls may only be `READ_ONLY_TOOLS`; read
+    /// at every call, set by the user's client for this run only (never saved).
+    plan: AtomicBool,
     /// Bumped by "parar todo": anything still waiting to be delivered when it changes is dropped.
     epoch: Arc<AtomicU64>,
     /// When projects were created alone, newest last (they are rationed like the other automatic actions).
@@ -290,6 +293,28 @@ Tools:
 {\"tool\":\"memory\",\"args\":{\"folder\":\"...\"}}
 {\"tool\":\"audit\",\"args\":{}}
 ";
+
+/// The tools the model may call in plan mode (aether-tui-terminal-manager S14): the ones that only read. Every other
+/// name, a tool added later included, is refused while plan mode is on.
+const READ_ONLY_TOOLS: [&str; 26] = [
+    "session_list", "session_read", "source_coverage", "list_dir", "read_file", "search", "terminal_tail", "memory", "audit",
+    "project_card", "list_projects", "scan_projects", "agent_status", "last_failure", "agent_tree", "verification_status",
+    "memory_status", "memory_projects", "memory_search", "memory_context", "memory_observation", "terminal_agents",
+    "recommend_agent", "mission_status", "hidden_agents", "list_workspaces",
+];
+
+/// What a call that is not read-only gets in plan mode, before any gate, question or audit row: the result the model
+/// reads and the summary of its `Tool` event.
+pub(crate) const PLAN_REFUSAL: &str = "modo plan activo: AETHER solo puede leer, así que esta herramienta no se ejecutó (el usuario lo desactiva con Shift+Tab o /plan)";
+
+/// What the prompt adds while plan mode is on, so the model plans instead of trying (S14). Fixed text: no data of the
+/// world or the user's files.
+fn plan_rules() -> String {
+    format!(
+        "\nPLAN MODE IS ON (the user's choice for this session): you may only read. Call only these read-only tools: {}. Never call a tool that writes, starts, messages, stops, hides, deletes, saves or dispatches: Radar refuses it before the user is asked. Investigate what you need, then answer with a concrete plan: the steps you would take, with which tool and arguments, and what the user would have to confirm. The user leaves plan mode with Shift+Tab or /plan.\n",
+        READ_ONLY_TOOLS.join(", "),
+    )
+}
 
 /// A last line of defence in the instructions' own words, appended when the model tried a native tool anyway.
 const NO_NATIVE_TOOLS: &str = "
@@ -428,7 +453,7 @@ impl Aether {
         let roots = Arc::new(Mutex::new(None));
         let snapshot = snapshot::Snapshot::new(assistant.clone(), roots.clone());
         let project_state = project_state::ProjectState::new(assistant.clone(), runner.clone());
-        Arc::new(Self { snapshot, project_state, projects: Arc::new(projects::State::default()), feed_coverage: Mutex::new(None), assistant, monitor, sink, runner, task_wait, stop: Arc::new(AtomicBool::new(false)), epoch: Arc::new(AtomicU64::new(0)), creates: Mutex::new(vec![]), turn: Mutex::new(()), pending: Mutex::new(None), last_engine: Mutex::new(None), quota: Mutex::new(None), conversation: Mutex::new(None), memory_client: Mutex::new(None), memory_status: Mutex::new(Arc::new(Mutex::new(memory::status::Status::default()))), missions: Arc::new(Mutex::new(Vec::new())), profile_source: Mutex::new(Arc::new(dispatch::control::system_profiles)), mission_epoch: Arc::new(AtomicU64::new(0)), settle: Mutex::new(dispatch::watch::Settle::default()), #[cfg(test)] transcript_roots: roots, #[cfg(test)] retained_get: Mutex::new(None) })
+        Arc::new(Self { snapshot, project_state, projects: Arc::new(projects::State::default()), feed_coverage: Mutex::new(None), assistant, monitor, sink, runner, task_wait, stop: Arc::new(AtomicBool::new(false)), plan: AtomicBool::new(false), epoch: Arc::new(AtomicU64::new(0)), creates: Mutex::new(vec![]), turn: Mutex::new(()), pending: Mutex::new(None), last_engine: Mutex::new(None), quota: Mutex::new(None), conversation: Mutex::new(None), memory_client: Mutex::new(None), memory_status: Mutex::new(Arc::new(Mutex::new(memory::status::Status::default()))), missions: Arc::new(Mutex::new(Vec::new())), profile_source: Mutex::new(Arc::new(dispatch::control::system_profiles)), mission_epoch: Arc::new(AtomicU64::new(0)), settle: Mutex::new(dispatch::watch::Settle::default()), #[cfg(test)] transcript_roots: roots, #[cfg(test)] retained_get: Mutex::new(None) })
     }
 
     /// Wait only while arranging fixtures; production construction and provider turns never call this.
@@ -488,6 +513,18 @@ impl Aether {
         self.drop_pending();
         if let Some(m) = self.assistant.memory() { let _ = clear_turns(&m, self.conversation_key().as_ref()); }
         self.emit(AetherEvent::Cleared);
+    }
+
+    /// Plan mode on or off (aether-tui-terminal-manager S14): while on, the model may only use `READ_ONLY_TOOLS` and its
+    /// prompt says so; every other call is refused before any confirmation (`think`). The user's own typed commands
+    /// (`run_direct`) and answers are not limited by it. For this run only: nothing is saved.
+    pub fn set_plan_mode(&self, on: bool) {
+        self.plan.store(on, Ordering::SeqCst);
+    }
+
+    /// Whether plan mode is on.
+    pub fn plan_mode(&self) -> bool {
+        self.plan.load(Ordering::SeqCst)
     }
 
     /// Cuts what AETHER is doing and switches its autonomy off (audited). The user turns it back on.
@@ -679,14 +716,16 @@ impl Aether {
             let last = step == MAX_STEPS;
             let limit = engine.input_limit(sticky);
             let notice = "[tool results omitted due to context limit]\n";
+            // Plan mode (S14), read at every step: the model is told it may only read, so it plans instead of trying.
+            let plan = if self.plan.load(Ordering::SeqCst) { plan_rules() } else { String::new() };
             let prompt = loop {
                 let text = format!("{}{}", if omitted { notice } else { "" }, results.concat());
-                let prompt = build_prompt(&world, history, user, &text, last);
+                let prompt = format!("{}{plan}", build_prompt(&world, history, user, &text, last));
                 if prompt.len() <= limit || results.is_empty() { break prompt; }
                 results.remove(0);
                 omitted = true;
             };
-            let base = build_prompt(&world, history, user, notice, true).len();
+            let base = build_prompt(&world, history, user, notice, true).len() + plan.len();
             let per_result = limit.saturating_sub(base).saturating_sub(256) / MAX_CALLS_PER_STEP;
             let per_result = per_result.min(12_000);
             let mut extractor = protocol::SayStreamExtractor::new();
@@ -726,8 +765,16 @@ impl Aether {
             if !reply.say.trim().is_empty() { last_say = reply.say.clone(); self.speak(&reply.say, false); }
             for (i, call) in reply.calls.iter().take(MAX_CALLS_PER_STEP).enumerate() {
                 if self.stop.load(Ordering::SeqCst) { return Ok(self.finish("Me detuve.")); }
-                self.emit(AetherEvent::ToolStart { tool: clean(&call.tool, 40), summary: call_hint(call) });
-                match self.run_tool_recorded(call, per_result.saturating_sub(128), Some(&mut sources)) {
+                // Plan mode (S14): a call that is not read-only is refused here, before any of its gates, its question
+                // or its audit row. The model's calls reach the tools only through this loop, so this cannot be bypassed;
+                // the user's typed commands (`run_direct`) do not come here.
+                let outcome = if self.plan.load(Ordering::SeqCst) && !READ_ONLY_TOOLS.contains(&call.tool.as_str()) {
+                    self.refuse(&clean(&call.tool, 40), PLAN_REFUSAL)
+                } else {
+                    self.emit(AetherEvent::ToolStart { tool: clean(&call.tool, 40), summary: call_hint(call) });
+                    self.run_tool_recorded(call, per_result.saturating_sub(128), Some(&mut sources))
+                };
+                match outcome {
                     ToolOutcome::Result(text) => {
                         let envelope = format!("[{step}.{}] {} -> {}\n", i + 1, clean(&call.tool, 30), text);
                         results.push(envelope);
