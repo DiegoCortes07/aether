@@ -81,20 +81,26 @@ impl Conv {
 }
 
 /// `/cost`: what this process spent, per provider, and the quota the providers report. `deepseek` is the spend log's
-/// total since this TUI started (`None`: no log, no chat); `engine` the line of the provider that answers now; `quota`
-/// the brief AETHER's world reads (its first line is the model's header and is not shown). Nothing is invented: a
-/// provider that reports nothing is said to, and DeepSeek without calls says it has none.
-pub(crate) fn cost_text(deepseek: &crate::assistant_deepseek::AetherSpend, engine: &str, quota: Option<&str>) -> (String, String) {
-    let mut lines = vec!["Desde que abriste esta TUI (no se guarda: cada inicio empieza de cero).".to_owned()];
-    lines.push(if deepseek.calls == 0 {
-        "DeepSeek: ninguna llamada en este proceso todavía.".to_owned()
-    } else {
-        let calls = if deepseek.calls == 1 { "1 llamada".to_owned() } else { format!("{} llamadas", deepseek.calls) };
-        format!(
-            "DeepSeek (todos sus modelos juntos): {calls} · {} tokens de entrada ({} en caché) · {} de salida · ≈ {:.4} US$ como máximo (a precios de hora punta)",
-            deepseek.input, deepseek.cache_hit, deepseek.output, deepseek.est_usd,
-        )
+/// split per model since this TUI started (`SpendLog::by_model`: only models that answered); `engine` the line of the
+/// provider that answers now; `quota` the brief AETHER's world reads (its first line is the model's header and is not
+/// shown). DeepSeek's total comes first and each model's row under it, every cost an upper bound. Nothing is invented:
+/// a provider that reports nothing is said to, and DeepSeek without calls says it has none.
+pub(crate) fn cost_text(deepseek: &[(String, crate::assistant_deepseek::AetherSpend)], engine: &str, quota: Option<&str>) -> (String, String) {
+    use crate::assistant_deepseek::AetherSpend;
+    let spent = |s: &AetherSpend| {
+        let calls = if s.calls == 1 { "1 llamada".to_owned() } else { format!("{} llamadas", s.calls) };
+        format!("{calls} · {} tokens de entrada ({} en caché) · {} de salida · ≈ {:.4} US$ como máximo", s.input, s.cache_hit, s.output, s.est_usd)
+    };
+    let total = deepseek.iter().fold(AetherSpend::default(), |t, (_, s)| AetherSpend {
+        calls: t.calls + s.calls, input: t.input + s.input, output: t.output + s.output, cache_hit: t.cache_hit + s.cache_hit, est_usd: t.est_usd + s.est_usd,
     });
+    let mut lines = vec!["Desde que abriste esta TUI (no se guarda: cada inicio empieza de cero).".to_owned()];
+    if total.calls == 0 {
+        lines.push("DeepSeek: ninguna llamada en este proceso todavía.".to_owned());
+    } else {
+        lines.push(format!("DeepSeek (todos sus modelos juntos): {} (a precios de hora punta)", spent(&total)));
+        lines.extend(deepseek.iter().filter(|(_, s)| s.calls > 0).map(|(model, s)| format!("  {}: {}", crate::assistant::clean(model, 60), spent(s))));
+    }
     lines.push("AGY, Claude y OpenAI: sin datos en este proceso (no informan tokens ni coste a Radar).".to_owned());
     lines.push(format!("Responde ahora: {}", engine.strip_prefix("Proveedor: ").unwrap_or(engine)));
     match quota.map(|q| q.lines().skip(1).filter(|l| !l.trim().is_empty()).collect::<Vec<_>>()).filter(|l| !l.is_empty()) {

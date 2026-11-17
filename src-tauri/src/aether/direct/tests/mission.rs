@@ -47,14 +47,19 @@ fn snapshot(repo: &Path) -> Vec<String> {
     ]
 }
 
-/// The git runner of the dispatch, which once armed commits on the mission's branch right before `git merge` runs: the
-/// race between the check after the yes and the merge itself.
-struct CommitsBeforeMerge { tree: std::sync::Mutex<Option<PathBuf>> }
+/// The git runner of the dispatch, which once armed makes that many commits on the mission's branch right before
+/// `git merge` runs (`late-1.txt`, `late-2.txt`, …): the race between the check after the yes and the merge itself.
+struct CommitsBeforeMerge { tree: std::sync::Mutex<Option<(PathBuf, usize)>>, made: std::sync::Mutex<usize> }
 
 impl workspace::Runner for CommitsBeforeMerge {
     fn run(&self, program: &str, args: &[String], cwd: &Path) -> Result<(i32, String), String> {
         if args.first().is_some_and(|a| a == "merge") && args.iter().any(|a| a == "--no-ff") {
-            if let Some(tree) = self.tree.lock().unwrap().take() { commit_file(&tree, "late.txt", "tarde\n"); }
+            if let Some((tree, n)) = self.tree.lock().unwrap().take() {
+                for _ in 0..n {
+                    let k = { let mut made = self.made.lock().unwrap(); *made += 1; *made };
+                    commit_file(&tree, &format!("late-{k}.txt"), "tarde\n");
+                }
+            }
         }
         workspace::SystemRunner.run(program, args, cwd)
     }
@@ -223,7 +228,7 @@ fn a_merge_whose_branch_or_source_moved_after_the_question_merges_nothing_and_sa
 
 #[test]
 fn merge_integrates_exactly_the_commit_the_card_showed_even_when_the_branch_moves_during_the_merge() {
-    let hook = Arc::new(CommitsBeforeMerge { tree: std::sync::Mutex::new(None) });
+    let hook = Arc::new(CommitsBeforeMerge { tree: std::sync::Mutex::new(None), made: std::sync::Mutex::new(0) });
     let r = rig_with(hook.clone());
     let (tree, branch, hosted) = dispatched(&r, "m9");
     stopped(&r, "m9", &hosted);
@@ -232,21 +237,35 @@ fn merge_integrates_exactly_the_commit_the_card_showed_even_when_the_branch_move
     let head = git(&r.t.repo, &["rev-parse", "HEAD"]);
     assert!(matches!(merge(&r, "m9"), Direct::Asked(_)));
     // A commit lands on the mission's branch after the check of the yes, right before git merges.
-    *hook.tree.lock().unwrap() = Some(tree.clone());
+    *hook.tree.lock().unwrap() = Some((tree.clone(), 1));
     let reply = r.aether.say("sí").unwrap().reply;
     let late = git(&tree, &["rev-parse", "HEAD"]);
     assert_ne!(late, tip, "the late commit was made");
     let merged = git(&r.t.repo, &["rev-parse", "HEAD"]);
     assert_eq!(reply, format!(
-        "Hecho. Integré la rama {branch} (1 commit) en tu rama main de {} con el commit de merge {} (git merge --no-ff). No subí nada (sin push), no toqué otras ramas y la rama y el worktree de la misión siguen ahí; /discard m9 los borra cuando quieras.",
-        r.repo(), &merged[..7],
-    ), "exactly the commits of the card, so no warning");
+        "Hecho. Integré la rama {branch} (1 commit) en tu rama main de {} con el commit de merge {} (git merge --no-ff). No subí nada (sin push), no toqué otras ramas y la rama y el worktree de la misión siguen ahí; /discard m9 los borra cuando quieras. Ojo: después de la pregunta llegó 1 commit nuevo a la rama {branch} y NO se integró: integré solo hasta el commit {} de la pregunta; /merge m9 lo integra.",
+        r.repo(), &merged[..7], &tip[..7],
+    ), "exactly the commits of the card, and the newer one is said not to be integrated");
     assert_eq!(git(&r.t.repo, &["rev-list", "--parents", "-n", "1", "HEAD"]), format!("{merged} {head} {tip}"), "the commit shown, not the branch's new one");
     assert_eq!(git(&r.t.repo, &["log", "-1", "--format=%s"]), format!("Merge branch '{branch}'"), "git's own message for a branch merge");
-    assert!(!r.t.repo.join("late.txt").exists());
+    assert!(!r.t.repo.join("late-1.txt").exists());
     assert_eq!(git(&r.t.repo, &["rev-list", "--count", &format!("main..{late}")]), "1", "the late commit is still only the mission's");
     assert_eq!(text(&r.t.repo.join("feature.txt")), "nuevo\n");
     assert_eq!(r.audit("aether_merge_mission"), [(true, "ok".to_owned())]);
+
+    // The late commit is merged by its own /merge; two more land during that merge, and the reply counts them.
+    let Direct::Asked(question) = merge(&r, "m9") else { panic!("asks") };
+    assert!(question.contains(&format!("(1 commit; 1 file changed, 1 insertion(+), hasta el commit {})", &late[..7])), "{question}");
+    *hook.tree.lock().unwrap() = Some((tree.clone(), 2));
+    let reply = r.aether.say("sí").unwrap().reply;
+    let again = git(&r.t.repo, &["rev-parse", "HEAD"]);
+    assert!(reply.ends_with(&format!(
+        "/discard m9 los borra cuando quieras. Ojo: después de la pregunta llegaron 2 commits nuevos a la rama {branch} y NO se integraron: integré solo hasta el commit {} de la pregunta; /merge m9 los integra.",
+        &late[..7],
+    )), "{reply}");
+    assert_eq!(git(&r.t.repo, &["rev-list", "--parents", "-n", "1", "HEAD"]), format!("{again} {merged} {late}"));
+    assert!(r.t.repo.join("late-1.txt").is_file() && !r.t.repo.join("late-2.txt").exists() && !r.t.repo.join("late-3.txt").exists());
+    assert_eq!(git(&r.t.repo, &["rev-list", "--count", &format!("main..refs/heads/{branch}")]), "2");
     assert_eq!(r.model_calls(), 0);
 }
 
@@ -560,6 +579,36 @@ fn discard_whose_only_ignored_files_are_build_output_takes_a_plain_yes_and_says_
     assert_eq!(reply, format!("Hecho. Descarté la misión «d9»: borré su worktree {} y su rama {branch}. También se borraron {regen}. Tu árbol, tus otras ramas y tus terminales no se tocaron.", tree.to_string_lossy()));
     assert!(!tree.exists());
     assert_eq!(r.audit("aether_discard_mission"), [(true, "ok".to_owned())]);
+}
+
+#[test]
+fn an_ignored_file_inside_a_tracked_build_folder_is_work_that_would_be_lost_and_needs_the_exact_phrase() {
+    let r = rig();
+    // The repository tracks a `build/` folder; only `*.env` (and `target/`) are ignored.
+    commit_file(&r.t.repo, ".gitignore", "target/\n*.env\n");
+    std::fs::create_dir_all(r.t.repo.join("build")).unwrap();
+    commit_file(&r.t.repo, "build/app.txt", "seguido\n");
+    let (tree, branch, hosted) = dispatched(&r, "d11");
+    stopped(&r, "d11", &hosted);
+    // git lists a file ignored inside a tracked folder one by one, and a wholly ignored folder once.
+    std::fs::write(tree.join("build").join("prod.env"), "TOKEN=1\n").unwrap();
+    std::fs::create_dir_all(tree.join("target").join("debug")).unwrap();
+    std::fs::write(tree.join("target").join("debug").join("app.exe"), "bin").unwrap();
+    let Direct::Asked(question) = discard(&r, "d11") else { panic!("asks") };
+    let lost = "1 ruta ignorada por git (build/prod.env)";
+    assert!(question.starts_with(&format!("⚠ Esto es peligroso (se pierden {lost}; no se puede deshacer desde aquí): voy a descartar la misión «d11»")), "{question}");
+    assert!(question.contains(&format!("; se perderán {lost}; también se borra 1 ruta ignorada por git que se puede regenerar (target/); no toco tu árbol")), "{question}");
+    assert!(card(&r).contains(&format!("se perderán {lost}")), "the card names the secret as lost, not as regenerable");
+    let before = (snapshot(&r.t.repo), snapshot(&tree), text(&tree.join("build").join("prod.env")));
+    let reply = r.aether.say("sí").unwrap().reply;
+    assert!(reply.starts_with(&format!("Esto es peligroso (se pierden {lost}; no se puede deshacer desde aquí). Para autorizarlo escribe exactamente {MAX_PHRASE}")), "a plain yes is not enough: {reply}");
+    assert_eq!((snapshot(&r.t.repo), snapshot(&tree), text(&tree.join("build").join("prod.env"))), before, "nothing was deleted");
+    assert!(r.aether.question_expires().is_some() && r.audit("aether_discard_mission").is_empty());
+    let reply = r.aether.say(MAX_PHRASE).unwrap().reply;
+    assert_eq!(reply, format!("Hecho. Descarté la misión «d11»: borré su worktree {} y su rama {branch}. Se perdieron {lost}. También se borró 1 ruta ignorada por git que se puede regenerar (target/). Tu árbol, tus otras ramas y tus terminales no se tocaron.", tree.to_string_lossy()));
+    assert!(!tree.exists());
+    assert_eq!(r.audit("aether_discard_mission"), [(true, "ok".to_owned())]);
+    assert_eq!(r.model_calls(), 0);
 }
 
 #[test]

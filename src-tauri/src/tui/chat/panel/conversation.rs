@@ -69,13 +69,13 @@ impl Panel {
     }
 
     /// `/cost` and `/usage`: what this process spent (the spend log the DeepSeek provider of this chat writes to, read
-    /// whole) and the quota brief AETHER's world reads. Memory only: no request is made.
+    /// whole, per model) and the quota brief AETHER's world reads. Memory only: no request is made.
     fn cost_command(&mut self) {
         let (Some(spend), Some(quota)) = (self.spend.clone(), self.quota.clone()) else {
             self.note = Some("Sin chat no hay consumo que mostrar.".to_owned());
             return;
         };
-        let text = cost_text(&spend.since(0), &self.engine_line(), Some(&quota()));
+        let text = cost_text(&spend.by_model(0), &self.engine_line(), Some(&quota()));
         self.note = None;
         self.print(text);
     }

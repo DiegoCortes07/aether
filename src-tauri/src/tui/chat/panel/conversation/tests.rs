@@ -437,8 +437,20 @@ fn cost_and_usage_show_this_process_spend_per_provider_and_the_quota_without_inv
     let (title, usage) = r.last_output();
     assert_eq!(title, "Consumo de este proceso", "/usage is the same command");
     assert_eq!(usage.lines().nth(1), Some("DeepSeek (todos sus modelos juntos): 2 llamadas · 4000 tokens de entrada (1000 en caché) · 600 de salida · ≈ 0.0016 US$ como máximo (a precios de hora punta)"));
+    assert_eq!(usage.lines().nth(2), Some("  deepseek-flash: 2 llamadas · 4000 tokens de entrada (1000 en caché) · 600 de salida · ≈ 0.0016 US$ como máximo"));
+    assert_eq!(usage.lines().nth(3), Some("AGY, Claude y OpenAI: sin datos en este proceso (no informan tokens ni coste a Radar)."));
     r.run("cost");
     assert_eq!(r.last_output().1, usage);
+    // A second model gets its own row, priced at its own rates; the total is both.
+    r.spend.add_for("deepseek-v4-pro", now, crate::assistant_deepseek::Usage { cache_hit: 800, cache_miss: 200, output: 50 });
+    r.run("cost");
+    let body = r.last_output().1;
+    assert_eq!(body.lines().skip(1).take(4).collect::<Vec<_>>(), [
+        "DeepSeek (todos sus modelos juntos): 3 llamadas · 5000 tokens de entrada (1800 en caché) · 650 de salida · ≈ 0.0021 US$ como máximo (a precios de hora punta)",
+        "  deepseek-flash: 2 llamadas · 4000 tokens de entrada (1000 en caché) · 600 de salida · ≈ 0.0016 US$ como máximo",
+        "  deepseek-v4-pro: 1 llamada · 1000 tokens de entrada (800 en caché) · 50 de salida · ≈ 0.0005 US$ como máximo",
+        "AGY, Claude y OpenAI: sin datos en este proceso (no informan tokens ni coste a Radar).",
+    ], "{body}");
     assert_eq!(r.prompts().len(), 0, "no model call, no request");
 }
 
