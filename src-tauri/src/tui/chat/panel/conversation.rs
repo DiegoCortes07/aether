@@ -174,6 +174,7 @@ impl Panel {
         self.log.show_history(turns);
         self.last_submitted = None;
         self.asking = false;
+        self.question = None;
         self.rendered.take();
         self.scroll.set(0);
         self.mark = self.log.pushed();

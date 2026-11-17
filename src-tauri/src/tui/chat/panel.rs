@@ -1,11 +1,23 @@
 //! The live side of AETHER's panel (T16c; S22): the engine, its event stream and the one background turn.
 //!
 //! Threading. The UI thread never waits for a turn. Enter (`submit`) starts ONE `std::thread` that calls the engine's
-//! `say` (blocking, up to six model calls) and reports its result through a channel; while it is alive further Enters are
-//! refused with a visible note (never queued). The engine's own events (`AetherEvent`) arrive on the receiver the assembly
-//! built and are drained with `try_recv`, at most `MAX_PER_TICK` per `poll` (the loop polls on every tick and after every
-//! key), so a burst cannot hold a frame. The result is only looked at once the queue is empty, so an answer is never
-//! shown after its own error.
+//! `say` (blocking, up to six model calls) and reports its result through a channel. The engine's own events
+//! (`AetherEvent`) arrive on the receiver the assembly built and are drained with `try_recv`, at most `MAX_PER_TICK` per
+//! `poll` (the loop polls on every tick and after every key), so a burst cannot hold a frame. The result is only looked
+//! at once the events are drained, so an answer is never shown after its own error.
+//!
+//! The message queue (aether-tui-terminal-manager S14). An Enter while a turn runs is not refused: the message (its
+//! chips already expanded by the key machine, so the queued text is what will be sent) waits in `queue` with the radar
+//! row it was typed under, and `poll` sends the oldest one through the very path of Enter (`send_now`) once no turn runs.
+//! The queue lives here, not in the engine, whose `cancel_turn` drops whatever it still had to deliver: cancelling a
+//! turn keeps the queue, whose next message then goes. A question waiting for its answer pauses it (`question_waits`),
+//! so a queued line never answers a question; it goes on once the question is answered, cancelled or expired. Up on an
+//! empty input takes the newest message back to be edited (`unqueue_last`, `keys` rule 19).
+//!
+//! The open question (S14). A `Confirm` is kept as `question` (its danger and its expiry), and once no turn runs `poll`
+//! asks the engine whether it still holds it (`sync_question`): then the card's keys answer it (`question_keys`); past
+//! its expiry the card says it expired and `asking` ends; an answered one is closed. While a turn runs nothing is
+//! decided: the engine announces a question before it stores it.
 //!
 //! Cancelling. Explicit Ctrl+X calls the engine's `cancel_turn` while a turn runs, or while a confirmation waits for its answer (it
 //! discards that question). The turn then ends by itself (its provider notices the stop flag) and its error, if any, is shown.
@@ -34,8 +46,9 @@ use crate::tui::commands;
 use crate::tui::commands::conversation::Conv;
 use crate::tui::commands::direct::Direct;
 use crate::assistant::models;
-use super::{Entry, Log};
-use crate::tui::keys::Scroll;
+use super::{Card, Entry, Log};
+use crate::tui::keys::{Question, Scroll};
+use std::collections::VecDeque;
 use crate::tui::provider::Picker;
 use crate::tui::secret::Secret;
 use crate::tui::theme;
@@ -256,8 +269,8 @@ const LINE_STEP: usize = 3;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::tui) enum Submit {
     Sent,
-    /// A turn is running: refused, the note says so.
-    Busy,
+    /// A turn is running: the message waits in the queue and goes once the turns before it end (S14).
+    Queued,
     /// There is no chat: refused.
     Unavailable,
     /// Blank text.
@@ -273,6 +286,20 @@ pub(in crate::tui) struct Activity {
     pub(in crate::tui) secs: u64,
     /// Cancellation was requested and the turn has not ended yet.
     pub(in crate::tui) cancelling: bool,
+}
+
+/// A message Enter queued while a turn ran (S14): the text as it will be sent and the radar row it was typed under.
+#[derive(Debug)]
+struct Queued {
+    text: String,
+    session: Option<String>,
+}
+
+/// The newest question a `Confirm` announced (S14): whether it is dangerous and when it expires (ms since the epoch).
+#[derive(Clone, Copy, Debug)]
+struct Asked {
+    danger: bool,
+    expires_at: u64,
 }
 
 struct Turn {
@@ -328,6 +355,10 @@ pub(in crate::tui) struct Panel {
     spend: Option<Arc<crate::assistant_deepseek::SpendLog>>,
     /// The quota brief AETHER's world reads (`/cost`); `None` without a chat.
     quota: Option<Arc<dyn Fn() -> String + Send + Sync>>,
+    /// Messages Enter queued while a turn ran (S14), oldest first.
+    queue: VecDeque<Queued>,
+    /// The newest question a `Confirm` announced, until it is answered, cancelled or expires (S14).
+    question: Option<Asked>,
 }
 
 impl EngineView {
@@ -358,7 +389,7 @@ impl Panel {
     /// them to the model as context, but they are not drawn again; only what is said from now on is.
     pub(in crate::tui) fn new(engine: Arc<dyn Engine>, events: Receiver<AetherEvent>) -> Self {
         let log = Log::default();
-        Self { log, rendered: RefCell::new(None), selection_held: Cell::new(false), host: None, engine: Some(engine), events: Some(events), turn: None, state: STATE_IDLE, memory_state: "unavailable", note: None, frame: 0, cancelling: false, asking: false, scroll: Cell::new(0), view: Cell::new(DEFAULT_VIEW), mark: 0, keys: None, _backend: None, view_cache: EngineView::empty(), requests: Vec::new(), watch: watch::Watch::default(), profile: None, last_submitted: None, exports: None, spend: None, quota: None }
+        Self { log, rendered: RefCell::new(None), selection_held: Cell::new(false), host: None, engine: Some(engine), events: Some(events), turn: None, state: STATE_IDLE, memory_state: "unavailable", note: None, frame: 0, cancelling: false, asking: false, scroll: Cell::new(0), view: Cell::new(DEFAULT_VIEW), mark: 0, keys: None, _backend: None, view_cache: EngineView::empty(), requests: Vec::new(), watch: watch::Watch::default(), profile: None, last_submitted: None, exports: None, spend: None, quota: None, queue: VecDeque::new(), question: None }
     }
 
     /// `/provider <name>` (T10, S10, S11): saves the choice through the assistant (one audited, atomic write), reads it back, and
@@ -508,6 +539,9 @@ impl Panel {
         lines.push(format!("Misiones de esta sesión: {}", self.mission_project_groups().len()));
         lines.push(self.question_line());
         lines.push(if self.busy() { format!("Turno: en curso ({})", self.state) } else { "Turno: ninguno".to_owned() });
+        if !self.queue.is_empty() {
+            lines.push(format!("Mensajes en cola: {}", self.queue.len()));
+        }
         lines.join("\n")
     }
 
@@ -931,7 +965,7 @@ impl Panel {
     pub(in crate::tui) fn unavailable(reason: &str) -> Self {
         let mut log = Log::default();
         log.push(Entry::Notice(reason.to_owned()));
-        Self { log, rendered: RefCell::new(None), selection_held: Cell::new(false), host: None, engine: None, events: None, turn: None, state: STATE_IDLE, memory_state: "unavailable", note: None, frame: 0, cancelling: false, asking: false, scroll: Cell::new(0), view: Cell::new(DEFAULT_VIEW), mark: 0, keys: None, _backend: None, view_cache: EngineView::empty(), requests: Vec::new(), watch: watch::Watch::default(), profile: None, last_submitted: None, exports: None, spend: None, quota: None }
+        Self { log, rendered: RefCell::new(None), selection_held: Cell::new(false), host: None, engine: None, events: None, turn: None, state: STATE_IDLE, memory_state: "unavailable", note: None, frame: 0, cancelling: false, asking: false, scroll: Cell::new(0), view: Cell::new(DEFAULT_VIEW), mark: 0, keys: None, _backend: None, view_cache: EngineView::empty(), requests: Vec::new(), watch: watch::Watch::default(), profile: None, last_submitted: None, exports: None, spend: None, quota: None, queue: VecDeque::new(), question: None }
     }
 
     /// For a session that has nothing to build the chat from.
@@ -1081,7 +1115,8 @@ impl Panel {
         self.submit_scoped(text, None)
     }
 
-    /// `submit` with the Radar row the user has selected, so AETHER answers "esta sesión" about the right one.
+    /// `submit` with the Radar row the user has selected, so AETHER answers "esta sesión" about the right one. While a
+    /// turn runs the message is queued with that row (S14) and sent by `poll` once the turns before it end.
     pub(in crate::tui) fn submit_scoped(&mut self, text: &str, session: Option<&str>) -> Submit {
         let Some(engine) = self.engine.clone() else {
             return Submit::Unavailable;
@@ -1091,23 +1126,104 @@ impl Panel {
             return Submit::Empty;
         }
         if self.turn.is_some() {
-            self.note = Some(BUSY_NOTE.to_owned());
-            return Submit::Busy;
+            self.queue.push_back(Queued { text: text.to_owned(), session: session.map(str::to_owned) });
+            return Submit::Queued;
         }
+        if self.send_now(engine, text, session) { Submit::Sent } else { Submit::Unavailable }
+    }
+
+    /// The one way a message reaches the engine, typed or queued: a turn on the background thread, the message in the
+    /// log. False when the thread could not be started (said in the log).
+    fn send_now(&mut self, engine: Arc<dyn Engine>, text: &str, session: Option<&str>) -> bool {
         // Read before the turn starts: the engine takes the question as soon as it hears the words.
         let answers = self.question_waits() && crate::aether::protocol::parse_answer(text) != crate::aether::protocol::Answer::Other;
         let (said, scope) = (text.to_owned(), session.map(str::to_owned));
         if !self.start(engine, STATE_HEARD, move |engine| engine.say(&said, scope.as_deref()).map(|()| Finished::default())) {
-            return Submit::Unavailable;
+            return false;
         }
         self.asking = false;
+        // The words answer the card or move past it: it is no longer the open one. Should the engine keep the question
+        // (a plain «sí» to a dangerous one), the card opens again when the turn ends (`sync_question`).
+        if self.question.is_some() {
+            self.log.set_card(Card::Closed);
+        }
         // An answer («sí», «no», the dangerous-action phrase) is no message of the user's: `/retry` never resends it.
         if !answers {
             self.last_submitted = Some(text.to_owned());
         }
         self.log.push(Entry::User(text.to_owned()));
         self.rendered.take();
-        Submit::Sent
+        true
+    }
+
+    /// The oldest queued message, sent once no turn runs and no question waits for its answer (S14): a queued line never
+    /// answers a question. True when one was sent. One whose turn could not start is dropped, its error in the log (the
+    /// message is still in the input's history).
+    fn send_queued(&mut self) -> bool {
+        if self.turn.is_some() || self.queue.is_empty() || self.question_waits() {
+            return false;
+        }
+        let (Some(engine), Some(next)) = (self.engine.clone(), self.queue.pop_front()) else { return false };
+        self.send_now(engine, &next.text, next.session.as_deref());
+        true
+    }
+
+    /// The queued messages, oldest first, as they will be sent (S14).
+    pub(in crate::tui) fn queued(&self) -> Vec<&str> {
+        self.queue.iter().map(|q| q.text.as_str()).collect()
+    }
+
+    /// How many messages wait in the queue (S14).
+    pub(in crate::tui) fn queue_len(&self) -> usize {
+        self.queue.len()
+    }
+
+    /// The queue waits for the answer to a question, not for a turn (S14).
+    pub(in crate::tui) fn queue_paused(&self) -> bool {
+        self.turn.is_none() && !self.queue.is_empty() && self.question_waits()
+    }
+
+    /// Up on an empty input (S14, `keys` rule 19): the newest queued message leaves the queue, to be edited and sent again.
+    pub(in crate::tui) fn unqueue_last(&mut self) -> Option<String> {
+        self.queue.pop_back().map(|q| q.text)
+    }
+
+    /// What the keys of the open question may answer now (S14, `keys` rule 18): only while no turn runs and the engine
+    /// still holds that question unexpired, never from what the panel remembers. Reads the engine's slot.
+    pub(in crate::tui) fn question_keys(&self) -> Question {
+        match self.question {
+            Some(asked) if self.turn.is_none() && self.engine.as_ref().is_some_and(|e| e.question_expires().is_some()) => {
+                if asked.danger { Question::Danger } else { Question::Plain }
+            }
+            _ => Question::None,
+        }
+    }
+
+    /// The newest card follows the engine's question once no turn runs (S14): open while the engine holds it (and then
+    /// `asking` too), expired past its time (nothing answers it, `asking` ends), closed once answered or cancelled. An
+    /// engine that does not say (a fake) leaves a card nobody answered as it was. While a turn runs nothing is decided:
+    /// the engine announces a question before it stores it. True when the card changed.
+    fn sync_question(&mut self) -> bool {
+        let Some(asked) = self.question.filter(|_| self.turn.is_none()) else { return false };
+        let live = self.engine.as_ref().is_some_and(|e| e.question_expires().is_some());
+        let card = if live {
+            self.asking = true;
+            Card::Keys
+        } else if crate::collector::now_ms() > asked.expires_at {
+            self.asking = false;
+            self.question = None;
+            Card::Expired
+        } else if self.asking {
+            Card::Ask
+        } else {
+            self.question = None;
+            Card::Closed
+        };
+        let changed = self.log.set_card(card);
+        if changed {
+            self.rendered.take();
+        }
+        changed
     }
 
     /// Whether a question waits for the user's answer: one was shown and not answered, or the engine still holds one.
@@ -1115,7 +1231,14 @@ impl Panel {
         self.asking || self.engine.as_ref().is_some_and(|engine| engine.question_expires().is_some())
     }
 
-    /// Explicit cancellation: cancels the turn or pending question. Kept separate from focus navigation.
+    /// A turn runs and no Ctrl+C or Ctrl+X has cancelled it yet (`keys` rule 2). The turn of a queued message that starts
+    /// after a cancelled one is a new turn: it can be cancelled too.
+    pub(in crate::tui) fn uncancelled(&self) -> bool {
+        self.turn.is_some() && !self.cancelling
+    }
+
+    /// Explicit cancellation: cancels the turn or pending question. Kept separate from focus navigation. The queue stays
+    /// (S14): its next message goes once the cancelled turn ends.
     pub(in crate::tui) fn escape(&mut self) -> bool {
         let Some(engine) = &self.engine else { return false };
         if self.turn.is_none() && !self.asking {
@@ -1124,6 +1247,13 @@ impl Panel {
         let note = if self.turn.is_some() { CANCELLING_NOTE } else { QUESTION_CANCELLED_NOTE };
         self.cancelling = self.turn.is_some();
         engine.cancel();
+        if self.turn.is_none() {
+            // The question was cancelled: its card is closed and its keys answer nothing.
+            self.question = None;
+            if self.log.set_card(Card::Closed) {
+                self.rendered.take();
+            }
+        }
         self.asking = false;
         self.note = Some(note.to_owned());
         true
@@ -1149,6 +1279,9 @@ impl Panel {
             let grown = self.rendered_rows().len().saturating_sub(rows);
             self.scroll.set(self.scroll.get() + grown);
         }
+        // The open question first (S14): it decides whether the queue may go on.
+        changed |= self.sync_question();
+        changed |= self.send_queued();
         changed
     }
 
@@ -1176,10 +1309,12 @@ impl Panel {
                         self.state = state;
                     }
                     Ok(event) => {
-                        if matches!(event, AetherEvent::Confirm { .. }) {
+                        if let AetherEvent::Confirm { danger, expires_at, .. } = &event {
                             self.asking = true;
+                            self.question = Some(Asked { danger: !danger.is_empty(), expires_at: *expires_at });
                         } else if matches!(event, AetherEvent::Cleared) {
                             self.asking = false;
+                            self.question = None;
                         }
                         changed |= self.log.apply(&event);
                     }

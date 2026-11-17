@@ -102,6 +102,17 @@
 //!    Spanish layout, where `[` and `]` need AltGr) are `Action::CycleTerminal`: the next or the previous hosted terminal,
 //!    wrapping. Windows Terminal keeps Ctrl+Tab and Ctrl+Shift+Tab for its own tabs, so those are not used.
 //!
+//! 18. The keys of AETHER's question (terminal-manager S14), in input focus with an EMPTY input only, and only while
+//!    the loop says a question waits whose keys apply (`State::question`, read from the chat before every key: the
+//!    engine still holds it, unexpired, and no turn runs): `y` or `s` is `Submit("sí")` and `n` is `Submit("no")`,
+//!    exactly as typing the word and Enter would. A dangerous question takes only `n`: `y` and `s` are typed, since its
+//!    exact phrase is what authorizes it. Any other key, and every key once a character is typed or in command mode, keeps
+//!    rule 5.
+//!
+//! 19. The message queue (S14): with an EMPTY input and messages waiting in the chat's queue (`State::queued`, set by
+//!    the loop), Up is `Unqueue`: the loop takes the newest queued message back into the input (`State::take_back`),
+//!    where it is edited and sent again. With text in the input, or nothing queued, Up keeps rule 12.
+//!
 //! Alt/Ctrl combinations other than the actions above do nothing and never insert text. One exception is
 //! Ctrl+Alt on a character: Windows reports AltGr (needed for `@` on Spanish layouts) that way, so
 //! in input focus it types the character. Ctrl+V in the input or the secret entry is `PasteClipboard`
@@ -127,6 +138,18 @@ pub(crate) enum Focus {
     #[default]
     Navigation,
     Input,
+}
+
+/// What the keys of AETHER's question may answer (rule 18), as the loop read it from the chat before the key.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum Question {
+    /// No question whose keys apply (none waits, a turn runs, or it expired): every key is what it always was.
+    #[default]
+    None,
+    /// An ordinary question: `y`/`s` answer «sí», `n` answers «no».
+    Plain,
+    /// A dangerous one: only its exact phrase authorizes it, so `y` and `s` are typed; `n` still answers «no».
+    Danger,
 }
 
 /// A window of the detail panel (detail windows, S1, S2): the four numbered ones and the «Sesión» sheet behind the header.
@@ -263,6 +286,8 @@ pub(crate) enum Action {
     CopyReply,
     /// `Y` in navigation (rule 15): the last fenced code block of AETHER's last reply onto the clipboard.
     CopyCode,
+    /// Up on an empty input with messages in the chat's queue (rule 19): the loop takes the newest back into the input.
+    Unqueue,
     /// State changed in a way that only needs a redraw (typing, cursor, resize).
     Redraw,
     None,
@@ -322,6 +347,10 @@ pub(crate) struct State {
     pub(crate) help_bounds: (usize, usize),
     /// The radar filter (rule 16), while there is one.
     filter: Option<Filter>,
+    /// What the keys of AETHER's question may answer (rule 18); the loop sets it before every key.
+    pub(crate) question: Question,
+    /// Messages waiting in the chat's queue (rule 19); the loop sets it before every key.
+    pub(crate) queued: usize,
 }
 
 /// The radar filter of rule 16: its query and whether it is being typed.
@@ -485,6 +514,35 @@ impl State {
             }
         }
         self.edited();
+    }
+
+    /// The loop took a queued message back (rule 19): it is the line now, as it would have been sent (chips expanded),
+    /// the cursor at its end, one undo step.
+    pub(crate) fn take_back(&mut self, text: &str) {
+        self.checkpoint(false);
+        self.input = text.to_owned();
+        self.cursor = self.input.len();
+        self.history_at = None;
+        self.history_draft = None;
+        self.typing_run = false;
+        self.edited();
+    }
+
+    /// Rule 18: `y` or `s` alone on an empty line answer AETHER's open question with «sí», `n` with «no», as typing the
+    /// word and Enter would; a dangerous question takes only `n`. `None`: the character is typed.
+    fn answer_key(&mut self, c: char, mods: KeyModifiers) -> Option<Action> {
+        if !self.input.is_empty() || self.command_mode || !plain(mods) {
+            return None;
+        }
+        let answer = match (self.question, c.to_ascii_lowercase()) {
+            (Question::Plain, 'y' | 's') => "sí",
+            (Question::Plain | Question::Danger, 'n') => "no",
+            _ => return None,
+        };
+        self.history_at = None;
+        self.history_draft = None;
+        self.typing_run = false;
+        Some(Action::Submit(answer.to_owned()))
     }
 
     /// Ctrl+C (rule 2): quit on the second press, else the first thing it can do here.
@@ -1088,6 +1146,9 @@ impl State {
             if chip_index(c).is_some() {
                 return Action::None;
             }
+            if let Some(answer) = self.answer_key(c, key.modifiers) {
+                return answer;
+            }
             self.checkpoint(true);
             self.insert(c);
             return Action::Redraw;
@@ -1129,6 +1190,8 @@ impl State {
                 self.focus = Focus::Navigation;
                 Action::LeaveInput
             }
+            // The newest queued message back into an empty input (rule 19).
+            KeyCode::Up if self.input.is_empty() && self.queued > 0 && !self.command_mode => Action::Unqueue,
             // Between the lines first; the history only from the first or the last line (rule 12).
             KeyCode::Up => self.line_step(Dir::Up).unwrap_or_else(|| self.history_step(Dir::Up)),
             KeyCode::Down => self.line_step(Dir::Down).unwrap_or_else(|| self.history_step(Dir::Down)),

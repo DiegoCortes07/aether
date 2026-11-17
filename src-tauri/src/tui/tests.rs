@@ -2300,19 +2300,22 @@ impl crate::assistant::Provider for Held {
 }
 
 #[test]
-fn accepted_history_excludes_busy_rejection_and_restores_utf8_draft_cursor() {
-    for restore in [false, true] {
+fn a_busy_enter_queues_the_message_into_the_history_and_up_takes_it_back_with_its_utf8_cursor() {
+    // terminal-manager S14 (a busy Enter used to be refused and kept in the input): the line waits in the chat's queue,
+    // is in the history like any accepted message, and Up on the empty input takes it back to be edited.
+    for take_back in [false, true] {
         let release = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let (_d, _db, panel) = key_chat_with(&Arc::new(FakeStore::default()), Arc::new(Held(release.clone())));
         let mut events = vec![press(KeyCode::Char('i'))];
         events.extend(chars("enviado ñ"));
         events.push(press(KeyCode::Enter));
         events.extend(chars("borrador é!"));
-        events.push(press(KeyCode::Enter)); // busy: not accepted, not history
-        events.push(press(KeyCode::Left));
-        events.extend([press(KeyCode::Up), press(KeyCode::Up)]);
-        if restore {
-            events.extend([press(KeyCode::Down), press(KeyCode::Down), press(KeyCode::Char('X'))]);
+        events.push(press(KeyCode::Enter)); // a turn runs: queued, and in the history
+        if take_back {
+            events.extend([press(KeyCode::Up), press(KeyCode::Left), press(KeyCode::Char('X'))]);
+        } else {
+            events.extend(chars("otra"));
+            events.extend([press(KeyCode::Up), press(KeyCode::Up)]);
         }
         let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
         let mut queue: std::collections::VecDeque<_> = events.into();
@@ -2323,9 +2326,134 @@ fn accepted_history_excludes_busy_rejection_and_restores_utf8_draft_cursor() {
             })))
         }), || None, |_| None, Some(panel), || {}, || {}).unwrap();
         let frame = screen(&terminal);
-        let expected = if restore { "borrador éX!" } else { "enviado ñ" };
-        assert!(frame.lines().last().unwrap().contains(expected), "exact accepted history or draft/cursor: {frame}");
+        let input = frame.lines().last().unwrap();
+        if take_back {
+            assert!(input.contains("borrador éX!"), "taken back, cursor kept before the multi-byte end: {frame}");
+            assert!(!frame.contains("en cola"), "it left the queue: {frame}");
+        } else {
+            assert!(input.contains("enviado ñ"), "the history holds the queued message too, then the sent one: {frame}");
+            assert!(frame.contains("en cola (1)") && frame.contains("› borrador é!"), "{frame}");
+        }
     }
+}
+
+/// An engine that keeps what it is sent and answers at once; it holds a question until `question` (ms), and an
+/// answer takes it, as `Aether::answer_pending` does.
+struct Asker {
+    said: std::sync::Mutex<Vec<String>>,
+    question: std::sync::Mutex<Option<u64>>,
+}
+impl chat::Engine for Asker {
+    fn say(&self, text: &str, _: Option<&str>) -> Result<(), String> {
+        self.said.lock().unwrap().push(text.to_owned());
+        *self.question.lock().unwrap() = None;
+        Ok(())
+    }
+    fn cancel(&self) {}
+    fn question_expires(&self) -> Option<u64> {
+        let now = crate::collector::now_ms();
+        self.question.lock().unwrap().filter(|at| *at >= now)
+    }
+}
+
+/// The loop over `script` with a chat whose engine announced a question expiring at `at` (and holds it when `held`):
+/// the last frame and what the engine was sent.
+fn asked_run(at: u64, held: bool, danger: bool, script: Vec<Option<Event>>) -> (String, Vec<String>) {
+    let engine = Arc::new(Asker { said: Default::default(), question: std::sync::Mutex::new(held.then_some(at)) });
+    let (tx, rx) = std::sync::mpsc::channel();
+    let danger = if danger { vec!["borra archivos".to_owned()] } else { vec![] };
+    tx.send(crate::aether::AetherEvent::Confirm { title: "Crear repo".into(), what: "crear el repo demo".into(), danger, expires_at: at }).unwrap();
+    let panel = Panel::new(engine.clone(), rx);
+    let script = [vec![Some(press(KeyCode::Char('i'))), None], script, vec![None, Some(scripted_quit())]].concat();
+    let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
+    run_loop_chat(&mut terminal, scripted(script), || None, |_| None, Some(panel), || {}, || {}).unwrap();
+    let said = engine.said.lock().unwrap().clone();
+    (screen(&terminal), said)
+}
+
+#[test]
+fn y_on_the_empty_input_answers_an_open_question_through_the_loop_and_an_expired_one_takes_it_as_text() {
+    // terminal-manager S14: «Tarjetas de confirmación legibles … atajos y/n».
+    let later = crate::collector::now_ms() + 60_000;
+    let (frame, said) = asked_run(later, true, false, vec![Some(press(KeyCode::Char('y')))]);
+    assert_eq!(said, ["sí"], "exactly as typing «sí» and Enter: {frame}");
+    let (_, said) = asked_run(later, true, false, vec![Some(press(KeyCode::Char('n')))]);
+    assert_eq!(said, ["no"]);
+    // Expired: the card says so, and `y` is a letter in the input; nothing is sent.
+    let (frame, said) = asked_run(crate::collector::now_ms().saturating_sub(1), false, false, vec![Some(press(KeyCode::Char('y')))]);
+    assert!(said.is_empty(), "{said:?}");
+    assert!(frame.lines().last().unwrap().contains("❯ y") && frame.contains("la pregunta venció"), "{frame}");
+    // Dangerous: `y` is typed (the phrase authorizes it), `n` still answers «no».
+    let (frame, said) = asked_run(later, true, true, vec![Some(press(KeyCode::Char('y')))]);
+    assert!(said.is_empty() && frame.lines().last().unwrap().contains("❯ y"), "{said:?}\n{frame}");
+    let (_, said) = asked_run(later, true, true, vec![Some(press(KeyCode::Char('n')))]);
+    assert_eq!(said, ["no"]);
+    // An engine that holds no question (answered elsewhere): the letter is text.
+    let (_, said) = asked_run(later, false, false, vec![Some(press(KeyCode::Char('y'))), None, Some(press(KeyCode::Enter))]);
+    assert_eq!(said, ["y"], "typed, then sent as a message");
+}
+
+#[test]
+fn ctrl_c_cancels_the_turn_of_a_queued_message_that_started_after_a_cancelled_one() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    /// Turn n runs until the n-th cancel.
+    struct Turns {
+        said: std::sync::Mutex<Vec<String>>,
+        cancels: AtomicUsize,
+        done: AtomicUsize,
+    }
+    impl chat::Engine for Turns {
+        fn say(&self, text: &str, _: Option<&str>) -> Result<(), String> {
+            let n = {
+                let mut said = self.said.lock().unwrap();
+                said.push(text.to_owned());
+                said.len()
+            };
+            let start = std::time::Instant::now();
+            while self.cancels.load(Ordering::SeqCst) < n && start.elapsed() < Duration::from_secs(10) {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            self.done.fetch_add(1, Ordering::SeqCst);
+            Err("turno cancelado".into())
+        }
+        fn cancel(&self) {
+            self.cancels.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+    let engine = Arc::new(Turns { said: Default::default(), cancels: AtomicUsize::new(0), done: AtomicUsize::new(0) });
+    let (_events, rx) = std::sync::mpsc::channel();
+    let ctrl = |c: char| Event::Key(key(KeyCode::Char(c), KeyModifiers::CONTROL, KeyEventKind::Press));
+    let mut first: std::collections::VecDeque<Event> = [vec![press(KeyCode::Char('i'))], chars("uno"), vec![press(KeyCode::Enter)], chars("dos"), vec![press(KeyCode::Enter), ctrl('x')]].concat().into();
+    let (seen, mut phase, mut ticks, mut cancels_when_second_ended) = (engine.clone(), 0, 0, None);
+    let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
+    run_loop_chat(&mut terminal, |wait: Duration| {
+        if wait.is_zero() {
+            return Ok(None);
+        }
+        if let Some(event) = first.pop_front() {
+            return Ok(Some(event));
+        }
+        std::thread::sleep(Duration::from_millis(3));
+        ticks += 1;
+        assert!(ticks < 3_000, "the queued turn never ended");
+        Ok(match phase {
+            // The queued «dos» started once the cancelled «uno» ended: Ctrl+C on the empty input cancels it.
+            0 if seen.said.lock().unwrap().len() == 2 => {
+                phase = 1;
+                Some(ctrl_c())
+            }
+            1 if seen.done.load(Ordering::SeqCst) == 2 => {
+                cancels_when_second_ended = Some(seen.cancels.load(Ordering::SeqCst));
+                phase = 2;
+                None
+            }
+            2 => Some(scripted_quit()),
+            _ => None,
+        })
+    }, || None, |_| None, Some(Panel::new(engine.clone(), rx)), || {}, || {}).unwrap();
+    assert_eq!(*engine.said.lock().unwrap(), ["uno", "dos"]);
+    assert_eq!(cancels_when_second_ended, Some(2), "Ctrl+X cancelled the first turn and Ctrl+C the queued one, not a quit");
+    assert!(!screen(&terminal).contains("Pulsa Ctrl+C otra vez"), "{}", screen(&terminal));
 }
 
 #[test]

@@ -34,8 +34,14 @@
 //! Answering a confirmation. AETHER asks and the turn ends; the answer is the user's NEXT message, read by Rust before
 //! anything else (`aether::protocol::parse_answer`, `answer_pending`): «sí» (also dale, ok, vale, hazlo, confirmo,
 //! adelante...) or «no» (cancela, olvídalo...), and for something dangerous the exact phrase `AUTORIZO PELIGRO`
-//! (`assistant::policy::MAX_PHRASE`). Anything else cancels the question and is taken as a new message. So no key of its own
-//! is needed: `i`, the words, Enter. The question lasts 60 s in AETHER's memory.
+//! (`assistant::policy::MAX_PHRASE`). Anything else cancels the question and is taken as a new message. The question
+//! lasts 60 s in AETHER's memory. The newest card says how it is answered now (`Card`, terminal-manager S14): while the
+//! engine still holds it and no turn runs, `y` or `s` on an empty input answer «sí» and `n` «no» (`keys` rule 18; a
+//! dangerous one takes only `n`, its phrase is typed); once it expired the card says so and no key answers it; an
+//! answered, cancelled or replaced card keeps only what it asked.
+//!
+//! The queue (S14). A message sent while a turn runs waits in the panel's queue and is drawn under the conversation as
+//! «en cola (N)», one row per message (its first line), until the turns before it end; `Panel` sends it then.
 //!
 //! Text is sanitized by `last::sanitize` before it enters the log, wherever it comes from (history, events, errors): no
 //! escape sequences or control characters reach the terminal. Validated memory-save approvals and their exact next
@@ -119,6 +125,33 @@ const EMPTY_HINT: &str = "sesión nueva · pulsa i y pregunta por tus agentes";
 const HAZARD: &str = "▞";
 /// What follows the chip of a tool that failed; one that went well says nothing.
 const TOOL_FAILED: &str = "falló";
+/// How an open card is answered with its keys (keys rule 18).
+const CARD_KEYS: &str = "y sí · n no";
+/// How an open dangerous card is answered: its phrase is typed, `n` still says no.
+const CARD_PHRASE: &str = "escribe la frase de confirmación";
+/// What an expired card says instead of how to answer it.
+const CARD_EXPIRED: &str = "la pregunta venció: no se hizo nada; pídelo otra vez si aún lo quieres";
+/// The head of the queue rows (S14).
+const QUEUE_HEAD: &str = "en cola";
+/// Queued messages drawn one per row; the rest are counted.
+const QUEUE_ROWS: usize = 3;
+
+/// How the newest confirmation card says it is answered (terminal-manager S14). The panel sets it from the engine's
+/// question once no turn runs (`Panel::poll`); every older card is `Closed`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum Card {
+    /// What a card always said: answer with the words («sí» or «no», or the phrase). An engine that does not tell
+    /// whether its question is still open (a fake) leaves the card here.
+    #[default]
+    Ask,
+    /// The engine still holds the question and no turn runs: its keys answer it (`y`/`s` «sí», `n` «no»; a dangerous
+    /// one takes only `n`).
+    Keys,
+    /// It expired unanswered: nothing was done and no key answers it.
+    Expired,
+    /// Answered, cancelled or replaced: the card keeps only what it asked.
+    Closed,
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum Entry {
@@ -143,6 +176,8 @@ pub(super) struct Log {
     pushed: usize,
     /// True while the last entry is an in-progress `SayDelta` draft awaiting `Say`.
     draft: bool,
+    /// How the newest `Confirm` entry is answered (S14); a new card starts at `Card::Ask`.
+    card: Card,
 }
 
 impl Log {
@@ -170,6 +205,17 @@ impl Log {
     /// How many entries were ever pushed.
     pub(super) fn pushed(&self) -> usize {
         self.pushed
+    }
+
+    /// How the newest card is answered now (S14). True when that changed what it draws.
+    pub(super) fn set_card(&mut self, card: Card) -> bool {
+        std::mem::replace(&mut self.card, card) != card
+    }
+
+    /// How the newest card is answered (S14).
+    #[cfg(test)]
+    pub(super) fn card(&self) -> Card {
+        self.card
     }
 
     /// AETHER's answers on screen (final `Say`s, as shown), the last first: what `/copy` takes.
@@ -258,6 +304,9 @@ impl Log {
             }
             AetherEvent::Confirm { title, what, danger, .. } => {
                 self.drop_draft();
+                // A new question: the card before it is no longer the open one, and this one is answered with words
+                // until the panel knows the engine holds it.
+                self.card = Card::Ask;
                 let entry = Entry::Confirm { title: title.clone(), what: what.clone(), danger: danger.clone() };
                 if memory_confirmation::approval(title, what, danger) {
                     self.push_bounded(entry, memory_confirmation::MAX_CHARS);
@@ -689,8 +738,9 @@ pub(super) fn markdown(text: &str, inner: usize, paper: Paper) -> Vec<Line<'stat
 /// A confirmation (S26): a banner on a tinted block behind a `▌` bar, amber for an ordinary question and ruby, under
 /// one hazard rule, for a dangerous one (tui-constelacion S6: the bar on every row closes the block, so no second rule
 /// follows it). It says what will be done, why it is dangerous and how to answer; the exact phrase a dangerous one
-/// needs is drawn as a badge.
-fn confirm_lines(title: &str, what: &str, danger: &[String], inner: usize) -> Vec<Line<'static>> {
+/// needs is drawn as a badge. How it says to answer follows `card` (S14): the words, its keys, that it expired, or
+/// nothing once it was answered.
+fn confirm_lines(title: &str, what: &str, danger: &[String], inner: usize, card: Card) -> Vec<Line<'static>> {
     let accent = if danger.is_empty() { theme::AMBER } else { theme::RUBY };
     let bg = theme::mix(NIGHT, accent, 0.14);
     let on = Style::new().fg(TEXT).bg(bg);
@@ -698,8 +748,18 @@ fn confirm_lines(title: &str, what: &str, danger: &[String], inner: usize) -> Ve
     let mut rows: Vec<Vec<Span<'static>>> = vec![vec![Span::styled(format!("⚠ {title}"), on.fg(accent).add_modifier(Modifier::BOLD))]];
     rows.extend(last::wrap(what, room).into_iter().map(|l| vec![Span::styled(l, on)]));
     rows.extend(danger.iter().flat_map(|d| last::wrap(&format!("peligro: {d}"), room)).map(|l| vec![Span::styled(l, on.fg(theme::RUBY).add_modifier(Modifier::BOLD))]));
-    let answer = if danger.is_empty() { "responde «sí» o «no»".to_owned() } else { format!("escribe exactamente {MAX_PHRASE} o «no»") };
-    for row in last::wrap(&answer, room) {
+    let answer = match (card, danger.is_empty()) {
+        (Card::Ask, true) => Some("responde «sí» o «no»".to_owned()),
+        (Card::Ask, false) => Some(format!("escribe exactamente {MAX_PHRASE} o «no»")),
+        (Card::Keys, true) => Some(CARD_KEYS.to_owned()),
+        (Card::Keys, false) => Some(format!("{CARD_PHRASE} {MAX_PHRASE} · n no")),
+        (Card::Expired, _) => None,
+        (Card::Closed, _) => None,
+    };
+    if card == Card::Expired {
+        rows.extend(last::wrap(CARD_EXPIRED, room).into_iter().map(|l| vec![Span::styled(l, on.fg(MUTED).add_modifier(Modifier::ITALIC))]));
+    }
+    for row in answer.iter().flat_map(|answer| last::wrap(answer, room)) {
         let bold = on.add_modifier(Modifier::BOLD);
         rows.push(match row.split_once(MAX_PHRASE) {
             Some((before, after)) => vec![Span::styled(before.to_owned(), bold), Span::styled(MAX_PHRASE, bold.fg(NIGHT).bg(theme::RUBY)), Span::styled(after.to_owned(), bold)],
@@ -721,8 +781,8 @@ fn confirm_lines(title: &str, what: &str, danger: &[String], inner: usize) -> Ve
     lines
 }
 
-/// The lines of one entry for `width` columns (margin included).
-fn entry_lines(entry: &Entry, width: usize) -> Vec<Line<'static>> {
+/// The lines of one entry for `width` columns (margin included); `card` says how a confirmation is answered.
+fn entry_lines(entry: &Entry, width: usize, card: Card) -> Vec<Line<'static>> {
     let inner = width.saturating_sub(2 * MARGIN).max(1);
     let muted = Style::new().fg(MUTED).bg(NIGHT);
     let aether = base().fg(LAVENDER);
@@ -752,7 +812,7 @@ fn entry_lines(entry: &Entry, width: usize) -> Vec<Line<'static>> {
             }
             vec![Line::from(spans)]
         }
-        Entry::Confirm { title, what, danger } => confirm_lines(title, what, danger, inner),
+        Entry::Confirm { title, what, danger } => confirm_lines(title, what, danger, inner, card),
         Entry::Notice(text) => last::wrap(text, inner).into_iter().map(|l| Line::from(vec![margin(), Span::styled(l, muted)])).collect(),
         Entry::Error(text) => last::wrap(&format!("✕ {text}"), inner).into_iter().map(|l| Line::from(vec![margin(), Span::styled(l, base().fg(theme::RUBY))])).collect(),
         Entry::Output { title, body } => {
@@ -774,8 +834,11 @@ pub(super) fn window(log: &Log, width: usize, height: usize, offset: usize) -> V
     let need = height.saturating_add(offset);
     let mut out: Vec<Line<'static>> = Vec::new();
     let mut newer: Option<&Entry> = None;
+    // Only the newest card can still be open (one question at a time, S14); the ones before it were answered or replaced.
+    let open_card = log.entries.iter().rposition(|e| matches!(e, Entry::Confirm { .. }));
     for (index, entry) in log.entries.iter().enumerate().rev() {
-        let mut lines = entry_lines(entry, width);
+        let card = if Some(index) == open_card { log.card } else { Card::Closed };
+        let mut lines = entry_lines(entry, width, card);
         let previous = index.checked_sub(1).and_then(|i| log.entries.get(i));
         if width >= 13 && matches!(entry, Entry::Aether { is_final: true, .. })
             && matches!(previous, Some(Entry::Tool { .. } | Entry::Aether { is_final: false, .. }))
@@ -889,6 +952,34 @@ fn activity_line(activity: &Activity, width: usize) -> Line<'static> {
     Line::from(spans)
 }
 
+/// The queue under the conversation (S14): `en cola (N)` and how to take one back, then the first line of each queued
+/// message, oldest first, at most `QUEUE_ROWS` of them and a count of the rest. `paused`: a question waits for its
+/// answer, which no queued line gives, so the queue says it waits too. Nothing while the queue is empty.
+fn queue_lines(queued: &[&str], paused: bool, width: usize) -> Vec<Line<'static>> {
+    if queued.is_empty() || width <= 2 * MARGIN {
+        return Vec::new();
+    }
+    let room = width - 2 * MARGIN;
+    let quiet = Style::new().fg(MUTED).bg(NIGHT);
+    let why = if paused { " · espera a que respondas la pregunta" } else { " · ↑ edita el último" };
+    let head = super::commands::clip(&format!("{QUEUE_HEAD} ({}){why}", queued.len()), room);
+    let count = head.chars().take_while(|c| *c != ')').count() + 1;
+    let (lit, rest): (String, String) = (head.chars().take(count).collect(), head.chars().skip(count).collect());
+    let mut lines = vec![Line::from(vec![margin(), Span::styled(lit, base().fg(theme::AMBER).add_modifier(Modifier::BOLD)), Span::styled(rest, quiet)])];
+    for text in queued.iter().take(QUEUE_ROWS) {
+        // The start of its first line, cleaned like every text that reaches the screen.
+        let first: String = text.split('\n').next().unwrap_or_default().chars().take(room + 1).collect();
+        let first = last::sanitize(&first);
+        let more = if text.contains('\n') { " …" } else { "" };
+        let row = super::commands::clip(&format!("  › {}{more}", first.trim()), room);
+        lines.push(Line::from(vec![margin(), Span::styled(row, base().fg(theme::NEUTRAL))]));
+    }
+    if queued.len() > QUEUE_ROWS {
+        lines.push(Line::from(vec![margin(), Span::styled(super::commands::clip(&format!("  … y {} más", queued.len() - QUEUE_ROWS), room), quiet)]));
+    }
+    lines
+}
+
 /// AETHER's state as a pill, in words alone (tui-constelacion S6: the colour says the state, no glyph does): neutral at
 /// rest, the phase of the running turn in its colour, amber while a question waits for its answer. The spinner turns
 /// on the live row only.
@@ -963,23 +1054,27 @@ pub(super) fn render(frame: &mut Frame, inner: Rect, panel: &Panel) {
     frame.render_widget(Paragraph::new(head).style(base()), head_area);
 
     // Conversation: newest at the bottom (or `scroll` rows above it); a short one sits on the last rows, sky above it.
-    // A running turn keeps the last row of the body for its live row, and the row above it blank when there is room, so
-    // what AETHER is doing stays in view wherever the conversation is scrolled.
+    // A running turn keeps the last rows of the body for its live row, and the queued messages under it (S14), with a
+    // blank row above them when there is room, so what AETHER is doing and what waits stay in view wherever the
+    // conversation is scrolled. Every one of those rows is out of the conversation's view (`set_view`).
     let (width, height) = (usize::from(body.width), usize::from(body.height));
     let live = panel.activity().filter(|_| height > 0 && width > 2 * MARGIN).map(|activity| activity_line(&activity, width));
-    let reserved = match (&live, height) {
-        (None, _) => 0,
-        (Some(_), 4..) => 2,
-        (Some(_), _) => 1,
+    let queued = panel.queued();
+    let mut tail: Vec<Line<'static>> = live.into_iter().chain(queue_lines(&queued, panel.queue_paused(), width)).collect();
+    tail.truncate(height);
+    let reserved = match tail.len() {
+        0 => 0,
+        rows if height >= rows + 3 => rows + 1,
+        rows => rows,
     };
-    let talk = height - reserved;
+    let talk = height.saturating_sub(reserved);
     panel.set_view(width, talk);
     let mut lines = window(panel.log(), width, talk, panel.scroll_offset());
-    if let Some(live) = live {
-        if reserved == 2 && !lines.is_empty() {
+    if !tail.is_empty() {
+        if reserved > tail.len() && !lines.is_empty() {
             lines.push(Line::default());
         }
-        lines.push(live);
+        lines.extend(tail);
     } else if lines.is_empty() && width > 2 * MARGIN {
         // Nothing said yet in this session: one quiet line where the conversation will start, so the panel is not a void.
         let room = width - 2 * MARGIN;

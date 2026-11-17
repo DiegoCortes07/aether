@@ -2274,3 +2274,89 @@ fn greater_and_less_than_step_through_the_hosted_terminals_in_navigation_only() 
     assert_eq!(s.input, ">", "text in the input");
     assert_eq!(State::default().handle(ev(K::Char('>'), M::NONE, Kind::Repeat)), Action::None, "a held one fires once");
 }
+
+// ---------- terminal-manager S14: the keys of AETHER's question (rule 18) and the queue (rule 19) ----------
+
+#[test]
+fn y_s_and_n_on_an_empty_input_answer_an_open_question_as_the_typed_words_would() {
+    for (c, answer) in [('y', "sí"), ('Y', "sí"), ('s', "sí"), ('S', "sí"), ('n', "no"), ('N', "no")] {
+        let mut s = typing();
+        s.question = Question::Plain;
+        assert_eq!(s.handle(ch(c)), Action::Submit(answer.into()), "{c}");
+        assert!(s.input.is_empty(), "{c}: nothing was typed");
+    }
+    // Shift reported as a modifier is still the plain letter.
+    let mut s = typing();
+    s.question = Question::Plain;
+    assert_eq!(s.handle(ev(K::Char('Y'), M::SHIFT, Kind::Press)), Action::Submit("sí".into()));
+}
+
+#[test]
+fn a_dangerous_question_takes_only_n_and_y_or_s_is_typed() {
+    let mut s = typing();
+    s.question = Question::Danger;
+    assert_eq!(s.handle(ch('y')), Action::Redraw);
+    assert_eq!(s.input, "y", "the phrase is what authorizes it, so the letter is text");
+    let mut s = typing();
+    s.question = Question::Danger;
+    assert_eq!(s.handle(ch('s')), Action::Redraw);
+    let mut s = typing();
+    s.question = Question::Danger;
+    assert_eq!(s.handle(ch('n')), Action::Submit("no".into()));
+}
+
+#[test]
+fn the_question_keys_are_text_once_something_is_typed_without_an_open_question_in_command_mode_and_with_altgr() {
+    let mut s = typing();
+    s.question = Question::Plain;
+    type_str(&mut s, "ok");
+    assert_eq!(s.handle(ch('n')), Action::Redraw);
+    assert_eq!(s.input, "okn", "with text, every key is typed (rule 5)");
+    let mut s = typing();
+    assert_eq!(s.handle(ch('y')), Action::Redraw, "no question: typed");
+    assert_eq!(s.input, "y");
+    let mut s = State::default();
+    s.question = Question::Plain;
+    assert_eq!(s.handle(ch('/')), Action::FocusInput);
+    assert_eq!(s.handle(ch('n')), Action::Redraw, "command mode: typed");
+    assert_eq!(s.input, "n");
+    let mut s = typing();
+    s.question = Question::Plain;
+    assert_eq!(s.handle(ev(K::Char('y'), M::CONTROL | M::ALT, Kind::Press)), Action::Redraw, "AltGr types");
+    assert_eq!(s.input, "y");
+    // In navigation `y` keeps copying the last reply (rule 15).
+    let mut s = State::default();
+    s.question = Question::Plain;
+    assert_eq!(s.handle(ch('y')), Action::CopyReply);
+}
+
+#[test]
+fn up_on_an_empty_input_takes_the_newest_queued_message_back_and_otherwise_keeps_its_meaning() {
+    let mut s = typing();
+    s.accepted_message("anterior");
+    s.queued = 2;
+    assert_eq!(s.handle(key(K::Up)), Action::Unqueue);
+    assert!(s.input.is_empty(), "the loop puts the message in");
+    s.take_back("en cola\nsegunda");
+    assert_eq!((s.input.as_str(), s.cursor), ("en cola\nsegunda", "en cola\nsegunda".len()));
+    // With text, Up moves between the lines and then browses the history, as before (rule 12).
+    s.queued = 1;
+    assert_eq!(s.handle(key(K::Up)), Action::Redraw);
+    assert_eq!(s.input, "en cola\nsegunda", "the line above");
+    s.handle(key(K::Up));
+    assert_eq!(s.input, "anterior", "then the history");
+    // Ctrl+Z undoes the take-back.
+    let mut s = typing();
+    s.queued = 1;
+    type_str(&mut s, "x");
+    s.handle(key(K::Backspace));
+    assert_eq!(s.handle(key(K::Up)), Action::Unqueue);
+    s.take_back("vuelve");
+    s.handle(ev(K::Char('z'), M::CONTROL, Kind::Press));
+    assert_eq!(s.input, "");
+    // Nothing queued: the history, as before.
+    let mut s = typing();
+    s.accepted_message("anterior");
+    assert_eq!(s.handle(key(K::Up)), Action::Redraw);
+    assert_eq!(s.input, "anterior");
+}

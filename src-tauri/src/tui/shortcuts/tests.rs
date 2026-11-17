@@ -118,3 +118,15 @@ fn the_radar_filter_and_the_quick_jumps_are_in_the_table() {
     assert_eq!(words(BAR_FILTRO), ["Enter mantener", "Esc borrar", "↑ ↓ mover"]);
     assert_eq!(words(BAR_FILTRADO)[..2], ["Esc quitar", "f filtro"]);
 }
+
+#[test]
+fn the_queue_and_question_keys_are_in_the_table_under_entrada() {
+    // terminal-manager S14: the queue and the keys of AETHER's cards.
+    for keys in ["↑", "y / s", "n"] {
+        assert!(listed(keys, ENTRADA), "{keys} is missing from «{ENTRADA}»");
+    }
+    let about = |keys: &str, context: &str| SHORTCUTS.iter().find(|s| s.keys == keys && s.context == context).map(|s| s.about).unwrap_or_default();
+    assert!(about("Enter", ENTRADA).contains("en cola"), "{}", about("Enter", ENTRADA));
+    assert!(about("Ctrl+X", RADAR_Y_ENTRADA).contains("en cola"), "{}", about("Ctrl+X", RADAR_Y_ENTRADA));
+    assert!(about("y / s", ENTRADA).contains("peligrosa"));
+}

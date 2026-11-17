@@ -1312,7 +1312,8 @@ fn keystroke_paste(first: crossterm::event::KeyEvent, next_event: &mut impl FnMu
 /// `panel` is AETHER's chat (`None`: the empty shell). Its events are drained and a finished turn noticed on every tick and
 /// after every key; Esc leaves input focus, Ctrl+X (or Ctrl+C with an empty input) explicitly cancels the running turn, a
 /// first Ctrl+C otherwise only arms the quit (keys rule 2), a plain line (`Action::Submit`) is sent to
-/// AETHER on a background thread, and a refused one (turn running, no chat) keeps its text in the input. Leaving the loop,
+/// AETHER on a background thread or, while a turn runs, waits in the chat's queue (terminal-manager S14), and a refused
+/// one (no chat) keeps its text in the input. Leaving the loop,
 /// by `Quit`, an error or a panic, cancels a running turn and waits for it a bounded time (`Panel::shutdown` and `Drop`).
 ///
 /// Input is handled in bursts (tui-five-adjustments S4). `next_event(wait)` waits up to `wait` for an event; after an
@@ -1408,8 +1409,6 @@ where
     let mut ahead: VecDeque<Event> = VecDeque::new();
     // Something changed the screen and its frame waits until the queued input is handled.
     let mut dirty = false;
-    // The running turn was already cancelled by a key (keys rule 2); cleared once no turn runs.
-    let mut cancel_sent = false;
     loop {
         let event = match ahead.pop_front() {
             Some(event) => Some(event),
@@ -1581,10 +1580,13 @@ where
                 // The key machine is told whether a detail window is on screen: its keys then go to the window (keys rule 9).
                 state.window = board.window_open();
                 // ...and the clock and whether a turn runs that nobody cancelled yet (keys rule 2): once a Ctrl+C or Ctrl+X
-                // has cancelled it, the next Ctrl+C arms the quit even if the turn has not ended.
-                let busy = panel.as_ref().is_some_and(Panel::busy);
-                cancel_sent &= busy;
-                state.busy = busy && !cancel_sent;
+                // has cancelled it, the next Ctrl+C arms the quit even if the turn has not ended. A queued message's turn
+                // that starts after it is a new one (terminal-manager S14).
+                state.busy = panel.as_ref().is_some_and(Panel::uncancelled);
+                // ...and what the keys of AETHER's open question may answer, read from the engine now, and how many
+                // messages wait in the queue (keys rules 18, 19).
+                state.question = panel.as_ref().map_or(keys::Question::None, Panel::question_keys);
+                state.queued = panel.as_ref().map_or(0, Panel::queue_len);
                 state.now_ms = crate::collector::now_ms();
                 // ...and how far the help window it draws scrolls (keys rule 10).
                 if state.modal == Some(Modal::Legend) {
@@ -1865,20 +1867,25 @@ where
         if let (Action::ChatScroll(scroll), Some(panel)) = (&action, panel.as_mut()) {
             panel.scroll(*scroll);
         }
-        // Plain text goes to AETHER; a refused line (turn running, no chat) stays in the input as a draft.
+        // Plain text goes to AETHER, or waits in its queue while a turn runs (S14); a refused line (no chat) stays in the
+        // input as a draft. Cancelling a turn keeps the queue.
         if action == Action::CancelTurn {
             if let Some(panel) = panel.as_mut() {
-                if panel.escape() && panel.busy() {
-                    cancel_sent = true;
-                }
+                panel.escape();
+            }
+        }
+        // Up on an empty input takes the newest queued message back to be edited (keys rule 19).
+        if action == Action::Unqueue {
+            if let Some(text) = panel.as_mut().and_then(Panel::unqueue_last) {
+                state.take_back(&text);
             }
         }
         if let Action::Submit(text) = &action {
             match panel.as_mut().map(|p| p.submit_scoped(text, board.selected_session())) {
-                Some(Submit::Sent) => state.accepted_message(text),
+                Some(Submit::Sent | Submit::Queued) => state.accepted_message(text),
                 Some(Submit::Empty) | None => {},
                 // The line comes back as it was typed, chips included.
-                Some(Submit::Busy | Submit::Unavailable) => state.restore_submitted(text),
+                Some(Submit::Unavailable) => state.restore_submitted(text),
             }
         }
         match action {

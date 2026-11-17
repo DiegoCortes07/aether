@@ -2405,12 +2405,13 @@ arrows still select suggestions, and Radar arrows still navigate the tree.
 **Confirmations.** AETHER asks and the turn ends; the answer is the user's next message, read by Rust before anything else
 (`parse_answer`): «sí» (dale, ok, vale, hazlo, confirmo, adelante...) or «no» (cancela, olvídalo...); for something dangerous
 the exact phrase `AUTORIZO PELIGRO`; anything else cancels the question and is a new message. The question lasts 60 s in
-AETHER's memory. There is no extra key: `i`, the words, Enter.
+AETHER's memory. Since terminal-manager S14 an open card also takes `y`/`s`/`n` on an empty input (see «Chat behaviour:
+queue, cards»).
 
 **Concurrency (risk items 2 and 4).**
 - One turn at a time. Enter starts one `std::thread` (`aether-turn`) that runs `Aether::say`; the UI thread never waits.
-  While it runs, another Enter is refused with a visible note («AETHER sigue con el turno anterior… Ctrl+X para cancelarlo»),
-  never queued; the refused text stays in the input as a draft. (`Aether::say` has its own per-process turn lock as well.)
+  While it runs, another Enter queues the message in the panel (terminal-manager S14: «Chat behaviour: queue, cards»),
+  sent when the turn ends; it is no longer refused. (`Aether::say` has its own per-process turn lock as well.)
 - The turn reports through a channel; the result is looked at only when the event queue is empty, so an answer never shows
   after its own error. An error (including a cancelled turn's) is shown as `✕ …`.
 - Quit (`q`, Ctrl+C) and any other exit of the loop (error, panic: `Drop`) cancel a running turn and wait at most 2 s for its
@@ -2867,6 +2868,43 @@ The key machine stays pure: the loop tells it the time (`State::now_ms`) and whe
 is running (`State::busy`) before every key. Tests that script the loop through `one_at_a_time` end it with one Ctrl+C,
 which that test source turns into a confirmed quit (`scripted_quit`, tests only); the tests of the keys themselves hand
 the real key over.
+
+## Chat behaviour: queue, cards (terminal-manager T5a; S14)
+
+**Message queue.** Enter while AETHER runs a turn no longer refuses the line: the message waits in the chat panel's
+queue (`Panel::submit_scoped` answers `Submit::Queued`; the input clears and the line goes to the input's history like
+any accepted message). Chips are expanded when the line is queued, so the queue holds exactly what will be sent, with
+the radar row selected when it was typed. Under the conversation, below the live row of the running turn, the queue
+reads «en cola (N) · ↑ edita el último» and one row per message with its first line («› …», at most three rows and «… y
+N más»). Each time a turn ends, `poll` sends the oldest queued message through the same path as Enter (`send_now`), so
+the conversation, `/retry` and the answer rules see it as a typed message. The queue lives in the panel, not in the
+engine: cancelling a turn (Ctrl+X, or Ctrl+C on an empty input) keeps it, and its next message goes once the cancelled
+turn ends; that turn is a new one, which Ctrl+C or Ctrl+X cancels again (`Panel::uncancelled` replaced the loop's
+«already cancelled» flag, so a queued turn that starts right after a cancelled one is not mistaken for it). Up on an
+empty input takes the newest queued message back into the input to be edited (`Action::Unqueue`, keys rule 19); with
+text in the input Up keeps moving between lines and through the history. Quitting drops what is still queued.
+
+**A question pauses the queue.** While a question of AETHER's waits for its answer, nothing queued is sent («en cola (N)
+· espera a que respondas la pregunta»): a queued line never answers a question. What the user types and sends then goes
+at once, as before (it answers the question, or is a new message that moves past it); the queue goes on once the
+question was answered, cancelled or expired.
+
+**Cards with keys.** The newest confirmation card says how it is answered now (`chat::Card`), decided once no turn runs
+from the ENGINE's question (`Engine::question_expires`), never from what the panel remembers (the engine announces a
+question before it stores it, so nothing is decided while a turn runs):
+
+- Open, ordinary: «y sí · n no». In input focus with an EMPTY input, `y` or `s` sends «sí» and `n` sends «no», exactly
+  as typing the word and Enter would (keys rule 18; the loop reads `Panel::question_keys` before every key). With any
+  text typed, in command mode, with AltGr, or in navigation (where `y` copies the last reply), the letters are text.
+- Open, dangerous: «escribe la frase de confirmación AUTORIZO PELIGRO · n no». `y` and `s` are typed (the exact phrase
+  is what authorizes it), `n` still answers «no». A plain «sí» typed to it leaves the question open in the engine, and
+  the card opens again when that turn ends.
+- Expired (60 s): «la pregunta venció: no se hizo nada; pídelo otra vez si aún lo quieres». No key answers it, the chat
+  no longer says it waits for an answer (`asking` ends, so the state pill, `/clear` and typed writes agree), and the
+  queue goes on.
+- Answered, cancelled (Esc, Ctrl+X) or replaced: the card keeps only what it asked. Older cards are always drawn so.
+- An engine that does not say whether it holds its question (a test fake) keeps the card's old wording («responde «sí» o
+  «no»»), and its keys stay text.
 
 ## Help window and key bar (terminal-manager T6a; S10)
 
