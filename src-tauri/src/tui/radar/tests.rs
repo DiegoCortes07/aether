@@ -549,3 +549,52 @@ fn a_hidden_agent_is_in_neither_the_radar_rows_nor_the_shared_session_rows_and_c
     memory.unhide_agent("a").unwrap();
     assert_eq!(radar(&store.snapshot(), NOW, Coverage::Live).rows.len(), 3);
 }
+
+// ---------- terminal-manager S8: the radar filter ----------
+
+fn filter_row(id: &str, depth: usize, agent: &str, project: &str, state: &'static str) -> RadarRow {
+    RadarRow {
+        id: id.into(), depth, agent: agent.into(), source: None, project: Some(format!(r"C:\work\{project}")), model: None,
+        state, word: state_word(state), age_ms: 0, open_tools: 0, role: None, unread: false,
+    }
+}
+
+#[test]
+fn the_filter_folds_case_and_spanish_accents() {
+    assert_eq!(fold("Sesión ÁÉÍÓÚ Ü ñ CLAUDE"), "sesion aeiou u ñ claude");
+}
+
+#[test]
+fn a_row_matches_by_agent_shown_name_model_project_state_role_or_terminal_title() {
+    let mut row = filter_row("s", 0, "claude", "agent-radar", "waiting-permission");
+    row.source = Some("gentle-shell".into());
+    row.model = Some("claude-opus-5-5".into());
+    for needle in ["claude", "gentle", "opus", "radar", "esperando", "permiso"] {
+        assert!(matches(&row, needle, &[]), "{needle}");
+    }
+    assert!(!matches(&row, "work", &[]), "the folder name only, never the whole path");
+    assert!(!matches(&row, "codex", &[]));
+    assert!(matches(&row, "servidor", &["Mi servidor", "pwsh"]), "the host's title of its terminal");
+    assert!(matches(&row, "pwsh", &["Mi servidor", "pwsh"]), "and its program");
+    let mut sub = filter_row("k", 1, "claude", "x", "working");
+    sub.role = Some("Explore".into());
+    assert!(matches(&sub, "explore", &[]), "a sub-agent by its role");
+    assert!(matches(&filter_row("i", 0, "codex", "x", "idle"), "reposo", &[]), "the state word");
+}
+
+#[test]
+fn the_filter_keeps_whole_families_so_no_sub_agent_loses_its_star() {
+    let rows = vec![
+        filter_row("a", 0, "claude", "one", "working"),
+        filter_row("a1", 1, "codex", "one", "working"),
+        filter_row("a2", 2, "claude", "one", "idle"),
+        filter_row("b", 0, "codex", "two", "idle"),
+        filter_row("c", 0, "agy", "three", "error"),
+        filter_row("c1", 1, "agy", "three", "working"),
+    ];
+    let ids = |rows: Vec<RadarRow>| rows.into_iter().map(|r| r.id).collect::<Vec<_>>();
+    assert_eq!(ids(filtered(&rows, |r| matches(r, "codex", &[]))), ["a", "a1", "a2", "b"], "a sub-agent that matches keeps its star and its siblings");
+    assert_eq!(ids(filtered(&rows, |r| matches(r, "three", &[]))), ["c", "c1"]);
+    assert_eq!(ids(filtered(&rows, |r| matches(r, "nada", &[]))), Vec::<String>::new());
+    assert_eq!(ids(filtered(&rows, |_| true)), ["a", "a1", "a2", "b", "c", "c1"], "in the radar's order");
+}

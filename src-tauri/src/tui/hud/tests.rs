@@ -129,7 +129,7 @@ fn well() -> HudModel {
 
 /// Six sessions, three of them working, two that need the user.
 fn fleet() -> Stats {
-    Stats { sessions: 6, working: 3, alerts: 2 }
+    Stats { sessions: 6, working: 3, alerts: 2, unread: 0 }
 }
 
 /// The row with every run of spaces as one.
@@ -142,7 +142,7 @@ const ACCENTS: [Color; 4] = [theme::EMERALD, theme::AMBER, theme::RUBY, theme::C
 #[test]
 fn a_bar_with_nothing_wrong_is_the_brand_one_sentence_and_en_linea() {
     // tui-constelacion S2: seven pieces of state became one sentence and one reading.
-    let line = bar(Some(&well()), Stats { sessions: 6, working: 3, alerts: 0 }, Some("available"), 120);
+    let line = bar(Some(&well()), Stats { sessions: 6, working: 3, alerts: 0, unread: 0 }, Some("available"), 120);
     assert_eq!(words(&line), format!("✦ AETHER │ 6 sesiones · 3 trabajando ● en línea {VERSION}"));
     assert_eq!(line.width(), 120, "the reading and the version end at the right edge");
     assert!(text(&line).ends_with(&format!("● en línea  {VERSION} ")), "{:?}", text(&line));
@@ -162,9 +162,9 @@ fn a_bar_with_nothing_wrong_is_the_brand_one_sentence_and_en_linea() {
 #[test]
 fn the_sentence_counts_the_sessions_and_the_ones_that_work() {
     let sentence = |stats: Stats| words(&bar(Some(&well()), stats, None, 200));
-    assert_eq!(sentence(Stats { sessions: 1, working: 1, alerts: 0 }), format!("✦ AETHER │ 1 sesión · 1 trabajando ● en línea {VERSION}"));
+    assert_eq!(sentence(Stats { sessions: 1, working: 1, alerts: 0, unread: 0 }), format!("✦ AETHER │ 1 sesión · 1 trabajando ● en línea {VERSION}"));
     // Nothing works: the count alone, no «0 trabajando».
-    assert_eq!(sentence(Stats { sessions: 4, working: 0, alerts: 0 }), format!("✦ AETHER │ 4 sesiones ● en línea {VERSION}"));
+    assert_eq!(sentence(Stats { sessions: 4, working: 0, alerts: 0, unread: 0 }), format!("✦ AETHER │ 4 sesiones ● en línea {VERSION}"));
     // No session on the radar: no sentence and no divider waiting for one.
     assert_eq!(sentence(Stats::default()), format!("✦ AETHER ● en línea {VERSION}"));
 }
@@ -175,9 +175,9 @@ fn what_needs_the_user_is_one_amber_pill_and_it_is_absent_at_zero() {
     assert_eq!(words(&line), format!("✦ AETHER │ 6 sesiones · 3 trabajando 2 avisos ● en línea {VERSION}"));
     let pill = line.spans.iter().find(|s| s.content.contains("avisos")).unwrap();
     assert_eq!((pill.content.as_ref(), pill.style), (" 2 avisos ", theme::pill("x", theme::AMBER).style));
-    let one = bar(Some(&well()), Stats { sessions: 2, working: 0, alerts: 1 }, None, 200);
+    let one = bar(Some(&well()), Stats { sessions: 2, working: 0, alerts: 1, unread: 0 }, None, 200);
     assert!(text(&one).contains("2 sesiones   1 aviso "), "{:?}", text(&one));
-    assert!(!text(&bar(Some(&well()), Stats { sessions: 2, working: 1, alerts: 0 }, None, 200)).contains("aviso"));
+    assert!(!text(&bar(Some(&well()), Stats { sessions: 2, working: 1, alerts: 0, unread: 0 }, None, 200)).contains("aviso"));
     // The pill is the only thing on the row with a background, and the only amber.
     let tinted: Vec<&str> = line.spans.iter().filter(|s| s.style.bg.is_some()).map(|s| s.content.as_ref()).collect();
     assert_eq!(tinted, [" 2 avisos "]);
@@ -313,4 +313,26 @@ fn a_balance_reading_changes_the_model_only_when_what_it_shows_changes() {
     assert_ne!(with(Some(&left(4.99, 1))), with(Some(&left(5.0, 1))));
     assert_eq!(with(Some(&left(5.0, 1))).segments.last().map(String::as_str), Some("DeepSeek Saldo $5.00"));
     assert_eq!(with(Some(&left(5.0, 1))).line(), HEAD, "the status row says nothing of money");
+}
+
+#[test]
+fn what_changed_unseen_is_a_cyan_pill_after_the_avisos_and_it_stays_at_every_width() {
+    // terminal-manager S8: «the HUD shows the count of rows needing attention and of unread rows». The amber pill keeps
+    // counting what needs the user (the sky's badges); the cyan one counts the sky's «unread» dots.
+    let stats = Stats { unread: 3, ..fleet() };
+    let line = bar(Some(&well()), stats, None, 200);
+    assert_eq!(words(&line), format!("✦ AETHER │ 6 sesiones · 3 trabajando 2 avisos • 3 sin leer ● en línea {VERSION}"));
+    let pill = line.spans.iter().find(|s| s.content.contains(UNREAD_WORDS)).unwrap();
+    assert_eq!((pill.content.as_ref(), pill.style), (" • 3 sin leer ", theme::pill("x", theme::CYAN).style));
+    assert!(text(&line).contains(" 2 avisos    • 3 sin leer "), "two cells between the pills: {:?}", text(&line));
+    // Alone, it follows the sentence as the amber one would.
+    let alone = bar(Some(&well()), Stats { unread: 1, ..Stats { sessions: 2, working: 0, alerts: 0, unread: 0 } }, None, 200);
+    assert!(text(&alone).contains("2 sesiones   • 1 sin leer "), "{:?}", text(&alone));
+    // At zero there is none, and the amber pill is as it was.
+    assert!(!text(&bar(Some(&well()), fleet(), None, 200)).contains(UNREAD_WORDS));
+    // Like the amber pill it never gives way: the optional parts go first.
+    for width in [0, 30, 60, 90] {
+        let line = text(&bar(Some(&well()), stats, Some("available"), width));
+        assert!(line.contains("2 avisos") && line.contains("• 3 sin leer"), "{width}: {line:?}");
+    }
 }

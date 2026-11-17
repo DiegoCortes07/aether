@@ -1540,7 +1540,7 @@ mod visual {
         let p = panels(180, 30);
         let buf = buffer(180, 30, &State::default(), &board_of(vec![]), &Picker::default());
         let row: String = (0..180).map(|x| buf[(x, p.input.y)].symbol()).collect();
-        assert_eq!(words(&row), "NORMAL o abrir i escribir / comandos ? ayuda q salir ! avisos m proveedor Tab plegar j k mover");
+        assert_eq!(words(&row), "NORMAL o abrir i escribir / comandos f filtrar ? ayuda q salir ! avisos Alt+1–9 saltar < > terminal m proveedor Tab plegar j k mover");
         let badge = cells(&buf, p.input, "NORMAL");
         assert!(badge.iter().all(|c| c.fg == theme::CANVAS && c.bg == theme::CYAN), "a solid badge");
         assert_bold(&badge, "badge");
@@ -1564,8 +1564,8 @@ mod visual {
         // terminal-manager S10: «Clip gracefully on narrow screens». The keys keep their order, the row never wraps onto
         // the panels, and a key that does not fit is not drawn at all rather than cut in the middle of its word.
         for (w, kept) in [
-            (100, "NORMAL o abrir i escribir / comandos ? ayuda q salir ! avisos m proveedor"),
-            (80, "NORMAL o abrir i escribir / comandos ? ayuda q salir ! avisos"),
+            (100, "NORMAL o abrir i escribir / comandos f filtrar ? ayuda q salir ! avisos"),
+            (80, "NORMAL o abrir i escribir / comandos f filtrar ? ayuda"),
             (40, "NORMAL o abrir i escribir"),
             (20, "NORMAL o abrir"),
         ] {
@@ -1897,8 +1897,11 @@ mod visual {
         assert_fg(&cells(&buf, area, "error · <1 min"), theme::RUBY, "the error");
         let i = inner(area);
         let accents = |colour: Color| (i.y..i.y + i.height).flat_map(|y| (i.x..i.x + i.width).map(move |x| (x, y))).filter(|&(x, y)| buf[(x, y)].fg == colour && buf[(x, y)].symbol() != " ").count();
-        assert_eq!(accents(theme::AMBER), "esperapermiso·<1min".chars().count());
-        assert_eq!(accents(theme::RUBY), "error·<1min".chars().count());
+        // ...and the badge on each of the two stars (terminal-manager S8): ◆ amber, ✕ ruby.
+        assert_fg(&cells(&buf, area, "◆"), theme::AMBER, "the badge of the wait");
+        assert_fg(&cells(&buf, area, "✕"), theme::RUBY, "the badge of the error");
+        assert_eq!(accents(theme::AMBER), "esperapermiso·<1min◆".chars().count());
+        assert_eq!(accents(theme::RUBY), "error·<1min✕".chars().count());
         assert_eq!(accents(theme::EMERALD), 0, "nothing in the sky says «trabajando» in emerald");
         // The star that rests is dim and says for how long.
         assert_fg(&cells(&buf, area, "◈ deepseek <1 min"), theme::MUTED, "the resting star");
@@ -1994,7 +1997,7 @@ mod visual {
             folded.collapsed.insert(id.clone());
         }
         folded.rebuild(NOW);
-        assert_eq!(folded.content().unwrap().stats, hud::Stats { sessions: 6, working: 3, alerts: 2 });
+        assert_eq!(folded.content().unwrap().stats, hud::Stats { sessions: 6, working: 3, alerts: 2, unread: 0 });
     }
 
     #[test]
@@ -4281,4 +4284,314 @@ fn open_and_raw_open_without_a_hosted_terminal_say_so() {
         let frame = screen(&terminal);
         assert!(frame.contains("Selecciona una terminal alojada"), "{key}\n{frame}");
     }
+}
+
+// ---------- terminal-manager S8: the radar filter, the quick jumps, the badges and the unread dots ----------
+
+mod radar_management {
+    use super::*;
+    use crate::model::{Agent, AgentEvent, Kind};
+
+    const NOW: u64 = 10_000_000_000;
+
+    fn at(agent: Agent, session: &str, kind: Kind, ts: u64, project: &str) -> AgentEvent {
+        let mut e = AgentEvent::new(agent, session, ts, kind);
+        e.project = Some(format!("C:\\work\\{project}"));
+        e
+    }
+
+    /// A claude at work in «one»; a codex that waits for a permission and an opencode at rest in «two».
+    fn fleet(now: u64) -> Vec<AgentEvent> {
+        vec![
+            at(Agent::Claude, "alpha", Kind::Prompt, now - 10_000, "one"),
+            at(Agent::Codex, "beta", Kind::PermissionRequest, now - 20_000, "two"),
+            at(Agent::Opencode, "gamma", Kind::Prompt, now - 40_000, "two"),
+            at(Agent::Opencode, "gamma", Kind::TurnEnd, now - 30_000, "two"),
+        ]
+    }
+
+    fn mirror(events: Vec<AgentEvent>, counter: u64) -> Mirror {
+        Mirror { key: [counter, 0, 0], coverage: Coverage::Live, offset_min: 0, events: Some(events) }
+    }
+
+    fn board_with(events: Vec<AgentEvent>) -> Board {
+        let mut board = Board::default();
+        board.sync(Some(mirror(events, 1)), NOW);
+        board
+    }
+
+    fn ids(board: &Board) -> Vec<String> {
+        board.content().unwrap().tree.iter().map(|line| if line.is_header() { line.line() } else { line.id().to_owned() }).collect()
+    }
+
+    fn drawn(board: &Board, state: &State, w: u16, h: u16) -> String {
+        let mut terminal = Terminal::new(TestBackend::new(w, h)).unwrap();
+        terminal.draw(|f| render_board(f, state, None, board.content())).unwrap();
+        screen(&terminal)
+    }
+
+    #[test]
+    fn the_filter_keeps_what_matches_with_its_project_and_the_radar_says_how_much_it_left() {
+        let mut board = board_with(fleet(NOW));
+        assert_eq!(ids(&board), ["▼ one (1 activo)", "alpha", "▼ two (1 activo · 1 en reposo)", "beta", "gamma"]);
+        // By agent: the project header stays with the session it keeps.
+        assert!(board.set_filter(Some("codex"), NOW));
+        assert_eq!(ids(&board), ["▼ two (1 activo)", "beta"]);
+        assert_eq!(board.content().unwrap().filter, Some(FilterView { query: "codex".into(), shown: 1, total: 3 }));
+        // By project, case-insensitive; by state word, accents folded.
+        board.set_filter(Some("TWO"), NOW);
+        assert_eq!(ids(&board), ["▼ two (1 activo · 1 en reposo)", "beta", "gamma"]);
+        board.set_filter(Some("reposo"), NOW);
+        assert_eq!(ids(&board), ["▼ two (1 en reposo)", "gamma"]);
+        board.set_filter(Some("ESPERANDO permiso"), NOW);
+        assert_eq!(ids(&board), ["▼ two (1 activo)", "beta"]);
+        // The telemetry bar still counts the whole radar: the filter hides, it does not forget.
+        assert_eq!(board.content().unwrap().stats, hud::Stats { sessions: 3, working: 1, alerts: 1, unread: 0 });
+        // The same query is no change; no filter brings everything back.
+        assert!(!board.set_filter(Some("ESPERANDO permiso"), NOW));
+        assert!(board.set_filter(None, NOW));
+        assert_eq!(ids(&board).len(), 5);
+        assert_eq!(board.content().unwrap().filter, None);
+    }
+
+    #[test]
+    fn the_selection_stays_on_a_row_the_filter_shows() {
+        let mut board = board_with(fleet(NOW));
+        assert_eq!(board.selected_session(), Some("alpha"));
+        board.set_filter(Some("opencode"), NOW);
+        let selected = board.selection.selected().unwrap().to_owned();
+        assert!(board.ids.contains(&selected), "{selected:?} is on the radar: {:?}", board.ids);
+        board.act(&Action::Move(keys::Dir::Down), NOW);
+        assert_eq!(board.selected_session(), Some("gamma"));
+        // Nothing matches: no row, nothing selected, and the radar says so.
+        board.set_filter(Some("nadie"), NOW);
+        assert!(board.ids.is_empty() && board.selected_session().is_none());
+        let text = drawn(&board, &State::default(), 120, 30);
+        assert!(text.contains("sin coincidencias") && text.contains("filtro «nadie» · 0 de 3"), "{text}");
+    }
+
+    #[test]
+    fn a_hosted_terminal_is_found_by_its_title_and_its_program() {
+        let mut board = board_with(fleet(NOW));
+        let mut server = hosted("srv-id");
+        server.title = "Mi servidor".into();
+        server.program = "pwsh".into();
+        board.sync_hosted(vec![server], NOW);
+        board.set_filter(Some("servidor"), NOW);
+        assert_eq!(ids(&board).len(), 2, "its project and its row: {:?}", ids(&board));
+        assert_eq!(board.content().unwrap().filter.as_ref().map(|f| (f.shown, f.total)), Some((1, 4)));
+        board.set_filter(Some("pwsh"), NOW);
+        assert_eq!(ids(&board).len(), 2);
+    }
+
+    #[test]
+    fn the_radar_border_names_the_filter_and_its_count_in_the_colour_of_the_keys() {
+        let mut board = board_with(fleet(NOW));
+        board.set_filter(Some("codex"), NOW);
+        let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
+        terminal.draw(|f| render_board(f, &State::default(), None, board.content())).unwrap();
+        let text = screen(&terminal);
+        let top = text.lines().nth(1).unwrap();
+        assert!(top.starts_with("╭ Radar ") && top.contains(" filtro «codex» · 1 de 3 "), "{top}");
+        let x = top[..top.find("filtro").unwrap()].chars().count() as u16;
+        assert_eq!(terminal.backend().buffer()[(x, 1)].fg, theme::CYAN);
+        // Its bottom border counts what the filter left.
+        assert!(text.contains("1 proyecto · 1 sesión"), "{text}");
+    }
+
+    /// Runs the loop with the fleet over `script` (keys, each drawn on its own frame) and returns the last frame.
+    fn run(script: Vec<Event>) -> String {
+        let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
+        let mut queue: VecDeque<Event> = [script, vec![ctrl_c()]].concat().into();
+        let mut offered = Some(mirror(fleet(crate::collector::now_ms()), 1));
+        run_loop_with(&mut terminal, || Ok(queue.pop_front()), || None, |_| offered.take(), || {}).unwrap();
+        screen(&terminal)
+    }
+
+    #[test]
+    fn typed_in_the_loop_the_filter_narrows_the_radar_q_is_a_letter_and_esc_brings_everything_back() {
+        let typed = run([vec![press(KeyCode::Char('f'))], chars("codex")].concat());
+        assert!(typed.contains("filtro «codex» · 1 de 3") && !typed.contains("✻ claude"), "{typed}");
+        let row = typed.lines().last().unwrap();
+        assert!(row.starts_with(" FILTRO  filtro ❯ codex") && words(row).ends_with("Enter mantener Esc borrar ↑ ↓ mover"), "{row:?}");
+        // `q` is a letter of the query: the loop did not quit, the query has it (and nothing matches).
+        let q = run([vec![press(KeyCode::Char('f'))], chars("qx")].concat());
+        assert!(q.contains("filtro «qx» · 0 de 3") && q.contains("sin coincidencias"), "{q}");
+        // Enter keeps it and gives the keys back to the radar: the bar offers to take it away.
+        let kept = run([vec![press(KeyCode::Char('f'))], chars("codex"), vec![press(KeyCode::Enter)]].concat());
+        assert!(kept.contains("filtro «codex» · 1 de 3"), "{kept}");
+        assert!(words(kept.lines().last().unwrap()).starts_with("NORMAL Esc quitar f filtro o abrir"), "{kept}");
+        // Esc clears it: the whole radar again.
+        let cleared = run([vec![press(KeyCode::Char('f'))], chars("codex"), vec![press(KeyCode::Enter), press(KeyCode::Esc)]].concat());
+        assert!(!cleared.contains("filtro «") && cleared.contains("✻ claude") && cleared.contains("⬡ codex"), "{cleared}");
+    }
+
+    #[test]
+    fn alt_and_a_number_selects_that_hosted_terminal_and_the_angle_brackets_step_through_them() {
+        let mut board = board_with(fleet(NOW));
+        board.sync_hosted(vec![hosted("t1"), hosted("t2"), hosted("t3")], NOW);
+        let order = board.hosted_order();
+        assert_eq!(order, ["t-t1", "t-t2", "t-t3"], "the radar's order");
+        assert!(board.act(&Action::Jump(2), NOW));
+        assert_eq!(board.selected_terminal().map(|s| s.id.as_str()), Some("t2"));
+        assert!(!board.act(&Action::Jump(2), NOW), "already there: nothing changes");
+        assert!(!board.act(&Action::Jump(4), NOW), "there is no fourth terminal");
+        assert!(!board.act(&Action::Jump(0), NOW));
+        assert_eq!(board.selected_terminal().map(|s| s.id.as_str()), Some("t2"));
+        // `>` and `<`: the next and the previous one, wrapping.
+        assert!(board.act(&Action::CycleTerminal(keys::Dir::Down), NOW));
+        assert_eq!(board.selected_terminal().map(|s| s.id.as_str()), Some("t3"));
+        assert!(board.act(&Action::CycleTerminal(keys::Dir::Down), NOW));
+        assert_eq!(board.selected_terminal().map(|s| s.id.as_str()), Some("t1"));
+        assert!(board.act(&Action::CycleTerminal(keys::Dir::Up), NOW));
+        assert_eq!(board.selected_terminal().map(|s| s.id.as_str()), Some("t3"));
+        // From a session that is not a terminal, `>` goes to the first one.
+        let ids = board.ids.clone();
+        board.selection.select_id("alpha", &ids);
+        assert!(board.act(&Action::CycleTerminal(keys::Dir::Down), NOW));
+        assert_eq!(board.selected_terminal().map(|s| s.id.as_str()), Some("t1"));
+        // A terminal in a folded project is found too: its project unfolds.
+        let header = board.content().unwrap().tree.iter().find(|l| l.is_header() && l.line().contains("fixture")).unwrap().id().to_owned();
+        board.collapsed.insert(header.clone());
+        let ids = board.ids.clone();
+        board.selection.select_id(&header, &ids);
+        board.rebuild(NOW);
+        assert!(board.act(&Action::Jump(3), NOW));
+        assert_eq!(board.selected_terminal().map(|s| s.id.as_str()), Some("t3"));
+        assert!(!board.collapsed.contains(&header));
+        // The filter decides what the radar lists, the jumps included.
+        board.set_filter(Some("codex"), NOW);
+        assert!(board.hosted_order().is_empty() && !board.act(&Action::Jump(1), NOW));
+    }
+
+    #[test]
+    fn a_session_whose_activity_moved_unseen_is_unread_until_it_is_selected() {
+        let mut board = board_with(fleet(NOW));
+        assert!(board.unread.is_empty(), "what is on the radar when the TUI starts is read");
+        assert_eq!(board.selected_session(), Some("alpha"));
+        // gamma (at rest) starts a new turn and beta gets its answer: both moved while alpha was selected.
+        let mut events = fleet(NOW);
+        events.push(at(Agent::Opencode, "gamma", Kind::Prompt, NOW + 1_000, "two"));
+        events.push(at(Agent::Codex, "beta", Kind::Prompt, NOW + 1_000, "two"));
+        events.push(at(Agent::Claude, "alpha", Kind::Message, NOW + 1_000, "one"));
+        assert!(board.sync(Some(mirror(events.clone(), 2)), NOW + 2_000), "the dots are worth a frame");
+        let unread: Vec<String> = board.content().unwrap().tree.iter().filter_map(|l| match l { tree::TreeLine::Session { row, .. } if row.unread => Some(row.id.clone()), _ => None }).collect();
+        assert_eq!(unread, ["beta", "gamma"], "the selected one is the one being looked at");
+        assert_eq!(board.content().unwrap().stats.unread, 2);
+        let text = drawn(&board, &State::default(), 120, 30);
+        assert!(text.contains("• 2 sin leer") && text.contains("ϟ opencode •"), "{text}");
+        // Selecting one reads it; the other stays unread.
+        board.act(&Action::Move(keys::Dir::Down), NOW + 2_000);
+        board.act(&Action::Move(keys::Dir::Down), NOW + 2_000);
+        assert_eq!(board.selected_session(), Some("beta"));
+        assert_eq!(board.unread.iter().cloned().collect::<Vec<_>>(), ["gamma"]);
+        assert_eq!(board.content().unwrap().stats.unread, 1);
+        // Nothing new: the age ticking alone is no activity.
+        board.sync(Some(mirror(events, 3)), NOW + 50_000);
+        assert_eq!(board.content().unwrap().stats.unread, 1);
+    }
+
+    #[test]
+    fn the_attached_terminal_is_never_unread_and_a_host_that_stalls_marks_nothing() {
+        let mut board = board_with(fleet(NOW));
+        board.sync_hosted(vec![hosted("t1"), hosted("t2")], NOW);
+        board.watch(Some("t2"));
+        let mut dead = hosted("t2");
+        dead.alive = false;
+        let mut also = hosted("t1");
+        also.alive = false;
+        board.sync_hosted(vec![also, dead], NOW + 1_000);
+        assert!(board.unread.contains("t-t1") && !board.unread.contains("t-t2"), "t2 is attached, so its exit was seen: {:?}", board.unread);
+        // A host that stops answering turns every terminal «host sin observación actual»: that is no activity of theirs.
+        let mut board = board_with(fleet(NOW));
+        board.sync_hosted(vec![hosted("t1")], NOW);
+        board.host_seen = Some(std::time::Instant::now() - Duration::from_secs(5));
+        board.sync_missions(None, NOW + 1_000);
+        assert!(!board.host_current && board.unread.is_empty(), "{:?}", board.unread);
+    }
+
+    #[test]
+    fn the_sky_wears_the_badges_of_what_needs_the_user_and_the_avisos_pill_counts_them() {
+        let board = board_with(fleet(NOW));
+        let text = drawn(&board, &State::default(), 120, 30);
+        assert!(text.contains("⬡ codex ◆"), "{text}");
+        assert!(text.lines().next().unwrap().contains("1 aviso"), "{text}");
+    }
+}
+
+/// terminal-manager S8 and S10 with a terminal attached: F1 opens the help over the pane and its keys stay out of the
+/// child; Alt+2 switches the pane to the second hosted terminal, whose snapshot it then shows; the next key goes there.
+#[test]
+fn alt_and_a_number_switches_the_attached_pane_and_f1_reaches_the_help_not_the_child() {
+    let host = terminal_view::FakeHost::start(vec![hosted("first-id"), hosted("second-id")], &[("first-id", b"primera-pantalla\r\n"), ("second-id", b"segunda-pantalla\r\n")]);
+    let mut board = Board::default();
+    board.sync_hosted(vec![hosted("first-id"), hosted("second-id")], crate::collector::now_ms());
+    assert_eq!(board.selected_terminal().map(|s| s.id.as_str()), Some("first-id"));
+    let mut terminal = Terminal::new(TestBackend::new(140, 30)).unwrap();
+    let started = std::time::Instant::now();
+    let alt2 = Event::Key(key(KeyCode::Char('2'), KeyModifiers::ALT, KeyEventKind::Press));
+    let (mut step, mut quiet) = (0, 0);
+    let source = |wait: Duration| -> io::Result<Option<Event>> {
+        assert!(started.elapsed() < Duration::from_secs(10), "stuck at step {step}: {:?}", host.ops());
+        if wait.is_zero() {
+            return Ok(None);
+        }
+        std::thread::sleep(wait.min(Duration::from_millis(5)));
+        quiet += 1;
+        let ready = quiet > 6;
+        let event = match step {
+            0 => Some(press(KeyCode::Char('o'))),
+            1 if ready && host.count("list") >= 2 => Some(press(KeyCode::F(1))),
+            2 if ready => Some(press(KeyCode::Char('x'))),
+            3 if ready => Some(press(KeyCode::Esc)),
+            4 if ready => Some(alt2.clone()),
+            5 if ready && host.count("attach") == 2 && host.count("list") >= 4 => Some(press(KeyCode::Char('y'))),
+            6 if ready && host.writes() == vec![b"y".to_vec()] => Some(scripted_quit()),
+            _ => return Ok(None),
+        };
+        step += 1;
+        quiet = 0;
+        Ok(event)
+    };
+    let (_events, rx) = std::sync::mpsc::channel();
+    run_loop_hosted(&mut terminal, source, || None, |_| None, Some(Panel::new(std::sync::Arc::new(Quiet), rx)), || {}, || {}, board, host.config()).unwrap();
+    let frame = screen(&terminal);
+    assert!(frame.contains("segunda-pantalla") && !frame.contains("primera-pantalla"), "the pane shows the second terminal\n{frame}");
+    assert_eq!(host.writes(), vec![b"y".to_vec()], "F1, the `x` under the help and its Esc never reached a child: {:?}", host.writes());
+    assert_eq!(host.count("attach"), 2, "{:?}", host.ops());
+    assert!(host.count("detach") >= 1 && host.only_views(), "the first one was detached, never stopped: {:?}", host.ops());
+}
+
+/// An engine that counts the cancels it is asked for (a pending confirmation dismissed by Esc is one).
+struct Cancels(Arc<std::sync::atomic::AtomicUsize>);
+impl chat::Engine for Cancels {
+    fn say(&self, _: &str, _: Option<&str>) -> Result<(), String> { Ok(()) }
+    fn cancel(&self) {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// terminal-manager S8: Esc on the radar filter clears the filter and never dismisses AETHER's pending confirmation; with
+/// no filter Esc dismisses it as before.
+#[test]
+fn esc_on_the_radar_filter_clears_it_and_never_dismisses_a_pending_confirmation() {
+    let run = |keys: Vec<Event>| {
+        let cancels = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (tx, rx) = std::sync::mpsc::channel();
+        tx.send(crate::aether::AetherEvent::Confirm { title: "Crear".into(), what: "algo".into(), danger: vec![], expires_at: u64::MAX }).unwrap();
+        let panel = Panel::new(Arc::new(Cancels(cancels.clone())), rx);
+        let mut script = vec![None];
+        script.extend(keys.into_iter().flat_map(|key| [Some(key), None]));
+        script.push(Some(scripted_quit()));
+        let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
+        run_loop_chat(&mut terminal, scripted(script), || None, |_| None, Some(panel), || {}, || {}).unwrap();
+        (cancels.load(std::sync::atomic::Ordering::SeqCst), screen(&terminal))
+    };
+    let (cancels, frame) = run(vec![press(KeyCode::Char('f')), press(KeyCode::Char('x')), press(KeyCode::Esc)]);
+    assert_eq!(cancels, 0, "the typed filter took the Esc\n{frame}");
+    assert!(!frame.contains("filtro «") && frame.lines().last().unwrap().starts_with(" NORMAL "), "{frame}");
+    let (cancels, _) = run(vec![press(KeyCode::Char('f')), press(KeyCode::Char('x')), press(KeyCode::Enter), press(KeyCode::Esc)]);
+    assert_eq!(cancels, 0, "a kept filter took it too");
+    let (cancels, _) = run(vec![press(KeyCode::Esc)]);
+    assert_eq!(cancels, 1, "with no filter Esc dismisses the confirmation, as it always did");
 }

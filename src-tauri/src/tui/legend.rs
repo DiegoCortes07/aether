@@ -10,12 +10,14 @@
 //!   ∗                      un subagente (rubí: falló)
 //!   ·                      une las sesiones de un proyecto
 //!   proyecto · 2 sesiones  un proyecto plegado
+//!   ◆ ✕                    te necesita: espera permiso o falló
+//!   •                      algo nuevo que aún no has visto
 //! ```
 //!
 //! The calm rule of the sky (S1) leaves the radar without a legend on its border, so this section is where its marks are
 //! named. Each row is a sample and what it means. The samples are not copies of the sky's look: they are sample sessions
 //! drawn by the functions the sky itself draws with (`sky::star`, `sky::alert`, `sky::orbit`, `sky::link`,
-//! `sky::project`), so a change of the sky changes its legend and the two cannot disagree. The sessions are examples
+//! `sky::project`, `sky::badge`, `sky::unread`), so a change of the sky changes its legend and the two cannot disagree. The sessions are examples
 //! (a Claude at work, a DeepSeek that rests), not readings: nothing of the user's radar is shown here.
 use super::radar::{state_word, RadarRow};
 use super::{sky, theme};
@@ -41,6 +43,7 @@ fn sample(agent: &str, depth: usize, state: &'static str, age_min: u64) -> Radar
         age_ms: age_min * MINUTE_MS,
         open_tools: 0,
         role: None,
+        unread: false,
     }
 }
 
@@ -57,6 +60,12 @@ pub(super) fn rows() -> Vec<(Vec<Span<'static>>, &'static str)> {
         (under(Some(sky::orbit(&sample("claude", 1, "working", 0), false))), "un subagente (rubí: falló)"),
         (under(Some(sky::link())), "une las sesiones de un proyecto"),
         (sky::project("proyecto", Some(2), false, false), "un proyecto plegado"),
+        // terminal-manager S8: the badge of a session that needs the user, and the «unread» dot.
+        (
+            under(sky::badge(&sample("codex", 0, "waiting-permission", 3))).into_iter().chain([Span::raw(" ")]).chain(sky::badge(&sample("agy", 0, "error", 4))).collect(),
+            "te necesita: espera permiso o falló",
+        ),
+        (under(Some(sky::unread())), "algo nuevo que aún no has visto"),
     ]
 }
 

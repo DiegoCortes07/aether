@@ -125,6 +125,9 @@ pub(super) struct RadarRow {
     /// (tui-constelacion S3). `radar_rows` leaves it empty: the board fills it from the engine's reading of the one
     /// session whose constellation is open, never for the whole radar.
     pub(super) role: Option<String>,
+    /// Its observed activity changed since the user last selected it or had its terminal open (terminal-manager S8): the
+    /// sky draws an «unread» dot. `radar_rows` leaves it false; the board marks it (`Board::rebuild`).
+    pub(super) unread: bool,
 }
 
 impl RadarRow {
@@ -256,6 +259,7 @@ pub(super) fn radar_rows(rows: &[SessionRow], now: u64, coverage: Coverage) -> R
                 age_ms: now.saturating_sub(r.last_ts),
                 open_tools: r.open_tools.len(),
                 role: None,
+                unread: false,
             }
         })
         .collect();
@@ -304,9 +308,49 @@ pub(super) fn reconcile_hosted(radar: &mut Radar, hosted: &[crate::terminal::pro
             project: Some(crate::assistant::norm(cwd)), model: None,
             state: if s.alive { "host-alive" } else { "host-exited" },
             word: state_word(if s.alive { "host-alive" } else { "host-exited" }),
-            age_ms: now.saturating_sub(s.started_ms), open_tools: 0, role: None,
+            age_ms: now.saturating_sub(s.started_ms), open_tools: 0, role: None, unread: false,
         });
     }
+}
+
+/// `text` folded for the radar filter (terminal-manager S8): lower case, the Spanish accents taken off (`ñ` stays), so
+/// «sesion» finds «sesión» and «CLAUDE» finds «claude».
+pub(super) fn fold(text: &str) -> String {
+    text.to_lowercase()
+        .chars()
+        .map(|c| match c {
+            'á' | 'à' | 'ä' | 'â' => 'a',
+            'é' | 'è' | 'ë' | 'ê' => 'e',
+            'í' | 'ì' | 'ï' | 'î' => 'i',
+            'ó' | 'ò' | 'ö' | 'ô' => 'o',
+            'ú' | 'ù' | 'ü' | 'û' => 'u',
+            other => other,
+        })
+        .collect()
+}
+
+/// Whether the radar filter `needle` (already `fold`ed, not empty) is in what the radar shows of `row`: its agent and
+/// the name it is drawn with (`gentle-shell`), its model, its project's folder name, its state word, the role of a
+/// sub-agent, or one of `titles` (what the host knows of its terminal: title and program).
+pub(super) fn matches(row: &RadarRow, needle: &str, titles: &[&str]) -> bool {
+    let project = row.project.as_deref().map(base_name);
+    let fields = [Some(row.agent.as_str()), Some(super::theme::display_name(&row.agent, row.source.as_deref())), row.model.as_deref(), project, Some(row.word), row.role.as_deref()];
+    fields.into_iter().flatten().chain(titles.iter().copied()).any(|field| fold(field).contains(needle))
+}
+
+/// The rows a filter keeps (terminal-manager S8), in their order: every family (a root session and the sub-agents under
+/// it, which the radar order keeps together) where one row is `kept`, whole, so no sub-agent is left without its star.
+pub(super) fn filtered(rows: &[RadarRow], kept: impl Fn(&RadarRow) -> bool) -> Vec<RadarRow> {
+    let mut out = Vec::new();
+    let mut at = 0;
+    while at < rows.len() {
+        let end = (at + 1..rows.len()).find(|&i| rows[i].depth == 0).unwrap_or(rows.len());
+        if rows[at..end].iter().any(&kept) {
+            out.extend_from_slice(&rows[at..end]);
+        }
+        at = end;
+    }
+    out
 }
 
 #[derive(Debug, Default)]

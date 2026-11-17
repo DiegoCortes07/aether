@@ -160,14 +160,20 @@ pub(super) struct Stats {
     pub(super) working: usize,
     /// The lines that need the user (`tree::needs_user`): a permission wait, an error.
     pub(super) alerts: usize,
+    /// The sessions whose activity the user has not seen yet (terminal-manager S8: the «unread» dot of the sky).
+    pub(super) unread: usize,
 }
+
+/// The pill of the unread sessions (terminal-manager S8).
+pub(super) const UNREAD_WORDS: &str = "sin leer";
 
 /// What Engram reads while it is well: it is then not named on the bar.
 const MEMORY_AVAILABLE: &str = "available";
 
 /// The telemetry bar (S26, tui-constelacion S2) for `width` cells. It is quiet while things go well: the brand, one
-/// sentence about the radar (` 6 sesiones · 3 trabajando`), one amber pill when something needs the user (` 2 avisos `)
-/// and, at the right edge, `● en línea` and this build's version.
+/// sentence about the radar (` 6 sesiones · 3 trabajando`), one amber pill when something needs the user (` 2 avisos `),
+/// one cyan pill when sessions did something the user has not seen yet (` • 3 sin leer `, terminal-manager S8) and, at
+/// the right edge, `● en línea` and this build's version.
 ///
 /// A service is named only while it is not well, right after the brand, so what is wrong is read first. The observer's
 /// chip is its signal; its own word follows when it says more than the chip (a detail, a lost or partial state), and so
@@ -175,7 +181,7 @@ const MEMORY_AVAILABLE: &str = "available";
 /// chip. `memory` is the chat's Engram state (`Panel::memory_state`), `None` without a chat: Engram's chip and where it
 /// listens are drawn for any state but `available`. «en línea» is drawn only when no service is named. Everything shown
 /// is real data: no latency is measured anywhere, so none is drawn. What does not fit goes in this order: the version,
-/// Engram's address, the sentence, «en línea»; the pill and a named service always stay (the terminal cuts the rest).
+/// Engram's address, the sentence, «en línea»; the pills and a named service always stay (the terminal cuts the rest).
 pub(super) fn bar(model: Option<&HudModel>, stats: Stats, memory: Option<&str>, width: usize) -> Line<'static> {
     let (signal, word, stale) = match model {
         Some(m) => (Signal::of(&m.word), m.word.as_str(), m.stale_build),
@@ -208,7 +214,15 @@ pub(super) fn bar(model: Option<&HudModel>, stats: Stats, memory: Option<&str>, 
             sentence.push(Span::styled(format!(" · {} trabajando", stats.working), muted));
         }
     }
-    let pill = (stats.alerts > 0).then(|| theme::pill(plural(stats.alerts, "aviso", "avisos"), theme::AMBER));
+    // What needs the user, then what changed unseen (terminal-manager S8): the amber pill counts the sky's badges, the
+    // cyan one its «unread» dots. Both always stay on the bar.
+    let pills: Vec<Span<'static>> = [
+        (stats.alerts > 0).then(|| theme::pill(plural(stats.alerts, "aviso", "avisos"), theme::AMBER)),
+        (stats.unread > 0).then(|| theme::pill(format!("• {} {UNREAD_WORDS}", stats.unread), theme::CYAN)),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
     let online = observer_well && engram.is_none();
     // The row for one set of optional parts: what goes at the left and what is pushed to the right edge.
     let row = |version: bool, address: bool, counts: bool, reading: bool| {
@@ -221,8 +235,8 @@ pub(super) fn bar(model: Option<&HudModel>, stats: Stats, memory: Option<&str>, 
             left.push(theme::divider());
             left.extend(sentence.iter().cloned());
         }
-        if let Some(pill) = &pill {
-            left.push(if counts { Span::raw("  ") } else { theme::divider() });
+        for (i, pill) in pills.iter().enumerate() {
+            left.push(if i > 0 || counts { Span::raw("  ") } else { theme::divider() });
             left.push(pill.clone());
         }
         let mut right = Vec::new();

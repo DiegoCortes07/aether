@@ -4,7 +4,7 @@ use ratatui::style::Modifier;
 use std::collections::HashSet;
 
 /// The legend section of the help window as S8 draws it: the sample, then what it means, from the same column on every row.
-const ROWS: [&str; 7] = [
+const ROWS: [&str; 9] = [
     "  ✻ claude               una sesión que trabaja",
     "  ◈ deepseek 50 min      una en reposo, y hace cuánto",
     "  espera permiso · 3 min necesita tu respuesta",
@@ -12,6 +12,9 @@ const ROWS: [&str; 7] = [
     "  ∗                      un subagente (rubí: falló)",
     "  ·                      une las sesiones de un proyecto",
     "  proyecto · 2 sesiones  un proyecto plegado",
+    // terminal-manager S8: the badge of a session that needs the user, and the «unread» dot.
+    "  ◆ ✕                    te necesita: espera permiso o falló",
+    "  •                      algo nuevo que aún no has visto",
 ];
 
 fn text(spans: &[Span]) -> String {
@@ -29,8 +32,9 @@ fn the_section_is_the_one_of_the_mock_up_word_for_word() {
 
 #[test]
 fn every_sample_is_a_piece_of_a_real_sky_with_the_style_the_sky_gives_it() {
-    // A sky that holds everything the legend names: a working star with a sub-agent, a resting one, a permission
-    // wait and an error in one project (so its stars are joined by dots), and a folded project of two sessions.
+    // A sky that holds everything the legend names: a working star with a sub-agent, a resting one with something
+    // unseen, a permission wait and an error in one project (so its stars are joined by dots), and a folded project of
+    // two sessions.
     let star = |id: &str, depth: usize, agent: &str, project: &str, state: &'static str, age_min: u64| RadarRow {
         id: id.into(),
         depth,
@@ -43,11 +47,12 @@ fn every_sample_is_a_piece_of_a_real_sky_with_the_style_the_sky_gives_it() {
         age_ms: age_min * 60_000,
         open_tools: 0,
         role: None,
+        unread: false,
     };
     let fleet = vec![
         star("c", 0, "claude", "p", "working", 0),
         star("c1", 1, "claude", "p", "working", 0),
-        star("d", 0, "deepseek", "p", "idle", 50),
+        RadarRow { unread: true, ..star("d", 0, "deepseek", "p", "idle", 50) },
         star("x", 0, "codex", "p", "waiting-permission", 3),
         star("a", 0, "agy", "p", "error", 4),
         star("f1", 0, "claude", "proyecto", "working", 5),
@@ -71,6 +76,9 @@ fn every_sample_is_a_piece_of_a_real_sky_with_the_style_the_sky_gives_it() {
     assert_eq!(style_of("espera permiso"), Style::new().fg(theme::AMBER));
     assert_eq!(style_of("error"), Style::new().fg(theme::RUBY));
     assert_eq!(style_of(sky::SATELLITE), Style::new().fg(theme::MUTED));
+    assert_eq!(style_of("◆"), Style::new().fg(theme::AMBER).add_modifier(Modifier::BOLD), "the badge of a permission wait");
+    assert_eq!(style_of("✕"), Style::new().fg(theme::RUBY).add_modifier(Modifier::BOLD), "the badge of an error");
+    assert_eq!(style_of(sky::UNREAD), Style::new().fg(theme::CYAN).add_modifier(Modifier::BOLD), "the unread dot");
 }
 
 #[test]

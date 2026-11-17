@@ -270,6 +270,17 @@ struct Content {
     nav: detail::Nav,
     /// What the telemetry bar says about the radar: every listed row counts, a folded project included.
     stats: hud::Stats,
+    /// The radar filter on screen (terminal-manager S8), while there is one.
+    filter: Option<FilterView>,
+}
+
+/// What the radar says about its filter (terminal-manager S8): the query, and how many root sessions of the radar's
+/// `total` it leaves `shown`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct FilterView {
+    query: String,
+    shown: usize,
+    total: usize,
 }
 
 impl Content {
@@ -281,8 +292,9 @@ impl Content {
     /// Whether `other` draws the same screen. `tree` also carries the raw ages, which move without the text
     /// moving («<1 min» stays «<1 min»), so they are compared through the text and the identity instead.
     fn same_screen(&self, other: &Content) -> bool {
-        let identity = |c: &Content| c.tree.iter().map(|l| match l { tree::TreeLine::Session { row, .. } => (row.source.clone(), row.depth, row.role.clone()), tree::TreeLine::Header { .. } => (None, 0, None) }).collect::<Vec<_>>();
+        let identity = |c: &Content| c.tree.iter().map(|l| match l { tree::TreeLine::Session { row, .. } => (row.source.clone(), row.depth, row.role.clone(), row.unread), tree::TreeLine::Header { .. } => (None, 0, None, false) }).collect::<Vec<_>>();
         self.header == other.header
+            && self.filter == other.filter
             && self.radar == other.radar
             && self.selected == other.selected
             && self.detail == other.detail
@@ -324,6 +336,14 @@ struct Board {
     /// The session `nav`'s cursor and scroll belong to: another one selected makes them start again.
     nav_of: Option<String>,
     content: Option<Content>,
+    /// The radar filter (terminal-manager S8): the query the key machine holds; a blank one is no filter.
+    filter: String,
+    /// The activity of every root session on the radar the last time it was seen (its last event and its state), and
+    /// the ones whose activity moved since the user last selected them or had their terminal open (terminal-manager S8).
+    seen: std::collections::HashMap<String, (u64, &'static str)>,
+    unread: HashSet<String>,
+    /// The host id of the terminal attached in a pane: the user is looking at it, so it is never unread.
+    watching: Option<String>,
 }
 
 impl Board {
@@ -434,6 +454,12 @@ impl Board {
         if *action == Action::NextAlert {
             return self.next_alert() && self.rebuild(now);
         }
+        if let Action::Jump(n) = action {
+            return self.jump_target(*n).is_some_and(|id| self.reveal(&id)) && self.rebuild(now);
+        }
+        if let Action::CycleTerminal(dir) = action {
+            return self.cycle_terminal(*dir) && self.rebuild(now);
+        }
         let fold = match action {
             Action::ToggleGroup => true,
             Action::Select => self.selection.selected_is_header(),
@@ -468,16 +494,94 @@ impl Board {
         // A selected line is always in the unfolded tree: a session of a folded project cannot be selected.
         let after = self.selection.selected().and_then(|id| all.iter().position(|line| line.id() == id)).map_or(0, |at| at + 1);
         let Some(target) = (0..all.len()).map(|step| (after + step) % all.len()).find(|&at| needs_user(&all[at])) else { return false };
-        let id = all[target].id();
+        let id = all[target].id().to_owned();
+        self.reveal(&id)
+    }
+
+    /// Selects line `id` of the radar, unfolding its project first when it is folded (and no other project). False, and
+    /// nothing changes, when it is already selected or the radar does not list it (the filter hides it, or it left).
+    fn reveal(&mut self, id: &str) -> bool {
         if self.selection.selected() == Some(id) {
             return false;
         }
+        let all = tree::tree_grouped(&self.rows, &HashSet::new(), &self.mission_groups);
+        let Some(target) = all.iter().position(|line| line.id() == id) else { return false };
         let folded = all[..target].iter().rev().find(|line| line.is_header()).is_some_and(|header| self.collapsed.remove(header.id()));
         if folded {
             self.ids = tree::tree_grouped(&self.rows, &self.collapsed, &self.mission_groups).iter().map(|line| line.id().to_owned()).collect();
         }
         self.selection.select_id(id, &self.ids);
         true
+    }
+
+    /// The hosted terminals in the radar's order (terminal-manager S8): the line ids of the rows that are a terminal of
+    /// the host, as the radar lists them with nothing folded (what the filter keeps).
+    fn hosted_order(&self) -> Vec<String> {
+        let hosted: HashSet<String> = self.hosted.iter().map(radar::host_row_id).collect();
+        tree::tree_grouped(&self.rows, &HashSet::new(), &self.mission_groups)
+            .into_iter()
+            .filter(|line| !line.is_header() && hosted.contains(line.id()))
+            .map(|line| line.id().to_owned())
+            .collect()
+    }
+
+    /// Alt+N (terminal-manager S8): the line of the n-th hosted terminal of the radar (from 1), when there is one.
+    fn jump_target(&self, n: usize) -> Option<String> {
+        n.checked_sub(1).and_then(|at| self.hosted_order().into_iter().nth(at))
+    }
+
+    /// `>` / `<` (terminal-manager S8): the hosted terminal after (`Down`) or before (`Up`) the selected line in the
+    /// radar's order, wrapping; with no terminal selected, the first (or the last). False when there is no other.
+    fn cycle_terminal(&mut self, dir: keys::Dir) -> bool {
+        let order = self.hosted_order();
+        if order.is_empty() {
+            return false;
+        }
+        let at = self.selection.selected().and_then(|id| order.iter().position(|o| o == id));
+        let next = match (at, dir) {
+            (Some(at), keys::Dir::Down) => (at + 1) % order.len(),
+            (Some(at), keys::Dir::Up) => (at + order.len() - 1) % order.len(),
+            (None, keys::Dir::Down) => 0,
+            (None, keys::Dir::Up) => order.len() - 1,
+        };
+        let id = order[next].clone();
+        self.reveal(&id)
+    }
+
+    /// The radar filter the key machine holds (terminal-manager S8); true when what is on screen changed.
+    fn set_filter(&mut self, query: Option<&str>, now: u64) -> bool {
+        let query = query.unwrap_or_default();
+        if self.filter == query {
+            return false;
+        }
+        self.filter = query.to_owned();
+        self.rebuild(now)
+    }
+
+    /// The terminal attached in a pane (its host id), which the user is looking at: it is never unread.
+    fn watch(&mut self, host_id: Option<&str>) {
+        self.watching = host_id.map(str::to_owned);
+    }
+
+    /// Notes the activity of every root session of `radar` (its last event, from `rows`, and its state): one that moved
+    /// since it was last seen is unread until the user selects it or has its terminal open (terminal-manager S8). A
+    /// session seen for the first time is read: nothing is unread when the TUI starts. A host that is not current
+    /// changes no activity (its rows only read «host sin observación actual»); sessions that left are forgotten.
+    fn note_activity(&mut self, radar: &[radar::RadarRow], rows: &[crate::assistant::SessionRow]) {
+        let last: std::collections::HashMap<&str, u64> = rows.iter().map(|r| (r.id.as_str(), r.last_ts)).collect();
+        let mut present = HashSet::new();
+        for row in radar.iter().filter(|r| r.depth == 0) {
+            present.insert(row.id.clone());
+            if row.state == "host-stale" {
+                continue;
+            }
+            let activity = (last.get(row.id.as_str()).copied().unwrap_or(0), row.state);
+            if self.seen.insert(row.id.clone(), activity).is_some_and(|before| before != activity) {
+                self.unread.insert(row.id.clone());
+            }
+        }
+        self.seen.retain(|id, _| present.contains(id));
+        self.unread.retain(|id| present.contains(id));
     }
 
     /// Folds or unfolds the group of the selected line and leaves the selection on its header (a session of a group
@@ -549,9 +653,33 @@ impl Board {
                 }
             }
         }
-        let mut tree = tree::tree_grouped(&radar.rows, &self.collapsed, &self.mission_groups);
+        self.note_activity(&radar.rows, &rows);
+        // The radar filter (terminal-manager S8) keeps every family where a row matches; a project header stays with the
+        // sessions it keeps. The telemetry bar still counts the whole radar.
+        let needle = radar::fold(self.filter.trim());
+        let listed = if needle.is_empty() {
+            radar.rows.clone()
+        } else {
+            let titles = |row: &radar::RadarRow| -> Vec<&str> {
+                self.hosted.iter().filter(|s| radar::host_row_id(s) == row.id).flat_map(|s| [s.title.as_str(), s.program.as_str()]).collect()
+            };
+            radar::filtered(&radar.rows, |row| radar::matches(row, &needle, &titles(row)))
+        };
+        let mut tree = tree::tree_grouped(&listed, &self.collapsed, &self.mission_groups);
         self.ids = tree.iter().map(|l| l.id().to_owned()).collect();
         self.selection.reconcile(&self.ids);
+        // What the user is on is read: the selected line and the terminal attached in a pane (terminal-manager S8).
+        if let Some(id) = self.selection.selected() {
+            self.unread.remove(id);
+        }
+        if let Some(watched) = self.watching.as_deref().and_then(|id| self.hosted.iter().find(|s| s.id == id)).map(radar::host_row_id) {
+            self.unread.remove(&watched);
+        }
+        for line in &mut tree {
+            if let tree::TreeLine::Session { row, .. } = line {
+                row.unread = self.unread.contains(&row.id);
+            }
+        }
         // A project header selected shows the project summary; a session its own facts.
         let selected_line = self.selection.index().and_then(|i| tree.get(i));
         let mut detail = match selected_line {
@@ -591,15 +719,18 @@ impl Board {
             sessions: sessions().count(),
             working: sessions().filter(|r| tree::is_working(r.state)).count(),
             alerts: radar.rows.iter().filter(|r| tree::needs_user(r)).count(),
+            unread: self.unread.len(),
         };
         let header = if self.host_known && !self.host_current {
             Some(format!("{}host sin observación actual; datos de terminal anteriores", radar.header().map_or(String::new(), |h| format!("{h} · "))))
         } else { radar.header() };
-        let content = Content { header, radar: tree.iter().map(tree::TreeLine::line).collect(), selected: self.selection.index(), detail, session, nav: self.nav.clone(), stats, tree };
+        let filter = (!needle.is_empty()).then(|| FilterView { query: self.filter.clone(), shown: listed.iter().filter(|r| r.depth == 0).count(), total: stats.sessions });
+        let content = Content { header, radar: tree.iter().map(tree::TreeLine::line).collect(), selected: self.selection.index(), detail, session, nav: self.nav.clone(), stats, tree, filter };
         self.bucket = now / AGE_BUCKET_MS;
         let changed = !self.content.as_ref().is_some_and(|old| old.same_screen(&content));
         self.content = Some(content);
-        self.rows = radar.rows;
+        // What `!` and the jumps look through: the rows the filter keeps.
+        self.rows = listed;
         changed
     }
 }
@@ -1204,8 +1335,11 @@ where
         // Keys typed for an attached terminal go to it one by one, as the child would get them from a terminal (S9). The
         // help window takes them while it is open, and F1 opens it from the terminal too (S10): no program gets an F1
         // from the pane anyway (`terminal_view::input` sends nothing for it).
-        let help_key = matches!(&event, Some(Event::Key(key)) if keys::is_help_key(*key));
-        let terminal_keys = attached.as_ref().is_some_and(|view| view.focus == terminal_view::Focus::Terminal) && state.modal.is_none() && !help_key;
+        // Alt+1 … Alt+9 jump to another hosted terminal from the pane too (S8): the loop takes them, the child never does.
+        let global_key = matches!(&event, Some(Event::Key(key)) if keys::is_help_key(*key) || keys::jump_key(*key).is_some());
+        let terminal_keys = attached.as_ref().is_some_and(|view| view.focus == terminal_view::Focus::Terminal) && state.modal.is_none() && !global_key;
+        // The terminal attached in a pane is the one the user looks at: it is never unread (S8).
+        board.watch(attached.as_ref().map(|view| view.current().id.as_str()));
         // The keys of a paste typed by the terminal are one paste, chips and line breaks included (S1, S2).
         let event = match event {
             Some(Event::Key(key)) if !terminal_keys && state.takes_paste_keys() && keys::paste_key(key).is_some() => match keystroke_paste(key, &mut next_event, &mut ahead)? {
@@ -1375,7 +1509,9 @@ where
                 // still owns modal/secret/preview/window dismissal and focus restoration.
                 let mut cancelled = false;
                 let closes_window = state.window && state.focus == Focus::Navigation;
-                if key.code == KeyCode::Esc && key.kind == KeyEventKind::Press && state.modal.is_none() && state.secret.is_none() && state.preview().is_none() && state.search_view().is_none() && !closes_window {
+                // ...and the radar filter (terminal-manager S8): Esc clears it first, being typed or kept.
+                let clears_filter = state.focus == Focus::Navigation && state.filter_query().is_some();
+                if key.code == KeyCode::Esc && key.kind == KeyEventKind::Press && state.modal.is_none() && state.secret.is_none() && state.preview().is_none() && state.search_view().is_none() && !closes_window && !clears_filter {
                     if let Some(panel) = panel.as_mut() {
                         if panel.asking() && !panel.busy() {
                             cancelled = panel.escape();
@@ -1411,10 +1547,33 @@ where
                 };
                 // A cancel from navigation focus changes no key state, but its note must be drawn now.
                 let action = if cancelled && action == Action::None { Action::Redraw } else { action };
-                // The machine emits Move/Select in navigation focus only (S14); the focus check is a second guard.
-                let moved = state.focus == Focus::Navigation && state.modal.is_none() && board.act(&action, crate::collector::now_ms());
-                // `!` with nowhere to go changes nothing, so nothing is redrawn (tui-constelacion S8).
-                let action = if action == Action::NextAlert && !moved { Action::None } else { action };
+                // The radar filter the key machine holds (terminal-manager S8), before a Move walks what it left.
+                let filtered = board.set_filter(state.filter_query(), crate::collector::now_ms());
+                // The machine emits Move/Select in navigation focus only (S14); the focus check is a second guard. Alt+N
+                // jumps from the input too (keys rule 17).
+                let jump = matches!(action, Action::Jump(_));
+                let moved = (state.focus == Focus::Navigation || jump) && state.modal.is_none() && board.act(&action, crate::collector::now_ms());
+                // An attached pane follows Alt+N to the terminal it selected, its zoom and its focus kept (S8).
+                let switched = match (&action, attached.as_mut(), board.selected_terminal()) {
+                    (Action::Jump(n), Some(view), Some(target)) if board.jump_target(*n).is_some() && view.current().id != target.id => {
+                        let size = terminal.size().map_err(io::Error::other)?;
+                        let (zoom, chat) = (view.zoom, view.focus == terminal_view::Focus::Chat);
+                        let area = layout::attached(Rect::new(0, 0, size.width, size.height), 1, zoom && !chat).map_or(Rect::default(), |l| l.pane);
+                        let mut next = terminal_view::Attached::open(target, area, host.clone());
+                        if chat {
+                            next.focus_chat();
+                        } else {
+                            next.zoom = zoom;
+                        }
+                        leaving.extend(std::mem::replace(view, next).close());
+                        selection = None;
+                        true
+                    }
+                    _ => false,
+                };
+                // `!`, Alt+N and `<`/`>` with nowhere to go change nothing, so nothing is redrawn (tui-constelacion S8).
+                let action = if matches!(action, Action::NextAlert | Action::Jump(_) | Action::CycleTerminal(_)) && !moved && !switched { Action::None } else { action };
+                let action = if filtered && action == Action::None { Action::Redraw } else { action };
                 if unselected && action == Action::None { Action::Redraw } else { action }
             }
             // The free end of a selection (tui-five-adjustments S5). Windows Terminal sends no drag events, so the release
@@ -2017,11 +2176,17 @@ fn radar_view(content: &Content, width: usize, height: usize) -> RadarView {
     RadarView { header_rows, sky, scroll, room }
 }
 
+/// The radar filter (terminal-manager S8): how the radar's border names it, and what the radar says when it leaves nothing.
+const FILTER_WORD: &str = "filtro";
+const NO_MATCH: &str = "sin coincidencias";
+
 /// What the bottom border of the radar counts: the projects and the sessions on it (a sub-agent is part of its session).
 fn radar_count(content: &Content) -> Option<String> {
     let projects = content.tree.iter().filter(|line| line.is_header()).count();
     let plural = |n: usize, one: &str, many: &str| format!("{n} {}", if n == 1 { one } else { many });
-    (projects > 0).then(|| format!("{} · {}", plural(projects, "proyecto", "proyectos"), plural(content.stats.sessions, "sesión", "sesiones")))
+    // Under a filter it counts what the filter leaves on the radar.
+    let sessions = content.filter.as_ref().map_or(content.stats.sessions, |filter| filter.shown);
+    (projects > 0).then(|| format!("{} · {}", plural(projects, "proyecto", "proyectos"), plural(sessions, "sesión", "sesiones")))
 }
 
 /// The radar panel (tui-constelacion S3): the night sky of AETHER's panel on every cell, the incomplete-data notice on
@@ -2045,6 +2210,12 @@ fn render_radar(frame: &mut Frame, area: Rect, content: &Content, halo: theme::H
     if let Some(more) = more {
         block = block.title_bottom(Line::from(Span::styled(format!(" {more} "), quiet)).right_aligned());
     }
+    // The filter on the radar (terminal-manager S8): the query and how many sessions it leaves, at the right of the top
+    // border, in the colour of the keys.
+    if let Some(filter) = &content.filter {
+        let words = format!(" {FILTER_WORD} «{}» · {} de {} ", radar::clean(&filter.query, 24), filter.shown, filter.total);
+        block = block.title(Line::from(Span::styled(words, Style::new().fg(theme::CYAN).add_modifier(Modifier::BOLD))).right_aligned());
+    }
     frame.render_widget(block, area);
     let buf = frame.buffer_mut();
     universe::paint_sky(buf, inner);
@@ -2053,8 +2224,9 @@ fn render_radar(frame: &mut Frame, area: Rect, content: &Content, halo: theme::H
     }
     let top = inner.y + u16::try_from(view.header_rows).unwrap_or(u16::MAX);
     if content.tree.is_empty() {
+        let empty = if content.filter.is_some() { NO_MATCH } else { SIN_LECTURA };
         if top < inner.y + inner.height {
-            buf.set_line(inner.x, top, &Line::styled(SIN_LECTURA, quiet), inner.width);
+            buf.set_line(inner.x, top, &Line::styled(empty, quiet), inner.width);
         }
         return;
     }
@@ -2103,7 +2275,9 @@ fn bar_for(state: &State, window: bool, models_step: bool) -> &'static [shortcut
         None if state.search_view().is_some() => shortcuts::BAR_BUSQUEDA,
         None if state.focus == Focus::Input && state.preview().is_some() => shortcuts::BAR_COMANDO,
         None if state.focus == Focus::Input => shortcuts::BAR_ENTRADA,
+        None if state.filter_typing() => shortcuts::BAR_FILTRO,
         None if window => shortcuts::BAR_VENTANA,
+        None if state.filter_query().is_some() => shortcuts::BAR_FILTRADO,
         None => shortcuts::BAR_RADAR,
     }
 }
@@ -2134,6 +2308,8 @@ const PROMPT: &str = "❯ ";
 const SECRET_PROMPT: &str = "clave de DeepSeek (oculta) ❯ ";
 /// The Ctrl+R history search (terminal-manager S6): its prompt, and what it says when nothing matches the query.
 const SEARCH_PROMPT: &str = "historial ❯ ";
+/// The radar filter (terminal-manager S8) while it is typed.
+const FILTER_PROMPT: &str = "filtro ❯ ";
 const SEARCH_NONE: &str = "sin coincidencias";
 /// Cells a tab of the draft is drawn with.
 const TAB_CELLS: usize = 4;
@@ -2151,6 +2327,9 @@ fn mode(state: &State) -> Span<'static> {
     }
     if state.search_view().is_some() {
         return theme::badge("BUSCAR", theme::AMBER);
+    }
+    if state.filter_typing() {
+        return theme::badge("FILTRO", theme::CYAN);
     }
     match state.focus {
         Focus::Navigation => theme::badge("NORMAL", theme::CYAN),
@@ -2174,6 +2353,18 @@ fn render_input(frame: &mut Frame, state: &State, area: Rect, bar: &'static [sho
     // An armed quit (keys rule 2) says so in every mode, over whatever the bar showed.
     if let Some(hint) = state.quit_hint() {
         frame.render_widget(Paragraph::new(Span::styled(hint, Style::new().fg(theme::AMBER).add_modifier(Modifier::BOLD))), area);
+        return;
+    }
+    // The radar filter being typed (terminal-manager S8): its prompt and query, the cursor after it, its keys at the right.
+    if let Some(query) = state.filter_query().filter(|_| state.modal.is_none() && state.filter_typing()) {
+        let line = Line::from(vec![Span::styled(FILTER_PROMPT, Style::new().fg(theme::CYAN).add_modifier(Modifier::BOLD)), Span::styled(query.to_owned(), Style::new().fg(theme::TEXT))]);
+        let before = spans_width(&line.spans);
+        let scroll = (before + 1).saturating_sub(area.width);
+        frame.render_widget(Paragraph::new(line).scroll((0, scroll)), area);
+        render_bar_right(frame, area, if scroll > 0 { area.width } else { before }, bar);
+        if area.width > 0 {
+            frame.set_cursor_position((area.x + before - scroll, area.y));
+        }
         return;
     }
     if state.modal.is_some() || (state.focus == Focus::Navigation && state.input.is_empty()) {

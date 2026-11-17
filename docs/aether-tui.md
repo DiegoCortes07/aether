@@ -2897,14 +2897,16 @@ key the help does not describe:
 
 | Context | Bar |
 |---|---|
-| Navigation | `o` abrir · `i` escribir · `/` comandos · `?` ayuda · `q` salir · `!` avisos · `m` proveedor · `Tab` plegar · `j k` mover |
+| Navigation | `o` abrir · `i` escribir · `/` comandos · `f` filtrar · `?` ayuda · `q` salir · `!` avisos · `Alt+1–9` saltar · `< >` terminal · `m` proveedor · `Tab` plegar · `j k` mover |
+| Navigation with a kept filter | `Esc` quitar · `f` filtro · `o` abrir · `i` escribir · `?` ayuda · `q` salir |
+| Typing the filter | `Enter` mantener · `Esc` borrar · `↑ ↓` mover |
 | A detail window | `Esc` volver · `j k` mover · `PgUp PgDn` página · `Enter` ficha · `F1` ayuda |
 | Typing | `Enter` envía · `Shift+Enter` línea · `↑` historial · `Ctrl+R` buscar · `Esc` radar · `F1` ayuda |
 | A command with suggestions | `↑ ↓` elegir · `Tab` completar · `Enter` ejecutar · `Esc` ocultar · `F1` ayuda |
 | Ctrl+R search | `Ctrl+R` anterior · `Enter` usar · `Esc` salir |
 | Picker / its model step | `j k` mover · `Enter` elegir · `Esc` cerrar / volver |
 | Help window | `↑ ↓` desplazar · `PgUp PgDn` página · `Esc` cerrar |
-| Attached terminal | `Ctrl+B c` chat · `Ctrl+B ?` teclas · `Ctrl+]` volver · `F1` ayuda |
+| Attached terminal | `Ctrl+B c` chat · `Ctrl+B ?` teclas · `Ctrl+]` volver · `Alt+1–9` saltar · `F1` ayuda |
 
 Where the row has nothing to type into (navigation with nothing typed, a modal, the help, an attached terminal) the bar
 takes the whole row after the badge; while a one-line draft is typed (or parked in navigation), and in the Ctrl+R
@@ -2917,3 +2919,40 @@ pinned by the detail windows' tests (the mascot's 48×12 at 158×52, the two hea
 row, the bar costs no body row at any size, so small screens keep their body and `layout::layout_with` / `screen_for`
 are unchanged. The placeholder of the empty input is now «escribe a AETHER»; the bar beside it says how to send and
 leave.
+
+## Radar filter, quick jumps, badges and unread (terminal-manager T6a; S8)
+
+**Filter (`keys.rs` rule 16, `radar::filtered`, `Board::set_filter`).** `f` in navigation (no detail window on screen)
+opens the filter in the input row: ` FILTRO  filtro ❯ <query>`, its keys at the right. Every character is a letter of
+the query, `q` and the other shortcuts included (AltGr types too), and the radar narrows as it is typed: a row matches
+when the query is in its agent or the name it is drawn with (`gentle-shell`), its model, its project's folder name, its
+state word («en reposo», «esperando permiso»…), a sub-agent's role, or, for a hosted terminal, the host's title and
+program of it. Case and Spanish accents are folded (`radar::fold`). A whole family is kept when one of its rows matches
+(a matching sub-agent keeps its star), and a project header stays with the sessions it keeps. Up/Down move the
+selection among what is left; Enter keeps the filter and gives the keys back to the radar (an empty query is no
+filter); Esc or Ctrl+C clear it. A kept filter stays until Esc in navigation clears it or `f` opens it again with its
+query. The radar's top border says ` filtro «<query>» · N de M ` (sessions shown of the radar's) in cyan, its bottom
+border counts what is shown, and a filter that leaves nothing reads «sin coincidencias». The selection always stays on
+a row the filter shows (the nearest one, by the radar's selection rule). The telemetry bar keeps counting the whole
+radar: the filter hides, it does not forget. `!` and the jumps look only at what the filter shows. The loop hands the
+key machine's query to the board after every key, and its Esc rule for a pending confirmation comes after the filter's.
+
+**Quick jumps (`keys.rs` rule 17).** Alt+1 … Alt+9 select the n-th hosted terminal in the radar's order (the order the
+radar lists them with nothing folded; a folded project unfolds), from navigation and from the input alike, never under a
+modal or in the secret entry. Alt alone: Ctrl+Alt is AltGr, which keeps typing (`@`, `#`, `|` on a Spanish layout).
+With a terminal attached, Alt+N switches the pane to that terminal (the old one detaches, never stops; the zoom and
+which side has the keys are kept), and the loop takes Alt+N from the pane's focus too, so the child never gets it.
+Windows Terminal keeps Ctrl+Tab and Ctrl+Shift+Tab for its own tabs, so the fallback for the next and previous hosted
+terminal is `>` and `<` in navigation: on the Spanish layout `<` is a key of its own and `>` its Shift (plain keys for
+the key machine), while `[` and `]` need AltGr. They wrap; from a row that is not a terminal they go to the first (or
+the last).
+
+**Badges and unread (`sky::badge`, `sky::unread`, `Board::note_activity`).** A root session that needs the user
+(`tree::needs_user`: a permission wait or an error, what the amber «N avisos» pill already counted) wears its badge after
+its name, its state glyph bold in its colour: `⬡ codex ◆`, `✦ agy ✕`. A root session whose observed activity (its last
+event and its state) moved since the user last selected it wears the cyan «unread» dot `•` after that: `ϟ opencode •`.
+Selecting it (any way: keys, a click, `!`, a jump) reads it, and so does having its terminal attached in a pane. What is
+on the radar when the TUI starts is read, a session seen for the first time is read, the age ticking alone is no
+activity, and a host that stops answering (its rows read «host sin observación actual») marks nothing. The telemetry
+bar adds a cyan pill ` • N sin leer ` after the amber one; like it, it never gives way on a narrow bar. The legend of the
+sky names both marks.

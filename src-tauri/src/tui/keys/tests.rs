@@ -2130,3 +2130,124 @@ fn paste_key_tells_text_from_line_breaks_and_from_keys_that_are_no_paste() {
         assert_eq!(paste_key(k), None, "{k:?}");
     }
 }
+
+// ---------- terminal-manager S8: the radar filter (rule 16) and the quick jumps (rule 17) ----------
+
+fn filtering(text: &str) -> State {
+    let mut s = State::default();
+    assert_eq!(s.handle(ch('f')), Action::Redraw);
+    type_str(&mut s, text);
+    s
+}
+
+#[test]
+fn f_opens_the_filter_and_every_character_types_its_query_none_a_shortcut() {
+    let mut s = State::default();
+    assert_eq!(s.handle(ch('f')), Action::Redraw);
+    assert!(s.filter_typing());
+    assert_eq!(s.filter_query(), Some(""), "open, waiting for its first letter");
+    // `q`, `j`, `i`, `/`, `?`, `!`, `o`, a digit and a space are letters of the query, never their shortcuts.
+    for c in ['q', 'j', 'i', '/', '?', '!', 'o', '1', ' ', 'ñ', 'É'] {
+        assert_eq!(s.handle(ch(c)), Action::Redraw, "{c}");
+    }
+    assert_eq!(s.filter_query(), Some("qji/?!o1 ñÉ"));
+    assert_eq!((s.focus, s.input.as_str(), s.modal, s.command_mode), (Focus::Navigation, "", None, false), "nothing else moved");
+    // AltGr (reported as Ctrl+Alt) types too; Ctrl or Alt alone does not.
+    assert_eq!(s.handle(ev(K::Char('@'), M::CONTROL | M::ALT, Kind::Press)), Action::Redraw);
+    assert_eq!(s.handle(ev(K::Char('x'), M::CONTROL, Kind::Press)), Action::None);
+    assert_eq!(s.handle(ev(K::Char('x'), M::ALT, Kind::Press)), Action::None);
+    assert_eq!(s.filter_query(), Some("qji/?!o1 ñÉ@"));
+    // A held letter repeats; Backspace takes the last one, and on an empty query it does nothing.
+    assert_eq!(s.handle(ev(K::Char('z'), M::NONE, Kind::Repeat)), Action::Redraw);
+    assert_eq!(s.handle(key(K::Backspace)), Action::Redraw);
+    assert_eq!(s.filter_query(), Some("qji/?!o1 ñÉ@"));
+    let mut empty = filtering("");
+    assert_eq!(empty.handle(key(K::Backspace)), Action::None);
+    // In the input, command mode and the secret entry `f` is text (rule 5).
+    let mut input = typing();
+    assert_eq!(input.handle(ch('f')), Action::Redraw);
+    assert_eq!((input.input.as_str(), input.filter_query()), ("f", None));
+    // With a detail window on screen `f` does nothing.
+    let mut window = State::default();
+    window.window = true;
+    assert_eq!(window.handle(ch('f')), Action::None);
+    assert_eq!(window.filter_query(), None);
+}
+
+#[test]
+fn enter_keeps_the_filter_esc_clears_it_and_the_arrows_move_the_selection() {
+    let mut s = filtering("claude");
+    assert_eq!(s.handle(key(K::Down)), Action::Move(Dir::Down), "the selection walks what is left");
+    assert_eq!(s.handle(ev(K::Up, M::NONE, Kind::Repeat)), Action::Move(Dir::Up), "a held arrow too");
+    assert_eq!(s.handle(key(K::Enter)), Action::Redraw);
+    assert!(!s.filter_typing());
+    assert_eq!(s.filter_query(), Some("claude"), "kept on the radar");
+    // Kept: the radar has its keys back, and Esc clears it.
+    assert_eq!(s.handle(ch('j')), Action::Move(Dir::Down));
+    assert_eq!(s.handle(ch('f')), Action::Redraw, "`f` opens it again with its query");
+    assert_eq!((s.filter_typing(), s.filter_query()), (true, Some("claude")));
+    s.handle(key(K::Enter));
+    assert_eq!(s.handle(key(K::Esc)), Action::Redraw);
+    assert_eq!(s.filter_query(), None);
+    assert_eq!(s.handle(key(K::Esc)), Action::None, "with no filter Esc does nothing in navigation, as before");
+    // Esc while typing clears it at once; Enter on an empty query is no filter.
+    let mut s = filtering("abc");
+    assert_eq!(s.handle(key(K::Esc)), Action::Redraw);
+    assert_eq!(s.filter_query(), None);
+    let mut s = filtering("  ");
+    s.handle(key(K::Enter));
+    assert_eq!(s.filter_query(), None);
+    // Ctrl+C clears the query being typed, as it clears a typed line; then it arms the quit as before (rule 2).
+    let mut s = filtering("abc");
+    assert_eq!(s.handle(ctrl_c()), Action::Redraw);
+    assert_eq!(s.filter_query(), None);
+    assert_eq!(s.handle(ctrl_c()), Action::QuitArmed);
+    // F1 opens the help over it and the query survives.
+    let mut s = filtering("ab");
+    assert_eq!(s.handle(key(K::F(1))), Action::OpenHelp);
+    s.handle(key(K::Esc));
+    assert_eq!((s.filter_typing(), s.filter_query()), (true, Some("ab")));
+}
+
+#[test]
+fn alt_and_a_digit_jumps_from_navigation_and_the_input_and_altgr_still_types() {
+    for n in 1..=9u8 {
+        let digit = char::from(b'0' + n);
+        let k = ev(K::Char(digit), M::ALT, Kind::Press);
+        assert_eq!(State::default().handle(k), Action::Jump(usize::from(n)), "{digit}");
+        let mut s = typing();
+        type_str(&mut s, "hola");
+        assert_eq!(s.handle(k), Action::Jump(usize::from(n)), "{digit} from the input");
+        assert_eq!((s.focus, s.input.as_str()), (Focus::Input, "hola"), "nothing typed");
+        assert_eq!(filtering("ab").handle(k), Action::Jump(usize::from(n)), "{digit} from the filter");
+    }
+    // Alt+0, a held or released Alt+1, and the modals and the secret entry: no jump.
+    for k in [ev(K::Char('0'), M::ALT, Kind::Press), ev(K::Char('1'), M::ALT, Kind::Repeat), ev(K::Char('1'), M::ALT, Kind::Release)] {
+        assert_ne!(State::default().handle(k), Action::Jump(1), "{k:?}");
+    }
+    let alt1 = ev(K::Char('1'), M::ALT, Kind::Press);
+    assert_eq!(with_modal().handle(alt1), Action::None);
+    assert_eq!(with_help().handle(alt1), Action::None);
+    let mut secret = typing();
+    enter_key(&mut secret, "/key deepseek");
+    assert_eq!(secret.handle(alt1), Action::None);
+    // AltGr (Ctrl+Alt) on a digit is a character of the layout: typed in the input, never a jump.
+    let mut s = typing();
+    assert_eq!(s.handle(ev(K::Char('2'), M::CONTROL | M::ALT, Kind::Press)), Action::Redraw);
+    assert_eq!(s.input, "2");
+    assert_eq!(State::default().handle(ev(K::Char('2'), M::CONTROL | M::ALT, Kind::Press)), Action::None);
+    assert_eq!(jump_key(alt1), Some(1));
+    assert_eq!(jump_key(ev(K::Char('1'), M::ALT | M::SHIFT, Kind::Press)), None);
+}
+
+#[test]
+fn greater_and_less_than_step_through_the_hosted_terminals_in_navigation_only() {
+    // On the Spanish layout `<` is a key of its own and `>` its Shift: both plain keys (rule 4).
+    for (k, dir) in [(ch('>'), Dir::Down), (ev(K::Char('>'), M::SHIFT, Kind::Press), Dir::Down), (ch('<'), Dir::Up)] {
+        assert_eq!(State::default().handle(k), Action::CycleTerminal(dir), "{k:?}");
+    }
+    let mut s = typing();
+    assert_eq!(s.handle(ch('>')), Action::Redraw);
+    assert_eq!(s.input, ">", "text in the input");
+    assert_eq!(State::default().handle(ev(K::Char('>'), M::NONE, Kind::Repeat)), Action::None, "a held one fires once");
+}

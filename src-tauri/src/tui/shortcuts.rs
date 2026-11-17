@@ -28,6 +28,8 @@ pub(crate) const COMANDO: &str = "sugerencias de comandos";
 pub(crate) const BUSQUEDA: &str = "búsqueda en el historial";
 /// The help window itself (`?` or F1).
 pub(crate) const AYUDA: &str = "ayuda";
+/// The radar filter while it is typed (`f`).
+pub(crate) const FILTRO: &str = "filtro del radar";
 
 /// One row of the table: the key as the user presses it, where it works, what it does.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -44,6 +46,7 @@ const fn row(keys: &'static str, context: &'static str, about: &'static str) -> 
 /// Every shortcut, grouped by context in the order a help screen lists them.
 pub(crate) const SHORTCUTS: &[Shortcut] = &[
     row("F1", GLOBAL, "abrir o cerrar esta ayuda (también escribiendo y con una terminal abierta)"),
+    row("Alt+1 – 9", GLOBAL, "seleccionar la terminal alojada N del radar; con una terminal abierta, cambiar el panel a ella"),
     row("q", RADAR, "salir"),
     row("o", RADAR, "abrir la terminal seleccionada en un panel"),
     row("O", RADAR, "abrir la terminal seleccionada a pantalla completa (modo directo)"),
@@ -57,6 +60,9 @@ pub(crate) const SHORTCUTS: &[Shortcut] = &[
     row("m", RADAR, "elegir proveedor y modelo"),
     row("!", RADAR, "ir al siguiente aviso"),
     row("?", RADAR, "ayuda: la leyenda del cielo y todas las teclas"),
+    row("f", RADAR, "filtrar el radar por agente, proyecto, título o estado"),
+    row("Esc", RADAR, "quitar el filtro del radar"),
+    row("> / <", RADAR, "la terminal alojada siguiente o anterior"),
     row("y", RADAR, "copiar la última respuesta de AETHER"),
     row("Y", RADAR, "copiar el último bloque de código de la respuesta de AETHER"),
     row("1 – 4", RADAR, "abrir Subagentes, Actividad, Archivos o Mensaje"),
@@ -103,6 +109,11 @@ pub(crate) const SHORTCUTS: &[Shortcut] = &[
     row("Ctrl+R", BUSQUEDA, "la siguiente coincidencia más antigua"),
     row("Enter / →", BUSQUEDA, "poner la coincidencia en la entrada (no envía nada)"),
     row("Esc", BUSQUEDA, "salir sin cambiar el borrador"),
+    row("letras", FILTRO, "filtran mientras escribes (sin distinguir mayúsculas ni tildes)"),
+    row("Backspace", FILTRO, "borrar la última letra"),
+    row("↑ / ↓", FILTRO, "mover la selección entre lo que queda"),
+    row("Enter", FILTRO, "mantener el filtro y volver al radar"),
+    row("Esc / Ctrl+C", FILTRO, "borrar el filtro y volver al radar"),
     row("j / k", SELECTOR, "mover"),
     row("Enter", SELECTOR, "elegir"),
     row("Esc / q", SELECTOR, "cerrar (o volver a los proveedores)"),
@@ -162,12 +173,30 @@ pub(crate) const BAR_RADAR: &[Hint] = &[
     hint(RADAR, "o", "o", "abrir"),
     hint(RADAR, "i", "i", "escribir"),
     hint(RADAR, "/", "/", "comandos"),
+    hint(RADAR, "f", "f", "filtrar"),
     hint(RADAR, "?", "?", "ayuda"),
     hint(RADAR, "q", "q", "salir"),
     hint(RADAR, "!", "!", "avisos"),
+    hint(GLOBAL, "Alt+1 – 9", "Alt+1–9", "saltar"),
+    hint(RADAR, "> / <", "< >", "terminal"),
     hint(RADAR, "m", "m", "proveedor"),
     hint(RADAR, "Espacio / Tab", "Tab", "plegar"),
     hint(RADAR, "j / k", "j k", "mover"),
+];
+/// Navigation with a kept filter on the radar.
+pub(crate) const BAR_FILTRADO: &[Hint] = &[
+    hint(RADAR, "Esc", "Esc", "quitar"),
+    hint(RADAR, "f", "f", "filtro"),
+    hint(RADAR, "o", "o", "abrir"),
+    hint(RADAR, "i", "i", "escribir"),
+    hint(RADAR, "?", "?", "ayuda"),
+    hint(RADAR, "q", "q", "salir"),
+];
+/// The radar filter being typed.
+pub(crate) const BAR_FILTRO: &[Hint] = &[
+    hint(FILTRO, "Enter", "Enter", "mantener"),
+    hint(FILTRO, "Esc / Ctrl+C", "Esc", "borrar"),
+    hint(FILTRO, "↑ / ↓", "↑ ↓", "mover"),
 ];
 /// A window of the detail panel is on screen.
 pub(crate) const BAR_VENTANA: &[Hint] = &[
@@ -215,9 +244,10 @@ pub(crate) const BAR_TERMINAL: &[Hint] = &[
     hint(TERMINAL, "Ctrl+B c / Ctrl+B Tab", "Ctrl+B c", "chat"),
     hint(TERMINAL, "Ctrl+B ?", "Ctrl+B ?", "teclas"),
     hint(TERMINAL, "Ctrl+]", "Ctrl+]", "volver"),
+    hint(GLOBAL, "Alt+1 – 9", "Alt+1–9", "saltar"),
     hint(GLOBAL, "F1", "F1", "ayuda"),
 ];
 
 /// Every bar, for the tests that pin them to the table.
 #[cfg(test)]
-pub(crate) const BARS: &[&[Hint]] = &[BAR_RADAR, BAR_VENTANA, BAR_ENTRADA, BAR_COMANDO, BAR_BUSQUEDA, BAR_SELECTOR, BAR_MODELOS, BAR_AYUDA, BAR_TERMINAL];
+pub(crate) const BARS: &[&[Hint]] = &[BAR_RADAR, BAR_FILTRADO, BAR_FILTRO, BAR_VENTANA, BAR_ENTRADA, BAR_COMANDO, BAR_BUSQUEDA, BAR_SELECTOR, BAR_MODELOS, BAR_AYUDA, BAR_TERMINAL];

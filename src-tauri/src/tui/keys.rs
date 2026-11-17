@@ -86,6 +86,20 @@
 //!    `Y` is `CopyCode` (the last fenced code block of that reply, without its fences). The loop copies and says what in
 //!    the chat's note. In the input both are text (rule 5); Ctrl+Shift+C stays Windows Terminal's own copy.
 //!
+//! 16. Radar filter (terminal-manager S8), in navigation focus with no detail window on screen: `f` opens the filter
+//!    (`State::filter_view`), keeping the query a kept filter had. While it is typed every character (AltGr included) and
+//!    Backspace edit the query, Up/Down move the selection among what is left (`Action::Move`), Enter keeps the filter and
+//!    gives the keys back to the radar (an empty query is no filter), and Esc or Ctrl+C clear it. A kept filter stays on
+//!    the radar until Esc in navigation clears it or `f` opens it again. The board filters its rows by the query the loop
+//!    hands it after every key (`State::filter_query`); the key machine only edits the text. In the input, command mode
+//!    and the secret entry `f` is text (rule 5).
+//!
+//! 17. Quick jumps (terminal-manager S8): Alt+1 … Alt+9 (Alt alone: Ctrl+Alt is AltGr typing) are `Action::Jump(n)` in
+//!    navigation and input focus alike, never under a modal or in the secret entry: the board selects the n-th hosted
+//!    terminal of the radar and the loop switches an attached pane to it. In navigation `>` and `<` (plain keys on the
+//!    Spanish layout, where `[` and `]` need AltGr) are `Action::CycleTerminal`: the next or the previous hosted terminal,
+//!    wrapping. Windows Terminal keeps Ctrl+Tab and Ctrl+Shift+Tab for its own tabs, so those are not used.
+//!
 //! Alt/Ctrl combinations other than the actions above do nothing and never insert text. One exception is
 //! Ctrl+Alt on a character: Windows reports AltGr (needed for `@` on Spanish layouts) that way, so
 //! in input focus it types the character. Ctrl+V in the input or the secret entry is `PasteClipboard`
@@ -235,6 +249,10 @@ pub(crate) enum Action {
     CloseHelp,
     /// Mouse: a wheel notch over the help window scrolls it (the loop applies it with `State::scroll_help`).
     HelpWheel(Dir),
+    /// Alt+1 … Alt+9 (rule 17): select the n-th hosted terminal of the radar (from 1); an attached pane switches to it.
+    Jump(usize),
+    /// `>` / `<` in navigation (rule 17): the next (`Down`) or previous (`Up`) hosted terminal of the radar, wrapping.
+    CycleTerminal(Dir),
     /// Ctrl+V in the input or the secret entry (tui-five-adjustments S5): the loop reads the system clipboard and pastes it.
     PasteClipboard,
     /// Alt+V in the input (rule 14): the loop pastes the clipboard's image as an `[Image #N]` chip, else its text.
@@ -300,6 +318,15 @@ pub(crate) struct State {
     /// How far the help window scrolls and how many rows a page is, as the loop measured the window it draws (rule 10);
     /// before the first measure nothing scrolls.
     pub(crate) help_bounds: (usize, usize),
+    /// The radar filter (rule 16), while there is one.
+    filter: Option<Filter>,
+}
+
+/// The radar filter of rule 16: its query and whether it is being typed.
+#[derive(Debug, Default)]
+struct Filter {
+    query: String,
+    typing: bool,
 }
 
 /// A chip's sentinel lives in Supplementary Private Use Area-A: nothing types it, and pastes have it removed.
@@ -320,6 +347,14 @@ pub(crate) const QUIT_HINT_D: &str = "Pulsa Ctrl+D otra vez para salir";
 /// F1, the help key of rule 10, pressed (never held) with no modifier but Shift.
 pub(crate) fn is_help_key(key: KeyEvent) -> bool {
     key.code == KeyCode::F(1) && key.kind == KeyEventKind::Press && plain(key.modifiers)
+}
+
+/// Alt+1 … Alt+9 (rule 17), pressed: the terminal it jumps to, from 1. Alt alone: Ctrl+Alt is AltGr, which types.
+pub(crate) fn jump_key(key: KeyEvent) -> Option<usize> {
+    match key.code {
+        KeyCode::Char(digit @ '1'..='9') if key.kind == KeyEventKind::Press && key.modifiers == KeyModifiers::ALT => Some(digit as usize - '0' as usize),
+        _ => None,
+    }
 }
 
 /// Ctrl+C, any case (Ctrl+Shift+C included).
@@ -459,6 +494,11 @@ impl State {
             return self.arm_quit('C');
         }
         if self.search.take().is_some() {
+            return Action::Redraw;
+        }
+        // The radar filter being typed is cleared, as a typed line is (rule 16).
+        if self.filter_typing() {
+            self.filter = None;
             return Action::Redraw;
         }
         if self.focus == Focus::Input && !self.input.is_empty() {
@@ -700,6 +740,14 @@ impl State {
         if is_help_key(key) {
             return self.open_help();
         }
+        // Alt+1 … Alt+9 jump to a hosted terminal from navigation and the input alike (rule 17).
+        if let Some(n) = jump_key(key).filter(|_| self.secret.is_none()) {
+            return Action::Jump(n);
+        }
+        // The radar filter being typed takes every key, before a detail window or the chat scroll (rule 16).
+        if self.filter_typing() {
+            return self.filter_key(key);
+        }
         // A detail window on screen takes its keys before the chat scroll and the radar do (rule 9).
         if self.window && self.focus == Focus::Navigation && self.secret.is_none() {
             if let Some(win) = Self::window_key(key) {
@@ -800,10 +848,60 @@ impl State {
         if matches!(code, KeyCode::PageUp | KeyCode::PageDown | KeyCode::Up | KeyCode::Down) {
             return true;
         }
+        // The radar filter is typed like the input (rule 16).
+        if self.filter_typing() {
+            return matches!(code, KeyCode::Char(_) | KeyCode::Backspace);
+        }
         if self.modal.is_some() || self.focus == Focus::Navigation {
             matches!(code, KeyCode::Up | KeyCode::Down)
         } else {
             matches!(code, KeyCode::Char(_) | KeyCode::Backspace | KeyCode::Delete | KeyCode::Left | KeyCode::Right)
+        }
+    }
+
+    /// Whether the radar filter is being typed (rule 16): it takes the keys of navigation focus.
+    pub(crate) fn filter_typing(&self) -> bool {
+        self.focus == Focus::Navigation && self.filter.as_ref().is_some_and(|filter| filter.typing)
+    }
+
+    /// The query the radar is filtered by (rule 16), while there is a filter (being typed or kept; empty while the first
+    /// letter is awaited).
+    pub(crate) fn filter_query(&self) -> Option<&str> {
+        self.filter.as_ref().map(|filter| filter.query.as_str())
+    }
+
+    /// A key while the radar filter is typed (rule 16).
+    fn filter_key(&mut self, key: KeyEvent) -> Action {
+        let Some(filter) = self.filter.as_mut() else { return Action::None };
+        if let KeyCode::Char(c) = key.code {
+            if !types_text(key.modifiers) || chip_index(c).is_some() || c.is_control() {
+                return Action::None;
+            }
+            filter.query.push(c);
+            return Action::Redraw;
+        }
+        if !plain(key.modifiers) {
+            return Action::None;
+        }
+        match key.code {
+            KeyCode::Backspace => {
+                if filter.query.pop().is_some() { Action::Redraw } else { Action::None }
+            }
+            KeyCode::Enter => {
+                if filter.query.trim().is_empty() {
+                    self.filter = None;
+                } else {
+                    filter.typing = false;
+                }
+                Action::Redraw
+            }
+            KeyCode::Esc => {
+                self.filter = None;
+                Action::Redraw
+            }
+            KeyCode::Down => Action::Move(Dir::Down),
+            KeyCode::Up => Action::Move(Dir::Up),
+            _ => Action::None,
         }
     }
 
@@ -937,6 +1035,19 @@ impl State {
             // `!` and `?` (rule 10) belong to the radar: with a detail window on screen they do nothing.
             KeyCode::Char('!') if !self.window => Action::NextAlert,
             KeyCode::Char('?') if !self.window => self.open_help(),
+            // The radar filter (rule 16): `f` types it, Esc clears a kept one.
+            KeyCode::Char('f') if !self.window => {
+                let query = self.filter.take().map(|filter| filter.query).unwrap_or_default();
+                self.filter = Some(Filter { query, typing: true });
+                Action::Redraw
+            }
+            KeyCode::Esc if self.filter.is_some() => {
+                self.filter = None;
+                Action::Redraw
+            }
+            // The next or previous hosted terminal (rule 17).
+            KeyCode::Char('>') => Action::CycleTerminal(Dir::Down),
+            KeyCode::Char('<') => Action::CycleTerminal(Dir::Up),
             KeyCode::Char(prefix @ ('/' | ':')) => {
                 self.stash = std::mem::take(&mut self.input);
                 self.cursor = 0;

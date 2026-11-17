@@ -94,7 +94,7 @@ fn every_hint_of_every_key_bar_is_a_row_of_the_table() {
     // The bars the spec names, in its order.
     let words = |bar: &[Hint]| bar.iter().map(|h| format!("{} {}", h.cap, h.word)).collect::<Vec<_>>();
     assert_eq!(words(BAR_ENTRADA)[..5], ["Enter envía", "Shift+Enter línea", "↑ historial", "Ctrl+R buscar", "Esc radar"]);
-    assert_eq!(words(BAR_RADAR)[..4], ["o abrir", "i escribir", "/ comandos", "? ayuda"]);
+    assert_eq!(words(BAR_RADAR)[..5], ["o abrir", "i escribir", "/ comandos", "f filtrar", "? ayuda"]);
     assert!(words(BAR_TERMINAL).contains(&"Ctrl+] volver".to_owned()));
 }
 
@@ -104,4 +104,17 @@ fn no_row_is_repeated_and_every_row_says_something() {
         assert!(!a.keys.is_empty() && !a.about.is_empty(), "{a:?}");
         assert!(SHORTCUTS[i + 1..].iter().all(|b| (b.keys, b.context) != (a.keys, a.context)), "{a:?} is listed twice");
     }
+}
+
+#[test]
+fn the_radar_filter_and_the_quick_jumps_are_in_the_table() {
+    // terminal-manager S8.
+    assert!(listed("f", RADAR) && listed("Esc", RADAR) && listed("> / <", RADAR) && listed("Alt+1 – 9", GLOBAL));
+    for keys in ["letras", "Backspace", "↑ / ↓", "Enter", "Esc / Ctrl+C"] {
+        assert!(listed(keys, FILTRO), "{keys} is missing from «{FILTRO}»");
+    }
+    let words = |bar: &[Hint]| bar.iter().map(|h| format!("{} {}", h.cap, h.word)).collect::<Vec<_>>();
+    assert!(words(BAR_RADAR).contains(&"Alt+1–9 saltar".to_owned()) && words(BAR_TERMINAL).contains(&"Alt+1–9 saltar".to_owned()));
+    assert_eq!(words(BAR_FILTRO), ["Enter mantener", "Esc borrar", "↑ ↓ mover"]);
+    assert_eq!(words(BAR_FILTRADO)[..2], ["Esc quitar", "f filtro"]);
 }
