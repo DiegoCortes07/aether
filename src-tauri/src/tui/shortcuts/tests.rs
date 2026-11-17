@@ -66,6 +66,39 @@ fn ctrl_close_bracket_works_from_the_chat_and_ctrl_c_leaves_the_history_mode() {
 }
 
 #[test]
+fn the_help_keys_are_in_the_table() {
+    // terminal-manager S10: F1 anywhere, `?` in navigation, and the keys of the window itself.
+    assert!(listed("F1", GLOBAL));
+    assert!(SHORTCUTS.iter().any(|s| s.keys == "?" && s.context == RADAR && s.about.contains("ayuda")));
+    for keys in ["↑ / ↓", "j / k", "PageUp / PageDown", "Home / End", "rueda", "Esc / q / ?", "clic fuera"] {
+        assert!(listed(keys, AYUDA), "{keys} is missing from «{AYUDA}»");
+    }
+    for keys in ["↑ / ↓", "Tab", "Enter", "Esc"] {
+        assert!(listed(keys, COMANDO), "{keys} is missing from «{COMANDO}»");
+    }
+    for keys in ["Ctrl+R", "Enter / →", "Esc"] {
+        assert!(listed(keys, BUSQUEDA), "{keys} is missing from «{BUSQUEDA}»");
+    }
+}
+
+#[test]
+fn every_hint_of_every_key_bar_is_a_row_of_the_table() {
+    // terminal-manager S10: the key bar draws from this table, so it never offers a key the help does not describe.
+    for bar in BARS {
+        assert!(!bar.is_empty());
+        for hint in *bar {
+            assert!(listed(hint.keys, hint.context), "{hint:?} names no row of the table");
+            assert!(!hint.cap.is_empty() && !hint.word.is_empty() && !hint.word.contains(' '), "{hint:?}: one word after the cap");
+        }
+    }
+    // The bars the spec names, in its order.
+    let words = |bar: &[Hint]| bar.iter().map(|h| format!("{} {}", h.cap, h.word)).collect::<Vec<_>>();
+    assert_eq!(words(BAR_ENTRADA)[..5], ["Enter envía", "Shift+Enter línea", "↑ historial", "Ctrl+R buscar", "Esc radar"]);
+    assert_eq!(words(BAR_RADAR)[..4], ["o abrir", "i escribir", "/ comandos", "? ayuda"]);
+    assert!(words(BAR_TERMINAL).contains(&"Ctrl+] volver".to_owned()));
+}
+
+#[test]
 fn no_row_is_repeated_and_every_row_says_something() {
     for (i, a) in SHORTCUTS.iter().enumerate() {
         assert!(!a.keys.is_empty() && !a.about.is_empty(), "{a:?}");

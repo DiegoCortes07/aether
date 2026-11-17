@@ -1265,12 +1265,17 @@ fn enter_on_effort_runs_it_as_a_command() {
     assert_eq!(s.handle(key(K::Enter)), Action::Command("effort high".into()));
 }
 
-// ---- tui-constelacion S8: `!` (the next line that needs the user) and `?` (the legend of the sky) ----
+// ---- tui-constelacion S8 and terminal-manager S10: `!` (the next line that needs the user) and `?`/F1 (the help) ----
 
-fn with_legend() -> State {
+fn with_help() -> State {
     let mut s = State::default();
-    assert_eq!(s.handle(ch('?')), Action::OpenLegend);
+    assert_eq!(s.handle(ch('?')), Action::OpenHelp);
+    s.help_bounds = (40, 10);
     s
+}
+
+fn f1() -> KeyEvent {
+    key(K::F(1))
 }
 
 /// What a key may have moved besides the action it returned: focus, typed text, command mode, the open modal.
@@ -1293,11 +1298,12 @@ fn bang_in_navigation_asks_for_the_next_line_that_needs_the_user_and_moves_no_ke
 }
 
 #[test]
-fn question_mark_in_navigation_opens_the_legend_and_changes_nothing_else() {
+fn question_mark_in_navigation_opens_the_help_and_changes_nothing_else() {
     for k in [ch('?'), ev(K::Char('?'), M::SHIFT, Kind::Press)] {
         let mut s = State::default();
-        assert_eq!(s.handle(k), Action::OpenLegend, "{k:?}");
+        assert_eq!(s.handle(k), Action::OpenHelp, "{k:?}");
         assert_eq!(key_state(&s), (Focus::Navigation, String::new(), false, Some(Modal::Legend)));
+        assert_eq!(s.help_scroll(), 0, "it opens at its top");
     }
     for k in [ev(K::Char('?'), M::ALT, Kind::Press), ev(K::Char('?'), M::CONTROL, Kind::Press), ev(K::Char('?'), M::NONE, Kind::Repeat), ev(K::Char('?'), M::NONE, Kind::Release)] {
         let mut s = State::default();
@@ -1307,38 +1313,110 @@ fn question_mark_in_navigation_opens_the_legend_and_changes_nothing_else() {
 }
 
 #[test]
-fn any_key_closes_the_legend_and_does_nothing_else() {
-    // Every key that means something in navigation, a modal or the input, and a few that mean nothing anywhere.
+fn f1_opens_the_help_from_every_focus_and_types_nothing() {
+    // terminal-manager S10: «F1 opens it from any focus (also in input focus, without typing anything)».
+    let mut drafted = typing();
+    type_str(&mut drafted, "hola");
+    let mut window = State::default();
+    window.window = true;
+    let mut secret = typing();
+    type_str(&mut secret, "/key deepseek");
+    assert_eq!(secret.handle(key(K::Enter)), Action::SecretStart);
+    for (what, mut s) in [("navigation", State::default()), ("input", typing()), ("draft", drafted), ("command", commanding()), ("window", window), ("secret", secret)] {
+        let before = (s.focus, s.input.clone(), s.cursor, s.command_mode, s.secret.as_ref().map(|secret| secret.bullets()));
+        assert_eq!(s.handle(f1()), Action::OpenHelp, "{what}");
+        assert_eq!(s.modal, Some(Modal::Legend), "{what}");
+        assert_eq!((s.focus, s.input.clone(), s.cursor, s.command_mode, s.secret.as_ref().map(|secret| secret.bullets())), before, "{what}: nothing typed, nothing moved");
+        // F1 closes it again, and the focus is where it was.
+        assert_eq!(s.handle(f1()), Action::CloseHelp, "{what}");
+        assert_eq!((s.modal, s.focus), (None, before.0), "{what}");
+    }
+    // A held F1 opens nothing; under the picker it does nothing (the picker keeps its keys).
+    assert_eq!(State::default().handle(ev(K::F(1), M::NONE, Kind::Repeat)), Action::None);
+    let mut picker = with_modal();
+    assert_eq!(picker.handle(f1()), Action::None);
+    assert_eq!(picker.modal, Some(Modal::Provider));
+}
+
+#[test]
+fn esc_q_question_mark_and_f1_close_the_help_and_nothing_else_does_anything() {
+    for k in [key(K::Esc), ch('q'), ch('?'), ev(K::Char('?'), M::SHIFT, Kind::Press), f1()] {
+        let mut s = with_help();
+        assert_eq!(s.handle(k), Action::CloseHelp, "{k:?}");
+        assert_eq!(key_state(&s), (Focus::Navigation, String::new(), false, None), "{k:?}: the help closed and nothing else moved");
+    }
+    // Every key that means something in navigation, a modal or the input, and a few that mean nothing anywhere: under
+    // the help they do nothing at all (no accidental action), and the window stays open.
     let keys = [
-        ch('q'), ch('j'), ch('k'), ch('m'), ch('i'), ch('/'), ch(':'), ch('!'), ch('?'), ch(' '), ch('0'), ch('1'), ch('4'), ch('x'), ch('ñ'),
-        key(K::Tab), key(K::Enter), key(K::Esc), key(K::Up), key(K::Down), key(K::PageUp), key(K::PageDown), key(K::Home), key(K::End), key(K::Backspace), key(K::F(1)),
-        ev(K::Char('x'), M::ALT, Kind::Press), ev(K::Up, M::CONTROL, Kind::Press), ev(K::Char('?'), M::SHIFT, Kind::Press),
+        ch('m'), ch('i'), ch('/'), ch(':'), ch('!'), ch(' '), ch('0'), ch('1'), ch('4'), ch('x'), ch('o'), ch('O'), ch('y'), ch('ñ'),
+        key(K::Tab), key(K::Enter), key(K::Backspace), key(K::Left), key(K::Right),
+        ev(K::Char('x'), M::ALT, Kind::Press), ev(K::Char('v'), M::CONTROL, Kind::Press), ev(K::Char('x'), M::CONTROL, Kind::Press),
     ];
     for k in keys {
-        let mut s = with_legend();
-        assert_eq!(s.handle(k), Action::CloseLegend, "{k:?}");
-        assert_eq!(key_state(&s), (Focus::Navigation, String::new(), false, None), "{k:?}: the legend closed and nothing else moved");
+        let mut s = with_help();
+        assert_eq!(s.handle(k), Action::None, "{k:?}");
+        assert_eq!(key_state(&s), (Focus::Navigation, String::new(), false, Some(Modal::Legend)), "{k:?}");
         assert!(s.secret.is_none() && s.preview().is_none(), "{k:?}");
     }
-    // The second press of the same key does what it always did: the legend took only the first.
-    let mut s = with_legend();
+    // The key after the one that closed it is an ordinary key again.
+    let mut s = with_help();
     s.handle(ch('q'));
     assert_eq!(s.handle(ch('q')), Action::Quit);
 }
 
 #[test]
-fn only_a_press_closes_the_legend_and_ctrl_c_still_quits_from_it() {
-    // A held `?` opens the legend once: its repeats, and the release, leave it open (rule 1).
-    for k in [ev(K::Char('?'), M::SHIFT, Kind::Repeat), ev(K::Down, M::NONE, Kind::Repeat), ev(K::PageDown, M::NONE, Kind::Repeat), ev(K::Char('?'), M::SHIFT, Kind::Release), ev(K::Esc, M::NONE, Kind::Release)] {
-        let mut s = with_legend();
+fn the_help_scrolls_with_the_arrows_j_k_and_the_page_keys_within_its_bounds() {
+    let mut s = with_help();
+    assert_eq!(s.handle(key(K::Up)), Action::None, "already at the top");
+    assert_eq!(s.handle(key(K::Down)), Action::Redraw);
+    assert_eq!(s.handle(ch('j')), Action::Redraw);
+    assert_eq!(s.help_scroll(), 2);
+    assert_eq!(s.handle(ch('k')), Action::Redraw);
+    assert_eq!(s.help_scroll(), 1);
+    assert_eq!(s.handle(key(K::PageDown)), Action::Redraw);
+    assert_eq!(s.help_scroll(), 11, "one page is what the loop measured");
+    for _ in 0..5 {
+        s.handle(key(K::PageDown));
+    }
+    assert_eq!(s.help_scroll(), 40, "never past the last page");
+    assert_eq!(s.handle(key(K::Down)), Action::None, "at the end Down moves nothing, so no extra presses are needed to come back");
+    assert_eq!(s.handle(key(K::Up)), Action::Redraw);
+    assert_eq!(s.help_scroll(), 39);
+    assert_eq!(s.handle(key(K::Home)), Action::Redraw);
+    assert_eq!(s.help_scroll(), 0);
+    assert_eq!(s.handle(key(K::End)), Action::Redraw);
+    assert_eq!(s.help_scroll(), 40);
+    assert_eq!(s.handle(key(K::PageUp)), Action::Redraw);
+    assert_eq!(s.help_scroll(), 30);
+    // A smaller screen since the last key: the view is clamped to what it scrolls now.
+    s.help_bounds = (12, 5);
+    assert_eq!(s.help_scroll(), 12);
+    assert_eq!(s.handle(key(K::Down)), Action::None);
+    // Opening it again starts at the top.
+    s.handle(key(K::Esc));
+    s.handle(ch('?'));
+    assert_eq!(s.help_scroll(), 0);
+}
+
+#[test]
+fn a_held_key_scrolls_the_help_but_never_closes_it_and_ctrl_c_still_quits_from_it() {
+    // A held `?` opens the help once: its repeats, and the releases, leave it open (rule 1).
+    for k in [ev(K::Char('?'), M::SHIFT, Kind::Repeat), ev(K::Esc, M::NONE, Kind::Repeat), ev(K::Char('q'), M::NONE, Kind::Repeat), ev(K::F(1), M::NONE, Kind::Repeat), ev(K::Char('?'), M::SHIFT, Kind::Release), ev(K::Esc, M::NONE, Kind::Release)] {
+        let mut s = with_help();
         assert_eq!(s.handle(k), Action::None, "{k:?}");
         assert_eq!(s.modal, Some(Modal::Legend), "{k:?}");
     }
-    let mut s = with_legend();
+    // A held scroll key keeps scrolling.
+    let mut s = with_help();
+    for k in [ev(K::Down, M::NONE, Kind::Repeat), ev(K::Char('j'), M::NONE, Kind::Repeat), ev(K::PageDown, M::NONE, Kind::Repeat)] {
+        assert_eq!(s.handle(k), Action::Redraw, "{k:?}");
+    }
+    assert_eq!(s.help_scroll(), 12);
+    let mut s = with_help();
     assert_eq!(s.paste("hola"), Action::None, "a paste is not a key and types nothing in navigation");
     assert_eq!(key_state(&s), (Focus::Navigation, String::new(), false, Some(Modal::Legend)));
     assert_eq!(s.handle(ctrl_c()), Action::QuitArmed, "rule 2 comes before every modal");
-    assert_eq!(s.modal, Some(Modal::Legend), "the first press leaves the legend open");
+    assert_eq!(s.modal, Some(Modal::Legend), "the first press leaves the help open");
     assert_eq!(s.handle(ctrl_c()), Action::Quit);
 }
 
@@ -2017,7 +2095,7 @@ fn ctrl_d_on_an_empty_input_arms_and_confirms_the_quit_like_ctrl_c() {
 
 #[test]
 fn under_a_modal_in_the_secret_entry_or_the_search_ctrl_c_never_quits_on_the_first_press() {
-    for mut s in [with_modal(), with_legend()] {
+    for mut s in [with_modal(), with_help()] {
         let modal = s.modal;
         assert_eq!(s.handle(ctrl_c()), Action::QuitArmed);
         assert_eq!(s.modal, modal, "the modal stays open");

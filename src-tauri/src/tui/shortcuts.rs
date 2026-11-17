@@ -1,11 +1,13 @@
 //! The shortcuts of the terminal in one table (terminal-manager S6, S10): every key the key machine (`keys`) and the
 //! terminal view bind, where it works and what it does, in the words of the UI. It only describes: what a key does stays
-//! in `keys`. The help screen and the contextual key bar draw from it (T6); until then only the tests read it.
-#![cfg_attr(not(test), allow(dead_code))]
+//! in `keys`. The help window (`help.rs`) lists the whole table, grouped by context; the contextual key bar of the input
+//! row (`keybar.rs`) offers a few of its rows per context (`BAR_*`), each with a short word of its own.
 
 #[cfg(test)]
 mod tests;
 
+/// Anywhere: navigation, the input, an attached terminal (the picker modal keeps its own keys).
+pub(crate) const GLOBAL: &str = "en cualquier sitio";
 /// The radar has the focus (navigation).
 pub(crate) const RADAR: &str = "radar";
 /// The input has the focus: what is typed goes to AETHER, or is a command.
@@ -20,6 +22,12 @@ pub(crate) const SELECTOR: &str = "selector";
 pub(crate) const TERMINAL: &str = "terminal";
 /// The history mode of an open terminal (`Ctrl+B [`).
 pub(crate) const HISTORIAL: &str = "historial de la terminal";
+/// The command preview over the input (a line that starts with `/`).
+pub(crate) const COMANDO: &str = "sugerencias de comandos";
+/// The Ctrl+R search of the message history.
+pub(crate) const BUSQUEDA: &str = "búsqueda en el historial";
+/// The help window itself (`?` or F1).
+pub(crate) const AYUDA: &str = "ayuda";
 
 /// One row of the table: the key as the user presses it, where it works, what it does.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -35,6 +43,7 @@ const fn row(keys: &'static str, context: &'static str, about: &'static str) -> 
 
 /// Every shortcut, grouped by context in the order a help screen lists them.
 pub(crate) const SHORTCUTS: &[Shortcut] = &[
+    row("F1", GLOBAL, "abrir o cerrar esta ayuda (también escribiendo y con una terminal abierta)"),
     row("q", RADAR, "salir"),
     row("o", RADAR, "abrir la terminal seleccionada en un panel"),
     row("O", RADAR, "abrir la terminal seleccionada a pantalla completa (modo directo)"),
@@ -47,7 +56,7 @@ pub(crate) const SHORTCUTS: &[Shortcut] = &[
     row(":", RADAR, "escribir un comando (alias de /)"),
     row("m", RADAR, "elegir proveedor y modelo"),
     row("!", RADAR, "ir al siguiente aviso"),
-    row("?", RADAR, "leyenda del cielo"),
+    row("?", RADAR, "ayuda: la leyenda del cielo y todas las teclas"),
     row("y", RADAR, "copiar la última respuesta de AETHER"),
     row("Y", RADAR, "copiar el último bloque de código de la respuesta de AETHER"),
     row("1 – 4", RADAR, "abrir Subagentes, Actividad, Archivos o Mensaje"),
@@ -87,6 +96,13 @@ pub(crate) const SHORTCUTS: &[Shortcut] = &[
     row("Ctrl+Z", ENTRADA, "deshacer la última edición"),
     row("Ctrl+R", ENTRADA, "buscar en el historial de mensajes"),
     row("Ctrl+L", ENTRADA, "limpiar la conversación en pantalla (/clear)"),
+    row("↑ / ↓", COMANDO, "elegir la sugerencia"),
+    row("Tab", COMANDO, "completar la sugerencia elegida"),
+    row("Enter", COMANDO, "completar una palabra a medias; con el comando completo, ejecutarlo"),
+    row("Esc", COMANDO, "ocultar las sugerencias (otra vez, volver al radar)"),
+    row("Ctrl+R", BUSQUEDA, "la siguiente coincidencia más antigua"),
+    row("Enter / →", BUSQUEDA, "poner la coincidencia en la entrada (no envía nada)"),
+    row("Esc", BUSQUEDA, "salir sin cambiar el borrador"),
     row("j / k", SELECTOR, "mover"),
     row("Enter", SELECTOR, "elegir"),
     row("Esc / q", SELECTOR, "cerrar (o volver a los proveedores)"),
@@ -116,4 +132,92 @@ pub(crate) const SHORTCUTS: &[Shortcut] = &[
     row("rueda", TERMINAL, "el historial de la terminal (si el programa no pidió el ratón; si lo pidió, se le envía)"),
     row("arrastrar", TERMINAL, "seleccionar y copiar texto de la terminal"),
     row("clic derecho", TERMINAL, "pegar el portapapeles en la terminal"),
+    row("↑ / ↓", AYUDA, "desplazar una línea"),
+    row("j / k", AYUDA, "desplazar una línea"),
+    row("PageUp / PageDown", AYUDA, "desplazar una página"),
+    row("Home / End", AYUDA, "el principio o el final"),
+    row("rueda", AYUDA, "desplazar"),
+    row("Esc / q / ?", AYUDA, "cerrar (cualquier otra tecla no hace nada)"),
+    row("clic fuera", AYUDA, "cerrar"),
 ];
+
+/// One key of the contextual key bar (S10): the row of `SHORTCUTS` it offers (`keys` in `context`), the cap the bar draws
+/// for it and the word after the cap. A test pins that every hint names a row of the table, so the bar never offers a key
+/// the help window does not describe.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(not(test), allow(dead_code))] // `context` and `keys` are the link to the table, which only the tests check
+pub(crate) struct Hint {
+    pub(crate) context: &'static str,
+    pub(crate) keys: &'static str,
+    pub(crate) cap: &'static str,
+    pub(crate) word: &'static str,
+}
+
+const fn hint(context: &'static str, keys: &'static str, cap: &'static str, word: &'static str) -> Hint {
+    Hint { context, keys, cap, word }
+}
+
+/// Navigation: the radar has the keys. The most useful first: a narrow bar keeps the start.
+pub(crate) const BAR_RADAR: &[Hint] = &[
+    hint(RADAR, "o", "o", "abrir"),
+    hint(RADAR, "i", "i", "escribir"),
+    hint(RADAR, "/", "/", "comandos"),
+    hint(RADAR, "?", "?", "ayuda"),
+    hint(RADAR, "q", "q", "salir"),
+    hint(RADAR, "!", "!", "avisos"),
+    hint(RADAR, "m", "m", "proveedor"),
+    hint(RADAR, "Espacio / Tab", "Tab", "plegar"),
+    hint(RADAR, "j / k", "j k", "mover"),
+];
+/// A window of the detail panel is on screen.
+pub(crate) const BAR_VENTANA: &[Hint] = &[
+    hint(VENTANA, "Esc", "Esc", "volver"),
+    hint(VENTANA, "j / k", "j k", "mover"),
+    hint(VENTANA, "PageUp / PageDown", "PgUp PgDn", "página"),
+    hint(VENTANA, "Enter", "Enter", "ficha"),
+    hint(GLOBAL, "F1", "F1", "ayuda"),
+];
+/// Typing to AETHER.
+pub(crate) const BAR_ENTRADA: &[Hint] = &[
+    hint(ENTRADA, "Enter", "Enter", "envía"),
+    hint(ENTRADA, "Shift+Enter", "Shift+Enter", "línea"),
+    hint(ENTRADA, "↑ / ↓", "↑", "historial"),
+    hint(ENTRADA, "Ctrl+R", "Ctrl+R", "buscar"),
+    hint(ENTRADA, "Esc", "Esc", "radar"),
+    hint(GLOBAL, "F1", "F1", "ayuda"),
+];
+/// A command with the preview of its suggestions.
+pub(crate) const BAR_COMANDO: &[Hint] = &[
+    hint(COMANDO, "↑ / ↓", "↑ ↓", "elegir"),
+    hint(COMANDO, "Tab", "Tab", "completar"),
+    hint(COMANDO, "Enter", "Enter", "ejecutar"),
+    hint(COMANDO, "Esc", "Esc", "ocultar"),
+    hint(GLOBAL, "F1", "F1", "ayuda"),
+];
+/// The Ctrl+R search.
+pub(crate) const BAR_BUSQUEDA: &[Hint] = &[
+    hint(BUSQUEDA, "Ctrl+R", "Ctrl+R", "anterior"),
+    hint(BUSQUEDA, "Enter / →", "Enter", "usar"),
+    hint(BUSQUEDA, "Esc", "Esc", "salir"),
+];
+/// The provider picker and the effort modal.
+pub(crate) const BAR_SELECTOR: &[Hint] = &[hint(SELECTOR, "j / k", "j k", "mover"), hint(SELECTOR, "Enter", "Enter", "elegir"), hint(SELECTOR, "Esc / q", "Esc", "cerrar")];
+/// The model step of the picker: Esc goes back to the providers there.
+pub(crate) const BAR_MODELOS: &[Hint] = &[hint(SELECTOR, "j / k", "j k", "mover"), hint(SELECTOR, "Enter", "Enter", "elegir"), hint(SELECTOR, "Esc / q", "Esc", "volver")];
+/// The help window.
+pub(crate) const BAR_AYUDA: &[Hint] = &[
+    hint(AYUDA, "↑ / ↓", "↑ ↓", "desplazar"),
+    hint(AYUDA, "PageUp / PageDown", "PgUp PgDn", "página"),
+    hint(AYUDA, "Esc / q / ?", "Esc", "cerrar"),
+];
+/// An attached terminal has the keys (its own status bar says the rest).
+pub(crate) const BAR_TERMINAL: &[Hint] = &[
+    hint(TERMINAL, "Ctrl+B c / Ctrl+B Tab", "Ctrl+B c", "chat"),
+    hint(TERMINAL, "Ctrl+B ?", "Ctrl+B ?", "teclas"),
+    hint(TERMINAL, "Ctrl+]", "Ctrl+]", "volver"),
+    hint(GLOBAL, "F1", "F1", "ayuda"),
+];
+
+/// Every bar, for the tests that pin them to the table.
+#[cfg(test)]
+pub(crate) const BARS: &[&[Hint]] = &[BAR_RADAR, BAR_VENTANA, BAR_ENTRADA, BAR_COMANDO, BAR_BUSQUEDA, BAR_SELECTOR, BAR_MODELOS, BAR_AYUDA, BAR_TERMINAL];

@@ -22,7 +22,9 @@ mod clipboard;
 mod commands;
 mod detail;
 mod guard;
+mod help;
 mod hud;
+mod keybar;
 mod keys;
 mod last;
 mod layout;
@@ -1199,8 +1201,11 @@ where
             Some(event) => Some(event),
             None => next_event(if dirty { Duration::ZERO } else if attached.is_some() { PANE_TICK } else { TICK })?,
         };
-        // Keys typed for an attached terminal go to it one by one, as the child would get them from a terminal (S9).
-        let terminal_keys = attached.as_ref().is_some_and(|view| view.focus == terminal_view::Focus::Terminal);
+        // Keys typed for an attached terminal go to it one by one, as the child would get them from a terminal (S9). The
+        // help window takes them while it is open, and F1 opens it from the terminal too (S10): no program gets an F1
+        // from the pane anyway (`terminal_view::input` sends nothing for it).
+        let help_key = matches!(&event, Some(Event::Key(key)) if keys::is_help_key(*key));
+        let terminal_keys = attached.as_ref().is_some_and(|view| view.focus == terminal_view::Focus::Terminal) && state.modal.is_none() && !help_key;
         // The keys of a paste typed by the terminal are one paste, chips and line breaks included (S1, S2).
         let event = match event {
             Some(Event::Key(key)) if !terminal_keys && state.takes_paste_keys() && keys::paste_key(key).is_some() => match keystroke_paste(key, &mut next_event, &mut ahead)? {
@@ -1361,6 +1366,11 @@ where
                 cancel_sent &= busy;
                 state.busy = busy && !cancel_sent;
                 state.now_ms = crate::collector::now_ms();
+                // ...and how far the help window it draws scrolls (keys rule 10).
+                if state.modal == Some(Modal::Legend) {
+                    let size = terminal.size().map_err(io::Error::other)?;
+                    state.help_bounds = help_bounds(Rect::new(0, 0, size.width, size.height), &state, attached.as_ref());
+                }
                 // Esc dismisses a pending confirmation, never a running response. The key machine
                 // still owns modal/secret/preview/window dismissal and focus restoration.
                 let mut cancelled = false;
@@ -1448,7 +1458,7 @@ where
                     }
                 }
                 let preview = state.preview();
-                let view = mouse::View { area: Rect::new(0, 0, size.width, size.height), content: board.content(), modal: state.modal.is_some(), legend: state.modal == Some(Modal::Legend), chat: chatting(&state), picker: &picker, preview: preview.as_ref(), input_rows: input_rows(&state) };
+                let view = mouse::View { area: Rect::new(0, 0, size.width, size.height), content: board.content(), modal: state.modal.is_some(), help: state.modal == Some(Modal::Legend), chat: chatting(&state), picker: &picker, preview: preview.as_ref(), input_rows: input_rows(&state) };
                 let now = crate::collector::now_ms();
                 let action = match mouse::act_with(&view, screen, event) {
                     // The same effect as `i`: only the focus moves, nothing is typed (S14).
@@ -1483,10 +1493,16 @@ where
                         state.close_modal();
                         Action::ModalClose
                     }
-                    // A click with the legend open closes it, as any key does, and nothing under it is reached.
-                    Action::CloseLegend => {
+                    // A click outside the help window closes it, as Esc does, and nothing under it is reached.
+                    Action::CloseHelp => {
                         state.close_modal();
-                        Action::CloseLegend
+                        Action::CloseHelp
+                    }
+                    // A wheel notch over the open help window scrolls it.
+                    Action::HelpWheel(dir) => {
+                        state.help_bounds = help_bounds(view.area, &state, attached.as_ref());
+                        let rows = if dir == keys::Dir::Up { -mouse::WHEEL_LINES } else { mouse::WHEEL_LINES };
+                        if state.scroll_help(rows) { Action::Redraw } else { Action::None }
                     }
                     other => other,
                 };
@@ -1791,7 +1807,7 @@ fn render_board_chat(frame: &mut Frame, state: &State, hud: Option<&HudModel>, c
                 };
                 frame.render_widget(paragraph.block(block), area);
             }
-            render_input(frame, state, p.input, picker.in_models());
+            render_input(frame, state, p.input, bar_for(state, window, picker.in_models()));
             // The command preview floats over the lower part of the panels, right above the input bar (T21b).
             if let Some(preview) = state.preview() {
                 if let Some(area) = layout::preview_area(modal_body(&p), preview.rows()) {
@@ -1799,7 +1815,7 @@ fn render_board_chat(frame: &mut Frame, state: &State, hud: Option<&HudModel>, c
                 }
             }
             match state.modal {
-                Some(Modal::Legend) => legend::render(frame, modal_body(&p)),
+                Some(Modal::Legend) => help::render(frame, modal_body(&p), state.help_scroll()),
                 Some(Modal::Provider | Modal::Effort) => provider::render(frame, modal_body(&p), picker),
                 None => {}
             }
@@ -1848,11 +1864,14 @@ fn render_attached(frame: &mut Frame, state: &State, hud: Option<&HudModel>, boa
         }
     }
     if chat || state.modal.is_some() {
-        render_input(frame, state, l.input, picker.in_models());
+        render_input(frame, state, l.input, bar_for(state, false, picker.in_models()));
     } else {
+        // The terminal has the keys: the row is the badge and the terminal's key bar (S10).
         frame.render_widget(Block::new().style(Style::new().fg(theme::TEXT).bg(theme::SURFACE)), l.input);
-        let mut spans = vec![theme::badge("TERMINAL", theme::CYAN), Span::raw(" ")];
-        spans.extend(legend(&TERMINAL_KEYS).spans);
+        let badge = theme::badge("TERMINAL", theme::CYAN);
+        let room = usize::from(l.input.width).saturating_sub(badge.width() + 1);
+        let mut spans = vec![badge, Span::raw(" ")];
+        spans.extend(keybar::spans(shortcuts::BAR_TERMINAL, room));
         frame.render_widget(Paragraph::new(Line::from(spans)), l.input);
     }
     let p = l.panels();
@@ -1862,7 +1881,7 @@ fn render_attached(frame: &mut Frame, state: &State, hud: Option<&HudModel>, boa
         }
     }
     match state.modal {
-        Some(Modal::Legend) => legend::render(frame, modal_body(&p)),
+        Some(Modal::Legend) => help::render(frame, modal_body(&p), state.help_scroll()),
         Some(Modal::Provider | Modal::Effort) => provider::render(frame, modal_body(&p), picker),
         None => {}
     }
@@ -1935,7 +1954,7 @@ fn screen_of(area: Rect, state: &State, attached: Option<bool>) -> Screen {
 
 /// The halo of a panel (S26): the cyan one is where the navigation keys go, the radar or, while a detail `window` is on
 /// screen, the detail panel (the radar then rests); AETHER wears the lavender one while it takes the text (input focus).
-/// Under a modal, the provider picker or the legend of the sky, every panel rests: the modal has the halo.
+/// Under a modal, the provider picker or the help window, every panel rests: the modal has the halo.
 fn halo(title: &str, state: &State, window: bool) -> theme::Halo {
     match (title, state.focus) {
         _ if state.modal.is_some() => theme::Halo::Idle,
@@ -1964,10 +1983,20 @@ fn detail_size_with(area: Rect, chat: bool, input_rows: u16) -> (usize, usize) {
     }
 }
 
-/// The area between the HUD and the input row, where the provider modal and the legend are centred (drawn and hit-tested alike).
+/// The area between the HUD and the input row, where the provider modal and the help window are centred (drawn and
+/// hit-tested alike).
 fn modal_body(p: &layout::Panels) -> Rect {
     let top = p.hud.y + p.hud.height;
     Rect::new(p.hud.x, top, p.hud.width, p.input.y - top)
+}
+
+/// How far the help window scrolls in a terminal of `area` and how many rows one page is (keys rule 10), by the screen
+/// the frame is drawn with (the attached one while a terminal is attached).
+fn help_bounds(area: Rect, state: &State, attached: Option<&terminal_view::Attached>) -> (usize, usize) {
+    match screen_of(area, state, attached.map(|view| view.zoom)) {
+        Screen::Panels(p) => help::bounds(modal_body(&p)),
+        Screen::TooSmall(_) => (0, 1),
+    }
 }
 
 /// What the radar shows in an inner `width`×`height`: `header_rows` of the incomplete-data notice, then `room` rows of the
@@ -2062,26 +2091,44 @@ fn detail_line(text: &str) -> Line<'static> {
     Line::from(vec![Span::styled(format!("{label}: "), Style::new().fg(theme::MUTED)), Span::styled(value.to_owned(), Style::new().fg(theme::TEXT))])
 }
 
-/// A shortcut legend: each key in its cap, then what it does.
-fn legend(items: &[(&'static str, &'static str)]) -> Line<'static> {
-    let mut spans = Vec::new();
-    for (key, what) in items {
-        spans.push(theme::key(key));
-        spans.push(theme::hint(what));
+/// The key bar of the input row for what `state` shows (terminal-manager S10): the help window, the picker (its model step,
+/// `models_step`, goes back on Esc), the history search, a command with its suggestions, the plain input, a detail
+/// `window` on screen, or the radar. The secret entry offers nothing: every key there is the key's own.
+fn bar_for(state: &State, window: bool, models_step: bool) -> &'static [shortcuts::Hint] {
+    match state.modal {
+        Some(Modal::Legend) => shortcuts::BAR_AYUDA,
+        Some(Modal::Provider | Modal::Effort) if models_step => shortcuts::BAR_MODELOS,
+        Some(Modal::Provider | Modal::Effort) => shortcuts::BAR_SELECTOR,
+        None if state.secret.is_some() => &[],
+        None if state.search_view().is_some() => shortcuts::BAR_BUSQUEDA,
+        None if state.focus == Focus::Input && state.preview().is_some() => shortcuts::BAR_COMANDO,
+        None if state.focus == Focus::Input => shortcuts::BAR_ENTRADA,
+        None if window => shortcuts::BAR_VENTANA,
+        None => shortcuts::BAR_RADAR,
     }
-    Line::from(spans)
 }
 
-/// The legend of navigation. `!` and `?` (tui-constelacion S8) come last before the way out; a terminal too narrow for
-/// the whole row cuts it at the right.
-const NORMAL_KEYS: [(&str, &str); 9] = [("/", " comando  "), ("i", " escribir  "), ("m", " proveedor  "), ("j k", " mover  "), ("Tab", " plegar  "), ("!", " avisos  "), ("?", " leyenda  "), ("q", " salir  "), ("o", " terminal · Ctrl+] volver")];
-/// The legend of the input bar while an attached terminal takes the keys (terminal-manager S9).
-const TERMINAL_KEYS: [(&str, &str); 3] = [("Ctrl+B c", " chat  "), ("Ctrl+B ?", " teclas  "), ("Ctrl+]", " volver")];
-/// The legend of the model step: Esc goes back to the providers there (T9).
-const MODAL_MODEL_KEYS: [(&str, &str); 3] = [("j k", " mover  "), ("Enter", " elegir  "), ("Esc", " volver")];
-const MODAL_KEYS: [(&str, &str); 3] = [("j k", " mover  "), ("Enter", " elegir  "), ("Esc", " cerrar")];
-/// Shown in the empty input while it has the focus.
-const PLACEHOLDER: &str = "escribe a AETHER · Enter envía · / comando · Esc vuelve";
+/// Cells kept free between what the input row shows and the key bar at its right (the cursor sits in the first one).
+const BAR_GAP: u16 = 3;
+
+/// The key bar at the right end of a one-row input bar `area`, as many of its hints as fit beside the `used` cells of the
+/// row (S10): a draft long enough to need the room takes it, and a draft of several lines, which grew the bar, is left
+/// alone with its lines.
+fn render_bar_right(frame: &mut Frame, area: Rect, used: u16, bar: &'static [shortcuts::Hint]) {
+    if area.height != 1 {
+        return;
+    }
+    let free = area.width.saturating_sub(used.saturating_add(BAR_GAP));
+    let spans = keybar::spans(bar, usize::from(free));
+    let width = u16::try_from(keybar::width(&spans)).unwrap_or(u16::MAX);
+    if width == 0 {
+        return;
+    }
+    frame.render_widget(Paragraph::new(Line::from(spans)), Rect::new(area.x + area.width - width, area.y, width, 1));
+}
+
+/// Shown in the empty input while it has the focus; the key bar says how to send and leave beside it.
+const PLACEHOLDER: &str = "escribe a AETHER";
 const PROMPT: &str = "❯ ";
 /// What the bar says while it takes the DeepSeek key (T10b): the characters are drawn as bullets.
 const SECRET_PROMPT: &str = "clave de DeepSeek (oculta) ❯ ";
@@ -2094,8 +2141,8 @@ const TAB_CELLS: usize = 4;
 /// The mode badge of the input row (S26), like a modal editor's: what the keys do right now.
 fn mode(state: &State) -> Span<'static> {
     match state.modal {
-        // The legend wears the halo of a floating window, like the picker.
-        Some(Modal::Legend) => return theme::badge("LEYENDA", theme::FOCUS),
+        // The help window wears the halo of a floating window, like the picker.
+        Some(Modal::Legend) => return theme::badge("AYUDA", theme::FOCUS),
         Some(Modal::Provider | Modal::Effort) => return theme::badge("PROVEEDOR", theme::FOCUS),
         None => {}
     }
@@ -2113,12 +2160,12 @@ fn mode(state: &State) -> Span<'static> {
     }
 }
 
-/// Input row: the mode badge, then the shortcut legend (navigation with nothing typed, or the provider modal) or the
-/// prompt. The prompt is `❯ ` while typing and the command prefix (`/`, or the `:` alias) in command mode. The terminal
-/// cursor is shown only while the input has focus, and the line scrolls so it stays visible. With the legend of the sky
-/// open the row is the badge alone: no shortcut works then (any key closes the legend, as its own border says), so none
-/// is offered.
-fn render_input(frame: &mut Frame, state: &State, area: Rect, models_step: bool) {
+/// Input row: the mode badge, then the key bar of the context (`bar`, terminal-manager S10) or the prompt. With nothing
+/// to type into (navigation with nothing typed, a modal, the help window) the key bar takes the whole row; while a line
+/// is typed, or a draft is parked, it takes the free cells at the right of the row's bottom line (`render_bar_right`).
+/// The prompt is `❯ ` while typing and the command prefix (`/`, or the `:` alias) in command mode. The terminal cursor is
+/// shown only while the input has focus, and the line scrolls so it stays visible.
+fn render_input(frame: &mut Frame, state: &State, area: Rect, bar: &'static [shortcuts::Hint]) {
     frame.render_widget(Block::new().style(Style::new().fg(theme::TEXT).bg(theme::SURFACE)), area);
     let badge = mode(state);
     let badge_width = u16::try_from(badge.width() + 1).unwrap_or(u16::MAX).min(area.width);
@@ -2129,18 +2176,10 @@ fn render_input(frame: &mut Frame, state: &State, area: Rect, models_step: bool)
         frame.render_widget(Paragraph::new(Span::styled(hint, Style::new().fg(theme::AMBER).add_modifier(Modifier::BOLD))), area);
         return;
     }
-    if state.modal == Some(Modal::Legend) {
+    if state.modal.is_some() || (state.focus == Focus::Navigation && state.input.is_empty()) {
+        frame.render_widget(Paragraph::new(Line::from(keybar::spans(bar, usize::from(area.width)))), area);
         return;
-    }
-    if state.modal.is_some() {
-        frame.render_widget(Paragraph::new(legend(if models_step { &MODAL_MODEL_KEYS } else { &MODAL_KEYS })), area);
-        return;
-    }
-    if state.focus == Focus::Navigation && state.input.is_empty() {
-        frame.render_widget(Paragraph::new(legend(&NORMAL_KEYS)), area);
-        return;
-    }
-    if let Some(secret) = &state.secret {
+    }    if let Some(secret) = &state.secret {
         // The secret entry (T10b): what the bar asks for, then one bullet per character, never the characters.
         let width = |s: &str| u16::try_from(Line::from(s).width()).unwrap_or(u16::MAX);
         let bullets = secret.bullets();
@@ -2163,7 +2202,9 @@ fn render_input(frame: &mut Frame, state: &State, area: Rect, models_step: bool)
             None => (String::new(), Style::new()),
         };
         let line = Line::from(vec![Span::styled(SEARCH_PROMPT, Style::new().fg(theme::AMBER).add_modifier(Modifier::BOLD)), Span::styled(query.to_owned(), Style::new().fg(theme::TEXT)), Span::styled(shown, style)]);
+        let used = if scroll > 0 { area.width } else { spans_width(&line.spans) };
         frame.render_widget(Paragraph::new(line).scroll((0, scroll)), area);
+        render_bar_right(frame, area, used, bar);
         if area.width > 0 {
             frame.set_cursor_position((area.x + before - scroll, area.y));
         }
@@ -2176,7 +2217,10 @@ fn render_input(frame: &mut Frame, state: &State, area: Rect, models_step: bool)
     let prompt = Span::styled(prefix, Style::new().fg(accent).add_modifier(Modifier::BOLD));
     if typing && state.input.is_empty() && !command {
         let before = spans_width(std::slice::from_ref(&prompt));
-        frame.render_widget(Paragraph::new(Line::from(vec![prompt, Span::styled(PLACEHOLDER, Style::new().fg(theme::MUTED))])), area);
+        let line = Line::from(vec![prompt, Span::styled(PLACEHOLDER, Style::new().fg(theme::MUTED))]);
+        let used = spans_width(&line.spans);
+        frame.render_widget(Paragraph::new(line), area);
+        render_bar_right(frame, area, used, bar);
         if area.width > 0 && area.height > 0 {
             frame.set_cursor_position((area.x + before.min(area.width - 1), area.y));
         }
@@ -2201,7 +2245,10 @@ fn render_input(frame: &mut Frame, state: &State, area: Rect, models_step: bool)
             Line::from(spans)
         })
         .collect();
+    // The key bar sits beside a one-line draft that leaves it room; a line scrolled sideways fills the row.
+    let used = if scroll_x > 0 { area.width } else { lines.get(usize::from(scroll_y)).map_or(0, |line| spans_width(&line.spans)) };
     frame.render_widget(Paragraph::new(lines).scroll((scroll_y, scroll_x)), area);
+    render_bar_right(frame, area, used, bar);
     if typing && area.width > 0 {
         let y = u16::try_from(row).unwrap_or(u16::MAX).saturating_sub(scroll_y);
         frame.set_cursor_position((area.x + before - scroll_x, area.y + y.min(area.height.saturating_sub(1))));

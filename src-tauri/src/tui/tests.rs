@@ -147,7 +147,9 @@ fn an_empty_input_with_focus_says_what_to_do_and_typing_replaces_it() {
     assert_eq!(empty.get_cursor_position().unwrap(), Position::new(10, 29), "the cursor is where the text will start");
     state.paste("x");
     let row = screen(&drawn(120, 30, &state)).lines().last().unwrap().to_owned();
-    assert_eq!(row.trim_end(), " INPUT  ❯ x");
+    // The placeholder is gone; the keys of the input stay at the right end of the row (terminal-manager S10).
+    assert!(row.starts_with(" INPUT  ❯ x ") && !row.contains("escribe a AETHER"), "{row:?}");
+    assert_eq!(words(&row), "INPUT ❯ x Enter envía Shift+Enter línea ↑ historial Ctrl+R buscar Esc radar F1 ayuda");
 }
 
 #[test]
@@ -1088,49 +1090,83 @@ mod board_tests {
         assert!(!text.contains("Leyenda") && !text.contains("esperando permiso"), "{text}");
     }
 
-    // ---------- tui-constelacion S8: `?` opens the legend of the sky ----------
+    // ---------- tui-constelacion S8, terminal-manager S10: `?` opens the help window ----------
 
     #[test]
-    fn question_mark_opens_the_legend_and_any_key_or_click_closes_it_and_does_nothing_else() {
+    fn question_mark_opens_the_help_esc_q_or_question_mark_close_it_and_no_other_key_or_click_on_it_does_anything() {
         use crossterm::event::MouseEventKind;
         let open = || Some(press(KeyCode::Char('?')));
         let mut seen = Vec::new();
         let (_, base) = run_with(vec![Some(ctrl_c())], alert_board(), &mut seen);
         let (draws, text) = run_with(vec![open(), Some(ctrl_c())], alert_board(), &mut seen);
         assert_eq!(draws, 2);
-        assert!(text.contains("╭ Leyenda ─") && text.contains("╰ cualquier tecla cierra ─") && text.contains("una sesión que trabaja"), "{text}");
-        assert_eq!(words(text.lines().last().unwrap()), "LEYENDA", "the badge says what the keys do now, and the row offers no shortcut\n{text}");
-        // Any key closes it and that is all it does: the screen is the one before `?`. `q` did not quit, `j` did not
-        // move, `i` and `/` did not focus the input, `m` opened no picker, Space folded nothing, `1` opened no window,
-        // `!` selected nothing and `?` did not open it again.
-        let keys = [
-            KeyCode::Char('q'), KeyCode::Char('j'), KeyCode::Down, KeyCode::Char('i'), KeyCode::Char('m'), KeyCode::Char('/'), KeyCode::Char(' '),
-            KeyCode::Tab, KeyCode::Enter, KeyCode::Char('1'), KeyCode::Esc, KeyCode::Char('!'), KeyCode::Char('?'), KeyCode::Char('x'),
-        ];
-        for code in keys {
+        assert!(text.contains("╭ Ayuda ─") && text.contains("Leyenda del cielo") && text.contains("una sesión que trabaja") && text.contains("Esc, q o ? cierra"), "{text}");
+        assert!(text.contains("abrir la terminal seleccionada en un panel"), "the shortcuts of the radar follow the legend\n{text}");
+        assert_eq!(words(text.lines().last().unwrap()), "AYUDA ↑ ↓ desplazar PgUp PgDn página Esc cerrar", "the badge and the keys of the window\n{text}");
+        // Esc, `q` and `?` close it and that is all they do: the screen is the one before `?` (`q` did not quit).
+        for code in [KeyCode::Esc, KeyCode::Char('q'), KeyCode::Char('?')] {
             let (draws, text) = run_with(vec![open(), Some(press(code)), Some(ctrl_c())], alert_board(), &mut seen);
             assert_eq!(draws, 3, "{code:?}: one frame to open, one to close");
             assert_eq!(text, base, "{code:?}");
         }
+        // Any other key does nothing under it: no frame, and once Esc closes it the screen is the one before `?`. `j`
+        // did not move the radar, `i` and `/` did not focus the input, `m` opened no picker, Space folded nothing, `1`
+        // opened no window and `!` selected nothing.
+        let keys = [
+            KeyCode::Char('i'), KeyCode::Char('m'), KeyCode::Char('/'), KeyCode::Char(' '), KeyCode::Tab, KeyCode::Enter, KeyCode::Char('1'),
+            KeyCode::Char('!'), KeyCode::Char('x'), KeyCode::Char('o'), KeyCode::Up,
+        ];
+        for code in keys {
+            let (draws, text) = run_with(vec![open(), Some(press(code)), Some(ctrl_c())], alert_board(), &mut seen);
+            assert_eq!(draws, 2, "{code:?}: nothing to redraw");
+            assert!(text.contains("╭ Ayuda ─"), "{code:?}: still open");
+            let (_, text) = run_with(vec![open(), Some(press(code)), Some(press(KeyCode::Esc)), Some(ctrl_c())], alert_board(), &mut seen);
+            assert_eq!(text, base, "{code:?}");
+        }
+        // `j` and Down scroll it, nothing else.
+        for code in [KeyCode::Char('j'), KeyCode::Down, KeyCode::PageDown] {
+            let (draws, text) = run_with(vec![open(), Some(press(code)), Some(ctrl_c())], alert_board(), &mut seen);
+            assert_eq!(draws, 3, "{code:?}: the scrolled window");
+            assert!(text.contains("╭ Ayuda ─") && !text.contains("Leyenda del cielo"), "{code:?}: its first row scrolled out\n{text}");
+            let (_, text) = run_with(vec![open(), Some(press(code)), Some(press(KeyCode::Esc)), Some(ctrl_c())], alert_board(), &mut seen);
+            assert_eq!(text, base, "{code:?}");
+        }
         // The key after the one that closed it is an ordinary key again.
-        let (_, text) = run_with(vec![open(), Some(press(KeyCode::Char('x'))), Some(press(KeyCode::Char('!'))), Some(ctrl_c())], alert_board(), &mut seen);
-        assert!(text.contains("esperando permiso · hace <1 min") && !text.contains("Leyenda"), "{text}");
-        // A click anywhere closes it too and reaches nothing under it: no star picked, no project folded, no input focused.
+        let (_, text) = run_with(vec![open(), Some(press(KeyCode::Esc)), Some(press(KeyCode::Char('!'))), Some(ctrl_c())], alert_board(), &mut seen);
+        assert!(text.contains("esperando permiso · hace <1 min") && !text.contains("Ayuda"), "{text}");
+        // A click outside it closes it and reaches nothing under it: no star picked, no input focused. The window is
+        // 104 cells wide in the middle of the 260 columns, rows 2 to 27.
         let on = |needle: &str, nth: usize| {
             let (y, row) = base.lines().enumerate().filter(|(_, r)| r.contains(needle)).nth(nth).unwrap_or_else(|| panic!("{needle}\n{base}"));
             (row[..row.find(needle).unwrap()].chars().count() as u16, y as u16)
         };
-        // The second star, a project name, the AETHER panel, the input row, the telemetry bar and the legend itself.
-        for at in [on("✻ claude", 1), on("  two", 0), (200, 20), (5, 29), (0, 0), (130, 15)] {
+        for at in [on("✻ claude", 0), (5, 29), (0, 0), (250, 15)] {
+            assert!(at.0 < 78 || at.0 >= 182 || at.1 < 2 || at.1 > 27, "{at:?} is outside the window");
             let (draws, text) = run_with(vec![open(), left_click(at), Some(ctrl_c())], alert_board(), &mut seen);
             assert_eq!(draws, 3, "{at:?}");
             assert_eq!(text, base, "{at:?}");
         }
-        // The wheel and a mouse move are neither a key nor a click: the legend stays and nothing is redrawn.
-        let script = vec![open(), mouse_event(MouseEventKind::ScrollDown, (3, 5)), mouse_event(MouseEventKind::Moved, (200, 20)), Some(ctrl_c())];
-        let (draws, text) = run_with(script, alert_board(), &mut seen);
+        // A click on it does nothing; the wheel scrolls it; a mouse move is nothing.
+        let (draws, text) = run_with(vec![open(), left_click((130, 15)), mouse_event(MouseEventKind::Moved, (200, 20)), Some(ctrl_c())], alert_board(), &mut seen);
         assert_eq!(draws, 2);
-        assert!(text.contains("╭ Leyenda ─") && text.contains("trabajando · hace <1 min"), "still open, the selection where it was\n{text}");
+        assert!(text.contains("Leyenda del cielo") && text.contains("trabajando · hace <1 min"), "still open, the selection where it was\n{text}");
+        let (draws, text) = run_with(vec![open(), mouse_event(MouseEventKind::ScrollDown, (3, 5)), Some(ctrl_c())], alert_board(), &mut seen);
+        assert_eq!(draws, 3);
+        assert!(text.contains("╭ Ayuda ─") && !text.contains("Leyenda del cielo"), "scrolled by the wheel\n{text}");
+    }
+
+    #[test]
+    fn f1_opens_the_help_while_typing_and_the_draft_is_where_it_was_once_it_closes() {
+        let mut seen = Vec::new();
+        let mut script = vec![Some(press(KeyCode::Char('i')))];
+        script.extend(chars("hola").into_iter().map(Some));
+        let (_, typed) = run_with(script.iter().cloned().chain([Some(ctrl_c())]).collect(), alert_board(), &mut seen);
+        let f1 = || Some(press(KeyCode::F(1)));
+        let (draws, text) = run_with(script.iter().cloned().chain([f1(), Some(ctrl_c())]).collect(), alert_board(), &mut seen);
+        assert_eq!(draws, 7, "the first frame, the focus, four characters and the help");
+        assert!(text.contains("╭ Ayuda ─") && text.lines().last().unwrap().starts_with(" AYUDA "), "{text}");
+        let (_, text) = run_with(script.iter().cloned().chain([f1(), Some(press(KeyCode::Char('x'))), f1(), Some(ctrl_c())]).collect(), alert_board(), &mut seen);
+        assert_eq!(text, typed, "F1 typed nothing, `x` under the help typed nothing, and F1 closed it");
     }
 }
 
@@ -1377,8 +1413,8 @@ mod visual {
         assert_eq!(buf[(p.radar.x + 1, p.radar.y + 2)].bg, universe::NIGHT, "the radar is the night sky, with or without sessions");
         assert_eq!(buf[(p.radar.x + 2, p.radar.y + 1)].fg, theme::MUTED, "«sin lectura» is quiet");
         for bar in [p.hud, p.input] {
-            // Past the last pill of the bar there is only the surface.
-            assert_eq!(buf[(bar.x + bar.width - 20, bar.y)].bg, theme::SURFACE);
+            // Past the last pill of the bar there is only the surface (the key bar of the input row keeps whole keys only).
+            assert_eq!(buf[(bar.x + bar.width - 2, bar.y)].bg, theme::SURFACE);
         }
     }
 
@@ -1499,16 +1535,16 @@ mod visual {
 
     #[test]
     fn the_shortcut_bar_has_a_mode_badge_and_its_keys_in_caps() {
-        // S26: «badge visual `[NORMAL]`» and «teclas resaltadas en mini-cajas».
+        // S26: «badge visual `[NORMAL]`» and «teclas resaltadas en mini-cajas»; terminal-manager S10: the keys are the
+        // radar's bar of the shortcut table, the most useful first.
         let p = panels(180, 30);
         let buf = buffer(180, 30, &State::default(), &board_of(vec![]), &Picker::default());
         let row: String = (0..180).map(|x| buf[(x, p.input.y)].symbol()).collect();
-        // tui-constelacion S8: the row names `!` and `?` too, between the fold key and the way out.
-        assert_eq!(words(&row), "NORMAL / comando i escribir m proveedor j k mover Tab plegar ! avisos ? leyenda q salir o terminal · Ctrl+] volver");
+        assert_eq!(words(&row), "NORMAL o abrir i escribir / comandos ? ayuda q salir ! avisos m proveedor Tab plegar j k mover");
         let badge = cells(&buf, p.input, "NORMAL");
         assert!(badge.iter().all(|c| c.fg == theme::CANVAS && c.bg == theme::CYAN), "a solid badge");
         assert_bold(&badge, "badge");
-        for (key, word) in [("/", "comando"), ("i", "escribir"), ("m", "proveedor"), ("!", "avisos"), ("?", "leyenda"), ("q", "salir"), ("o", "terminal")] {
+        for (key, word) in [("/", "comandos"), ("i", "escribir"), ("m", "proveedor"), ("!", "avisos"), ("?", "ayuda"), ("q", "salir"), ("o", "abrir")] {
             let cap = format!(" {key}  {word}");
             let at = row[..row.find(&cap).unwrap_or_else(|| panic!("{cap:?} in {row:?}"))].chars().count() as u16;
             // The cap is three cells on the pill background, its key bright and bold.
@@ -1524,47 +1560,105 @@ mod visual {
     }
 
     #[test]
-    fn a_terminal_too_narrow_for_the_whole_shortcut_row_cuts_it_at_the_right() {
-        // S8: «In a terminal too narrow for all of it the legend is cut at the right, as today»: the keys keep their
-        // order, the row never wraps onto the panels and what does not fit is simply not drawn.
-        let whole = "NORMAL / comando i escribir m proveedor j k mover Tab plegar ! avisos ? leyenda q salir o terminal · Ctrl+] volver";
-        for (w, kept) in [(100, "NORMAL / comando i escribir m proveedor j k mover Tab plegar ! avisos ? leye"), (80, "NORMAL / comando i escribir m proveedor j k mover Tab plegar !"), (40, "NORMAL / comando i escribir m")] {
+    fn a_terminal_too_narrow_for_the_whole_shortcut_row_keeps_the_first_keys_whole() {
+        // terminal-manager S10: «Clip gracefully on narrow screens». The keys keep their order, the row never wraps onto
+        // the panels, and a key that does not fit is not drawn at all rather than cut in the middle of its word.
+        for (w, kept) in [
+            (100, "NORMAL o abrir i escribir / comandos ? ayuda q salir ! avisos m proveedor"),
+            (80, "NORMAL o abrir i escribir / comandos ? ayuda q salir ! avisos"),
+            (40, "NORMAL o abrir i escribir"),
+            (20, "NORMAL o abrir"),
+        ] {
             let p = panels(w, 30);
             let buf = buffer(w, 30, &State::default(), &board_of(vec![]), &Picker::default());
             let row: String = (0..w).map(|x| buf[(x, p.input.y)].symbol()).collect();
-            assert!(whole.starts_with(&words(&row)), "{w}: {row:?}");
-            assert!(words(&row).starts_with(kept), "{w}: {row:?}");
+            assert_eq!(words(&row), kept, "{w}: {row:?}");
             assert_eq!(p.input.height, 1, "{w}: the row stays one row");
         }
     }
 
-    // ---- tui-constelacion S8: the legend of the sky ----
+    #[test]
+    fn the_key_bar_follows_the_context_of_the_input_row() {
+        // terminal-manager S10: «showing the most useful keys for the CURRENT context».
+        let row = |state: &State, w: u16| {
+            let p = panels(w, 30);
+            let buf = buffer(w, 30, state, &board_of(vec![]), &Picker::default());
+            (0..w).map(|x| buf[(x, p.input.y)].symbol()).collect::<String>()
+        };
+        // Typing: the draft at the left, the keys of the input at the right end of the row.
+        let mut typing = State::default();
+        typing.handle(KeyEvent::from(KeyCode::Char('i')));
+        typing.paste("hola");
+        let text = row(&typing, 140);
+        assert!(text.starts_with(" INPUT  ❯ hola "), "{text:?}");
+        assert!(words(&text).ends_with("hola Enter envía Shift+Enter línea ↑ historial Ctrl+R buscar Esc radar F1 ayuda"), "{text:?}");
+        assert!(text.ends_with("F1  ayuda"), "flush with the right edge: {text:?}");
+        // The empty input: the placeholder, then the keys.
+        let mut empty = State::default();
+        empty.handle(KeyEvent::from(KeyCode::Char('i')));
+        assert_eq!(words(&row(&empty, 140)), "INPUT ❯ escribe a AETHER Enter envía Shift+Enter línea ↑ historial Ctrl+R buscar Esc radar F1 ayuda");
+        // A draft long enough to need the room takes it: the keys give way first, the end of the list first.
+        let mut long = State::default();
+        long.handle(KeyEvent::from(KeyCode::Char('i')));
+        long.paste(&"x".repeat(80));
+        let text = row(&long, 140);
+        assert!(words(&text).ends_with("Enter envía Shift+Enter línea"), "{text:?}");
+        long.paste(&"x".repeat(45));
+        assert!(!row(&long, 140).contains("Enter"), "no room left");
+        // A command with its suggestions, the history search, the help window and the picker have keys of their own.
+        let mut command = State::default();
+        command.handle(KeyEvent::from(KeyCode::Char('i')));
+        command.paste("/pro");
+        assert!(words(&row(&command, 140)).ends_with("↑ ↓ elegir Tab completar Enter ejecutar Esc ocultar F1 ayuda"), "{}", row(&command, 140));
+        let mut search = State::default();
+        search.handle(KeyEvent::from(KeyCode::Char('i')));
+        search.handle(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL));
+        assert!(words(&row(&search, 140)).ends_with("Ctrl+R anterior Enter usar Esc salir"), "{}", row(&search, 140));
+        let mut help = State::default();
+        help.handle(KeyEvent::from(KeyCode::F(1)));
+        assert_eq!(words(&row(&help, 140)), "AYUDA ↑ ↓ desplazar PgUp PgDn página Esc cerrar");
+        // The secret entry offers nothing: every key there is the key's own.
+        let mut secret = State::default();
+        secret.handle(KeyEvent::from(KeyCode::Char('i')));
+        secret.paste("/key deepseek");
+        secret.handle(KeyEvent::from(KeyCode::Enter));
+        assert_eq!(words(&row(&secret, 140)), "CLAVE clave de DeepSeek (oculta) ❯");
+    }
 
-    fn legend_open() -> State {
+    // ---- tui-constelacion S8, terminal-manager S10: the help window ----
+
+    fn help_open() -> State {
         let mut state = State::default();
-        assert_eq!(state.handle(KeyEvent::from(KeyCode::Char('?'))), Action::OpenLegend);
+        assert_eq!(state.handle(KeyEvent::from(KeyCode::Char('?'))), Action::OpenHelp);
         state
     }
 
     #[test]
-    fn the_legend_floats_centred_with_the_lavender_halo_over_panels_at_rest_and_the_badge_says_leyenda() {
+    fn the_help_floats_centred_with_the_lavender_halo_over_panels_at_rest_and_the_badge_says_ayuda() {
         let p = panels(140, 44);
         let body = modal_body(&p);
-        let area = legend::area(body);
-        assert_eq!(area, Rect::new(body.x + (body.width - 62) / 2, body.y + (body.height - 9) / 2, 62, 9), "centred in the body, like the provider modal");
+        let area = help::area(body);
+        assert_eq!(area, Rect::new(body.x + (body.width - 104) / 2, body.y + 1, 104, body.height - 2), "centred in the body, one row free above and below");
         let board = board_of(fleet());
-        let buf = buffer(140, 44, &legend_open(), &board, &Picker::default());
+        let buf = buffer(140, 44, &help_open(), &board, &Picker::default());
         // The window: rounded, the lavender halo, a bold title, and how to close it on its bottom border, quietly.
         let (r, b) = (area.x + area.width - 1, area.y + area.height - 1);
         for ((x, y), symbol) in [((area.x, area.y), "╭"), ((r, area.y), "╮"), ((area.x, b), "╰"), ((r, b), "╯")] {
             assert_eq!((buf[(x, y)].symbol(), buf[(x, y)].fg), (symbol, theme::FOCUS), "corner at ({x},{y})");
         }
-        let title = cells(&buf, Rect::new(area.x, area.y, area.width, 1), "Leyenda");
+        let title = cells(&buf, Rect::new(area.x, area.y, area.width, 1), "Ayuda");
         assert_fg(&title, theme::FOCUS, "title");
         assert_bold(&title, "title");
-        assert_fg(&cells(&buf, Rect::new(area.x, b, area.width, 1), "cualquier tecla cierra"), theme::MUTED, "the hint");
+        assert_fg(&cells(&buf, Rect::new(area.x, b, area.width, 1), "Esc, q o ? cierra · ↑ ↓ desplaza"), theme::MUTED, "the hint");
+        assert_fg(&cells(&buf, Rect::new(area.x, b, area.width, 1), "↓ más"), theme::MUTED, "there is more below");
         assert!((area.y..=b).all(|y| (area.x..=r).all(|x| buf[(x, y)].bg == theme::SURFACE)), "the window sits on the lifted surface, over whatever was there");
-        // The samples wear the sky's own styles: bright in the brand colour, dim, amber, ruby.
+        // The headings in AETHER's hue, bold.
+        for heading in ["Leyenda del cielo", "En cualquier sitio", "Radar"] {
+            let cells = cells(&buf, area, heading);
+            assert_fg(&cells, theme::LAVENDER, heading);
+            assert_bold(&cells, heading);
+        }
+        // The samples of the legend wear the sky's own styles: bright in the brand colour, dim, amber, ruby.
         let working = cells(&buf, area, "✻ claude");
         assert_fg(&working, TERRACOTTA, "the working star");
         assert_bold(&working, "the working star");
@@ -1573,17 +1667,18 @@ mod visual {
         assert!(resting.iter().all(|c| !c.modifier.contains(Modifier::BOLD)), "the resting star is not bold");
         assert_fg(&cells(&buf, area, "espera permiso · 3 min"), theme::AMBER, "the permission wait");
         assert_fg(&cells(&buf, area, "error · 4 min"), theme::RUBY, "the error");
-        assert_fg(&cells(&buf, area, "∗"), theme::MUTED, "a satellite");
-        let name = cells(&buf, Rect::new(area.x, area.y + 7, area.width, 1), "proyecto");
+        let name = cells(&buf, Rect::new(area.x, area.y + 8, area.width, 1), "proyecto");
         assert_fg(&name, theme::NEUTRAL, "the folded project");
         assert_bold(&name, "the folded project");
-        assert_fg(&cells(&buf, area, "· 2 sesiones"), theme::MUTED, "what it hides");
-        // The explanations are quiet text.
-        for what in ["una sesión que trabaja", "una en reposo, y hace cuánto", "necesita tu respuesta", "terminó con un error", "un subagente (rubí: falló)", "une las sesiones de un proyecto", "un proyecto plegado"] {
-            let cells = cells(&buf, area, what);
-            assert_fg(&cells, theme::MUTED, what);
-            assert!(cells.iter().all(|c| !c.modifier.contains(Modifier::BOLD)), "{what} is not bold");
+        for what in ["una sesión que trabaja", "un proyecto plegado"] {
+            assert_fg(&cells(&buf, area, what), theme::MUTED, what);
         }
+        // A shortcut: its key bright and bold, what it does in readable quiet text.
+        assert_fg(&cells(&buf, area, "abrir la terminal seleccionada en un panel"), theme::NEUTRAL, "what it does");
+        let row = (area.y..area.y + area.height).find(|&y| (area.x..area.x + area.width).map(|x| buf[(x, y)].symbol()).collect::<String>().contains("abrir la terminal seleccionada en un panel")).unwrap();
+        let cap = cells(&buf, Rect::new(area.x, row, area.width, 1), "o");
+        assert_fg(&cap, theme::CYAN, "its key");
+        assert_bold(&cap, "its key");
         // Every panel rests: no halo on a border nor on a title, the radar included (a corner the window does not cover).
         for (title, (x, y)) in [
             ("Radar", (p.radar.x, p.radar.y)),
@@ -1591,41 +1686,72 @@ mod visual {
             ("Detalle", (p.detail.x, p.detail.y + p.detail.height - 1)),
             ("✦ AETHER", (p.aether.x + p.aether.width - 1, p.aether.y + p.aether.height - 1)),
         ] {
+            assert!(!area.contains(Position::new(x, y)), "{title}");
             assert_eq!(buf[(x, y)].fg, theme::BORDER, "{title} border");
         }
-        // The radar is the panel the keys moved in a moment ago: its title is quiet too, not cyan.
         assert_fg(&cells(&buf, Rect::new(p.radar.x, p.radar.y, p.radar.width, 1), "Radar"), theme::NEUTRAL, "Radar");
-        // The sky it explains stays readable beside it: the stars keep their colours.
-        assert_fg(&cells(&buf, p.radar, "❀ gentle-shell"), ROSE, "the rose star");
-        // The input row: the mode badge, solid lavender like the window's halo, and no shortcut that would not work.
+        // The input row: the mode badge, solid lavender like the window's halo, and the keys of the window.
         let row: String = (0..140).map(|x| buf[(x, p.input.y)].symbol()).collect();
-        assert_eq!(words(&row), "LEYENDA");
-        let badge = cells(&buf, p.input, "LEYENDA");
+        assert_eq!(words(&row), "AYUDA ↑ ↓ desplazar PgUp PgDn página Esc cerrar");
+        let badge = cells(&buf, p.input, "AYUDA");
         assert!(badge.iter().all(|c| c.fg == theme::CANVAS && c.bg == theme::FOCUS), "a solid badge");
         assert_bold(&badge, "badge");
     }
 
     #[test]
-    fn the_legend_stays_inside_the_body_of_every_terminal_the_panels_fit_and_is_not_drawn_in_a_smaller_one() {
+    fn the_help_lists_every_shortcut_under_its_context_and_scrolls_to_the_last_one() {
+        let p = panels(120, 40);
+        let body = modal_body(&p);
+        let area = help::area(body);
+        let (max, page) = help::bounds(body);
+        assert_eq!(page, usize::from(area.height) - 2);
+        let mut state = help_open();
+        state.help_bounds = (max, page);
+        let mut seen = String::new();
+        loop {
+            let buf = buffer(120, 40, &state, &board_of(vec![]), &Picker::default());
+            for y in area.y + 1..area.y + area.height - 1 {
+                seen.push_str(&(area.x..area.x + area.width).map(|x| buf[(x, y)].symbol()).collect::<String>());
+                seen.push('\n');
+            }
+            if state.handle(KeyEvent::from(KeyCode::PageDown)) == Action::None {
+                let bottom: String = (area.x..area.x + area.width).map(|x| buf[(x, area.y + area.height - 1)].symbol()).collect();
+                assert!(bottom.contains("↑ más") && !bottom.contains("↓ más"), "at the end: {bottom}");
+                break;
+            }
+        }
+        let flat = words(&seen);
+        for shortcut in shortcuts::SHORTCUTS {
+            assert!(flat.contains(&words(shortcut.keys)), "{shortcut:?}");
+            // An explanation wraps in the window, so it is found word by word.
+            assert!(words(shortcut.about).split(' ').all(|word| flat.contains(word)), "{shortcut:?}");
+        }
+        for context in help::contexts() {
+            let mut chars = context.chars();
+            let heading: String = chars.next().into_iter().flat_map(char::to_uppercase).chain(chars).collect();
+            assert!(seen.contains(&heading), "{heading}");
+        }
+    }
+
+    #[test]
+    fn the_help_stays_inside_the_body_of_every_terminal_the_panels_fit_and_is_not_drawn_in_a_smaller_one() {
         for (w, h) in [(140, 44), (100, 32), (80, 24), (62, 11), (40, 12), (20, 6)] {
             let p = panels(w, h);
             let body = modal_body(&p);
-            let area = legend::area(body);
+            let area = help::area(body);
             assert_eq!(area.intersection(body), area, "{w}×{h}: {area:?} in {body:?}");
-            let buf = buffer(w, h, &legend_open(), &board_of(fleet()), &Picker::default());
+            let buf = buffer(w, h, &help_open(), &board_of(fleet()), &Picker::default());
             assert_eq!(buf[(area.x, area.y)].symbol(), "╭", "{w}×{h}");
-            // Cut, never wrapped: the first row is the working star's, and its explanation starts on that same row or nowhere.
+            // Its first row is the heading of the legend (cut at the edge of a narrow window, never wrapped).
             let first: String = (area.x..area.x + area.width).map(|x| buf[(x, area.y + 1)].symbol()).collect();
-            assert!(first.contains("✻ claude") || area.width < 12, "{w}×{h}: {first:?}");
-            let second: String = (area.x..area.x + area.width).map(|x| buf[(x, area.y + 2)].symbol()).collect();
-            assert!(!second.contains("trabaja"), "{w}×{h}: {second:?}");
+            assert!(first.contains("Leyenda"), "{w}×{h}: {first:?}");
             let hud: String = (0..w).map(|x| buf[(x, p.hud.y)].symbol()).collect();
             assert!(hud.contains("AETHER"), "{w}×{h}: the telemetry bar is not covered");
         }
         // Too small for panels: the notice, and no window.
         for (w, h) in [(19, 6), (20, 5), (3, 1), (0, 0)] {
             let mut terminal = Terminal::new(TestBackend::new(w, h)).unwrap();
-            terminal.draw(|f| render(f, &legend_open(), None)).unwrap();
+            terminal.draw(|f| render(f, &help_open(), None)).unwrap();
             assert!(!screen(&terminal).contains('╭'), "{w}×{h}");
         }
     }
@@ -3374,21 +3500,21 @@ fn the_provider_and_model_pickers_behave_as_before_around_the_effort_picker() {
     assert!(run.efforts.is_empty());
 }
 
-// ---- tui-constelacion S8: closing the legend does nothing else, with a chat behind it ----
+// ---- tui-constelacion S8, terminal-manager S10: closing the help does nothing else, with a chat behind it ----
 
 #[test]
-fn esc_on_the_legend_closes_it_and_never_cancels_the_running_turn() {
+fn esc_on_the_help_closes_it_and_never_cancels_the_running_turn() {
     let open = frame_with_a_running_turn_and_the_fleet_after(&[KeyCode::Char('?')]);
-    assert!(open.contains("╭ Leyenda ─") && !open.contains("cancelando"), "the legend is open and the turn runs:\n{open}");
+    assert!(open.contains("╭ Ayuda ─") && !open.contains("cancelando"), "the help is open and the turn runs:\n{open}");
     let closed = frame_with_a_running_turn_and_the_fleet_after(&[KeyCode::Char('?'), KeyCode::Esc]);
-    assert!(!closed.contains("Leyenda") && !closed.contains("cancelando"), "Esc closed the legend and that is all it did:\n{closed}");
-    // With the legend gone Esc still leaves the running response alone.
+    assert!(!closed.contains("╭ Ayuda ─") && !closed.contains("cancelando"), "Esc closed the help and that is all it did:\n{closed}");
+    // With the help gone Esc still leaves the running response alone.
     let cancelled = frame_with_a_running_turn_and_the_fleet_after(&[KeyCode::Char('?'), KeyCode::Esc, KeyCode::Esc]);
     assert!(!cancelled.contains("cancelando"), "{cancelled}");
 }
 
 #[test]
-fn closing_the_legend_never_reopens_the_picker_a_saved_model_left_in_its_second_step() {
+fn closing_the_help_never_reopens_the_picker_a_saved_model_left_in_its_second_step() {
     // `m`, AGY, its first model: saved, and the picker closes while it still remembers the model step it was in.
     let chosen = || {
         let mut events = vec![press(KeyCode::Char('m'))];
@@ -3400,13 +3526,13 @@ fn closing_the_legend_never_reopens_the_picker_a_saved_model_left_in_its_second_
     let mut events = chosen();
     events.push(press(KeyCode::Char('?')));
     let open = run_chat(panel, events);
-    assert!(open.contains("╭ Leyenda ─") && !open.contains("Enter guarda"), "the legend opens from navigation, alone\n{open}");
+    assert!(open.contains("╭ Ayuda ─") && !open.contains("Enter guarda"), "the help opens from navigation, alone\n{open}");
     for close in [KeyCode::Char('q'), KeyCode::Esc] {
         let (_d, _db, panel) = key_chat(&Arc::new(FakeStore::default()));
         let mut events = chosen();
         events.extend([press(KeyCode::Char('?')), press(close)]);
         let closed = run_chat(panel, events);
-        assert!(!closed.contains("Leyenda") && !closed.contains("Enter guarda") && !closed.contains("Selección actual"), "{close:?}: no window is left on screen\n{closed}");
+        assert!(!closed.contains("╭ Ayuda ─") && !closed.contains("Enter guarda") && !closed.contains("Selección actual"), "{close:?}: no window is left on screen\n{closed}");
         assert!(closed.lines().last().unwrap().starts_with(" NORMAL "), "{close:?}\n{closed}");
         assert!(header_row(&closed).contains("✦ AETHER · agy"), "{close:?}: the model had been saved, so the picker was left in its model step\n{closed}");
     }
@@ -3809,11 +3935,12 @@ fn the_history_search_shows_its_query_and_the_match_in_the_input_bar() {
     for c in "log".chars() {
         state.handle(KeyEvent::from(KeyCode::Char(c)));
     }
+    // The keys of the search at the right end of the row (terminal-manager S10).
     let row = words(screen(&drawn(120, 30, &state)).lines().last().unwrap());
-    assert_eq!(row, "BUSCAR historial ❯ log git log --oneline");
+    assert_eq!(row, "BUSCAR historial ❯ log git log --oneline Ctrl+R anterior Enter usar Esc salir");
     state.handle(KeyEvent::from(KeyCode::Char('z')));
     let row = words(screen(&drawn(120, 30, &state)).lines().last().unwrap());
-    assert_eq!(row, "BUSCAR historial ❯ logz sin coincidencias");
+    assert_eq!(row, "BUSCAR historial ❯ logz sin coincidencias Ctrl+R anterior Enter usar Esc salir");
 }
 
 #[test]

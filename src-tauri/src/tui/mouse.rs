@@ -4,9 +4,9 @@
 //! Rules, in priority order:
 //! 1. Only a left press and the vertical wheel count; moves, drags, releases and other buttons are `Action::None`.
 //! 2. With the picker modal open (step 1, the providers, or step 2, the models of one, which scrolls) it takes every event: a click on a row picks it (`ModalPick`), a click outside it
-//!    closes it (like Esc), a click on its frame does nothing, the wheel moves the cursor. The legend of the sky
-//!    (tui-constelacion S8) is a modal with nothing to pick: a click anywhere, on it or outside it, closes it
-//!    (`CloseLegend`) and reaches nothing under it, and the wheel does nothing.
+//!    closes it (like Esc), a click on its frame does nothing, the wheel moves the cursor. The help window
+//!    (terminal-manager S10) is a modal with nothing to pick: the wheel anywhere scrolls it (`HelpWheel`), a click
+//!    outside it closes it (`CloseHelp`, like Esc), a click on it does nothing, and nothing under it is ever reached.
 //! 3. The command preview (T21b, S28) is drawn over the lower part of the panels, so it takes the events inside it first: a
 //!    click on a suggestion fills the input like Tab (`PreviewPick`); its frame and its usage hint do nothing; the wheel
 //!    over it does nothing (the chat below does not scroll).
@@ -26,15 +26,15 @@ use super::keys::{Action, Dir, Win};
 use super::layout::{self, Screen};
 use super::commands;
 use super::provider::{self, Picker};
-use super::{detail, modal_body, radar_view, theme, Content};
+use super::{detail, help, modal_body, radar_view, theme, Content};
 use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
 use ratatui::layout::{Position, Rect};
 
 #[cfg(test)]
 mod tests;
 
-/// Chat rows per wheel notch.
-const WHEEL_LINES: isize = 3;
+/// Chat rows per wheel notch (and help window rows).
+pub(super) const WHEEL_LINES: isize = 3;
 
 /// What the last frame showed.
 pub(super) struct View<'a> {
@@ -42,8 +42,8 @@ pub(super) struct View<'a> {
     pub(super) area: Rect,
     pub(super) content: Option<&'a Content>,
     pub(super) modal: bool,
-    /// The open modal is the legend of the sky (tui-constelacion S8), which has no rows to pick.
-    pub(super) legend: bool,
+    /// The open modal is the help window (terminal-manager S10), which has no rows to pick.
+    pub(super) help: bool,
     /// The chat layout is on screen (`layout_for`): the input writes to AETHER.
     pub(super) chat: bool,
     pub(super) picker: &'a Picker,
@@ -69,9 +69,13 @@ pub(super) fn act_with(view: &View, screen: Screen, event: MouseEvent) -> Action
     };
     let Screen::Panels(p) = screen else { return Action::None };
     let at = Position::new(event.column, event.row);
-    if view.legend {
-        // Nothing in the legend is picked and nothing under it is reached: a click closes it, the wheel is not a click.
-        return if wheel.is_none() { Action::CloseLegend } else { Action::None };
+    if view.help {
+        // Nothing in the help window is picked and nothing under it is reached: the wheel scrolls it, a click outside closes it.
+        return match wheel {
+            Some(dir) => Action::HelpWheel(dir),
+            None if help::area(modal_body(&p)).contains(at) => Action::None,
+            None => Action::CloseHelp,
+        };
     }
     if view.modal {
         let modal = provider::modal_area(modal_body(&p), view.picker);

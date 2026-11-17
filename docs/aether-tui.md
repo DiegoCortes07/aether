@@ -2741,8 +2741,9 @@ tool chip is quiet text on the pill colour and says nothing when the tool went w
 danger confirmation keeps every word under one stripe row.
 
 **Keys (S8, `keys.rs`).** In navigation `!` selects the next line that needs the user (wrapping; a folded project that
-holds it unfolds first; nothing happens when there is none) and `?` opens the legend of the sky as a floating window
-that any key or click closes. In the input both are text. The input row's legend names them.
+holds it unfolds first; nothing happens when there is none) and `?` opens the legend of the sky. In the input both are
+text. The input row's key bar names them. Since terminal-manager T6a the legend is the first section of the help window
+(below, «Help window and key bar»): Esc, `q`, `?` or F1 close it, and no other key does anything under it.
 
 **Preview.** `AETHER_TUI_PREVIEW=<file.html> cargo test --lib tui::preview -- --ignored` (from `src-tauri`) still writes
 every scene of the screen as an HTML page; `?s=<n>` shows one.
@@ -2752,7 +2753,7 @@ every scene of the screen as an HTML page; `?s=<n>` shows one.
 The input bar now edits like the input of other agent terminals (Claude Code, Codex). The rules live in the key machine
 (`tui/keys.rs`, rules 11–13); the loop (`tui.rs`) only reads pastes and draws the bar. Every shortcut is also listed in
 one table, `tui/shortcuts.rs` (key, context «radar» / «entrada» / «ventana» / «selector» / «terminal», what it does),
-which the help screen will draw.
+which the help window draws (terminal-manager T6a).
 
 **Paste chips (S1).** A paste of 3 lines or more, or of more than 200 characters, becomes one chip in the input:
 `[Pasted text #1 +4 lines]` (the lines after the first) or, for one long line, `[Pasted text #2 · 512 chars]`. A chip is
@@ -2854,7 +2855,7 @@ Ctrl+C no longer quits on the first press (it replaces «Ctrl+C is `Quit` everyw
 - With an empty input (or in navigation focus) while AETHER runs a turn, it cancels the turn exactly as Ctrl+X does.
   Once a key has cancelled the turn, the next Ctrl+C arms the quit even if the turn has not ended yet, so a turn that
   ignores the stop never traps the user.
-- Otherwise, and always under a modal (the picker, the legend) or in the secret entry, the first press arms the quit:
+- Otherwise, and always under a modal (the picker, the help window) or in the secret entry, the first press arms the quit:
   the input bar reads «Pulsa Ctrl+C otra vez para salir» and a second Ctrl+C within 2 seconds quits. Any other key press
   (or a paste) disarms it; a key release or a held Ctrl+C does not. The loop drops an arm that got no second press in
   time on its next tick, and the hint goes with it. In the Ctrl+R search, Ctrl+C leaves the search.
@@ -2866,3 +2867,53 @@ The key machine stays pure: the loop tells it the time (`State::now_ms`) and whe
 is running (`State::busy`) before every key. Tests that script the loop through `one_at_a_time` end it with one Ctrl+C,
 which that test source turns into a confirmed quit (`scripted_quit`, tests only); the tests of the keys themselves hand
 the real key over.
+
+## Help window and key bar (terminal-manager T6a; S10)
+
+**Help window (`tui/help.rs`).** `?` in navigation, or F1 from any focus (the input, command mode, a detail window, the
+secret entry, an attached terminal), opens one floating window titled «Ayuda» over the panels: first the legend of the
+sky (`legend::lines`, its samples still drawn by the sky's own functions), then every row of `tui/shortcuts.rs` under
+the heading of its context («En cualquier sitio», «Radar», «Ventana», «Radar y entrada», «Entrada», «Sugerencias de
+comandos», «Búsqueda en el historial», «Selector», «Terminal», «Historial de la terminal», «Ayuda»), the contexts in the
+order they first appear in the table. An explanation too long for the window wraps under its own column; nothing is
+cut. The window is up to 104 cells wide, centred in the body, one row free above and below when the body has more than
+ten rows; the lavender halo and the lifted surface of a floating window; its bottom border says «Esc, q o ? cierra · ↑ ↓
+desplaza» and, at the right, «↑ más» / «↓ más» while there is more.
+
+Keys (`keys.rs` rule 10): Up/Down, `j`/`k`, PageUp/PageDown and Home/End scroll it, a held one keeps scrolling; Esc,
+`q`, `?` and F1 close it, on a press only, so a held key never closes it (nor opens it twice); every other key does
+nothing at all while it is open, so nothing under it can fire by accident. Ctrl+C keeps its rule (it arms the quit and
+leaves the window open). The scroll is bounded by what the window shows: the loop measures the window it draws
+(`help::bounds`) into `State::help_bounds` before every key, so the last page is the end and Up answers at once. F1
+types nothing; under the picker it does nothing. With an attached terminal F1 reaches the loop, not the child (the pane
+sends no byte for F1 anyway), and while the window is open the keys go to it, not to the terminal. Mouse (`mouse.rs`
+rule 2): the wheel scrolls it, a click outside closes it, a click on it does nothing.
+
+The modal keeps its name `keys::Modal::Legend` (the dev preview, `tui/preview.rs`, names it); its badge reads «AYUDA».
+
+**Key bar (`tui/keybar.rs`, `shortcuts::BAR_*`).** The input row is the contextual key bar. Each bar is a short list of
+hints, a cap and one word, and each hint names a row of the shortcut table (a test pins it), so the bar never offers a
+key the help does not describe:
+
+| Context | Bar |
+|---|---|
+| Navigation | `o` abrir · `i` escribir · `/` comandos · `?` ayuda · `q` salir · `!` avisos · `m` proveedor · `Tab` plegar · `j k` mover |
+| A detail window | `Esc` volver · `j k` mover · `PgUp PgDn` página · `Enter` ficha · `F1` ayuda |
+| Typing | `Enter` envía · `Shift+Enter` línea · `↑` historial · `Ctrl+R` buscar · `Esc` radar · `F1` ayuda |
+| A command with suggestions | `↑ ↓` elegir · `Tab` completar · `Enter` ejecutar · `Esc` ocultar · `F1` ayuda |
+| Ctrl+R search | `Ctrl+R` anterior · `Enter` usar · `Esc` salir |
+| Picker / its model step | `j k` mover · `Enter` elegir · `Esc` cerrar / volver |
+| Help window | `↑ ↓` desplazar · `PgUp PgDn` página · `Esc` cerrar |
+| Attached terminal | `Ctrl+B c` chat · `Ctrl+B ?` teclas · `Ctrl+]` volver · `F1` ayuda |
+
+Where the row has nothing to type into (navigation with nothing typed, a modal, the help, an attached terminal) the bar
+takes the whole row after the badge; while a one-line draft is typed (or parked in navigation), and in the Ctrl+R
+search, it takes the free cells at the right end of the row, three cells after the text, and gives way as the text
+grows. A draft of several lines keeps the grown bar to its lines. The secret entry offers no keys. A row too narrow for
+every hint keeps the first ones whole and drops the rest (the bars list the most useful key first); a hint is never cut.
+
+Why no row of its own: a separate bar row would take one row from the body of every screen, and the panel sizes are
+pinned by the detail windows' tests (the mascot's 48×12 at 158×52, the two header rows at 100×32). Merged into the input
+row, the bar costs no body row at any size, so small screens keep their body and `layout::layout_with` / `screen_for`
+are unchanged. The placeholder of the empty input is now «escribe a AETHER»; the bar beside it says how to send and
+leave.

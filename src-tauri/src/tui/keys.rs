@@ -40,14 +40,16 @@
 //!    the chat. Input focus, the modal, the command preview and the secret entry keep every key they had: there a digit
 //!    is text, or nothing.
 //!
-//! 10. Alerts and legend (tui-constelacion S8), in navigation focus with no detail window on screen: `!` asks the board for
-//!    the next line of the radar that needs the user (`Action::NextAlert`) and `?` opens the legend of the sky
-//!    (`Modal::Legend`, `Action::OpenLegend`). The legend is a modal with nothing to choose, so rule 3 is one line for it:
-//!    any press closes it (`Action::CloseLegend`) and does nothing else, the keys that mean something elsewhere (`q`, Esc,
-//!    Enter, `j`…) included; a held key never closes it (no repeat counts there), and Ctrl+C keeps rule 2 (it arms the
-//!    quit and leaves the legend open). In
-//!    input focus, command mode and the secret entry both characters are text (rule 5), and under the picker modal or
-//!    with a detail window on screen they do nothing.
+//! 10. Alerts and help (tui-constelacion S8, terminal-manager S10), in navigation focus with no detail window on screen:
+//!    `!` asks the board for the next line of the radar that needs the user (`Action::NextAlert`) and `?` opens the help
+//!    window (`Modal::Legend`, `Action::OpenHelp`): the legend of the sky and every shortcut (`tui::help`). F1 opens it
+//!    from any focus, the input, command mode, a detail window and the secret entry included, and never types anything;
+//!    under the picker modal it does nothing. The help window is a modal with nothing to choose: Up/Down, `j`/`k`,
+//!    PageUp/PageDown and Home/End scroll it (a held one keeps scrolling, bounded by `State::help_bounds`, which the loop
+//!    sets from the window it draws), Esc, `q`, `?` and F1 close it (`Action::CloseHelp`) on a press only, so a held key
+//!    never closes it, and every other key does nothing at all: no shortcut under it can fire by accident. Ctrl+C keeps
+//!    rule 2 (it arms the quit and leaves the window open). In input focus, command mode and the secret entry `!` and `?`
+//!    are text (rule 5), and under the picker modal or with a detail window on screen they do nothing.
 //!
 //! Plain Up/Down in ordinary message input browse accepted run-local messages and restore the parked draft/cursor.
 //! Command preview arrows, Radar navigation and Ctrl+Up/Down scrolling retain priority. Ctrl+X explicitly cancels
@@ -160,7 +162,8 @@ pub(crate) enum Modal {
     Provider,
     /// The effort modal (a bare `/effort`, T6): the levels of the active model, drawn by the same `tui::provider` picker; the loop applies the row.
     Effort,
-    /// The legend of the sky (`?`, rule 10): drawn by `tui::legend`. It has nothing to choose: any key closes it.
+    /// The help window (`?` or F1, rule 10): the legend of the sky and the shortcuts, drawn by `tui::help`. It has nothing
+    /// to choose: it scrolls, and Esc, `q`, `?` or F1 close it. (The name is the legend's, which the window began as.)
     Legend,
 }
 
@@ -226,10 +229,12 @@ pub(crate) enum Action {
     Window(Win),
     /// `!` in navigation (rule 10): select the next line of the radar that needs the user. The board finds it.
     NextAlert,
-    /// `?` in navigation (rule 10): the legend of the sky is now open (`Modal::Legend`).
-    OpenLegend,
-    /// Any key, or a click, with the legend open: it closed, and nothing else happened.
-    CloseLegend,
+    /// `?` in navigation or F1 anywhere (rule 10): the help window is now open (`Modal::Legend`), at its top.
+    OpenHelp,
+    /// Esc, `q`, `?` or F1 with the help window open, or a click outside it: it closed, and nothing else happened.
+    CloseHelp,
+    /// Mouse: a wheel notch over the help window scrolls it (the loop applies it with `State::scroll_help`).
+    HelpWheel(Dir),
     /// Ctrl+V in the input or the secret entry (tui-five-adjustments S5): the loop reads the system clipboard and pastes it.
     PasteClipboard,
     /// Alt+V in the input (rule 14): the loop pastes the clipboard's image as an `[Image #N]` chip, else its text.
@@ -290,6 +295,11 @@ pub(crate) struct State {
     search: Option<Search>,
     /// The line as it was before the last plain message was sent, for `restore_submitted`.
     submitted: Option<Draft>,
+    /// The first row of the help window in view (rule 10).
+    help_scroll: usize,
+    /// How far the help window scrolls and how many rows a page is, as the loop measured the window it draws (rule 10);
+    /// before the first measure nothing scrolls.
+    pub(crate) help_bounds: (usize, usize),
 }
 
 /// A chip's sentinel lives in Supplementary Private Use Area-A: nothing types it, and pastes have it removed.
@@ -306,6 +316,11 @@ pub(crate) const QUIT_WINDOW_MS: u64 = 2_000;
 /// What the input bar says while the quit is armed (rule 2).
 pub(crate) const QUIT_HINT: &str = "Pulsa Ctrl+C otra vez para salir";
 pub(crate) const QUIT_HINT_D: &str = "Pulsa Ctrl+D otra vez para salir";
+
+/// F1, the help key of rule 10, pressed (never held) with no modifier but Shift.
+pub(crate) fn is_help_key(key: KeyEvent) -> bool {
+    key.code == KeyCode::F(1) && key.kind == KeyEventKind::Press && plain(key.modifiers)
+}
 
 /// Ctrl+C, any case (Ctrl+Shift+C included).
 fn is_ctrl(key: KeyEvent, letter: char) -> bool {
@@ -676,13 +691,14 @@ impl State {
             return Action::None;
         }
         match self.modal {
-            // The legend has nothing to move in or to choose: whatever was pressed closes it, and that is all (rule 10).
-            Some(Modal::Legend) => {
-                self.modal = None;
-                return Action::CloseLegend;
-            }
+            // The help window scrolls and closes, and nothing else happens under it (rule 10).
+            Some(Modal::Legend) => return self.help_key(key),
             Some(Modal::Provider | Modal::Effort) => return self.modal_key(key),
             None => {}
+        }
+        // F1 opens the help from any focus, before anything could take the key as typing (rule 10).
+        if is_help_key(key) {
+            return self.open_help();
         }
         // A detail window on screen takes its keys before the chat scroll and the radar do (rule 9).
         if self.window && self.focus == Focus::Navigation && self.secret.is_none() {
@@ -777,9 +793,9 @@ impl State {
     }
 
     fn repeatable(&self, code: KeyCode) -> bool {
-        // A key held a moment too long must not close the legend it just opened, nor open it again (rule 10).
+        // A held key scrolls the help window, but never closes it nor opens it again (rule 10).
         if self.modal == Some(Modal::Legend) {
-            return false;
+            return matches!(code, KeyCode::Up | KeyCode::Down | KeyCode::PageUp | KeyCode::PageDown | KeyCode::Char('j' | 'k'));
         }
         if matches!(code, KeyCode::PageUp | KeyCode::PageDown | KeyCode::Up | KeyCode::Down) {
             return true;
@@ -789,6 +805,52 @@ impl State {
         } else {
             matches!(code, KeyCode::Char(_) | KeyCode::Backspace | KeyCode::Delete | KeyCode::Left | KeyCode::Right)
         }
+    }
+
+    /// The help window at its top (rule 10).
+    fn open_help(&mut self) -> Action {
+        self.modal = Some(Modal::Legend);
+        self.help_scroll = 0;
+        Action::OpenHelp
+    }
+
+    /// The first row of the help window in view, never past `help_bounds` (a smaller screen since the last key).
+    pub(crate) fn help_scroll(&self) -> usize {
+        self.help_scroll.min(self.help_bounds.0)
+    }
+
+    /// Scrolls the help window by `rows` (positive: down), within `help_bounds`; true when the view moved.
+    pub(crate) fn scroll_help(&mut self, rows: isize) -> bool {
+        let at = self.help_scroll();
+        self.help_scroll = at.saturating_add_signed(rows).min(self.help_bounds.0);
+        self.help_scroll != at
+    }
+
+    /// A key with the help window open (rule 10): the scroll keys move it, Esc, `q`, `?` and F1 close it, anything else
+    /// does nothing. Repeats only reach here for the scroll keys (`repeatable`).
+    fn help_key(&mut self, key: KeyEvent) -> Action {
+        if is_help_key(key) {
+            self.modal = None;
+            return Action::CloseHelp;
+        }
+        if !plain(key.modifiers) {
+            return Action::None;
+        }
+        let page = isize::try_from(self.help_bounds.1.max(1)).unwrap_or(isize::MAX);
+        let rows = match key.code {
+            KeyCode::Esc | KeyCode::Char('q' | '?') => {
+                self.modal = None;
+                return Action::CloseHelp;
+            }
+            KeyCode::Down | KeyCode::Char('j') => 1,
+            KeyCode::Up | KeyCode::Char('k') => -1,
+            KeyCode::PageDown => page,
+            KeyCode::PageUp => -page,
+            KeyCode::End => isize::MAX,
+            KeyCode::Home => isize::MIN,
+            _ => return Action::None,
+        };
+        if self.scroll_help(rows) { Action::Redraw } else { Action::None }
     }
 
     fn modal_key(&mut self, key: KeyEvent) -> Action {
@@ -874,10 +936,7 @@ impl State {
             KeyCode::Char('y') => Action::CopyReply,
             // `!` and `?` (rule 10) belong to the radar: with a detail window on screen they do nothing.
             KeyCode::Char('!') if !self.window => Action::NextAlert,
-            KeyCode::Char('?') if !self.window => {
-                self.modal = Some(Modal::Legend);
-                Action::OpenLegend
-            }
+            KeyCode::Char('?') if !self.window => self.open_help(),
             KeyCode::Char(prefix @ ('/' | ':')) => {
                 self.stash = std::mem::take(&mut self.input);
                 self.cursor = 0;
