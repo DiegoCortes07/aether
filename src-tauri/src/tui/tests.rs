@@ -1080,7 +1080,8 @@ mod board_tests {
         script.push(Some(ctrl_c()));
         let (draws, text) = run_with(script, alert_board(), &mut seen);
         assert_eq!(draws, 4, "the first frame, the focus and one per character");
-        assert!(text.lines().last().unwrap().starts_with(" INPUT  ❯ !?"), "{text}");
+        // terminal-manager S14 (T5b): a `!` typed first makes a shell line, which the badge says; the keys are still text.
+        assert!(text.lines().last().unwrap().starts_with(" SHELL  ❯ !?"), "{text}");
         assert!(!text.contains("Leyenda") && !text.contains("esperando permiso") && text.contains("trabajando"), "no legend, and the selection stayed on alpha\n{text}");
         let mut script = vec![Some(press(KeyCode::Char('/')))];
         script.extend(chars("?!").into_iter().map(Some));
@@ -5538,4 +5539,108 @@ fn own_commands_show_in_the_slash_preview_after_the_built_ins_and_run_as_the_use
     assert!(frame.find("/deny").is_some_and(|deny| frame.find("/deploy").is_some_and(|own| deny < own)), "the built-in /deny comes first: {frame}");
     let (_, said) = rooted_run(&root.0, typed_line("/deploy prod"));
     assert_eq!(said, ["Despliega prod ahora"]);
+}
+
+// ---- terminal-manager S14: the `!` prefix in the loop -----------------------------------------------------------------
+
+/// A shell for the loop's tests: it records each line and folder, and answers `ended` at once (or, `hold`, runs until
+/// it is stopped).
+struct LoopShell {
+    calls: std::sync::Mutex<Vec<(String, std::path::PathBuf)>>,
+    hold: bool,
+}
+impl shell::Runner for LoopShell {
+    fn run(&self, line: &str, folder: &std::path::Path, _: Duration, stop: &std::sync::atomic::AtomicBool) -> shell::Ran {
+        self.calls.lock().unwrap().push((line.to_owned(), folder.to_path_buf()));
+        let start = std::time::Instant::now();
+        while self.hold && !stop.load(std::sync::atomic::Ordering::SeqCst) && start.elapsed() < Duration::from_secs(10) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let ended = if self.hold { shell::Ended::Killed } else { shell::Ended::Exited(0) };
+        shell::Ran { ended, output: format!("salida de {line}"), cut: false }
+    }
+}
+
+/// The turns stored in `db`: the desktop's and the TUI's conversation.
+fn stored_turns(db: &std::path::Path) -> (usize, usize) {
+    let memory = crate::persistence::Memory::open(db).unwrap();
+    (memory.aether_turns(1000).len(), memory.conversation_turns("tui", 1000).len())
+}
+
+/// The loop over `script` (after `i`) with a real chat over a fresh database whose `!` lines `runner` runs; the last
+/// frame, and the stored turns before and after.
+fn bang_run(runner: Arc<LoopShell>, script: Vec<Option<Event>>) -> (String, (usize, usize), (usize, usize)) {
+    let (_dir, db, panel) = key_chat(&Arc::new(FakeStore::default()));
+    let panel = panel.with_shell(runner, shell::TIMEOUT);
+    let before = stored_turns(&db);
+    let script = [vec![None, Some(press(KeyCode::Char('i'))), None], script, vec![None, None, Some(scripted_quit())]].concat();
+    let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
+    run_loop_chat(&mut terminal, slow_scripted(script), || None, |_| None, Some(panel), || {}, || {}).unwrap();
+    (screen(&terminal), before, stored_turns(&db))
+}
+
+/// `!` typed as a key of its own, then `rest` (which the loop may read as a paste) and Enter.
+fn typed_bang(rest: &str) -> Vec<Option<Event>> {
+    let mut events = vec![Some(press(KeyCode::Char('!'))), None];
+    events.extend(chars(rest).into_iter().map(Some));
+    events.extend([Some(press(KeyCode::Enter)), None]);
+    events
+}
+
+/// Polls nothing: waits until the runner was called `n` times (the line runs on its own thread), at most five seconds.
+fn ran_times(runner: &LoopShell, n: usize) -> Vec<(String, std::path::PathBuf)> {
+    let start = std::time::Instant::now();
+    while runner.calls.lock().unwrap().len() < n && start.elapsed() < Duration::from_secs(5) {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    runner.calls.lock().unwrap().clone()
+}
+
+#[test]
+fn a_typed_bang_line_runs_in_aethers_folder_shows_its_output_and_stores_no_turn() {
+    let runner = Arc::new(LoopShell { calls: Default::default(), hold: false });
+    // A quiet moment after Enter lets the line end and its output be drawn.
+    let (frame, before, after) = bang_run(runner.clone(), [typed_bang("echo hola"), vec![None, None]].concat());
+    assert_eq!(ran_times(&runner, 1), [("echo hola".to_owned(), std::env::current_dir().unwrap())], "nothing selected: Aether's folder");
+    assert!(frame.contains("!echo hola · terminó con código 0") && frame.contains("salida de echo hola"), "{frame}");
+    assert_eq!(after, before, "no turn was recorded, in either conversation");
+    assert!(frame.lines().last().unwrap().contains("escribe a AETHER"), "the input is empty again: {frame}");
+}
+
+#[test]
+fn a_pasted_or_empty_bang_line_runs_nothing_and_stays_in_the_input() {
+    let runner = Arc::new(LoopShell { calls: Default::default(), hold: false });
+    // The keys of a paste the terminal types arrive together: one paste, so its `!` is no typed one.
+    let mut pasted: Vec<Option<Event>> = chars("!echo pegado").into_iter().map(Some).collect();
+    pasted.extend([Some(press(KeyCode::Enter)), None]);
+    let (frame, before, after) = bang_run(runner.clone(), pasted);
+    assert!(frame.contains("Ese «!» no lo escribiste tú"), "{frame}");
+    assert!(frame.lines().last().unwrap().contains("!echo pegado"), "still in the input: {frame}");
+    let (frame, _, _) = bang_run(runner.clone(), [vec![Some(press(KeyCode::Char('!'))), None], vec![Some(press(KeyCode::Enter)), None]].concat());
+    assert!(frame.contains("Escribe el comando después de «!»"), "{frame}");
+    std::thread::sleep(Duration::from_millis(100));
+    assert!(runner.calls.lock().unwrap().is_empty(), "nothing ran");
+    assert_eq!(after, before);
+}
+
+#[test]
+fn ctrl_c_in_the_loop_stops_a_running_bang_line_and_says_so() {
+    let runner = Arc::new(LoopShell { calls: Default::default(), hold: true });
+    let script = [typed_bang("sleep"), vec![None, Some(ctrl_c()), None, None]].concat();
+    let (frame, _, _) = bang_run(runner.clone(), script);
+    assert_eq!(ran_times(&runner, 1).len(), 1);
+    assert!(frame.contains("!sleep · detenido con Ctrl+C") || frame.contains("deteniendo el comando"), "{frame}");
+}
+
+/// `scripted`, where each quiet moment lasts 30 ms of real time, so what runs on a thread of its own (a `!` line) can end
+/// between two frames.
+fn slow_scripted(script: Vec<Option<Event>>) -> impl FnMut(Duration) -> io::Result<Option<Event>> {
+    let mut inner = scripted(script);
+    move |wait: Duration| {
+        let event = inner(wait)?;
+        if event.is_none() && !wait.is_zero() {
+            std::thread::sleep(Duration::from_millis(30));
+        }
+        Ok(event)
+    }
 }

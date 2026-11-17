@@ -40,6 +40,7 @@ mod shortcuts;
 mod quota;
 mod mention;
 mod radar;
+mod shell;
 mod search;
 mod sky;
 mod sprite;
@@ -1863,6 +1864,8 @@ where
                 // has cancelled it, the next Ctrl+C arms the quit even if the turn has not ended. A queued message's turn
                 // that starts after it is a new one (terminal-manager S14).
                 state.busy = panel.as_ref().is_some_and(Panel::uncancelled);
+                // ...and whether a `!` line runs, which Ctrl+C stops first (keys rule 24).
+                state.shell = panel.as_ref().is_some_and(Panel::shell_running);
                 // ...and what the keys of AETHER's open question may answer, read from the engine now, and how many
                 // messages wait in the queue (keys rules 18, 19).
                 state.question = panel.as_ref().map_or(keys::Question::None, Panel::question_keys);
@@ -2158,7 +2161,7 @@ where
             // `/prompt guardar <nombre>` (terminal-manager S14) saves the last message of the input's own history, which
             // only the key machine holds.
             Action::Command(text) if command_word(text).0 == PROMPT_COMMAND => {
-                let last = state.last_sent().map(str::to_owned);
+                let last = state.last_sent();
                 if let Some(panel) = panel.as_mut() {
                     panel.prompt_command(command_word(text).1, last.as_deref());
                 }
@@ -2202,6 +2205,23 @@ where
                 // The line comes back as it was typed, chips included.
                 Some(Submit::Unavailable) => state.restore_submitted(text),
             }
+        }
+        // A typed `!` line (terminal-manager S14, keys rule 24): run now, in the radar-selected row's folder (the rule
+        // `n` starts with) or Aether's, never through AETHER. It is the only way a shell line starts. One the panel does
+        // not run comes back into the input, as typed.
+        if let Action::Shell(line) = &action {
+            let folder = board.selected_folder().map(std::path::PathBuf::from).unwrap_or_else(aether_folder);
+            if panel.as_mut().is_some_and(|panel| panel.run_shell(line, &folder)) {
+                state.accepted_shell();
+            } else {
+                state.restore_submitted("");
+            }
+        }
+        if let (Action::ShellRefused(why), Some(panel)) = (&action, panel.as_mut()) {
+            panel.tell((*why).to_owned());
+        }
+        if let (Action::KillShell, Some(panel)) = (&action, panel.as_mut()) {
+            panel.kill_shell();
         }
         match action {
             Action::Quit => {
@@ -2748,6 +2768,8 @@ fn mode(state: &State) -> Span<'static> {
         Focus::Navigation => theme::badge("NORMAL", theme::CYAN),
         // A plain line that starts with `/` is a command too (keys rule 5).
         Focus::Input if state.command_mode || state.input.starts_with('/') => theme::badge("CMD", theme::AMBER),
+        // A typed `!` (terminal-manager S14, keys rule 24): Enter runs the line as a shell command.
+        Focus::Input if state.input.starts_with(keys::SHELL_BANG) => theme::badge("SHELL", theme::RUBY),
         Focus::Input => theme::badge("INPUT", theme::LAVENDER),
     }
 }
@@ -2826,7 +2848,7 @@ fn render_input(frame: &mut Frame, state: &State, area: Rect, bar: &'static [sho
         let before = spans_width(&[Span::raw(SEARCH_PROMPT), Span::raw(query)]);
         let scroll = (before + 1).saturating_sub(area.width);
         let (shown, style) = match found {
-            Some(text) => (format!("  {}", text.lines().next().unwrap_or_default()), Style::new().fg(theme::MUTED)),
+            Some(text) => (format!("  {}", keys::shown(text.lines().next().unwrap_or_default())), Style::new().fg(theme::MUTED)),
             None if !query.is_empty() => (format!("  {SEARCH_NONE}"), Style::new().fg(theme::MUTED).add_modifier(Modifier::ITALIC)),
             None => (String::new(), Style::new()),
         };
@@ -2902,6 +2924,9 @@ fn input_spans(state: &State, line: &str, style: Style) -> Vec<Span<'static>> {
             spans.push(Span::styled(label, Style::new().fg(theme::LAVENDER).bg(theme::PILL_BG).add_modifier(Modifier::BOLD)));
         } else if c == '\t' {
             run.push_str(&" ".repeat(TAB_CELLS));
+        } else if c == keys::SHELL_BANG {
+            // The typed `!` of a shell line (terminal-manager S14) reads as one.
+            run.push('!');
         } else if keys::chip_index(c).is_none() {
             run.push(c);
         }

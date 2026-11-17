@@ -979,6 +979,26 @@ fn tool_line(tool: &str, summary: &str, frame: usize, width: usize) -> Line<'sta
     Line::from(spans)
 }
 
+/// The live row of a running `!` line (S14): a spinner, «ejecutando `!<línea>`», then, while they fit, its seconds and
+/// how to stop it. The line is cleaned like every text of the log and cut to the width with «…».
+fn shell_line(line: &str, frame: usize, secs: u64, width: usize) -> Line<'static> {
+    let room = width.saturating_sub(2 * MARGIN);
+    let quiet = Style::new().fg(MUTED).bg(NIGHT);
+    let lit = base().fg(theme::AMBER).add_modifier(Modifier::BOLD);
+    let shown = last::sanitize(line).replace('\n', " ");
+    let head = super::commands::clip(&format!("{} ejecutando !{}", spinner(frame), shown.trim()), room);
+    let mut spans = vec![margin(), Span::styled(head.clone(), lit)];
+    let mut used = MARGIN + head.chars().count();
+    for extra in [format!("  {}", elapsed(secs)), "  ·  Ctrl+C lo detiene".to_owned()] {
+        if used + extra.chars().count() + MARGIN > width {
+            break;
+        }
+        used += extra.chars().count();
+        spans.push(Span::styled(extra, quiet));
+    }
+    Line::from(spans)
+}
+
 /// The queue under the conversation (S14): `en cola (N)` and how to take one back, then the first line of each queued
 /// message, oldest first, at most `QUEUE_ROWS` of them and a count of the rest. `paused`: a question waits for its
 /// answer, which no queued line gives, so the queue says it waits too. Nothing while the queue is empty.
@@ -1089,13 +1109,16 @@ pub(super) fn render(frame: &mut Frame, inner: Rect, panel: &Panel) {
     // The tool in use, right above the live row (S14).
     let tool = activity.and_then(|activity| panel.using().map(|(tool, summary)| tool_line(tool, summary, activity.frame, width)));
     let live = activity.map(|activity| activity_line(&activity, width));
+    // A running `!` line (S14) has a live row of its own, above AETHER's, whether or not a turn runs.
+    let shell = panel.shell_activity().filter(|_| height > 0 && width > 2 * MARGIN).map(|(line, frame, elapsed)| shell_line(line, frame, elapsed.as_secs(), width));
     let queued = panel.queued();
     let mut queue = queue_lines(&queued, panel.queue_paused(), width);
-    // A short body keeps the live row first, then the tool, then as much of the queue as fits.
+    // A short body keeps the live row first, then the `!` row, then the tool, then as much of the queue as fits.
     let live: Vec<Line<'static>> = live.into_iter().take(height).collect();
-    let tool: Vec<Line<'static>> = tool.into_iter().take(height - live.len()).collect();
-    queue.truncate(height - live.len() - tool.len());
-    let tail: Vec<Line<'static>> = tool.into_iter().chain(live).chain(queue).collect();
+    let shell: Vec<Line<'static>> = shell.into_iter().take(height - live.len()).collect();
+    let tool: Vec<Line<'static>> = tool.into_iter().take(height - live.len() - shell.len()).collect();
+    queue.truncate(height - live.len() - shell.len() - tool.len());
+    let tail: Vec<Line<'static>> = shell.into_iter().chain(tool).chain(live).chain(queue).collect();
     let reserved = match tail.len() {
         0 => 0,
         rows if height >= rows + 3 => rows + 1,

@@ -165,3 +165,10 @@ fn the_mention_keys_are_in_the_table() {
         assert!(listed(keys, MENCION), "{keys} is missing from «{MENCION}»");
     }
 }
+
+#[test]
+fn the_bang_prefix_and_its_ctrl_c_are_in_the_table() {
+    // terminal-manager S14: «Prefijo `!comando`».
+    assert!(listed("!", ENTRADA) && listed("!", RADAR), "typed first in the input it runs a line; in the radar it is the next alert");
+    assert!(SHORTCUTS.iter().any(|s| s.keys == "Ctrl+C" && s.context == ENTRADA && s.about.contains("comando «!»")));
+}

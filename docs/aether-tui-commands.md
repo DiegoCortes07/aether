@@ -136,6 +136,14 @@ to change or delete one, edit or delete its file (there is no delete command).
   (Tab completes it with a space after it; Enter on its whole name runs it), so no own command ever takes the place a
   built-in had: every 1–3 letter prefix of the names of the table completes to the same built-in as before (pinned in the
   tests). The loop reads the `commands` folder while a command line is typed, at most once a second.
+
+## Typed lines that are not commands (S14)
+
+- `!<comando>` with the `!` typed first: runs the line in the system shell, in the radar-selected session's folder or
+  Aether's, for at most 30 s; the output is shown in the chat and never reaches the model. Details: `docs/aether-tui.md`,
+  «The `!` prefix».
+- `@…` at the start of a word: a mention of a terminal, a mission or a file, completed from the preview and sent as plain
+  text. Details: `docs/aether-tui.md`, «`@` mentions».
 ## For the run loop
 
 The chat panel exposes these seams to the loop (`src-tauri/src/tui.rs`), which uses them as follows:

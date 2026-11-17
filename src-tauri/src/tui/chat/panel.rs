@@ -41,6 +41,11 @@
 //!
 //! Conversations (S12). `/reset`, `/resume` and `/rename` run on that same turn thread against AETHER's conversations
 //! (`conversation`); a switch replaces what is on screen with the new current conversation's turns.
+//!
+//! The `!` prefix (S14, `bang`). A line the user typed with a `!` first runs in the system shell on a thread of its own,
+//! never the turn thread: it is no turn (`busy` stays false), it is never queued, said to the engine, stored or resent
+//! by `/retry`, and it runs even while a turn does. Its output is an `Entry::Output` in the log. Only the loop starts one,
+//! for the key machine's `Action::Shell`; Ctrl+C (`kill_shell`) and `shutdown` stop its whole process tree.
 use crate::tui::assistant;
 use crate::tui::commands;
 use crate::tui::commands::conversation::Conv;
@@ -66,6 +71,7 @@ use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+mod bang;
 mod conversation;
 mod direct;
 mod export;
@@ -383,6 +389,11 @@ pub(in crate::tui) struct Panel {
     plan: bool,
     /// The open chat search (S14, `Ctrl+F`), as the key machine's query last said.
     find: Option<find::Find>,
+    /// The `!` line running now (S14), never a turn of AETHER's.
+    shell: Option<bang::Job>,
+    /// What runs a `!` line (the system shell; a test's fake), and how long it may.
+    shell_runner: Arc<dyn crate::tui::shell::Runner>,
+    shell_timeout: Duration,
 }
 
 impl EngineView {
@@ -413,7 +424,7 @@ impl Panel {
     /// them to the model as context, but they are not drawn again; only what is said from now on is.
     pub(in crate::tui) fn new(engine: Arc<dyn Engine>, events: Receiver<AetherEvent>) -> Self {
         let log = Log::default();
-        Self { log, rendered: RefCell::new(None), selection_held: Cell::new(false), host: None, engine: Some(engine), events: Some(events), turn: None, state: STATE_IDLE, memory_state: "unavailable", note: None, frame: 0, cancelling: false, asking: false, scroll: Cell::new(0), view: Cell::new(DEFAULT_VIEW), mark: 0, keys: None, _backend: None, view_cache: EngineView::empty(), requests: Vec::new(), watch: watch::Watch::default(), profile: None, last_submitted: None, exports: None, spend: None, quota: None, queue: VecDeque::new(), question: None, using: None, plan: false, find: None }
+        Self { log, rendered: RefCell::new(None), selection_held: Cell::new(false), host: None, engine: Some(engine), events: Some(events), turn: None, state: STATE_IDLE, memory_state: "unavailable", note: None, frame: 0, cancelling: false, asking: false, scroll: Cell::new(0), view: Cell::new(DEFAULT_VIEW), mark: 0, keys: None, _backend: None, view_cache: EngineView::empty(), requests: Vec::new(), watch: watch::Watch::default(), profile: None, last_submitted: None, exports: None, spend: None, quota: None, queue: VecDeque::new(), question: None, using: None, plan: false, find: None, shell: None, shell_runner: Arc::new(crate::tui::shell::System), shell_timeout: crate::tui::shell::TIMEOUT }
     }
 
     /// `/provider <name>` (T10, S10, S11): saves the choice through the assistant (one audited, atomic write), reads it back, and
@@ -1043,7 +1054,7 @@ impl Panel {
     pub(in crate::tui) fn unavailable(reason: &str) -> Self {
         let mut log = Log::default();
         log.push(Entry::Notice(reason.to_owned()));
-        Self { log, rendered: RefCell::new(None), selection_held: Cell::new(false), host: None, engine: None, events: None, turn: None, state: STATE_IDLE, memory_state: "unavailable", note: None, frame: 0, cancelling: false, asking: false, scroll: Cell::new(0), view: Cell::new(DEFAULT_VIEW), mark: 0, keys: None, _backend: None, view_cache: EngineView::empty(), requests: Vec::new(), watch: watch::Watch::default(), profile: None, last_submitted: None, exports: None, spend: None, quota: None, queue: VecDeque::new(), question: None, using: None, plan: false, find: None }
+        Self { log, rendered: RefCell::new(None), selection_held: Cell::new(false), host: None, engine: None, events: None, turn: None, state: STATE_IDLE, memory_state: "unavailable", note: None, frame: 0, cancelling: false, asking: false, scroll: Cell::new(0), view: Cell::new(DEFAULT_VIEW), mark: 0, keys: None, _backend: None, view_cache: EngineView::empty(), requests: Vec::new(), watch: watch::Watch::default(), profile: None, last_submitted: None, exports: None, spend: None, quota: None, queue: VecDeque::new(), question: None, using: None, plan: false, find: None, shell: None, shell_runner: Arc::new(crate::tui::shell::System), shell_timeout: crate::tui::shell::TIMEOUT }
     }
 
     /// For a session that has nothing to build the chat from.
@@ -1097,9 +1108,11 @@ impl Panel {
     /// Moves the live row of a running turn to the frame the clock is at. True when that frame is not the one last shown,
     /// so a turn repaints four times a second and a panel at rest never does. Separate from `poll`, which reports events only.
     pub(in crate::tui) fn animate(&mut self) -> bool {
-        let Some(turn) = &self.turn else { return false };
+        // A running `!` line has a live row of its own (S14), whether or not a turn runs.
+        let shell = self.animate_shell();
+        let Some(turn) = &self.turn else { return shell };
         let frame = (turn.started.elapsed().as_millis() / FRAME.as_millis()) as usize;
-        std::mem::replace(&mut self.frame, frame) != frame
+        (std::mem::replace(&mut self.frame, frame) != frame) || shell
     }
 
     /// Puts the live row at `frame` without waiting for the clock.
@@ -1350,6 +1363,8 @@ impl Panel {
         let (pushed, rows) = (self.log.pushed(), (self.scroll.get() > 0 || self.selection_held.get()).then(|| self.rendered_rows().len()));
         let mut changed = self.poll_events();
         changed |= self.observe_watch();
+        // A `!` line that ended (S14): its output, like a command's, at the bottom.
+        changed |= self.poll_shell();
         if changed { self.rendered.take(); }
         if self._backend.is_some() && self.view_cache.at.elapsed() >= ENGINE_VIEW_EVERY {
             changed |= self.refresh_engine_view();
@@ -1463,8 +1478,10 @@ impl Panel {
     }
 
     /// Cancels a running turn and waits at most `wait` for it to end. False when it did not end in time (the thread is
-    /// left to the process exit); true when there was none or it ended. Safe to call again.
+    /// left to the process exit); true when there was none or it ended. Safe to call again. A running `!` line (S14) is
+    /// stopped first, its whole process tree with it, and waited for the same bounded time.
     pub(in crate::tui) fn shutdown(&mut self, wait: Duration) -> bool {
+        self.stop_shell(wait);
         let Some(turn) = self.turn.take() else { return true };
         if let Some(engine) = &self.engine {
             engine.cancel();

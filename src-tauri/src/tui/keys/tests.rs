@@ -1448,11 +1448,18 @@ fn a_held_key_scrolls_the_help_but_never_closes_it_and_ctrl_c_still_quits_from_i
 fn bang_and_question_mark_are_text_in_the_input_in_command_mode_and_in_the_secret_entry() {
     // Plain input (S14): typed, never a shortcut.
     let mut s = typing();
+    for c in ['?', '!'] {
+        assert_eq!(s.handle(ch(c)), Action::Redraw, "{c}");
+    }
+    assert_eq!(key_state(&s), (Focus::Input, "?!".to_owned(), false, None));
+    assert_eq!(s.handle(key(K::Enter)), Action::Submit("?!".into()), "and sent as the message they are");
+    // terminal-manager S14 (T5b): a `!` typed FIRST makes a shell line (rule 24); it is still typed, never a shortcut.
+    let mut s = typing();
     for c in ['!', '?'] {
         assert_eq!(s.handle(ch(c)), Action::Redraw, "{c}");
     }
-    assert_eq!(key_state(&s), (Focus::Input, "!?".to_owned(), false, None));
-    assert_eq!(s.handle(key(K::Enter)), Action::Submit("!?".into()), "and sent as the message they are");
+    assert_eq!((s.focus, s.text(), s.command_mode, s.modal), (Focus::Input, "!?".to_owned(), false, None));
+    assert_eq!(s.handle(key(K::Enter)), Action::Shell("?".into()), "Enter hands the line to the shell, never to AETHER");
     // Command mode, from `/` and from its `:` alias.
     for prefix in ['/', ':'] {
         let mut s = State::default();
@@ -2674,5 +2681,112 @@ fn the_last_sent_line_is_the_newest_of_the_history() {
     assert_eq!(s.last_sent(), None);
     s.accepted_message("primero");
     s.accepted_message("segundo");
-    assert_eq!(s.last_sent(), Some("segundo"));
+    assert_eq!(s.last_sent().as_deref(), Some("segundo"));
+}
+
+// ---- terminal-manager S14: the `!` prefix (rule 24) ------------------------------------------------------------------
+
+#[test]
+fn a_typed_bang_first_makes_a_shell_line_that_enter_hands_over_and_the_history_brings_back() {
+    let mut s = typing();
+    type_str(&mut s, "!git status");
+    assert_eq!(s.input.chars().next(), Some(SHELL_BANG), "the typed `!` is the sentinel");
+    assert_eq!(s.text(), "!git status", "drawn and expanded as a `!`");
+    assert_eq!(s.handle(key(K::Enter)), Action::Shell("git status".to_owned()));
+    assert_eq!(s.input, "", "the input is cleared");
+    s.accepted_shell();
+    assert_eq!(s.handle(key(K::Up)), Action::Redraw);
+    assert_eq!(s.text(), "!git status", "Up brings it back");
+    assert_eq!(s.handle(key(K::Enter)), Action::Shell("git status".to_owned()), "with its typed `!`");
+    // `!` typed at the start of a line that already has text, after moving there, is typed too.
+    let mut s = typing();
+    type_str(&mut s, "dir");
+    s.handle(key(K::Home));
+    type_str(&mut s, "!");
+    assert_eq!(s.handle(key(K::Enter)), Action::Shell("dir".to_owned()));
+    // On a `!` line, Enter after a `\` sends: a path may end in one.
+    let mut s = typing();
+    type_str(&mut s, r"!dir C:\");
+    assert_eq!(s.handle(key(K::Enter)), Action::Shell(r"dir C:\".to_owned()));
+}
+
+#[test]
+fn an_empty_multiline_or_chip_bang_line_is_refused_and_left_as_it_was() {
+    let mut s = typing();
+    type_str(&mut s, "!  ");
+    let before = (s.input.clone(), s.cursor);
+    assert_eq!(s.handle(key(K::Enter)), Action::ShellRefused(SHELL_EMPTY));
+    assert_eq!((s.input.clone(), s.cursor), before, "nothing of the input changed");
+    let mut s = typing();
+    type_str(&mut s, "!echo a");
+    s.handle(ev(K::Enter, M::SHIFT, Kind::Press));
+    type_str(&mut s, "echo b");
+    assert_eq!(s.handle(key(K::Enter)), Action::ShellRefused(SHELL_LINES));
+    assert!(s.input.contains('\n'));
+    let mut s = typing();
+    type_str(&mut s, "!cat ");
+    s.paste(&"una línea larga ".repeat(20));
+    assert!(s.input.chars().any(|c| chip_index(c).is_some()), "the paste is a chip");
+    assert_eq!(s.handle(key(K::Enter)), Action::ShellRefused(SHELL_CHIP));
+}
+
+#[test]
+fn a_bang_that_was_not_typed_never_makes_a_shell_line() {
+    // A paste (bracketed, the clipboard, or the keystrokes of one the loop reads as a paste).
+    let mut s = typing();
+    s.paste("!echo pegado");
+    assert_eq!(s.input, "!echo pegado", "a plain `!`, no sentinel");
+    assert_eq!(s.handle(key(K::Enter)), Action::ShellRefused(SHELL_NOT_TYPED));
+    assert_eq!(s.input, "!echo pegado", "left in the input");
+    // A pasted sentinel is dropped like a chip's.
+    let mut s = typing();
+    s.paste(&format!("{SHELL_BANG}echo"));
+    assert_eq!(s.input, "echo");
+    // `/prompt`'s text.
+    let mut s = typing();
+    s.fill("!echo del prompt");
+    assert_eq!(s.handle(key(K::Enter)), Action::ShellRefused(SHELL_NOT_TYPED));
+    // A queued message taken back, and the history of a message whose chip began with `!`.
+    let mut s = typing();
+    s.take_back("!echo en cola");
+    assert_eq!(s.handle(key(K::Enter)), Action::ShellRefused(SHELL_NOT_TYPED));
+    let mut s = typing();
+    s.accepted_message("!echo de un chip");
+    s.handle(key(K::Up));
+    assert_eq!(s.handle(key(K::Enter)), Action::ShellRefused(SHELL_NOT_TYPED));
+    // A typed sentinel character (no key types it) is nothing.
+    let mut s = typing();
+    assert_eq!(s.handle(ch(SHELL_BANG)), Action::None);
+    assert_eq!(s.input, "");
+}
+
+#[test]
+fn a_bang_anywhere_else_is_text_as_before() {
+    let mut s = typing();
+    type_str(&mut s, "hola!");
+    assert_eq!(s.handle(key(K::Enter)), Action::Submit("hola!".to_owned()));
+    let mut s = commanding();
+    type_str(&mut s, "!x");
+    assert_eq!(s.handle(key(K::Enter)), Action::Command("!x".to_owned()), "command mode keeps it a command");
+    let mut s = typing();
+    type_str(&mut s, " !no");
+    assert_eq!(s.handle(key(K::Enter)), Action::Submit(" !no".to_owned()), "a blank first: a message");
+    assert_eq!(State::default().handle(ch('!')), Action::NextAlert, "in the radar `!` is still the next alert");
+}
+
+#[test]
+fn ctrl_c_stops_a_running_bang_line_after_clearing_the_input_and_before_the_turn() {
+    let mut s = typing();
+    s.shell = true;
+    s.busy = true;
+    type_str(&mut s, "texto");
+    assert_eq!(s.handle(ctrl_c()), Action::Redraw, "text first: it is cleared");
+    assert_eq!(s.handle(ctrl_c()), Action::KillShell, "then the `!` line, before AETHER's turn");
+    s.shell = false;
+    assert_eq!(s.handle(ctrl_c()), Action::CancelTurn, "then the turn, as before");
+    let mut s = State::default();
+    s.shell = true;
+    assert_eq!(s.handle(ctrl_c()), Action::KillShell, "from the radar too");
+    s.shell = false;
+    assert_eq!(s.handle(ctrl_c()), Action::QuitArmed, "nothing runs: the quit arms as before");
 }

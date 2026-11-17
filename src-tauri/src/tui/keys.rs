@@ -138,6 +138,19 @@
 //!    complete the chosen one (only that word, with a space after it, one undo step) and Enter sends nothing then; Esc
 //!    hides them for that word. An `@` inside a word (an e-mail) is text, and with nothing to mention there is no popup.
 //!
+//! 24. The `!` prefix (terminal-manager S14): a `!` the user TYPES with a key as the first character of a message line
+//!    (not in command mode) is kept in `input` as the private sentinel `SHELL_BANG`, drawn as `!` (the badge reads
+//!    SHELL); every other `!` is the plain character. Enter on a line that starts with the sentinel is `Action::Shell`
+//!    with the rest of the line: the loop runs it as a shell command (`chat::Panel::run_shell`) and keeps the line in
+//!    the history (raw, so Up and Ctrl+R bring back its typed `!`). It is refused, the line left in the input as it
+//!    was, with `Action::ShellRefused` and its note when nothing follows the `!`, when it holds a line break or a chip.
+//!    A line whose first character is a `!` that was NOT typed (a paste, keystrokes of a paste, `/prompt`, the history
+//!    of a message whose chip began with `!`, a queued message taken back) is refused the same way: nothing but the
+//!    user's own key makes a shell line, and nothing but Enter runs it. A paste never carries the sentinel. On a
+//!    `!` line, Enter right after a `\` sends (a path may end in one) instead of breaking the line (rule 12). Ctrl+C
+//!    with an empty input while a `!` line runs (`State::shell`, set by the loop) is `KillShell`, before it would
+//!    cancel AETHER's turn or arm the quit (rule 2).
+//!
 //! Alt/Ctrl combinations other than the actions above do nothing and never insert text. One exception is
 //! Ctrl+Alt on a character: Windows reports AltGr (needed for `@` on Spanish layouts) that way, so
 //! in input focus it types the character. Ctrl+V in the input or the secret entry is `PasteClipboard`
@@ -338,6 +351,13 @@ pub(crate) enum Action {
     TogglePlan,
     /// Enter or Up (`Up`: the older match) and Shift+Enter or Down (`Down`: the newer one) in the chat search (rule 22).
     FindStep(Dir),
+    /// Enter on a line that starts with a typed `!` (rule 24): the shell line after it. The input was cleared; the loop
+    /// keeps it in the history once the panel runs it (`accepted_shell`), or brings it back (`restore_submitted`).
+    Shell(String),
+    /// Enter on a `!` line that cannot run (rule 24): why, for the chat's note. The input is untouched.
+    ShellRefused(&'static str),
+    /// Ctrl+C with an empty input while a `!` line runs (rule 24): the loop stops its process tree.
+    KillShell,
     /// State changed in a way that only needs a redraw (typing, cursor, resize).
     Redraw,
     None,
@@ -409,6 +429,8 @@ pub(crate) struct State {
     mention_off: Option<usize>,
     /// The user's own commands (rule 8, terminal-manager S14), as the loop last read their folder.
     own_commands: Vec<String>,
+    /// A `!` line runs (rule 24); the loop sets it before every key.
+    pub(crate) shell: bool,
 }
 
 /// The radar filter of rule 16: its query and whether it is being typed.
@@ -421,6 +443,19 @@ struct Filter {
 /// A chip's sentinel lives in Supplementary Private Use Area-A: nothing types it, and pastes have it removed.
 const CHIP_BASE: u32 = 0xF0000;
 const CHIP_LAST: u32 = 0xFFFFD;
+/// The `!` the user typed with a key at the start of a message line (rule 24), in Supplementary Private Use Area-B: no
+/// key types it and every paste has it removed, so only `input_key` puts it there. Drawn and sent as `!`.
+pub(crate) const SHELL_BANG: char = '\u{10FFFD}';
+/// Why a `!` line is not run (rule 24), for the chat's note.
+pub(crate) const SHELL_EMPTY: &str = "Escribe el comando después de «!» (por ejemplo !git status); no ejecuté nada.";
+pub(crate) const SHELL_LINES: &str = "Un comando «!» va en una sola línea; no ejecuté nada.";
+pub(crate) const SHELL_CHIP: &str = "Un comando «!» no lleva texto pegado como bloque ([Pasted text …], [Image …]); escríbelo o pégalo corto. No ejecuté nada.";
+pub(crate) const SHELL_NOT_TYPED: &str = "Ese «!» no lo escribiste tú (vino pegado, de /prompt o del historial de un mensaje): no ejecuto nada. Bórralo y escríbelo para ejecutar el comando, o empieza la línea con un espacio para enviarla a AETHER.";
+
+/// `text` as it is shown and sent: the sentinel of a typed `!` (rule 24) is a `!`.
+pub(crate) fn shown(text: &str) -> String {
+    text.replace(SHELL_BANG, "!")
+}
 /// A paste becomes a chip from this many lines (rule 11)...
 pub(crate) const CHIP_LINES: usize = 3;
 /// ...or with more characters than this.
@@ -516,7 +551,7 @@ struct Chip {
 /// What a paste becomes: `\r\n` and a lone `\r` are `\n`, and every control character but `\n` and Tab goes, as do
 /// chip sentinels (nothing but a paste makes a chip).
 fn clean_paste(text: &str) -> String {
-    text.replace("\r\n", "\n").replace('\r', "\n").chars().filter(|c| matches!(c, '\n' | '\t') || !(c.is_control() || chip_index(*c).is_some())).collect()
+    text.replace("\r\n", "\n").replace('\r', "\n").chars().filter(|c| matches!(c, '\n' | '\t') || !(c.is_control() || chip_index(*c).is_some() || *c == SHELL_BANG)).collect()
 }
 
 /// The word classes of rule 13: blanks, a chip (a word by itself), and every other character.
@@ -630,6 +665,10 @@ impl State {
             self.edited();
             return Action::Redraw;
         }
+        // A running `!` line (rule 24) is the user's own foreground job: it stops first.
+        if self.shell {
+            return Action::KillShell;
+        }
         if self.busy {
             return Action::CancelTurn;
         }
@@ -675,7 +714,8 @@ impl State {
         let mut chars = line.chars().peekable();
         while let Some(c) = chars.next() {
             let Some(i) = chip_index(c) else {
-                out.push(c);
+                // The typed `!` of a shell line (rule 24) is a `!`.
+                out.push(if c == SHELL_BANG { '!' } else { c });
                 continue;
             };
             match self.chips.get(i) {
@@ -814,9 +854,9 @@ impl State {
     }
 
     /// The newest line of the run-local history (`/prompt guardar`, terminal-manager S14): the last message the user
-    /// sent, as it was sent.
-    pub(crate) fn last_sent(&self) -> Option<&str> {
-        self.history.back().map(String::as_str)
+    /// sent, as it was sent (the typed `!` of a shell line as a plain `!`, rule 24).
+    pub(crate) fn last_sent(&self) -> Option<String> {
+        self.history.back().map(|line| shown(line))
     }
 
     /// `/prompt <nombre>` (terminal-manager S14): a saved prompt's text into the input at the cursor, to be edited and
@@ -1310,14 +1350,16 @@ impl State {
                     Action::None
                 };
             }
-            if chip_index(c).is_some() {
+            if chip_index(c).is_some() || c == SHELL_BANG {
                 return Action::None;
             }
             if let Some(answer) = self.answer_key(c, key.modifiers) {
                 return answer;
             }
             self.checkpoint(true);
-            self.insert(c);
+            // A `!` typed first on a message line is the typed `!` of a shell line (rule 24).
+            let typed_bang = c == '!' && self.cursor == 0 && !self.command_mode;
+            self.insert(if typed_bang { SHELL_BANG } else { c });
             return Action::Redraw;
         }
         if !plain(key.modifiers) {
@@ -1373,7 +1415,8 @@ impl State {
             KeyCode::Up => self.line_step(Dir::Up).unwrap_or_else(|| self.history_step(Dir::Up)),
             KeyCode::Down => self.line_step(Dir::Down).unwrap_or_else(|| self.history_step(Dir::Down)),
             // `\` then Enter: the backslash becomes the line break (rule 12).
-            KeyCode::Enter if self.input[..self.cursor].ends_with('\\') => {
+            // Not on a `!` line, where a path may end in `\` (rule 24).
+            KeyCode::Enter if self.input[..self.cursor].ends_with('\\') && !self.input.starts_with(SHELL_BANG) => {
                 self.checkpoint(false);
                 self.cursor -= 1;
                 self.input.remove(self.cursor);
@@ -1531,7 +1574,7 @@ impl State {
             return None;
         }
         let query = query.to_lowercase();
-        (0..before.min(history.len())).rev().find(|&i| history[i].to_lowercase().contains(&query))
+        (0..before.min(history.len())).rev().find(|&i| shown(&history[i]).to_lowercase().contains(&query))
     }
 
     /// Takes a snapshot of the line before an edit (rule 13). A typed character after another typed one is part of the
@@ -1647,13 +1690,26 @@ impl State {
     /// Enter: blank text sends nothing. Otherwise the input is cleared and focus stays in the input;
     /// a command ends command mode (the next Enter is a plain submit) and brings the draft back.
     /// A plain line that starts with `/` is a command too (`/provider`), without the slash; a bare `/` sends nothing.
-    /// Chips go out expanded (rule 11); a sent plain message also starts the next draft's chips and undo over.
+    /// Chips go out expanded (rule 11); a sent plain message also starts the next draft's chips and undo over. A line
+    /// that starts with a typed `!` is a shell line (rule 24), and a `!` line that cannot run is refused before anything
+    /// of the input changes.
     fn submit(&mut self) -> Action {
+        if let Some(why) = self.shell_refusal() {
+            return Action::ShellRefused(why);
+        }
         let text = self.text();
         let line = std::mem::take(&mut self.input);
         let cursor = std::mem::take(&mut self.cursor);
         self.typing_run = false;
         self.edited();
+        if !self.command_mode && line.starts_with(SHELL_BANG) {
+            self.history_at = None;
+            self.history_draft = None;
+            let command = text.strip_prefix('!').unwrap_or(&text).trim().to_owned();
+            self.submitted = Some(Draft { input: line, cursor, chips: std::mem::take(&mut self.chips) });
+            self.undo.clear();
+            return Action::Shell(command);
+        }
         if self.command_mode {
             self.end_command_mode();
             // `/` then `/provider` is still `provider`.
@@ -1677,6 +1733,40 @@ impl State {
                 Action::Submit(text)
             },
         }
+    }
+
+    /// Why Enter may not run this `!` line (rule 24): nothing after the typed `!`, a line break or a chip in it, or a
+    /// first `!` that was not typed. `None` for any other line, a command line included.
+    fn shell_refusal(&self) -> Option<&'static str> {
+        if self.command_mode {
+            return None;
+        }
+        if self.input.starts_with('!') {
+            return Some(SHELL_NOT_TYPED);
+        }
+        let rest = self.input.strip_prefix(SHELL_BANG)?;
+        if rest.chars().any(|c| chip_index(c).is_some()) {
+            Some(SHELL_CHIP)
+        } else if rest.contains('\n') {
+            Some(SHELL_LINES)
+        } else if rest.trim().is_empty() {
+            Some(SHELL_EMPTY)
+        } else {
+            None
+        }
+    }
+
+    /// The panel runs the `!` line just sent (rule 24): it goes into the history like any line, raw, so Up and Ctrl+R
+    /// bring back its typed `!`.
+    pub(crate) fn accepted_shell(&mut self) {
+        const HISTORY_LIMIT: usize = 100;
+        if let Some(draft) = self.submitted.take() {
+            self.history.push_back(draft.input);
+            if self.history.len() > HISTORY_LIMIT {
+                self.history.pop_front();
+            }
+        }
+        self.chips.clear();
     }
 
     /// A command line. `key` (T10b) never becomes an `Action::Command`: `key deepseek` starts the secret entry and any

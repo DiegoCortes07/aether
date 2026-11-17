@@ -2853,6 +2853,8 @@ compiled on the Windows development machine; its byte sequence and bound are uni
 Ctrl+C no longer quits on the first press (it replaces «Ctrl+C is `Quit` everywhere», keys rule 2):
 
 - In the input with text, it clears the input; Ctrl+Z brings the text back, chips included.
+- With an empty input (or in navigation focus) while a `!` line runs (terminal-manager S14), it stops that line and
+  its whole process tree first; a second press then goes on with the rules below.
 - With an empty input (or in navigation focus) while AETHER runs a turn, it cancels the turn exactly as Ctrl+X does.
   Once a key has cancelled the turn, the next Ctrl+C arms the quit even if the turn has not ended yet, so a turn that
   ignores the stop never traps the user.
@@ -3205,3 +3207,50 @@ The files, the names, `/prompt`, `/prompt <nombre>`, `/prompt guardar <nombre>` 
   history (`keys::State::last_sent`), since only the key machine keeps it.
 - **`/help`** ends with three lines for what is typed that is no command of the table: own commands, `@` mentions and
   Ctrl+F.
+
+## The `!` prefix (terminal-manager T5b; S14 «Prefijo `!comando`: ejecutar un comando de shell directo»)
+
+S14's assumption, as built: `!` runs only the user's own typed line, in the selected project's folder (or Aether's), with
+a time limit and a bounded output shown in the chat; its output is not sent to the model.
+
+**What counts as a `!` line (`keys.rs` rule 24).** Only a `!` the user TYPES with a key as the first character of a
+message line (not in command mode). The key machine keeps it as a private sentinel (`keys::SHELL_BANG`, drawn as `!`;
+the badge reads ` SHELL `), which no key types and every paste drops, so nothing else can make one: not a paste
+(bracketed, the clipboard, or the keystrokes of a paste the loop reads as one), not `/prompt`'s text, not a queued
+message taken back, not the history of a message whose chip began with `!`. Enter on a line whose first character is a
+`!` that was not typed runs nothing and says so («Ese «!» no lo escribiste tú … empieza la línea con un espacio para
+enviarla a AETHER»); the line stays in the input. Enter on a typed `!` line with nothing after it, with a line break or
+with a chip is refused the same way, with its own note. On a `!` line, Enter right after a `\` sends (a path may end in
+one) instead of breaking the line. A `!` anywhere else is text, and in the radar `!` is still the next alert.
+
+**How it runs (`tui/shell.rs`, `chat/panel/bang.rs`).** Enter is `Action::Shell(<line>)`; the loop hands it to
+`Panel::run_shell` with the radar-selected session's project folder, else the selected hosted terminal's folder (the
+folders `n` starts with, `Board::selected_folder`), else Aether's working folder; a folder that does not exist runs
+nothing. On Windows: the system's own `powershell.exe` (by its absolute path, never one in the folder) with
+`-NoProfile -NonInteractive -Command`, the line after a prefix that makes PowerShell print UTF-8
+(`shell::UTF8_PREFIX`); elsewhere `sh -c <line>` in a process group of its own (not exercised by the tests). stdin is
+null and stdout and stderr share one pipe, so their lines keep their order. The shell starts suspended inside a job
+object (`verify::exec::job_containment`, the container the project checks use) with a hidden console of its own, and only
+then runs: everything it starts is in the job, and a timeout (30 s, `shell::TIMEOUT`), Ctrl+C or the quit kill the whole
+tree; whatever it leaves running when it exits is killed too. The run is on a thread of its own, never the turn thread:
+it starts at once, even while AETHER runs a turn, is never queued, and the line runs once.
+
+**In the chat.** While it runs, a live row above AETHER's own reads «◐ ejecutando !<línea>  3 s  ·  Ctrl+C lo detiene».
+Then an output block: its title is `!<línea> · terminó con código N · en <carpeta>` (or «tiempo agotado a los 30 s: lo
+detuve con todo lo que había iniciado», «detenido con Ctrl+C», «no se ejecutó: …»), its body the last 200 lines and at
+most 16 KB of the output with escape sequences and control characters removed (a progress bar's carriage returns become
+lines), headed by «[… salida anterior omitida …]» when something was left out, or «(sin salida)». One line runs at a
+time: a second `!` while one runs is refused («Ya hay un comando «!» en curso …»). Ctrl+C with an empty input stops it
+(«deteniendo el comando «!»…»), before it would cancel AETHER's turn or arm the quit; with text, Ctrl+C clears the input
+first, as before.
+
+**Never AETHER's.** The line and its output never reach the model: no `say`, no turn, no stored turn (neither
+`aether_turns` nor the TUI's conversation; a test counts both on a real database), no prompt, and `/retry` resends the
+last message, never the line. The output block is shown only, like a command's. The line stays in the input's history,
+raw, so Up and Ctrl+R bring it back with its typed `!`. Nothing the model says (its answer, a draft, a card), no queued
+message, no own command (its text is a message), no `/prompt`, no radar key and no paste can start one: the loop's
+`Action::Shell` is the only way in.
+
+Manual checks owed in a real Windows Terminal: a `!` typed quickly enough that the terminal delivers it together with
+the next keys is read as a paste and refused (retype it); PowerShell's startup time on the machine; a command that waits
+for input (stdin is null, so it gets end of input) and one that opens a window.

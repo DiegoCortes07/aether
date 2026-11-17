@@ -121,6 +121,8 @@ pub(crate) const SHORTCUTS: &[Shortcut] = &[
     row("Enter", COMANDO, "completar una palabra a medias; con el comando completo, ejecutarlo"),
     row("Esc", COMANDO, "ocultar las sugerencias (otra vez, volver al radar)"),
     row("@", ENTRADA, "al empezar una palabra: mencionar una terminal (@t-…), una misión o un archivo del proyecto"),
+    row("!", ENTRADA, "escrito al empezar la línea: Enter la ejecuta como comando de shell en la carpeta de la sesión seleccionada (o la de Aether), 30 s como mucho; su salida no va a AETHER"),
+    row("Ctrl+C", ENTRADA, "con un comando «!» en curso y la entrada vacía (o desde el radar): detenerlo, antes que el turno de AETHER"),
     row("↑ / ↓", MENCION, "elegir la sugerencia"),
     row("Tab / Enter", MENCION, "completar la mención elegida (va como texto en tu mensaje; otro Enter lo envía)"),
     row("Esc", MENCION, "ocultar las sugerencias de esta palabra"),

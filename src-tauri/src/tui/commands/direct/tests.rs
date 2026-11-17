@@ -369,3 +369,11 @@ fn help_also_says_how_to_use_own_commands_mentions_and_the_chat_search() {
     }
     assert!(body.lines().any(|l| l.starts_with("/prompt [nombre | guardar <nombre>]")), "{body}");
 }
+
+#[test]
+fn help_says_how_the_bang_prefix_runs_a_line() {
+    // terminal-manager S14: «Prefijo `!comando`».
+    let (_, body) = help_text();
+    assert!(body.lines().any(|l| l == HELP_SHELL), "{body}");
+    assert!(body.ends_with("Atajos de teclado: pulsa ? en el radar."));
+}

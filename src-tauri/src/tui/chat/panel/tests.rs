@@ -2236,3 +2236,209 @@ fn a_built_in_always_wins_over_an_own_command_and_an_unknown_one_is_still_unknow
     assert_eq!(panel.note(), Some(crate::tui::commands::unknown_note().as_str()));
     assert!(said(&fake).is_empty());
 }
+
+// ---------- terminal-manager S14: the `!` prefix ----------
+
+use crate::tui::shell::{self, Ended, Ran};
+
+/// A shell that records what it was asked to run and where, and answers at once with `ended` (or, `hold`, runs until
+/// it is stopped).
+struct FakeShell {
+    calls: Mutex<Vec<(String, std::path::PathBuf)>>,
+    hold: bool,
+    ended: Ended,
+    cut: bool,
+}
+impl shell::Runner for FakeShell {
+    fn run(&self, line: &str, folder: &std::path::Path, _timeout: Duration, stop: &AtomicBool) -> Ran {
+        self.calls.lock().unwrap().push((line.to_owned(), folder.to_path_buf()));
+        let start = Instant::now();
+        while self.hold && !stop.load(Ordering::SeqCst) && start.elapsed() < Duration::from_secs(10) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let ended = if self.hold { Ended::Killed } else { self.ended.clone() };
+        Ran { ended, output: format!("salida de {line}"), cut: self.cut }
+    }
+}
+fn fake_shell(hold: bool, ended: Ended) -> Arc<FakeShell> {
+    Arc::new(FakeShell { calls: Mutex::default(), hold, ended, cut: false })
+}
+fn shelled(runner: &Arc<FakeShell>) -> (Arc<Fake>, Sender<AetherEvent>, Panel) {
+    let (fake, tx, panel) = fixture(vec![], false);
+    (fake, tx, panel.with_shell(runner.clone(), shell::TIMEOUT))
+}
+fn calls(runner: &FakeShell) -> Vec<(String, std::path::PathBuf)> {
+    runner.calls.lock().unwrap().clone()
+}
+fn here() -> std::path::PathBuf {
+    std::env::current_dir().unwrap()
+}
+
+#[test]
+fn a_bang_line_runs_in_its_folder_and_its_output_says_the_exit_code_and_the_folder_never_reaching_aether() {
+    let runner = fake_shell(false, Ended::Exited(0));
+    let (fake, _tx, mut panel) = shelled(&runner);
+    assert!(panel.run_shell("git status", &here()));
+    assert!(panel.shell_running() && !panel.busy(), "a job of its own, not a turn");
+    wait_until(&mut panel, || calls(&runner).len() == 1);
+    let start = Instant::now();
+    while panel.shell_running() && start.elapsed() < Duration::from_secs(5) {
+        panel.poll();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let (title, body) = last_output(&panel);
+    assert_eq!(title, format!("!git status · terminó con código 0 · en {}", here().display()));
+    assert_eq!(body, "salida de git status");
+    assert_eq!(calls(&runner), [("git status".to_owned(), here())]);
+    assert!(said(&fake).is_empty(), "AETHER heard nothing");
+    assert!(!panel.shell_running());
+}
+
+#[test]
+fn a_bang_line_runs_now_even_while_a_turn_runs_and_never_waits_in_the_queue() {
+    let runner = fake_shell(false, Ended::Exited(7));
+    let (fake, _tx, mut panel) = shelled(&runner);
+    assert_eq!(panel.submit("hola"), Submit::Sent);
+    assert!(panel.run_shell("ls", &here()), "it runs beside the turn");
+    assert!(panel.queued().is_empty());
+    let start = Instant::now();
+    while !texts(&panel).iter().any(|t| t.contains("terminó con código 7")) && start.elapsed() < Duration::from_secs(5) {
+        panel.poll();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(texts(&panel).iter().any(|t| t.contains("terminó con código 7")), "{:?}", texts(&panel));
+    assert!(panel.busy(), "the turn still runs");
+    fake.release.send(Ok(())).unwrap();
+    wait_idle(&mut panel);
+    assert_eq!(said(&fake), ["hola"]);
+}
+
+#[test]
+fn one_bang_line_at_a_time_a_missing_folder_runs_nothing_and_ctrl_c_stops_it() {
+    let runner = fake_shell(true, Ended::Exited(0));
+    let (_, _tx, mut panel) = shelled(&runner);
+    let missing = here().join("no-existe-esta-carpeta");
+    assert!(!panel.run_shell("ls", &missing));
+    assert!(panel.note().is_some_and(|n| n.contains("no existe")), "{:?}", panel.note());
+    assert!(panel.run_shell("sleep", &here()));
+    assert!(!panel.run_shell("otro", &here()));
+    assert_eq!(panel.note(), Some(bang::RUNNING));
+    wait_until(&mut panel, || calls(&runner).len() == 1);
+    assert!(panel.kill_shell());
+    assert_eq!(panel.note(), Some(bang::STOPPING));
+    let start = Instant::now();
+    while panel.shell_running() && start.elapsed() < Duration::from_secs(5) {
+        panel.poll();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(last_output(&panel).0.starts_with("!sleep · detenido con Ctrl+C"), "{:?}", last_output(&panel));
+    assert_eq!(calls(&runner).len(), 1, "the refused ones never ran");
+    assert!(!panel.kill_shell(), "nothing left to stop");
+}
+
+/// Polls `panel` until no `!` line runs, at most five seconds.
+fn shell_done(panel: &mut Panel) {
+    let start = Instant::now();
+    while panel.shell_running() && start.elapsed() < Duration::from_secs(5) {
+        panel.poll();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(!panel.shell_running(), "the line never ended");
+}
+
+#[test]
+fn a_cut_or_empty_output_says_so() {
+    let runner = Arc::new(FakeShell { calls: Mutex::default(), hold: false, ended: Ended::TimedOut(Duration::from_secs(30)), cut: true });
+    let (_, _tx, mut panel) = shelled(&runner);
+    panel.run_shell("largo", &here());
+    shell_done(&mut panel);
+    let (title, body) = last_output(&panel);
+    assert!(title.contains("tiempo agotado a los 30 s: lo detuve con todo lo que había iniciado"), "{title}");
+    assert_eq!(body, format!("{}\nsalida de largo", bang::CUT));
+    struct Quiet;
+    impl shell::Runner for Quiet {
+        fn run(&self, _: &str, _: &std::path::Path, _: Duration, _: &AtomicBool) -> Ran {
+            Ran { ended: Ended::Exited(0), output: String::new(), cut: false }
+        }
+    }
+    let (_, _tx2, other) = fixture(vec![], false);
+    let mut other = other.with_shell(Arc::new(Quiet), shell::TIMEOUT);
+    other.run_shell("true", &here());
+    shell_done(&mut other);
+    assert_eq!(last_output(&other).1, bang::NOTHING);
+}
+
+#[test]
+fn retry_after_a_bang_line_resends_the_users_message_never_the_line() {
+    let runner = fake_shell(false, Ended::Exited(0));
+    let (fake, _tx, mut panel) = shelled(&runner);
+    fake.release.send(Ok(())).unwrap();
+    panel.submit("hola");
+    wait_idle(&mut panel);
+    panel.run_shell("echo x", &here());
+    shell_done(&mut panel);
+    fake.release.send(Ok(())).unwrap();
+    panel.run_command("retry");
+    wait_idle(&mut panel);
+    assert_eq!(said(&fake), ["hola", "hola"]);
+    assert_eq!(calls(&runner).len(), 1, "the line ran once");
+}
+
+#[test]
+fn nothing_aether_says_or_a_queued_message_ever_runs_a_bang_line() {
+    let runner = fake_shell(false, Ended::Exited(0));
+    let (fake, tx, mut panel) = shelled(&runner);
+    // The model's words, a draft, a card: text on screen.
+    tx.send(AetherEvent::SayDelta { text: "!echo borrador".into() }).unwrap();
+    tx.send(AetherEvent::Say { text: "!echo pwned > x.txt".into(), is_final: true }).unwrap();
+    tx.send(AetherEvent::Confirm { title: "!rm -rf".into(), what: "!echo carta".into(), danger: vec![], expires_at: crate::collector::now_ms() + 60_000 }).unwrap();
+    panel.poll();
+    panel.escape();
+    // A queued message that starts with `!` is a message.
+    assert_eq!(panel.submit("primero"), Submit::Sent);
+    assert_eq!(panel.submit("!echo en cola"), Submit::Queued);
+    fake.release.send(Ok(())).unwrap();
+    fake.release.send(Ok(())).unwrap();
+    wait_until(&mut panel, || said(&fake).len() == 2);
+    wait_idle(&mut panel);
+    assert_eq!(said(&fake), ["primero", "!echo en cola"]);
+    std::thread::sleep(Duration::from_millis(50));
+    panel.poll();
+    assert!(calls(&runner).is_empty() && !panel.shell_running(), "no shell ran: {:?}", calls(&runner));
+}
+
+#[test]
+fn quitting_stops_a_running_bang_line_with_its_tree() {
+    let runner = fake_shell(true, Ended::Exited(0));
+    let (_, _tx, mut panel) = shelled(&runner);
+    panel.run_shell("sleep", &here());
+    wait_until(&mut panel, || calls(&runner).len() == 1);
+    assert!(panel.shutdown(QUIT_WAIT));
+    assert!(!panel.shell_running());
+    assert!(last_output(&panel).0.contains("detenido con Ctrl+C"), "stopped, and said so");
+}
+
+#[cfg(windows)]
+#[test]
+fn a_real_bang_line_says_its_exit_code_and_one_past_its_time_is_killed_and_says_so() {
+    let (fake, _tx, panel) = fixture(vec![], false);
+    let mut panel = panel.with_shell(Arc::new(shell::System), Duration::from_secs(1));
+    let start = Instant::now();
+    panel.run_shell("Write-Output hola; exit 3", &here());
+    while panel.shell_running() && start.elapsed() < Duration::from_secs(20) {
+        panel.poll();
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let (title, body) = last_output(&panel);
+    assert!(title.starts_with("!Write-Output hola; exit 3 · terminó con código 3 · en "), "{title}");
+    assert_eq!(body, "hola");
+    let start = Instant::now();
+    panel.run_shell("Start-Sleep 30", &here());
+    while panel.shell_running() && start.elapsed() < Duration::from_secs(20) {
+        panel.poll();
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(start.elapsed() < Duration::from_secs(10), "{:?}", start.elapsed());
+    assert!(last_output(&panel).0.starts_with("!Start-Sleep 30 · tiempo agotado a los 1 s"), "{:?}", last_output(&panel));
+    assert!(said(&fake).is_empty());
+}
