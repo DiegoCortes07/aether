@@ -78,16 +78,16 @@ impl Aether {
                 .find(|s| s.linked_session_id.as_deref() == Some(session) || s.agents.iter().any(|a| a.session_id.as_deref() == Some(session)))
                 .map(|s| format!("t-{}", s.id))
         };
-        let rows: Vec<Value> = crate::assistant::session_rows(&self.assistant.events())
+        let found: Vec<_> = crate::assistant::session_rows(&self.assistant.events())
             .into_iter()
             .filter(|r| !r.ended && matches!(r.state, "waiting-permission" | "error") && now.saturating_sub(r.last_ts) <= crate::assistant::LIVE_WINDOW_MS)
-            .take(ALERT_ROWS)
-            .map(|r| json!({
-                "session": clean(&r.id, FIELD), "agent": clean(&r.agent, 40), "project": r.project.as_deref().map(|p| clean(p, FIELD)),
-                "state": r.state, "target": hosted(&r.id), "agoSecs": now.saturating_sub(r.last_ts) / 1000,
-            }))
             .collect();
-        let answer = fit(json!({ "state": "alerts", "rows": rows, "truncated": false }), "rows", budget);
+        let cut = found.len() > ALERT_ROWS;
+        let rows: Vec<Value> = found.into_iter().take(ALERT_ROWS).map(|r| json!({
+            "session": clean(&r.id, FIELD), "agent": clean(&r.agent, 40), "project": r.project.as_deref().map(|p| clean(p, FIELD)),
+            "state": r.state, "target": hosted(&r.id), "agoSecs": now.saturating_sub(r.last_ts) / 1000,
+        })).collect();
+        let answer = fit(json!({ "state": "alerts", "rows": rows, "truncated": cut }), "rows", budget);
         self.emit(AetherEvent::Tool { tool: ALERTS.into(), ok: true, summary: "alertas consultadas".into() });
         ToolOutcome::Result(answer)
     }
@@ -109,8 +109,10 @@ impl Aether {
             match guarded(&repo, &Access { roots: self.roots(), seen: self.known_projects() }, false) {
                 Ok(path) => match self.runner.run("git", &["worktree".into(), "list".into(), "--porcelain".into()], &path) {
                     Ok((0, out)) => {
+                        let (trees, cut) = porcelain(&out);
                         answer["repo"] = json!(display_path(&path));
-                        answer["worktrees"] = Value::Array(porcelain(&out));
+                        answer["worktrees"] = Value::Array(trees);
+                        answer["truncated"] = json!(cut);
                     }
                     _ => answer["repoNote"] = json!(NOT_A_REPO),
                 },
@@ -187,12 +189,13 @@ fn fit_value(mut value: Value, key: &str, budget: usize) -> Value {
     value
 }
 
-/// The entries of `git worktree list --porcelain`: path, branch (or detached), head and the locked/prunable/bare marks.
-fn porcelain(out: &str) -> Vec<Value> {
+/// The entries of `git worktree list --porcelain`: path, branch (or detached), head and the locked/prunable/bare marks;
+/// at most `WORKTREE_ROWS`, and whether more were listed.
+fn porcelain(out: &str) -> (Vec<Value>, bool) {
     let mut rows: Vec<Value> = Vec::new();
     for line in out.lines() {
         if let Some(path) = line.strip_prefix("worktree ") {
-            if rows.len() == WORKTREE_ROWS { break; }
+            if rows.len() == WORKTREE_ROWS { return (rows, true); }
             rows.push(json!({ "path": clean(path, 300), "branch": null, "head": null, "detached": false, "locked": false, "prunable": false, "bare": false }));
             continue;
         }
@@ -209,5 +212,5 @@ fn porcelain(out: &str) -> Vec<Value> {
             }
         }
     }
-    rows
+    (rows, false)
 }

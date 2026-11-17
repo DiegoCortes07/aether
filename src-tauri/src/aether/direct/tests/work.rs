@@ -168,6 +168,19 @@ fn alerts_list_the_sessions_waiting_or_in_error_newest_first_with_their_terminal
 }
 
 #[test]
+fn a_cut_list_of_alerts_says_it_was_cut() {
+    let r = rig();
+    let now = crate::collector::now_ms();
+    for i in 0..21 {
+        r.store.push(AgentEvent::new(Agent::Claude, format!("s-{i:02}"), now - 1_000 + i, Kind::Error));
+    }
+    let value = answer(r.direct("work_alerts", serde_json::json!({})));
+    assert_eq!(value["rows"].as_array().map(Vec::len), Some(20));
+    assert_eq!(value["truncated"], true, "a cut list never reads as complete");
+    assert_eq!(value["rows"][0]["session"], "s-20", "newest first");
+}
+
+#[test]
 fn worktrees_list_the_missions_and_the_repositorys_own_worktrees_through_the_guards() {
     let r = rig();
     let value = answer(r.direct("work_worktrees", serde_json::json!({ "repo": r.repo() })));
