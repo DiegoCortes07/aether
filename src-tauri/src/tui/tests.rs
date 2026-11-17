@@ -4233,20 +4233,161 @@ fn ctrl_b_y_in_the_history_copies_the_rows_in_view_not_the_live_screen() {
 
 // ---------- terminal-manager S5: y and Y copy AETHER's last reply or its last code block ----------
 
+/// A chat whose engine answers nothing, with `reply` already sent as AETHER's last answer (the loop's first poll
+/// draws it). The sender is returned so the chat's channel stays open.
+fn chat_with_reply(reply: Option<&str>) -> (std::sync::mpsc::Sender<crate::aether::AetherEvent>, Panel) {
+    let (events, rx) = std::sync::mpsc::channel();
+    if let Some(reply) = reply {
+        events.send(crate::aether::AetherEvent::Say { text: reply.into(), is_final: true }).unwrap();
+    }
+    (events, Panel::new(std::sync::Arc::new(Quiet), rx))
+}
+
+/// The loop over `script` (`scripted`: a quiet moment first, so the chat takes what it was sent, and a quiet moment and
+/// the quit last) with `panel` over `board`, at 120×30; the last frame.
+fn panel_run(panel: Panel, board: Board, script: Vec<Option<Event>>) -> String {
+    let script = [vec![None], script, vec![None, Some(scripted_quit())]].concat();
+    let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
+    run_loop_hosted(&mut terminal, scripted(script), || None, |_| None, Some(panel), || {}, || {}, board, crate::terminal::client::ClientConfig::for_app()).unwrap();
+    screen(&terminal)
+}
+
+/// terminal-manager S5 at the merge: `y` and `Y` are the chat's own `/copy` and `/copy código` (one extraction of the
+/// reply and its code block), and the clipboard and the note are the loop's, as for a drag.
 #[test]
-fn copying_a_reply_puts_its_text_or_its_last_code_block_on_the_clipboard() {
+fn y_and_shift_y_copy_the_last_reply_or_its_last_code_block_through_the_chats_copy() {
     let reply = "Prueba esto:\n```sh\ncargo test --lib\n```\ny esto:\n```rust\nfn main() {}\n```";
     clipboard::set("antes").unwrap();
-    assert_eq!(copy_reply(Some(reply), false), format!("Copiado al portapapeles: {} caracteres.", reply.chars().count()));
+    let (_events, panel) = chat_with_reply(Some(reply));
+    let frame = panel_run(panel, Board::default(), vec![Some(press(KeyCode::Char('y')))]);
     assert_eq!(clipboard::get().unwrap().as_deref(), Some(reply), "y: the whole reply, fences included");
-    assert_eq!(copy_reply(Some(reply), true), "Copiado al portapapeles: 12 caracteres.");
+    assert!(aether_note(&frame).contains(&format!("Copiado al portapapeles: {} caracteres.", reply.chars().count())), "{frame}");
+    let (_events, panel) = chat_with_reply(Some(reply));
+    let frame = panel_run(panel, Board::default(), vec![Some(press(KeyCode::Char('Y')))]);
     assert_eq!(clipboard::get().unwrap().as_deref(), Some("fn main() {}"), "Y: the last block's content only");
-    // Nothing to copy: the clipboard keeps what it had.
+    assert!(aether_note(&frame).contains("Copiado al portapapeles: 12 caracteres."), "{frame}");
+    // A reply without a code block: `Y` copies nothing and the chat says why.
     clipboard::set("antes").unwrap();
-    assert_eq!(copy_reply(Some("sin bloques de código"), true), NO_CODE);
-    assert_eq!(copy_reply(None, false), NO_REPLY);
-    assert_eq!(copy_reply(Some("  \n "), true), NO_REPLY);
+    let (_events, panel) = chat_with_reply(Some("sin bloques de código"));
+    let frame = panel_run(panel, Board::default(), vec![Some(press(KeyCode::Char('Y')))]);
+    assert!(aether_note(&frame).contains("no tiene ningún bloque de código"), "{frame}");
     assert_eq!(clipboard::get().unwrap().as_deref(), Some("antes"));
+}
+
+/// The panel's `Request::Copy` that the clipboard refuses: the note says why, as a drag's copy does (`copy_failed`), and
+/// the clipboard keeps what it had.
+#[test]
+fn a_copy_request_the_clipboard_refuses_says_why_in_the_note() {
+    clipboard::set("antes").unwrap();
+    for (kind, reason, note) in [(io::ErrorKind::InvalidInput, clipboard::OSC52_TOO_LONG, clipboard::OSC52_TOO_LONG), (io::ErrorKind::Other, "acceso denegado", COPY_FAILED)] {
+        let (_events, mut panel) = chat_with_reply(None);
+        panel.push_request(chat::Request::Copy("texto".into()));
+        clipboard::refuse_next_set(kind, reason);
+        let frame = panel_run(panel, Board::default(), vec![]);
+        assert!(aether_note(&frame).contains(note), "{reason}: {frame}");
+        assert_eq!(clipboard::get().unwrap().as_deref(), Some("antes"));
+    }
+}
+
+/// S13 `/watch` at the merge: each `Request::Bell` rings the terminal's bell once, through the backend, between frames.
+#[test]
+fn a_bell_request_rings_the_terminal_once_per_request() {
+    let before = rings();
+    let (_events, mut panel) = chat_with_reply(None);
+    panel.push_request(chat::Request::Bell);
+    panel.push_request(chat::Request::Bell);
+    let frame = panel_run(panel, Board::default(), vec![]);
+    assert_eq!(rings() - before, 2, "{frame}");
+    assert!(frame.contains("✦ AETHER"), "the frame is drawn as ever:\n{frame}");
+}
+
+/// The bell of the real backend: one BEL byte through its own writer, flushed.
+#[test]
+fn the_crossterm_backend_rings_with_one_bel_byte_through_its_writer() {
+    #[derive(Clone, Default)]
+    struct Shared(std::rc::Rc<std::cell::RefCell<(Vec<u8>, usize)>>);
+    impl io::Write for Shared {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.0.borrow_mut().0.extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            self.0.borrow_mut().1 += 1;
+            Ok(())
+        }
+    }
+    let out = Shared::default();
+    let mut backend = CrosstermBackend::new(out.clone());
+    backend.ring().unwrap();
+    assert_eq!(*out.0.borrow(), (b"\x07".to_vec(), 1));
+}
+
+/// S11 `/open` at the merge: the panel's `Request::OpenTerminal` attaches that exact host terminal in a pane, the way
+/// `o` does, whatever the radar has selected, and gives it the keys even when the command was typed in the input.
+#[test]
+fn an_open_request_attaches_that_exact_terminal_and_gives_it_the_keys() {
+    let host = terminal_view::FakeHost::start(vec![hosted("first-id"), hosted("second-id")], &[("first-id", b"primera-pantalla\r\n"), ("second-id", b"segunda-pantalla\r\n")]);
+    let mut board = Board::default();
+    board.sync_hosted(vec![hosted("first-id"), hosted("second-id")], crate::collector::now_ms());
+    assert_eq!(board.selected_terminal().map(|s| s.id.as_str()), Some("first-id"));
+    let (_events, mut panel) = chat_with_reply(None);
+    panel.push_request(chat::Request::OpenTerminal("second-id".into()));
+    let mut terminal = Terminal::new(TestBackend::new(140, 30)).unwrap();
+    let started = std::time::Instant::now();
+    let (mut step, mut quiet) = (0, 0);
+    let source = |wait: Duration| -> io::Result<Option<Event>> {
+        assert!(started.elapsed() < Duration::from_secs(10), "stuck at step {step}: {:?}", host.ops());
+        if wait.is_zero() {
+            return Ok(None);
+        }
+        std::thread::sleep(wait.min(Duration::from_millis(5)));
+        quiet += 1;
+        let ready = quiet > 6;
+        let event = match step {
+            // AETHER's input has the keys, as a typed `/open` leaves it; the request is answered on the next poll.
+            0 => Some(press(KeyCode::Char('i'))),
+            1 if ready && host.count("attach") == 1 && host.count("list") >= 2 => Some(press(KeyCode::Char('x'))),
+            2 if ready => Some(press(KeyCode::Char('z'))),
+            3 if ready && host.writes().len() == 2 => Some(scripted_quit()),
+            _ => return Ok(None),
+        };
+        step += 1;
+        quiet = 0;
+        Ok(event)
+    };
+    run_loop_hosted(&mut terminal, source, || None, |_| None, Some(panel), || {}, || {}, board, host.config()).unwrap();
+    let frame = screen(&terminal);
+    assert!(frame.contains("segunda-pantalla") && !frame.contains("primera-pantalla"), "the requested terminal, not the selected one\n{frame}");
+    assert!(frame.contains("foco: terminal"), "{frame}");
+    assert_eq!(host.writes(), vec![b"x".to_vec(), b"z".to_vec()], "every key after it went to the child");
+    assert_eq!(host.count("attach"), 1, "{:?}", host.ops());
+    assert!(host.only_views(), "the view never kills, forgets or spawns: {:?}", host.ops());
+}
+
+/// A `Request::OpenTerminal` for a terminal the radar does not host (it ended and was forgotten since): the note says so
+/// and nothing is attached.
+#[test]
+fn an_open_request_for_a_terminal_the_radar_does_not_host_says_so_and_attaches_nothing() {
+    let (_events, mut panel) = chat_with_reply(None);
+    panel.push_request(chat::Request::OpenTerminal("gone-id".into()));
+    let frame = panel_run(panel, Board::default(), vec![]);
+    assert!(aether_note(&frame).contains("t-gone-id"), "{frame}");
+    assert!(!frame.contains("foco: terminal"), "{frame}");
+}
+
+/// S11–S13 at the merge: a typed command sees the session selected in the radar (`/context` names it), the same row
+/// `/new` without a folder, `/project`, `/worktrees` and `/memory` start from.
+#[test]
+fn a_typed_command_sees_the_session_selected_in_the_radar() {
+    let mut board = Board::default();
+    board.sync_hosted(vec![hosted("ctx-host-id")], crate::collector::now_ms());
+    let typed = |line: &str| command(line).into_iter().map(Some).collect::<Vec<_>>();
+    let (_events, panel) = chat_with_reply(None);
+    let frame = panel_run(panel, board, typed("context"));
+    assert!(frame.contains("Sesión seleccionada en el radar: t-ctx-host-id"), "{frame}");
+    let (_events, panel) = chat_with_reply(None);
+    let frame = panel_run(panel, Board::default(), typed("context"));
+    assert!(frame.contains("Sesión seleccionada en el radar: ninguna"), "{frame}");
 }
 
 #[test]
@@ -4259,10 +4400,11 @@ fn a_copy_the_clipboard_refuses_says_why_and_a_system_failure_stays_generic() {
 
 #[test]
 fn y_in_navigation_says_in_the_note_what_it_copied_and_types_in_the_input() {
-    // A chat with nothing said yet: `y` copies nothing and says so; in the input it is a letter.
+    // A chat with nothing said yet: `y` copies nothing and says so (the chat's own `/copy` refusal); in the input it is
+    // a letter.
     clipboard::set("antes").unwrap();
     let frame = screen(&clip_run(vec![Some(press(KeyCode::Char('y')))]));
-    assert!(aether_note(&frame).contains("AETHER todavía no ha respondido"), "{frame}");
+    assert!(aether_note(&frame).contains("No hay ninguna respuesta de AETHER en pantalla que copiar"), "{frame}");
     let frame = screen(&clip_run(vec![Some(press(KeyCode::Char('i'))), None, Some(press(KeyCode::Char('y')))]));
     assert!(frame.lines().last().unwrap().contains("❯ y"), "{frame}");
     assert_eq!(clipboard::get().unwrap().as_deref(), Some("antes"));

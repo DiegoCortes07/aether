@@ -83,8 +83,9 @@
 //!    (`takes_image`).
 //!
 //! 15. Copy without the mouse (terminal-manager S5), in navigation focus: `y` is `CopyReply` (AETHER's last reply) and
-//!    `Y` is `CopyCode` (the last fenced code block of that reply, without its fences). The loop copies and says what in
-//!    the chat's note. In the input both are text (rule 5); Ctrl+Shift+C stays Windows Terminal's own copy.
+//!    `Y` is `CopyCode` (the last fenced code block of that reply, without its fences). The loop runs the chat's own
+//!    `/copy` and `/copy código` for them, copies what it hands back and says what in the chat's note. In the input both
+//!    are text (rule 5); Ctrl+Shift+C stays Windows Terminal's own copy.
 //!
 //! 16. Radar filter (terminal-manager S8), in navigation focus with no detail window on screen: `f` opens the filter
 //!    (`State::filter_view`), keeping the query a kept filter had. While it is typed every character (AltGr included) and

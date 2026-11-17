@@ -2825,14 +2825,14 @@ takes one: as the path of a PNG file that the agent reading the message opens.
 
 ## Copy without the mouse, and beyond Windows (terminal-manager T4; S4, S5)
 
-**Keys (S5).** In navigation focus `y` copies AETHER's last reply and `Y` (Shift+y) the content of the last fenced code
-block of that reply: the lines between a ```` ``` ```` fence (with or without a language) and the next line of backticks
-alone, without either fence, each losing the indent its opening fence had; a fence left open runs to the end
-(`clipboard::last_code_block`). The chat's note says `Copiado al portapapeles: N caracteres.`, as for a drag, or
-«AETHER todavía no ha respondido nada que copiar.» / «La última respuesta de AETHER no tiene ningún bloque de código.»,
+**Keys (S5).** In navigation focus `y` runs the chat's own `/copy` (AETHER's last answer on screen) and `Y` (Shift+y)
+its `/copy código` (the content of the last fenced code block of that answer, without its fences; a fence left open runs
+to the end, a blank block is passed over), so the answer and its block are taken in one place
+(`docs/aether-tui-commands.md`). The chat hands the text to the loop as a `Request::Copy`, which the loop puts on the
+clipboard after its next poll: the chat's note then says `Copiado al portapapeles: N caracteres.`, as for a drag, or why
+the clipboard refused it. With nothing to copy the note is the chat's refusal («No hay ninguna respuesta de AETHER en
+pantalla que copiar. Uso: /copy [n|código]», «La última respuesta de AETHER no tiene ningún bloque de código. Uso: …»)
 and the clipboard keeps what it had. In the input both letters are text. Ctrl+Shift+C stays Windows Terminal's own copy.
-The reply comes from the chat's log, whose entries the chat module does not expose yet outside itself: until the merge
-wires `last_reply` (`tui.rs`) to that accessor, `y`/`Y` find no reply.
 
 **Ctrl+B y** in an attached terminal copies the text the focused pane shows: its live screen, or, after the wheel or in
 the history mode (`Ctrl+B [`), the rows of its history in view, exactly as the last frame drew them. Each row's blank end

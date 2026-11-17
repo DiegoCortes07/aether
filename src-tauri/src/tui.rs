@@ -83,10 +83,8 @@ const COPY_FAILED: &str = "No se pudo copiar al portapapeles.";
 const PASTE_FAILED: &str = clipboard::READ_FAILED;
 /// Alt+V on a clipboard with neither an image nor text (terminal-manager S3).
 const NOTHING_TO_PASTE: &str = "El portapapeles no tiene ninguna imagen ni texto que pegar.";
-/// `y` or `Y` before AETHER said anything (terminal-manager S5).
-const NO_REPLY: &str = "AETHER todavía no ha respondido nada que copiar.";
-/// `Y` on a reply without a fenced code block.
-const NO_CODE: &str = "La última respuesta de AETHER no tiene ningún bloque de código.";
+/// A `/copy` (or `y`, `Y`) of a text with nothing but blanks.
+const COPY_EMPTY: &str = "No hay texto que copiar; no se copió nada.";
 /// `Ctrl+B y` on a pane that shows no text.
 const PANE_EMPTY: &str = "La terminal no muestra texto; no se copió nada.";
 const RESTORE_FAILED: &str = "aether-tui could not restore the terminal";
@@ -1008,7 +1006,7 @@ fn run_loop<B>(
     after_draw: impl FnMut(),
 ) -> io::Result<()>
 where
-    B: Backend,
+    B: Backend + Ring,
     B::Error: std::error::Error + Send + Sync + 'static,
 {
     run_loop_with(terminal, next_event, hud, |_| None, after_draw)
@@ -1024,7 +1022,7 @@ fn run_loop_with<B>(
     after_draw: impl FnMut(),
 ) -> io::Result<()>
 where
-    B: Backend,
+    B: Backend + Ring,
     B::Error: std::error::Error + Send + Sync + 'static,
 {
     run_loop_chat(terminal, one_at_a_time(next_event), hud, mirror, None, || {}, after_draw)
@@ -1082,26 +1080,104 @@ fn copy_failed(error: &io::Error) -> String {
     }
 }
 
-/// `y` and `Y` in navigation (terminal-manager S5): AETHER's last reply (`reply`), or the last fenced code block of it
-/// without its fences (`code`), onto the clipboard; what the chat's note says, as for a drag.
-fn copy_reply(reply: Option<&str>, code: bool) -> String {
-    let Some(reply) = reply.filter(|reply| !reply.trim().is_empty()) else { return NO_REPLY.to_owned() };
-    if !code {
-        return copy_text(reply, NO_REPLY);
-    }
-    match clipboard::last_code_block(reply) {
-        Some(block) => copy_text(&block, NO_CODE),
-        None => NO_CODE.to_owned(),
+/// A backend the loop rings the terminal's bell through (terminal-manager S13, `/watch`): `\x07` written by the
+/// backend's own writer. The loop rings only between two frames, never inside `draw`, so the byte never lands inside a
+/// frame; BEL moves no cursor and draws nothing.
+trait Ring {
+    fn ring(&mut self) -> io::Result<()>;
+}
+
+impl<W: io::Write> Ring for CrosstermBackend<W> {
+    fn ring(&mut self) -> io::Result<()> {
+        io::Write::write_all(self, b"\x07")?;
+        io::Write::flush(self)
     }
 }
 
-/// AETHER's last reply in the chat's log, for `y`/`Y` (terminal-manager S5).
-///
-/// PENDING (cross-lane, `tui/chat`): the log's entries have no reader outside `tui::chat` in a real build
-/// (`Log::entries` is test-only), so this finds nothing yet and `y`/`Y` say there is nothing to copy. The merge wires
-/// it to a `Log` accessor of the chat lane: the text of the last `Entry::Aether`.
-fn last_reply(_panel: &Panel) -> Option<String> {
-    None
+/// Tests only: a ring is counted on the test thread (`rings`); nothing is written.
+#[cfg(test)]
+impl Ring for ratatui::backend::TestBackend {
+    fn ring(&mut self) -> io::Result<()> {
+        RINGS.with(|rings| rings.set(rings.get() + 1));
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static RINGS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Tests only: how many times the loops of this test thread rang the bell.
+#[cfg(test)]
+fn rings() -> usize {
+    RINGS.with(std::cell::Cell::get)
+}
+
+/// Attaches `target` in a pane (terminal-manager S9) in place of the one attached before, which detaches in the
+/// background; the loop keeps running while it is attached. `o` and the chat's `/open` both come here.
+fn open_pane<B>(
+    terminal: &Terminal<B>,
+    target: &crate::terminal::protocol::SessionInfo,
+    attached: &mut Option<terminal_view::Attached>,
+    leaving: &mut Vec<std::thread::JoinHandle<()>>,
+    host: &crate::terminal::client::ClientConfig,
+) -> io::Result<()>
+where
+    B: Backend,
+    B::Error: std::error::Error + Send + Sync + 'static,
+{
+    let size = terminal.size().map_err(io::Error::other)?;
+    let area = layout::attached(Rect::new(0, 0, size.width, size.height), 1, false).map_or(Rect::default(), |l| l.pane);
+    if let Some(old) = attached.replace(terminal_view::Attached::open(target, area, host.clone())) {
+        leaving.extend(old.close());
+    }
+    Ok(())
+}
+
+/// What the chat's commands asked of the loop since the last poll (`chat::Request`, terminal-manager S11–S13), in
+/// order. `/open` attaches that exact host terminal in a pane as `o` does, with the keys (a typed `/open` left them in
+/// the input); one the radar no longer hosts is said in the note. `/watch` rings the terminal's bell, between two frames:
+/// the loop calls this after a poll, never inside `draw`. `/copy` (and `y`, `Y`) puts its text on the clipboard and the
+/// note says how that went, as for a drag. True when the screen needs a new frame.
+#[allow(clippy::too_many_arguments)]
+fn answer_requests<B>(
+    terminal: &mut Terminal<B>,
+    panel: &mut Panel,
+    board: &Board,
+    state: &mut State,
+    attached: &mut Option<terminal_view::Attached>,
+    leaving: &mut Vec<std::thread::JoinHandle<()>>,
+    selection: &mut Option<selection::Selection>,
+    host: &crate::terminal::client::ClientConfig,
+) -> io::Result<bool>
+where
+    B: Backend + Ring,
+    B::Error: std::error::Error + Send + Sync + 'static,
+{
+    let mut changed = false;
+    for request in panel.take_requests() {
+        match request {
+            chat::Request::OpenTerminal(id) => {
+                match board.hosted.iter().find(|session| session.id == id) {
+                    Some(target) => {
+                        open_pane(terminal, target, attached, leaving, host)?;
+                        *selection = None;
+                        state.focus = Focus::Navigation;
+                    }
+                    None => panel.tell(format!("La terminal t-{id} ya no está en el radar; no se abrió nada.")),
+                }
+                changed = true;
+            }
+            // A bell the terminal does not take is not worth stopping for: the next frame reports a broken terminal.
+            chat::Request::Bell => drop(terminal.backend_mut().ring()),
+            chat::Request::Copy(text) => {
+                panel.tell(copy_text(&text, COPY_EMPTY));
+                changed = true;
+            }
+        }
+    }
+    Ok(changed)
 }
 
 /// `note` in the chat's note, on the next frame.
@@ -1254,7 +1330,7 @@ fn run_loop_chat<B>(
     after_draw: impl FnMut(),
 ) -> io::Result<()>
 where
-    B: Backend,
+    B: Backend + Ring,
     B::Error: std::error::Error + Send + Sync + 'static,
 {
     let host = crate::terminal::client::ClientConfig::for_app();
@@ -1279,7 +1355,7 @@ fn run_loop_hosted<B>(
     host: crate::terminal::client::ClientConfig,
 ) -> io::Result<()>
 where
-    B: Backend,
+    B: Backend + Ring,
     B::Error: std::error::Error + Send + Sync + 'static,
 {
     let mut state = State::default();
@@ -1421,6 +1497,7 @@ where
                     panel.hold_selection(selection.as_ref().is_some_and(|s| s.dragging()));
                     panel.poll();
                     panel.animate();
+                    answer_requests(terminal, panel, &board, &mut state, &mut attached, &mut leaving, &mut selection, &host)?;
                 }
                 if let Some(view) = attached.as_ref() {
                     view.take_dirty();
@@ -1455,11 +1532,13 @@ where
                 let groups = board.sync_missions(panel.as_ref(), crate::collector::now_ms());
                 let panels = board.sync(mirror(board.key()), crate::collector::now_ms()) || groups;
                 // A running turn also moves its live row (spinner, seconds): that alone is worth a frame.
-                let chat = panel.as_mut().is_some_and(|panel| {
+                let mut chat = false;
+                if let Some(panel) = panel.as_mut() {
                     panel.hold_selection(selection.as_ref().is_some_and(|s| s.dragging()));
                     let polled = panel.poll();
-                    panel.animate() || polled
-                });
+                    chat = panel.animate() || polled;
+                    chat |= answer_requests(terminal, panel, &board, &mut state, &mut attached, &mut leaving, &mut selection, &host)?;
+                }
                 // An armed quit that got no second Ctrl+C in time takes its hint away (keys rule 2).
                 let disarmed = state.expire_quit(crate::collector::now_ms());
                 if now != shown || panels || chat || disarmed || output {
@@ -1704,11 +1783,7 @@ where
             Action::OpenTerminal => match board.selected_terminal() {
                 // A pane of the screen (S9): the loop keeps running while it is attached.
                 Some(target) => {
-                    let size = terminal.size().map_err(io::Error::other)?;
-                    let area = layout::attached(Rect::new(0, 0, size.width, size.height), 1, false).map_or(Rect::default(), |l| l.pane);
-                    if let Some(old) = attached.replace(terminal_view::Attached::open(target, area, host.clone())) {
-                        leaving.extend(old.close());
-                    }
+                    open_pane(terminal, target, &mut attached, &mut leaving, &host)?;
                     selection = None;
                 }
                 None => {
@@ -1727,11 +1802,11 @@ where
                 };
                 if let Some(panel) = panel.as_mut() { panel.tell(note); }
             }
-            // `y` / `Y` (terminal-manager S5): the last reply or its last code block, said in the chat's note.
+            // `y` / `Y` (terminal-manager S5): the chat's own `/copy` and `/copy código`, so the reply and its last code
+            // block are taken in one place; the clipboard is the loop's, through the `Request::Copy` it leaves.
             Action::CopyReply | Action::CopyCode => {
                 if let Some(panel) = panel.as_mut() {
-                    let note = copy_reply(last_reply(panel).as_deref(), action == Action::CopyCode);
-                    panel.tell(note);
+                    panel.run_command_scoped(if action == Action::CopyCode { "copy código" } else { "copy" }, board.selected_session());
                 }
             }
             Action::OpenProviderModal => open_picker(&mut picker, panel.as_ref()),
@@ -1753,7 +1828,7 @@ where
                 }
                 None => {
                     if let Some(panel) = panel.as_mut() {
-                        panel.run_command(text);
+                        panel.run_command_scoped(text, board.selected_session());
                     }
                 }
             },
@@ -1777,10 +1852,11 @@ where
                     panel.key_refused();
                 }
             }
-            // `/provider <name>` and every other command are answered by the chat panel's note on this same redraw (T10).
+            // `/provider <name>` and every other command are answered by the chat panel's note on this same redraw (T10),
+            // with the session selected in the radar (S11–S13: `/new` without a folder, `/project`, `/worktrees`, `/memory`).
             Action::Command(text) => {
                 if let Some(panel) = panel.as_mut() {
-                    panel.run_command(text);
+                    panel.run_command_scoped(text, board.selected_session());
                 }
             }
             _ => {}

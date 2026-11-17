@@ -443,9 +443,16 @@ impl Panel {
         self.refresh_engine_view();
     }
 
-    /// What commands asked of the loop since the last call (S11 `/open`), oldest first. The loop takes them after `poll`.
+    /// What commands asked of the loop since the last call (S11 `/open`, S13 `/watch`, S12 `/copy`), oldest first. The
+    /// loop takes them after every `poll`.
     pub(in crate::tui) fn take_requests(&mut self) -> Vec<Request> {
         std::mem::take(&mut self.requests)
+    }
+
+    /// Tests only: `request` waits for the loop as if a command had left it.
+    #[cfg(test)]
+    pub(in crate::tui) fn push_request(&mut self, request: Request) {
+        self.requests.push(request);
     }
 
     /// What the last listing showed of a watched terminal (`None`: not watched, or no baseline yet).

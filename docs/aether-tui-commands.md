@@ -104,11 +104,11 @@ The chat keeps several conversations, each with its own context. `tui` is the co
 
 ## For the run loop
 
-The chat panel exposes these seams to the loop (`src-tauri/src/tui.rs`):
+The chat panel exposes these seams to the loop (`src-tauri/src/tui.rs`), which uses them as follows:
 
-- `Panel::run_command_scoped(text, session)`: `run_command` with the radar row selected (`radar::host_row_id`); `/new`, `/project`, `/worktrees` and `/memory` use it.
-- `Panel::take_requests() -> Vec<Request>`: what commands asked of the loop, taken after `poll`:
-  - `Request::OpenTerminal(id)` from `/open`, with the exact host terminal id (no `t-`);
-  - `Request::Bell` from `/watch`: a watched agent changed and its line is already in the log; the loop rings the terminal bell (for example by writing `\x07`). Nothing was written to any agent's terminal.
-  - `Request::Copy(text)` from `/copy`: put `text` on the clipboard (native, or OSC 52 where there is none). The chat's note already says what is being copied; the loop may replace it with the outcome through `Panel::tell`.
+- `Panel::run_command_scoped(text, session)`: `run_command` with the radar row selected (`radar::host_row_id`). The loop runs every typed command this way, with the row selected in the radar, so `/new` without a folder, `/project`, `/worktrees`, `/memory` and `/context` see it; `y` and `Y` in the radar run `/copy` and `/copy código` the same way.
+- `Panel::take_requests() -> Vec<Request>`: what commands asked of the loop. The loop takes them after every `poll` and answers them in order (`answer_requests`):
+  - `Request::OpenTerminal(id)` from `/open`, with the exact host terminal id (no `t-`): the loop attaches that terminal in a pane the way `o` does (`open_pane`), whatever the radar has selected, and gives it the keys. A terminal the radar no longer hosts is said in the note («La terminal t-… ya no está en el radar; no se abrió nada.»).
+  - `Request::Bell` from `/watch`: a watched agent changed and its line is already in the log; the loop rings the terminal bell, one BEL byte through the backend's own writer between two frames. Nothing was written to any agent's terminal.
+  - `Request::Copy(text)` from `/copy` (and `y`, `Y`): the loop puts `text` on the clipboard (native, or OSC 52 where there is none) and replaces the note with the outcome, as for a drag: «Copiado al portapapeles: N caracteres.» or why the clipboard refused it.
 - `Panel::show_current()`: draws the last 50 turns of the current conversation (one database read on the calling thread). Nothing calls it yet: the chat opens empty, as the earlier "empty chat on every start" requirement asks. Calling it once after `Panel::open` would open the chat where the user left off instead.

@@ -77,41 +77,6 @@ pub(super) fn osc52(text: &str) -> io::Result<Vec<u8>> {
     Ok([b"\x1b]52;c;".as_slice(), crate::terminal::base64::encode(text.as_bytes()).as_bytes(), b"\x07"].concat())
 }
 
-/// The content of the last fenced code block of `text` (terminal-manager S5, `Y`): the lines between a fence of three
-/// backticks (with or without a language) and the next line of backticks alone, without either fence, each losing the
-/// indent its opening fence had. A fence left open runs to the end, as Markdown draws it. Blocks with nothing but blanks
-/// are passed over; `None` when no block holds anything.
-pub(super) fn last_code_block(text: &str) -> Option<String> {
-    let indent = |line: &str| line.len() - line.trim_start_matches(' ').len();
-    let mut last = None;
-    // The open block: its fence's indent and its lines so far.
-    let mut open: Option<(usize, Vec<&str>)> = None;
-    for line in text.lines() {
-        let bare = line.trim_start_matches(' ');
-        open = match open {
-            None => bare.starts_with("```").then(|| (indent(line), Vec::new())),
-            Some((_, lines)) if bare.starts_with("```") && bare.trim_end().chars().all(|c| c == '`') => {
-                let block = lines.join("\n");
-                if !block.trim().is_empty() {
-                    last = Some(block);
-                }
-                None
-            }
-            Some((fence, mut lines)) => {
-                lines.push(&line[indent(line).min(fence)..]);
-                Some((fence, lines))
-            }
-        };
-    }
-    if let Some((_, lines)) = open {
-        let block = lines.join("\n");
-        if !block.trim().is_empty() {
-            last = Some(block);
-        }
-    }
-    last
-}
-
 /// The clipboard's image as a packed DIB (`CF_DIBV5` before `CF_DIB`), or `None` when it holds none.
 fn image() -> Result<Option<Vec<u8>>, ImageError> {
     imp::image()
@@ -158,6 +123,13 @@ pub(super) fn set_image(dib: Vec<u8>) {
 #[cfg(test)]
 pub(super) fn set_pastes_root(root: Option<PathBuf>) {
     imp::set_data_root(root);
+}
+
+/// The next `set` on this test thread fails with an error of `kind` carrying `reason` (an OSC 52 refusal is
+/// `InvalidInput` with `OSC52_TOO_LONG`); the clipboard keeps what it had.
+#[cfg(test)]
+pub(super) fn refuse_next_set(kind: io::ErrorKind, reason: &'static str) {
+    imp::refuse_next_set(kind, reason);
 }
 
 #[cfg(all(windows, not(test)))]
@@ -352,10 +324,18 @@ mod imp {
         static CLIPBOARD: RefCell<Option<String>> = const { RefCell::new(None) };
         static IMAGE: RefCell<Option<Vec<u8>>> = const { RefCell::new(None) };
         static DATA_ROOT: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
+        static REFUSE: RefCell<Option<(io::ErrorKind, &'static str)>> = const { RefCell::new(None) };
+    }
+
+    pub(super) fn refuse_next_set(kind: io::ErrorKind, reason: &'static str) {
+        REFUSE.with(|r| *r.borrow_mut() = Some((kind, reason)));
     }
 
     /// Like `EmptyClipboard`, setting text drops the image.
     pub(super) fn set(text: &str) -> io::Result<()> {
+        if let Some((kind, reason)) = REFUSE.with(|r| r.borrow_mut().take()) {
+            return Err(io::Error::new(kind, reason));
+        }
         CLIPBOARD.with(|c| *c.borrow_mut() = Some(text.to_owned()));
         IMAGE.with(|i| *i.borrow_mut() = None);
         Ok(())
