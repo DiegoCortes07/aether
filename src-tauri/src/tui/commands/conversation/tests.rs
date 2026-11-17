@@ -55,13 +55,33 @@ fn the_last_code_block_is_taken_with_or_without_a_language_and_an_open_fence_run
 
 #[test]
 fn the_cost_text_says_one_call_and_a_missing_quota_as_missing() {
-    let spend = crate::assistant_deepseek::AetherSpend { calls: 1, input: 10, output: 2, cache_hit: 0, est_usd: 0.000_005 };
+    let spend = [("deepseek-flash".to_owned(), crate::assistant_deepseek::AetherSpend { calls: 1, input: 10, output: 2, cache_hit: 0, est_usd: 0.000_005 })];
     let (_, body) = cost_text(&spend, "Proveedor: deepseek · modelo: deepseek-flash", None);
     let lines: Vec<&str> = body.lines().collect();
     assert_eq!(lines[1], "DeepSeek (todos sus modelos juntos): 1 llamada · 10 tokens de entrada (0 en caché) · 2 de salida · ≈ 0.0000 US$ como máximo (a precios de hora punta)");
-    assert_eq!(lines[3..], ["Responde ahora: deepseek · modelo: deepseek-flash", "Cuota: sin datos en este proceso."]);
+    assert_eq!(lines[2], "  deepseek-flash: 1 llamada · 10 tokens de entrada (0 en caché) · 2 de salida · ≈ 0.0000 US$ como máximo");
+    assert_eq!(lines[4..], ["Responde ahora: deepseek · modelo: deepseek-flash", "Cuota: sin datos en este proceso."]);
     let (_, empty) = cost_text(&spend, "x", Some("## Quota (header only)\n"));
     assert!(empty.ends_with("Cuota: sin datos en este proceso."), "a brief with no rows is no data: {empty}");
+}
+
+#[test]
+fn the_cost_text_lists_each_model_under_the_total_and_no_model_without_calls() {
+    use crate::assistant_deepseek::AetherSpend;
+    let spend = [
+        ("deepseek-flash".to_owned(), AetherSpend { calls: 2, input: 4_000, output: 600, cache_hit: 1_000, est_usd: 0.001_626 }),
+        ("deepseek-v4-pro".to_owned(), AetherSpend { calls: 1, input: 1_000, output: 50, cache_hit: 800, est_usd: 0.000_497_2 }),
+    ];
+    let (_, body) = cost_text(&spend, "x", None);
+    assert_eq!(body.lines().skip(1).take(4).collect::<Vec<_>>(), [
+        "DeepSeek (todos sus modelos juntos): 3 llamadas · 5000 tokens de entrada (1800 en caché) · 650 de salida · ≈ 0.0021 US$ como máximo (a precios de hora punta)",
+        "  deepseek-flash: 2 llamadas · 4000 tokens de entrada (1000 en caché) · 600 de salida · ≈ 0.0016 US$ como máximo",
+        "  deepseek-v4-pro: 1 llamada · 1000 tokens de entrada (800 en caché) · 50 de salida · ≈ 0.0005 US$ como máximo",
+        "AGY, Claude y OpenAI: sin datos en este proceso (no informan tokens ni coste a Radar).",
+    ], "{body}");
+    let (_, none) = cost_text(&[], "x", None);
+    assert_eq!(none.lines().nth(1), Some("DeepSeek: ninguna llamada en este proceso todavía."), "no rows, no zeros: {none}");
+    assert!(!none.contains("deepseek-flash"), "{none}");
 }
 
 #[test]
