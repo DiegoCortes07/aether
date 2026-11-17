@@ -118,3 +118,12 @@ fn the_radar_filter_and_the_quick_jumps_are_in_the_table() {
     assert_eq!(words(BAR_FILTRO), ["Enter mantener", "Esc borrar", "↑ ↓ mover"]);
     assert_eq!(words(BAR_FILTRADO)[..2], ["Esc quitar", "f filtro"]);
 }
+
+#[test]
+fn the_keys_that_manage_terminals_are_in_the_radar_group_and_say_aether_asks_first() {
+    // terminal-manager S8: `n`, `x`, `R`, each with the command it runs.
+    for (keys, command) in [("n", "/new"), ("x", "/stop"), ("R", "/restart")] {
+        let row = SHORTCUTS.iter().find(|s| s.keys == keys && s.context == RADAR).unwrap_or_else(|| panic!("{keys} is missing from «{RADAR}»"));
+        assert!(row.about.contains(command) && row.about.contains("«sí»"), "{row:?}");
+    }
+}

@@ -161,7 +161,8 @@ fn navigation_table() {
         (ch('i'), Action::FocusInput),
         (key(K::Tab), Action::ToggleGroup),
         (ch(' '), Action::ToggleGroup),
-        (ch('x'), Action::None),
+        // `x` closes the selected terminal since terminal-manager S8 (rule 18); `z` is still no key of the radar.
+        (ch('z'), Action::None),
         (key(K::Esc), Action::None),
     ];
     for (k, want) in rows {
@@ -2273,4 +2274,44 @@ fn greater_and_less_than_step_through_the_hosted_terminals_in_navigation_only() 
     assert_eq!(s.handle(ch('>')), Action::Redraw);
     assert_eq!(s.input, ">", "text in the input");
     assert_eq!(State::default().handle(ev(K::Char('>'), M::NONE, Kind::Repeat)), Action::None, "a held one fires once");
+}
+
+// ---------- terminal-manager S8: managing the hosted terminals from the radar (rule 18) ----------
+
+#[test]
+fn n_x_and_shift_r_ask_the_loop_to_manage_the_selected_terminal_in_navigation_only() {
+    for (k, manage) in [(ch('n'), Manage::New), (ch('x'), Manage::Close), (ch('R'), Manage::Restart), (ev(K::Char('r'), M::SHIFT, Kind::Press), Manage::Restart)] {
+        assert_eq!(State::default().handle(k), Action::Manage(manage), "{k:?}");
+    }
+    // In the input they are text (rule 5), and a held key fires once.
+    let mut s = typing();
+    for c in ['n', 'x', 'R'] {
+        assert_eq!(s.handle(ch(c)), Action::Redraw);
+    }
+    assert_eq!(s.input, "nxR");
+    assert_eq!(State::default().handle(ev(K::Char('x'), M::NONE, Kind::Repeat)), Action::None, "a held x closes nothing");
+    // Like `f`, `!` and `?` they belong to the radar: with a detail window on screen, under a modal or in command mode
+    // they do nothing, and AltGr (Ctrl+Alt) on them is no shortcut.
+    let mut window = State::default();
+    window.window = true;
+    for c in ['n', 'x', 'R'] {
+        assert_eq!(window.handle(ch(c)), Action::None, "{c} with a window open");
+        assert_eq!(with_modal().handle(ch(c)), Action::None, "{c} under the picker");
+        assert_eq!(State::default().handle(ev(K::Char(c), M::CONTROL | M::ALT, Kind::Press)), Action::None, "{c} with AltGr");
+    }
+}
+
+#[test]
+fn the_navigation_keys_that_were_there_keep_doing_what_they_did() {
+    let cases = [
+        (ch('q'), Action::Quit), (ch('o'), Action::OpenTerminal), (ch('O'), Action::OpenRawTerminal), (ch('j'), Action::Move(Dir::Down)),
+        (ch('k'), Action::Move(Dir::Up)), (key(K::Enter), Action::Select), (ch(' '), Action::ToggleGroup), (key(K::Tab), Action::ToggleGroup),
+        (ch('1'), Action::Window(Win::Open(Pane::Subagents))), (ch('0'), Action::Window(Win::Open(Pane::Session))), (ch('i'), Action::FocusInput),
+        (ch('m'), Action::OpenProviderModal), (ch('y'), Action::CopyReply), (ch('Y'), Action::CopyCode), (ch('!'), Action::NextAlert),
+        (ch('?'), Action::OpenHelp), (ch('f'), Action::Redraw), (ch('>'), Action::CycleTerminal(Dir::Down)), (ch('<'), Action::CycleTerminal(Dir::Up)),
+        (ch('/'), Action::FocusInput), (ch(':'), Action::FocusInput),
+    ];
+    for (k, action) in cases {
+        assert_eq!(State::default().handle(k), action, "{k:?}");
+    }
 }

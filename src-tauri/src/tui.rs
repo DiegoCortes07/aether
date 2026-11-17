@@ -30,6 +30,7 @@ mod last;
 mod layout;
 mod legend;
 mod mouse;
+mod picker;
 mod provider;
 mod secret;
 mod selection;
@@ -345,6 +346,10 @@ struct Board {
     unread: HashSet<String>,
     /// The host id of the terminal attached in a pane: the user is looking at it, so it is never unread.
     watching: Option<String>,
+    /// The window `n` opened over the radar (terminal-manager S8), while it is open: it takes every key.
+    manage: Option<picker::Manage>,
+    /// The programs `n` offers; `None` reads them from the environment the way the host does (`protocol::programs`).
+    programs: Option<Vec<crate::terminal::protocol::ProgramInfo>>,
 }
 
 impl Board {
@@ -557,6 +562,44 @@ impl Board {
         }
         self.filter = query.to_owned();
         self.rebuild(now)
+    }
+
+    /// The programs `n` offers (terminal-manager S8): the ones the host can start, never a bare shell
+    /// (`actions::spawnable`, the rule of every start), in the host's order.
+    fn startable_programs(&self) -> Vec<picker::Program> {
+        let programs = self.programs.clone().unwrap_or_else(|| crate::terminal::protocol::programs(&|key| std::env::var(key).ok()));
+        programs.into_iter().filter(crate::assistant::actions::spawnable).map(|p| picker::Program { id: p.id, label: p.label }).collect()
+    }
+
+    /// The folder of a radar row as it was reported (the rows carry it normalised): the project its newest event names,
+    /// else a hosted terminal's own folder as the host spells it.
+    fn row_folder(&self, row: &radar::RadarRow) -> Option<String> {
+        let reported = self.events.iter().rev().filter(|e| e.session_id == row.id).find_map(|e| e.project.clone().filter(|p| !p.trim().is_empty()));
+        let hosted = self.hosted.iter().find(|s| radar::host_row_id(s) == row.id).map(|s| radar::host_agent(s).1.to_owned());
+        reported.or(hosted).or_else(|| row.project.clone()).filter(|folder| !folder.trim().is_empty())
+    }
+
+    /// The folders `n` offers (terminal-manager S8), each once: the selected session's project first (Enter twice starts
+    /// there), the selected hosted terminal's folder, the other projects of the radar, then the missions' worktrees.
+    fn new_folders(&self) -> Vec<picker::Folder> {
+        const MOST: usize = 12;
+        let mut out: Vec<picker::Folder> = Vec::new();
+        let mut push = |path: Option<String>, why: &'static str| {
+            if let Some(path) = path.filter(|p| !out.iter().any(|f| crate::assistant::norm(&f.path) == crate::assistant::norm(p))) {
+                out.push(picker::Folder { path, why });
+            }
+        };
+        let selected = self.selected_session().and_then(|id| self.rows.iter().find(|r| r.id == id));
+        push(selected.and_then(|row| self.row_folder(row)), picker::SESSION_PROJECT);
+        push(self.selected_terminal().map(|s| radar::host_agent(s).1.to_owned()).filter(|c| !c.trim().is_empty()), picker::TERMINAL_FOLDER);
+        for row in self.rows.iter().filter(|r| r.depth == 0) {
+            push(self.row_folder(row), picker::RADAR_PROJECT);
+        }
+        for (worktree, _) in &self.mission_groups {
+            push(Some(worktree.clone()).filter(|w| !w.trim().is_empty()), picker::MISSION_WORKTREE);
+        }
+        out.truncate(MOST);
+        out
     }
 
     /// The terminal attached in a pane (its host id), which the user is looking at: it is never unread.
@@ -1180,6 +1223,57 @@ where
     Ok(changed)
 }
 
+/// `x` and `R` on a row that no terminal of the host runs (an agent Radar only observes), and `n` with nothing to start.
+const NOT_HOSTED_CLOSE: &str = "Esa fila no es una terminal que aloje Radar: no puedo cerrar lo que no alojo.";
+const NOT_HOSTED_RESTART: &str = "Esa fila no es una terminal que aloje Radar: solo reinicio las que alojo (n abre una nueva).";
+const NO_PROGRAMS: &str = "No encuentro ningún agente instalado que pueda iniciar (Claude Code, Codex, Gentle Shell…).";
+
+/// `n`, `x`, `R` on the radar (terminal-manager S8). `x` runs `/stop` and `R` `/restart` on the selected hosted terminal
+/// (its exact `t-` ref), as if typed, so AETHER asks «sí» first; on a row the host does not run, or for `x` an ended
+/// terminal, the chat says why and nothing runs. `n` opens the new-terminal picker (`picker::Launcher`), whose Enter runs
+/// `/new`. Without a chat there is nobody to ask, so nothing happens. True when the screen changed.
+fn manage_terminal(manage: keys::Manage, board: &mut Board, panel: Option<&mut Panel>) -> bool {
+    let Some(panel) = panel else { return false };
+    let selected = board.selected_terminal().map(|s| (s.id.clone(), s.alive));
+    let session = board.selected_session().map(str::to_owned);
+    match (manage, selected) {
+        (keys::Manage::New, _) => {
+            let programs = board.startable_programs();
+            if programs.is_empty() {
+                panel.tell(NO_PROGRAMS.to_owned());
+            } else {
+                board.manage = Some(picker::Manage::New(picker::Launcher::new(programs, board.new_folders())));
+            }
+        }
+        (keys::Manage::Close, Some((id, true))) => panel.run_command_scoped(&format!("stop t-{id}"), session.as_deref()),
+        (keys::Manage::Close, Some((id, false))) => panel.tell(format!("t-{id} ya terminó: no hay nada que cerrar. R la reinicia.")),
+        (keys::Manage::Close, None) => panel.tell(NOT_HOSTED_CLOSE.to_owned()),
+        (keys::Manage::Restart, Some((id, _))) => panel.run_command_scoped(&format!("restart t-{id}"), session.as_deref()),
+        (keys::Manage::Restart, None) => panel.tell(NOT_HOSTED_RESTART.to_owned()),
+    }
+    true
+}
+
+/// What the window over the radar handed back (terminal-manager S8): it closes on `Close` and `Run`, and a `Run` line goes
+/// to the chat as if it had been typed, with the radar's selection.
+fn managed(outcome: picker::Outcome, board: &mut Board, panel: Option<&mut Panel>) -> Action {
+    match outcome {
+        picker::Outcome::None => Action::None,
+        picker::Outcome::Redraw => Action::Redraw,
+        picker::Outcome::Close => {
+            board.manage = None;
+            Action::Redraw
+        }
+        picker::Outcome::Run(line) => {
+            board.manage = None;
+            if let Some(panel) = panel {
+                panel.run_command_scoped(&line, board.selected_session());
+            }
+            Action::Redraw
+        }
+    }
+}
+
 /// `note` in the chat's note, on the next frame.
 fn tell(panel: Option<&mut Panel>, note: &str) -> Action {
     panel.map_or(Action::None, |panel| {
@@ -1379,6 +1473,10 @@ where
                     Some(view) => render_attached(frame, state, hud, board, picker, panel, view),
                     None => render_board_chat(frame, state, hud, board.content(), picker, panel),
                 }
+                // The window `n` opened floats over the radar (terminal-manager S8).
+                if let (None, Some(manage), Screen::Panels(p)) = (body, board.manage.as_ref(), screen_for(frame.area(), state)) {
+                    picker::render(frame, modal_body(&p), manage);
+                }
                 if let Some(selection) = selection {
                     if let (Screen::Panels(p), Some(panel)) = (screen_of(frame.area(), state, body), panel) {
                         if let Some(area) = panel.transcript_area(theme::block(AETHER_TITLE).inner(p.aether)) {
@@ -1549,6 +1647,17 @@ where
                 }
                 continue;
             }
+            // The window `n` opened over the radar (terminal-manager S8) takes every key and paste while it is open; the
+            // mouse does nothing under it.
+            Some(Event::Key(key)) if board.manage.is_some() => {
+                let outcome = board.manage.as_mut().map_or(picker::Outcome::None, |manage| manage.key(key));
+                managed(outcome, &mut board, panel.as_mut())
+            }
+            Some(Event::Paste(text)) if board.manage.is_some() => {
+                let outcome = board.manage.as_mut().map_or(picker::Outcome::None, |manage| manage.paste(&text));
+                managed(outcome, &mut board, panel.as_mut())
+            }
+            Some(Event::Mouse(_)) if board.manage.is_some() => Action::None,
             // A key for the attached terminal (S9): its bytes go to the child, Ctrl+C included; Ctrl+] detaches.
             Some(Event::Key(key)) if terminal_keys => {
                 let unselected = key.kind != KeyEventKind::Release && selection.take().is_some_and(|s| !s.is_empty());
@@ -1777,6 +1886,11 @@ where
                 _ => {}
             }
         }
+        // `n`, `x`, `R` on the radar (terminal-manager S8): the typed commands on the selected terminal, or the picker.
+        let action = match action {
+            Action::Manage(manage) => if manage_terminal(manage, &mut board, panel.as_mut()) { Action::Redraw } else { Action::None },
+            other => other,
+        };
         // The picker modal: moving touches only the picker; Enter goes through `choose_in_picker` (T9: provider step, then model step; `Panel` saves).
         match &action {
             // The view uses this host identity, never a path or telemetry approximation.

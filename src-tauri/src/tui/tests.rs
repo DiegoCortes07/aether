@@ -4813,3 +4813,210 @@ fn the_loop_draws_every_frame_in_the_active_theme() {
     assert!(changed > default.content.len() * 9 / 10, "{changed} of {} cells", default.content.len());
     assert!(light.content.iter().all(|cell| cell.bg != theme::CANVAS && cell.bg != theme::SURFACE), "no dark canvas is left");
 }
+
+/// terminal-manager S8: the radar's keys manage its hosted terminals through the typed commands (`/new`, `/stop`,
+/// `/restart`), over the real engine: a fake host, a temporary database and a model that counts its calls, so a test
+/// proves AETHER asks before anything runs and the model is never reached.
+mod terminal_management {
+    use super::*;
+    use crate::assistant::actions::Terminals;
+    use crate::assistant::{AssistantError, Provider, ProviderReply};
+    use crate::terminal::protocol::{native_launch_run, ExpectedOwner, ProgramInfo, SessionInfo, TermError};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    struct Counting(Arc<AtomicUsize>);
+    impl Provider for Counting {
+        fn name(&self) -> &'static str { "agy" }
+        fn model(&self) -> String { "counting".into() }
+        fn readiness(&self) -> Result<(), String> { Ok(()) }
+        fn run(&self, _: &str, _: &std::sync::atomic::AtomicBool, _: &crate::assistant::Limits) -> Result<ProviderReply, AssistantError> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Ok(ProviderReply { response: r#"{"say":"respuesta del modelo"}"#.into(), model: "counting".into() })
+        }
+    }
+
+    /// The host: what the test says it holds; writes, kills and starts are logged, never run. `lists` counts every
+    /// listing, `asked` the ones a command made on the chat's turn thread (`aether-turn`), which its question follows.
+    pub(super) struct Host { pub(super) sessions: Mutex<Vec<SessionInfo>>, pub(super) log: Mutex<Vec<String>>, lists: AtomicUsize, asked: AtomicUsize }
+    impl Terminals for Host {
+        fn list(&self) -> Result<Vec<SessionInfo>, TermError> {
+            self.lists.fetch_add(1, Ordering::SeqCst);
+            if std::thread::current().name() == Some("aether-turn") {
+                self.asked.fetch_add(1, Ordering::SeqCst);
+            }
+            Ok(self.sessions.lock().unwrap().clone())
+        }
+        fn programs(&self) -> Result<Vec<ProgramInfo>, TermError> {
+            Ok(vec![ProgramInfo { id: "codex".into(), label: "Codex".into(), available: true, can_resume: true }])
+        }
+        fn write_guarded(&self, id: &str, bytes: &[u8], _: &ExpectedOwner) -> Result<(), TermError> {
+            self.log.lock().unwrap().push(format!("{id}:{}", String::from_utf8_lossy(bytes)));
+            Ok(())
+        }
+        fn kill(&self, id: &str) -> Result<(), TermError> { self.log.lock().unwrap().push(format!("kill {id}")); Ok(()) }
+        fn tail(&self, _: &str, _: usize) -> Result<Vec<String>, TermError> { Ok(vec!["listo".into()]) }
+        fn spawn(&self, program: &str, cwd: &str, _: &str) -> Result<String, TermError> {
+            self.log.lock().unwrap().push(format!("spawn {program} {cwd}"));
+            Ok("n1".into())
+        }
+    }
+    impl Host {
+        pub(super) fn log(&self) -> Vec<String> { self.log.lock().unwrap().clone() }
+    }
+
+    pub(super) fn agent(id: &str, title: &str, cwd: &str, alive: bool) -> SessionInfo {
+        SessionInfo {
+            id: id.into(), program: "codex".into(), title: title.into(), cwd: cwd.into(), linked_session_id: None, started_ms: 1,
+            alive, exit_code: (!alive).then_some(0), idle_ms: Some(5_000), agents: native_launch_run(id, "codex", cwd, 1).into_iter().collect(),
+        }
+    }
+
+    /// A temporary data folder with a working root (`proj` inside it), removed when the test ends.
+    pub(super) struct Rig { pub(super) dir: std::path::PathBuf, pub(super) host: Arc<Host>, pub(super) model: Arc<AtomicUsize> }
+    impl Drop for Rig {
+        fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.dir); }
+    }
+    impl Rig {
+        pub(super) fn new(sessions: impl FnOnce(&str) -> Vec<SessionInfo>) -> (Rig, Panel) {
+            let dir = std::env::temp_dir().join(format!("aether-tui-manage-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir_all(dir.join("proj")).unwrap();
+            let folder = dir.join("proj").to_string_lossy().into_owned();
+            let db = dir.join(crate::persistence::DB_FILE);
+            crate::persistence::Memory::open(&db).unwrap().aether_add_root(&dir.to_string_lossy(), 1).unwrap();
+            let host = Arc::new(Host { sessions: Mutex::new(sessions(&folder)), log: Mutex::new(vec![]), lists: AtomicUsize::new(0), asked: AtomicUsize::new(0) });
+            let model = Arc::new(AtomicUsize::new(0));
+            let counting = model.clone();
+            let parts = assistant::Parts { store: Arc::new(crate::store::EventStore::new(32)), usage: Arc::new(Vec::new), claude: Arc::new(crate::usage::ClaudeUsageStatus::default) };
+            let chat = assistant::assemble_with(&db, parts, move || assistant::Providers {
+                primary: Arc::new(Counting(counting)), fallback: None, limits: crate::assistant::Limits::default(), key_reader: Arc::new(|| None),
+            }, host.clone()).ok().expect("assembles over an existing database");
+            let panel = Panel::open(chat).observe_host_with(host.clone(), crate::persistence::Hidden::default());
+            (Rig { dir, host, model }, panel)
+        }
+        pub(super) fn folder(&self) -> String { self.dir.join("proj").to_string_lossy().into_owned() }
+        pub(super) fn listed(&self) -> usize { self.host.lists.load(Ordering::SeqCst) }
+        /// Listings a command made: once its tool checked the host, its question is out.
+        pub(super) fn asked(&self) -> usize { self.host.asked.load(Ordering::SeqCst) }
+    }
+
+    /// One step of a run: the event, sent once `ready` holds and the loop has been quiet for a few polls.
+    pub(super) type Step<'a> = (Box<dyn Fn() -> bool + 'a>, Event);
+
+    /// Runs the loop over `steps` with `panel` and `board` at 140×60 (room for AETHER's question and its answer), then
+    /// quits; the last frame.
+    pub(super) fn drive(panel: Panel, board: Board, steps: Vec<Step<'_>>) -> String {
+        let mut steps: VecDeque<Step> = steps.into();
+        steps.push_back((Box::new(|| true), scripted_quit()));
+        let mut terminal = Terminal::new(TestBackend::new(140, 60)).unwrap();
+        let started = std::time::Instant::now();
+        let mut quiet = 0;
+        let source = |wait: Duration| -> io::Result<Option<Event>> {
+            assert!(started.elapsed() < Duration::from_secs(20), "stuck with {} steps left", steps.len());
+            if wait.is_zero() {
+                return Ok(None);
+            }
+            std::thread::sleep(wait.min(Duration::from_millis(10)));
+            quiet += 1;
+            if quiet > 12 && steps.front().is_some_and(|(ready, _)| ready()) {
+                quiet = 0;
+                return Ok(steps.pop_front().map(|(_, event)| event));
+            }
+            Ok(None)
+        };
+        run_loop_hosted(&mut terminal, source, || None, |_| None, Some(panel), || {}, || {}, board, crate::terminal::client::ClientConfig::for_app()).unwrap();
+        screen(&terminal)
+    }
+
+    pub(super) fn now() -> Box<dyn Fn() -> bool> { Box::new(|| true) }
+
+    /// The board the runs start from: the host's programs as the loop would read them.
+    pub(super) fn board() -> Board {
+        Board { programs: Some(vec![ProgramInfo { id: "codex".into(), label: "Codex".into(), available: true, can_resume: true }]), ..Board::default() }
+    }
+
+    pub(super) fn says(frame: &str, text: &str) -> bool {
+        frame.split_whitespace().collect::<Vec<_>>().join(" ").contains(text)
+    }
+
+    #[test]
+    fn n_picks_a_program_and_the_selected_sessions_folder_and_aether_asks_before_starting_it() {
+        let (rig, panel) = Rig::new(|folder| vec![agent("a1", "build", folder, true)]);
+        let folder = rig.folder();
+        let before_yes = Mutex::new(None);
+        let steps: Vec<Step> = vec![
+            // The radar has the host's terminal (its row is selected) once the observation listed it.
+            (Box::new(|| rig.listed() >= 2), press(KeyCode::Char('n'))),
+            (now(), press(KeyCode::Enter)),
+            (now(), press(KeyCode::Enter)),
+            // AETHER checked the host (the start's own gate) and asked: nothing was started.
+            (Box::new(|| rig.asked() >= 1), press(KeyCode::Char('i'))),
+            (Box::new(|| { *before_yes.lock().unwrap() = Some(rig.host.log()); true }), press(KeyCode::Char('s'))),
+            (now(), press(KeyCode::Char('í'))),
+            (now(), press(KeyCode::Enter)),
+            (Box::new(|| !rig.host.log().is_empty()), press(KeyCode::Esc)),
+        ];
+        let frame = drive(panel, board(), steps);
+        assert_eq!(before_yes.lock().unwrap().clone(), Some(vec![]), "nothing ran before the yes\n{frame}");
+        assert_eq!(rig.host.log(), [format!("spawn codex {folder}")], "the program, in the selected session's folder\n{frame}");
+        assert!(says(&frame, "voy a iniciar codex"), "AETHER asked, as for a typed /new\n{frame}");
+        assert_eq!(rig.model.load(Ordering::SeqCst), 0, "neither the command nor its yes reached the model");
+    }
+
+    #[test]
+    fn the_picker_is_drawn_over_the_radar_and_esc_closes_it_without_running_anything() {
+        let (rig, panel) = Rig::new(|folder| vec![agent("a1", "build", folder, true)]);
+        let frame = drive(panel, board(), vec![(Box::new(|| rig.listed() >= 2), press(KeyCode::Char('n')))]);
+        assert!(frame.contains("Nueva terminal · programa") && frame.contains("❯ codex") && frame.contains(picker::ASKS), "{frame}");
+        let (rig, panel) = Rig::new(|folder| vec![agent("a1", "build", folder, true)]);
+        let steps: Vec<Step> = vec![(Box::new(|| rig.listed() >= 2), press(KeyCode::Char('n'))), (now(), press(KeyCode::Enter))];
+        let frame = drive(panel, board(), steps);
+        // A long folder keeps its end in view, and why it is offered beside it.
+        assert!(frame.contains("Nueva terminal · carpeta para codex") && frame.contains(&format!(r"\proj  {}", picker::SESSION_PROJECT)) && frame.contains("❯ …"), "{frame}");
+        let (rig, panel) = Rig::new(|folder| vec![agent("a1", "build", folder, true)]);
+        let steps: Vec<Step> = vec![(Box::new(|| rig.listed() >= 2), press(KeyCode::Char('n'))), (now(), press(KeyCode::Esc)), (now(), press(KeyCode::Char('j')))];
+        let frame = drive(panel, board(), steps);
+        assert!(!frame.contains("Nueva terminal"), "Esc closed it, and the next key is the radar's again\n{frame}");
+        assert!(rig.host.log().is_empty() && rig.asked() == 0, "nothing ran, nothing was asked");
+    }
+
+    #[test]
+    fn x_and_shift_r_stop_and_restart_the_selected_hosted_terminal_only_after_aethers_question() {
+        for (key, question) in [('x', "voy a detener"), ('R', "volver a iniciar Codex")] {
+            let (rig, panel) = Rig::new(|folder| vec![agent("a1", "build", folder, true)]);
+            let steps: Vec<Step> = vec![(Box::new(|| rig.listed() >= 2), press(KeyCode::Char(key))), (Box::new(|| rig.asked() >= 1), press(KeyCode::Char('j')))];
+            let frame = drive(panel, board(), steps);
+            assert!(says(&frame, question), "{key}: AETHER asks first\n{frame}");
+            assert!(rig.host.log().is_empty(), "{key}: nothing stopped or started before the yes");
+            assert_eq!(rig.model.load(Ordering::SeqCst), 0);
+        }
+        // An ended terminal has nothing to close: the chat says so and nothing is asked.
+        let (rig, panel) = Rig::new(|folder| vec![agent("a1", "build", folder, false)]);
+        let frame = drive(panel, board(), vec![(Box::new(|| rig.listed() >= 2), press(KeyCode::Char('x')))]);
+        assert!(says(&aether_note(&frame), "t-a1 ya terminó"), "{frame}");
+        assert!(!says(&frame, "voy a detener") && rig.host.log().is_empty(), "{frame}");
+    }
+
+    /// A radar whose one session no terminal of the host runs: an agent Radar only observes.
+    fn foreign_board() -> Board {
+        let now = crate::collector::now_ms();
+        let mut board = board();
+        let mut event = AgentEvent::new(crate::model::Agent::Claude, "s-ajena", now - 1_000, crate::model::Kind::Prompt);
+        event.project = Some(r"C:\ajeno\proyecto".into());
+        board.sync(Some(Mirror { key: [1, 0, 0], coverage: Coverage::Live, offset_min: 0, events: Some(vec![event]) }), now);
+        assert_eq!(board.selected_session(), Some("s-ajena"));
+        board
+    }
+
+    #[test]
+    fn on_a_row_radar_does_not_host_x_and_shift_r_say_they_cannot_and_n_still_offers_its_project() {
+        for (key, note) in [('x', NOT_HOSTED_CLOSE), ('R', NOT_HOSTED_RESTART)] {
+            let (_events, panel) = chat_with_reply(None);
+            let frame = panel_run(panel, foreign_board(), vec![Some(press(KeyCode::Char(key)))]);
+            assert!(says(&aether_note(&frame), note), "{key}\n{frame}");
+        }
+        let (_events, panel) = chat_with_reply(None);
+        let frame = panel_run(panel, foreign_board(), vec![Some(press(KeyCode::Char('n'))), Some(press(KeyCode::Enter))]);
+        assert!(frame.contains(r"❯ C:\ajeno\proyecto") && frame.contains(picker::SESSION_PROJECT), "{frame}");
+    }
+}

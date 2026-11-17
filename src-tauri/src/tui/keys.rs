@@ -102,6 +102,11 @@
 //!    Spanish layout, where `[` and `]` need AltGr) are `Action::CycleTerminal`: the next or the previous hosted terminal,
 //!    wrapping. Windows Terminal keeps Ctrl+Tab and Ctrl+Shift+Tab for its own tabs, so those are not used.
 //!
+//! 18. Managing terminals (terminal-manager S8), in navigation focus with no detail window on screen, like `f`: `n`
+//!    opens the new-terminal picker, `x` closes the selected hosted terminal and `R` restarts it (`Action::Manage`). The
+//!    loop does each through the typed command (`/new`, `/stop`, `/restart`), so AETHER asks «sí» before anything runs.
+//!    In the input, command mode and the secret entry they are text (rule 5).
+//!
 //! Alt/Ctrl combinations other than the actions above do nothing and never insert text. One exception is
 //! Ctrl+Alt on a character: Windows reports AltGr (needed for `@` on Spanish layouts) that way, so
 //! in input focus it types the character. Ctrl+V in the input or the secret entry is `PasteClipboard`
@@ -183,6 +188,18 @@ pub(crate) enum Modal {
     Legend,
 }
 
+/// What a radar key asks the loop to do with the selected terminal (rule 18). The loop runs the typed command for it, so
+/// every write still asks AETHER's «sí».
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Manage {
+    /// `n`: the new-terminal picker (program, then folder), which runs `/new`.
+    New,
+    /// `x`: `/stop` on the selected hosted terminal.
+    Close,
+    /// `R`: `/restart` on the selected hosted terminal.
+    Restart,
+}
+
 /// What the caller must do after a key. Payloads are consumed from T8 on.
 /// How far a chat scroll key moves (the panel decides the rows).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -255,6 +272,8 @@ pub(crate) enum Action {
     Jump(usize),
     /// `>` / `<` in navigation (rule 17): the next (`Down`) or previous (`Up`) hosted terminal of the radar, wrapping.
     CycleTerminal(Dir),
+    /// `n`, `x`, `R` in navigation (rule 18): the loop manages the radar's selected terminal with the typed commands.
+    Manage(Manage),
     /// Ctrl+V in the input or the secret entry (tui-five-adjustments S5): the loop reads the system clipboard and pastes it.
     PasteClipboard,
     /// Alt+V in the input (rule 14): the loop pastes the clipboard's image as an `[Image #N]` chip, else its text.
@@ -1047,6 +1066,11 @@ impl State {
                 self.filter = None;
                 Action::Redraw
             }
+            // Managing the selected terminal (rule 18): radar keys, like `f`; some hosts report Shift+r as `r` with Shift.
+            KeyCode::Char('n') if !self.window => Action::Manage(Manage::New),
+            KeyCode::Char('x') if !self.window => Action::Manage(Manage::Close),
+            KeyCode::Char('R') if !self.window => Action::Manage(Manage::Restart),
+            KeyCode::Char('r') if !self.window && key.modifiers.contains(KeyModifiers::SHIFT) => Action::Manage(Manage::Restart),
             // The next or previous hosted terminal (rule 17).
             KeyCode::Char('>') => Action::CycleTerminal(Dir::Down),
             KeyCode::Char('<') => Action::CycleTerminal(Dir::Up),

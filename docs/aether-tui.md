@@ -3002,3 +3002,30 @@ with the default: never an error, never a crash. Saving keeps every other key of
 missing and writes a temporary file that is renamed over the real one. Without a data root (off Windows) nothing is
 read or saved and the theme applies to the session only. The tests never touch the real folder: under `cfg(test)` the
 root is only the one a test thread set (`settings::set_root`).
+
+## Managing terminals from the radar («Gestionar terminales desde el radar», terminal-manager T6b; S8)
+
+The radar manages the terminals the host runs with the typed commands of S11 and S13, never with a path of its own: a
+key runs the same line `/new`, `/stop` or `/restart` would (`Panel::run_command_scoped`, with the radar's selection), so
+AETHER's confirmation card asks «sí» before anything starts or stops, the action is audited, a question that already
+waits refuses it, and the model is never reached. The keys work in navigation focus with no detail window on screen,
+like `f` (`keys.rs` rule 18); in the input they are text.
+
+| Key | On a hosted row | Elsewhere |
+|-----|-----------------|-----------|
+| `n` | Opens the new-terminal picker | The same (the folder list starts from that row's project) |
+| `x` | `/stop t-<id>`; an ended terminal says «t-<id> ya terminó: no hay nada que cerrar. R la reinicia.» | «Esa fila no es una terminal que aloje Radar: no puedo cerrar lo que no alojo.» |
+| `R` | `/restart t-<id>`: in its folder, resuming its linked session when it can | «Esa fila no es una terminal que aloje Radar: solo reinicio las que alojo (n abre una nueva).» |
+
+**The new-terminal picker (`tui/picker.rs`).** A floating window over the radar, styled like the provider picker, in
+three steps. *Programa*: the programs the host can start (`protocol::programs`, the list the host reads, without the bare
+console: `actions::spawnable`); Up/Down or `j`/`k` move, Enter goes on, Esc or `q` close it. *Carpeta*: the selected
+session's project first (Enter twice starts there), then the selected hosted terminal's folder, the other projects of
+the radar and the missions' worktrees, each once and as it was reported (a long one keeps its end in view), and a last
+row «escribir otra carpeta…»; Enter on a folder runs `/new <programa> @"<carpeta>"` with no task, so the agent opens
+idle; Esc goes back to the programs. *Escribe la carpeta*: every character is text (AltGr too, `q` and `j` included),
+Backspace deletes, a paste is one line of it, Enter runs `/new` with it (empty, nothing) and Esc goes back to the
+folders. Ctrl+C closes the picker from any step, as it clears the filter. While it is open it takes every key and paste,
+and the mouse does nothing under it. The folder is only offered: `/new`'s own gate decides (a folder inside your working
+roots or where a hosted terminal runs or ran), and the card names it. With no program installed, `n` says «No encuentro
+ningún agente instalado que pueda iniciar (Claude Code, Codex, Gentle Shell…).»
