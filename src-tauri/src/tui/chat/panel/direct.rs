@@ -7,8 +7,8 @@ use crate::tui::commands::direct::{profiles_text, refusal, Direct};
 #[cfg(test)]
 mod tests;
 
-/// `/new` with no `@carpeta` and no radar row whose folder is known.
-pub(super) const NO_FOLDER: &str = "no sé en qué carpeta iniciarlo: escribe @carpeta o selecciona en el radar una sesión de ese proyecto";
+/// `/new` with no folder typed (`@carpeta`, or a directory that exists) and no radar row whose folder is known.
+pub(super) const NO_FOLDER: &str = "no sé en qué carpeta iniciarlo: escribe una carpeta que exista (o @carpeta) o selecciona en el radar una sesión de ese proyecto";
 /// `/project` with no folder typed and no radar row whose folder is known.
 pub(super) const NO_PROJECT: &str = "no sé de qué proyecto: escribe su carpeta o selecciona en el radar una sesión de ese proyecto";
 
@@ -30,11 +30,26 @@ pub(super) fn run(engine: &dyn Engine, command: Direct, session: Option<String>,
         _ => {}
     }
     let row_folder = || session.as_deref().and_then(|row| engine.session_folder(row));
-    let folder = match &command {
-        Direct::New { folder: None, .. } => Some(row_folder().ok_or_else(|| refusal(NO_FOLDER, name))?),
-        Direct::Project { folder: None } => Some(row_folder().ok_or_else(|| refusal(NO_PROJECT, name))?),
-        Direct::Worktrees { repo: None } | Direct::Memory { .. } => row_folder(),
-        _ => None,
+    let (command, folder) = match command {
+        Direct::New { folder: None, .. } => {
+            // The first word may name the folder (an existing directory, absolute or inside the row's project).
+            let project = row_folder();
+            let command = command.with_typed_folder(project.as_deref(), |dir| dir.is_dir());
+            let folder = match command {
+                Direct::New { folder: Some(_), .. } => None,
+                _ => Some(project.ok_or_else(|| refusal(NO_FOLDER, name))?),
+            };
+            (command, folder)
+        }
+        Direct::Project { folder: None } => {
+            let folder = row_folder().ok_or_else(|| refusal(NO_PROJECT, name))?;
+            (command, Some(folder))
+        }
+        Direct::Worktrees { repo: None } | Direct::Memory { .. } => {
+            let folder = row_folder();
+            (command, folder)
+        }
+        command => (command, None),
     };
     let mut call = command.call(folder.as_deref()).ok_or_else(|| refusal(NO_FOLDER, name))?;
     // The run's default profile goes with a start of Gentle Shell (or a restart) that names none; never with another program.

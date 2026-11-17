@@ -462,7 +462,7 @@ impl Registry {
             if !auto.confirm_only && self.auto_eligible(&plan, &danger, &auto.settings) && Self::within(&plan, auto.only_sessions, auto.waiting) && self.take_auto_slot(matches!(plan, Plan::Kill { .. }), now) {
                 let record = entry(&proposal, &audit_target, now, false, "pending");
                 if memory.audit_insert(&record).is_ok() {
-                    let result = run(&plan, term);
+                    let result = run(&plan, term, auto.waiting);
                     let ok = result.is_ok();
                     let _ = memory.audit_update_status(&record.id, if ok { "auto_ok" } else { "auto_failed" });
                     let (message, spawned) = match result { Ok(d) => (d.message, d.spawned), Err(m) => (m, None) };
@@ -538,14 +538,18 @@ impl Registry {
         }
     }
 
-    /// The user clicked "Autorizar". The token is consumed whatever happens next.
+    /// The user clicked "Autorizar". The token is consumed whatever happens next. No session counts as waiting at its
+    /// permission prompt, so an answer key (`approve`, `deny`) is not pressed this way.
     pub fn execute(&self, token: &str, proposal: &Proposal, term: &dyn Terminals, memory: Option<&Memory>, now: u64) -> Result<ActionOutcome, AssistantError> {
-        self.execute_confirmed(token, proposal, None, term, memory, now)
+        self.execute_confirmed(token, proposal, None, term, memory, &[], now)
     }
 
     /// Same, for a proposal that may need the maximum-permission phrase. A wrong or missing phrase does
     /// not burn the token (the phrase is not a secret, only a deliberate extra step) and runs nothing.
-    pub fn execute_confirmed(&self, token: &str, proposal: &Proposal, confirmation: Option<&str>, term: &dyn Terminals, memory: Option<&Memory>, now: u64) -> Result<ActionOutcome, AssistantError> {
+    /// `waiting`: the sessions waiting at their own permission prompt now (`waiting_sessions`); an answer key runs only
+    /// while its agent is still one of them.
+    #[allow(clippy::too_many_arguments)]
+    pub fn execute_confirmed(&self, token: &str, proposal: &Proposal, confirmation: Option<&str>, term: &dyn Terminals, memory: Option<&Memory>, waiting: &[String], now: u64) -> Result<ActionOutcome, AssistantError> {
         {
             let pending = self.pending.lock().unwrap();
             if let Some(s) = pending.get(token) {
@@ -571,7 +575,7 @@ impl Registry {
         };
         let audit = entry(&stored.proposal, &stored.audit_target, now, true, "pending");
         memory.audit_insert(&audit).map_err(|_| AssistantError::new("audit_unavailable", "No se pudo escribir el registro de auditoría; no se ejecutó nada."))?;
-        let result = run(&stored.plan, term);
+        let result = run(&stored.plan, term, waiting);
         let status = match &result { Ok(_) => "ok", Err(_) => "failed" };
         let _ = memory.audit_update_status(&audit.id, status);
         match result {
@@ -598,7 +602,7 @@ fn entry(p: &Proposal, target: &str, now: u64, approved: bool, status: &str) -> 
 /// What a run produced: the words for the user and, for a start, the new terminal.
 struct Done { message: String, spawned: Option<String> }
 
-fn run(plan: &Plan, term: &dyn Terminals) -> Result<Done, String> {
+fn run(plan: &Plan, term: &dyn Terminals, waiting: &[String]) -> Result<Done, String> {
     let said = |m: &str| Done { message: m.to_owned(), spawned: None };
     match plan {
         Plan::Write { hosted_id, owner, text } => {
@@ -633,8 +637,12 @@ fn run(plan: &Plan, term: &dyn Terminals) -> Result<Done, String> {
             if current.as_ref().and_then(|t| t.owner.as_ref()) != Some(owner) {
                 return Err("La terminal ya no pertenece a ese agente o terminó; no se envió nada".into());
             }
-            // An answer goes only to the question the user saw: a changed screen means it was answered or replaced.
+            // An answer goes only to the question the user saw: an agent that no longer waits at its permission prompt
+            // (it was answered elsewhere, or moved on), or a changed screen, means it was answered or replaced.
             if let Some(expect) = expect {
+                if !waiting.contains(&owner.session_id) {
+                    return Err("Radar ya no ve que ese agente esté esperando un permiso; no se envió nada".into());
+                }
                 let now = term.tail(hosted_id, KEY_SCREEN_READ).map(|raw| screen_of(&raw)).map_err(|_| "No se pudo leer la terminal del agente; no se envió nada".to_owned())?;
                 if now != *expect { return Err("La pregunta del agente cambió desde que te la mostré; no se envió nada".into()); }
             }

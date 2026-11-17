@@ -8,6 +8,7 @@
 use super::{find, COMMANDS};
 use crate::aether::protocol::Call;
 use serde_json::{json, Value};
+use std::path::Path;
 
 #[cfg(test)]
 mod tests;
@@ -27,8 +28,10 @@ pub(crate) enum Direct {
     Tail { agent: String, lines: usize },
     Send { agent: String, text: String },
     Stop { agent: String },
-    /// `folder` is `None` when not typed: the radar's selected session gives it.
-    New { program: String, folder: Option<String>, task: String },
+    /// `/new <programa> [carpeta] [tarea]`. `folder` is `Some` when typed as `@carpeta`; otherwise the first word of
+    /// `task` may still be the folder (an existing directory: `with_typed_folder`, on the turn thread) and, when it is
+    /// none, the radar's selected session gives it. `task` is `None` when nothing follows: the agent opens without one.
+    New { program: String, folder: Option<String>, task: Option<String> },
     Open { agent: String },
     Mission { repo: String, task: String },
     Missions,
@@ -147,9 +150,9 @@ impl Direct {
             "new" => word(arg).and_then(|(program, after)| match word(after) {
                 Some((at, task)) if at.starts_with('@') => {
                     let folder = Some(at[1..].trim().to_owned()).filter(|f| !f.is_empty());
-                    folder.and_then(|folder| rest(task).map(|task| Direct::New { program: program.clone(), folder: Some(folder), task }))
+                    folder.map(|folder| Direct::New { program: program.clone(), folder: Some(folder), task: rest(task) })
                 }
-                _ => rest(after).map(|task| Direct::New { program, folder: None, task }),
+                _ => Some(Direct::New { program, folder: None, task: rest(after) }),
             }),
             "mission" => word(arg).and_then(|(repo, after)| {
                 let repo = repo.strip_prefix('@').unwrap_or(&repo).to_owned();
@@ -172,6 +175,45 @@ impl Direct {
             _ => return None,
         };
         Some(parsed.ok_or_else(usage))
+    }
+
+    /// A `/new` with no `@carpeta` whose first word after the program is an existing directory, absolute or inside
+    /// `project` (the radar's selected session's folder): that directory is its folder and the rest its task. Any
+    /// other command, or a first word that is no directory, comes back as it was. `is_dir` asks the file system, so
+    /// this runs on the turn thread.
+    pub(crate) fn with_typed_folder(self, project: Option<&str>, is_dir: impl Fn(&Path) -> bool) -> Direct {
+        match self {
+            Direct::New { program, folder: None, task: Some(task) } => {
+                let typed = word(&task).and_then(|(first, after)| {
+                    let path = Path::new(&first);
+                    let dir = if path.is_absolute() { Some(path.to_path_buf()) } else { project.map(|p| Path::new(p).join(path)) };
+                    dir.filter(|dir| is_dir(dir)).map(|dir| (dir.to_string_lossy().into_owned(), after.trim().to_owned()))
+                });
+                match typed {
+                    Some((folder, rest)) => Direct::New { program, folder: Some(folder), task: Some(rest).filter(|t| !t.is_empty()) },
+                    None => Direct::New { program, folder: None, task: Some(task) },
+                }
+            }
+            other => other,
+        }
+    }
+
+    /// Whether only the radar's selected session can give this `/new` its folder: no `@carpeta` and no absolute path
+    /// first (a relative one is read inside the selected session's project). No file system access.
+    pub(crate) fn needs_selected_folder(&self) -> bool {
+        match self {
+            Direct::New { folder: None, task, .. } => !task.as_deref().and_then(word).is_some_and(|(first, _)| Path::new(&first).is_absolute()),
+            _ => false,
+        }
+    }
+
+    /// Whether this command is a write: it asks the user's yes before anything runs (the table says «pide
+    /// confirmación»). One question waits at a time, so a write is refused while another one waits for its answer.
+    pub(crate) fn is_write(&self) -> bool {
+        matches!(
+            self,
+            Direct::Send { .. } | Direct::Stop { .. } | Direct::New { .. } | Direct::Mission { .. } | Direct::Merge { .. } | Direct::Discard { .. } | Direct::Key { .. } | Direct::Restart { .. }
+        )
     }
 
     /// Whether the run's default Gentle Shell profile (`/profile`) goes with this command's call: a start of Gentle Shell
@@ -233,7 +275,12 @@ impl Direct {
             Direct::Tail { agent, lines } => ("terminal_agents", json!({ "target": agent, "lines": lines })),
             Direct::Send { agent, text } => ("message_agent", json!({ "target": agent, "text": text })),
             Direct::Stop { agent } => ("stop_agent", json!({ "target": agent })),
-            Direct::New { program, folder: typed, task } => ("start_agent", json!({ "program": program, "folder": typed.as_deref().or(folder)?, "task": task })),
+            Direct::New { program, folder: typed, task } => {
+                // No task typed, no `task` argument: `start_agent` then opens the agent without one (a typed start only).
+                let mut args = json!({ "program": program, "folder": typed.as_deref().or(folder)? });
+                if let Some(task) = task { args["task"] = json!(task); }
+                ("start_agent", args)
+            }
             Direct::Open { .. } => return None,
             Direct::Mission { repo, task } => ("dispatch_mission", json!({ "repo": repo, "task": task })),
             Direct::Missions => ("mission_status", json!({})),
@@ -437,7 +484,7 @@ fn agent_line(row: &Value) -> String {
 fn agents_text(value: &Value) -> (String, String) {
     let rows = value["rows"].as_array().cloned().unwrap_or_default();
     if rows.is_empty() {
-        return ("Agentes".into(), "El host de terminales no tiene agentes ahora mismo. /new <programa> [@carpeta] <tarea> inicia uno.".into());
+        return ("Agentes".into(), "El host de terminales no tiene agentes ahora mismo. /new <programa> [carpeta] [tarea] inicia uno.".into());
     }
     let mut lines: Vec<String> = rows.iter().take(ROWS).map(agent_line).collect();
     if value["truncated"].as_bool() == Some(true) || rows.len() > ROWS {
@@ -516,7 +563,7 @@ fn recommend_text(value: &Value) -> (String, String) {
     if value["fallback"].as_bool() == Some(true) {
         lines.push("El agente ideal para esto no está disponible en este equipo; este es el siguiente.".into());
     }
-    lines.push("Es una sugerencia: /new <programa> [@carpeta] <tarea> inicia el que elijas.".into());
+    lines.push("Es una sugerencia: /new <programa> [carpeta] [tarea] inicia el que elijas.".into());
     ("Recomendación".into(), lines.join("\n"))
 }
 

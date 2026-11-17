@@ -225,9 +225,42 @@ fn start_agent_from_a_command_names_the_task_and_starts_only_after_the_yes() {
     assert!(r.aether.say("sí").unwrap().reply.starts_with("Hecho."));
     assert_eq!(r.writes().first().map(String::as_str), Some(format!("spawn codex {}", r.repo()).as_str()));
     assert_eq!(r.audit("term_spawn"), [(true, "ok".to_owned())]);
-    // A missing task is refused by the tool itself, before anything is pending.
+    // An empty task is refused by the tool itself, before anything is pending.
     assert!(matches!(r.direct("start_agent", serde_json::json!({"program": "codex", "folder": r.repo(), "task": ""})), Direct::Asked(q) if q == "¿Qué tarea quieres que haga el agente?"));
     assert_eq!(r.model_calls(), 0);
+}
+
+#[test]
+fn a_typed_start_with_no_task_says_so_opens_the_agent_after_the_yes_and_types_nothing_into_it() {
+    let r = rig();
+    // A typed `/new` with nothing after the folder sends no `task` at all.
+    let Direct::Asked(question) = r.direct("start_agent", serde_json::json!({"program": "codex", "folder": r.repo()})) else { panic!("asks") };
+    assert!(question.contains("sin tarea") && !question.contains("pasarle esta tarea"), "{question}");
+    let card = r.events.lock().unwrap().iter().rev().find_map(|e| if let AetherEvent::Confirm { what, .. } = e { Some(what.clone()) } else { None }).expect("a card");
+    assert!(card.contains("sin tarea") && card.contains(&r.repo()), "{card}");
+    assert!(r.writes().is_empty() && r.audit("term_spawn").is_empty(), "nothing starts before the yes");
+    assert_eq!(r.aether.say("sí").unwrap().reply, "Hecho. Agente iniciado.");
+    // The new agent is quiet and asks nothing, so a task would be typed within a few polls: none is.
+    std::thread::sleep(Duration::from_millis(400));
+    assert_eq!(r.writes(), [format!("spawn codex {}", r.repo())], "started, and nothing typed into it");
+    assert_eq!(r.audit("term_spawn"), [(true, "ok".to_owned())]);
+    assert!(r.audit("aether_task").is_empty(), "no task, so no delivery row");
+    assert_eq!(r.model_calls(), 0);
+}
+
+#[test]
+fn the_models_start_agent_still_asks_for_the_task_when_it_is_absent_or_empty() {
+    let r = rig();
+    for args in [
+        serde_json::json!({"program": "codex", "folder": r.repo()}),
+        serde_json::json!({"program": "codex", "folder": r.repo(), "task": ""}),
+        serde_json::json!({"program": "codex", "folder": r.repo(), "task": "   "}),
+    ] {
+        let outcome = r.aether.run_tool(&Call { tool: "start_agent".into(), args: args.clone() }, 4_000);
+        assert!(matches!(&outcome, ToolOutcome::Ask(q) if q == "¿Qué tarea quieres que haga el agente?"), "{args}");
+    }
+    assert!(r.confirms() == 0 && r.aether.question_expires().is_none(), "no launch is pending for a later yes");
+    assert!(r.writes().is_empty() && r.audit("term_spawn").is_empty());
 }
 
 #[test]

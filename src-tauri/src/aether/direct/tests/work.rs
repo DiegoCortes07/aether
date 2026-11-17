@@ -115,6 +115,21 @@ fn an_answer_whose_question_changed_after_the_card_presses_nothing() {
 }
 
 #[test]
+fn an_answer_whose_agent_stopped_waiting_after_the_card_presses_nothing() {
+    for intent in ["approve", "deny"] {
+        let r = rig();
+        waiting(&r);
+        assert!(matches!(key(&r, "t-a1", intent), Direct::Asked(_)), "{intent}");
+        // The permission was answered elsewhere: the session moved on, while its last lines still read the same.
+        r.store.push(AgentEvent::new(Agent::Codex, "s-a1", crate::collector::now_ms() + 1_000, Kind::ToolStart));
+        let reply = r.aether.say("sí").unwrap().reply;
+        assert_eq!(reply, "No pude hacerlo: Radar ya no ve que ese agente esté esperando un permiso; no se envió nada", "{intent}");
+        assert!(r.writes().is_empty(), "{intent}: no key for a question that is gone");
+        assert_eq!(r.audit("term_key"), [(true, "failed".to_owned())], "{intent}");
+    }
+}
+
+#[test]
 fn restart_stops_a_running_agent_then_starts_it_again_resuming_its_session_after_the_yes() {
     let r = rig();
     r.host.sessions.lock().unwrap()[1].linked_session_id = Some("0123456789abcdef".into());

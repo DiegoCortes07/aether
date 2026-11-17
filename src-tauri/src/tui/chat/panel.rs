@@ -104,6 +104,8 @@ const CLEAR_USAGE: &str = "Uso: /clear (sin argumentos)";
 const NO_CLEAR_CHAT: &str = "Sin chat no hay conversación que limpiar.";
 /// An engine without AETHER's tools (a fake) answering a command.
 const NO_DIRECT: &str = "este chat no puede ejecutar comandos de agentes";
+/// A typed write while a question waits for its answer.
+const QUESTION_FIRST: &str = "Hay una pregunta pendiente: responde sí o no primero.";
 /// The state a command's job starts in, before the tool reports one.
 const STATE_COMMAND: &str = "actuando";
 const KEY_ACTION: &str = "deepseek_key";
@@ -316,7 +318,8 @@ pub(in crate::tui) struct Panel {
     watch: watch::Watch,
     /// The Gentle Shell profile `/profile` chose for this run (never saved).
     profile: Option<String>,
-    /// The last message the user sent in the current conversation (`/retry`); forgotten when the conversation changes.
+    /// The last message the user sent in the current conversation (`/retry`), never an answer to a question; forgotten
+    /// when the conversation changes.
     last_submitted: Option<String>,
     /// Where `/export` writes by default (`exports` next to the database); `None` without a chat.
     exports: Option<std::path::PathBuf>,
@@ -412,7 +415,7 @@ impl Panel {
     }
 
     /// `run_command` with the radar row the user has selected (`tui::radar::host_row_id`: a linked session id or `t-<id>`),
-    /// which only `/new` uses: without `@carpeta` the agent starts in that row's folder. The agent commands (S11) start a
+    /// which `/new` uses: without a folder typed the agent starts in that row's folder. The agent commands (S11) start a
     /// job on the turn thread; `/help` and `/status` (S12) print at once; the rest answer in the note as before.
     pub(in crate::tui) fn run_command_scoped(&mut self, text: &str, session: Option<&str>) {
         let text = text.trim();
@@ -532,7 +535,8 @@ impl Panel {
         }
     }
 
-    /// An agent command (S11, S13): refused at once when there is no chat, a turn runs, or `/new` or `/project` has no
+    /// An agent command (S11, S13): refused at once when there is no chat, a turn runs, a write comes while a question
+    /// waits for its answer (only one is open at a time: the new one would replace it), or `/new` or `/project` has no
     /// folder to go to; otherwise a job on the turn thread (`direct::run`). Its result lands in the log when `poll` sees
     /// it end. `/watch` alone and `/watch off` answer at once from the panel's own list.
     fn direct_command(&mut self, command: Direct, session: Option<&str>) {
@@ -552,7 +556,11 @@ impl Panel {
             self.note = Some(BUSY_NOTE.to_owned());
             return;
         }
-        if matches!(command, Direct::New { folder: None, .. }) && session.is_none() {
+        if command.is_write() && self.question_waits() {
+            self.note = Some(QUESTION_FIRST.to_owned());
+            return;
+        }
+        if command.needs_selected_folder() && session.is_none() {
             self.note = Some(commands::direct::refusal(direct::NO_FOLDER, "new"));
             return;
         }
@@ -1074,15 +1082,25 @@ impl Panel {
             self.note = Some(BUSY_NOTE.to_owned());
             return Submit::Busy;
         }
+        // Read before the turn starts: the engine takes the question as soon as it hears the words.
+        let answers = self.question_waits() && crate::aether::protocol::parse_answer(text) != crate::aether::protocol::Answer::Other;
         let (said, scope) = (text.to_owned(), session.map(str::to_owned));
         if !self.start(engine, STATE_HEARD, move |engine| engine.say(&said, scope.as_deref()).map(|()| Finished::default())) {
             return Submit::Unavailable;
         }
         self.asking = false;
-        self.last_submitted = Some(text.to_owned());
+        // An answer («sí», «no», the dangerous-action phrase) is no message of the user's: `/retry` never resends it.
+        if !answers {
+            self.last_submitted = Some(text.to_owned());
+        }
         self.log.push(Entry::User(text.to_owned()));
         self.rendered.take();
         Submit::Sent
+    }
+
+    /// Whether a question waits for the user's answer: one was shown and not answered, or the engine still holds one.
+    fn question_waits(&self) -> bool {
+        self.asking || self.engine.as_ref().is_some_and(|engine| engine.question_expires().is_some())
     }
 
     /// Explicit cancellation: cancels the turn or pending question. Kept separate from focus navigation.

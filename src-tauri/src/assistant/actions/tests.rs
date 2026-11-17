@@ -394,17 +394,17 @@ fn credentials_are_refused_even_before_a_token_exists_and_a_dangerous_message_ne
     assert!(serde_json::to_value(&plain).unwrap().get("danger").is_none(), "an ordinary proposal carries no danger key");
     // A click without the phrase runs nothing and keeps the token so the user can type it.
     for wrong in [None, Some(""), Some("autorizo peligro"), Some("OK")] {
-        let err = reg.execute_confirmed(&risky.token, &risky.proposal, wrong, &w, Some(&mem), NOW + 1).unwrap_err();
+        let err = reg.execute_confirmed(&risky.token, &risky.proposal, wrong, &w, Some(&mem), &[], NOW + 1).unwrap_err();
         assert_eq!(err.code, "action_phrase", "{wrong:?}");
     }
     assert!(w.log().is_empty() && mem.audit_list(5).is_empty());
-    let out = reg.execute_confirmed(&risky.token, &risky.proposal, Some("  AUTORIZO PELIGRO "), &w, Some(&mem), NOW + 2).unwrap();
+    let out = reg.execute_confirmed(&risky.token, &risky.proposal, Some("  AUTORIZO PELIGRO "), &w, Some(&mem), &[], NOW + 2).unwrap();
     assert_eq!(out.status, "ok");
     assert_eq!(w.log().len(), 2);
     // The plain execute (no phrase) is how ordinary proposals have always run.
     assert!(reg.execute(&plain.token, &plain.proposal, &w, Some(&mem), NOW + 3).is_ok());
     // And the phrase cannot be used to run an ordinary token twice or to skip the other checks.
-    assert_eq!(reg.execute_confirmed(&risky.token, &risky.proposal, Some(MAX_PHRASE_FOR_TESTS), &w, Some(&mem), NOW + 4).unwrap_err().code, "action_unknown");
+    assert_eq!(reg.execute_confirmed(&risky.token, &risky.proposal, Some(MAX_PHRASE_FOR_TESTS), &w, Some(&mem), &[], NOW + 4).unwrap_err().code, "action_unknown");
 }
 
 const MAX_PHRASE_FOR_TESTS: &str = super::super::policy::MAX_PHRASE;

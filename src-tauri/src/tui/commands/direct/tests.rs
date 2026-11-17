@@ -31,9 +31,12 @@ fn every_agent_command_parses_its_arguments() {
     assert_eq!(ok("open build"), Direct::Open { agent: "build".into() });
     assert_eq!(ok("diff cmd"), Direct::Diff { mission: "cmd".into() });
     assert_eq!(ok("recommend arregla el login"), Direct::Recommend { task: "arregla el login".into() });
-    assert_eq!(ok("new codex arregla el login"), Direct::New { program: "codex".into(), folder: None, task: "arregla el login".into() });
-    assert_eq!(ok(r"new claude @C:\repo revisa la UI"), Direct::New { program: "claude".into(), folder: Some(r"C:\repo".into()), task: "revisa la UI".into() });
-    assert_eq!(ok(r#"new claude @"C:\Mis repos\app" revisa la UI"#), Direct::New { program: "claude".into(), folder: Some(r"C:\Mis repos\app".into()), task: "revisa la UI".into() }, "a quoted folder with spaces");
+    assert_eq!(ok("new codex arregla el login"), Direct::New { program: "codex".into(), folder: None, task: Some("arregla el login".into()) });
+    assert_eq!(ok(r"new claude @C:\repo revisa la UI"), Direct::New { program: "claude".into(), folder: Some(r"C:\repo".into()), task: Some("revisa la UI".into()) });
+    assert_eq!(ok(r#"new claude @"C:\Mis repos\app" revisa la UI"#), Direct::New { program: "claude".into(), folder: Some(r"C:\Mis repos\app".into()), task: Some("revisa la UI".into()) }, "a quoted folder with spaces");
+    // S11 `/new <programa> [carpeta]`: the task may be left out.
+    assert_eq!(ok("new codex"), Direct::New { program: "codex".into(), folder: None, task: None });
+    assert_eq!(ok(r"new codex @C:\repo"), Direct::New { program: "codex".into(), folder: Some(r"C:\repo".into()), task: None });
     assert_eq!(ok(r"mission C:\repo agrega un test"), Direct::Mission { repo: r"C:\repo".into(), task: "agrega un test".into() });
     assert_eq!(ok(r#"mission "C:\Mis repos\app" agrega un test"#), Direct::Mission { repo: r"C:\Mis repos\app".into(), task: "agrega un test".into() });
     assert_eq!(ok(r"mission @C:\repo agrega un test"), Direct::Mission { repo: r"C:\repo".into(), task: "agrega un test".into() }, "an @ before the repo is allowed");
@@ -45,7 +48,7 @@ fn arguments_that_do_not_fit_are_refused_with_the_usage_of_the_table() {
     for (line, name) in [
         ("agents x", "agents"), ("missions x", "missions"), ("tail", "tail"), ("tail a b", "tail"), ("tail a 0", "tail"), ("tail a 3 4", "tail"),
         ("send", "send"), ("send codex", "send"), ("send codex   ", "send"), ("stop", "stop"), ("stop a b", "stop"), ("open", "open"),
-        ("open a b", "open"), ("diff", "diff"), ("recommend", "recommend"), ("new", "new"), ("new codex", "new"), ("new codex @C:\\repo", "new"),
+        ("open a b", "open"), ("diff", "diff"), ("recommend", "recommend"), ("new", "new"),
         ("new codex @ tarea", "new"), ("mission", "mission"), ("mission C:\\repo", "mission"), ("mission @ tarea", "mission"),
     ] {
         let note = usage(line);
@@ -65,11 +68,52 @@ fn each_command_calls_its_tool_with_the_arguments_the_tool_takes() {
     assert_eq!(call(ok("new codex @C:/r tarea"), Some("C:/radar")), Some(("start_agent".into(), json!({"program": "codex", "folder": "C:/r", "task": "tarea"}))), "the typed folder wins");
     assert_eq!(call(ok("new codex tarea"), Some("C:/radar")), Some(("start_agent".into(), json!({"program": "codex", "folder": "C:/radar", "task": "tarea"}))), "the radar's folder");
     assert_eq!(call(ok("new codex tarea"), None), None, "no folder at all: no call");
+    assert_eq!(call(ok("new codex"), Some("C:/radar")), Some(("start_agent".into(), json!({"program": "codex", "folder": "C:/radar"}))), "no task typed: no `task` argument");
     assert_eq!(call(ok("open codex"), None), None, "/open resolves, it calls no tool");
     assert_eq!(call(ok("mission C:/r tarea"), None), Some(("dispatch_mission".into(), json!({"repo": "C:/r", "task": "tarea"}))));
     assert_eq!(call(Direct::Missions, None), Some(("mission_status".into(), json!({}))));
     assert_eq!(call(ok("diff cmd"), None), Some(("mission_status".into(), json!({"mission": "cmd"}))));
     assert_eq!(call(ok("recommend tarea"), None), Some(("recommend_agent".into(), json!({"task": "tarea"}))));
+}
+
+#[test]
+fn the_first_word_of_new_is_its_folder_when_it_is_an_existing_directory() {
+    let repo = if cfg!(windows) { r"C:\repo" } else { "/repo" };
+    let project = if cfg!(windows) { r"C:\proj" } else { "/proj" };
+    let web = std::path::Path::new(project).join("web").to_string_lossy().into_owned();
+    let dirs = [repo.to_owned(), web.clone()];
+    let resolve = |line: &str, project: Option<&str>| ok(line).with_typed_folder(project, |p| dirs.iter().any(|d| std::path::Path::new(d) == p));
+    let new = |folder: Option<&str>, task: Option<&str>| Direct::New { program: "claude".into(), folder: folder.map(str::to_owned), task: task.map(str::to_owned) };
+    assert_eq!(resolve(&format!("new claude {repo}"), None), new(Some(repo), None), "an absolute folder alone: no task");
+    assert_eq!(resolve(&format!("new claude \"{repo}\" revisa la UI"), None), new(Some(repo), Some("revisa la UI")), "quoted, then the task");
+    assert_eq!(resolve("new claude web revisa la UI", Some(project)), new(Some(&web), Some("revisa la UI")), "relative to the selected session's project");
+    assert_eq!(resolve("new claude web revisa la UI", None), new(None, Some("web revisa la UI")), "relative with no selection: part of the task");
+    assert_eq!(resolve("new claude revisa la UI", Some(project)), new(None, Some("revisa la UI")), "no directory: all of it is the task");
+    let missing = if cfg!(windows) { r"C:\nada" } else { "/nada" };
+    assert_eq!(resolve(&format!("new claude {missing} x"), Some(project)), new(None, Some(&format!("{missing} x"))), "a path that is no directory stays in the task");
+    assert_eq!(resolve(r"new claude @C:\otra web", Some(project)), new(Some(r"C:\otra"), Some("web")), "an @carpeta is never read again");
+    assert_eq!(resolve("new claude", Some(project)), new(None, None));
+    // Only the selection can give the folder unless an absolute path or an @carpeta was typed (no file system on the UI thread).
+    assert!(ok("new claude revisa").needs_selected_folder() && ok("new claude").needs_selected_folder() && ok("new claude web x").needs_selected_folder());
+    assert!(!ok(&format!("new claude {repo} x")).needs_selected_folder() && !ok(r"new claude @C:\repo").needs_selected_folder());
+    assert!(!ok("project").needs_selected_folder(), "/project keeps its own refusal");
+}
+
+#[test]
+fn the_writes_are_exactly_the_commands_the_table_says_ask_for_confirmation() {
+    let samples = [
+        "agents", "tail a", "send a b", "stop a", "new codex", "open a", "mission r t", "missions", "diff m", "merge m", "discard m",
+        "recommend t", "approve a", "deny a", "interrupt a", "restart a", "watch a", "alerts", "worktrees", "project", "memory", "profile p",
+    ];
+    let mut named: Vec<&str> = Vec::new();
+    for line in samples {
+        let direct = ok(line);
+        let command = find(direct.name()).unwrap();
+        assert_eq!(direct.is_write(), command.about.contains("pide confirmación"), "{line}");
+        named.push(command.name);
+    }
+    let agent_commands: Vec<&str> = COMMANDS.iter().filter(|c| Direct::parse(c.name, "").is_some()).map(|c| c.name).collect();
+    assert_eq!(named, agent_commands, "every agent command of the table is checked, in its order");
 }
 
 #[test]

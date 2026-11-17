@@ -203,9 +203,83 @@ fn new_starts_in_the_folder_typed_or_the_radar_row_and_otherwise_refuses_with_th
     let typed = format!("new codex @\"{}\" otra tarea", r.folder());
     r.run(&typed);
     assert!(r.entries().iter().any(|e| matches!(e, Entry::Confirm { what, .. } if what.contains("otra tarea"))));
+    r.say("no");
     r.run_scoped("new codex tarea", Some("s-nadie"));
-    assert!(matches!(r.last(), Entry::Error(why) if why.ends_with("Uso: /new <programa> [@carpeta] <tarea>")), "{:?}", r.last());
+    assert!(matches!(r.last(), Entry::Error(why) if why.ends_with("Uso: /new <programa> [carpeta] [tarea]")), "{:?}", r.last());
     assert_eq!(r.calls(), 0);
+}
+
+/// The `what` of the last confirmation card in the log.
+fn card(r: &Rig) -> String {
+    r.entries().iter().rev().find_map(|e| if let Entry::Confirm { what, .. } = e { Some(what.clone()) } else { None }).expect("a card")
+}
+
+#[test]
+fn new_takes_an_existing_folder_without_the_at_and_opens_the_agent_without_a_task_when_none_is_typed() {
+    let mut r = rig();
+    // An absolute folder needs neither the @ nor a radar row; nothing after it: the agent opens without a task.
+    let typed = format!("new codex \"{}\"", r.folder());
+    r.run(&typed);
+    let what = card(&r);
+    assert!(what.contains(&r.folder()) && what.contains("sin tarea"), "{what}");
+    r.say("no");
+    // A folder inside the radar row's project, then the task.
+    let web = r.dir.join("proj").join("web");
+    std::fs::create_dir_all(&web).unwrap();
+    r.run_scoped("new codex web revisa el README", Some("t-a1"));
+    let what = card(&r);
+    assert!(what.contains(&*web.to_string_lossy()) && what.contains("pasarle esta tarea: «revisa el README»"), "{what}");
+    r.say("no");
+    // Only the program: the radar row's folder and no task.
+    r.run_scoped("new codex", Some("t-a1"));
+    let what = card(&r);
+    assert!(what.contains(&r.folder()) && what.contains("sin tarea"), "{what}");
+    r.say("sí");
+    assert!(matches!(r.last(), Entry::Aether { text, .. } if text == "Hecho. Agente iniciado."), "{:?}", r.last());
+    assert_eq!(r.writes(), [format!("spawn codex {}", r.folder())]);
+    let mut audit = r.audit("term_spawn");
+    audit.sort();
+    assert_eq!(audit, ["ok", "rejected", "rejected"]);
+    assert_eq!(r.calls(), 0);
+}
+
+#[test]
+fn a_typed_write_waits_for_the_pending_answer_while_a_read_still_runs() {
+    let mut r = rig();
+    r.run("send build hola");
+    assert!(r.panel.asking());
+    r.panel.run_command("stop review");
+    assert!(!r.panel.busy(), "refused at once");
+    assert_eq!(r.panel.note(), Some("Hay una pregunta pendiente: responde sí o no primero."));
+    r.run("agents");
+    assert!(matches!(r.last(), Entry::Output { title, .. } if title == "Agentes (2)"), "{:?}", r.last());
+    assert!(r.panel.asking(), "the question still waits");
+    r.say("sí");
+    assert_eq!(r.writes(), ["a1:hola", "a1:\r"], "the yes answered the question on screen, not a later one");
+    assert!(r.audit("term_kill").is_empty(), "nothing was proposed for the stop");
+    assert_eq!(r.calls(), 0);
+}
+
+#[test]
+fn retry_resends_the_last_message_the_user_wrote_never_the_answer_to_a_question() {
+    let mut r = rig();
+    r.say("¿cómo va el build?");
+    r.run("send build hola");
+    r.say("sí");
+    assert_eq!(r.writes(), ["a1:hola", "a1:\r"]);
+    let calls = r.calls();
+    r.panel.run_command("retry");
+    assert_eq!(r.panel.note(), Some("Reenviado: «¿cómo va el build?»."), "the «sí» answered the question; it is not a message");
+    settle(&mut r.panel);
+    assert_eq!(r.calls(), calls + 1, "the message went to the model again");
+    assert_eq!(r.writes(), ["a1:hola", "a1:\r"], "nothing was typed again");
+    // Words that are no answer, typed while a question waits, are a message: the model gets them, and so does /retry.
+    r.run("send build adiós");
+    r.say("mejor dime qué hace review");
+    r.panel.run_command("retry");
+    assert_eq!(r.panel.note(), Some("Reenviado: «mejor dime qué hace review»."));
+    settle(&mut r.panel);
+    assert_eq!(r.writes(), ["a1:hola", "a1:\r"]);
 }
 
 #[test]

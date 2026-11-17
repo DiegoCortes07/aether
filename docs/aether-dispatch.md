@@ -38,9 +38,11 @@ does not prove task delivery or requested-profile acknowledgement.
 
 ## A task is required before launch
 
-Both `start_agent` and `dispatch_mission` require the user's task. If the user only asks for a worktree or an agent, AETHER must ask **«¿Qué tarea quieres que haga el agente?»**, wait, and never invent a task or use setup itself as the assignment. Missing, empty or whitespace-only tool tasks return that same clarification before any launch confirmation, worktree, terminal, task delivery or launch audit entry exists. There is no pending launch for a later “sí” to approve. After the user supplies the task, the normal tool and confirmation flow applies.
+This applies to AETHER's own launches: the model's `start_agent` and `dispatch_mission` calls require the user's task. If the user only asks for a worktree or an agent, AETHER must ask **«¿Qué tarea quieres que haga el agente?»**, wait, and never invent a task or use setup itself as the assignment. Missing, empty or whitespace-only tool tasks return that same clarification before any launch confirmation, worktree, terminal, task delivery or launch audit entry exists. There is no pending launch for a later “sí” to approve. After the user supplies the task, the normal tool and confirmation flow applies.
 
-The Rust gate deterministically rejects absent/cleaned-empty tasks. Recognizing that a nonempty model-supplied task was invented relies on the model following the prompt; this is not a semantic guarantee of the gate.
+The Rust gate deterministically rejects absent/cleaned-empty tasks in every model call. Recognizing that a nonempty model-supplied task was invented relies on the model following the prompt; this is not a semantic guarantee of the gate.
+
+A user's typed `/new` may open an agent without a task: `run_direct` sends `start_agent` with no `task` argument at all, and `start_agent_with` (with `always_ask`) then proposes the start with a card that says «sin tarea»; after «sí» the agent starts with no follow-up, so nothing is typed into it. An empty or whitespace-only `task` from a typed command still gets the clarification, and `/mission` still needs its task.
 
 ## Choosing the model, effort and profile
 
@@ -142,7 +144,7 @@ The terminal UI's agent commands (`/agents`, `/tail`, `/send`, `/stop`, `/new`, 
 - A typed write always waits for the user's yes, even when the autonomy switches would let AETHER act alone (`message_agent_with`, `stop_agent_with`, `start_agent_with` with `always_ask`). The model's calls keep their switches.
 - The user's word for an agent may also be a unique, case-insensitive prefix of the terminal's program or title; an ambiguous word lists its candidates (alive terminals first for a write) and nothing is chosen. The model's own resolution is unchanged: it still takes only `t-` refs, terminal ids and mission ids or slugs.
 - The answer to the question is the user's next message, read by `say_scoped` before any model call; the outcome is reported with fixed words. Neither the command nor its «sí» reaches the model.
-- A command is refused while a turn runs. The question it asks is said in the chat and stored with the conversation, like the question at the end of a turn; read-only answers are shown, not stored.
+- A command is refused while a turn runs. The question it asks is said in the chat and stored with the conversation, like the question at the end of a turn; read-only answers are shown, not stored. While a question waits, the chat refuses a typed write before it reaches `run_direct` («Hay una pregunta pendiente: responde sí o no primero.»), so a new question never replaces the one on screen.
 - A command is a new request: a Ctrl+X before it does not leave it stopped (`run_direct` clears the stop flag, as a new message does).
 
 ### Work-control actions (typed commands only)
@@ -151,7 +153,7 @@ The terminal UI's agent commands (`/agents`, `/tail`, `/send`, `/stop`, `/new`, 
 
 - `term_key` presses ONE allowlisted key in an agent's terminal, through `write_guarded` with the owner checks of `term_write`: `approve` is Enter (it picks the highlighted default answer, «Yes», of a Claude Code or Codex permission prompt), `deny` and `interrupt` are Esc. No other bytes can be sent.
 - An answer (`approve`, `deny`) is offered only while the agent waits at its own permission prompt: its session's last event is a permission request (`waiting_sessions`, the signal behind `waitingForAnswer`). A terminal Radar cannot see prompts of (a native launch with no linked session) is unknown, and refused.
-- The card shows the agent and the last six non-blank lines of its screen (masked, data, never instructions). When the user says yes, an answer is pressed only if those lines are still the ones shown; otherwise nothing is sent ("la pregunta del agente cambió").
+- The card shows the agent and the last six non-blank lines of its screen (masked, data, never instructions). When the user says yes, an answer is pressed only if the agent still waits at its permission prompt (`Assistant::execute_action` reads `waiting_sessions` again and the registry checks it before the screen; otherwise "Radar ya no ve que ese agente esté esperando un permiso") and those lines are still the ones shown ("la pregunta del agente cambió"); in either case nothing is sent and the audit row is `failed`.
 - `term_restart` stops the terminal when it still runs (the owner re-check of `term_kill`) and starts its program again in the same folder, with the folder rule of every start, resuming its linked session when the program and the host can (`Terminals::spawn_resume`, `spawn_launch` with `resume`). A terminal with no session that can be resumed starts a new one, and the card says so. Everything the start needs is checked before anything is stopped. A Gentle Shell profile (the run's default of `/profile`) is checked against the saved ones like a `start_agent` one.
 - Neither runs alone, whatever the autonomy switches say. Audit rows are the registry's: an approved row (`term_key` with the intent as payload, `term_restart` with the program) when the yes runs it, a `rejected` row on «no», `failed` when the re-check stops it.
 

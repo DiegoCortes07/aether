@@ -45,6 +45,8 @@ pub(crate) const TURN_CHARS: usize = 800;
 pub(crate) const USER_CHARS: usize = 2_000;
 /// A question left unanswered this long is dropped (the same minute the action tokens live).
 const QUESTION_MS: u64 = 60_000;
+/// What the card of a typed start with no task adds after what it does.
+const NO_TASK: &str = "sin tarea (se abre en reposo y le escribes tú)";
 
 /// What the screen needs to follow a turn.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -1143,11 +1145,18 @@ impl Aether {
     fn start_agent(&self, call: &Call) -> ToolOutcome { self.start_agent_with(call, false) }
 
     /// `start_agent`; with `always_ask` it waits for the user's yes even when the autonomy switches would let it start
-    /// the agent alone (a command the user typed: `direct`).
+    /// the agent alone (a command the user typed: `direct`). Only there may the call carry no `task` at all (a `/new`
+    /// with nothing after the folder): the agent then opens without one, which the card says, and nothing is typed into
+    /// it. The model's calls, and an empty task from anyone, still get the task question (`first_task`).
     fn start_agent_with(&self, call: &Call, always_ask: bool) -> ToolOutcome {
-        let (task, danger, confirm_only) = match self.first_task("start_agent", &call.text("task")) {
-            Ok(checked) => checked,
-            Err(refused) => return refused,
+        let without_task = always_ask && call.args.get("task").is_none();
+        let (task, danger, confirm_only) = if without_task {
+            (None, Vec::new(), true)
+        } else {
+            match self.first_task("start_agent", &call.text("task")) {
+                Ok((task, danger, confirm_only)) => (Some(task), danger, confirm_only),
+                Err(refused) => return refused,
+            }
         };
         let (model, effort, profile) = (call.text("model"), call.text("effort"), call.text("profile"));
         // A model with no program says which program serves it ("opus" is Claude Code, "astra" is Codex).
@@ -1165,11 +1174,18 @@ impl Aether {
             payload: program, explanation: "Pedido por el usuario en el chat".into(),
             launch: LaunchOptions { model: choice(model), effort: choice(effort), profile: choice(profile) },
         };
-        let then = Some(Followup { task, automatic: false });
-        self.act_with(raw, then, danger, confirm_only || always_ask)
+        match task {
+            Some(task) => self.act_with(raw, Some(Followup { task, automatic: false }), danger, confirm_only || always_ask),
+            None => self.act_noted(raw, None, danger, true, Some(NO_TASK)),
+        }
     }
 
     fn act_with(&self, raw: RawProposal, then: Option<Followup>, extra_danger: Vec<String>, confirm_only: bool) -> ToolOutcome {
+        self.act_noted(raw, then, extra_danger, confirm_only, None)
+    }
+
+    /// `act_with`; `note` follows what it does, on the card and in the question (a start with no task says so).
+    fn act_noted(&self, raw: RawProposal, then: Option<Followup>, extra_danger: Vec<String>, confirm_only: bool, note: Option<&str>) -> ToolOutcome {
         self.state("actuando");
         let (pending, rejected, auto) = self.assistant.propose_with(&raw, None, confirm_only);
         if let Some(done) = auto {
@@ -1188,7 +1204,11 @@ impl Aether {
             let what = what_it_does(&p.proposal, &p.target_label);
             let mut danger = p.danger.clone();
             danger.extend(extra_danger);
-            let what = match &then { Some(t) => format!("{what} y pasarle esta tarea: «{}»", clean(&t.task, 800)), None => what };
+            let what = match (&then, note) {
+                (Some(t), _) => format!("{what} y pasarle esta tarea: «{}»", clean(&t.task, 800)),
+                (None, Some(note)) => format!("{what} {note}"),
+                (None, None) => what,
+            };
             let question = self.ask_text(&what, &danger);
             // The card also shows what a key answers; the spoken question stays one sentence.
             let what = format!("{what}{}", screen_block(&p.screen));

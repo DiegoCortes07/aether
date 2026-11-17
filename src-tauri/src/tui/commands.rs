@@ -54,7 +54,7 @@ pub(crate) const COMMANDS: [Command; 41] = [
     Command { name: "tail", usage: "/tail <agente> [n]", about: "últimas líneas de un agente (20; máximo 60)", takes_args: true },
     Command { name: "send", usage: "/send <agente> <texto>", about: "escribe a un agente (pide confirmación)", takes_args: true },
     Command { name: "stop", usage: "/stop <agente>", about: "detiene un agente (pide confirmación)", takes_args: true },
-    Command { name: "new", usage: "/new <programa> [@carpeta] <tarea>", about: "inicia un agente con su tarea (pide confirmación)", takes_args: true },
+    Command { name: "new", usage: "/new <programa> [carpeta] [tarea]", about: "inicia un agente, con su tarea o sin ella (pide confirmación)", takes_args: true },
     Command { name: "open", usage: "/open <agente>", about: "abre la terminal de un agente", takes_args: true },
     Command { name: "mission", usage: "/mission <repo> <tarea>", about: "despacha una misión en un worktree aislado (pide confirmación)", takes_args: true },
     Command { name: "missions", usage: "/missions", about: "lista las misiones de esta sesión", takes_args: false },

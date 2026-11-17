@@ -134,7 +134,7 @@ fn the_agent_commands_say_their_arguments_and_which_ones_ask_for_confirmation() 
     assert_eq!(usage("tail"), Some(("/tail <agente> [n]", true)));
     assert_eq!(usage("send"), Some(("/send <agente> <texto>", true)));
     assert_eq!(usage("stop"), Some(("/stop <agente>", true)));
-    assert_eq!(usage("new"), Some(("/new <programa> [@carpeta] <tarea>", true)));
+    assert_eq!(usage("new"), Some(("/new <programa> [carpeta] [tarea]", true)));
     assert_eq!(usage("open"), Some(("/open <agente>", true)));
     assert_eq!(usage("mission"), Some(("/mission <repo> <tarea>", true)));
     assert_eq!(usage("missions"), Some(("/missions", false)));

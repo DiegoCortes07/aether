@@ -117,17 +117,17 @@ impl Panel {
 
     /// `/retry`: sends the panel's own last message of this conversation again, as a new turn (nothing is deleted;
     /// `/undo` first to replace the last exchange). Refused while a turn runs or a question waits, whose answer the
-    /// resent words would otherwise be.
+    /// resent words would otherwise be. An answer to a question is never that message (`submit_scoped`).
     fn retry_command(&mut self, session: Option<&str>) {
-        let Some(engine) = self.engine.clone() else {
+        if self.engine.is_none() {
             self.note = Some("Sin chat no hay mensaje que reenviar.".to_owned());
             return;
-        };
+        }
         if self.turn.is_some() {
             self.note = Some(BUSY_NOTE.to_owned());
             return;
         }
-        if self.asking || engine.question_expires().is_some() {
+        if self.question_waits() {
             self.note = Some(refusal(RETRY_QUESTION, "retry"));
             return;
         }
