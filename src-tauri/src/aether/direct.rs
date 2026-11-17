@@ -1,0 +1,151 @@
+//! AETHER's agent tools run by a slash command the user typed in the terminal client (aether-tui-terminal-manager S11),
+//! with no model turn.
+//!
+//! The same handlers the model's calls reach (`message_agent`, `stop_agent`, `start_agent`, `dispatch_mission`, and the
+//! read-only `terminal_agents`, `mission_status`, `recommend_agent`), so every gate, every refusal, the question with its
+//! `Confirm` event and pending slot, and the audit rows are the ones a model call gets. Two things differ, both on the
+//! user's side and both stricter or equal:
+//! * A write ALWAYS waits for the user's yes, even when the autonomy switches would let AETHER act alone: a command
+//!   asks exactly what the confirmation card says, and nothing runs before «sí».
+//! * What the user calls an agent (`resolve_reference`) also accepts a unique, case-insensitive prefix of the program or
+//!   title, and an ambiguous word lists its candidates instead of guessing. The model's own resolution
+//!   (`resolve_agent`, `resolve_selected`) is untouched: this one only turns the user's word into the exact `t-` ref the
+//!   tool then receives.
+//!
+//! The answer to the question is the user's next message, which `say_scoped` reads before any model call
+//! (`answer_pending`); `run_pending` reports the outcome with fixed words. So a command and its «sí» never reach the model.
+use crate::aether::protocol::Call;
+use crate::aether::{Aether, ToolOutcome};
+use crate::assistant::clean;
+use crate::terminal::protocol::SessionInfo;
+
+#[cfg(test)]
+mod tests;
+
+/// The tools a command may run: the agent and mission tools of S11, nothing else.
+const TOOLS: [&str; 7] = ["terminal_agents", "message_agent", "stop_agent", "start_agent", "dispatch_mission", "mission_status", "recommend_agent"];
+/// Characters a read tool may answer with (the model's per-result budget is about the same).
+const BUDGET: usize = 16_000;
+/// Candidates an ambiguous word lists.
+const CANDIDATES: usize = 8;
+const BUSY: &str = "AETHER sigue con un turno: espera a que termine o cancélalo con Ctrl+X";
+const NO_HOST: &str = "no hay conexión con las terminales de Radar: el host de terminales no está activo; ábrelo desde Radar y vuelve a intentarlo";
+
+/// What a command produced.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Direct {
+    /// A read tool's answer, exactly what the model would get (JSON).
+    Answer(String),
+    /// A write now waits for the user's yes: the `Confirm` event went out, the question was said in the chat as at the
+    /// end of a turn, and the pending slot holds the action.
+    Asked(String),
+    /// The tool (or the reference) was refused: one sentence of why, nothing was done.
+    Refused(String),
+}
+
+impl Aether {
+    /// Runs one of the S11 tools for a command. Blocking (the host is asked), so the caller runs it off the UI thread.
+    /// Refused while a turn runs, like a second message. `target` is resolved with `resolve_reference` first (alive
+    /// terminals preferred for a write) and the tool receives its exact `t-` ref.
+    pub(crate) fn run_direct(&self, call: &Call) -> Result<Direct, String> {
+        if !TOOLS.contains(&call.tool.as_str()) {
+            return Err(format!("«{}» no se puede ejecutar como comando", clean(&call.tool, 40)));
+        }
+        let Ok(_turn) = self.turn.try_lock() else { return Err(BUSY.to_owned()) };
+        let mut call = call.clone();
+        if let Some(raw) = call.args.get("target").and_then(|v| v.as_str()).map(str::to_owned) {
+            match self.resolve_reference(&raw, call.tool != "terminal_agents") {
+                Ok(id) => call.args["target"] = serde_json::json!(format!("t-{id}")),
+                Err(why) => {
+                    let _ = self.refuse(&call.tool, &why);
+                    self.state("reposo");
+                    return Ok(Direct::Refused(why));
+                }
+            }
+        }
+        let outcome = match call.tool.as_str() {
+            "message_agent" => self.message_agent_with(&call, true),
+            "stop_agent" => self.stop_agent_with(&call, true),
+            "start_agent" => self.start_agent_with(&call, true),
+            // `dispatch_mission` always asks (`ask_op`); the read tools never write.
+            _ => self.run_tool_recorded(&call, BUDGET, None),
+        };
+        let direct = match outcome {
+            // What a turn does with a question: say it (it is stored with the conversation, so the «sí» reads in context).
+            ToolOutcome::Ask(question) => Direct::Asked(self.finish(&question)),
+            ToolOutcome::Result(text) => match text.strip_prefix("refused: ") {
+                Some(why) => Direct::Refused(why.to_owned()),
+                None => Direct::Answer(text),
+            },
+        };
+        self.state("reposo");
+        Ok(direct)
+    }
+
+    /// The exact host terminal id (without `t-`) the user's word names, for `/open` and `/tail`: any terminal of the
+    /// host, alive or not. Blocking (the host is asked).
+    pub(crate) fn resolve_terminal(&self, raw: &str) -> Result<String, String> {
+        self.resolve_reference(raw, false)
+    }
+
+    /// What the user calls an agent: a `t-` ref or a terminal id, a mission's id or slug (its terminal), or a unique,
+    /// case-insensitive prefix of a terminal's program or title. With `alive_first`, a prefix shared by several
+    /// terminals is narrowed to the alive ones before it is called ambiguous. Never a guess: several candidates are
+    /// listed, none is chosen.
+    fn resolve_reference(&self, raw: &str, alive_first: bool) -> Result<String, String> {
+        let raw = raw.trim();
+        if raw.is_empty() {
+            return Err("falta decir qué agente: su ref t-…, el id de su terminal, su misión o el principio de su programa o título".into());
+        }
+        let Some(term) = self.assistant.terminals() else { return Err(NO_HOST.into()) };
+        let list = term.list().map_err(|e| format!("no pude consultar las terminales: {}", clean(&e.message, 120)))?;
+        let id = raw.strip_prefix("t-").unwrap_or(raw);
+        if list.iter().any(|s| s.id == id) {
+            return Ok(id.to_owned());
+        }
+        let mission = self.missions.lock().unwrap().iter().rev().find(|m| m.request.id == raw || m.request.plan.slug == raw).cloned();
+        if let Some(m) = mission {
+            return if list.iter().any(|s| s.id == m.hosted) { Ok(m.hosted) } else { Err(format!("la terminal de la misión «{}» ya no está en el host", clean(&m.request.plan.slug, 40))) };
+        }
+        let word = raw.to_lowercase();
+        let mut found: Vec<&SessionInfo> = list.iter().filter(|s| s.program.to_lowercase().starts_with(&word) || s.title.to_lowercase().starts_with(&word)).collect();
+        if alive_first && found.len() > 1 && found.iter().any(|s| s.alive) {
+            found.retain(|s| s.alive);
+        }
+        match found.as_slice() {
+            [one] => Ok(one.id.clone()),
+            [] => Err(format!("no encuentro ningún agente «{}»; /agents los lista", clean(raw, 40))),
+            many => {
+                let named: Vec<String> = many.iter().take(CANDIDATES).map(|s| format!("t-{} ({} · {})", s.id, clean(&s.program, 20), clean(&s.title, 30))).collect();
+                let more = if many.len() > CANDIDATES { format!(" y {} más", many.len() - CANDIDATES) } else { String::new() };
+                Err(format!("«{}» puede ser varios agentes: {}{more}; escribe su ref t-…", clean(raw, 40), named.join(", ")))
+            }
+        }
+    }
+
+    /// The folder of a radar row (`tui::radar::host_row_id`: a linked session id, or `t-<id>` for a terminal with
+    /// none): that terminal's active agent folder or its own, else the newest project the session's events name, else
+    /// the folder of a terminal linked to it. `None` when nothing says. Blocking (the host may be asked).
+    pub(crate) fn session_folder(&self, row: &str) -> Option<String> {
+        let row = row.trim();
+        if row.is_empty() {
+            return None;
+        }
+        let list = || self.assistant.terminals().and_then(|t| t.list().ok()).unwrap_or_default();
+        let folder = |s: &SessionInfo| {
+            let active = crate::assistant::actions::targets(std::slice::from_ref(s)).into_iter().next().map(|t| t.cwd);
+            active.filter(|c| !c.trim().is_empty()).unwrap_or_else(|| s.cwd.clone())
+        };
+        if let Some(id) = row.strip_prefix("t-") {
+            return list().iter().find(|s| s.id == id).map(folder).filter(|c| !c.trim().is_empty());
+        }
+        let project = self.assistant.events().into_iter().rev().find(|e| e.session_id == row && e.project.as_deref().is_some_and(|p| !p.trim().is_empty())).and_then(|e| e.project);
+        project.or_else(|| list().iter().find(|s| s.linked_session_id.as_deref() == Some(row)).map(folder).filter(|c| !c.trim().is_empty()))
+    }
+
+    /// When the open question expires (ms since the epoch), if one is open and still answerable. Reads one slot.
+    pub(crate) fn question_expires(&self) -> Option<u64> {
+        let now = crate::collector::now_ms();
+        self.pending.lock().unwrap().as_ref().map(|p| p.expires_at()).filter(|at| *at >= now)
+    }
+}

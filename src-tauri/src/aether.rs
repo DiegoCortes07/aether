@@ -32,6 +32,7 @@ pub mod quota;
 pub mod workspace;
 pub mod world;
 pub(crate) mod agents;
+pub(crate) mod direct;
 pub(crate) mod dispatch;
 
 pub const MAX_STEPS: usize = 6;
@@ -1091,7 +1092,11 @@ impl Aether {
         Ok((task, danger, confirm_only))
     }
 
-    fn start_agent(&self, call: &Call) -> ToolOutcome {
+    fn start_agent(&self, call: &Call) -> ToolOutcome { self.start_agent_with(call, false) }
+
+    /// `start_agent`; with `always_ask` it waits for the user's yes even when the autonomy switches would let it start
+    /// the agent alone (a command the user typed: `direct`).
+    fn start_agent_with(&self, call: &Call, always_ask: bool) -> ToolOutcome {
         let (task, danger, confirm_only) = match self.first_task("start_agent", &call.text("task")) {
             Ok(checked) => checked,
             Err(refused) => return refused,
@@ -1113,10 +1118,8 @@ impl Aether {
             launch: LaunchOptions { model: choice(model), effort: choice(effort), profile: choice(profile) },
         };
         let then = Some(Followup { task, automatic: false });
-        self.act_with(raw, then, danger, confirm_only)
+        self.act_with(raw, then, danger, confirm_only || always_ask)
     }
-
-    fn act(&self, raw: RawProposal, then: Option<Followup>) -> ToolOutcome { self.act_with(raw, then, vec![], false) }
 
     fn act_with(&self, raw: RawProposal, then: Option<Followup>, extra_danger: Vec<String>, confirm_only: bool) -> ToolOutcome {
         self.state("actuando");

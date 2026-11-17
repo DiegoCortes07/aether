@@ -37,21 +37,28 @@ impl Aether {
 
     /// `message_agent`: the user's words typed into an agent's terminal. The agent is a `t-` ref, a terminal id or a
     /// mission's id or slug. The confirmation rules are those of every `term_write`.
-    pub(in crate::aether) fn message_agent(&self, call: &Call) -> ToolOutcome {
+    pub(in crate::aether) fn message_agent(&self, call: &Call) -> ToolOutcome { self.message_agent_with(call, false) }
+
+    /// `message_agent`; with `always_ask` it waits for the user's yes even when the autonomy switches would let it
+    /// write alone (a command the user typed: `aether::direct`).
+    pub(in crate::aether) fn message_agent_with(&self, call: &Call, always_ask: bool) -> ToolOutcome {
         let target = match self.call_target("message_agent", call) { Ok(t) => t, Err(refused) => return refused };
-        self.act(RawProposal {
+        self.act_with(RawProposal {
             title: "Mensaje a un agente".into(), target_session: target, action: "term_write".into(),
             payload: call.text("text"), explanation: "Pedido por el usuario en el chat".into(), launch: Default::default(),
-        }, None)
+        }, None, vec![], always_ask)
     }
 
     /// `stop_agent`: stops that terminal and everything it started, after the user's yes.
-    pub(in crate::aether) fn stop_agent(&self, call: &Call) -> ToolOutcome {
+    pub(in crate::aether) fn stop_agent(&self, call: &Call) -> ToolOutcome { self.stop_agent_with(call, false) }
+
+    /// `stop_agent`; `always_ask` as in `message_agent_with`.
+    pub(in crate::aether) fn stop_agent_with(&self, call: &Call, always_ask: bool) -> ToolOutcome {
         let target = match self.call_target("stop_agent", call) { Ok(t) => t, Err(refused) => return refused };
-        self.act(RawProposal {
+        self.act_with(RawProposal {
             title: "Detener una terminal".into(), target_session: target, action: "term_kill".into(),
             payload: String::new(), explanation: "Pedido por el usuario en el chat".into(), launch: Default::default(),
-        }, None)
+        }, None, vec![], always_ask)
     }
 
     /// The `t-` ref a call's `target` (or `mission`) argument names.

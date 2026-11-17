@@ -134,6 +134,16 @@ metadata their sessions retain their ordinary project grouping.
 - To talk to an agent ("dile a X que ...") the model calls `message_agent` with the user's own words. The confirmation rules of every write are unchanged: the user's yes first, never by voice for a dangerous text, and never a message that starts with `!`.
 - A mission whose terminal ended is refused with "la misión ya terminó" instead of typing into nothing.
 
+## Running the tools from a typed command
+
+The terminal UI's agent commands (`/agents`, `/tail`, `/send`, `/stop`, `/new`, `/mission`, `/missions`, `/diff`, `/recommend`; see `docs/aether-tui-commands.md`) call these same tools without a model turn, through `Aether::run_direct` (`src-tauri/src/aether/direct.rs`). Only these seven tools can be run that way: `terminal_agents`, `message_agent`, `stop_agent`, `start_agent`, `dispatch_mission`, `mission_status` and `recommend_agent`.
+
+- The handlers, gates and refusals are the model's. A write emits the same `Confirm` event, fills the same pending slot (60 s) and writes the same audit rows: none when proposed, an approved row when the yes runs it, a `rejected` row when a terminal action is refused with «no».
+- A typed write always waits for the user's yes, even when the autonomy switches would let AETHER act alone (`message_agent_with`, `stop_agent_with`, `start_agent_with` with `always_ask`). The model's calls keep their switches.
+- The user's word for an agent may also be a unique, case-insensitive prefix of the terminal's program or title; an ambiguous word lists its candidates (alive terminals first for a write) and nothing is chosen. The model's own resolution is unchanged: it still takes only `t-` refs, terminal ids and mission ids or slugs.
+- The answer to the question is the user's next message, read by `say_scoped` before any model call; the outcome is reported with fixed words. Neither the command nor its «sí» reaches the model.
+- A command is refused while a turn runs. The question it asks is said in the chat and stored with the conversation, like the question at the end of a turn; read-only answers are shown, not stored.
+
 ## Which agent (router)
 
 `src-tauri/src/aether/dispatch/router.rs` is a pure function over the task's words and the host's `programs()` list.
