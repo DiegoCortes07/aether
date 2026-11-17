@@ -24,7 +24,7 @@ impl Aether {
     pub(in crate::aether) fn profiles(&self) -> Vec<ProfileInfo> { let source = self.profile_source.lock().unwrap().clone(); source() }
 
     #[cfg(test)]
-    pub(in crate::aether) fn set_profile_source(&self, source: std::sync::Arc<dyn Fn() -> Vec<ProfileInfo> + Send + Sync>) { *self.profile_source.lock().unwrap() = source; }
+    pub(crate) fn set_profile_source(&self, source: std::sync::Arc<dyn Fn() -> Vec<ProfileInfo> + Send + Sync>) { *self.profile_source.lock().unwrap() = source; }
 
     /// A profile that is not saved is refused naming the ones that are, before the user is asked anything.
     pub(in crate::aether) fn check_profile(&self, name: Option<&str>) -> Result<(), String> {

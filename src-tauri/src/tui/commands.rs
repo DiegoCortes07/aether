@@ -5,8 +5,10 @@
 //! The table only describes. What a command does stays where it already lived: `keys::State::command` (`key`),
 //! the loop (`provider` alone opens the modal) and `chat::Panel::run_command` (the rest); a test walks the table
 //! and fails when a listed command is answered by none of them. The agent commands (S11: `/agents`, `/tail`, `/send`,
-//! `/stop`, `/new`, `/open`, `/mission`, `/missions`, `/diff`, `/recommend`) are parsed and worded in `direct`, and run
-//! AETHER's own tools without the model (`aether::direct`). `docs/aether-tui-commands.md` lists them all.
+//! `/stop`, `/new`, `/open`, `/mission`, `/missions`, `/diff`, `/recommend`) and the work-control commands (S13:
+//! `/approve`, `/deny`, `/interrupt`, `/restart`, `/watch`, `/alerts`, `/worktrees`, `/project`, `/memory`, `/profile`)
+//! are parsed and worded in `direct`, and run AETHER's own tools without the model (`aether::direct`).
+//! `docs/aether-tui-commands.md` lists them all.
 
 use super::theme;
 use super::tree::CURSOR;
@@ -37,7 +39,7 @@ pub(crate) struct Command {
 pub(crate) const KEY: &str = "key";
 
 /// `clear` stays the last row: the key machine's tests walk the table up to it.
-pub(crate) const COMMANDS: [Command; 18] = [
+pub(crate) const COMMANDS: [Command; 28] = [
     Command { name: "provider", usage: "/provider <deepseek|auto|agy|claude|openai>", about: "abre el selector de proveedor", takes_args: true },
     Command { name: KEY, usage: "/key deepseek", about: "guarda la clave de DeepSeek", takes_args: true },
     Command { name: "login", usage: "/login openai", about: "inicia sesión con OpenAI (Codex)", takes_args: true },
@@ -55,6 +57,16 @@ pub(crate) const COMMANDS: [Command; 18] = [
     Command { name: "missions", usage: "/missions", about: "lista las misiones de esta sesión", takes_args: false },
     Command { name: "diff", usage: "/diff <misión>", about: "muestra los cambios de una misión", takes_args: true },
     Command { name: "recommend", usage: "/recommend <tarea>", about: "recomienda agente y modelo para una tarea", takes_args: true },
+    Command { name: "approve", usage: "/approve <agente>", about: "aprueba el permiso que pide un agente: pulsa Enter (pide confirmación)", takes_args: true },
+    Command { name: "deny", usage: "/deny <agente>", about: "rechaza el permiso que pide un agente: pulsa Esc (pide confirmación)", takes_args: true },
+    Command { name: "interrupt", usage: "/interrupt <agente>", about: "interrumpe lo que hace un agente: pulsa Esc (pide confirmación)", takes_args: true },
+    Command { name: "restart", usage: "/restart <agente>", about: "reinicia un agente en su carpeta y reanuda su sesión (pide confirmación)", takes_args: true },
+    Command { name: "watch", usage: "/watch [off] [agente]", about: "avisa cuando un agente termina, pide permiso o queda en reposo", takes_args: true },
+    Command { name: "alerts", usage: "/alerts", about: "sesiones que te necesitan ahora: permisos y errores", takes_args: false },
+    Command { name: "worktrees", usage: "/worktrees [repo]", about: "worktrees de las misiones y del repositorio", takes_args: true },
+    Command { name: "project", usage: "/project [carpeta]", about: "ficha del proyecto: stack, ramas, commits y cambios", takes_args: true },
+    Command { name: "memory", usage: "/memory [consulta]", about: "estado de Engram y recuerdos del proyecto seleccionado", takes_args: true },
+    Command { name: "profile", usage: "/profile [perfil]", about: "perfiles de Gentle Shell y el de /new gentle-shell en esta sesión", takes_args: true },
     Command { name: "clear", usage: "/clear", about: "limpia la conversación en pantalla", takes_args: false },
 ];
 

@@ -2,7 +2,7 @@
 
 Every command of the input bar of the terminal UI (`aether-tui`). Type `/` (or `:` in navigation) to see them with their usage; Tab completes, Enter runs. The list comes from one table, `src-tauri/src/tui/commands.rs` (`COMMANDS`): the popup, the «Comando desconocido» note, `/help` and the usage in every refusal all read it.
 
-Tracker: `odd/tasks/aether-tui-terminal-manager.md` (S11, S12). How the agent commands reach AETHER's tools: `docs/aether-dispatch.md`, section "Running the tools from a typed command".
+Tracker: `odd/tasks/aether-tui-terminal-manager.md` (S11, S12, S13). How the agent commands reach AETHER's tools: `docs/aether-dispatch.md`, section "Running the tools from a typed command" (and "Work-control actions" for the keys and the restart).
 
 ## Commands
 
@@ -25,6 +25,16 @@ Tracker: `odd/tasks/aether-tui-terminal-manager.md` (S11, S12). How the agent co
 | `/missions` | Lists the missions of this session: agent, terminal, branch, state and diff | No |
 | `/diff <misión>` | The diff of one mission (by id or slug), read now inside its worktree | No |
 | `/recommend <tarea>` | Suggests the agent and model for a task, with the reason; only a suggestion | No |
+| `/approve <agente>` | Answers the agent's permission prompt with Enter (its highlighted default, «Yes» in Claude Code and Codex). Only while the agent waits for permission; the card shows its last lines | Yes, always |
+| `/deny <agente>` | Answers the agent's permission prompt with Esc. Only while the agent waits for permission | Yes, always |
+| `/interrupt <agente>` | Presses Esc, the interrupt key of Claude Code and Codex (the host cannot pause a process, so this is the `/pause` of other terminals) | Yes, always |
+| `/restart <agente>` | Stops the terminal if it still runs, and starts its program again in the same folder, resuming its linked session when it has one (else a new session, said on the card) | Yes, always |
+| `/watch [off] [agente]` | `/watch <agente>`: tells you in the chat (and rings the bell) when it ends, starts waiting for permission or goes idle after working. Bare, lists the watched ones; `/watch off <agente>` stops. For this run only | No |
+| `/alerts` | The sessions that need you now (waiting for permission, or in error), newest first, with their `t-` ref when a hosted terminal runs them | No |
+| `/worktrees [repo]` | The missions' worktrees of this session (repository, branch, folder, agent alive or not) and `git worktree list` of the repository (or of the radar's selected session's project). Read-only | No |
+| `/project [carpeta]` | The project card (stack, branches, recent commits, changed files) of the folder, or of the radar's selected session's project, under the same path guards as AETHER's `project_card` | No |
+| `/memory [consulta]` | Engram's status and, for the radar's selected session's project, its recent context or a search. Only the Engram project mapped to that exact folder is read | No |
+| `/profile [perfil]` | Bare, lists the saved Gentle Shell profiles and the default of this session; with a name, makes it the profile `/new gentle-shell` (and `/restart` of Gentle Shell) uses in this session. Never saved | No |
 | `/clear` | Clears the conversation on screen; what is stored stays as AETHER's context | No |
 
 ## The agent commands
@@ -50,9 +60,21 @@ A word that fits several terminals is refused with the candidates (`t-…` with 
 
 A command that does not fit its usage answers in the chat header with `Uso: <usage> — <what it does>.`. A refusal from a tool or from the agent's name is one sentence in the conversation that ends with the usage, for example `No encuentro ningún agente «x»; /agents los lista. Uso: /send <agente> <texto>`.
 
+## The work-control commands
+
+`/approve`, `/deny`, `/interrupt`, `/restart`, `/alerts`, `/worktrees`, `/project`, `/memory` and `/profile` run on the turn thread too, with no model call, and only from a typed command: the model has no tool for them.
+
+- **Keys.** `/approve`, `/deny` and `/interrupt` press exactly one key in the agent's terminal (Enter, Esc, Esc), through the owner-checked write `/send` uses; nothing else can be sent. `/approve` and `/deny` need the agent to be waiting at its own permission prompt, as its session's events show it; any other state, or a terminal whose prompts Radar cannot see, is refused in one sentence. The card shows the agent and its last six lines (masked); after «sí» the key is pressed only if those lines are still on its screen, otherwise nothing is sent.
+- **Restart.** `/restart` checks the program and the folder first, then stops the terminal (if it runs) and starts the same program in the same folder, continuing its linked session when there is one. One card, one «sí», one audit row.
+- **Watch.** `/watch` keeps a list for this run. It has no polling of its own: on each host listing the panel already receives, it compares the watched terminals with the last one and posts one line per change (ended with its exit code, waiting for permission, idle after working). An agent that ended leaves the list. The baseline (the first listing after `/watch`) says nothing.
+- **Views.** `/alerts`, `/worktrees`, `/project`, `/memory` and `/profile` only read. `/worktrees` and `/project` take a typed folder or the radar's selected session's project, and pass the path guards of AETHER's project tools (working roots or projects already seen); git runs through the same runner as the missions. `/memory` reads Engram only for the project Engram maps to that exact folder (a project with the same name elsewhere is listed, not read); an unreachable Engram is one sentence.
+- **Profile.** `/profile <perfil>` must be a saved Gentle Shell profile (an unknown one is refused naming the saved ones). It applies to `/new gentle-shell …` for the rest of this run; any other program starts without it.
+
 ## For the run loop
 
 The chat panel exposes two seams the loop (`src-tauri/src/tui.rs`) uses:
 
-- `Panel::run_command_scoped(text, session)`: `run_command` with the radar row selected (`radar::host_row_id`); only `/new` uses it.
-- `Panel::take_requests() -> Vec<Request>`: what commands asked of the loop, taken after `poll`. Today one kind: `Request::OpenTerminal(id)` from `/open`, with the exact host terminal id (no `t-`).
+- `Panel::run_command_scoped(text, session)`: `run_command` with the radar row selected (`radar::host_row_id`); `/new`, `/project`, `/worktrees` and `/memory` use it.
+- `Panel::take_requests() -> Vec<Request>`: what commands asked of the loop, taken after `poll`:
+  - `Request::OpenTerminal(id)` from `/open`, with the exact host terminal id (no `t-`);
+  - `Request::Bell` from `/watch`: a watched agent changed and its line is already in the log; the loop rings the terminal bell (for example by writing `\x07`). Nothing was written to any agent's terminal.

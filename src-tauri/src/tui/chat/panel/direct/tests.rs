@@ -14,6 +14,9 @@ use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Mutex;
 
+/// The work-control commands of S13 through the panel, over this same rig.
+mod work;
+
 struct Counting(Arc<AtomicUsize>);
 impl Provider for Counting {
     fn name(&self) -> &'static str { "agy" }
@@ -30,7 +33,10 @@ struct Host { sessions: Mutex<Vec<SessionInfo>>, log: Mutex<Vec<String>> }
 impl Terminals for Host {
     fn list(&self) -> Result<Vec<SessionInfo>, TermError> { Ok(self.sessions.lock().unwrap().clone()) }
     fn programs(&self) -> Result<Vec<ProgramInfo>, TermError> {
-        Ok(vec![ProgramInfo { id: "codex".into(), label: "Codex".into(), available: true, can_resume: true }])
+        Ok(vec![
+            ProgramInfo { id: "codex".into(), label: "Codex".into(), available: true, can_resume: true },
+            ProgramInfo { id: "gentle-shell".into(), label: "Gentle Shell".into(), available: true, can_resume: true },
+        ])
     }
     fn write_guarded(&self, id: &str, bytes: &[u8], _: &ExpectedOwner) -> Result<(), TermError> {
         self.log.lock().unwrap().push(format!("{id}:{}", String::from_utf8_lossy(bytes)));
@@ -44,7 +50,7 @@ impl Terminals for Host {
     }
 }
 
-struct Rig { panel: Panel, host: Arc<Host>, model: Arc<AtomicUsize>, db: std::path::PathBuf, dir: std::path::PathBuf }
+struct Rig { panel: Panel, host: Arc<Host>, model: Arc<AtomicUsize>, db: std::path::PathBuf, dir: std::path::PathBuf, store: Arc<EventStore> }
 impl Drop for Rig {
     fn drop(&mut self) {
         self.panel.shutdown(Duration::from_secs(2));
@@ -99,12 +105,13 @@ fn rig() -> Rig {
     let host = Arc::new(Host { sessions: Mutex::new(vec![agent("a1", "build", &folder), agent("a2", "review", &folder)]), log: Mutex::new(vec![]) });
     let model = Arc::new(AtomicUsize::new(0));
     let counting = model.clone();
-    let parts = assistant::Parts { store: Arc::new(EventStore::new(8)), usage: Arc::new(Vec::new), claude: Arc::new(crate::usage::ClaudeUsageStatus::default) };
+    let store = Arc::new(EventStore::new(32));
+    let parts = assistant::Parts { store: store.clone(), usage: Arc::new(Vec::new), claude: Arc::new(crate::usage::ClaudeUsageStatus::default) };
     let chat = assistant::assemble_with(&db, parts, move || assistant::Providers {
         primary: Arc::new(Counting(counting)), fallback: None, limits: crate::assistant::Limits::default(), key_reader: Arc::new(|| None),
     }, host.clone()).ok().expect("assembles over an existing database");
     let panel = Panel::open(chat).observe_host_with(host.clone(), crate::persistence::Hidden::default());
-    Rig { panel, host, model, db, dir }
+    Rig { panel, host, model, db, dir, store }
 }
 
 fn output(entry: &Entry) -> (String, String) {

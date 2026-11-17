@@ -263,6 +263,9 @@ pub(super) struct HostObservation {
     stop: std::sync::mpsc::Sender<()>,
     /// What the newest observation saw, kept for `/status` (the loop drains `rx`).
     seen: Arc<Mutex<Option<HostSeen>>>,
+    /// The newest listing that answered, numbered (`/watch` compares watched terminals on each new one; the loop
+    /// keeps draining `rx` for the radar).
+    latest: Arc<Mutex<Option<(u64, Vec<SessionInfo>)>>>,
 }
 
 /// One observation in numbers (S12 `/status`): whether the host was up (`None`: this link cannot tell) and the
@@ -280,6 +283,8 @@ impl HostObservation {
         let (stop, stopped) = channel();
         let seen = Arc::new(Mutex::new(None));
         let record = seen.clone();
+        let latest = Arc::new(Mutex::new(None));
+        let keep = latest.clone();
         std::thread::spawn(move || loop {
             let at = std::time::Instant::now();
             let snapshot = terminals.list().map(|mut list| {
@@ -295,6 +300,11 @@ impl HostObservation {
                 Err(()) => HostSeen { connected: Some(false), alive: 0, ended: 0 },
             };
             *record.lock().unwrap_or_else(|e| e.into_inner()) = Some(counted);
+            if let Ok(list) = &snapshot {
+                let mut kept = keep.lock().unwrap_or_else(|e| e.into_inner());
+                let seq = kept.as_ref().map_or(0, |(seq, _)| seq + 1);
+                *kept = Some((seq, list.clone()));
+            }
             match tx.try_send((at, snapshot)) {
                 Err(std::sync::mpsc::TrySendError::Disconnected(_)) => break,
                 _ => {}
@@ -304,13 +314,19 @@ impl HostObservation {
                 _ => break,
             }
         });
-        Self { rx, stop, seen }
+        Self { rx, stop, seen, latest }
     }
 
     pub(super) fn take(&self) -> Option<(std::time::Instant, Result<Vec<SessionInfo>, ()>)> { self.rx.try_iter().last() }
 
     /// What the newest observation saw (`None` before the first); asks nothing.
     pub(super) fn seen(&self) -> Option<HostSeen> { *self.seen.lock().unwrap_or_else(|e| e.into_inner()) }
+
+    /// The newest listing that answered, when it is newer than the one numbered `after` (`None`: none yet). Asks nothing.
+    pub(super) fn latest_after(&self, after: Option<u64>) -> Option<(u64, Vec<SessionInfo>)> {
+        let kept = self.latest.lock().unwrap_or_else(|e| e.into_inner());
+        kept.as_ref().filter(|(seq, _)| after.is_none_or(|a| *seq > a)).cloned()
+    }
 }
 
 impl Drop for HostObservation {

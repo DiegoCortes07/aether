@@ -141,3 +141,101 @@ fn help_lists_every_command_of_the_table_and_points_to_the_shortcuts() {
     assert!(body.chars().count() < 4_000, "fits one log entry whole");
     assert!(!body.contains("Comando desconocido"));
 }
+
+#[test]
+fn every_work_control_command_parses_its_arguments() {
+    assert_eq!(ok("approve cod"), Direct::Key { key: Key::Approve, agent: "cod".into() });
+    assert_eq!(ok("deny t-a1"), Direct::Key { key: Key::Deny, agent: "t-a1".into() });
+    assert_eq!(ok("interrupt \"fix login\""), Direct::Key { key: Key::Interrupt, agent: "fix login".into() });
+    assert_eq!(ok("restart build"), Direct::Restart { agent: "build".into() });
+    assert_eq!(ok("watch"), Direct::WatchList);
+    assert_eq!(ok("watch build"), Direct::Watch { agent: "build".into() });
+    assert_eq!(ok("watch off build"), Direct::Unwatch { agent: "build".into() });
+    assert_eq!(ok("watch OFF t-a1"), Direct::Unwatch { agent: "t-a1".into() }, "off in any case");
+    assert_eq!(ok("alerts"), Direct::Alerts);
+    assert_eq!(ok("worktrees"), Direct::Worktrees { repo: None });
+    assert_eq!(ok(r#"worktrees @"C:\Mis repos\app""#), Direct::Worktrees { repo: Some(r"C:\Mis repos\app".into()) });
+    assert_eq!(ok("project"), Direct::Project { folder: None });
+    assert_eq!(ok(r"project C:\repo"), Direct::Project { folder: Some(r"C:\repo".into()) });
+    assert_eq!(ok("memory"), Direct::Memory { query: None });
+    assert_eq!(ok("memory  tokens del login "), Direct::Memory { query: Some("tokens del login".into()) });
+    assert_eq!(ok("profile"), Direct::Profile { name: None });
+    assert_eq!(ok("profile work"), Direct::Profile { name: Some("work".into()) });
+    for (line, name) in [
+        ("approve", "approve"), ("approve a b", "approve"), ("deny", "deny"), ("interrupt", "interrupt"), ("restart", "restart"), ("restart a b", "restart"),
+        ("watch off", "watch"), ("watch a b", "watch"), ("watch off a b", "watch"), ("alerts x", "alerts"), ("worktrees a b", "worktrees"),
+        ("project a b", "project"), ("project @", "project"), ("profile a b", "profile"),
+    ] {
+        assert_eq!(usage(line), usage_note(name), "{line:?}");
+    }
+}
+
+#[test]
+fn each_work_command_calls_its_typed_only_tool_and_only_gentle_shell_takes_the_default_profile() {
+    let call = |d: Direct, folder: Option<&str>| d.call(folder).map(|c| (c.tool, c.args));
+    assert_eq!(call(ok("approve cod"), None), Some(("agent_key".into(), json!({"target": "cod", "key": "approve"}))));
+    assert_eq!(call(ok("deny cod"), None), Some(("agent_key".into(), json!({"target": "cod", "key": "deny"}))));
+    assert_eq!(call(ok("interrupt cod"), None), Some(("agent_key".into(), json!({"target": "cod", "key": "interrupt"}))));
+    assert_eq!(call(ok("restart cod"), None), Some(("restart_agent".into(), json!({"target": "cod"}))));
+    assert_eq!(call(ok("watch cod"), None), None, "/watch resolves the agent, it calls no tool");
+    assert_eq!(call(Direct::Alerts, None), Some(("work_alerts".into(), json!({}))));
+    assert_eq!(call(ok("worktrees"), Some("C:/radar")), Some(("work_worktrees".into(), json!({"repo": "C:/radar"}))));
+    assert_eq!(call(ok("worktrees C:/r"), Some("C:/radar")), Some(("work_worktrees".into(), json!({"repo": "C:/r"}))), "the typed repo wins");
+    assert_eq!(call(ok("worktrees"), None), Some(("work_worktrees".into(), json!({}))), "the missions alone");
+    assert_eq!(call(ok("project"), Some("C:/radar")), Some(("project_card".into(), json!({"path": "C:/radar"}))));
+    assert_eq!(call(ok("project"), None), None, "no folder at all: no call");
+    assert_eq!(call(ok("memory login"), Some("C:/radar")), Some(("work_memory".into(), json!({"folder": "C:/radar", "query": "login"}))));
+    assert_eq!(call(ok("memory"), None), Some(("work_memory".into(), json!({}))));
+    assert_eq!(call(ok("profile work"), None), Some(("gentle_profiles".into(), json!({"name": "work"}))));
+    assert!(ok("new gentle-shell tarea").takes_profile() && ok("restart cod").takes_profile());
+    assert!(!ok("new codex tarea").takes_profile() && !ok("approve cod").takes_profile(), "a profile is Gentle Shell's alone");
+}
+
+#[test]
+fn the_work_views_read_as_lines_a_person_reads() {
+    let alerts = json!({"rows": [
+        {"session": "s-err", "agent": "claude", "project": "C:/work/app", "state": "error", "target": null, "agoSecs": 75},
+        {"session": "s-a1", "agent": "codex", "project": null, "state": "waiting-permission", "target": "t-a1", "agoSecs": 5},
+    ], "truncated": false}).to_string();
+    let (title, body) = Direct::Alerts.present(&alerts).unwrap();
+    assert_eq!(title, "Alertas (2)");
+    assert_eq!(body.lines().take(2).collect::<Vec<_>>(), ["sesión s-err · claude · app · tiene un error · hace 1 min", "t-a1 · codex · espera tu permiso · hace 5 s"]);
+    let (_, calm) = Direct::Alerts.present(&json!({"rows": []}).to_string()).unwrap();
+    assert_eq!(calm, "Nada te necesita ahora: ninguna sesión espera tu permiso ni tiene un error.");
+
+    let trees = json!({"missions": [{"slug": "wt", "repo": "C:/proj", "branch": "aether/wt-1", "folder": "C:/proj-worktrees/wt", "terminal": "t-n1", "alive": false}],
+        "repo": "C:/proj", "worktrees": [{"path": "C:/proj", "branch": "main", "head": "abc1234", "locked": false, "prunable": false, "bare": false},
+            {"path": "C:/proj-worktrees/wt", "branch": null, "head": "def5678", "locked": true, "prunable": true, "bare": false}], "truncated": false}).to_string();
+    let (title, body) = ok("worktrees").present(&trees).unwrap();
+    assert_eq!(title, "Worktrees");
+    let lines: Vec<&str> = body.lines().collect();
+    assert_eq!(lines[1], "  wt · rama aether/wt-1 · C:/proj-worktrees/wt · repo C:/proj · t-n1 (sin agente activo)");
+    assert_eq!(lines[2], "git worktree list en C:/proj:");
+    assert_eq!(lines[3], "  C:/proj · rama main · abc1234");
+    assert_eq!(lines[4], "  C:/proj-worktrees/wt · sin rama (detached) · def5678 · bloqueado · se puede podar");
+    let (_, refused) = ok("worktrees").present(&json!({"missions": [], "repoNote": "esa carpeta no está en tus raíces de trabajo"}).to_string()).unwrap();
+    assert!(refused.contains("Esa carpeta no está en tus raíces de trabajo."), "{refused}");
+
+    let memory = json!({"status": "Engram 127.0.0.1:7437 · disponible", "folder": "C:/proj", "project": "proj",
+        "memory": {"state": "available", "rows": [{"id": 7, "title": "decisión", "type": "decision", "created_at": "2026-11-01", "content": "tokens cortos"}]}}).to_string();
+    let (title, body) = ok("memory login").present(&memory).unwrap();
+    assert_eq!(title, "Memoria");
+    assert_eq!(body.lines().collect::<Vec<_>>(), [
+        "Engram 127.0.0.1:7437 · disponible", "Proyecto de Engram: proj (C:/proj)", "#7 decisión (decision, 2026-11-01)", "  tokens cortos",
+        "Son recuerdos, no hechos observados: pueden estar desactualizados.",
+    ]);
+    let guess = json!({"status": "Engram 127.0.0.1:7437 · disponible", "note": "Engram no tiene una clave de proyecto para esa carpeta exacta", "candidates": ["proj"]}).to_string();
+    let (_, body) = ok("memory").present(&guess).unwrap();
+    assert!(body.ends_with("Claves con el mismo nombre (no prueban que sea esta carpeta; no las leí): proj"), "{body}");
+
+    assert!(ok("project").present(&json!({"state": "refused"}).to_string()).unwrap_err().ends_with("Uso: /project [carpeta]"));
+    assert_eq!(ok("project").present(&json!({"state": "available", "card": "Stack: Rust\n"}).to_string()).unwrap(), ("Proyecto".to_owned(), "Stack: Rust".to_owned()));
+
+    let profiles = json!({"profiles": [{"name": "work", "orchestrator": "claude-bridge/claude-opus-5-5", "thinking": "medium", "worker": "openai/gpt-6-astra", "active": true}]});
+    let (title, body) = profiles_text(&profiles, Some("work"));
+    assert_eq!(title, "Perfiles de Gentle Shell");
+    assert_eq!(body.lines().collect::<Vec<_>>(), [
+        "work: orquestador claude-bridge/claude-opus-5-5 (medium), workers openai/gpt-6-astra (activo en Gentle Shell)",
+        "Predeterminado de /new gentle-shell en esta sesión: work", "/profile <perfil> lo elige solo para esta sesión; no se guarda.",
+    ]);
+}

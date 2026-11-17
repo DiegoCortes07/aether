@@ -20,6 +20,12 @@
 //! are refused while a turn runs, like a message. What they print lands in the log as an `Entry::Output`; a question
 //! arrives as the usual card and is answered by the user's next message. What only the loop can do (open a terminal view)
 //! is left in `take_requests`. `/help` and `/status` answer at once, on the UI thread, from what is already known.
+//!
+//! Work control (S13). `/approve`, `/deny`, `/interrupt`, `/restart`, `/alerts`, `/worktrees`, `/project`, `/memory` and
+//! `/profile` run on that same turn thread. `/profile <perfil>` sets the Gentle Shell profile `/new gentle-shell` (and a
+//! `/restart` of Gentle Shell) takes for this run; it is never saved. `/watch <agente>` keeps a terminal in a list of
+//! this panel: on each listing the host observation already makes (no thread of its own), `poll` posts one entry when a
+//! watched agent ends, starts waiting for permission or goes idle after working, and leaves a `Request::Bell`.
 use crate::tui::assistant;
 use crate::tui::commands;
 use crate::tui::commands::direct::Direct;
@@ -45,6 +51,7 @@ use std::time::{Duration, Instant};
 mod direct;
 #[cfg(test)]
 mod tests;
+mod watch;
 
 /// How long the header's engine label and the model hint may go without being read again when nothing in the panel changed them.
 const ENGINE_VIEW_EVERY: Duration = Duration::from_secs(5);
@@ -119,6 +126,9 @@ pub(in crate::tui) trait Engine: Send + Sync + 'static {
     fn session_folder(&self, _row: &str) -> Option<String> { None }
     /// When the open question expires (ms), if one is open (`/status`). Reads one slot.
     fn question_expires(&self) -> Option<u64> { None }
+    /// The state each session's events last showed (`/watch`), in order; `None` when unknown. Reads memory only: called
+    /// on the UI thread. The default engine knows none.
+    fn session_states(&self, _sessions: &[String]) -> Vec<Option<&'static str>> { Vec::new() }
 }
 
 impl Engine for aether::Aether {
@@ -143,6 +153,9 @@ impl Engine for aether::Aether {
     fn question_expires(&self) -> Option<u64> {
         aether::Aether::question_expires(self)
     }
+    fn session_states(&self, sessions: &[String]) -> Vec<Option<&'static str>> {
+        aether::Aether::session_states(self, sessions)
+    }
 }
 
 /// What a command asks of the loop, which owns the screen (S11). Taken with `Panel::take_requests` after `poll`.
@@ -150,6 +163,18 @@ impl Engine for aether::Aether {
 pub(in crate::tui) enum Request {
     /// `/open <agente>`: show this host terminal (its exact id, without `t-`) in the terminal view. Nothing was written to it.
     OpenTerminal(String),
+    /// `/watch` (S13): a watched agent ended, started waiting for permission or went idle after working; its entry is
+    /// already in the log. The loop rings the terminal bell. Nothing was written to any terminal.
+    Bell,
+}
+
+/// What a finished job changes in the panel itself (S13).
+#[derive(Debug)]
+enum Effect {
+    /// `/watch <agente>`: watch this host terminal (its exact id, without `t-`).
+    Watch(String),
+    /// `/profile <perfil>`: the Gentle Shell profile of `/new gentle-shell` for the rest of this run.
+    Profile(String),
 }
 
 /// What a finished background job leaves besides its events: a readable entry, a request for the loop, a note.
@@ -158,6 +183,7 @@ struct Finished {
     output: Option<(String, String)>,
     request: Option<Request>,
     note: Option<String>,
+    effect: Option<Effect>,
 }
 
 /// The view before the first draw tells the real one.
@@ -228,6 +254,10 @@ pub(in crate::tui) struct Panel {
     view_cache: EngineView,
     /// What commands asked of the loop since it last took them (`take_requests`).
     requests: Vec<Request>,
+    /// The terminals `/watch` keeps an eye on in this run.
+    watch: watch::Watch,
+    /// The Gentle Shell profile `/profile` chose for this run (never saved).
+    profile: Option<String>,
 }
 
 impl EngineView {
@@ -258,7 +288,7 @@ impl Panel {
     /// them to the model as context, but they are not drawn again; only what is said from now on is.
     pub(in crate::tui) fn new(engine: Arc<dyn Engine>, events: Receiver<AetherEvent>) -> Self {
         let log = Log::default();
-        Self { log, rendered: RefCell::new(None), selection_held: Cell::new(false), host: None, engine: Some(engine), events: Some(events), turn: None, state: STATE_IDLE, memory_state: "unavailable", note: None, frame: 0, cancelling: false, asking: false, scroll: Cell::new(0), view: Cell::new(DEFAULT_VIEW), mark: 0, keys: None, _backend: None, view_cache: EngineView::empty(), requests: Vec::new() }
+        Self { log, rendered: RefCell::new(None), selection_held: Cell::new(false), host: None, engine: Some(engine), events: Some(events), turn: None, state: STATE_IDLE, memory_state: "unavailable", note: None, frame: 0, cancelling: false, asking: false, scroll: Cell::new(0), view: Cell::new(DEFAULT_VIEW), mark: 0, keys: None, _backend: None, view_cache: EngineView::empty(), requests: Vec::new(), watch: watch::Watch::default(), profile: None }
     }
 
     /// `/provider <name>` (T10, S10, S11): saves the choice through the assistant (one audited, atomic write), reads it back, and
@@ -345,6 +375,12 @@ impl Panel {
         std::mem::take(&mut self.requests)
     }
 
+    /// What the last listing showed of a watched terminal (`None`: not watched, or no baseline yet).
+    #[cfg(test)]
+    pub(in crate::tui) fn watched(&self, id: &str) -> Option<String> {
+        self.watch.activity_of(id)
+    }
+
     /// Puts what a command printed at the bottom of the log, and the view with it.
     fn print(&mut self, (title, body): (String, String)) {
         self.log.push(Entry::Output { title, body });
@@ -417,9 +453,18 @@ impl Panel {
         lines.join("\n")
     }
 
-    /// An agent command (S11): refused at once when there is no chat, a turn runs, or `/new` has no folder to go to;
-    /// otherwise a job on the turn thread (`direct::run`). Its result lands in the log when `poll` sees it end.
+    /// An agent command (S11, S13): refused at once when there is no chat, a turn runs, or `/new` or `/project` has no
+    /// folder to go to; otherwise a job on the turn thread (`direct::run`). Its result lands in the log when `poll` sees
+    /// it end. `/watch` alone and `/watch off` answer at once from the panel's own list.
     fn direct_command(&mut self, command: Direct, session: Option<&str>) {
+        match &command {
+            Direct::WatchList => return self.watch_list(),
+            Direct::Unwatch { agent } => {
+                let agent = agent.clone();
+                return self.unwatch(&agent);
+            }
+            _ => {}
+        }
         let Some(engine) = self.engine.clone() else {
             self.note = Some(format!("Sin chat no hay AETHER que ejecute /{}.", command.name()));
             return;
@@ -432,8 +477,51 @@ impl Panel {
             self.note = Some(commands::direct::refusal(direct::NO_FOLDER, "new"));
             return;
         }
-        let session = session.map(str::to_owned);
-        self.start(engine, STATE_COMMAND, move |engine| direct::run(engine, command, session));
+        if matches!(command, Direct::Project { folder: None }) && session.is_none() {
+            self.note = Some(commands::direct::refusal(direct::NO_PROJECT, "project"));
+            return;
+        }
+        let (session, profile) = (session.map(str::to_owned), self.profile.clone());
+        self.start(engine, STATE_COMMAND, move |engine| direct::run(engine, command, session, profile));
+    }
+
+    /// `/watch` alone: the terminals watched in this run.
+    fn watch_list(&mut self) {
+        let labels = self.watch.labels();
+        if labels.is_empty() {
+            self.note = Some(format!("No vigilas ningún agente. {}", commands::direct::usage_note("watch")));
+            return;
+        }
+        self.note = None;
+        let mut body = labels.join("\n");
+        body.push_str("\nTe aviso cuando terminen, pidan permiso o queden en reposo tras trabajar. /watch off <agente> deja de vigilar uno.");
+        self.print((format!("Vigilados ({})", labels.len()), body));
+    }
+
+    /// `/watch off <agente>`: stops watching one of the watched terminals (its ref, id or the start of its program or title).
+    fn unwatch(&mut self, agent: &str) {
+        self.note = Some(match self.watch.remove(agent) {
+            Ok(label) => format!("Ya no vigilo {label}."),
+            Err(many) if many.is_empty() => commands::direct::refusal(&format!("no vigilas ningún agente «{}»; /watch los lista", crate::assistant::clean(agent, 40)), "watch"),
+            Err(many) => commands::direct::refusal(&format!("«{}» puede ser varios agentes vigilados: {}; escribe su ref t-…", crate::assistant::clean(agent, 40), many.join(", ")), "watch"),
+        });
+    }
+
+    /// Compares the newest host listing with the last one for the watched terminals (`poll`). The UI thread only reads
+    /// memory here: the listing the observation already made and the engine's events. True when an entry was posted.
+    fn observe_watch(&mut self) -> bool {
+        if self.watch.is_empty() {
+            return false;
+        }
+        let Some((seq, list)) = self.host.as_ref().and_then(|h| h.latest_after(self.watch.seen())) else { return false };
+        let sessions = self.watch.sessions(&list);
+        let states = self.engine.as_ref().map(|e| e.session_states(&sessions)).unwrap_or_default();
+        let said = self.watch.observe(seq, &list, &states);
+        for text in &said {
+            self.log.push(Entry::Notice(text.clone()));
+            self.requests.push(Request::Bell);
+        }
+        !said.is_empty()
     }
 
     /// Starts `work` on the one background thread (`aether-turn`). False when the thread could not be started (said in
@@ -743,7 +831,7 @@ impl Panel {
     pub(in crate::tui) fn unavailable(reason: &str) -> Self {
         let mut log = Log::default();
         log.push(Entry::Notice(reason.to_owned()));
-        Self { log, rendered: RefCell::new(None), selection_held: Cell::new(false), host: None, engine: None, events: None, turn: None, state: STATE_IDLE, memory_state: "unavailable", note: None, frame: 0, cancelling: false, asking: false, scroll: Cell::new(0), view: Cell::new(DEFAULT_VIEW), mark: 0, keys: None, _backend: None, view_cache: EngineView::empty(), requests: Vec::new() }
+        Self { log, rendered: RefCell::new(None), selection_held: Cell::new(false), host: None, engine: None, events: None, turn: None, state: STATE_IDLE, memory_state: "unavailable", note: None, frame: 0, cancelling: false, asking: false, scroll: Cell::new(0), view: Cell::new(DEFAULT_VIEW), mark: 0, keys: None, _backend: None, view_cache: EngineView::empty(), requests: Vec::new(), watch: watch::Watch::default(), profile: None }
     }
 
     /// For a session that has nothing to build the chat from.
@@ -935,6 +1023,7 @@ impl Panel {
     pub(in crate::tui) fn poll(&mut self) -> bool {
         let (pushed, rows) = (self.log.pushed(), (self.scroll.get() > 0 || self.selection_held.get()).then(|| self.rendered_rows().len()));
         let mut changed = self.poll_events();
+        changed |= self.observe_watch();
         if changed { self.rendered.take(); }
         if self._backend.is_some() && self.view_cache.at.elapsed() >= ENGINE_VIEW_EVERY {
             changed |= self.refresh_engine_view();
@@ -1003,12 +1092,20 @@ impl Panel {
         self.cancelling = false;
         self.refresh_engine_view();
         match result {
-            Some(Ok(Finished { output, request, note })) => {
+            Some(Ok(Finished { output, request, note, effect })) => {
                 if let Some(output) = output {
                     self.log.push(Entry::Output { title: output.0, body: output.1 });
                 }
                 self.requests.extend(request);
                 self.note = note;
+                match effect {
+                    Some(Effect::Watch(id)) => {
+                        let list = self.host.as_ref().and_then(|h| h.latest_after(None)).map(|(_, list)| list);
+                        if !self.watch.add(id.clone(), list.as_deref()) { self.note = Some(format!("Ya vigilas t-{id}.")); }
+                    }
+                    Some(Effect::Profile(name)) => self.profile = Some(name),
+                    None => {}
+                }
             }
             Some(Err(message)) => self.log.push(Entry::Error(message)),
             None => self.log.push(Entry::Error(DIED.into())),
