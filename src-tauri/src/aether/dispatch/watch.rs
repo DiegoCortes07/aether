@@ -6,9 +6,9 @@ use crate::terminal::protocol::SessionInfo;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Settle {
-    /// Output this recent counts as the agent working.
+    /// Output this recent arms the inactivity watch, not evidence of agent work.
     pub active_ms: u64,
-    /// Quiet this long after working counts as done.
+    /// Quiet this long after output ends observation, not proof of completion.
     pub idle_ms: u64,
     /// Give up watching after this long, whatever the agent does.
     pub max_ms: u64,
@@ -32,7 +32,7 @@ impl Settled {
             Settled::Exited(Some(code)) => format!("el agente terminó (código {code})"),
             Settled::Exited(None) => "el agente terminó".to_owned(),
             Settled::Gone => "la terminal del agente se cerró".to_owned(),
-            Settled::Idle => "el agente lleva un rato en silencio tras trabajar".to_owned(),
+            Settled::Idle => "la terminal está en silencio tras emitir salida; no confirma trabajo ni tarea completada".to_owned(),
             Settled::TimedOut => "se alcanzó el tiempo máximo de vigilancia".to_owned(),
         }
     }

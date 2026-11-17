@@ -99,6 +99,68 @@ pub fn write_handoff(env: Env, session_id: &str, profile: &str) -> Result<PathBu
     write_handoff_at(env, session_id, profile, now)
 }
 
+/// Host-owned expectation. The child can report only what was read back from its session branch;
+/// this is binding evidence, not proof a provider or subagent actually ran.
+#[derive(Debug)]
+pub struct ProfileBinding {
+    launch_id: String,
+    session_id: String,
+    profile: String,
+    routing: serde_json::Value,
+    status_path: PathBuf,
+    created_ms: u64,
+}
+
+pub fn binding_unconfirmed() -> TermError {
+    TermError::new("profile_unconfirmed", "No se confirmó el enlace del perfil solicitado; no se envió la tarea. La terminal sigue disponible para inspección")
+}
+
+/// Used only for supervised input. Raw human terminal input remains available for trust prompts.
+/// The caller holds the existing owner/state lock through this call and the write.
+pub fn guarded_profile_input<T>(binding: Option<&ProfileBinding>, confirmed: &mut bool, now_ms: u64,
+    write: impl FnOnce() -> Result<T, TermError>) -> Result<T, TermError> {
+    if !*confirmed {
+        if let Some(binding) = binding { binding.verify_at(now_ms)?; }
+        *confirmed = true;
+    }
+    write()
+}
+
+impl ProfileBinding {
+    /// Called before spawn, preserving the exact routing snapshot against changes during startup.
+    pub fn prepare(env: Env, launch_id: &str, session_id: &str, profile: &str, now_ms: u64) -> Result<Self, TermError> {
+        session_file_name(launch_id)?;
+        let routing = super::gentle_profiles::routing(env, profile)?;
+        let handoff = handoff_path(env, session_id)?;
+        let status_path = handoff.with_file_name(format!("{session_id}.ack.json"));
+        // IDs are fresh host UUIDs; never accept or overwrite a status from another launch.
+        if status_path.exists() { return Err(binding_unconfirmed()); }
+        let body = serde_json::json!({"launchId": launch_id, "sessionId": session_id, "profile": profile,
+            "createdMs": now_ms, "modelProfiles": routing});
+        write_atomic(&handoff, body.to_string().as_bytes())?;
+        Ok(Self { launch_id: launch_id.into(), session_id: session_id.into(), profile: profile.into(), routing, status_path, created_ms: now_ms })
+    }
+
+    pub fn verify_at(&self, now_ms: u64) -> Result<(), TermError> {
+        use std::io::Read;
+        let fail = binding_unconfirmed;
+        let metadata = std::fs::symlink_metadata(&self.status_path).map_err(|_| fail())?;
+        if !metadata.is_file() || metadata.len() > 1024 * 1024 { return Err(fail()); }
+        let mut bytes = Vec::new();
+        std::fs::File::open(&self.status_path).map_err(|_| fail())?.take(1024 * 1024 + 1).read_to_end(&mut bytes).map_err(|_| fail())?;
+        if bytes.len() > 1024 * 1024 { return Err(fail()); }
+        let status: serde_json::Value = serde_json::from_slice(&bytes).map_err(|_| fail())?;
+        let created = status["createdMs"].as_u64().ok_or_else(fail)?;
+        let timely = created >= self.created_ms && created <= now_ms.saturating_add(5_000)
+            && now_ms.saturating_sub(created) <= HANDOFF_TTL_MS
+            && now_ms.saturating_sub(self.created_ms) <= HANDOFF_TTL_MS;
+        if timely && status["version"] == 1 && status["launchId"] == self.launch_id && status["sessionId"] == self.session_id
+            && status["profile"] == self.profile && status["state"] == "bound" && status["modelProfiles"] == self.routing {
+            Ok(())
+        } else { Err(fail()) }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -110,6 +172,55 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let local = dir.to_string_lossy().to_string();
         (dir, move |k: &str| (k == "LOCALAPPDATA").then(|| local.clone()))
+    }
+
+    #[test]
+    fn an_ack_must_match_the_exact_launch_session_profile_routing_and_time() {
+        let (dir, env) = dir_env();
+        let cfg = dir.join("gentle-shell/config/gentle-ai");
+        std::fs::create_dir_all(&cfg).unwrap();
+        let profiles = r#"{"profiles":{"codex-only":{"orchestrator":{"model":"openai-codex/sol"},"gentle-ai-worker":"openai-codex/terra"}}}"#;
+        std::fs::write(cfg.join("profiles.json"), profiles).unwrap();
+        let launch = "bbbbbbbb-0000-4000-8000-000000000002";
+        let binding = ProfileBinding::prepare(&env, launch, ID, "codex-only", 10_000).unwrap();
+        let request: serde_json::Value = serde_json::from_slice(&std::fs::read(handoff_path(&env, ID).unwrap()).unwrap()).unwrap();
+        assert_eq!(request["launchId"], launch);
+        assert_eq!(request["sessionId"], ID);
+        assert_eq!(request["modelProfiles"], binding.routing);
+        assert_eq!(binding.verify_at(11_000).unwrap_err().code, "profile_unconfirmed");
+        let mut confirmed = false;
+        let mut writes = Vec::new();
+        assert!(guarded_profile_input(Some(&binding), &mut confirmed, 11_000, || { writes.push("task"); Ok(()) }).is_err());
+        assert!(!confirmed);
+        assert!(writes.is_empty());
+        let valid = serde_json::json!({"version":1, "launchId":launch, "sessionId":ID, "profile":"codex-only",
+            "createdMs":10_001, "state":"bound", "modelProfiles":binding.routing});
+        for (key, value) in [("version", serde_json::json!(2)), ("launchId", serde_json::json!(ID)),
+            ("sessionId", serde_json::json!(launch)), ("profile", serde_json::json!("other")),
+            ("state", serde_json::json!("failed")), ("modelProfiles", serde_json::json!({})),
+            ("createdMs", serde_json::json!(9_999)), ("createdMs", serde_json::json!(16_001))] {
+            let mut bad = valid.clone();
+            bad[key] = value;
+            std::fs::write(&binding.status_path, bad.to_string()).unwrap();
+            assert_eq!(binding.verify_at(11_000).unwrap_err().code, "profile_unconfirmed", "{key}");
+            assert!(guarded_profile_input(Some(&binding), &mut confirmed, 11_000, || { writes.push("task"); Ok(()) }).is_err());
+            assert!(!confirmed);
+            assert!(writes.is_empty());
+        }
+        for bad in ["not JSON".to_owned(), "x".repeat(1024 * 1024 + 1), "{}".into()] {
+            std::fs::write(&binding.status_path, bad).unwrap();
+            assert!(binding.verify_at(11_000).is_err());
+        }
+        std::fs::write(&binding.status_path, valid.to_string()).unwrap();
+        assert!(binding.verify_at(11_000).is_ok());
+        guarded_profile_input(Some(&binding), &mut confirmed, 11_000, || { writes.push("task"); Ok(()) }).unwrap();
+        guarded_profile_input(Some(&binding), &mut confirmed, 80_000, || { writes.push("enter"); Ok(()) }).unwrap();
+        assert!(confirmed);
+        assert_eq!(writes, ["task", "enter"], "confirmation remains launch-scoped for later guarded input");
+        guarded_profile_input(None, &mut false, 80_000, || Ok(())).unwrap();
+        assert!(binding.verify_at(70_001).is_err(), "expired launch cannot be revived by a late ACK");
+        assert_eq!(std::fs::read_to_string(cfg.join("profiles.json")).unwrap(), profiles);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

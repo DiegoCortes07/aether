@@ -225,6 +225,46 @@ impl Terminals for HostTerminals {
     }
 }
 
+/// Latest complete shared-host observation. Polling runs off the UI thread; dropping the
+/// receiver stops the worker after its current bounded host request. No child is started.
+pub(super) struct HostObservation {
+    rx: Receiver<(std::time::Instant, Result<Vec<SessionInfo>, ()>)>,
+    stop: std::sync::mpsc::Sender<()>,
+}
+
+impl HostObservation {
+    pub(super) fn start(terminals: Arc<dyn Terminals>, hidden: crate::persistence::Hidden) -> Self {
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        let (stop, stopped) = channel();
+        std::thread::spawn(move || loop {
+            let at = std::time::Instant::now();
+            let snapshot = terminals.list().map(|mut list| {
+                let ids = hidden.ids();
+                list.retain(|s| !ids.contains(&s.id) && !ids.contains(&format!("t-{}", s.id))
+                    && !s.linked_session_id.as_ref().is_some_and(|id| ids.contains(id))
+                    && !s.agents.iter().rev().find(|a| a.running()).or_else(|| s.agents.last())
+                        .and_then(|a| a.session_id.as_ref()).is_some_and(|id| ids.contains(id)));
+                list
+            }).map_err(|_| ());
+            match tx.try_send((at, snapshot)) {
+                Err(std::sync::mpsc::TrySendError::Disconnected(_)) => break,
+                _ => {}
+            }
+            match stopped.recv_timeout(std::time::Duration::from_millis(250)) {
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {},
+                _ => break,
+            }
+        });
+        Self { rx, stop }
+    }
+
+    pub(super) fn take(&self) -> Option<(std::time::Instant, Result<Vec<SessionInfo>, ()>)> { self.rx.try_iter().last() }
+}
+
+impl Drop for HostObservation {
+    fn drop(&mut self) { let _ = self.stop.send(()); }
+}
+
 /// The desktop's quota brief over this client's data and an empty OpenCode report.
 fn quota_text(usage: &(dyn Fn() -> Vec<PlanUsage> + Send + Sync), claude: &(dyn Fn() -> ClaudeUsageStatus + Send + Sync)) -> String {
     aether::quota::brief(&usage(), &claude(), &opencode_usage::Report::default(), crate::collector::now_ms())

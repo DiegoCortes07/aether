@@ -7,7 +7,7 @@
 //! key), so a burst cannot hold a frame. The result is only looked at once the queue is empty, so an answer is never
 //! shown after its own error.
 //!
-//! Cancelling. Esc calls the engine's `cancel_turn` while a turn runs, or while a confirmation waits for its answer (it
+//! Cancelling. Explicit Ctrl+X calls the engine's `cancel_turn` while a turn runs, or while a confirmation waits for its answer (it
 //! discards that question). The turn then ends by itself (its provider notices the stop flag) and its error, if any, is shown.
 //!
 //! Quitting. `shutdown` cancels a running turn and waits at most `QUIT_WAIT` for it to end. If it does not, the thread is
@@ -16,13 +16,15 @@
 use crate::tui::assistant;
 use crate::tui::commands;
 use crate::assistant::models;
-use super::{total_rows as chat_rows, Entry, Log};
+use super::{Entry, Log};
 use crate::tui::keys::Scroll;
 use crate::tui::provider::Picker;
 use crate::tui::secret::Secret;
 use crate::deepseek_balance::{self, KeyStore};
 use crate::persistence::AuditEntry;
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
+use std::rc::Rc;
+use ratatui::text::Line;
 use crate::aether::{self, AetherEvent};
 use crate::observer::backend::Backend;
 #[cfg(test)]
@@ -53,7 +55,7 @@ pub(in crate::tui) const MAX_PER_TICK: usize = 64;
 /// How long quitting waits for a cancelled turn.
 pub(in crate::tui) const QUIT_WAIT: Duration = Duration::from_secs(2);
 
-const BUSY_NOTE: &str = "AETHER sigue con el turno anterior: espera o pulsa Esc para cancelarlo";
+const BUSY_NOTE: &str = "AETHER sigue con el turno anterior: espera o pulsa Ctrl+X para cancelarlo";
 const CANCELLING_NOTE: &str = "cancelando…";
 const QUESTION_CANCELLED_NOTE: &str = "confirmación cancelada";
 const LOGIN_USAGE: &str = "Uso: /login openai (te dice cómo iniciar sesión en Codex)";
@@ -75,7 +77,7 @@ const KEY_AUDIT_OPEN: &str = "No se pudo escribir el registro de auditoría; no 
 const KEY_AUDIT_CLOSE: &str = "Clave de DeepSeek guardada, pero no se pudo cerrar su registro de auditoría.";
 const NO_KEY_CHAT: &str = "Sin chat no hay dónde guardar la clave.";
 const CLEAR_DONE: &str = "Conversación limpiada en pantalla; lo guardado sigue como contexto de AETHER.";
-const CLEAR_BUSY: &str = "AETHER sigue con un turno o espera tu respuesta: termina o pulsa Esc antes de /clear.";
+const CLEAR_BUSY: &str = "AETHER sigue con un turno o espera tu respuesta: termina o pulsa Ctrl+X antes de /clear.";
 const CLEAR_USAGE: &str = "Uso: /clear (sin argumentos)";
 const NO_CLEAR_CHAT: &str = "Sin chat no hay conversación que limpiar.";
 const KEY_ACTION: &str = "deepseek_key";
@@ -93,6 +95,8 @@ pub(in crate::tui) trait Engine: Send + Sync + 'static {
     /// `session` is the Radar row the user has selected (full id), given to the model as context, never as a command.
     fn say(&self, text: &str, session: Option<&str>) -> Result<(), String>;
     fn cancel(&self);
+    /// Trusted run-local worktree/source pairs; empty for engines without mission metadata.
+    fn mission_project_groups(&self) -> Vec<(String, String)> { Vec::new() }
 }
 
 impl Engine for aether::Aether {
@@ -101,6 +105,9 @@ impl Engine for aether::Aether {
     }
     fn cancel(&self) {
         let _ = self.cancel_turn();
+    }
+    fn mission_project_groups(&self) -> Vec<(String, String)> {
+        aether::Aether::mission_project_groups(self)
     }
 }
 
@@ -128,7 +135,7 @@ pub(in crate::tui) struct Activity {
     pub(in crate::tui) state: &'static str,
     pub(in crate::tui) frame: usize,
     pub(in crate::tui) secs: u64,
-    /// Esc was pressed and the turn has not ended yet.
+    /// Cancellation was requested and the turn has not ended yet.
     pub(in crate::tui) cancelling: bool,
 }
 
@@ -143,6 +150,9 @@ struct Turn {
 
 pub(in crate::tui) struct Panel {
     log: Log,
+    rendered: RefCell<Option<(usize, Rc<Vec<Line<'static>>>)>>,
+    selection_held: Cell<bool>,
+    host: Option<assistant::HostObservation>,
     engine: Option<Arc<dyn Engine>>,
     events: Option<Receiver<AetherEvent>>,
     turn: Option<Turn>,
@@ -151,7 +161,7 @@ pub(in crate::tui) struct Panel {
     note: Option<String>,
     /// The frame of the live row the next draw shows (`animate`); 0 when a turn starts.
     frame: usize,
-    /// Esc cancelled the running turn and it has not ended yet.
+    /// Explicit cancellation was requested and the turn has not ended yet.
     cancelling: bool,
     /// A confirmation was shown and no message has answered it since.
     asking: bool,
@@ -174,11 +184,25 @@ impl EngineView {
 }
 
 impl Panel {
+    pub(in crate::tui) fn observe_host(mut self, hidden: crate::persistence::Hidden) -> Self {
+        self.host = Some(assistant::HostObservation::start(Arc::new(assistant::HostTerminals::system()), hidden));
+        self
+    }
+
+    pub(in crate::tui) fn hosted_snapshot(&self) -> Option<(Instant, Result<Vec<crate::terminal::protocol::SessionInfo>, ()>)> {
+        self.host.as_ref().and_then(assistant::HostObservation::take)
+    }
+
+    /// Read-only display metadata from the existing engine; no terminal or filesystem query.
+    pub(in crate::tui) fn mission_project_groups(&self) -> Vec<(String, String)> {
+        self.engine.as_ref().map_or_else(Vec::new, |engine| engine.mission_project_groups())
+    }
+
     /// A chat over `engine`. It opens empty (S27): the turns of earlier sessions stay stored, and the engine still gives
     /// them to the model as context, but they are not drawn again; only what is said from now on is.
     pub(in crate::tui) fn new(engine: Arc<dyn Engine>, events: Receiver<AetherEvent>) -> Self {
         let log = Log::default();
-        Self { log, engine: Some(engine), events: Some(events), turn: None, state: STATE_IDLE, memory_state: "unavailable", note: None, frame: 0, cancelling: false, asking: false, scroll: Cell::new(0), view: Cell::new(DEFAULT_VIEW), mark: 0, keys: None, _backend: None, view_cache: EngineView::empty() }
+        Self { log, rendered: RefCell::new(None), selection_held: Cell::new(false), host: None, engine: Some(engine), events: Some(events), turn: None, state: STATE_IDLE, memory_state: "unavailable", note: None, frame: 0, cancelling: false, asking: false, scroll: Cell::new(0), view: Cell::new(DEFAULT_VIEW), mark: 0, keys: None, _backend: None, view_cache: EngineView::empty() }
     }
 
     /// `/provider <name>` (T10, S10, S11): saves the choice through the assistant (one audited, atomic write), reads it back, and
@@ -261,6 +285,7 @@ impl Panel {
             return CLEAR_BUSY;
         }
         self.log.clear();
+        self.rendered.take();
         self.scroll.set(0);
         self.mark = self.log.pushed();
         CLEAR_DONE
@@ -452,6 +477,7 @@ impl Panel {
     #[cfg(test)]
     pub(in crate::tui) fn seeded(mut self, turns: &[AetherTurn]) -> Self {
         self.log = Log::from_history(turns);
+        self.rendered.take();
         self
     }
 
@@ -529,7 +555,7 @@ impl Panel {
     pub(in crate::tui) fn unavailable(reason: &str) -> Self {
         let mut log = Log::default();
         log.push(Entry::Notice(reason.to_owned()));
-        Self { log, engine: None, events: None, turn: None, state: STATE_IDLE, memory_state: "unavailable", note: None, frame: 0, cancelling: false, asking: false, scroll: Cell::new(0), view: Cell::new(DEFAULT_VIEW), mark: 0, keys: None, _backend: None, view_cache: EngineView::empty() }
+        Self { log, rendered: RefCell::new(None), selection_held: Cell::new(false), host: None, engine: None, events: None, turn: None, state: STATE_IDLE, memory_state: "unavailable", note: None, frame: 0, cancelling: false, asking: false, scroll: Cell::new(0), view: Cell::new(DEFAULT_VIEW), mark: 0, keys: None, _backend: None, view_cache: EngineView::empty() }
     }
 
     /// For a session that has nothing to build the chat from.
@@ -604,6 +630,41 @@ impl Panel {
         if self.scroll.get() == 0 { 0 } else { self.log.pushed().saturating_sub(self.mark) }
     }
 
+    /// Visible log rows in the last frame, not the sky, header, live status, footer or scroll thumb.
+    /// Use the renderer's recorded viewport and its wrapping helper so selection follows scroll and layout.
+    pub(in crate::tui) fn transcript_area(&self, inner: ratatui::layout::Rect) -> Option<ratatui::layout::Rect> {
+        let body = super::universe::layout(inner).body;
+        let (_, talk) = self.view.get();
+        let rows = self.rendered_rows().len().saturating_sub(self.scroll.get()).min(talk);
+        if rows == 0 || body.width < 2 {
+            return None;
+        }
+        Some(ratatui::layout::Rect::new(
+            body.x,
+            body.y + talk.saturating_sub(rows) as u16,
+            body.width - 1,
+            rows as u16,
+        ))
+    }
+
+    /// Shared bounded layout for logical selection; no layout work on unchanged redraws.
+    pub(in crate::tui) fn rendered_rows(&self) -> Rc<Vec<Line<'static>>> {
+        let width = self.view.get().0;
+        let mut cache = self.rendered.borrow_mut();
+        if cache.as_ref().is_none_or(|(w, _)| *w != width) {
+            *cache = Some((width, Rc::new(super::window(&self.log, width, usize::MAX, 0))));
+        }
+        Rc::clone(&cache.as_ref().unwrap().1)
+    }
+
+    pub(in crate::tui) fn transcript_top(&self) -> usize {
+        self.rendered_rows().len().saturating_sub(self.scroll.get()).saturating_sub(self.view.get().1)
+    }
+
+    pub(in crate::tui) fn hold_selection(&self, held: bool) {
+        self.selection_held.set(held);
+    }
+
     /// Called by the draw: the size of the text area.
     pub(super) fn set_view(&self, width: usize, height: usize) {
         self.view.set((width, height));
@@ -612,8 +673,7 @@ impl Panel {
 
     /// Rows of the conversation above the view when it is pinned to the bottom (0: everything fits).
     pub(super) fn max_scroll(&self) -> usize {
-        let (width, height) = self.view.get();
-        chat_rows(&self.log, width).saturating_sub(height)
+        self.rendered_rows().len().saturating_sub(self.view.get().1)
     }
 
     /// Moves the view `lines` rows: positive towards older messages, negative towards the newest (the mouse wheel of T18b
@@ -674,12 +734,13 @@ impl Panel {
         self.state = STATE_HEARD;
         (self.frame, self.cancelling) = (0, false);
         self.log.push(Entry::User(text.to_owned()));
+        self.rendered.take();
         self.scroll.set(0);
         self.turn = Some(Turn { handle, started: Instant::now(), done, result: None });
         Submit::Sent
     }
 
-    /// Esc: cancels the running turn, or the question waiting for an answer. True when it cancelled something.
+    /// Explicit cancellation: cancels the turn or pending question. Kept separate from focus navigation.
     pub(in crate::tui) fn escape(&mut self) -> bool {
         let Some(engine) = &self.engine else { return false };
         if self.turn.is_none() && !self.asking {
@@ -696,8 +757,9 @@ impl Panel {
     /// Drains the engine's events (bounded) and notices a finished turn; true when anything on screen changed. A view that
     /// is scrolled up keeps its rows still while the new ones arrive below it.
     pub(in crate::tui) fn poll(&mut self) -> bool {
-        let (pushed, rows) = (self.log.pushed(), (self.scroll.get() > 0).then(|| chat_rows(&self.log, self.view.get().0)));
+        let (pushed, rows) = (self.log.pushed(), (self.scroll.get() > 0 || self.selection_held.get()).then(|| self.rendered_rows().len()));
         let mut changed = self.poll_events();
+        if changed { self.rendered.take(); }
         if self._backend.is_some() && self.view_cache.at.elapsed() >= ENGINE_VIEW_EVERY {
             changed |= self.refresh_engine_view();
         }
@@ -708,7 +770,7 @@ impl Panel {
         self.memory_state = memory_state;
         changed |= memory_changed;
         if let Some(rows) = rows.filter(|_| self.log.pushed() > pushed) {
-            let grown = chat_rows(&self.log, self.view.get().0).saturating_sub(rows);
+            let grown = self.rendered_rows().len().saturating_sub(rows);
             self.scroll.set(self.scroll.get() + grown);
         }
         changed

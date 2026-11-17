@@ -17,3 +17,4 @@ src-tauri/icons/ios/
 /.playwright-mcp/
 # Local AI runtime state
 .atl/
+src-tauri/.tmp/

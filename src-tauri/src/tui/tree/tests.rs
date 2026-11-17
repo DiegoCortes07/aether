@@ -47,6 +47,58 @@ const PROJECT: &str = "C:\\work\\agent-radar";
 // ---------- grouping, headers and counters (S20 item 2) ----------
 
 #[test]
+fn known_mission_worktree_shares_source_header_without_rewriting_sessions() {
+    let worktree = "C:\\work\\agent-radar-worktrees\\mission";
+    let rows = rows_of(vec![
+        claude("root", Some(PROJECT), Kind::Prompt, 1_000),
+        claude("mission", Some(worktree), Kind::TurnEnd, 2_000),
+        child_of(claude("kid", Some("elsewhere"), Kind::Prompt, 3_000), "mission"),
+    ]);
+    let mapping = vec![(worktree.to_owned(), PROJECT.to_owned())];
+    let lines = tree_grouped(&rows, &HashSet::new(), &mapping);
+    let headers: Vec<_> = lines.iter().filter(|l| l.is_header()).collect();
+    assert_eq!(headers.len(), 1, "source and known worktree must not have duplicate headers");
+    assert_eq!(headers[0].id(), header_id(Some(&crate::assistant::norm(PROJECT))));
+    assert_eq!(headers[0].line(), "▼ agent-radar (2 activos · 1 en reposo)");
+    let sessions: Vec<_> = lines.iter().filter_map(|line| match line {
+        TreeLine::Session { row, .. } => Some(row.clone()), _ => None,
+    }).collect();
+    assert_eq!(sessions, rows, "identity, actual project/cwd, state and subagent depth survive grouping");
+    let folded = tree_grouped(&rows, &HashSet::from([header_id(Some(&crate::assistant::norm(PROJECT)))]), &mapping);
+    assert_eq!(folded.len(), 1);
+    assert!(matches!(folded[0], TreeLine::Header { sessions: 2, active: 2, resting: 1, collapsed: true, .. }));
+}
+
+#[test]
+fn mission_mapping_does_not_adopt_external_paths_or_unrelated_projects() {
+    let worktree = "C:/work/agent-radar-worktrees/mission";
+    let rows = rows_of(vec![
+        claude("root", Some(PROJECT), Kind::Prompt, 1_000),
+        claude("external", Some("C:/work/agent-radar-worktrees/external"), Kind::Prompt, 2_000),
+        claude("nested", Some("C:/work/agent-radar-worktrees/mission/nested"), Kind::Prompt, 3_000),
+        claude("other", Some("C:/other/agent-radar"), Kind::TurnEnd, 4_000),
+        claude("blank", None, Kind::Prompt, 5_000),
+    ]);
+    let mapping = vec![(worktree.to_owned(), PROJECT.to_owned())];
+    assert_eq!(tree_grouped(&rows, &HashSet::new(), &mapping), tree(&rows, &HashSet::new()));
+}
+
+#[cfg(windows)]
+#[test]
+fn trusted_windows_paths_match_reporter_spelling_without_rewriting_the_row() {
+    let rows = rows_of(vec![
+        claude("root", Some("c:/WORK/agent-radar/"), Kind::Prompt, 1_000),
+        claude("mission", Some("\\\\?\\C:\\work\\agent-radar-worktrees\\mission"), Kind::Prompt, 2_000),
+    ]);
+    let mapping = vec![("C:/work/agent-radar-worktrees/mission".into(), PROJECT.into())];
+    let lines = tree_grouped(&rows, &HashSet::new(), &mapping);
+    assert_eq!(lines.iter().filter(|l| l.is_header()).count(), 1);
+    assert_eq!(lines[0].id(), header_id(Some(&crate::assistant::norm(PROJECT))));
+    let shown: Vec<_> = lines.iter().filter_map(|l| match l { TreeLine::Session { row, .. } => Some(row), _ => None }).collect();
+    assert_eq!(shown, rows.iter().collect::<Vec<_>>());
+}
+
+#[test]
 fn sessions_are_grouped_under_their_project_with_the_counters_of_the_spec() {
     let lines = tree_of(vec![
         gentle(claude("g", Some(PROJECT), Kind::Prompt, 300_000), Some("claude-opus-5-5")),

@@ -100,6 +100,27 @@ fn a_link_at_the_worktrees_folder_cannot_redirect_the_mission() {
 }
 
 #[test]
+fn mission_spawn_scope_requires_the_registered_destination_branch_and_commit() {
+    let t = temp_repo();
+    let p = worktree::plan(&SystemRunner, &t.repo, "scope", "0f0f0f").unwrap();
+    assert!(worktree::spawn_scope(&SystemRunner, &p).is_err());
+    worktree::create(&SystemRunner, &p).unwrap();
+    assert_eq!(worktree::spawn_scope(&SystemRunner, &p).unwrap(), p.path.parent().unwrap().to_string_lossy());
+    let before = git(&t.repo, &["worktree", "list", "--porcelain"]);
+    let mut changed = p.clone();
+    changed.path = t.repo.clone();
+    assert!(worktree::spawn_scope(&SystemRunner, &changed).is_err());
+    changed = p.clone();
+    changed.branch = "main".into();
+    assert!(worktree::spawn_scope(&SystemRunner, &changed).is_err());
+    changed = p.clone();
+    changed.commit_base = "0".repeat(40);
+    assert!(worktree::spawn_scope(&SystemRunner, &changed).is_err());
+    assert_eq!(git(&t.repo, &["worktree", "list", "--porcelain"]), before);
+    assert!(git(&p.path, &["status", "--porcelain"]).is_empty());
+}
+
+#[test]
 fn create_makes_a_real_worktree_and_leaves_the_users_tree_alone() {
     let t = temp_repo();
     std::fs::write(t.repo.join("README.md"), "# proj\nuser edit in progress\n").unwrap();

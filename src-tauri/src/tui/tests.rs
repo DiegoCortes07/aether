@@ -1484,15 +1484,15 @@ mod visual {
     #[test]
     fn the_shortcut_bar_has_a_mode_badge_and_its_keys_in_caps() {
         // S26: «badge visual `[NORMAL]`» and «teclas resaltadas en mini-cajas».
-        let p = panels(120, 30);
-        let buf = buffer(120, 30, &State::default(), &board_of(vec![]), &Picker::default());
-        let row: String = (0..120).map(|x| buf[(x, p.input.y)].symbol()).collect();
+        let p = panels(180, 30);
+        let buf = buffer(180, 30, &State::default(), &board_of(vec![]), &Picker::default());
+        let row: String = (0..180).map(|x| buf[(x, p.input.y)].symbol()).collect();
         // tui-constelacion S8: the row names `!` and `?` too, between the fold key and the way out.
-        assert_eq!(words(&row), "NORMAL / comando i escribir m proveedor j k mover Tab plegar ! avisos ? leyenda q salir");
+        assert_eq!(words(&row), "NORMAL / comando i escribir m proveedor j k mover Tab plegar ! avisos ? leyenda q salir o terminal · Ctrl+] volver");
         let badge = cells(&buf, p.input, "NORMAL");
         assert!(badge.iter().all(|c| c.fg == theme::CANVAS && c.bg == theme::CYAN), "a solid badge");
         assert_bold(&badge, "badge");
-        for (key, word) in [("/", "comando"), ("i", "escribir"), ("m", "proveedor"), ("!", "avisos"), ("?", "leyenda"), ("q", "salir")] {
+        for (key, word) in [("/", "comando"), ("i", "escribir"), ("m", "proveedor"), ("!", "avisos"), ("?", "leyenda"), ("q", "salir"), ("o", "terminal")] {
             let cap = format!(" {key}  {word}");
             let at = row[..row.find(&cap).unwrap_or_else(|| panic!("{cap:?} in {row:?}"))].chars().count() as u16;
             // The cap is three cells on the pill background, its key bright and bold.
@@ -1511,7 +1511,7 @@ mod visual {
     fn a_terminal_too_narrow_for_the_whole_shortcut_row_cuts_it_at_the_right() {
         // S8: «In a terminal too narrow for all of it the legend is cut at the right, as today»: the keys keep their
         // order, the row never wraps onto the panels and what does not fit is simply not drawn.
-        let whole = "NORMAL / comando i escribir m proveedor j k mover Tab plegar ! avisos ? leyenda q salir";
+        let whole = "NORMAL / comando i escribir m proveedor j k mover Tab plegar ! avisos ? leyenda q salir o terminal · Ctrl+] volver";
         for (w, kept) in [(100, "NORMAL / comando i escribir m proveedor j k mover Tab plegar ! avisos ? leye"), (80, "NORMAL / comando i escribir m proveedor j k mover Tab plegar !"), (40, "NORMAL / comando i escribir m")] {
             let p = panels(w, 30);
             let buf = buffer(w, 30, &State::default(), &board_of(vec![]), &Picker::default());
@@ -2154,6 +2154,91 @@ impl crate::assistant::Provider for Held {
     }
 }
 
+#[test]
+fn accepted_history_excludes_busy_rejection_and_restores_utf8_draft_cursor() {
+    for restore in [false, true] {
+        let release = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (_d, _db, panel) = key_chat_with(&Arc::new(FakeStore::default()), Arc::new(Held(release.clone())));
+        let mut events = vec![press(KeyCode::Char('i'))];
+        events.extend(chars("enviado ñ"));
+        events.push(press(KeyCode::Enter));
+        events.extend(chars("borrador é!"));
+        events.push(press(KeyCode::Enter)); // busy: not accepted, not history
+        events.push(press(KeyCode::Left));
+        events.extend([press(KeyCode::Up), press(KeyCode::Up)]);
+        if restore {
+            events.extend([press(KeyCode::Down), press(KeyCode::Down), press(KeyCode::Char('X'))]);
+        }
+        let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
+        let mut queue: std::collections::VecDeque<_> = events.into();
+        run_loop_chat(&mut terminal, one_at_a_time(|| {
+            Ok(Some(queue.pop_front().unwrap_or_else(|| {
+                release.store(true, std::sync::atomic::Ordering::SeqCst);
+                ctrl_c()
+            })))
+        }), || None, |_| None, Some(panel), || {}, || {}).unwrap();
+        let frame = screen(&terminal);
+        let expected = if restore { "borrador éX!" } else { "enviado ñ" };
+        assert!(frame.lines().last().unwrap().contains(expected), "exact accepted history or draft/cursor: {frame}");
+    }
+}
+
+#[test]
+fn esc_dispatch_preserves_active_turn_to_completion_and_ctrl_x_explicitly_cancels() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    struct Synthetic {
+        release: AtomicBool,
+        cancels: AtomicUsize,
+        events: std::sync::mpsc::Sender<crate::aether::AetherEvent>,
+    }
+    impl chat::Engine for Synthetic {
+        fn say(&self, _: &str, _: Option<&str>) -> Result<(), String> {
+            while !self.release.load(Ordering::SeqCst) {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            if self.cancels.load(Ordering::SeqCst) == 0 {
+                self.events.send(crate::aether::AetherEvent::Say { text: "synthetic completed reply".into(), is_final: true }).unwrap();
+            }
+            Ok(())
+        }
+        fn cancel(&self) {
+            self.cancels.fetch_add(1, Ordering::SeqCst);
+            self.release.store(true, Ordering::SeqCst);
+        }
+    }
+    for cancel in [false, true] {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let engine = Arc::new(Synthetic { release: AtomicBool::new(false), cancels: AtomicUsize::new(0), events: tx });
+        let panel = Panel::new(engine.clone(), rx);
+        let mut events = vec![press(KeyCode::Char('i'))];
+        events.extend(chars("hello"));
+        events.push(press(KeyCode::Enter));
+        events.extend(chars("draft ñ"));
+        events.push(press(KeyCode::Esc));
+        if cancel { events.push(Event::Key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::CONTROL))); }
+        let mut queue: std::collections::VecDeque<_> = events.into();
+        let mut ticks = 0;
+        let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
+        run_loop_chat(&mut terminal, one_at_a_time(|| {
+            if let Some(event) = queue.pop_front() { return Ok(Some(event)); }
+            if ticks == 0 {
+                assert_eq!(engine.cancels.load(Ordering::SeqCst), usize::from(cancel));
+                if !cancel {
+                    assert!(!engine.release.load(Ordering::SeqCst), "Esc left active work running");
+                    engine.release.store(true, Ordering::SeqCst);
+                }
+            }
+            ticks += 1;
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            Ok(if ticks > 30 { Some(ctrl_c()) } else { None })
+        }), || None, |_| None, Some(panel), || {}, || {}).unwrap();
+        assert_eq!(engine.cancels.load(Ordering::SeqCst), usize::from(cancel), "finished turn was not cancelled on shutdown");
+        let frame = screen(&terminal);
+        assert!(frame.lines().last().unwrap().contains("NORMAL") && frame.lines().last().unwrap().contains("draft ñ"), "Radar focus and draft: {frame}");
+        assert_eq!(frame.contains("synthetic completed reply"), !cancel, "{frame}");
+    }
+}
+
 /// Starts a turn that stays running, opens the secret entry, sends `after`, and returns the last frame drawn before quitting.
 fn frame_with_a_running_turn_after(after: &[KeyCode]) -> String {
     let release = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -2176,12 +2261,12 @@ fn frame_with_a_running_turn_after(after: &[KeyCode]) -> String {
 }
 
 #[test]
-fn the_first_esc_in_secret_entry_cancels_only_the_entry_and_the_second_cancels_the_turn() {
+fn esc_in_secret_entry_wipes_only_the_entry_and_later_esc_keeps_the_turn() {
     let once = frame_with_a_running_turn_after(&[KeyCode::Esc]);
     assert!(!once.contains('•') && !once.contains("cancelando"), "the entry ended and the turn was not cancelled:\n{once}");
     assert!(once.contains("hola"), "the turn was sent (the second Esc below proves it still ran):\n{once}");
     let twice = frame_with_a_running_turn_after(&[KeyCode::Esc, KeyCode::Esc]);
-    assert!(twice.contains("cancelando"), "the second Esc cancels the turn:\n{twice}");
+    assert!(!twice.contains("cancelando"), "the second Esc leaves the turn running:\n{twice}");
 }
 
 // ---- T21a: the provider modal shows the real capabilities and Enter applies the row (S10, S11, S28) ----
@@ -2438,7 +2523,7 @@ fn tab_then_enter_runs_the_completed_command() {
 }
 
 #[test]
-fn esc_hides_the_popup_before_it_cancels_a_running_turn() {
+fn esc_hides_the_popup_then_leaves_focus_without_cancelling_a_running_turn() {
     let run = |after: &[KeyCode]| {
         let release = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let (_d, _db, panel) = key_chat_with(&Arc::new(FakeStore::default()), Arc::new(Held(release.clone())));
@@ -2461,7 +2546,7 @@ fn esc_hides_the_popup_before_it_cancels_a_running_turn() {
     assert!(!once.contains("Comandos") && !once.contains("cancelando"), "the popup went, the turn was not cancelled:\n{once}");
     assert!(once.lines().last().unwrap().contains("/pr"), "the input is kept:\n{once}");
     let twice = run(&[KeyCode::Esc, KeyCode::Esc]);
-    assert!(twice.contains("cancelando"), "with no popup Esc cancels the turn as before:\n{twice}");
+    assert!(!twice.contains("cancelando"), "with no popup Esc leaves focus without cancelling:\n{twice}");
 }
 
 // ---- detail windows in the loop (S2, S4): the number keys, Esc and the clicks ----
@@ -2578,11 +2663,11 @@ fn esc_with_a_detail_window_open_goes_back_and_never_cancels_the_running_turn() 
     let back = frame_with_a_running_turn_and_the_fleet_after(&[KeyCode::Char('1'), KeyCode::Enter, KeyCode::Esc, KeyCode::Esc]);
     assert!(back.contains("╭ Detalle ─") && back.contains("1  Subagentes"), "sheet, list, overview:\n{back}");
     assert!(!back.contains("cancelando"), "the turn was not cancelled:\n{back}");
-    // With no window open Esc does what it did: it cancels the turn.
+    // With no window open Esc still leaves the running response alone.
     let cancelled = frame_with_a_running_turn_and_the_fleet_after(&[KeyCode::Char('1'), KeyCode::Esc, KeyCode::Esc]);
-    assert!(cancelled.contains("cancelando"), "the second Esc had no window to close:\n{cancelled}");
+    assert!(!cancelled.contains("cancelando"), "the second Esc leaves work running:\n{cancelled}");
     let plain = frame_with_a_running_turn_and_the_fleet_after(&[KeyCode::Esc]);
-    assert!(plain.contains("cancelando"), "{plain}");
+    assert!(!plain.contains("cancelando"), "{plain}");
 }
 
 #[test]
@@ -3281,9 +3366,9 @@ fn esc_on_the_legend_closes_it_and_never_cancels_the_running_turn() {
     assert!(open.contains("╭ Leyenda ─") && !open.contains("cancelando"), "the legend is open and the turn runs:\n{open}");
     let closed = frame_with_a_running_turn_and_the_fleet_after(&[KeyCode::Char('?'), KeyCode::Esc]);
     assert!(!closed.contains("Leyenda") && !closed.contains("cancelando"), "Esc closed the legend and that is all it did:\n{closed}");
-    // With the legend gone Esc does what it did: it cancels the turn.
+    // With the legend gone Esc still leaves the running response alone.
     let cancelled = frame_with_a_running_turn_and_the_fleet_after(&[KeyCode::Char('?'), KeyCode::Esc, KeyCode::Esc]);
-    assert!(cancelled.contains("cancelando"), "{cancelled}");
+    assert!(!cancelled.contains("cancelando"), "{cancelled}");
 }
 
 #[test]

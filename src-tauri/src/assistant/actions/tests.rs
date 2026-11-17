@@ -48,6 +48,48 @@ fn session(id: &str, program: &str, linked: Option<&str>, started: u64, alive: b
     }
 }
 
+#[test]
+fn host_owned_native_launch_accepts_text_before_feed_link() {
+    let mut s = session("launch-1", "codex", None, NOW, true);
+    s.agents = vec![AgentRun { run_id: Some(s.id.clone()), agent: s.program.clone(),
+        cwd: s.cwd.clone(), started_ms: s.started_ms, ended_ms: None,
+        session_id: Some("host:launch-1".into()) }];
+    let owner = targets(&[s.clone()])[0].owner.clone();
+    assert_eq!(owner, Some(ExpectedOwner { session_id: "host:launch-1".into(), run_id: Some("launch-1".into()) }));
+    let w = Fake::default();
+    *w.sessions.lock().unwrap() = vec![s.clone()];
+    let reg = Registry::new();
+    let mem = memory();
+    let issued = reg.issue_with(&raw("term_write", "t-launch-1", "hola"), &w, &[],
+        &AutoContext { settings: all_on(), memory: Some(&mem), only_sessions: None,
+            waiting: &[], roots: &[], confirm_only: false }, NOW).unwrap();
+    let Issued::Pending(issued) = issued else { panic!("no blind automatic Enter without telemetry") };
+    assert!(w.log().is_empty());
+    let out = reg.execute(&issued.token, &issued.proposal, &w, Some(&mem), NOW + 1).unwrap();
+    assert_eq!((out.status, out.message.as_str()), ("ok", "Mensaje enviado."));
+    assert_eq!(w.log(), ["write launch-1 \"hola\" host:launch-1/Some(\"launch-1\")", "write launch-1 \"\\r\" host:launch-1/Some(\"launch-1\")"]);
+    for change in ["replace", "dead", "link"] {
+        *w.sessions.lock().unwrap() = vec![s.clone()];
+        w.log.lock().unwrap().clear();
+        let issued = reg.issue(&raw("term_write", "t-launch-1", "hola"), &w, &[], NOW + 2).unwrap();
+        match change {
+            "replace" => w.sessions.lock().unwrap()[0].agents[0].run_id = Some("replacement".into()),
+            "dead" => w.sessions.lock().unwrap()[0].alive = false,
+            _ => w.sessions.lock().unwrap()[0].linked_session_id = Some("feed".into()),
+        }
+        let before = w.sessions.lock().unwrap().clone();
+        assert!(reg.execute(&issued.token, &issued.proposal, &w, Some(&mem), NOW + 3).is_err());
+        assert!(w.log().is_empty());
+        assert_eq!(*w.sessions.lock().unwrap(), before);
+    }
+    s.agents.clear();
+    assert!(targets(&[s.clone()])[0].owner.is_none(), "legacy hosts still refuse");
+    s.program = PROGRAM_SHELL.into();
+    assert!(targets(&[s.clone()])[0].owner.is_none(), "a shell prompt is not a native agent");
+    s.alive = false;
+    assert!(targets(&[s]).is_empty());
+}
+
 fn session_in(id: &str, cwd: &str) -> SessionInfo {
     SessionInfo { cwd: cwd.into(), ..session(id, "gentle-shell", None, 10, false) }
 }

@@ -1201,6 +1201,33 @@ impl Assistant {
         }
     }
 
+    /// Only the approved dispatch operation calls this, after creating its worktree.
+    /// The temporary scope belongs to this exact proposal, never to persisted roots or model input.
+    pub(crate) fn spawn_approved_mission(&self, raw: &actions::RawProposal, plan: &crate::aether::dispatch::worktree::Plan) -> Result<actions::ActionOutcome, AssistantError> {
+        use crate::aether::{dispatch::worktree, workspace};
+        let invalid = |why: &str| AssistantError::new("action_invalid", why);
+        if raw.action != actions::ACTION_SPAWN || std::path::Path::new(&raw.target_session) != plan.path {
+            return Err(invalid("el destino no coincide con la misión aprobada"));
+        }
+        let repo = workspace::real_path(&plan.repo).map_err(|e| invalid(&e))?;
+        if !self.roots().iter().any(|r| workspace::real_path(std::path::Path::new(r)).is_ok_and(|root| repo.starts_with(root))) {
+            return Err(invalid("el repositorio ya no está en tus raíces de trabajo"));
+        }
+        let scope = worktree::spawn_scope(&workspace::SystemRunner, plan).map_err(|e| invalid(&e))?;
+        let term = self.terminals.lock().unwrap().clone().ok_or_else(|| invalid("no hay conexión con las terminales de Radar"))?;
+        let memory = self.memory.lock().unwrap().clone().ok_or_else(|| invalid("no hay registro de auditoría"))?;
+        let roots = vec![scope];
+        let auto = actions::AutoContext {
+            settings: memory.settings(), memory: Some(&memory), only_sessions: None,
+            waiting: &[], roots: &roots, confirm_only: true,
+        };
+        let issued = self.actions.issue_with(raw, &*term, &[], &auto, crate::collector::now_ms())?;
+        let actions::Issued::Pending(p) = issued else { return Err(invalid("la misión requiere confirmación")); };
+        // Recheck immediately before consuming the token; no other proposal can use this scope.
+        worktree::spawn_scope(&workspace::SystemRunner, plan).map_err(|e| invalid(&e))?;
+        self.execute_action(&p.token, &p.proposal, None)
+    }
+
     /// The user clicked "Autorizar".
     pub fn execute_action(&self, token: &str, proposal: &actions::Proposal, confirmation: Option<&str>) -> Result<actions::ActionOutcome, AssistantError> {
         let term = self.terminals.lock().unwrap().clone()

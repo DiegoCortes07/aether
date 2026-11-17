@@ -42,7 +42,11 @@
 //!    input focus, command mode and the secret entry both characters are text (rule 5), and under the picker modal or
 //!    with a detail window on screen they do nothing.
 //!
-//! Alt/Ctrl combinations other than Ctrl+C do nothing and never insert text. The one exception is
+//! Plain Up/Down in ordinary message input browse accepted run-local messages and restore the parked draft/cursor.
+//! Command preview arrows, Radar navigation and Ctrl+Up/Down scrolling retain priority. Ctrl+X explicitly cancels
+//! AETHER work outside a modal or secret entry; Esc leaves chat focus without cancelling an active response.
+//!
+//! Alt/Ctrl combinations other than the actions above do nothing and never insert text. One exception is
 //! Ctrl+Alt on a character: Windows reports AltGr (needed for `@` on Spanish layouts) that way, so
 //! in input focus it types the character. Ctrl+V in the input or the secret entry is `PasteClipboard`
 //! (tui-five-adjustments S5): the loop pastes the system clipboard there. Windows Terminal pastes on
@@ -139,12 +143,16 @@ pub(crate) enum Scroll {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Action {
     Quit,
+    /// Open the selected host-owned terminal; Ctrl+] returns without stopping it.
+    OpenTerminal,
     Move(Dir),
     Select,
     FocusInput,
     /// Space or Tab in navigation (S20): fold or unfold the selected project group.
     ToggleGroup,
     LeaveInput,
+    /// Ctrl+X: explicitly cancel AETHER's turn or pending confirmation.
+    CancelTurn,
     /// Enter in plain input: the typed text (the input is cleared, focus stays in the input).
     Submit(String),
     /// Enter in command mode, or on a plain line starting with `/`: the command text without its prefix.
@@ -200,6 +208,10 @@ pub(crate) struct State {
     pub(crate) secret: Option<Secret>,
     /// The plain-input draft parked while a `:` command is typed; restored when command mode ends.
     stash: String,
+    /// Accepted plain messages only; run-local, bounded, never persisted.
+    history: std::collections::VecDeque<String>,
+    history_at: Option<usize>,
+    history_draft: Option<(String, usize)>,
     /// The suggestion of the command preview Up/Down moved to (T21b); starts over on every edit.
     choice: usize,
     /// Esc hid the command preview for the line being typed.
@@ -231,6 +243,41 @@ fn types_text(mods: KeyModifiers) -> bool {
 }
 
 impl State {
+    /// Called only after the panel accepts a plain message, never on a raw Enter.
+    pub(crate) fn accepted_message(&mut self, text: &str) {
+        const HISTORY_LIMIT: usize = 100;
+        self.history.push_back(text.to_owned());
+        if self.history.len() > HISTORY_LIMIT {
+            self.history.pop_front();
+        }
+    }
+
+    fn history_step(&mut self, dir: Dir) -> Action {
+        if self.command_mode || self.input.starts_with('/') || self.history.is_empty() {
+            return Action::None;
+        }
+        let next = match (self.history_at, dir) {
+            (None, Dir::Down) | (Some(0), Dir::Up) => return Action::None,
+            (None, Dir::Up) => {
+                self.history_draft = Some((self.input.clone(), self.cursor));
+                Some(self.history.len() - 1)
+            }
+            (Some(at), Dir::Up) => Some(at - 1),
+            (Some(at), Dir::Down) if at + 1 < self.history.len() => Some(at + 1),
+            (Some(_), Dir::Down) => None,
+        };
+        self.history_at = next;
+        if let Some(at) = next {
+            self.input = self.history[at].clone();
+            self.cursor = self.input.len();
+        } else if let Some((draft, cursor)) = self.history_draft.take() {
+            self.input = draft;
+            self.cursor = cursor;
+        }
+        self.edited();
+        Action::Redraw
+    }
+
     /// The command preview (T21b, S28), when the input shows one: the line is a command (plain input starting with `/`, or
     /// command mode) and no modal, secret entry or Esc has hidden it. It only reads the line; it never changes it.
     pub(crate) fn preview(&self) -> Option<Preview> {
@@ -326,6 +373,12 @@ impl State {
         }
         if self.secret.is_some() {
             return self.secret_key(key);
+        }
+        if key.kind == KeyEventKind::Press
+            && key.modifiers == KeyModifiers::CONTROL
+            && matches!(key.code, KeyCode::Char('x' | 'X'))
+        {
+            return Action::CancelTurn;
         }
         match self.focus {
             Focus::Navigation => self.navigation_key(key),
@@ -479,6 +532,7 @@ impl State {
         }
         match key.code {
             KeyCode::Char('q') => Action::Quit,
+            KeyCode::Char('o') => Action::OpenTerminal,
             KeyCode::Char('j') | KeyCode::Down => Action::Move(Dir::Down),
             KeyCode::Char('k') | KeyCode::Up => Action::Move(Dir::Up),
             KeyCode::Enter => Action::Select,
@@ -557,6 +611,8 @@ impl State {
                 self.focus = Focus::Navigation;
                 Action::LeaveInput
             }
+            KeyCode::Up => self.history_step(Dir::Up),
+            KeyCode::Down => self.history_step(Dir::Down),
             KeyCode::Enter => self.submit(),
             KeyCode::Backspace => match self.prev_boundary() {
                 Some(at) => {
@@ -599,8 +655,13 @@ impl State {
         match text.strip_prefix('/') {
             Some(command) if command.trim().is_empty() => Action::None,
             Some(command) => self.command(command),
-            None if text.trim().is_empty() => Action::None,
-            None => Action::Submit(text),
+            None => {
+                // Only plain-message submission starts a fresh draft, even when refused.
+                // Commands must preserve the history position and parked draft/cursor.
+                self.history_at = None;
+                self.history_draft = None;
+                if text.trim().is_empty() { Action::None } else { Action::Submit(text) }
+            },
         }
     }
 

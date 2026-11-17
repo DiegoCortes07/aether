@@ -70,6 +70,27 @@ fn texts(panel: &Panel) -> Vec<String> {
 }
 
 #[test]
+fn held_selection_keeps_bottom_view_still_when_a_message_arrives() {
+    let (_, tx, mut panel) = fixture(vec![turn("assistant", &(0..90).map(|i| format!("row{i:02}")).collect::<Vec<_>>().join("\n"))], false);
+    panel.set_view(80, 10);
+    let rows = panel.rendered_rows();
+    assert!(Rc::ptr_eq(&rows, &panel.rendered_rows()), "unchanged layout is shared");
+    let top = panel.transcript_top();
+    panel.hold_selection(true);
+    tx.send(AetherEvent::Say { text: "incoming".into(), is_final: true }).unwrap();
+    assert!(panel.poll());
+    assert_eq!(panel.transcript_top(), top);
+    assert!(panel.scroll_offset() > 0);
+    assert_eq!(&panel.rendered_rows()[..rows.len()], &rows[..]);
+    panel.hold_selection(false);
+    panel.scroll(crate::tui::keys::Scroll::Bottom);
+    assert_eq!(panel.scroll_offset(), 0);
+    tx.send(AetherEvent::Say { text: "ordinary follow".into(), is_final: true }).unwrap();
+    assert!(panel.poll());
+    assert_eq!(panel.scroll_offset(), 0, "ordinary bottom follow is unchanged");
+}
+
+#[test]
 fn a_new_chat_is_empty_and_says_so_with_one_quiet_line() {
     // S27: «cada vez que abra la sesión de aether, el chat se encuentre vacio».
     let (release, gate) = channel();
@@ -106,7 +127,8 @@ fn a_second_enter_during_a_turn_is_refused_visibly_and_never_queued() {
     let (fake, _, mut panel) = fixture(vec![], false);
     assert_eq!(panel.submit("uno"), Submit::Sent);
     assert_eq!(panel.submit("dos"), Submit::Busy);
-    assert!(panel.note().is_some_and(|n| n.contains("Esc")), "{:?}", panel.note());
+    assert_eq!(panel.note(), Some("AETHER sigue con el turno anterior: espera o pulsa Ctrl+X para cancelarlo"));
+    assert!(panel.note().is_some_and(|n| n.contains("Ctrl+X")), "{:?}", panel.note());
     assert!(!texts(&panel).iter().any(|t| t.contains("dos")), "the refused text is not in the conversation");
     fake.release.send(Ok(())).unwrap();
     wait_idle(&mut panel);
@@ -155,7 +177,7 @@ fn state_and_events_are_applied_in_order_and_bounded_per_tick() {
 }
 
 #[test]
-fn esc_cancels_the_running_turn_and_the_error_it_ends_with_is_shown() {
+fn explicit_cancel_ends_the_running_turn_and_shows_its_error() {
     let (fake, _, mut panel) = fixture(vec![], true);
     assert!(!panel.escape(), "nothing to cancel while idle");
     assert_eq!(fake.cancels.load(Ordering::SeqCst), 0);
@@ -167,13 +189,28 @@ fn esc_cancels_the_running_turn_and_the_error_it_ends_with_is_shown() {
 }
 
 #[test]
-fn esc_also_cancels_an_unanswered_confirmation() {
+fn explicit_cancel_also_discards_an_unanswered_confirmation() {
     let (fake, tx, mut panel) = fixture(vec![], false);
     tx.send(AetherEvent::Confirm { title: "Crear".into(), what: "algo".into(), danger: vec![], expires_at: 1 }).unwrap();
     panel.poll();
     assert!(panel.escape());
     assert_eq!(fake.cancels.load(Ordering::SeqCst), 1);
     assert!(!panel.escape(), "once");
+}
+
+#[test]
+fn esc_dispatch_dismisses_pending_confirmation_but_modal_esc_never_accepts_it() {
+    for leave_modal in [false, true] {
+        let (fake, tx, mut panel) = fixture(vec![], false);
+        tx.send(AetherEvent::Confirm { title: "Crear".into(), what: "synthetic action".into(), danger: vec![], expires_at: u64::MAX }).unwrap();
+        panel.poll();
+        let mut script = vec![press(KeyCode::Char('m')), press(KeyCode::Esc)];
+        if leave_modal { script.push(press(KeyCode::Esc)); }
+        script.push(ctrl_c());
+        run(script, panel);
+        assert_eq!(fake.cancels.load(Ordering::SeqCst), usize::from(leave_modal));
+        assert!(fake.said.lock().unwrap().is_empty(), "dismissal never submits an approval");
+    }
 }
 
 #[test]
@@ -255,7 +292,7 @@ fn commands_stay_commands_and_plain_text_goes_to_aether() {
 }
 
 #[test]
-fn esc_in_the_loop_cancels_the_running_turn() {
+fn esc_in_the_loop_leaves_the_turn_for_quit_to_cancel() {
     let (fake, _, panel) = fixture(vec![], true);
     let mut script = vec![press(KeyCode::Char('i'))];
     script.extend(typed("largo"));
@@ -265,7 +302,7 @@ fn esc_in_the_loop_cancels_the_running_turn() {
     run(script, panel);
     assert_eq!(*fake.said.lock().unwrap(), ["largo"]);
     let cancels = fake.cancels.load(Ordering::SeqCst);
-    assert!((1..=2).contains(&cancels), "Esc cancelled; quitting cancels again only if the turn had not been seen to end: {cancels}");
+    assert_eq!(cancels, 1, "only quitting cancels the active turn");
 }
 
 fn drawn(w: u16, h: u16, panel: &Panel) -> (Terminal<TestBackend>, Rect) {
@@ -321,7 +358,7 @@ fn a_busy_panel_shows_the_state_and_the_refusal_note() {
     let buf = terminal.backend().buffer();
     let all: String = (area.y..area.y + area.height).map(|y| (area.x..area.x + area.width).map(|x| buf[(x, y)].symbol()).collect::<String>() + "\n").collect();
     assert!(all.contains("pensando…"), "{all}");
-    assert!(all.contains("Esc"), "{all}");
+    assert!(all.contains("Ctrl+X"), "{all}");
     let _ = fake.release.send(Ok(()));
 }
 
@@ -335,7 +372,7 @@ fn a_running_turn_says_what_it_is_doing_under_the_conversation_until_it_ends() {
         tx.send(AetherEvent::State { state }).unwrap();
         panel.poll();
         let all = all_text(120, 40, &panel);
-        assert!(all.contains(&format!("✧ ◐ {words}")) && all.contains("Esc para cancelar"), "{state}\n{all}");
+        assert!(all.contains(&format!("✧ ◐ {words}")) && all.contains("Ctrl+X para cancelar"), "{state}\n{all}");
     }
     // The row is the last one above the footer, a blank row under the conversation.
     let (rows, _) = screen(120, 40, &panel);
@@ -347,16 +384,16 @@ fn a_running_turn_says_what_it_is_doing_under_the_conversation_until_it_ends() {
     let at = text[last].chars().collect::<Vec<_>>().windows(11).position(|w| w.iter().collect::<String>() == "Escribiendo").expect("the phase");
     assert!(rows[last][at..at + 11].iter().all(|c| c.modifier.contains(Modifier::BOLD) && c.fg == crate::tui::theme::LAVENDER), "{:?}", &rows[last][at..at + 11]);
     // Its clock is the panel's own: a frame is a quarter of a second, the spinner turns with it and the seconds follow.
-    assert!(text[last].contains("  0 s  ·  Esc para cancelar"), "{text:#?}");
+    assert!(text[last].contains("  0 s  ·  Ctrl+X para cancelar"), "{text:#?}");
     panel.set_frame(261);
     let later = all_text(120, 40, &panel);
     assert!(later.contains("✧ ◓ Escribiendo la respuesta…  1 min 05 s"), "{later}");
-    assert!(all_text(200, 40, &panel).contains("…  1 min 05 s  ·  Esc para cancelar"), "with room, the hint stays beside the longer clock");
+    assert!(all_text(200, 40, &panel).contains("…  1 min 05 s  ·  Ctrl+X para cancelar"), "with room, the hint stays beside the longer clock");
     assert!(later.contains(" escribiendo la respuesta… ") && !later.contains("◓ escribiendo"), "the state pill says the same phase, in words alone\n{later}");
     fake.release.send(Ok(())).unwrap();
     wait_idle(&mut panel);
     let all = all_text(120, 40, &panel);
-    assert!(!all.contains("Escribiendo") && !all.contains("Esc para cancelar") && all.contains(" en reposo "), "{all}");
+    assert!(!all.contains("Escribiendo") && !all.contains("Ctrl+X para cancelar") && all.contains(" en reposo "), "{all}");
 }
 
 #[test]
@@ -435,17 +472,17 @@ fn only_a_running_turn_animates_and_a_frame_is_reported_once() {
 }
 
 #[test]
-fn esc_turns_the_live_row_into_cancelando_and_a_narrow_panel_keeps_the_phase() {
+fn explicit_cancel_updates_the_live_row_and_a_narrow_panel_keeps_the_phase() {
     let (fake, tx, mut panel) = fixture(vec![], false);
     panel.submit("largo");
     tx.send(AetherEvent::State { state: "investigando" }).unwrap();
     panel.poll();
     // Too narrow for the whole row: the hint goes first, the phase stays.
     let narrow = all_text(44, 40, &panel);
-    assert!(narrow.contains("Buscando información…") && !narrow.contains("Esc para cancelar"), "{narrow}");
+    assert!(narrow.contains("Buscando información…") && !narrow.contains("Ctrl+X para cancelar"), "{narrow}");
     assert!(panel.escape());
     let all = all_text(120, 40, &panel);
-    assert!(all.contains("✧ ◐ Cancelando…") && !all.contains("Esc para cancelar") && !all.contains("Buscando"), "{all}");
+    assert!(all.contains("✧ ◐ Cancelando…") && !all.contains("Ctrl+X para cancelar") && !all.contains("Buscando"), "{all}");
     let _ = fake.release.send(Ok(()));
 }
 
@@ -880,7 +917,7 @@ fn clear_waits_for_a_running_turn_refuses_arguments_and_a_panel_without_a_chat_k
     let before = panel.log().entries().count();
     panel.run_command("clear");
     assert_eq!(panel.log().entries().count(), before, "a running turn is not hidden under a cleared view");
-    assert!(panel.note().unwrap().contains("Esc"), "{:?}", panel.note());
+    assert_eq!(panel.note(), Some("AETHER sigue con un turno o espera tu respuesta: termina o pulsa Ctrl+X antes de /clear."));
     fake.release.send(Ok(())).unwrap();
     wait_idle(&mut panel);
     panel.run_command("clear todo");
@@ -1368,8 +1405,12 @@ fn drag_run(before: Vec<Event>, drag: Option<((u16, u16), (u16, u16))>, panel: P
         let at = |kind, column, row| Event::Mouse(MouseEvent { kind, column, row, modifiers: KeyModifiers::NONE });
         script.extend([at(MouseEventKind::Down(MouseButton::Left), x1, y1), at(MouseEventKind::Up(MouseButton::Left), x2, y2)]);
     }
+    selection_script(script, panel, 120, 30)
+}
+
+fn selection_script(mut script: VecDeque<Event>, panel: Panel, width: u16, height: u16) -> Terminal<TestBackend> {
     script.push_back(ctrl_c());
-    let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
+    let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
     crate::tui::run_loop_chat(&mut terminal, crate::tui::one_at_a_time(|| Ok(script.pop_front())), || None, |_| None, Some(panel), || {}, || {}).unwrap();
     terminal
 }
@@ -1401,6 +1442,166 @@ fn a_drag_over_a_message_in_input_focus_copies_exactly_that_message() {
     let terminal = drag_run(vec![press(KeyCode::Char('i'))], Some((from, to)), seeded());
     assert_eq!(crate::tui::clipboard::get().unwrap().as_deref(), Some(words));
     assert_eq!(reversed(&terminal), words.chars().count());
+}
+
+#[test]
+fn chat_drag_stays_inside_the_transcript_in_both_directions() {
+    let words = "primera línea\nsegunda línea\ntercera línea";
+    let seeded = || fixture(vec![turn("aether", words)], false).2;
+    let before = || vec![press(KeyCode::Char('i'))];
+    let baseline = drag_run(before(), None, seeded());
+    let (first, _) = find(&baseline, "primera línea");
+    let (_, last) = find(&baseline, "tercera línea");
+    for (from, to, expected) in [
+        (first, (119, 29), "primera línea\n   segunda línea\n   tercera línea"),
+        (last, (0, 0), " ✧ primera línea\n   segunda línea\n   tercera línea"),
+    ] {
+        crate::tui::clipboard::set("antes").unwrap();
+        let terminal = drag_run(before(), Some((from, to)), seeded());
+        assert_eq!(crate::tui::clipboard::get().unwrap().as_deref(), Some(expected));
+        let buf = terminal.backend().buffer();
+        for y in 0..buf.area.height {
+            for x in 0..buf.area.width {
+                if buf[(x, y)].modifier.contains(ratatui::style::Modifier::REVERSED) {
+                    assert!((first.1..=last.1).contains(&y), "selected non-transcript row ({x}, {y})");
+                    assert!((first.0 - 3..118).contains(&x), "selected outside transcript column ({x}, {y})");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn transcript_selection_follows_narrow_and_scrolled_viewports() {
+    use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+    for (width, height) in [(80, 24), (140, 40), (180, 50)] {
+        let words = (0..100).map(|n| format!("línea {n:03}")).collect::<Vec<_>>().join("\n");
+        let seeded = || fixture(vec![turn("aether", &words)], false).2;
+        let before = || VecDeque::from([press(KeyCode::Char('i')), press(KeyCode::PageUp)]);
+        let baseline = selection_script(before(), seeded(), width, height);
+        let buf = baseline.backend().buffer();
+        let visible = (0..height).filter_map(|y| {
+            let text: String = (0..width).map(|x| buf[(x, y)].symbol()).collect();
+            text.find("línea 0").map(|byte| (text[..byte].chars().count() as u16, y))
+        }).collect::<Vec<_>>();
+        assert!(visible.len() > 1);
+        let first = visible[0];
+        let last = *visible.last().unwrap();
+        let expected = visible.iter().map(|&(_, y)| {
+            let start = if y == first.1 { first.0 } else { first.0 - 3 };
+            let row: String = (start..width - 2).map(|x| buf[(x, y)].symbol()).collect();
+            row.trim_end().to_owned()
+        }).collect::<Vec<_>>().join("\n");
+        let at = |kind, (column, row)| Event::Mouse(MouseEvent { kind, column, row, modifiers: KeyModifiers::NONE });
+        let mut script = before();
+        script.extend([
+            at(MouseEventKind::Down(MouseButton::Left), first),
+            at(MouseEventKind::Drag(MouseButton::Left), (width - 1, height - 1)),
+            at(MouseEventKind::Up(MouseButton::Left), (width - 1, height - 1)),
+        ]);
+        let terminal = selection_script(script, seeded(), width, height);
+        assert_eq!(crate::tui::clipboard::get().unwrap().as_deref(), Some(expected.as_str()), "{width}x{height}");
+        let buf = terminal.backend().buffer();
+        for y in 0..height {
+            for x in 0..width {
+                if buf[(x, y)].modifier.contains(ratatui::style::Modifier::REVERSED) {
+                    assert!((first.1..=last.1).contains(&y));
+                    assert!((first.0 - 3..width - 2).contains(&x), "thumb/border/other pane selected");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn incoming_message_during_wheel_drag_does_not_replace_the_anchor() {
+    use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+    let words = (0..90).map(|n| format!("row{n:02}")).collect::<Vec<_>>().join("\n");
+    for (width, height) in [(80, 24), (140, 40), (180, 50)] {
+        let baseline = selection_script(VecDeque::from([press(KeyCode::Char('i'))]), fixture(vec![turn("aether", &words)], false).2, width, height);
+        let (at, _) = find(&baseline, "row89");
+        let mouse = |kind| Event::Mouse(MouseEvent { kind, column: at.0, row: at.1, modifiers: KeyModifiers::NONE });
+        let (_, tx, panel) = fixture(vec![turn("aether", &words)], false);
+        let mut script = VecDeque::from([
+            press(KeyCode::Char('i')),
+            mouse(MouseEventKind::Down(MouseButton::Left)),
+            mouse(MouseEventKind::Drag(MouseButton::Left)),
+            mouse(MouseEventKind::ScrollUp),
+            mouse(MouseEventKind::ScrollUp),
+            mouse(MouseEventKind::Up(MouseButton::Left)),
+            ctrl_c(),
+        ]);
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+        crate::tui::clipboard::set("antes").unwrap();
+        crate::tui::run_loop_chat(&mut terminal, crate::tui::one_at_a_time(|| {
+            let event = script.pop_front();
+            if matches!(event, Some(Event::Mouse(MouseEvent { kind: MouseEventKind::Drag(_), .. }))) {
+                tx.send(AetherEvent::Say { text: "incoming".into(), is_final: true }).unwrap();
+            }
+            Ok(event)
+        }), || None, |_| None, Some(panel), || {}, || {}).unwrap();
+        assert_eq!(crate::tui::clipboard::get().unwrap().as_deref(), Some("row83\n   row84\n   row85\n   row86\n   row87\n   row88\n   r"));
+        assert!(!crate::tui::clipboard::get().unwrap().unwrap().contains("incoming"));
+    }
+}
+
+#[test]
+fn resize_cancels_a_transcript_drag_without_copying() {
+    use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+    let seeded = || fixture(vec![turn("aether", "respuesta para copiar")], false).2;
+    let (from, to) = find(&drag_run(vec![press(KeyCode::Char('i'))], None, seeded()), "respuesta para copiar");
+    let at = |kind, (column, row)| Event::Mouse(MouseEvent { kind, column, row, modifiers: KeyModifiers::NONE });
+    crate::tui::clipboard::set("antes").unwrap();
+    let script = VecDeque::from([
+        press(KeyCode::Char('i')),
+        at(MouseEventKind::Down(MouseButton::Left), from),
+        at(MouseEventKind::Drag(MouseButton::Left), to),
+        Event::Resize(100, 28),
+        at(MouseEventKind::Up(MouseButton::Left), to),
+    ]);
+    let terminal = selection_script(script, seeded(), 120, 30);
+    assert_eq!(crate::tui::clipboard::get().unwrap().as_deref(), Some("antes"));
+    assert_eq!(reversed(&terminal), 0);
+}
+
+#[test]
+fn verifier_production_history_preserves_draft_through_completed_command() {
+    let (fake, _, panel) = fixture(vec![], false);
+    fake.release.send(Ok(())).unwrap();
+    let mut script = VecDeque::from([
+        press(KeyCode::Char('i')),
+        Event::Paste("prior".into()),
+        press(KeyCode::Enter),
+        Event::Paste("é draft".into()),
+        press(KeyCode::Home),
+        press(KeyCode::Right),
+        press(KeyCode::Up),
+        press(KeyCode::Esc),
+        press(KeyCode::Char(':')),
+        Event::Paste("zzz".into()),
+        press(KeyCode::Enter),
+        press(KeyCode::Down),
+        ctrl_c(),
+    ]);
+    let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
+    crate::tui::run_loop_chat(
+        &mut terminal,
+        crate::tui::one_at_a_time(|| {
+            if script.len() == 10 {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Ok(script.pop_front())
+        }),
+        || None,
+        |_| None,
+        Some(panel),
+        || {},
+        || {},
+    ).unwrap();
+    let buf = terminal.backend().buffer();
+    let row = (0..120).map(|x| buf[(x, 29)].symbol()).collect::<String>();
+    assert!(row.starts_with(" INPUT  ❯ é draft"), "lost parked draft: {row:?}");
+    assert_eq!(*fake.said.lock().unwrap(), ["prior"]);
 }
 
 #[test]

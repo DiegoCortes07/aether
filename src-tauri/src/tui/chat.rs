@@ -21,9 +21,9 @@
 //! colours its strings, numbers, comments and (in a named language) keywords. Colour never changes the text of a row.
 //!
 //! A running turn. The user sees that AETHER heard and what it is doing: the last row of the conversation is a live row,
-//! `✧ ◐ Buscando información…  12 s  ·  Esc para cancelar`, from Enter until the turn ends. Its words are the engine's
+//! `✧ ◐ Buscando información…  12 s  ·  Ctrl+X para cancelar`, from Enter until the turn ends. Its words are the engine's
 //! state (`phase`: escuchando, pensando, investigando, actuando, hablando), its spinner and seconds are the panel's own
-//! clock (`Panel::animate`, four frames a second), and Esc turns it into «Cancelando…». The state pill beside the figure
+//! clock (`Panel::animate`, four frames a second), and explicit Ctrl+X turns it into «Cancelando…». The state pill beside the figure
 //! says the same phase. Nothing here is asked of the model: no state, no row.
 //!
 //! Scroll. The view is an offset in rows above the newest one (`Panel::scroll_by`, `Panel::scroll`); 0 is pinned to the
@@ -789,7 +789,7 @@ fn clear(buf: &mut Buffer, area: Rect) {
 /// The keys of the footer line, each in its cap, and its width.
 fn hints() -> (Vec<Span<'static>>, usize) {
     let word = |t: &'static str| Span::styled(t, Style::new().fg(MUTED).bg(NIGHT));
-    let spans = vec![theme::key("i"), word(" escribir  "), theme::key("Esc"), word(" cancelar  "), theme::key("PgUp PgDn"), word(" desplazar ")];
+    let spans = vec![theme::key("i"), word(" escribir "), theme::key("Esc"), word(" Radar "), theme::key("Ctrl+X"), word(" cancelar "), theme::key("PgUp/Dn"), word(" desplazar ")];
     let width = spans.iter().map(Span::width).sum();
     (spans, width)
 }
@@ -810,7 +810,7 @@ fn phase(state: &str) -> (&'static str, Color) {
     }
 }
 
-/// The words and the colour of a running turn: its phase, or «Cancelando» once Esc was pressed.
+/// The words and the colour of a running turn: its phase, or «Cancelando» after explicit cancellation.
 fn doing(activity: &Activity) -> (&'static str, Color) {
     if activity.cancelling { ("Cancelando", theme::AMBER) } else { phase(activity.state) }
 }
@@ -838,7 +838,7 @@ fn activity_line(activity: &Activity, width: usize) -> Line<'static> {
     ];
     let mut extras = vec![Span::styled(format!("  {}", elapsed(activity.secs)), quiet)];
     if !activity.cancelling {
-        extras.push(Span::styled("  ·  Esc para cancelar", quiet));
+        extras.push(Span::styled("  ·  Ctrl+X para cancelar", quiet));
     }
     let mut used: usize = spans.iter().map(Span::width).sum();
     for extra in extras {

@@ -36,6 +36,7 @@ mod radar;
 mod sky;
 mod sprite;
 mod theme;
+mod terminal_view;
 mod tree;
 mod universe;
 #[cfg(windows)]
@@ -114,7 +115,8 @@ pub(crate) fn run() -> i32 {
     };
     let body = |session: &mut Session| {
         // Built before the first frame, inside the guard: opening the database and the providers is quick and prints nothing.
-        let panel = chat_panel(&*session);
+        let hidden = Stop::chat_parts(&*session).map(|p| p.store.hidden()).unwrap_or_default();
+        let panel = chat_panel(&*session).observe_host(hidden);
         let mut terminal = Terminal::new(CrosstermBackend::new(io::stdout()))?;
         // The panel is dropped (a running turn cancelled and joined, bounded) before `shutdown` restores the terminal.
         run_loop_chat(&mut terminal, next_event, || Stop::hud(&*session), |last| Stop::mirror(&*session, last), Some(panel), key_saved, || {})
@@ -288,6 +290,12 @@ const AGE_BUCKET_MS: u64 = 10_000;
 #[derive(Default)]
 struct Board {
     events: Vec<AgentEvent>,
+    /// Bounded, trusted display associations from this chat engine's remembered missions.
+    mission_groups: Vec<(String, String)>,
+    hosted: Vec<crate::terminal::protocol::SessionInfo>,
+    host_current: bool,
+    host_known: bool,
+    host_seen: Option<std::time::Instant>,
     key: Option<FeedKey>,
     coverage: Option<Coverage>,
     offset_min: i32,
@@ -308,6 +316,55 @@ struct Board {
 }
 
 impl Board {
+    fn sync_hosted(&mut self, hosted: Vec<crate::terminal::protocol::SessionInfo>, now: u64) -> bool {
+        self.host_seen = Some(std::time::Instant::now());
+        self.host_known = true;
+        let recovered = !self.host_current;
+        self.host_current = true;
+        if self.hosted == hosted { return recovered && self.rebuild(now); }
+        // A feed link changes the display id, not the terminal the user selected.
+        let selected = self.selected_terminal().map(|s| s.id.clone());
+        self.hosted = hosted;
+        if let Some(s) = selected.and_then(|id| self.hosted.iter().find(|s| s.id == id)) {
+            let id = radar::host_row_id(s);
+            self.selection.select_id(&id, &[id.clone()]);
+        }
+        self.rebuild(now)
+    }
+
+    fn host_unavailable(&mut self, now: u64) -> bool {
+        if !self.host_current && self.host_known { return false; }
+        self.host_known = true;
+        self.host_current = false;
+        self.rebuild(now)
+    }
+
+    /// T2 target metadata only: selecting a row does not attach to or alter its terminal.
+    fn selected_terminal(&self) -> Option<&crate::terminal::protocol::SessionInfo> {
+        let id = self.selected_session()?;
+        self.hosted.iter().find(|s| radar::host_row_id(s) == id)
+    }
+
+    fn sync_missions(&mut self, panel: Option<&Panel>, now: u64) -> bool {
+        let mut hosted = match panel.and_then(Panel::hosted_snapshot) {
+            Some((at, Ok(s))) => {
+                let changed = self.sync_hosted(s, now);
+                self.host_seen = Some(at);
+                changed
+            },
+            Some((_, Err(()))) => self.host_unavailable(now),
+            None => false,
+        };
+        // A stalled request is not evidence that the last process is still alive.
+        if self.host_seen.is_some_and(|at| at.elapsed() >= std::time::Duration::from_secs(2)) {
+            hosted |= self.host_unavailable(now);
+        }
+        let groups = panel.map_or_else(Vec::new, Panel::mission_project_groups);
+        if self.mission_groups == groups { return hosted; }
+        self.mission_groups = groups;
+        self.rebuild(now)
+    }
+
     fn key(&self) -> Option<&FeedKey> {
         self.key.as_ref()
     }
@@ -395,7 +452,7 @@ impl Board {
     /// no other, so the line can be selected. False, and nothing changes, when no line needs the user or the only one
     /// that does is already selected.
     fn next_alert(&mut self) -> bool {
-        let all = tree::tree(&self.rows, &HashSet::new());
+        let all = tree::tree_grouped(&self.rows, &HashSet::new(), &self.mission_groups);
         let needs_user = |line: &tree::TreeLine| matches!(line, tree::TreeLine::Session { row, .. } if tree::needs_user(row));
         // A selected line is always in the unfolded tree: a session of a folded project cannot be selected.
         let after = self.selection.selected().and_then(|id| all.iter().position(|line| line.id() == id)).map_or(0, |at| at + 1);
@@ -406,7 +463,7 @@ impl Board {
         }
         let folded = all[..target].iter().rev().find(|line| line.is_header()).is_some_and(|header| self.collapsed.remove(header.id()));
         if folded {
-            self.ids = tree::tree(&self.rows, &self.collapsed).iter().map(|line| line.id().to_owned()).collect();
+            self.ids = tree::tree_grouped(&self.rows, &self.collapsed, &self.mission_groups).iter().map(|line| line.id().to_owned()).collect();
         }
         self.selection.select_id(id, &self.ids);
         true
@@ -469,22 +526,44 @@ impl Board {
     }
 
     fn rebuild(&mut self, now: u64) -> bool {
-        let Some(coverage) = self.coverage else { return false };
+        let coverage = self.coverage.unwrap_or(Coverage::Incomplete);
         let rows = crate::assistant::session_rows(&self.events);
-        let radar = radar::radar_rows(&rows, now, coverage);
-        let mut tree = tree::tree(&radar.rows, &self.collapsed);
+        let mut radar = radar::radar_rows(&rows, now, coverage);
+        radar::reconcile_hosted(&mut radar, &self.hosted, now);
+        if !self.host_current {
+            for row in &mut radar.rows {
+                if self.hosted.iter().any(|s| radar::host_row_id(s) == row.id) {
+                    row.state = "host-stale";
+                    row.word = radar::state_word(row.state);
+                }
+            }
+        }
+        let mut tree = tree::tree_grouped(&radar.rows, &self.collapsed, &self.mission_groups);
         self.ids = tree.iter().map(|l| l.id().to_owned()).collect();
         self.selection.reconcile(&self.ids);
         // A project header selected shows the project summary; a session its own facts.
         let selected_line = self.selection.index().and_then(|i| tree.get(i));
-        let detail = match selected_line {
+        let mut detail = match selected_line {
             Some(line) if line.is_header() => line.summary().unwrap_or_default(),
             Some(line) => radar::detail(&rows, line.id(), now, coverage, self.offset_min).unwrap_or_default(),
             None => Vec::new(),
         };
+        if let Some(s) = self.selected_terminal() {
+            let (agent, cwd) = radar::host_agent(s);
+            let mut process = vec![
+                format!("terminal: t-{} · {}", radar::clean(&s.id, 80), radar::clean(agent, 60)),
+                format!("cwd: {}", radar::clean(cwd, 240)),
+                if !self.host_current { format!("host sin observación actual · último alive={} · último exitCode: {:?}", s.alive, s.exit_code) }
+                    else if s.alive { "proceso activo; no implica trabajo observado".into() }
+                    else { format!("proceso terminado · exitCode: {:?}", s.exit_code) },
+            ];
+            process.extend(detail);
+            detail = process;
+        }
         // The session model of the detail windows, for the selected session alone (its last message and the engine's
         // reading of its sub-agents included), here where the board already rebuilds on change.
-        let session = self.selected_session().and_then(|id| detail::Model::build(&self.events, &rows, id, now, coverage, self.offset_min));
+        let session = self.selected_session().filter(|_| self.selected_terminal().is_none_or(|s| s.alive && self.host_current))
+            .and_then(|id| detail::Model::build(&self.events, &rows, id, now, coverage, self.offset_min));
         // The open window stays open across sessions; its cursor and its scroll belong to one and start again with another.
         if let Some(model) = &session {
             let id = self.selection.selected().map(str::to_owned);
@@ -502,12 +581,272 @@ impl Board {
             working: sessions().filter(|r| tree::is_working(r.state)).count(),
             alerts: radar.rows.iter().filter(|r| tree::needs_user(r)).count(),
         };
-        let content = Content { header: radar.header(), radar: tree.iter().map(tree::TreeLine::line).collect(), selected: self.selection.index(), detail, session, nav: self.nav.clone(), stats, tree };
+        let header = if self.host_known && !self.host_current {
+            Some(format!("{}host sin observación actual; datos de terminal anteriores", radar.header().map_or(String::new(), |h| format!("{h} · "))))
+        } else { radar.header() };
+        let content = Content { header, radar: tree.iter().map(tree::TreeLine::line).collect(), selected: self.selection.index(), detail, session, nav: self.nav.clone(), stats, tree };
         self.bucket = now / AGE_BUCKET_MS;
         let changed = !self.content.as_ref().is_some_and(|old| old.same_screen(&content));
         self.content = Some(content);
         self.rows = radar.rows;
         changed
+    }
+}
+
+#[cfg(test)]
+mod tests_hosted {
+    use super::*;
+    use crate::terminal::protocol::SessionInfo;
+
+    #[test]
+    fn fresh_native_launch_snapshot_keeps_observed_history_and_exact_target() {
+        let now = 100_000;
+        let dir = std::env::temp_dir().join(format!("aether-native-identity-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("claude.exe"), b"synthetic fixture; never executed").unwrap();
+        let env = |key: &str| (key == "PATH").then(|| dir.to_string_lossy().into_owned());
+        let launch = crate::terminal::protocol::resolve_program("claude", &env).unwrap();
+        // Model the native CLI's own session when the producer fails to seed one.
+        let feed = launch.linked_session_id.clone().unwrap_or_else(|| "unseeded-native-session".into());
+        let host: SessionInfo = serde_json::from_value(serde_json::json!({
+            "id": "native-host", "program": "claude", "title": "task", "cwd": "C:/work/shared",
+            "linkedSessionId": launch.linked_session_id, "startedMs": now, "alive": true, "exitCode": null
+        })).unwrap();
+        let mut board = Board { coverage: Some(Coverage::Live), ..Board::default() };
+        board.sync_hosted(vec![host.clone()], now);
+        let mut message = AgentEvent::new(crate::model::Agent::Claude, &feed, now, crate::model::Kind::Message);
+        message.project = Some(host.cwd.clone());
+        message.text = Some("actual native history".into());
+        let mut child = AgentEvent::new(crate::model::Agent::Claude, "child-session", now, crate::model::Kind::Prompt);
+        child.parent_session_id = Some(feed.clone());
+        board.sync(Some(Mirror { key: [1, 0, 0], coverage: Coverage::Live, offset_min: 0,
+            events: Some(vec![message, child]) }), now);
+        assert_eq!(board.rows.iter().filter(|r| r.depth == 0).count(), 1, "public launch snapshot must not duplicate the observed native session");
+        assert_eq!(board.selected_session(), Some(feed.as_str()));
+        assert_eq!(board.selected_terminal().unwrap().id, "native-host");
+        assert!(board.content().unwrap().session.is_some());
+        assert_eq!(board.content().unwrap().session.as_ref().unwrap().message.body, "actual native history");
+        assert!(board.rows.iter().any(|r| r.id == "child-session" && r.depth == 1));
+    }
+
+    #[test]
+    fn same_directory_program_and_invalid_native_owner_never_claim_observed_history() {
+        let now = 100_000;
+        let mut first = SessionInfo { id: "first".into(), program: "claude".into(), title: "task".into(),
+            cwd: "C:/work/shared".into(), linked_session_id: None, started_ms: now,
+            alive: true, exit_code: None, idle_ms: None, agents: vec![] };
+        let mut second = first.clone();
+        second.id = "second".into();
+        let mut event = AgentEvent::new(crate::model::Agent::Claude, "actual-session", now, crate::model::Kind::Message);
+        event.project = Some(first.cwd.clone());
+        event.text = Some("must not be hijacked".into());
+        // Native agents metadata is an input owner, not a feed identity. Even
+        // contradictory records must not be treated as evidence of a feed link.
+        first.agents = vec![crate::terminal::console::AgentRun { run_id: Some("wrong-run".into()),
+            agent: "claude".into(), cwd: first.cwd.clone(), started_ms: now, ended_ms: None,
+            session_id: Some("actual-session".into()) }];
+        second.agents = first.agents.clone();
+        let mut board = Board { events: vec![event], coverage: Some(Coverage::Live), ..Board::default() };
+        board.sync_hosted(vec![first.clone(), second.clone()], now);
+        assert_eq!(board.rows.len(), 3, "ambiguous/unproven identity leaves distinct rows");
+        board.selection.select_id("actual-session", &board.ids);
+        board.rebuild(now);
+        assert!(board.selected_terminal().is_none());
+        assert_eq!(board.content().unwrap().session.as_ref().unwrap().message.body, "must not be hijacked");
+        first.linked_session_id = Some("actual-session".into());
+        second.linked_session_id = Some("independent-session".into());
+        let mut other = board.events[0].clone();
+        other.session_id = "independent-session".into();
+        board.events.push(other);
+        board.sync_hosted(vec![first, second], now);
+        assert_eq!(board.rows.len(), 2, "distinct exact identities stay distinct despite identical program/cwd");
+        assert_eq!(board.selected_terminal().unwrap().id, "first");
+    }
+
+    #[test]
+    fn stale_host_and_active_console_keep_truthful_identity_without_duplicate_link() {
+        let now = 100_000;
+        let run = crate::terminal::console::AgentRun {
+            run_id: Some("run-1".into()), agent: "codex".into(), cwd: "C:/work/repo-worktrees/task".into(),
+            started_ms: now, ended_ms: None, session_id: None,
+        };
+        let mut host = SessionInfo { id: "console".into(), program: "shell".into(),
+            title: "shell".into(), cwd: "C:/elsewhere".into(), linked_session_id: None,
+            started_ms: now, alive: true, exit_code: None, idle_ms: None, agents: vec![run] };
+        let mut source = AgentEvent::new(crate::model::Agent::Claude, "source", now, crate::model::Kind::Prompt);
+        source.project = Some("C:/work/repo".into());
+        let mut board = Board { events: vec![source], coverage: Some(Coverage::Live),
+            mission_groups: vec![(host.agents[0].cwd.clone(), "C:/work/repo".into())], ..Board::default() };
+        board.sync_hosted(vec![host.clone()], now);
+        let id = "t-console".to_string();
+        board.selection.select_id(&id, &board.ids);
+        board.rebuild(now);
+        let selected = board.rows.iter().find(|r| r.id == id).unwrap();
+        assert_eq!(selected.agent, "codex");
+        assert_eq!(selected.project.as_deref(), Some("c:/work/repo-worktrees/task"));
+        assert_eq!(board.content().unwrap().tree.iter().filter(|l| l.is_header()).count(), 1);
+        assert!(board.content().unwrap().detail.iter().any(|s| s.contains("C:/work/repo-worktrees/task")));
+        host.agents[0].session_id = Some("feed-console".into());
+        let mut event = AgentEvent::new(crate::model::Agent::Codex, "feed-console", now, crate::model::Kind::Prompt);
+        event.project = Some(host.agents[0].cwd.clone());
+        board.events.push(event);
+        board.sync_hosted(vec![host.clone()], now);
+        assert_eq!(board.rows.len(), 2, "source and one linked console");
+        assert_eq!(board.selected_session(), Some("feed-console"));
+        assert_eq!(board.selected_terminal().unwrap().id, "console");
+        assert_eq!(board.rows.iter().find(|r| r.id == "source").unwrap().project.as_deref(), Some("c:/work/repo"));
+        assert!(board.host_unavailable(now));
+        assert_eq!(board.rows.iter().find(|r| r.id == "feed-console").unwrap().state, "host-stale");
+        let content = board.content().unwrap();
+        assert!(content.header.as_ref().unwrap().contains("host sin observación actual"));
+        assert!(content.session.is_none());
+        assert!(content.detail.iter().any(|s| s.contains("último alive=true")));
+        assert_eq!(board.rows.len(), 2, "stale evidence retains the target");
+        assert!(board.sync_hosted(vec![host], now), "same facts restore current coverage");
+        board.host_seen = Some(std::time::Instant::now() - std::time::Duration::from_secs(3));
+        board.sync_missions(None, now);
+        assert!(!board.host_current, "a stalled observation must expire too");
+    }
+
+    #[test]
+    fn hosted_without_feed_reconciles_link_exit_and_selection() {
+        let now = 100_000;
+        let mut board = Board { coverage: Some(Coverage::Live), ..Board::default() };
+        let mut hosted = SessionInfo {
+            id: "host-1".into(), program: "codex".into(), title: "task".into(),
+            cwd: "C:/work/repo".into(), linked_session_id: None, started_ms: now,
+            alive: true, exit_code: None, idle_ms: None, agents: vec![],
+        };
+        board.sync_hosted(vec![hosted.clone()], now);
+        assert_eq!(board.rows.len(), 1, "a launch without telemetry must be visible");
+        assert_eq!(board.selected_terminal().unwrap().id, "host-1");
+        assert_eq!(board.rows[0].state, "host-alive");
+        assert!(board.content().unwrap().detail.iter().any(|s| s.contains("C:/work/repo")));
+        let mut event = AgentEvent::new(crate::model::Agent::Codex, "feed-1", now, crate::model::Kind::Prompt);
+        event.project = Some(hosted.cwd.clone());
+        event.kind = crate::model::Kind::Message;
+        event.text = Some("history before the delayed link".into());
+        board.events = vec![event.clone()];
+        board.rebuild(now);
+        assert_eq!(board.rows.len(), 2, "without any authoritative ID, do not guess a link");
+        hosted.linked_session_id = Some("feed-1".into());
+        board.events = vec![event];
+        board.sync_hosted(vec![hosted.clone()], now);
+        assert_eq!(board.rows.len(), 1, "linking must not duplicate a terminal");
+        assert_eq!(board.selected_session(), Some("feed-1"));
+        assert_eq!(board.selected_terminal().unwrap().id, "host-1");
+        assert_eq!(board.content().unwrap().session.as_ref().unwrap().message.body, "history before the delayed link");
+        hosted.alive = false;
+        hosted.exit_code = Some(7);
+        board.sync_hosted(vec![hosted], now);
+        assert_eq!(board.rows.len(), 1);
+        assert_eq!(board.rows[0].state, "host-exited");
+        assert!(board.content().unwrap().detail.iter().any(|s| s.contains("7")));
+        assert_eq!(board.selected_terminal().unwrap().id, "host-1");
+        assert!(board.content().unwrap().session.is_none(), "a dead process must not render stale working telemetry");
+        assert_eq!(board.content().unwrap().stats.working, 0);
+        let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(140, 44)).unwrap();
+        terminal.draw(|f| render_board(f, &State::default(), None, board.content())).unwrap();
+        let text = terminal.backend().buffer().content.iter().map(|c| c.symbol()).collect::<String>();
+        assert!(text.contains("t-host-1"), "{text}");
+        assert!(text.contains("exitCode: Some(7)"), "{text}");
+    }
+}
+
+#[cfg(test)]
+mod tests_mission_groups {
+    use super::*;
+    use std::sync::{Arc, Mutex};
+
+    struct Engine(Mutex<Vec<(String, String)>>);
+    impl chat::Engine for Engine {
+        fn say(&self, _: &str, _: Option<&str>) -> Result<(), String> { Ok(()) }
+        fn cancel(&self) {}
+        fn mission_project_groups(&self) -> Vec<(String, String)> { self.0.lock().unwrap().clone() }
+    }
+
+    #[test]
+    fn first_mission_mapping_preserves_a_folded_selected_source_header() {
+        let now = 100_000;
+        let repo = "C:/Work/Aether";
+        let worktree = "C:/Work/Aether-worktrees/docs";
+        let event = |id: &str, project: &str| {
+            let mut e = AgentEvent::new(crate::model::Agent::Claude, id, now, crate::model::Kind::Prompt);
+            e.project = Some(project.into());
+            e
+        };
+        for worktree_arrives_first in [false, true] {
+            let mut board = Board { events: vec![event("source", repo)], coverage: Some(Coverage::Live), ..Board::default() };
+            board.rebuild(now);
+            let source_rows = board.rows.clone();
+            let header = board.content().unwrap().tree[0].id().to_owned();
+            assert!(board.act(&Action::Pick { line: 0, fold: true }, now));
+            let assert_folded = |board: &Board| {
+                let content = board.content().unwrap();
+                assert_eq!(content.tree.len(), 1, "only the folded source header should be visible");
+                assert_eq!(content.tree[0].id(), header);
+                assert!(matches!(content.tree[0], tree::TreeLine::Header { collapsed: true, .. }));
+                assert_eq!(board.selection.selected(), Some(header.as_str()));
+                assert!(board.selected_session().is_none());
+                assert!(content.session.is_none());
+            };
+            assert_folded(&board);
+            let add_worktree = |board: &mut Board| {
+                board.sync(Some(Mirror {
+                    key: [1, 0, 0], coverage: Coverage::Live, offset_min: 0,
+                    events: Some(vec![event("source", repo), event("mission", worktree)]),
+                }), now);
+            };
+            if worktree_arrives_first { add_worktree(&mut board); }
+            let engine = Arc::new(Engine(Mutex::new(vec![(worktree.into(), repo.into())])));
+            let (_, rx) = std::sync::mpsc::channel();
+            let panel = Panel::new(engine, rx);
+            board.sync_missions(Some(&panel), now);
+            assert_folded(&board);
+            assert_eq!(board.rows.iter().find(|r| r.id == "source"), source_rows.first(), "source session and real project must not change");
+            if !worktree_arrives_first { add_worktree(&mut board); }
+            assert_folded(&board);
+            assert_eq!(board.rows.len(), 2);
+            assert_eq!(board.rows.iter().find(|r| r.id == "source"), source_rows.first());
+            assert_eq!(board.rows.iter().find(|r| r.id == "mission").unwrap().project.as_deref(), Some(crate::assistant::norm(worktree).as_str()));
+            assert!(!board.sync_missions(Some(&panel), now), "repeated metadata sync is inert");
+            assert_folded(&board);
+        }
+    }
+
+    #[test]
+    fn mission_metadata_refresh_regroups_headers_but_preserves_selection_and_details() {
+        let now = 100_000;
+        let repo = "C:/work/repo";
+        let worktree = "C:/work/repo-worktrees/task";
+        let event = |id: &str, project: &str| {
+            let mut e = AgentEvent::new(crate::model::Agent::Claude, id, now, crate::model::Kind::Prompt);
+            e.project = Some(project.into());
+            e
+        };
+        let mut board = Board { events: vec![event("mission", worktree), event("root", repo)], coverage: Some(Coverage::Live), ..Board::default() };
+        board.rebuild(now);
+        let selected = board.selected_session().unwrap().to_owned();
+        let actual_project = board.rows.iter().find(|r| r.id == "mission").unwrap().project.clone();
+        let before = board.content().unwrap();
+        let detail = before.detail.clone();
+        let model = before.session.clone();
+        assert_eq!(before.tree.iter().filter(|l| l.is_header()).count(), 2);
+        let engine = Arc::new(Engine(Mutex::new(vec![(worktree.into(), repo.into())])));
+        let (_, rx) = std::sync::mpsc::channel();
+        let panel = Panel::new(engine.clone(), rx);
+        assert!(board.sync_missions(Some(&panel), now));
+        let after = board.content().unwrap();
+        assert_eq!(after.tree.iter().filter(|l| l.is_header()).count(), 1);
+        assert_eq!(board.selected_session(), Some(selected.as_str()));
+        assert_eq!(after.detail, detail);
+        assert_eq!(after.session, model, "real cwd, branch/diff inputs and session identity stay unchanged");
+        assert_eq!(board.rows.iter().find(|r| r.id == "mission").unwrap().project, actual_project);
+        assert!(!board.sync_missions(Some(&panel), now));
+        engine.0.lock().unwrap().clear();
+        assert!(board.sync_missions(Some(&panel), now));
+        assert_eq!(board.content().unwrap().tree.iter().filter(|l| l.is_header()).count(), 2);
+        assert_eq!(board.content().unwrap().session, model);
     }
 }
 
@@ -625,7 +964,7 @@ fn text_follows(next_event: &mut impl FnMut(Duration) -> io::Result<Option<Event
 /// redraws when the HUD or the panels' text changed; a Move/Select key changes the selection only in navigation focus.
 ///
 /// `panel` is AETHER's chat (`None`: the empty shell). Its events are drained and a finished turn noticed on every tick and
-/// after every key; Esc (outside the provider modal) cancels the running turn, a plain line (`Action::Submit`) is sent to
+/// after every key; Esc leaves input focus, Ctrl+X explicitly cancels the running turn, a plain line (`Action::Submit`) is sent to
 /// AETHER on a background thread, and a refused one (turn running, no chat) keeps its text in the input. Leaving the loop,
 /// by `Quit`, an error or a panic, cancels a running turn and waits for it a bounded time (`Panel::shutdown` and `Drop`).
 ///
@@ -654,12 +993,20 @@ where
     let mut selection: Option<selection::Selection> = None;
     let mut copy = false;
     // Draws a frame with the selection painted over it and returns the selection's text, read from that same frame.
-    let draw = |terminal: &mut Terminal<B>, state: &State, hud: Option<&HudModel>, board: &Board, picker: &Picker, panel: Option<&Panel>, selection: Option<&selection::Selection>| {
+    let draw = |terminal: &mut Terminal<B>, state: &State, hud: Option<&HudModel>, board: &Board, picker: &Picker, panel: Option<&Panel>, selection: Option<&mut selection::Selection>| {
         let mut text = String::new();
         terminal
             .draw(|frame| {
                 render_board_chat(frame, state, hud, board.content(), picker, panel);
                 if let Some(selection) = selection {
+                    if let (Screen::Panels(p), Some(panel)) = (layout_for(frame.area(), chatting(state)), panel) {
+                        if let Some(area) = panel.transcript_area(theme::block(AETHER_TITLE).inner(p.aether)) {
+                            if selection.logical_bound() {
+                                selection.refresh(panel.rendered_rows());
+                                selection.viewport(area, panel.transcript_top(), false);
+                            }
+                        }
+                    }
                     text = selection.text(frame.buffer_mut());
                     selection.paint(frame.buffer_mut());
                 }
@@ -668,6 +1015,7 @@ where
         Ok::<_, io::Error>(text)
     };
     let mut shown = hud();
+    board.sync_missions(panel.as_ref(), crate::collector::now_ms());
     board.sync(mirror(board.key()), crate::collector::now_ms());
     draw(terminal, &state, shown.as_ref(), &board, &picker, panel.as_ref(), None)?;
     after_draw();
@@ -684,13 +1032,15 @@ where
             None if dirty => {
                 dirty = false;
                 shown = hud();
+                board.sync_missions(panel.as_ref(), crate::collector::now_ms());
                 board.sync(mirror(board.key()), crate::collector::now_ms());
                 if let Some(panel) = panel.as_mut() {
+                    panel.hold_selection(selection.as_ref().is_some_and(|s| s.dragging()));
                     panel.poll();
                     panel.animate();
                 }
                 sync_model_names(&mut state, panel.as_ref());
-                let text = draw(terminal, &state, shown.as_ref(), &board, &picker, panel.as_ref(), selection.as_ref())?;
+                let text = draw(terminal, &state, shown.as_ref(), &board, &picker, panel.as_ref(), selection.as_mut())?;
                 after_draw();
                 // A finished selection: its text, read from the frame that shows it, goes to the clipboard, and the chat
                 // says so on one more frame.
@@ -698,7 +1048,7 @@ where
                     let note = copy_selection(&text);
                     if let Some(panel) = panel.as_mut() {
                         panel.tell(note);
-                        draw(terminal, &state, shown.as_ref(), &board, &picker, Some(&*panel), selection.as_ref())?;
+                        draw(terminal, &state, shown.as_ref(), &board, &picker, Some(&*panel), selection.as_mut())?;
                         after_draw();
                     }
                 }
@@ -717,16 +1067,18 @@ where
             }
             None => {
                 let now = hud();
-                let panels = board.sync(mirror(board.key()), crate::collector::now_ms());
+                let groups = board.sync_missions(panel.as_ref(), crate::collector::now_ms());
+                let panels = board.sync(mirror(board.key()), crate::collector::now_ms()) || groups;
                 // A running turn also moves its live row (spinner, seconds): that alone is worth a frame.
                 let chat = panel.as_mut().is_some_and(|panel| {
+                    panel.hold_selection(selection.as_ref().is_some_and(|s| s.dragging()));
                     let polled = panel.poll();
                     panel.animate() || polled
                 });
                 if now != shown || panels || chat {
                     shown = now;
                     sync_model_names(&mut state, panel.as_ref());
-                    draw(terminal, &state, shown.as_ref(), &board, &picker, panel.as_ref(), selection.as_ref())?;
+                    draw(terminal, &state, shown.as_ref(), &board, &picker, panel.as_ref(), selection.as_mut())?;
                     after_draw();
                 }
                 continue;
@@ -736,14 +1088,15 @@ where
                 let unselected = key.kind != KeyEventKind::Release && selection.take().is_some_and(|s| !s.is_empty());
                 // The key machine is told whether a detail window is on screen: its keys then go to the window (keys rule 9).
                 state.window = board.window_open();
-                // Esc reaches the chat before the key machine: it cancels whatever AETHER is doing, then does its usual job.
+                // Esc dismisses a pending confirmation, never a running response. The key machine
+                // still owns modal/secret/preview/window dismissal and focus restoration.
                 let mut cancelled = false;
-                // While the command preview is shown, Esc hides it first and cancels nothing (T21b). With a detail window
-                // open in navigation focus Esc only goes back one level: a running turn keeps running (S4).
                 let closes_window = state.window && state.focus == Focus::Navigation;
                 if key.code == KeyCode::Esc && key.kind == KeyEventKind::Press && state.modal.is_none() && state.secret.is_none() && state.preview().is_none() && !closes_window {
                     if let Some(panel) = panel.as_mut() {
-                        cancelled = panel.escape();
+                        if panel.asking() && !panel.busy() {
+                            cancelled = panel.escape();
+                        }
                     }
                 }
                 let action = match state.handle(key) {
@@ -783,6 +1136,7 @@ where
             Some(Event::Mouse(event)) if matches!(event.kind, MouseEventKind::Up(MouseButton::Left)) => match selection.as_mut() {
                 Some(selection) => {
                     selection.extend(Position::new(event.column, event.row));
+                    selection.release();
                     copy = !selection.is_empty();
                     if copy { Action::Redraw } else { Action::None }
                 }
@@ -796,9 +1150,21 @@ where
             }
             Some(Event::Mouse(event)) => {
                 // A left press anchors a new selection and ends the one on screen; the click itself acts as before.
-                let unselected = matches!(event.kind, MouseEventKind::Down(MouseButton::Left))
-                    && selection.replace(selection::Selection::new(Position::new(event.column, event.row))).is_some_and(|s| !s.is_empty());
+                // Only a transcript-origin drag is bounded; radar and other terminal selection stay unchanged.
                 let size = terminal.size().map_err(io::Error::other)?;
+                let transcript = if state.modal.is_none() {
+                    match (layout_for(Rect::new(0, 0, size.width, size.height), chatting(&state)), panel.as_ref()) {
+                        (Screen::Panels(p), Some(panel)) => panel.transcript_area(theme::block(AETHER_TITLE).inner(p.aether)),
+                        _ => None,
+                    }
+                } else { None };
+                let unselected = matches!(event.kind, MouseEventKind::Down(MouseButton::Left))
+                    && selection.replace(selection::Selection::in_transcript(Position::new(event.column, event.row), transcript)).is_some_and(|s| !s.is_empty());
+                if matches!(event.kind, MouseEventKind::Down(MouseButton::Left)) {
+                    if let (Some(selection), Some(panel)) = (selection.as_mut(), panel.as_ref()) {
+                        selection.bind(panel.rendered_rows(), panel.transcript_top());
+                    }
+                }
                 let preview = state.preview();
                 let view = mouse::View { area: Rect::new(0, 0, size.width, size.height), content: board.content(), modal: state.modal.is_some(), legend: state.modal == Some(Modal::Legend), chat: chatting(&state), picker: &picker, preview: preview.as_ref() };
                 let now = crate::collector::now_ms();
@@ -817,6 +1183,9 @@ where
                         Some(panel) => {
                             let before = panel.scroll_offset();
                             panel.scroll_by(lines);
+                            if let (Some(selection), Some(area)) = (selection.as_mut(), transcript) {
+                                if selection.logical_bound() { selection.viewport(area, panel.transcript_top(), true); }
+                            }
                             if panel.scroll_offset() != before { Action::Redraw } else { Action::None }
                         }
                         None => Action::None,
@@ -838,7 +1207,8 @@ where
                 // A press that changed what is on screen (it focused the input and brought the chat layout, opened a
                 // window, closed a modal, folded a group...) anchors nothing: the cells under the release would not be
                 // the ones it was pressed on. Selecting a radar line moves no text, so it keeps the anchor.
-                if !matches!(action, Action::None | Action::Pick { fold: false, .. }) {
+                if matches!(event.kind, MouseEventKind::Down(MouseButton::Left))
+                    && !matches!(action, Action::None | Action::Pick { fold: false, .. }) {
                     selection = None;
                 }
                 if unselected && action == Action::None { Action::Redraw } else { action }
@@ -853,6 +1223,18 @@ where
         };
         // The picker modal: moving touches only the picker; Enter goes through `choose_in_picker` (T9: provider step, then model step; `Panel` saves).
         match &action {
+            Action::OpenTerminal => {
+                let note = match board.selected_terminal() {
+                    Some(target) => {
+                        // The view uses this host identity, never a path or telemetry approximation.
+                        let note = terminal_view::run(&target.id)?;
+                        terminal.clear().map_err(io::Error::other)?;
+                        note
+                    }
+                    None => "Selecciona una terminal alojada en Radar para abrirla (o).".into(),
+                };
+                if let Some(panel) = panel.as_mut() { panel.tell(note); }
+            }
             Action::OpenProviderModal => open_picker(&mut picker, panel.as_ref()),
             Action::ModalMove(dir) => picker.step(*dir),
             // The row under the cursor goes through the audited `/provider` path and the rows are rebuilt for this same
@@ -909,10 +1291,19 @@ where
             panel.scroll(*scroll);
         }
         // Plain text goes to AETHER; a refused line (turn running, no chat) stays in the input as a draft.
-        if let (Action::Submit(text), Some(panel)) = (&action, panel.as_mut()) {
-            if matches!(panel.submit_scoped(text, board.selected_session()), Submit::Busy | Submit::Unavailable) {
-                state.input = text.clone();
-                state.cursor = state.input.len();
+        if action == Action::CancelTurn {
+            if let Some(panel) = panel.as_mut() {
+                panel.escape();
+            }
+        }
+        if let Action::Submit(text) = &action {
+            match panel.as_mut().map(|p| p.submit_scoped(text, board.selected_session())) {
+                Some(Submit::Sent) => state.accepted_message(text),
+                Some(Submit::Empty) | None => {},
+                Some(Submit::Busy | Submit::Unavailable) => {
+                    state.input = text.clone();
+                    state.cursor = state.input.len();
+                }
             }
         }
         match action {
@@ -1239,7 +1630,7 @@ fn legend(items: &[(&'static str, &'static str)]) -> Line<'static> {
 
 /// The legend of navigation. `!` and `?` (tui-constelacion S8) come last before the way out; a terminal too narrow for
 /// the whole row cuts it at the right.
-const NORMAL_KEYS: [(&str, &str); 8] = [("/", " comando  "), ("i", " escribir  "), ("m", " proveedor  "), ("j k", " mover  "), ("Tab", " plegar  "), ("!", " avisos  "), ("?", " leyenda  "), ("q", " salir")];
+const NORMAL_KEYS: [(&str, &str); 9] = [("/", " comando  "), ("i", " escribir  "), ("m", " proveedor  "), ("j k", " mover  "), ("Tab", " plegar  "), ("!", " avisos  "), ("?", " leyenda  "), ("q", " salir  "), ("o", " terminal · Ctrl+] volver")];
 /// The legend of the model step: Esc goes back to the providers there (T9).
 const MODAL_MODEL_KEYS: [(&str, &str); 3] = [("j k", " mover  "), ("Enter", " elegir  "), ("Esc", " volver")];
 const MODAL_KEYS: [(&str, &str); 3] = [("j k", " mover  "), ("Enter", " elegir  "), ("Esc", " cerrar")];

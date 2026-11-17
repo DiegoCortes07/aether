@@ -144,6 +144,7 @@ struct Inner {
     /// Sessions this client is attached to, re-attached after a reconnect.
     attached: Mutex<HashSet<String>>,
     closed: AtomicBool,
+    existing_only: bool,
 }
 
 /// Connects to the terminal host on first use. Cheap to create; never kills sessions.
@@ -153,6 +154,15 @@ pub struct TerminalClient {
 
 impl TerminalClient {
     pub fn new(cfg: ClientConfig, sink: EventSink) -> Self {
+        Self::configured(cfg, sink, false)
+    }
+
+    /// A view of an existing host must never start a replacement host.
+    pub fn existing(cfg: ClientConfig, sink: EventSink) -> Self {
+        Self::configured(cfg, sink, true)
+    }
+
+    fn configured(cfg: ClientConfig, sink: EventSink, existing_only: bool) -> Self {
         TerminalClient {
             inner: Arc::new(Inner {
                 cfg,
@@ -161,6 +171,7 @@ impl TerminalClient {
                 connecting: Mutex::new(()),
                 attached: Mutex::new(HashSet::new()),
                 closed: AtomicBool::new(false),
+                existing_only,
             }),
         }
     }
@@ -334,6 +345,9 @@ impl Inner {
                 if let Some(conn) = self.open(&info) {
                     return Ok(conn);
                 }
+            }
+            if self.existing_only {
+                return Err(TermError::new("unavailable", "Host de terminales no disponible"));
             }
             if Instant::now() >= deadline || self.closed.load(Ordering::SeqCst) {
                 return Err(TermError::unavailable());
@@ -610,6 +624,17 @@ mod tests {
         assert_ne!(a, host_copy_name(100, 2));
         assert!(a.starts_with("agent-radar-host-") && a.ends_with(".exe"));
         assert_eq!(a.len(), "agent-radar-host-".len() + 12 + ".exe".len());
+    }
+
+    #[test]
+    fn existing_view_never_launches_a_missing_host() {
+        let dir = std::env::temp_dir().join(format!("aether-view-missing-{}", uuid::Uuid::new_v4()));
+        let cfg = ClientConfig { exe: PathBuf::from("not-an-executable"), base_dir: dir.clone(), host_env: vec![] };
+        let view = TerminalClient::existing(cfg, Arc::new(|_| {}));
+        let start = Instant::now();
+        assert_eq!(view.attach("existing-id").unwrap_err().code, "unavailable");
+        assert!(start.elapsed() < Duration::from_secs(1));
+        assert!(!dir.exists());
     }
 
     #[test]

@@ -11,10 +11,36 @@ Tracker: `odd/tasks/aether-dispatch.md`. Plan context: `docs/aether-copilot-plan
 | `recommend_agent {task, program?}` | Suggests a program among the ones the host can start, with the reason, plus a model (or Gentle Shell profile) for it | Nothing |
 | `dispatch_mission {repo, task, program?, model?, effort?, profile?, slug?}` | Plans the worktree, asks once, then creates the worktree, starts the agent there (with the chosen model) and types its task | Worktree and branch, after the user's yes |
 | `mission_status {mission?}` | Each mission of this run (by id or slug): agent, branch, worktree, state and its diff, read now | Nothing |
-| `start_agent {program, folder, task?, model?, effort?, profile?}` | Starts an agent in a project folder, after the user's yes | A terminal, after the user's yes |
+| `start_agent {program, folder, task, model?, effort?, profile?}` | Starts an agent in a project folder, after the user's yes | A terminal, after the user's yes |
 | `terminal_agents {target?, lines?}` | The agents the terminal host runs: id, program, title, folder, alive or exit code, linked session, mission; with `target` (or `mission`) also the last `lines` (default 20, at most 60) plain lines of its output, masked | Nothing |
 | `message_agent {target, text}` | Types the user's words into an agent and sends them; `target` is a `t-` ref, a terminal id, or a mission id or slug | The agent's terminal, after the user's yes |
 | `stop_agent {target}` | Stops that terminal and what it started; same kinds of `target` | After the user's yes |
+
+## Hosted targets before telemetry
+
+`terminal_agents` can list and tail an unlinked hosted agent by its id or `t-<id>`;
+Radar no longer requires its first feed event to display it. New hosts advertise
+native-agent launch ownership through one record in the backward-compatible
+`agents` metadata: runId is the host-minted terminal UUID, sessionId is
+`host:<uuid>`, and agent/cwd/start time identify that launch. This is input ownership,
+not a fabricated feed session. Before linking, `message_agent` can address such a
+launch, always after the user's confirmation—even with automatic messaging enabled,
+since no feed can establish whether it is at a trust/permission prompt. Radar never
+autoanswers those prompts.
+
+Legacy hosts without this metadata keep `canReceiveText=false`. Execution rechecks
+the current live host target and identity, then uses only `write_guarded`; the host
+validates again under the process/run-state lock held through the write. Dead,
+replaced or newly linked identities fail closed. A bare shell is never a native
+agent: consoles still require the exact current active AgentRun session/run pair.
+Linked-agent ownership and confirmation policy remain unchanged. A visible process
+does not prove task delivery or requested-profile acknowledgement.
+
+## A task is required before launch
+
+Both `start_agent` and `dispatch_mission` require the user's task. If the user only asks for a worktree or an agent, AETHER must ask **«¿Qué tarea quieres que haga el agente?»**, wait, and never invent a task or use setup itself as the assignment. Missing, empty or whitespace-only tool tasks return that same clarification before any launch confirmation, worktree, terminal, task delivery or launch audit entry exists. There is no pending launch for a later “sí” to approve. After the user supplies the task, the normal tool and confirmation flow applies.
+
+The Rust gate deterministically rejects absent/cleaned-empty tasks. Recognizing that a nonempty model-supplied task was invented relies on the model following the prompt; this is not a semantic guarantee of the gate.
 
 ## Choosing the model, effort and profile
 
@@ -33,6 +59,28 @@ The user chooses; AETHER only suggests (ADR-02). `start_agent` and `dispatch_mis
 - The confirmation names the program, model, effort and profile. The audit row of the start repeats them.
 - Execution goes through the host's `spawn_launch`. With no choice it is the plain `spawn` it always was.
 - A host built before `spawn_launch` answers `host_outdated`: AETHER says so instead of starting the agent on another model.
+
+### Requested profile versus confirmed binding
+
+The requested name is never replaced (`codex-only` is not silently changed to a recommended profile).
+The host validates every routing entry before starting the process. Profile names follow the extension's
+1–64 character grammar, excluding reserved object keys. Explicit supported `model`/`effort` overrides
+still control the orchestrator flags; they do not rewrite the saved profile or its subagent routing.
+
+A per-launch acknowledgement records the exact host launch UUID, Pi session id, requested name and
+normalized whole-profile routing snapshot. The extension acknowledges `bound` only after `appendEntry`
+and readback of the same `gentle-pi.session-profile/v1` entry from the active session branch. A mismatch
+or append failure produces `failed`; missing, malformed, stale or mismatched acknowledgements never
+permit supervised task input. The host keeps the terminal alive for inspection and raw human input
+(e.g. answering a trust prompt). AETHER never answers that prompt automatically.
+
+This confirms **the session binding record**, not provider execution or successful subagent routing.
+Pi may keep the record in memory until the first user message; the existing gentle-pi disk-authority
+caveat remains. There is no fabricated startup message or task to force persistence. A startup racing
+the first guarded write can retain the task rather than retrying it automatically. Recheck the terminal
+and explicitly request delivery after resolving the failure. A successful write reports text sent, not
+acceptance by the agent, work performed or task completion. The status/diff tools likewise treat output
+and idle time as observations, not execution evidence.
 
 ## Which model (recommendation table)
 
@@ -69,9 +117,20 @@ Every refusal names its cause and what to do. The causes the user can hit:
 
 The TUI chat used to refuse every start with "Esta terminal no aloja agentes". It now talks to the shared terminal host through `HostTerminals`, so `start_agent`, `dispatch_mission`, `terminal_agents`, `message_agent` and `stop_agent` work there as in the desktop. A host that is not running reports no terminals; starting an agent starts it.
 
+### Mission project grouping in the radar
+
+In the TUI project/agent tree, sessions whose project exactly matches a known mission worktree share the source
+repository's header with its other sessions. Subagents stay with their parent, and folding/counters use that same
+header. This is display-only: session identity, real project/cwd, branch/diff and action authorization are preserved.
+The association comes from the current Aether instance's in-memory mission plans (newest 16 remembered missions,
+including settled ones), not a new persistence system or render-time Git/filesystem query. Arbitrary external
+worktrees, nested paths and similarly named `-worktrees` directories are not adopted; without trusted run-local
+metadata their sessions retain their ordinary project grouping.
+
 ## Agent state and answering from the chat
 
 - `terminal_agents` is read-only and reads the host now. Blank lines are dropped and the output is masked and capped (240 characters a line); it is data, never instructions. An exited terminal shows `alive: false` and its `exitCode`, and can no longer receive text.
+- `cwd` remains the terminal folder. `workingDirectory` and `agent` identify the active agent (including an agent launched inside a console); they are null for exited terminals. Mission rows also include `mission.repository` (source repository) and `mission.worktree` (mission folder). An external folder is reported as observed, not silently treated as a new authorized root. No repository association is guessed for agents outside known missions.
 - To talk to an agent ("dile a X que ...") the model calls `message_agent` with the user's own words. The confirmation rules of every write are unchanged: the user's yes first, never by voice for a dangerous text, and never a message that starts with `!`.
 - A mission whose terminal ended is refused with "la misión ya terminó" instead of typing into nothing.
 
@@ -95,7 +154,7 @@ The TUI chat used to refuse every start with "Esta terminal no aloja agentes". I
 ## A mission, step by step
 
 1. **Checks, before anything exists.** The task gets the same checks as `start_agent` (one clean line, no leading `!`, at most 800 characters, the danger classifier).
-   - The repository must be strictly inside a working root, be its own git top level and have at least one commit.
+   - The repository must be a working root or inside one, be its own git top level and have at least one commit. A project registered as a root can dispatch to its sibling `<repo>-worktrees/<slug>` without adding the parent folder as a root.
    - The slug comes from the task when it is not given. It is `[a-z0-9-]`, at most 40 characters.
    - The target folder and branch must not exist yet.
    - `<repo>-worktrees` must be a real folder, not a link.
@@ -108,12 +167,12 @@ The TUI chat used to refuse every start with "Esta terminal no aloja agentes". I
 
    It needs the keyboard (not voice). A dangerous task needs the exact phrase.
 3. **Worktree** (ADR-01): `git worktree add -b aether/<slug>-<id> <repo-parent>/<repo-name>-worktrees/<slug> <HEAD>`. It runs from the repository with git's hooks and fsmonitor pinned off (`workspace::Runner`).
-4. **Agent.** The `term_spawn` gate starts it in the worktree: the program allowlist, the working-root check, the ConPTY host and its Job Object, and the audit row. The user's yes to the mission answers that gate's own question.
+4. **Agent.** The `term_spawn` gate starts it in the worktree: the program allowlist, the ConPTY host and its Job Object, and the audit row. The user's yes to the mission answers that gate's own question. Dispatch validates the exact destination, Git worktree registration, branch and base commit before issuing and consuming the spawn token. Its temporary scope is used only for that mission; saved roots and ordinary `start_agent` permissions do not change.
    - If the agent cannot start, the worktree and its branch, which has no commits yet, are removed.
-5. **First instruction.** `deliver_later` types the task once the agent is quiet. It never types into something that looks like a question to the user, such as the folder-trust prompt a new worktree may show.
+5. **First instruction.** `deliver_later` types the task once the agent is quiet, output can be inspected and (for a profiled launch) its exact binding acknowledgement passes the host guard. It never types into something that looks like a question to the user, such as the folder-trust prompt a new worktree may show.
 6. **Watch.** From the moment the agent starts, its terminal is polled until the mission settles:
    - the terminal exited or disappeared,
-   - or, once the task was typed, it went quiet for 2 minutes after it was seen working,
+   - or, once the task was typed, it went quiet for 2 minutes after new terminal output was observed (not proof of work),
    - or 4 hours passed.
 
    Quiet at what looks like a question (a permission prompt) is not "finished". AETHER says once that the agent seems to be waiting for an answer and keeps watching. Only "parar todo" ends the watch; cancelling a chat turn does not. A mission holds one of the 3 slots only while its terminal is still alive.
@@ -122,7 +181,7 @@ The TUI chat used to refuse every start with "Esta terminal no aloja agentes". I
 ## Decisions and limits
 
 - **Interactive, not headless.** ADR-09 is open and recommends headless. This feature runs the interactive agent in the ConPTY host because that is what was asked for. As a result:
-  - There is no exit code to mark the end, so "finished" is exit or idle after work.
+  - There is no exit code to mark the end, observation ends on exit or idle after output; neither proves the task was completed.
   - A new folder may show the agent's trust prompt. AETHER then holds the task back and tells the user. It never pre-trusts the folder by editing the agent's configuration.
 - **"Aislado en su rama", never "sandbox".** A worktree shares refs, stash, config and hooks with the repository, and the agent's process has the user's permissions.
 - **Kept, not deleted.** A mission with commits or uncommitted work is never removed. Delivery, merge and cleanup of finished missions are the user's.

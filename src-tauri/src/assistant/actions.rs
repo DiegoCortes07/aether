@@ -141,7 +141,9 @@ pub fn targets(list: &[SessionInfo]) -> Vec<Target> {
                 None => ("console".to_owned(), s.cwd.clone(), None),
             }
         } else {
-            (s.program.clone(), s.cwd.clone(), s.linked_session_id.clone().filter(|l| !l.is_empty()).map(|session_id| ExpectedOwner { session_id, run_id: None }))
+            (s.program.clone(), s.cwd.clone(), s.linked_session_id.clone().filter(|l| !l.is_empty())
+                .map(|session_id| ExpectedOwner { session_id, run_id: None })
+                .or_else(|| crate::terminal::protocol::native_launch_owner(s)))
         };
         Target { reference: format!("t-{}", s.id), hosted_id: s.id.clone(), program: s.program.clone(), agent, cwd, owner }
     }).collect()
@@ -395,7 +397,9 @@ impl Registry {
     ///   worst a forged one can do is one plain message to the one session it names.
     fn within(plan: &Plan, only: Option<&[String]>, waiting: &[String]) -> bool {
         if let Plan::Write { owner, .. } = plan {
-            if waiting.contains(&owner.session_id) { return false; }
+            // Without feed ownership we cannot observe trust/permission prompts.
+            // A native launch message therefore always requires the user's OK.
+            if owner.session_id.starts_with("host:") || waiting.contains(&owner.session_id) { return false; }
         }
         let Some(only) = only else { return true };
         match plan {

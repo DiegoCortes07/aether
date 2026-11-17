@@ -141,6 +141,7 @@ struct SessionState {
     /// ConPTY's start-up cursor query was answered (or the start-up window passed).
     startup_done: bool,
     startup_seen: usize,
+    profile_confirmed: bool,
 }
 
 struct Session {
@@ -150,6 +151,7 @@ struct Session {
     cwd: String,
     linked_session_id: Option<String>,
     started_ms: u64,
+    profile_binding: Option<super::gentle_extension::ProfileBinding>,
     state: Mutex<SessionState>,
     writer: Mutex<Option<Box<dyn Write + Send>>>,
     master: Mutex<Option<Box<dyn MasterPty + Send>>>,
@@ -160,6 +162,10 @@ struct Session {
 impl Session {
     fn info(&self) -> SessionInfo {
         let st = self.state.lock().unwrap();
+        self.info_locked(&st)
+    }
+
+    fn info_locked(&self, st: &SessionState) -> SessionInfo {
         SessionInfo {
             id: self.id.clone(),
             program: self.program.clone(),
@@ -170,29 +176,29 @@ impl Session {
             alive: st.alive,
             exit_code: st.exit_code,
             idle_ms: Some(now_ms().saturating_sub(st.last_output_ms)),
-            agents: st.runs.clone(),
+            agents: if self.program == console::PROGRAM_SHELL { st.runs.clone() }
+                else if self.linked_session_id.is_none() {
+                    protocol::native_launch_run(&self.id, &self.program, &self.cwd, self.started_ms).into_iter().collect()
+                } else { Vec::new() },
         }
     }
 
     fn write_input(&self, data: &[u8], owner: Option<&ExpectedOwner>) -> Result<(), TermError> {
         // Keep this lock through the write: output markers update runs under the same lock.
-        let _state = if let Some(owner) = owner {
+        let mut state = if let Some(owner) = owner {
             let st = self.state.lock().unwrap();
-            let matches = st.alive && if self.program == console::PROGRAM_SHELL {
-                owner.run_id.as_deref().filter(|id| !id.is_empty()).is_some_and(|id| {
-                    st.runs.iter().rev().find(|r| r.running()).map_or(false, |r| {
-                        r.run_id.as_deref() == Some(id) && r.session_id.as_deref() == Some(owner.session_id.as_str())
-                    })
-                })
-            } else {
-                owner.run_id.is_none() && self.linked_session_id.as_deref() == Some(owner.session_id.as_str())
-            };
+            let matches = protocol::accepts_owner(&self.info_locked(&st), owner);
             if !matches { return Err(TermError::not_found()); }
             Some(st)
         } else { None };
-        let mut writer = self.writer.lock().unwrap();
-        let w = writer.as_mut().ok_or_else(TermError::exited)?;
-        w.write_all(data).and_then(|_| w.flush()).map_err(|_| TermError::io())
+        let write = || {
+            let mut writer = self.writer.lock().unwrap();
+            let w = writer.as_mut().ok_or_else(TermError::exited)?;
+            w.write_all(data).and_then(|_| w.flush()).map_err(|_| TermError::io())
+        };
+        if let Some(st) = state.as_mut() {
+            super::gentle_extension::guarded_profile_input(self.profile_binding.as_ref(), &mut st.profile_confirmed, now_ms(), write)
+        } else { write() }
     }
 }
 
@@ -478,10 +484,11 @@ impl Host {
         let cwd = protocol::validate_cwd(cwd_text, &win::is_remote_drive)?;
         // A profile launch needs its extension and one-shot handoff on disk before Gentle Shell starts; a failure refuses the launch
         // instead of starting a session whose subagents would ignore the profile.
-        if let Some((session_id, profile)) = &program.handoff {
+        let launch_id = uuid::Uuid::new_v4().to_string();
+        let profile_binding = if let Some((session_id, profile)) = &program.handoff {
             super::gentle_extension::ensure_extension(&env_lookup)?;
-            super::gentle_extension::write_handoff(&env_lookup, session_id, profile)?;
-        }
+            Some(super::gentle_extension::ProfileBinding::prepare(&env_lookup, &launch_id, session_id, profile, now_ms())?)
+        } else { None };
         let dimension = |name: &str, default| -> Result<u16, TermError> {
             match request.get(name) {
                 None => Ok(default),
@@ -530,12 +537,13 @@ impl Host {
         };
 
         let session = Arc::new(Session {
-            id: uuid::Uuid::new_v4().to_string(),
+            id: launch_id,
             program: program_id.to_string(),
             title,
             cwd: cwd.to_string_lossy().to_string(),
             linked_session_id: program.linked_session_id.clone(),
             started_ms: now_ms(),
+            profile_binding,
             state: Mutex::new(SessionState {
                 alive: true,
                 exit_code: None,
@@ -548,6 +556,7 @@ impl Host {
                 dsr_carry: Vec::new(),
                 startup_done: false,
                 startup_seen: 0,
+                profile_confirmed: false,
             }),
             writer: Mutex::new(Some(writer)),
             master: Mutex::new(Some(pair.master)),

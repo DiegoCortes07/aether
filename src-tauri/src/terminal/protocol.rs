@@ -100,6 +100,39 @@ pub struct ExpectedOwner {
     pub run_id: Option<String>,
 }
 
+/// A native agent's host-minted launch identity, advertised through the existing
+/// optional `agents` metadata. This is not a feed session: `host:<uuid>` is only
+/// an input owner, with the hosted UUID as its run id. Legacy hosts advertise none.
+pub fn native_launch_run(id: &str, program: &str, cwd: &str, started_ms: u64) -> Option<super::console::AgentRun> {
+    if id.is_empty() || !matches!(program, "claude" | "codex" | "opencode" | "agy" | "gentle-shell") { return None; }
+    Some(super::console::AgentRun {
+        run_id: Some(id.into()), agent: program.into(), cwd: cwd.into(), started_ms,
+        ended_ms: None, session_id: Some(format!("host:{id}")),
+    })
+}
+
+/// Ownership advertised by a current native launch, never inferred from cwd.
+pub fn native_launch_owner(s: &SessionInfo) -> Option<ExpectedOwner> {
+    if !s.alive || s.linked_session_id.is_some() { return None; }
+    let expected = native_launch_run(&s.id, &s.program, &s.cwd, s.started_ms)?;
+    if s.agents.as_slice() != [expected.clone()] { return None; }
+    Some(ExpectedOwner { session_id: expected.session_id?, run_id: expected.run_id })
+}
+
+/// The host uses this under its process/run-state lock through the actual write.
+pub fn accepts_owner(s: &SessionInfo, owner: &ExpectedOwner) -> bool {
+    if !s.alive { return false; }
+    if s.program == super::console::PROGRAM_SHELL {
+        return owner.run_id.as_deref().filter(|id| !id.is_empty()).is_some_and(|id| {
+            s.agents.iter().rev().find(|r| r.running()).is_some_and(|r| {
+                r.run_id.as_deref() == Some(id) && r.session_id.as_deref() == Some(owner.session_id.as_str())
+            })
+        });
+    }
+    (owner.run_id.is_none() && s.linked_session_id.as_deref() == Some(owner.session_id.as_str()))
+        || native_launch_owner(s).as_ref() == Some(owner)
+}
+
 /// One session as reported by `list`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -116,7 +149,8 @@ pub struct SessionInfo {
     /// before this field existed does not send it, which reads as `None`.
     #[serde(default)]
     pub idle_ms: Option<u64>,
-    /// Agents started from a console (`shell`), newest last. Empty for every other program.
+    /// Console runs, newest last; or one host-owned native launch record before
+    /// feed linking. Older hosts omit native records (writes then require a link).
     #[serde(default)]
     pub agents: Vec<super::console::AgentRun>,
 }
@@ -597,7 +631,12 @@ pub fn resolve_program_launch(
         _ => {
             let cli = CLI_PROGRAMS.iter().find(|c| c.id == id).ok_or_else(TermError::unknown_program)?;
             let target = find_in_path(cli.executables, env).ok_or_else(TermError::program_missing)?;
+            // Claude accepts a client-minted session UUID. Publish exactly the ID
+            // passed to the process, so its first hook/transcript joins the hosted
+            // row without directory/time heuristics (including concurrent launches).
+            let seeded = (id == PROGRAM_CLAUDE && resume.is_none()).then(|| uuid::Uuid::new_v4().to_string());
             let mut args: Vec<OsString> = match (id, resume) {
+                (PROGRAM_CLAUDE, None) => vec!["--session-id".into(), seeded.as_ref().unwrap().into()],
                 (_, None) => Vec::new(),
                 (PROGRAM_CLAUDE, Some(r)) => vec!["--resume".into(), r.into()],
                 (PROGRAM_CODEX, Some(r)) => vec!["resume".into(), r.into()],
@@ -605,7 +644,7 @@ pub fn resolve_program_launch(
                 (_, Some(r)) => vec!["--session".into(), r.into()], // opencode
             };
             args.extend(flags);
-            Ok(ResolvedProgram { argv: launch(target, args, env), linked_session_id: linked_resume, handoff: None })
+            Ok(ResolvedProgram { argv: launch(target, args, env), linked_session_id: linked_resume.or(seeded), handoff: None })
         }
     }
 }
@@ -669,6 +708,49 @@ mod tests {
     fn truncated_frame_is_an_error() {
         let mut r = Cursor::new(b"{\"a\"".to_vec());
         assert_eq!(read_frame(&mut r, 64).unwrap_err().kind(), io::ErrorKind::UnexpectedEof);
+    }
+
+    #[test]
+    fn native_launch_owner_is_current_alive_and_never_a_shell_or_replaced_run() {
+        let mut s = SessionInfo {
+            id: "launch".into(), program: "codex".into(), title: "native".into(), cwd: "/repo".into(),
+            linked_session_id: None, started_ms: 10, alive: true, exit_code: None, idle_ms: None,
+            agents: vec![native_launch_run("launch", "codex", "/repo", 10).unwrap()],
+        };
+        let owner = native_launch_owner(&s).unwrap();
+        assert!(accepts_owner(&s, &owner));
+        let legacy: SessionInfo = serde_json::from_value(serde_json::json!({
+            "id": "legacy", "program": "codex", "title": "old", "cwd": "/repo",
+            "startedMs": 1, "alive": true, "exitCode": null, "linkedSessionId": null,
+        })).unwrap();
+        assert!(native_launch_owner(&legacy).is_none());
+        assert!(!accepts_owner(&legacy, &owner));
+        for wrong in [ExpectedOwner { session_id: "other".into(), ..owner.clone() },
+            ExpectedOwner { run_id: Some("replaced".into()), ..owner.clone() },
+            ExpectedOwner { run_id: None, ..owner.clone() }] {
+            assert!(!accepts_owner(&s, &wrong));
+        }
+        s.id = "replacement".into();
+        assert!(!accepts_owner(&s, &owner));
+        s.id = "launch".into();
+        s.alive = false;
+        assert!(!accepts_owner(&s, &owner));
+        s.alive = true;
+        s.linked_session_id = Some("feed".into());
+        assert!(!accepts_owner(&s, &owner));
+        assert!(accepts_owner(&s, &ExpectedOwner { session_id: "feed".into(), run_id: None }));
+        s.linked_session_id = None;
+        s.program = super::super::console::PROGRAM_SHELL.into();
+        s.agents.clear();
+        assert!(!accepts_owner(&s, &owner), "no shell prompt writes");
+        s.agents.push(super::super::console::AgentRun { run_id: Some("run-1".into()),
+            agent: "codex".into(), cwd: "/other".into(), started_ms: 20, ended_ms: None,
+            session_id: Some("feed".into()) });
+        let console = ExpectedOwner { session_id: "feed".into(), run_id: Some("run-1".into()) };
+        assert!(accepts_owner(&s, &console));
+        s.agents[0].run_id = Some("run-2".into());
+        assert!(!accepts_owner(&s, &console));
+        assert!(!accepts_owner(&s, &owner));
     }
 
     #[test]
@@ -907,12 +989,14 @@ mod tests {
     }
 
     #[test]
-    fn cli_argv_for_new_sessions_has_no_extra_arguments_and_no_linked_session() {
+    fn new_claude_sessions_are_seeded_and_other_cli_launches_are_unchanged() {
         let fake = FakePath::new(&["claude.exe", "codex.cmd", "opencode.cmd", "agy.exe"]);
         let env = fake.env();
         let claude = resolve_program("claude", &env).unwrap();
-        assert_eq!(claude.argv, vec![OsString::from(fake.dir.join("claude.exe"))], ".exe runs directly");
-        assert!(claude.linked_session_id.is_none());
+        let session = claude.linked_session_id.as_deref().unwrap();
+        assert_eq!(uuid::Uuid::parse_str(session).unwrap().get_version_num(), 4);
+        assert_eq!(claude.argv, vec![OsString::from(fake.dir.join("claude.exe")), "--session-id".into(), session.into()], ".exe runs directly with the advertised session");
+        assert_ne!(claude.linked_session_id, resolve_program("claude", &env).unwrap().linked_session_id);
         let codex = resolve_program("codex", &env).unwrap();
         assert_eq!(codex.argv, cmd_prefix(&fake.dir.join("codex.cmd")), ".cmd runs through cmd.exe /d /c");
         assert!(codex.linked_session_id.is_none());
@@ -991,7 +1075,7 @@ mod tests {
         let fake = FakePath::new(&["claude.exe", "codex.cmd", "opencode.cmd", "agy.exe"]);
         let env = fake.env();
         let r = resolve_program_launch("claude", None, &opts(Some("claude-opus-5-5"), Some("high")), &env).unwrap();
-        assert_eq!(r.argv, vec![OsString::from(fake.dir.join("claude.exe")), "--model".into(), "claude-opus-5-5".into(), "--effort".into(), "high".into()]);
+        assert_eq!(r.argv, vec![OsString::from(fake.dir.join("claude.exe")), "--session-id".into(), r.linked_session_id.as_ref().unwrap().into(), "--model".into(), "claude-opus-5-5".into(), "--effort".into(), "high".into()]);
 
         let r = resolve_program_launch("codex", None, &opts(Some("gpt-6-astra"), Some("xhigh")), &env).unwrap();
         let mut want = cmd_prefix(&fake.dir.join("codex.cmd"));
@@ -1009,7 +1093,7 @@ mod tests {
 
         // Only an effort is as valid as only a model.
         let r = resolve_program_launch("claude", None, &opts(None, Some("low")), &env).unwrap();
-        assert_eq!(r.argv, vec![OsString::from(fake.dir.join("claude.exe")), "--effort".into(), "low".into()]);
+        assert_eq!(r.argv, vec![OsString::from(fake.dir.join("claude.exe")), "--session-id".into(), r.linked_session_id.as_ref().unwrap().into(), "--effort".into(), "low".into()]);
     }
 
     #[test]
@@ -1046,7 +1130,17 @@ mod tests {
         let fake = FakePath::new(&["claude.exe", "codex.cmd"]);
         let env = fake.env();
         for program in ["claude", "codex"] {
-            assert_eq!(resolve_program_launch(program, None, &LaunchOptions::default(), &env).unwrap(), resolve_program(program, &env).unwrap());
+            let mut explicit = resolve_program_launch(program, None, &LaunchOptions::default(), &env).unwrap();
+            let plain = resolve_program(program, &env).unwrap();
+            if program == "claude" {
+                let id = explicit.linked_session_id.as_ref().unwrap();
+                assert_eq!(uuid::Uuid::parse_str(id).unwrap().get_version_num(), 4);
+                assert_eq!(explicit.argv[2], OsString::from(id));
+                // Each call is a new launch, but default options add no flags.
+                explicit.argv[2] = plain.argv[2].clone();
+                explicit.linked_session_id = plain.linked_session_id.clone();
+            }
+            assert_eq!(explicit, plain);
             assert_eq!(resolve_program_launch(program, Some(RESUME_ID), &LaunchOptions::default(), &env).unwrap(), resolve_program_resume(program, Some(RESUME_ID), &env).unwrap());
         }
     }

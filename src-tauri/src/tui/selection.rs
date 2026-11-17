@@ -3,37 +3,100 @@
 //!
 //! A left press anchors a selection at the cell under it and a drag moves its other end; the cells between them, in
 //! reading order (the rest of the first row, every row between, the start of the last one), are the selection, as in a
-//! terminal. It is painted reversed over the frame being drawn and its text is read from that same frame, so what is
-//! copied is exactly what was highlighted. A press and release on one cell selects nothing (it stays a click).
+//! terminal. Outside chat, text comes from the frame. Chat uses bounded rendered history with logical row/column
+//! endpoints: the anchor can remain offscreen while the wheel moves the head, and copying includes offscreen rows.
+//! Only visible transcript cells are painted; other origins remain terminal-wide.
+//! A press and release on one cell selects nothing (it stays a click).
 
 use ratatui::buffer::Buffer;
-use ratatui::layout::Position;
+use ratatui::layout::{Position, Rect};
 use ratatui::style::Modifier;
 use ratatui::text::Span;
 
 #[cfg(test)]
 mod tests;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Transcript {
+    rows: std::rc::Rc<Vec<ratatui::text::Line<'static>>>,
+    top: usize,
+    anchor: (usize, u16),
+    head: (usize, u16),
+    valid: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Selection {
     anchor: Position,
     head: Position,
+    bounds: Option<Rect>,
+    logical: Option<Transcript>,
+    held: bool,
 }
 
 impl Selection {
     /// A selection anchored at `at`, still empty.
     pub(crate) fn new(at: Position) -> Self {
-        Self { anchor: at, head: at }
+        Self { anchor: at, head: at, bounds: None, logical: None, held: true }
+    }
+
+    /// A transcript-origin drag stays in that transcript; other origins keep terminal-wide selection.
+    pub(crate) fn in_transcript(at: Position, transcript: Option<Rect>) -> Self {
+        Self { bounds: transcript.filter(|area| area.contains(at)), ..Self::new(at) }
+    }
+
+    pub(crate) fn bind(&mut self, rows: std::rc::Rc<Vec<ratatui::text::Line<'static>>>, top: usize) {
+        if let Some(area) = self.bounds {
+            let at = (top + usize::from(self.anchor.y - area.y), self.anchor.x - area.x);
+            self.logical = Some(Transcript { rows, top, anchor: at, head: at, valid: true });
+        }
+    }
+
+    /// Appends may extend the range, but changed/evicted anchor content must never become another message.
+    pub(crate) fn refresh(&mut self, rows: std::rc::Rc<Vec<ratatui::text::Line<'static>>>) {
+        if let Some(log) = &mut self.logical {
+            if !std::rc::Rc::ptr_eq(&log.rows, &rows) {
+                let end = log.anchor.0 + 1;
+                if log.rows.get(..end) != rows.get(..end) { log.valid = false; }
+                log.rows = rows;
+            }
+        }
+    }
+
+    pub(crate) fn logical_bound(&self) -> bool { self.logical.is_some() }
+    pub(crate) fn dragging(&self) -> bool { self.held && self.logical.as_ref().is_some_and(|log| log.valid) }
+    pub(crate) fn release(&mut self) { self.held = false; }
+
+    /// Reproject the logical range; only a wheel updates the drag head, never an incoming message.
+    pub(crate) fn viewport(&mut self, area: Rect, top: usize, wheel: bool) {
+        self.bounds = Some(area);
+        if let Some(log) = &mut self.logical {
+            log.top = top;
+        }
+        if wheel && self.held { self.extend(self.head); }
     }
 
     /// Moves the free end to `to`; true when it moved.
     pub(crate) fn extend(&mut self, to: Position) -> bool {
-        std::mem::replace(&mut self.head, to) != to
+        if self.logical.as_ref().is_some_and(|log| !log.valid) { return false; }
+        let to = match self.bounds {
+            Some(area) => Position::new(
+                to.x.clamp(area.left(), area.right() - 1),
+                to.y.clamp(area.top(), area.bottom() - 1),
+            ),
+            None => to,
+        };
+        let mut moved = std::mem::replace(&mut self.head, to) != to;
+        if let (Some(log), Some(area)) = (&mut self.logical, self.bounds) {
+            let next = ((log.top + usize::from(to.y - area.y)).min(log.rows.len().saturating_sub(1)), to.x - area.x);
+            moved |= std::mem::replace(&mut log.head, next) != next;
+        }
+        moved
     }
 
     /// Nothing was dragged: the press and the release are on one cell.
     pub(crate) fn is_empty(&self) -> bool {
-        self.anchor == self.head
+        self.logical.as_ref().map_or(self.anchor == self.head, |log| !log.valid || log.anchor == log.head)
     }
 
     /// The two ends in reading order (top to bottom, then left to right).
@@ -44,8 +107,13 @@ impl Selection {
 
     /// Whether the cell at `p` is selected (both ends included).
     pub(crate) fn contains(&self, p: Position) -> bool {
-        if self.is_empty() {
+        if self.is_empty() || self.bounds.is_some_and(|area| !area.contains(p)) {
             return false;
+        }
+        if let (Some(log), Some(area)) = (&self.logical, self.bounds) {
+            let point = (log.top + usize::from(p.y - area.y), p.x - area.x);
+            return point >= log.anchor.min(log.head) && point <= log.anchor.max(log.head)
+                && point.0 < log.rows.len();
         }
         let (start, end) = self.ordered();
         if p.y < start.y || p.y > end.y {
@@ -78,6 +146,25 @@ impl Selection {
         if self.is_empty() {
             return String::new();
         }
+        if let (Some(log), Some(area)) = (&self.logical, self.bounds) {
+            let (start, end) = (log.anchor.min(log.head), log.anchor.max(log.head));
+            let mut out = Vec::new();
+            for y in start.0..=end.0.min(log.rows.len().saturating_sub(1)) {
+                let mut row = Buffer::empty(Rect::new(0, 0, area.width, 1));
+                row.set_line(0, 0, &log.rows[y], area.width);
+                let from = if y == start.0 { start.1 } else { 0 };
+                let to = if y == end.0 { end.1 } else { area.width.saturating_sub(1) };
+                let mut text = String::new();
+                let mut x = 0;
+                while x < area.width {
+                    let symbol = row[(x, 0)].symbol();
+                    if (from..=to).contains(&x) { text.push_str(symbol); }
+                    x = x.saturating_add(Span::raw(symbol).width().max(1) as u16);
+                }
+                out.push(text.trim_end().to_owned());
+            }
+            return out.join("\n");
+        }
         let area = buf.area;
         let (start, end) = self.ordered();
         let mut rows = Vec::new();
@@ -95,5 +182,53 @@ impl Selection {
             rows.push(row.trim_end().to_owned());
         }
         rows.join("\n")
+    }
+}
+
+#[cfg(test)]
+mod transcript_tests {
+    use super::*;
+
+    #[test]
+    fn transcript_clamps_both_ends_and_clips_every_highlighted_row() {
+        let area = Rect::new(2, 1, 4, 3);
+        let mut original = Buffer::empty(Rect::new(0, 0, 8, 5));
+        for (y, row) in ["stars!!!", "!!abcd!!", "!!efgh!!", "!!ijkl!!", "input!!!"].iter().enumerate() {
+            original.set_string(0, y as u16, row, ratatui::style::Style::new());
+        }
+        for (from, to, expected, cells) in [
+            ((3, 1), (7, 4), "bcd\nefgh\nijkl", 11),
+            ((4, 3), (0, 0), "abcd\nefgh\nijk", 11),
+            ((3, 1), (0, 3), "bcd\nefgh\ni", 8),
+            ((4, 3), (7, 1), "d\nefgh\nijk", 8),
+        ] {
+            let mut selection = Selection::in_transcript(Position::from(from), Some(area));
+            selection.extend(Position::from(to));
+            assert_eq!(selection.text(&original), expected);
+            let mut painted = original.clone();
+            selection.paint(&mut painted);
+            let mut count = 0;
+            for y in 0..5 {
+                for x in 0..8 {
+                    let selected = painted[(x, y)].modifier.contains(Modifier::REVERSED);
+                    assert_eq!(selected, selection.contains(Position::new(x, y)));
+                    if selected {
+                        assert!(area.contains(Position::new(x, y)));
+                        count += 1;
+                    }
+                }
+            }
+            assert_eq!(count, cells);
+        }
+    }
+
+    #[test]
+    fn a_drag_originating_outside_the_transcript_keeps_terminal_selection() {
+        let at = Position::new(0, 0);
+        let mut bounded = Selection::in_transcript(at, Some(Rect::new(2, 1, 4, 3)));
+        let mut old = Selection::new(at);
+        bounded.extend(Position::new(7, 4));
+        old.extend(Position::new(7, 4));
+        assert_eq!(bounded, old);
     }
 }

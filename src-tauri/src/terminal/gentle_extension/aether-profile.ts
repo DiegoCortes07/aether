@@ -6,6 +6,8 @@
 // scripts/aether-profile-extension.test.cjs imports the source as is.
 import fs from 'node:fs';
 import path from 'node:path';
+import { isDeepStrictEqual } from 'node:util';
+import { randomUUID } from 'node:crypto';
 
 const CUSTOM_TYPE = 'gentle-pi.session-profile/v1';
 const MAX_AGE_MS = 60_000;
@@ -88,23 +90,53 @@ function bind(pi, ctx) {
   } catch {
     return; // Without consuming it, another start could bind twice.
   }
-  const age = isRecord(request) && typeof request.createdMs === 'number' ? Date.now() - request.createdMs : NaN;
-  if (!(age <= MAX_AGE_MS && age >= -MAX_FUTURE_MS)) return;
-  const name = request.profile;
-  if (typeof name !== 'string' || !PROFILE_NAME.test(name) || RESERVED.has(name)) return;
-  let routing;
+  // Legacy handoffs still bind, but only host-minted, identity-bearing requests can acknowledge a launch.
+  const acknowledged = isRecord(request) && typeof request.launchId === 'string' && SESSION_ID.test(request.launchId);
+  let bound;
   try {
-    const document = readJson(path.join(local, 'gentle-shell', 'config', 'gentle-ai', 'profiles.json'));
-    const profiles = isRecord(document) && isRecord(document.profiles) ? document.profiles : undefined;
-    routing = profiles && Object.hasOwn(profiles, name) ? modelProfiles(profiles[name]) : undefined;
-  } catch {
-    routing = undefined;
+    const age = isRecord(request) && typeof request.createdMs === 'number' ? Date.now() - request.createdMs : NaN;
+    if (!(age <= MAX_AGE_MS && age >= -MAX_FUTURE_MS)) return;
+    if (acknowledged && request.sessionId !== sessionId) return;
+    const name = request.profile;
+    if (typeof name !== 'string' || !PROFILE_NAME.test(name) || RESERVED.has(name)) return;
+    let routing;
+    try {
+      const document = readJson(path.join(local, 'gentle-shell', 'config', 'gentle-ai', 'profiles.json'));
+      const profiles = isRecord(document) && isRecord(document.profiles) ? document.profiles : undefined;
+      routing = profiles && Object.hasOwn(profiles, name) ? modelProfiles(profiles[name]) : undefined;
+    } catch {
+      routing = undefined;
+    }
+    if (!routing) {
+      notify(ctx, `AETHER: no pude aplicar el perfil "${name}" a esta sesión.`);
+      return;
+    }
+    if (acknowledged && !isDeepStrictEqual(request.modelProfiles, routing)) return;
+    const data = {kind: 'bind', origin: 'user', name, modelProfiles: routing};
+    const beforeCount = acknowledged ? manager.getBranch().length : 0;
+    pi.appendEntry(CUSTOM_TYPE, data);
+    if (acknowledged) {
+      const branch = manager.getBranch();
+      if (branch.length !== beforeCount + 1) return;
+      const entry = branch.at(-1);
+      if (!entry || entry.type !== 'custom' || entry.customType !== CUSTOM_TYPE || !isDeepStrictEqual(entry.data, data)) return;
+      bound = routing;
+    }
+  } finally {
+    if (acknowledged) {
+      const status = {version: 1, launchId: request.launchId, sessionId, profile: request.profile,
+        createdMs: Date.now(), state: bound ? 'bound' : 'failed', ...(bound ? {modelProfiles: bound} : {})};
+      const target = path.join(local, 'agent-radar', 'launch', `${sessionId}.ack.json`);
+      const tmp = `${target}.${randomUUID()}.tmp`;
+      try {
+        fs.writeFileSync(tmp, JSON.stringify(status), {flag: 'wx'});
+        fs.renameSync(tmp, target);
+      } finally {
+        if (fs.existsSync(tmp)) fs.unlinkSync(tmp);
+      }
+      if (!bound) notify(ctx, 'AETHER: el enlace del perfil no se confirmó; la tarea debe quedar retenida.');
+    }
   }
-  if (!routing) {
-    notify(ctx, `AETHER: no pude aplicar el perfil "${name}" a esta sesión.`);
-    return;
-  }
-  pi.appendEntry(CUSTOM_TYPE, {kind: 'bind', origin: 'user', name, modelProfiles: routing});
 }
 
 export default function (pi) {

@@ -39,9 +39,12 @@ struct Host {
     /// Every `spawn_launch` (a start that carried a choice), as `program cwd model/effort/profile`.
     launches: Mutex<Vec<String>>,
     launch_error: Mutex<Option<TermError>>,
+    sessions: Mutex<Option<Vec<SessionInfo>>>,
+    input_error: Mutex<Option<TermError>>,
 }
 impl Terminals for Host {
     fn list(&self) -> Result<Vec<SessionInfo>, TermError> {
+        if let Some(sessions) = self.sessions.lock().unwrap().clone() { return Ok(sessions); }
         Ok(self.spawned.lock().unwrap().iter().map(|(id, cwd)| SessionInfo {
             id: id.clone(), program: "claude".into(), title: "t".into(), cwd: cwd.clone(), linked_session_id: Some(format!("radar-{id}")),
             started_ms: 2, alive: self.alive.load(Ordering::SeqCst), exit_code: (!self.alive.load(Ordering::SeqCst)).then_some(0),
@@ -58,6 +61,7 @@ impl Terminals for Host {
         ])
     }
     fn write_guarded(&self, id: &str, bytes: &[u8], _: &ExpectedOwner) -> Result<(), TermError> {
+        if let Some(error) = self.input_error.lock().unwrap().clone() { return Err(error); }
         self.log.lock().unwrap().push(format!("{id}:{}", String::from_utf8_lossy(bytes)));
         Ok(())
     }
@@ -88,15 +92,17 @@ impl Rig {
     fn repo(&self) -> String { self.t.repo.to_string_lossy().into_owned() }
 }
 
-fn rig() -> Rig {
+fn rig() -> Rig { rig_with_project_root(false) }
+
+fn rig_with_project_root(project_root: bool) -> Rig {
     let t = temp_repo();
     let script = Arc::new(Script { replies: Mutex::new(VecDeque::new()) });
     let assistant = Arc::new(Assistant::new(Arc::new(EventStore::new(100)), script.clone() as Arc<dyn Provider>, None, Limits::default()));
-    let host = Arc::new(Host { log: Mutex::new(vec![]), spawned: Mutex::new(vec![]), alive: AtomicBool::new(true), idle: AtomicU64::new(5_000), fail_spawn: AtomicBool::new(false), tail: Mutex::new(vec!["ready".into()]), launches: Mutex::new(vec![]), launch_error: Mutex::new(None) });
+    let host = Arc::new(Host { log: Mutex::new(vec![]), spawned: Mutex::new(vec![]), alive: AtomicBool::new(true), idle: AtomicU64::new(5_000), fail_spawn: AtomicBool::new(false), tail: Mutex::new(vec!["ready".into()]), launches: Mutex::new(vec![]), launch_error: Mutex::new(None), sessions: Mutex::new(None), input_error: Mutex::new(None) });
     assistant.set_terminals(host.clone());
     let memory = Arc::new(Memory::open_in_memory().unwrap());
     memory.set_settings(&AutonomySettings::default(), 1).unwrap();
-    memory.aether_add_root(&t.root.to_string_lossy(), 2).unwrap();
+    memory.aether_add_root(&if project_root { &t.repo } else { &t.root }.to_string_lossy(), 2).unwrap();
     assistant.set_memory(memory.clone());
     let events = Arc::new(Mutex::new(Vec::new()));
     let sink = events.clone();
@@ -118,6 +124,36 @@ fn wait_for(cond: impl Fn() -> bool) -> bool {
 
 fn result(outcome: ToolOutcome) -> String {
     match outcome { ToolOutcome::Result(text) => text, ToolOutcome::Ask(q) => panic!("unexpected question: {q}") }
+}
+
+#[test]
+fn unconfirmed_binding_withholds_task_and_watch_without_killing_the_terminal() {
+    let r = rig();
+    r.host.spawned.lock().unwrap().push(("n1".into(), r.repo()));
+    *r.host.input_error.lock().unwrap() = Some(crate::terminal::gentle_extension::binding_unconfirmed());
+    let watched = Arc::new(AtomicBool::new(false));
+    let flag = watched.clone();
+    r.aether.deliver_then("n1".into(), "exact user task".into(), false, Some(Box::new(move || { flag.store(true, Ordering::SeqCst); })));
+    assert!(wait_for(|| r.says().iter().any(|s| s.contains("No se confirmó el enlace del perfil solicitado"))));
+    assert!(r.host.log.lock().unwrap().is_empty(), "no task, enter, trust answer or kill");
+    assert!(r.host.alive.load(Ordering::SeqCst));
+    assert!(!watched.load(Ordering::SeqCst));
+    assert!(!r.says().iter().any(|s| s.contains("Ya le pasé")));
+    let audit = r.memory.audit_list(20);
+    assert_eq!(audit.iter().filter(|a| a.action_kind == "aether_task" && a.execution_status == "failed").count(), 1);
+}
+
+#[test]
+fn successful_guarded_delivery_occurs_once_and_does_not_claim_execution() {
+    let r = rig();
+    r.host.spawned.lock().unwrap().push(("n1".into(), r.repo()));
+    let watched = Arc::new(AtomicBool::new(false));
+    let flag = watched.clone();
+    r.aether.deliver_then("n1".into(), "exact user task".into(), false, Some(Box::new(move || { flag.store(true, Ordering::SeqCst); })));
+    assert!(wait_for(|| watched.load(Ordering::SeqCst)));
+    assert_eq!(*r.host.log.lock().unwrap(), ["n1:exact user task", "n1:\r"]);
+    assert!(r.says().iter().any(|s| s.contains("aún no hay prueba de ejecución o trabajo completado")));
+    assert_eq!(r.memory.audit_list(20).iter().filter(|a| a.action_kind == "aether_task" && a.execution_status == "ok").count(), 1);
 }
 
 #[test]
@@ -148,6 +184,7 @@ fn a_mission_asks_once_then_works_in_its_own_worktree_and_reports_its_diff() {
         assert!(q.contains(part), "{part} missing from: {q}");
     }
     assert!(!worktree.exists() && r.host.log.lock().unwrap().is_empty(), "asking creates nothing");
+    assert!(r.aether.mission_project_groups().is_empty(), "pending plans are not trusted created worktrees");
     assert!(r.aether.say_with("sí", true).unwrap().reply.starts_with("Por seguridad"), "not by voice");
     assert!(!worktree.exists());
 
@@ -182,8 +219,44 @@ fn a_mission_asks_once_then_works_in_its_own_worktree_and_reports_its_diff() {
     let status: serde_json::Value = serde_json::from_str(&result(r.aether.run_tool(&Call { tool: "mission_status".into(), args: serde_json::json!({"mission": "menu-css"}) }, 8_000))).unwrap();
     let row = &status["rows"][0];
     assert_eq!(row["slug"], "menu-css");
+    let log = r.host.log.lock().unwrap().clone();
+    let groups = r.aether.mission_project_groups();
+    assert_eq!(groups, vec![(worktree.to_string_lossy().into_owned(), r.repo())]);
+    assert_eq!(r.aether.mission_project_groups(), groups, "settled missions retain their run-local display association");
+    assert_eq!(*r.host.log.lock().unwrap(), log, "snapshot must not act on terminals");
     assert!(row["state"].as_str().unwrap().contains("terminó"));
     assert!(row["diff"].as_str().unwrap().contains("menu.css"));
+}
+
+#[test]
+fn a_project_root_can_dispatch_to_its_sibling_without_widening_roots() {
+    let r = rig_with_project_root(true);
+    let roots = r.memory.aether_roots();
+    let path = r.t.root.join("proj-worktrees").join("external");
+    r.model(&[call("dispatch_mission", serde_json::json!({"repo": r.repo(), "task": "fix parser", "program": "claude", "slug": "external"}))]);
+    let question = r.aether.say("crea la misión").unwrap().reply;
+    assert!(question.starts_with("Para esto necesito tu OK:"), "{question}");
+    assert!(!path.exists());
+    assert!(r.host.log.lock().unwrap().is_empty());
+    let done = r.aether.say("sí").unwrap().reply;
+    assert!(done.starts_with("Hecho."), "{done}");
+    assert_eq!(r.host.spawned.lock().unwrap()[0].1, path.to_string_lossy());
+    assert_eq!(r.memory.aether_roots(), roots);
+    assert!(r.memory.audit_list(30).iter().any(|a| a.action_kind == "term_spawn" && a.approved_by_user));
+    let listing: serde_json::Value = serde_json::from_str(&result(r.aether.run_tool(&Call { tool: "terminal_agents".into(), args: serde_json::json!({}) }, 8_000))).unwrap();
+    assert_eq!(listing["rows"][0]["workingDirectory"], path.to_string_lossy().as_ref());
+    assert_eq!(listing["rows"][0]["mission"]["repository"], r.repo());
+    let other = r.t.root.join("unrelated");
+    std::fs::create_dir(&other).unwrap();
+    let raw = crate::assistant::actions::RawProposal {
+        title: "Start".into(), target_session: other.to_string_lossy().into_owned(), action: "term_spawn".into(),
+        payload: "claude".into(), explanation: "test".into(), launch: Default::default(),
+    };
+    let count = r.host.spawned.lock().unwrap().len();
+    let (issued, refused, auto) = r.aether.assistant.propose_with(&raw, None, true);
+    assert!(issued.is_none() && refused.is_some() && auto.is_none());
+    assert_eq!(r.host.spawned.lock().unwrap().len(), count);
+    assert_eq!(r.memory.aether_roots(), roots);
 }
 
 #[test]
@@ -206,7 +279,6 @@ fn a_mission_is_refused_before_anything_is_created_when_its_inputs_are_wrong() {
     let outside = std::env::temp_dir().join(format!("aether-dispatch-outside-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&outside).unwrap();
     let cases = [
-        (serde_json::json!({"repo": r.repo()}), "necesita una tarea"),
         (serde_json::json!({"repo": outside.to_string_lossy(), "task": "x"}), "raíces de trabajo"),
         (serde_json::json!({"repo": r.repo(), "task": "!rm -rf ."}), "comando de shell"),
         (serde_json::json!({"repo": r.repo(), "task": "arregla", "program": "agy"}), "no está disponible"),
@@ -254,9 +326,56 @@ fn outcome(r: &Rig, tool: &str, args: serde_json::Value) -> String {
 }
 
 fn folder_args(r: &Rig, extra: serde_json::Value) -> serde_json::Value {
-    let mut args = serde_json::json!({ "folder": r.repo(), "task": "" });
+    let mut args = serde_json::json!({ "folder": r.repo(), "task": "arregla el parser" });
     for (k, v) in extra.as_object().unwrap() { args[k] = v.clone(); }
     args
+}
+
+#[test]
+fn missing_tasks_ask_for_clarification_without_a_pending_launch_or_side_effects() {
+    for tool in ["start_agent", "dispatch_mission"] {
+        for task in [None, Some(""), Some(" \t\r\n ")] {
+            let r = rig();
+            let mut args = serde_json::json!({"program": "claude", "folder": r.repo(), "repo": r.repo()});
+            if let Some(task) = task { args["task"] = task.into(); }
+            let audit_count = r.memory.audit_list(100).len();
+            let roots = r.memory.aether_roots();
+            let worktrees = git(&r.t.repo, &["worktree", "list", "--porcelain"]);
+            let branches = git(&r.t.repo, &["branch", "--list"]);
+            r.model(&[call(tool, args)]);
+            assert_eq!(r.aether.say("inicia un worktree y un agente").unwrap().reply, "¿Qué tarea quieres que haga el agente?", "{tool}, {task:?}");
+            // A yes is not a task and must not authorize a latent launch.
+            r.model(&[DONE.to_owned()]);
+            assert_eq!(r.aether.say("sí").unwrap().reply, "Listo.");
+            assert!(r.host.spawned.lock().unwrap().is_empty());
+            assert!(r.host.launches.lock().unwrap().is_empty());
+            assert!(r.host.log.lock().unwrap().is_empty(), "no spawn or first instruction");
+            assert!(!r.t.root.join("proj-worktrees").exists());
+            assert_eq!(git(&r.t.repo, &["worktree", "list", "--porcelain"]), worktrees);
+            assert_eq!(git(&r.t.repo, &["branch", "--list"]), branches);
+            assert_eq!(r.memory.audit_list(100).len(), audit_count);
+            assert_eq!(r.memory.aether_roots(), roots);
+            let status: serde_json::Value = serde_json::from_str(&outcome(&r, "mission_status", serde_json::json!({}))).unwrap();
+            assert_eq!(status["rows"], serde_json::json!([]));
+            assert!(!r.events.lock().unwrap().iter().any(|e| matches!(e, AetherEvent::Confirm { .. })));
+        }
+    }
+}
+
+#[test]
+fn a_task_supplied_after_clarification_uses_the_normal_confirmation_and_delivery() {
+    let r = rig();
+    r.model(&[call("start_agent", serde_json::json!({"program": "claude", "folder": r.repo()}))]);
+    assert_eq!(r.aether.say("inicia un agente").unwrap().reply, "¿Qué tarea quieres que haga el agente?");
+    r.model(&[call("start_agent", folder_args(&r, serde_json::json!({"program": "claude"})))]);
+    let question = r.aether.say("arregla el parser").unwrap().reply;
+    assert!(question.starts_with("Para esto necesito tu OK:"), "{question}");
+    assert!(question.contains("«arregla el parser»"));
+    assert!(r.host.spawned.lock().unwrap().is_empty());
+    assert!(r.aether.say("sí").unwrap().reply.starts_with("Hecho."));
+    assert!(wait_for(|| r.host.log.lock().unwrap().iter().any(|line| line.contains("arregla el parser"))));
+    assert_eq!(r.host.spawned.lock().unwrap().len(), 1);
+    assert!(r.memory.audit_list(100).iter().any(|e| e.action_kind == "term_spawn" && e.approved_by_user));
 }
 
 #[test]
@@ -388,7 +507,7 @@ fn recommend_agent_also_recommends_a_model_from_the_catalog_and_real_profiles() 
 fn every_dispatch_refusal_names_its_cause_and_what_to_do() {
     let r = rig();
     let refusal = |args: serde_json::Value| result(r.aether.run_tool(&Call { tool: "dispatch_mission".into(), args }, 4_000));
-    assert!(refusal(serde_json::json!({"repo": r.repo()})).contains("dime qué debe hacer"));
+    assert_eq!(outcome(&r, "dispatch_mission", serde_json::json!({"repo": r.repo()})), "¿Qué tarea quieres que haga el agente?");
     let outside = std::env::temp_dir().to_string_lossy().into_owned();
     assert!(refusal(serde_json::json!({"repo": outside, "task": "x"})).contains("add_root"));
     assert!(refusal(serde_json::json!({"repo": r.repo(), "task": "x", "slug": "Bad Slug"})).contains("otro nombre corto"));
@@ -449,6 +568,66 @@ fn stop_agent_also_takes_a_mission_slug_and_still_asks() {
     assert!(q.contains("detener") && r.host.log.lock().unwrap().is_empty(), "{q}");
     assert!(r.aether.say("sí").unwrap().reply.starts_with("Hecho."));
     assert_eq!(*r.host.log.lock().unwrap(), vec![format!("kill {id}")]);
+}
+
+#[test]
+fn hosted_agent_without_telemetry_is_addressable_but_cannot_bypass_owner_guard() {
+    let r = rig();
+    let session = SessionInfo {
+        id: "early".into(), program: "codex".into(), title: "early".into(), cwd: r.repo(),
+        linked_session_id: None, started_ms: 1, alive: true, exit_code: None,
+        idle_ms: None, agents: vec![],
+    };
+    *r.host.sessions.lock().unwrap() = Some(vec![session.clone()]);
+    let listing: serde_json::Value = serde_json::from_str(&result(r.aether.run_tool(
+        &Call { tool: "terminal_agents".into(), args: serde_json::json!({"target": "early"}) }, 8_000))).unwrap();
+    assert_eq!(listing["rows"][0]["target"], "t-early");
+    assert_eq!(listing["rows"][0]["canReceiveText"], false);
+    assert_eq!(listing["tail"]["target"], "t-early");
+    for target in ["early", "t-early"] {
+        let reply = outcome(&r, "message_agent", serde_json::json!({"target": target, "text": "hola"}));
+        assert!(reply.contains("Esa terminal no tiene un agente identificado al que escribirle"), "{reply}");
+        assert!(r.host.log.lock().unwrap().is_empty());
+        assert_eq!(r.host.sessions.lock().unwrap().as_ref().unwrap(), &vec![session.clone()]);
+    }
+}
+
+#[test]
+fn native_host_owned_agent_receives_chat_message_without_feed_after_confirmation() {
+    let r = rig();
+    let session = SessionInfo { id: "native".into(), program: "codex".into(), title: "task".into(),
+        cwd: r.repo(), linked_session_id: None, started_ms: 1, alive: true, exit_code: None,
+        idle_ms: None, agents: vec![crate::terminal::protocol::native_launch_run("native", "codex", &r.repo(), 1).unwrap()] };
+    *r.host.sessions.lock().unwrap() = Some(vec![session.clone()]);
+    let listing: serde_json::Value = serde_json::from_str(&result(r.aether.run_tool(
+        &Call { tool: "terminal_agents".into(), args: serde_json::json!({}) }, 8_000))).unwrap();
+    assert_eq!(listing["rows"][0]["canReceiveText"], true);
+    assert!(listing["rows"][0]["linkedSession"].is_null(), "launch ownership is not fabricated telemetry");
+    let q = ask(&r, "message_agent", serde_json::json!({"target": "native", "text": "hola"}));
+    assert!(q.starts_with("Para esto necesito tu OK:"), "{q}");
+    assert!(r.host.log.lock().unwrap().is_empty());
+    assert!(r.aether.say("sí").unwrap().reply.starts_with("Hecho."));
+    assert_eq!(*r.host.log.lock().unwrap(), ["native:hola", "native:\r"]);
+    assert_eq!(r.host.sessions.lock().unwrap().as_ref().unwrap(), &vec![session]);
+}
+
+#[test]
+fn terminal_agents_distinguishes_agent_folder_from_console_folder() {
+    let r = rig();
+    *r.host.sessions.lock().unwrap() = Some(vec![SessionInfo {
+        id: "console".into(), program: crate::terminal::console::PROGRAM_SHELL.into(), title: "console".into(),
+        cwd: r.repo(), linked_session_id: None, started_ms: 1, alive: true, exit_code: None, idle_ms: None,
+        agents: vec![crate::terminal::console::AgentRun {
+            run_id: Some("run".into()), agent: "codex".into(), cwd: "C:/other-worktree/component".into(),
+            started_ms: 2, ended_ms: None, session_id: Some("session".into()),
+        }],
+    }]);
+    let listing: serde_json::Value = serde_json::from_str(&result(r.aether.run_tool(&Call { tool: "terminal_agents".into(), args: serde_json::json!({}) }, 8_000))).unwrap();
+    assert_eq!(listing["rows"][0]["cwd"], r.repo());
+    assert_eq!(listing["rows"][0]["workingDirectory"], "C:/other-worktree/component");
+    assert_eq!(listing["rows"][0]["agent"], "codex");
+    assert!(listing["rows"][0]["mission"].is_null());
+    assert!(r.host.log.lock().unwrap().is_empty());
 }
 
 #[test]

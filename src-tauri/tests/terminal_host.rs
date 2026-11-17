@@ -111,6 +111,43 @@ fn marker_processes(marker: &str) -> usize {
 }
 
 #[test]
+fn interactive_view_detach_reopen_keeps_id_output_and_allows_detached_control_then_real_exit() {
+    let scratch = Scratch::new("interactive-view");
+    let (owner, _) = client(&scratch, 2_000);
+    let id = owner.spawn("test-shell", &scratch.dir.to_string_lossy(), None, 80, 24).unwrap().id;
+    let pid = scratch.host().unwrap().pid;
+    let events: Events = Arc::new(Mutex::new(Vec::new()));
+    let sink = events.clone();
+    let view = TerminalClient::existing(scratch.config(2_000), Arc::new(move |e| sink.lock().unwrap().push(e)));
+    view.attach(&id).unwrap();
+    view.write_bytes(&id, b"echo first-view-%OS%\r").unwrap();
+    wait_until("interactive output", Duration::from_secs(15), || output(&events, &id).contains("first-view-Windows_NT"));
+    view.detach(&id).unwrap();
+    drop(view);
+    assert!(owner.list().unwrap().iter().any(|s| s.id == id && s.alive));
+    // Independent controller remains usable while no view is attached.
+    owner.write_bytes(&id, b"echo detached-control-%OS%\r").unwrap();
+    wait_until("detached control", Duration::from_secs(10), || owner.tail(&id, 50).unwrap().iter().any(|l| l.contains("detached-control-Windows_NT")));
+    events.lock().unwrap().clear();
+    let sink = events.clone();
+    let reopened = TerminalClient::existing(scratch.config(2_000), Arc::new(move |e| sink.lock().unwrap().push(e)));
+    reopened.resize(&id, 100, 30).unwrap();
+    reopened.attach(&id).unwrap();
+    wait_until("reopened scrollback", Duration::from_secs(5), || snapshot(&events, &id).is_some());
+    let replay = snapshot(&events, &id).unwrap();
+    assert!(replay.contains("first-view-Windows_NT") && replay.contains("detached-control-Windows_NT"));
+    assert_eq!(scratch.host().unwrap().pid, pid);
+    assert_eq!(owner.list().unwrap().len(), 1, "opening never spawns another session");
+    reopened.write_bytes(&id, b"exit 7\r").unwrap();
+    wait_until("real shell exit", Duration::from_secs(10), || events.lock().unwrap().iter().any(|e| matches!(e, TermEvent::Exit { id: eid, code: Some(7) } if eid == &id)));
+    assert!(owner.list().unwrap().iter().any(|s| s.id == id && !s.alive && s.exit_code == Some(7)));
+    reopened.detach(&id).unwrap();
+    drop(reopened);
+    owner.shutdown_host().unwrap();
+    drop(owner);
+}
+
+#[test]
 fn sessions_survive_the_client_and_kill_ends_the_whole_tree() {
     let scratch = Scratch::new("life");
     let cwd = scratch.dir.to_string_lossy().to_string();
@@ -382,7 +419,7 @@ fn cli_programs_start_from_the_host_path_and_resume_passes_only_a_validated_id()
     // A fake Codex shim on a PATH that has nothing else: no real CLI is ever started.
     let shims = scratch.dir.join("shims");
     std::fs::create_dir_all(&shims).unwrap();
-    std::fs::write(shims.join("codex.cmd"), "@echo off\r\necho FAKECODEX-ARGS[%*]\r\nping -n 30 127.0.0.1 >nul\r\n").unwrap();
+    std::fs::write(shims.join("codex.cmd"), "@echo off\r\necho FAKECODEX-ARGS[%*]\r\nset /p msg=\r\necho FAKE-INPUT[%msg%]\r\nping -n 30 127.0.0.1 >nul\r\n").unwrap();
     let system32 = PathBuf::from(std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_string())).join("System32");
     let cfg = ClientConfig {
         exe: PathBuf::from(EXE),
@@ -426,7 +463,23 @@ fn cli_programs_start_from_the_host_path_and_resume_passes_only_a_validated_id()
     assert!(plain.linked_session_id.is_none());
     client.attach(&plain.id).unwrap();
     wait_until("the plain fake codex output", Duration::from_secs(15), || output(&events, &plain.id).contains("FAKECODEX-ARGS[]"));
+    let snapshot = client.list().unwrap().into_iter().find(|s| s.id == plain.id).unwrap();
+    let owner = agent_radar_lib::terminal::protocol::native_launch_owner(&snapshot).expect("host advertises a native launch owner");
+    for wrong in [ExpectedOwner { run_id: Some("replaced".into()), ..owner.clone() },
+        ExpectedOwner { session_id: "wrong".into(), ..owner.clone() },
+        ExpectedOwner { run_id: None, ..owner.clone() }] {
+        assert_eq!(client.write_guarded(&plain.id, &base64::encode(b"REJECTED\r"), &wrong).unwrap_err().code, "not_found");
+    }
+    client.write_guarded(&plain.id, &base64::encode(b"hello\r"), &owner).unwrap();
+    wait_until("guarded native input", Duration::from_secs(15), || output(&events, &plain.id).contains("FAKE-INPUT[hello]"));
+    assert!(!output(&events, &plain.id).contains("REJECTED"));
+    let linked_owner = ExpectedOwner { session_id: id.into(), run_id: None };
+    assert!(client.write_guarded(&spawned.id, &base64::encode(b"REJECTED\r"), &owner).is_err());
+    client.write_guarded(&spawned.id, &base64::encode(b"linked\r"), &linked_owner).unwrap();
+    wait_until("guarded linked input", Duration::from_secs(15), || output(&events, &spawned.id).contains("FAKE-INPUT[linked]"));
     client.kill(&plain.id).unwrap();
+    wait_until("native exit", Duration::from_secs(10), || client.list().unwrap().iter().any(|s| s.id == plain.id && !s.alive));
+    assert!(client.write_guarded(&plain.id, &base64::encode(b"REJECTED\r"), &owner).is_err());
     client.kill(&spawned.id).unwrap();
 
     // Raw protocol: resume must be a string; programs that cannot resume refuse it.

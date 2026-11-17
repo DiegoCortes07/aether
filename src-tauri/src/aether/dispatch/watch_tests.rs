@@ -5,6 +5,11 @@ fn term(alive: bool, idle_ms: Option<u64>, exit_code: Option<i64>) -> SessionInf
     SessionInfo { id: "n1".into(), program: "claude".into(), title: "t".into(), cwd: "C:\\w".into(), linked_session_id: None, started_ms: 1, alive, exit_code, idle_ms, agents: vec![] }
 }
 
+#[test]
+fn silence_never_claims_work_or_completion() {
+    assert_eq!(Settled::Idle.describe(), "la terminal está en silencio tras emitir salida; no confirma trabajo ni tarea completada");
+}
+
 const S: Settle = Settle { active_ms: 1_000, idle_ms: 10_000, max_ms: 100_000 };
 
 #[test]

@@ -18,6 +18,40 @@ En Terminales, elige **Consola**, selecciona o escribe la carpeta del proyecto y
 
 Escribe `claude`, `codex`, `agy` u `opencode` para ejecutar el agente en esa misma consola, no en otro proceso duplicado. El host observa marcadores de inicio y fin emitidos por las funciones envolventes de PowerShell. Una tarjeta solo se vincula si existe una coincidencia única del agente, posterior al inicio, en la misma carpeta cuando se conoce y sin otro vínculo; ante ambigüedad no se vincula. Al finalizar, termina el vínculo y la consola deja de presentarse como un agente activo. Alias, rutas directas a ejecutables y otras invocaciones que eviten las funciones envolventes pueden no producir marcadores ni vínculo.
 
+## Terminal dentro de Aether TUI
+
+Selecciona la fila alojada en Radar y pulsa **o** en modo navegación. Se usa el
+ID exacto del host con `list`/`resize`/`attach`; no se vuelve a ejecutar `spawn`.
+La salida ANSI y el historial retenido se reproducen en la terminal nativa a
+pantalla completa. **Ctrl+]** separa la vista y vuelve a Radar; **Ctrl+C** se envía
+al proceso hijo. Al abrir de nuevo se recibe otra instantánea del mismo ID.
+Separar, cerrar la vista o cerrar Aether no mata el proceso. El chat sigue usando
+su ruta de mensajes confirmados y protegidos cuando estás fuera de la vista.
+
+La vista sale de la pantalla alternativa de Aether sin borrar la pantalla principal
+ni su historial. Si el hijo no usa pantalla alternativa ni captura de ratón, el
+scroll y la selección son los nativos del emulador, según su configuración. Si
+usa pantalla alternativa, el historial y su navegación dependen del programa hijo.
+Si solicita seguimiento DEC 1000/1002/1003, se reenvían clics/rueda, arrastre o
+movimiento según el modo, en formato SGR si activa 1006 y en formato legacy en
+caso contrario. Se respetan las desactivaciones del hijo; no se fuerza captura en
+cada actualización. El formato legacy no representa coordenadas mayores que 223;
+otras codificaciones de ratón no están soportadas. Aether no transforma rueda en
+flechas ni mueve el borrador/historial del chat. El emulador puede tener su propia
+traducción de rueda a flechas en pantalla alternativa sin captura. PageUp/PageDown,
+flechas, Home/End e Insert/Delete conservan Shift/Alt/Ctrl; las flechas sin
+modificadores respetan también el modo de cursor de aplicación. Separar restaura
+la pantalla alternativa, captura y cursor de Aether incluso tras captura del hijo.
+La reproducción del anillo de bytes al reabrir puede duplicar texto en el historial
+nativo; no se reconstruye una pantalla. Las pruebas verifican bytes y modos, no
+una captura visual ni la ergonomía real del emulador.
+
+La vista no crea un host si falta y presenta errores/desconexión o salida real
+sin inventar actividad. Las colas están limitadas: si se llenan se separa la vista
+con aviso; abrir de nuevo recupera el historial todavía retenido por el host.
+No es un archivo ilimitado ni un emulador de pantalla adicional. Solo la vista
+posee stdout mientras está abierta; las llamadas al host ocurren en un worker.
+
 ## Ciclo de vida
 
 - El host es el mismo ejecutable iniciado como `agent-radar.exe --terminal-host`. `main.rs`
@@ -75,11 +109,29 @@ hace que un host anterior rechace la solicitud en vez de ignorar la guardia; no 
 `write` sin guardia. La atomicidad cubre solo el estado observado por el host, no una transición del proceso aún no observada ni la
 aceptación del texto por el proceso.
 
+### Acuse local de perfil Gentle Shell
+
+Los lanzamientos con perfil validan todas las rutas y crean un handoff con `launchId` (el mismo UUID nativo
+del host), `sessionId`, `profile`, `createdMs` y `modelProfiles` normalizado. La extensión consume el handoff
+y publica atómicamente `%LOCALAPPDATA%/agent-radar/launch/<sessionId>.ack.json`, versión 1, con esas
+identidades, hora, `state: bound|failed` y las rutas solo si confirmó el registro mediante lectura de la rama.
+Se usa este archivo estrecho porque el transporte PTY existente no transporta eventos de extensiones;
+stdout sigue siendo datos no confiables, nunca instrucciones ni un acuse interpretable.
+
+Antes del primer `write_guarded`, el host exige el acuse exacto bajo el mismo bloqueo de propietario.
+Rechaza archivos no regulares, mayores de 1 MiB, JSON inválido, identidades/rutas diferentes, fallos,
+fechas anteriores al handoff o más de 5 s futuras, y lanzamientos/acuses mayores de 60 s. La confirmación
+queda en memoria para esa terminal; no cambia las guardias de identidad ni autoriza otro lanzamiento.
+Sin confirmación devuelve `profile_unconfirmed` sin enviar bytes; no mata ni oculta la terminal.
+El `write` humano sin guardia sigue disponible para inspección y preguntas de confianza.
+El acuse acredita un registro de enlace de sesión, no ejecución del proveedor, del agente o sus subagentes;
+no evita modificaciones posteriores del perfil desde la propia sesión ni ataques de otro proceso del mismo usuario.
+
 Eventos: `snapshot{id, data}`, `output{id, data}`, `exit{id, code}` y
 `sessions{sessions}` (la lista completa, tras cada spawn, salida y forget).
 
 Códigos de error: `bad_request`, `unknown_program`, `program_missing`, `bad_cwd`, `not_found`,
-`limit`, `spawn_failed`, `exited`, `alive`, `busy`, `io`, `bad_resume` (el id de `resume` no es válido) y
+`limit`, `spawn_failed`, `profile_unconfirmed` (perfil solicitado sin acuse válido; tarea retenida), `exited`, `alive`, `busy`, `io`, `bad_resume` (el id de `resume` no es válido) y
 `resume_unsupported` (el programa no permite continuar sesiones, p. ej. `test-shell`); el cliente añade `unavailable`,
 `timeout`, `disconnected`, `internal`. Los mensajes son cadenas cortas y fijas, en español, nunca salida del SO ni
 del proceso hijo.
@@ -102,7 +154,7 @@ del proceso hijo.
     `X:\...` (nunca el directorio de trabajo ni entradas relativas o UNC), probando los nombres en ese orden en cada
     directorio; `available` es `true` cuando se encontró alguno. Un `.cmd` se ejecuta como
     `cmd.exe /d /c <ruta del .cmd> <args>` (igual que Gentle Shell; se omiten rutas `.cmd` con `& | < > ^ % ! "`) y un `.exe` directamente.
-    Sin `resume` no llevan argumentos y `linkedSessionId` es `null` (el id de sesión no se conoce de antemano).
+    Sin `resume`, Claude Code recibe `--session-id <uuid v4>` y ese mismo UUID se publica como `linkedSessionId` desde el primer snapshot; sus hooks conservan ese id sin prefijo. Así la terminal y el historial observado comparten identidad antes del primer evento. Los otros CLIs no reciben argumentos adicionales y `linkedSessionId` es `null` (el id de sesión no se conoce de antemano).
   - `resume` (estos programas y Gentle Shell): `claude --resume <id>`, `codex resume <id>`, `opencode --session <id>`,
     `gentle-shell -- --session-id <id>`. Con `resume`, `linkedSessionId` es ese id. Los flags se comprobaron con
     `--help` de cada CLI (Pi documenta `--session-id` como «id exacto de sesión del proyecto, se crea si falta», así que

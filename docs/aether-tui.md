@@ -5,6 +5,81 @@ service and its protocol). The later ones describe the standalone `aether-tui` c
 **read-only observer client** with a HUD, radar, detail (with the agent's last message), an AETHER chat panel (T16c) and a provider modal. Its chat is wired through `tui/chat`
 (T9b, T16c) and changes no setting, login or key (T10). See "What the TUI shows today" at the end.
 
+## Hosted agents before telemetry
+
+Radar also reconciles the shared terminal host, independently of the launch route
+(chat, supervised action, mission, or another shared-host client). A background
+250 ms poll supplies bounded snapshots; render and navigation never read the pipe
+or host file. The first successful snapshot lists an unlinked terminal as
+`proceso activo · sin telemetría`, with its program, real launch cwd and `t-<host-id>`
+in detail. This is process evidence, not invented work or idle telemetry, and does
+not increment observed-work/rest counters. Exited terminals retain their exit code
+and cannot render a stale working-session detail window.
+
+Fresh native Claude launches are seeded with `--session-id <uuid>` by the shared
+host and advertise that exact, unprefixed feed ID in `linkedSessionId`. Their
+observed history and subagents therefore join the existing hosted row, never a
+second row inferred from cwd/program. Existing unlinked launches from older hosts
+cannot be safely retroactively identified from their directory alone; they remain
+separate until an authoritative link arrives. Independent agents may share both
+cwd and program.
+
+Once linked, the event row replaces the provisional row without duplication and
+selection follows the same hosted target. The display/session id becomes the feed
+id; the hosted target stays unchanged. Known mission groupings still apply without
+rewriting real cwd. Explicit hidden/deleted session ids (including console runs)
+and hidden hosted targets are excluded. Active console rows use the current
+AgentRun's agent/cwd, not the shell's launch folder, with the same ownership
+semantics as chat targets. A subsequent feed link merges into that row.
+
+Host failures, or observations older than two seconds, retain last-known rows but
+mark them `host sin observación actual` in the header and process detail. Previous
+alive/exit values are explicitly labeled as previous; stale telemetry does not
+render as a current working-session detail or increment work/rest counters. A
+successful observation clears the warning even when the process facts are unchanged.
+
+### Open an existing hosted terminal (S2/S7)
+
+In navigation mode select the hosted agent in Radar and press **o**. The view
+attaches to that exact host ID; it does not launch another shell or agent. It
+replays the host's bounded ANSI scrollback, then passes live output to the native
+terminal full-screen (ratatui does not draw concurrently). Normal typing, arrows,
+paste and **Ctrl+C** go directly to the child. **Ctrl+]** returns to Radar without
+killing or stopping the process. Press **o** again to recover the same terminal's
+scrollback. The retained replay is a byte ring, not an unlimited screen archive;
+complex full-screen programs may redraw after resize. Reopening replays retained
+bytes and may duplicate text in the native history; it is not a screen emulator.
+
+The view leaves Aether's alternate screen without clearing the user's main
+screen or scrollback. Programs that stay on the main screen and do not request
+mouse reporting use the terminal application's native scrolling/selection
+(subject to its settings and shortcuts). A child that uses an alternate screen
+owns that screen's history behavior; Aether does not invent a separate scrollback.
+If the child requests DEC mouse tracking 1000 (clicks/wheel), 1002 (also drag), or
+1003 (also motion), those events go back to the child as requested: SGR with
+1006 enabled, otherwise legacy X10-format bytes. Child disable sequences are
+honored, not repeatedly overridden. Legacy coordinates beyond cell 223 cannot
+be encoded and are not forwarded; other mouse encodings are not supported.
+Wheel is never translated to Up/Down by Aether. Application scrolling depends
+on the child handling these reports; native terminal alternate-scroll settings
+may themselves translate wheel events when reporting is off. PageUp/PageDown,
+arrows, Home/End and Insert/Delete preserve Shift/Alt/Ctrl modifiers; unmodified
+cursor keys also honor the child's application-cursor mode. These are protocol
+checks, not a verified native visual/ergonomic capture.
+
+Detach restores Aether's mouse capture, raw mode, alternate screen and redraw.
+Radar selection, folded worktree groups and chat state stay in memory. Chat can
+still send confirmed messages while detached through its existing guarded path;
+opening the terminal is optional, never a prerequisite for chat control.
+Outside the attached view, the original Ctrl+C/global quit rules are unchanged.
+
+Host I/O runs on a worker, with bounded input/output queues. Queue overflow
+separates the view with an explicit warning rather than silently dropping bytes;
+reopen to recover retained output. An exited session reports its code, and missing
+sessions/host or disconnects report failure rather than claiming a running agent.
+This view connects only to an existing host: it never starts a replacement host.
+Closing the view or Aether only detaches/disconnects, never kills hosted processes.
+
 ## Preparatory observation seam
 
 `observer::event_sink` and `observer::usage_sink` compose the existing shared
@@ -1632,7 +1707,7 @@ walks the table through the loop and fails when a listed command is answered by 
 | `login` | `/login openai` | inicia sesión con OpenAI (Codex): only says how, Radar never logs in |
 | `model` | `/model <nombre>` | elige la mente de AETHER: proveedor y modelo (alone: opens the two-step picker; with a name: sets the active provider's model) |
 | `effort` | `/effort <nivel>` | elige el esfuerzo de pensamiento del modelo (alone: opens the effort modal; with a level: sets it; `default`: forgets it) |
-| `clear` | `/clear` | limpia la conversación en pantalla (tui-five-adjustments S3): empties the visible log of this session and puts the view back at the bottom; the stored turns stay and the engine still gives them to the model as context; nothing is sent. Refused while a turn runs or a confirmation waits (`termina o pulsa Esc antes de /clear`), with an argument (`Uso: /clear (sin argumentos)`) and without a chat (`Sin chat no hay conversación que limpiar.`) |
+| `clear` | `/clear` | limpia la conversación en pantalla (tui-five-adjustments S3): empties the visible log of this session and puts the view back at the bottom; the stored turns stay and the engine still gives them to the model as context; nothing is sent. Refused while a turn runs or a confirmation waits (`termina o pulsa Ctrl+X antes de /clear`), with an argument (`Uso: /clear (sin argumentos)`) and without a chat (`Sin chat no hay conversación que limpiar.`) |
 
 - **When.** The line is a command (plain input whose first character is `/`, or command mode opened with `/` or `:`), the
   input has the focus and neither the provider modal nor the secret entry is open. A bare `/` lists every command; otherwise
@@ -1642,7 +1717,7 @@ walks the table through the loop and fails when a listed command is answered by 
 - **Keys (keys rule 8).** Up/Down choose a suggestion and clamp at both ends (the provider picker's convention); Tab puts the
   chosen command in the input (its name plus a space when it takes arguments; a typed slash is kept, none is added in command
   mode); Esc hides the popup for this line without clearing it (the loop then does not cancel a running turn with that Esc; the
-  next Esc does what it always did), and the popup is back on the next line; Enter (T1, S6/S7) depends on the word: while it is
+  next Esc leaves input focus without cancelling), and the popup is back on the next line; Enter (T1, S6/S7) depends on the word: while it is
   not a command yet and the list is shown, Enter completes the chosen suggestion exactly like Tab and runs nothing (`/pro` +
   Enter gives `/provider ` and its hint row; `/` + Down + Down + Enter gives `/login `; a bare `/` no longer swallows the line); once
   the word is a command (`/provider`, `/model`, `/key deepseek`, any case) or the popup is hidden, Enter runs the typed line.
@@ -1680,7 +1755,7 @@ cancels and wipes. Guarantees:
   dropping the balance still ends the thread), so the next redraw can show the DeepSeek amount instead of «sin clave». A
   failed, rejected or cancelled entry never triggers it.
 - Esc during secret entry cancels only the entry: the first Esc wipes the buffer and leaves the bar, a running AETHER turn
-  keeps running; a second Esc (the entry is over) cancels the turn, and its «cancelando…» note is drawn at once.
+  keeps running; a second Esc also leaves the turn running. Ctrl+X explicitly cancels it.
 - `//key …` is not the secret entry: only the first `/` is the prefix, so it is the unknown command `/key …`.
 
 **Look (render layer only).** `RadarRow::line()` and `radar::detail()` are unchanged; styles are added
@@ -1776,9 +1851,9 @@ cursor), the S13 classification, the key rules (S14) and the mouse geometry are 
   question waits), the footer keys are caps, and a thumb in the right margin shows where the view is when the
   conversation does not fit.
 - **Live row (a running turn).** From Enter until the turn ends, the last row of the conversation says what AETHER is
-  doing: `✧ ◐ Buscando información…  12 s  ·  Esc para cancelar`. The words are the engine's own state
+  doing: `✧ ◐ Buscando información…  12 s  ·  Ctrl+X para cancelar`. The words are the engine's own state
   (`AetherEvent::State`): escuchando → «Escuchando» (shown at once, before any event), pensando → «Pensando»,
-  investigando → «Buscando información», actuando → «Ejecutando la acción», hablando → «Escribiendo la respuesta»; Esc
+  investigando → «Buscando información», actuando → «Ejecutando la acción», hablando → «Escribiendo la respuesta»; Ctrl+X
   turns the row into «Cancelando…». The spinner and the seconds are the panel's own clock (`Panel::animate`, one frame
   per 250 ms tick), so the row moves even when the engine is silent, and only a running turn repaints. The row stays in
   view while the conversation is scrolled; on a narrow panel the hint goes first, then the seconds, never the phase. The
@@ -2120,6 +2195,14 @@ with neither). Any other session keeps its single S19 identity (`✻ claude`). A
   `waiting-permission`, `error`); «en reposo» = `idle`; sub-agents count; `ended` never reaches the radar. A zero part is
   omitted, Spanish singular/plural: `(1 activo)`, `(2 activos · 1 en reposo)`, `(3 en reposo)`. A folded group still counts what it hides.
 - *Groups.* By project path; a sub-agent stays under its parent. Sessions with no project: the fixed group «sin proyecto».
+  Known Aether-created mission worktrees share their source repository's header (including folding and counters).
+  This uses only the current chat engine's in-memory mission `plan.path`/`plan.repo` pairs, capped at the newest 16
+  remembered missions; changes refresh the board even without new session events. Matching is the exact path
+  (Windows separator/case/verbatim-prefix variations accepted), not its basename or descendants. Unassociated
+  sessions and arbitrary external worktrees keep their existing groups, even under a `-worktrees` folder.
+  No association survives beyond available run-local metadata, and no Git/filesystem lookup occurs in rendering.
+  Session ids, actual project/cwd, selection, branch/diff details and action authorization are unchanged: only
+  the project header identity and label use the source repository. No root or persistence setting is added.
   Order: most recent activity first (smallest age in the group); inside a group, the radar's order. `▼` expanded, `▶` folded.
 - *Keys.* Space or Tab in navigation → `Action::ToggleGroup`: folds/unfolds the group of the selected line (header or
   session) and leaves the selection on the header (a hidden session cannot stay selected). Enter on a header does the same;
@@ -2197,7 +2280,7 @@ ringed planet as 12 × 4. Transparent pixels show the night colour. It sits top 
 `AetherEvent`s drained on each loop tick and after each key (`try_recv`, at most 64 per poll). The log keeps the last 500
 entries. Rendering (T18a, S25): the name AETHER appears once, in the block title; the panel inside shows the state
 (`○ en reposo`, `◐ pensando…`) top-left beside the figure (a note, e.g. a refusal, under it in yellow) and one dim hint line at
-the bottom right (`i escribir · Esc cancelar · PgUp/PgDn desplazar`). The messages use the full width below the figure with
+the bottom right (`i escribir · Esc Radar · Ctrl+X cancelar · PgUp/PgDn desplazar`). The messages use the full width below the figure with
 a one-cell left margin (never under the figure), newest at the bottom, a blank row between turns and long words broken:
 
 | Entry | Look |
@@ -2226,8 +2309,16 @@ says `↓ N nuevos` (N entries); returning to the bottom, or sending a message, 
 
 **Keys.** `i` focuses the input and Enter sends the line to AETHER; a line starting with `/` (and `/` or `:` pressed in
 navigation) stays a command, as before. Typed text is never intercepted (S14): `q`, `j`, `m` are just letters in the input.
-`Esc` cancels the running turn (`Aether::cancel_turn`) in navigation or input focus, and also discards an unanswered
-confirmation; it then does its usual job (leave the input, close the modal first: with the modal open Esc only closes it).
+`Esc` leaves chat input focus for Radar, preserving the draft and allowing the active response to keep streaming.
+With command suggestions visible, the first Esc hides them and the next leaves focus. Modal and secret entry dismissal
+still take precedence. An unanswered confirmation (after its turn ends) is dismissed, never accepted.
+`Ctrl+X` explicitly cancels the running turn (`Aether::cancel_turn`) or pending confirmation in navigation or input focus,
+except inside a modal or protected secret entry.
+Plain Up/Down in ordinary message input browse the last 100 accepted messages in this process, clamping at the oldest;
+Down past the newest restores the exact current draft and cursor. Recalled messages can be edited and resent, including
+consecutive identical messages. Commands, credentials, secret entry, blank submissions and busy/unavailable rejections
+are not recorded; history and drafts are never persisted by this feature. Ctrl+Up/Down still scroll chat, command preview
+arrows still select suggestions, and Radar arrows still navigate the tree.
 `q` and Ctrl+C quit as before.
 
 **Confirmations.** AETHER asks and the turn ends; the answer is the user's next message, read by Rust before anything else
@@ -2237,7 +2328,7 @@ AETHER's memory. There is no extra key: `i`, the words, Enter.
 
 **Concurrency (risk items 2 and 4).**
 - One turn at a time. Enter starts one `std::thread` (`aether-turn`) that runs `Aether::say`; the UI thread never waits.
-  While it runs, another Enter is refused with a visible note («AETHER sigue con el turno anterior… Esc para cancelarlo»),
+  While it runs, another Enter is refused with a visible note («AETHER sigue con el turno anterior… Ctrl+X para cancelarlo»),
   never queued; the refused text stays in the input as a draft. (`Aether::say` has its own per-process turn lock as well.)
 - The turn reports through a channel; the result is looked at only when the event queue is empty, so an answer never shows
   after its own error. An error (including a cancelled turn's) is shown as `✕ …`.
@@ -2291,7 +2382,17 @@ screen, so the loop selects itself (`tui/selection.rs`) on top of `mouse::act`, 
   anchors nothing, since the cells under the release would not be the ones it was pressed on; selecting a radar line
   moves no text and keeps the anchor. So from navigation focus a first click on AETHER opens the chat, and a drag then
   selects in it.
-- When the release ends a selection it is painted reversed on the frame and its text is read from that same frame (each
+- A drag starting on the visible chat transcript stays inside that transcript, in either direction. An endpoint outside
+  it is clamped to its nearest cell; intermediate rows stop at the transcript's edges rather than crossing the screen.
+  The sky/stars, figure, state and notes, scroll thumb, footer, borders, input, radar, quotas and detail are neither
+  highlighted nor copied. Rendered conversation formatting is retained. Drags starting elsewhere keep terminal-wide
+  selection. While holding the left button, wheel up/down over the chat moves the viewport and the free endpoint,
+  even without another drag event. The original logical rendered row/column stays anchored offscreen. Release copies
+  the entire logical range, including offscreen rows, but only visible transcript cells are highlighted. Incoming
+  messages do not pull a held selection to the bottom. Resize clears selection rather than migrating wrapped anchors;
+  if bounded history eviction or replacement changes content through the anchor, selection is cancelled safely.
+- When the release ends a selection it is painted reversed on the frame and its text is read from the rendered transcript
+  (or from that same frame for selections starting outside chat; each
   row's blank end dropped, rows joined by a line break, a wide character once) and put on the system clipboard
   (`tui/clipboard.rs`: Win32 `CF_UNICODETEXT`, declared by hand). The chat says `Copiado al portapapeles: N caracteres.`
   (or `No se pudo copiar al portapapeles.`). The highlight stays until the next key, press or resize.

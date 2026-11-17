@@ -155,7 +155,9 @@ fn gentle_shell_is_available_when_its_launcher_is_installed() {
 struct FakeLink {
     running: bool,
     spawn_fails: bool,
+    list_fails: Arc<AtomicBool>,
     calls: Arc<Mutex<Vec<String>>>,
+    sessions: Arc<Mutex<Vec<SessionInfo>>>,
 }
 
 impl FakeLink {
@@ -164,7 +166,11 @@ impl FakeLink {
 
 impl HostLink for FakeLink {
     fn running(&self) -> bool { self.running }
-    fn list(&self) -> Result<Vec<SessionInfo>, TermError> { self.note("list".into()); Ok(vec![]) }
+    fn list(&self) -> Result<Vec<SessionInfo>, TermError> {
+        self.note("list".into());
+        if self.list_fails.load(Ordering::SeqCst) { return Err(TermError::unavailable()); }
+        Ok(self.sessions.lock().unwrap().clone())
+    }
     fn write_guarded(&self, id: &str, bytes: &[u8], owner: &ExpectedOwner) -> Result<(), TermError> {
         self.note(format!("write {id} {} {}", String::from_utf8_lossy(bytes), owner.session_id)); Ok(())
     }
@@ -179,6 +185,52 @@ impl HostLink for FakeLink {
 fn with_link(link: FakeLink) -> (HostTerminals, Arc<Mutex<Vec<String>>>) {
     let calls = link.calls.clone();
     (HostTerminals::with_link(Box::new(link), |_| None), calls)
+}
+
+#[test]
+fn background_host_snapshot_reaches_board_without_feed_and_respects_hidden_choices() {
+    let session = |id: &str, program: &str, linked: Option<&str>| SessionInfo {
+        id: id.into(), program: program.into(), title: id.into(), cwd: "C:/work/repo".into(),
+        linked_session_id: linked.map(str::to_owned), started_ms: 10,
+        alive: true, exit_code: None, idle_ms: None, agents: vec![],
+    };
+    // The host list is shared: no mission/launch-route filter may exclude a row.
+    let fake = FakeLink { running: true, sessions: Arc::new(Mutex::new(vec![
+        session("chat", "claude", None), session("action", "codex", None),
+        session("other-client", "gentle-shell", None), session("hidden", "codex", Some("hidden-feed")),
+        session("deleted", "claude", Some("deleted-feed")),
+    ])), ..Default::default() };
+    let sessions = fake.sessions.clone();
+    let fails = fake.list_fails.clone();
+    let (terminals, calls) = with_link(fake);
+    let hidden = crate::persistence::Hidden::default();
+    hidden.replace_ids(["hidden-feed".into(), "deleted-feed".into()].into());
+    let observation = HostObservation::start(Arc::new(terminals), hidden.clone());
+    let mut board = crate::tui::Board::default();
+    board.sync_hosted(observation.rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap().1.unwrap(), 100);
+    assert_eq!(board.rows.len(), 3);
+    assert_eq!(board.content().unwrap().tree.iter().filter(|l| l.is_header()).count(), 1);
+    assert!(board.rows.iter().all(|r| r.state == "host-alive" && r.open_tools == 0));
+    assert!(calls.lock().unwrap().iter().all(|s| s == "list"), "observation must not write or spawn");
+    hidden.replace_ids(["hidden-feed".into(), "deleted-feed".into(), "t-chat".into()].into());
+    // Also observe a new terminal launched elsewhere after the Board was created.
+    sessions.lock().unwrap().push(session("external", "opencode", None));
+    for _ in 0..3 {
+        board.sync_hosted(observation.rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap().1.unwrap(), 100);
+        if board.rows.iter().any(|r| r.id == "t-external") { break; }
+    }
+    assert_eq!(board.rows.len(), 3);
+    assert!(board.rows.iter().any(|r| r.id == "t-external"));
+    assert!(!board.rows.iter().any(|r| r.id == "t-chat"));
+    fails.store(true, Ordering::SeqCst);
+    let mut unavailable = false;
+    for _ in 0..3 {
+        if observation.rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap().1.is_err() {
+            unavailable = true;
+            break;
+        }
+    }
+    assert!(unavailable, "failed observations must reach the UI, not silently retain current status");
 }
 
 #[test]

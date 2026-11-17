@@ -71,6 +71,9 @@ pub(super) fn state_word(state: &str) -> &'static str {
         "idle" => "en reposo",
         "error" => "con error",
         "ended" => "terminada",
+        "host-alive" => "proceso activo · sin telemetría",
+        "host-exited" => "proceso terminado",
+        "host-stale" => "host sin observación actual",
         _ => "estado desconocido",
     }
 }
@@ -257,6 +260,53 @@ pub(super) fn radar_rows(rows: &[SessionRow], now: u64, coverage: Coverage) -> R
         })
         .collect();
     Radar { rows, incomplete: coverage == Coverage::Incomplete }
+}
+
+/// Stable host target before telemetry; a later link uses the real session id for
+/// all existing detail/chat paths. Board transfers selection across that alias.
+pub(super) fn host_row_id(s: &crate::terminal::protocol::SessionInfo) -> String {
+    let linked = if s.program == crate::terminal::console::PROGRAM_SHELL {
+        s.agents.iter().rev().find(|a| a.running()).and_then(|a| a.session_id.as_ref())
+    } else { s.linked_session_id.as_ref() };
+    linked.filter(|id| !id.is_empty()).cloned().unwrap_or_else(|| format!("t-{}", s.id))
+}
+
+/// The same active-console semantics as chat action targets, without requiring
+/// that the host process itself be alive (exit detail still needs its last facts).
+pub(super) fn host_agent(s: &crate::terminal::protocol::SessionInfo) -> (&str, &str) {
+    if s.program == crate::terminal::console::PROGRAM_SHELL {
+        if let Some(run) = s.agents.iter().rev().find(|r| r.running()) {
+            return (&run.agent, &run.cwd);
+        }
+    }
+    (&s.program, &s.cwd)
+}
+
+/// Overlay process facts, never invent work/tool/session telemetry. Hosted rows do
+/// not expire with the feed window: a running process can be silent indefinitely.
+pub(super) fn reconcile_hosted(radar: &mut Radar, hosted: &[crate::terminal::protocol::SessionInfo], now: u64) {
+    for s in hosted {
+        let id = host_row_id(s);
+        let (agent, cwd) = host_agent(s);
+        if let Some(row) = radar.rows.iter_mut().find(|r| r.id == id) {
+            if s.program == crate::terminal::console::PROGRAM_SHELL {
+                row.agent = agent.into();
+                row.project = Some(crate::assistant::norm(cwd));
+            }
+            if !s.alive {
+                row.state = "host-exited";
+                row.word = state_word(row.state);
+            }
+            continue;
+        }
+        radar.rows.push(RadarRow {
+            id, depth: 0, agent: agent.into(), source: None,
+            project: Some(crate::assistant::norm(cwd)), model: None,
+            state: if s.alive { "host-alive" } else { "host-exited" },
+            word: state_word(if s.alive { "host-alive" } else { "host-exited" }),
+            age_ms: now.saturating_sub(s.started_ms), open_tools: 0, role: None,
+        });
+    }
 }
 
 #[derive(Debug, Default)]

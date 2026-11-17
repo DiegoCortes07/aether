@@ -1,7 +1,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
-const os = require('node:os');
+const SCRATCH = 'C:/Users/diego/Aether-test-temp';
 const path = require('node:path');
 
 const SOURCE = 'src-tauri/src/terminal/gentle_extension/aether-profile.ts';
@@ -29,7 +29,7 @@ async function load() {
 }
 
 function setup(t, {profiles = JSON.stringify(PROFILES), sessionId = SESSION, hasUI = true} = {}) {
-  const local = fs.mkdtempSync(path.join(os.tmpdir(), 'aether-profile-ext-'));
+  const local = fs.mkdtempSync(path.join(SCRATCH, 'aether-profile-ext-'));
   const previous = process.env.LOCALAPPDATA;
   process.env.LOCALAPPDATA = local;
   t.after(() => {
@@ -48,10 +48,64 @@ function setup(t, {profiles = JSON.stringify(PROFILES), sessionId = SESSION, has
   const notices = [];
   const hooks = {};
   const pi = {on(name, fn) { hooks[name] = fn; }, appendEntry(type, data) { appended.push([type, data]); }};
-  const ctx = {hasUI, sessionManager: {getSessionId: () => sessionId}, ui: {notify: (text, level) => notices.push([text, level])}};
+  const ctx = {hasUI, sessionManager: {getSessionId: () => sessionId, getBranch: () => appended.map(([customType, data]) => ({type: 'custom', customType, data}))}, ui: {notify: (text, level) => notices.push([text, level])}};
   const start = async (reason = 'startup') => { await hooks.session_start({type: 'session_start', reason}, ctx); };
   return {launch, handoff, appended, notices, hooks, pi, start, file: id => path.join(launch, `${id}.json`)};
 }
+
+const LAUNCH = 'bbbbbbbb-0000-4000-8000-000000000002';
+const ROUTING = {orchestrator: {model: 'openai-codex/gpt-6.1-sol'}, 'gentle-ai-worker': {model: 'openai-codex/gpt-6.1-terra'}};
+
+async function acknowledged(t, {mutate = () => {}, appendFails = false, claimedOnly = false, priorBinding = false} = {}) {
+  const profiles = JSON.stringify({profiles: {'codex-only': ROUTING}});
+  const env = setup(t, {profiles});
+  const request = {profile: 'codex-only', sessionId: SESSION, launchId: LAUNCH, createdMs: Date.now(), modelProfiles: ROUTING};
+  mutate(request);
+  if (priorBinding) env.appended.push([TYPE, {kind: 'bind', origin: 'user', name: 'codex-only', modelProfiles: ROUTING}]);
+  const pi = {...env.pi, appendEntry: appendFails ? () => { throw new Error('private error'); } : claimedOnly ? () => {} : env.pi.appendEntry};
+  (await load()).default(pi);
+  env.handoff(SESSION, request);
+  await env.start();
+  const ack = JSON.parse(fs.readFileSync(path.join(env.launch, `${SESSION}.ack.json`), 'utf8'));
+  return {env, ack};
+}
+
+test('exact codex-only routing is acknowledged only after branch readback, once, without global changes', async t => {
+  const {env, ack} = await acknowledged(t);
+  assert.deepEqual(ack, {version: 1, launchId: LAUNCH, sessionId: SESSION, profile: 'codex-only', createdMs: ack.createdMs, state: 'bound', modelProfiles: ROUTING});
+  assert.ok(Math.abs(Date.now() - ack.createdMs) < 5000);
+  assert.deepEqual(env.appended, [[TYPE, {kind: 'bind', origin: 'user', name: 'codex-only', modelProfiles: ROUTING}]]);
+  const before = fs.readFileSync(path.join(env.launch, `${SESSION}.ack.json`), 'utf8');
+  await env.start('reload');
+  assert.equal(env.appended.length, 1);
+  assert.equal(fs.readFileSync(path.join(env.launch, `${SESSION}.ack.json`), 'utf8'), before);
+  assert.equal(fs.readFileSync(path.join(env.launch, '../../gentle-shell/config/gentle-ai/profiles.json'), 'utf8'), JSON.stringify({profiles: {'codex-only': ROUTING}}));
+  assert.deepEqual(Object.keys(env.hooks), ['session_start'], 'no trust prompt handler or automatic task');
+});
+
+test('an old identical branch binding cannot acknowledge a new launch when append does nothing', async t => {
+  const {env, ack} = await acknowledged(t, {claimedOnly: true, priorBinding: true});
+  assert.equal(ack.state, 'failed');
+  assert.equal(env.appended.length, 1, 'no new session entry');
+});
+
+test('name-only claims, failed append, changed routing and wrong session are failed acknowledgements', async t => {
+  for (const options of [
+    {claimedOnly: true}, {appendFails: true},
+    {mutate: r => { r.modelProfiles = {orchestrator: {model: 'other/model'}}; }},
+    {mutate: r => { r.sessionId = 'other-session-id'; }},
+  ]) {
+    const {env, ack} = await acknowledged(t, options);
+    assert.equal(ack.state, 'failed');
+    assert.equal(ack.launchId, LAUNCH);
+    assert.equal(ack.sessionId, SESSION);
+    assert.equal(ack.profile, 'codex-only');
+    assert.equal('modelProfiles' in ack, false);
+    assert.equal(JSON.stringify(ack).includes('private error'), false);
+    if (options.mutate || options.appendFails || options.claimedOnly) assert.deepEqual(env.appended, []);
+    assert.equal(fs.existsSync(env.file(SESSION)), false);
+  }
+});
 
 test('a fresh handoff binds the whole profile (orchestrator included, known fields only) and is consumed', async t => {
   const env = setup(t);

@@ -1,6 +1,6 @@
 //! Read-only view of Gentle Shell's saved model profiles
 //! (`%LOCALAPPDATA%\gentle-shell\config\gentle-ai\profiles.json`). AETHER never writes that file: a launch only borrows the
-//! orchestrator model and thinking level of the chosen profile for its own terminal.
+//! orchestrator flags and a normalized whole-profile snapshot for the per-launch session binding.
 
 use super::protocol::TermError;
 use serde_json::Value;
@@ -8,7 +8,7 @@ use std::path::PathBuf;
 
 /// A bigger file is not a profiles file; it is ignored instead of read.
 const MAX_FILE_BYTES: u64 = 1024 * 1024;
-const NAME_MAX: usize = 128;
+const NAME_MAX: usize = 64;
 /// The profile entry that holds the model Gentle Shell gives its workers.
 const WORKER_KEY: &str = "gentle-ai-worker";
 
@@ -21,10 +21,11 @@ pub struct ProfileInfo {
     pub active: bool,
 }
 
-/// A profile name that is safe to look up and show: 1..=128 characters of `[A-Za-z0-9._-]`, not starting with `-` or `.`.
+/// The same profile-name grammar as the per-launch extension (reserved object keys excluded).
 pub fn validate_name(name: &str) -> Result<&str, TermError> {
     let ok_char = |c: char| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-');
-    let ok = (1..=NAME_MAX).contains(&name.len()) && name.chars().all(ok_char) && !name.starts_with(['-', '.']);
+    let ok = (1..=NAME_MAX).contains(&name.len()) && name.chars().all(ok_char)
+        && name.starts_with(|c: char| c.is_ascii_alphanumeric()) && !matches!(name, "constructor" | "prototype" | "__proto__");
     if ok { Ok(name) } else { Err(TermError::bad_launch()) }
 }
 
@@ -68,9 +69,48 @@ pub fn list(env: &dyn Fn(&str) -> Option<String>) -> Vec<ProfileInfo> {
 /// profile with no orchestrator model, is `unknown_profile`.
 pub fn orchestrator(env: &dyn Fn(&str) -> Option<String>, name: &str) -> Result<(String, Option<String>), TermError> {
     let name = validate_name(name)?;
+    routing(env, name)?;
     let profile = list(env).into_iter().find(|p| p.name == name).ok_or_else(TermError::unknown_profile)?;
     let model = profile.orchestrator_model.ok_or_else(TermError::unknown_profile)?;
     Ok((model, profile.orchestrator_thinking))
+}
+
+/// Validated, normalized whole-session routing; keep in sync with aether-profile.ts.
+/// Unknown fields are dropped, never interpreted as instructions.
+pub fn routing(env: &dyn Fn(&str) -> Option<String>, name: &str) -> Result<Value, TermError> {
+    validate_name(name)?;
+    let doc = read_document(env).ok_or_else(TermError::unknown_profile)?;
+    let profile = doc.get("profiles").and_then(|p| p.get(name)).ok_or_else(TermError::unknown_profile)?;
+    let bad = TermError::bad_launch;
+    let routes = profile.as_object().filter(|p| !p.is_empty()).ok_or_else(bad)?;
+    let identifier = |s: &str, model: bool| !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric()
+        || "._:@/+%-".contains(c) || (model && c == '~'));
+    let mut out = serde_json::Map::new();
+    for (role, value) in routes {
+        if !identifier(role, false) { return Err(bad()); }
+        let mut route = serde_json::Map::new();
+        if let Some(model) = value.as_str() {
+            if !identifier(model.trim(), true) { return Err(bad()); }
+            route.insert("model".into(), Value::String(model.trim().into()));
+        } else {
+            let fields = value.as_object().ok_or_else(bad)?;
+            for key in ["model", "thinking", "effort", "tier"] {
+                if let Some(value) = fields.get(key) {
+                    let text = value.as_str().ok_or_else(bad)?;
+                    let valid = match key {
+                        "model" => identifier(text.trim(), true),
+                        "tier" => matches!(text, "standard" | "fast"),
+                        _ => matches!(text, "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max"),
+                    };
+                    if !valid { return Err(bad()); }
+                    route.insert(key.into(), Value::String(if key == "model" { text.trim() } else { text }.into()));
+                }
+            }
+            if route.is_empty() { return Err(bad()); }
+        }
+        out.insert(role.clone(), Value::Object(route));
+    }
+    Ok(Value::Object(out))
 }
 
 /// One short Spanish line per profile, for the chat.
@@ -112,6 +152,16 @@ mod tests {
         }
         let local = dir.to_string_lossy().to_string();
         (dir, move |k: &str| (k == "LOCALAPPDATA").then(|| local.clone()))
+    }
+
+    #[test]
+    fn invalid_worker_routing_and_reserved_names_are_refused_before_launch() {
+        let (dir, env) = with_profiles(Some(r#"{"profiles":{"codex-only":{"orchestrator":{"model":"openai-codex/sol"},"gentle-ai-worker":{"model":"wrong model"}}}}"#));
+        assert_eq!(orchestrator(&env, "codex-only").unwrap_err().code, "bad_launch");
+        for name in ["__proto__", "constructor", "prototype", &"a".repeat(65)] {
+            assert_eq!(validate_name(name).unwrap_err().code, "bad_launch");
+        }
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     const SAMPLE: &str = r#"{"kind":"gentle-pi.agent_model_profiles","version":1,"active":"work","profiles":{
@@ -166,7 +216,7 @@ mod tests {
         for bad in ["", "-x", ".x", "a b", "a/b", "a\\b", &"a".repeat(129)] {
             assert_eq!(orchestrator(&env, bad).unwrap_err().code, "bad_launch", "{bad:?}");
         }
-        assert!(validate_name(&"a".repeat(128)).is_ok());
+        assert!(validate_name(&"a".repeat(64)).is_ok());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

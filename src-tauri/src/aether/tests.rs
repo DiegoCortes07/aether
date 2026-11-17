@@ -2524,7 +2524,7 @@ fn an_agent_can_only_start_inside_a_root_or_where_a_terminal_already_works() {
     let outside = std::env::temp_dir().join(format!("outside-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&outside).unwrap();
     *b.seq.replies.lock().unwrap() = VecDeque::from([
-        format!(r#"{{"say":"","calls":[{{"tool":"start_agent","args":{{"program":"claude","folder":"{}"}}}},{{"tool":"start_agent","args":{{"program":"claude","folder":"{}"}}}}]}}"#, esc(&outside.to_string_lossy()), esc(&b.root.to_string_lossy())),
+        format!(r#"{{"say":"","calls":[{{"tool":"start_agent","args":{{"program":"claude","folder":"{}","task":"arregla los tests"}}}},{{"tool":"start_agent","args":{{"program":"claude","folder":"{}","task":"arregla los tests"}}}}]}}"#, esc(&outside.to_string_lossy()), esc(&b.root.to_string_lossy())),
         DONE.into(),
     ]);
     b.aether.say("arranca").unwrap();

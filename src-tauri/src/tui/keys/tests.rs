@@ -14,6 +14,15 @@ fn ctrl_c() -> KeyEvent {
     ev(K::Char('c'), M::CONTROL, Kind::Press)
 }
 
+#[test]
+fn hosted_terminal_open_is_a_navigation_action_not_chat_text() {
+    assert_ne!(State::default().handle(ch('o')), Action::None);
+    let mut input = typing();
+    assert_eq!(input.handle(ch('o')), Action::Redraw);
+    assert_eq!(input.input, "o");
+    assert_eq!(State::default().handle(ctrl_c()), Action::Quit);
+}
+
 fn typing() -> State {
     let mut s = State::default();
     assert_eq!(s.handle(ch('i')), Action::FocusInput);
@@ -24,6 +33,111 @@ fn type_str(s: &mut State, text: &str) {
         s.handle(ch(c));
     }
 }
+#[test]
+fn history_boundaries_restore_exact_draft_and_cursor_and_allow_reuse() {
+    let mut s = typing();
+    for text in ["primero", "último ñ", "último ñ"] {
+        type_str(&mut s, text);
+        assert_eq!(s.handle(key(K::Enter)), Action::Submit(text.into()));
+        s.accepted_message(text);
+    }
+    type_str(&mut s, "draft é!");
+    s.handle(key(K::Left));
+    let cursor = s.cursor;
+    assert_eq!(s.handle(key(K::Down)), Action::None);
+    for expected in ["último ñ", "último ñ", "primero", "primero"] {
+        s.handle(key(K::Up));
+        assert_eq!(s.input, expected);
+    }
+    for _ in 0..4 { s.handle(key(K::Down)); }
+    assert_eq!((&*s.input, s.cursor), ("draft é!", cursor));
+    s.handle(key(K::Left)); // cross the multi-byte é
+    s.handle(ch('X'));
+    s.handle(key(K::Right));
+    assert_eq!(s.input, "draft Xé!");
+    s.handle(key(K::Up));
+    s.handle(key(K::Backspace));
+    type_str(&mut s, "ú");
+    assert_eq!(s.handle(key(K::Enter)), Action::Submit("último ú".into()));
+    s.accepted_message("último ú");
+    s.handle(key(K::Up));
+    assert_eq!(s.input, "último ú");
+    for n in 0..101 { s.accepted_message(&n.to_string()); }
+    for _ in 0..110 { s.handle(key(K::Up)); }
+    assert_eq!(s.input, "1", "only the most recent 100 accepted messages remain");
+}
+
+#[test]
+fn parked_history_draft_and_utf8_cursor_survive_command_submit_or_cancel() {
+    for finish in [K::Enter, K::Esc] {
+        let mut s = typing();
+        type_str(&mut s, "prior");
+        assert_eq!(s.handle(key(K::Enter)), Action::Submit("prior".into()));
+        s.accepted_message("prior");
+        type_str(&mut s, "é draft");
+        s.handle(key(K::Home));
+        s.handle(key(K::Right));
+        s.handle(key(K::Up));
+        assert_eq!(s.input, "prior");
+        assert_eq!(s.handle(key(K::Esc)), Action::LeaveInput);
+        assert_eq!(s.handle(ch(':')), Action::FocusInput);
+        type_str(&mut s, "zzz");
+        let expected = if finish == K::Enter { Action::Command("zzz".into()) } else { Action::LeaveInput };
+        assert_eq!(s.handle(key(finish)), expected);
+        if finish == K::Esc { s.handle(ch('i')); }
+        assert_eq!(s.handle(key(K::Down)), Action::Redraw);
+        assert_eq!((&*s.input, s.cursor), ("é draft", "é".len()));
+        s.handle(ch('X'));
+        assert_eq!(s.input, "éX draft", "editing resumes at the restored UTF8 cursor");
+    }
+}
+
+#[test]
+fn commands_secrets_preview_and_scroll_never_enter_or_consume_history() {
+    let mut s = typing();
+    s.accepted_message("sent");
+    type_str(&mut s, "/key deepseek synthetic-credential");
+    assert_eq!(s.handle(key(K::Enter)), Action::KeyRefused);
+    type_str(&mut s, "/key deepseek");
+    assert_eq!(s.handle(key(K::Enter)), Action::SecretStart);
+    type_str(&mut s, "synthetic-secret");
+    assert_eq!(s.handle(key(K::Up)), Action::None);
+    assert_eq!(s.handle(key(K::Esc)), Action::LeaveInput);
+    assert_eq!(s.handle(key(K::Up)), Action::Move(Dir::Up));
+    s.handle(ch('i'));
+    s.handle(key(K::Up));
+    assert_eq!(s.input, "sent");
+    s.handle(key(K::Down));
+    assert_eq!(s.input, "");
+    assert_eq!(s.handle(key(K::Enter)), Action::None);
+    type_str(&mut s, "/");
+    s.handle(key(K::Down));
+    assert_eq!(s.input, "/");
+    assert_eq!(s.handle(ev(K::Up, M::CONTROL, Kind::Press)), Action::ChatScroll(Scroll::LineUp));
+    assert_eq!(s.input, "/");
+}
+
+#[test]
+fn ctrl_x_is_explicit_cancel_without_changing_drafts_and_is_protected_in_secret_or_modal() {
+    let cancel = ev(K::Char('x'), M::CONTROL, Kind::Press);
+    let mut s = typing();
+    type_str(&mut s, "draft é");
+    assert_eq!(s.handle(cancel), Action::CancelTurn);
+    assert_eq!(s.input, "draft é");
+    assert_eq!(s.handle(ev(K::Char('x'), M::CONTROL, Kind::Repeat)), Action::None);
+    s.handle(key(K::Esc));
+    assert_eq!(s.handle(cancel), Action::CancelTurn);
+    s.handle(ch('m'));
+    assert_eq!(s.handle(cancel), Action::None);
+    s.handle(key(K::Esc));
+    s.handle(ch('i'));
+    s.input.clear(); s.cursor = 0;
+    type_str(&mut s, "/key deepseek");
+    s.handle(key(K::Enter));
+    assert_eq!(s.handle(cancel), Action::None);
+    assert!(s.secret.is_some());
+}
+
 fn commanding() -> State {
     let mut s = State::default();
     assert_eq!(s.handle(ch(':')), Action::FocusInput);

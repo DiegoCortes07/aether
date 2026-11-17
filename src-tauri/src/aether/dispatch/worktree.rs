@@ -123,6 +123,37 @@ pub fn create(runner: &dyn Runner, plan: &Plan) -> Result<(), String> {
     Ok(())
 }
 
+/// Revalidate the exact created destination before granting its one-shot spawn scope.
+/// A nearby directory or a forged .git pointer is not a registered mission worktree.
+pub(crate) fn spawn_scope(runner: &dyn Runner, plan: &Plan) -> Result<String, String> {
+    let denied = || "el worktree de la misión ya no coincide con el destino aprobado".to_owned();
+    valid_slug(&plan.slug)?;
+    let repo = real_path(&plan.repo)?;
+    let name = repo.file_name().ok_or_else(denied)?.to_string_lossy();
+    let container = repo.parent().ok_or_else(denied)?.join(format!("{name}-worktrees"));
+    if plan.path != container.join(&plan.slug) || !unchanged_path(&plan.path) { return Err(denied()); }
+    container_ok(&container)?;
+    is_repo_root(runner, &repo)?;
+    is_repo_root(runner, &plan.path)?;
+    let (code, entries) = git(runner, &repo, &["worktree", "list", "--porcelain", "-z"])?;
+    let destination = real_path(&plan.path)?;
+    if code != 0 || !entries.split('\0').filter_map(|s| s.strip_prefix("worktree "))
+        .any(|p| real_path(Path::new(p)).is_ok_and(|p| p == destination)) {
+        return Err(denied());
+    }
+    let common = |dir: &Path| -> Result<PathBuf, String> {
+        let (code, out) = git(runner, dir, &["rev-parse", "--path-format=absolute", "--git-common-dir"])?;
+        if code != 0 { return Err(denied()); }
+        real_path(Path::new(out.trim()))
+    };
+    if common(&repo)? != common(&plan.path)? { return Err(denied()); }
+    let (code, branch) = git(runner, &plan.path, &["symbolic-ref", "--short", "HEAD"])?;
+    if code != 0 || branch.trim() != plan.branch { return Err(denied()); }
+    let (code, head) = git(runner, &plan.path, &["rev-parse", "HEAD"])?;
+    if code != 0 || head.trim() != plan.commit_base { return Err(denied()); }
+    Ok(container.to_string_lossy().into_owned())
+}
+
 /// Undoes a mission that has no work in it: clean worktree and a branch still at `commit_base`. Anything else is
 /// kept and the reason is returned.
 pub fn remove(runner: &dyn Runner, plan: &Plan) -> Result<(), String> {

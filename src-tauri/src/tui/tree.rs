@@ -19,7 +19,8 @@
 //!   waiting-permission, error: they are open and doing or needing something); «en reposo» = `idle`. Sub-agents count
 //!   as agents. `ended` never reaches the radar (radar.rs lists live sessions only). A zero part is omitted;
 //!   «1 activo»/«N activos», «en reposo» does not change with the number. Collapsed groups count everything they hide.
-//! - Group = the project path of the row (`SessionRow.project`); a sub-agent stays in the group of its parent even if
+//! - Group = the project path of the row (`SessionRow.project`), except known Aether mission worktrees use their
+//!   in-memory source repository for the header only; a sub-agent stays in the group of its parent even if
 //!   its own project differs. Rows without a (non-blank) project go under the fixed group «sin proyecto».
 //! - Order: groups by their most recent activity (the smallest age among their rows), ties by first appearance; inside
 //!   a group the radar's own order (newest root first, each sub-agent right under its parent).
@@ -62,9 +63,10 @@ pub(super) fn is_header_id(id: &str) -> bool {
     id.starts_with(HEADER_PREFIX)
 }
 
-/// Whether a `session_rows` state counts as «activo»: anything that is not `idle`.
+/// Observed non-idle session states count as active; host process facts alone
+/// establish neither work nor rest.
 pub(super) fn is_active(state: &str) -> bool {
-    state != "idle"
+    !matches!(state, "idle" | "host-alive" | "host-exited" | "host-stale")
 }
 
 /// Whether a `session_rows` state is work in progress: `working` or `running-tool`.
@@ -223,15 +225,31 @@ impl TreeLine {
 }
 
 /// The group a row belongs to and the name drawn for it: the project path, or none for a blank one.
-fn project_of(row: &RadarRow) -> Option<(String, String)> {
-    let path = row.project.as_deref()?;
+fn project_of(row: &RadarRow, missions: &[(String, String)]) -> Option<(String, String)> {
+    let actual = row.project.as_deref()?;
+    // Exact path identity only: no basename heuristic, ancestor adoption or filesystem resolution.
+    // Windows reporters may differ in separator, drive case or verbatim prefix.
+    fn identity(path: &str) -> String {
+        let normalized = crate::assistant::norm(path);
+        normalized.strip_prefix("//?/").unwrap_or(&normalized).to_owned()
+    }
+    let key = identity(actual);
+    let mapped = missions.iter().find(|(worktree, repo)| identity(worktree) == key || identity(repo) == key)
+        .map(|(_, repo)| repo.as_str());
+    let path = mapped.unwrap_or(actual);
     let name = clean(base_name(path), MAX_FIELD);
-    (!name.is_empty()).then(|| (path.to_owned(), name))
+    (!name.is_empty()).then(|| (mapped.map_or_else(|| actual.to_owned(), identity), name))
 }
 
 /// The radar rows (already in radar order) as the visible tree lines: groups ordered by their newest activity, a
 /// header per group, then its sessions unless the group's header id is in `collapsed`.
+#[cfg(test)]
 pub(super) fn tree(rows: &[RadarRow], collapsed: &HashSet<String>) -> Vec<TreeLine> {
+    tree_grouped(rows, collapsed, &[])
+}
+
+/// Trusted mission worktree/source pairs affect headers only, never the session rows.
+pub(super) fn tree_grouped(rows: &[RadarRow], collapsed: &HashSet<String>, missions: &[(String, String)]) -> Vec<TreeLine> {
     struct Group<'a> {
         id: String,
         name: String,
@@ -244,7 +262,7 @@ pub(super) fn tree(rows: &[RadarRow], collapsed: &HashSet<String>) -> Vec<TreeLi
         let at = match row.depth.checked_sub(1).and_then(|d| stack.get(d).copied()) {
             Some(parent) => parent,
             None => {
-                let (key, name) = match project_of(row) {
+                let (key, name) = match project_of(row, missions) {
                     Some((path, name)) => (header_id(Some(&path)), name),
                     None => (header_id(None), NO_PROJECT.to_string()),
                 };
@@ -268,7 +286,7 @@ pub(super) fn tree(rows: &[RadarRow], collapsed: &HashSet<String>) -> Vec<TreeLi
         let active = g.rows.iter().filter(|r| is_active(r.state)).count();
         let collapsed = collapsed.contains(&g.id);
         let sessions = g.rows.iter().filter(|r| r.depth == 0).count();
-        lines.push(TreeLine::Header { id: g.id, name: g.name, collapsed, active, resting: g.rows.len() - active, sessions });
+        lines.push(TreeLine::Header { id: g.id, name: g.name, collapsed, active, resting: g.rows.iter().filter(|r| r.state == "idle").count(), sessions });
         if !collapsed {
             for (i, row) in g.rows.iter().enumerate() {
                 // The radar order is depth first, so the next row that is not deeper tells whether a sibling follows.

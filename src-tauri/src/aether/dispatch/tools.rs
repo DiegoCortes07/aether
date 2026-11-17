@@ -72,9 +72,26 @@ fn now_ms() -> u64 { crate::collector::now_ms() }
 /// Six hex digits that tell missions with the same slug apart.
 fn new_shortid() -> String { uuid::Uuid::new_v4().simple().to_string()[..6].to_owned() }
 
-/// Whether `path` sits strictly inside one of the working roots (it may not exist yet).
-fn within_roots(path: &Path, roots: &[String]) -> bool {
-    roots.iter().any(|r| workspace::real_path(Path::new(r)).is_ok_and(|root| path != root && path.starts_with(&root)))
+/// A mission may use a repository that is itself a configured project root.
+/// This does not change ordinary start_agent or filesystem-tool authorization.
+impl Aether {
+    /// Run-local worktree/source pairs for display grouping only, capped at the newest remembered
+    /// missions. No path resolution, Git/terminal query, persistence or authorization change.
+    pub(crate) fn mission_project_groups(&self) -> Vec<(String, String)> {
+        self.missions.lock().unwrap().iter().rev().take(MAX_KEPT).rev().map(|m| (
+            m.request.plan.path.to_string_lossy().into_owned(),
+            m.request.plan.repo.to_string_lossy().into_owned(),
+        )).collect()
+    }
+
+    pub(in crate::aether) fn mission_repo_allowed(&self, repo: &Path) -> Result<(), String> {
+        let real = workspace::real_path(repo)?;
+        if self.roots().iter().any(|r| workspace::real_path(Path::new(r)).is_ok_and(|root| real.starts_with(root))) {
+            Ok(())
+        } else {
+            Err("esa carpeta no está dentro de tus raíces de trabajo".into())
+        }
+    }
 }
 
 /// The diff of a mission now, as one sentence.
@@ -123,12 +140,11 @@ impl Aether {
     pub(in crate::aether) fn dispatch_mission(&self, call: &Call) -> ToolOutcome {
         const TOOL: &str = "dispatch_mission";
         let (task, danger) = match self.first_task(TOOL, &call.text("task")) {
-            Ok(Some((task, danger, _))) => (task, danger),
-            Ok(None) => return self.refuse(TOOL, "una misión necesita una tarea para el agente: dime qué debe hacer"),
+            Ok((task, danger, _)) => (task, danger),
             Err(refused) => return refused,
         };
         let repo = std::path::PathBuf::from(call.text("repo"));
-        if let Err(why) = self.inside_roots(&repo) { return self.refuse(TOOL, &format!("{why}; elige un repositorio dentro de una raíz o añade la carpeta con add_root")); }
+        if let Err(why) = self.mission_repo_allowed(&repo) { return self.refuse(TOOL, &format!("{why}; elige un repositorio dentro de una raíz o añade la carpeta con add_root")); }
         let Some(term) = self.assistant.terminals() else { return self.refuse(TOOL, NO_HOST) };
         if let Some(why) = term.spawn_refusal() { return self.refuse(TOOL, &format!("{why}: abre Radar de escritorio o reinícialo e inténtalo de nuevo")); }
         let Ok(programs) = term.programs() else { return self.refuse(TOOL, NO_PROGRAMS) };
@@ -150,8 +166,6 @@ impl Aether {
         if active >= MAX_ACTIVE { return self.refuse(TOOL, &format!("ya hay {MAX_ACTIVE} misiones en marcha; espera a que alguna termine o detenla con stop_agent")); }
         let id = new_shortid();
         let plan = match worktree::plan(&*self.runner, &repo, &slug, &id) { Ok(p) => p, Err(why) => return self.refuse(TOOL, &plan_refusal(&why)) };
-        // The agent may only be started where `term_spawn` allows it: strictly inside a working root.
-        if !within_roots(&plan.path, &self.roots()) { return self.refuse(TOOL, "la carpeta de la misión quedaría fuera de tus raíces de trabajo; usa un repositorio dentro de una raíz"); }
         let request = MissionRequest { id, plan, program: pick.program, label: pick.label, reason: pick.reason, task, launch };
         self.ask_op(Op::Dispatch(Box::new(request)), danger)
     }
@@ -166,12 +180,9 @@ impl Aether {
         };
         // Always through the gate's own question, answered by the yes the user already gave to the whole mission:
         // the spawn is validated, audited as approved and run exactly like any other `term_spawn`.
-        let (issued, rejected, _) = self.assistant.propose_with(&raw, None, true);
-        let spawned = match issued {
-            Some(p) => self.assistant.execute_action(&p.token, &p.proposal, None).map_err(|e| e.message)
-                .and_then(|out| out.spawned.ok_or_else(|| "el host no devolvió la terminal nueva".to_owned())),
-            None => Err(rejected.unwrap_or_else(|| "no se pudo".to_owned())),
-        };
+        let spawned = self.assistant.spawn_approved_mission(&raw, &m.plan)
+            .map_err(|e| e.message)
+            .and_then(|out| out.spawned.ok_or_else(|| "el host no devolvió la terminal nueva".to_owned()));
         let hosted = match spawned {
             Ok(hosted) => hosted,
             Err(why) => {
@@ -194,7 +205,7 @@ impl Aether {
         self.spawn_mission_watch(m.clone(), hosted.clone(), delivered.clone());
         self.deliver_then(hosted, m.task.clone(), false, Some(Box::new(move || delivered.store(true, Ordering::SeqCst))));
         Ok(format!(
-            "Creé el worktree {} (rama {}) y lancé {}{} allí. Le paso la tarea en cuanto esté listo y te aviso con el diff cuando termine; tu árbol y tus terminales no se tocan.",
+            "Creé el worktree {} (rama {}) y lancé {}{} allí. El perfil indicado es el solicitado, no prueba de enlace o ejecución. La tarea queda pendiente hasta que esté listo; te aviso del estado observado y el diff; tu árbol y tus terminales no se tocan.",
             m.plan.path.to_string_lossy(), m.plan.branch, m.label, launch::describe(&m.launch),
         ))
     }
@@ -264,10 +275,10 @@ impl Aether {
         let mut rows: Vec<serde_json::Value> = missions.iter().map(|m| serde_json::json!({
             "mission": m.request.id, "slug": m.request.plan.slug, "agent": m.request.label, "terminal": format!("t-{}", m.hosted),
             "branch": m.request.plan.branch, "worktree": m.request.plan.path.to_string_lossy(), "base": short(&m.request.plan.commit_base),
-            "state": m.settled.clone().unwrap_or_else(|| "en marcha".into()), "diff": diff_sentence(&m.request.plan), "startedMs": m.started_ms,
+            "state": m.settled.clone().unwrap_or_else(|| "terminal iniciada; este estado no confirma entrega ni ejecución".into()), "diff": diff_sentence(&m.request.plan), "startedMs": m.started_ms,
         })).collect();
         // Whole rows are dropped (oldest first) to fit the budget: a cut JSON object would not be an answer.
-        let note = "diff leído ahora dentro de cada worktree; nada se integró en el árbol del usuario";
+        let note = "diff leído ahora dentro de cada worktree; nada se integró en el árbol del usuario; arranque, texto enviado, salida e inactividad no prueban trabajo ni tarea completada";
         let mut truncated = false;
         let answer = loop {
             let answer = serde_json::json!({ "state": "missions", "rows": rows, "truncated": truncated, "note": note }).to_string();
