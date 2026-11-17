@@ -1,0 +1,51 @@
+# AETHER TUI as a familiar agent terminal manager
+Objective: make the AETHER terminal UI feel like a terminal manager with the commands and shortcuts users know from other agent terminals (Claude Code, Codex, OpenCode).
+Branch: `feat/aether-tui-terminal-manager` from `main` @ `7a077d1`. Delivery: local work-unit commits only; no push/PR authorized. Runner: `cargo test --lib tui::` (src-tauri), full `cargo test --lib` at seams; scratch TMP/TEMP `C:/Users/diego/Aether-test-temp`.
+
+## Specs
+
+User's own words (verbatim, see L1–L3): "necesito ver que falta para que se sienta como un gestor de terminales; pero que sea familiar para el usuario, tenga comandos, atajos que tienen otros terminales de agentes (copiar y pegar texto, que el texto copiado se vea como [text #1] y demas". The items below are the proposals the user accepted with "dale, me gustan" and "dale, implementa TODO"; quoted fragments are from those accepted proposals. `A:` marks an assumption/design choice made by the orchestrator.
+
+S1. Paste chips: "Chip `[Pasted text #1 +N lines]`: … tokens `[text #N]`, se muestra en el input, se expande al enviar, se borra con un Backspace (atómico), navegable". A: a paste becomes a chip when it has 3+ lines or more than 200 characters; shorter pastes stay inline text. Single-line long pastes read `[Pasted text #N · C chars]`.
+S2. Multiline input: "`Shift+Enter` / `Ctrl+J` (y `\`+Enter) para saltos de línea". The input bar grows with its lines up to a bounded height. A paste that is not a chip keeps its line breaks instead of flattening them (supersedes tui-five-adjustments S5 flattening for the plain input; the secret entry is unchanged).
+S3. Images and paths: "pegar una imagen … `[Image #1]` o `@ruta`". A: Ctrl+V with an image on the clipboard saves it as PNG under the app scratch folder and inserts `[Image #N]`, which expands to the file's absolute path on submit (agents such as Claude Code read images from paths).
+S4. Clipboard beyond Windows: "`clipboard.rs` solo funciona en Windows … OSC 52". A: copying falls back to OSC 52 where there is no native clipboard; pasting uses the terminal's bracketed paste there.
+S5. Copy without the mouse: "`Ctrl+Shift+C` / `y` para copiar el último mensaje o bloque de código" and `/copy`. A: in navigation `y` copies AETHER's last reply and `Y` its last code block (Windows Terminal reserves Ctrl+Shift+C).
+S6. Readline editing: "`Ctrl+A/E`, `Ctrl+W` (borrar palabra), `Ctrl+U/K`, `Alt+←/→`, `Ctrl+←/→` (saltar palabras)", plus "`Ctrl+L` (limpiar), `Ctrl+R` (buscar en historial), `Ctrl+Z` (deshacer)".
+S7. Ctrl+C like other agent terminals: "`Ctrl+C` mata todo … Podría ser «cancelar → doble para salir»". A: Ctrl+C clears a non-empty input; with an empty input and a running turn it cancels the turn; otherwise the first press shows «Pulsa Ctrl+C otra vez para salir» and a second press within 2 s quits. Ctrl+D on an empty input behaves like that first press. Inside an attached terminal Ctrl+C stays a byte for the child.
+S8. Radar terminal management: "Nueva terminal (`n`) con selector de programa/carpeta/worktree; Cerrar (`x`, con confirmación), olvidar (exited), renombrar (`r`); Reiniciar/reanudar; Filtro/búsqueda …; navegación rápida: `Alt+1..9` / `Ctrl+Tab` …; Indicador de actividad/notificación … contador de no leídos".
+S9. Attached terminal view: "Scroll/rueda dentro de la terminal abierta …; Barra de estado (nombre, estado, atajo de salida); Vista dividida o pestañas; buffer de pantalla (crate `vt100`) para scrollback propio, búsqueda y copiar … Un prefijo estilo tmux (`Ctrl+B` + tecla)". Ctrl+] keeps detaching without killing; the host process is never killed by the view. A: the current raw passthrough stays reachable as a fallback.
+S10. Help and discoverability: "`/help`, pantalla de atajos y barra inferior contextual («o abrir · n nuevo · x cerrar · ? ayuda»)"; `?` in navigation shows the shortcuts together with the existing sky legend.
+S11. Direct agent commands (no model involved, same confirmations as the tools): "`/agents`, `/tail <agente> [n]`, `/send <agente> <texto>`, `/new <programa> [carpeta]`, `/mission <repo> <tarea>`, `/missions`, `/stop <agente>`, `/open <agente>`, `/recommend <tarea>`".
+S12. Session and conversation commands: "`/help`, `/status`, `/cost` o `/usage`, `/new` o `/reset` (nueva conversación), `/resume`, `/export [archivo]`, `/copy`, `/retry`, `/undo`, `/compact`, `/context`, `/rename`, `/theme`, `/keys`". A: `/new` is the new-agent command of S11, so a new conversation is `/reset`.
+S13. Agent work control: "`/diff <misión>`, `/merge <misión>` / `/discard <misión>` (con confirmación explícita), `/approve` / `/deny`, `/alerts`, `/pause` / `/resume <agente>`, `/watch <agente>`, `/profile <perfil>`, `/worktrees`, `/memory`, `/project`". A: the host cannot suspend a process, so `/pause` is `/interrupt <agente>` (sends the agent's interrupt key) and agent resume is `/restart <agente>`; `/resume` stays the conversation command of S12. A: `/merge` merges only into a clean source repository on the branch the mission started from, aborts on conflict, and never pushes; `/discard` refuses while the mission's terminal is alive; both show what they will do and require the user's yes.
+S14. Chat behaviour: "Cola de mensajes: escribir mientras AETHER responde y ver el mensaje en cola"; "Mención con `@` y autocompletado: `@agente`, `@archivo`, `@misión`"; "Prefijo `!comando`: ejecutar un comando de shell directo"; "Tarjetas de confirmación legibles … atajos `y`/`n`"; "Cancelar turno con `Ctrl+C`"; "Barra de estado fija: proveedor · modelo · esfuerzo · tokens/cuota · agentes · alertas"; "Indicador de herramientas en curso"; "Búsqueda en la conversación (`Ctrl+F`) y copiar bloque de código"; "Plantillas/prompts guardados (`/prompt <nombre>`) y comandos propios del usuario en un archivo"; "Modo plan/solo-lectura (`/plan`)". A: `!` runs only the user's own typed line in the selected project's folder (or Aether's), with a timeout and bounded output shown in the chat; its output is not sent to the model. A: Shift+Tab toggles plan mode, as in Claude Code.
+
+## Tasks
+Routes: two parallel lanes with disjoint file ownership (Writer trigger (a) parallelism plus the parent-context backstop: each unit is several hundred lines). Lane A runs in the main checkout on this branch; lane B in worktree `C:\Users\diego\Aether-worktrees\tui-commands` on `feat/aether-tui-commands`, merged back by the parent. Then post-merge units run in the main checkout.
+- Lane A owns `src-tauri/src/tui.rs`, `tui/keys*`, `tui/layout*`, `tui/mouse*`, `tui/terminal_view*`, `tui/clipboard*`, `tui/selection*`, `tui/hud*`, `tui/theme*`, `tui/shortcuts*`, `src-tauri/Cargo.*`, `docs/aether-tui.md`.
+- Lane B owns `tui/commands*`, `tui/chat*`, `tui/assistant*`, `src-tauri/src/aether*`, `src-tauri/src/assistant*`, `src-tauri/src/persistence*`, `docs/aether-tui-commands.md`, `docs/aether-dispatch.md`. Cross-lane needs go through `chat::panel` requests the parent wires into `tui.rs` at the merge.
+- T1 | S1, S2, S6, S7 | lane A, delegated writer | pending | Input editor: paste-burst coalescing, chips, multiline, readline keys, undo, history search, Ctrl+C/Ctrl+D/Ctrl+L | commit: pending.
+- T2a | S11, S12 (`/help`, `/status`) | lane B, delegated writer | pending | Direct agent commands through Aether's confirm/audit path | commit: pending.
+- T3 | S9 | lane A, delegated writer, independent verifier (risk 5: new `vt100` dependency) | pending | Embedded terminal pane (vt100) in the main loop, scrollback, status bar, tabs/split, Ctrl+B prefix, raw fallback | commit: pending.
+- T2b | S13 (all but merge/discard) | lane B, delegated writer | pending | Work-control commands: approve/deny/interrupt/restart/watch/profile/worktrees/memory/project/alerts | commit: pending.
+- T4 | S3, S4, S5 | lane A, delegated writer | pending | Clipboard: images (Alt+V / right click), OSC 52, `y`/`Y` copy | commit: pending.
+- T2c | S12 | lane B, delegated writer, independent verifier (risk 1: `/undo` deletes a stored turn) | pending | Conversation commands with conversation keys: reset/resume/compact/export/copy/retry/undo/context/rename/cost/usage | commit: pending.
+- T2d | S13 (`/merge`, `/discard`) | lane B, delegated writer, independent verifier (risk 1/3: changes the "nothing is merged" invariant) | pending | Own commit so it can be dropped cleanly | commit: pending.
+- T5a | S14 (queue, cards, cancel, tool indicator, status bar, plan mode) | post-merge, delegated writer | pending | commit: pending.
+- T5b | S14 (`Ctrl+F`, `@`, prompts/custom commands, `!`) | post-merge, delegated writer, independent verifier (risk 2: `!` runs shell) | pending | `!` in its own commit | commit: pending.
+- T6 | S8, S10, S12 (`/theme`, `/keys`) | post-merge, delegated writer | pending | Radar management keys over T2 commands, help screen, contextual key bar, themes | commit: pending.
+- T7 | S1-S14 | parent + independent verifier | pending | Seam check: full suite, release build, docs | commit: pending.
+
+## Log
+### L1 — First request (verbatim)
+revisa el repositorio, enfocate en el aether tui, necesito ver que falta para que se sienta como un gestor de terminales; pero que sea familiar para el usuario, tenga comandos, atajos que tienen otros terminales de agentes (copiar y pegar texto, que el texto copiado se vea como [text #1] y demas, que mas le falta a aether tui?
+
+### L2 — Second request (verbatim)
+dale, me gustan, pero, busca que otras cosas deberia tener el chat, por ejemplo, que otros comandos deberia poder tener?
+
+### L3 — Implementation request (verbatim, 2026-11-17)
+dale, implementa TODO. ten en cuenta que debes trabajar sobre main, creando una nueva rama, con todos los cambios actuales.
+
+### L4 — Start
+`main` already contained the former working-tree changes as `7a077d1` (clean tree), including Up/Down history, non-cancelling Esc and terminal wheel forwarding (agent-lifecycle S7–S9). Branch `feat/aether-tui-terminal-manager` created from it. RDD is off for this clone (clone-local), so no native review runs. The two open questions of the proposal (`/merge`/`/discard`, `!`) are read as accepted by "implementa TODO" and implemented with the safety rules of S13/S14.
