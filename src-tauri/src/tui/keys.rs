@@ -419,6 +419,9 @@ pub(crate) struct State {
     filter: Option<Filter>,
     /// What the keys of AETHER's question may answer (rule 18); the loop sets it before every key.
     pub(crate) question: Question,
+    /// The key being handled is a line break a keystroke paste ended with, not one the user pressed (the loop sets it
+    /// before every key): it never runs a `!` line (rule 24).
+    pub(crate) burst_break: bool,
     /// Messages waiting in the chat's queue (rule 19); the loop sets it before every key.
     pub(crate) queued: usize,
     /// The chat search (rule 22): its query, while it is open.
@@ -1694,6 +1697,10 @@ impl State {
     /// that starts with a typed `!` is a shell line (rule 24), and a `!` line that cannot run is refused before anything
     /// of the input changes.
     fn submit(&mut self) -> Action {
+        // A paste the terminal typed as keys ends with its own Enter: a `!` line waits for the user's (final verifier B1).
+        if self.burst_break && !self.command_mode && self.input.starts_with(SHELL_BANG) {
+            return Action::None;
+        }
         if let Some(why) = self.shell_refusal() {
             return Action::ShellRefused(why);
         }

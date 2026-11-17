@@ -1685,12 +1685,23 @@ where
     after_draw();
     // Events read while looking past an Enter (`text_follows`); they are handled before anything new is read.
     let mut ahead: VecDeque<Event> = VecDeque::new();
+    // The line breaks a keystroke paste ended with, put back at the front of `ahead`: each is handled as the burst's,
+    // never as an Enter the user pressed (`keys::State::burst_break`, final verifier B1).
+    let mut burst_breaks = 0usize;
     // Something changed the screen and its frame waits until the queued input is handled.
     let mut dirty = false;
     loop {
+        let is_break = |event: &Event| matches!(event, Event::Key(key) if matches!(keys::paste_key(*key), Some(keys::PasteKey::Break(_))));
         let event = match ahead.pop_front() {
-            Some(event) => Some(event),
-            None => next_event(if dirty { Duration::ZERO } else if attached.is_some() { PANE_TICK } else { TICK })?,
+            Some(event) => {
+                state.burst_break = burst_breaks > 0 && is_break(&event);
+                burst_breaks = if state.burst_break { burst_breaks - 1 } else { 0 };
+                Some(event)
+            }
+            None => {
+                (state.burst_break, burst_breaks) = (false, 0);
+                next_event(if dirty { Duration::ZERO } else if attached.is_some() { PANE_TICK } else { TICK })?
+            }
         };
         // Keys typed for an attached terminal go to it one by one, as the child would get them from a terminal (S9). The
         // help window takes them while it is open, and F1 opens it from the terminal too (S10): no program gets an F1
@@ -1703,7 +1714,11 @@ where
         // The keys of a paste typed by the terminal are one paste, chips and line breaks included (S1, S2).
         let event = match event {
             Some(Event::Key(key)) if !terminal_keys && state.takes_paste_keys() && keys::paste_key(key).is_some() => match keystroke_paste(key, &mut next_event, &mut ahead)? {
-                Some(text) => Some(Event::Paste(text)),
+                Some(text) => {
+                    // Its trailing line breaks were put back first in `ahead`, in order.
+                    burst_breaks = ahead.iter().take_while(|event| is_break(event)).count();
+                    Some(Event::Paste(text))
+                }
                 None => Some(Event::Key(key)),
             },
             other => other,

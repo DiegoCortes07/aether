@@ -5597,12 +5597,32 @@ fn bang_run(runner: Arc<LoopShell>, script: Vec<Option<Event>>) -> (String, (usi
     (screen(&terminal), before, stored_turns(&db))
 }
 
-/// `!` typed as a key of its own, then `rest` (which the loop may read as a paste) and Enter.
+/// `!` typed as a key of its own, then `rest` (which the loop may read as a paste) and, after a quiet moment, the user's
+/// own Enter: an Enter in the same burst as `rest` would be the paste's, which never runs the line.
 fn typed_bang(rest: &str) -> Vec<Option<Event>> {
     let mut events = vec![Some(press(KeyCode::Char('!'))), None];
     events.extend(chars(rest).into_iter().map(Some));
-    events.extend([Some(press(KeyCode::Enter)), None]);
+    events.extend([None, Some(press(KeyCode::Enter)), None]);
     events
+}
+
+#[test]
+fn the_enter_a_keystroke_paste_ends_with_never_runs_a_typed_bang_line_and_the_users_own_enter_does() {
+    // Final verifier B1: `!` typed alone, then a Ctrl+V the terminal types as keys, ending in a line break.
+    let runner = Arc::new(LoopShell { calls: Default::default(), hold: false });
+    let mut burst = vec![Some(press(KeyCode::Char('!'))), None];
+    burst.extend(chars("echo burst").into_iter().map(Some));
+    burst.extend([Some(press(KeyCode::Enter)), None, None]);
+    let (frame, before, after) = bang_run(runner.clone(), burst.clone());
+    std::thread::sleep(Duration::from_millis(100));
+    assert!(runner.calls.lock().unwrap().is_empty(), "the paste's Enter ran nothing: {frame}");
+    assert!(frame.lines().last().unwrap().contains("!echo burst"), "the line waits in the input: {frame}");
+    assert_eq!(after, before);
+    // The user's own Enter, read on its own, runs it.
+    burst.extend([Some(press(KeyCode::Enter)), None, None]);
+    let (_frame, _, _) = bang_run(runner.clone(), burst);
+    assert_eq!(ran_times(&runner, 1).len(), 1);
+    assert_eq!(runner.calls.lock().unwrap()[0].0, "echo burst");
 }
 
 /// Polls nothing: waits until the runner was called `n` times (the line runs on its own thread), at most five seconds.
