@@ -3222,7 +3222,9 @@ the badge reads ` SHELL `), which no key types and every paste drops, so nothing
 message taken back, not the history of a message whose chip began with `!`. Enter on a line whose first character is a
 `!` that was not typed runs nothing and says so («Ese «!» no lo escribiste tú … empieza la línea con un espacio para
 enviarla a AETHER»); the line stays in the input. Enter on a typed `!` line with nothing after it, with a line break or
-with a chip is refused the same way, with its own note. On a `!` line, Enter right after a `\` sends (a path may end in
+with a chip is refused the same way, with its own note. Only the user's own Enter runs a typed `!` line: the line break
+a keystroke paste ends with (a Ctrl+V the terminal types as keys, after a typed `!`) is the paste's, so the line waits in
+the input for the next Enter (`keys::State::burst_break`). On a `!` line, Enter right after a `\` sends (a path may end in
 one) instead of breaking the line. A `!` anywhere else is text, and in the radar `!` is still the next alert.
 
 **How it runs (`tui/shell.rs`, `chat/panel/bang.rs`).** Enter is `Action::Shell(<line>)`; the loop hands it to
