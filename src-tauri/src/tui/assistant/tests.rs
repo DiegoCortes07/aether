@@ -248,6 +248,33 @@ fn listing_with_a_host_running_asks_it() {
 }
 
 #[test]
+fn connected_says_what_the_last_listing_found_and_asks_nothing() {
+    // S12 `/status`: an empty list cannot tell «no host» from «no terminals»; the listing remembers which it was.
+    let (down, calls) = with_link(FakeLink::default());
+    assert_eq!(down.connected(), None, "before any listing nobody knows");
+    down.list().unwrap();
+    assert_eq!(down.connected(), Some(false));
+    let (up, up_calls) = with_link(FakeLink { running: true, ..Default::default() });
+    up.list().unwrap();
+    assert_eq!(up.connected(), Some(true));
+    assert!(calls.lock().unwrap().is_empty() && *up_calls.lock().unwrap() == ["list"], "connected itself asks the host nothing");
+}
+
+#[test]
+fn the_observation_keeps_what_it_last_saw_for_status() {
+    let session = |id: &str, alive: bool| SessionInfo {
+        id: id.into(), program: "codex".into(), title: id.into(), cwd: "C:/work/repo".into(), linked_session_id: None,
+        started_ms: 1, alive, exit_code: (!alive).then_some(1), idle_ms: None, agents: vec![],
+    };
+    let fake = FakeLink { running: true, sessions: Arc::new(Mutex::new(vec![session("a", true), session("b", true), session("c", false)])), ..Default::default() };
+    let (terminals, _) = with_link(fake);
+    let observation = HostObservation::start(Arc::new(terminals), crate::persistence::Hidden::default());
+    let _ = observation.rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap();
+    assert_eq!(observation.seen(), Some(HostSeen { connected: Some(true), alive: 2, ended: 1 }));
+    assert!(observation.take().is_none() || observation.seen().is_some(), "taking the snapshot does not forget what was seen");
+}
+
+#[test]
 fn spawn_goes_to_the_host_and_returns_the_new_terminal_id() {
     let (terminals, calls) = with_link(FakeLink::default());
     assert_eq!(terminals.spawn("claude", "/w", "x").unwrap(), "t-new");

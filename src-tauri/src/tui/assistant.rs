@@ -47,6 +47,7 @@ use crate::terminal::{self, client::{ClientConfig, TerminalClient}};
 use crate::terminal::protocol::{self, ExpectedOwner, LaunchOptions, ProgramInfo, SessionInfo, TermError};
 use crate::usage::{ClaudeUsageStatus, PlanUsage};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::mpsc::{channel, Receiver};
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -196,7 +197,13 @@ impl HostLink for ClientLink {
 pub(super) struct HostTerminals {
     link: Box<dyn HostLink>,
     env: Box<dyn Fn(&str) -> Option<String> + Send + Sync>,
+    /// What the last `list` found: `HOST_UNKNOWN` before the first, then `HOST_UP` or `HOST_DOWN` (`connected`).
+    up: AtomicU8,
 }
+
+const HOST_UNKNOWN: u8 = 0;
+const HOST_UP: u8 = 1;
+const HOST_DOWN: u8 = 2;
 
 impl HostTerminals {
     pub(super) fn system() -> Self {
@@ -204,14 +211,24 @@ impl HostTerminals {
     }
 
     pub(super) fn with_link(link: Box<dyn HostLink>, env: impl Fn(&str) -> Option<String> + Send + Sync + 'static) -> Self {
-        Self { link, env: Box::new(env) }
+        Self { link, env: Box::new(env), up: AtomicU8::new(HOST_UNKNOWN) }
     }
 }
 
 impl Terminals for HostTerminals {
     fn list(&self) -> Result<Vec<SessionInfo>, TermError> {
-        if !self.link.running() { return Ok(vec![]); }
+        let running = self.link.running();
+        self.up.store(if running { HOST_UP } else { HOST_DOWN }, Ordering::SeqCst);
+        if !running { return Ok(vec![]); }
         self.link.list()
+    }
+    /// What the last `list` found; asks nothing.
+    fn connected(&self) -> Option<bool> {
+        match self.up.load(Ordering::SeqCst) {
+            HOST_UP => Some(true),
+            HOST_DOWN => Some(false),
+            _ => None,
+        }
     }
     fn programs(&self) -> Result<Vec<ProgramInfo>, TermError> { Ok(protocol::programs(&*self.env)) }
     fn write_guarded(&self, id: &str, bytes: &[u8], owner: &ExpectedOwner) -> Result<(), TermError> { self.link.write_guarded(id, bytes, owner) }
@@ -230,12 +247,25 @@ impl Terminals for HostTerminals {
 pub(super) struct HostObservation {
     rx: Receiver<(std::time::Instant, Result<Vec<SessionInfo>, ()>)>,
     stop: std::sync::mpsc::Sender<()>,
+    /// What the newest observation saw, kept for `/status` (the loop drains `rx`).
+    seen: Arc<Mutex<Option<HostSeen>>>,
+}
+
+/// One observation in numbers (S12 `/status`): whether the host was up (`None`: this link cannot tell) and the
+/// terminals the radar shows, alive and ended. A failed listing reads as a host that did not answer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct HostSeen {
+    pub(super) connected: Option<bool>,
+    pub(super) alive: usize,
+    pub(super) ended: usize,
 }
 
 impl HostObservation {
     pub(super) fn start(terminals: Arc<dyn Terminals>, hidden: crate::persistence::Hidden) -> Self {
         let (tx, rx) = std::sync::mpsc::sync_channel(1);
         let (stop, stopped) = channel();
+        let seen = Arc::new(Mutex::new(None));
+        let record = seen.clone();
         std::thread::spawn(move || loop {
             let at = std::time::Instant::now();
             let snapshot = terminals.list().map(|mut list| {
@@ -246,6 +276,11 @@ impl HostObservation {
                         .and_then(|a| a.session_id.as_ref()).is_some_and(|id| ids.contains(id)));
                 list
             }).map_err(|_| ());
+            let counted = match &snapshot {
+                Ok(list) => HostSeen { connected: terminals.connected(), alive: list.iter().filter(|s| s.alive).count(), ended: list.iter().filter(|s| !s.alive).count() },
+                Err(()) => HostSeen { connected: Some(false), alive: 0, ended: 0 },
+            };
+            *record.lock().unwrap_or_else(|e| e.into_inner()) = Some(counted);
             match tx.try_send((at, snapshot)) {
                 Err(std::sync::mpsc::TrySendError::Disconnected(_)) => break,
                 _ => {}
@@ -255,10 +290,13 @@ impl HostObservation {
                 _ => break,
             }
         });
-        Self { rx, stop }
+        Self { rx, stop, seen }
     }
 
     pub(super) fn take(&self) -> Option<(std::time::Instant, Result<Vec<SessionInfo>, ()>)> { self.rx.try_iter().last() }
+
+    /// What the newest observation saw (`None` before the first); asks nothing.
+    pub(super) fn seen(&self) -> Option<HostSeen> { *self.seen.lock().unwrap_or_else(|e| e.into_inner()) }
 }
 
 impl Drop for HostObservation {

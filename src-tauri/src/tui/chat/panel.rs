@@ -13,8 +13,16 @@
 //! Quitting. `shutdown` cancels a running turn and waits at most `QUIT_WAIT` for it to end. If it does not, the thread is
 //! left to the process exit: it only owns the engine and a channel and never touches the terminal, so the terminal guard
 //! restores the screen right after, as before. `Drop` runs the same shutdown, so a panic or an early return cannot leave a turn behind.
+//!
+//! Agent commands (aether-tui-terminal-manager S11). `/agents`, `/tail`, `/send`, `/stop`, `/new`, `/open`, `/mission`,
+//! `/missions`, `/diff` and `/recommend` run on that same turn thread (they ask the terminal host, which may block) through
+//! `Engine::direct`: AETHER's own tools with no model call, behind the confirmation and audit of the model's calls. They
+//! are refused while a turn runs, like a message. What they print lands in the log as an `Entry::Output`; a question
+//! arrives as the usual card and is answered by the user's next message. What only the loop can do (open a terminal view)
+//! is left in `take_requests`. `/help` and `/status` answer at once, on the UI thread, from what is already known.
 use crate::tui::assistant;
 use crate::tui::commands;
+use crate::tui::commands::direct::Direct;
 use crate::assistant::models;
 use super::{Entry, Log};
 use crate::tui::keys::Scroll;
@@ -34,6 +42,7 @@ use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+mod direct;
 #[cfg(test)]
 mod tests;
 
@@ -80,6 +89,10 @@ const CLEAR_DONE: &str = "Conversación limpiada en pantalla; lo guardado sigue 
 const CLEAR_BUSY: &str = "AETHER sigue con un turno o espera tu respuesta: termina o pulsa Ctrl+X antes de /clear.";
 const CLEAR_USAGE: &str = "Uso: /clear (sin argumentos)";
 const NO_CLEAR_CHAT: &str = "Sin chat no hay conversación que limpiar.";
+/// An engine without AETHER's tools (a fake) answering a command.
+const NO_DIRECT: &str = "este chat no puede ejecutar comandos de agentes";
+/// The state a command's job starts in, before the tool reports one.
+const STATE_COMMAND: &str = "actuando";
 const KEY_ACTION: &str = "deepseek_key";
 const NO_SESSION: &str = "Chat no disponible: esta sesión no tiene datos de Radar con los que armarlo.";
 const DIED: &str = "AETHER se detuvo de forma inesperada";
@@ -97,6 +110,15 @@ pub(in crate::tui) trait Engine: Send + Sync + 'static {
     fn cancel(&self);
     /// Trusted run-local worktree/source pairs; empty for engines without mission metadata.
     fn mission_project_groups(&self) -> Vec<(String, String)> { Vec::new() }
+    /// One of AETHER's agent tools for a command, with no model call (S11; `Aether::run_direct`). Blocking: called on
+    /// the turn thread. The default engine has none.
+    fn direct(&self, _call: &aether::protocol::Call) -> Result<aether::direct::Direct, String> { Err(NO_DIRECT.to_owned()) }
+    /// The exact host terminal id the user's word names (`/open`). Blocking.
+    fn resolve_terminal(&self, _reference: &str) -> Result<String, String> { Err(NO_DIRECT.to_owned()) }
+    /// The folder of a radar row (`/new` without `@carpeta`). Blocking.
+    fn session_folder(&self, _row: &str) -> Option<String> { None }
+    /// When the open question expires (ms), if one is open (`/status`). Reads one slot.
+    fn question_expires(&self) -> Option<u64> { None }
 }
 
 impl Engine for aether::Aether {
@@ -109,6 +131,33 @@ impl Engine for aether::Aether {
     fn mission_project_groups(&self) -> Vec<(String, String)> {
         aether::Aether::mission_project_groups(self)
     }
+    fn direct(&self, call: &aether::protocol::Call) -> Result<aether::direct::Direct, String> {
+        self.run_direct(call)
+    }
+    fn resolve_terminal(&self, reference: &str) -> Result<String, String> {
+        aether::Aether::resolve_terminal(self, reference)
+    }
+    fn session_folder(&self, row: &str) -> Option<String> {
+        aether::Aether::session_folder(self, row)
+    }
+    fn question_expires(&self) -> Option<u64> {
+        aether::Aether::question_expires(self)
+    }
+}
+
+/// What a command asks of the loop, which owns the screen (S11). Taken with `Panel::take_requests` after `poll`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(in crate::tui) enum Request {
+    /// `/open <agente>`: show this host terminal (its exact id, without `t-`) in the terminal view. Nothing was written to it.
+    OpenTerminal(String),
+}
+
+/// What a finished background job leaves besides its events: a readable entry, a request for the loop, a note.
+#[derive(Debug, Default)]
+struct Finished {
+    output: Option<(String, String)>,
+    request: Option<Request>,
+    note: Option<String>,
 }
 
 /// The view before the first draw tells the real one.
@@ -143,9 +192,9 @@ struct Turn {
     handle: JoinHandle<()>,
     /// When Enter started it: the clock of the live row.
     started: Instant,
-    done: Receiver<Result<(), String>>,
+    done: Receiver<Result<Finished, String>>,
     /// The result once read (`Some(None)`: the thread died without one); read before the events are drained.
-    result: Option<Option<Result<(), String>>>,
+    result: Option<Option<Result<Finished, String>>>,
 }
 
 pub(in crate::tui) struct Panel {
@@ -177,6 +226,8 @@ pub(in crate::tui) struct Panel {
     _backend: Option<Backend>,
     /// The cached header label and model choices (T3, S11).
     view_cache: EngineView,
+    /// What commands asked of the loop since it last took them (`take_requests`).
+    requests: Vec<Request>,
 }
 
 impl EngineView {
@@ -184,8 +235,13 @@ impl EngineView {
 }
 
 impl Panel {
-    pub(in crate::tui) fn observe_host(mut self, hidden: crate::persistence::Hidden) -> Self {
-        self.host = Some(assistant::HostObservation::start(Arc::new(assistant::HostTerminals::system()), hidden));
+    pub(in crate::tui) fn observe_host(self, hidden: crate::persistence::Hidden) -> Self {
+        self.observe_host_with(Arc::new(assistant::HostTerminals::system()), hidden)
+    }
+
+    /// `observe_host` over any terminals (a test's fake host).
+    pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assistant::actions::Terminals>, hidden: crate::persistence::Hidden) -> Self {
+        self.host = Some(assistant::HostObservation::start(terminals, hidden));
         self
     }
 
@@ -202,7 +258,7 @@ impl Panel {
     /// them to the model as context, but they are not drawn again; only what is said from now on is.
     pub(in crate::tui) fn new(engine: Arc<dyn Engine>, events: Receiver<AetherEvent>) -> Self {
         let log = Log::default();
-        Self { log, rendered: RefCell::new(None), selection_held: Cell::new(false), host: None, engine: Some(engine), events: Some(events), turn: None, state: STATE_IDLE, memory_state: "unavailable", note: None, frame: 0, cancelling: false, asking: false, scroll: Cell::new(0), view: Cell::new(DEFAULT_VIEW), mark: 0, keys: None, _backend: None, view_cache: EngineView::empty() }
+        Self { log, rendered: RefCell::new(None), selection_held: Cell::new(false), host: None, engine: Some(engine), events: Some(events), turn: None, state: STATE_IDLE, memory_state: "unavailable", note: None, frame: 0, cancelling: false, asking: false, scroll: Cell::new(0), view: Cell::new(DEFAULT_VIEW), mark: 0, keys: None, _backend: None, view_cache: EngineView::empty(), requests: Vec::new() }
     }
 
     /// `/provider <name>` (T10, S10, S11): saves the choice through the assistant (one audited, atomic write), reads it back, and
@@ -254,7 +310,15 @@ impl Panel {
     /// A command line of the input bar (prefix stripped) that the chat panel answers in its note on the same redraw (T10):
     /// `provider <name>` saves the choice, `model [name]` shows or saves the active provider's model (T3), `login` answers with a fixed word, anything else is said not to exist.
     /// Nothing typed after the command word is ever echoed, and no command reaches the model.
+    /// `run_command_scoped` without a radar selection.
     pub(in crate::tui) fn run_command(&mut self, text: &str) {
+        self.run_command_scoped(text, None);
+    }
+
+    /// `run_command` with the radar row the user has selected (`tui::radar::host_row_id`: a linked session id or `t-<id>`),
+    /// which only `/new` uses: without `@carpeta` the agent starts in that row's folder. The agent commands (S11) start a
+    /// job on the turn thread; `/help` and `/status` (S12) print at once; the rest answer in the note as before.
+    pub(in crate::tui) fn run_command_scoped(&mut self, text: &str, session: Option<&str>) {
         let text = text.trim();
         let (word, arg) = text.split_once(char::is_whitespace).unwrap_or((text, ""));
         match word {
@@ -265,9 +329,133 @@ impl Panel {
             "model" => self.note = Some(self.model_command(arg)),
             "effort" => self.note = Some(self.effort_command(arg)),
             "clear" => self.note = Some(self.clear_command(arg).to_owned()),
-            _ => self.note = Some(commands::unknown_note()),
+            "help" => self.help_command(arg),
+            "status" => self.status_command(arg),
+            _ => match Direct::parse(word, arg) {
+                Some(Ok(command)) => self.direct_command(command, session),
+                Some(Err(usage)) => self.note = Some(usage),
+                None => self.note = Some(commands::unknown_note()),
+            },
         }
         self.refresh_engine_view();
+    }
+
+    /// What commands asked of the loop since the last call (S11 `/open`), oldest first. The loop takes them after `poll`.
+    pub(in crate::tui) fn take_requests(&mut self) -> Vec<Request> {
+        std::mem::take(&mut self.requests)
+    }
+
+    /// Puts what a command printed at the bottom of the log, and the view with it.
+    fn print(&mut self, (title, body): (String, String)) {
+        self.log.push(Entry::Output { title, body });
+        self.rendered.take();
+        self.scroll.set(0);
+    }
+
+    /// `/help` (S12): every command of the table and where the shortcuts are. Works with or without a chat.
+    fn help_command(&mut self, arg: &str) {
+        if !arg.trim().is_empty() {
+            self.note = Some(commands::direct::usage_note("help"));
+            return;
+        }
+        self.note = None;
+        self.print(commands::direct::help_text());
+    }
+
+    /// `/status` (S12): provider, model and effort, the terminal host and its terminals, the missions and an open
+    /// question. Only what is already known here: the host as its observation last saw it, never asked again on this thread.
+    fn status_command(&mut self, arg: &str) {
+        if !arg.trim().is_empty() {
+            self.note = Some(commands::direct::usage_note("status"));
+            return;
+        }
+        self.note = None;
+        let body = self.status_text();
+        self.print(("Estado".to_owned(), body));
+    }
+
+    fn status_text(&self) -> String {
+        let mut lines = Vec::new();
+        lines.push(match self._backend.as_ref() {
+            Some(backend) => {
+                let assistant = &backend.assistant;
+                let info = assistant.engine_info();
+                let engine = info.effective;
+                let provider = if info.engine == "auto" { format!("auto (responde {engine})") } else { info.engine.clone() };
+                let model = assistant.engine_model(engine);
+                let model = models::canonical(engine, &model);
+                let name = models::display_name(engine, model).filter(|n| *n != model).map(|n| format!("{n} ({model})")).unwrap_or_else(|| model.to_owned());
+                let effort = if models::effort_is_in_model(engine) {
+                    "el del modelo".to_owned()
+                } else if models::efforts_for(engine, model).is_empty() {
+                    "sin niveles".to_owned()
+                } else {
+                    assistant.engine_effort(engine).unwrap_or_else(|| match models::default_effort(engine, model) {
+                        Some(default) => format!("{default} (predeterminado)"),
+                        None => "predeterminado".to_owned(),
+                    })
+                };
+                format!("Proveedor: {provider} · modelo: {name} · esfuerzo: {effort}")
+            }
+            None => "Proveedor: sin chat (no hay base de datos de Aether con la que armarlo)".to_owned(),
+        });
+        lines.push(match self.host.as_ref().and_then(assistant::HostObservation::seen) {
+            None => "Host de terminales: sin observar todavía".to_owned(),
+            Some(seen) if seen.connected == Some(false) => "Host de terminales: no está activo (ábrelo desde Radar)".to_owned(),
+            Some(seen) => {
+                let up = if seen.connected == Some(true) { "conectado · " } else { "" };
+                format!("Host de terminales: {up}{} terminales ({} activas, {} terminadas)", seen.alive + seen.ended, seen.alive, seen.ended)
+            }
+        });
+        lines.push(format!("Misiones de esta sesión: {}", self.mission_project_groups().len()));
+        let now = crate::collector::now_ms();
+        lines.push(match self.engine.as_ref().and_then(|e| e.question_expires()) {
+            Some(at) => format!("Pregunta pendiente: sí, responde «sí» o «no» (caduca en {} s)", at.saturating_sub(now).div_ceil(1000)),
+            None => "Pregunta pendiente: no".to_owned(),
+        });
+        lines.push(if self.busy() { format!("Turno: en curso ({})", self.state) } else { "Turno: ninguno".to_owned() });
+        lines.join("\n")
+    }
+
+    /// An agent command (S11): refused at once when there is no chat, a turn runs, or `/new` has no folder to go to;
+    /// otherwise a job on the turn thread (`direct::run`). Its result lands in the log when `poll` sees it end.
+    fn direct_command(&mut self, command: Direct, session: Option<&str>) {
+        let Some(engine) = self.engine.clone() else {
+            self.note = Some(format!("Sin chat no hay AETHER que ejecute /{}.", command.name()));
+            return;
+        };
+        if self.turn.is_some() {
+            self.note = Some(BUSY_NOTE.to_owned());
+            return;
+        }
+        if matches!(command, Direct::New { folder: None, .. }) && session.is_none() {
+            self.note = Some(commands::direct::refusal(direct::NO_FOLDER, "new"));
+            return;
+        }
+        let session = session.map(str::to_owned);
+        self.start(engine, STATE_COMMAND, move |engine| direct::run(engine, command, session));
+    }
+
+    /// Starts `work` on the one background thread (`aether-turn`). False when the thread could not be started (said in
+    /// the log). The caller has already refused a second one.
+    fn start(&mut self, engine: Arc<dyn Engine>, state: &'static str, work: impl FnOnce(&dyn Engine) -> Result<Finished, String> + Send + 'static) -> bool {
+        let (tx, done) = channel();
+        let handle = match thread::Builder::new().name("aether-turn".into()).spawn(move || {
+            let _ = tx.send(work(&*engine));
+        }) {
+            Ok(handle) => handle,
+            Err(_) => {
+                self.log.push(Entry::Error("no se pudo iniciar el turno".into()));
+                return false;
+            }
+        };
+        self.note = None;
+        self.state = state;
+        (self.frame, self.cancelling) = (0, false);
+        self.rendered.take();
+        self.scroll.set(0);
+        self.turn = Some(Turn { handle, started: Instant::now(), done, result: None });
+        true
     }
 
     /// `/clear` (tui-five-adjustments S3): empties the conversation on screen for this session and puts the view back at
@@ -555,7 +743,7 @@ impl Panel {
     pub(in crate::tui) fn unavailable(reason: &str) -> Self {
         let mut log = Log::default();
         log.push(Entry::Notice(reason.to_owned()));
-        Self { log, rendered: RefCell::new(None), selection_held: Cell::new(false), host: None, engine: None, events: None, turn: None, state: STATE_IDLE, memory_state: "unavailable", note: None, frame: 0, cancelling: false, asking: false, scroll: Cell::new(0), view: Cell::new(DEFAULT_VIEW), mark: 0, keys: None, _backend: None, view_cache: EngineView::empty() }
+        Self { log, rendered: RefCell::new(None), selection_held: Cell::new(false), host: None, engine: None, events: None, turn: None, state: STATE_IDLE, memory_state: "unavailable", note: None, frame: 0, cancelling: false, asking: false, scroll: Cell::new(0), view: Cell::new(DEFAULT_VIEW), mark: 0, keys: None, _backend: None, view_cache: EngineView::empty(), requests: Vec::new() }
     }
 
     /// For a session that has nothing to build the chat from.
@@ -718,25 +906,13 @@ impl Panel {
             self.note = Some(BUSY_NOTE.to_owned());
             return Submit::Busy;
         }
-        let (tx, done) = channel();
         let (said, scope) = (text.to_owned(), session.map(str::to_owned));
-        let handle = match thread::Builder::new().name("aether-turn".into()).spawn(move || {
-            let _ = tx.send(engine.say(&said, scope.as_deref()));
-        }) {
-            Ok(handle) => handle,
-            Err(_) => {
-                self.log.push(Entry::Error("no se pudo iniciar el turno".into()));
-                return Submit::Unavailable;
-            }
-        };
-        self.note = None;
+        if !self.start(engine, STATE_HEARD, move |engine| engine.say(&said, scope.as_deref()).map(|()| Finished::default())) {
+            return Submit::Unavailable;
+        }
         self.asking = false;
-        self.state = STATE_HEARD;
-        (self.frame, self.cancelling) = (0, false);
         self.log.push(Entry::User(text.to_owned()));
         self.rendered.take();
-        self.scroll.set(0);
-        self.turn = Some(Turn { handle, started: Instant::now(), done, result: None });
         Submit::Sent
     }
 
@@ -827,7 +1003,13 @@ impl Panel {
         self.cancelling = false;
         self.refresh_engine_view();
         match result {
-            Some(Ok(())) => {}
+            Some(Ok(Finished { output, request, note })) => {
+                if let Some(output) = output {
+                    self.log.push(Entry::Output { title: output.0, body: output.1 });
+                }
+                self.requests.extend(request);
+                self.note = note;
+            }
             Some(Err(message)) => self.log.push(Entry::Error(message)),
             None => self.log.push(Entry::Error(DIED.into())),
         }

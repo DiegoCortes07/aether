@@ -4,7 +4,9 @@
 //!
 //! The table only describes. What a command does stays where it already lived: `keys::State::command` (`key`),
 //! the loop (`provider` alone opens the modal) and `chat::Panel::run_command` (the rest); a test walks the table
-//! and fails when a listed command is answered by none of them.
+//! and fails when a listed command is answered by none of them. The agent commands (S11: `/agents`, `/tail`, `/send`,
+//! `/stop`, `/new`, `/open`, `/mission`, `/missions`, `/diff`, `/recommend`) are parsed and worded in `direct`, and run
+//! AETHER's own tools without the model (`aether::direct`). `docs/aether-tui-commands.md` lists them all.
 
 use super::theme;
 use super::tree::CURSOR;
@@ -14,6 +16,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Clear, Paragraph};
 use ratatui::Frame;
 
+pub(crate) mod direct;
 #[cfg(test)]
 mod tests;
 
@@ -33,12 +36,25 @@ pub(crate) struct Command {
 /// The word of the one command that never travels as an `Action::Command` (`keys::State::command`).
 pub(crate) const KEY: &str = "key";
 
-pub(crate) const COMMANDS: [Command; 6] = [
+/// `clear` stays the last row: the key machine's tests walk the table up to it.
+pub(crate) const COMMANDS: [Command; 18] = [
     Command { name: "provider", usage: "/provider <deepseek|auto|agy|claude|openai>", about: "abre el selector de proveedor", takes_args: true },
     Command { name: KEY, usage: "/key deepseek", about: "guarda la clave de DeepSeek", takes_args: true },
     Command { name: "login", usage: "/login openai", about: "inicia sesión con OpenAI (Codex)", takes_args: true },
     Command { name: "model", usage: "/model <nombre>", about: "elige la mente de AETHER: proveedor y modelo", takes_args: true },
     Command { name: "effort", usage: "/effort <nivel>", about: "elige el esfuerzo de pensamiento del modelo", takes_args: true },
+    Command { name: "help", usage: "/help", about: "lista los comandos y dónde ver los atajos", takes_args: false },
+    Command { name: "status", usage: "/status", about: "proveedor, modelo, terminales, misiones y preguntas pendientes", takes_args: false },
+    Command { name: "agents", usage: "/agents", about: "lista los agentes del host de terminales", takes_args: false },
+    Command { name: "tail", usage: "/tail <agente> [n]", about: "últimas líneas de un agente (20; máximo 60)", takes_args: true },
+    Command { name: "send", usage: "/send <agente> <texto>", about: "escribe a un agente (pide confirmación)", takes_args: true },
+    Command { name: "stop", usage: "/stop <agente>", about: "detiene un agente (pide confirmación)", takes_args: true },
+    Command { name: "new", usage: "/new <programa> [@carpeta] <tarea>", about: "inicia un agente con su tarea (pide confirmación)", takes_args: true },
+    Command { name: "open", usage: "/open <agente>", about: "abre la terminal de un agente", takes_args: true },
+    Command { name: "mission", usage: "/mission <repo> <tarea>", about: "despacha una misión en un worktree aislado (pide confirmación)", takes_args: true },
+    Command { name: "missions", usage: "/missions", about: "lista las misiones de esta sesión", takes_args: false },
+    Command { name: "diff", usage: "/diff <misión>", about: "muestra los cambios de una misión", takes_args: true },
+    Command { name: "recommend", usage: "/recommend <tarea>", about: "recomienda agente y modelo para una tarea", takes_args: true },
     Command { name: "clear", usage: "/clear", about: "limpia la conversación en pantalla", takes_args: false },
 ];
 

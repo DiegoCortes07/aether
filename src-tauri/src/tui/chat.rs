@@ -60,7 +60,7 @@ mod memory_confirmation;
 #[cfg(test)]
 mod tests;
 
-pub(super) use panel::{Panel, Submit, QUIT_WAIT};
+pub(super) use panel::{Panel, Request, Submit, QUIT_WAIT};
 use panel::Activity;
 #[cfg(test)]
 pub(super) use panel::Engine;
@@ -128,7 +128,13 @@ pub(super) enum Entry {
     Confirm { title: String, what: String, danger: Vec<String> },
     Notice(String),
     Error(String),
+    /// What a command printed (S11/S12: `/agents`, `/help`, …): a title and readable lines, line breaks kept. Shown,
+    /// never stored with the conversation and never sent to the model.
+    Output { title: String, body: String },
 }
+
+/// Characters an `Output` keeps (the tail, like every entry): a full `/tail` of 60 lines fits.
+const OUTPUT_CHARS: usize = 16_000;
 
 #[derive(Debug, Default)]
 pub(super) struct Log {
@@ -181,6 +187,7 @@ impl Log {
             Entry::Confirm { title, what, danger } => Entry::Confirm { title: clean(title), what: clean(what), danger: danger.into_iter().map(clean).collect() },
             Entry::Notice(t) => Entry::Notice(clean(t)),
             Entry::Error(t) => Entry::Error(clean(t)),
+            Entry::Output { title, body } => Entry::Output { title: clean(title).replace('\n', " "), body: last::sanitize_bounded(&body, max_chars.max(OUTPUT_CHARS)) },
         };
         self.entries.push_back(entry);
         self.pushed += 1;
@@ -725,6 +732,14 @@ fn entry_lines(entry: &Entry, width: usize) -> Vec<Line<'static>> {
         Entry::Confirm { title, what, danger } => confirm_lines(title, what, danger, inner),
         Entry::Notice(text) => last::wrap(text, inner).into_iter().map(|l| Line::from(vec![margin(), Span::styled(l, muted)])).collect(),
         Entry::Error(text) => last::wrap(&format!("✕ {text}"), inner).into_iter().map(|l| Line::from(vec![margin(), Span::styled(l, base().fg(theme::RUBY))])).collect(),
+        Entry::Output { title, body } => {
+            // A head in AETHER's colour, then the lines as they came, indented under it.
+            let mut lines: Vec<Line<'static>> = last::wrap(&format!("▸ {title}"), inner).into_iter()
+                .map(|l| Line::from(vec![margin(), Span::styled(l, aether.add_modifier(Modifier::BOLD))])).collect();
+            lines.extend(last::wrap(body, inner.saturating_sub(INDENT).max(1)).into_iter()
+                .map(|l| Line::from(vec![margin(), Span::styled(" ".repeat(INDENT), base()), Span::styled(l, base().fg(TEXT))])));
+            lines
+        }
     }
 }
 

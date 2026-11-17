@@ -52,6 +52,9 @@ pub trait Terminals: Send + Sync {
     /// Why this host cannot start programs at all, when it cannot: a proposal to start one is refused with these words
     /// instead of being offered and failing after the user said yes. The default is a host that can.
     fn spawn_refusal(&self) -> Option<&'static str> { None }
+    /// Whether the host was up the last time `list` asked, as far as this link can tell without asking again (and never
+    /// starting one). `None` when it cannot tell, the default.
+    fn connected(&self) -> Option<bool> { None }
 }
 
 /// What the model may ask for. Unknown fields are refused.
