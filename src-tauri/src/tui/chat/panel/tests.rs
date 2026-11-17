@@ -2442,3 +2442,18 @@ fn a_real_bang_line_says_its_exit_code_and_one_past_its_time_is_killed_and_says_
     assert!(last_output(&panel).0.starts_with("!Start-Sleep 30 · tiempo agotado a los 1 s"), "{:?}", last_output(&panel));
     assert!(said(&fake).is_empty());
 }
+
+#[test]
+fn the_chat_search_counts_again_when_new_content_arrives() {
+    // The matches are found again for the new rows, never taken from the rows the log drew before.
+    let (_, tx, mut panel) = fixture(vec![turn("user", "la clave es esta")], false);
+    drop(drawn(80, 24, &panel));
+    panel.set_find(Some("clave"));
+    assert_eq!(panel.find_status(), Some((1, 1)));
+    for (n, text) in ["otra clave", "y una clave más"].iter().enumerate() {
+        tx.send(AetherEvent::Say { text: (*text).into(), is_final: true }).unwrap();
+        assert!(panel.poll());
+        drop(drawn(80, 24, &panel));
+        assert_eq!(panel.find_status().map(|(_, total)| total), Some(n + 2), "after «{text}»");
+    }
+}

@@ -6,16 +6,21 @@
 use super::Panel;
 use crate::tui::keys::Dir;
 use crate::tui::search::{self, Hit};
+use ratatui::text::Line;
 use std::cell::RefCell;
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
+
+/// The rows the matches were found in, and those matches.
+type Found = (Weak<Vec<Line<'static>>>, Rc<Vec<Hit>>);
 
 /// The open search: its query, the match the view is on (counted from the oldest) and the matches of the rows they were
-/// found in (the address of those rows, which a new layout replaces).
+/// found in. The rows are held weakly: their memory stays reserved while the cache names them, so new rows (a new
+/// layout, new content) can never be mistaken for them, and their text is not kept alive.
 #[derive(Debug, Default)]
 pub(super) struct Find {
     query: String,
     current: usize,
-    cache: RefCell<Option<(usize, Rc<Vec<Hit>>)>>,
+    cache: RefCell<Option<Found>>,
 }
 
 impl Panel {
@@ -80,13 +85,12 @@ impl Panel {
     fn find_hits(&self) -> Rc<Vec<Hit>> {
         let Some(find) = self.find.as_ref() else { return Rc::default() };
         let rows = self.rendered_rows();
-        let key = Rc::as_ptr(&rows) as usize;
         let mut cache = find.cache.borrow_mut();
         match cache.as_ref() {
-            Some((at, hits)) if *at == key => Rc::clone(hits),
+            Some((found_in, hits)) if Weak::ptr_eq(found_in, &Rc::downgrade(&rows)) => Rc::clone(hits),
             _ => {
                 let hits = Rc::new(search::hits(&rows, &find.query));
-                *cache = Some((key, Rc::clone(&hits)));
+                *cache = Some((Rc::downgrade(&rows), Rc::clone(&hits)));
                 hits
             }
         }
